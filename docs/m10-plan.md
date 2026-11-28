@@ -247,6 +247,58 @@ C 是可接受的降落点；但 163 条能救就该救。判定用探针：随�
 
 ---
 
+## 4ter. M10a 的进展（私有类元素）
+
+### a1 符号模型（完成）
+
+`JsSymbol` 加 `private` 标志（参考的 `JS_ATOM_TYPE_PRIVATE`）。私有名就是对象上的**普通自有
+属性**，只是没有枚举路径能看见它——`Object.getOwnPropertySymbols`、`Reflect.ownKeys`、
+`JSON.stringify`、spread、`Object.assign` 全部经过 `object_own_property_keys` /
+`own_property_keys`，在那里过滤掉即成立。
+
+### a2 私有字段（完成）
+
+编译器给每个 `#name` 一个类作用域 `const` 绑定，`define_class` 之后发
+`private_symbol "#x"` + `put_loc` 填上——所以私有名像普通类作用域变量一样解析，包括穿过嵌套
+函数的闭包，而在类外无法命名。运行期补了 `private_symbol`、`define_private_field`、
+`get_private_field`、`put_private_field`、`private_in`，错误消息与位置照参考。
+
+顺带修掉两个**静默给错值**的既有 bug（都在这条线路上被撞出来）：
+
+| bug | 症状 |
+|---|---|
+| 计算属性字段的键与值**顺序颠倒** | `class C { ["a"] = 1 }` 得到 `{1: "a"}` |
+| 计算属性字段的键**每实例重算** | `class C { [k] = 1 }` 在 `new` 时读 `k`，而参考在类定义时求值一次（`<computed_field>N` 绑定 + `to_propkey`） |
+
+另外三处早期错误对齐：`delete o.#x`（连同括号/调用包裹的形式）报
+`cannot delete a private class field`；`# x` 报 `invalid first character of private name`；
+`#constructor` 与 `get/async/* constructor` 报 `invalid method name`；`for (#f in v;;)` 报
+`unexpected token in expression: '#f'`（`#x` 只在 `in` 可用处才是表达式）。
+
+### a3 私有方法/访问器（未做）与已知形状
+
+参考的机制已经摸清，记在这里省下一轮：
+
+| 成员 | 类作用域绑定 | 读 | 写 |
+|---|---|---|---|
+| `#m(){}` | 函数对象本身（`fclosure; set_home_object; set_name "#m"; put_loc`） | `obj; #m; check_brand; nip` | `throw_error`（只读） |
+| `get #a(){}` / `set #a(v){}` | 两个绑定：`#a` 与 `#a<set>` | `obj; #a; check_brand; call_method 0` | 经 `#a<set>` 的 `check_brand; call_method 1` |
+| `#x = v` | 私有 symbol | `obj; #x; get_private_field` | `obj value insert2; #x; put_private_field` |
+
+brand 本身：类级在成员定义完之后 `dup; dup; add_brand`（把 brand 挂在构造函数上并缓存符号），
+实例级在字段初始化器开头 `push_true; if_false L; this; <home_object>; add_brand; L:`。
+`add_brand(obj, home_obj)` 在 home_obj 上取/建 `[[PrivateBrand]]` 符号，再把该符号作为属性加到
+obj；`check_brand` 从 func 的 home object 取同一个符号，沿原型链看 obj 有没有它。
+
+### 本轮数字
+
+- test262 `language`：15548 → **16432（+884，-0）**
+- test262 `built-ins`：14922 零变化
+- `crates/quickjs-cli/tests/private_elements.rs`：6 组、整进程输出与退出码对拍（可见性、接收者
+  校验、两个类同名互不影响、早期错误、与构造器/`super()`/静态块的交互）
+
+---
+
 ## 5. M10c 早期错误收口（长尾，分批）
 
 `language` 1180 条 + `built-ins` 379 条"应抛未抛"，是同一个性质：**我们接受了一个应当被

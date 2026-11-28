@@ -2362,8 +2362,7 @@ impl<'a> Parser<'a> {
                 Ok(PropName::Computed(Box::new(expr)))
             }
             TokenKind::Punct(Punct::Hash) => {
-                self.bump()?;
-                let ident = self.expect_ident()?;
+                let ident = self.parse_private_name()?;
                 Ok(PropName::Private(ident))
             }
             // `js_parse_property_name` in the reference: an object literal or a class
@@ -2777,6 +2776,24 @@ impl<'a> Parser<'a> {
             }
         }
         let key = self.parse_property_key()?;
+
+        // `#constructor` is not a name a private member may have, in any of its forms — a
+        // method, an accessor or a field. Reported at the token after the name (`(`, `=`, `;`),
+        // which is where the reference's `js_parse_error` points.
+        if matches!(&key, PropName::Private(ident) if ident.name == "constructor") {
+            return Err(self.error("invalid method name"));
+        }
+        // Nor may `constructor` carry a method modifier: `constructor` is the one member name
+        // that has its own production, so a generator, an async method or an accessor called
+        // `constructor` is `invalid method name`. A `static constructor` is an ordinary
+        // method, and a field named `constructor` is rejected further down with its own
+        // message.
+        if !is_static
+            && (is_generator || is_async || accessor.is_some())
+            && matches!(&key, PropName::Literal(PropKey::Str(name)) if name == "constructor")
+        {
+            return Err(self.error("invalid method name"));
+        }
 
         // Private names must be registered (duplicates are early errors).
         if let PropName::Private(ident) = &key {
@@ -3437,6 +3454,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expression_unguarded(&mut self, allow_in: bool) -> Result<Expr> {
+        // The flag is threaded down as an argument, but a few decisions in `parse_primary`
+        // have no argument to read it from — `#x in o` is one. Mirroring it into the field
+        // keeps those decisions able to see it, which is what makes `for (#f in v;;)` fail on
+        // the `#f` instead of somewhere further along.
+        let saved_allow_in = self.allow_in;
+        self.allow_in = allow_in;
+        let result = self.parse_expression_in(allow_in);
+        self.allow_in = saved_allow_in;
+        result
+    }
+
+    fn parse_expression_in(&mut self, allow_in: bool) -> Result<Expr> {
         let start = self.current.span.start;
         let first = self.parse_assignment(allow_in)?;
         if !self.at_punct(Punct::Comma) {
@@ -3783,6 +3812,17 @@ impl<'a> Parser<'a> {
                     ));
                 }
             }
+            // `delete obj.#x` is an early error in *any* mode, and so is the "covered" form:
+            // the spec rule applies to the derived expression through any number of
+            // parentheses, through the last element of a sequence, and to the callee of a
+            // call. Missing the covered forms let those programs run, and `$DONOTEVALUATE()`
+            // is what the test suite then reported instead of a `SyntaxError`.
+            if op == UnaryOp::Delete && deletes_a_private_member(&argument) {
+                // Reported at the token *after* the operand, which is where the reference
+                // reports it: `js_parse_delete` finishes parsing the expression and then calls
+                // `js_parse_error`, whose position is `s->token`.
+                return Err(self.error("cannot delete a private class field"));
+            }
             let expr = Expr::at_operator(
                 ExprKind::Unary {
                     op,
@@ -3995,10 +4035,25 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    /// `#name`, with `#` the current token.
+    ///
+    /// The `#` and the name may not be separated: `class C { # x = 1 }` is
+    /// `invalid first character of private name`, not a field called `x`. The reference checks
+    /// it in the lexer (`parse_ident` with `is_private`, which requires an identifier-start
+    /// character immediately after the `#`), so the error is reported at the `#`.
+    fn parse_private_name(&mut self) -> Result<Ident> {
+        let hash = self.current.span;
+        self.bump()?;
+        let ident = self.expect_ident()?;
+        if ident.span.start.offset != hash.end.offset {
+            return Err(self.error_at("invalid first character of private name", hash));
+        }
+        Ok(ident)
+    }
+
     fn parse_member_property(&mut self) -> Result<MemberProp> {
         if self.at_punct(Punct::Hash) {
-            self.bump()?;
-            let ident = self.expect_ident()?;
+            let ident = self.parse_private_name()?;
             if !self.private.iter().any(|env| env.contains(&ident.name)) {
                 // The reference names the field and nothing else:
                 // `js_parse_error(s, "undefined private field '#%s'")`.
@@ -4259,7 +4314,25 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Super) => self.parse_super(),
             TokenKind::Punct(Punct::LBracket) => self.parse_array_literal(),
             TokenKind::Punct(Punct::LBrace) => self.parse_object_literal(),
-            TokenKind::Punct(Punct::Hash) => self.parse_private_in(start),
+            // `#x` is only an expression as `#x in obj`, and `in` is not available where the
+            // grammar forbids it — a `for` head, for instance. The reference parses the head
+            // with the `[~In]` production, so `for (#f in v;;)` fails on the `#f` itself with
+            // "unexpected token in expression: '#f'" rather than somewhere later.
+            TokenKind::Punct(Punct::Hash) if self.allow_in => self.parse_private_in(start),
+            // Reached only when `in` is unavailable, so `#f` cannot start an expression here.
+            // The message is the reference's, which quotes the whole private name rather than
+            // the lone `#` that the token stream holds.
+            TokenKind::Punct(Punct::Hash) => {
+                let hash = self.current.span;
+                let name = match self.peek()?.kind.clone() {
+                    TokenKind::Ident(name) => format!("#{name}"),
+                    _ => "#".to_string(),
+                };
+                Err(SyntaxError::new(
+                    format!("unexpected token in expression: '{name}'"),
+                    hash,
+                ))
+            }
             _ => Err(self.unexpected()),
         }
     }
@@ -4326,6 +4399,20 @@ impl<'a> Parser<'a> {
             return Err(self.error("expecting 'in' after a private name"));
         }
         self.bump()?;
+        // `RelationalExpression : PrivateIdentifier in ShiftExpression` — the right operand is
+        // a *shift* expression, so a second private-in cannot nest inside it. The reference
+        // says so by rejecting `#f in #f in this` at the inner `#f`.
+        if self.at_punct(Punct::Hash) {
+            let hash = self.current.span;
+            let name = match self.peek()?.kind.clone() {
+                TokenKind::Ident(name) => format!("#{name}"),
+                _ => "#".to_string(),
+            };
+            return Err(SyntaxError::new(
+                format!("unexpected token in expression: '{name}'"),
+                hash,
+            ));
+        }
         let object = self.parse_unary()?;
         Ok(Expr::new(
             ExprKind::PrivateIn {
@@ -4943,5 +5030,23 @@ impl Pattern {
     /// this keeps call sites uniform with [`Expr::unparen`]).
     fn unparen_kind(&self) -> &PatternKind {
         &self.kind
+    }
+}
+
+/// Whether this `delete` operand ultimately names a private member.
+///
+/// Whether this `delete` operand ultimately names a private member.
+///
+/// §13.5.1.1: `delete` may not be applied to a `MemberExpression : MemberExpression.PrivateName`
+/// or a `CallExpression : CallExpression.PrivateName`, and the rule re-applies to a
+/// parenthesised phrase. So the walk goes through parentheses and through a call's callee, and
+/// stops everywhere else — including a sequence, because `delete (0, o.#x)` parenthesises
+/// `0, o.#x`, and that phrase in place of the operand is `delete 0, o.#x`, which is legal. The
+/// reference agrees: it accepts that one and rejects `delete (g().#x)`.
+fn deletes_a_private_member(expr: &Expr) -> bool {
+    match &expr.unparen().kind {
+        ExprKind::Member { property, .. } => matches!(property, MemberProp::Private(_)),
+        ExprKind::Call { callee, .. } => deletes_a_private_member(callee),
+        _ => false,
     }
 }

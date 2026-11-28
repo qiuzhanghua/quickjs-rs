@@ -102,10 +102,6 @@ const KNOWN_ACCEPTANCE_GAPS: &[(&str, &str)] = &[
          than a blanket check",
     ),
     (
-        "class A { get constructor() {} }",
-        "the reference rejects a getter named `constructor`; we accept it",
-    ),
-    (
         "class A extends B { constructor() { super; } }",
         "the reference rejects a bare `super` reference; we accept it",
     ),

@@ -388,6 +388,48 @@ pub struct Class {
 }
 
 impl Class {
+    /// The computed field keys this body needs a binding for, as `(index, is_static)`.
+    ///
+    /// The index is the per-half counter the reference keeps in `ClassFieldsDef`. Only
+    /// *fields* are counted: a computed method key is evaluated where the method is defined.
+    pub fn computed_field_keys(&self) -> Vec<(usize, bool)> {
+        let mut instance = 0usize;
+        let mut statics = 0usize;
+        let mut out = Vec::new();
+        for element in &self.elements {
+            if let ClassElement::Field {
+                key: PropName::Computed(_),
+                is_static,
+                ..
+            } = element
+            {
+                let index = if *is_static {
+                    statics += 1;
+                    statics - 1
+                } else {
+                    instance += 1;
+                    instance - 1
+                };
+                out.push((index, *is_static));
+            }
+        }
+        out
+    }
+
+    /// The key expressions [`Class::computed_field_keys`] numbers, in the same order.
+    pub fn computed_field_elements(&self) -> Vec<&Expr> {
+        self.elements
+            .iter()
+            .filter_map(|element| match element {
+                ClassElement::Field {
+                    key: PropName::Computed(key),
+                    ..
+                } => Some(&**key),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The `#name`s this body declares, in declaration order, without duplicates.
     ///
     /// Both halves of a getter/setter pair share one name, and a field and a method cannot
@@ -410,6 +452,20 @@ impl Class {
             }
         }
         out
+    }
+}
+
+/// The binding a computed field key is stored in.
+///
+/// `js_atom_concat_num(ctx, JS_ATOM_computed_field + is_static, n)` produces
+/// `computed_field0`/`computed_field_static0`; the dump prints them as `<computed_field>0` and
+/// `<computed_field_static>0`, which is the reference's own bracket convention for a hidden
+/// name.
+pub fn computed_field_binding(index: usize, is_static: bool) -> String {
+    if is_static {
+        format!("<computed_field_static>{index}")
+    } else {
+        format!("<computed_field>{index}")
     }
 }
 

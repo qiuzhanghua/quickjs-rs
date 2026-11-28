@@ -61,13 +61,30 @@ const CTOR_INDEX_PLACEHOLDER: u32 = u32::MAX;
 /// same way the reference is.
 enum StaticInitItem<'a> {
     /// `static x = value`, or `x = value` for the instance half.
-    Field(&'a PropName, Option<&'a Expr>),
+    Field(FieldKey<'a>, Option<&'a Expr>),
     /// `static { … }`
     Block {
         body: &'a [Stmt],
         /// Position of the `{`, which is where the reference puts the function.
         body_start: Position,
     },
+}
+
+/// How one field names its property.
+///
+/// A computed key is *not* re-evaluated per instance: the reference evaluates it once at
+/// class definition and stores it in a `<computed_field>N` binding, because the key of a field
+/// is fixed when the class is created. Keeping the expression here instead made
+/// `class C { [k] = 1 }` re-read `k` on every `new`, which is a different program when `k`
+/// changes — and worse, the operand order was wrong, so `class C { ["a"] = 1 }` produced
+/// `{1: "a"}`.
+enum FieldKey<'a> {
+    /// `x`, `"x"`, `0` — the property name is static text.
+    Literal(&'a PropKey),
+    /// `#x`: the class-scope binding that holds the private symbol.
+    Private(String),
+    /// `[expr]`: the class-scope binding that holds the evaluated key.
+    Computed(String),
 }
 
 /// The `var_block` sentinel for a binding that lives at function scope.
@@ -4972,38 +4989,36 @@ impl Compiler {
                         // A private field is *defined*, not assigned: `define_private_field`
                         // reads `obj symbol value`, and its point is that it fails on a
                         // receiver that is not this class's — which `put_field` would not.
-                        let private = match key {
-                            PropName::Private(ident) => Some(format!("#{}", ident.name)),
-                            _ => None,
-                        };
+                        //
+                        // The three shapes are the reference's: `define_field <atom>` for a
+                        // static name, `define_array_el` for a key that is only known at run
+                        // time (`obj key value`), `define_private_field` for `#x`, and a
+                        // computed key is read from its binding rather than recomputed.
                         compiler.emit_var(VarAction::Get, "this");
-                        if let Some(binding) = &private {
-                            compiler.emit_var(VarAction::Get, binding);
+                        match key {
+                            FieldKey::Private(binding) | FieldKey::Computed(binding) => {
+                                compiler.emit_var(VarAction::Get, binding);
+                            }
+                            FieldKey::Literal(_) => {}
                         }
                         match value {
                             Some(value) => compiler.expr(value)?,
                             None => compiler.emit(Opcode::Undefined, &[]),
                         }
-                        if private.is_some() {
-                            // Leaves the object, which the `drop` below disposes of; the
-                            // peephole folds it away when it is the last field, exactly as it
-                            // does for `define_field`.
-                            compiler.emit(Opcode::DefinePrivateField, &[]);
-                        } else {
-                            match key {
-                                PropName::Literal(literal) => {
-                                    let text = compiler.property_key_text(literal, span)?;
-                                    compiler.emit(
-                                        Opcode::DefineField,
-                                        &[Op::Atom(Atom::from_text(&text))],
-                                    );
-                                }
-                                PropName::Computed(index) => {
-                                    compiler.expr(index)?;
-                                    compiler.emit(Opcode::DefineArrayEl, &[]);
-                                    compiler.emit(Opcode::Drop, &[]);
-                                }
-                                PropName::Private(_) => unreachable!("handled above"),
+                        match key {
+                            FieldKey::Literal(literal) => {
+                                let text = compiler.property_key_text(literal, span)?;
+                                compiler
+                                    .emit(Opcode::DefineField, &[Op::Atom(Atom::from_text(&text))]);
+                            }
+                            FieldKey::Computed(_) => {
+                                compiler.emit(Opcode::DefineArrayEl, &[]);
+                                // `define_array_el` leaves `obj key`; the key is consumed by
+                                // the copy the pattern machinery wants, so both go.
+                                compiler.emit(Opcode::Drop, &[]);
+                            }
+                            FieldKey::Private(_) => {
+                                compiler.emit(Opcode::DefinePrivateField, &[]);
                             }
                         }
                         compiler.emit(Opcode::Drop, &[]);
@@ -5131,6 +5146,16 @@ impl Compiler {
             let binding = format!("#{name}");
             private_slots.push(self.declare(&binding, VarDef::constant(binding.clone())));
         }
+        // A computed *field* key is evaluated once, at class definition, into a binding with
+        // the reference's name: `<computed_field>N` for the instance half and
+        // `<computed_field_static>N` for the static one. Two counters, because the reference
+        // keeps one per `ClassFieldsDef`.
+        let computed_fields = class.computed_field_keys();
+        let mut computed_slots: Vec<u32> = Vec::with_capacity(computed_fields.len());
+        for (index, is_static) in &computed_fields {
+            let binding = computed_field_binding(*index, *is_static);
+            computed_slots.push(self.declare(&binding, VarDef::constant(binding.clone())));
+        }
         let fci = self.declare(
             "<class_fields_init>",
             VarDef::constant("<class_fields_init>"),
@@ -5139,6 +5164,9 @@ impl Compiler {
         // lexical bindings — so `<class_fields_init>` (the highest) is marked first and the
         // private names follow in reverse.
         self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(fci))]);
+        for slot in computed_slots.iter().rev() {
+            self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(*slot))]);
+        }
         for slot in private_slots.iter().rev() {
             self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(*slot))]);
         }
@@ -5180,6 +5208,22 @@ impl Compiler {
             ],
         );
 
+        // The computed keys are evaluated here, in member order, and *once* — the reference
+        // does it between `define_class` and the members, which is also the only point where
+        // the enclosing scope is visible and the class is already built.
+        for (element, (index, is_static)) in class
+            .computed_field_elements()
+            .iter()
+            .zip(computed_fields.iter())
+        {
+            let binding = computed_field_binding(*index, *is_static);
+            self.expr(element)?;
+            // `to_propkey` once, here: a key whose `toString` has a side effect must not run
+            // again per instance.
+            self.emit(Opcode::ToPropkey, &[]);
+            self.emit_var(VarAction::PutInit, &binding);
+        }
+
         // Each private symbol is created once, here, and stored in its binding. Doing it
         // after `define_class` is what the reference does, and it matters: the symbol must be
         // the *same object* for every member and every instance of this class, and a fresh
@@ -5196,6 +5240,8 @@ impl Compiler {
         // per instance from the constructor, the second runs once, here.
         let mut instance_fields: Vec<StaticInitItem<'_>> = Vec::new();
         let mut static_items: Vec<StaticInitItem<'_>> = Vec::new();
+        let mut instance_computed = 0usize;
+        let mut static_computed = 0usize;
         for element in &class.elements {
             match element {
                 ClassElement::Method {
@@ -5254,10 +5300,26 @@ impl Compiler {
                     value,
                     span: _,
                 } => {
+                    // The key shape was decided while the bindings were declared, so the
+                    // counters here must advance in the same order as `computed_field_keys`.
+                    let key = match field_key {
+                        PropName::Literal(literal) => FieldKey::Literal(literal),
+                        PropName::Private(ident) => FieldKey::Private(format!("#{}", ident.name)),
+                        PropName::Computed(_) => {
+                            let index = if *is_static {
+                                static_computed += 1;
+                                static_computed - 1
+                            } else {
+                                instance_computed += 1;
+                                instance_computed - 1
+                            };
+                            FieldKey::Computed(computed_field_binding(index, *is_static))
+                        }
+                    };
                     if *is_static {
-                        static_items.push(StaticInitItem::Field(field_key, value.as_deref()));
+                        static_items.push(StaticInitItem::Field(key, value.as_deref()));
                     } else {
-                        instance_fields.push(StaticInitItem::Field(field_key, value.as_deref()));
+                        instance_fields.push(StaticInitItem::Field(key, value.as_deref()));
                     }
                 }
                 ClassElement::StaticBlock {

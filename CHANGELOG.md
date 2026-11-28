@@ -51,6 +51,37 @@ rejection 正是它抛出的值。
 计算属性方法的发射顺序、派生构造函数序言里的 `this.active_func`/`new.target`/`get_loc_checkthis`。
 都是"字节码不同、行为相同"，留到 M10a 之后与私有元素的编译一起收。
 
+### M10a：私有类元素（字段完成，方法/访问器留待下一步）
+
+**a1 符号模型。** `JsSymbol` 加 `private` 标志（参考的 `JS_ATOM_TYPE_PRIVATE`）。私有名是对象
+上的**普通自有属性**，只是没有枚举路径能看见它——`Object.getOwnPropertySymbols`、
+`Reflect.ownKeys`、`JSON.stringify`、spread、`Object.assign` 全部经过同一个出口，在那里过滤即
+成立。
+
+**a2 私有字段。** 编译器给每个 `#name` 一个类作用域 `const` 绑定，`define_class` 之后发
+`private_symbol "#x"` + `put_loc` 填上：私有名因此像普通类作用域变量一样解析（包括穿过嵌套
+函数的闭包），而在类外根本无法命名。运行期补 `private_symbol`、`define_private_field`、
+`get_private_field`、`put_private_field`、`private_in` 五个 opcode，错误消息与位置照参考
+（`private class field '#x' does not exist` / `already exists` / `object is not extensible` /
+`invalid 'in' operand`）。
+
+这条线路上撞出两个**静默给错值**的既有 bug：
+
+| bug | 症状 |
+|---|---|
+| 计算属性字段的键与值**顺序颠倒** | `class C { ["a"] = 1 }` 得到 `{1: "a"}` |
+| 计算属性字段的键**每实例重算** | `class C { [k] = 1 }` 在 `new` 时读 `k`；参考在类定义时求值一次，存进 `<computed_field>N` 绑定 |
+
+顺带四处早期错误对齐：`delete o.#x`（含括号与调用包裹的形式）报
+`cannot delete a private class field`；`# x` 报 `invalid first character of private name`；
+`#constructor` 与 `get`/`async`/`* constructor` 报 `invalid method name`；
+`for (#f in v;;)` 与嵌套的 `#f in #f in o` 报 `unexpected token in expression: '#f'`
+（`#x` 只在 `in` 可用处才是一个表达式）。
+
+**没做的**：私有**方法**与访问器（brand 检查）。机制已经摸清并写进 `docs/m10-plan.md` §4ter，
+包括 `#a<set>` 这个双绑定、`add_brand`/`check_brand` 的栈形状，以及类级与实例级 brand 的发射
+位置——留作下一轮，它牵着约 580 条 test262 用例。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
