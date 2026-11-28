@@ -44,6 +44,14 @@ pub struct Label(u32);
 /// is why the brackets are part of the name; nothing a program writes can collide with it.
 const HOME_OBJECT: &str = "<home_object>";
 
+/// Stand-in for a constant-pool index that is only known later in the instruction stream.
+///
+/// One user: the class constructor's `fclosure`, whose slot the reference assigns after the
+/// members have taken theirs. `u32::MAX` is not a reachable pool index — a class with four
+/// billion members is not a thing — and the compiler patches it before resolution runs, so a
+/// missed patch is a panic-free compiler error rather than a wrong jump.
+const CTOR_INDEX_PLACEHOLDER: u32 = u32::MAX;
+
 /// One step of a class's initialisation, in source order.
 ///
 /// A static block is not a member the class keeps — it is a run of statements that executes
@@ -473,9 +481,8 @@ struct FnState {
     ctor_kind: CtorKind,
     /// Whether the class has instance fields, so the constructor has to run their
     /// initialiser before it returns.
-    has_instance_fields: bool,
     /// What the nested function about to be compiled should be told about its class.
-    class_ctor_pending: Option<(CtorKind, bool)>,
+    class_ctor_pending: Option<CtorKind>,
     /// Whether this function needs the hidden `this` local, because an arrow inside it
     /// refers to `this`.
     ///
@@ -632,7 +639,6 @@ impl FnState {
             defined_args: 0,
             param_prologue: Vec::new(),
             ctor_kind: CtorKind::None,
-            has_instance_fields: false,
             class_ctor_pending: None,
             needs_this_local: false,
             needs_arguments_local: false,
@@ -4614,16 +4620,10 @@ impl Compiler {
     fn emit_class_constructor_tail(&mut self) {
         match self.cur().ctor_kind {
             CtorKind::None => self.emit(Opcode::ReturnUndef, &[]),
-            CtorKind::Base => {
-                if self.cur().has_instance_fields {
-                    self.call_field_initialiser();
-                }
-                self.emit(Opcode::ReturnUndef, &[]);
-            }
+            // Nothing to install: a base constructor did it in its prologue and a derived
+            // one at each `super()` site, which is where `this` first exists.
+            CtorKind::Base => self.emit(Opcode::ReturnUndef, &[]),
             CtorKind::Derived => {
-                if self.cur().has_instance_fields {
-                    self.call_field_initialiser();
-                }
                 // `get_loc_check` rather than `get_loc`: reaching the end without ever
                 // running `super()` is a ReferenceError, not `undefined`.
                 self.emit_var(VarAction::Get, "this");
@@ -4830,6 +4830,10 @@ impl Compiler {
         // constructor's `this` may only be initialised once.
         self.emit(Opcode::Dup, &[]);
         self.emit_var(VarAction::PutInitChecked, "this");
+        // Instance fields are installed here, not at the top of the body: a derived
+        // constructor has no `this` to install them on until `super()` returns. The
+        // reference emits the same call at every `super()` site.
+        self.call_field_initialiser();
         Ok(())
     }
 
@@ -4859,20 +4863,15 @@ impl Compiler {
         &mut self,
         func: &ast::Function,
         has_heritage: bool,
-        has_instance_fields: bool,
     ) -> Result<CompiledFunction, SyntaxError> {
-        let saved = (self.cur().ctor_kind, self.cur().has_instance_fields);
-        self.state().class_ctor_pending = Some((
-            if has_heritage {
-                CtorKind::Derived
-            } else {
-                CtorKind::Base
-            },
-            has_instance_fields,
-        ));
+        let saved = self.cur().ctor_kind;
+        self.state().class_ctor_pending = Some(if has_heritage {
+            CtorKind::Derived
+        } else {
+            CtorKind::Base
+        });
         let result = self.compile_function_with_name(func, false);
-        self.state().ctor_kind = saved.0;
-        self.state().has_instance_fields = saved.1;
+        self.state().ctor_kind = saved;
         self.state().class_ctor_pending = None;
         result
     }
@@ -4888,15 +4887,6 @@ impl Compiler {
         class: &Class,
         has_heritage: bool,
     ) -> Result<CompiledFunction, SyntaxError> {
-        let has_fields = class.elements.iter().any(|element| {
-            matches!(
-                element,
-                ClassElement::Field {
-                    is_static: false,
-                    ..
-                }
-            )
-        });
         self.compile_synthetic_function(
             "",
             true,
@@ -4919,9 +4909,7 @@ impl Compiler {
                     compiler.begin_this_local();
                     compiler.emit(Opcode::CheckCtor, &[]);
                 }
-                if has_fields {
-                    compiler.call_field_initialiser();
-                }
+                compiler.call_field_initialiser();
                 // A derived constructor returns `this`, the object `super()` built. Without
                 // this the implicit constructor fell through to `return_undef`, and `new B()`
                 // handed back the empty object `construct` had made instead of the one the
@@ -5083,13 +5071,6 @@ impl Compiler {
         if let Some(name) = &name {
             self.declare(name, VarDef::constant(name.clone()));
         }
-        // `let` rather than `const`: the binding starts in the dead zone and is filled
-        // once the initialiser has been compiled, which a `const` would refuse as a second
-        // store.
-        self.declare(
-            "<class_fields_init>",
-            VarDef::lexical("<class_fields_init>"),
-        );
         self.emit_scope_enter(key);
 
         // The heritage clause is evaluated outside the class's own scope: it cannot see
@@ -5102,6 +5083,23 @@ impl Compiler {
         }
         self.state().current_block = saved_block;
         let has_heritage = class.super_class.is_some();
+
+        // `<class_fields_init>` is declared *after* the heritage, so its dead-zone mark
+        // lands after the heritage's code — which is where the reference puts it, because it
+        // calls `define_var(..., JS_VAR_DEF_CONST)` at that point rather than at class entry.
+        // Declaring it before `emit_scope_enter` instead put both marks at the class entry,
+        // and `block_vars_reversed` prints a block's bindings backwards, so the two lines
+        // came out in the opposite order from the reference's.
+        //
+        // `const`, as in `define_var(..., JS_VAR_DEF_CONST)`: the binding is filled exactly
+        // once, through `put_var_init`/`scope_put_var_init` — the *initialising* store, which
+        // a const accepts — so the old comment's worry ("a const would refuse the second
+        // store") did not apply: there is no second store.
+        let fci = self.declare(
+            "<class_fields_init>",
+            VarDef::constant("<class_fields_init>"),
+        );
+        self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(fci))]);
 
         // The constructor is compiled before `define_class` because that instruction
         // consumes it; a class without one gets the implicit version.
@@ -5116,26 +5114,21 @@ impl Compiler {
         // A constructor is compiled differently from a method: it owns `this`. The flags
         // go on the *enclosing* state because a constructor is a nested function and
         // `compile_function_with_name` starts a fresh one.
-        let has_instance_fields = class.elements.iter().any(|element| {
-            matches!(
-                element,
-                ClassElement::Field {
-                    is_static: false,
-                    ..
-                }
-            )
-        });
         let ctor = match constructor {
-            Some(func) => {
-                self.compile_class_constructor(func, has_heritage, has_instance_fields)?
-            }
+            Some(func) => self.compile_class_constructor(func, has_heritage)?,
             None => self.compile_implicit_constructor(class, has_heritage)?,
         };
-        let ctor_index = self.push_constant(Constant::Function(Box::new(ctor)));
         // A closure, not the bare constant: the constructor captures
         // `<class_fields_init>`, which is only filled after `define_class` has run, so it
         // has to hold the cell rather than a copy of its value.
-        self.emit(Opcode::Fclosure, &[Op::Const(ctor_index)]);
+        //
+        // The pool slot is left unassigned for now, because the reference gives the
+        // constructor the *last* index of the members' range: `js_parse_class` emits a
+        // `push_const` whose operand is patched at the end of the class parse, after every
+        // method has taken a slot. Emitting the members first and the constant second is how
+        // the numbering comes out the same; the instruction itself stays where it is.
+        let ctor_insn = self.cur().insns.len();
+        self.emit(Opcode::Fclosure, &[Op::Const(CTOR_INDEX_PLACEHOLDER)]);
         let flags = if has_heritage { 1 } else { 0 };
         self.emit(
             Opcode::DefineClass,
@@ -5225,6 +5218,23 @@ impl Compiler {
                     body,
                     body_start: *body_start,
                 }),
+            }
+        }
+
+        // Now that every member has its slot, the constructor can have the next one and the
+        // `fclosure` above can name it.
+        let ctor_index = self.push_constant(Constant::Function(Box::new(ctor)));
+        match self.state().insns.get_mut(ctor_insn) {
+            Some(Insn::Fixed { operands, .. }) => {
+                operands[0] = Op::Const(ctor_index);
+            }
+            // `emit` always pushes exactly one `Insn::Fixed`, so this cannot happen; failing
+            // loudly beats emitting a `fclosure` of slot 4294967295.
+            _ => {
+                return Err(SyntaxError::new(
+                    "the class constructor's fclosure went missing",
+                    class.span,
+                ));
             }
         }
 
@@ -6117,9 +6127,8 @@ impl Compiler {
         // see the body bindings of the function it was created in.
         state.created_in_params = self.cur().in_params || self.cur().created_in_params;
         // A class constructor knows what it is only because the class told it.
-        if let Some((kind, has_fields)) = self.cur().class_ctor_pending {
+        if let Some(kind) = self.cur().class_ctor_pending {
             state.ctor_kind = kind;
-            state.has_instance_fields = has_fields;
         }
         // A named *expression* binds its own name; a declaration's name is already
         // bound in the enclosing scope.
@@ -6254,6 +6263,11 @@ impl Compiler {
             CtorKind::Base => {
                 self.begin_this_local();
                 self.emit(Opcode::CheckCtor, &[]);
+                // Instance fields are installed at the top of a base constructor's body,
+                // before any statement — `class C { x = 1; constructor() { this.x } }` sees
+                // `1`. This used to be emitted at the *tail*, which made every field read
+                // `undefined` inside the constructor that declared it.
+                self.call_field_initialiser();
             }
             CtorKind::Derived => {
                 self.declare("this", VarDef::lexical("this"));

@@ -134,11 +134,6 @@ impl Test {
     /// are *our* gaps: counting them as engine failures would overstate the engine's
     /// defects, and hiding them would understate the run's coverage.
     fn runner_gap(&self) -> Option<String> {
-        // A module test cannot see a `var` from a separately-evaluated script, and the
-        // engine has no cross-script global hook to install one.
-        if self.flags.iter().any(|flag| flag == "module") && self.source.contains("$262") {
-            return Some("runner: $262 in module tests".to_string());
-        }
         for needle in [
             "$262.createRealm",
             "$262.agent",
@@ -265,6 +260,15 @@ const ALWAYS_INCLUDED: &[&str] = &["sta.js", "assert.js"];
 /// The harness file a `flags: [async]` test needs, supplied by the runner.
 const ASYNC_HANDLE: &str = "doneprintHandle.js";
 
+/// The prefix of a file this runner writes into the test262 checkout.
+///
+/// Those files are copies of a test placed next to the original so relative module
+/// specifiers resolve (`test.path.with_file_name`). They are deleted after the run, but a
+/// run killed by a timeout — or by `SIGPIPE` when its output is piped into `head` — leaves
+/// them behind, and the directory scan would then pick them up as tests of their own.
+/// Skipping the prefix here means a leftover can never masquerade as a test.
+const RUNNER_PREFIX: &str = "__qjs_runner_";
+
 /// The `$262` host object, per INTERPRETING.md §Test262-Defined Bindings.
 ///
 /// Written in JS because every part of it that this engine can support is expressible in
@@ -339,6 +343,28 @@ fn wrap_to_report_throw(source: &str) -> String {
     )
 }
 
+/// The module a `negative: runtime` module test is run *through*, so the rejection value
+/// can be reported by its constructor name.
+///
+/// A module cannot be wrapped in `try`/`catch` (a static `import`/`export` may not appear
+/// inside a block), but it can be *imported*: a dynamic `import()` of a module whose
+/// evaluation throws rejects with exactly the value that module threw. The probe is written
+/// next to the test so `./` resolves, and it awaits, so a module with top-level `await`
+/// settles before the marker is printed.
+fn module_probe(test_file: &str) -> String {
+    format!(
+        "try {{\n\
+         \x20 await import(\"./{test_file}\");\n\
+         \x20 print(\"{THREW}none\");\n\
+         }} catch (thrown) {{\n\
+         \x20 var name = (thrown !== null && typeof thrown === \"object\")\n\
+         \x20   ? (thrown.constructor && thrown.constructor.name) || \"\"\n\
+         \x20   : typeof thrown;\n\
+         \x20 print(\"{THREW}\" + name);\n\
+         }}\n"
+    )
+}
+
 /// How a test that was still running at the deadline is recorded.
 ///
 /// Separate from `Fail` on purpose: a hang means the engine failed to break out of a loop
@@ -387,7 +413,9 @@ impl Runner {
                     && !path
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.contains("_FIXTURE"))
+                        .is_some_and(|name| {
+                            name.contains("_FIXTURE") || name.starts_with(RUNNER_PREFIX)
+                        })
                 {
                     out.push(path);
                 }
@@ -423,7 +451,14 @@ impl Runner {
         let is_module = test.flags.iter().any(|flag| flag == "module");
         // `onlyStrict` runs once with the directive, `noStrict` once without, and a test
         // with neither must pass *both* — that is what its absence means.
-        let strictness: &[bool] = if test.flags.iter().any(|flag| flag == "onlyStrict") {
+        //
+        // A module has no second mode to run in (§Strict Mode of INTERPRETING.md is about
+        // the *source text* mode, and module code is strict by definition), so the pair
+        // would evaluate identical bytes twice. The harness prelude is a script, and it
+        // runs in the mode a global script has by default.
+        let strictness: &[bool] = if is_module {
+            &[false]
+        } else if test.flags.iter().any(|flag| flag == "onlyStrict") {
             &[true]
         } else if test.flags.iter().any(|flag| flag == "noStrict") {
             &[false]
@@ -469,24 +504,49 @@ impl Runner {
 
     /// One execution of one test at one strictness, as a child process.
     fn run_once(&self, test: &Test, harness: &str, is_module: bool, strict: bool) -> Outcome {
-        // A module test is written *next to its fixtures*, because `./x_FIXTURE.js` is
-        // resolved relative to the importing file. The name is prefixed so a stray file
-        // cannot be mistaken for a test262 one.
-        let path = if is_module {
+        // Where the file is written decides what a relative specifier means. A module
+        // resolves `./x_FIXTURE.js` against its own directory, and so does a *dynamic*
+        // `import()` in a script — so both have to sit next to the test they came from.
+        // Writing a script into the scratch directory instead made every `await
+        // import('./module-code_FIXTURE.js')` fail with "could not load module filename",
+        // 106 tests, for a reason that had nothing to do with the engine.
+        //
+        // Static `import` is a syntax error in a script, so `import(` is the only way a
+        // script can name another module. The scan is over the *source*, before the harness
+        // has been prepended, so a harness that happens to contain `import(` cannot drag a
+        // test out of the scratch directory.
+        let needs_real_directory = is_module || test.source.contains("import(");
+        let path = if needs_real_directory {
             let file = test
                 .path
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "test.js".to_string());
-            test.path.with_file_name(format!("__qjs_runner_{file}"))
+            test.path.with_file_name(format!("{RUNNER_PREFIX}{file}"))
         } else {
             let safe = test.name.replace('/', "__");
             self.scratch.join(format!("{safe}.js"))
         };
+        // A module cannot see a binding another *module* declared, so the harness cannot be
+        // concatenated into a module the way it is concatenated into a script. The
+        // reference's answer is `-I`: evaluate each file as a *global script* in the same
+        // realm, before the main file. Global `var`/`function` declarations become
+        // properties of the global object, and module code resolves free names against the
+        // global scope — so `assert` and `$262` are visible, which concatenation cannot
+        // achieve and which self-importing tests make impossible to fake.
+        let mut prelude: Option<PathBuf> = None;
         let mut source = String::new();
         if is_module {
             // Modules are strict by definition; nothing to add.
             source.push_str(&test.source);
+            let file = self
+                .scratch
+                .join(format!("{}__prelude.js", test.name.replace('/', "__")));
+            let text = format!("{HOST_OBJECT}{harness}");
+            if let Err(error) = std::fs::write(&file, text) {
+                return Outcome::Unsupported(format!("cannot write harness prelude: {error}"));
+            }
+            prelude = Some(file);
         } else {
             // §Strict Mode of INTERPRETING.md: to run a test strict, the directive "must
             // be inserted as the initial character sequence of the file ... This must
@@ -508,7 +568,8 @@ impl Runner {
                 source.push_str(harness);
             }
             // A `negative: runtime` test is judged on *what it threw*, which a child
-            // process can only report by printing. See [`THREW`].
+            // process can only report by printing. See [`THREW`]. A `raw` test gets no
+            // harness and therefore no `print`, so there is nothing to report with.
             let reports_throw = matches!(&test.negative, Some((phase, _)) if phase == "runtime")
                 && !test.flags.iter().any(|flag| flag == "raw");
             if reports_throw {
@@ -519,6 +580,25 @@ impl Runner {
         }
         if let Err(error) = std::fs::write(&path, source) {
             return Outcome::Unsupported(format!("cannot write test source: {error}"));
+        }
+
+        // A `negative: runtime` module is run *through* a probe rather than directly: see
+        // `module_probe`. The marker it prints is how `judge` sees the constructor name of
+        // the value the module's evaluation rejected with, which no printed exception can
+        // carry (`throw new Test262Error("x")` prints `{ message: "x" }`, on both engines).
+        let mut probe: Option<PathBuf> = None;
+        let mut entry = path.clone();
+        if is_module && matches!(&test.negative, Some((phase, _)) if phase == "runtime") {
+            let file = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let probe_path = path.with_file_name(format!("{RUNNER_PREFIX}probe_{file}"));
+            if let Err(error) = std::fs::write(&probe_path, module_probe(&file)) {
+                return Outcome::Unsupported(format!("cannot write probe module: {error}"));
+            }
+            entry = probe_path.clone();
+            probe = Some(probe_path);
         }
 
         let mut command = Command::new("sh");
@@ -541,14 +621,28 @@ impl Runner {
         if is_module {
             command.arg("-m");
         }
+        if let Some(prelude) = &prelude {
+            command.arg("-I").arg(prelude);
+        }
         command
-            .arg(&path)
+            .arg(&entry)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let result = run_with_timeout(command, self.timeout);
-        if is_module {
+        // Whatever was written into the test262 checkout has to go: the directory is
+        // scanned for tests on the next run, so a leftover is picked up as a test of its
+        // own and re-prefixed (`__qjs_runner___qjs_runner_…`). That is not hypothetical —
+        // it produced a whole failure signature reading "could not load module filename
+        // 'true'" before the condition below matched the write condition.
+        if needs_real_directory {
             let _ = std::fs::remove_file(&path);
+        }
+        if let Some(probe) = &probe {
+            let _ = std::fs::remove_file(probe);
+        }
+        if let Some(prelude) = &prelude {
+            let _ = std::fs::remove_file(prelude);
         }
         match result {
             RunResult::Timeout => Outcome::Fail(HANG.to_string()),
@@ -661,16 +755,28 @@ fn judge(test: &Test, code: i32, stdout: &str, stderr: &str, is_module: bool) ->
             }
         }
         Some((phase, kind)) => {
+            let all = format!("{stderr}\n{stdout}");
+            // The marker is consulted before the exit status, because a module negative is
+            // run through a probe that *catches* the rejection — so the process exits 0 by
+            // construction while still having seen the value. `Test262:Threw:none` means the
+            // probe's `import()` resolved, i.e. the module did not throw at all.
+            if all.contains(&format!("{THREW}{kind}")) {
+                return Outcome::Pass;
+            }
+            if all.contains(&format!("{THREW}none")) {
+                return Outcome::Fail(format!(
+                    "expected a {phase}-time {kind}, but the module finished normally"
+                ));
+            }
             if code == 0 {
                 return Outcome::Fail(format!(
                     "expected a {phase}-time {kind}, but it finished normally"
                 ));
             }
-            let all = format!("{stderr}\n{stdout}");
             // The printed exception is what the reference writes, which for a test-defined
             // error names nothing (`{ message: "" }`). `negative: runtime` is defined on the
             // thrown *value*, so the wrapper's marker is consulted first.
-            if all.contains(kind.as_str()) || all.contains(&format!("{THREW}{kind}")) {
+            if all.contains(kind.as_str()) {
                 Outcome::Pass
             } else {
                 let detail = all

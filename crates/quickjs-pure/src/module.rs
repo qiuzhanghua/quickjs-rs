@@ -786,12 +786,18 @@ impl<'a> Interp<'a> {
     pub fn dynamic_import(&mut self, specifier: Value) -> JsResult<Value> {
         let promise = self.new_promise();
         let specifier = self.to_js_string(&specifier)?;
-        // Resolved relative to the module that ran the import, which is the innermost
-        // module body on the stack.
+        // Resolved relative to whatever is running the import — the reference asks
+        // `JS_GetScriptOrModuleName(ctx, 0)`, which is the innermost frame's file name and
+        // does not care whether that frame came from a module or a plain script.
+        //
+        // Only consulting the module stack (as this did) made every `import('./x.js')` from
+        // a *script* resolve against the working directory instead of the script's own
+        // directory, so `await import('./module-code_FIXTURE.js')` in test262's
+        // `dynamic-import` tests failed with "could not load module filename" for a file
+        // sitting right next to the test.
         let referrer = self
-            .module_stack
-            .last()
-            .cloned()
+            .script_or_module_name()
+            .or_else(|| self.module_stack.last().cloned())
             .or_else(|| self.main_module_name.clone())
             .unwrap_or_default();
         self.jobs.push_back(crate::interp::Job::Import {

@@ -864,6 +864,75 @@ fn for_in_of_matches_the_reference() {
 }
 
 /// Object and array literals.
+/// Every class case in this file, so the two tests below can divide them.
+const CLASS_CASES: &[&str] = &[
+    // The empty class: an implicit constructor and nothing else.
+    "class C {}",
+    "class C extends B {}",
+    "class C { constructor() {} }",
+    "class C extends B { constructor() { super() } }",
+    // Methods, accessors, and the `static` keyword in both of its jobs.
+    "class C { m() { return 1 } }",
+    "class C { static m() { return 1 } }",
+    "class C { get x() { return 1 } set x(v) {} }",
+    "class C { static get x() { return 1 } }",
+    "class C { *g() { yield 1 } }",
+    "class C { async m() {} }",
+    // Computed and literal keys.
+    "class C { ['m']() {} }",
+    "class C { [k]() {} }",
+    "class C { ['x'] = 1 }",
+    "class C { [k] = 1 }",
+    // Fields: instance, static, and with initialisers.
+    "class C { x }",
+    "class C { x = 1 }",
+    "class C { static x = 1 }",
+    "class C { x = 1; y = 2 }",
+    "class C { static x = 1; static y = 2 }",
+    "class C { x = () => this }",
+    // A class expression, named and unnamed.
+    "(class {})",
+    "(class Named {})",
+    "var a = class {};",
+    "var a = class Named {};",
+    // Methods that reach outward.
+    "class C { m() { return this } }",
+    "class C { m() { return super.toString() } }",
+    "function f() { class C { m() { return f } } }",
+    // Static blocks share the static initialiser with static fields.
+    "class C { static { this.x = 1 } }",
+    "class C { static a = 1; static { this.b = 2 } }",
+];
+
+/// Every class case, compared per function — **not green yet**, and it says so.
+///
+/// Run it with `cargo test -p quickjs-compile --test disasm_diff -- --ignored`. The tool
+/// works; the compiler does not yet agree with the reference on three things, all of them
+/// listed here rather than hidden behind a trimmed corpus:
+///
+/// 1. A **static** method's function position. The reference puts the function at the *key*
+///    (`class C { static m() {} }` → `1:18`); we put it at the `static` keyword (`1:11`).
+///    Non-static members agree.
+/// 2. The emission order of a **computed** method: the reference pushes the key, then the
+///    closure (`push_atom_value m; fclosure; define_method_computed`); we push the closure
+///    and `swap`. Same stack, different instructions.
+/// 3. A **derived** constructor's prologue: the reference materialises `this.active_func` and
+///    `new.target` into locals, prints `0: let this` where we print `0: let this [next:-1]`,
+///    and ends the implicit constructor with `get_loc_checkthis` — an opcode neither this
+///    compiler nor the VM has.
+///
+/// What the same comparison *did* fix, and what the behaviour tests now cover: a class body
+/// is parsed strict (a method used to create implicit globals), instance fields are installed
+/// at the top of a constructor and right after `super()` (a field read `undefined` inside the
+/// constructor that declared it), and `<class_fields_init>` is a `const` declared after the
+/// heritage clause, as in `define_var(..., JS_VAR_DEF_CONST)`.
+#[test]
+#[ignore = "three known divergences: static method position, computed-method order, derived ctor prologue"]
+fn classes_match_the_reference() {
+    require_oracle!();
+    assert_class_cases("classes_match_the_reference", CLASS_CASES);
+}
+
 #[test]
 fn literals_build_in_place() {
     require_oracle!();
@@ -942,8 +1011,143 @@ fn literals_build_in_place() {
     assert_cases("literals_build_in_place", &cases);
 }
 
+/// [`compare`], but pairing functions by header instead of comparing one long string.
+fn compare_by_function(cases: &[&str]) -> (Vec<String>, usize) {
+    let Some(oracle) = oracle() else {
+        return (Vec::new(), 0);
+    };
+    let scratch = Scratch::new("functions");
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for source in cases {
+        let path = scratch.0.join("case.js");
+        let path = path.to_str().expect("utf-8 path").to_string();
+        let Some(reference) = reference_disassembly(&oracle, &scratch, source) else {
+            if ours(source, &path).is_ok() {
+                failures.push(format!(
+                    "  {source:?}\n    the reference rejects this, but we compile it"
+                ));
+            }
+            continue;
+        };
+        let reference = normalise_function_constants(&normalise(&reference, &path));
+        compared += 1;
+        let actual = match ours(source, &path) {
+            Err(err) => {
+                failures.push(format!("  {source:?}\n    we failed: {err}"));
+                continue;
+            }
+            Ok(actual) => actual,
+        };
+        let mut expected = functions_by_header(&reference);
+        let mut seen = 0;
+        for (header, body) in functions_by_header(&actual) {
+            seen += 1;
+            match expected.remove(&header) {
+                Some(expected_body) if expected_body == body => {}
+                Some(expected_body) => failures.push(format!(
+                    "  {source:?}\n    function {header} differs:\n{}",
+                    diff(&expected_body, &body)
+                )),
+                None => failures.push(format!(
+                    "  {source:?}\n    we compiled a function the reference did not: {header}"
+                )),
+            }
+        }
+        let _ = seen;
+        for header in expected.keys() {
+            failures.push(format!(
+                "  {source:?}\n    the reference compiled a function we did not: {header}"
+            ));
+        }
+    }
+    (failures, compared)
+}
+
+/// Rewrite the reference's `push_const` of a function into the `fclosure` it becomes.
+///
+/// `js_parse_class` emits `push_const <cpool>` for the constructor and patches the pool slot
+/// afterwards; the operand's *value* is a bare function object, and `JS_DefineClass` is what
+/// binds it to the enclosing frame's variables. The dump is taken before that happens, so it
+/// prints `push_const` for a function that is always a closure at run time. We emit the
+/// final form directly.
+///
+/// Scoped to `[bytecode …]` operands on purpose: a constant that is not a function is never
+/// rewritten, and this compiler emits no `push_const` for functions of its own, so the only
+/// lines this can touch are the reference's constructors.
+fn normalise_function_constants(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        match trimmed.split_once(": [bytecode") {
+            Some((head, tail))
+                if head.starts_with("push_const8 ") || head.starts_with("push_const ") =>
+            {
+                let indent = &line[..line.len() - trimmed.len()];
+                let number = head.split_whitespace().nth(1).unwrap_or("0");
+                let short = head.starts_with("push_const8");
+                let opcode = if short { "fclosure8" } else { "fclosure" };
+                out.push_str(indent);
+                out.push_str(&format!("{opcode} {number}: [bytecode{tail}"));
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Split a dump into `header -> body`, where the header is the `…: function: name` line.
+///
+/// The header includes the position, so a function that moved is still reported as a
+/// difference rather than silently paired with a different one.
+fn functions_by_header(disassembly: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut header = String::new();
+    let mut body = String::new();
+    for line in disassembly.lines() {
+        if line.contains(": function: ") && !line.starts_with(' ') {
+            if !header.is_empty() {
+                out.insert(std::mem::take(&mut header), std::mem::take(&mut body));
+            }
+            header = line.to_string();
+            continue;
+        }
+        if header.is_empty() {
+            continue;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    if !header.is_empty() {
+        out.insert(header, body);
+    }
+    out
+}
+
+/// Class cases, compared **one function at a time** instead of as one text blob.
+///
+/// [`compare`] cannot handle a class. Its constructor and its field initialiser are siblings
+/// in the enclosing function's constant pool, and the reference creates the initialiser
+/// *lazily* — at the first static field or static block — while this compiler finishes the
+/// constructor before it walks the body. So the two are printed in the opposite order and a
+/// textual comparison fails on the ordering while every instruction may be identical.
+///
+/// Pairing by function header (position and name) puts the ordering aside. What it does not
+/// excuse is anything *inside* a function: the instruction stream, the constant pool, the
+/// slot numbering and the operand values are compared exactly as before.
+fn assert_class_cases(name: &str, cases: &[&str]) {
+    let (failures, compared) = compare_by_function(cases);
+    report(name, cases, failures, compared);
+}
+
 fn assert_cases(name: &str, cases: &[&str]) {
     let (failures, compared) = compare(cases);
+    report(name, cases, failures, compared);
+}
+
+/// Report the case counts and fail on any difference.
+fn report(name: &str, cases: &[&str], failures: Vec<String>, compared: usize) {
     // Report the runtime counts so `scripts/verify-claims.py` can check the numbers
     // `README.md` publishes. They used to be maintained by hand and six of them had
     // drifted; a count in a table is a claim, so it gets measured rather than remembered.

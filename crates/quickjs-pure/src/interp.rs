@@ -9167,6 +9167,20 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// The file name of whatever is running, innermost frame first.
+    ///
+    /// The reference's `JS_GetScriptOrModuleName(ctx, 0)`: it walks the stack and returns the
+    /// innermost frame's file name, without distinguishing a module body from a plain
+    /// script. `import()` uses it as the base for a relative specifier, which is why
+    /// `import('./x.js')` inside a script resolves next to the script and not next to the
+    /// process's working directory.
+    pub fn script_or_module_name(&self) -> Option<String> {
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|frame| frame.code.code.filename.clone())
+    }
+
     /// The current call stack, formatted the way `qjs` prints `error.stack`.
     ///
     /// One `    at name (file:line:col)` line per active frame, innermost first. The

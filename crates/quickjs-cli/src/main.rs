@@ -94,10 +94,19 @@ fn unknown_option(display: &str) -> ExitCode {
 /// output stays on stdout, so a run that throws halfway still shows what it got
 /// through. With `-e` the completion value is printed when it is not `undefined`,
 /// which is what makes `qjs -e '1+1'` print `2`.
-fn run(ctx: &mut quickjs::Context<'_>, source: &str, filename: &str) -> ExitCode {
+/// Evaluate one script and report its outcome the way `qjs` does.
+///
+/// `strict` is `qjs --strict`: the whole script is strict from the first token, which the
+/// reference gets from `JS_EVAL_FLAG_STRICT` and we get from a parse mode — a prepended
+/// `"use strict"` would move every column on the first line.
+fn run(ctx: &mut quickjs::Context<'_>, source: &str, filename: &str, strict: bool) -> ExitCode {
     // Stack traces name the script, so the context has to know it before compiling.
     ctx.set_script_name(filename);
-    let result = ctx.eval(source);
+    let result = if strict {
+        ctx.eval_strict(source)
+    } else {
+        ctx.eval(source)
+    };
     // The sink already wrote every line as it was printed; the buffer is only a copy and
     // would grow without bound in a long-running script, so it is drained here.
     ctx.take_output();
@@ -347,13 +356,45 @@ fn main() -> ExitCode {
     // `scriptArgs` is the positional list as `qjs` defines it: element 0 is the script
     // when a script was named, and the trailing arguments when `-e` supplied the source.
     ctx.set_script_args(opts.script_args.clone());
+
+    // `-I`/`--include` (the reference's `include_list`): each file is evaluated as a
+    // *global script* in this same realm, in the order given, before `-e` or the main file.
+    // That is what makes `qjs -I helpers.js -e 'helpers()'` work, and it is also the only
+    // way to give a *module* something in global scope — a module cannot see a `var` from
+    // another module, but it can see a global.
+    //
+    // These were parsed and then forgotten for the whole life of the CLI. Silent no-ops are
+    // the one thing this project does not accept, so they are implemented rather than
+    // accepted: see `docs/m10-plan.md` §3.1, where the test262 runner depends on this to
+    // give module tests their harness.
+    for path in &opts.includes {
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            // The reference calls `perror(filename); exit(1)`, whose text is
+            // `<name>: <strerror>` with no `qjs: ` prefix.
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "{path}: {}", os_error(&error));
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(code) = run_include(&mut ctx, &source, path, opts.strict) {
+            return code;
+        }
+    }
+
     if let Some(expr) = opts.eval {
-        return run(&mut ctx, &expr, "<cmdline>");
+        return run(&mut ctx, &expr, "<cmdline>", opts.strict);
     }
     if let Some(path) = opts.file {
         let source = match std::fs::read_to_string(&path) {
             Ok(source) => source,
-            Err(error) => return die(&format!("qjs: cannot read {path}: {error}"), 1),
+            // `eval_file` calls `perror(filename); exit(1)` for the main file too, and its
+            // text is `<name>: <strerror>` with no prefix. This used to say
+            // `qjs: cannot read …: … (os error 2)`, which matched nothing.
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "{path}: {}", os_error(&error));
+                return ExitCode::from(1);
+            }
         };
         // `-m` forces module mode, `--script` forces script mode, and the default
         // autodetects: the reference compiles as a script and falls back to a module only
@@ -366,7 +407,7 @@ fn main() -> ExitCode {
         if as_module {
             return run_module(&mut ctx, &path);
         }
-        return run(&mut ctx, &source, &path);
+        return run(&mut ctx, &source, &path, opts.strict);
     }
     if opts.interactive || args.is_empty() {
         return interactive(&mut ctx);
@@ -374,8 +415,49 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Mount `std` and `os` on the global object.
+/// Evaluate one `-I`/`--include` file, reporting a failure the way `eval_buf` does.
 ///
+/// Deliberately not [`run`]: the reference evaluates every include, then `-e` or the main
+/// file, and only then calls `js_std_loop`. Draining pending timers between includes would
+/// let one include's `setTimeout` fire before the next include had been read.
+fn run_include(
+    ctx: &mut quickjs::Context<'_>,
+    source: &str,
+    filename: &str,
+    strict: bool,
+) -> Result<(), ExitCode> {
+    ctx.set_script_name(filename);
+    let result = if strict {
+        ctx.eval_strict(source)
+    } else {
+        ctx.eval(source)
+    };
+    ctx.take_output();
+    let _ = std::io::stdout().flush();
+    match result {
+        // The completion value is discarded, exactly like `eval_buf`'s caller does.
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "{error}");
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
+/// The `strerror` text of an I/O error, without Rust's ` (os error N)` tail.
+///
+/// The reference reports file problems through `perror`, which prints `<name>: <strerror>`.
+/// `std::io::Error`'s `Display` carries the errno in parentheses because a Rust program has
+/// no `errno` global to imply it, so the suffix is stripped to reach the same words.
+fn os_error(error: &std::io::Error) -> String {
+    let text = error.to_string();
+    match text.find(" (os error") {
+        Some(index) => text[..index].to_string(),
+        None => text,
+    }
+}
+
+/// Mount `std` and `os` on the global object.///
 /// Both share one descriptor table: `std.fdopen(os.pipe()[0], "r")` has to work, and that
 /// is the reference's own `test_os_exec()`.
 fn mount_std_and_os(ctx: &mut quickjs::Context<'_>) -> Result<(), String> {

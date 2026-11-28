@@ -388,9 +388,26 @@ impl<'rt> Context<'rt> {
     /// The value is reported the way `qjs -e` reports it: a string for anything the
     /// script leaves on the stack, and nothing at all for `undefined`.
     pub fn eval(&mut self, source: &str) -> Result<Value> {
-        let program = js_parse::parse_script(source).map_err(|error| {
-            Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>"))
-        })?;
+        self.eval_in(source, false)
+    }
+
+    /// [`Context::eval`] with the whole script strict from its first token.
+    ///
+    /// This is `qjs --strict`, and the reason it is a parse *mode* rather than a prepended
+    /// `"use strict"`: a directive shifts every column on the first line, and those
+    /// columns are what a stack trace reports. The reference does the same thing one level
+    /// down, with `JS_EVAL_FLAG_STRICT`.
+    pub fn eval_strict(&mut self, source: &str) -> Result<Value> {
+        self.eval_in(source, true)
+    }
+
+    fn eval_in(&mut self, source: &str, strict: bool) -> Result<Value> {
+        let program = if strict {
+            js_parse::parse_script_strict(source)
+        } else {
+            js_parse::parse_script(source)
+        }
+        .map_err(|error| Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>")))?;
         let mut code = js_compile::compile_script(&program).map_err(|error| {
             Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>"))
         })?;

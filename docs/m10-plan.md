@@ -175,23 +175,75 @@ C 是可接受的降落点；但 163 条能救就该救。判定用探针：随�
 
 ---
 
-## 4. 欠账：`disasm_diff` 里没有一条 class 用例
+## 4. M10b-3：`disasm_diff` 的 class 用例（部分完成）
 
-上一轮做静态块时发现的，还没还：同一个类的构造函数与字段初始化器在父函数常量池里是**兄弟**，
+上一轮做静态块时发现的欠账：同一个类的构造函数与字段初始化器在父函数常量池里是**兄弟**，
 参考是**惰性**创建初始化器（第一个静态字段/静态块出现时才建），我们在遍历类体之前就把构造
 函数编完了，于是两者在 dump 里的**先后顺序相反**，整体文本比较必然失败。
 
-继续比对还暴露出另外几处与静态块无关的分歧（构造函数无条件发 `get_var_ref_check
-<class_fields_init>`、`push_const` vs `fclosure`、`close_loc` 选槽、`var_ref_count` 的算法）。
+### 4.1 做了什么
 
-M10a 要字节码对拍私有元素，就必须先解决排序问题——否则那一组测试只能靠"逐函数体比较、
-忽略先后"的临时手段（上一轮就是这么手工做的）。所以 M10b 顺带包含：
+**比较方式改成"按函数头配对"**（`compare_by_function` / `functions_by_header`）。函数先后
+顺序不再参与比较，函数**内部**仍然逐字节比较：指令流、常量池槽位、`stack_size`、
+`var_ref_count`、跳转目标、行号表。
 
-- 让初始化器的创建时机与参考一致（进入类体时先建，遇到第一个静态成员时落地），或
-- 让 `disasm_diff` 的比较改为"按函数头配对"而不是整段文本比较，并把上面四处分歧逐一修掉。
+顺带一个必要的规范化：参考对类的构造函数发 `push_const`，操作数是之后才 patch 的池槽，
+真正的闭包要等 `JS_DefineClass` 才建立；dump 在这之前拍，所以打印的是 `push_const`。我们直接
+发最终形态 `fclosure`。`normalise_function_constants` 只重写 `push_const{,8} N: [bytecode …]`
+这种操作数是函数的行，且本编译器从不对函数发 `push_const`，所以它只会碰参考的构造函数。
 
-**建议后者**：排序是表象，四处真实分歧才是里子；只改排序会让 `disasm_diff` 通过而字节码
-仍然不同。
+### 4.2 对拍挖出三个真 bug（都已修）
+
+| bug | 症状 | 性质 |
+|---|---|---|
+| 类体不是 strict 解析的 | `class C { m() { x = 1 } }` 创建**隐式全局**而不是抛 `ReferenceError`；每个方法的 `mode: strict` 行都对不上 | 静默给错 |
+| 基类构造函数的实例字段在**尾部**才装 | `class C { x = 1; constructor(){ print(this.x) } }` 打印 `undefined`（参考 `1`） | 静默给错 |
+| 派生构造函数在 `super()` 之后也不装字段 | 同上，`constructor(){ super(); this.x }` 是 `undefined` | 静默给错 |
+
+第三条的修法就是照参考在**每个 `super()` 调用点**发 `emit_class_field_init`（`quickjs.c:28145`），
+而不是在函数尾发一次。
+
+顺带对齐的字节码细节：`<class_fields_init>` 是 `const`（`define_var(..., JS_VAR_DEF_CONST)`）
+且在 heritage 之后声明（死区标记的位置随之对上）；构造函数的常量池槽位取**成员之后**的下一个
+（参考 patch 在类解析结束时，`quickjs.c:26421`）。这两处一改，`close_loc`、`var_ref_count`、
+槽位编号全部自动对上。
+
+### 4.3 还没对上的三处（测试标 `#[ignore]`，文档即清单）
+
+| # | 分歧 | 例子 |
+|---|---|---|
+| 1 | **static** 方法的函数位置：参考指 key（`1:18`），我们指 `static`（`1:11`） | `class C { static m() {} }` |
+| 2 | **计算属性**方法的发射顺序：参考 `key; fclosure; define_method_computed`，我们 `fclosure; swap; key; …; drop` | `class C { ['m']() {} }` |
+| 3 | 派生构造函数的序言：参考把 `this.active_func`、`new.target` 落成局部，`0: let this` 不带 `[next:-1]`，隐式构造函数尾部用 `get_loc_checkthis` | `class C extends B {}` |
+
+第 3 条需要 `this.active_func` 伪变量与一个 VM opcode，是独立的一块；1、2 是机械对齐。
+`cargo test -p quickjs-compile --test disasm_diff -- --ignored` 随时可复现。
+
+**为什么停在这里**：M10a 的收益是 3451 条用例，而这三处都是"字节码不同、行为相同"。继续
+抠它们不会让任何一个 test262 用例变绿，而私有元素的编译要动的是同一批代码——留到 M10a 之后
+一起收更划算。行为层面没有裸奔：`quickjs-cli/tests/` 的整进程对拍 + test262 都在跑继承路径。
+
+---
+
+## 4bis. M10b-1/M10b-2 的结果
+
+| 项 | 内容 | 结果 |
+|---|---|---|
+| M10b-1 | 模块测试的 harness | `qjs -I`（参考的 `include_list`）**此前解析后从未使用**，实现它之后模块测试拿到 harness；`language` 那 163 条 `'assert' is not defined` 与 20 条 `$DONE` 消失 |
+| M10b-2 | 模块 fixture 路径 | 脚本的 `import()` 也解析相对说明符，于是**带 `import(` 的脚本也写到测试所在目录**；同时挖出引擎 bug：`dynamic_import` 只从模块栈取 referrer，脚本里的 `import('./x.js')` 因此按**进程工作目录**解析 |
+
+顺带修掉的 runner 缺陷：
+- 写到 checkout 的副本原先只在 `is_module` 时清理，改成"写在哪就清哪"；再给目录扫描加
+  `__qjs_runner_` 前缀过滤——被打断的运行会留下副本，而副本会被当成测试再跑一遍
+  （曾出现 `__qjs_runner___qjs_runner_…` 和一条"could not load module filename 'true'"）。
+- 模块测试不再跑两遍（模块没有 sloppy 模式，两遍是同一份字节）。
+- `negative: runtime` 的**模块**用例改由一个探针模块 `import()` 它并打印构造器名：模块不能包
+  `try`（`import`/`export` 不许进块），但 `import()` 的 rejection 就是它抛出的值。
+
+`test/language` 全量：**15144 → 15548（+405，-1）**，那 1 条是
+`module-code/source-phase-import/import-source.js`，原来靠"referrer 为空导致加载失败"这条假
+通过混过去的，现在失败得有理（参考通过的是一条更细的 graph 遍历顺序：先 Load 全图再 Link，
+我们在 Link 时就报了 export 缺失）。记在 §6。
 
 ---
 

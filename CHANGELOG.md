@@ -2,6 +2,62 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## 未发布 — M10 进行中
+
+### M10b：把尺子修准（+405 / −1）
+
+三件事都是"测量工具本身有问题"，而选型正在用这些数字。
+
+**`qjs -I` 从来没生效过。** `-I`/`--include` 被解析、写进 `--help`、然后被丢掉——第四个"接受即
+忽略"的选项。参考用它在**同一个 realm 里以全局脚本**求值若干文件，再跑主文件；这正是给**模块**
+装 helper 的唯一办法（模块看不见另一个模块的绑定，但看得见全局）。实现之后 test262 的模块测试
+拿到了 `assert`/`$262`，`language` 里 163 条 `'assert' is not defined` 归零。顺带把 `--strict`
+也实现了（`JS_EVAL_FLAG_STRICT` 的等价：整个脚本从第一个字符就 strict），主文件读失败的消息也从
+`qjs: cannot read … (os error 2)` 改成参考的 `perror` 形态 `<path>: <strerror>`。
+
+**脚本里的 `import()` 曾按进程工作目录解析。** `dynamic_import` 只从模块栈取 referrer，
+脚本没有模块栈，于是 `await import('./module-code_FIXTURE.js')` 找不到就在旁边的文件。参考用的是
+`JS_GetScriptOrModuleName(ctx, 0)`——最内层帧的文件名，不区分模块还是脚本。改成读帧之后
+`expression/dynamic-import` 一个目录 **408 → 647**。
+
+**写进 checkout 的测试副本泄漏成"新测试"。** 被打断的运行留下 `__qjs_runner_*`，目录扫描会把它
+当测试再跑一遍（出现过 `__qjs_runner___qjs_runner_…`，以及一条
+`could not load module filename 'true'`）。现在"写在哪就清哪"，扫描也跳过这个前缀。
+模块测试不再跑两遍（模块没有 sloppy 模式）；`negative: runtime` 的模块用例改用一个探针模块
+`import()` 它并打印构造器名——模块不能包 `try`（`import`/`export` 不许进块），而 `import()` 的
+rejection 正是它抛出的值。
+
+结果：`test/language` **15144 → 15548（+405，-1）**。那 1 条是
+`module-code/source-phase-import/import-source.js`，原来靠"referrer 为空导致加载失败"混过去，
+现在失败得有理（差别在模块图遍历顺序：先 Load 全图再 Link，我们在 Link 时就报 export 缺失）。
+
+### M10b：class 字节码对拍，挖出三个静默错
+
+`disasm_diff` 的比较方式改成**按函数头配对**（函数先后顺序不参与，函数内部仍逐字节比）。它当场
+挖出三个"不报错、只给错值"的 bug：
+
+| bug | 症状 |
+|---|---|
+| 类体不是 strict 解析的 | `class C { m() { x = 1 } }` 创建**隐式全局**，参考抛 `ReferenceError` |
+| 基类构造函数的字段在函数**尾部**才装 | `class C { x = 1; constructor(){ print(this.x) } }` 打印 `undefined`（参考 `1`） |
+| 派生构造函数在 `super()` 之后也不装 | `constructor(){ super(); print(this.x) }` 同样是 `undefined` |
+
+第三条的修法就是照参考在**每个 `super()` 调用点**发 `emit_class_field_init`，不是在函数尾发一次。
+顺带对齐：`<class_fields_init>` 是 `const` 且在 heritage 之后声明，构造函数的常量池槽位取成员之后
+的下一个（参考在类解析结束时才 patch 这个操作数）。这三处一改，`close_loc`、`var_ref_count`、
+槽位编号自动对上。
+
+还没对上三处（测试标 `#[ignore]`，清单写在 `docs/m10-plan.md` §4.3）：static 方法的函数位置、
+计算属性方法的发射顺序、派生构造函数序言里的 `this.active_func`/`new.target`/`get_loc_checkthis`。
+都是"字节码不同、行为相同"，留到 M10a 之后与私有元素的编译一起收。
+
+### 验收
+
+- `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
+- `scripts/check.sh` 全绿：lang-diff 80/85、realworld 2/2、verify-claims 21/21、NFR-6/NFR-7
+- test262 `built-ins` 14907→**14922**/17822（**+15 / -0**）
+- test262 `language` 之前 15144/23743 → **15548/23743**（**+405 / -1**）
+
 ## v0.7.0 — 2026-11-28
 
 **这一版抬的是"能不能被嵌入使用"，不是"语言覆盖面"。** v0.6.1 之前它只能在命令行里跑

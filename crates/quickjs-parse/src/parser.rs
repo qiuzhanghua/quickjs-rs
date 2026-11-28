@@ -2592,6 +2592,25 @@ impl<'a> Parser<'a> {
     // -- classes -----------------------------------------------------------
 
     fn parse_class(&mut self, is_expression: bool) -> Result<Class> {
+        // "classes are parsed and executed in strict mode" — `js_parse_class` says so by
+        // setting `JS_MODE_STRICT` before it consumes the `class` token, which makes the
+        // *name*, the heritage and every member strict, not just the method bodies.
+        //
+        // Without this, a method body was parsed sloppy: `class C { m() { x = 1 } }` created
+        // a global instead of throwing, and every method's `mode:` line in the disassembly
+        // disagreed with the reference.
+        let saved_strict = self.strict;
+        let enter = self.enter_strict();
+        let result = match enter {
+            Ok(()) => self.parse_class_body(is_expression),
+            Err(error) => Err(error),
+        };
+        self.strict = saved_strict;
+        self.lexer.set_strict(saved_strict);
+        result
+    }
+
+    fn parse_class_body(&mut self, is_expression: bool) -> Result<Class> {
         let start = self.current.span.start;
         self.bump()?; // class
         let name = if matches!(self.current.kind, TokenKind::Ident(_)) {
