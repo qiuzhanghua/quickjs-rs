@@ -466,6 +466,15 @@ pub struct JsSymbol {
     /// `Symbol.keyFor` answers `undefined` for every symbol without one, including the
     /// well-known symbols, so the presence of this field is exactly what it tests.
     registry_key: Option<String>,
+    /// Whether this is a *private* symbol, the key a class's `#x` property lives under.
+    ///
+    /// The reference marks these with `JS_ATOM_TYPE_PRIVATE` and keeps them out of every
+    /// enumeration path, which is what makes `#x` inaccessible from outside the class: the
+    /// property exists on the object, but nothing can name it. Two consequences that are
+    /// easy to get wrong — `Object.getOwnPropertySymbols` must not report it, and neither
+    /// must `Reflect.ownKeys`; and a private symbol can never equal a `Symbol()` the script
+    /// made, because there is no way to obtain one.
+    private: bool,
 }
 
 impl JsSymbol {
@@ -474,7 +483,25 @@ impl JsSymbol {
         JsSymbol {
             description,
             registry_key: None,
+            private: false,
         }
+    }
+
+    /// A private symbol: the key of a class's `#name` property.
+    ///
+    /// `JS_NewSymbolFromAtom(ctx, atom, JS_ATOM_TYPE_PRIVATE)`. The description is the name
+    /// without its `#`, so an error message can say `#x` and a dump can print `#x`.
+    pub fn new_private(name: &str) -> JsSymbol {
+        JsSymbol {
+            description: Some(name.to_string()),
+            registry_key: None,
+            private: true,
+        }
+    }
+
+    /// Whether this symbol is a class-private name.
+    pub fn is_private(&self) -> bool {
+        self.private
     }
 
     /// The registry entry for `key`, as `Symbol.for` returns it.
@@ -482,6 +509,7 @@ impl JsSymbol {
         JsSymbol {
             description: Some(key.clone()),
             registry_key: Some(key),
+            private: false,
         }
     }
 

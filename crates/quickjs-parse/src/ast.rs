@@ -387,6 +387,32 @@ pub struct Class {
     pub body_end: Position,
 }
 
+impl Class {
+    /// The `#name`s this body declares, in declaration order, without duplicates.
+    ///
+    /// Both halves of a getter/setter pair share one name, and a field and a method cannot
+    /// share one (the parser rejects it), so the first occurrence of each name is the whole
+    /// list. The compiler needs it to give each name one binding in the class scope.
+    pub fn private_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for element in &self.elements {
+            let name = match element {
+                ClassElement::Field { key, .. } | ClassElement::Method { key, .. } => match key {
+                    PropName::Private(ident) => Some(&ident.name),
+                    _ => None,
+                },
+                ClassElement::StaticBlock { .. } => None,
+            };
+            if let Some(name) = name
+                && !out.contains(name)
+            {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+}
+
 /// One member of a class body.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClassElement {

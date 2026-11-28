@@ -1013,6 +1013,11 @@ impl<'a> Interp<'a> {
         let mut symbols: Vec<PropertyKey> = Vec::new();
         for (key, _) in entries {
             match &key {
+                // A class-private name is never reported by any enumeration: that is the
+                // whole mechanism behind `#x`. `Object.getOwnPropertySymbols`,
+                // `Reflect.ownKeys` and everything built on them (spread, `JSON.stringify`'s
+                // symbol skip, `Object.assign`) therefore cannot see it.
+                PropertyKey::Symbol(symbol) if symbol.is_private() => {}
                 PropertyKey::Symbol(_) => symbols.push(key),
                 PropertyKey::String(_) => match key.as_str().and_then(array_index) {
                     Some(index) => {
@@ -7072,6 +7077,47 @@ impl<'a> Interp<'a> {
                 let value = self.special_object(a)?;
                 self.push(value);
             }
+            PrivateSymbol => {
+                // `private_symbol "#x"`: the key a class's `#x` property lives under. A fresh
+                // symbol each time it is evaluated, which is why the compiler evaluates it
+                // once (at class definition) and stores it in a class-scope binding.
+                let name = self.atom_text(a as usize);
+                let symbol = Gc::new(self.heap, crate::value::JsSymbol::new_private(&name));
+                self.push(Value::Symbol(symbol));
+            }
+            GetPrivateField => {
+                // `obj symbol -> value`. A missing private field is a TypeError, which is what
+                // makes `#x` inaccessible on any object not built by this class.
+                let symbol = self.pop();
+                let object = self.pop();
+                let value = self.read_private_field(&object, &symbol)?;
+                self.push(value);
+            }
+            PutPrivateField => {
+                // `obj value symbol ->`, and the store is a plain assignment to a property the
+                // class already created, so there is no setter to consult.
+                let symbol = self.pop();
+                let value = self.pop();
+                let object = self.pop();
+                self.write_private_field(&object, &symbol, value)?;
+            }
+            DefinePrivateField => {
+                // `obj symbol value -> obj`: a field initialiser creates the property, and
+                // redefining one is a TypeError ("already exists").
+                let value = self.pop();
+                let symbol = self.pop();
+                let object = self.pop();
+                self.define_private_field(&object, &symbol, value)?;
+                self.push(object);
+            }
+            PrivateIn => {
+                // `obj symbol -> bool`: `#x in o`. No brand check here — that comes with
+                // private *methods*; a field is just an own property.
+                let symbol = self.pop();
+                let object = self.pop();
+                let present = self.has_private_field(&object, &symbol)?;
+                self.push(Value::Bool(present));
+            }
             GetLength => {
                 // `get_length` is the `.length` read; an array and a string answer
                 // from their own length, anything else from the property.
@@ -8316,6 +8362,112 @@ impl<'a> Interp<'a> {
 
     fn write_field(&mut self, object: &Value, key: &str, value: Value) -> JsResult<()> {
         self.write_field_key(object, &PropertyKey::from(key), value)
+    }
+
+    /// The `#name` a private symbol stands for, for error messages.
+    ///
+    /// The reference reports `#x` (with the `#`), and formats it through the atom the symbol
+    /// was made from.
+    fn private_name(symbol: &Value) -> Option<String> {
+        match symbol {
+            Value::Symbol(symbol) if symbol.is_private() => {
+                Some(format!("#{}", symbol.description().unwrap_or("")))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve the private-key operand to a [`PropertyKey`], or reject it.
+    ///
+    /// Every private-field opcode takes the symbol the class stored in its own scope; a
+    /// non-symbol here would be a compiler bug, and the reference guards it with
+    /// `JS_ThrowTypeErrorNotASymbol`.
+    fn private_key(&mut self, symbol: &Value) -> JsResult<PropertyKey> {
+        match symbol {
+            Value::Symbol(symbol) if symbol.is_private() => Ok(PropertyKey::Symbol(symbol.clone())),
+            _ => Err(Signal::Throw(self.make_error("TypeError", "not a symbol"))),
+        }
+    }
+
+    /// `JS_DefinePrivateField`: `obj.#name = value` from a field initialiser.
+    ///
+    /// Three early errors, all from the reference: a non-object receiver, a non-extensible
+    /// one, and a field that already exists — the last is what `class C { #x = 1; #x = 2 }`
+    /// would hit if the parser did not reject it first.
+    fn define_private_field(
+        &mut self,
+        object: &Value,
+        symbol: &Value,
+        value: Value,
+    ) -> JsResult<()> {
+        let key = self.private_key(symbol)?;
+        let Some(target) = object.as_object() else {
+            return Err(Signal::Throw(self.make_error("TypeError", "not an object")));
+        };
+        if !target.is_extensible() {
+            return Err(Signal::Throw(
+                self.make_error("TypeError", "object is not extensible"),
+            ));
+        }
+        if target.own_property_key(&key).is_some() {
+            let name = Self::private_name(symbol).unwrap_or_default();
+            return Err(Signal::Throw(self.make_error(
+                "TypeError",
+                &format!("private class field '{name}' already exists"),
+            )));
+        }
+        target.define_data_key(&key, value);
+        Ok(())
+    }
+
+    /// `JS_GetPrivateField`: only an own property, never the prototype chain.
+    fn read_private_field(&mut self, object: &Value, symbol: &Value) -> JsResult<Value> {
+        let key = self.private_key(symbol)?;
+        let Some(target) = object.as_object() else {
+            return Err(Signal::Throw(self.make_error("TypeError", "not an object")));
+        };
+        match target.own_property_key(&key) {
+            Some(property) => Ok(property.value.unwrap_or(Value::Undefined)),
+            None => {
+                let name = Self::private_name(symbol).unwrap_or_default();
+                Err(Signal::Throw(self.make_error(
+                    "TypeError",
+                    &format!("private class field '{name}' does not exist"),
+                )))
+            }
+        }
+    }
+
+    /// `JS_SetPrivateField`: the store half of the same rule.
+    fn write_private_field(
+        &mut self,
+        object: &Value,
+        symbol: &Value,
+        value: Value,
+    ) -> JsResult<()> {
+        let key = self.private_key(symbol)?;
+        let Some(target) = object.as_object() else {
+            return Err(Signal::Throw(self.make_error("TypeError", "not an object")));
+        };
+        if target.write_value_key(&key, value) {
+            return Ok(());
+        }
+        let name = Self::private_name(symbol).unwrap_or_default();
+        Err(Signal::Throw(self.make_error(
+            "TypeError",
+            &format!("private class field '{name}' does not exist"),
+        )))
+    }
+
+    /// The `in` half: does `object` have this private field?
+    fn has_private_field(&mut self, object: &Value, symbol: &Value) -> JsResult<bool> {
+        let key = self.private_key(symbol)?;
+        let Some(target) = object.as_object() else {
+            return Err(Signal::Throw(
+                self.make_error("TypeError", "invalid 'in' operand"),
+            ));
+        };
+        Ok(target.own_property_key(&key).is_some())
     }
 
     fn write_field_key(&mut self, object: &Value, key: &PropertyKey, value: Value) -> JsResult<()> {

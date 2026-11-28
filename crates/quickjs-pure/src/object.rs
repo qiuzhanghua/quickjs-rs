@@ -2009,8 +2009,9 @@ impl JsObject {
             .props
             .iter()
             .filter_map(|(key, _)| match key {
-                PropertyKey::Symbol(symbol) => Some(symbol.clone()),
-                PropertyKey::String(_) => None,
+                // Private names are invisible to enumeration; see `JsSymbol::is_private`.
+                PropertyKey::Symbol(symbol) if !symbol.is_private() => Some(symbol.clone()),
+                PropertyKey::Symbol(_) | PropertyKey::String(_) => None,
             })
             .collect()
     }
@@ -2023,8 +2024,11 @@ impl JsObject {
         let mut strings: Vec<PropertyKey> = Vec::new();
         let mut symbols: Vec<PropertyKey> = Vec::new();
         for (key, _) in &data.props {
-            if key.is_symbol() {
-                symbols.push(key.clone());
+            if let PropertyKey::Symbol(symbol) = key {
+                // A class-private name is not an own key for any observable purpose.
+                if !symbol.is_private() {
+                    symbols.push(key.clone());
+                }
             } else {
                 strings.push(key.clone());
             }
