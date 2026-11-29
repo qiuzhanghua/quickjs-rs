@@ -4,22 +4,17 @@
 //! text (byte-for-byte, verified by `tests/conformance.rs`), same exit codes for
 //! usage errors, and the same combined-short-option syntax (`-iq`, `-e'1+1'`).
 //!
-//! Until the parser/VM milestones land, anything that needs to execute
-//! JavaScript exits with [`EXIT_PENDING`] and a `not implemented yet` message on
-//! stderr. `quickjs-conformance` recognises that marker and reports such cases
-//! as *pending* instead of as mismatches, so the harness stays usable while the
-//! engine is being built.
+//! Nothing in the option surface is accepted-and-ignored. An option either works or
+//! fails with a message saying it does not, on the principle that a silently dropped
+//! `--memory-limit` is worse than a refused one: the user believes a runaway script will
+//! be stopped. (`quickjs-conformance` still recognises a `not implemented yet` marker on
+//! stderr, from the days when the VM was being built, and reports such cases as *pending*
+//! rather than as mismatches.)
 
 use std::io::Write;
 use std::process::ExitCode;
 
 mod modules;
-
-/// Exit code used "option parsed, engine not ready yet".
-///
-/// Note: upstream also exits with 2 for a missing `-e` expression, so the code
-/// alone is not enough to classify a run; the stderr marker is.
-const EXIT_PENDING: u8 = 2;
 
 #[derive(Default, Debug)]
 struct Options {
@@ -161,14 +156,6 @@ fn run(ctx: &mut quickjs::Context<'_>, source: &str, filename: &str, strict: boo
     }
 }
 
-#[allow(dead_code)]
-fn pending(what: &str, detail: &str) -> ExitCode {
-    let stderr = std::io::stderr();
-    let mut stderr = stderr.lock();
-    let _ = writeln!(stderr, "qjs: not implemented yet: {what} ({detail})");
-    ExitCode::from(EXIT_PENDING)
-}
-
 /// Parse the command line the way `qjs.c` does.
 ///
 /// `Err` carries the exit status to return immediately (`--help` and usage
@@ -307,30 +294,12 @@ fn main() -> ExitCode {
     };
 
     let mut rt = quickjs::Runtime::new();
+    // Both limits are enforced as of M12a. They used to be parsed, advertised, and then
+    // refused with `not implemented yet` — the honest thing at the time, because accepting
+    // them silently would have been a promise the engine could not keep: a user who passes
+    // `--memory-limit 64M` believes a runaway script will be stopped.
     rt.set_memory_limit(opts.memory_limit);
     rt.set_stack_size(opts.stack_size);
-
-    // Three options are parsed, advertised in `--help`, and then do nothing. Accepting
-    // them silently is the one thing this project does not do on purpose: a user who
-    // passes `--memory-limit 64M` believes a runaway script will be stopped, and a user
-    // who passes `--std` believes `os`/`std` are importable. Both beliefs are false, and
-    // the second one is how `--memory-limit` stopped being decorative and started being
-    // dangerous — an unbounded test run took the whole session down.
-    //
-    // So they fail loudly instead, the way an unimplemented feature is meant to.
-
-    if opts.memory_limit.is_some() {
-        return pending(
-            "--memory-limit",
-            "milestone M12 (performance and resource limits); the limit is not enforced yet",
-        );
-    }
-    if opts.stack_size.is_some() {
-        return pending(
-            "--stack-size",
-            "milestone M12 (performance and resource limits); the limit is not enforced yet",
-        );
-    }
 
     if opts.quit_only {
         return ExitCode::SUCCESS;

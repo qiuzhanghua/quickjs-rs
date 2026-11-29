@@ -300,11 +300,52 @@ fn runaway_recursion_hits_our_own_limit() {
     let error = ctx
         .eval("function f(){ return f() } f()")
         .expect_err("a stack overflow is an exception");
+    // The reference's wording, on the reference's error type: `js_throw_stack_overflow`
+    // raises an `InternalError` whose message is `stack overflow`. This test used to
+    // assert V8's string (`Maximum call stack size exceeded`), which is what the engine
+    // threw before M12a — a *string*, so `catch (e) { e.name }` answered `undefined`.
     assert!(
-        error
-            .to_string()
-            .contains("Maximum call stack size exceeded"),
+        error.to_string().contains("InternalError: stack overflow"),
         "{error}"
+    );
+}
+
+#[test]
+fn a_stack_overflow_is_catchable_as_an_internal_error() {
+    let rt = quickjs::Runtime::new();
+    let mut ctx = quickjs::Context::new(&rt);
+    ctx.eval(
+        "var seen = '';
+         try { (function f(){ return f() })() }
+         catch (e) { seen = [e.name, e.message, e instanceof InternalError].join('|') }",
+    )
+    .expect("the overflow is caught");
+    ctx.eval("print(seen)").expect("print");
+    assert_eq!(ctx.output(), "InternalError|stack overflow|true\n");
+}
+
+#[test]
+fn the_stack_budget_follows_the_runtime_setting() {
+    // A smaller budget must allow fewer frames: this is the `--stack-size` contract, and
+    // without it the option would be decorative.
+    fn depth(limit: Option<usize>) -> usize {
+        let mut rt = quickjs::Runtime::new();
+        rt.set_stack_size(limit);
+        let mut ctx = quickjs::Context::new(&rt);
+        ctx.eval("var d = 0; try { (function f(){ d++; f() })() } catch (e) {}")
+            .expect("caught");
+        ctx.eval("print(d)").expect("print");
+        ctx.output().trim().parse().expect("a depth")
+    }
+    let small = depth(Some(64 * 1024));
+    let large = depth(Some(256 * 1024));
+    assert!(
+        small < large,
+        "64k allowed {small} frames, 256k allowed {large}"
+    );
+    assert!(
+        small > 10,
+        "a 64k budget must still allow a few frames: {small}"
     );
 }
 

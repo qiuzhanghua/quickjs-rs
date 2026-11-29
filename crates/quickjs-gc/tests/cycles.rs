@@ -305,3 +305,36 @@ fn threshold_triggers_collection_during_allocation() {
     drop(kept);
     assert_eq!(heap.live_count(), 0);
 }
+
+/// Payload accounting has to come back to zero when everything is dropped.
+///
+/// The counter is maintained by two sides — a container reports its growth, the heap
+/// subtracts what the container says it owns when the box dies — and the two agree only if
+/// every growth is reported. This test is the invariant that catches a missed report: without
+/// it the drift is invisible until a memory limit quietly stops being one.
+#[test]
+fn payload_accounting_returns_to_zero() {
+    use js_gc::{Gc, Heap, Trace};
+
+    struct Bag(Vec<u64>);
+    impl Trace for Bag {
+        fn trace(&self, _tracer: &mut js_gc::Tracer) {}
+        fn external_bytes(&self) -> usize {
+            self.0.capacity() * std::mem::size_of::<u64>()
+        }
+    }
+
+    let heap = Heap::new();
+    {
+        let mut kept = Vec::new();
+        for size in [0usize, 1, 10, 100, 1000] {
+            kept.push(Gc::new(&heap, Bag(vec![7; size])));
+        }
+        assert!(
+            heap.used_bytes() >= 1000 * 8,
+            "the payloads must be in the total: {}",
+            heap.used_bytes()
+        );
+    }
+    assert_eq!(heap.used_bytes(), 0, "everything was dropped");
+}

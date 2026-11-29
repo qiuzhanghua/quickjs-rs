@@ -208,7 +208,7 @@ fn new_weak_collection(
     // first is observable only through a `prototype` getter — which the reference also does
     // not hit early.
     let object = interp.new_ctor_instance(default_proto)?;
-    object.set_weak_collection(Vec::new(), !is_map);
+    object.set_weak_collection(interp.heap, Vec::new(), !is_map);
 
     // `AddEntriesFromIterable`: a non-iterable, non-undefined argument is a `TypeError` from
     // `GetIterator`, and each entry of a `WeakMap` must itself be a two-element object.

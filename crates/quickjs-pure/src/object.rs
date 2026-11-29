@@ -62,8 +62,15 @@ impl JsObject {
     }
 
     /// Make this object a `Map` or `Set` holding `entries`.
-    pub fn set_collection(&self, entries: Vec<(Value, Value)>, is_set: bool) {
-        self.data.borrow_mut().kind = ObjectKind::Collection { entries, is_set };
+    pub fn set_collection(&self, heap: &js_gc::Heap, entries: Vec<(Value, Value)>, is_set: bool) {
+        let mut data = self.data.borrow_mut();
+        let before = match &data.kind {
+            ObjectKind::Collection { entries, .. } => entries.capacity(),
+            _ => 0,
+        };
+        let after = entries.capacity();
+        data.kind = ObjectKind::Collection { entries, is_set };
+        charge_capacity::<(Value, Value)>(heap, before, after);
     }
 
     /// This object's weak entries, when it is a `WeakMap` or `WeakSet`.
@@ -91,8 +98,20 @@ impl JsObject {
     }
 
     /// Make this object a `WeakMap` or `WeakSet`, replacing any entries it had.
-    pub fn set_weak_collection(&self, entries: Vec<(WeakKey, Value)>, is_set: bool) {
-        self.data.borrow_mut().kind = ObjectKind::WeakCollection { entries, is_set };
+    pub fn set_weak_collection(
+        &self,
+        heap: &js_gc::Heap,
+        entries: Vec<(WeakKey, Value)>,
+        is_set: bool,
+    ) {
+        let mut data = self.data.borrow_mut();
+        let before = match &data.kind {
+            ObjectKind::WeakCollection { entries, .. } => entries.capacity(),
+            _ => 0,
+        };
+        let after = entries.capacity();
+        data.kind = ObjectKind::WeakCollection { entries, is_set };
+        charge_capacity::<(WeakKey, Value)>(heap, before, after);
     }
 
     /// Store one entry in a weak collection, replacing the value for a live equal key.
@@ -1782,11 +1801,14 @@ impl JsObject {
     }
 
     /// Append to an array and return the new length.
-    pub fn array_push(&self, value: Value) -> usize {
-        match &mut self.data.borrow_mut().kind {
+    pub fn array_push(&self, heap: &js_gc::Heap, value: Value) -> usize {
+        let mut data = self.data.borrow_mut();
+        match &mut data.kind {
             ObjectKind::Array { elements, length } => {
+                let before = elements.capacity();
                 elements.push(value);
                 *length = elements.len();
+                charge_capacity::<Value>(heap, before, elements.capacity());
                 *length
             }
             _ => 0,
@@ -1798,9 +1820,11 @@ impl JsObject {
     /// The gap an out-of-range store leaves behind is filled with [`Value::Hole`], not
     /// `undefined`: `a = [1]; a[3] = 4` has holes at 1 and 2, which `forEach` skips
     /// and the debug printer reports. A store *of* `undefined` is a real element.
-    pub fn array_set(&self, index: usize, value: Value) -> bool {
-        match &mut self.data.borrow_mut().kind {
+    pub fn array_set(&self, heap: &js_gc::Heap, index: usize, value: Value) -> bool {
+        let mut data = self.data.borrow_mut();
+        match &mut data.kind {
             ObjectKind::Array { elements, length } => {
+                let before = elements.capacity();
                 if index >= *length {
                     // Growing has to fill the gap, and filling it means the vector really
                     // does hold `index + 1` slots — a store at `2^32-2` is 68 GB whatever
@@ -1818,6 +1842,7 @@ impl JsObject {
                     elements.resize(index + 1, Value::Hole);
                 }
                 elements[index] = value;
+                charge_capacity::<Value>(heap, before, elements.capacity());
                 true
             }
             _ => false,
@@ -1829,23 +1854,26 @@ impl JsObject {
     /// Array methods that write back (`sort`, `reverse`, `splice`, …) use this rather
     /// than [`Self::array_set`]: the spec has them go through `[[Set]]`, so a frozen
     /// element makes them throw instead of being quietly overwritten.
-    pub fn array_store(&self, index: usize, value: Value) -> bool {
+    pub fn array_store(&self, heap: &js_gc::Heap, index: usize, value: Value) -> bool {
         if self.elements_writable() {
-            return self.array_set(index, value);
+            return self.array_set(heap, index, value);
         }
         if self.element_attributes(index as u32).is_some() {
             // A recorded descriptor decides on its own.
-            return !self.element_is_locked(index as u32) && self.array_set(index, value);
+            return !self.element_is_locked(index as u32) && self.array_set(heap, index, value);
         }
         false
     }
 
     /// Store `value` as a plain element without creating holes, used by `push`.
-    pub fn array_push_hole(&self) -> bool {
-        match &mut self.data.borrow_mut().kind {
+    pub fn array_push_hole(&self, heap: &js_gc::Heap) -> bool {
+        let mut data = self.data.borrow_mut();
+        match &mut data.kind {
             ObjectKind::Array { elements, length } => {
+                let before = elements.capacity();
                 elements.push(Value::Hole);
                 *length = elements.len();
+                charge_capacity::<Value>(heap, before, elements.capacity());
                 true
             }
             _ => false,
@@ -1859,14 +1887,24 @@ impl JsObject {
     /// Growing only records the new length: the extra slots are holes, and a hole needs
     /// no storage. That is what makes `a = []; a.length = 4294967295` an O(1) operation
     /// instead of a 62 GB allocation.
-    pub fn array_set_length(&self, new_length: usize) -> bool {
-        match &mut self.data.borrow_mut().kind {
+    pub fn array_set_length(&self, heap: &js_gc::Heap, new_length: usize) -> bool {
+        let mut data = self.data.borrow_mut();
+        let ObjectData { kind, props, .. } = &mut *data;
+        match kind {
             ObjectKind::Array { elements, length } => {
+                let before = elements.capacity();
                 if new_length < *length {
                     // Shrinking really does drop the trailing elements.
                     elements.truncate(new_length);
+                    // …and the sparse ones, which live in the property table: §10.4.2.4
+                    // deletes *every* index at or above the new length, not only the dense
+                    // prefix. An index past the dense limit is an ordinary property (see
+                    // [`Self::array_set`]), so without this `x[4294967294] = 1; x.length = 2`
+                    // left the value readable — `S15.4.5.2_A3_T4` is that case.
+                    drop_sparse_indices(props, new_length);
                 }
                 *length = new_length;
+                charge_capacity::<Value>(heap, before, elements.capacity());
                 true
             }
             _ => false,
@@ -1879,15 +1917,20 @@ impl JsObject {
     /// it is separate from [`Self::array_set_length`] because growing an array by
     /// assignment produces holes, which are indistinguishable from `undefined`
     /// here.
-    pub fn array_truncate(&self, new_length: usize) -> bool {
-        match &mut self.data.borrow_mut().kind {
+    pub fn array_truncate(&self, heap: &js_gc::Heap, new_length: usize) -> bool {
+        let mut data = self.data.borrow_mut();
+        let ObjectData { kind, props, .. } = &mut *data;
+        match kind {
             ObjectKind::Array { elements, length } => {
+                let before = elements.capacity();
                 if new_length < elements.len() {
                     elements.truncate(new_length);
                 }
                 if new_length < *length {
                     *length = new_length;
+                    drop_sparse_indices(props, new_length);
                 }
+                charge_capacity::<Value>(heap, before, elements.capacity());
                 true
             }
             _ => false,
@@ -2039,6 +2082,49 @@ impl JsObject {
         }
         self.element_attributes(index)
             .is_some_and(|property| !property.configurable)
+    }
+
+    /// The lowest index at or above `from` whose element cannot be deleted.
+    ///
+    /// Callers use this to refuse a shrinking `length` (§10.4.2.4 deletes every index at or
+    /// above the new length, and a non-configurable one makes that impossible). Scanning
+    /// `from..length` instead is what a *sparse* array turns into an hour-long loop: after
+    /// `x[2**32 - 2] = 1`, `x.length = 2` would ask `element_is_undeletable` four billion
+    /// times. Only two things can be undeletable — a frozen object (every element) and an
+    /// index with a recorded descriptor (a handful) — so this looks at exactly those.
+    pub fn first_undeletable_at_or_above(&self, from: usize) -> Option<usize> {
+        if !self.elements_writable() {
+            return Some(from);
+        }
+        let data = self.data.borrow();
+        data.props
+            .iter()
+            .filter_map(|(key, property)| {
+                let index = key.as_str().and_then(array_index)? as usize;
+                (index >= from && !property.configurable).then_some(index)
+            })
+            .min()
+    }
+
+    /// The highest index in `from..below` whose element cannot be deleted.
+    ///
+    /// The spec's `ArraySetLength` walks *down* from the current length and stops at the
+    /// first element it cannot delete, so the answer it needs is the last one.
+    pub fn last_undeletable_at_or_above(&self, from: usize, below: usize) -> Option<usize> {
+        if below <= from {
+            return None;
+        }
+        if !self.elements_writable() {
+            return Some(below - 1);
+        }
+        let data = self.data.borrow();
+        data.props
+            .iter()
+            .filter_map(|(key, property)| {
+                let index = key.as_str().and_then(array_index)? as usize;
+                (index >= from && index < below && !property.configurable).then_some(index)
+            })
+            .max()
     }
 
     /// Whether a store at `index` would be rejected.
@@ -2291,4 +2377,72 @@ impl Trace for JsObject {
     fn trace(&self, tracer: &mut Tracer) {
         self.data.borrow().trace(tracer);
     }
+
+    /// Everything this object holds that is not its own box: element slots, the property
+    /// table, `Map`/`Set` entries, an `ArrayBuffer`'s bytes.
+    ///
+    /// Counted by **capacity**, not length, because that is what the allocator actually
+    /// holds — a 1000-element array with a 1024-slot vector costs 1024 slots, and reporting
+    /// 1000 would make the limit wrong by whatever the vectors over-allocate (up to 2×).
+    ///
+    /// Growth in place is reported to the heap as it happens (see `JsObject::array_push`
+    /// and friends) and this same number is subtracted when the object is freed, which is
+    /// why the two have to agree.
+    ///
+    /// `try_borrow` because this can be called from inside the collector, where a mutation
+    /// elsewhere in the engine may hold the borrow; a container that is being mutated at
+    /// this instant is a container we cannot measure, and answering 0 for it is better than
+    /// panicking mid-allocation.
+    fn external_bytes(&self) -> usize {
+        let Ok(data) = self.data.try_borrow() else {
+            return 0;
+        };
+        // The property table is *not* counted. Every payload reported here is subtracted
+        // when the box is freed, so a payload that nothing reports on growth would be
+        // taken away twice — that abort is exactly what this comment replaced
+        // (`attempt to subtract with overflow` in `Heap::deregister`). Property growth is
+        // bounded by distinct keys, each of which is at least one string box that *is*
+        // counted, so leaving the table out costs a constant factor rather than the limit.
+        let mut total = 0;
+        match &data.kind {
+            ObjectKind::Array { elements, .. } => {
+                total += elements.capacity() * std::mem::size_of::<Value>();
+            }
+            ObjectKind::Collection { entries, .. } => {
+                total += entries.capacity() * std::mem::size_of::<(Value, Value)>();
+            }
+            ObjectKind::ArrayBuffer(storage) => {
+                if let Ok(storage) = storage.try_borrow() {
+                    total += storage.bytes.capacity();
+                }
+            }
+            _ => {}
+        }
+        total
+    }
+}
+
+/// Drop the property-table entries whose key is an array index at or above `length`.
+///
+/// An index past the dense limit is kept as an ordinary property, so shrinking `length` has
+/// to look there as well as in the element vector — the spec deletes every index at or above
+/// the new length, wherever it was stored.
+fn drop_sparse_indices(props: &mut Vec<(PropertyKey, Property)>, length: usize) {
+    props.retain(|(key, _)| match key.as_str().and_then(array_index) {
+        Some(index) => (index as usize) < length,
+        None => true,
+    });
+}
+
+/// Tell the heap that a container's payload changed in place.
+///
+/// Reported as a **capacity** delta, the same quantity [`Trace::external_bytes`] reports, so
+/// that the subtraction at free time takes back exactly what was added. Reporting length
+/// instead would leave the vector's over-allocation — up to 2× — counted for ever.
+fn charge_capacity<T>(heap: &js_gc::Heap, before: usize, after: usize) {
+    if before == after {
+        return;
+    }
+    let slot = std::mem::size_of::<T>() as isize;
+    heap.adjust_payload((after as isize - before as isize) * slot);
 }

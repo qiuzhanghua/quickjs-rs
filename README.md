@@ -7,6 +7,7 @@
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
+- 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
 - 📌 当前版本：**v0.9.0** —— **能交付成品了**：JS 编译成**不依赖源码的可执行文件**
   （`qjsc` 等价），脚本与模块都行——`-m` 把整张 `import` 图连同数据模块一起打包，产物启动时
   按名字注册，运行期不读文件、不带解析器。产物与 `qjs`/`qjs -m` 的 stdout、stderr、退出码
@@ -16,9 +17,9 @@
   `for await`、ES 模块（`import`/`export`、循环导入、`import()`、JSON/text 模块）、`RegExp`、
   `Symbol`、`Map`/`Set`、`BigInt`、TypedArray（`DataView`、29 个数组方法中的 28 个）、
   `Iterator` helpers、`Array.fromAsync`
-- 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11 已完成**；M7/M8 各有残留，M10c 早期错误是按批
-  推进的长尾，下一步是 M12（性能与资源限制：`--memory-limit`/`--stack-size` 真正生效，见下
-  里程碑表）
+- 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11、M12a 已完成**；M7/M8 各有残留，M10c 早期错误是
+  按批推进的长尾，下一步是 M12b（性能：先立 microbench，当前 `fib(27)` 约 23× C 版，见
+  [`docs/m12-plan.md`](docs/m12-plan.md)）
 - 📄 变更记录：[`CHANGELOG.md`](CHANGELOG.md)
 
 ## 已确认决策
@@ -49,7 +50,7 @@
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
-| M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | ⬜ **下一项** |
+| M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`；性能（M12b）待做，当前 `fib(27)` 约 23× C 版 |
 | M15 | C ABI 层 | ⬜（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
@@ -132,7 +133,6 @@ quickjs = { package = "quickjs-pure", version = "0.9" }
 | 早期错误长尾（M10c） | 约 470 条本该抛 `SyntaxError` 的程序被接受。安静的那种错，按"类"分批收 |
 | `import.source` / `import.defer` / import attributes | 三个提案特性，约 290 条用例；`import(x, { with: … })` 报「takes exactly one argument」 |
 | mapped `arguments` | `function f(a){ a = 2; return arguments[0] }` 得 7，应为 2（映射未实现；有参数表达式时恒为 unmapped，那部分正确） |
-| `--memory-limit` / `--stack-size` | 解析后报 `not implemented yet`（此前接受即忽略，等于假的安全） |
 | AOT 的动态 `import()`（参数不是字面量） | 无法打包（要程序先跑才知道导什么）；运行时按 `could not load module filename` 报错 |
 | BJSON（M15） | 是 C API 能力（参考靠 `tests/bjson.c` 编出的 `bjson.so`），随 C ABI 层一起做 |
 | AOT 产物的 `std`/`os` 与事件循环 | 没有：宿主层是独立的不可发布 crate，产物里摸到 `os.setTimeout` 会响亮失败 |

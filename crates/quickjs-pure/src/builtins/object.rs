@@ -358,8 +358,8 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         };
         if let Value::Object(array) = &bucket {
             let length = array.array_length().unwrap_or(0);
-            array.array_set(length, value);
-            array.array_set_length(length + 1);
+            array.array_set(interp.heap, length, value);
+            array.array_set_length(interp.heap, length + 1);
         }
         index += 1;
     }
@@ -980,15 +980,13 @@ pub fn define_property_on(
                 // `ArraySetLength` walks down from the top and, on hitting a non-deletable
                 // element, stops with `[[Length]]` set to *that* index plus one — so
                 // `[0,1,2]` with a fixed index 1 ends at length 2, neither 3 nor 0.
-                let blocked = (requested..current)
-                    .rev()
-                    .find(|index| object.element_is_undeletable(*index as u32));
+                let blocked = object.last_undeletable_at_or_above(requested, current);
                 if let Some(blocked) = blocked {
-                    object.array_truncate(blocked + 1);
+                    object.array_truncate(interp.heap, blocked + 1);
                     return Ok(false);
                 }
             }
-            object.array_set_length(requested);
+            object.array_set_length(interp.heap, requested);
         }
         if let Some(writable) = requested_writable {
             object.set_length_writable(writable);

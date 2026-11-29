@@ -65,6 +65,22 @@ use std::ptr::NonNull;
 pub trait Trace {
     /// Report every `Gc` owned by `self` to `tracer`.
     fn trace(&self, tracer: &mut Tracer);
+
+    /// Bytes this value owns *outside* its own box: a string's buffer, an array's element
+    /// vector, a buffer's bytes.
+    ///
+    /// Without this, a memory limit would be counting the box a container lives in and
+    /// missing everything inside it — `var a = []; for (;;) a.push(1.5)` allocates one box
+    /// and then gigabytes of element slots, so the limit would never trip. The default is
+    /// zero, which is right for everything that is only a box: numbers, symbols, cells,
+    /// compiled code.
+    ///
+    /// Read in three places, all of them at allocation boundaries rather than in a loop: on
+    /// allocation (added), on free (subtracted, so nothing leaks out of the accounting) and
+    /// when a container grows or shrinks in place (adjusted by the container itself).
+    fn external_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Visitor used by [`Trace`] implementations.
@@ -119,12 +135,26 @@ impl<T: Trace + ?Sized> Trace for &T {
     fn trace(&self, tracer: &mut Tracer) {
         (**self).trace(tracer);
     }
+
+    /// Forwarded, and not for symmetry: without this, `value.external_bytes()` inside
+    /// [`payload_impl`] — where `value: &T` — resolves to *this* impl and answers the
+    /// default 0, silently. A 2 MB string then reported 0 bytes and the memory limit did
+    /// not exist. Every blanket impl below forwards for the same reason.
+    #[inline]
+    fn external_bytes(&self) -> usize {
+        (**self).external_bytes()
+    }
 }
 
 impl<T: Trace + ?Sized> Trace for Box<T> {
     #[inline]
     fn trace(&self, tracer: &mut Tracer) {
         (**self).trace(tracer);
+    }
+
+    #[inline]
+    fn external_bytes(&self) -> usize {
+        (**self).external_bytes()
     }
 }
 
@@ -209,6 +239,9 @@ struct Header {
     heap: NonNull<Heap>,
     trace_fn: unsafe fn(NonNull<Header>, &mut Tracer),
     drop_fn: unsafe fn(NonNull<Header>),
+    /// [`Trace::external_bytes`] for the concrete type, so the heap can subtract a box's
+    /// payload on the free path without knowing what it is.
+    payload_fn: unsafe fn(NonNull<Header>) -> usize,
     size: usize,
     align: usize,
 }
@@ -238,6 +271,28 @@ unsafe fn drop_impl<T: Trace + 'static>(h: NonNull<Header>) {
     drop(taken);
 }
 
+/// [`Trace::external_bytes`] for `T`, reached through a box header.
+///
+/// Takes a header rather than a `&T` because the heap has to subtract a box's payload on
+/// the free path, where all it has is the header — the value has no type any more.
+///
+/// # Safety
+///
+/// `h` must be a live `GcBox<T>` that has not yet had its value taken.
+unsafe fn payload_impl<T: Trace + 'static>(h: NonNull<Header>) -> usize {
+    let b = h.cast::<GcBox<T>>();
+    // The deref-and-match matters: `Option<&Option<T>>::as_ref` would bind `value` to
+    // `&Option<T>`, and `Trace::external_bytes` on *that* answers the default 0 — silently,
+    // because `Option<T>` is traceable too. The measurement then reported nothing and the
+    // memory limit did not exist.
+    //
+    // SAFETY: the caller guarantees the box is live and still holds its value.
+    match unsafe { &*(*b.as_ptr()).value.get() } {
+        Some(value) => Trace::external_bytes(value),
+        None => 0,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Heap
 // ---------------------------------------------------------------------------
@@ -262,6 +317,11 @@ pub struct Heap {
     live: Cell<usize>,
     allocated: Cell<usize>,
     threshold: Cell<usize>,
+    /// The memory limit in bytes, or `None` for "no limit".
+    ///
+    /// A `Cell` because a limit is set once by the host and read on every allocation, and
+    /// because [`Heap::fits`] may need to collect, which takes `&self`.
+    memory_limit: Cell<Option<usize>>,
 }
 
 impl Default for Heap {
@@ -280,7 +340,102 @@ impl Heap {
             live: Cell::new(0),
             allocated: Cell::new(0),
             threshold: Cell::new(usize::MAX),
+            memory_limit: Cell::new(None),
         }
+    }
+
+    /// Cap the heap at `limit` bytes of GC-managed objects, or remove the cap with `None`.
+    ///
+    /// This is what `qjs --memory-limit` sets. It is checked by [`Heap::fits`], which the
+    /// engine calls before an allocation whose size it can predict (`new Array(n)`,
+    /// `s.repeat(n)`) and at its own checkpoints.
+    pub fn set_memory_limit(&self, limit: Option<usize>) {
+        self.memory_limit.set(limit);
+    }
+
+    /// The current limit, if any.
+    pub fn memory_limit(&self) -> Option<usize> {
+        self.memory_limit.get()
+    }
+
+    /// Measure what the heap really holds: every live box plus its payload.
+    ///
+    /// O(live boxes), so it is not something to do per instruction — but it is the only
+    /// number that cannot drift, and the engine calls it on a schedule (see
+    /// `Interp::check_memory`) rather than tracking every mutation. Tracking would mean a
+    /// `&Heap` threaded through every array and map mutator in the engine, and one forgotten
+    /// call site would make the limit quietly wrong; measuring cannot forget.
+    pub fn measure_used(&self) -> usize {
+        let boxes = self.boxes.borrow();
+        let mut total = 0;
+        for &h in boxes.iter().flatten() {
+            // SAFETY: `boxes` only ever holds live, registered boxes, and a registered box
+            // still holds its value.
+            let header = unsafe { h.as_ref() };
+            total += header.size + unsafe { (header.payload_fn)(h) };
+        }
+        total
+    }
+
+    /// Whether `payload` more bytes fit under the limit.
+    ///
+    /// `payload` is what the caller is *about to hold* — the length of a string it is
+    /// building, the element vector a container is growing into — not the increment.
+    /// Passing the increment would check every push against a fresh budget and never trip.
+    ///
+    /// A failed check collects once and asks again. That is not politeness: a script that
+    /// fills the limit, catches the error and drops the reference must be able to carry on,
+    /// and the reference behaves that way (`js_malloc` triggers a GC and retries).
+    pub fn fits(&self, payload: usize) -> bool {
+        let Some(limit) = self.memory_limit.get() else {
+            return true;
+        };
+        if self.allocated.get().saturating_add(payload) <= limit {
+            return true;
+        }
+        self.collect();
+        self.allocated.get().saturating_add(payload) <= limit
+    }
+
+    /// Bytes the heap accounts for: live boxes plus the payloads they reported.
+    pub fn used_bytes(&self) -> usize {
+        self.allocated.get()
+    }
+
+    /// Record that a live box grew or shrank by `delta` bytes of payload.
+    ///
+    /// Containers call this when they change in place — `a.push(x)` grows an element vector
+    /// without allocating a box — so that the running total stays equal to what
+    /// [`Trace::external_bytes`] will report when the box is freed. The two must agree
+    /// exactly, or the subtraction at free time would leave the counter permanently wrong.
+    pub fn adjust_payload(&self, delta: isize) {
+        let current = self.allocated.get() as isize;
+        let next = current.saturating_add(delta);
+        self.allocated.set(next.max(0) as usize);
+    }
+
+    /// Subtract the payload of a box that is about to be dropped.
+    ///
+    /// Separated from [`Heap::deregister`] because of ordering: on the reference-counting
+    /// path the value is dropped *before* deregistering, and once the value is gone its
+    /// payload cannot be measured any more.
+    ///
+    /// # Safety
+    ///
+    /// `h` must be a live box whose value has not been taken.
+    unsafe fn release_payload(&self, h: NonNull<Header>) {
+        let payload = unsafe { (h.as_ref().payload_fn)(h) };
+        self.allocated
+            .set(self.allocated.get().saturating_sub(payload));
+    }
+
+    /// Whether the heap is over its limit right now, collecting first if it might be.
+    ///
+    /// The interpreter asks this at its checkpoints — a call, a backward branch — which is
+    /// as often as it can cheaply ask, and often enough that a loop allocating an object per
+    /// iteration stops within a few allocations of the limit.
+    pub fn over_limit(&self) -> bool {
+        !self.fits(0)
     }
 
     /// Trigger a collection automatically when more than `n` boxes are live.
@@ -321,7 +476,12 @@ impl Heap {
         let header = unsafe { h.as_ref() };
         header.slot.set(slot);
         self.live.set(self.live.get() + 1);
-        self.allocated.set(self.allocated.get() + header.size);
+        // The payload is counted from the start, not when it first changes: a string's
+        // bytes never change, and they are the whole reason the counter exists.
+        // SAFETY: the box is live and holds its value.
+        let payload = unsafe { (header.payload_fn)(h) };
+        self.allocated
+            .set(self.allocated.get() + header.size + payload);
     }
 
     fn deregister(&self, h: NonNull<Header>) {
@@ -331,6 +491,7 @@ impl Heap {
         if slot == usize::MAX {
             return;
         }
+
         header.slot.set(usize::MAX);
         {
             let mut boxes = self.boxes.borrow_mut();
@@ -338,7 +499,15 @@ impl Heap {
         }
         self.free_slots.borrow_mut().push(slot);
         self.live.set(self.live.get() - 1);
-        self.allocated.set(self.allocated.get() - header.size);
+        // Saturating, not `-`: the counter is maintained by the containers that grow their
+        // payload in place, and a container that reports a shrink it never reported as a
+        // growth would take the counter below zero and abort the process *during* a drop —
+        // the worst place for a panic, because it runs while other boxes are being
+        // released. Drifting low costs a limit that is slightly generous; drifting into a
+        // panic costs the program. `payload_accounting_returns_to_zero` in the tests is
+        // what keeps the drift from going unnoticed.
+        self.allocated
+            .set(self.allocated.get().saturating_sub(header.size));
     }
 
     /// Run the cycle collector.
@@ -426,6 +595,10 @@ impl Heap {
             header.strong.set(header.strong.get() + 1);
         }
         for &h in &dead {
+            // The payload goes with the value, and it has to be subtracted before the value
+            // is dropped — afterwards there is nothing left to measure.
+            // SAFETY: the box is live and still holds its value.
+            unsafe { self.release_payload(h) };
             // SAFETY: `drop_fn` only touches this box's own value.
             unsafe { (h.as_ref().drop_fn)(h) };
             // The value is gone, so the object left the object graph; do it now
@@ -507,6 +680,7 @@ impl<T: Trace + 'static> Gc<T> {
                 heap: NonNull::from(heap),
                 trace_fn: trace_impl::<T>,
                 drop_fn: drop_impl::<T>,
+                payload_fn: payload_impl::<T>,
                 size: std::mem::size_of::<GcBox<T>>(),
                 align: std::mem::align_of::<GcBox<T>>(),
             },
@@ -610,6 +784,16 @@ impl<T: Trace + 'static> Trace for Gc<T> {
     fn trace(&self, tracer: &mut Tracer) {
         tracer.visit(self);
     }
+
+    /// What the *pointee* owns, which is counted against the pointee's own box.
+    ///
+    /// Forwarded so that `gc.external_bytes()` is not a silent zero, but a container must
+    /// never add this to its own total: it would count the child's payload twice, once here
+    /// and once when the child's box is registered.
+    #[inline]
+    fn external_bytes(&self) -> usize {
+        (**self).external_bytes()
+    }
 }
 
 /// # Safety
@@ -639,7 +823,11 @@ unsafe fn release(h: NonNull<Header>) {
     // it); this is the same trick on the reference-counting path.
     let header = unsafe { h.as_ref() };
     header.strong.set(1);
-    unsafe { (header.drop_fn)(h) };
+    // SAFETY: the value is still there, and the heap outlives its boxes.
+    unsafe {
+        header.heap.as_ref().release_payload(h);
+        (header.drop_fn)(h);
+    }
     // SAFETY: the allocation was held above, so the header is still ours.
     let header = unsafe { h.as_ref() };
     // A box without a value is no longer part of the object graph, so the collector must

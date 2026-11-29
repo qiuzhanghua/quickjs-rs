@@ -129,7 +129,7 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         let array = interp.new_array(Vec::new());
         // Holes, not `undefined`: `new Array(3)` has three empty slots, so
         // `2 in new Array(3)` is false while `new Array(3).length` is 3.
-        array.array_set_length(length as usize);
+        array.array_set_length(interp.heap, length as usize);
         return Ok(Value::Object(array));
     }
     let array = interp.new_array(args.to_vec());
@@ -394,7 +394,7 @@ fn pop(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value>
         return Ok(Value::Undefined);
     }
     let value = receiver_element(interp, &array, length - 1)?.unwrap_or(Value::Hole);
-    array.array_set_length(length - 1);
+    array.array_set_length(interp.heap, length - 1);
     Ok(match value {
         Value::Hole => Value::Undefined,
         value => value,
@@ -410,7 +410,7 @@ fn shift(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Valu
         return Ok(Value::Undefined);
     }
     let value = current.remove(0);
-    array.array_set_length(current.len());
+    array.array_set_length(interp.heap, current.len());
     for (index, element) in current.into_iter().enumerate() {
         store_or_throw(interp, &array, index, element)?;
     }
@@ -1145,13 +1145,13 @@ fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     let removed: Vec<Value> = current
         .splice(start..start + remove, args.iter().skip(2).cloned())
         .collect();
-    array.array_set_length(current.len());
+    array.array_set_length(interp.heap, current.len());
     for (index, value) in current.into_iter().enumerate() {
         store_or_throw(interp, &array, index, value)?;
     }
     // `removed` keeps its holes: `new Array(3).splice(0,1)` is one hole, not `undefined`.
     let result = interp.new_array(removed);
-    result.array_set_length(remove);
+    result.array_set_length(interp.heap, remove);
     Ok(Value::Object(result))
 }
 
@@ -1242,10 +1242,26 @@ fn store_or_throw(
     index: usize,
     value: Value,
 ) -> JsResult<()> {
-    if array.array_store(index, value) {
+    if array.array_store(interp.heap, index, value.clone()) {
         return Ok(());
     }
-    Err(interp.type_error(format!("'{index}' is read-only")))
+    // `array_store` refuses for two different reasons, and they want different answers.
+    //
+    // * A *locked* element (`Object.defineProperty(a, "0", {writable: false})`) is
+    //   genuinely read-only, which is a `TypeError`.
+    // * An index past the dense limit is not: `a[2**26] = 1` is legal, and the reference
+    //   keeps such an index as an ordinary property. Reporting "read-only" for it was a
+    //   lie — and it is the error a `for (;;) a.push(x)` loop reached after filling 64M
+    //   slots, which made a memory problem look like a permissions problem.
+    if array.element_is_locked(index as u32) {
+        return Err(interp.type_error(format!("'{index}' is read-only")));
+    }
+    array.define_key(
+        &crate::object::PropertyKey::from(index.to_string()),
+        crate::object::Property::with_attributes(value, true, true),
+    );
+    array.array_set_length(interp.heap, index + 1);
+    Ok(())
 }
 
 /// A key that sorts like JavaScript's default string comparison.

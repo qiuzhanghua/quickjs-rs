@@ -290,9 +290,19 @@ impl<'rt> Context<'rt> {
         let heap: &'rt Heap = &self.runtime.heap;
         let loader = self.module_loader.take();
         let script_args = self.script_args.take();
+        let memory_limit = self.runtime.memory_limit;
+        let stack_size = self.runtime.stack_size;
         self.interp.get_or_insert_with(|| {
             let mut interp = Interp::new(heap);
             interp.module_loader = loader;
+            // The limits are the runtime's, and the interpreter is created lazily on first
+            // use — so they have to be handed over here rather than in `Runtime`. `None`
+            // means the defaults, which are the reference's: no memory cap, and
+            // `JS_DEFAULT_STACK_SIZE`.
+            heap.set_memory_limit(memory_limit);
+            if let Some(size) = stack_size {
+                interp.stack_limit = size;
+            }
             if let Some(args) = script_args {
                 install_script_args(&mut interp, &args);
             }

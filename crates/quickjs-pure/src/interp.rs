@@ -278,6 +278,18 @@ struct Frame {
     callee: Value,
     /// `new.target`: the constructor under `new`, `undefined` for a plain call.
     new_target: Value,
+    /// What this frame costs against [`Interp::stack_limit`], in bytes.
+    ///
+    /// Cached rather than recomputed because it is charged on every call and a call is the
+    /// hottest thing in the interpreter.
+    cost: usize,
+    /// [`Interp::stack_used`] before this frame was pushed.
+    ///
+    /// Stored per frame so that *popping* needs no bookkeeping at all: the total is always
+    /// `top.stack_base + top.cost`, so a `pop`, a `truncate` or an unwinding loop cannot
+    /// leave the counter wrong. There are eight places that drop frames; one subtraction
+    /// forgotten in any of them would leak budget until the depth limit moved.
+    stack_base: usize,
     /// Whether this frame's body ended in a `tail_call`.
     ///
     /// The reference's `tail_call` is not a frame-reusing tail call: it calls the callee
@@ -449,6 +461,30 @@ pub(crate) struct FdHandlers {
 /// The reference builds it from `JS_ATOM_brand`, so it would print as `Symbol(brand)` — in a
 /// place no script can reach, since no expression can name a private symbol.
 const BRAND_DESCRIPTION: &str = "brand";
+
+/// How much the heap may grow past the last `out of memory` before saying it again.
+///
+/// The point is that the *handler* has to be able to run: `catch (e) { print(e.message) }`
+/// allocates a few hundred bytes, and re-throwing on the very next instruction made the
+/// error unobservable from script — a `catch` that cannot catch is worse than no limit,
+/// because it looks like it works. The reference gets this for free: it fails inside
+/// `js_malloc`, and its printing path happens not to allocate.
+///
+/// 64 KiB is chosen to be far below any limit worth setting (so a script that keeps
+/// allocating is stopped within a rounding error of the limit) and far above what a
+/// handler needs.
+const OOM_HYSTERESIS: usize = 64 * 1024;
+
+/// The stack budget when the host sets none: the reference's `JS_DEFAULT_STACK_SIZE`.
+pub const DEFAULT_STACK_SIZE: usize = 1024 * 1024;
+
+/// The frame-count ceiling that backs up [`DEFAULT_STACK_SIZE`].
+///
+/// Chosen so that the byte budget is what actually decides for every ordinary
+/// `--stack-size` (a frame costs a few hundred bytes, so 1 MB buys a few thousand frames and
+/// 32 MB buys tens of thousands), while a deliberately huge budget still cannot allocate
+/// millions of frames.
+pub const MAX_FRAMES: usize = 200_000;
 
 const EVAL_FILE: &str = "<input>";
 
@@ -842,7 +878,30 @@ pub struct Interp<'a> {
     /// this repository keep reading the accumulated `String`. Buffering only (no sink)
     /// would show a script's output all at once when it finished.
     pub output_sink: Option<Box<dyn std::io::Write>>,
-    /// The most frames that may be live at once.
+    /// The heap total at which `out of memory` was last raised, or 0 when the heap is
+    /// under its limit. See [`Interp::check_memory`].
+    pub oom_reported_at: usize,
+    /// The most stack a JavaScript call chain may use, in bytes of frame state.
+    ///
+    /// The reference rations the **C stack** here: each call `alloca`s its value slots and
+    /// `js_check_stack_overflow` compares the stack pointer against `rt->stack_limit`. This
+    /// interpreter does not recurse in Rust — a call pushes a [`Frame`] instead (see the
+    /// module comment) — so there is no C stack to run out of, and the C stack is the wrong
+    /// thing to measure. What a deep recursion actually costs here is *frame state*, so
+    /// that is what the budget counts: `size_of::<Frame>()` plus the frame's own slots.
+    ///
+    /// The numbers come out close for the same reason a C frame and a heap frame of this
+    /// shape cost about the same (both are a few hundred bytes, dominated by the value
+    /// slots): `qjs --stack-size 1M` bottoms out at depth 1985 on `function f(){ d++; f() }`
+    /// and this engine lands in the same neighbourhood — measured, not fudged, by
+    /// `crates/quickjs-cli/tests/limits.rs`.
+    pub stack_limit: usize,
+    /// The most frames that may be live at once, whatever the byte budget says.
+    ///
+    /// A second bound for a reason the reference does not have: our frames cost less than
+    /// its C frames, so a large `--stack-size` would otherwise buy an unbounded number of
+    /// them and a `Vec<Frame>` in the hundreds of megabytes. This cap is what keeps
+    /// `--stack-size 1G` from being a memory bomb.
     pub max_frames: usize,
     /// The microtask queue, but see `Interp::jobs` — shared with the module machinery.
     ///
@@ -974,7 +1033,11 @@ impl<'a> Interp<'a> {
             current_native: None,
             output: String::new(),
             output_sink: None,
-            max_frames: 4096,
+            oom_reported_at: 0,
+            // `JS_DEFAULT_STACK_SIZE`, which is what `qjs` uses when `--stack-size` is
+            // absent.
+            stack_limit: DEFAULT_STACK_SIZE,
+            max_frames: MAX_FRAMES,
             jobs: std::collections::VecDeque::new(),
             tasks: Vec::new(),
             trace_barriers: Vec::new(),
@@ -1882,7 +1945,7 @@ impl<'a> Interp<'a> {
                 let Some(results) = &results else {
                     return Ok(());
                 };
-                results.array_set(index, value);
+                results.array_set(self.heap, index, value);
             }
             1 => {
                 // `allSettled`: never rejects; each slot records what happened.
@@ -1897,7 +1960,7 @@ impl<'a> Interp<'a> {
                     record.define_data("status", self.string("rejected"));
                     record.define_data("reason", value);
                 }
-                results.array_set(index, Value::Object(record));
+                results.array_set(self.heap, index, Value::Object(record));
             }
             // `any`: the first fulfilment wins; a full sweep of rejections does not settle
             // here — it is handled by the count below.
@@ -2228,12 +2291,10 @@ impl<'a> Interp<'a> {
             // makes `a.length = 2` fail rather than quietly drop it.
             let current = object.array_length().unwrap_or(0);
             let requested = requested as usize;
-            if requested < current
-                && (requested..current).any(|index| object.element_is_undeletable(index as u32))
-            {
+            if requested < current && object.first_undeletable_at_or_above(requested).is_some() {
                 return Ok(false);
             }
-            object.array_set_length(requested);
+            object.array_set_length(self.heap, requested);
             return Ok(true);
         }
         let plain = property.writable
@@ -2249,17 +2310,29 @@ impl<'a> Interp<'a> {
             if (index as usize) >= object.array_length().unwrap_or(0) && !object.length_writable() {
                 return Ok(false);
             }
-            if plain && let Some(value) = property.value {
+            if plain && property.value.is_some() {
                 // An ordinary element: the vector is where a read looks first, so it has
-                // to be the vector that changes.
+                // to be the vector that changes — unless the index is too far out to be
+                // worth a dense slot. `a[2**32 - 2] = 1` is legal and costs the reference
+                // one property, because past its own limit it stores the index as an
+                // ordinary key. Falling through to `define_key` below is the same choice,
+                // and the alternative was worse: the store used to be *dropped* and the
+                // length left at 0, which is a silent wrong answer.
+                let value = property.value.clone().unwrap_or(Value::Undefined);
                 object.delete_key(key);
-                object.array_set(index as usize, value);
+                if object.array_set(self.heap, index as usize, value) {
+                    return Ok(true);
+                }
+                object.define_key(key, property);
+                // A sparse store past the dense limit still extends `length`, which is
+                // what `a[a.length] = v` relies on.
+                object.array_set_length(self.heap, index as usize + 1);
                 return Ok(true);
             }
             object.define_key(key, property);
             // The slot stays, so `length` does not shrink; a hole is not an element, so
             // the table entry is now what a read finds.
-            object.array_set(index as usize, Value::Hole);
+            object.array_set(self.heap, index as usize, Value::Hole);
             return Ok(true);
         }
         object.define_key(key, property);
@@ -2288,7 +2361,7 @@ impl<'a> Interp<'a> {
             elements.len(),
         );
         for (index, element) in elements.into_iter().enumerate() {
-            array.array_set(index, element);
+            array.array_set(self.heap, index, element);
         }
         array
     }
@@ -3050,9 +3123,17 @@ impl<'a> Interp<'a> {
         mut args: Vec<Value>,
         callee: Value,
     ) -> JsResult<()> {
-        if self.frames.len() >= self.max_frames {
+        // Two bounds, and the byte budget is the one that decides in practice. The
+        // reference's message is `stack overflow` on an `InternalError`, not V8's
+        // `Maximum call stack size exceeded` on a *string* — the difference is visible:
+        // a script may `catch (e) { e.name }` and only the former answers `InternalError`.
+        let frame_cost = Self::frame_cost(&code);
+        let stack_base = self.stack_used();
+        if self.frames.len() >= self.max_frames
+            || stack_base.saturating_add(frame_cost) > self.stack_limit
+        {
             return Err(Signal::Throw(
-                self.string("Maximum call stack size exceeded"),
+                self.make_error("InternalError", "stack overflow"),
             ));
         }
         let arg_count = code.code.args.len();
@@ -3109,9 +3190,95 @@ impl<'a> Interp<'a> {
             at: 0,
             callee,
             new_target: self.pending_new_target.take().unwrap_or(Value::Undefined),
+            cost: frame_cost,
+            stack_base,
             tail: false,
         });
         Ok(())
+    }
+
+    /// A memory checkpoint: does the heap still fit under its limit?
+    ///
+    /// Called once per instruction (see [`Interp::step`]). The cost when no limit is set is
+    /// a `Cell` read and a predictable branch, and the point of asking that often is that
+    /// `var a = []; for (;;) a.push({})` allocates one object per iteration — a checkpoint
+    /// only at calls would let it run until the machine died, which is the exact failure
+    /// `--memory-limit` exists to prevent.
+    ///
+    /// The failure is a thrown `InternalError`, not a `Signal::OutOfMemory`, because the
+    /// reference's `js_throw_out_of_memory` produces a catchable exception — and because a
+    /// script that catches it, drops the reference and carries on is legitimate: measured
+    /// on `qjs --memory-limit 1M`, the engine recovers.
+    fn check_memory(&mut self) -> JsResult<()> {
+        // One `Cell` read and a predictable branch when no limit is set, and an integer
+        // compare when one is. Containers report their own growth as it happens
+        // (`Heap::adjust_payload`), so this total is up to date without walking the heap —
+        // walking it here was the first version and it was O(live) per 256 instructions,
+        // which turned a 100k-element push loop into a five-minute one.
+        let Some(limit) = self.heap.memory_limit() else {
+            return Ok(());
+        };
+        let used = self.heap.used_bytes();
+        if used <= limit {
+            // Back under the limit — a collection or a dropped reference did it. The next
+            // time it goes over is a new failure, not a repeat of this one.
+            self.oom_reported_at = 0;
+            return Ok(());
+        }
+        // Only complain about *growth*. The reference fails in `js_malloc`, so a `catch`
+        // block runs normally after `out of memory` — it allocates nothing, so nothing
+        // fails. A check that re-fired on every instruction made the handler itself throw,
+        // which is a dead end: the error became unobservable from script.
+        //
+        // Comparing against the total at the last report gives the same behaviour: the
+        // handler runs while the total is unchanged, and the very next allocation over the
+        // limit fails.
+        if self.oom_reported_at != 0 && used <= self.oom_reported_at.saturating_add(OOM_HYSTERESIS)
+        {
+            return Ok(());
+        }
+        self.oom_reported_at = used;
+        Err(Signal::Throw(
+            self.make_error("InternalError", "out of memory"),
+        ))
+    }
+
+    /// Fail before allocating `payload` bytes, if they would not fit.
+    ///
+    /// For the allocations whose size comes from script data — `new Array(n)`,
+    /// `'x'.repeat(n)`, `new Uint8Array(n)` — a checkpoint is too late: the request itself
+    /// is what takes the machine down. The reference has the same shape, with `js_malloc`
+    /// answering NULL for the one big request.
+    pub fn reserve(&mut self, payload: usize) -> JsResult<()> {
+        if self.heap.fits(payload) {
+            return Ok(());
+        }
+        Err(Signal::Throw(
+            self.make_error("InternalError", "out of memory"),
+        ))
+    }
+
+    /// Bytes of frame state the live call chain accounts for.
+    pub fn stack_used(&self) -> usize {
+        match self.frames.last() {
+            Some(frame) => frame.stack_base + frame.cost,
+            None => 0,
+        }
+    }
+
+    /// What one frame of `code` costs: the frame itself plus the slots it allocates.
+    ///
+    /// The slot formula is the reference's `alloca_size` (`sizeof(JSValue) * (arg_count +
+    /// var_count + stack_size) + sizeof(JSVarRef*) * var_ref_count`), plus
+    /// `size_of::<Frame>()`, which is the part the reference pays as a C stack frame
+    /// instead. That is the whole difference between the two models: it rations C stack, we
+    /// ration frame state, and both quantities are dominated by the value slots — which is
+    /// why the two depths come out comparable rather than merely proportional.
+    fn frame_cost(code: &CompiledCode) -> usize {
+        let slots = code.code.args.len() + code.code.vars.len() + code.code.stack_size as usize;
+        std::mem::size_of::<Frame>()
+            + std::mem::size_of::<Value>() * slots
+            + std::mem::size_of::<usize>() * code.code.var_ref_count as usize
     }
 
     /// The cell a direct `eval` created for the closure entry at `slot`, if any.
@@ -4137,7 +4304,16 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Ignore => Ok(()),
                     };
                 }
-                object.array_set(index as usize, value);
+                if object.array_set(self.heap, index as usize, value.clone()) {
+                    return Ok(());
+                }
+                // Past the dense limit the slot is too far out to be worth one `Value`
+                // per hole — `a[2**32 - 2] = 1` is legal and the reference answers it in
+                // constant time by keeping the index as an ordinary property. The store
+                // used to be *dropped* here, leaving `length` at 0: a silent wrong answer
+                // to a legal program.
+                object.define_key(key, Property::with_attributes(value, true, true));
+                object.array_set_length(self.heap, index as usize + 1);
                 return Ok(());
             }
         }
@@ -4154,15 +4330,13 @@ impl<'a> Interp<'a> {
                 // `a.length = n` with `n` below a non-configurable element cannot
                 // drop that element, so the whole assignment fails. The spec makes
                 // this a `TypeError` rather than a silent no-op, in any mode.
-                if let Some(blocked) = (length..object.array_length().unwrap_or(0))
-                    .find(|index| object.element_is_undeletable(*index as u32))
-                {
+                if let Some(blocked) = object.first_undeletable_at_or_above(length) {
                     // Sloppy mode stops the truncation at the blocking element
                     // instead of failing; strict mode raises.
                     // Both modes stop at the blocking element; they differ in
                     // whether that is reported. The reference truncates *then*
                     // throws, so the array is left in the shortened state.
-                    object.array_truncate(blocked + 1);
+                    object.array_truncate(self.heap, blocked + 1);
                     return match on_failure {
                         DeleteFailure::Throw => {
                             Err(self.type_error(format!("cannot delete property '{blocked}'")))
@@ -4170,7 +4344,7 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Ignore => Ok(()),
                     };
                 }
-                object.array_set_length(length);
+                object.array_set_length(self.heap, length);
                 return Ok(());
             }
         }
@@ -4243,7 +4417,7 @@ impl<'a> Interp<'a> {
             if object.element_is_undeletable(index) {
                 return Ok(false);
             }
-            object.array_set(index as usize, Value::Hole);
+            object.array_set(self.heap, index as usize, Value::Hole);
             return Ok(true);
         }
         Ok(object.delete_key(key))
@@ -5852,10 +6026,10 @@ impl<'a> Interp<'a> {
                 .array_get(length - 1)
                 .filter(|v| !matches!(v, Value::Hole))
             else {
-                remaining.array_truncate(length - 1);
+                remaining.array_truncate(self.heap, length - 1);
                 continue;
             };
-            remaining.array_truncate(length - 1);
+            remaining.array_truncate(self.heap, length - 1);
             let value = pair.array_get(0).unwrap_or(Value::Undefined);
             let Some(Value::Object(method)) = pair.array_get(1) else {
                 continue;
@@ -6596,6 +6770,7 @@ impl<'a> Interp<'a> {
         let (op, a, b, next) = decoded;
         self.frame_mut().at = pc;
         self.frame_mut().pc = next;
+        self.check_memory()?;
         self.execute_instruction(op, a, b, next)
     }
 
@@ -7502,8 +7677,9 @@ impl<'a> Interp<'a> {
                     // on an ordinary object is an ordinary property, which is what
                     // makes `{1: 'a'}` iterate as a key rather than disappear.
                     let stored = target.is_array()
-                        && array_index(&key)
-                            .is_some_and(|index| target.array_set(index as usize, value.clone()));
+                        && array_index(&key).is_some_and(|index| {
+                            target.array_set(self.heap, index as usize, value.clone())
+                        });
                     if !stored {
                         target.define_data(&key, value);
                     }
@@ -9714,7 +9890,7 @@ impl<'a> Interp<'a> {
             if done {
                 break;
             }
-            target.array_set(start + added, value);
+            target.array_set(self.heap, start + added, value);
             added += 1;
         }
         Ok((start + added) as i32)

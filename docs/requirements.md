@@ -273,7 +273,7 @@ crates/
 | M9 ✅ | `std`/`os`/事件循环 + CLI + REPL | 已完成：`test_std.js`、CLI 选项矩阵、`qjs -i` 跑参考的 `repl.js`。Worker 随 `Atomics` 一起不做 |
 | **M10** ✅ | **语言收尾：私有类元素 `#x` + test262 尺子 + 早期错误收口** | M10a/M10b 已完成：`language` 可运行通过率 63.8% → **91.0%**（+6468/-1）。M10c 早期错误按 [`m10-plan.md`](m10-plan.md) §5 **不设完成日期**，按"类"分批长期推进 |
 | **M11** ✅ | 字节码 AOT（qjsc 等价） | 脚本与模块都出可执行文件，与 `qjs script.js`/`qjs -m` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）；`-m` 打包整张 import 图，`-D` 追加按名字要用的模块，数据模块也打包。**BJSON 移到 M15**：实测参考的 bjson 是 `tests/bjson.c` 用 C API 编出的模块，`std` 里没有它 |
-| M12 | 性能优化（内联缓存、NaN boxing、字符串 rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size` 真正生效） | ⬜ **下一项**；microbench ≥ 0.5× C 版；NFR-3/NFR-5 |
+| M12 | 性能优化（内联缓存、NaN boxing、字符串 rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size` 真正生效） | 🟡 **资源限制已完成（M12a）**：`--stack-size` 按帧状态计量、`--memory-limit` 把容器载荷算进去，两者超限都是可 catch 的 `InternalError`（NFR-3/NFR-5）。性能（M12b）待做：先建 microbench，当前 `fib(27)` 约 23× C 版，目标 ≥ 0.5× |
 | M15 | C ABI 兼容层（`quickjs-capi`，233 个符号） | 上游 `examples/*.c`、`tests/bjson.c` 链接后运行一致。**编号跳过 M13/M14**：那两位是已取消的 Temporal/Intl，不复用 |
 | ~~M13~~ | ~~Temporal（tzdata + ISO 日历，9 个类型）~~ | ❌ 不做：4624 条用例，与"能嵌入使用"无关 |
 | ~~M14~~ | ~~Intl / ECMA-402（CLDR 子集）~~ | ❌ 不做：需要 CLDR 数据，与零依赖前提冲突 |

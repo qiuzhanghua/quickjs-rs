@@ -180,7 +180,7 @@ fn make_collection(
             interp.new_object(proto.or(Some(interp.realm.object_proto.clone())))
         }
     };
-    object.set_collection(Vec::new(), is_set_form);
+    object.set_collection(interp.heap, Vec::new(), is_set_form);
     let source = arg(args, 0);
     if !matches!(source, Value::Undefined | Value::Null) {
         for entry in interp.array_like_to_args(&source)? {
@@ -195,7 +195,7 @@ fn make_collection(
                     if let Some(last) = entries.last_mut() {
                         last.1 = arg(&pair, 1);
                     }
-                    object.set_collection(entries, false);
+                    object.set_collection(interp.heap, entries, false);
                 }
             }
         }
@@ -219,7 +219,7 @@ fn set_entry(interp: &Interp<'_>, object: &Gc<JsObject>, key: Value) -> JsResult
         None => entries.push((key.clone(), Value::Undefined)),
     }
     let _ = (interp, is_set);
-    object.set_collection(entries, is_set);
+    object.set_collection(interp.heap, entries, is_set);
     Ok(())
 }
 
@@ -259,7 +259,7 @@ fn set(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
         Some((_, slot)) => *slot = value,
         None => entries.push((key, value)),
     }
-    object.set_collection(entries, false);
+    object.set_collection(interp.heap, entries, false);
     Ok(this)
 }
 
@@ -273,7 +273,7 @@ fn add(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
     {
         entries.push((value, Value::Undefined));
     }
-    object.set_collection(entries, true);
+    object.set_collection(interp.heap, entries, true);
     Ok(this)
 }
 
@@ -361,7 +361,7 @@ fn set_of(interp: &mut Interp<'_>, keys: Vec<Value>) -> JsResult<Value> {
             entries.push((key, Value::Undefined));
         }
     }
-    object.set_collection(entries, true);
+    object.set_collection(interp.heap, entries, true);
     Ok(Value::Object(object))
 }
 
@@ -529,14 +529,14 @@ fn delete(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     entries.retain(|(existing, _)| !existing.same_value_zero(&key));
     let removed = entries.len() != before;
     let is_set = object.collection_is_set().unwrap_or(false);
-    object.set_collection(entries, is_set);
+    object.set_collection(interp.heap, entries, is_set);
     Ok(Value::Bool(removed))
 }
 
 fn clear(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (object, _) = entries_of(interp, &this)?;
     let is_set = object.collection_is_set().unwrap_or(false);
-    object.set_collection(Vec::new(), is_set);
+    object.set_collection(interp.heap, Vec::new(), is_set);
     Ok(Value::Undefined)
 }
 

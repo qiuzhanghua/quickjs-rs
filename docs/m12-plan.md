@@ -1,0 +1,155 @@
+# M12 拆解：资源限制，以及性能为什么排在它后面
+
+状态：**M12a（资源限制）已完成；M12b（性能）未开工**。
+验收基准：参考实现 `oracle/quickjs-master/qjs`（`VERSION = 2026-06-04`）+ 整进程对拍。
+
+---
+
+## 0. 结论先说
+
+M12 在需求文档里是一行：「性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制
+（`--memory-limit`/`--stack-size` 真正生效）」。这两半不该一起做，理由和 M10 里"AOT 顺延"是
+同一条：**先有尺子，再谈快慢**。
+
+| 半 | 内容 | 状态 |
+|---|---|---|
+| **M12a** | `--memory-limit` / `--stack-size` 真正生效；顺带修掉两个静默错误 | ✅ |
+| M12b | microbench 套件 + 性能优化，验收 0.5× C 版 | ⬜ |
+
+**M12a 先做的直接理由**：这两个选项从 M2 起就在 `--help` 里，解析、写进帮助、然后在执行前报
+`not implemented yet`。那是当时诚实的做法（"接受即忽略"比这个更糟），但一个用户传
+`--memory-limit 64M` 时相信的是"无界脚本会被停住" —— 而这个相信正是危险所在：CHANGELOG 里记着
+一次跑飞的 test262 把整个会话拖垮。
+
+---
+
+## 1. `--stack-size`：两种模型，一个语义
+
+参考的做法是**量 C 栈**：每次 JS 调用 `alloca` 出自己的槽位，`js_check_stack_overflow` 把栈指针
+与 `rt->stack_limit = stack_top - stack_size` 相比。它的"帧成本"是
+`sizeof(JSValue) * (arg_count + var_count + stack_size) + sizeof(JSVarRef*) * var_ref_count`
+加上真实的 C 栈帧（几百字节）。
+
+**我们不递归。** 一次 JS 调用推一个 `Frame` 到 `Interp::frames`，主循环继续（见
+`interp.rs` 模块注释）。所以没有 C 栈可耗尽，量 C 栈这件事在这里没有对象。深递归真正吃的是
+**帧状态**，那就量帧状态：
+
+```
+frame_cost = size_of::<Frame>()
+           + size_of::<Value>() * (args + vars + stack_size)
+           + size_of::<usize>() * var_ref_count
+```
+
+前三项与参考的 `alloca_size` 同形，多出来的 `size_of::<Frame>()` 正是参考在 C 栈上付的那部分。
+于是两者的帧成本落在同一个量级（我们 ~264 字节/帧，参考 ~528），实测深度也就可比而不是只成
+比例：
+
+| `--stack-size` | 参考深度 | 我们深度 |
+|---|---|---|
+| 100k | 193 | 386 |
+| 1M（默认） | 1985 | 3970 |
+| 4M | 7942 | 15886 |
+
+约 2 倍。**没有去凑这个数字**：参考的一半成本是它的 C 栈帧，非递归实现在原理上不该付。要凑
+只能乘一个凭空的系数，那会让"限制"变成"模仿"。方向的正确性是测试断言的东西
+（`crates/quickjs-cli/tests/limits.rs` 的 `the_depth_follows_the_stack_size`），绝对深度不是。
+
+**计数方式**：`Frame` 自带 `cost` 与 `stack_base`，总量 = 栈顶帧的 `stack_base + cost`。这样
+**弹出不需要任何记账**——`pop`、`truncate`、异常展开三条路径都不会漏减。先前的写法是维护一个
+累加字段，而 `interp.rs` 里有八处丢帧，漏一处就会让预算随程序运行一路缩小。
+
+**错误形状**：`InternalError: stack overflow`，可 `catch`，未捕获则 stderr + 退出码 1。之前抛的
+是 V8 的字符串 `"Maximum call stack size exceeded"` —— 一个**字符串**，所以
+`catch (e) { e.name }` 得到 `undefined`，`e instanceof InternalError` 为假。那是 M12a 顺带修掉的
+第一个静默错误。
+
+---
+
+## 2. `--memory-limit`：把"容器里的东西"也算进去
+
+参考的实现是 `js_malloc` 在超过 `malloc_limit` 时返回 NULL（先触发一次 GC 再试），
+`InternalError: out of memory` 因此是**可 catch** 的。
+
+我们的堆早就有 `allocated` 计数，但它只数 **GcBox 本身**。一个
+`var a = []; for (;;) a.push(1.5)` 只分配一个对象，然后几 GB 的元素槽——这个计数器一动不动，
+限制等于不存在。所以真正的工作是**把容器载荷算进去**。
+
+| 机制 | 覆盖什么 |
+|---|---|
+| `Trace::external_bytes()` | 一个值在**自己的 box 之外**占的字节：字符串的编码与 `u16` 缓存、数组元素、`Map`/`Set` 条目、`ArrayBuffer` 的字节 |
+| 注册时加上、释放时减去 | box 出生就算、死亡就退（`Heap::release_payload` 在 `drop_fn` **之前**调用——值一没就量不出来了） |
+| `Heap::adjust_payload(delta)` | 原地增长/收缩（`array_set`/`array_set_length`/`array_truncate`/`set_collection`…）按**容量**增量上报 |
+| `Heap::fits(payload)` | 按请求大小预检（`new Array(n)`、`repeat(n)`）——一句话就要几 GB 的那类 |
+| `Interp::check_memory()` | 每条指令一个检查点 |
+
+载荷按容量（不是长度）上报，因为容量才是真正占着的；上报与减去必须是**同一个量**，否则释放时
+会多减。
+
+### 三个坑，每个都是"测试是绿的但功能不存在"
+
+1. **`impl<T: Trace> Trace for &T` 会遮蔽真实现。** `payload_impl` 里写 `value.external_bytes()`
+   时 `value: &T`，方法解析命中的是那个 blanket impl，返回默认的 0。2 MB 的字符串报 0 字节，
+   限制形同虚设，而**没有任何断言会红**。修法：所有 blanket impl（`&T`/`Box<T>`/`Gc<T>`）都
+   转发 `external_bytes`。
+2. **`Option<&Option<T>>` 的 `.as_ref()` 绑到 `&Option<T>`。** 同一类错，更隐蔽：`Option<T>`
+   也可 trace，于是又命中默认实现。修法是 `&*value.get()` 再 `Some(v)` 匹配。
+3. **按指令检查会让 `catch` 自己也抛。** 处理块里 `print(e.message)` 要分配，堆仍在限额之上，
+   于是下一条指令又抛——错误从脚本看**根本无法观察**，比没有限制更糟（它看起来在工作）。参考
+   天然没有这个问题：它败在 `js_malloc` 里，而打印恰好不分配。修法：只在**堆又长高**时才再报
+   （`oom_reported_at` + 64 KiB 迟滞），于是 `catch` 能跑，继续无界分配也仍会在 64 KiB 内被停住。
+
+### 另一个方向的不一致：`props` 不计
+
+属性表**不**报载荷。因为每个被 `external_bytes` 报出的字节都会在释放时被减掉，而属性表的增长
+（`define_key` 等几十处）没有上报，减的时候就会把计数减成负数——这正是
+`attempt to subtract with overflow` 在 **drop 过程中** abort 进程的原因。属性表的增长被"不同
+键的个数"限住，而每个键至少是一个被计入的字符串 box，所以不计它只差一个常数因子。
+`deregister` 同时改成 `saturating_sub`：这个位置的 panic 发生在释放其他 box 的时候，是最坏的
+位置；`payload_accounting_returns_to_zero` 是守住漂移的那条不变量测试。
+
+---
+
+## 3. 顺带修掉的两个静默错误（都在内存这条路上）
+
+| 症状 | 之前 | 现在 |
+|---|---|---|
+| `a[2**32 - 2] = 1` | `length` 停在 0，值消失了——**合法程序得到错的答案，不报错** | `length` 4294967295，与参考一致（超出稠密上限的索引作为普通属性存） |
+| `for (;;) a.push(x)` 填满 64M 槽 | `TypeError: '67108864' is read-only` ——把**内存**问题说成**权限**问题 | 同上，落进属性表；稀疏语义正确 |
+
+第二个尤其糟：它是在测试内存限制时撞上的，错误信息把排查方向指错了整条街。
+
+修稀疏存储时又露出第三个：`x.length = 2` 会从 2 扫到 4294967295 去找"不可删除的元素"——
+因为以前稀疏存储让 `length` 停在 0，这段区间一直是空的，扫描从来没跑过。现在只看真正可能不可
+删除的两类（`Object.freeze` 过的对象、有描述符记录的索引），`S15.4.5.2_A3_T4` 从 hang 变回
+pass。**一个静默的错答案被修好之后，它一直压住的性能炸弹就露出来了。**
+
+---
+
+## 4. M12b 为什么单列
+
+`--memory-limit` 生效之后顺手量了一下 `fib(27)`：
+
+| | 时间 |
+|---|---|
+| 参考（C，-O2） | 0.01s |
+| 我们（release） | 0.23s |
+
+**约 23× 慢**，而需求写的验收是 ≥ 0.5× C 版。这是一整块工作（属性访问的内联缓存、opcode 分派、
+字符串 rope、peephole），而且它**必须先有尺子**：现在仓库里没有任何 microbench，"变快了"这句话
+不可检验。所以 M12b 的第一步是建 benchmark 套件（≥ 10 个真实形状的用例，机器可读输出），第二步
+才谈优化——否则"优化了多少"会变成凭感觉。
+
+`check_memory` 的代价已经量过：有/无 `--memory-limit` 的 `fib(27)` 都是 0.23s，没有可测差异。
+
+---
+
+## 5. 验收清单
+
+- [x] `--stack-size` 生效：帧状态预算、`InternalError: stack overflow`、可 catch、未捕获退 1
+- [x] `--memory-limit` 生效：对象 / 数组元素 / 字符串字节三条路径都停得住，且可 catch / 可恢复
+- [x] 两个选项从 `pending()` 里移除（`qjs: not implemented yet` 的最后一个使用者随之删除）
+- [x] `crates/quickjs-cli/tests/limits.rs`：10 组整进程对拍，其中 8 组同时跑参考实现
+- [x] `crates/quickjs-gc/tests/cycles.rs`：载荷记账归零的不变量
+- [x] `crates/quickjs-pure/tests/run.rs`：溢出可 catch、默认预算有限、深度随设置变化
+- [x] 两个静默错误（稀疏存储、64M 上限的假 `TypeError`）
+- [ ] M12b：benchmark 套件 + 性能优化

@@ -440,6 +440,22 @@ impl JsString {
 
 impl Trace for JsString {
     fn trace(&self, _tracer: &mut Tracer) {}
+
+    /// The encoded bytes, plus the `u16` cache once it has been built.
+    ///
+    /// The cache counts because it is not free: `s.charCodeAt(i)` over a long string builds
+    /// one `Rc<Vec<u16>>` of twice the byte length, and a script can make thousands of such
+    /// strings. Reporting only the bytes would let a `--memory-limit` run reach twice the
+    /// limit it asked for.
+    fn external_bytes(&self) -> usize {
+        let units = self
+            .units
+            .try_borrow()
+            .ok()
+            .and_then(|units| units.as_ref().map(|units| units.len() * 2))
+            .unwrap_or(0);
+        self.text.as_bytes().len() + units
+    }
 }
 
 impl fmt::Debug for JsString {
