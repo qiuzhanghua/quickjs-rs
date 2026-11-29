@@ -713,6 +713,38 @@ impl<T: Trace + 'static> Gc<T> {
         self.ptr == other.ptr
     }
 
+    /// A mutable borrow of the value, when this handle is its *only* owner.
+    ///
+    /// This is what lets a string grow in place: `s += "abc"` in a loop is a copy of the
+    /// whole string per iteration without it, and an amortised append with it. The
+    /// reference does the same thing under the same condition (`JS_ConcatStringInPlace`
+    /// checks `ref_count == 1`), so the two engines make the same trade.
+    ///
+    /// `None` whenever anyone else could be looking:
+    ///
+    /// * `strong > 1` — another [`Gc`] handle, or an edge from a live object.
+    /// * `weak > 0` — a [`WeakGc`] can call [`WeakGc::upgrade`] through a *shared*
+    ///   borrow, so a strong count of one is not enough to rule out a handle appearing
+    ///   while the returned borrow is alive. This is the condition `Rc::get_mut` gets for
+    ///   free and a split strong/weak count does not.
+    ///
+    /// The caller must also not run the collector — or allocate, which can trigger one —
+    /// while the borrow is alive: marking calls [`Trace::trace`] through a shared borrow.
+    /// Every use in the engine is a `Vec` append that allocates no box, which is why the
+    /// rule is stated rather than enforced.
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        // SAFETY: the handle keeps the box alive; `strong == 1` says no other strong
+        // handle exists, and `weak == 0` says neither does one that could be upgraded
+        // while the borrow is alive.
+        let boxed = unsafe { self.ptr.as_ref() };
+        if boxed.header.strong.get() != 1 || boxed.header.weak.get() != 0 {
+            return None;
+        }
+        // SAFETY: the counts above rule out every other access path, so this is the sole
+        // live reference to the value. `UnsafeCell::get` is the documented door.
+        unsafe { (*boxed.value.get()).as_mut() }
+    }
+
     /// Whether this handle points at the box `other` refers to, expired or not.
     ///
     /// A `WeakMap` stores weak handles but compares against live keys, so the comparison

@@ -149,6 +149,26 @@ NFR-2 现在是四条，每条都能被机器判定：
 
 按第 3 节的表排序，从收益最大、风险最低的开始：
 
-1. `string:concat` 的分配次数（3 次 GC 分配 → 1 次）：这是唯一 0.06 的用例，也是最容易验证的
+1. ~~`string:concat` 的分配次数~~ —— **已完成，0.05× → 0.52×**。见下
 2. 元素路径去 `RefCell`（`array:indexed`、`array:push`）
 3. 形状/隐藏类（`call:recursion`、`property:*`、`object:allocate`）：最大的一次重构，最后做
+
+### 完成记录：`string:concat`，以及它与 NFR-6 的关系
+
+诊断原来是错的。它不是"绳子造得不好"，而是**每次 `+=` 都复制整条字符串**：参考实现的
+`OP_add_loc` 把变量自己的字符串交给 `JS_ConcatStringInPlace`，那里 `ref_count == 1` 成立，
+于是在原缓冲区上追加三个字节。我们这边 `get_loc` 先 clone 出一个句柄，`add` 时刻变量已经不是
+唯一所有者。
+
+修法**不需要动 NFR-6**：新增三条融合记录（`AddAtomLoc`/`AddLocLoc`/`AddArgLoc`），把槽位的值
+先**取出来**再追加，追加完放回——句柄因此是唯一的。字节表示加一个
+`Bytes::{Shared, Owned}`，`Owned` 背后是 `Rc<Vec<u8>>`，`Rc::get_mut` 成功后 `Vec` 倍增，
+追加摊还 O(1)。
+
+**但确实新增了一处 `unsafe`**：就地追加需要判断"这个 `Gc` 盒子只有我一个所有者"，那是
+`Gc` 的不变量，所以加在 `quickjs-gc`（本来就在白名单里）的 `Gc::get_mut` 上。条件必须是
+`strong == 1 && weak == 0`——`WeakGc::upgrade` 只借 `&self`，单看 strong 计数排除不了
+"借用期间冒出第二个句柄"。
+
+这件事和第 2 节的两次失败放在一起读，结论是一致的：**`unsafe` 该待在能局部证明不变量的模块
+里**（这里是引用计数），而不是撒在解释器的热路径上（那里我两次都答错了）。

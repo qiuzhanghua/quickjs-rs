@@ -3536,6 +3536,77 @@ impl<'a> Interp<'a> {
 
     // -- slot access --------------------------------------------------------
 
+    /// Move a local's value out, leaving `undefined` in the slot.
+    ///
+    /// `None` for a captured slot: its value lives in a cell shared with every closure
+    /// that closed over it, so it can never be exclusively ours and must not be taken.
+    ///
+    /// Taking the value is what makes it uniquely owned. `get_loc` clones, which is right
+    /// for every read and fatal for this one — a clone is exactly the second handle that
+    /// rules out growing the string in place.
+    fn take_loc(&mut self, slot: usize) -> Option<Value> {
+        let frame = self.frames.last_mut()?;
+        if frame.code.loc_cell.get(slot).copied().unwrap_or(-1) != -1 {
+            return None;
+        }
+        frame
+            .locals
+            .get_mut(slot)
+            .map(|value| std::mem::replace(value, Value::Undefined))
+    }
+
+    /// `x += y` for the fused forms: append in place when `x` is the sole owner of its
+    /// bytes, otherwise do the ordinary `get_loc`/`add`/`put_loc` sequence.
+    ///
+    /// The fallback is reached with the slot **exactly as the unfused bytecode would leave
+    /// it** — the value is put back before the general path runs — so a `valueOf` that
+    /// throws, or a `ToString` that rejects a symbol, sees the same state and the same
+    /// error as it would have without the fusion. This is why the in-place attempt is a
+    /// `take` and not a `get`: an optimisation that changes what an exception observes is
+    /// a wrong answer with a good excuse.
+    fn add_into_loc(&mut self, slot: usize, right: Value) -> JsResult<()> {
+        // The take is `matches!`-guarded on the *right* operand only, and the taken value
+        // is put back on every path that does not append. An earlier version wrote the two
+        // conditions as one `if let` chain — `if right is a string && let Some(Value::String
+        // (left)) = self.take_loc(slot)` — and a slot holding `5` when `x += "a"` ran fell
+        // through with its value already taken and dropped: the general path below then
+        // read the `undefined` left behind and answered `"undefineda"` instead of `"5a"`.
+        // A wrong answer, from an optimisation, with every test green.
+        if matches!(right, Value::String(_))
+            && let Some(taken) = self.take_loc(slot)
+        {
+            if let Value::String(mut left) = taken {
+                let appended = match left.get_mut() {
+                    Some(string) => string.append_in_place(
+                        // The pattern is the one `matches!` just checked.
+                        match &right {
+                            Value::String(text) => text,
+                            _ => unreachable!("guarded above"),
+                        },
+                    ),
+                    None => None,
+                };
+                self.put_loc(slot, Value::String(left));
+                if let Some(added) = appended {
+                    // The buffer grew where it stood, so the heap's running total has to
+                    // be told: `measure_used` would report the new length, and the two must
+                    // agree or the subtraction at free time leaves the counter wrong.
+                    self.heap.adjust_payload(added as isize);
+                    return Ok(());
+                }
+            } else {
+                self.put_loc(slot, taken);
+            }
+        }
+        let left = self.get_loc(slot);
+        self.push(left);
+        self.push(right);
+        self.binary_add()?;
+        let value = self.pop();
+        self.put_loc(slot, value);
+        Ok(())
+    }
+
     fn get_arg(&self, slot: usize) -> Value {
         let frame = self.frame();
         let cell = frame.code.arg_cell.get(slot).copied().unwrap_or(-1);
@@ -7074,6 +7145,24 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+            // `x += "literal"` and `x += y`: the two shapes that can append in place.
+            Fused::AddAtomLoc => {
+                let text = self.atom_text(insn.b as usize);
+                let right = self.string(text);
+                self.add_into_loc(slot, right)?;
+            }
+            Fused::AddLocLoc => {
+                let source = (insn.a & 0xFFFF) as usize;
+                let target = (insn.a >> 16) as usize;
+                let right = self.get_loc(source);
+                self.add_into_loc(target, right)?;
+            }
+            Fused::AddArgLoc => {
+                let source = (insn.a & 0xFFFF) as usize;
+                let target = (insn.a >> 16) as usize;
+                let right = self.get_arg(source);
+                self.add_into_loc(target, right)?;
+            }
             // `x++` with the old value dropped: `get_loc x; post_inc; put_loc x; drop`.
             Fused::PostIncLoc => match self.get_loc(slot) {
                 Value::Int(left) => {
@@ -7168,6 +7257,11 @@ impl<'a> Interp<'a> {
                     };
                     self.put_loc(slot, sum);
                 }
+                // `x += "literal"` / `x += y`: the operand is a string, so the append
+                // either allocates one or grows one. Both are the slow path's business;
+                // the fusion's job is only to make the *slot* the sole owner, which is what
+                // `execute_fused` needs and what `get_loc` alone destroys.
+                Fused::AddAtomLoc | Fused::AddLocLoc | Fused::AddArgLoc => return self.stop(pc),
                 // `x++` on an integer, old value dropped.
                 Fused::PostIncLoc => {
                     let slot = insn.a as usize;

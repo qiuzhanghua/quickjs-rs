@@ -891,3 +891,127 @@ fn recursion_with_arguments_is_not_corrupted_by_the_pool() {
         "222:2:22:2:2:2:"
     );
 }
+
+/// `x += "..."` in a loop grows one buffer, and the previous value must still be intact.
+///
+/// This is the shape the fused `AddAtomLoc`/`AddLocLoc`/`AddArgLoc` records exist for, and
+/// each of these is a way the in-place append can be entered with a value it must not
+/// touch: a second variable holding the same string, a non-string, an object, an argument.
+#[test]
+fn an_append_into_a_local_leaves_every_other_owner_intact() {
+    // The slot is the only owner, so it grows in place — and the result is the same string
+    // the copying implementation produced.
+    assert_eq!(
+        value(
+            r#"(function () {
+                var text = "";
+                for (var i = 0; i < 3; i++) text += "abc";
+                return text;
+            })()"#
+        ),
+        "abcabcabc"
+    );
+    // `b` shares `a`'s bytes. Growing `b` in place would change `a` too, so this must copy.
+    assert_eq!(
+        value(
+            r#"(function () {
+                var a = "shared";
+                var b = a;
+                for (var i = 0; i < 2; i++) b += "!";
+                return a + "|" + b;
+            })()"#
+        ),
+        "shared|shared!!"
+    );
+    // The slot does not hold a string, so there is nothing to grow. Losing the value here
+    // answered `"undefineda"` once.
+    assert_eq!(
+        value(
+            r#"(function () {
+            var x = 5;
+            for (var i = 0; i < 1; i++) x += "a";
+            return x;
+        })()"#
+        ),
+        "5a"
+    );
+    // Numbers take the ordinary path either way.
+    assert_eq!(
+        value(
+            r#"(function () {
+            var n = 1;
+            for (var i = 0; i < 4; i++) n += n;
+            return n;
+        })()"#
+        ),
+        "16"
+    );
+    // The right operand read from an argument, and from another local.
+    assert_eq!(
+        value(
+            r#"(function () {
+                function join(n, piece) {
+                    var out = "";
+                    for (var i = 0; i < n; i++) out += piece;
+                    return out;
+                }
+                return join(3, "ab");
+            })()"#
+        ),
+        "ababab"
+    );
+    assert_eq!(
+        value(
+            r#"(function () {
+                var piece = "xy";
+                var out = "";
+                for (var i = 0; i < 2; i++) out += piece;
+                return out;
+            })()"#
+        ),
+        "xyxy"
+    );
+}
+
+/// A string that has cached its code units must drop the cache when it grows.
+///
+/// `charCodeAt` builds a `Vec<u16>` once and answers from it afterwards, which is what makes
+/// a scan linear instead of quadratic. An in-place append that left the cache alone would
+/// keep answering with the characters that used to be there.
+#[test]
+fn an_in_place_append_invalidates_the_code_unit_cache() {
+    assert_eq!(
+        value(
+            r#"(function () {
+                var text = "ab";
+                var before = text.charCodeAt(0);
+                for (var i = 0; i < 2; i++) text += "cd";
+                return before + "," + text.charCodeAt(2) + "," + text.charCodeAt(5) + "," + text.length;
+            })()"#
+        ),
+        "97,99,100,6"
+    );
+}
+
+/// Adding at a surrogate boundary must not concatenate bytes, because the two halves fold
+/// into one astral code point.
+///
+/// `String.fromCharCode` is how a lone surrogate gets into a string — a literal cannot
+/// (the atom table holds a Rust `String`, which has no room for one).
+#[test]
+fn an_append_refuses_to_join_a_split_surrogate_pair() {
+    assert_eq!(
+        value(
+            r#"(function () {
+                var high = String.fromCharCode(0xD800);
+                var low = String.fromCharCode(0xDC00);
+                var joined = high + low;
+                var grown = high;
+                for (var i = 0; i < 1; i++) grown += low;
+                return (joined === grown) + "," + grown.length + "," +
+                    (joined.length === 2);
+            })()"#
+        ),
+        "true,2,true"
+    );
+}

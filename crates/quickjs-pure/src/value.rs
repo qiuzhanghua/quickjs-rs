@@ -14,6 +14,61 @@ use js_gc::{Gc, Trace, Tracer};
 
 use crate::object::JsObject;
 
+/// Where a [`Wtf8`]'s bytes live.
+///
+/// Two representations, because the two things a string does with its bytes want opposite
+/// layouts:
+///
+/// * An **atom** — a property name from the compiled code — is created on every property
+///   access and never grows. `Shared` copies it into one allocation and clones are a
+///   refcount bump.
+/// * A **result** — `a + b` — is built once from two slices and, for the `s += x` loop the
+///   language encourages, then grows in place. `Owned` keeps a `Vec`, so
+///   [`Wtf8::append_in_place`] reuses the buffer instead of copying the whole string per
+///   append.
+///
+/// Both are `Rc`, so `Clone` stays a refcount bump either way — that is the property the
+/// whole engine leans on (see the field comment below).
+#[derive(Clone)]
+enum Bytes {
+    /// Shared, immutable, exactly as long as its contents.
+    Shared(std::rc::Rc<[u8]>),
+    /// Owned through a `Vec`, which can grow in place while it is unshared.
+    Owned(std::rc::Rc<Vec<u8>>),
+}
+
+impl Bytes {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Bytes::Shared(bytes) => bytes,
+            Bytes::Owned(bytes) => bytes,
+        }
+    }
+
+    /// The bytes this string is holding on to, which is the buffer's *capacity* for an
+    /// owned one.
+    ///
+    /// `Vec` doubles, so a string built by 200,000 appends holds up to twice its length;
+    /// reporting only the length would let a `--memory-limit` run exceed the limit it asked
+    /// for by that factor. `Heap::adjust_payload` and this must agree exactly, because the
+    /// two are added and subtracted from the same counter.
+    fn allocated(&self) -> usize {
+        match self {
+            Bytes::Shared(bytes) => bytes.len(),
+            Bytes::Owned(bytes) => bytes.capacity(),
+        }
+    }
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// A JavaScript string's bytes, in **WTF-8**.
 ///
 /// A JS string is a sequence of UTF-16 *code units*, and that sequence may contain an
@@ -44,7 +99,7 @@ pub struct Wtf8 {
     ///
     /// Being `Rc` makes `Wtf8` `!Send`, which it effectively already was: it lives behind
     /// `Gc`, which uses a non-atomic refcount.
-    bytes: std::rc::Rc<[u8]>,
+    bytes: Bytes,
     /// Whether `bytes` is valid UTF-8, meaning the string has no unpaired surrogate.
     ///
     /// A `Wtf8` is immutable, so this stays correct for its whole life.
@@ -55,7 +110,7 @@ impl Wtf8 {
     /// Wrap a Rust string, which is valid UTF-8 by construction.
     pub fn new(text: impl Into<String>) -> Wtf8 {
         Wtf8 {
-            bytes: text.into().into_bytes().into(),
+            bytes: Bytes::Owned(std::rc::Rc::new(text.into().into_bytes())),
             valid: true,
         }
     }
@@ -67,7 +122,7 @@ impl Wtf8 {
     /// bytes is free — and this is on the path of every property access.
     pub fn from_rc_str(text: &str) -> Wtf8 {
         Wtf8 {
-            bytes: std::rc::Rc::from(text.as_bytes()),
+            bytes: Bytes::Shared(std::rc::Rc::from(text.as_bytes())),
             valid: true,
         }
     }
@@ -79,7 +134,7 @@ impl Wtf8 {
     /// validity it knows.
     pub fn from_parts(bytes: Vec<u8>, valid: bool) -> Wtf8 {
         Wtf8 {
-            bytes: bytes.into(),
+            bytes: Bytes::Owned(std::rc::Rc::new(bytes)),
             valid,
         }
     }
@@ -117,7 +172,7 @@ impl Wtf8 {
             }
         }
         Wtf8 {
-            bytes: bytes.into(),
+            bytes: Bytes::Owned(std::rc::Rc::new(bytes)),
             valid,
         }
     }
@@ -130,7 +185,7 @@ impl Wtf8 {
         if self.valid {
             // SAFETY: `valid` is only set by the encoder above, which produces valid UTF-8
             // exactly when no surrogate was written on its own, and the bytes never change.
-            Some(unsafe { std::str::from_utf8_unchecked(&self.bytes) })
+            Some(unsafe { std::str::from_utf8_unchecked(self.bytes.as_slice()) })
         } else {
             None
         }
@@ -142,13 +197,13 @@ impl Wtf8 {
     pub fn to_string_lossy(&self) -> std::borrow::Cow<'_, str> {
         match self.as_str() {
             Some(text) => std::borrow::Cow::Borrowed(text),
-            None => String::from_utf8_lossy(&self.bytes),
+            None => String::from_utf8_lossy(self.bytes.as_slice()),
         }
     }
 
     /// The WTF-8 bytes. Two `Wtf8`s are equal exactly when these are.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_slice()
     }
 
     /// The UTF-16 code units, which is what indexing and `charCodeAt` count.
@@ -217,16 +272,17 @@ impl Wtf8 {
     pub fn code_points(&self) -> Vec<Wtf8> {
         let mut out = Vec::new();
         let mut at = 0;
-        while at < self.bytes.len() {
+        while at < self.bytes.as_slice().len() {
             let (_, _, width) = self.sequence_at(at);
             let mut bytes = Vec::with_capacity(width);
-            bytes.extend_from_slice(&self.bytes[at..at + width]);
+            bytes.extend_from_slice(&self.bytes.as_slice()[at..at + width]);
             // A single sequence is always canonical on its own: a four-byte one is already
             // an astral code point and a three-byte one is a BMP code point or a lone
             // surrogate.
+            let valid = std::str::from_utf8(&bytes).is_ok();
             out.push(Wtf8 {
-                valid: std::str::from_utf8(&bytes).is_ok(),
-                bytes: bytes.into(),
+                valid,
+                bytes: Bytes::Owned(std::rc::Rc::new(bytes)),
             });
             at += width;
         }
@@ -240,20 +296,60 @@ impl Wtf8 {
     /// astral sequence, or the result would be a different string from the one the language
     /// says `+` produces.
     pub fn concat(&self, other: &Wtf8) -> Wtf8 {
-        let bridges =
-            ends_with_high_surrogate(&self.bytes) && starts_with_low_surrogate(&other.bytes);
+        let bridges = ends_with_high_surrogate(self.bytes.as_slice())
+            && starts_with_low_surrogate(other.bytes.as_slice());
         if !bridges {
-            let mut bytes = Vec::with_capacity(self.bytes.len() + other.bytes.len());
-            bytes.extend_from_slice(&self.bytes);
-            bytes.extend_from_slice(&other.bytes);
+            let mut bytes =
+                Vec::with_capacity(self.bytes.as_slice().len() + other.bytes.as_slice().len());
+            bytes.extend_from_slice(self.bytes.as_slice());
+            bytes.extend_from_slice(other.bytes.as_slice());
             return Wtf8 {
-                bytes: bytes.into(),
+                bytes: Bytes::Owned(std::rc::Rc::new(bytes)),
                 valid: self.valid && other.valid,
             };
         }
         let mut units = self.to_units();
         units.extend(other.to_units());
         Wtf8::from_units(&units)
+    }
+
+    /// Append `other` to this string **in place**, when the buffer is unshared.
+    ///
+    /// Returns the number of bytes added, or `None` when the append could not be done in
+    /// place. That is the whole point of [`Bytes::Owned`]: `s += t` in a loop is a copy of
+    /// the entire string per iteration unless the buffer can grow, which is why the
+    /// reference has `JS_ConcatStringInPlace` — and why `string:concat` was the slowest
+    /// case in the suite (0.06×) before this.
+    ///
+    /// Three conditions, each one a correctness requirement rather than a heuristic:
+    ///
+    /// * **The bytes must be owned and unshared.** `Rc::get_mut` answers that; a shared
+    ///   buffer belongs to another visible string and appending to it would change that
+    ///   string too.
+    /// * **The two must not meet at a surrogate boundary.** Byte concatenation is already
+    ///   canonical except where a high surrogate at the end meets a low surrogate at the
+    ///   start, and there the result would be a different string from the one `+` builds.
+    ///   Falling back is cheap and always correct.
+    /// * **`valid` must stay right**, which the caller-facing wrapper re-derives from the
+    ///   two inputs.
+    fn append_in_place(&mut self, other: &Wtf8) -> Option<usize> {
+        let Bytes::Owned(owned) = &mut self.bytes else {
+            return None;
+        };
+        if ends_with_high_surrogate(owned.as_slice())
+            && starts_with_low_surrogate(other.bytes.as_slice())
+        {
+            return None;
+        }
+        let buffer = std::rc::Rc::get_mut(owned)?;
+        // The capacity, not the length: that is what the string now holds, and what
+        // `Heap::adjust_payload` has to be told so the running total stays equal to what
+        // `external_bytes` reports. Returning the length would drift by the spare
+        // capacity `Vec` keeps.
+        let before = buffer.capacity();
+        buffer.extend_from_slice(other.bytes.as_slice());
+        self.valid = self.valid && other.valid;
+        Some(buffer.capacity() - before)
     }
 
     /// Append the code units to `out`.
@@ -286,7 +382,7 @@ impl Wtf8 {
     /// The code units the sequence starting at `at` stands for, how many of them there are,
     /// and its byte width.
     fn sequence_at(&self, at: usize) -> ([u16; 2], usize, usize) {
-        let byte = self.bytes[at];
+        let byte = self.bytes.as_slice()[at];
         let byte_at = |offset: usize| self.bytes.get(at + offset).copied().unwrap_or(0) as u32;
         if byte < 0x80 {
             ([byte as u16, 0], 1, 1)
@@ -389,7 +485,11 @@ fn starts_with_low_surrogate(bytes: &[u8]) -> bool {
 impl PartialEq for Wtf8 {
     /// Byte equality, which the canonical encoding makes equal to code-unit equality.
     fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
+        // The bytes, through whichever representation each side has. Comparing pointers
+        // first would be one branch cheaper for two atoms — but it is two *more* branches
+        // for the atom-against-atom comparison this actually sees, which is every property
+        // key lookup: measured, it cost 7% of `property:monomorphic`.
+        self.bytes.as_slice() == other.bytes.as_slice()
     }
 }
 
@@ -569,6 +669,43 @@ impl JsString {
         }
     }
 
+    /// Append `right` to this string in place, when this string is the only thing that can
+    /// see its bytes.
+    ///
+    /// The caller owns `self` through a `Gc` it has taken out of its variable slot, so
+    /// "unshared" is `Gc::get_mut`'s answer about the box plus `Rc::get_mut`'s about the
+    /// buffer. Both must say yes; anything else falls back to [`JsString::concat`], which
+    /// builds a new string as before.
+    ///
+    /// Returns the bytes the buffer grew by, so the caller can tell the heap what its
+    /// payload did.
+    pub fn append_in_place(&mut self, right: &JsString) -> Option<usize> {
+        // The ceiling is the reference's `InternalError: string too long`, reported by the
+        // caller when the append does not happen.
+        //
+        // Counted in bytes rather than code units, because counting code units is a scan of
+        // the whole string — and this string is *kept flat*, so the scan happens on every
+        // append instead of once per rope level. Measured: asking `utf16_len` here made
+        // `string:concat` quadratic, 200,000 appends in 16.6 s against 149 ms before the
+        // change. `byte_len` is O(1) for a flat string.
+        //
+        // A code unit is at most three bytes, so a byte total under the ceiling cannot
+        // exceed it; only a total over three times the ceiling is certainly too long; the
+        // sliver in between — a gigabyte of string — pays for the exact count.
+        let bytes = self.byte_len() + right.byte_len();
+        if bytes > JS_STRING_LEN_MAX && self.utf16_len() + right.utf16_len() > JS_STRING_LEN_MAX {
+            return None;
+        }
+        let (Repr::Flat(left), Repr::Flat(right)) = (&mut self.repr, &right.repr) else {
+            return None;
+        };
+        let added = left.append_in_place(right)?;
+        // The `u16` cache described the old bytes: `s += x` after `s.charCodeAt(0)` must
+        // not keep answering with the character that used to be at index 0.
+        *self.units.borrow_mut() = None;
+        Some(added)
+    }
+
     /// Height of this string's rope, 1 for a flat string.
     fn depth(&self) -> u16 {
         match &self.repr {
@@ -692,7 +829,7 @@ impl Trace for JsString {
         // there, and this box owns only the flattened copy once one exists. Calling
         // `flat()` here would allocate the full buffer of every rope just to weigh it.
         let own = match &self.repr {
-            Repr::Flat(text) => text.as_bytes().len(),
+            Repr::Flat(text) => text.bytes.allocated(),
             Repr::Rope { flat, .. } => flat.get().map(|text| text.as_bytes().len()).unwrap_or(0),
         };
         own + units

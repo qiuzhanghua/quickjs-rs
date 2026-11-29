@@ -63,6 +63,25 @@ pub enum Fused {
     /// Four dispatches become one, and this is the most common four-instruction group
     /// in JavaScript — `i += 1`, `total += n`, every accumulator in every loop.
     AddImmLoc,
+    /// `x += "literal"`: `get_loc x; push_atom_value atom; add; put_loc x`.
+    ///
+    /// The same group with a string constant instead of an integer, and it exists for one
+    /// reason beyond dispatch: the reference's `OP_add_loc` hands the *variable's own*
+    /// string to `JS_ConcatStringInPlace`, so `text += "abc"` in a loop grows one buffer
+    /// instead of building a new string per iteration. Reproducing it needs the group
+    /// fused, because only then is the variable's one handle the only handle — through
+    /// `get_loc` alone it has already been cloned once.
+    AddAtomLoc,
+    /// `x += y`: `get_loc x; get_loc y; add; put_loc x`.
+    ///
+    /// The same, with the other operand also a local. `a` is `(x << 16) | y`, like
+    /// [`Fused::LtLocArgJump`].
+    AddLocLoc,
+    /// `x += y` where `y` is an argument: `get_loc x; get_arg y; add; put_loc x`.
+    ///
+    /// Separate from [`Fused::AddLocLoc`] rather than a flag bit, because the two read
+    /// different arrays and a bit would make every reader of the operand check it.
+    AddArgLoc,
     /// `x++` and the value is dropped: `get_loc x; post_inc; put_loc x; drop`.
     PostIncLoc,
     /// `x = k`: `push k; put_loc x`.
@@ -81,7 +100,12 @@ impl Insn {
     pub fn width(&self) -> usize {
         match self.fused {
             Fused::None => 1,
-            Fused::AddImmLoc | Fused::PostIncLoc | Fused::LtLocArgJump => 4,
+            Fused::AddImmLoc
+            | Fused::AddAtomLoc
+            | Fused::AddLocLoc
+            | Fused::AddArgLoc
+            | Fused::PostIncLoc
+            | Fused::LtLocArgJump => 4,
             Fused::StoreImm => 2,
         }
     }
@@ -293,6 +317,34 @@ fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, usize)> {
         && store_slot(store.op, store.a) == Some(slot)
     {
         return Some((Fused::AddImmLoc, slot, value as u32, 4));
+    }
+    // `x += "literal"`: `get_loc x; push_atom_value atom; add; put_loc x`.
+    if let (Some(pushed), Some(add), Some(store)) = (rest.get(1), rest.get(2), rest.get(3))
+        && pushed.op == Opcode::PushAtomValue
+        && add.op == Opcode::Add
+        && store_slot(store.op, store.a) == Some(slot)
+    {
+        return Some((Fused::AddAtomLoc, slot, pushed.a, 4));
+    }
+    // `x += y`: `get_loc x; get_loc y; add; put_loc x`.
+    if let (Some(second), Some(add), Some(store)) = (rest.get(1), rest.get(2), rest.get(3))
+        && let Some(source) = load_slot(second.op, second.a)
+        && add.op == Opcode::Add
+        && store_slot(store.op, store.a) == Some(slot)
+        && slot < 0x10000
+        && source < 0x10000
+    {
+        return Some((Fused::AddLocLoc, (slot << 16) | source, 0, 4));
+    }
+    // `x += y` where `y` is an argument: `get_loc x; get_arg y; add; put_loc x`.
+    if let (Some(second), Some(add), Some(store)) = (rest.get(1), rest.get(2), rest.get(3))
+        && let Some(source) = arg_slot(second.op, second.a)
+        && add.op == Opcode::Add
+        && store_slot(store.op, store.a) == Some(slot)
+        && slot < 0x10000
+        && source < 0x10000
+    {
+        return Some((Fused::AddArgLoc, (slot << 16) | source, 0, 4));
     }
     // A loop header: `get_loc x; get_arg arg; lt; if_false target`. Both slots have to
     // fit in 16 bits, which the `Loc`/`Arg` encodings guarantee — and a slot beyond that
@@ -527,6 +579,41 @@ mod tests {
         assert_eq!(store.a, 0, "slot of the local");
         assert_eq!(store.b, 7, "the pushed integer");
         assert_eq!(store.width(), 2);
+    }
+
+    /// `t += "abc"` and `s += t` fuse, and carry the operands the append needs.
+    #[test]
+    fn an_append_into_a_local_fuses() {
+        let atom = compiled(
+            r#"function f(n){ var t = ""; for (var i = 0; i < n; i++) t += "abc"; return t.length }"#,
+        );
+        let fused = atom
+            .iter()
+            .find(|insn| insn.fused == Fused::AddAtomLoc)
+            .expect("`get_loc; push_atom_value; add; put_loc` fuses");
+        assert_eq!(fused.a, 0, "the slot being appended to");
+        assert_eq!(fused.width(), 4);
+
+        let local = compiled(
+            "function f(n){ var t = '', c = 'x'; for (var i = 0; i < n; i++) t += c; return t.length }",
+        );
+        let fused = local
+            .iter()
+            .find(|insn| insn.fused == Fused::AddLocLoc)
+            .expect("`get_loc; get_loc; add; put_loc` fuses");
+        assert_eq!(fused.a >> 16, 0, "the slot being appended to");
+
+        // An argument on the right is a different read and a different fusion: `t += a`
+        // appears in every `join`-style loop and reads `args`, not `locals`.
+        let arg = compiled(
+            "function f(n, a){ var t = ''; for (var i = 0; i < n; i++) t += a; return t.length }",
+        );
+        let fused = arg
+            .iter()
+            .find(|insn| insn.fused == Fused::AddArgLoc)
+            .expect("`get_loc; get_arg; add; put_loc` fuses");
+        assert_eq!(fused.a >> 16, 0, "the slot being appended to");
+        assert_eq!(fused.a & 0xFFFF, 1, "`a` is the second argument");
     }
 
     /// `push k; get_loc x` is **not** a store.
