@@ -53,23 +53,47 @@ dependency_not_published() {
     grep -qE "no matching package named|failed to select a version for the requirement"
 }
 
+# Whether the crate version being packaged is *already* on the registry.
+#
+# That state makes the dry-run fail for a reason that has nothing to do with the metadata:
+# cargo verifies the tarball against the dependencies *as published*, so a tree that added
+# a `pub` item another crate now uses cannot re-verify its own already-released version.
+# The failure then reads like `no is_module_source in the root`, which sends the reader
+# looking for a typo instead of at `workspace.package.version`.
+already_released() {
+    grep -qE "already exists on crates\.io index" "$1"
+}
+
 # A CARGO_HOME whose `config.toml` has no `[source.crates-io]` replacement, so cargo
-# resolves dependencies against the real index. Only the credentials come along: the
-# registry cache is deliberately *not* shared, because a cached mirror index is the thing
-# being avoided.
+# resolves dependencies against the real index.
+#
+# Two refinements, both of which cost time to learn:
+#
+#  * **Use the caller's `CARGO_HOME` when it is already clean.** An interactive zsh here
+#    exports one (`$CARGO_HOME` -> a cargo home with the registry warm), and rebuilding a
+#    scratch home made every run re-download the whole index. Only a home that actually
+#    replaces `crates-io` needs the copy.
+#  * **Cache the copy under `target/` instead of `mktemp -d`.** The point of a clean home
+#    is to avoid the *mirror's* index, which lags behind a crate published a minute ago;
+#    it is not to start from an empty cache every time. A stable directory keeps
+#    credentials and the real index between runs, so a second run is fast, while still
+#    being a directory nothing else writes to.
 clean_cargo_home() {
     home="${CARGO_HOME:-$HOME/.cargo}"
-    scratch=$(mktemp -d)
+    if [[ ! -f "$home/config.toml" ]] || ! grep -q '^\[source\.crates-io\]' "$home/config.toml"; then
+        printf '%s' "$home"
+        return
+    fi
+    scratch="$PWD/target/publish-home"
+    mkdir -p "$scratch"
     if [[ -f "$home/credentials.toml" ]]; then
         cp "$home/credentials.toml" "$scratch/credentials.toml"
     fi
-    if [[ -f "$home/config.toml" ]]; then
-        # Everything except the `[source.crates-io]` section: its single `replace-with`
-        # key, plus whatever else a future cargo puts there. A leftover `[source.mirror]`
-        # is harmless, because nothing points at it any more.
-        awk '/^\[/ { skip = ($0 ~ /^\[source\.crates-io\]/) } !skip' \
-            "$home/config.toml" > "$scratch/config.toml"
-    fi
+    # Everything except the `[source.crates-io]` section: its single `replace-with`
+    # key, plus whatever else a future cargo puts there. A leftover `[source.mirror]`
+    # is harmless, because nothing points at it any more.
+    awk '/^\[/ { skip = ($0 ~ /^\[source\.crates-io\]/) } !skip' \
+        "$home/config.toml" > "$scratch/config.toml"
     printf '%s' "$scratch"
 }
 
@@ -178,6 +202,19 @@ for crate in "${ORDER[@]}"; do
         # reason: its dependencies are not on the registry yet. That is expected.
         if dependency_not_published < /tmp/preflight.log; then
             echo "skipped (a dependency is not published yet)"
+        elif already_released /tmp/preflight.log; then
+            # See `already_released`: this is a version bump that has not happened, not a
+            # broken manifest, and saying so is the difference between a 10-second fix and
+            # an afternoon.
+            echo "FAILED (version $version is already published)"
+            cat >&2 <<MESSAGE
+  $crate@$version is already on crates.io, so cargo verified it against the
+  dependencies *as published* — which do not have this tree's newer API yet.
+  Bump \`[workspace.package].version\` (and the five \`version = "…"\` entries in
+  \`[workspace.dependencies]\`) when cutting the release, then run this again.
+MESSAGE
+            tail -12 /tmp/preflight.log >&2
+            exit 1
         else
             echo "FAILED"
             tail -20 /tmp/preflight.log >&2

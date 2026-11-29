@@ -58,6 +58,17 @@
 C API 编出来；参考的 `std` 导出表里没有 bjson。它是 C API 能力，验收对象是 M15 的
 `tests/bjson.c` 与 `examples/*.c`。留在 M11 只会让 AOT 的验收押在 M15 之前。
 
+### 顺带：`scripts/publish.sh` 三处
+
+- **用调用方的 `CARGO_HOME`**：交互式 zsh 里已经导出了一个（`$CARGO_HOME` 指向 registry 已
+  预热的那份）。原来每次都 `mktemp -d` 重建一个空 home，于是每次都重下整个 index。现在只有
+  config 里真的有 `[source.crates-io]` 替换时才需要拷贝。
+- **拷贝缓存进 `target/publish-home`**：干净 home 的目的只是绕开**镜像**的 index（它比刚发布
+  的 crate 慢一拍），不是每次从空缓存开始。
+- **版本没抬时说清楚**：`quickjs-pure@0.8.0` 已发布，于是 cargo 拿*已发布的*依赖去验证它，
+  而本树新加的 `is_module_source` 在那边还没有 —— 失败信息像拼写错误（`no is_module_source in
+  the root`），实际要做的只是抬版本。现在直接打印这条。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
