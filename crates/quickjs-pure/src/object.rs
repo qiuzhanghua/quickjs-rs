@@ -737,6 +737,12 @@ pub struct CompiledCode {
     pub arg_cell: Vec<i32>,
     /// The same, for local slots.
     pub loc_cell: Vec<i32>,
+    /// The bytecode decoded once, into fixed-width records.
+    ///
+    /// Decoding is per instruction and never changes its answer — the bytecode is
+    /// immutable once compiled — so doing it at compile time is free and doing it on
+    /// every dispatch is not. See [`crate::insn`].
+    pub insns: Vec<crate::insn::Insn>,
 }
 
 impl CompiledCode {
@@ -760,16 +766,28 @@ impl CompiledCode {
                 next += 1;
             }
         }
+        let insns = crate::insn::predecode(&code.code);
         CompiledCode {
             code,
             arg_cell,
             loc_cell,
+            insns,
         }
     }
 }
 
 impl Trace for CompiledCode {
     fn trace(&self, _tracer: &mut Tracer) {}
+
+    /// The decoded instruction array, which is the one thing here that is not shared
+    /// with the compiler's own table.
+    ///
+    /// Counted because `--memory-limit` has to see it: sixteen bytes per instruction
+    /// for every function in the program, and a program with ten thousand small
+    /// functions is a few megabytes that used to be invisible.
+    fn external_bytes(&self) -> usize {
+        self.insns.len() * std::mem::size_of::<crate::insn::Insn>()
+    }
 }
 
 /// The reference cells a closure captured from enclosing scopes.

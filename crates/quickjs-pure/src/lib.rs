@@ -68,6 +68,7 @@ mod bignum;
 
 pub mod bigint;
 pub mod builtins;
+pub mod insn;
 pub mod interp;
 pub mod module;
 pub mod object;

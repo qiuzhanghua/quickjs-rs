@@ -552,3 +552,144 @@ fn a_jump_target_after_a_local_store_is_not_folded_away() {
         "x,a"
     );
 }
+
+// -- fused instructions ----------------------------------------------------
+//
+// The interpreter collapses a few hot instruction groups (`x += 1`, `x++`, `x = k`, a
+// loop header) into one dispatch. The integer case is the fast one; every other operand
+// type falls back to the real instructions. These tests are the ones that would have
+// caught the fusion bug that made `str.slice(0, p)` call `p`: the *semantics* of the
+// group, for every operand type the fast path does not cover.
+
+/// `x += k` for every operand type the fusion has to hand back to the generic path.
+#[test]
+fn compound_assignment_keeps_its_type() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var int = 1; int += 1;              // the fast path
+                var float = 1.5; float += 1;         // Float, not Int
+                var text = "a"; text += 1;           // string concatenation
+                var bool = true; bool += 1;          // ToPrimitive then add
+                var nothing = undefined; nothing += 1;
+                var nul = null; nul += 1;
+                var hole = []; hole[0] = 1; hole[0] += 1;
+                return [int, float, text, bool, nothing, nul, hole[0]].join("|");
+            })()
+            "#
+        ),
+        "2|2.5|a1|2|NaN|1|2"
+    );
+}
+
+/// `x += k` where the increment would overflow the integer representation, and where the
+/// operand is a `BigInt` — which must throw rather than silently become a number.
+#[test]
+fn compound_assignment_handles_overflow_and_bigint() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var big = 2147483647; big += 1;
+                var b = 1n;
+                var threw = "-";
+                try { b += 1 } catch (e) { threw = e.name }
+                return [big, typeof big, threw, b].join("|");
+            })()
+            "#
+        ),
+        "2147483648|number|TypeError|1"
+    );
+}
+
+/// `x++` as a statement: the local advances, the value is dropped, and a non-integer
+/// operand goes through `ToNumeric` rather than through the integer fast path.
+#[test]
+fn post_increment_advances_every_operand_type() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var out = [];
+                var i = 0; for (var k = 0; k < 3; k++) i++; out.push(i);
+                var f = 1.5; f++; out.push(f);
+                var s = "1"; s++; out.push(s);
+                var b = true; b++; out.push(b);
+                var big = 1n; big++; out.push(big);
+                return out.join("|");
+            })()
+            "#
+        ),
+        "3|2.5|2|2|2"
+    );
+}
+
+/// `x++` inside an expression must still yield the *old* value, which is why fusing it as
+/// a statement is only done when the compiler dropped the result.
+#[test]
+fn post_increment_in_an_expression_yields_the_old_value() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var i = 0;
+                var pair = [i++, i++, i];
+                return pair.join("|");
+            })()
+            "#
+        ),
+        "0|1|2"
+    );
+}
+
+/// The fused loop header must keep the comparison's three special cases: equal bounds run
+/// zero times, a `NaN` bound runs zero times, and a negative bound runs zero times.
+#[test]
+fn a_fused_loop_header_respects_the_comparison() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var counts = [];
+                var n;
+                for (n = 0; n < 0; n++) counts.push("never");
+                counts.push(n);
+                for (n = 0; n < NaN; n++) counts.push("never");
+                counts.push(n);
+                for (n = 0; n < -1; n++) counts.push("never");
+                counts.push(n);
+                for (n = 0; n < 3; n++) counts.push(n);
+                return counts.join(",");
+            })()
+            "#
+        ),
+        "0,0,0,0,1,2"
+    );
+}
+
+/// A loop whose bound is a string or an object goes through `ToPrimitive` on both sides,
+/// including when that conversion throws — the exception must reach the handler with the
+/// loop abandoned, not silently compare.
+#[test]
+fn a_fused_loop_header_converts_its_operands() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var text = [];
+                for (var i = 0; i < "3"; i++) text.push(i);
+                var calls = 0;
+                var boxed = { valueOf: function () { calls++; return 2 } };
+                var seen = [];
+                for (var j = 0; j < boxed; j++) seen.push(j);
+                var boom = { valueOf: function () { throw new RangeError("no") } };
+                var caught = "-";
+                try { for (var k = 0; k < boom; k++) { } } catch (e) { caught = e.name }
+                return [text.join(""), calls > 0, seen.join(""), caught].join("|");
+            })()
+            "#
+        ),
+        "012|true|01|RangeError"
+    );
+}

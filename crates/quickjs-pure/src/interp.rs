@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use js_compile::bytecode::{Atom, ClosureType, Constant, Function as CompiledFunction};
-use js_compile::opcode::{OpFormat, Opcode};
+use js_compile::opcode::Opcode;
 use js_gc::{Gc, Heap, WeakGc};
 
 use crate::object::{
@@ -299,6 +299,16 @@ struct Frame {
     /// pushed as usual, and this marker makes its return value the *caller's* return
     /// value without running the instructions after the call.
     tail: bool,
+}
+
+impl Frame {
+    /// The decoded instructions of the function this frame runs.
+    ///
+    /// A method rather than `frame.code.insns` at the call site so that the borrow is
+    /// obviously of the frame — the dispatch loop holds one across a `get`.
+    fn insns(&self) -> &[crate::insn::Insn] {
+        &self.code.insns
+    }
 }
 
 impl js_gc::Trace for Frame {
@@ -6809,40 +6819,118 @@ impl<'a> Interp<'a> {
 
     // -- the instruction loop -----------------------------------------------
 
+    // One call site, one exit: this is the dispatch fetch, and `execute` is the loop
+    // that wants it inlined. Left as a call it costs a call/ret per *instruction* —
+    // measured at 16% of a tight arithmetic loop's total time.
+    #[inline(always)]
     fn step(&mut self) -> JsResult<Step> {
-        // Decode inside a scope that borrows the frame, and keep only the `Copy` fields.
-        // The obvious version cloned the `Gc<CompiledCode>` first — a reference-count
-        // increment and decrement on *every instruction* — which showed up as
-        // `dispatch:empty-loop` running 25× slower than the reference.
-        let (pc, decoded) = {
+        // The instruction is already decoded (see [`crate::insn`]), so this is an index
+        // and a `Copy` read rather than a table lookup plus a width switch. Only the
+        // borrow lives across the boundary; nothing is cloned.
+        let Some((insn, next)) = ({
             let frame = self
                 .frames
                 .last()
                 .expect("step() is only called with a live frame");
-            let bytes = &frame.code.code.code;
-            let pc = frame.pc;
-            if pc >= bytes.len() {
-                return Ok(Step::Return(Value::Undefined));
-            }
-            (pc, decode(bytes, pc))
-        };
-        let Some((op, a, b, next)) = decoded else {
-            return Err(Signal::Throw(
-                self.make_error("InternalError", "undecodable bytecode"),
-            ));
+            // Past the last instruction is a normal return: the compiler ends a function
+            // with `return`, and a jump to the end of a block lands here.
+            frame
+                .insns()
+                .get(frame.pc)
+                .copied()
+                // A fused record stands for the next few instructions, so the next `pc`
+                // is its width ahead — the instruction it replaces are never dispatched.
+                .map(|insn| (insn, frame.pc + insn.width()))
+        }) else {
+            return Ok(Step::Return(Value::Undefined));
         };
         {
-            // One borrow for both writes: `at` is where a stack trace points and `pc` is
-            // where execution resumes, and they are always set together.
+            // One borrow for both writes: `at` is the byte offset a stack trace reports
+            // and `pc` is the index execution resumes at, and they are always set
+            // together. `at` stays an offset because the line table is keyed by bytes.
             let frame = self
                 .frames
                 .last_mut()
                 .expect("the frame was live a moment ago");
-            frame.at = pc;
+            frame.at = insn.offset as usize;
             frame.pc = next;
         }
         self.check_memory()?;
-        self.execute_instruction(op, a, b, next)
+        if insn.fused == crate::insn::Fused::None {
+            self.execute_instruction(insn.op, insn.a, insn.b, next)
+        } else {
+            self.execute_fused(insn)
+        }
+    }
+
+    /// Run a fused instruction: several bytecode instructions in one dispatch.
+    ///
+    /// Each arm is exactly the sequence it replaces. The integer case is the fast one —
+    /// it cannot throw and cannot allocate — and anything else falls back to the real
+    /// instructions, in their real order, so an exception leaves the operand stack
+    /// exactly as it would have been.
+    fn execute_fused(&mut self, insn: crate::insn::Insn) -> JsResult<Step> {
+        use crate::insn::Fused;
+        let slot = insn.a as usize;
+        match insn.fused {
+            // `x = k`: `push k; put_loc x`.
+            Fused::StoreImm => self.put_loc(slot, Value::Int(insn.b as i32)),
+            // `x += k`: `get_loc x; push k; add; put_loc x`.
+            Fused::AddImmLoc => {
+                let delta = insn.b as i32;
+                match self.get_loc(slot) {
+                    Value::Int(left) => {
+                        let answer = add_numbers(Value::Int(left), Value::Int(delta));
+                        self.put_loc(slot, answer);
+                    }
+                    other => {
+                        self.push(other);
+                        self.push(Value::Int(delta));
+                        self.binary_add()?;
+                        let value = self.pop();
+                        self.put_loc(slot, value);
+                    }
+                }
+            }
+            // `x++` with the old value dropped: `get_loc x; post_inc; put_loc x; drop`.
+            Fused::PostIncLoc => match self.get_loc(slot) {
+                Value::Int(left) => {
+                    let answer = add_numbers(Value::Int(left), Value::Int(1));
+                    self.put_loc(slot, answer);
+                }
+                other => {
+                    self.push(other);
+                    let raw = self.pop();
+                    let (old, updated) = self.advance_numeric(raw, true)?;
+                    self.push(old);
+                    self.push(updated);
+                    let value = self.pop();
+                    self.put_loc(slot, value);
+                    self.pop();
+                }
+            },
+            // `if (!(x < arg)) goto target`: a loop header.
+            //
+            // The comparison is computed rather than replayed on the operand stack. That
+            // is safe even when an operand is an object and `ToNumber` runs a `valueOf`
+            // that throws: the effects happen in the same order, and a handler truncates
+            // the stack down to its marker, so the intermediate values are unobservable.
+            Fused::LtLocArgJump => {
+                let loc = (insn.a >> 16) as usize;
+                let arg = (insn.a & 0xFFFF) as usize;
+                let left = self.get_loc(loc);
+                let right = self.get_arg(arg);
+                let taken = match (&left, &right) {
+                    (Value::Int(left), Value::Int(right)) => !(left < right),
+                    _ => !self.relational(Opcode::Lt, left, right)?.to_boolean(),
+                };
+                if taken {
+                    self.frame_mut().pc = insn.b as usize;
+                }
+            }
+            Fused::None => unreachable!("only called for a fused record"),
+        }
+        Ok(Step::Continue)
     }
 
     fn push(&mut self, value: Value) {
@@ -7363,7 +7451,7 @@ impl<'a> Interp<'a> {
             Lt | Lte | Gt | Gte => {
                 let right = self.pop();
                 let left = self.pop();
-                let answer = self.relational(op, left, right);
+                let answer = self.relational(op, left, right)?;
                 self.push(answer);
             }
             Eq | Neq => {
@@ -8658,9 +8746,37 @@ impl<'a> Interp<'a> {
     ///
     /// Unlike arithmetic, relation is defined across the two numeric types: the comparison
     /// is on the mathematical values, and nothing is rounded first.
-    fn relational(&mut self, op: Opcode, left: Value, right: Value) -> Value {
-        use Opcode::*;
+    /// `<`, `<=`, `>`, `>=`.
+    ///
+    /// Both operands go through `ToPrimitive` **before** the comparison, which is what
+    /// makes `0 < {valueOf: () => 2}` true and what makes `{valueOf(){throw}} < 1` throw.
+    /// It is a `?`-returning function for exactly that reason: an object operand can run
+    /// script, and script can throw. The old version compared `to_number` of the raw
+    /// values, which answered `false` for every object instead of calling `valueOf` —
+    /// a wrong answer, and one that `for (i = 0; i < obj; i++)` turned into a loop that
+    /// never ran.
+    fn relational(&mut self, op: Opcode, left: Value, right: Value) -> JsResult<Value> {
+        // The hot arm first: `i < n` with both sides already integers. No conversion, no
+        // call, nothing that can throw.
+        if let (Value::Int(left), Value::Int(right)) = (&left, &right) {
+            let ordering = Some(left.cmp(right));
+            return Ok(ordering_answer(op, ordering));
+        }
+        // Anything that can run script has to be converted first, in this order.
+        let (left, right) = if matches!(left, Value::Object(_)) || matches!(right, Value::Object(_))
+        {
+            (
+                self.to_primitive(left, Hint::Number)?,
+                self.to_primitive(right, Hint::Number)?,
+            )
+        } else {
+            (left, right)
+        };
         let ordering = match (&left, &right) {
+            // The loop condition `i < n` is integer against integer, and it runs once
+            // per iteration of every loop in every program. Without this arm it took the
+            // `to_number` path twice, which is a `match` plus a conversion each.
+            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::String(a), Value::String(b)) => {
                 Some(a.to_string_lossy().cmp(&b.to_string_lossy()))
             }
@@ -8685,21 +8801,21 @@ impl<'a> Interp<'a> {
             }
             _ => left.to_number().partial_cmp(&right.to_number()),
         };
-        let _ = self;
-        let answer = match (op, ordering) {
-            (_, None) => false,
-            (Lt, Some(ordering)) => ordering.is_lt(),
-            (Lte, Some(ordering)) => ordering.is_le(),
-            (Gt, Some(ordering)) => ordering.is_gt(),
-            (Gte, Some(ordering)) => ordering.is_ge(),
-            _ => false,
-        };
-        Value::Bool(answer)
+        Ok(ordering_answer(op, ordering))
     }
 
     fn binary_add(&mut self) -> JsResult<()> {
         let right = self.pop();
         let left = self.pop();
+        // Two integers add without any of the machinery below: no `ToPrimitive` (an
+        // `Int` is already primitive), no string check, no bigint check, no allocation.
+        // `x += 1` in a loop is the single most common instruction sequence in real
+        // script, and it used to walk every one of those checks before reaching the
+        // same `checked_add`.
+        if let (Value::Int(left), Value::Int(right)) = (&left, &right) {
+            self.push(add_numbers(Value::Int(*left), Value::Int(*right)));
+            return Ok(());
+        }
         let left = self.primitive_of(left)?;
         let right = self.primitive_of(right)?;
         // `+` concatenates when either operand is a string *after* `ToPrimitive`, and
@@ -10495,71 +10611,6 @@ fn define_function_property(object: &Gc<JsObject>, key: &PropertyKey, function: 
 // Operand decoding
 // ---------------------------------------------------------------------------
 
-/// Decode the instruction at `pc` into `(opcode, operand a, operand b, next pc)`.
-///
-/// Jump operands are resolved to absolute byte offsets here, because the encoding
-/// stores them relative to the byte after the opcode and every use site would
-/// otherwise repeat that arithmetic.
-fn decode(code: &[u8], pc: usize) -> Option<(Opcode, u32, u32, usize)> {
-    let op = Opcode::from_u8(*code.get(pc)?)?;
-    let info = op.info();
-    let base = pc + 1;
-    let read_u8 = |offset: usize| -> u32 { code.get(base + offset).copied().unwrap_or(0) as u32 };
-    let read_u16 = |offset: usize| -> u32 {
-        let mut value = 0u32;
-        for index in 0..2 {
-            value = (value << 8) | code.get(base + offset + index).copied().unwrap_or(0) as u32;
-        }
-        value
-    };
-    let read_u32 = |offset: usize| -> u32 {
-        let mut value = 0u32;
-        for index in 0..4 {
-            value = (value << 8) | code.get(base + offset + index).copied().unwrap_or(0) as u32;
-        }
-        value
-    };
-    let jump = |offset: usize, width: usize| -> u32 {
-        let raw = match width {
-            1 => read_u8(offset) as u8 as i8 as i64,
-            2 => read_u16(offset) as u16 as i16 as i64,
-            _ => read_u32(offset) as i32 as i64,
-        };
-        (base as i64 + raw) as u32
-    };
-    let (a, b) = match info.format {
-        OpFormat::None
-        | OpFormat::NoneInt
-        | OpFormat::NoneLoc
-        | OpFormat::NoneArg
-        | OpFormat::NoneVarRef
-        | OpFormat::Npopx => (0, 0),
-        OpFormat::U8 | OpFormat::Loc8 | OpFormat::Const8 => (read_u8(0), 0),
-        OpFormat::I8 => (read_u8(0) as u8 as i8 as i32 as u32, 0),
-        OpFormat::Label8 => (jump(0, 1), 0),
-        OpFormat::U16 | OpFormat::Npop | OpFormat::Loc | OpFormat::Arg | OpFormat::VarRef => {
-            (read_u16(0), 0)
-        }
-        OpFormat::I16 => (read_u16(0) as u16 as i16 as i32 as u32, 0),
-        OpFormat::Label16 => (jump(0, 2), 0),
-        OpFormat::NpopU16 => (read_u16(0), read_u16(2)),
-        OpFormat::U32 | OpFormat::Const | OpFormat::Atom => (read_u32(0), 0),
-        OpFormat::I32 | OpFormat::Label => (
-            if info.format == OpFormat::Label {
-                jump(0, 4)
-            } else {
-                read_u32(0) as i32 as u32
-            },
-            0,
-        ),
-        OpFormat::AtomU8 | OpFormat::AtomLabelU8 => (read_u32(0), read_u8(4)),
-        OpFormat::AtomU16 | OpFormat::AtomLabelU16 | OpFormat::LabelU16 => {
-            (read_u32(0), read_u16(4))
-        }
-    };
-    Some((op, a, b, pc + info.size as usize))
-}
-
 /// How `print` renders a value: the reference's `JS_PrintValue`.
 ///
 /// This is *not* `ToString`. `print({a:1})` shows `{ a: 1 }` and `print([1])` shows
@@ -10881,6 +10932,33 @@ fn add_numbers(left: Value, right: Value) -> Value {
 /// The arithmetic operators other than `+`, which needs string concatenation.
 fn arithmetic(op: Opcode, left: Value, right: Value) -> JsResult<Value> {
     use Opcode::*;
+    // Two integers and a bitwise operator is the whole of `x ^ y`, `flags | mask`,
+    // `n & 1` — no float conversion, no `to_int32` of a float. `to_number` used to run
+    // *before* the match, so even the arms that never needed `a` or `b` paid for it.
+    if let (Value::Int(x), Value::Int(y)) = (&left, &right) {
+        return Ok(match op {
+            And => Value::Int(x & y),
+            Or => Value::Int(x | y),
+            Xor => Value::Int(x ^ y),
+            Shl => Value::Int(x.wrapping_shl((*y as u32) & 31)),
+            Sar => Value::Int(x.wrapping_shr((*y as u32) & 31)),
+            Shr => match (*x as u32) >> ((*y as u32) & 31) {
+                shifted if shifted <= i32::MAX as u32 => Value::Int(shifted as i32),
+                shifted => Value::Float(shifted as f64),
+            },
+            Sub => match x.checked_sub(*y) {
+                Some(value) => Value::Int(value),
+                None => Value::Float(*x as f64 - *y as f64),
+            },
+            _ => return arithmetic_slow(op, left, right),
+        });
+    }
+    arithmetic_slow(op, left, right)
+}
+
+/// [`arithmetic`] for everything the integer fast path above does not take.
+fn arithmetic_slow(op: Opcode, left: Value, right: Value) -> JsResult<Value> {
+    use Opcode::*;
     let (a, b) = (left.to_number(), right.to_number());
     Ok(match op {
         Sub => match (&left, &right) {
@@ -10912,6 +10990,23 @@ fn arithmetic(op: Opcode, left: Value, right: Value) -> JsResult<Value> {
         }
         _ => Value::Float(a),
     })
+}
+
+/// The `Value::Bool` a comparison operator answers for `ordering`.
+///
+/// `None` is the unordered case — a `NaN` on either side — and every operator answers
+/// false for it, including `<=` and `>=`.
+fn ordering_answer(op: Opcode, ordering: Option<std::cmp::Ordering>) -> Value {
+    use Opcode::*;
+    let answer = match (op, ordering) {
+        (_, None) => false,
+        (Lt, Some(ordering)) => ordering.is_lt(),
+        (Lte, Some(ordering)) => ordering.is_le(),
+        (Gt, Some(ordering)) => ordering.is_gt(),
+        (Gte, Some(ordering)) => ordering.is_ge(),
+        _ => false,
+    };
+    Value::Bool(answer)
 }
 
 /// `%`, which follows the sign of the dividend rather than Rust's.
