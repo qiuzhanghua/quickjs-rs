@@ -39,6 +39,16 @@ python3 ./scripts/lang-diff.py
 echo "== scripts/realworld.sh (real-world corpus)"
 ./scripts/realworld.sh
 
+# The microbenchmarks, for *correctness* only: every case computes a checksum and the two
+# engines have to agree on it. Speed is deliberately not gated here — a shared machine makes
+# a wall-clock threshold flaky, and a flaky gate gets disabled. `scripts/bench.sh` is where
+# the ratio is reported, and it is run by hand when measuring.
+#
+# The iteration counts are scaled right down: this is checking that the benchmark cases are
+# still measuring the same program, not that they are fast.
+echo "== scripts/bench.sh (microbench checksums)"
+BENCH_MODE=check ./scripts/bench.sh >/dev/null
+
 # Every count README.md publishes, checked against what the suites measure. Six of them
 # had drifted while they were maintained by hand (35 vs 36 literals, 41 vs 59
 # declaration-conflict cases, 365 vs 366 bytecode cases); a number in a table is a claim,

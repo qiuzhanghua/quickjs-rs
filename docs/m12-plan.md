@@ -125,21 +125,59 @@ pass。**一个静默的错答案被修好之后，它一直压住的性能炸�
 
 ---
 
-## 4. M12b 为什么单列
+## 4. M12b：尺子先立（已完成），优化未开工
 
-`--memory-limit` 生效之后顺手量了一下 `fib(27)`：
+需求写的验收是 ≥ 0.5× C 版。在一句话能验证之前，它只是愿望。所以 M12b 的第一步不是优化，是
+**尺子**：`scripts/bench/microbench.js`（12 个用例）+ `scripts/bench.sh`（跑两个引擎、出比值）。
 
-| | 时间 |
-|---|---|
-| 参考（C，-O2） | 0.01s |
-| 我们（release） | 0.23s |
+**先验证再计时。** 每个用例打印一个 checksum，两个引擎必须一致；不一致就报 `MISMATCH` 并让整
+次运行失败（退出码 3）。一个"因为算错了所以很快"或者"把活省掉了"的用例不许赢——这是基准套件最
+常见的自欺，而它恰好会在优化期反复发生。
 
-**约 23× 慢**，而需求写的验收是 ≥ 0.5× C 版。这是一整块工作（属性访问的内联缓存、opcode 分派、
-字符串 rope、peephole），而且它**必须先有尺子**：现在仓库里没有任何 microbench，"变快了"这句话
-不可检验。所以 M12b 的第一步是建 benchmark 套件（≥ 10 个真实形状的用例，机器可读输出），第二步
-才谈优化——否则"优化了多少"会变成凭感觉。
+用例按**优化手段**分组，不是按"一个大循环"：
 
-`check_memory` 的代价已经量过：有/无 `--memory-limit` 的 `fib(27)` 都是 0.23s，没有可测差异。
+| 组 | 用例 | 它测什么 |
+|---|---|---|
+| 分派 | `dispatch:empty-loop`、`dispatch:arith` | 地板：纯字节码分派。内联缓存帮不上，它慢则上面全都慢 |
+| 属性 | `property:monomorphic`、`:polymorphic`、`:method-call` | 内联缓存存在的理由；单态与多态的比值就是它的成绩单 |
+| 数组 | `array:indexed`、`:push`、`:map` | 元素路径绕开属性表，有自己的成本 |
+| 调用 | `call:recursion`（`fib`）、`call:loop` | 帧建立 |
+| 字符串 | `string:concat` | rope 会在这里显形 |
+| 对象 | `object:allocate` | 分配与字段初始化 |
+
+### 基线（本机，`BENCH_SCALE=1 BENCH_REPEAT=2`）
+
+| 用例 | 我们(ms) | 参考(ms) | 参考/我们 |
+|---|---|---|---|
+| dispatch:empty-loop | 3048 | 124 | **0.04** |
+| dispatch:arith | 1918 | 178 | 0.09 |
+| property:monomorphic | 1686 | 110 | 0.06 |
+| property:polymorphic | 2264 | 149 | 0.06 |
+| property:method-call | 1171 | 74 | 0.06 |
+| array:indexed | 1639 | 69 | 0.04 |
+| array:push | 363 | 25 | 0.06 |
+| array:map | 561 | 106 | 0.18 |
+| call:recursion（`fib(27)`） | 163 | 13 | 0.07 |
+| call:loop | 646 | 50 | 0.07 |
+| **string:concat** | **2236** | **9** | **0.004** |
+| object:allocate | 793 | 106 | 0.13 |
+
+**离 0.5× 差一个数量级，最差的一档差两个数量级。** 三个立刻看得见的线索：
+
+1. **`string:concat` 0.004×（250 倍）**：`text += "abc"` 每次都复制整个字符串，200k 次就是
+   平方级拷贝。参考有 rope（或等价的增量表示）。这是唯一"改数据结构"级别的差距。
+2. **`dispatch:empty-loop` 0.04×**：20M 次迭代 3 秒 ≈ 150ns/迭代，而每次迭代只有几条指令。
+   `step()` 里每指令 `self.frame().code.clone()`（一次 `Gc` 引用计数）加一次 decode，这一层
+   的东西要在优化时先看。
+3. **属性访问单态与多态几乎相同**（0.06 vs 0.06）：说明现在根本没有缓存，两者都是线性查表。
+
+`check_memory` 的代价已经量过：有/无 `--memory-limit` 的 `fib(27)` 都是 0.23s（今天的尺子上是
+163ms，同样无差异）。
+
+### 进 check.sh 的是什么
+
+`BENCH_MODE=check`：把每个用例压到 ≤200 次迭代，只比 checksum，0.4 秒。**速度不进 check.sh**
+——共享机器上的墙钟阈值必然 flaky，而 flaky 的门禁最后一定会被关掉。
 
 ---
 
@@ -152,4 +190,6 @@ pass。**一个静默的错答案被修好之后，它一直压住的性能炸�
 - [x] `crates/quickjs-gc/tests/cycles.rs`：载荷记账归零的不变量
 - [x] `crates/quickjs-pure/tests/run.rs`：溢出可 catch、默认预算有限、深度随设置变化
 - [x] 两个静默错误（稀疏存储、64M 上限的假 `TypeError`）
-- [ ] M12b：benchmark 套件 + 性能优化
+- [x] M12b 第一步：`scripts/bench/microbench.js` 12 个用例 + `scripts/bench.sh`（比值表 + checksum
+      校验），`BENCH_MODE=check` 进 `scripts/check.sh`（0.4 秒，只验算不算时间）
+- [ ] M12b 第二步：性能优化。起点是上表：字符串拼接 0.004×、分派 0.04×、属性访问 0.06×
