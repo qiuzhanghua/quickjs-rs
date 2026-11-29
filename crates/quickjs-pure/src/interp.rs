@@ -341,6 +341,12 @@ impl js_gc::Trace for Frame {
 
 /// The magic number `next()` resumes a `yield` with. `0` is falsy, which is the value the
 /// emitted `if_false` treats as "keep going".
+/// How many finished frames' value buffers are kept for reuse.
+const RECYCLE_SLOTS: usize = 8;
+
+/// The largest buffer worth keeping. See [`Interp::free_values`].
+const RECYCLE_MAX_CAPACITY: usize = 4096;
+
 const RESUME_NEXT: i32 = 0;
 /// The magic number `return()` resumes a `yield` with; any non-zero value makes the
 /// generator fall into its `return_async`.
@@ -481,6 +487,26 @@ pub struct FieldCache {
     /// Where the value was found in that object's property table.
     index: usize,
 }
+
+/// A remembered global-variable lookup.
+///
+/// A `var` global is an ordinary property of the global object, so reading one walks the
+/// prototype chain — and `fib`'s recursive call is `get_var fib`, which made that walk 20%
+/// of `call:recursion` (`lookup_key` 19% under it). The binding cannot move: the name is
+/// fixed by the bytecode, and the slot in the object's table only changes if the global
+/// object is mutated, which the index-and-name check below catches.
+pub struct GlobalCache {
+    /// The global object the lookup was resolved on, weakly.
+    object: js_gc::WeakGc<JsObject>,
+    /// The binding's name, to separate two globals that share a slot number in different
+    /// functions.
+    name: String,
+    /// Index of the data property in the global object's table.
+    index: usize,
+}
+
+/// How many global lookups are remembered. Direct-mapped, like [`FieldCache`].
+const GLOBAL_CACHE_SLOTS: usize = 1024;
 
 /// How many property lookups are remembered.
 ///
@@ -826,6 +852,17 @@ pub struct Interp<'a> {
     pub realm: Realm,
     /// Active frames, outermost first.
     frames: Vec<Frame>,
+    /// Value buffers from frames that have finished, reused by the next call.
+    ///
+    /// A call used to allocate four `Vec`s — the argument slots, the `arguments` copy,
+    /// the locals and the operand stack — and free all four on return. `call:recursion`
+    /// is 400k calls to a function that is 27 deep, so the work was 400k allocations to
+    /// keep 27 frames alive. Recycling makes it proportional to *depth*.
+    ///
+    /// Bounded in both directions: a few buffers per kind, and none larger than
+    /// [`RECYCLE_MAX_CAPACITY`] — a frame that pushed ten thousand operands is a one-off,
+    /// and keeping its buffer would pin that memory for the rest of the run.
+    free_values: Vec<Vec<Value>>,
     /// A strict-mode `eval`'s own variable scope, while its script runs.
     ///
     /// Strict eval gets a *fresh* variable environment, so a `var` inside it does not
@@ -919,6 +956,8 @@ pub struct Interp<'a> {
     /// `FIELD_CACHE_SLOTS` objects alive for the life of the interpreter, which is a leak a
     /// program cannot see and cannot work around.
     pub field_cache: Vec<Option<FieldCache>>,
+    /// Global lookups, by binding slot. See [`GlobalCache`].
+    global_cache: Vec<Option<GlobalCache>>,
     /// The heap total at which `out of memory` was last raised, or 0 when the heap is
     /// under its limit. See [`Interp::check_memory`].
     pub oom_reported_at: usize,
@@ -1061,6 +1100,12 @@ impl<'a> Interp<'a> {
                 well_known_symbols: WellKnownSymbols::default(),
             },
             frames: Vec::new(),
+            free_values: Vec::new(),
+            global_cache: {
+                let mut cache = Vec::new();
+                cache.resize_with(GLOBAL_CACHE_SLOTS, || None);
+                cache
+            },
             eval_scope: None,
             eval_depth: 0,
             eval_bindings: Vec::new(),
@@ -3091,17 +3136,30 @@ impl<'a> Interp<'a> {
         let depth = self.frames.len();
         self.push_frame(code, env, this, args, callee)?;
         loop {
-            match self.step() {
+            // The fast loop first: it runs whole runs of records with `pc` in a register.
+            //
+            // `step`'s `pc` lives in the frame, so every instruction writes it back and
+            // reads it again — a store, a load and two bounds checks that a loop body does
+            // not need, because nothing outside the loop can run in between. This is the
+            // classic split: advance a register, and only spill it when leaving.
+            //
+            // `Some(value)` means the function ended by running off the end of its
+            // instruction array, which is a normal return.
+            let step = match self.run_fast() {
+                Some(value) => Ok(Step::Return(value)),
+                None => self.step(),
+            };
+            match step {
                 Ok(Step::Continue) => {}
                 Ok(Step::Return(value)) => {
-                    self.frames.pop();
+                    self.pop_frame();
                     // A frame that ended in a `tail_call` hands its value straight to
                     // its caller: nothing after the call can run, so every frame above
                     // the callee unwinds with the same value. See [`Frame::tail`] —
                     // the reference does not reuse frames either, so recursion depth
                     // and the stack-overflow limit behave the same way.
                     while self.frames.len() > depth && self.frame().tail {
-                        self.frames.pop();
+                        self.pop_frame();
                     }
                     if self.frames.len() == depth {
                         return Ok(value);
@@ -3196,8 +3254,10 @@ impl<'a> Interp<'a> {
         // before the resize, rather than `args.clone()` followed by a `drain().collect()`:
         // that was two heap allocations per call, on the path that `call:recursion` spends
         // all its time in — and for a function that never mentions `arguments`.
-        let mut passed_values = Vec::with_capacity(passed);
-        passed_values.extend_from_slice(&args[..passed]);
+        let mut passed_values = self.take_values(passed, Value::Undefined);
+        for (slot, value) in passed_values.iter_mut().zip(&args[..passed]) {
+            *slot = value.clone();
+        }
         args.resize(arg_count, Value::Undefined);
         args.truncate(arg_count);
         let cell_count = code.code.var_ref_count as usize;
@@ -3205,7 +3265,7 @@ impl<'a> Interp<'a> {
         for _ in 0..cell_count {
             cells.push(self.new_cell(Value::Undefined));
         }
-        let locals = vec![Value::Undefined; code.code.vars.len()];
+        let locals = self.take_values(code.code.vars.len(), Value::Undefined);
         // A captured argument lives in its cell, not in the argument slot, so the
         // incoming value has to be moved there before the body runs.
         for (slot, cell) in code.arg_cell.iter().enumerate() {
@@ -3231,20 +3291,23 @@ impl<'a> Interp<'a> {
             }
         };
         let stack_depth = code.code.stack_size as usize + 1;
+        // Taken before the `push` borrows `self.frames`, because the operand stack comes
+        // out of the same recycle pool the locals did.
+        let stack = self.take_values(stack_depth, Value::Undefined);
         self.frames.push(Frame {
             code,
             env,
             this,
             args,
-            passed: passed_values.drain(..passed).collect(),
+            passed: passed_values,
             locals,
             cells,
             local_vars: None,
             // Exactly the depth the compiler computed, so the operand stack never
-            // reallocates. `16` was an arbitrary guess, and a loop that pushes more than
-            // that reallocated on its way in — a malloc per call, on the hottest path in
-            // the interpreter.
-            stack: Vec::with_capacity(stack_depth),
+            // reallocates. (`16` was an arbitrary guess, and a loop that pushed more than
+            // that reallocated on its way in — a malloc per call.) The recycle pool keeps
+            // the buffer between calls, so "exactly" costs nothing after the first one.
+            stack,
             pc: 0,
             at: 0,
             callee,
@@ -3254,6 +3317,52 @@ impl<'a> Interp<'a> {
             tail: false,
         });
         Ok(())
+    }
+
+    /// A value buffer of `len` slots, from the recycle pool when there is one.
+    ///
+    /// `clear` then `resize` reuses the capacity, so a warm pool allocates nothing.
+    fn take_values(&mut self, len: usize, fill: Value) -> Vec<Value> {
+        let mut buffer = self.free_values.pop().unwrap_or_default();
+        buffer.clear();
+        buffer.resize(len, fill);
+        buffer
+    }
+
+    /// Return a finished frame's value buffers for the next call to reuse.
+    fn recycle(&mut self, frame: &mut Frame) {
+        for mut buffer in [
+            std::mem::take(&mut frame.locals),
+            std::mem::take(&mut frame.passed),
+            std::mem::take(&mut frame.stack),
+        ] {
+            // **Empty it here, not when it is reused.** A holding buffer in the pool is a
+            // GC root: it kept every value the frame held reachable, which is invisible
+            // until a `WeakRef` or a `FinalizationRegistry` callback fails to fire. The
+            // `finalization_registry_runs_its_callback_at_a_safe_point` test caught
+            // exactly that within one run — the target `{}` of a finished IIFE was still
+            // in its operand stack, in the pool.
+            buffer.clear();
+            // A buffer with no capacity is what `Vec::new` is; putting it back would just
+            // fill the pool with nothing to offer.
+            if self.free_values.len() < RECYCLE_SLOTS
+                && buffer.capacity() > 0
+                && buffer.capacity() <= RECYCLE_MAX_CAPACITY
+            {
+                self.free_values.push(buffer);
+            }
+        }
+    }
+
+    /// Pop a finished frame and keep its buffers.
+    ///
+    /// Every place that drops a frame goes through here: a recycled buffer is also where
+    /// the values it held are dropped (`clear` runs the drops), so skipping this loses
+    /// nothing but the reuse.
+    fn pop_frame(&mut self) -> Option<Frame> {
+        let mut frame = self.frames.pop()?;
+        self.recycle(&mut frame);
+        Some(frame)
     }
 
     /// A memory checkpoint: does the heap still fit under its limit?
@@ -3569,8 +3678,36 @@ impl<'a> Interp<'a> {
         Ok(None)
     }
 
+    /// Whether every scope between here and the global object is an ordinary one.
+    ///
+    /// `eval` and `with` install extra scopes, and each of them may shadow the name the
+    /// bytecode resolved; when any is live the general path has to run in full order. When
+    /// none is — every ordinary program — a global read is a property read and nothing
+    /// else, and that is worth caching.
+    fn scopes_are_plain(&self) -> bool {
+        self.eval_caller.is_none()
+            && self.eval_with.is_none()
+            && self.eval_arguments.is_none()
+            && self.eval_bindings.is_empty()
+            && self.eval_scope.is_none()
+            // **Not** `frame().local_vars.is_none()`: a closure created inside a frame
+            // that ran a direct `eval("var z = 1")` inherits the eval's variables through
+            // its `ClosureEnv`, so the test has to be the same one the general path makes.
+            // Asking the frame only was a wrong answer — `test_with` lost `z`, which the
+            // upstream corpus caught and no unit test did.
+            && self.visible_local_vars().is_none()
+            && self.frame().env.eval_scope.is_none()
+    }
+
     fn get_global(&mut self, slot: usize) -> JsResult<Value> {
         let (name, lexical, _) = self.global_binding(slot);
+        // The common case, first: an ordinary global `var`, with a cache in front of the
+        // prototype walk. Everything below is the `eval`/`with`/lexical ordering, which
+        // cannot apply when `scopes_are_plain` — and when it does not apply we take the
+        // cache hit and return without touching any of it.
+        if !lexical && self.scopes_are_plain() {
+            return self.get_plain_global(&name, slot);
+        }
         if name == "arguments"
             && let Some(arguments) = &self.eval_arguments
         {
@@ -3637,6 +3774,35 @@ impl<'a> Interp<'a> {
             Some(value) => Ok(value),
             None => Err(self.throw_reference(&name)),
         }
+    }
+
+    /// Read a plain global `var`: a cached own data property, or the full lookup.
+    ///
+    /// Doing it here rather than inline in [`Interp::get_global`] keeps the ordering
+    /// — "the cache is only consulted when no `eval`/`with` scope exists" — in one place.
+    fn get_plain_global(&mut self, name: &str, slot: usize) -> JsResult<Value> {
+        let object = self.realm.global.clone();
+        let site = slot & (GLOBAL_CACHE_SLOTS - 1);
+        if let Some(cached) = &self.global_cache[site]
+            && cached.name == name
+            && object.upgrades_to(&cached.object)
+            && let Some(value) = object.data_property_at(cached.index, name)
+        {
+            return Ok(value);
+        }
+        // A miss: the global is inherited, or is an accessor, or the table moved. Walk the
+        // chain exactly as before, then remember the answer if it is worth remembering.
+        let Some(value) = self.get_property(&object, name)? else {
+            return Err(self.throw_reference(name));
+        };
+        if let Some(index) = object.own_data_index(name) {
+            self.global_cache[site] = Some(GlobalCache {
+                object: object.downgrade(),
+                name: name.to_string(),
+                index,
+            });
+        }
+        Ok(value)
     }
 
     /// Store to a global binding.
@@ -6364,7 +6530,7 @@ impl<'a> Interp<'a> {
         // happened at the `yield`.
         if let Some(exception) = raised {
             if self.catch_here(exception.clone()).is_none() {
-                self.frames.pop();
+                self.pop_frame();
                 state.phase = GeneratorPhase::Completed;
                 return Err(Signal::Throw(exception));
             }
@@ -6418,7 +6584,7 @@ impl<'a> Interp<'a> {
                     )));
                 }
                 Ok(Step::Return(value)) => {
-                    self.frames.pop();
+                    self.pop_frame();
                     if self.frames.len() > depth {
                         // A nested call finished: hand the value back to its caller and
                         // keep running the generator body.
@@ -6448,7 +6614,7 @@ impl<'a> Interp<'a> {
                         if self.catch_here(exception.clone()).is_some() {
                             break;
                         }
-                        self.frames.pop();
+                        self.pop_frame();
                     }
                 }
                 Err(Signal::OutOfMemory) => return Err(Signal::OutOfMemory),
@@ -6456,9 +6622,11 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Pop frames until `depth` are left.
+    /// Pop frames until `depth` are left, keeping their buffers.
     fn unwind_to(&mut self, depth: usize) {
-        self.frames.truncate(depth);
+        while self.frames.len() > depth {
+            self.pop_frame();
+        }
     }
     fn call_or_push(
         &mut self,
@@ -6827,34 +6995,33 @@ impl<'a> Interp<'a> {
         // The instruction is already decoded (see [`crate::insn`]), so this is an index
         // and a `Copy` read rather than a table lookup plus a width switch. Only the
         // borrow lives across the boundary; nothing is cloned.
+        // **One** borrow of the frame: fetch the record, then advance in the same scope.
+        // The obvious version borrowed it three times (`last` to read, `last_mut` to
+        // write, and once more inside the handler), and each is a bounds check plus an
+        // `Option` unwrap — on the one path every instruction takes.
         let Some((insn, next)) = ({
             let frame = self
                 .frames
-                .last()
+                .last_mut()
                 .expect("step() is only called with a live frame");
             // Past the last instruction is a normal return: the compiler ends a function
             // with `return`, and a jump to the end of a block lands here.
-            frame
-                .insns()
-                .get(frame.pc)
-                .copied()
-                // A fused record stands for the next few instructions, so the next `pc`
-                // is its width ahead — the instruction it replaces are never dispatched.
-                .map(|insn| (insn, frame.pc + insn.width()))
+            let insn = frame.insns().get(frame.pc).copied();
+            match insn {
+                None => None,
+                Some(insn) => {
+                    // A fused record stands for the next few instructions, so the next
+                    // `pc` is its width ahead — the instructions it replaces are never
+                    // dispatched. `at` is the byte offset a stack trace reports; it stays
+                    // an offset because the line table is keyed by bytes.
+                    frame.at = insn.offset as usize;
+                    frame.pc += insn.width();
+                    Some((insn, frame.pc))
+                }
+            }
         }) else {
             return Ok(Step::Return(Value::Undefined));
         };
-        {
-            // One borrow for both writes: `at` is the byte offset a stack trace reports
-            // and `pc` is the index execution resumes at, and they are always set
-            // together. `at` stays an offset because the line table is keyed by bytes.
-            let frame = self
-                .frames
-                .last_mut()
-                .expect("the frame was live a moment ago");
-            frame.at = insn.offset as usize;
-            frame.pc = next;
-        }
         self.check_memory()?;
         if insn.fused == crate::insn::Fused::None {
             self.execute_instruction(insn.op, insn.a, insn.b, next)
@@ -6869,6 +7036,7 @@ impl<'a> Interp<'a> {
     /// it cannot throw and cannot allocate — and anything else falls back to the real
     /// instructions, in their real order, so an exception leaves the operand stack
     /// exactly as it would have been.
+    #[inline]
     fn execute_fused(&mut self, insn: crate::insn::Insn) -> JsResult<Step> {
         use crate::insn::Fused;
         let slot = insn.a as usize;
@@ -6880,7 +7048,14 @@ impl<'a> Interp<'a> {
                 let delta = insn.b as i32;
                 match self.get_loc(slot) {
                     Value::Int(left) => {
-                        let answer = add_numbers(Value::Int(left), Value::Int(delta));
+                        // Inline rather than `add_numbers(Value::Int(..), Value::Int(..))`:
+                        // that built two `Value`s, called a function, and matched on them
+                        // again to reach this same `checked_add`. It is the innermost
+                        // operation of every accumulator in every program.
+                        let answer = match left.checked_add(delta) {
+                            Some(sum) => Value::Int(sum),
+                            None => Value::Float(left as f64 + delta as f64),
+                        };
                         self.put_loc(slot, answer);
                     }
                     other => {
@@ -6895,7 +7070,10 @@ impl<'a> Interp<'a> {
             // `x++` with the old value dropped: `get_loc x; post_inc; put_loc x; drop`.
             Fused::PostIncLoc => match self.get_loc(slot) {
                 Value::Int(left) => {
-                    let answer = add_numbers(Value::Int(left), Value::Int(1));
+                    let answer = match left.checked_add(1) {
+                        Some(sum) => Value::Int(sum),
+                        None => Value::Float(left as f64 + 1.0),
+                    };
                     self.put_loc(slot, answer);
                 }
                 other => {
@@ -6931,6 +7109,237 @@ impl<'a> Interp<'a> {
             Fused::None => unreachable!("only called for a fused record"),
         }
         Ok(Step::Continue)
+    }
+
+    /// Run records that cannot call script, cannot throw and cannot change frames.
+    ///
+    /// Returns `Some(value)` when the function ran off the end of its instructions (a
+    /// normal return), and `None` when it stopped in front of an instruction the slow path
+    /// has to handle — `pc` is written back either way, so `step` resumes at the right
+    /// place.
+    ///
+    /// **The invariant is the whole point.** Every arm here is restricted to work that
+    /// cannot run a getter, a `valueOf`, a `Symbol.toPrimitive`, or anything else in
+    /// script: no property access, no `ToPrimitive`, no `ToString`, no call, no allocation
+    /// that the memory limit has to see. An opcode whose operands turn out to need any of
+    /// that **stops the loop** instead of trying, so the slow path gets the instruction
+    /// untouched and with its operands still on the stack. That is why the fallback is a
+    /// `break` and not a duplicated slow arm: a second implementation of the same
+    /// semantics is how a wrong answer gets in with no test noticing.
+    ///
+    /// Each arm below is the *same* helper the slow arm calls (`get_loc`, `put_loc`,
+    /// `push`, `pop`, `binary_add`), so only the dispatch bookkeeping is new.
+    fn run_fast(&mut self) -> Option<Value> {
+        use crate::insn::Fused;
+        // One reference-count bump per *slow* instruction (a call, an allocation, a
+        // property access), never one per instruction — that distinction is worth
+        // two orders of magnitude and was measured as such.
+        let (code, mut pc) = {
+            let frame = self.frame();
+            (frame.code.clone(), frame.pc)
+        };
+        let insns = &code.insns;
+        loop {
+            let Some(insn) = insns.get(pc).copied() else {
+                self.frame_mut().pc = pc;
+                return Some(Value::Undefined);
+            };
+            match insn.fused {
+                // `x = k`
+                Fused::StoreImm => self.put_loc(insn.a as usize, Value::Int(insn.b as i32)),
+                // `x += k` on an integer. Anything else — a string, a float, a BigInt, an
+                // object — stops the loop so `binary_add` can decide.
+                Fused::AddImmLoc => {
+                    let slot = insn.a as usize;
+                    let delta = insn.b as i32;
+                    let Value::Int(left) = self.get_loc(slot) else {
+                        return self.stop(pc);
+                    };
+                    let sum = match left.checked_add(delta) {
+                        Some(sum) => Value::Int(sum),
+                        None => Value::Float(left as f64 + delta as f64),
+                    };
+                    self.put_loc(slot, sum);
+                }
+                // `x++` on an integer, old value dropped.
+                Fused::PostIncLoc => {
+                    let slot = insn.a as usize;
+                    let Value::Int(left) = self.get_loc(slot) else {
+                        return self.stop(pc);
+                    };
+                    let sum = match left.checked_add(1) {
+                        Some(sum) => Value::Int(sum),
+                        None => Value::Float(left as f64 + 1.0),
+                    };
+                    self.put_loc(slot, sum);
+                }
+                // A loop header, `if (!(x < arg)) goto target`, with both sides already
+                // integers — which is every `for (i = 0; i < n; i++)` whose counter and
+                // bound stayed small integers.
+                Fused::LtLocArgJump => {
+                    let loc = (insn.a >> 16) as usize;
+                    let arg = (insn.a & 0xFFFF) as usize;
+                    let (left, right) = (self.get_loc(loc), self.get_arg(arg));
+                    // Heavily measured: the bound is very often a `Float` even when the
+                    // counter is an `Int` — anything that came from `+scriptArgs[2]`,
+                    // `JSON.parse` or a division is one — so requiring both sides to be
+                    // `Int` sent every iteration of those loops down the slow path. The
+                    // comparison below is the same one `relational` makes for two numbers.
+                    if !is_number(&left) || !is_number(&right) {
+                        return self.stop(pc);
+                    }
+                    // `if_false` branches on the comparison being false, which is **not**
+                    // `a >= b`: a `NaN` bound makes `<` false, so the loop exits, while
+                    // `>=` is also false and would keep it running forever. Clippy wants the
+                    // negation folded; that would be a wrong answer.
+                    let ordered = left.to_number() < right.to_number();
+                    let take_branch = !ordered;
+                    if take_branch {
+                        pc = insn.b as usize;
+                        continue;
+                    }
+                }
+                Fused::None => match insn.op {
+                    // -- branches ---------------------------------------------------
+                    // A jump is an assignment now, because the target is an instruction
+                    // index. No arithmetic, no resolution table.
+                    Opcode::Goto | Opcode::Goto8 | Opcode::Goto16 => {
+                        pc = insn.a as usize;
+                        continue;
+                    }
+                    // `if_true`/`if_false` pop and test. `to_boolean` cannot run script.
+                    Opcode::IfTrue | Opcode::IfTrue8 | Opcode::IfFalse | Opcode::IfFalse8 => {
+                        let taken = self.pop().to_boolean();
+                        let want = matches!(insn.op, Opcode::IfTrue | Opcode::IfTrue8);
+                        if taken == want {
+                            pc = insn.a as usize;
+                            continue;
+                        }
+                    }
+                    // -- slot access -------------------------------------------------
+                    // A load's slot is already an operand (see `insn::implicit_operand`);
+                    // a captured one goes through its cell, which runs no script.
+                    Opcode::GetLoc
+                    | Opcode::GetLoc8
+                    | Opcode::GetLoc0
+                    | Opcode::GetLoc1
+                    | Opcode::GetLoc2
+                    | Opcode::GetLoc3 => {
+                        let value = self.get_loc(insn.a as usize);
+                        self.push(value);
+                    }
+                    Opcode::PutLoc
+                    | Opcode::PutLoc8
+                    | Opcode::PutLoc0
+                    | Opcode::PutLoc1
+                    | Opcode::PutLoc2
+                    | Opcode::PutLoc3 => {
+                        let value = self.pop();
+                        self.put_loc(insn.a as usize, value);
+                    }
+                    Opcode::GetArg
+                    | Opcode::GetArg0
+                    | Opcode::GetArg1
+                    | Opcode::GetArg2
+                    | Opcode::GetArg3 => {
+                        let value = self.get_arg(insn.a as usize);
+                        self.push(value);
+                    }
+                    Opcode::PutArg
+                    | Opcode::PutArg0
+                    | Opcode::PutArg1
+                    | Opcode::PutArg2
+                    | Opcode::PutArg3 => {
+                        let value = self.pop();
+                        self.put_arg(insn.a as usize, value);
+                    }
+                    // -- constants ---------------------------------------------------
+                    Opcode::PushMinus1
+                    | Opcode::Push0
+                    | Opcode::Push1
+                    | Opcode::Push2
+                    | Opcode::Push3
+                    | Opcode::Push4
+                    | Opcode::Push5
+                    | Opcode::Push6
+                    | Opcode::Push7
+                    | Opcode::PushI8
+                    | Opcode::PushI16
+                    | Opcode::PushI32 => self.push(Value::Int(insn.a as i32)),
+                    // -- stack shuffling ---------------------------------------------
+                    Opcode::Drop => {
+                        self.pop();
+                    }
+                    // -- arithmetic on two integers ----------------------------------
+                    //
+                    // The operands are *looked at* before they are popped, so a non-integer
+                    // pair leaves the stack exactly as the slow path expects to find it.
+                    Opcode::Add if self.numeric_pair() => {
+                        let right = self.pop();
+                        let left = self.pop();
+                        // Exactly [`add_numbers`], which is what the slow arm reaches.
+                        let answer = match (&left, &right) {
+                            (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
+                                Some(sum) => Value::Int(sum),
+                                None => Value::Float(*a as f64 + *b as f64),
+                            },
+                            _ => Value::Float(left.to_number() + right.to_number()),
+                        };
+                        self.push(answer);
+                    }
+                    Opcode::Sub
+                    | Opcode::And
+                    | Opcode::Or
+                    | Opcode::Xor
+                    | Opcode::Shl
+                    | Opcode::Sar
+                    | Opcode::Shr
+                        if self.numeric_pair() =>
+                    {
+                        let right = self.pop();
+                        let left = self.pop();
+                        let answer =
+                            arithmetic(insn.op, left, right).expect("numbers cannot throw");
+                        self.push(answer);
+                    }
+                    Opcode::Lt | Opcode::Lte | Opcode::Gt | Opcode::Gte if self.numeric_pair() => {
+                        let right = self.pop();
+                        let left = self.pop();
+                        let answer = self
+                            .relational(insn.op, left, right)
+                            .expect("numbers cannot throw");
+                        self.push(answer);
+                    }
+                    // -- return ------------------------------------------------------
+                    Opcode::Return => {
+                        let value = self.pop();
+                        self.frame_mut().pc = pc + insn.width();
+                        return Some(value);
+                    }
+                    Opcode::ReturnUndef => {
+                        self.frame_mut().pc = pc + insn.width();
+                        return Some(Value::Undefined);
+                    }
+                    // Everything else needs the slow path.
+                    _ => return self.stop(pc),
+                },
+            }
+            pc += insn.width();
+        }
+    }
+
+    /// Whether the top two operand-stack values are both numbers.
+    ///
+    /// The guard the fast loop uses before it takes an arithmetic record: two numbers
+    /// cannot run script, so the arm may not throw and may not change frames.
+    fn numeric_pair(&self) -> bool {
+        is_number(&self.peek(0)) && is_number(&self.peek(1))
+    }
+
+    /// Leave the fast loop in front of the record at `pc`, having executed nothing of it.
+    fn stop(&mut self, pc: usize) -> Option<Value> {
+        self.frame_mut().pc = pc;
+        None
     }
 
     fn push(&mut self, value: Value) {
@@ -10990,6 +11399,15 @@ fn arithmetic_slow(op: Opcode, left: Value, right: Value) -> JsResult<Value> {
         }
         _ => Value::Float(a),
     })
+}
+
+/// Whether a value is a number, which is the precondition for the arithmetic fast paths.
+///
+/// `Int` and `Float` are both numbers; nothing else is. A `BigInt` deliberately is not:
+/// `1n + 1` is a `TypeError` and `1n < 1` is a different comparison, so those take the
+/// slow path where the rules live.
+fn is_number(value: &Value) -> bool {
+    matches!(value, Value::Int(_) | Value::Float(_))
 }
 
 /// The `Value::Bool` a comparison operator answers for `ordering`.

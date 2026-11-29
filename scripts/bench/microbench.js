@@ -25,6 +25,8 @@
 // `scriptArgs[2]`. That shape means the harness can run *one* case per process (no
 // cross-case warm-up effects) and can scale the count down on a slow machine.
 
+var GLOBAL_A = 1, GLOBAL_B = 2;
+
 var CASES = {
     // -- dispatch ---------------------------------------------------------
     "dispatch:empty-loop": function (n) {
@@ -66,6 +68,18 @@ var CASES = {
         };
         for (var i = 0; i < n; i++) counter.add(1);
         return counter.value;
+    },
+
+    // -- globals ----------------------------------------------------------
+    //
+    // A `var` global is a property of the global object, so a read walks the prototype
+    // chain — and `call:recursion` spent a fifth of its time there, because `fib`'s
+    // recursive call is `get_var fib`. This case gives that path a score of its own
+    // instead of letting it hide inside the call cases.
+    "global:read": function (n) {
+        var total = 0;
+        for (var i = 0; i < n; i++) total += GLOBAL_A + GLOBAL_B;
+        return total;
     },
 
     // -- arrays -----------------------------------------------------------
@@ -130,6 +144,7 @@ var DEFAULTS = {
     "property:monomorphic": 5000000,
     "property:polymorphic": 5000000,
     "property:method-call": 2000000,
+    "global:read": 5000000,
     "array:indexed": 5000000,
     "array:push": 1000000,
     "array:map": 200000,

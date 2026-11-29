@@ -2020,6 +2020,38 @@ impl JsObject {
         property.value.clone()
     }
 
+    /// The own data property at `index`, if the key there is still `name`.
+    ///
+    /// The global-variable cache's validation. It takes a `&str` rather than a
+    /// `PropertyKey` on purpose: building a key allocates, and a cache that allocates on
+    /// every hit is not a cache. The index and the name together are enough — the caller
+    /// has already compared the name to the one it recorded.
+    pub fn data_property_at(&self, index: usize, name: &str) -> Option<Value> {
+        let data = self.data.borrow();
+        let (existing, property) = data.props.get(index)?;
+        if existing.as_str() != Some(name) || property.is_accessor() {
+            return None;
+        }
+        property.value.clone()
+    }
+
+    /// The index of the own **data** property `name`, for filling a cache.
+    ///
+    /// An accessor answers `None` — it must never be cached, because running its getter
+    /// is the whole point of not caching it.
+    pub fn own_data_index(&self, name: &str) -> Option<usize> {
+        let data = self.data.borrow();
+        let index = data
+            .props
+            .iter()
+            .position(|(existing, _)| existing.as_str() == Some(name))?;
+        let (_, property) = &data.props[index];
+        if property.is_accessor() || property.value.is_none() {
+            return None;
+        }
+        Some(index)
+    }
+
     /// Where `key` sits in this object's own property table, for caching.
     pub fn own_property_index(&self, key: &PropertyKey) -> Option<(usize, Value)> {
         let data = self.data.borrow();

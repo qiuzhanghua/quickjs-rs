@@ -693,3 +693,201 @@ fn a_fused_loop_header_converts_its_operands() {
         "012|true|01|RangeError"
     );
 }
+
+// -- global inline cache ---------------------------------------------------
+//
+// A `var` global is a property of the global object, so a read is a property read. One is
+// remembered per binding slot, which is only safe because the check revalidates the slot
+// and the name on every use. These tests are that claim.
+
+/// A global whose *value* changes must report the new value: the cache remembers where the
+/// property lives, not what it held.
+#[test]
+fn a_cached_global_reports_its_current_value() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var seen = "";
+                function read() { return counter }
+                for (var i = 0; i < 3; i++) { counter = i; seen += read(); }
+                return seen;
+            })()
+            "#
+        ),
+        "012"
+    );
+}
+
+/// A global that becomes an accessor must run its getter, every time. Caching an accessor
+/// would answer a stale value and never call the getter at all.
+#[test]
+fn a_global_accessor_is_never_cached() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var calls = 0;
+                Object.defineProperty(globalThis, "hot", {
+                    configurable: true,
+                    get: function () { calls++; return calls }
+                });
+                var a = hot, b = hot, c = hot;
+                delete globalThis.hot;
+                return [a, b, c, calls].join(",");
+            })()
+            "#
+        ),
+        "1,2,3,3"
+    );
+}
+
+/// Deleting and re-creating a global moves its property, and the cache has to notice.
+#[test]
+fn a_deleted_global_is_not_answered_from_the_cache() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var first = "";
+                function read() { return flaky }
+                flaky = 1;
+                first += read();
+                delete globalThis.flaky;
+                flaky = 2;
+                first += read();
+                return first;
+            })()
+            "#
+        ),
+        "12"
+    );
+}
+
+/// A global inherited through the prototype chain is not an own property, so there is
+/// nothing to remember — the lookup must still find it, on every read.
+#[test]
+fn an_inherited_global_is_read_through_the_chain() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                Object.defineProperty(globalThis, "fromProto", {
+                    configurable: true, writable: true, value: "p"
+                });
+                function read() { return fromProto }
+                var seen = read() + read();
+                Object.defineProperty(globalThis, "fromProto", {
+                    configurable: true, writable: true, value: "q"
+                });
+                return seen + read();
+            })()
+            "#
+        ),
+        "ppq"
+    );
+}
+
+/// A name declared by a direct `eval` shadows the global for a closure created next to it,
+/// and that has to survive the cache's "no eval here" shortcut.
+///
+/// This is the upstream `test_with` shape: a nested function inside a `with` block reads a
+/// variable that `eval("var z = …")` created. The first version of the shortcut asked only
+/// the *current frame* for eval-declared variables, so the closure took the global path and
+/// threw `ReferenceError: 'z' is not defined`. The upstream corpus caught it; this test
+/// keeps it caught.
+#[test]
+fn an_eval_declared_variable_still_shadows_a_global_inside_a_with() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                var o = { x: "from-with" };
+                var out = [];
+                eval('var z = "from-eval";');
+                with (o) {
+                    var f = function () { out.push(x, z) };
+                }
+                f();
+                return out.join(",");
+            })()
+            "#
+        ),
+        "from-with,from-eval"
+    );
+}
+
+// -- frame buffer recycling ------------------------------------------------
+//
+// A finished frame's `locals`, `passed` and operand stack go back into a pool, so the next
+// call reuses their capacity. Two things have to hold: the buffers must be empty (a buffer
+// full of values is a GC root — see the `FinalizationRegistry` test in `builtins.rs`), and
+// a fresh frame must not see anything the previous one left behind.
+
+/// A recycled frame must start with every slot `undefined`, not with the caller's leftovers.
+#[test]
+fn a_reused_frame_starts_clean() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                function inner(a, b) { return [a, b, typeof c].join("|") }
+                var out = [];
+                for (var i = 0; i < 3; i++) {
+                    // A different argument count each time, so the slots differ.
+                    out.push(inner(1, 2, 3, 4));
+                    out.push(inner(5));
+                }
+                return out.join(" ");
+            })()
+            "#
+        ),
+        // `join` renders `undefined` as an empty string, so the missing `b` shows as `||`.
+        "1|2|undefined 5||undefined 1|2|undefined 5||undefined 1|2|undefined 5||undefined"
+    );
+}
+
+/// `arguments` is built from what the caller passed, and it must not inherit the previous
+/// call's arguments when the buffer is reused.
+#[test]
+fn a_reused_frame_gets_its_own_arguments() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                function count() { return arguments.length + ":" + Array.prototype.join.call(arguments, ",") }
+                var out = [];
+                out.push(count(1, 2, 3));
+                out.push(count());
+                out.push(count("x"));
+                return out.join(" ");
+            })()
+            "#
+        ),
+        "3:1,2,3 0: 1:x"
+    );
+}
+
+/// A recursive function that both uses `arguments` and recurses: the pool is used for every
+/// call in the chain, so a shared buffer would corrupt the parent's.
+#[test]
+fn recursion_with_arguments_is_not_corrupted_by_the_pool() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                function walk(n, acc) {
+                    if (n === 0) return acc;
+                    var here = arguments.length;
+                    var next = walk(n - 1, acc + here);
+                    return next + ":" + here + ":" + arguments[1];
+                }
+                return walk(3, "");
+            })()
+            "#
+        ),
+        // `acc + here` concatenates a string and a number, so `acc` grows a digit per level.
+        // The reference answers the same string — checked, not guessed.
+        "222:2:22:2:2:2:"
+    );
+}

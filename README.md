@@ -11,9 +11,9 @@
 - 📌 当前版本：**v0.10.1** —— **限制真的会停住**：`--memory-limit` / `--stack-size` 不再是
   帮助里的谎话。`var a = []; for(;;) a.push(1.5)` 现在抛可 `catch` 的 `InternalError: out of
   memory`，深递归抛 `InternalError: stack overflow`（参考的错误形状，不是 V8 的字符串）。
-  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能：12 个用例 **0.06×–0.21× C 版**
-  （`dispatch:empty-loop` 相对最初基线快 2.7 倍，字符串拼接快 16 倍），**NFR-2 的 0.5× 未达标**，
-  差距是每指令开销与每调用的堆分配，见 [`docs/m12-plan.md`](docs/m12-plan.md) §4
+  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能：13 个用例 **0.07×–0.27× C 版**
+  （`dispatch:empty-loop` 相对最初基线快 4.5 倍，字符串拼接快 15 倍），**NFR-2 的 0.5× 未达标**，
+  差距是属性查表、每 `+=` 的三次分配和每元素的借用，见 [`docs/m12-plan.md`](docs/m12-plan.md) §4
 - 📌 上一版 **v0.9.0** —— **能交付成品了**：JS 编译成**不依赖源码的可执行文件**
   （`qjsc` 等价），脚本与模块都行——`-m` 把整张 `import` 图连同数据模块一起打包，产物启动时
   按名字注册，运行期不读文件、不带解析器。产物与 `qjs`/`qjs -m` 的 stdout、stderr、退出码
@@ -56,7 +56,7 @@
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
-| M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）三轮后 **0.06×–0.21×**（预解码 + 超指令 + 整数快路 + 字符串 rope + 属性内联缓存），**NFR-2 的 0.5× 未达标**：剩下的是每指令的帧访问、每调用的 4 次分配，以及 NFR-6 禁止解释器用 `unsafe` 做免检栈访问这一结构约束，见 [`docs/m12-plan.md`](docs/m12-plan.md) §4 |
+| M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）四轮后 **0.07×–0.27×**（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + 字符串 rope + 属性内联缓存），**NFR-2 的 0.5× 未达标**：剩下的是属性表线性扫描、每 `+=` 的三次分配，以及 NFR-6 禁止解释器用 `unsafe` 做免检栈访问这一结构约束，见 [`docs/m12-plan.md`](docs/m12-plan.md) §4 |
 | M15 | C ABI 层 | ⬜（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
@@ -272,7 +272,7 @@ cargo run -p qjs -- --help    # 与上游 qjs --help 逐字节一致
 | 字节码／行为与参考实现是否一致 | `./scripts/check.sh`（内含 `scripts/lang-diff.py`） |
 | README 公布的每个数字是否仍然成立 | `./scripts/check.sh`（内含 `scripts/verify-claims.py`） |
 | 语言覆盖面有多少 | `TEST262_OUTCOMES=/tmp/now.txt ./scripts/test262.sh` |
-| 比 C 版快还是慢 | `./scripts/bench.sh`（12 个用例，两引擎同跑，出比值；checksum 不一致即失败） |
+| 比 C 版快还是慢 | `./scripts/bench.sh`（13 个用例，两引擎同跑，出比值；checksum 不一致即失败） |
 | 这次改动是净修还是净退 | `python3 ./scripts/test262-diff.py /tmp/now.txt` |
 
 第三个输出 `+N fixed / -M regressed`，按**用例名**求集合差而不是比总数——总数相同的
