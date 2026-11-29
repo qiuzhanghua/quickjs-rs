@@ -62,9 +62,15 @@ pub enum SuspendKind {
     Initial,
     /// `yield expr`: the value is on the stack and the caller gets `{value, done:false}`.
     Yield,
-    /// `yield* expr`: like `Yield`, but the value is already an `{value, done}` object
-    /// from the inner iterator and is handed straight back.
+    /// `yield* expr` in a *sync* generator: like `Yield`, but the value is already an
+    /// `{value, done}` object from the inner iterator and is handed straight back.
     YieldStar,
+    /// `yield* expr` in an *async* generator: the compiled shape extracts `.value` first, so
+    /// what was yielded is the plain value and still has to be awaited and wrapped —
+    /// `AsyncGeneratorYield` does `Await(value)` before handing it out. Sharing `YieldStar`
+    /// made it pass a bare value through as if it were an iterator result, so
+    /// `async function* g(){ yield* [1] }` answered `{value: {value: 1, done: false}}`.
+    AsyncYieldStar,
     /// `await expr`: the value is a promise the async machinery has to settle first.
     Await,
 }
@@ -317,6 +323,10 @@ const RESUME_NEXT: i32 = 0;
 /// The magic number `return()` resumes a `yield` with; any non-zero value makes the
 /// generator fall into its `return_async`.
 const RESUME_RETURN: i32 = 1;
+/// The magic number `throw()` resumes a `yield*` with. Unlike `return`, a throw cannot be
+/// folded into the same branch: the compiled delegation has to tell `2` apart to know it
+/// must forward the exception into the inner iterator rather than finish.
+const RESUME_THROW: i32 = 2;
 
 /// One microtask.
 ///
@@ -569,6 +579,51 @@ pub struct GeneratorState {
     /// leaves an extra value on the operand stack that the next instruction then
     /// consumes — a wrong answer rather than a crash.
     parked_on_await: bool,
+    /// Whether the last suspension was a `yield*` rather than a plain `yield`.
+    ///
+    /// It decides what a `throw()` from the caller means. At a plain `yield` the exception
+    /// is raised *at* the yield, so the body's own `try`/`catch` sees it. At a `yield*` it
+    /// has to be forwarded into the inner iterator's `throw` method instead — which is the
+    /// `rethrow` branch the compiled delegation emits — because that is the whole point of
+    /// delegating. Tracking it as part of the phase, the way the reference splits
+    /// `SUSPENDED_YIELD` from `SUSPENDED_YIELD_STAR`, is what makes the two cases
+    /// distinguishable; without it `try { yield* xs } catch (e)` swallowed the caller's
+    /// exception and never reached `xs.throw`.
+    parked_on_yield_star: bool,
+    /// Pending `next`/`return`/`throw` calls, oldest first.
+    ///
+    /// An async generator is a queue, not a re-entrant function: `it.next(); it.next(v)`
+    /// called back to back must answer in that order, with the second call's value
+    /// arriving at the *second* `yield`. Running each call straight into the body — which
+    /// is what this engine did before — delivered the last queued value to whichever
+    /// suspension happened to be live, so `var a = yield 1; var b = yield a` saw
+    /// `a === b ===` the final argument.
+    ///
+    /// The front entry is the one being served; it stays there (with `async_busy` set)
+    /// until its promise settles, because an `await` inside the body is a suspension of
+    /// the *driver*, not the end of the request.
+    requests: std::collections::VecDeque<AsyncRequest>,
+    /// Whether the front request is in flight.
+    async_busy: bool,
+}
+
+/// How one async-generator request ended.
+enum AsyncOutcome {
+    /// The method answered this `{value, done}`.
+    Value(Value),
+    /// The body threw.
+    Error(Value),
+}
+
+/// One queued `next`/`return`/`throw` on an async generator: the reference's
+/// `JSAsyncGeneratorRequest`.
+pub struct AsyncRequest {
+    /// Which method was called.
+    kind: ResumeKind,
+    /// Its argument.
+    value: Value,
+    /// The promise the method answered.
+    promise: Gc<JsObject>,
 }
 
 /// Which of §27.5.3.3's states a generator is in.
@@ -588,6 +643,10 @@ impl js_gc::Trace for GeneratorState {
     fn trace(&self, tracer: &mut js_gc::Tracer) {
         if let Some(frame) = &self.frame {
             frame.trace(tracer);
+        }
+        for request in &self.requests {
+            request.value.trace(tracer);
+            tracer.visit(&request.promise);
         }
     }
 }
@@ -1840,13 +1899,11 @@ impl<'a> Interp<'a> {
                 }
                 results.array_set(index, Value::Object(record));
             }
-            2 => {
-                // `any`: the first fulfilment wins; a full sweep of rejections does not
-                // settle here — it is handled by the count below.
-                if fulfilled {
-                    self.resolve_promise_with(&outcome, value)?;
-                    return Ok(());
-                }
+            // `any`: the first fulfilment wins; a full sweep of rejections does not settle
+            // here — it is handled by the count below.
+            2 if fulfilled => {
+                self.resolve_promise_with(&outcome, value)?;
+                return Ok(());
             }
             _ => {}
         }
@@ -1945,6 +2002,9 @@ impl<'a> Interp<'a> {
             frame: Some(frame),
             phase: GeneratorPhase::SuspendedStart,
             parked_on_await: false,
+            parked_on_yield_star: false,
+            requests: std::collections::VecDeque::new(),
+            async_busy: false,
         };
         let coroutine = self.new_object(Some(self.realm.generator_proto.clone()));
         coroutine.with_mut(|data| {
@@ -1968,6 +2028,9 @@ impl<'a> Interp<'a> {
                     frame: None,
                     phase: GeneratorPhase::Executing,
                     parked_on_await: false,
+                    parked_on_yield_star: false,
+                    requests: std::collections::VecDeque::new(),
+                    async_busy: false,
                 },
             )),
             _ => None,
@@ -4934,7 +4997,21 @@ impl<'a> Interp<'a> {
                     fulfilled: *fulfilled,
                 }),
                 Callable::ModuleBinding { cell } => Some(NativeCall::ModuleBinding(cell.clone())),
-                Callable::YieldResult { promise, done } => Some(NativeCall::YieldResult {
+                Callable::CompletedReturn {
+                    generator,
+                    promise,
+                    rejected,
+                } => Some(NativeCall::CompletedReturn {
+                    generator: generator.clone(),
+                    promise: promise.clone(),
+                    rejected: *rejected,
+                }),
+                Callable::YieldResult {
+                    generator,
+                    promise,
+                    done,
+                } => Some(NativeCall::YieldResult {
+                    generator: generator.clone(),
                     promise: promise.clone(),
                     done: *done,
                 }),
@@ -5125,10 +5202,28 @@ impl<'a> Interp<'a> {
                 Ok(Value::Undefined)
             }
             Some(NativeCall::ModuleBinding(cell)) => Ok(cell.get()),
-            Some(NativeCall::YieldResult { promise, done }) => {
+            Some(NativeCall::CompletedReturn {
+                generator,
+                promise,
+                rejected,
+            }) => {
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                let outcome = if rejected {
+                    AsyncOutcome::Error(value)
+                } else {
+                    AsyncOutcome::Value(self.iterator_result(value, true)?)
+                };
+                self.settle_async_request(&generator, &promise, outcome)?;
+                Ok(Value::Undefined)
+            }
+            Some(NativeCall::YieldResult {
+                generator,
+                promise,
+                done,
+            }) => {
                 let value = args.first().cloned().unwrap_or(Value::Undefined);
                 let result = self.iterator_result(value, done)?;
-                self.fulfill_promise(&promise, result);
+                self.settle_async_request(&generator, &promise, AsyncOutcome::Value(result))?;
                 Ok(Value::Undefined)
             }
             Some(NativeCall::GeneratorResume {
@@ -5246,12 +5341,24 @@ impl<'a> Interp<'a> {
                 }
                 Ok(Value::Object(object))
             }
-            // `this function`: what a named function expression binds its own name to.
+            // `this.active_func`: the constructor `super()` resolves against.
+            //
+            // Only ever asked of a *non-arrow* frame. An arrow has no `[[ThisMode]]` of its
+            // own, so it inherits this from the function it was written in along with `this`
+            // — and that is a lexical relationship, not a stack one: an arrow that escaped
+            // the constructor and is called back later (`iter.return = () => super()`) has
+            // the constructor nowhere on the stack. The compiler therefore reads it out of
+            // a closure variable of the enclosing function, exactly as the reference does
+            // with its `this_active_func` local.
             2 => Ok(self
                 .current_callee()
                 .map_or(Value::Undefined, Value::Object)),
             // `new.target`: set by `construct`, `undefined` for an ordinary call, and
-            // inherited from the caller inside an `eval`.
+            // inherited from the caller inside an `eval`. An arrow has no `new.target` of
+            // its own either, so the lookup walks out to the nearest non-arrow frame for
+            // the same reason as `this.active_func` above — without that, `super()` inside
+            // an arrow passed `undefined` as the new target and the parent constructor was
+            // then rejected for being invoked without `new`.
             3 => Ok(self
                 .eval_new_target
                 .clone()
@@ -5456,6 +5563,9 @@ impl<'a> Interp<'a> {
             frame: Some(frame),
             phase: GeneratorPhase::SuspendedStart,
             parked_on_await: false,
+            parked_on_yield_star: false,
+            requests: std::collections::VecDeque::new(),
+            async_busy: false,
         };
         // Run to the first suspension. For a generator that is `initial_yield`, so no
         // body code runs; for a malformed body it would be the first `yield`.
@@ -5503,6 +5613,9 @@ impl<'a> Interp<'a> {
                     frame: None,
                     phase: GeneratorPhase::Executing,
                     parked_on_await: false,
+                    parked_on_yield_star: false,
+                    requests: std::collections::VecDeque::new(),
+                    async_busy: false,
                 },
             )),
             _ => None,
@@ -5547,8 +5660,153 @@ impl<'a> Interp<'a> {
         value: Value,
     ) -> JsResult<Value> {
         let promise = self.new_promise();
-        self.step_async_generator(generator, &promise, kind, value)?;
+        // Queue, then serve if nothing else is: `it.next(); it.next(v)` has to answer in
+        // that order, and the second value must reach the *second* `yield`.
+        let idle = generator.with_mut(|data| match &mut data.kind {
+            ObjectKind::Generator(state) => {
+                state.requests.push_back(AsyncRequest {
+                    kind,
+                    value,
+                    promise: promise.clone(),
+                });
+                !state.async_busy
+            }
+            _ => false,
+        });
+        if idle {
+            self.next_async_request(generator)?;
+        }
         Ok(Value::Object(promise))
+    }
+
+    /// Serve the front queued request, if the generator is free to run one.
+    ///
+    /// A finished generator answers from the queue without running anything:
+    /// `next` is `{undefined, done:true}`, `return(v)` is `{v, done:true}` with `v` awaited
+    /// first, and `throw(e)` rejects.
+    fn next_async_request(&mut self, generator: &Gc<JsObject>) -> JsResult<()> {
+        enum Front {
+            Idle,
+            Run(ResumeKind, Value, Gc<JsObject>),
+            Finished(ResumeKind, Value, Gc<JsObject>),
+        }
+        let front = generator.with_mut(|data| match &mut data.kind {
+            ObjectKind::Generator(state) => {
+                let Some(request) = state.requests.front() else {
+                    return Front::Idle;
+                };
+                // Busy means a request is still in flight — awaiting inside the body, not
+                // finished. Serving another now would interleave two requests.
+                if state.async_busy && state.phase != GeneratorPhase::Completed {
+                    return Front::Idle;
+                }
+                let kind = request.kind;
+                let value = request.value.clone();
+                let promise = request.promise.clone();
+                state.async_busy = true;
+                if state.phase == GeneratorPhase::Completed {
+                    Front::Finished(kind, value, promise)
+                } else {
+                    Front::Run(kind, value, promise)
+                }
+            }
+            _ => Front::Idle,
+        });
+        match front {
+            Front::Idle => Ok(()),
+            Front::Run(kind, value, promise) => {
+                self.step_async_generator(generator, &promise, kind, value)
+            }
+            Front::Finished(kind, value, promise) => match kind {
+                ResumeKind::Throw => {
+                    self.settle_async_request(generator, &promise, AsyncOutcome::Error(value))
+                }
+                ResumeKind::Next | ResumeKind::Start => {
+                    let result = self.iterator_result(Value::Undefined, true)?;
+                    self.settle_async_request(generator, &promise, AsyncOutcome::Value(result))
+                }
+                ResumeKind::Return => {
+                    // `js_async_generator_completed_return`: the value is awaited before it
+                    // becomes `{value, done: true}`, so `it.return(Promise.resolve(1))` on a
+                    // finished generator answers `1`, not a promise.
+                    let resolved = match self.promise_resolve_value(value) {
+                        Ok(resolved) => resolved,
+                        Err(Signal::Throw(reason)) => {
+                            return self.settle_async_request(
+                                generator,
+                                &promise,
+                                AsyncOutcome::Error(reason),
+                            );
+                        }
+                        Err(other) => return Err(other),
+                    };
+                    let done = JsObject::function(
+                        self.heap,
+                        Some(self.realm.function_proto.clone()),
+                        Callable::CompletedReturn {
+                            generator: generator.clone(),
+                            promise: promise.clone(),
+                            rejected: false,
+                        },
+                    );
+                    let failed = JsObject::function(
+                        self.heap,
+                        Some(self.realm.function_proto.clone()),
+                        Callable::CompletedReturn {
+                            generator: generator.clone(),
+                            promise: promise.clone(),
+                            rejected: true,
+                        },
+                    );
+                    let Value::Object(resolved) = resolved else {
+                        return self.settle_async_request(
+                            generator,
+                            &promise,
+                            AsyncOutcome::Error(Value::Undefined),
+                        );
+                    };
+                    self.perform_then(
+                        &resolved,
+                        Some(Value::Object(done)),
+                        Some(Value::Object(failed)),
+                    )?;
+                    Ok(())
+                }
+            },
+        }
+    }
+
+    /// Settle the front request and start the next one.
+    ///
+    /// Every path out of [`Interp::step_async_generator`] goes through here, so the
+    /// "busy" flag and the queue cannot drift: a promise settled without releasing the
+    /// generator would strand every later request.
+    fn settle_async_request(
+        &mut self,
+        generator: &Gc<JsObject>,
+        promise: &Gc<JsObject>,
+        outcome: AsyncOutcome,
+    ) -> JsResult<()> {
+        let settled = generator.with_mut(|data| match &mut data.kind {
+            ObjectKind::Generator(state) => {
+                let front = state.requests.front();
+                debug_assert!(
+                    front.is_some_and(|request| Gc::ptr_eq(&request.promise, promise)),
+                    "a request settled outside its turn"
+                );
+                state.requests.pop_front();
+                state.async_busy = false;
+                true
+            }
+            _ => false,
+        });
+        if settled {
+            match outcome {
+                AsyncOutcome::Value(value) => self.fulfill_promise(promise, value),
+                AsyncOutcome::Error(reason) => self.reject_promise(promise, reason),
+            }
+        }
+        self.next_async_request(generator)
     }
 
     /// Dispose a list of `(resource, disposeMethod)` pairs, awaiting each disposer.
@@ -5680,8 +5938,7 @@ impl<'a> Interp<'a> {
         let (value, done, ready, reason) = match stepped {
             Ok(stepped) => stepped,
             Err(Signal::Throw(reason)) => {
-                self.reject_promise(promise, reason);
-                return Ok(());
+                return self.settle_async_request(generator, promise, AsyncOutcome::Error(reason));
             }
             Err(other) => return Err(other),
         };
@@ -5690,8 +5947,11 @@ impl<'a> Interp<'a> {
             let awaited = match self.promise_resolve_value(value) {
                 Ok(awaited) => awaited,
                 Err(Signal::Throw(reason)) => {
-                    self.reject_promise(promise, reason);
-                    return Ok(());
+                    return self.settle_async_request(
+                        generator,
+                        promise,
+                        AsyncOutcome::Error(reason),
+                    );
                 }
                 Err(other) => return Err(other),
             };
@@ -5732,8 +5992,11 @@ impl<'a> Interp<'a> {
             let awaited = match self.promise_resolve_value(value) {
                 Ok(awaited) => awaited,
                 Err(Signal::Throw(reason)) => {
-                    self.reject_promise(promise, reason);
-                    return Ok(());
+                    return self.settle_async_request(
+                        generator,
+                        promise,
+                        AsyncOutcome::Error(reason),
+                    );
                 }
                 Err(other) => return Err(other),
             };
@@ -5746,6 +6009,7 @@ impl<'a> Interp<'a> {
                 self.heap,
                 Some(self.realm.function_proto.clone()),
                 Callable::YieldResult {
+                    generator: generator.clone(),
                     promise: promise.clone(),
                     done,
                 },
@@ -5772,8 +6036,7 @@ impl<'a> Interp<'a> {
         } else {
             self.iterator_result(value, done)?
         };
-        self.fulfill_promise(promise, result);
-        Ok(())
+        self.settle_async_request(generator, promise, AsyncOutcome::Value(result))
     }
 
     /// The `{value, done}` object an iterator method answers with.
@@ -5842,7 +6105,18 @@ impl<'a> Interp<'a> {
                 frame.stack.push(value);
                 frame.stack.push(Value::Int(RESUME_RETURN));
             }
-            ResumeKind::Throw => raised = Some(value),
+            ResumeKind::Throw => {
+                // At a `yield*` the exception is *data* for the delegation: the compiled
+                // code resumes with the value and magic `2` and calls the inner iterator's
+                // `throw`. Everywhere else it is raised at the suspension point, so the
+                // body's own handler sees it.
+                if state.phase == GeneratorPhase::SuspendedYield && state.parked_on_yield_star {
+                    frame.stack.push(value);
+                    frame.stack.push(Value::Int(RESUME_THROW));
+                } else {
+                    raised = Some(value);
+                }
+            }
         }
         state.phase = GeneratorPhase::Executing;
 
@@ -5877,6 +6151,8 @@ impl<'a> Interp<'a> {
                     };
                     state.frame = Some(frame);
                     state.parked_on_await = reason == SuspendKind::Await;
+                    state.parked_on_yield_star =
+                        matches!(reason, SuspendKind::YieldStar | SuspendKind::AsyncYieldStar);
                     state.phase = if reason == SuspendKind::Initial {
                         GeneratorPhase::SuspendedStart
                     } else {
@@ -6975,7 +7251,8 @@ impl<'a> Interp<'a> {
             }
             InitialYield => return Ok(Step::Suspend(SuspendKind::Initial)),
             Yield => return Ok(Step::Suspend(SuspendKind::Yield)),
-            YieldStar | AsyncYieldStar => return Ok(Step::Suspend(SuspendKind::YieldStar)),
+            YieldStar => return Ok(Step::Suspend(SuspendKind::YieldStar)),
+            AsyncYieldStar => return Ok(Step::Suspend(SuspendKind::AsyncYieldStar)),
             Await => return Ok(Step::Suspend(SuspendKind::Await)),
             ReturnAsync => {
                 // The reference's `return_async` returns `undefined` and lets the resume
@@ -7543,10 +7820,28 @@ impl<'a> Interp<'a> {
                 }
             }
             IteratorClose => {
-                // `iter next catch_offset ->`
+                // `iter_obj next catch_offset ->`: abandon a `for of` loop, which means
+                // calling the iterator's `return` so it can release whatever it holds.
+                //
+                // The catch offset goes first, so an exception from `return` is not caught
+                // by the loop being abandoned. This used to pop the three operands and call
+                // nothing at all, which made `break` out of a `for of` invisible to an
+                // iterator with a `return` method.
                 self.pop();
                 self.pop();
-                self.pop();
+                let iterator = self.pop();
+                if !matches!(iterator, Value::Undefined) {
+                    let method = self.read_field(&iterator, "return")?;
+                    if !matches!(method, Value::Undefined | Value::Null) {
+                        let result = self.call_value(method, iterator.clone(), Vec::new())?;
+                        // §7.4.6: a `return` that answers a non-object is a TypeError.
+                        if !matches!(result, Value::Object(_)) {
+                            return Err(Signal::Throw(
+                                self.make_error("TypeError", "iterator must return an object"),
+                            ));
+                        }
+                    }
+                }
             }
             Import => {
                 // `import(specifier)`: the options slot is on top and is not read yet.
@@ -7587,18 +7882,33 @@ impl<'a> Interp<'a> {
                 // `result -> value done`. A missing result object means the iterator was
                 // already exhausted, which the loop treats as `done`.
                 let result = self.pop();
-                let Value::Object(object) = &result else {
-                    self.push(Value::Undefined);
-                    self.push(Value::Bool(true));
-                    return Ok(Step::Continue);
+                let done = match &result {
+                    Value::Object(object) => self
+                        .get_property(object, "done")?
+                        .is_some_and(|value| value.to_boolean()),
+                    _ => true,
                 };
-                let done = self
-                    .get_property(object, "done")?
-                    .is_some_and(|value| value.to_boolean());
                 if done {
+                    // Clear the iterator object so the `iterator_close` the loop emits on
+                    // its way out has nothing to close: `AsyncIteratorClose` must *not* run
+                    // on normal completion, and this is where a normal completion is
+                    // recognised — the same trick `for_of_next` uses, which also replaces
+                    // the slot with `undefined`.
+                    //
+                    // The layout is fixed because only `for await` emits this opcode:
+                    // `iter next catch [result]`, so the iterator is three below the top.
+                    let depth = self.frame().stack.len();
+                    if depth >= 3 {
+                        self.frame_mut().stack[depth - 3] = Value::Undefined;
+                    }
                     self.push(Value::Undefined);
                     self.push(Value::Bool(true));
                 } else {
+                    let Value::Object(object) = &result else {
+                        self.push(Value::Undefined);
+                        self.push(Value::Bool(true));
+                        return Ok(Step::Continue);
+                    };
                     let value = self
                         .get_property(object, "value")?
                         .unwrap_or(Value::Undefined);
@@ -7697,6 +8007,9 @@ impl<'a> Interp<'a> {
             .map(|atom| match atom {
                 Atom::Str(text) => text.clone(),
                 Atom::Index(value) => value.to_string(),
+                // `JS_ATOM_NULL`: no name. The opcodes that take one (the generic
+                // `throw_error`, `delete super.x`) never read it.
+                Atom::Null => String::new(),
             })
             .unwrap_or_default()
     }
@@ -9699,8 +10012,15 @@ enum NativeCall {
     },
     /// Read a module namespace's binding out of its cell.
     ModuleBinding(Gc<Cell>),
+    /// Finish a completed async generator's `return(v)` once `v` has settled.
+    CompletedReturn {
+        generator: Gc<JsObject>,
+        promise: Gc<JsObject>,
+        rejected: bool,
+    },
     /// Answer a pending async-generator method with `{value, done}`.
     YieldResult {
+        generator: Gc<JsObject>,
         promise: Gc<JsObject>,
         done: bool,
     },

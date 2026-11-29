@@ -9,7 +9,7 @@
 //! Format reference: `js_dump_function_bytecode` and `dump_byte_code` in
 //! `quickjs.c`.
 
-use crate::bytecode::{Atom, ClosureType, Constant, Function, Instruction, Operand};
+use crate::bytecode::{Atom, ClosureType, Constant, Function, FunctionKind, Instruction, Operand};
 use crate::opcode::{OpFormat, Opcode};
 use std::fmt::Write;
 
@@ -18,7 +18,10 @@ pub fn disassemble_function(out: &mut String, function: &Function) {
     if let Some(filename) = &function.filename {
         let _ = write!(out, "{filename}:{}:{}: ", function.line, function.column);
     }
-    let star = if function.kind.is_generator() {
+    // `&"*"[b->func_kind != JS_FUNC_GENERATOR]`: the star marks a *plain* generator only.
+    // An `async function*` prints without one — the reference's own table is what decides,
+    // and matching it is the whole point of this dump.
+    let star = if function.kind == FunctionKind::Generator {
         "*"
     } else {
         ""
@@ -278,8 +281,11 @@ fn print_var_name(out: &mut String, function: &Function, slot: Slot) {
 /// tagging it — while a string atom prints bare only if it is an ASCII
 /// identifier, and double-quoted otherwise.
 pub fn print_atom(atom: &Atom) -> String {
-    if let Atom::Index(index) = atom {
-        return index.to_string();
+    match atom {
+        Atom::Index(index) => return index.to_string(),
+        // No name at all, which the reference prints as `<null>`.
+        Atom::Null => return "<null>".to_string(),
+        Atom::Str(_) => {}
     }
     let text = atom.as_str().unwrap_or_default();
     if is_ascii_ident(text) {

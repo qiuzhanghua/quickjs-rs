@@ -370,12 +370,63 @@ M11 AOT    依赖 M10a 完成后才有意义
 - **M10a 内部严格串行**：a2 的 `define_private_field` 是 a3 方法安装的基础。
 - **M10c 可并行**：它只动 `quickjs-parse` 的判定与新增测试文件。
 
+## 4quater. 异步生成器与 `yield*`（完成）
+
+异步生成器**不是**一个返回 promise 的函数，它是一个**队列**。每个 `next`/`return`/`throw`
+是一个请求，按顺序服务；体内的 `await` 挂起的是**驱动器**，不是当前请求。原来的实现把每条
+请求直接打进函数体，于是「先调用三次 next 再等」的语义全错：最后一个参数被投给了任意一个
+活着的挂起点。
+
+补上的东西：
+
+| 项 | 内容 |
+|---|---|
+| 请求队列 | `GeneratorState.requests`（`VecDeque`）+ `async_busy`；队首在它自己的 promise settle 之前一直留在队列里，因为 await 不是请求的结束 |
+| 完成态应答 | 已完成的生成器不跑函数体直接应答：`next`→`{undefined,true}`、`return(v)`→**先 await** `v` 再 `{v,true}`、`throw(e)`→拒绝 |
+| `yield*` 的异步协议 | `for_await_of_start` + 每步 `await` + `get_field value; async_yield_star`，且返回/抛出路上的每个 `iterator_call` 都跟一个 `await` |
+| `yield`/`return` 的 await | 异步生成器的 `yield v` 与 `return v` 都先 settle `v`（`AsyncGeneratorYield` 的 `Await(value)`） |
+| 关闭迭代器时才 await | `emit_iterator_close` 的两套形态：同步一条 `iterator_close`，异步内联 `dup; is_undefined; …; call_method 0; await` |
+
+### 顺带修掉的四个静默错
+
+| bug | 症状 |
+|---|---|
+| `initial_yield` 发在**参数之前** | `function* g(a = sideEffect())` 在被调用时不跑 `sideEffect()`，推迟到第一次 `next()`；`function* g(a = (()=>{throw})())` 根本不抛。29 条 test262 因此「应抛未抛」 |
+| `return_async` 不算终止指令 | 生成器体末尾的 `return` 后面又跟了一条隐式 `undefined; return_async` |
+| `yield*` 的 `throw` 被体自己的 `catch` 吞掉 | 调用方的 `throw()` 必须转发给内层迭代器的 `throw`。生成器状态原来不区分「停在 `yield`」和「停在 `yield*`」（参考的 `SUSPENDED_YIELD` vs `SUSPENDED_YIELD_STAR`），补上后 `try { yield* xs } catch` 不再劫持异常 |
+| `IteratorClose` 是空实现 | `break` 跳出 `for of` 从不调用内层 `return`。补上之后又暴露两个更早的 bug：`for await` 正常结束也去关闭（`iterator_get_value_done` 现在按参考的做法在 done 时清空迭代器槽位）、异步关闭没有 await |
+
+### 顺带修掉的两个 `super` 作用域错
+
+`special_object 2`（`this.active_func`）与 `special_object 3`（`new.target`）原来只看**当前帧的
+callee**。箭头函数没有自己的 `this`/`new.target`/`super`，它读的是**书写位置所在函数**的——这是
+词法关系，不是栈关系。`iter.return = () => super()` 这种逃出构造器的箭头被回调时，构造器不在
+栈上，于是 `super()` 要么「不是构造器」要么「必须用 new 调用」。
+
+照参考的做法给外层函数加 `this.active_func` / `new.target` 两个本地变量，箭头通过闭包读它们。
+顺带把这两个本地变量的名字改成参考 dump 里的拼写（`1: var new.target`）。
+
+### 本轮数字
+
+- test262 `language`：18778 → **20267（+1489，-0）**
+- test262 `built-ins`：14926 → **14947（+21，-0）**
+- `crates/quickjs-cli/tests/async_generators.rs`：7 组整进程对拍（yield/return 的 await、请求队列、
+  异步委托、throw 转发、完成态应答、`for await` 的关闭时机、逃逸箭头里的 `super`）
+- `disasm_diff` 新增 `generators_match_the_reference`（19 条，逐指令一致，未忽略）
+
+### 剩下的最大一块：参数作用域
+
+`async-generator` 目录剩下的 38 条几乎全是 `dstr/` 与 `dflt-params-*`。根因不在生成器：有参数
+默认值/解构的函数，参考保留 `args: a` 并在参数作用域里另建一个 `let a`（`set_loc_uninitialized`
++ `put_loc`），我们把参数整个搬成了两个普通本地，`args` 也就空了。这是一个独立的编译单元
+（参数作用域），影响所有函数而不只是生成器，记在 §6。
+
 ### 排在 M10a 之后的三个大头（按收益排序）
 
-1. **异步生成器的 `yield*`**：编译器在异步生成器里仍发 `for_of_start`（同步协议），应当是
-   `for_await_of_start` + `await` + `async_yield_star`。`class` 目录里 118+104+76+32 条
-   `async-gen-method-*` 失败绝大多数是这一条；`language/statements/async-generator` 同理。
-   与私有元素无关，是纯引擎缺口。
+1. **参数作用域**：有默认值或解构的函数，参考保留 `args: a` 并在参数作用域里另建 `let a`
+   （`set_loc_uninitialized` + `put_loc`），我们把参数整个搬成两个普通本地。`async-generator`
+   目录剩下的 38 条、`generators` 的 44 条、以及 `class` 目录里相当一部分 `dflt-params-*` /
+   `dstr/*` 都是它。影响所有函数，不只是生成器。
 2. **`class` 字节码的四条分歧**（§4ter 末表）：冗余 `goto`、方法体的 `this` 本地、
    static 成员的函数位置、计算属性方法的发射顺序。都是"字节码不同、行为相同"。
 3. **直接 `eval` 里能看到私有名**（19 条）：`eval` 在字段初始化器里求值时，

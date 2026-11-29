@@ -113,16 +113,42 @@ rejection 正是它抛出的值。
 `put_loc8`）从未生成过，而参考一直用它。影响的不是行为而是每一个局部变量超过 4 个的函数的
 字节码长度——也就是每一个类。
 
+### 异步生成器与 `yield*`
+
+异步生成器**不是**一个返回 promise 的函数，是一个**队列**。每个 `next`/`return`/`throw` 是一个
+请求，按顺序服务；体内的 `await` 挂起的是驱动器，不是当前请求。原来每条请求直接打进函数体，
+于是"先调用三次 `next` 再等"的语义全错：最后一个参数被投给了任意一个活着的挂起点，
+`var a = yield 1; var b = yield a` 里 `a` 和 `b` 拿到同一个值。
+
+补上请求队列（`VecDeque` + `busy`，队首在自己的 promise settle 之前一直留着）、完成态的直接应答
+（`return(v)` 还要先 await `v`）、以及 `yield*` 的异步协议（`for_await_of_start` + 每步 `await` +
+`get_field value; async_yield_star`）。`yield v` 与 `return v` 现在都先 settle `v`。
+
+**顺带修掉四个静默错：**
+
+| bug | 症状 |
+|---|---|
+| `initial_yield` 发在**参数之前** | `function* g(a = sideEffect())` 调用时不跑 `sideEffect()`，推迟到第一次 `next()`；`function* g(a = (()=>{throw})())` 根本不抛 |
+| `return_async` 不算终止指令 | 生成器体末尾的 `return` 后面又跟一条隐式的 `undefined; return_async` |
+| `yield*` 的 `throw` 被体自己的 `catch` 吞掉 | 调用方的 `throw()` 必须转发给内层迭代器的 `throw`；生成器状态原来不区分停在 `yield` 和停在 `yield*` |
+| `IteratorClose` 是空实现 | `break` 跳出 `for of` 从不调用内层 `return` |
+
+以及两个 `super` 作用域错：`this.active_func` 与 `new.target` 只看当前帧的 callee，而箭头函数
+读的是**书写位置所在函数**的——这是词法关系不是栈关系。`iter.return = () => super()` 这种逃出
+构造器的箭头被回调时，`super()` 要么"不是构造器"要么"必须用 new 调用"。改成照参考的做法给外层
+函数加 `this.active_func` / `new.target` 本地变量，箭头通过闭包读。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
 - `scripts/check.sh` 全绿：lang-diff 80/85、realworld 2/2、verify-claims 21/21、NFR-6/NFR-7
-- test262 `built-ins` 14907 → **14926**/17822（**+19 / -0**）
-- test262 `language` 15144/23743 → **18778/23743**（**+3634 / -1** 累计）
+- test262 `built-ins` 14907 → **14947**/17822（**+40 / -0**）
+- test262 `language` 15144/23743 → **20267/23743**（**+5123 / -1** 累计）
 
-私有元素这一条线（a1→a3）单独计：`language` 15548 → 18778，**+2230**。剩下的最大一块不再是
-私有元素，而是**异步生成器的 `yield*`**（在异步生成器里仍发同步的 `for_of_start`），以及
-class 字节码的四条"行为相同、字节码不同"的分歧，两者都记在 `docs/m10-plan.md` §4ter/§6。
+分三段计：M10b（尺子）15144→15548，私有元素 15548→18778（+2230），异步生成器与 `yield*`
+18778→20267（+1489）。剩下的最大一块不再是这两个，而是**参数作用域**——有默认值或解构的函数，
+参考保留 `args: a` 并在参数作用域里另建一个 `let a`，我们把参数整个搬成了两个普通本地。影响
+所有函数，记在 `docs/m10-plan.md` §6。
 
 ## v0.7.0 — 2026-11-28
 

@@ -1235,7 +1235,7 @@ impl<'a> Parser<'a> {
     fn parse_statement_list_item_inner(&mut self) -> Result<Stmt> {
         if self.at_keyword(Keyword::Function) {
             let start = self.current.span.start;
-            let func = self.parse_function(FunctionForm::Declaration, false)?;
+            let func = self.parse_function(FunctionForm::Declaration, false, None)?;
             if let Some(name) = &func.name {
                 self.declare_function(&name.name)?;
             }
@@ -1249,7 +1249,7 @@ impl<'a> Parser<'a> {
             if matches!(peek.kind, TokenKind::Keyword(Keyword::Function)) && !peek.newline_before {
                 let start = self.current.span.start;
                 self.bump()?; // async
-                let func = self.parse_function(FunctionForm::Declaration, true)?;
+                let func = self.parse_function(FunctionForm::Declaration, true, Some(start))?;
                 if let Some(name) = &func.name {
                     self.declare_function(&name.name)?;
                 }
@@ -1481,7 +1481,7 @@ impl<'a> Parser<'a> {
                     self.error("invalid 'function' declaration in a single statement context")
                 );
             }
-            let func = self.parse_function(FunctionForm::Declaration, false)?;
+            let func = self.parse_function(FunctionForm::Declaration, false, None)?;
             if let Some(name) = &func.name {
                 self.declare_function(&name.name)?;
             }
@@ -2400,8 +2400,20 @@ impl<'a> Parser<'a> {
 
     // -- functions ---------------------------------------------------------
 
-    fn parse_function(&mut self, form: FunctionForm, is_async: bool) -> Result<Function> {
-        let start = self.current.span.start;
+    /// `function`, `function*`, `async function` or `async function*`.
+    ///
+    /// `start` is where the *whole* form begins, which is not where `parse_function` is
+    /// entered for the async ones: the caller has already consumed `async`, and the
+    /// reference keeps the position it captured before doing so
+    /// (`js_parse_expr`'s `source_ptr`). Passing `None` means "the `function` keyword is
+    /// the start", which is right for the synchronous forms.
+    fn parse_function(
+        &mut self,
+        form: FunctionForm,
+        is_async: bool,
+        start: Option<Position>,
+    ) -> Result<Function> {
+        let start = start.unwrap_or(self.current.span.start);
         self.bump()?; // function
         let is_generator = self.eat_punct(Punct::Star)?;
         let name = if matches!(self.current.kind, TokenKind::Ident(_)) {
@@ -3162,13 +3174,13 @@ impl<'a> Parser<'a> {
         }
         if self.eat_keyword(Keyword::Default)? {
             let value = if self.at_keyword(Keyword::Function) {
-                let func = self.parse_function(FunctionForm::Expression, false)?;
+                let func = self.parse_function(FunctionForm::Expression, false, None)?;
                 Expr::new(ExprKind::Function(Box::new(func)), self.span_from(start))
             } else if self.at_ident("async") {
                 let peek = self.peek()?;
                 if matches!(peek.kind, TokenKind::Keyword(Keyword::Function)) {
                     self.bump()?;
-                    let func = self.parse_function(FunctionForm::Expression, true)?;
+                    let func = self.parse_function(FunctionForm::Expression, true, Some(start))?;
                     Expr::new(ExprKind::Function(Box::new(func)), self.span_from(start))
                 } else {
                     self.parse_assignment(true)?
@@ -4252,7 +4264,7 @@ impl<'a> Parser<'a> {
                     && !peek.newline_before
                 {
                     self.bump()?; // async
-                    let func = self.parse_function(FunctionForm::Expression, true)?;
+                    let func = self.parse_function(FunctionForm::Expression, true, Some(start))?;
                     return Ok(Expr::new(
                         ExprKind::Function(Box::new(func)),
                         self.span_from(start),
@@ -4324,7 +4336,7 @@ impl<'a> Parser<'a> {
                 ))
             }
             TokenKind::Keyword(Keyword::Function) => {
-                let func = self.parse_function(FunctionForm::Expression, false)?;
+                let func = self.parse_function(FunctionForm::Expression, false, None)?;
                 Ok(Expr::new(
                     ExprKind::Function(Box::new(func)),
                     self.span_from(start),

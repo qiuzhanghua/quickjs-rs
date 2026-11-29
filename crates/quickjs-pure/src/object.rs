@@ -587,11 +587,22 @@ pub enum Callable {
         /// The binding's cell, shared with the exporting module.
         cell: Gc<Cell>,
     },
+    /// Finish a completed async generator's `return(v)` once `v` has settled.
+    CompletedReturn {
+        /// The generator, so settling this request can start the next one.
+        generator: Gc<JsObject>,
+        /// The promise the `return` answered.
+        promise: Gc<JsObject>,
+        /// Whether the value rejected instead of settling.
+        rejected: bool,
+    },
     /// Answer a pending async-generator method with `{value, done: false}`.
     ///
     /// `yield v` in an async generator awaits `v` first, so the value can arrive after
     /// the body has already parked; this is what turns it into the result object.
     YieldResult {
+        /// The generator, so settling this request can start the next one.
+        generator: Gc<JsObject>,
         /// The promise the pending method returned.
         promise: Gc<JsObject>,
         /// Whether this answers a completed generator rather than a `yield`.
@@ -656,7 +667,15 @@ impl Trace for Callable {
                 tracer.visit(generator);
                 tracer.visit(promise);
             }
-            Callable::YieldResult { promise, .. } => tracer.visit(promise),
+            Callable::CompletedReturn {
+                generator, promise, ..
+            }
+            | Callable::YieldResult {
+                generator, promise, ..
+            } => {
+                tracer.visit(generator);
+                tracer.visit(promise);
+            }
             Callable::ModuleBinding { cell } => tracer.visit(cell),
             Callable::DisposeStep {
                 remaining,

@@ -105,6 +105,7 @@ fn write_atom(out: &mut Vec<u8>, atom: &Atom) {
             out.push(1);
             out.extend_from_slice(&index.to_be_bytes());
         }
+        Atom::Null => out.push(2),
     }
 }
 
@@ -112,6 +113,7 @@ fn read_atom(reader: &mut Reader<'_>) -> Result<Atom, DecodeError> {
     match reader.u8()? {
         0 => Ok(Atom::Str(reader.string()?)),
         1 => Ok(Atom::Index(u32::from_be_bytes(reader.array::<4>()?))),
+        2 => Ok(Atom::Null),
         tag => Err(DecodeError::BadAtomTag(tag)),
     }
 }

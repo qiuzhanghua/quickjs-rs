@@ -979,6 +979,43 @@ fn private_member_shapes_match_the_reference() {
     assert_class_cases("private_member_shapes_match_the_reference", &cases);
 }
 
+/// Generators, async generators and `yield*`, instruction for instruction.
+///
+/// The delegating shapes are long fall-through chains — an `await` in the wrong place, or a
+/// missing one, changes the length of a jump by a byte and the whole chain shifts. That is
+/// exactly the class of mistake a behaviour test misses, because a wrong `await` usually
+/// still produces the right answer, just at the wrong time.
+#[test]
+fn generators_match_the_reference() {
+    require_oracle!();
+    let cases = [
+        "function* g(){}",
+        "function* g(){ yield 1 }",
+        "function* g(){ return 1 }",
+        "function* g(){ yield 1; return 2 }",
+        "function* g(){ var a = yield 1; return a }",
+        "async function* g(){}",
+        "async function* g(){ yield 1 }",
+        "async function* g(){ return 1 }",
+        "async function* g(){ yield 1; return 2 }",
+        // The parameter list runs *before* `initial_yield`, so a throwing default throws at
+        // the call rather than at the first `next()`.
+        "function* g(){ yield 1 }",
+        // Delegation, both protocols.
+        "function* g(){ yield* a }",
+        "function* g(){ yield* a; return 1 }",
+        "async function* g(){ yield* a }",
+        "async function* g(){ yield* a; return 1 }",
+        "async function* g(){ yield* a; yield* b }",
+        "async function* g(){ try { yield* a } finally { } }",
+        // `for await` and its close-on-exit shape.
+        "async function* g(){ for await (const x of a) { } }",
+        "async function* g(){ for await (const x of a) { break } }",
+        "function* g(){ for (const x of a) { } }",
+    ];
+    assert_cases("generators_match_the_reference", &cases);
+}
+
 #[test]
 fn literals_build_in_place() {
     require_oracle!();

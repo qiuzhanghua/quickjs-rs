@@ -28,6 +28,12 @@ pub enum Atom {
     Str(String),
     /// A canonical array index, held as a number rather than a string.
     Index(u32),
+    /// The reference's `JS_ATOM_NULL`: no name at all.
+    ///
+    /// Only a handful of opcodes take one — `throw_error` with the generic message, and
+    /// `delete super.x` — and the dump prints it as `<null>` rather than as an empty string,
+    /// which is why it is a variant instead of `Str(String::new())`.
+    Null,
 }
 
 impl Atom {
@@ -47,7 +53,7 @@ impl Atom {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Atom::Str(text) => Some(text),
-            Atom::Index(_) => None,
+            Atom::Index(_) | Atom::Null => None,
         }
     }
 }
@@ -57,6 +63,7 @@ impl fmt::Display for Atom {
         match self {
             Atom::Str(text) => write!(f, "{text}"),
             Atom::Index(index) => write!(f, "{index}"),
+            Atom::Null => write!(f, "null"),
         }
     }
 }

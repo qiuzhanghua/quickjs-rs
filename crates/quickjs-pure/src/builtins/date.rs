@@ -1165,8 +1165,8 @@ fn set_date_field(
     // Argument coercion is observable, so it happens even if the receiver is NaN.
     let n = args.len().min(end_field - first_field);
     let mut ok = had_value;
-    for i in 0..n {
-        let a = interp.to_js_number(&args[i])?;
+    for (i, argument) in args.iter().take(n).enumerate() {
+        let a = interp.to_js_number(argument)?;
         if !a.is_finite() {
             ok = false;
         }

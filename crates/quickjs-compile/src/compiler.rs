@@ -44,6 +44,15 @@ pub struct Label(u32);
 /// is why the brackets are part of the name; nothing a program writes can collide with it.
 const HOME_OBJECT: &str = "<home_object>";
 
+/// The local holding the function `super()` constructs from.
+///
+/// The reference's `JS_ATOM_this_active_func`. Unlike `<home_object>` this one is printed
+/// with its dots, because that is the atom's text: its dump shows `1: var this.active_func`.
+const ACTIVE_FUNC: &str = "this.active_func";
+
+/// The local holding `new.target`, likewise spelled the way the reference's dump shows it.
+const NEW_TARGET: &str = "new.target";
+
 /// Stand-in for a constant-pool index that is only known later in the instruction stream.
 ///
 /// One user: the class constructor's `fclosure`, whose slot the reference assigns after the
@@ -261,6 +270,11 @@ struct JumpTarget {
     /// to run its `return` method. `for`/`in` keeps only an enumeration object, which
     /// is dropped rather than closed.
     has_iterator: bool,
+    /// Whether that iterator speaks the *async* protocol.
+    ///
+    /// An async close has to `await` the inner `return`, so it is an inline instruction
+    /// sequence rather than one opcode — the reference's `emit_iterator_close`.
+    is_async_iterator: bool,
 }
 
 /// `copy_data_properties` flags for an object-literal spread.
@@ -522,6 +536,14 @@ struct FnState {
     /// enclosing function's `[[HomeObject]]`. The value is materialised into a local there
     /// by `special_object 4`, the same way `this` is.
     needs_home_object_local: bool,
+    /// The same, for `this.active_func`: the function `super()` constructs from.
+    ///
+    /// An arrow has no `super` of its own, so it reads the enclosing function's — and that
+    /// is a *lexical* relationship, not a stack one. The reference keeps `this_active_func`
+    /// as a local of the enclosing function; an arrow that escaped the constructor
+    /// (`iter.return = () => super()`) then finds it in its closure even with the
+    /// constructor nowhere on the call stack.
+    needs_active_func_local: bool,
     /// Hidden locals of the `with` blocks currently open, innermost last.
     with_names: Vec<String>,
     /// Set while a with-guard is being emitted, so the guard's own accesses are not
@@ -662,6 +684,7 @@ impl FnState {
             needs_new_target_local: false,
             has_this_prologue: false,
             needs_home_object_local: false,
+            needs_active_func_local: false,
             with_names: Vec::new(),
             emitting_with_guard: false,
             self_name: None,
@@ -1695,6 +1718,15 @@ impl Compiler {
             }
             self.expr(expr)?;
         }
+        // `return v` in an *async generator* awaits `v` before anything else happens —
+        // `AsyncGeneratorYield`/`AsyncGeneratorReturn` settle the value first, and the
+        // reference's `emit_return` puts the `await` ahead of the `finally` unwinding for
+        // exactly that reason ("the await must be done before handling the finally in case
+        // it raises an exception").
+        if has_value && self.cur().kind == FunctionKind::AsyncGenerator {
+            self.emit(Opcode::Await, &[]);
+            self.state().has_await = true;
+        }
         has_value = self.emit_unwind_for_return(has_value);
         // A generator or async function does not return to its caller: it either
         // finishes, and the value becomes `{value, done: true}`, or it suspends.
@@ -1713,6 +1745,54 @@ impl Compiler {
             self.emit(Opcode::ReturnUndef, &[]);
         }
         Ok(())
+    }
+
+    /// Close an iterator: the reference's `emit_iterator_close`.
+    ///
+    /// The synchronous form is one opcode. The asynchronous one has to *await* the inner
+    /// `return` — §7.4.6 calls the method and then `Await`s its result — so it is an inline
+    /// sequence, and three details in it are load-bearing:
+    ///
+    /// * the iterator object is compared against `undefined` first, because a loop that
+    ///   ran to completion clears that slot rather than closing an exhausted iterator;
+    /// * a missing `return` method is not an error, so it is tested for `undefined`/`null`;
+    /// * `preserve_completion` keeps whatever was underneath (the return value of the
+    ///   function being left), which is why one branch ends on `nip` and the other on `drop`.
+    fn emit_iterator_close(&mut self, is_async: bool, preserve_completion: bool) {
+        if !is_async {
+            if preserve_completion {
+                self.emit(Opcode::Rot3r, &[]);
+                self.emit(Opcode::Undefined, &[]);
+            }
+            self.emit(Opcode::IteratorClose, &[]);
+            return;
+        }
+        if preserve_completion {
+            // `iter next completion -> completion iter`
+            self.emit(Opcode::Nip, &[]);
+            self.emit(Opcode::Swap, &[]);
+        } else {
+            // `iter next catch_offset -> iter`
+            self.emit(Opcode::Drop, &[]);
+            self.emit(Opcode::Drop, &[]);
+        }
+        let done = self.new_label();
+        let no_return = self.new_label();
+        self.emit(Opcode::Dup, &[]);
+        self.emit(Opcode::IsUndefined, &[]);
+        self.emit_jump(Opcode::IfTrue, done, &[]);
+        self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text("return"))]);
+        self.emit(Opcode::Dup, &[]);
+        self.emit(Opcode::IsUndefinedOrNull, &[]);
+        self.emit_jump(Opcode::IfTrue, no_return, &[]);
+        self.emit(Opcode::CallMethod, &[Op::Int(0)]);
+        self.emit(Opcode::Await, &[]);
+        self.state().has_await = true;
+        self.emit_jump(Opcode::Goto, done, &[]);
+        self.place_label(no_return);
+        self.emit(Opcode::Drop, &[]);
+        self.place_label(done);
+        self.emit(Opcode::Drop, &[]);
     }
 
     /// Emit the finalizer/iterator cleanup for leaving the current position with a
@@ -1736,12 +1816,9 @@ impl Compiler {
             }
             self.emit(Opcode::NipCatch, &[]);
             if target.has_iterator {
-                // Rewind to the loop's own slots, then rotate the return value out
-                // of the way and hand `iterator_close` a dummy catch offset: the
-                // loop is being abandoned, so there is nothing left to catch.
-                self.emit(Opcode::Rot3r, &[]);
-                self.emit(Opcode::Undefined, &[]);
-                self.emit(Opcode::IteratorClose, &[]);
+                // Rewind to the loop's own slots and hand the close a dummy catch offset:
+                // the loop is being abandoned, so there is nothing left to catch.
+                self.emit_iterator_close(target.is_async_iterator, true);
             } else if let Some(finally) = target.finally_label {
                 self.emit_jump(Opcode::Gosub, finally, &[]);
             }
@@ -1886,6 +1963,7 @@ impl Compiler {
             finally_label: Some(dispose_label),
             is_regular_stmt: false,
             has_iterator: false,
+            is_async_iterator: false,
         });
         inside(self)?;
         self.pop_jump_target();
@@ -1916,6 +1994,7 @@ impl Compiler {
             finally_label: None,
             is_regular_stmt: false,
             has_iterator: false,
+            is_async_iterator: false,
         });
         self.emit(Opcode::UsingDisposeInit, &[]);
         self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))]);
@@ -2816,6 +2895,7 @@ impl Compiler {
             finally_label: None,
             is_regular_stmt: false,
             has_iterator: false,
+            is_async_iterator: false,
         });
         let result = self.stmt(body);
         self.pop_jump_target();
@@ -2865,7 +2945,7 @@ impl Compiler {
             // again below.
             let mut remaining = target.drop_count;
             if target.has_iterator {
-                self.emit(Opcode::IteratorClose, &[]);
+                self.emit_iterator_close(target.is_async_iterator, false);
                 remaining = remaining.saturating_sub(3);
             }
             for _ in 0..remaining {
@@ -2922,6 +3002,7 @@ impl Compiler {
             finally_label: None,
             is_regular_stmt: true,
             has_iterator: false,
+            is_async_iterator: false,
         });
         let result = self.stmt(inner);
         self.pop_jump_target();
@@ -2983,6 +3064,7 @@ impl Compiler {
             finally_label: None,
             is_regular_stmt: false,
             has_iterator: false,
+            is_async_iterator: false,
         });
 
         // Runs of tests. `case 1: case 2: body` is one run: the empty clause hands
@@ -3144,6 +3226,7 @@ impl Compiler {
             finally_label: Some(finally_label),
             is_regular_stmt: false,
             has_iterator: false,
+            is_async_iterator: false,
         });
 
         let block_key = Self::try_block_key(stmt, TryPart::Block);
@@ -3202,6 +3285,7 @@ impl Compiler {
                 finally_label: Some(finally_label),
                 is_regular_stmt: false,
                 has_iterator: false,
+                is_async_iterator: false,
             });
             let catch_key = Self::try_block_key(stmt, TryPart::Catch);
             let catch_parent = self.cur().current_block;
@@ -3245,6 +3329,7 @@ impl Compiler {
             finally_label: None,
             is_regular_stmt: false,
             has_iterator: false,
+            is_async_iterator: false,
         });
         if let Some(finalizer) = finalizer {
             let finally_key = Self::try_block_key(stmt, TryPart::Finally);
@@ -3330,6 +3415,7 @@ impl Compiler {
             finally_label: None,
             is_regular_stmt: false,
             has_iterator,
+            is_async_iterator: matches!(kind, ForLoopKind::AwaitOf),
         });
 
         self.place_label(next);
@@ -3381,7 +3467,10 @@ impl Compiler {
         self.pop_jump_target();
         self.place_label(break_target);
         if has_iterator {
-            self.emit(Opcode::IteratorClose, &[]);
+            // A loop that ran to completion finds its iterator slot already cleared (see
+            // `iterator_get_value_done`), so this closes only an iterator abandoned by a
+            // `break` that jumped here.
+            self.emit_iterator_close(matches!(kind, ForLoopKind::AwaitOf), false);
         } else {
             self.emit(Opcode::Drop, &[]);
         }
@@ -4853,9 +4942,18 @@ impl Compiler {
         if delegate {
             return self.yield_star(argument);
         }
+        // `AsyncGeneratorYield` settles the value *before* suspending, and `AsyncGenerator`
+        // does the same for the `return(v)` that can resume it — which is why an async
+        // generator's `yield` is `await; yield; (…); await; return_async` and a synchronous
+        // generator's is just `yield`.
+        let is_async = self.cur().kind == FunctionKind::AsyncGenerator;
         match argument {
             Some(value) => self.expr(value)?,
             None => self.emit(Opcode::Undefined, &[]),
+        }
+        if is_async {
+            self.emit(Opcode::Await, &[]);
+            self.state().has_await = true;
         }
         self.emit(Opcode::Yield, &[]);
         let resume = self.new_label();
@@ -4863,6 +4961,9 @@ impl Compiler {
         // `return(v)` resumed us. It is a `return` from the *body's* point of view, so it
         // runs the same cleanup chain: without it, `it.return()` inside `try { yield }`
         // finished the generator and never ran the `finally`.
+        if is_async {
+            self.emit(Opcode::Await, &[]);
+        }
         self.emit_unwind_for_return(true);
         self.emit(Opcode::ReturnAsync, &[]);
         self.place_label(resume);
@@ -4888,9 +4989,18 @@ impl Compiler {
             // The parser rejects a bare `yield*`, so this is unreachable in practice.
             None => return Err(SyntaxError::new("yield* needs an operand", Span::default())),
         }
-        // `for_of_start` validates the iterable and pushes the iterator triple, which is
-        // the same protocol `for (… of …)` uses.
-        self.emit(Opcode::ForOfStart, &[]);
+        // `for await of` is the same protocol as `for of` with two differences that matter
+        // here: the iterator comes from `@@asyncIterator` with a `@@iterator` fallback, and
+        // every `next()` result is a promise the delegate has to await.
+        let is_async = self.cur().kind.is_async();
+        self.emit(
+            if is_async {
+                Opcode::ForAwaitOfStart
+            } else {
+                Opcode::ForOfStart
+            },
+            &[],
+        );
         self.emit(Opcode::Drop, &[]);
         self.emit(Opcode::Undefined, &[]);
         self.emit(Opcode::Undefined, &[]);
@@ -4902,13 +5012,27 @@ impl Compiler {
         let done = self.new_label();
         self.place_label(next);
         self.emit(Opcode::IteratorNext, &[]);
+        if is_async {
+            self.emit(Opcode::Await, &[]);
+            self.state().has_await = true;
+        }
         self.emit(Opcode::IteratorCheckObject, &[]);
         self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text("done"))]);
         self.emit_jump(Opcode::IfTrue, done, &[]);
-        // `yield_star` suspends with the inner result's value; `resume` is where the
-        // caller's answer arrives, as the value followed by the magic number.
+        // The suspension. `resume` is both the label the return path jumps back to in order
+        // to yield one more value and where the caller's answer arrives, as the value
+        // followed by the magic number.
+        //
+        // The two forms differ in what they hand the suspension: `yield_star` takes the
+        // result object itself, `async_yield_star` takes `.value`, because an async
+        // generator awaits and re-wraps whatever it yields.
         self.place_label(resume);
-        self.emit(Opcode::YieldStar, &[]);
+        if is_async {
+            self.emit(Opcode::GetField, &[Op::Atom(Atom::from_text("value"))]);
+            self.emit(Opcode::AsyncYieldStar, &[]);
+        } else {
+            self.emit(Opcode::YieldStar, &[]);
+        }
         self.emit(Opcode::Dup, &[]);
         self.emit_jump(Opcode::IfTrue, rethrow, &[]);
         self.emit(Opcode::Drop, &[]);
@@ -4920,9 +5044,16 @@ impl Compiler {
         self.emit(Opcode::StrictEq, &[]);
         self.emit_jump(Opcode::IfTrue, throw_no_method, &[]);
         // A `return` closes the inner iterator; if it had none, the delegate simply
-        // finishes with the requested value.
+        // finishes with the requested value. In an async generator both the call and its
+        // result are awaited, because the inner `return` may itself be async.
+        if is_async {
+            self.emit(Opcode::Await, &[]);
+        }
         self.emit(Opcode::IteratorCall, &[Op::Int(0)]);
         self.emit_jump(Opcode::IfTrue, finished, &[]);
+        if is_async {
+            self.emit(Opcode::Await, &[]);
+        }
         self.emit(Opcode::IteratorCheckObject, &[]);
         self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text("done"))]);
         self.emit_jump(Opcode::IfFalse, resume, &[]);
@@ -4931,6 +5062,15 @@ impl Compiler {
         self.emit(Opcode::Nip, &[]);
         self.emit(Opcode::Nip, &[]);
         self.emit(Opcode::Nip, &[]);
+        // This is the delegate finishing on the caller's `return(v)`, so it is a `return`
+        // from the body's point of view: `emit_return(s, TRUE)` in the reference, which
+        // awaits the value in an async generator and then runs the same `finally`/iterator
+        // unwinding a written `return` would. Skipping the unwinding made
+        // `try { yield* xs } finally { … }` return early and leave the `finally` unrun.
+        if is_async {
+            self.emit(Opcode::Await, &[]);
+        }
+        self.emit_unwind_for_return(true);
         self.emit(Opcode::ReturnAsync, &[]);
 
         // `throw(e)`: forward it into the inner iterator.
@@ -4938,18 +5078,26 @@ impl Compiler {
         self.emit(Opcode::IteratorCall, &[Op::Int(1)]);
         let no_throw = self.new_label();
         self.emit_jump(Opcode::IfTrue, no_throw, &[]);
+        if is_async {
+            self.emit(Opcode::Await, &[]);
+        }
         self.emit(Opcode::IteratorCheckObject, &[]);
         self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text("done"))]);
         self.emit_jump(Opcode::IfFalse, resume, &[]);
         self.emit_jump(Opcode::Goto, done, &[]);
-        // No `throw` method: close the iterator, then report the spec's TypeError.
+        // No `throw` method: close the iterator, then report the spec's TypeError. The
+        // `if_true` before the `await` is the reference's shape — the flag it consumes is
+        // what `iterator_call` leaves behind, and a close that *did* find no `return`
+        // method has nothing to await.
         self.place_label(no_throw);
         self.emit(Opcode::IteratorCall, &[Op::Int(2)]);
-        self.emit(Opcode::Drop, &[]);
-        self.emit(
-            Opcode::ThrowError,
-            &[Op::Atom(Atom::from_text("")), Op::Int(4)],
-        );
+        let no_close = self.new_label();
+        self.emit_jump(Opcode::IfTrue, no_close, &[]);
+        if is_async {
+            self.emit(Opcode::Await, &[]);
+        }
+        self.place_label(no_close);
+        self.emit(Opcode::ThrowError, &[Op::Atom(Atom::Null), Op::Int(4)]);
 
         // The inner iterator finished: the delegate's value is the `yield*` expression's
         // value, so it is left on the stack for whatever consumes it.
@@ -5013,9 +5161,9 @@ impl Compiler {
     /// what `extends` set up. `new.target` is passed through unchanged so that
     /// `new.target` inside the parent is the class actually being constructed.
     fn super_call(&mut self, arguments: &[Expr]) -> Result<(), SyntaxError> {
-        self.emit(Opcode::SpecialObject, &[Op::Int(2)]);
+        self.active_func_expression();
         self.emit(Opcode::GetSuper, &[]);
-        self.emit(Opcode::SpecialObject, &[Op::Int(3)]);
+        self.new_target_expression();
         if Self::has_spread(arguments) {
             self.argument_array(arguments)?;
             self.emit(Opcode::Apply, &[Op::Int(1)]);
@@ -5671,9 +5819,48 @@ impl Compiler {
         }
         if let Some(target) = self.enclosing_function() {
             self.state_at(target).needs_new_target_local = true;
-            self.declare_at(target, "new_target");
+            self.declare_at(target, NEW_TARGET);
         }
-        self.emit_var(VarAction::Get, "new_target");
+        self.emit_var(VarAction::Get, NEW_TARGET);
+    }
+
+    /// `this.active_func`: the function `super()` resolves against.
+    ///
+    /// In a constructor or a method that is the function being run, so the special object
+    /// answers directly. In an arrow it is whatever the enclosing function saw, read out of
+    /// a closure variable — see [`FnState::needs_active_func_local`].
+    fn active_func_expression(&mut self) {
+        if !self.cur().is_arrow {
+            self.emit(Opcode::SpecialObject, &[Op::Int(2)]);
+            return;
+        }
+        if let Some(target) = self.enclosing_function() {
+            self.state_at(target).needs_active_func_local = true;
+            self.declare_at(target, ACTIVE_FUNC);
+        }
+        self.emit_var(VarAction::Get, ACTIVE_FUNC);
+    }
+
+    /// Give the function a local `<active_func>`, for an arrow inside it to capture.
+    fn provide_active_func_local(&mut self) {
+        let current = self.stack.len() - 1;
+        if !self.stack[current].needs_active_func_local {
+            return;
+        }
+        if !self.stack[current]
+            .vars
+            .iter()
+            .any(|var| var.name == ACTIVE_FUNC)
+        {
+            self.declare_hidden_local(ACTIVE_FUNC, VarKind::Normal);
+        }
+        self.prepend_initialiser(
+            ACTIVE_FUNC,
+            Insn::Fixed {
+                op: Opcode::SpecialObject,
+                operands: vec![Op::Int(2)],
+            },
+        );
     }
 
     /// Give the function a local `new.target`, for an arrow inside it to capture.
@@ -5685,12 +5872,12 @@ impl Compiler {
         if !self.stack[current]
             .vars
             .iter()
-            .any(|var| var.name == "new_target")
+            .any(|var| var.name == NEW_TARGET)
         {
-            self.declare_hidden_local("new_target", VarKind::Normal);
+            self.declare_hidden_local(NEW_TARGET, VarKind::Normal);
         }
         self.prepend_initialiser(
-            "new_target",
+            NEW_TARGET,
             Insn::Fixed {
                 op: Opcode::SpecialObject,
                 operands: vec![Op::Int(3)],
@@ -5868,10 +6055,7 @@ impl Compiler {
                     && matches!(object.unparen().kind, ExprKind::SuperProp)
                 {
                     self.super_base();
-                    self.emit(
-                        Opcode::ThrowError,
-                        &[Op::Atom(Atom::from_text("")), Op::Int(3)],
-                    );
+                    self.emit(Opcode::ThrowError, &[Op::Atom(Atom::Null), Op::Int(3)]);
                     return Ok(());
                 }
                 match &argument.kind {
@@ -6754,19 +6938,6 @@ impl Compiler {
             }
         }
         self.hoist(body, body_key)?;
-        // A generator starts suspended: `initial_yield` is its first instruction, so
-        // creating one runs no body code until the first `next()`.
-        //
-        // An async function does **not** get one. Its body runs synchronously up to the
-        // first `await` — `async function f(){ log.push("a"); await 0 }` records `a`
-        // before its caller's next statement — so emitting `initial_yield` here would
-        // park the body before it started, which is not fixable at run time: the
-        // suspension looks exactly like a real `await`. The reference's disassembly
-        // confirms the difference (a generator's first opcode is `initial_yield`, an
-        // async function's is its first statement).
-        if self.cur().kind.is_generator() {
-            self.emit(Opcode::InitialYield, &[]);
-        }
         self.emit_scope_enter(body_key);
         // A constructor's prologue is not a parameter unpacking but the `this` binding:
         // a base constructor takes the receiver, a derived one starts in the dead zone
@@ -6827,6 +6998,24 @@ impl Compiler {
         }
         // The parameter list is over; from here on a direct `eval` belongs to the body.
         self.state().in_params = false;
+        // A generator starts suspended: `initial_yield` parks the body so that creating one
+        // runs no body code until the first `next()`.
+        //
+        // It comes *after* the parameter unpacking, not before, because a parameter
+        // initialiser is not body code — `function* g(a = sideEffect())` must run
+        // `sideEffect()` when `g` is *called*. Emitting `initial_yield` first parked the
+        // defaults too, so `function* g(a = (() => { throw new Error })())` did not throw
+        // until the first `next()` and 29 test262 cases that check for a synchronous throw
+        // saw none at all.
+        //
+        // An async function does **not** get one. Its body runs synchronously up to the
+        // first `await` — `async function f(){ log.push("a"); await 0 }` records `a`
+        // before its caller's next statement — so an `initial_yield` here would park the
+        // body before it started, which is not fixable at run time: the suspension looks
+        // exactly like a real `await`.
+        if self.cur().kind.is_generator() {
+            self.emit(Opcode::InitialYield, &[]);
+        }
         // Through `stmts`: the body is a block, and a `using` declaration in it is a
         // disposal region.
         self.stmts(body)?;
@@ -6889,6 +7078,7 @@ impl Compiler {
         self.provide_this_local();
         self.provide_new_target_local();
         self.provide_home_object_local();
+        self.provide_active_func_local();
         self.provide_self_name();
         self.materialize_eval_sites();
         self.capture_everything_for_eval();
@@ -7058,7 +7248,7 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                     .iter()
                     .map(|operand| match operand {
                         Op::Atom(atom) => {
-                            Op::AtomId(intern_atom(&mut stack[current], &atom.to_string()))
+                            Op::AtomId(intern_atom_value(&mut stack[current], atom.clone()))
                         }
                         other => other.clone(),
                     })
@@ -7964,6 +8154,7 @@ fn reachable_instructions(state: &FnState, count: usize) -> Vec<bool> {
             // function's result, so nothing after it runs.
             Opcode::Return
             | Opcode::ReturnUndef
+            | Opcode::ReturnAsync
             | Opcode::TailCall
             | Opcode::TailCallMethod
             | Opcode::Throw
@@ -8258,7 +8449,15 @@ fn get_form_of(op: Opcode) -> Opcode {
 /// identifiers, so the array-index rule applies here rather than at the handful of
 /// call sites that build property keys.
 fn intern_atom(state: &mut FnState, name: &str) -> u32 {
-    let atom = Atom::from_text(name);
+    intern_atom_value(state, Atom::from_text(name))
+}
+
+/// [`intern_atom`] for an operand that is already an [`Atom`].
+///
+/// Separate because `Atom::Null` has no text form: going through `Display` turned it into
+/// the *string* `"null"`, which is what `throw_error` printed and what a `delete super.x`
+/// would have looked up.
+fn intern_atom_value(state: &mut FnState, atom: Atom) -> u32 {
     if let Some(index) = state.atoms.iter().position(|a| *a == atom) {
         return index as u32;
     }
