@@ -349,8 +349,22 @@ NFR-2 的 0.5× 仍未达标，还差 2.5–8 倍。**
 | `object:allocate` 0.17 卡在字段定义 | `DefineField` 14%：每个字段一次属性插入 |
 | `dispatch` 0.21–0.27 卡在慢路本身 | 剩下的是 `check_memory`（−2%，已排除）、`frame_mut()` + `Vec::push` 容量检查、opcode `match` 的间接跳转 |
 
-**NFR-6 的决定仍未做**，而它挡着最大的一笔（操作数栈免检访问）。这一轮绕过了它——快路里每次
-`push`/`pop` 仍走 `Vec`，带容量检查与边界检查。
+**NFR-6 的决定仍待做**，但结论已有材料：见 [`docs/nfr-6-discussion.md`](nfr-6-discussion.md)。
+一句话——放开它只对已经最快的 `dispatch:*` 有帮助，而离 0.5× 最远的五个用例（`string:concat`
+0.06、`array:push` 0.08、`call:recursion` 0.09、`array:indexed` 0.09）全部卡在分配次数和属性表
+线性扫描上，与操作数栈无关。同一天里"内联 `get_loc` 的 cell 检查"这个**安全**改动拿到 29%，
+比两次写出答错的裸指针尝试都值钱。
+
+### 第五步的第一个改动（安全路线）：内联 `get_loc`/`get_arg`/`put_loc`
+
+采样显示 `get_loc` 10.8% + `read_slot` 6.4%——每轮循环 17% 花在一次辅助调用上，而那个调用在
+"未捕获槽位"（任何不建闭包的函数里的全部槽位）上什么也没做。
+
+三个函数各自内联掉 cell 检查（规则与原来的 `read_slot` 完全一致，包括"捕获的槽位忽略槽位值、
+只信 cell"），`put_loc` 顺带从三次 `frames.last()` 降到一次。`read_slot` 成为死代码，删除。
+
+`dispatch:empty-loop` **629 → 445ms（0.21 → 0.29）**，`dispatch:arith` 667 → 569（0.27 → 0.33），
+`call:loop` 330 → 296（0.15 → 0.18）。
 
 ### 进 check.sh 的是什么
 
