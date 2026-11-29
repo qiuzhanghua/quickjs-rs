@@ -1315,6 +1315,30 @@ pub enum PropertyKey {
 }
 
 impl PropertyKey {
+    /// A cheap hash of this key, for an inline cache's slot choice.
+    ///
+    /// Not a hash of the whole string: a long property name would make the cache slower than
+    /// the lookup it is caching. Mixing the length with the first and last byte is enough to
+    /// separate the names that appear on one object (`x`/`y`, `value`/`add`), and a
+    /// collision only costs a miss.
+    pub fn hash_code(&self) -> usize {
+        match self {
+            PropertyKey::String(text) => {
+                let bytes = text.as_bytes();
+                let mut hash = bytes.len();
+                for &byte in bytes.iter().take(4).chain(bytes.iter().rev().take(2)) {
+                    hash = hash.wrapping_mul(31).wrapping_add(byte as usize);
+                }
+                hash
+            }
+            // A symbol's identity is its allocation, which is exactly what the cache needs —
+            // two symbols with the same description are two keys.
+            PropertyKey::Symbol(symbol) => symbol.identity(),
+        }
+    }
+}
+
+impl PropertyKey {
     /// The key as a string, for the operations that only accept one.
     ///
     /// A symbol has no string form that would address it, so this answers `None` —
@@ -1825,15 +1849,22 @@ impl JsObject {
         match &mut data.kind {
             ObjectKind::Array { elements, length } => {
                 let before = elements.capacity();
+                // Growing has to fill the gap, and filling it means the vector really does
+                // hold `index + 1` slots — a store at `2^32-2` is 68 GB whatever the length
+                // field says, which is why the reference's allocation fails there. Refuse
+                // instead of aborting the process, and let the caller take the sparse path
+                // (an ordinary property plus a longer `length`).
+                //
+                // The bound is checked for *both* branches. It used to be checked only when
+                // the index was past `length`, on the reasoning that an index inside the
+                // length is at most `length` — true, and useless once `length` is 2^32-1:
+                // `a.length` can be set to 4 billion without allocating anything, so the
+                // very next store inside it asked for a 68 GB vector. That took eight
+                // seconds and tens of gigabytes to discover.
+                if index + 1 > ARRAY_ELEMENT_LIMIT {
+                    return false;
+                }
                 if index >= *length {
-                    // Growing has to fill the gap, and filling it means the vector really
-                    // does hold `index + 1` slots — a store at `2^32-2` is 68 GB whatever
-                    // the length field says. Refuse instead of aborting the process: the
-                    // reference throws `RangeError` from the allocation. A caller that
-                    // cares converts this `false` into the spec's answer.
-                    if index + 1 > ARRAY_ELEMENT_LIMIT {
-                        return false;
-                    }
                     elements.resize(index + 1, Value::Hole);
                     *length = elements.len();
                 } else if index >= elements.len() {
@@ -1944,6 +1975,45 @@ impl JsObject {
             .iter()
             .find(|(existing, _)| existing == key)
             .map(|(_, property)| property.clone())
+    }
+
+    /// The address of this object, for an inline cache's hash.
+    ///
+    /// Only ever hashed, never dereferenced — and a hash collision is caught by the
+    /// re-validation, never trusted. Compare a cached handle instead when identity matters.
+    pub fn address(&self) -> usize {
+        self as *const JsObject as usize
+    }
+
+    /// The data property at `index`, if the table still has `key` there as a plain value.
+    ///
+    /// This is the read half of an inline cache: the caller remembers *where* a property was
+    /// found on a particular object, and this re-checks the two things that could have
+    /// changed — the entry moving (the table is a `Vec`, so a delete shifts it) and the
+    /// property becoming an accessor. Re-checking is what makes the cache safe without
+    /// shape/hidden-class machinery: there is no pointer arithmetic on a remembered index,
+    /// only a bounds-checked lookup followed by an equality test.
+    pub fn cached_data_property(&self, index: usize, key: &PropertyKey) -> Option<Value> {
+        let data = self.data.borrow();
+        let (existing, property) = data.props.get(index)?;
+        if existing != key || property.is_accessor() {
+            return None;
+        }
+        property.value.clone()
+    }
+
+    /// Where `key` sits in this object's own property table, for caching.
+    pub fn own_property_index(&self, key: &PropertyKey) -> Option<(usize, Value)> {
+        let data = self.data.borrow();
+        let index = data
+            .props
+            .iter()
+            .position(|(existing, _)| existing == key)?;
+        let (_, property) = &data.props[index];
+        if property.is_accessor() {
+            return None;
+        }
+        Some((index, property.value.clone()?))
     }
 
     /// The own data property `name`, if there is one.

@@ -50,7 +50,7 @@
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
-| M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）已有尺子、未优化：`scripts/bench.sh` 的 12 个用例现在是 **0.004×–0.18×** C 版（最差是字符串拼接），目标 0.5× |
+| M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）第一轮已做（字符串 rope、属性内联缓存、`Wtf8` 引用计数）：`scripts/bench.sh` 的 12 个用例从 **0.004×–0.18×** 到 **0.04×–0.18×**，字符串拼接 250 倍 → 20 倍。**仍未达 0.5×**：剩下的是每指令开销（10.6 ns/指令 vs 参考 0.5），要重写执行内核，见 [`docs/m12-plan.md`](docs/m12-plan.md) §4 |
 | M15 | C ABI 层 | ⬜（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |

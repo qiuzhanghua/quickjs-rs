@@ -1260,7 +1260,11 @@ fn store_or_throw(
         &crate::object::PropertyKey::from(index.to_string()),
         crate::object::Property::with_attributes(value, true, true),
     );
-    array.array_set_length(interp.heap, index + 1);
+    // `push` always appends, but the shared sparse path must not shorten a `length` that is
+    // already larger than `index + 1`: that would delete the sparse properties above it.
+    if index + 1 > array.array_length().unwrap_or(0) {
+        array.array_set_length(interp.heap, index + 1);
+    }
     Ok(())
 }
 

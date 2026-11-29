@@ -34,8 +34,17 @@ use crate::object::JsObject;
 /// a property key be compared without decoding it.
 #[derive(Clone)]
 pub struct Wtf8 {
-    /// The WTF-8 bytes.
-    bytes: Box<[u8]>,
+    /// The WTF-8 bytes, shared.
+    ///
+    /// `Rc<[u8]>` rather than `Box<[u8]>` because cloning a `Wtf8` is one of the hottest
+    /// operations in the engine: every property key comparison, every atom lookup and every
+    /// `Value::String` copy did it, and with a `Box` each clone deep-copied the bytes. That
+    /// is a heap allocation plus a memcpy per property read, which is why
+    /// `property:monomorphic` was 16× slower than the reference before this.
+    ///
+    /// Being `Rc` makes `Wtf8` `!Send`, which it effectively already was: it lives behind
+    /// `Gc`, which uses a non-atomic refcount.
+    bytes: std::rc::Rc<[u8]>,
     /// Whether `bytes` is valid UTF-8, meaning the string has no unpaired surrogate.
     ///
     /// A `Wtf8` is immutable, so this stays correct for its whole life.
@@ -46,9 +55,38 @@ impl Wtf8 {
     /// Wrap a Rust string, which is valid UTF-8 by construction.
     pub fn new(text: impl Into<String>) -> Wtf8 {
         Wtf8 {
-            bytes: text.into().into_bytes().into_boxed_slice(),
+            bytes: text.into().into_bytes().into(),
             valid: true,
         }
+    }
+
+    /// Build from a `&str` without copying it.
+    ///
+    /// `Wtf8::new` takes `impl Into<String>`, which copies. A property atom is a `&str` that
+    /// already lives in the compiled code and outlives every use of the key, so sharing the
+    /// bytes is free — and this is on the path of every property access.
+    pub fn from_rc_str(text: &str) -> Wtf8 {
+        Wtf8 {
+            bytes: std::rc::Rc::from(text.as_bytes()),
+            valid: true,
+        }
+    }
+
+    /// Build from bytes that are already WTF-8, with `valid` saying whether they contain an
+    /// unpaired surrogate.
+    ///
+    /// Used by the rope's flattening path, which has just concatenated children whose
+    /// validity it knows.
+    pub fn from_parts(bytes: Vec<u8>, valid: bool) -> Wtf8 {
+        Wtf8 {
+            bytes: bytes.into(),
+            valid,
+        }
+    }
+
+    /// Whether the bytes are valid UTF-8, i.e. the string has no unpaired surrogate.
+    pub fn is_valid(&self) -> bool {
+        self.valid
     }
 
     /// Build from UTF-16 code units, which is the form a JS string really has.
@@ -79,7 +117,7 @@ impl Wtf8 {
             }
         }
         Wtf8 {
-            bytes: bytes.into_boxed_slice(),
+            bytes: bytes.into(),
             valid,
         }
     }
@@ -188,7 +226,7 @@ impl Wtf8 {
             // surrogate.
             out.push(Wtf8 {
                 valid: std::str::from_utf8(&bytes).is_ok(),
-                bytes: bytes.into_boxed_slice(),
+                bytes: bytes.into(),
             });
             at += width;
         }
@@ -209,7 +247,7 @@ impl Wtf8 {
             bytes.extend_from_slice(&self.bytes);
             bytes.extend_from_slice(&other.bytes);
             return Wtf8 {
-                bytes: bytes.into_boxed_slice(),
+                bytes: bytes.into(),
                 valid: self.valid && other.valid,
             };
         }
@@ -368,7 +406,7 @@ impl fmt::Debug for Wtf8 {
 /// The content is a [`Wtf8`]; the wrapper exists so a `Value` can hold a `Gc` handle rather
 /// than the bytes.
 pub struct JsString {
-    text: Wtf8,
+    repr: Repr,
     /// The code units, built on first use.
     ///
     /// Indexing is the one operation a script performs in a loop over a whole string —
@@ -378,11 +416,72 @@ pub struct JsString {
     units: RefCell<Option<std::rc::Rc<Vec<u16>>>>,
 }
 
+/// How a string stores its content.
+///
+/// Flat is the common case and costs nothing extra; a rope is what makes repeated
+/// concatenation `O(1)` per append instead of a copy of the whole left side.
+enum Repr {
+    /// The bytes themselves.
+    Flat(Wtf8),
+    /// Two strings joined, with the lengths precomputed so `length` is `O(1)` without
+    /// flattening — which matters, because a loop that appends and then checks `.length`
+    /// must not flatten on every iteration.
+    Rope {
+        left: Gc<JsString>,
+        right: Gc<JsString>,
+        /// Byte length of `left` plus `right`.
+        bytes: usize,
+        /// UTF-16 length of `left` plus `right`.
+        units: usize,
+        /// Height of this subtree.
+        ///
+        /// Needed because a rope can grow into a list rather than a tree: `s = c + s` in a
+        /// loop puts every new character on the *left*, and the merge-into-the-right-child
+        /// trick above cannot help. Depth is what catches that, so the tree is flattened
+        /// before a read would recurse 100,000 frames deep.
+        depth: u16,
+        /// The flattened bytes, built once.
+        ///
+        /// `OnceCell`, not `RefCell<Option<_>>`: reads hand out `&Wtf8` (see
+        /// [`JsString::wtf8`]), and a `RefCell` borrow cannot outlive the accessor. A
+        /// `OnceCell` gives a reference tied to `&self` with no runtime flag, which is what
+        /// keeps every existing caller of `wtf8()`/`as_str()` unchanged.
+        flat: std::cell::OnceCell<Wtf8>,
+    },
+}
+
+/// Appending at most this many code units to a string of at most
+/// [`ROPE_SHORT2_LEN`] units concatenates flat; anything larger becomes a rope.
+///
+/// The reference's `JS_STRING_ROPE_SHORT_LEN` and `JS_STRING_ROPE_SHORT2_LEN`. Copied rather
+/// than derived, because the exact values are not load-bearing: what matters is that both
+/// thresholds exist and sit far below the sizes where copying starts to dominate.
+const ROPE_SHORT_LEN: usize = 512;
+const ROPE_SHORT2_LEN: usize = 8192;
+
+/// How deep a rope may get before it is flattened.
+///
+/// The reference rebalances at 60. Flattening is the simpler answer, and the bound has to be
+/// **much larger** than 60 for it to stay cheap: once a chain of appends stops finding room
+/// in a right child, every append adds a node, so the depth grows by one per append and a
+/// flatten costs the whole string. At 60 that is `O(n²/60)` — measured, 200,000 appends took
+/// 469 ms instead of 156 ms. At 2048 it is `O(n²/2048)`: 11 ms of copying, and the recursion
+/// depth is still bounded (2048 frames of a few dozen bytes).
+///
+/// The bound cannot be removed: without it the tree becomes a list, and reading it recurses
+/// once per character — upstream's `test_rope` prepends 100,000 times.
+const ROPE_MAX_DEPTH: u16 = 2048;
+
+/// The longest string this engine will build, which is the reference's
+/// `JS_STRING_LEN_MAX`. `text += text` in a loop is the program that reaches it, and the
+/// ceiling is what turns that into `InternalError: string too long` instead of an overflow.
+pub const JS_STRING_LEN_MAX: usize = (1 << 30) - 1;
+
 impl JsString {
     /// Wrap `text`.
     pub fn new(text: impl Into<String>) -> JsString {
         JsString {
-            text: Wtf8::new(text),
+            repr: Repr::Flat(Wtf8::new(text)),
             units: RefCell::new(None),
         }
     }
@@ -390,8 +489,138 @@ impl JsString {
     /// Wrap WTF-8 that is already encoded.
     pub fn from_wtf8(text: Wtf8) -> JsString {
         JsString {
-            text,
+            repr: Repr::Flat(text),
             units: RefCell::new(None),
+        }
+    }
+
+    /// Join two strings, flat or as a rope.
+    ///
+    /// The policy is the reference's, and its second half is what keeps the tree shallow:
+    /// when the left side is already a rope whose right child is short, the new text goes
+    /// **into that child** instead of growing the spine. A loop of appends therefore sits at
+    /// depth two, not at depth n.
+    /// `None` when the result would exceed [`JS_STRING_LEN_MAX`], which is the reference's
+    /// `InternalError: string too long` — the ceiling exists so a doubling loop stops
+    /// instead of overflowing.
+    pub fn concat(
+        heap: &js_gc::Heap,
+        left: &Gc<JsString>,
+        right: &Gc<JsString>,
+    ) -> Option<JsString> {
+        // Appending nothing is the identity, and `x + ""` is a common shape.
+        if right.utf16_len() == 0 {
+            return Some(JsString::from_wtf8(left.flat().clone()));
+        }
+        if left.utf16_len() == 0 {
+            return Some(JsString::from_wtf8(right.flat().clone()));
+        }
+        if left.utf16_len() + right.utf16_len() > JS_STRING_LEN_MAX {
+            return None;
+        }
+        let short_append = right.utf16_len() <= ROPE_SHORT_LEN;
+        if short_append && left.utf16_len() <= ROPE_SHORT2_LEN {
+            return Some(JsString::from_wtf8(left.flat().concat(right.flat())));
+        }
+        // A rope whose right child can still absorb the new text **by copying**: merge there
+        // instead of growing the spine, so a chain of short appends stays at depth two.
+        //
+        // The `ROPE_SHORT_LEN` condition is load-bearing. Merging unconditionally rebuilds
+        // every node on the spine for each append — measured, 200,000 appends: 18 s against
+        // 156 ms. Merging only while the child is small costs one new node per append once
+        // the child is full, which the depth bound below then bounds.
+        if short_append
+            && let Repr::Rope {
+                left: outer_left,
+                right: last,
+                ..
+            } = &left.repr
+            && last.utf16_len() <= ROPE_SHORT_LEN
+        {
+            let merged = JsString::concat(heap, last, right)?;
+            return Some(JsString::rope(
+                heap,
+                outer_left.clone(),
+                Gc::new(heap, merged),
+            ));
+        }
+        // A tree taller than the bound is flattened rather than grown. This is what keeps
+        // left-deep accumulation (`s = c + s`) from becoming a linked list.
+        if left.depth().max(right.depth()) + 1 > ROPE_MAX_DEPTH {
+            return Some(JsString::from_wtf8(left.flat().concat(right.flat())));
+        }
+        Some(JsString::rope(heap, left.clone(), right.clone()))
+    }
+
+    fn rope(_heap: &js_gc::Heap, left: Gc<JsString>, right: Gc<JsString>) -> JsString {
+        let bytes = left.byte_len() + right.byte_len();
+        let units = left.utf16_len() + right.utf16_len();
+        let depth = left.depth().max(right.depth()) + 1;
+        JsString {
+            repr: Repr::Rope {
+                left,
+                right,
+                bytes,
+                units,
+                depth,
+                flat: std::cell::OnceCell::new(),
+            },
+            units: RefCell::new(None),
+        }
+    }
+
+    /// Height of this string's rope, 1 for a flat string.
+    fn depth(&self) -> u16 {
+        match &self.repr {
+            Repr::Flat(_) => 1,
+            Repr::Rope { depth, .. } => *depth,
+        }
+    }
+
+    /// The bytes, flattening a rope the first time and keeping the result.
+    fn flat(&self) -> &Wtf8 {
+        match &self.repr {
+            Repr::Flat(text) => text,
+            Repr::Rope { .. } => self.rope_flat(),
+        }
+    }
+
+    fn rope_flat(&self) -> &Wtf8 {
+        let Repr::Rope {
+            left,
+            right,
+            bytes,
+            flat,
+            ..
+        } = &self.repr
+        else {
+            unreachable!("only called for a rope")
+        };
+        flat.get_or_init(|| {
+            let mut out = Vec::with_capacity(*bytes);
+            left.append_flat_to(&mut out);
+            right.append_flat_to(&mut out);
+            let valid = left.flat().is_valid() && right.flat().is_valid();
+            Wtf8::from_parts(out, valid)
+        })
+    }
+
+    /// Append this string's bytes to `out`, flattening subtrees as it goes.
+    fn append_flat_to(&self, out: &mut Vec<u8>) {
+        match &self.repr {
+            Repr::Flat(text) => out.extend_from_slice(text.as_bytes()),
+            Repr::Rope { left, right, .. } => {
+                left.append_flat_to(out);
+                right.append_flat_to(out);
+            }
+        }
+    }
+
+    /// Byte length, without flattening.
+    pub fn byte_len(&self) -> usize {
+        match &self.repr {
+            Repr::Flat(text) => text.as_bytes().len(),
+            Repr::Rope { bytes, .. } => *bytes,
         }
     }
 
@@ -400,7 +629,7 @@ impl JsString {
         if let Some(units) = self.units.borrow().as_ref() {
             return units.clone();
         }
-        let units = std::rc::Rc::new(self.text.to_units());
+        let units = std::rc::Rc::new(self.flat().to_units());
         *self.units.borrow_mut() = Some(units.clone());
         units
     }
@@ -412,17 +641,17 @@ impl JsString {
 
     /// The string's bytes.
     pub fn wtf8(&self) -> &Wtf8 {
-        &self.text
+        self.flat()
     }
 
     /// The text, when it has no unpaired surrogate.
     pub fn as_str(&self) -> Option<&str> {
-        self.text.as_str()
+        self.flat().as_str()
     }
 
     /// The text with unpaired surrogates replaced by U+FFFD.
     pub fn to_string_lossy(&self) -> std::borrow::Cow<'_, str> {
-        self.text.to_string_lossy()
+        self.flat().to_string_lossy()
     }
 
     /// The UTF-16 code units.
@@ -433,8 +662,13 @@ impl JsString {
     /// Length in UTF-16 code units, which is what `String.prototype.length` and
     /// the string indexing rules count.
     pub fn utf16_len(&self) -> usize {
-        // Cheap from the encoding, and the common case never builds the cache.
-        self.text.utf16_len()
+        // A rope knows its length without flattening, which is what keeps `s.length` in an
+        // append loop free. Flat strings compute it from the encoding, which is cheap and
+        // never builds the `u16` cache.
+        match &self.repr {
+            Repr::Flat(text) => text.utf16_len(),
+            Repr::Rope { units, .. } => *units,
+        }
     }
 }
 
@@ -454,13 +688,20 @@ impl Trace for JsString {
             .ok()
             .and_then(|units| units.as_ref().map(|units| units.len() * 2))
             .unwrap_or(0);
-        self.text.as_bytes().len() + units
+        // Measured without flattening: a rope's leaves are separate boxes and are counted
+        // there, and this box owns only the flattened copy once one exists. Calling
+        // `flat()` here would allocate the full buffer of every rope just to weigh it.
+        let own = match &self.repr {
+            Repr::Flat(text) => text.as_bytes().len(),
+            Repr::Rope { flat, .. } => flat.get().map(|text| text.as_bytes().len()).unwrap_or(0),
+        };
+        own + units
     }
 }
 
 impl fmt::Debug for JsString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.text)
+        write!(f, "{:?}", self.flat())
     }
 }
 
@@ -532,6 +773,17 @@ impl JsSymbol {
     }
 
     /// The description, if there is one.
+    /// A stable number for this symbol's identity, for hashing.
+    ///
+    /// A symbol's identity *is* its allocation — `Symbol("a")` and `Symbol("a")` are two
+    /// different keys — so the address is the right hash, and it is only ever hashed.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        self as *const JsSymbol as usize
+    }
+
+    /// The description shown by `Symbol.prototype.description` and `toString`.
+    #[must_use]
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
     }

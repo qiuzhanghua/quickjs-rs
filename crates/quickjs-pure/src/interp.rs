@@ -462,6 +462,25 @@ pub(crate) struct FdHandlers {
 /// place no script can reach, since no expression can name a private symbol.
 const BRAND_DESCRIPTION: &str = "brand";
 
+/// One validated property lookup.
+pub struct FieldCache {
+    /// The object the lookup was made on, weakly.
+    object: js_gc::WeakGc<JsObject>,
+    /// The name, so two different properties of one object do not collide.
+    key: PropertyKey,
+    /// Where the value was found in that object's property table.
+    index: usize,
+}
+
+/// How many property lookups are remembered.
+///
+/// Direct-mapped, so a collision costs a miss and nothing else. 4096 entries is 4096 × (a
+/// weak handle, a property key and a `usize`) ≈ 200 KB, which buys a hit rate high enough
+/// that `property:monomorphic` is dominated by the loop around the lookup rather than by the
+/// lookup itself. Making it bigger stops helping: the working set of a real program's
+/// property sites is bounded by its code size.
+const FIELD_CACHE_SLOTS: usize = 4096;
+
 /// How much the heap may grow past the last `out of memory` before saying it again.
 ///
 /// The point is that the *handler* has to be able to run: `catch (e) { print(e.message) }`
@@ -878,6 +897,18 @@ pub struct Interp<'a> {
     /// this repository keep reading the accumulated `String`. Buffering only (no sink)
     /// would show a script's output all at once when it finished.
     pub output_sink: Option<Box<dyn std::io::Write>>,
+    /// Where recent property reads found their value.
+    ///
+    /// An inline cache, in the only form that is safe without hidden classes: a direct-mapped
+    /// table remembering *which object* and *which entry of its property table* answered a
+    /// given name. The entry is re-validated on every hit (the table is a `Vec`, so an index
+    /// can move; the property can become an accessor), which is what makes a stale entry a
+    /// miss rather than a wrong answer.
+    ///
+    /// The object is held weakly: a cache that held it strongly would keep up to
+    /// `FIELD_CACHE_SLOTS` objects alive for the life of the interpreter, which is a leak a
+    /// program cannot see and cannot work around.
+    pub field_cache: Vec<Option<FieldCache>>,
     /// The heap total at which `out of memory` was last raised, or 0 when the heap is
     /// under its limit. See [`Interp::check_memory`].
     pub oom_reported_at: usize,
@@ -1033,6 +1064,11 @@ impl<'a> Interp<'a> {
             current_native: None,
             output: String::new(),
             output_sink: None,
+            field_cache: {
+                let mut cache = Vec::new();
+                cache.resize_with(FIELD_CACHE_SLOTS, || None);
+                cache
+            },
             oom_reported_at: 0,
             // `JS_DEFAULT_STACK_SIZE`, which is what `qjs` uses when `--stack-size` is
             // absent.
@@ -2324,9 +2360,12 @@ impl<'a> Interp<'a> {
                     return Ok(true);
                 }
                 object.define_key(key, property);
-                // A sparse store past the dense limit still extends `length`, which is
-                // what `a[a.length] = v` relies on.
-                object.array_set_length(self.heap, index as usize + 1);
+                // A sparse store past the dense limit still extends `length`, which is what
+                // `a[a.length] = v` relies on — but only extends: shortening would delete
+                // the sparse properties above the index, including this one.
+                if index as usize + 1 > object.array_length().unwrap_or(0) {
+                    object.array_set_length(self.heap, index as usize + 1);
+                }
                 return Ok(true);
             }
             object.define_key(key, property);
@@ -3143,7 +3182,12 @@ impl<'a> Interp<'a> {
         let passed = args.len();
         // Missing arguments are `undefined` in their slots; extra ones are dropped
         // from the slots but still reachable through `arguments`.
-        let mut passed_values = args.clone();
+        // What the caller actually passed, for `arguments`. Built as one exact-size copy
+        // before the resize, rather than `args.clone()` followed by a `drain().collect()`:
+        // that was two heap allocations per call, on the path that `call:recursion` spends
+        // all its time in — and for a function that never mentions `arguments`.
+        let mut passed_values = Vec::with_capacity(passed);
+        passed_values.extend_from_slice(&args[..passed]);
         args.resize(arg_count, Value::Undefined);
         args.truncate(arg_count);
         let cell_count = code.code.var_ref_count as usize;
@@ -3176,6 +3220,7 @@ impl<'a> Interp<'a> {
                 Err(_) => this,
             }
         };
+        let stack_depth = code.code.stack_size as usize + 1;
         self.frames.push(Frame {
             code,
             env,
@@ -3185,7 +3230,11 @@ impl<'a> Interp<'a> {
             locals,
             cells,
             local_vars: None,
-            stack: Vec::with_capacity(16),
+            // Exactly the depth the compiler computed, so the operand stack never
+            // reallocates. `16` was an arbitrary guess, and a loop that pushes more than
+            // that reallocated on its way in — a malloc per call, on the hottest path in
+            // the interpreter.
+            stack: Vec::with_capacity(stack_depth),
             pc: 0,
             at: 0,
             callee,
@@ -4313,7 +4362,12 @@ impl<'a> Interp<'a> {
                 // used to be *dropped* here, leaving `length` at 0: a silent wrong answer
                 // to a legal program.
                 object.define_key(key, Property::with_attributes(value, true, true));
-                object.array_set_length(self.heap, index as usize + 1);
+                // Extend, never shorten: the index may be *inside* the current length (a
+                // huge `length` with a sparse store), and shortening would delete the
+                // sparse properties above it — including the one just stored.
+                if index as usize + 1 > object.array_length().unwrap_or(0) {
+                    object.array_set_length(self.heap, index as usize + 1);
+                }
                 return Ok(());
             }
         }
@@ -6756,20 +6810,37 @@ impl<'a> Interp<'a> {
     // -- the instruction loop -----------------------------------------------
 
     fn step(&mut self) -> JsResult<Step> {
-        let pc = self.frame().pc;
-        let code = self.frame().code.clone();
-        let bytes = &code.code.code;
-        if pc >= bytes.len() {
-            return Ok(Step::Return(Value::Undefined));
-        }
-        let Some(decoded) = decode(bytes, pc) else {
+        // Decode inside a scope that borrows the frame, and keep only the `Copy` fields.
+        // The obvious version cloned the `Gc<CompiledCode>` first — a reference-count
+        // increment and decrement on *every instruction* — which showed up as
+        // `dispatch:empty-loop` running 25× slower than the reference.
+        let (pc, decoded) = {
+            let frame = self
+                .frames
+                .last()
+                .expect("step() is only called with a live frame");
+            let bytes = &frame.code.code.code;
+            let pc = frame.pc;
+            if pc >= bytes.len() {
+                return Ok(Step::Return(Value::Undefined));
+            }
+            (pc, decode(bytes, pc))
+        };
+        let Some((op, a, b, next)) = decoded else {
             return Err(Signal::Throw(
                 self.make_error("InternalError", "undecodable bytecode"),
             ));
         };
-        let (op, a, b, next) = decoded;
-        self.frame_mut().at = pc;
-        self.frame_mut().pc = next;
+        {
+            // One borrow for both writes: `at` is where a stack trace points and `pc` is
+            // where execution resumes, and they are always set together.
+            let frame = self
+                .frames
+                .last_mut()
+                .expect("the frame was live a moment ago");
+            frame.at = pc;
+            frame.pc = next;
+        }
         self.check_memory()?;
         self.execute_instruction(op, a, b, next)
     }
@@ -7625,8 +7696,8 @@ impl<'a> Interp<'a> {
             }
             GetField | GetField2 => {
                 let object = self.pop();
-                let key = self.atom_text(a as usize);
-                let value = self.read_field(&object, &key)?;
+                let key = self.atom_key(a as usize);
+                let value = self.read_field_cached(&object, &key, next)?;
                 if op == GetField2 {
                     self.push(object);
                 }
@@ -7653,8 +7724,8 @@ impl<'a> Interp<'a> {
             PutField => {
                 let value = self.pop();
                 let object = self.pop();
-                let key = self.atom_text(a as usize);
-                self.write_field(&object, &key, value)?;
+                let key = self.atom_key(a as usize);
+                self.write_field_key(&object, &key, value)?;
             }
             PutArrayEl => {
                 let value = self.pop();
@@ -8175,6 +8246,29 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// The atom's name as a property key.
+    ///
+    /// A `PropertyKey` rather than a `String` because that is what every caller needs, and
+    /// because `Wtf8` is reference-counted: building the key is a refcount bump, while
+    /// `String::clone` was a heap allocation and a copy — per property access.
+    fn atom_key(&self, index: usize) -> PropertyKey {
+        self.frame()
+            .code
+            .code
+            .atoms
+            .get(index)
+            .map(|atom| match atom {
+                Atom::Str(text) => PropertyKey::String(crate::value::Wtf8::from_rc_str(text)),
+                Atom::Index(value) => {
+                    PropertyKey::String(crate::value::Wtf8::new(value.to_string()))
+                }
+                // `JS_ATOM_NULL`: no name. The opcodes that take one (the generic
+                // `throw_error`, `delete super.x`) never read it.
+                Atom::Null => PropertyKey::String(crate::value::Wtf8::new(String::new())),
+            })
+            .unwrap_or_else(|| PropertyKey::String(crate::value::Wtf8::new(String::new())))
+    }
+
     fn atom_text(&self, index: usize) -> String {
         self.frame()
             .code
@@ -8614,6 +8708,22 @@ impl<'a> Interp<'a> {
         if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
             // `ToString` on both sides, which rejects a symbol: `"" + Symbol()` is a
             // `TypeError`, the one place a symbol and a string do not mix.
+            // Keep the operands as strings rather than as bytes: `JsString::concat` decides
+            // between a copy and a rope from their lengths, and a rope is what turns
+            // `text += "abc"` in a loop from quadratic into linear.
+            if let (Value::String(left), Value::String(right)) = (&left, &right) {
+                // `None` is the length ceiling (`JS_STRING_LEN_MAX`), which the reference
+                // reports as `InternalError: string too long`.
+                let Some(joined) = crate::value::JsString::concat(self.heap, left, right) else {
+                    return Err(Signal::Throw(
+                        self.make_error("InternalError", "string too long"),
+                    ));
+                };
+                self.push(Value::String(Gc::new(self.heap, joined)));
+                return Ok(());
+            }
+            // At least one operand was not a string, so `ToString` it. This rejects a
+            // symbol, which is the one place a symbol and a string do not mix.
             let left = self.checked_to_wtf8(&left)?;
             let right = self.checked_to_wtf8(&right)?;
             // Not `format!`: `Wtf8::concat` is what keeps a surrogate pair split across the
@@ -8841,6 +8951,74 @@ impl<'a> Interp<'a> {
     /// A symbol key never reaches the string shortcuts: a string's `length` and its
     /// indices are string properties, and a symbol named `length` is a different
     /// property that a string primitive cannot have.
+    /// [`Interp::read_field_key`], with an inline cache in front of it.
+    ///
+    /// Only own *data* properties of ordinary objects are cached. Everything else — a
+    /// prototype hit, a getter, a proxy, a string primitive, a missing property — goes
+    /// straight through, because those are the cases whose answer depends on more than "the
+    /// object and the name", and caching them would need the shape machinery this engine
+    /// deliberately does not have.
+    ///
+    /// A hit is re-validated: the object must still be the same one (weakly, so a collected
+    /// and reallocated object is a miss, not a wrong answer) and the property table must
+    /// still have this key at this index as a plain value.
+    pub fn read_field_cached(
+        &mut self,
+        object: &Value,
+        key: &PropertyKey,
+        slot: usize,
+    ) -> JsResult<Value> {
+        let index = Self::field_cache_slot(object, key, slot);
+        let Value::Object(target) = object else {
+            return self.read_field_key(object, key);
+        };
+        if target.proxy_state().is_some() {
+            return self.read_field_key(object, key);
+        }
+        if let Some(cached) = &self.field_cache[index]
+            && target.upgrades_to(&cached.object)
+            && cached.key == *key
+            && let Some(value) = target.cached_data_property(cached.index, key)
+        {
+            return Ok(value);
+        }
+        let value = self.read_field_key(object, key)?;
+        // Only a successful own-data lookup is worth remembering. `own_property_index`
+        // declines an accessor, which is exactly the case that must not be cached.
+        if let Some((found, _)) = target.own_property_index(key) {
+            self.field_cache[index] = Some(FieldCache {
+                object: target.downgrade(),
+                key: key.clone(),
+                index: found,
+            });
+        }
+        Ok(value)
+    }
+
+    /// Which cache slot a lookup uses.
+    ///
+    /// Mixes the object's address, the name and the site, so that two properties of one
+    /// object, and one property of two objects, land in different slots — which is what lets
+    /// a *polymorphic* site hold both of its shapes at once instead of evicting itself every
+    /// other iteration.
+    fn field_cache_slot(object: &Value, key: &PropertyKey, site: usize) -> usize {
+        let mut hash = match object {
+            Value::Object(object) => object.address(),
+            _ => 0,
+        };
+        hash = hash
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(17)
+            .wrapping_add(key.hash_code());
+        hash = hash.wrapping_add(site.wrapping_mul(31));
+        // The table is a power of two, so the low bits are the slot.
+        hash & (FIELD_CACHE_SLOTS - 1)
+    }
+
+    /// Read `key` from `object`, without the inline cache.
+    ///
+    /// Use [`Interp::read_field_cached`] from an opcode handler: this one always walks the
+    /// prototype chain, while the cached form answers an own data property from memory.
     pub fn read_field_key(&mut self, object: &Value, key: &PropertyKey) -> JsResult<Value> {
         let text = key.as_str().unwrap_or("");
         let Value::Object(object) = object else {
@@ -8887,10 +9065,6 @@ impl<'a> Interp<'a> {
         Ok(self
             .get_property_key(object, key)?
             .unwrap_or(Value::Undefined))
-    }
-
-    fn write_field(&mut self, object: &Value, key: &str, value: Value) -> JsResult<()> {
-        self.write_field_key(object, &PropertyKey::from(key), value)
     }
 
     /// The `#name` a private symbol stands for, for error messages.
