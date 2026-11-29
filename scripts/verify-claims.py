@@ -265,6 +265,29 @@ def main():
                 int(re.search(r"可运行（runner 不跳过） \| (\d+)", status).group(1)),
                 running)
 
+    # -- the performance range, against the table `bench.sh --assert` reads -----
+    #
+    # README publishes "0.06x-0.33x" and `docs/m12-plan.md` holds the per-case table those
+    # two numbers come from — the same table NFR-2 3 reads as its baseline. Two documents,
+    # one set of numbers, checked here so neither can drift on its own.
+    plan = read(ROOT / "docs" / "m12-plan.md")
+    # Only the table after the `nfr2-baseline` marker: the file keeps every earlier step's
+    # table as history, and the earliest one holds the *original* numbers (0.04x).
+    baseline = plan.split("<!-- nfr2-baseline -->", 1)
+    if len(baseline) == 2:
+        ratios = [
+            float(m.group(1))
+            for m in re.finditer(
+                r"^\|\s*[a-z][a-z-]*:[a-z-]+\s*\|.*?\*\*([0-9]\.[0-9][0-9])\*\*\s*\|\s*$",
+                baseline[1], re.MULTILINE)
+        ]
+    else:
+        ratios = []
+    match = re.search(r"性能：13 个用例 \*\*([0-9]\.[0-9][0-9])×–([0-9]\.[0-9][0-9])×", read(README))
+    if ratios and match:
+        check("性能范围 下界", match.group(1), f"{min(ratios):.2f}")
+        check("性能范围 上界", match.group(2), f"{max(ratios):.2f}")
+
     print()
     if problems:
         print(f"{len(problems)} of {checked} claims are wrong:")

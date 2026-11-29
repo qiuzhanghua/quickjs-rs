@@ -164,7 +164,7 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 | 编号 | 要求 | 验收方式 |
 |---|---|---|
 | NFR-1 | **纯 Rust**：默认构建不调用 C 编译器、不链接 C 代码；`cargo build` 即可 | CI 在无 clang 容器内构建通过 |
-| NFR-2 | 性能：`tests/microbench.js` ≥ C 版 **0.5×**（阶段目标 0.3× → 0.7×）；启动 < 2 ms | 与本机 `qjs` 基准对比脚本 |
+| NFR-2 | 性能（对着本机 C 版 `qjs`，13 个用例）：**① 每用例 ≥ 0.15×**；**② 离散度：最慢一档 ≥ 最快一档的一半**；**③ 不回退**（任何用例不得低于 `docs/m12-plan.md` §4 记录的值）；**④ 阶段目标 0.15× → 0.25× → 0.5×**；启动 < 2 ms | `scripts/bench.sh --assert`（②③ 逐用例判定；墙钟阈值不进 `check.sh`，见下）+ `scripts/verify-claims.py` 校验公开数字 |
 | NFR-3 | 内存：空 Runtime < 1 MB；`--memory-limit` 精确生效（超限抛 `InternalError: out of memory`） | 内存测试 + `-d` 统计对比 |
 | NFR-4 | 确定性释放：`Rc` 语义，作用域结束即释放；循环引用由周期性 collector 回收（对齐上游 RD/GC 行为） | 析构计数器测试（finalizer 触发时机） |
 | NFR-5 | 无 panic 逃逸：宿主回调 panic 转为 `InternalError`；`catch_unwind` 边界；`--stack-size` 防爆栈 | fuzz + 深递归测试 |

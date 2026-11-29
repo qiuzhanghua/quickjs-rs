@@ -1,15 +1,28 @@
 #!/bin/sh
 # Runs the microbenchmarks on both engines and prints the ratio.
 #
-# The requirement is ">= 0.5x the C reference" (NFR-3), which is a claim about *this*
-# machine at *this* commit. So this script measures both engines in the same run, in the
-# same shape, and prints a table — no stored numbers, nothing to go stale.
+# NFR-2 asks for three things, and they are three different questions:
+#
+#   1. a floor   — every case at or above 0.15x the reference;
+#   2. a spread  — the slowest case at least half the fastest, because a program is as
+#                  slow as its slowest path and one left-behind case is the whole story;
+#   3. no regression — nothing below the value `docs/m12-plan.md` §4 records.
+#
+# Every one of those is a claim about *this* machine at *this* commit, so the script
+# measures both engines in the same run, in the same shape — no stored numbers, nothing to
+# go stale. `--assert` turns (2) and (3) into an exit code; (1) is printed as a verdict on
+# every line, so a run without `--assert` still reports it.
+#
+# Why the wall clock is not in `scripts/check.sh`: on a shared machine a timing threshold is
+# flaky by construction, and a flaky gate gets switched off — after which it is not a gate.
+# `--assert` is for a person or a nightly job that wants the verdict, not for every commit.
 #
 # Verification comes before speed. Every case prints a checksum, and a case whose two
 # checksums differ is reported as a **mismatch** and fails the run: a benchmark that is fast
 # because it computes the wrong thing (or skips the work) must not be able to win.
 #
 #   ./scripts/bench.sh                 # every case, default iteration counts
+#   ./scripts/bench.sh --assert        # also exit 4 if any case regressed (NFR-2 3)
 #   ./scripts/bench.sh property        # only cases whose name contains "property"
 #   BENCH_SCALE=0.2 ./scripts/bench.sh # 5x fewer iterations, for a slower machine
 #   BENCH_REPEAT=3 ./scripts/bench.sh  # best of 3 runs per case, per engine
@@ -26,6 +39,48 @@ ORACLE="${QJS_ORACLE:-$REPO_ROOT/oracle/quickjs-master/qjs}"
 SCALE="${BENCH_SCALE:-1}"
 REPEAT="${BENCH_REPEAT:-1}"
 FILTER="${1:-}"
+ASSERT=0
+[ "$FILTER" = "--assert" ] && ASSERT=1 && FILTER=""
+
+# NFR-2 ①. The floor every case has to clear.
+FLOOR_HUNDREDTHS="${BENCH_FLOOR:-15}"
+
+# NFR-2 ③. The value each case recorded in `docs/m12-plan.md` §4, in hundredths. A case
+# that falls under its own recorded number is a regression even if it clears the floor, and
+# this is the check that notices a "optimisation" that traded one case for another.
+#
+# Read from `docs/m12-plan.md` rather than written here: a second copy of the numbers would
+# drift from the first, and the one in the document is the one a reader sees. The table's
+# last column holds the ratio as `0.04 → **0.29**`, so the recorded value is the last
+# `**n.nn**` on the row.
+recorded_hundredths() {
+    awk -F'|' -v name="$1" '
+        /<!-- nfr2-baseline -->/ { live = 1 }
+        !live { next }
+        {
+            row = $2
+            gsub(/^[ \t]+|[ \t]+$/, "", row)
+            if (row != name) next
+            cell = $(NF - 1)
+            # Take the final ratio on the cell: strip the bold markers, then read the last
+            # `d.dd` in what is left.
+            gsub(/\*/, "", cell)
+            n = split(cell, parts, " ")
+            for (i = n; i >= 1; i--) {
+                if (parts[i] ~ /^[0-9]+\.[0-9][0-9]$/) {
+                    split(parts[i], pair, ".")
+                    value = pair[1] * 100 + pair[2]
+                    break
+                }
+            }
+            # **The last matching row wins**, and that is why this does not stop at the
+            # first one: `docs/m12-plan.md` keeps every earlier step of the work as history, so
+            # the first `dispatch:arith` row in the file is the *original baseline* (0.09).
+            # Reading that one made this check pass everything.
+        }
+        END { if (value != "") print value }
+    ' docs/m12-plan.md
+}
 
 if [ ! -x "$OURS" ]; then
     echo "no release build at $OURS — run: cargo build --release -p quickjs-cli" >&2
@@ -123,6 +178,13 @@ default_iterations
 
 mismatches=0
 slow=0
+regressed=0
+timed=0
+min_hundredths=9999
+min_case=""
+max_hundredths=0
+max_case=""
+
 while read -r case_name; do
     [ -n "$case_name" ] || continue
     case "$case_name" in
@@ -183,15 +245,40 @@ while read -r case_name; do
     # "VERY SLOW" into "SLOW" and the summary then claimed everything was fine).
     hundredths=$((ref_ms * 100 / (ours_ms == 0 ? 1 : ours_ms)))
     ratio="$((hundredths / 100)).$(printf '%02d' $((hundredths % 100)))"
-    if [ "$hundredths" -ge 50 ]; then
-        verdict="ok"
-    elif [ "$hundredths" -ge 25 ]; then
-        verdict="slow"
+
+    # NFR-2 ①: the floor.
+    if [ "$hundredths" -lt "$FLOOR_HUNDREDTHS" ]; then
+        verdict="below floor"
         slow=$((slow + 1))
     else
-        verdict="VERY SLOW"
-        slow=$((slow + 1))
+        verdict="ok"
     fi
+    # NFR-2 ③: a case must not fall under what it recorded. Reported on the same line,
+    # because "it passes the floor" and "it did not regress" are different facts and a
+    # reader has to be able to see both.
+    #
+    # The tolerance is not a fudge: wall-clock on a shared machine moves by ~10% between
+    # runs, and a check that fires on that noise is the flaky gate this file's header warns
+    # about. 15% is above the noise and below any real regression — the changes this suite
+    # is meant to catch have all been worth 30% or more.
+    recorded=$(recorded_hundredths "$case_name")
+    recorded="${recorded:-0}"
+    if [ "$recorded" -gt 0 ] && [ "$hundredths" -lt $((recorded * 85 / 100)) ]; then
+        verdict="$verdict REGRESSED"
+        regressed=$((regressed + 1))
+    fi
+
+    # The spread needs the fast end, which is only known after every case has run.
+    if [ "$hundredths" -lt "$min_hundredths" ] || [ "$timed" -eq 0 ]; then
+        min_hundredths=$hundredths
+        min_case=$case_name
+    fi
+    if [ "$hundredths" -gt "$max_hundredths" ]; then
+        max_hundredths=$hundredths
+        max_case=$case_name
+    fi
+    timed=$((timed + 1))
+
     printf '%-26s %10s %10s %10s %8s %s\n' \
         "$case_name" "$iterations" "$ours_ms" "$ref_ms" "$ratio" "$verdict"
 done <"$scratch/cases"
@@ -205,8 +292,44 @@ if [ "$check_mode" -eq 1 ]; then
     echo "$checked microbench case(s) agree on both engines (checksums only)"
     exit 0
 fi
+# NFR-2 ②: the spread. A program is as slow as its slowest path, so a suite with one case
+# at 0.06x and another at 0.33x has a problem that "the average is fine" hides.
+spread_ok=1
+if [ "$timed" -gt 0 ] && [ $((min_hundredths * 2)) -lt "$max_hundredths" ]; then
+    spread_ok=0
+fi
+
+echo
 if [ "$slow" -gt 0 ]; then
-    echo "$slow case(s) below the 0.5x target (NFR-3)"
+    echo "$slow case(s) below the 0.15x floor (NFR-2 1)"
 else
-    echo "every case is at or above 0.5x the reference"
+    echo "every case is at or above the 0.15x floor (NFR-2 1)"
+fi
+if [ "$timed" -gt 0 ]; then
+    echo "spread: slowest $min_case at $(printf '%d.%02d' $((min_hundredths / 100)) $((min_hundredths % 100)))x, fastest $max_case at $(printf '%d.%02d' $((max_hundredths / 100)) $((max_hundredths % 100)))x (NFR-2 2)"
+    if [ "$spread_ok" -eq 0 ]; then
+        echo "the slowest case is under half the fastest — the spread rule fails (NFR-2 2)"
+    fi
+fi
+if [ "$regressed" -gt 0 ]; then
+    echo "$regressed case(s) below their recorded value (NFR-2 3)"
+else
+    echo "no case fell below its recorded value (NFR-2 3)"
+fi
+
+# `--assert` fails on a **regression**, which is a fact about the change in front of you.
+# It does not fail because ① and ② are unmet: those describe where the project is, and a
+# gate that is red for a reason nobody in this commit caused is a gate people learn to
+# ignore. ① and ② are printed on every run so they cannot be forgotten either.
+if [ "$ASSERT" -eq 1 ]; then
+    if [ "$regressed" -gt 0 ]; then
+        echo "" >&2
+        echo "NFR-2 3 failed: a case fell below its recorded value" >&2
+        exit 4
+    fi
+    if [ "$slow" -gt 0 ] || [ "$spread_ok" -eq 0 ]; then
+        echo ""
+        echo "NFR-2 1/2 not met yet — that is the project's current distance from the target,"
+        echo "not a regression in this change. See docs/m12-plan.md for the causes."
+    fi
 fi

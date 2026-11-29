@@ -273,7 +273,7 @@ cargo run -p qjs -- --help    # 与上游 qjs --help 逐字节一致
 | 字节码／行为与参考实现是否一致 | `./scripts/check.sh`（内含 `scripts/lang-diff.py`） |
 | README 公布的每个数字是否仍然成立 | `./scripts/check.sh`（内含 `scripts/verify-claims.py`） |
 | 语言覆盖面有多少 | `TEST262_OUTCOMES=/tmp/now.txt ./scripts/test262.sh` |
-| 比 C 版快还是慢 | `./scripts/bench.sh`（13 个用例，两引擎同跑，出比值；checksum 不一致即失败） |
+| 比 C 版快还是慢 | `./scripts/bench.sh`（13 个用例，两引擎同跑，出比值；checksum 不一致即失败）；`--assert` 再对"每个用例不掉到自己记录值以下"退出非零 |
 | 这次改动是净修还是净退 | `python3 ./scripts/test262-diff.py /tmp/now.txt` |
 
 第三个输出 `+N fixed / -M regressed`，按**用例名**求集合差而不是比总数——总数相同的
