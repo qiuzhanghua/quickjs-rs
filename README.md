@@ -4,6 +4,7 @@
 目标：不依赖 C 代码即可构建，功能/语义等价，可替换现有 quickjs 使用场景（嵌入式脚本、CLI 解释器、AOT 编译）。
 
 - 📄 需求分析：[`docs/requirements.md`](docs/requirements.md)（v0.5，关键决策已确认）
+- 🔁 接手/换机器：[`docs/handoff.md`](docs/handoff.md)（开箱步骤 + 已知的坑 + 文件索引）
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
@@ -24,9 +25,11 @@
   `for await`、ES 模块（`import`/`export`、循环导入、`import()`、JSON/text 模块）、`RegExp`、
   `Symbol`、`Map`/`Set`、`BigInt`、TypedArray（`DataView`、29 个数组方法中的 28 个）、
   `Iterator` helpers、`Array.fromAsync`
-- 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11、M12a 已完成**；M7/M8 各有残留，M10c 早期错误是
-  按批推进的长尾，下一步是 M12b（性能：先立 microbench，当前 `fib(27)` 约 23× C 版，见
-  [`docs/m12-plan.md`](docs/m12-plan.md)）
+- 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11、M12a 已完成，M12b 进行中（五轮，0.08×–0.52×）**；
+  M7/M8 各有残留，M10c 早期错误是按批推进的长尾。下一步见
+  [`docs/m12-plan.md`](docs/m12-plan.md) §5——按“收益 × 可验证性”排，不是按“看起来像优化”排
+- 🔁 换一台机器接手：先跑 `./scripts/setup-oracle.sh`——**否则差分与基准只会打印 SKIPPED
+  而不是失败**。开箱步骤见 [`docs/handoff.md`](docs/handoff.md)
 - 📄 变更记录：[`CHANGELOG.md`](CHANGELOG.md)
 
 ## 已确认决策

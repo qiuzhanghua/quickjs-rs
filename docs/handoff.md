@@ -1,0 +1,146 @@
+# 交接：换一台机器继续
+
+写于 2026-11-30，提交 `75462f8`（`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，
+工作区干净，无未推送提交）。
+
+---
+
+## 1. 一分钟上手
+
+```sh
+git clone git@github.com:qiuzhanghua/quickjs-rs.git
+cd quickjs-rs
+
+./scripts/setup-oracle.sh         # 必需，且需要网络一次 + C 工具链（见 §2）
+cargo build --release -p quickjs-cli
+./scripts/check.sh                # 提交前的门禁，全绿就说明接手正确
+./scripts/bench.sh --assert       # NFR-2 ③：任何用例掉到记录值以下 → 退出码 4
+```
+
+`check.sh` 会跑 fmt + clippy `-D warnings` + 全部测试 + 上游差分 + NFR-6/NFR-7 断言 +
+bench checksum + `verify-claims`，**退出码 0 且最后一行是**：
+
+```
+all 23 published numbers match what the suites measure
+```
+
+`bench.sh --assert` 是**另一条命令**，因为它测量的墙钟不进 `check.sh`（共享机器上的时间阈值
+按构造就是 flaky，而 flaky 的门禁会被关掉）。它的输出里要找的是这一行：
+
+```
+no case fell below its recorded value (NFR-2 3)
+```
+
+而它**同时**会打：
+
+```
+NFR-2 1/2 not met yet — that is the project's current distance from the target,
+not a regression in this change.
+```
+
+**这句是预期的，不是接手失败**：NFR-2 ①（每用例 ≥0.15×）和 ②（离散度）现在确实没达标
+（0.08×–0.52×，6 个用例在 0.15 线下）。`--assert` 只在 ③ 上失败，正是为了让“别人造成的红”
+不会训练人忽略这个门禁——理由写在 `docs/nfr-6-discussion.md` §6。
+
+**两个信号缺哪个都没接对**，别急着改代码——先看 §2。
+
+---
+
+## 2. 不在 git 里、必须在本机重建的东西
+
+| 东西 | 大小 | 怎么来 | 没有会怎样 |
+|---|---|---|---|
+| `oracle/quickjs-master/` | ~31M | `./scripts/setup-oracle.sh`（网络一次 + C 工具链） | `lang-diff.py`、`realworld.sh`、`bench.sh` 全部只打印 **SKIPPED 而不是失败**——所有“与参考实现逐字节一致”“0.08×–0.52×”的说法在那台机器上都**无法验证** |
+| `target/` | ~17G | `cargo build` | 只是慢；`bench.sh` 需要 `--release` |
+
+oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gitignore` 把它挡在外面。这是
+有意为之，但它意味着**新机器上第一次 `check.sh` 之前必须先跑 `setup-oracle.sh`**，否则门禁会
+"通过"得毫无意义——那是最容易被接管者忽略的一条。
+
+---
+
+## 3. 现在做到哪
+
+`main` 上最近 6 个提交是 M12b 的连续五轮，每一轮都自带完整的账：
+
+| 提交 | 内容 |
+|---|---|
+| `9389c54` | 预解码成定长记录 + 四条超指令 + 整数快路（0.004×–0.18× → 0.06×–0.21×） |
+| `8710f37` | 寄存器化 `pc` + 帧缓冲回收 + 全局读缓存（→ 0.07×–0.27×） |
+| `173b61c` | `get_loc`/`get_arg`/`put_loc` 内联 cell 检查（dispatch 再快 27%） |
+| `8f6bda5` | NFR-6 的取舍记录（两次失败的裸指针实验） |
+| `6a0119c` | NFR-2 改成四条可判定的目标 + `bench.sh --assert` |
+| `75462f8` | `string:concat` 就地追加（0.05× → **0.52×**） |
+
+**当前 13 个用例：0.08×–0.52×。** 逐用例的账在
+[`docs/m12-plan.md`](m12-plan.md) §4——**那张表是 NFR-2 ③ 的唯一来源**，`bench.sh --assert`
+和 `verify-claims.py` 都从它读数字，所以改了实现就要改那张表。
+
+| 用例 | 现在/参考 | 卡在哪 |
+|---|---|---|
+| string:concat | **0.52** ✅ | 已解决：就地追加 |
+| dispatch:empty-loop | 0.29 | 分派本身 |
+| dispatch:arith | 0.31 | 分派 + 算术 |
+| array:map | 0.22 | — |
+| object:allocate | 0.17 | `DefineField` 每字段一次插入 |
+| call:loop | 0.16 | — |
+| property:polymorphic | 0.15 | 属性表线性扫描 |
+| property:monomorphic | 0.14 | 同上 |
+| global:read | 0.14 | 同上 |
+| property:method-call | 0.11 | 同上 |
+| array:indexed | 0.09 | 属性表扫描 + `RefCell` 借用 |
+| call:recursion | 0.09 | `lookup_key` 线性扫描 |
+| array:push | 0.08 | 元素写入 + 增长 |
+
+---
+
+## 4. 下一步按什么顺序
+
+按“收益 × 可验证性”，不要按“看起来最像 optimization”：
+
+1. **元素路径去 `RefCell`**（`array:indexed` 0.09、`array:push` 0.08）——两个最慢的用例，
+   且成因已经量出来了
+2. **形状/隐藏类**（`call:recursion`、`property:*`、`object:allocate`）——**最大的一次重构**，
+   放在最后，因为它会同时动属性表、内联缓存和对象布局
+
+`string:concat` 那一轮的经验值得沿用：**先读参考实现怎么做的，再猜自己哪里慢**。我那轮的
+诊断（“rope 造得不好”）是错的，真正的答案是 `OP_add_loc` + `JS_ConcatStringInPlace`。
+
+---
+
+## 5. 已经踩过的坑，别重复
+
+**两条都是“答错”而不是“崩溃”，这是最贵的类型。**
+
+| 坑 | 症状 | 教训 |
+|---|---|---|
+| `peek` 用 `ptr.read()` 按位复制 | 同一个 `Gc` 两个所有者 → `NaN` | 裸指针操作数栈我试了两次，两次都在几分钟内写出答错的代码（`docs/nfr-6-discussion.md` §2） |
+| 寄存器 `sp` 与 `Vec::len` 不一致 | `dispatch:arith` 答 3（应为 15000006） | 同上 |
+| 复用缓冲忘 `clear` | 池里含 GC 根 → `FinalizationRegistry` 永不触发 | 池化必须清空，测试抓到了 |
+| 全局缓存短路问 `frame().local_vars` | 漏掉 `ClosureEnv` 的 eval 变量 → `test_with` 报 `ReferenceError` | 必须走 `visible_local_vars()` |
+| `append_in_place` 用 `utf16_len()` 查上限 | 扁平串全文扫描 → 149ms 变 **16.6s** | 就地追加后字符串一直扁平，长度检查要用 O(1) 的字节数 |
+| `x += "a"` 的两个条件写成一条 `if let` 链 | 模式不匹配时值已被取走丢弃 → `"undefineda"` | `take_loc` 单独做，每条不追加的路径都把值放回 |
+| `bench.sh` 的“记录值”读到文件里**第一张**表 | 回归检测对所有用例都通过 | 一个永远绿的检查比没有检查更糟（`<!-- nfr2-baseline -->` 标记定位） |
+
+---
+
+## 6. 文件索引
+
+| 想知道 | 看 |
+|---|---|
+| 目标与非功能需求（NFR-1…12） | [`docs/requirements.md`](requirements.md) |
+| M12b 每一轮的账、为什么这么排 | [`docs/m12-plan.md`](m12-plan.md) |
+| NFR-6 该不该放开、0.5× 的障碍是什么 | [`docs/nfr-6-discussion.md`](nfr-6-discussion.md) |
+| 这轮改了什么 | [`CHANGELOG.md`](../CHANGELOG.md) |
+| 解释器 | `crates/quickjs-pure/src/interp.rs`（`run_fast` 快路、`execute_fused` 融合、`step` 慢路） |
+| 指令解码与融合 | `crates/quickjs-pure/src/insn.rs` |
+| 字符串/值表示 | `crates/quickjs-pure/src/value.rs`（`Wtf8`、`Bytes`、`JsString`） |
+| GC 与 `Gc::get_mut` | `crates/quickjs-gc/src/lib.rs` |
+| 基准 | `scripts/bench/microbench.js`、`scripts/bench.sh`（`--assert` 跑回归判定） |
+
+---
+
+## 7. 一条纪律
+
+`scripts/check.sh` 全绿才提交。它已经抓到过：稀疏数组答错、`FinalizationRegistry` 不触发、
+`test_with` 的 `ReferenceError`、以及一个永远绿的回归检查。**这些都不是靠读代码发现的。**
