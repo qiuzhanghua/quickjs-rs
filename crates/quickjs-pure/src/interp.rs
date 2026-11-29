@@ -434,6 +434,12 @@ pub(crate) struct FdHandlers {
 ///
 /// Kept distinct from [`EVAL_SCRIPT_FILE`] because the two are named separately in the
 /// reference and the names show up in stack traces.
+/// The description of the private symbol a class brand is made from.
+///
+/// The reference builds it from `JS_ATOM_brand`, so it would print as `Symbol(brand)` — in a
+/// place no script can reach, since no expression can name a private symbol.
+const BRAND_DESCRIPTION: &str = "brand";
+
 const EVAL_FILE: &str = "<input>";
 
 /// The file name `std.evalScript` reports.
@@ -7111,12 +7117,45 @@ impl<'a> Interp<'a> {
                 self.push(object);
             }
             PrivateIn => {
-                // `obj symbol -> bool`: `#x in o`. No brand check here — that comes with
-                // private *methods*; a field is just an own property.
-                let symbol = self.pop();
+                // `obj key -> bool`: `#x in o`. The second operand decides which question is
+                // being asked, which is the reference's `js_operator_private_in`: a *symbol*
+                // is a field, so this is an own-property test; a *function* is a method or
+                // accessor, so this is a brand check.
+                let key = self.pop();
                 let object = self.pop();
-                let present = self.has_private_field(&object, &symbol)?;
+                let Some(target) = object.as_object() else {
+                    return Err(Signal::Throw(
+                        self.make_error("TypeError", "invalid 'in' operand"),
+                    ));
+                };
+                let present = match &key {
+                    Value::Object(_) => self.check_brand(target, &key)?,
+                    _ => target.own_property_key(&self.private_key(&key)?).is_some(),
+                };
                 self.push(Value::Bool(present));
+            }
+            AddBrand => {
+                // `obj home ->`: create the class brand on `home` if it has none, then give
+                // `obj` that brand. `obj` may be `null`, which is the instance-brand case at
+                // class definition: only the prototype's copy of the symbol is wanted.
+                let home = self.pop();
+                let object = self.pop();
+                self.add_brand(&object, &home)?;
+            }
+            CheckBrand => {
+                // `obj func -> obj func`: does `obj` carry the brand of `func`'s home object?
+                // Both stay, because the caller needs them — `nip` halves a read into its
+                // value and `call_method` uses the pair as receiver and callee.
+                let function = self.peek(0);
+                let object = self.peek(1);
+                let Some(target) = object.as_object() else {
+                    return Err(Signal::Throw(self.make_error("TypeError", "not an object")));
+                };
+                if !self.check_brand(target, &function)? {
+                    return Err(Signal::Throw(
+                        self.make_error("TypeError", "invalid brand on object"),
+                    ));
+                }
             }
             GetLength => {
                 // `get_length` is the `.length` read; an array and a string answer
@@ -8254,7 +8293,7 @@ impl<'a> Interp<'a> {
     ///
     /// A symbol is returned as itself, never stringified — that is what keeps
     /// `o[sym]` and `o["Symbol(a)"]` apart. Everything else becomes its string form.
-    fn propkey(&mut self, value: &Value) -> JsResult<PropertyKey> {
+    pub fn propkey(&mut self, value: &Value) -> JsResult<PropertyKey> {
         match value {
             Value::Symbol(symbol) => Ok(PropertyKey::Symbol(symbol.clone())),
             // An object key runs `ToPropertyKey`, which is `ToPrimitive` *then* a symbol
@@ -8370,9 +8409,12 @@ impl<'a> Interp<'a> {
     /// was made from.
     fn private_name(symbol: &Value) -> Option<String> {
         match symbol {
-            Value::Symbol(symbol) if symbol.is_private() => {
-                Some(format!("#{}", symbol.description().unwrap_or("")))
-            }
+            Value::Symbol(symbol) if symbol.is_private() => Some(
+                symbol
+                    .description()
+                    .map(|text| text.to_string())
+                    .unwrap_or_default(),
+            ),
             _ => None,
         }
     }
@@ -8460,14 +8502,63 @@ impl<'a> Interp<'a> {
     }
 
     /// The `in` half: does `object` have this private field?
-    fn has_private_field(&mut self, object: &Value, symbol: &Value) -> JsResult<bool> {
-        let key = self.private_key(symbol)?;
+    /// `JS_AddBrand`: make `home` the owner of a brand symbol, and give that symbol to `obj`.
+    ///
+    /// The symbol is created once per class — the first `add_brand` on a given home object
+    /// makes it, every later one reuses it, which is what ties the prototype, the constructor
+    /// and each instance to one identity. `obj` being `null` is not an error: the class-level
+    /// emit for the *instance* brand passes null because all it wants is the symbol.
+    fn add_brand(&mut self, object: &Value, home: &Value) -> JsResult<()> {
+        let Some(home_object) = home.as_object() else {
+            return Err(Signal::Throw(self.make_error("TypeError", "not an object")));
+        };
+        let symbol = match home_object.private_brand() {
+            Some(symbol) => symbol,
+            None => {
+                let symbol = Gc::new(
+                    self.heap,
+                    crate::value::JsSymbol::new_private(BRAND_DESCRIPTION),
+                );
+                home_object.set_private_brand(symbol.clone());
+                symbol
+            }
+        };
         let Some(target) = object.as_object() else {
+            // Not an object: nothing to brand. The reference does the same, and `undefined`
+            // here would otherwise turn a field initialiser into a TypeError.
+            return Ok(());
+        };
+        if !target.is_extensible() {
             return Err(Signal::Throw(
-                self.make_error("TypeError", "invalid 'in' operand"),
+                self.make_error("TypeError", "object is not extensible"),
+            ));
+        }
+        if target.carries_brand(&symbol) {
+            return Err(Signal::Throw(
+                self.make_error("TypeError", "private method is already present"),
+            ));
+        }
+        target.add_brand(symbol);
+        Ok(())
+    }
+
+    /// `JS_CheckBrand`: does `object` carry the brand of `function`'s home object?
+    ///
+    /// A `false` answer is not an exception — `#m in o` reports it as a value — so the caller
+    /// decides whether to throw.
+    fn check_brand(&mut self, object: &Gc<JsObject>, function: &Value) -> JsResult<bool> {
+        let Some(function) = function.as_object() else {
+            return Err(Signal::Throw(self.make_error("TypeError", "not an object")));
+        };
+        let Some(home) = function.home_object() else {
+            return Err(Signal::Throw(self.make_error("TypeError", "not an object")));
+        };
+        let Some(brand) = home.private_brand() else {
+            return Err(Signal::Throw(
+                self.make_error("TypeError", "expecting <brand> private field"),
             ));
         };
-        Ok(target.own_property_key(&key).is_some())
+        Ok(object.carries_brand(&brand))
     }
 
     fn write_field_key(&mut self, object: &Value, key: &PropertyKey, value: Value) -> JsResult<()> {
@@ -9178,8 +9269,26 @@ impl<'a> Interp<'a> {
     fn get_async_iterator(&mut self, value: &Value) -> JsResult<Iterator> {
         let async_key = self.realm.well_known_key(WellKnown::AsyncIterator);
         let method = self.read_field_key(value, &async_key)?;
-        let has_async = matches!(&method, Value::Object(object) if object.is_callable());
-        if !has_async {
+        // §7.4.2 GetIterator with `async` reads `@@asyncIterator` first, and only falls back
+        // to the synchronous `@@iterator` when that is `undefined` or `null`. A method that
+        // is *present but not callable* is a TypeError — it does not mean "try the other
+        // one". Treating it as absent read `Symbol.iterator` too and ran whatever it found,
+        // which is the opposite of what the test's `get [Symbol.iterator]() { throw }`
+        // guard is there to catch.
+        let absent = matches!(method, Value::Undefined | Value::Null);
+        if !absent {
+            let Value::Object(object) = &method else {
+                return Err(Signal::Throw(
+                    self.make_error("TypeError", "value is not iterable"),
+                ));
+            };
+            if !object.is_callable() {
+                return Err(Signal::Throw(
+                    self.make_error("TypeError", "value is not iterable"),
+                ));
+            }
+        }
+        if absent {
             return self.get_iterator(value);
         }
         let iterator = self.call_value(method, value.clone(), Vec::new())?;

@@ -1382,6 +1382,24 @@ pub struct ObjectData {
     /// it `[[HomeObject]]` and no script can read it, so putting it in the property
     /// table would leak it to `Object.getOwnPropertyNames` and `JSON.stringify`.
     pub home_object: Option<Gc<JsObject>>,
+    /// The brand symbol this object *owns*, when it is the home object of a class.
+    ///
+    /// The reference keeps two separate things under private names it never exposes. The
+    /// first is `[[PrivateBrand]]`: one symbol per class, stored on the home object — the
+    /// prototype for the instance brand, the constructor for the static one. Creating it the
+    /// first time and reusing it after is what ties a prototype, its instances and the class
+    /// itself to one identity.
+    ///
+    /// Kept off the property table for the same reason as `home_object`: a property would be
+    /// reachable from `Object.getOwnPropertyNames`.
+    pub private_brand: Option<Gc<crate::value::JsSymbol>>,
+    /// The brand symbols this object *carries*, as an instance of one or more classes.
+    ///
+    /// A list rather than one symbol because brands accumulate down an inheritance chain:
+    /// `class D extends C` with a private method in each means a `D` instance carries both,
+    /// since `C`'s field initialiser runs on it and so does `D`'s. Membership is what
+    /// `check_brand` — and so `#m()` and `#a` — tests before it runs.
+    pub brands: Vec<Gc<crate::value::JsSymbol>>,
     /// Whether this function is a class constructor, which may not be called without
     /// `new`.
     pub class_constructor: bool,
@@ -1403,6 +1421,12 @@ impl Trace for ObjectData {
         }
         if let Some(home) = &self.home_object {
             tracer.visit(home);
+        }
+        if let Some(brand) = &self.private_brand {
+            tracer.visit(brand);
+        }
+        for brand in &self.brands {
+            tracer.visit(brand);
         }
         for (key, property) in &self.props {
             key.trace(tracer);
@@ -1431,6 +1455,8 @@ impl JsObject {
                 elements_writable: true,
                 length_writable: true,
                 home_object: None,
+                private_brand: None,
+                brands: Vec::new(),
                 class_constructor: false,
                 constructible: false,
             }),
@@ -1579,6 +1605,34 @@ impl JsObject {
         if home.is_some() {
             data.constructible = false;
         }
+    }
+
+    /// The brand symbol this object owns as a class home object, if it is one.
+    pub fn private_brand(&self) -> Option<Gc<crate::value::JsSymbol>> {
+        self.data.borrow().private_brand.clone()
+    }
+
+    /// Record `symbol` as the brand this object owns.
+    pub fn set_private_brand(&self, symbol: Gc<crate::value::JsSymbol>) {
+        self.data.borrow_mut().private_brand = Some(symbol);
+    }
+
+    /// Whether this object carries `symbol` among its brands.
+    ///
+    /// This is the question `check_brand` asks of the receiver, and the one `add_brand`
+    /// asks before adding — a second `add_brand` with the same symbol is the reference's
+    /// "private method is already present".
+    pub fn carries_brand(&self, symbol: &Gc<crate::value::JsSymbol>) -> bool {
+        self.data
+            .borrow()
+            .brands
+            .iter()
+            .any(|own| Gc::ptr_eq(own, symbol))
+    }
+
+    /// Give this object the brand `symbol`.
+    pub fn add_brand(&self, symbol: Gc<crate::value::JsSymbol>) {
+        self.data.borrow_mut().brands.push(symbol);
     }
 
     /// Whether this is a class constructor.

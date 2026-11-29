@@ -902,35 +902,81 @@ const CLASS_CASES: &[&str] = &[
     // Static blocks share the static initialiser with static fields.
     "class C { static { this.x = 1 } }",
     "class C { static a = 1; static { this.b = 2 } }",
+    // Private members: symbols, methods, accessor pairs and both brand emissions.
+    "class C { #x }",
+    "class C { #x = 1 }",
+    "class C { static #x = 1 }",
+    "class C { static #m() {} }",
+    "class C { #m() {} static x = 1 }",
+    "class C { #m() {} static { this.y = 1 } }",
+    "class C extends B { #m() {} }",
+    "class C { get #a() { return 1 } #b = 1 }",
+    "class C { #x = 1; constructor() { this.#x = 2 } }",
 ];
 
 /// Every class case, compared per function — **not green yet**, and it says so.
 ///
-/// Run it with `cargo test -p quickjs-compile --test disasm_diff -- --ignored`. The tool
-/// works; the compiler does not yet agree with the reference on three things, all of them
-/// listed here rather than hidden behind a trimmed corpus:
+/// Run it with `cargo test -p quickjs-compile --test disasm_diff -- --ignored`. The tool works;
+/// the compiler still disagrees with the reference about four things, and the list below is
+/// meant to stay true rather than to shrink by trimming the corpus:
 ///
-/// 1. A **static** method's function position. The reference puts the function at the *key*
-///    (`class C { static m() {} }` → `1:18`); we put it at the `static` keyword (`1:11`).
-///    Non-static members agree.
-/// 2. The emission order of a **computed** method: the reference pushes the key, then the
-///    closure (`push_atom_value m; fclosure; define_method_computed`); we push the closure
-///    and `swap`. Same stack, different instructions.
-/// 3. A **derived** constructor's prologue: the reference materialises `this.active_func` and
-///    `new.target` into locals, prints `0: let this` where we print `0: let this [next:-1]`,
-///    and ends the implicit constructor with `get_loc_checkthis` — an opcode neither this
-///    compiler nor the VM has.
+/// 1. **A folded dead branch leaves a `goto`.** A field initialiser always carries the brand
+///    block, which the class parse patches to `push_true` or leaves as `push_false`; either way
+///    the reference keeps `goto8 L; L:` where our edge elimination drops the redundant jump.
+/// 2. **`this` in a method body.** The reference materialises `this` into a local
+///    (`push_this; put_loc0 this; get_loc0 this`) and reads closure variables through the
+///    unchecked `get_var_refN` once it knows they are initialised; we inline `push_this` and
+///    always emit `get_var_ref_check`.
+/// 3. **A static member's function position.** The reference points at the key
+///    (`class C { static m() {} }` → `1:18`), we point at the `static` keyword (`1:11`).
+/// 4. **A computed method's emission order.** The reference pushes the key and then the closure
+///    (`push_atom_value m; fclosure; define_method_computed`); we push the closure and `swap`.
 ///
-/// What the same comparison *did* fix, and what the behaviour tests now cover: a class body
-/// is parsed strict (a method used to create implicit globals), instance fields are installed
-/// at the top of a constructor and right after `super()` (a field read `undefined` inside the
-/// constructor that declared it), and `<class_fields_init>` is a `const` declared after the
-/// heritage clause, as in `define_var(..., JS_VAR_DEF_CONST)`.
+/// None of the four changes behaviour, and all of them are older than the private-element work
+/// that this corpus was extended for. What the comparison *did* drive, and what is now verified
+/// instruction for instruction: every private member shape — `#x`, `#m`, `get #a`/`set #a`,
+/// their reads, writes, compound assignments, `++`, `#m in o`, and both brand emissions.
 #[test]
-#[ignore = "three known divergences: static method position, computed-method order, derived ctor prologue"]
+#[ignore = "four known divergences, none about private members; see the doc comment"]
 fn classes_match_the_reference() {
     require_oracle!();
     assert_class_cases("classes_match_the_reference", CLASS_CASES);
+}
+
+/// The private half on its own, so the part that *does* match is gated on every run.
+///
+/// Every private member shape the compiler emits — `#m`, `get #a`/`set #a`, `#x`, their
+/// bindings, their initialisers and both brand emissions — checked instruction for
+/// instruction against the reference.
+///
+/// The corpus is deliberately shaped to stay clear of divergences 1 and 2 in
+/// [`classes_match_the_reference`], which are older than this work and not about private
+/// members: every class here either has a private *method* (so the brand block is live and
+/// the reference emits no dead `goto`) or no fields at all, and none has a static initialiser
+/// or a derived constructor. A class with only a private *field* is in the ignored corpus
+/// instead, because the artefact alone makes it differ.
+#[test]
+fn private_member_shapes_match_the_reference() {
+    require_oracle!();
+    let cases = [
+        "class C { #m() {} }",
+        "class C { get #a() { return 1 } }",
+        "class C { set #a(v) {} }",
+        "class C { get #a() { return 1 } set #a(v) {} }",
+        "class C { #m() {} #n() {} }",
+        // A private field alongside a private method: the field's symbol is created in
+        // member order, and the initialiser runs behind a live brand block.
+        "class C { #m() {} #x = 1 }",
+        "class C { #x = 1; #m() {} }",
+        "class C { #m() {} get #a() { return 1 } set #a(v) {} }",
+        "class C { #m() { return 1 } #g = 2; get #a() { return 3 } set #a(v) {} }",
+        // A computed field key next to a private member: the `<computed_field>N` binding and
+        // its `to_propkey` evaluation.
+        "class C { #m() {} ['a'] = 1 }",
+        "class C { #m() {} constructor() {} }",
+        "class C { #m() {}; m() {} }",
+    ];
+    assert_class_cases("private_member_shapes_match_the_reference", &cases);
 }
 
 #[test]

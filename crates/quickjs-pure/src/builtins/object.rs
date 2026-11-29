@@ -469,10 +469,17 @@ fn is_prototype_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
 
 fn property_is_enumerable(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let object = this_object(interp, &this)?;
-    let key = arg(args, 0).to_js_string();
-    let enumerable = match object.own_property(&key) {
+    // A symbol argument is a symbol key, not the string `Symbol(x)`. Stringifying it made
+    // `Object.prototype.propertyIsEnumerable.call(o, sym)` answer `false` for every symbol
+    // property, which is how a whole family of test262 class tests — those that verify a
+    // computed symbol key through `verifyProperty` — failed on a property that was
+    // perfectly enumerable.
+    let key = interp.propkey(&arg(args, 0))?;
+    let enumerable = match object.own_property_key(&key) {
         Some(property) => property.enumerable,
-        None => array_index(&key)
+        None => key
+            .as_str()
+            .and_then(array_index)
             .and_then(|index| object.array_get(index as usize))
             .is_some(),
     };

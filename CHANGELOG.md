@@ -82,12 +82,47 @@ rejection 正是它抛出的值。
 包括 `#a<set>` 这个双绑定、`add_brand`/`check_brand` 的栈形状，以及类级与实例级 brand 的发射
 位置——留作下一轮，它牵着约 580 条 test262 用例。
 
+### M10a：私有方法、访问器与 brand
+
+私有**方法**不是属性。类把每个方法体存进类作用域绑定，再给每个实例盖一个 **brand**，使用点
+先查 brand 再运行——这就是"类外的对象不能调用它"的全部机制。
+
+| 成员 | 类作用域绑定 | 读 | 写 |
+|---|---|---|---|
+| `#m(){}` | 函数对象 | `obj; #m; check_brand; nip` | `throw_error`（只读） |
+| `get #a(){}` / `set #a(v){}` | 两个绑定：`#a` 与 `#a<set>` | `obj; #a; check_brand; call_method 0` | 经 `#a<set>` |
+| `#x = v` | 私有 symbol | `obj; #x; get_private_field` | `obj value insert2; #x; put_private_field` |
+
+**brand 有两个槽，不能合并。** `[[PrivateBrand]]` 在每个类自己的 home object 上（实例方法用原型，
+静态方法用构造函数）；"携带的 brand"是对象上的一个**集合**——`class D extends C` 两半都有私有
+方法时，一个 D 实例同时带 C 和 D 的两个 brand。第一版把它们合成一个字段，于是
+`add_brand(obj, home)` 在 obj == home 时（静态私有方法的正常形态）把自己判成"已存在"，
+163 条用例报 `TypeError: private method is already present`。
+
+顺带对齐的接口细节：私有访问器对必须 `static` 一致；字段或普通方法后面不能再跟同名成员
+（规则是"一个 getter、一个 setter，且不出现在别处"，我们原来漏了"第一项必须是访问器"）。
+
+**顺带修掉两个非私有 bug：**
+
+- **`Object.prototype.propertyIsEnumerable` 把符号键字符串化**，于是所有用 `verifyProperty`
+  验符号属性的测试都报 "descriptor should be enumerable"，而属性明明可枚举。
+- **`get_async_iterator` 在 `@@asyncIterator` 存在但不可调用时退回 `@@iterator`**。规范要求
+  直接 TypeError——不可调用不等于不存在。
+
+还有一条与匹配度有关的真 bug：`put_loc`/`get_loc`/`set_loc` 的**八位短码形式**（槽位 4–255 用
+`put_loc8`）从未生成过，而参考一直用它。影响的不是行为而是每一个局部变量超过 4 个的函数的
+字节码长度——也就是每一个类。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
 - `scripts/check.sh` 全绿：lang-diff 80/85、realworld 2/2、verify-claims 21/21、NFR-6/NFR-7
-- test262 `built-ins` 14907→**14922**/17822（**+15 / -0**）
-- test262 `language` 之前 15144/23743 → **15548/23743**（**+405 / -1**）
+- test262 `built-ins` 14907 → **14926**/17822（**+19 / -0**）
+- test262 `language` 15144/23743 → **18778/23743**（**+3634 / -1** 累计）
+
+私有元素这一条线（a1→a3）单独计：`language` 15548 → 18778，**+2230**。剩下的最大一块不再是
+私有元素，而是**异步生成器的 `yield*`**（在异步生成器里仍发同步的 `for_of_start`），以及
+class 字节码的四条"行为相同、字节码不同"的分歧，两者都记在 `docs/m10-plan.md` §4ter/§6。
 
 ## v0.7.0 — 2026-11-28
 

@@ -489,8 +489,10 @@ impl JsSymbol {
 
     /// A private symbol: the key of a class's `#name` property.
     ///
-    /// `JS_NewSymbolFromAtom(ctx, atom, JS_ATOM_TYPE_PRIVATE)`. The description is the name
-    /// without its `#`, so an error message can say `#x` and a dump can print `#x`.
+    /// `JS_NewSymbolFromAtom(ctx, atom, JS_ATOM_TYPE_PRIVATE)`, where the atom is the
+    /// property name *including* its `#` — `JS_ATOM_hash_constructor` is the string
+    /// `"#constructor"`, which is how the reference rejects that name. The description is
+    /// therefore `#x`, and every message that prints this symbol gets the `#` for free.
     pub fn new_private(name: &str) -> JsSymbol {
         JsSymbol {
             description: Some(name.to_string()),

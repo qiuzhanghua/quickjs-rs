@@ -814,12 +814,28 @@ impl Opcode {
                 None
             };
         }
-        if index > 3 {
-            return None;
+        // Four slots have a one-byte form (`get_loc0`…`get_loc3`); slots 4..=255 have a
+        // two-byte one (`get_loc8`). The eight-bit forms are easy to forget, and forgetting
+        // them costs one byte per access *and* diverges from the reference's dump for every
+        // function with more than four locals — which is every class, since a class body
+        // declares a binding per private name and per computed key.
+        if index <= 3 {
+            return u8::try_from(base as u32 + index)
+                .ok()
+                .and_then(Opcode::from_u8);
         }
-        u8::try_from(base as u32 + index)
-            .ok()
-            .and_then(Opcode::from_u8)
+        // Only the local forms have an eight-bit variant (`get_loc8`). Arguments and
+        // closure variables do not — `get_arg 5` is `get_arg 5`, three bytes — which is
+        // what the reference's opcode table says and what its dump prints.
+        if index <= 0xFF {
+            return match self {
+                GetLoc => Some(GetLoc8),
+                PutLoc => Some(PutLoc8),
+                SetLoc => Some(SetLoc8),
+                _ => None,
+            };
+        }
+        None
     }
 }
 

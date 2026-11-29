@@ -123,19 +123,44 @@ struct PrivateName {
     name: String,
     has_get: bool,
     has_set: bool,
+    /// Whether the first declaration of this name was an accessor.
+    ///
+    /// A field or a plain method may not be followed by anything: the pair is "one getter,
+    /// one setter and in no other entries", so `#m; get #m() {}` is a duplicate just as much
+    /// as `#m() {} #m() {}` is.
+    is_accessor: bool,
+    /// Whether the accessor half that exists is `static`.
+    ///
+    /// A getter and a setter of one name must agree on `static`; the reference rejects
+    /// `static get #x` with `set #x` (and the other three orders) with the same
+    /// "already defined" message it uses for any other duplicate.
+    accessor_is_static: bool,
 }
 
 impl PrivateEnv {
-    /// Register a private name. `get #x` + `set #x` is the only legal pair;
-    /// every other duplicate (including `get #x` twice) is an early error.
-    fn declare(&mut self, name: &str, accessor: Option<MethodKind>) -> bool {
+    /// Register a private name. `get #x` + `set #x` with matching `static` is the only legal
+    /// pair; every other duplicate is an early error.
+    ///
+    /// `accessor` is `None` for a field or a plain method, which is why those can never be
+    /// followed by anything: the reference's `js_parse_class` reports
+    /// `private_field_already_defined` when the existing kind is a field or a method, and
+    /// when it is the same accessor half, and when the two halves disagree on `static`.
+    fn declare(&mut self, name: &str, accessor: Option<MethodKind>, is_static: bool) -> bool {
         if let Some(existing) = self.names.iter_mut().find(|n| n.name == name) {
             return match accessor {
-                Some(MethodKind::Get) if !existing.has_get => {
+                Some(MethodKind::Get)
+                    if existing.is_accessor
+                        && !existing.has_get
+                        && existing.accessor_is_static == is_static =>
+                {
                     existing.has_get = true;
                     true
                 }
-                Some(MethodKind::Set) if !existing.has_set => {
+                Some(MethodKind::Set)
+                    if existing.is_accessor
+                        && !existing.has_set
+                        && existing.accessor_is_static == is_static =>
+                {
                     existing.has_set = true;
                     true
                 }
@@ -146,6 +171,8 @@ impl PrivateEnv {
             name: name.to_string(),
             has_get: false,
             has_set: false,
+            is_accessor: accessor.is_some(),
+            accessor_is_static: is_static,
         };
         match accessor {
             Some(MethodKind::Get) => entry.has_get = true,
@@ -2798,7 +2825,7 @@ impl<'a> Parser<'a> {
         // Private names must be registered (duplicates are early errors).
         if let PropName::Private(ident) = &key {
             if let Some(env) = self.private.last_mut() {
-                if !env.declare(&ident.name, accessor) {
+                if !env.declare(&ident.name, accessor, is_static) {
                     return Err(self.error_at(
                         // The reference words this without the name:
                         // `js_parse_error(s, "private class field is already defined")`.

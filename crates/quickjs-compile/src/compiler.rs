@@ -714,6 +714,172 @@ pub struct Compiler {
     async_body: bool,
     /// Enclosing functions, outermost first. The last entry is the current one.
     stack: Vec<FnState>,
+    /// The private names visible at this point, innermost class body last.
+    ///
+    /// A stack rather than a field of `FnState` because a private name is *lexically* scoped
+    /// to the class body: a method, an arrow inside it and a class nested inside that arrow
+    /// all resolve against the same entries, and the parser accepts exactly that set
+    /// (`self.private` in `parser.rs`). `FnState` is per-function, so it would lose the outer
+    /// class's names the moment a method started.
+    private_scopes: Vec<std::collections::HashMap<String, PrivateUse>>,
+}
+
+/// How a use site of a private name compiles.
+///
+/// The four cases come straight from the reference's `JSVarKindEnum`: the binding holds a
+/// symbol for a field, a function for a method or getter, and nothing at all for the `#a` half
+/// of a setter-only accessor pair.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivateKind {
+    /// `#x = 1`: an own property keyed by the symbol in the binding.
+    Field,
+    /// `#m() {}`: the binding holds the function; a use site brand-checks the receiver.
+    Method,
+    /// `get #a() {}`: the binding holds the getter, and a read calls it.
+    Getter,
+    /// `set #a(v) {}` with no getter: `#a` is declared but never filled, and reading it is
+    /// the same `TypeError` as reading an uninitialised `const`.
+    Setter,
+}
+
+/// What the compiler knows about one `#name` where it is used.
+#[derive(Clone)]
+struct PrivateUse {
+    kind: PrivateKind,
+    /// `#a<set>` when the class defines a setter for this name.
+    ///
+    /// A second binding, not a second field of the first: the reference stores the setter
+    /// closure under `#a<set>` (`get_private_setter_name`) and reads it back by that name.
+    setter: Option<String>,
+}
+
+/// The class-scope bindings one class body needs, in declaration order.
+#[derive(Default)]
+struct ClassPlan {
+    /// `#x`, `#m`, `#a`, `#a<set>`, `<computed_field>0`, … — everything declared in a `const`
+    /// at class entry, in member order.
+    bindings: Vec<String>,
+    /// The private names, for the use sites inside the body.
+    uses: std::collections::HashMap<String, PrivateUse>,
+    /// Computed field keys, by element index, so the emission pass does not have to redo the
+    /// per-half counter that names them.
+    computed: std::collections::HashMap<usize, String>,
+    /// Whether the instance initialiser has to add the brand to `this`.
+    instance_brand: bool,
+    /// Whether the constructor itself has to carry the brand.
+    static_brand: bool,
+}
+
+impl ClassPlan {
+    /// Walk a class body once and decide every class-scope binding it needs.
+    ///
+    /// Order is the reference's: a member's binding is created when the member is parsed, so
+    /// `class C { #m(){} #x = 1 }` declares `#m` before `#x`, and a setter adds `#a<set>`
+    /// immediately after `#a`. Getting this order wrong renumbers every slot in the class and
+    /// the disassembly stops matching even when every instruction is right.
+    fn build(class: &Class) -> ClassPlan {
+        let mut plan = ClassPlan::default();
+        let mut instance_keys = 0usize;
+        let mut static_keys = 0usize;
+        for (index, element) in class.elements.iter().enumerate() {
+            match element {
+                ClassElement::Method {
+                    key: PropName::Private(ident),
+                    kind,
+                    is_static,
+                    ..
+                } => {
+                    let name = format!("#{}", ident.name);
+                    let first = !plan.uses.contains_key(&name);
+                    if first {
+                        plan.bindings.push(name.clone());
+                        plan.uses.insert(
+                            name.clone(),
+                            PrivateUse {
+                                kind: match kind {
+                                    MethodKind::Get => PrivateKind::Getter,
+                                    MethodKind::Set => PrivateKind::Setter,
+                                    _ => PrivateKind::Method,
+                                },
+                                setter: None,
+                            },
+                        );
+                    }
+                    match kind {
+                        MethodKind::Set => {
+                            let binding = format!("{name}<set>");
+                            plan.bindings.push(binding.clone());
+                            if let Some(use_) = plan.uses.get_mut(&name) {
+                                use_.setter = Some(binding);
+                            }
+                        }
+                        // A getter is what makes the name readable, so a pair that started
+                        // as a setter becomes readable once the getter arrives.
+                        MethodKind::Get => {
+                            if let Some(use_) = plan.uses.get_mut(&name) {
+                                use_.kind = PrivateKind::Getter;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if *is_static {
+                        plan.static_brand = true;
+                    } else {
+                        plan.instance_brand = true;
+                    }
+                }
+                ClassElement::Method {
+                    key: PropName::Computed(_),
+                    ..
+                } => {}
+                ClassElement::Method { .. } => {}
+                ClassElement::Field {
+                    key: PropName::Private(ident),
+                    ..
+                } => {
+                    let name = format!("#{}", ident.name);
+                    if !plan.uses.contains_key(&name) {
+                        plan.bindings.push(name.clone());
+                        plan.uses.insert(
+                            name,
+                            PrivateUse {
+                                kind: PrivateKind::Field,
+                                setter: None,
+                            },
+                        );
+                    }
+                }
+                ClassElement::Field {
+                    key: PropName::Computed(_),
+                    is_static,
+                    ..
+                } => {
+                    let index_in_half = if *is_static {
+                        static_keys += 1;
+                        static_keys - 1
+                    } else {
+                        instance_keys += 1;
+                        instance_keys - 1
+                    };
+                    let binding = computed_field_binding(index_in_half, *is_static);
+                    plan.bindings.push(binding.clone());
+                    plan.computed.insert(index, binding);
+                }
+                ClassElement::Field { .. } | ClassElement::StaticBlock { .. } => {}
+            }
+        }
+        plan
+    }
+
+    /// How a private name used inside the body compiles, or `None` if no enclosing class
+    /// declares it.
+    fn find<'a>(compiler: &'a Compiler, name: &str) -> Option<&'a PrivateUse> {
+        compiler
+            .private_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+    }
 }
 
 /// Compile a script.
@@ -745,6 +911,7 @@ impl Compiler {
             module,
             async_body: false,
             stack: Vec::new(),
+            private_scopes: Vec::new(),
         }
     }
 
@@ -754,6 +921,7 @@ impl Compiler {
             module: false,
             async_body: true,
             stack: Vec::new(),
+            private_scopes: Vec::new(),
         }
     }
 
@@ -3389,11 +3557,14 @@ impl Compiler {
                         self.emit(Opcode::Rot3l, &[]);
                         self.emit(Opcode::PutArrayEl, &[]);
                     }
-                    MemberProp::Private(_) => {
-                        return Err(SyntaxError::new(
-                            "private fields are not supported by the compiler yet",
-                            member.span,
-                        ));
+                    MemberProp::Private(name) => {
+                        // `value obj` -> `obj value`, and the store half of the assignment is
+                        // the same one `obj.#x = value` uses — only without `insert2`,
+                        // because a pattern element's value is not wanted back.
+                        let binding = format!("#{}", name.name);
+                        let (kind, setter) = self.private_use(&binding, member.span)?;
+                        self.emit(Opcode::Swap, &[]);
+                        self.private_store(&binding, kind, setter.as_deref())?;
                     }
                 }
                 Ok(())
@@ -3943,8 +4114,11 @@ impl Compiler {
                 self.emit(Opcode::Import, &[]);
             }
             ExprKind::PrivateIn { name, object } => {
-                // `#x in o`: the object, then the symbol, then one opcode. A field is an own
-                // property, so no brand check is involved — that belongs to private methods.
+                // `#x in o`: the object, then the binding, then one opcode which decides what
+                // to do with the second operand. A field's binding holds a symbol and the
+                // answer is an own-property test; a method's holds a function and the answer
+                // is a brand check — both live in `private_in`, so the compiler emits the
+                // same instruction for either.
                 self.expr(object)?;
                 self.emit_var(VarAction::Get, &format!("#{}", name.name));
                 self.emit(Opcode::PrivateIn, &[]);
@@ -4071,11 +4245,10 @@ impl Compiler {
                     self.expr(key)?;
                     self.emit(Opcode::GetArrayEl2, &[]);
                 }
-                MemberProp::Private(_) => {
-                    return Err(SyntaxError::new(
-                        "private fields are not supported by the compiler yet",
-                        tag.span,
-                    ));
+                MemberProp::Private(name) => {
+                    let binding = format!("#{}", name.name);
+                    let (kind, _) = self.private_use(&binding, tag.span)?;
+                    self.private_callee(&binding, kind)?;
                 }
             }
             self.emit(Opcode::PushConst, &[Op::Const(index)]);
@@ -4277,11 +4450,12 @@ impl Compiler {
                         self.emit(Opcode::GetArrayEl, &[]);
                     }
                     MemberProp::Private(name) => {
-                        // `obj symbol -> value`. The symbol comes from the class scope, so a
-                        // read from outside the class cannot name it at all. `?.` checks the
-                        // object, not the field: `o?.#x` guards on `o` being nullish.
-                        self.emit_var(VarAction::Get, &format!("#{}", name.name));
-                        self.emit(Opcode::GetPrivateField, &[]);
+                        // The binding comes from the class scope, so a read from outside the
+                        // class cannot name it at all. `?.` checks the object, not the field:
+                        // `o?.#x` guards on `o` being nullish.
+                        let binding = format!("#{}", name.name);
+                        let (kind, _) = self.private_use(&binding, expr.span)?;
+                        self.private_load(&binding, kind, expr.span)?;
                     }
                 }
                 Ok(())
@@ -4351,11 +4525,12 @@ impl Compiler {
                             // two-output form: object, value.
                             self.emit(Opcode::GetArrayEl2, &[]);
                         }
-                        MemberProp::Private(_) => {
-                            return Err(SyntaxError::new(
-                                "private fields are not supported by the compiler yet",
-                                expr.span,
-                            ));
+                        MemberProp::Private(name) => {
+                            // The receiver is already under the callee, which is exactly the
+                            // shape `call_method` and `apply` want — so nothing is dropped.
+                            let binding = format!("#{}", name.name);
+                            let (kind, _) = self.private_use(&binding, expr.span)?;
+                            self.private_callee(&binding, kind)?;
                         }
                     }
                     if Self::has_spread(arguments) {
@@ -4400,11 +4575,10 @@ impl Compiler {
                             self.expr(index)?;
                             self.emit(Opcode::GetArrayEl2, &[]);
                         }
-                        MemberProp::Private(_) => {
-                            return Err(SyntaxError::new(
-                                "private fields are not supported by the compiler yet",
-                                expr.span,
-                            ));
+                        MemberProp::Private(name) => {
+                            let binding = format!("#{}", name.name);
+                            let (kind, _) = self.private_use(&binding, expr.span)?;
+                            self.private_callee(&binding, kind)?;
                         }
                     }
                     self.emit_jump(Opcode::Goto, call, &[]);
@@ -4980,9 +5154,39 @@ impl Compiler {
         &mut self,
         items: &[StaticInitItem<'_>],
         span: Span,
+        instance: bool,
+        add_brand: bool,
     ) -> Result<CompiledFunction, SyntaxError> {
         self.compile_synthetic_function("", true, span, |compiler| {
+            if instance {
+                // An instance initialiser always carries a `<home_object>` local, because the
+                // brand block below reads it — even when that block turns out to be dead. The
+                // reference has the same artefact, and the store is visible in its dump.
+                let current = compiler.stack.len() - 1;
+                compiler.stack[current].needs_home_object_local = true;
+            }
             compiler.begin_this_local();
+            if instance {
+                // `this` gets the brand the prototype created, before any field is defined —
+                // which is what makes `#m()` usable from inside a field initialiser.
+                //
+                // The reference always emits `push_false; if_false L; this; home; add_brand;
+                // L:` and patches the `push_false` to `push_true` from the class parse when
+                // the class has private methods; either way the branch folds, but the *mark*
+                // it leaves (a `goto`) is what keeps the `put_loc`/`get_loc` pair around the
+                // `this` local from being fused into a `set_loc`.
+                let skip = compiler.new_label();
+                if add_brand {
+                    compiler.emit(Opcode::PushTrue, &[]);
+                } else {
+                    compiler.emit(Opcode::PushFalse, &[]);
+                }
+                compiler.emit_jump(Opcode::IfFalse, skip, &[]);
+                compiler.emit_var(VarAction::Get, "this");
+                compiler.emit_var(VarAction::Get, HOME_OBJECT);
+                compiler.emit(Opcode::AddBrand, &[]);
+                compiler.place_label(skip);
+            }
             for item in items {
                 match item {
                     StaticInitItem::Field(key, value) => {
@@ -5132,29 +5336,23 @@ impl Compiler {
         // once, through `put_var_init`/`scope_put_var_init` — the *initialising* store, which
         // a const accepts — so the old comment's worry ("a const would refuse the second
         // store") did not apply: there is no second store.
-        // Every `#name` the class declares gets a `const` binding in the class scope, holding
-        // the private symbol. That is how the reference does it (`add_private_class_field` →
-        // `add_scope_var` with `is_lexical`/`is_const`), and it is what makes a private name
-        // resolve like any other class-scope variable — including through a nested function's
-        // closure — while remaining invisible outside.
+        // Every `#name` the class declares gets a `const` binding in the class scope, and so
+        // does every computed field key. That is how the reference does it
+        // (`add_private_class_field` → `add_scope_var` with `is_lexical`/`is_const`), and it is
+        // what makes a private name resolve like any other class-scope variable — including
+        // through a nested function's closure — while remaining invisible outside.
         //
-        // Declared *before* `<class_fields_init>` so the slots come out in the reference's
-        // order (the members are parsed before the initialiser is created).
-        let private_names = class.private_names();
-        let mut private_slots: Vec<u32> = Vec::with_capacity(private_names.len());
-        for name in &private_names {
-            let binding = format!("#{name}");
-            private_slots.push(self.declare(&binding, VarDef::constant(binding.clone())));
-        }
-        // A computed *field* key is evaluated once, at class definition, into a binding with
-        // the reference's name: `<computed_field>N` for the instance half and
-        // `<computed_field_static>N` for the static one. Two counters, because the reference
-        // keeps one per `ClassFieldsDef`.
-        let computed_fields = class.computed_field_keys();
-        let mut computed_slots: Vec<u32> = Vec::with_capacity(computed_fields.len());
-        for (index, is_static) in &computed_fields {
-            let binding = computed_field_binding(*index, *is_static);
-            computed_slots.push(self.declare(&binding, VarDef::constant(binding.clone())));
+        // All of them are declared *before* `<class_fields_init>`, in member order, because
+        // that is when the reference's parser creates them.
+        let plan = ClassPlan::build(class);
+        // The body's private names are visible from here to the end of the class, and shadow
+        // any outer class's of the same spelling. Pushed *before* the constructor is compiled
+        // — it is compiled first because `define_class` consumes it, but its body can name
+        // `#x` like any other member's.
+        self.private_scopes.push(plan.uses.clone());
+        let mut class_slots: Vec<u32> = Vec::with_capacity(plan.bindings.len());
+        for binding in &plan.bindings {
+            class_slots.push(self.declare(binding, VarDef::constant(binding.clone())));
         }
         let fci = self.declare(
             "<class_fields_init>",
@@ -5162,12 +5360,9 @@ impl Compiler {
         );
         // Dead-zone marks in reverse slot order, which is how `enter_scope` emits a scope's
         // lexical bindings — so `<class_fields_init>` (the highest) is marked first and the
-        // private names follow in reverse.
+        // members' bindings follow in reverse.
         self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(fci))]);
-        for slot in computed_slots.iter().rev() {
-            self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(*slot))]);
-        }
-        for slot in private_slots.iter().rev() {
+        for slot in class_slots.iter().rev() {
             self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(*slot))]);
         }
 
@@ -5208,41 +5403,11 @@ impl Compiler {
             ],
         );
 
-        // The computed keys are evaluated here, in member order, and *once* — the reference
-        // does it between `define_class` and the members, which is also the only point where
-        // the enclosing scope is visible and the class is already built.
-        for (element, (index, is_static)) in class
-            .computed_field_elements()
-            .iter()
-            .zip(computed_fields.iter())
-        {
-            let binding = computed_field_binding(*index, *is_static);
-            self.expr(element)?;
-            // `to_propkey` once, here: a key whose `toString` has a side effect must not run
-            // again per instance.
-            self.emit(Opcode::ToPropkey, &[]);
-            self.emit_var(VarAction::PutInit, &binding);
-        }
-
-        // Each private symbol is created once, here, and stored in its binding. Doing it
-        // after `define_class` is what the reference does, and it matters: the symbol must be
-        // the *same object* for every member and every instance of this class, and a fresh
-        // one per evaluation of the class body is what makes two classes that both write
-        // `#x` independent.
-        for (name, slot) in private_names.iter().zip(private_slots.iter()) {
-            let binding = format!("#{name}");
-            self.emit(Opcode::PrivateSymbol, &[Op::Atom(Atom::from_text(name))]);
-            self.emit_var(VarAction::PutInit, &binding);
-            let _ = slot;
-        }
-
         // Instance fields and static fields are two different functions: the first runs
         // per instance from the constructor, the second runs once, here.
         let mut instance_fields: Vec<StaticInitItem<'_>> = Vec::new();
         let mut static_items: Vec<StaticInitItem<'_>> = Vec::new();
-        let mut instance_computed = 0usize;
-        let mut static_computed = 0usize;
-        for element in &class.elements {
+        for (index, element) in class.elements.iter().enumerate() {
             match element {
                 ClassElement::Method {
                     key: member_key,
@@ -5263,6 +5428,26 @@ impl Compiler {
                     let index = self.push_constant(Constant::Function(Box::new(function)));
                     self.emit(Opcode::Fclosure, &[Op::Const(index)]);
                     match member_key {
+                        // A private method is not a property of the prototype: it is a
+                        // closure in the class scope, which is why nothing outside can reach
+                        // it and why a use site has to brand-check. `set_name` gives the
+                        // function its `name` (`#m`), which an accessor does not get — the
+                        // reference leaves that commented out.
+                        PropName::Private(ident) => {
+                            let name = format!("#{}", ident.name);
+                            // `set_home_object` first: the brand check reads the function's
+                            // home object, and for a method that is the prototype.
+                            self.emit(Opcode::SetHomeObject, &[]);
+                            let binding = if *kind == MethodKind::Set {
+                                format!("{name}<set>")
+                            } else {
+                                name.clone()
+                            };
+                            if *kind == MethodKind::Method {
+                                self.emit(Opcode::SetName, &[Op::Atom(Atom::from_text(&name))]);
+                            }
+                            self.emit_var(VarAction::PutInit, &binding);
+                        }
                         PropName::Computed(key) => {
                             self.emit(Opcode::Swap, &[]);
                             self.expr(key)?;
@@ -5283,12 +5468,6 @@ impl Compiler {
                                 ],
                             );
                         }
-                        PropName::Private(_) => {
-                            return Err(SyntaxError::new(
-                                "private class members are not supported by the compiler yet",
-                                *span,
-                            ));
-                        }
                     }
                     if *is_static {
                         self.emit(Opcode::Swap, &[]);
@@ -5298,23 +5477,49 @@ impl Compiler {
                     key: field_key,
                     is_static,
                     value,
-                    span: _,
+                    ..
                 } => {
-                    // The key shape was decided while the bindings were declared, so the
-                    // counters here must advance in the same order as `computed_field_keys`.
+                    // A private field's *symbol* is created here, at the member, and stored
+                    // in its binding: the field's property is keyed by it, so it has to exist
+                    // before any initialiser runs, and a fresh one per class body is what
+                    // makes two classes that both write `#x` independent.
+                    //
+                    // A computed key is evaluated once, here, and `to_propkey`'d once — a key
+                    // whose `toString` has a side effect must not run again per instance.
                     let key = match field_key {
-                        PropName::Literal(literal) => FieldKey::Literal(literal),
-                        PropName::Private(ident) => FieldKey::Private(format!("#{}", ident.name)),
-                        PropName::Computed(_) => {
-                            let index = if *is_static {
-                                static_computed += 1;
-                                static_computed - 1
-                            } else {
-                                instance_computed += 1;
-                                instance_computed - 1
-                            };
-                            FieldKey::Computed(computed_field_binding(index, *is_static))
+                        PropName::Private(ident) => {
+                            let binding = format!("#{}", ident.name);
+                            if *is_static {
+                                self.emit(Opcode::Swap, &[]);
+                            }
+                            self.emit(
+                                Opcode::PrivateSymbol,
+                                &[Op::Atom(Atom::from_text(&binding))],
+                            );
+                            self.emit_var(VarAction::PutInit, &binding);
+                            if *is_static {
+                                self.emit(Opcode::Swap, &[]);
+                            }
+                            FieldKey::Private(binding)
                         }
+                        PropName::Computed(expression) => {
+                            let binding = plan
+                                .computed
+                                .get(&index)
+                                .cloned()
+                                .expect("every computed key got a binding");
+                            if *is_static {
+                                self.emit(Opcode::Swap, &[]);
+                            }
+                            self.expr(expression)?;
+                            self.emit(Opcode::ToPropkey, &[]);
+                            self.emit_var(VarAction::PutInit, &binding);
+                            if *is_static {
+                                self.emit(Opcode::Swap, &[]);
+                            }
+                            FieldKey::Computed(binding)
+                        }
+                        PropName::Literal(literal) => FieldKey::Literal(literal),
                     };
                     if *is_static {
                         static_items.push(StaticInitItem::Field(key, value.as_deref()));
@@ -5348,12 +5553,31 @@ impl Compiler {
             }
         }
 
+        // The instance brand: a symbol created once on the prototype, which every instance
+        // then carries. `add_brand(obj, home)` reads `home` for the symbol (creating it the
+        // first time) and adds it to `obj` — here `obj` is `null`, so only the prototype's
+        // copy is created. The prototype is on top of the stack at this point.
+        if plan.instance_brand {
+            self.emit(Opcode::Dup, &[]);
+            self.emit(Opcode::Null, &[]);
+            self.emit(Opcode::Swap, &[]);
+            self.emit(Opcode::AddBrand, &[]);
+        }
+
         // `<class_fields_init>` holds the instance initialiser, or `undefined` when the
         // class has no instance fields. The constructor calls it only when it is defined.
-        if instance_fields.is_empty() {
+        //
+        // A class with private *methods* but no fields still needs one, because adding the
+        // brand to each new instance is the initialiser's job.
+        if instance_fields.is_empty() && !plan.instance_brand {
             self.emit(Opcode::Undefined, &[]);
         } else {
-            let initialiser = self.compile_field_initialiser(&instance_fields, class.span)?;
+            let initialiser = self.compile_field_initialiser(
+                &instance_fields,
+                class.span,
+                true,
+                plan.instance_brand,
+            )?;
             let index = self.push_constant(Constant::Function(Box::new(initialiser)));
             self.emit(Opcode::Fclosure, &[Op::Const(index)]);
             // `set_home_object` reads `obj func`, so the prototype stays where it is.
@@ -5363,6 +5587,14 @@ impl Compiler {
         // The prototype has done its job: every instance member is defined on it. What
         // is left under it is the constructor.
         self.emit(Opcode::Drop, &[]);
+
+        // The static brand, for `static #m() {}`: same opcode, but the home object is the
+        // constructor itself, so the symbol lands on the class and the class carries it.
+        if plan.static_brand {
+            self.emit(Opcode::Dup, &[]);
+            self.emit(Opcode::Dup, &[]);
+            self.emit(Opcode::AddBrand, &[]);
+        }
 
         // The class binding is initialised *before* static fields run, so a static field
         // can refer to the class by name (`static y = S.x`).
@@ -5377,7 +5609,10 @@ impl Compiler {
             self.emit_var(VarAction::SetInit, name);
         }
         if !static_items.is_empty() {
-            let initialiser = self.compile_field_initialiser(&static_items, class.span)?;
+            // The static half has no brand prologue of its own: the constructor got its
+            // brand above, before this runs.
+            let initialiser =
+                self.compile_field_initialiser(&static_items, class.span, false, false)?;
             let index = self.push_constant(Constant::Function(Box::new(initialiser)));
             self.emit(Opcode::Dup, &[]);
             self.emit(Opcode::Fclosure, &[Op::Const(index)]);
@@ -5385,6 +5620,8 @@ impl Compiler {
             self.emit(Opcode::CallMethod, &[Op::Int(0)]);
             self.emit(Opcode::Drop, &[]);
         }
+        // The body is over, and with it this class's private names.
+        let _ = self.private_scopes.pop();
         self.emit_scope_leave(key);
         self.state().current_block = parent_block;
         if keep {
@@ -5882,34 +6119,35 @@ impl Compiler {
                         }
                     }
                     MemberProp::Private(name) => {
-                        // `obj value -> obj value symbol -> value`, i.e. `insert2` keeps the
-                        // assignment's value while the store consumes its own copy. A top-level
-                        // private name cannot be assigned (the parser rejects `#x = 1`), so the
-                        // only way here is `this.#x = …` inside the class.
+                        // `obj value` is on the stack, and every private store wants exactly
+                        // that. A top-level private name cannot be assigned (the parser rejects
+                        // `#x = 1`), so the only way here is `this.#x = …` inside the class.
+                        //
+                        // The reference emits `insert2` whether or not the value is wanted,
+                        // so this does too: the copy left behind is the assignment expression's
+                        // value, and a discarded one is simply never read.
                         let binding = format!("#{}", name.name);
+                        let (kind, setter) = self.private_use(&binding, member.span)?;
                         match op {
                             AssignOp::Assign => {
                                 self.expr(value)?;
                                 if keep {
                                     self.emit(Opcode::Insert2, &[]);
                                 }
-                                self.emit_var(VarAction::Get, &binding);
-                                self.emit(Opcode::PutPrivateField, &[]);
+                                self.private_store(&binding, kind, setter.as_deref())?;
                                 self.state().no_value = !keep;
                             }
                             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
                                 let (keep_label, end) = (self.new_label(), self.new_label());
                                 self.emit(Opcode::Dup, &[]);
-                                self.emit_var(VarAction::Get, &binding);
-                                self.emit(Opcode::GetPrivateField, &[]);
+                                self.private_load(&binding, kind, member.span)?;
                                 self.emit(Opcode::Dup, &[]);
                                 self.emit_logical_test(op);
                                 self.emit_jump(logical_jump(op), keep_label, &[]);
                                 self.emit(Opcode::Drop, &[]);
                                 self.expr(value)?;
                                 self.emit(Opcode::Insert2, &[]);
-                                self.emit_var(VarAction::Get, &binding);
-                                self.emit(Opcode::PutPrivateField, &[]);
+                                self.private_store(&binding, kind, setter.as_deref())?;
                                 self.emit_jump(Opcode::Goto, end, &[]);
                                 self.place_label(keep_label);
                                 self.emit(Opcode::Nip, &[]);
@@ -5917,13 +6155,11 @@ impl Compiler {
                             }
                             _ => {
                                 self.emit(Opcode::Dup, &[]);
-                                self.emit_var(VarAction::Get, &binding);
-                                self.emit(Opcode::GetPrivateField, &[]);
+                                self.private_load(&binding, kind, member.span)?;
                                 self.expr(value)?;
                                 self.emit(compound_opcode(op), &[]);
                                 self.emit(Opcode::Insert2, &[]);
-                                self.emit_var(VarAction::Get, &binding);
-                                self.emit(Opcode::PutPrivateField, &[]);
+                                self.private_store(&binding, kind, setter.as_deref())?;
                             }
                         }
                     }
@@ -6035,6 +6271,120 @@ impl Compiler {
         }
     }
 
+    /// The private name `#name` this use site resolves against.
+    ///
+    /// The parser has already rejected a name no enclosing class declares, so a miss here
+    /// means the compiler lost track of a class scope — which is worth a real error rather
+    /// than an `unwrap`.
+    fn private_use(
+        &self,
+        binding: &str,
+        span: Span,
+    ) -> Result<(PrivateKind, Option<String>), SyntaxError> {
+        ClassPlan::find(self, binding)
+            .map(|use_| (use_.kind, use_.setter.clone()))
+            .ok_or_else(|| {
+                SyntaxError::new(
+                    format!("the private name '{binding}' is out of scope here"),
+                    span,
+                )
+            })
+    }
+
+    /// `obj.#name` as a value: `obj` is on the stack, the value replaces it.
+    ///
+    /// The three readable kinds take three different instructions, because a private name
+    /// holds three different things — a symbol, a method function, a getter function — and
+    /// only the first one is a property read at all.
+    fn private_load(
+        &mut self,
+        binding: &str,
+        kind: PrivateKind,
+        span: Span,
+    ) -> Result<(), SyntaxError> {
+        match kind {
+            PrivateKind::Field => {
+                self.emit_var(VarAction::Get, binding);
+                self.emit(Opcode::GetPrivateField, &[]);
+            }
+            PrivateKind::Method => {
+                self.emit_var(VarAction::Get, binding);
+                self.emit(Opcode::CheckBrand, &[]);
+                // `check_brand` reads `obj func` and leaves both; the method itself is what
+                // `this.#m` evaluates to.
+                self.emit(Opcode::Nip, &[]);
+            }
+            PrivateKind::Getter => {
+                self.emit_var(VarAction::Get, binding);
+                self.emit(Opcode::CheckBrand, &[]);
+                self.emit(Opcode::CallMethod, &[Op::Int(0)]);
+            }
+            // `#a` is declared but never filled when only a setter exists, so reading it is
+            // the same refusal as assigning to a `const`. The reference reports it with the
+            // generic read-only wording and leaves the better message as a `XXX`.
+            PrivateKind::Setter => self.emit(
+                Opcode::ThrowError,
+                &[Op::Atom(Atom::from_text(binding)), Op::Int(0)],
+            ),
+        }
+        let _ = span;
+        Ok(())
+    }
+
+    /// `obj.#name(...)`: like [`Self::private_load`], but the receiver stays under the callee.
+    fn private_callee(&mut self, binding: &str, kind: PrivateKind) -> Result<(), SyntaxError> {
+        match kind {
+            // A method *is* the callee, so only the check goes in between.
+            PrivateKind::Method => {
+                self.emit_var(VarAction::Get, binding);
+                self.emit(Opcode::CheckBrand, &[]);
+            }
+            _ => self.private_load(binding, kind, Span::default())?,
+        }
+        Ok(())
+    }
+
+    /// The store half of `obj.#name = value`, with `obj value` on the stack and nothing
+    /// wanted back.
+    ///
+    /// A getter/setter pair is a *method call*, not a property store: the reference reads
+    /// the setter out of its own binding and calls it with the receiver, which is why the
+    /// three `rot`/`swap` instructions below are needed. `insert2` at the call site is what
+    /// keeps the assignment's value for an expression context.
+    fn private_store(
+        &mut self,
+        binding: &str,
+        kind: PrivateKind,
+        setter: Option<&str>,
+    ) -> Result<(), SyntaxError> {
+        match kind {
+            PrivateKind::Field => {
+                self.emit_var(VarAction::Get, binding);
+                self.emit(Opcode::PutPrivateField, &[]);
+            }
+            PrivateKind::Method | PrivateKind::Getter | PrivateKind::Setter => match setter {
+                Some(setter) => {
+                    self.emit_var(VarAction::Get, setter);
+                    // `obj func value` -> `value obj func` for the check, and back again for
+                    // the call, which wants `obj func arg`.
+                    self.emit(Opcode::Swap, &[]);
+                    self.emit(Opcode::Rot3r, &[]);
+                    self.emit(Opcode::CheckBrand, &[]);
+                    self.emit(Opcode::Rot3l, &[]);
+                    self.emit(Opcode::CallMethod, &[Op::Int(1)]);
+                    // The setter's return value is discarded; the assignment's own value is
+                    // whatever the caller left underneath.
+                    self.emit(Opcode::Drop, &[]);
+                }
+                None => self.emit(
+                    Opcode::ThrowError,
+                    &[Op::Atom(Atom::from_text(binding)), Op::Int(0)],
+                ),
+            },
+        }
+        Ok(())
+    }
+
     fn update(&mut self, op: UpdateOp, argument: &Expr, prefix: bool) -> Result<(), SyntaxError> {
         let instruction = match (op, prefix) {
             (UpdateOp::Increment, true) => Opcode::Inc,
@@ -6087,11 +6437,24 @@ impl Compiler {
                     );
                     self.emit(Opcode::PutArrayEl, &[]);
                 }
-                MemberProp::Private(_) => {
-                    return Err(SyntaxError::new(
-                        "private fields are not supported by the compiler yet",
-                        argument.span,
-                    ));
+                MemberProp::Private(name) => {
+                    // The receiver is duplicated and the read keeps it, exactly as `get_field2`
+                    // does for a public field: `obj val` -> `post_inc` -> `obj old new` ->
+                    // `perm3` -> `old obj new` -> store.
+                    let binding = format!("#{}", name.name);
+                    let (kind, setter) = self.private_use(&binding, argument.span)?;
+                    self.emit(Opcode::Dup, &[]);
+                    self.private_load(&binding, kind, argument.span)?;
+                    self.emit(instruction, &[]);
+                    self.emit(
+                        if prefix {
+                            Opcode::Insert2
+                        } else {
+                            Opcode::Perm3
+                        },
+                        &[],
+                    );
+                    self.private_store(&binding, kind, setter.as_deref())?;
                 }
             }
             return Ok(());

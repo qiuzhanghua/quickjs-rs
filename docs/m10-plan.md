@@ -275,27 +275,64 @@ C 是可接受的降落点；但 163 条能救就该救。判定用探针：随�
 `#constructor` 与 `get/async/* constructor` 报 `invalid method name`；`for (#f in v;;)` 报
 `unexpected token in expression: '#f'`（`#x` 只在 `in` 可用处才是表达式）。
 
-### a3 私有方法/访问器（未做）与已知形状
+### a3 私有方法/访问器（完成）
 
-参考的机制已经摸清，记在这里省下一轮：
+私有方法不是属性。类把每个方法体存进**类作用域绑定**，再给每个实例盖一个 **brand**；使用点
+先查 brand 再运行——这就是"类外的对象不能调用它"的全部机制。
 
 | 成员 | 类作用域绑定 | 读 | 写 |
 |---|---|---|---|
-| `#m(){}` | 函数对象本身（`fclosure; set_home_object; set_name "#m"; put_loc`） | `obj; #m; check_brand; nip` | `throw_error`（只读） |
+| `#m(){}` | 函数对象（`fclosure; set_home_object; set_name "#m"; put_loc`） | `obj; #m; check_brand; nip` | `throw_error`（只读） |
 | `get #a(){}` / `set #a(v){}` | 两个绑定：`#a` 与 `#a<set>` | `obj; #a; check_brand; call_method 0` | 经 `#a<set>` 的 `check_brand; call_method 1` |
 | `#x = v` | 私有 symbol | `obj; #x; get_private_field` | `obj value insert2; #x; put_private_field` |
 
-brand 本身：类级在成员定义完之后 `dup; dup; add_brand`（把 brand 挂在构造函数上并缓存符号），
-实例级在字段初始化器开头 `push_true; if_false L; this; <home_object>; add_brand; L:`。
-`add_brand(obj, home_obj)` 在 home_obj 上取/建 `[[PrivateBrand]]` 符号，再把该符号作为属性加到
-obj；`check_brand` 从 func 的 home object 取同一个符号，沿原型链看 obj 有没有它。
+调用位置不用 `nip`——`obj func` 正是 `call_method`/`apply` 要的形状；赋值则靠 `insert2` 把
+表达式的值留在下面。复合赋值与 `++` 的 `rot3r/rot3l/perm3` 顺序都过与参考逐字节对拍。
+
+brand 有**两个**槽，不能合并（第一版合并了，结果是"private method is already present"）：
+
+- `[[PrivateBrand]]` 在 home object 上（每个类一个）——实例方法用原型，静态方法用构造函数；
+- brand 的**携带**是对象上的一个集合，不是单个符号：`class D extends C` 两半都有私有方法时，
+  一个 D 实例同时带 C 和 D 的 brand。用单槽会让 `add_brand(obj, home)` 在 obj == home 时
+  自己把自己判成"已存在"，而那正是静态私有方法的正常形态。
+
+接口层面的其余对齐：
+
+- 私有访问器对必须 `static` 一致（`static get #a` + `set #a` 是 early error），字段/方法后面
+  不能再跟任何同名成员——规则是"一个 getter、一个 setter，且不出现在别处"，我们原来漏了
+  "第一项不是访问器"这一条；
+- `delete o.#x`、`# x`、`#constructor`、`for (#f in v;;)` 已在 a2 收口。
+
+### 顺带修掉的两个非私有 bug
+
+- **`Object.prototype.propertyIsEnumerable` 把符号键字符串化**，于是任何用 `verifyProperty`
+  验符号属性的测试都报 "descriptor should be enumerable"——属性明明是可枚举的。
+- **异步生成器的 `yield*` 用同步迭代协议**：`@@asyncIterator` 存在但不可调用时必须直接
+  TypeError，不能退回 `@@iterator`（`get_async_iterator` 原来会退）。这条改了以后
+  `class` 目录里 68 条 async-gen 用例的行为对上了，但 `yield*` 在异步生成器里仍走
+  `for_of_start`，所以那批用例还没全绿——记在 §6。
 
 ### 本轮数字
 
-- test262 `language`：15548 → **16432（+884，-0）**
-- test262 `built-ins`：14922 零变化
-- `crates/quickjs-cli/tests/private_elements.rs`：6 组、整进程输出与退出码对拍（可见性、接收者
-  校验、两个类同名互不影响、早期错误、与构造器/`super()`/静态块的交互）
+- test262 `language`：15548 → **18778（+2346，-0）**
+- test262 `built-ins`：14922 → **14926（+4，-0）**
+- `crates/quickjs-cli/tests/private_elements.rs`：9 组整进程对拍（字段、方法、访问器、brand、
+  可见性、两个类同名、早期错误、与构造器/`super()`/静态块的交互）
+
+### 仍未对上的 class 字节码（4 处，逐函数比较）
+
+`disasm_diff` 的 `classes_match_the_reference` 仍是 `#[ignore]`，27/29 具用例不同，根因只剩
+四条，且都与私有元素无关：
+
+| # | 分歧 | 例子 |
+|---|---|---|
+| 1 | 参考为一个**折叠掉的死分支**留下 `goto8 L; L:`（惰性 patch 的产物），我们的边缘消除把这条冗余跳转去掉了 | 任何带字段的类 |
+| 2 | 方法体里的 `this`：参考落成本地（`push_this; put_loc0 this; get_loc0 this`），我们内联 `push_this`；闭包变量同理（`get_var_ref0` vs `get_var_ref_check`） | `class C { m(){ return this } }` |
+| 3 | static 成员的函数位置：参考指 key，我们指 `static` 关键字 | `class C { static m(){} }` |
+| 4 | 计算属性方法的发射顺序：参考 `key; fclosure; define_method_computed`，我们 `fclosure; swap; key; …` | `class C { ['m']() {} }` |
+
+顺带补上了一条真 bug：`put_loc`/`get_loc`/`set_loc` 的**八位短码形式**（槽位 4–255 用
+`put_loc8`）此前从未生成——参考一直用它。这条影响每一个局部变量超过 4 个的函数。
 
 ---
 
@@ -332,6 +369,17 @@ M11 AOT    依赖 M10a 完成后才有意义
 - **M10b 必须先于 M10a**：否则 a2/a3 的收益读数不可信（分母含 163+106 条 runner 假失败）。
 - **M10a 内部严格串行**：a2 的 `define_private_field` 是 a3 方法安装的基础。
 - **M10c 可并行**：它只动 `quickjs-parse` 的判定与新增测试文件。
+
+### 排在 M10a 之后的三个大头（按收益排序）
+
+1. **异步生成器的 `yield*`**：编译器在异步生成器里仍发 `for_of_start`（同步协议），应当是
+   `for_await_of_start` + `await` + `async_yield_star`。`class` 目录里 118+104+76+32 条
+   `async-gen-method-*` 失败绝大多数是这一条；`language/statements/async-generator` 同理。
+   与私有元素无关，是纯引擎缺口。
+2. **`class` 字节码的四条分歧**（§4ter 末表）：冗余 `goto`、方法体的 `this` 本地、
+   static 成员的函数位置、计算属性方法的发射顺序。都是"字节码不同、行为相同"。
+3. **直接 `eval` 里能看到私有名**（19 条）：`eval` 在字段初始化器里求值时，
+   `private_scopes` 是编译器状态，而 `eval` 走的是新编译单元。
 
 ---
 
