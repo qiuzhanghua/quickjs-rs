@@ -7,16 +7,18 @@
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
-- 📌 当前版本：**v0.8.0** —— **现代 JS 库跑得动了**：私有类元素 `#x`（字段、方法、访问器、
-  `#x in o`）不再报编译错，带默认值与解构的函数有了规范要求的**两个变量环境**（参数列表在
-  TDZ 里，`f(a = a)` 抛 `ReferenceError`），异步生成器按**请求队列**服务、`yield*` 走异步协议。
-  `language` 可运行通过率 63.8% → **91.0%**。此前已到位：`std`/`os` 宿主 API 与 `qjs -i` 的
-  `repl.js`；class（含 `static { }`）、解构、generator、`Proxy`、`Promise`/async、`for await`；
-  ES 模块（`import`/`export`、循环导入、`import()`、JSON/text 模块）；`RegExp`、`Symbol`、
-  `Map`/`Set`、`BigInt`、TypedArray（`DataView`、29 个数组方法中的 28 个、`Symbol.iterator`）、
+- 📌 当前版本：**v0.9.0** —— **能交付成品了**：JS 编译成**不依赖源码的可执行文件**
+  （`qjsc` 等价），脚本与模块都行——`-m` 把整张 `import` 图连同数据模块一起打包，产物启动时
+  按名字注册，运行期不读文件、不带解析器。产物与 `qjs`/`qjs -m` 的 stdout、stderr、退出码
+  逐字节一致（10 组整进程对拍）。此前已到位：语言（私有类元素 `#x`、两个变量环境、
+  async generator 请求队列，`language` 可运行通过率 **91.0%**）、`std`/`os` 宿主 API 与
+  `qjs -i` 的 `repl.js`、class（含 `static { }`）、解构、generator、`Proxy`、`Promise`/async、
+  `for await`、ES 模块（`import`/`export`、循环导入、`import()`、JSON/text 模块）、`RegExp`、
+  `Symbol`、`Map`/`Set`、`BigInt`、TypedArray（`DataView`、29 个数组方法中的 28 个）、
   `Iterator` helpers、`Array.fromAsync`
 - 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11 已完成**；M7/M8 各有残留，M10c 早期错误是按批
-  推进的长尾，下一步是 M12（性能与资源限制，见下里程碑表）
+  推进的长尾，下一步是 M12（性能与资源限制：`--memory-limit`/`--stack-size` 真正生效，见下
+  里程碑表）
 - 📄 变更记录：[`CHANGELOG.md`](CHANGELOG.md)
 
 ## 已确认决策
@@ -47,7 +49,7 @@
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
-| M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | ⬜ |
+| M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | ⬜ **下一项** |
 | M15 | C ABI 层 | ⬜（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
@@ -106,16 +108,16 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.8.0）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.9.0）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
-`quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli` 与
-`quickjs-conformance` 标了 `publish = false`：宿主层依赖 `tokio`/`rustix`，不该被
-"零依赖引擎"的使用者连带拉进来；另外两个分别因为会跟 C 版 `qjs` 抢命令名、以及只是
-dev-dependency。用法：
+`quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
+`quickjs-aot` 与 `quickjs-conformance` 标了 `publish = false`：宿主层依赖 `tokio`/`rustix`，
+不该被"零依赖引擎"的使用者连带拉进来；另外三个分别因为会跟 C 版 `qjs`/`qjsc` 抢命令名、以及
+只是 dev-dependency。用法：
 
 ```toml
 [dependencies]
-quickjs = { package = "quickjs-pure", version = "0.8" }
+quickjs = { package = "quickjs-pure", version = "0.9" }
 ```
 
 语言与标准库：`Object`、`Function`、`Array`、`String`、`Number`、`Boolean`、`Math`、

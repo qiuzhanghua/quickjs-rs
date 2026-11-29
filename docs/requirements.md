@@ -273,7 +273,7 @@ crates/
 | M9 ✅ | `std`/`os`/事件循环 + CLI + REPL | 已完成：`test_std.js`、CLI 选项矩阵、`qjs -i` 跑参考的 `repl.js`。Worker 随 `Atomics` 一起不做 |
 | **M10** ✅ | **语言收尾：私有类元素 `#x` + test262 尺子 + 早期错误收口** | M10a/M10b 已完成：`language` 可运行通过率 63.8% → **91.0%**（+6468/-1）。M10c 早期错误按 [`m10-plan.md`](m10-plan.md) §5 **不设完成日期**，按"类"分批长期推进 |
 | **M11** ✅ | 字节码 AOT（qjsc 等价） | 脚本与模块都出可执行文件，与 `qjs script.js`/`qjs -m` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）；`-m` 打包整张 import 图，`-D` 追加按名字要用的模块，数据模块也打包。**BJSON 移到 M15**：实测参考的 bjson 是 `tests/bjson.c` 用 C API 编出的模块，`std` 里没有它 |
-| M12 | 性能优化（内联缓存、NaN boxing、字符串 rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size` 真正生效） | microbench ≥ 0.5× C 版；NFR-3/NFR-5 |
+| M12 | 性能优化（内联缓存、NaN boxing、字符串 rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size` 真正生效） | ⬜ **下一项**；microbench ≥ 0.5× C 版；NFR-3/NFR-5 |
 | M15 | C ABI 兼容层（`quickjs-capi`，233 个符号） | 上游 `examples/*.c`、`tests/bjson.c` 链接后运行一致。**编号跳过 M13/M14**：那两位是已取消的 Temporal/Intl，不复用 |
 | ~~M13~~ | ~~Temporal（tzdata + ISO 日历，9 个类型）~~ | ❌ 不做：4624 条用例，与"能嵌入使用"无关 |
 | ~~M14~~ | ~~Intl / ECMA-402（CLDR 子集）~~ | ❌ 不做：需要 CLDR 数据，与零依赖前提冲突 |
@@ -316,7 +316,14 @@ dtoa ~2k、std ~6k、CLI/REPL ~3k、Intl ~10k / Temporal ~12k、C ABI 层 ~4k。
 
 ### 发布策略
 
-**结论：v0.2.0、v0.3.0、v0.4.0、v0.5.0、v0.6.x、v0.7.0、v0.8.0 均已发布**（决策 5，经 M3/M4 两次修订）。
+**结论：v0.2.0、v0.3.0、v0.4.0、v0.5.0、v0.6.x、v0.7.0、v0.8.0、v0.9.0 均已发布**（决策 5，经
+M3/M4 两次修订）。
+
+v0.9.0（2026-11-29）的边界是**能交付成品**：`qjsc` 等价工具把 JS 编译成不依赖源码的可执行
+文件，脚本与模块都行（`-m` 打包整张 import 图 + 数据模块，`-D` 追加按名字用的模块），产物与
+`qjs`/`qjs -m` 的 stdout/stderr/退出码逐字节一致。已发布的 `pub` 项**仍然零破坏性变更**
+（全是新增，`ModuleLoader::resolve` 还带默认实现）。已知缺口：产物的 `std`/`os` 与事件循环
+（宿主层不可发布）、`toString` 仍报 `[native code]`、动态 `import()` 的非字面量 specifier。
 
 v0.8.0（2026-11-29）的边界是"现代 JS 库跑得动"：私有类元素 `#x` 不再编译报错、带默认值与
 解构的函数有了规范要求的两个变量环境、异步生成器按请求队列服务。`language` 可运行通过率

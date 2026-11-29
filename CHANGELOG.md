@@ -2,7 +2,44 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
-## 未发布 — M11 进行中
+## v0.9.0 — 2026-11-29
+
+**这一版把"能嵌入"扩成了"能交付成品"：JS 编译成不依赖源码的可执行文件，脚本和模块都行。**
+
+v0.8.0 之前，`serialize` 有 668 行、有 round-trip 测试，但**全仓没有一处把它读回来执行**。
+于是三个字段一直是 `None` 而没有任何测试会红——往返相等的测试，测不出"两端都没写"。这一版
+把它们补齐，才让 AOT 成立。
+
+**为什么是 minor，且仍然零破坏性变更。** 已发布的 `pub` 项一个都没改签名，全是新增
+（`Context::eval_bytecode`/`register_module`/`register_data_module`、
+`Interp::register_module`/`register_data_module`/`run_precompiled_module`、
+`ModuleLoader::resolve`（带默认实现，旧 loader 不改也能用）、
+`serialize::Options`/`serialize_with`、`normalize_specifier`、`is_module_source` 移到
+`js_parse` 后原路径重新导出）。
+
+| | v0.8.0 | v0.9.0 |
+|---|---|---|
+| 字节码脱离源码运行 | 不可能（`serialize` 没人读） | `Context::eval_bytecode` |
+| `qjsc` 等价工具 | 不存在 | `quickjs-aot` 的 `qjsc`：`-c`/`-e`/默认出可执行文件 |
+| 模块 AOT | — | `-m` 打包整张 import 图；`-D` 追加按名字用的模块 |
+| 数据模块（`type: "json"/"text"/"bytes"`） | — | 打包进产物（参考在这里不行，见下） |
+| 字节码格式版本 | `QJSB` v8 | v9（带文件名、可选源码、模块三张表） |
+| 新 crate | — | `quickjs-aot`（`publish = false`，与 `qjs` 同理：会和 C 版 `qjsc` 抢命令名） |
+
+test262 与 v0.8.0 持平（`built-ins` 14947/17822、`language` 21612/23743），逐用例 **+0/−0**
+——这一版动的是序列化与工具链，不是语言。
+
+**已知但这一版没做**（都写在这里，不藏着）：
+
+- **`M10c` 早期错误长尾**（约 470 条）：按"类"分批，`docs/m10-plan.md` §5 明确不设完成日期。
+- **`import.source` / `import.defer` / import attributes 提案**（约 290 条）：提案特性。
+- **mapped `arguments`**：sloppy 模式的参数映射未实现。
+- **AOT 产物的 `std`/`os` 与事件循环**：宿主层是不可发布的独立 crate，摸到 `os.setTimeout`
+  会响亮失败。参考靠把 `quickjs-libc` 链进产物（`-M`）解决，我们的 `-M` 明确拒绝。
+- **`Function.prototype.toString` 仍报 `[native code]`**：源码现在**能**随 blob 走
+  （`--keep-source`），但 `toString` 还不读它。
+- **BJSON 划归 M15**：实测参考的 bjson 是 `tests/bjson.c` 用 C API 编出的模块，`std` 导出表里
+  没有它——它是 C API 能力，验收对象是 M15 的 `examples/*.c` 与 `tests/bjson.c`。
 
 ### M11a：字节码脱离源码运行（序列化补全 + `eval_bytecode`）
 
@@ -101,6 +138,21 @@ C API 编出来；参考的 `std` 导出表里没有 bjson。它是 C API 能力
 从 `main.js` 解析出 `dep.js`。参考在此静默地运行期失败；我们构建时打 warning，指出该写
 `-D dep.js`。改成双注册会掩盖真正的名字错误。
 
+### 发布后验证（从 crates.io 上的包，不是从本仓库）
+
+独立项目 `quickjs = { package = "quickjs-pure", version = "0.9" }`，只测这一版新增的两条：
+
+```
+2-4-6                          从源码求值（回归：v0.8.0 已能做到）
+x 42 bump 43                   模块字节码按名字注册，**且上下文里没有装 loader**
+invalid bytecode: …            坏 blob 响亮失败，不会跑出半个程序
+```
+
+第二条是这一版的核心：`register_module(&dep)` 之后 `eval_bytecode(&main)`，
+`import { x } from "./dep.js"` 靠注册表里的名字命中——产物就是这么跑的的另一条路。
+顺带确认门面把编译器也导出（`quickjs::js_compile`/`js_parse`），宿主可以自己造 blob，
+不必直接依赖内部 crate。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
@@ -110,6 +162,8 @@ C API 编出来；参考的 `std` 导出表里没有 bjson。它是 C API 能力
   （脚本 6 + 模块 4，均整进程比 stdout/stderr/退出码）
 - 新增 crate `quickjs-aot`（`publish = false`，与 `qjs` 同理：会和 C 版 `qjsc` 抢命令名）
 - 拆解与 BJSON 的归属证据：新文件 [`docs/m11-plan.md`](docs/m11-plan.md)
+- `docs/test262-baseline.txt.gz` 无需重新冻结：本版逐用例 +0/−0，与 v0.8.0 那份一致
+  （`verify-claims` 会拿它和 `docs/test262-status.md` 互相校验）
 
 ## v0.8.0 — 2026-11-29
 
