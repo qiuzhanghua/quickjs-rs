@@ -4,7 +4,8 @@
 目标：不依赖 C 代码即可构建，功能/语义等价，可替换现有 quickjs 使用场景（嵌入式脚本、CLI 解释器、AOT 编译）。
 
 - 📄 需求分析：[`docs/requirements.md`](docs/requirements.md)（v0.5，关键决策已确认）
-- 🔁 接手/换机器：[`docs/handoff.md`](docs/handoff.md)（开箱步骤 + 已知的坑 + 文件索引）
+- 🔁 接手/换机器：[`docs/handoff.md`](docs/handoff.md)（开箱步骤 + 已知的坑 + 文件索引）；
+  本仓库**直接提交 `main`、不用 PR**，门禁 `scripts/check.sh` 就是评审环节
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
