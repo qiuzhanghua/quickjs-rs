@@ -55,7 +55,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "quickjs-aot"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "quickjs-compile",
  "quickjs-parse",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-cli"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "quickjs-aot",
  "quickjs-conformance",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-compile"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "quickjs-conformance",
  "quickjs-parse",
@@ -82,15 +82,15 @@ dependencies = [
 
 [[package]]
 name = "quickjs-conformance"
-version = "0.10.0"
+version = "0.10.1"
 
 [[package]]
 name = "quickjs-gc"
-version = "0.10.0"
+version = "0.10.1"
 
 [[package]]
 name = "quickjs-host"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "libc",
  "quickjs-pure",
@@ -101,14 +101,14 @@ dependencies = [
 
 [[package]]
 name = "quickjs-parse"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "quickjs-conformance",
 ]
 
 [[package]]
 name = "quickjs-pure"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "quickjs-compile",
  "quickjs-gc",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-regexp"
-version = "0.10.0"
+version = "0.10.1"
 
 [[package]]
 name = "rustix"

@@ -5,7 +5,7 @@
 //! tracked is the upstream release whose version string is
 //! [`COMPAT_VERSION`].
 //!
-//! # Current state (v0.4.0 — milestones M0–M6)
+//! # Current state (v0.10.1 — milestones M0–M12a)
 //!
 //! Source is parsed, compiled to bytecode and executed: [`Context::eval`] runs a
 //! script and returns its completion value, and [`Context::output`] holds whatever
@@ -20,23 +20,39 @@
 //!
 //! The standard library covers `Object`, `Function`, `Array`, `String`, `Number`,
 //! `Math`, `JSON`, `Reflect`, `Date`, `RegExp`, `Symbol`, `Map`/`Set`, `BigInt`,
-//! TypedArray, `DataView` and the error classes; the ES6+ runtime is in place
-//! (class, destructuring, generators, `Proxy`, `Promise`/async, `for await`); and
-//! ES modules run through [`Context::eval_module`].
+//! TypedArray, `DataView`, the error classes and the `Iterator` helpers; the ES6+
+//! runtime is in place (class including private fields, destructuring, generators,
+//! `Proxy`, `Promise`/async, `for await`); and ES modules run through
+//! [`Context::eval_module`], or as precompiled bytecode through
+//! [`Context::eval_bytecode`] with no parser at hand.
+//!
+//! The host can call into the script and the script back into Rust:
+//! [`Context::set_global_function`], [`Context::set_global_constructor`],
+//! [`Context::call`], [`Context::new_object`], [`Context::set_property`].
+//!
+//! Resource limits are enforced rather than merely accepted:
+//! [`Runtime::set_memory_limit`] counts the payload *inside* containers (string
+//! encodings, array elements, `Map`/`Set` entries, `ArrayBuffer`), not just the GC
+//! boxes, and [`Runtime::set_stack_size`] bounds recursion by frame size. Both raise
+//! a catchable `InternalError` — `out of memory` and `stack overflow`, the
+//! reference's wording and class.
 //!
 //! # Not there yet
 //!
-//! Every gap below is a loud failure rather than a wrong answer:
+//! Every gap below is a loud failure unless it says otherwise:
 //!
-//! * private class fields (`#x`) are rejected by the compiler with a
-//!   `SyntaxError`;
-//! * the `std`/`os` host modules and the event loop are absent, so `setTimeout`
-//!   is undefined and a script cannot touch the filesystem;
-//! * `Iterator` helpers and `RegExp.escape` are missing, and `RegExp` lookbehind
-//!   does not parse;
-//! * the host API is still small: a script can be evaluated, but Rust cannot yet
-//!   register a native function on the global object or call a JavaScript
-//!   function back.
+//! * `RegExp.escape` is missing, and lookbehind and named groups do not parse — a
+//!   `SyntaxError` from the compiler, not a wrong match;
+//! * `std`/`os` and the event loop live in `quickjs-host`, not here, so `setTimeout`
+//!   is undefined in a bare [`Context`];
+//! * performance is **0.04×–0.18×** the C reference on the twelve measured cases
+//!   (`scripts/bench.sh` in the repository); there is no NaN boxing and no
+//!   superinstruction dispatch yet.
+//!
+//! One known **wrong answer** rather than a failure, listed because nothing else in
+//! this list is one: `arguments` is not mapped to the parameters, so
+//! `function f(a){ arguments[0] = 2; return a }` answers `1` where the reference
+//! answers `2`.
 //!
 //! See `docs/requirements.md` in the repository for the milestone plan and
 //! `docs/test262-status.md` for the measured language coverage.
