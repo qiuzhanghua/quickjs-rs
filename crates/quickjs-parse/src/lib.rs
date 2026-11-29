@@ -32,6 +32,67 @@
 
 pub mod ast;
 
+/// The name `specifier` resolves to when imported from `base`, textually.
+///
+/// This is the reference's `js_default_module_normalize_name`, and it is *textual* on
+/// purpose: `./a.js` imported from `/x/main.js` is `/x/a.js` without anything being
+/// resolved against the filesystem. Two things depend on that rule and must not disagree:
+///
+/// * the loader, which uses the name as the cache key and as what diagnostics print;
+/// * the AOT bundler, which registers precompiled modules *under that name* so the engine
+///   can find them without a loader at all.
+///
+/// A second implementation of this in the bundler would drift from the loader's, and the
+/// symptom would be a product that reports "could not load module filename" for a module
+/// it is carrying.
+///
+/// Only the *leading* `./` and `../` are folded, matching the reference: a specifier that
+/// is not relative (`lodash`, `node:fs`) is returned unchanged, so a bare specifier keeps
+/// failing the way it always did instead of being silently rewritten into a path.
+pub fn normalize_specifier(base: &str, specifier: &str) -> String {
+    if !specifier.starts_with('.') {
+        return specifier.to_string();
+    }
+    // The directory of `base` — everything before its last `/`.
+    let mut filename = match base.rfind('/') {
+        Some(index) => base[..index].to_string(),
+        None => String::new(),
+    };
+    let mut rest = specifier;
+    loop {
+        if let Some(tail) = rest.strip_prefix("./") {
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("../") {
+            if filename.is_empty() {
+                break;
+            }
+            // The last element of the base directory.
+            let last = match filename.rfind('/') {
+                Some(index) => &filename[index + 1..],
+                None => filename.as_str(),
+            };
+            // A base whose last element is `.` or `..` stops the fold: there is nothing
+            // left that the `..` could cancel. The reference breaks here rather than
+            // climbing out, which is what keeps `/../x.js` from becoming `x.js`.
+            if last == "." || last == ".." {
+                break;
+            }
+            match filename.rfind('/') {
+                Some(index) => filename.truncate(index),
+                None => filename.clear(),
+            }
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    if filename.is_empty() {
+        rest.to_string()
+    } else {
+        format!("{filename}/{rest}")
+    }
+}
+
 /// Whether `source` should be evaluated as a module, decided the way `qjs` decides.
 ///
 /// This is a question about source text rather than about the engine — `qjs` asks it to

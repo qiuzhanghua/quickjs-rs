@@ -26,6 +26,13 @@ use crate::object::{Callable, ClosureEnv, CompiledCode, JsObject, Property};
 use crate::value::{Cell, Value};
 use js_compile::bytecode::Function as CompiledFunction;
 
+/// The reference's textual specifier rule, shared with the AOT bundler.
+///
+/// See [`js_parse::normalize_specifier`]: the loader and the bundler have to agree on a
+/// module's name, or a product reports "could not load module filename" for a module it is
+/// carrying.
+pub use js_parse::normalize_specifier;
+
 /// Where a module is in its lifetime.
 ///
 /// `Linking` and `Evaluated` are not just bookkeeping: they are what makes a cycle
@@ -162,6 +169,22 @@ pub trait ModuleLoader {
         attributes: &[(String, String)],
         referrer: &str,
     ) -> Result<LoadedModule, String>;
+
+    /// The name `specifier` resolves to from `referrer`, without reading anything.
+    ///
+    /// A precompiled module is registered under the name a *loader* would give it, so the
+    /// engine has to know that name before it can decide whether the module is already in
+    /// memory. Without this the only way to ask is [`ModuleLoader::load`], which reads the
+    /// file — and a product that carries its dependencies has no files to read.
+    ///
+    /// `None` means "this loader can only answer by loading", which is the behaviour a
+    /// loader that resolves against something other than text (an in-memory map, a
+    /// network) legitimately has. Precompiled modules are then matched after the load, by
+    /// the name the load reported.
+    fn resolve(&self, specifier: &str, referrer: &str) -> Option<String> {
+        let _ = (specifier, referrer);
+        None
+    }
 }
 
 impl<'a> Interp<'a> {
@@ -217,6 +240,56 @@ impl<'a> Interp<'a> {
         self.module_namespace(&module)
     }
 
+    /// Register a module from bytecode, so a later import finds it without a loader.
+    ///
+    /// This is what an AOT product does with the modules it carries: the names are the
+    /// ones the *bundler* resolved, which are the ones this interpreter would have
+    /// resolved through the loader, so an `import "./dep.js"` lands here instead of on the
+    /// filesystem.
+    ///
+    /// The module is registered as `Unlinked`: nothing is wired up until something imports
+    /// it (or it is the entry), which is what keeps a bundle's registration order
+    /// irrelevant — a cycle among precompiled modules links the same way a cycle among
+    /// source files does.
+    pub fn register_module(&mut self, code: CompiledFunction) -> JsResult<String> {
+        let name = code.filename.clone().ok_or_else(|| {
+            Signal::Throw(self.make_error(
+                "InternalError",
+                "precompiled module has no name; it was serialized without its file name",
+            ))
+        })?;
+        let url = name.clone();
+        let record = self.module_record_from_code(&name, &url, code)?;
+        self.modules.insert(cache_key(&name, &[]), record);
+        Ok(name)
+    }
+
+    /// Register a JSON, text or bytes module from its bytes, by name.
+    ///
+    /// A data module is a value, not code, so it has no bytecode to carry: the bundle keeps
+    /// the file's bytes and the product hands them here. `attributes` is what decided the
+    /// kind at bundle time, and passing it again keeps the two ends from disagreeing about
+    /// a `.json` file imported as text.
+    pub fn register_data_module(
+        &mut self,
+        name: &str,
+        source: Vec<u8>,
+        attributes: &[(String, String)],
+    ) -> JsResult<()> {
+        let kind = match module_kind(name, attributes) {
+            Ok(kind) => kind,
+            Err(message) => return Err(Signal::Throw(self.make_error("TypeError", &message))),
+        };
+        let loaded = LoadedModule {
+            name: name.to_string(),
+            url: name.to_string(),
+            source,
+        };
+        let record = self.data_module_record(&loaded, kind)?;
+        self.modules.insert(cache_key(name, attributes), record);
+        Ok(())
+    }
+
     /// Load and compile one module.
     pub fn load_module(
         &mut self,
@@ -224,10 +297,33 @@ impl<'a> Interp<'a> {
         attributes: &[(String, String)],
         referrer: &str,
     ) -> JsResult<Gc<ModuleRecord>> {
+        // A module that is already in memory — registered from bytecode, which is what an
+        // AOT product does with its bundle — must be found *before* the loader runs. The
+        // reference has the same ordering (`js_find_loaded_module` first, `js_module_loader`
+        // only if that misses); getting it the other way round makes a product carry a
+        // module and still report "could not load module filename" for it.
+        //
+        // With no loader installed at all, the textual rule is the only one there is: it is
+        // what an AOT product relies on, since its modules are registered under exactly the
+        // names that rule produces and it has no files to fall back to.
+        let resolved = match self.module_loader.as_ref() {
+            Some(loader) => loader.resolve(specifier, referrer),
+            None => Some(js_parse::normalize_specifier(referrer, specifier)),
+        };
+        if let Some(resolved) = &resolved {
+            if let Some(existing) = self.modules.get(&cache_key(resolved, attributes)) {
+                return Ok(existing.clone());
+            }
+        }
         let Some(loader) = self.module_loader.take() else {
-            return Err(Signal::Throw(
-                self.make_error("InternalError", "no module loader is installed"),
-            ));
+            // Not in memory and nothing to read it from. Report it as the missing *file* it
+            // is, which is the reference's message for this case, rather than as an
+            // internal error about the host's setup.
+            let name = resolved.unwrap_or_else(|| specifier.to_string());
+            return Err(Signal::Throw(self.make_error(
+                "ReferenceError",
+                &format!("could not load module filename '{name}'"),
+            )));
         };
         let loaded = loader.load(specifier, attributes, referrer);
         // Put the loader back whatever happened: it is the host's, and the interpreter

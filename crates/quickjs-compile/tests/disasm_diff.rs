@@ -333,6 +333,7 @@ fn for_await_compiles_like_the_reference() {
             return;
         }
     };
+    let scratch = Scratch::new("for-await");
     for source in [
         "async function f(xs){ for await (const x of xs) ; }",
         "async function f(xs){ for await (x of xs) { g(x); } }",
@@ -341,7 +342,7 @@ fn for_await_compiles_like_the_reference() {
     ] {
         let program = parse_script(source).expect("parses");
         let ours = disassemble(&compile_script(&program).expect("compiles"));
-        let reference = oracle_disassembly(&oracle, source);
+        let reference = oracle_disassembly(&oracle, &scratch, source);
         assert_eq!(
             ours.trim_end(),
             reference.trim_end(),
@@ -351,12 +352,19 @@ fn for_await_compiles_like_the_reference() {
 }
 
 /// The reference compiler's disassembly for `source`, through the `qjsc -c` oracle.
-fn oracle_disassembly(oracle: &PathBuf, source: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("qjs-disasm-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let path = dir.join("case.js");
-    std::fs::write(&path, source).expect("write case");
+///
+/// `-c -o` is not about the C file: it is what stops the oracle from *linking*. `qjsc-dump`
+/// is the real `qjsc` built with `-DDUMP_BYTECODE`, so it dumps the bytecode and then carries
+/// on into its normal output paths — and the default path is an executable. Without `-o` it
+/// prints its dump and then links `a.out` **into the current directory**, which under
+/// `cargo test` is this crate's root. That is how a 1.2 MB Mach-O binary ended up committed:
+/// the test passed, and the artefact was only noticed when `git add -A` picked it up.
+fn oracle_disassembly(oracle: &PathBuf, scratch: &Scratch, source: &str) -> String {
+    let path = scratch.file("case.js", source);
     let output = std::process::Command::new(oracle)
+        .arg("-c")
+        .arg("-o")
+        .arg(scratch.0.join("out.c"))
         .arg(&path)
         .output()
         .expect("run the oracle");

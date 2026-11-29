@@ -194,6 +194,83 @@ fn a_module_blob_imports_source_files() {
     assert_eq!(context.output(), "entry sees 1\nafter bump 2\n");
 }
 
+/// A module that ships as a blob and is registered by name: an import of it never reaches
+/// the loader.
+///
+/// The context here has **no loader at all**, which is what a product is. If the name in
+/// the registry were not exactly what the entry's request resolves to, this would fail with
+/// "could not load module filename" — the failure mode that makes name agreement the whole
+/// game.
+#[test]
+fn a_registered_module_is_found_without_a_loader() {
+    let dep_source = "export const x = 42;\nexport function bump() { return x + 1 }\n";
+    let dep_program = js_parse::parse_module(dep_source).expect("parse");
+    let mut dep_code = js_compile::compile_module(&dep_program).expect("compile");
+    dep_code.set_filename("dep.js");
+    let dep_bytes = js_compile::serialize::serialize(&dep_code);
+
+    let main_source = r#"
+        import { x, bump } from "./dep.js";
+        print("x", x, "bump", bump());
+        "#;
+    let main_program = js_parse::parse_module(main_source).expect("parse");
+    let mut main_code = js_compile::compile_module(&main_program).expect("compile");
+    main_code.set_filename("main.js");
+    let main_bytes = js_compile::serialize::serialize(&main_code);
+
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    context.register_module(&dep_bytes).expect("register dep");
+    // No `set_module_loader`: every module here is in memory.
+    context.eval_bytecode(&main_bytes).expect("run main");
+    assert_eq!(context.output(), "x 42 bump 43\n");
+}
+
+/// A data module registered by name: a value, not code.
+#[test]
+fn a_registered_data_module_is_found_without_a_loader() {
+    let main_source = r#"
+        import data from "./data.json" with { type: "json" };
+        print("a", data.a, "b", data.b.join("+"));
+        "#;
+    let program = js_parse::parse_module(main_source).expect("parse");
+    let mut code = js_compile::compile_module(&program).expect("compile");
+    code.set_filename("main.js");
+    let bytes = js_compile::serialize::serialize(&code);
+
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    context
+        .register_data_module(
+            "data.json",
+            br#"{"a": 1, "b": [2, 3]}"#.to_vec(),
+            &[("type".to_string(), "json".to_string())],
+        )
+        .expect("register data");
+    context.eval_bytecode(&bytes).expect("run main");
+    assert_eq!(context.output(), "a 1 b 2+3\n");
+}
+
+/// A missing module with no loader installed reports the missing *file*, which is what the
+/// reference says, rather than an internal error about the host's setup.
+#[test]
+fn a_missing_module_names_the_file() {
+    let source = "import { x } from \"./gone.js\";\nprint(x);\n";
+    let program = js_parse::parse_module(source).expect("parse");
+    let mut code = js_compile::compile_module(&program).expect("compile");
+    code.set_filename("main.js");
+    let bytes = js_compile::serialize::serialize(&code);
+
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let error = context.eval_bytecode(&bytes).unwrap_err();
+    let text = error.to_string();
+    assert!(
+        text.contains("could not load module filename 'gone.js'"),
+        "{text}"
+    );
+}
+
 /// A blob from another format version, or one that has been edited, is rejected loudly.
 #[test]
 fn a_bad_blob_is_rejected() {

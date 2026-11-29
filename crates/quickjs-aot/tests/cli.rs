@@ -28,7 +28,18 @@ fn write(dir: &Path, name: &str, source: &str) -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (String, String, i32) {
-    let output = Command::new(qjsc()).args(args).output().expect("run qjsc");
+    run_in(None, args)
+}
+
+/// Run `qjsc` from `dir`, which matters for every case whose names are relative: a module's
+/// registry name is the textual resolution of a specifier, so `./dep.js` from `main.js` is
+/// `dep.js` only because both are relative.
+fn run_in(dir: Option<&Path>, args: &[&str]) -> (String, String, i32) {
+    let mut command = Command::new(qjsc());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    let output = command.args(args).output().expect("run qjsc");
     (
         String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -101,19 +112,75 @@ fn dash_n_renames_the_data() {
     assert!(text.contains("context.eval_bytecode(MY_DATA)"), "{text}");
 }
 
-/// A module cannot be a product yet, and a half-built one would fail at run time instead of
-/// at build time. The message has to say so and name the file.
+/// `-m` bundles the entry *and its imports* into one source file: two blobs and a
+/// registration table, with the dependency's name in it.
 #[test]
-fn a_module_input_is_refused() {
+fn dash_m_bundles_the_imports() {
     let dir = scratch("module");
-    let input = write(&dir, "m.js", "export const x = 1;\n");
-    let (_, stderr, code) = run(&[&input.display().to_string(), "-o", "/tmp/never"]);
-    assert_eq!(code, 1);
+    write(&dir, "dep.js", "export const x = 1;\n");
+    write(
+        &dir,
+        "main.js",
+        "import { x } from \"./dep.js\";\nconsole.log(x);\n",
+    );
+    // Relative names, from the directory that holds them: that is what makes the
+    // dependency's registry name `dep.js` rather than an absolute path.
+    let (_, stderr, code) = run_in(Some(&dir), &["-m", "-c", "main.js", "-o", "main.rs"]);
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    let text = std::fs::read_to_string(dir.join("main.rs")).expect("read the product");
+    // Both blobs, and one registration entry naming the dependency the way the loader
+    // would: `./dep.js` resolved against `main.js` is `dep.js`.
+    assert_eq!(text.matches("pub static qjsc_").count(), 2, "{text}");
+    assert!(text.contains("(\"dep.js\", qjsc_mod_dep_js_0)"), "{text}");
+    assert!(text.contains("pub static MODULES:"), "{text}");
+}
+
+/// `-D` on a *script* entry: the module travels, and a script reaches it with `import()`.
+#[test]
+fn dash_d_works_for_a_script_entry() {
+    let dir = scratch("script-d");
+    write(&dir, "extra.js", "export const tag = 'extra';\n");
+    let entry = write(&dir, "s.js", "print('script');\n");
+    let output = dir.join("s.rs");
+    let (_, stderr, code) = run(&[
+        "-c",
+        "-D",
+        &dir.join("extra.js").display().to_string(),
+        &entry.display().to_string(),
+        "-o",
+        &output.display().to_string(),
+    ]);
+    assert_eq!((stderr.as_str(), code), ("", 0));
+    let text = std::fs::read_to_string(&output).expect("read the product");
+    assert!(text.contains("pub static MODULES:"), "{text}");
+}
+
+/// `-D ./dep.js` registers exactly that name, while a relative import from the entry
+/// resolves to `dep.js` — the reference's rule, and a footgun worth a warning rather than
+/// a silent run-time failure.
+#[test]
+fn a_dash_d_name_that_will_not_match_is_flagged() {
+    let dir = scratch("d-warn");
+    write(&dir, "dep.js", "export const x = 1;\n");
+    write(&dir, "main.js", "import './dep.js';\n");
+    let (_, stderr, code) = run_in(
+        Some(&dir),
+        &["-m", "-c", "-D", "./dep.js", "main.js", "-o", "main.rs"],
+    );
+    assert_eq!(code, 0, "a warning must not fail the build: {stderr}");
     assert!(
-        stderr.contains("module input is not supported yet") && stderr.contains("m.js"),
+        stderr.contains("warning") && stderr.contains("resolves to 'dep.js'"),
         "{stderr}"
     );
-    assert!(!Path::new("/tmp/never").exists());
+}
+
+/// `-M` initialises a *C* module, which needs a linker and the C ABI: that is M15, and
+/// saying so is better than accepting the option and producing a product without it.
+#[test]
+fn dash_m_uppercase_is_refused() {
+    let (_, stderr, code) = run(&["-M", "std", "x.js"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("external C module"), "{stderr}");
 }
 
 /// A syntax error names the file and exits 1, without writing a product.

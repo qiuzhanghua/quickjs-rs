@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+pub mod bundle;
 pub mod emit;
 
 /// A compiled program, ready to embed.

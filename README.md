@@ -15,8 +15,8 @@
   ES 模块（`import`/`export`、循环导入、`import()`、JSON/text 模块）；`RegExp`、`Symbol`、
   `Map`/`Set`、`BigInt`、TypedArray（`DataView`、29 个数组方法中的 28 个、`Symbol.iterator`）、
   `Iterator` helpers、`Array.fromAsync`
-- 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11（脚本）已完成**；M7/M8 各有残留，M10c 早期错误是
-  按批推进的长尾，下一步是 M11d 模块 AOT 与 M12（见下里程碑表）
+- 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11 已完成**；M7/M8 各有残留，M10c 早期错误是按批
+  推进的长尾，下一步是 M12（性能与资源限制，见下里程碑表）
 - 📄 变更记录：[`CHANGELOG.md`](CHANGELOG.md)
 
 ## 已确认决策
@@ -46,7 +46,7 @@
 | ~~M9.5~~ | ~~`os.setReadHandler`/`setWriteHandler`~~ | ❌ **不做**（见下） |
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
-| M11 | 字节码 AOT（qjsc 等价） | 🟡 **脚本已完成**：`qjsc` 出可执行文件，产物与 `qjs script.js` 逐字节一致；模块 AOT（`-D`）待做。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
+| **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
 | M12 | 性能优化（内联缓存、NaN boxing、rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | ⬜ |
 | M15 | C ABI 层 | ⬜（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
@@ -91,13 +91,20 @@ scripts/check.sh             提交前的门禁：fmt + clippy -D warnings + tes
 ```sh
 cargo run --release -p quickjs-aot -- hello.js -o hello   # 一个可执行文件，内嵌字节码
 ./hello
+cargo run --release -p quickjs-aot -- -m main.js -o main  # 模块：整张 import 图一起打包
 cargo run --release -p quickjs-aot -- -c hello.js         # 只出字节码（hello.rs 里的 &[u8]）
 cargo run --release -p quickjs-aot -- -e hello.js         # 字节码 + main()
 ```
 
-产物与 `qjs hello.js` 的 stdout、stderr、退出码逐字节一致（6 组整进程对拍）；它不读源码、
-不带解析器。**没有**的：`std`/`os` 与事件循环、模块输入（`-m`/`-D` 明确报错）。开发期若
-本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
+产物与 `qjs hello.js` / `qjs -m main.js` 的 stdout、stderr、退出码逐字节一致（10 组整进程
+对拍）；它不读源码、不带解析器、**也不读依赖文件**——`-m` 会把每个能静态到达的模块编译成
+blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、运行时按名字要用的模块（名字即
+路径，与参考同形；名字与 import 解析结果不一致时构建期给 warning）。数据模块（`with { type:
+"json"/"text"/"bytes" }`）也打包——参考在这里不行（实测报 `could not load module filename`），
+这是有意的偏离。
+
+**没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
+开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
 **已发布到 crates.io（v0.8.0）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
@@ -124,7 +131,8 @@ quickjs = { package = "quickjs-pure", version = "0.8" }
 | `import.source` / `import.defer` / import attributes | 三个提案特性，约 290 条用例；`import(x, { with: … })` 报「takes exactly one argument」 |
 | mapped `arguments` | `function f(a){ a = 2; return arguments[0] }` 得 7，应为 2（映射未实现；有参数表达式时恒为 unmapped，那部分正确） |
 | `--memory-limit` / `--stack-size` | 解析后报 `not implemented yet`（此前接受即忽略，等于假的安全） |
-| AOT：模块（M11d）与 BJSON（M15） | `qjsc` 只接受脚本，模块输入明确报错；BJSON 是 C API 能力，随 C ABI 层一起做 |
+| AOT 的动态 `import()`（参数不是字面量） | 无法打包（要程序先跑才知道导什么）；运行时按 `could not load module filename` 报错 |
+| BJSON（M15） | 是 C API 能力（参考靠 `tests/bjson.c` 编出的 `bjson.so`），随 C ABI 层一起做 |
 | AOT 产物的 `std`/`os` 与事件循环 | 没有：宿主层是独立的不可发布 crate，产物里摸到 `os.setTimeout` 会响亮失败 |
 | `Atomics`/`SharedArrayBuffer`（M8） | `undefined`；相关用例按 feature 跳过 |
 | `RegExp.escape`、lookbehind、`v` 模式的 emoji 字符串属性（M7） | `RegExp.escape` 为 `undefined`；lookbehind 报 `lookbehind and named groups are not supported`；`\p{Basic_Emoji}` 报 `invalid Unicode property`（`\p{ASCII_Hex_Digit}` 等单码点属性已可用） |

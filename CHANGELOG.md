@@ -69,10 +69,45 @@ C API 编出来；参考的 `std` 导出表里没有 bjson。它是 C API 能力
   而本树新加的 `is_module_source` 在那边还没有 —— 失败信息像拼写错误（`no is_module_source in
   the root`），实际要做的只是抬版本。现在直接打印这条。
 
+### M11d：模块的 AOT（`-m` 打包整张图 + `-D` 额外模块）
+
+计划里以为参考只靠 `-D` 显式列模块，实测不是：`qjsc -m main.js` 会顺着 requests 递归调它自己
+的 loader，把每个依赖的 blob 一并写进产物，`-D` 只是追加"没有静态 import、运行时按名字要用"
+的模块。所以"打包"和 `-D` 是一条路加一个补充入口，我们照做。
+
+**名字必须一字不差，这是这一项的全部难点。** 模块在注册表里的键就是 loader 会给它的名字，即
+`normalize_specifier(referrer, specifier)`。这条规则从 `quickjs-cli/src/modules.rs` 搬进
+`js_parse`，由 loader、bundler、以及"没装 loader 时"的运行时三处共用——三份实现会漂移，症状是
+**产物带着一个模块却报 `could not load module filename`**。搬之前对着参考测了七种拼写，包括
+"`..` 抵到只剩 `.` 就不再 fold"这条怪规则。
+
+| 参考 | 我们 |
+|---|---|
+| `jsc_module_loader` 递归 `output_object_code` | `bundle.rs`：从**模块自己的 requests 表**读依赖（不从源码再解一遍 import 语法），编译，递归；环在递归前标记，菱形不会打两遍 |
+| `js_std_eval_binary(..., load_only=1)` | `Context::register_module(bytes)` / `register_data_module` |
+| `js_find_loaded_module` 先于 `js_module_loader` | `Interp::load_module` 先按解析出的名字查注册表，再考虑 loader |
+| `-D module_name` | `qjsc -D <file>`：名字即路径，与参考同形 |
+
+**没有 loader 的运行时**：产物里没有文件系统，也就不装 loader。`load_module` 用同一条文本规则
+解析后查注册表，查不到就报 `could not load module filename '<name>'`——参考对"文件不存在"就是
+这么说的，比 `InternalError: no module loader is installed` 有用（后者说的是宿主配置）。
+
+**一处比参考做得多**：数据模块。参考的 `qjsc` 会把 `type: "json"` 的依赖当 dummy C 模块发出去，
+但产物运行时**仍报 `could not load module filename 'data.json'`**（实测，1.18MB 的产物）。我们
+把文件字节留在包里、启动时 `register_data_module`，于是 `qjs -m` 与产物一致。有意偏离，方向是
+"能用"。
+
+**一处保留参考的坑，但会说出来**：`-D ./dep.js` 注册的是字面的 `./dep.js`，而 `import("./dep.js")`
+从 `main.js` 解析出 `dep.js`。参考在此静默地运行期失败；我们构建时打 warning，指出该写
+`-D dep.js`。改成双注册会掩盖真正的名字错误。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
 - `scripts/check.sh` 全绿：lang-diff 80/85、realworld 2/2、verify-claims 21/21、NFR-6/NFR-7
+- AOT 测试网：`quickjs-pure/tests/bytecode.rs` 9 组（源码 vs blob 逐字节、按名字注册、数据
+  模块、缺失模块文案）、`quickjs-aot/tests/cli.rs` 10 组、`quickjs-cli/tests/aot.rs` 10 组
+  （脚本 6 + 模块 4，均整进程比 stdout/stderr/退出码）
 - 新增 crate `quickjs-aot`（`publish = false`，与 `qjs` 同理：会和 C 版 `qjsc` 抢命令名）
 - 拆解与 BJSON 的归属证据：新文件 [`docs/m11-plan.md`](docs/m11-plan.md)
 

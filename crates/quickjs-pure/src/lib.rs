@@ -382,6 +382,46 @@ impl<'rt> Context<'rt> {
         }
     }
 
+    /// Register a module from bytecode, so an import of it never reaches the loader.
+    ///
+    /// This is the second half of AOT for modules: `qjsc` compiles every module the program
+    /// can reach into a blob, and the product registers them all before running the entry
+    /// one. The name comes from the blob (`qjsc` stamped it), and it is the name the loader
+    /// would have produced, so `import "./dep.js"` finds it.
+    pub fn register_module(&mut self, bytes: &[u8]) -> Result<String> {
+        let code = js_compile::serialize::deserialize(bytes)
+            .map_err(|error| Error::Syntax(format!("invalid bytecode: {error}")))?;
+        if code.module.is_none() {
+            return Err(Error::Syntax(
+                "invalid bytecode: this blob is a script, not a module".to_string(),
+            ));
+        }
+        let interp = self.interp();
+        match interp.register_module(code) {
+            Ok(name) => Ok(name),
+            Err(Signal::Throw(value)) => Err(Error::Exception(interp.describe_exception(&value))),
+            Err(Signal::OutOfMemory) => Err(Error::OutOfMemory),
+        }
+    }
+
+    /// Register a JSON, text or bytes module from its bytes, by name.
+    ///
+    /// `attributes` is the module's `with { type: … }` list, or empty for the name's
+    /// extension to decide — the same rule the loader applies.
+    pub fn register_data_module(
+        &mut self,
+        name: &str,
+        source: Vec<u8>,
+        attributes: &[(String, String)],
+    ) -> Result<()> {
+        let interp = self.interp();
+        match interp.register_data_module(name, source, attributes) {
+            Ok(()) => Ok(()),
+            Err(Signal::Throw(value)) => Err(Error::Exception(interp.describe_exception(&value))),
+            Err(Signal::OutOfMemory) => Err(Error::OutOfMemory),
+        }
+    }
+
     /// Evaluate `source` as a global script and return its completion value.
     ///
     /// The value is reported the way `qjs -e` reports it: a string for anything the

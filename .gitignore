@@ -8,3 +8,7 @@ __pycache__/
 # The reference compiler writes `out.c` into the working directory when it is run
 # without `-o`. Only the disassembly is wanted, so the file is litter.
 /out.c
+
+# 编译器/链接器默认产物名。我们的工具都不产 C，但这个名字是 `qjsc` 无 -o 时的
+# 默认输出（参考实现的行为），一旦哪个测试让 oracle 走到链接阶段就会落进工作区。
+a.out

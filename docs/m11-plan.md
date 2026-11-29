@@ -1,6 +1,7 @@
 # M11 拆解：字节码脱离源码运行（AOT），以及 BJSON 为什么不属于这一项
 
-状态：**进行中**。M11 的目标是需求里的 FR-7：产物可执行且与 `qjs script.js` 输出一致。
+状态：**已完成**（M11a–M11d）。M11 的目标是需求里的 FR-7：产物可执行且与 `qjs script.js`/
+`qjs -m script.js` 输出一致。
 验收基准仍是参考实现 `oracle/quickjs-master/qjsc`（`VERSION = 2026-06-04`）+ 整进程对拍。
 
 ---
@@ -10,15 +11,16 @@
 | 步 | 内容 | 状态 |
 |---|---|---|
 | **M11a** | 字节码能被读回来跑：序列化补全 + `Context::eval_bytecode` | ✅ |
-| **M11b** | `qjsc` 等价工具：`-c` / `-e` / 默认可执行文件 | ✅ 脚本；模块待 M11d |
+| **M11b** | `qjsc` 等价工具：`-c` / `-e` / 默认可执行文件 | ✅ |
 | **M11c** | 端到端对拍：产物 vs `qjs script.js`（stdout/stderr/退出码） | ✅ 6 组 |
-| M11d | 模块的 AOT（`-m`、`-D` 或打包依赖） | ⬜ 未做，方案见 §4 |
+| **M11d** | 模块的 AOT：`-m` 打包整张图 + `-D` 额外模块 + 运行时按名字注册 | ✅ |
 | — | **BJSON** | ❌ **不属于 M11**，划归 M15（理由见 §5） |
 
 **M11 的价值不在"多一个产物形态"，在于它把序列化从"写读往返测试"变成了"真的能跑"。**
 之前 `serialize` 有 668 行、有 round-trip 测试，但全仓没有一处把它读回来执行——于是三个字段
 一直是 `None` 而没有任何测试会红：文件名（栈帧与模块名）、模块三张表、源码文本。M11a 把它们
-补齐并逐项证明（`crates/quickjs-pure/tests/bytecode.rs`，6 组）。
+补齐并逐项证明（`crates/quickjs-pure/tests/bytecode.rs`，9 组：脚本、栈帧、源码、直接
+`eval`、模块图、坏 blob、以及 M11d 的按名字注册/数据模块/缺失模块）。
 
 ---
 
@@ -93,17 +95,44 @@
 stdout + stderr + 退出码：普通打印、未捕获异常、栈帧、`scriptArgs`、直接 `eval`、语法错误。
 产物的构建共享一个 target 目录，6 组 2.2 秒。
 
-**M11d（未做）**：模块的 AOT。两条路，各有代价，要选一条：
+**M11d（已完成）**：模块的 AOT。
 
-| 方案 | 做法 | 代价 |
-|---|---|---|
-| 打包（推荐） | `qjsc` 顺着 requests 递归读文件，把每个依赖的 blob 都打进产物，启动时按名字注册进模块表 | 产物"不依赖外部文件"，但 `qjsc` 要自己做 specifier→路径解析（现在这段逻辑在 `quickjs-cli/src/modules.rs`），且动态 `import()` 的未知依赖仍需 loader |
-| 装 loader | 产物内嵌一个小文件 loader | 与 `qjs` 的解析语义会漂移；`quickjs-host` 不可发布（`publish = false`），不能靠依赖解决 |
+先纠正一条：计划里原以为参考只靠 `-D` 显式列模块，实测**不是**——`qjsc -m main.js` 会顺着
+`main.js` 的 requests 递归调它自己的 module loader，把每个依赖的 blob 一并写进产物（
+`jsc_module_loader` 里 `output_object_code(..., CNAME_TYPE_MODULE)`），`-D` 只是追加"没有静态
+import、但运行时按名字要用的"模块。所以"打包"与 `-D` 不是两条路，是一条路加一个补充入口。
+产物里每个模块对应一次 `js_std_eval_binary(ctx, buf, len, 1)`（`load_only`）——读回来注册进
+`ctx->loaded_modules`，之后 `js_find_loaded_module` 优先于文件 loader。
 
-参考的做法是 `-D module_name`：每个辅助模块单独编译成 blob，启动时
-`js_std_eval_binary(ctx, buf, len, 1)`（`load_only`）注册，然后主 blob 正常求值。这与"打包"
-等价，只是打包动作由用户显式列出。**M11d 就按 `-D` 做**，理由是与参考同形，且不需要我们再
-发明一条解析规则。
+我们照这个做，逐条对应：
+
+| 参考 | 我们 |
+|---|---|
+| `jsc_module_loader` 递归 `output_object_code` | `quickjs-aot/src/bundle.rs`：从**模块自己的 requests 表**里读依赖（不从源码再解析一遍 import 语法），`normalize_specifier` 出名字，编译，递归 |
+| `js_std_eval_binary(..., load_only=1)` | `Context::register_module(bytes)`；数据模块走 `register_data_module` |
+| `js_find_loaded_module` 先于 `js_module_loader` | `Interp::load_module` 先按解析出的名字查注册表，再考虑 loader |
+| `-D module_name` | `qjsc -D <file>`：名字即路径，与参考同形 |
+
+**名字必须一字不差，这是这一项的全部难点。** 模块在注册表里的键，是 loader 会给它的名字，
+也就是 `normalize_specifier(referrer, specifier)`。所以那条规则从 `quickjs-cli/src/modules.rs`
+搬到了 `js_parse::normalize_specifier`，由 loader、bundler、以及"没装 loader 时"的运行时三处
+共用——三份实现会漂移，而漂移的症状是"产物带着一个模块却报 could not load module filename"。
+搬的时候对着参考测了七种拼写（`./a.js`、`../a.js`、`../../a.js`、`a.js`、`/abs/a.js`、
+`././a.js`、`../../../a.js`），包括"`..` 抵到只剩 `.`/`..` 就不再fold"这条怪规则。
+
+**没有 loader 的运行时**：产物里没有文件系统，也就不装 loader。`load_module` 在这种情况下用
+同一条文本规则解析，然后查注册表；查不到就报 `could not load module filename '<name>'`——参考
+对"文件不存在"就是这么说的，比 `InternalError: no module loader is installed` 有用得多
+（后者说的是宿主配置，不是用户的问题）。
+
+**一处我们比参考做得多**：数据模块。参考的 `qjsc` 会把带 `type: "json"` 的依赖当作 dummy C
+模块发出去，但产物运行时仍会报 `could not load module filename 'data.json'`（实测）。我们把
+文件字节留在包里、启动时 `register_data_module`，于是 `qjs -m` 与产物行为一致。这是有意的
+偏离，方向是"能用"。
+
+**一处我们保留参考的坑，但会说出来**：`-D ./dep.js` 注册的名字是字面的 `./dep.js`，而
+`import("./dep.js")` 从 `main.js` 解析出的是 `dep.js`。参考在这里静默地运行期失败；我们在
+构建时打一条 warning，指出应该写 `-D dep.js`。改语义（双注册）会掩盖真正的名字错误。
 
 ---
 
@@ -147,4 +176,9 @@ stdout + stderr + 退出码：普通打印、未捕获异常、栈帧、`scriptA
       `-x`/`-M`/`-D` 响亮报错
 - [x] `quickjs-aot/tests/cli.rs`：7 组选项面
 - [x] `quickjs-cli/tests/aot.rs`：6 组整进程对拍（stdout/stderr/退出码）
-- [ ] M11d：模块 AOT（`-m`、`-D`）
+- [x] M11d：模块 AOT（`-m` 打包整张图、`-D` 额外模块、`register_module`/`register_data_module`）
+- [x] `quickjs-cli/tests/aot.rs` 模块侧 4 组：基本导入、环、数据模块、`-D` 动态 import
+- [x] `quickjs-aot/tests/cli.rs`：`-m` 打包出两个 blob、`-D` 对脚本入口生效、`-D` 名字不匹配
+      的 warning、`-M`（C 模块）明确拒绝
+- [x] `quickjs-pure/tests/bytecode.rs`：无 loader 时按名字找到注册模块、数据模块、缺失模块
+      的报错文案

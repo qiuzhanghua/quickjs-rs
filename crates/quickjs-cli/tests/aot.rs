@@ -61,14 +61,58 @@ impl Workspace {
     fn product(&self, script: &Path) -> PathBuf {
         // The same call the `qjsc` binary makes, so the test covers the real path.
         let compiled = quickjs_aot::compile_file(script, false).expect("compile the script");
-        let bytes = compiled.bytes;
+        let program = emit::Program {
+            entry_symbol: emit::symbol_for(script),
+            entry_bytes: compiled.bytes,
+            modules: Vec::new(),
+        };
+        self.build(&program, script)
+    }
+
+    /// Compile a *module* entry and everything it imports, the way `qjsc -m` does.
+    fn module_product(&self, entry: &Path, extra: &[PathBuf]) -> (PathBuf, Vec<String>) {
+        let bundle = quickjs_aot::bundle::bundle(entry, false, extra).expect("bundle");
+        let modules = bundle
+            .modules
+            .into_iter()
+            .enumerate()
+            .map(|(index, module)| match module {
+                quickjs_aot::bundle::Bundled::Script { name, bytes } => emit::Blob {
+                    symbol: emit::symbol_for_module(&name, index),
+                    name,
+                    bytes,
+                    kind: emit::BlobKind::Script,
+                    attributes: Vec::new(),
+                },
+                quickjs_aot::bundle::Bundled::Data {
+                    name,
+                    source,
+                    attributes,
+                } => emit::Blob {
+                    symbol: emit::symbol_for_module(&name, index),
+                    name,
+                    bytes: source,
+                    kind: emit::BlobKind::Data,
+                    attributes,
+                },
+            })
+            .collect();
+        let program = emit::Program {
+            entry_symbol: emit::symbol_for(entry),
+            entry_bytes: bundle.entry_bytes,
+            modules,
+        };
+        let warnings = bundle.warnings;
+        (self.build(&program, entry), warnings)
+    }
+
+    fn build(&self, program: &emit::Program, source: &Path) -> PathBuf {
         let output = self.dir.join(format!(
             "{}-product",
-            script.file_stem().unwrap().to_string_lossy()
+            source.file_stem().unwrap().to_string_lossy()
         ));
         emit::build_executable(&Product {
-            symbol: &emit::symbol_for(script),
-            bytes: &bytes,
+            program,
             output: &output,
             crate_version: env!("CARGO_PKG_VERSION"),
             lib_path: Some(&engine_path()),
@@ -182,6 +226,138 @@ fn a_direct_eval_works_from_a_product() {
         "#,
         &[],
     );
+}
+
+/// A module program: the product must behave like `qjs -m entry.js`.
+///
+/// Compared the same way as a script — whole process — because a module can get one extra
+/// thing wrong: its imports. A product that carries a module but registers it under a
+/// different name than the loader would have used fails with "could not load module
+/// filename" for a module it is holding, which is why names are the loader's rule.
+fn assert_module_same_as_qjs(tag: &str, files: &[(&str, &str)], entry: &str) {
+    let workspace = Workspace::new(tag);
+    for (name, source) in files {
+        workspace.script(name, source);
+    }
+    let entry_path = workspace.dir.join(entry);
+    let (product, _) = workspace.module_product(&entry_path, &[]);
+
+    let from_source = run(&qjs(), &["-m", &entry_path.display().to_string()]);
+    let from_product = run(&product, &[]);
+
+    assert_eq!(from_product.0, from_source.0, "stdout: {tag}");
+    assert_eq!(from_product.1, from_source.1, "stderr: {tag}");
+    assert_eq!(from_product.2, from_source.2, "exit status: {tag}");
+}
+
+#[test]
+fn a_module_product_imports_what_it_carries() {
+    assert_module_same_as_qjs(
+        "module-basic",
+        &[
+            (
+                "dep.js",
+                "export const x = 42;\nexport function bump() { return x + 1 }\n",
+            ),
+            (
+                "main.js",
+                "import { x, bump } from \"./dep.js\";\n\
+                 console.log(\"x =\", x, \"bump =\", bump());\n\
+                 console.log(\"name:\", import.meta.url.split(\"/\").pop());\n",
+            ),
+        ],
+        "main.js",
+    );
+}
+
+/// A cycle among modules that are *both* carried: linking has to wire cells before either
+/// body runs, exactly as it does for source files.
+#[test]
+fn a_cyclic_import_links_the_same_way() {
+    assert_module_same_as_qjs(
+        "module-cycle",
+        &[
+            (
+                "a.js",
+                "import { b } from \"./b.js\";\n\
+                 export const a = \"a\";\n\
+                 export function fromA() { return \"a\" + b }\n\
+                 console.log(\"a body, b is\", typeof b);\n",
+            ),
+            (
+                "b.js",
+                "import { a } from \"./a.js\";\n\
+                 export const b = \"b\";\n\
+                 export function fromB() { return \"b\" + a }\n\
+                 console.log(\"b body, a is\", typeof a);\n",
+            ),
+            (
+                "main.js",
+                "import { fromA } from \"./a.js\";\n\
+                 import { fromB } from \"./b.js\";\n\
+                 console.log(fromA(), fromB());\n",
+            ),
+        ],
+        "main.js",
+    );
+}
+
+/// A data module is a value, not code: the bundle keeps its bytes and the product registers
+/// them, so a JSON import works without the file.
+///
+/// This is a place the reference cannot follow: `qjsc` there emits the data module but the
+/// product still reports "could not load module filename 'data.json'". We bundle it, which
+/// is what makes `qjs -m` and the product agree.
+#[test]
+fn data_modules_travel_with_the_program() {
+    assert_module_same_as_qjs(
+        "module-data",
+        &[
+            ("data.json", "{\"a\": 1, \"b\": [2, 3]}\n"),
+            ("note.txt", "hello text\n"),
+            (
+                "main.js",
+                "import data from \"./data.json\" with { type: \"json\" };\n\
+                 import note from \"./note.txt\" with { type: \"text\" };\n\
+                 console.log(\"a =\", data.a, \"sum =\", data.b.join(\"+\"));\n\
+                 console.log(\"note =\", JSON.stringify(note.trim()));\n",
+            ),
+        ],
+        "main.js",
+    );
+}
+
+/// `-D`: a module nothing imports statically, reached by name at run time.
+///
+/// The name given to `-D` *is* the registry name (the reference's rule), so the test passes
+/// `extra.js` — which is what `import("./extra.js")` from `main.js` resolves to.
+#[test]
+fn a_dash_d_module_is_reachable_by_name() {
+    let workspace = Workspace::new("module-d");
+    workspace.script("extra.js", "export const tag = \"extra\";\n");
+    workspace.script(
+        "main.js",
+        "const name = \"./extra.js\";\n\
+         const m = await import(name);\n\
+         console.log(\"dynamic:\", m.tag);\n",
+    );
+    let entry = workspace.dir.join("main.js");
+    let extra = workspace.dir.join("extra.js");
+    let (product, warnings) = workspace.module_product(&entry, std::slice::from_ref(&extra));
+
+    // No warning: the `-D` name is an absolute path, and so is the entry's, so a relative
+    // specifier from the entry resolves to exactly that path.
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+    let from_source = run(&qjs(), &["-m", &entry.display().to_string()]);
+    let from_product = run(&product, &[]);
+    assert_eq!(
+        from_product.0, "dynamic: extra\n",
+        "the module must come from the bundle; stderr was {:?}",
+        from_product.1
+    );
+    assert_eq!(from_product.0, from_source.0, "stdout");
+    assert_eq!(from_product.2, from_source.2, "exit status");
 }
 
 #[test]

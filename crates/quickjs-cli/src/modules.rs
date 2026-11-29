@@ -49,48 +49,21 @@ impl FileModuleLoader {
 
     /// The module name for a path, normalised the way the reference normalises one.
     ///
-    /// Textual only — `.` and `..` are folded, nothing is resolved against the real
-    /// filesystem. That is deliberate: the reference's names are textual, and they are
-    /// visible in diagnostics (`Could not find export 'x' in module 'lib.js'`), so
-    /// resolving to an absolute path here would make every message disagree.
+    /// The rule itself lives in `js_parse::normalize_specifier`, because the AOT bundler
+    /// has to produce exactly these names: it registers precompiled modules under them, and
+    /// a second copy of the rule in the bundler would drift into a product that carries a
+    /// module and still cannot find it.
     fn normalize(base: &str, specifier: &str) -> String {
-        if !specifier.starts_with('.') {
-            return specifier.to_string();
-        }
-        let dir = match base.rfind('/') {
-            Some(index) => &base[..index],
-            None => "",
-        };
-        // Only join when there *is* a directory: `format!("{dir}/{specifier}")` with an
-        // empty `dir` yields "/lib.js", which then looks absolute.
-        let joined = if dir.is_empty() {
-            specifier.to_string()
-        } else {
-            format!("{dir}/{specifier}")
-        };
-        let absolute = joined.starts_with('/');
-        let mut parts: Vec<&str> = Vec::new();
-        for part in joined.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                other => parts.push(other),
-            }
-        }
-        // An absolute path keeps its root; dropping it turns `/a/b.js` into `a/b.js`,
-        // which then resolves relative to the working directory instead.
-        let joined = parts.join("/");
-        if absolute {
-            format!("/{joined}")
-        } else {
-            joined
-        }
+        quickjs::module::normalize_specifier(base, specifier)
     }
 }
 
 impl ModuleLoader for FileModuleLoader {
+    /// Textual resolution, so a precompiled module is found without touching the disk.
+    fn resolve(&self, specifier: &str, referrer: &str) -> Option<String> {
+        Some(Self::normalize(referrer, specifier))
+    }
+
     fn load(
         &self,
         specifier: &str,

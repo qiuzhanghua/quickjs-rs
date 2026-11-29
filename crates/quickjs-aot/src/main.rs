@@ -17,6 +17,13 @@
 //! The third one is not a wrapper script: what it produces is a native executable that
 //! embeds the bytecode and links the engine, exactly like the C version's linker output.
 //!
+//! A **module** program bundles its whole graph: `qjsc -m main.js` compiles every module
+//! `main.js` can reach, and the product registers them all by name before evaluating the
+//! entry. `-D <file>` adds a module that nothing imports statically (a worker, a module a
+//! script reaches by name). What cannot be bundled is a dynamic `import()` whose argument
+//! is not a literal — that would need the program to run first, and the reference has the
+//! same hole.
+//!
 //! # What the generated program does *not* have
 //!
 //! `std`/`os`, the host modules, and the event loop. The reference gets those by linking
@@ -29,7 +36,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use quickjs_aot::{compile_script_source, emit};
+use quickjs_aot::{bundle, compile_script_source, emit};
 
 /// What the command line asked for.
 struct Options {
@@ -47,6 +54,8 @@ struct Options {
     keep_source: bool,
     /// `-s`/`--strip-source`.
     strip_source: bool,
+    /// `-D`: modules the program can reach but does not import statically.
+    dynamic_modules: Vec<PathBuf>,
     /// The input file.
     input: PathBuf,
     /// A path to the `quickjs` crate, for building a product inside this repository
@@ -66,6 +75,30 @@ fn main() -> ExitCode {
     }
 }
 
+/// One bundled module as an emitted blob.
+fn to_blob(index: usize, module: bundle::Bundled) -> emit::Blob {
+    match module {
+        bundle::Bundled::Script { name, bytes } => emit::Blob {
+            symbol: emit::symbol_for_module(&name, index),
+            name,
+            bytes,
+            kind: emit::BlobKind::Script,
+            attributes: Vec::new(),
+        },
+        bundle::Bundled::Data {
+            name,
+            source,
+            attributes,
+        } => emit::Blob {
+            symbol: emit::symbol_for_module(&name, index),
+            name,
+            bytes: source,
+            kind: emit::BlobKind::Data,
+            attributes,
+        },
+    }
+}
+
 const HELP: &str = "\
 QuickJS Compiler (pure Rust port)
 usage: qjsc [options] file
@@ -75,7 +108,8 @@ options are:
 -e             output main() and the bytecode, as a Rust source file
 -o output      set the output filename
 -N cname       set the name of the generated data
--m             compile as a JavaScript module (not supported yet)
+-m             compile as a JavaScript module (default=autodetect)
+-D module_file add a module the program reaches without importing it statically
 -s             strip all the debug info
 --keep-source  keep the source code
 --lib-path p   depend on the `quickjs` crate at p instead of the registry
@@ -91,6 +125,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         module: None,
         keep_source: false,
         strip_source: false,
+        dynamic_modules: Vec::new(),
         input: PathBuf::new(),
         lib_path: None,
     };
@@ -110,20 +145,30 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
             "--keep-source" => options.keep_source = true,
             "-m" => options.module = Some(true),
             // Accepted and ignored by the reference as well: it only names C symbols.
-            "-x" | "-p" | "-S" | "-M" | "-D" => {
-                // `-p` and `-S` take an argument in the reference; `-x` does not.
-                if matches!(arg, "-p" | "-S") {
-                    index += 1;
-                }
-                if arg == "-x" {
-                    return Err(
-                        "-x (byte-swapped output) is not supported: the format is fixed big-endian"
-                            .to_string(),
-                    );
-                }
-                if matches!(arg, "-M" | "-D") {
-                    return Err(format!("{arg} is not supported yet; see docs/m11-plan.md"));
-                }
+            "-D" => {
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| "-D needs a module file".to_string())?;
+                index += 1;
+                options.dynamic_modules.push(PathBuf::from(value));
+            }
+            "-M" => {
+                // `-M` initialises a *C* module (`js_init_module_<name>`), which needs a
+                // linker and a C ABI. That is M15, not this.
+                return Err(
+                    "-M (an external C module) is not supported; see docs/m11-plan.md".to_string(),
+                );
+            }
+            "-x" => {
+                return Err(
+                    "-x (byte-swapped output) is not supported: the format is fixed big-endian"
+                        .to_string(),
+                );
+            }
+            "-p" | "-S" => {
+                // Both only affect the C side: `-p` prefixes C symbol names, `-S` sets the C
+                // stack size. Neither has a meaning in a product that is Rust source.
+                index += 1;
             }
             "-o" | "-N" | "--lib-path" => {
                 let value = args
@@ -169,37 +214,82 @@ fn run(options: &Options) -> ExitCode {
     let as_module = options
         .module
         .unwrap_or_else(|| js_parse::is_module_source(&source));
-    if as_module {
-        eprintln!("qjsc: module input is not supported yet ({name}); see docs/m11-plan.md");
-        return ExitCode::from(1);
-    }
     // The source travels in the blob only when asked, which is `--keep-source`; `-s` and
     // the default strip it. It is what an embedded host would hand to
     // `Function.prototype.toString` once that reads it (README lists that as a gap).
     let keep_source = options.keep_source && !options.strip_source;
-    let bytes = match compile_script_source(&source, &name, keep_source) {
-        Ok(bytes) => bytes,
-        Err(message) => {
-            eprintln!("qjsc: {message}");
-            return ExitCode::from(1);
-        }
+
+    // Warnings are collected and printed once, after the product is written: a build that
+    // succeeded should still say what will go wrong at run time.
+    let mut warnings: Vec<String> = Vec::new();
+    let (entry_bytes, modules) = if as_module {
+        // A module program: the entry and every module it can reach travel together, so a
+        // product never reads a file and never parses. `-D` adds modules that nothing
+        // imports statically.
+        let bundle = match bundle::bundle(&options.input, keep_source, &options.dynamic_modules) {
+            Ok(bundle) => bundle,
+            Err(message) => {
+                eprintln!("qjsc: {message}");
+                return ExitCode::from(1);
+            }
+        };
+        warnings.extend(bundle.warnings);
+        let modules = bundle
+            .modules
+            .into_iter()
+            .enumerate()
+            .map(|(index, module)| to_blob(index, module))
+            .collect();
+        (bundle.entry_bytes, modules)
+    } else {
+        let bytes = match compile_script_source(&source, &name, keep_source) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                eprintln!("qjsc: {message}");
+                return ExitCode::from(1);
+            }
+        };
+        // A script can still reach a module by name (`await import("./w.js")`), so `-D`
+        // applies to one too; the difference is only that a script has no requests of its
+        // own to walk.
+        let bundled = if options.dynamic_modules.is_empty() {
+            Vec::new()
+        } else {
+            let (modules, said) = bundle::bundle_extras(&options.dynamic_modules, keep_source);
+            warnings.extend(said);
+            modules
+        };
+        let modules = bundled
+            .into_iter()
+            .enumerate()
+            .map(|(index, module)| to_blob(index, module))
+            .collect();
+        (bytes, modules)
     };
 
-    let symbol = options
-        .cname
-        .clone()
-        .unwrap_or_else(|| emit::symbol_for(&options.input));
+    let program = emit::Program {
+        entry_symbol: options
+            .cname
+            .clone()
+            .unwrap_or_else(|| emit::symbol_for(&options.input)),
+        entry_bytes,
+        modules,
+    };
+
+    for warning in &warnings {
+        eprintln!("qjsc: warning: {warning}");
+    }
 
     if options.only_bytecode || options.with_main {
         let text = if options.with_main {
-            emit::rust_file_with_main(&symbol, &bytes)
+            program.source_with_main()
         } else {
-            emit::rust_file(&symbol, &bytes)
+            program.script_source()
         };
         let path = options
             .output
             .clone()
-            .unwrap_or_else(|| emit::default_source_path(&options.input, options.with_main));
+            .unwrap_or_else(|| emit::default_source_path(&options.input));
         if let Err(error) = std::fs::write(&path, text) {
             eprintln!("qjsc: {}: {}", path.display(), os_error(&error));
             return ExitCode::from(1);
@@ -213,8 +303,7 @@ fn run(options: &Options) -> ExitCode {
         .clone()
         .unwrap_or_else(|| emit::default_binary_path(&options.input));
     match emit::build_executable(&emit::Product {
-        symbol: &symbol,
-        bytes: &bytes,
+        program: &program,
         output: &path,
         crate_version: env!("CARGO_PKG_VERSION"),
         lib_path: options.lib_path.as_deref(),
