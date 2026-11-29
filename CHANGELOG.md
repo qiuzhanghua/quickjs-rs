@@ -138,17 +138,36 @@ rejection 正是它抛出的值。
 构造器的箭头被回调时，`super()` 要么"不是构造器"要么"必须用 new 调用"。改成照参考的做法给外层
 函数加 `this.active_func` / `new.target` 本地变量，箭头通过闭包读。
 
+### 模式绑定：默认值命名、catch 解构、转义关键字
+
+三类问题，共用一个根源：**绑定的不只是值，还有值的名字与作用域**。
+
+| 修的东西 | 症状 |
+|---|---|
+| 模式默认值里的匿名函数没有名字 | `var {e = function(){}} = {}` 的 `e.name` 是 `""` 而不是 `"e"`。ES2018 起**赋值**模式也一样（`[f = () => {}] = []`），所以这是 `NamedEvaluation` 的两处而不是一处 |
+| `catch` 参数不能解构 | `catch ({a})` / `catch ([e, ...r])` 直接报「not supported」。参考把这些名字声明成 `let`（`catch (e)` 才是 `catch e`），但**不进 TDZ** |
+| 转义拼写被当成关键字 | `({ \u0067et x() {} })` 被当成 getter。转义过的词只是标识符：作为属性名合法，作为名字不合法 |
+| `new import(x)` 只在顶层被拒 | 嵌套时（`() => new import('')`）不报错。`ImportCall` 是 CallExpression，`new` 只吃 MemberExpression；`import.meta` 反而是 MemberExpression，`new import.meta()` 只能运行时失败 |
+| 模式里的成员目标 | `[o.y = 42]`、`for ([o.y = 42] of …)` 报「invalid destructuring target」——`pattern_to_expr` 把 `Member`/`Object` 变成了占位符 `null` |
+
+顺带把对象解构的读取指令对齐参考：目标是嵌套模式时用 `get_field2`（一次完成复制+读取），
+否则 `dup; get_field`；`for await` 与 `try/catch` 的形状也补齐了 `emit_iterator_close` 那一半。
+
+test262：`language` 20267 → **21046（+779 / -0）**，`built-ins` 14947 不变。
+新增 `crates/quickjs-cli/tests/binding_patterns.rs`（3 组整进程对拍）。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
 - `scripts/check.sh` 全绿：lang-diff 80/85、realworld 2/2、verify-claims 21/21、NFR-6/NFR-7
 - test262 `built-ins` 14907 → **14947**/17822（**+40 / -0**）
-- test262 `language` 15144/23743 → **20267/23743**（**+5123 / -1** 累计）
+- test262 `language` 15144/23743 → **21046/23743**（**+5902 / -1** 累计）
 
-分三段计：M10b（尺子）15144→15548，私有元素 15548→18778（+2230），异步生成器与 `yield*`
-18778→20267（+1489）。剩下的最大一块不再是这两个，而是**参数作用域**——有默认值或解构的函数，
-参考保留 `args: a` 并在参数作用域里另建一个 `let a`，我们把参数整个搬成了两个普通本地。影响
-所有函数，记在 `docs/m10-plan.md` §6。
+分四段计：M10b（尺子）15144→15548，私有元素 15548→18778（+2230），异步生成器与 `yield*`
+18778→20267（+1489），模式绑定 20267→21046（+779）。剩下的最大一块仍然与**参数作用域**有关：
+有默认值或解构的函数，参考保留 `args: a` 并在参数作用域里另建一个 `let a`（并对它做 TDZ），
+我们把参数整个搬成了两个普通本地，于是 `function f(a = a){}` 不抛 `ReferenceError`。它与
+`eval` 里那 137 条「应有 SyntaxError」一起记在 `docs/m10-plan.md` §6。
 
 ## v0.7.0 — 2026-11-28
 

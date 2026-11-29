@@ -126,6 +126,13 @@ pub enum VarKind {
     NewFunctionDecl,
     /// A `catch` parameter.
     Catch,
+    /// A name bound by a *destructuring* `catch` parameter.
+    ///
+    /// It is a `let` in every way that decides scope — the reference's dump prints
+    /// `0: let e` for `catch ({e})` — except that it is initialised as the handler is
+    /// entered, so neither a read nor a write needs the dead-zone check that an ordinary
+    /// `let` does.
+    LexicalCatch,
     /// The name bound to a named function expression, visible inside itself.
     FunctionName,
     /// A private class field.
@@ -157,6 +164,7 @@ impl VarKind {
     pub fn label(self) -> &'static str {
         match self {
             VarKind::Catch => "catch",
+            VarKind::LexicalCatch => "let",
             VarKind::FunctionDecl | VarKind::NewFunctionDecl | VarKind::GlobalFunctionDecl => {
                 "function"
             }
@@ -217,7 +225,7 @@ impl VarDef {
     /// Whether reading this binding can hit the temporal dead zone, i.e. it is
     /// `let`/`const`/`class` and therefore starts out uninitialised.
     pub fn needs_check(&self) -> bool {
-        self.is_lexical
+        self.is_lexical && self.kind != VarKind::LexicalCatch
     }
 
     /// A `let` binding.

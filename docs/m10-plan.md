@@ -414,6 +414,47 @@ callee**。箭头函数没有自己的 `this`/`new.target`/`super`，它读的�
   异步委托、throw 转发、完成态应答、`for await` 的关闭时机、逃逸箭头里的 `super`）
 - `disasm_diff` 新增 `generators_match_the_reference`（19 条，逐指令一致，未忽略）
 
+## 4quinquies. 模式绑定：名字、作用域、目标（完成）
+
+这一轮不是按计划走的：计划说下一个大块是参数作用域，但先把失败清单按**机制**重新聚了一次类，
+发现 3476 条失败里最大的一团（~900）不是作用域而是**名字**——模式里的默认值从不命名。
+
+| 修的东西 | 症状 | 数量级 |
+|---|---|---|
+| 模式默认值里的匿名函数没有名字 | `var {e = function(){}} = {}` 的 `e.name === ""` | ~910 |
+| `catch` 参数不能解构 | `catch ({a})` 报「not supported」 | ~91 |
+| 转义拼写被当成关键字 | `({ \u0067et x() {} })` 被当成 getter | ~29 |
+| `new import(x)` 只在顶层被拒 | `() => new import('')` 不报错 | ~42 |
+| 模式里的成员目标 | `[o.y = 42]` 报「invalid destructuring target」 | ~16 |
+
+### 名字：`NamedEvaluation` 有两处而不是一处
+
+`var f = function(){}` 早就会命名，模式默认值不会。ES2018 起 `DestructuringAssignmentEvaluation`
+也做 `NamedEvaluation`，所以 `[f = () => {}] = []` 同样得到 `f.name === "f"`——赋值模式和
+绑定模式**都要**，第一版只做了绑定模式，`expressions/assignment/dstr` 那 70 条立刻回退。
+
+### `catch` 的参数是 `let`，但不是 TDZ
+
+参考的 dump 很直白：`catch (e)` 是 `0: catch e`，`catch ({e})` 是 `0: let e`。所以解构出来的
+名字是名副其实的 `let`（块作用域、可被闭包捕获），却**不**进 TDZ——因为 store 在进入 handler 时
+就跑了。为此给 `VarKind` 加了一档 `LexicalCatch`：标签是 `let`，`needs_check()` 返回 false。
+原来只加 `is_lexical: true` 会让写入变成 `put_loc_check`，参考是 `put_loc`。
+
+### 转义拼写是否定式，不是肯定式
+
+第一版在词法层直接拒绝「转义后拼成保留字」。错了 246 条：`({ \u0062reak: 1 })` 合法——
+属性名是 `IdentifierName`，允许任何保留字和转义。正确做法是**否定**：转义过的词不是关键字
+（所以 `\u0067et` 不是 getter），词法层照常产出标识符 + `Token::escaped`，由 `check_identifier`
+在「当名字用」的位置拒绝它。
+
+### 剩下的形状差异（记下来，不改）
+
+对象解构的**外层**形状仍是我们的：参考把初始化器排到模式代码之后（`undefined / dup /
+is_undefined / if_true / … / label_assign: to_object … / label_parse: <initialiser> / goto`），
+所以 `var {e} = o` 的字节码是一个回环形状。行为一致，字节码不一致；同一套 label 机器也决定
+`try/catch` 的外层形状（我们的 `catch` 偏移与 `<ret>` 存储位置都不同）。改它要重写 `var` 声明
+与模式的交织方式，收益是纯字节码匹配，风险是真实的——留给需要它的那一轮。
+
 ### 剩下的最大一块：参数作用域
 
 `async-generator` 目录剩下的 38 条几乎全是 `dstr/` 与 `dflt-params-*`。根因不在生成器：有参数
@@ -423,10 +464,11 @@ callee**。箭头函数没有自己的 `this`/`new.target`/`super`，它读的�
 
 ### 排在 M10a 之后的三个大头（按收益排序）
 
-1. **参数作用域**：有默认值或解构的函数，参考保留 `args: a` 并在参数作用域里另建 `let a`
-   （`set_loc_uninitialized` + `put_loc`），我们把参数整个搬成两个普通本地。`async-generator`
-   目录剩下的 38 条、`generators` 的 44 条、以及 `class` 目录里相当一部分 `dflt-params-*` /
-   `dstr/*` 都是它。影响所有函数，不只是生成器。
+1. **参数作用域**：有默认值或解构的函数，参考保留 `args: a` 并在参数作用域里另建一个 `let a`
+   （`set_loc_uninitialized` + `put_loc`），我们把参数整个搬成两个普通本地。后果里最贵的一条是
+   **参数作用域没有 TDZ**：`function f(a = a){}`、`function f(x = y, y){}` 都不抛 `ReferenceError`，
+   而规范要求抛。`eval-code/direct` 的 137 条「应有 SyntaxError」、`dflt-params-ref-*`、
+   `generators` 的 44 条、`async-generator` 的 38 条都与它同源。影响所有函数。
 2. **`class` 字节码的四条分歧**（§4ter 末表）：冗余 `goto`、方法体的 `this` 本地、
    static 成员的函数位置、计算属性方法的发射顺序。都是"字节码不同、行为相同"。
 3. **直接 `eval` 里能看到私有名**（19 条）：`eval` 在字段初始化器里求值时，

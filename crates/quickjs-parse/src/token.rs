@@ -508,6 +508,12 @@ pub struct Token {
     /// Whether a line terminator appeared between the previous token and this
     /// one (drives Automatic Semicolon Insertion and restricted productions).
     pub newline_before: bool,
+    /// Whether the token's spelling used a `\u` escape.
+    ///
+    /// A contextual keyword written with one is only an identifier: `{\u0067et x() {}}` is
+    /// not a getter. Reserved words are rejected by the lexer instead, so this only has to
+    /// answer for the handful of words that mean something by position.
+    pub escaped: bool,
 }
 
 impl Token {

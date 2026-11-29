@@ -269,31 +269,28 @@ fn variables_match_the_reference() {
 /// Constructs the compiler rejects with a clear error rather than compiling them
 /// wrongly. Each one is a known gap, listed here so the list cannot silently
 /// grow without a test noticing.
+///
+/// A destructuring `catch` parameter used to be on this list. It compiles now — its
+/// behaviour is compared in `quickjs-cli`'s `binding_patterns` test — so what replaced it
+/// here is the shape the compiler still refuses.
 #[test]
 fn unsupported_constructs_fail_loudly() {
-    // A destructuring catch parameter is not wired up yet.
-    let source = "function f(){ try { a(); } catch ([e]) { } }";
+    // A computed key alongside a rest element needs the exclusion list the reference
+    // threads through the pattern, which this compiler does not build yet.
+    let source = "function f(o, k){ var {[k]: a, ...r} = o; }";
     let program = parse_script(source).expect("parses");
     let error = compile_script(&program).expect_err(&format!("{source:?} should not compile yet"));
     assert!(!error.message.is_empty(), "{source:?} needs a message");
 }
 
-/// `for await` used to be listed as unsupported; now that it compiles, its loop shape is
-/// checked against the reference.
+/// `for await` used to be listed as unsupported; its shape is now compared in full.
 ///
-/// Two differences are deliberately **not** compared, and are named here so they cannot
-/// grow silently:
-///
-/// * the function header's position — the reference records an `async function` at the
-///   `async` keyword, this compiler at the `function` keyword;
-/// * the loop's closing sequence — the reference runs the async iterator-close protocol
-///   (three drops, then a conditional `return` call that is itself awaited), while this
-///   compiler reuses the synchronous `iterator_close`. A `return` that has to be awaited
-///   is therefore called but not waited for.
-///
-/// Everything up to and including the `if_false` that ends the loop *is* compared: the
-/// iterator start, the step, the `await`, and the unwrapping are the parts that decide
-/// whether a `for await` works at all.
+/// Two differences used to be excluded here and are both closed: the function header's
+/// position (the reference records an `async function` at the `async` keyword, this
+/// compiler used to record it at `function`) and the loop's closing sequence (the
+/// reference runs the async iterator-close protocol — three drops, then a conditional
+/// `return` whose result is awaited — where this compiler used to reuse the synchronous
+/// `iterator_close`).
 #[test]
 fn for_await_compiles_like_the_reference() {
     let oracle = match oracle() {
@@ -306,40 +303,18 @@ fn for_await_compiles_like_the_reference() {
     for source in [
         "async function f(xs){ for await (const x of xs) ; }",
         "async function f(xs){ for await (x of xs) { g(x); } }",
+        "async function f(xs){ for await (const x of xs) { break } }",
+        "async function f(xs){ for await (const x of xs) { return x } }",
     ] {
         let program = parse_script(source).expect("parses");
         let ours = disassemble(&compile_script(&program).expect("compiles"));
         let reference = oracle_disassembly(&oracle, source);
-        let ours = loop_body(&ours);
-        let reference = loop_body(&reference);
         assert_eq!(
-            ours, reference,
-            "{source:?} differs from the reference before the loop's close sequence:\n\
-             ours:\n{ours}\nreference:\n{reference}"
+            ours.trim_end(),
+            reference.trim_end(),
+            "{source:?} differs from the reference:\nours:\n{ours}\nreference:\n{reference}"
         );
     }
-}
-
-/// The instructions from a function's first opcode up to the `if_false` that ends a
-/// `for await` loop, which is the part the two compilers are expected to agree on.
-fn loop_body(disassembly: &str) -> String {
-    let mut out = Vec::new();
-    let mut in_opcodes = false;
-    for line in disassembly.lines() {
-        let trimmed = line.trim();
-        if trimmed == "opcodes:" {
-            in_opcodes = true;
-            continue;
-        }
-        if !in_opcodes || trimmed.is_empty() {
-            continue;
-        }
-        out.push(trimmed.to_string());
-        if trimmed.starts_with("if_false") {
-            break;
-        }
-    }
-    out.join("\n")
 }
 
 /// The reference compiler's disassembly for `source`, through the `qjsc -c` oracle.

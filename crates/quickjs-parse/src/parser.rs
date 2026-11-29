@@ -979,8 +979,14 @@ impl<'a> Parser<'a> {
         self.at_ident(name)
     }
 
+    /// Whether the current token is the identifier `name` written without escapes.
+    ///
+    /// Every caller asks about a *contextual keyword* — `get`, `async`, `static`, `let`,
+    /// and the literal `target`/`meta` of `new.target` and `import.meta`. Those words are
+    /// only special as their own spelling, so `\u0067et` must not match here; it is an
+    /// ordinary identifier that happens to read the same.
     fn at_ident(&self, name: &str) -> bool {
-        matches!(&self.current.kind, TokenKind::Ident(n) if n == name)
+        !self.current.escaped && matches!(&self.current.kind, TokenKind::Ident(n) if n == name)
     }
 
     fn eat_punct(&mut self, p: Punct) -> Result<bool> {
@@ -4183,6 +4189,13 @@ impl<'a> Parser<'a> {
         if matches!(callee.unparen().kind, ExprKind::OptionalChain(_)) {
             return Err(self.error_at("cannot use 'new' with an optional chain", callee.span));
         }
+        // `ImportCall` is a *CallExpression*, and `new` only reaches a `MemberExpression`
+        // (`MemberExpression : new MemberExpression Arguments`), so `new import(x)` is a
+        // SyntaxError. `import.meta`, by contrast, *is* a `MemberExpression`, so
+        // `new import.meta()` parses and fails at run time for not being a constructor.
+        if matches!(callee.unparen().kind, ExprKind::ImportCall(_)) {
+            return Err(self.error_at("invalid use of 'import()'", callee.span));
+        }
         let arguments = if self.at_punct(Punct::LParen) {
             // `new C(...)`: a failure in the constructor call is blamed on the `(`.
             let op_pos = self.current.span.start;
@@ -5036,6 +5049,60 @@ fn pattern_to_expr(pattern: Pattern, span: Span) -> Expr {
             },
             span,
         ),
+        // A member target only ever reaches here by way of the cover grammar: `[o.p = 1]`
+        // is parsed as an assignment whose target is already a pattern, and re-reading it
+        // as an expression has to give the member back rather than a placeholder.
+        PatternKind::Member(member) => {
+            let MemberPattern {
+                object,
+                property,
+                span,
+                op_pos,
+            } = *member;
+            Expr {
+                kind: ExprKind::Member {
+                    object,
+                    property,
+                    optional: false,
+                },
+                span,
+                op_pos,
+            }
+        }
+        PatternKind::Object { properties, rest } => {
+            let mut out = Vec::new();
+            for element in properties {
+                match element {
+                    Some(PatternElement::Property {
+                        key,
+                        value,
+                        shorthand,
+                        span: _,
+                    }) => {
+                        let span = value.span;
+                        out.push(ObjectProperty::Property {
+                            key,
+                            value: Box::new(pattern_to_expr(value, span)),
+                            kind: PropertyKind::Value,
+                            shorthand,
+                            span,
+                        });
+                    }
+                    // An object pattern's elements are always properties; a bare pattern
+                    // here would be a malformed AST, and dropping it is the safe reading.
+                    None | Some(PatternElement::Pattern(_)) => {}
+                }
+            }
+            if let Some(rest) = rest
+                && let RestElement::Pattern(pattern) = *rest
+            {
+                let span = pattern.span;
+                out.push(ObjectProperty::Spread(Box::new(pattern_to_expr(
+                    pattern, span,
+                ))));
+            }
+            Expr::new(ExprKind::Object(out), span)
+        }
         PatternKind::Array { elements, rest } => {
             let mut out = Vec::new();
             for element in elements {

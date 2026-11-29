@@ -32,6 +32,12 @@ pub struct Lexer<'a> {
     column: u32,
     strict: bool,
     legacy_octal: bool,
+    /// Whether the token just scanned spelled part of its name with a `\u` escape.
+    ///
+    /// It matters beyond bookkeeping: an escaped spelling is never *the* keyword, so
+    /// `{\u0067et x() {}}` is not a getter and `\u0069f (x)` is not an `if`. The parser
+    /// consults this through [`Token::escaped`] before matching a contextual keyword.
+    saw_escape: bool,
     /// A high surrogate seen in an escape, waiting for its low half.
     ///
     /// `"\ud83d\ude00"` spells one code point as two escapes, and the pairing has to
@@ -113,6 +119,7 @@ impl<'a> Lexer<'a> {
             column: 1,
             strict: false,
             legacy_octal: false,
+            saw_escape: false,
             pending_high_surrogate: None,
         }
     }
@@ -155,6 +162,7 @@ impl<'a> Lexer<'a> {
     /// Scan the next token.
     pub fn next_token(&mut self) -> Result<Token> {
         self.legacy_octal = false;
+        self.saw_escape = false;
         let newline_before = self.skip_trivia()?;
         let start = self.position();
         let Some(c) = self.peek_char() else {
@@ -162,6 +170,7 @@ impl<'a> Lexer<'a> {
                 kind: TokenKind::Eof,
                 span: Span::new(start, start),
                 newline_before,
+                escaped: false,
             });
         };
         let kind = self.scan_token(c)?;
@@ -169,6 +178,7 @@ impl<'a> Lexer<'a> {
             kind,
             span: Span::new(start, self.position()),
             newline_before,
+            escaped: self.saw_escape,
         })
     }
 
@@ -359,6 +369,7 @@ impl<'a> Lexer<'a> {
                 if self.peek_char_at(1) != Some('u') {
                     return Err(self.error("invalid escape sequence in identifier", start));
                 }
+                self.saw_escape = true;
                 self.bump();
                 self.bump();
                 let escaped =
@@ -385,7 +396,14 @@ impl<'a> Lexer<'a> {
         if name.is_empty() {
             return Err(self.error("unexpected character", start));
         }
-        if let Some(keyword) = Keyword::lookup(&name) {
+        // A reserved word is a *token*, not a name, so it has exactly one spelling: an
+        // escaped `\u0062reak` is not the `break` keyword. It is not a plain identifier
+        // either — it may not be used as a name — but it *is* a legal `IdentifierName`,
+        // which is what a property key and a member access take, so the token comes out as
+        // an identifier and `Token::escaped` lets the parser tell the two apart.
+        if !self.saw_escape
+            && let Some(keyword) = Keyword::lookup(&name)
+        {
             return Ok(TokenKind::Keyword(keyword));
         }
         Ok(TokenKind::Ident(name))
@@ -893,6 +911,7 @@ impl<'a> Lexer<'a> {
             kind: TokenKind::Template(chunk),
             span: Span::new(start, self.position()),
             newline_before: false,
+            escaped: false,
         })
     }
 
@@ -1041,6 +1060,7 @@ impl<'a> Lexer<'a> {
             kind: TokenKind::RegExp { pattern, flags },
             span: Span::new(start, self.position()),
             newline_before: false,
+            escaped: false,
         })
     }
 }

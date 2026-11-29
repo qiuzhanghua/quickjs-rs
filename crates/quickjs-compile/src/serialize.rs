@@ -514,6 +514,7 @@ fn var_kind_tag(kind: VarKind) -> u8 {
         VarKind::Using => 11,
         VarKind::UsingMethod => 12,
         VarKind::With => 13,
+        VarKind::LexicalCatch => 14,
     }
 }
 
@@ -533,6 +534,7 @@ fn var_kind_from_tag(tag: u8) -> Result<VarKind, DecodeError> {
         11 => VarKind::Using,
         12 => VarKind::UsingMethod,
         13 => VarKind::With,
+        14 => VarKind::LexicalCatch,
         other => return Err(DecodeError::BadTag("variable kind", other)),
     })
 }

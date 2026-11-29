@@ -277,6 +277,19 @@ struct JumpTarget {
     is_async_iterator: bool,
 }
 
+/// Whether binding this pattern starts by boxing a value it was handed, which is what
+/// makes `get_field2` usable for it instead of an explicit `dup`.
+///
+/// A default does not change the answer: `{a: {b} = {}}` still destructures the value, so
+/// the duplicate the object read needs is the one `get_field2` already made.
+fn nests_a_pattern(pattern: &Pattern) -> bool {
+    match &pattern.kind {
+        PatternKind::Array { .. } | PatternKind::Object { .. } => true,
+        PatternKind::Assign { target, .. } => nests_a_pattern(target),
+        _ => false,
+    }
+}
+
 /// `copy_data_properties` flags for an object-literal spread.
 ///
 /// The byte packs three fields: the low bits are the stack offset of the source,
@@ -2164,27 +2177,40 @@ impl Compiler {
                     // not mark it uninitialised. It still has to be declared before
                     // the handler body is hoisted, so it takes the slot the
                     // reference gives it (bindings are numbered in source order).
-                    if let Some(Pattern {
-                        kind: PatternKind::Ident(name),
-                        ..
-                    }) = &handler.param
-                    {
+                    if let Some(pattern) = &handler.param {
                         // The parameter gets its own scope, so entering the handler
                         // does not have to re-declare it. It is not lexical, so it
                         // is never marked uninitialised.
                         let key = Self::try_block_key(stmt, TryPart::Param);
                         let parent = self.cur().current_block;
                         self.push_block(key, parent);
-                        let def = VarDef {
-                            name: name.name.clone(),
-                            is_const: false,
-                            is_lexical: false,
-                            kind: crate::bytecode::VarKind::Catch,
-                            is_captured: false,
-                            scope_level: 0,
-                            scope_next: None,
-                        };
-                        self.declare_local(&name.name.clone(), def);
+                        // A destructuring parameter binds several names, one slot each,
+                        // in the order they are written. The reference declares those as
+                        // `let`s rather than as one `catch` binding — its dump prints
+                        // `0: let e` for `catch ({e})` but `0: catch e` for `catch (e)` —
+                        // so the kind follows the shape of the parameter.
+                        //
+                        // Neither form is in the dead zone: the stores run as the handler
+                        // is entered, so both use the unchecked `put_loc`.
+                        let destructures = !matches!(pattern.kind, PatternKind::Ident(_));
+                        let mut names = Vec::new();
+                        pattern.bound_names(&mut names);
+                        for name in names {
+                            let def = VarDef {
+                                name: name.name.clone(),
+                                is_const: false,
+                                is_lexical: destructures,
+                                kind: if destructures {
+                                    crate::bytecode::VarKind::LexicalCatch
+                                } else {
+                                    crate::bytecode::VarKind::Catch
+                                },
+                                is_captured: false,
+                                scope_level: 0,
+                                scope_next: None,
+                            };
+                            self.declare_local(&name.name.clone(), def);
+                        }
                         // The handler body nests inside the parameter's scope, so the
                         // body's bindings chain on to the parameter (the reference
                         // prints `let y [next:1]`, pointing at `e`).
@@ -3254,24 +3280,16 @@ impl Compiler {
             // The thrown value is on top of the stack: bind it, or discard it for
             // `catch { }`.
             match &handler.param {
-                Some(Pattern {
-                    kind: PatternKind::Ident(name),
-                    ..
-                }) => {
-                    // The store resolves the name, so it has to run inside the
-                    // parameter's own scope; otherwise a same-named `catch` further
-                    // out could win.
+                Some(pattern) => {
+                    // The stores resolve the names, so they have to run inside the
+                    // parameter's own scope; otherwise a same-named `catch` further out
+                    // could win. A `catch` binding is never in the dead zone, so the store
+                    // is the unchecked `put_loc` — the same one a plain `catch (e)` uses.
                     let param_key = Self::try_block_key(stmt, TryPart::Param);
                     let param_parent = self.cur().current_block;
                     self.push_block(param_key, param_parent);
-                    self.emit_var(VarAction::Put, &name.name);
+                    self.destructure(pattern, Some(VarDeclKind::Var))?;
                     self.state().current_block = param_parent;
-                }
-                Some(other) => {
-                    return Err(SyntaxError::new(
-                        "destructuring catch parameters are not supported by the compiler yet",
-                        other.span,
-                    ));
                 }
                 None => self.emit(Opcode::Drop, &[]),
             }
@@ -3607,21 +3625,28 @@ impl Compiler {
             PatternKind::Assign { target, default } => {
                 // A default only applies to `undefined`, not to `null`: `[a = 1] = [null]`
                 // keeps `null`.
-                let use_default = self.new_label();
-                let done = self.new_label();
+                //
+                // The shape is the reference's: test for `undefined`, and when the value is
+                // present fall **through** to a single store both paths share. The
+                // alternatives — branching to the store on each side — need a second store
+                // and a jump between them, which is what the dump used to show.
+                let has_value = self.new_label();
                 self.emit(Opcode::Dup, &[]);
                 self.emit(Opcode::IsUndefined, &[]);
-                self.emit_jump(Opcode::IfTrue, use_default, &[]);
-                self.destructure(target, decl)?;
-                self.emit_jump(Opcode::Goto, done, &[]);
-                self.place_label(use_default);
+                self.emit_jump(Opcode::IfFalse, has_value, &[]);
                 self.emit(Opcode::Drop, &[]);
                 self.expr(default)?;
                 // `var {f = function(){}} = {}` names the function `f`, like a plain
-                // `var f = function(){}` does.
-                self.destructure(target, decl)?;
-                self.place_label(done);
-                Ok(())
+                // `var f = function(){}` does. Both pattern forms do it:
+                // `BindingInitialization` names the value for a *binding* target, and since
+                // ES2018 `DestructuringAssignmentEvaluation` does the same, so
+                // `[f = () => {}] = []` also leaves `f.name === "f"`. A member target has
+                // no name to give, which is why only an identifier qualifies.
+                if let PatternKind::Ident(name) = &target.kind {
+                    self.set_name_if_anonymous(default, &name.name);
+                }
+                self.place_label(has_value);
+                self.destructure(target, decl)
             }
             PatternKind::Array { elements, rest } => self.destructure_array(elements, rest, decl),
             PatternKind::Object { properties, rest } => {
@@ -3751,15 +3776,27 @@ impl Compiler {
                         .unwrap_or(pattern.span),
                 ));
             };
-            // Every read needs the source twice: once to read from, once to keep for
-            // the next property. `get_field2` is not used here because the value has to
-            // come off a stack that also holds the source.
-            self.emit(Opcode::Dup, &[]);
+            // Every read needs the source twice: to read from, and to keep for the next
+            // property. `get_field2` is that duplicate-and-read in one instruction, but it
+            // leaves the copy *under* the value, so it is only usable when the value is
+            // consumed by a nested pattern that starts by boxing it. For a plain target the
+            // copy has to come first, or the store would leave the source on the wrong side.
+            let nested = nests_a_pattern(value);
+            if !nested {
+                self.emit(Opcode::Dup, &[]);
+            }
             match key {
                 PropName::Literal(literal) => {
                     let name = self.property_key_text(literal, *span)?;
                     taken.push(name.clone());
-                    self.emit(Opcode::GetField, &[Op::Atom(Atom::from_text(&name))]);
+                    self.emit(
+                        if nested {
+                            Opcode::GetField2
+                        } else {
+                            Opcode::GetField
+                        },
+                        &[Op::Atom(Atom::from_text(&name))],
+                    );
                 }
                 PropName::Computed(index) => {
                     // A computed key has no name to exclude ahead of time, so a rest
@@ -7602,7 +7639,7 @@ fn resolve_slot(
                 ClosureType::Local,
                 index as u32,
                 var.is_const,
-                var.is_lexical,
+                var.needs_check(),
             ))
         } else if let Some(index) = stack[owner].args.iter().position(|a| a.name == name) {
             Some(Found::Local(ClosureType::Arg, index as u32, false, false))
@@ -7612,7 +7649,7 @@ fn resolve_slot(
                 ClosureType::Local,
                 index as u32,
                 var.is_const,
-                var.is_lexical,
+                var.needs_check(),
             ))
         } else if let Some(index) = stack[owner]
             .vars
@@ -7632,7 +7669,7 @@ fn resolve_slot(
                 ClosureType::Local,
                 index as u32,
                 var.is_const,
-                var.is_lexical,
+                var.needs_check(),
             ))
         } else if stack[owner].self_name.as_deref() == Some(name) {
             // A named function expression's own name. The reference declares it here,
