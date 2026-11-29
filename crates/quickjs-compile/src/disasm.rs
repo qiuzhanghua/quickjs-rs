@@ -9,7 +9,9 @@
 //! Format reference: `js_dump_function_bytecode` and `dump_byte_code` in
 //! `quickjs.c`.
 
-use crate::bytecode::{Atom, ClosureType, Constant, Function, FunctionKind, Instruction, Operand};
+use crate::bytecode::{
+    ANONYMOUS_BINDING, Atom, ClosureType, Constant, Function, FunctionKind, Instruction, Operand,
+};
 use crate::opcode::{OpFormat, Opcode};
 use std::fmt::Write;
 
@@ -268,9 +270,17 @@ fn print_var_name(out: &mut String, function: &Function, slot: Slot) {
             .map(|c| c.name.as_str()),
     };
     if let Some(name) = name {
-        // The reference prints variable names as atoms, so `<ret>` comes out
-        // quoted and `a` does not. A variable can never be named with a bare
-        // index, so the string form is always the right one here.
+        // An unnamed binding is `JS_ATOM_NULL` in the reference, which prints as
+        // `<null>` — not as the string `"<null>"`. Every pattern parameter's argument
+        // slot is one, so the difference shows up in the header of nearly every function
+        // that destructures.
+        if name == ANONYMOUS_BINDING {
+            let _ = write!(out, "<null>");
+            return;
+        }
+        // Otherwise the reference prints variable names as atoms, so `<ret>` comes out
+        // quoted and `a` does not. A variable can never be named with a bare index, so
+        // the string form is always the right one here.
         let _ = write!(out, "{}", print_atom(&Atom::Str(name.to_string())));
     }
 }

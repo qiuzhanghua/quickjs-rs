@@ -23,7 +23,7 @@
 
 use crate::bytecode::LineCol;
 use crate::bytecode::{
-    Atom, ClosureType, ClosureVar, Constant, EvalSite, EvalVisible, ExportEntry,
+    ANONYMOUS_BINDING, Atom, ClosureType, ClosureVar, Constant, EvalSite, EvalVisible, ExportEntry,
     Function as CompiledFunction, FunctionKind, ImportEntry, ModuleMeta, ModuleRequest, VarDef,
     VarKind,
 };
@@ -277,11 +277,22 @@ struct JumpTarget {
     is_async_iterator: bool,
 }
 
-/// Whether binding this pattern starts by boxing a value it was handed, which is what
-/// makes `get_field2` usable for it instead of an explicit `dup`.
+/// Whether a named property read should be `get_field2` rather than `dup; get_field`.
 ///
-/// A default does not change the answer: `{a: {b} = {}}` still destructures the value, so
-/// the duplicate the object read needs is the one `get_field2` already made.
+/// Both leave `source value` on the stack, so this is purely which spelling the reference
+/// picked, and it picked it by whether it had to build a *reference* for the target:
+///
+/// * a target that is itself a pattern starts by boxing the value, so the copy is what it
+///   consumes — `get_field2` (and a default does not change that: `{a: {b} = {}}` still
+///   destructures);
+/// * a `let`/`const` binding needs no reference, so the reference takes the short form;
+/// * a `var`, and any assignment target, go through `dup; get_field`, because the
+///   reference builds a reference for them — which is what `with` needs.
+fn reads_with_get_field2(decl: Option<VarDeclKind>, value: &Pattern) -> bool {
+    nests_a_pattern(value) || matches!(decl, Some(VarDeclKind::Let) | Some(VarDeclKind::Const))
+}
+
+/// Whether binding this pattern starts by boxing the value it was handed.
 fn nests_a_pattern(pattern: &Pattern) -> bool {
     match &pattern.kind {
         PatternKind::Array { .. } | PatternKind::Object { .. } => true,
@@ -1351,7 +1362,12 @@ impl Compiler {
         let state = self.cur();
         let mut out: Vec<usize> = (0..state.vars.len())
             .filter(|index| {
-                state.var_block.get(*index).copied() == Some(block) && state.vars[*index].is_lexical
+                state.var_block.get(*index).copied() == Some(block)
+                    && state.vars[*index].is_lexical
+                    // A derived constructor's `this` is lexical but is not initialised by
+                    // entering the scope: `check_ctor` proves it, so its dead-zone marker
+                    // was emitted with the constructor's own prologue.
+                    && state.vars[*index].name != "this"
             })
             .collect();
         out.reverse();
@@ -2286,6 +2302,77 @@ impl Compiler {
         declare_param_var_at(self.state(), name)
     }
 
+    /// Declare one of the parameter list's own bindings: a `let` of the parameter scope.
+    ///
+    /// The `scope_next` chain is the reference's. Bindings are prepended to their scope,
+    /// so each points at the one declared before it and the oldest ends the chain with
+    /// `-2` (`ARG_SCOPE_END`); the dump prints exactly that, and the chain is what the
+    /// runtime walks when it instantiates them.
+    fn declare_param_binding(&mut self, name: &str) -> u32 {
+        let state = self.state();
+        let previous = state
+            .vars
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, var)| {
+                state.var_block.get(*index).copied() == Some(PARAM_SCOPE) && var.is_lexical
+            })
+            .map(|(index, _)| index as i32);
+        let index = state.vars.len() as u32;
+        state.var_block.push(PARAM_SCOPE);
+        let mut def = VarDef::lexical(name);
+        // A scope of its own, so the dump prints `[next:…]`. The parameter scope is not
+        // the function's, and its bindings are initialised one by one rather than all at
+        // once — which is exactly what the dead zone needs.
+        def.scope_level = 1;
+        def.scope_next = Some(previous.unwrap_or(-2));
+        state.vars.push(def);
+        index
+    }
+
+    /// The slot of a parameter-list binding, if the list has one by that name.
+    fn param_binding_slot(&self, name: &str) -> Option<u32> {
+        let state = self.cur();
+        state
+            .vars
+            .iter()
+            .enumerate()
+            .position(|(index, var)| {
+                var.name == name
+                    && var.is_lexical
+                    && state.var_block.get(index).copied() == Some(PARAM_SCOPE)
+            })
+            .map(|index| index as u32)
+    }
+
+    /// Every parameter-list binding, in declaration order.
+    fn param_binding_names(&self) -> Vec<String> {
+        let state = self.cur();
+        state
+            .vars
+            .iter()
+            .enumerate()
+            .filter(|(index, var)| {
+                var.is_lexical && state.var_block.get(*index).copied() == Some(PARAM_SCOPE)
+            })
+            .map(|(_, var)| var.name.clone())
+            .collect()
+    }
+
+    /// The body's own binding for `name`, as opposed to the parameter's copy of it.
+    fn body_var_slot(&self, name: &str) -> Option<u32> {
+        let state = self.cur();
+        state
+            .vars
+            .iter()
+            .enumerate()
+            .find(|(index, var)| {
+                var.name == name && state.var_block.get(*index).copied() == Some(FUNCTION_SCOPE)
+            })
+            .map(|(index, _)| index as u32)
+    }
+
     /// Give the *parameter* scope an `arguments` binding if the parameter list mentions
     /// one.
     ///
@@ -2376,9 +2463,18 @@ impl Compiler {
         if !mentioned && self.cur().has_parameter_expressions && !self.body_mentions_arguments() {
             return;
         }
-        // 0 is strict `arguments`, 1 is sloppy (mapped) `arguments`. The mapping
-        // itself is not implemented, so the two behave alike for now.
-        let magic = if self.stack[current].strict { 0 } else { 1 };
+        // 0 is strict `arguments`, 1 is sloppy (mapped) `arguments`. The mapping itself is
+        // not implemented, so the two behave alike for now.
+        //
+        // With parameter expressions the list and the body are separate environments, so
+        // an assignment to a parameter cannot be reflected into `arguments` at all — the
+        // arguments object is unmapped whatever the mode, which is why the reference emits
+        // `special_object 0` here even in sloppy code.
+        let magic = if self.stack[current].strict || self.stack[current].has_parameter_expressions {
+            0
+        } else {
+            1
+        };
         self.prepend_binding("arguments", magic);
     }
 
@@ -3778,10 +3874,9 @@ impl Compiler {
             };
             // Every read needs the source twice: to read from, and to keep for the next
             // property. `get_field2` is that duplicate-and-read in one instruction, but it
-            // leaves the copy *under* the value, so it is only usable when the value is
-            // consumed by a nested pattern that starts by boxing it. For a plain target the
-            // copy has to come first, or the store would leave the source on the wrong side.
-            let nested = nests_a_pattern(value);
+            // leaves the copy *under* the value, so it is only usable when whatever
+            // consumes the value tolerates that. See [`reads_with_get_field2`].
+            let nested = reads_with_get_field2(decl, value);
             if !nested {
                 self.emit(Opcode::Dup, &[]);
             }
@@ -6853,10 +6948,10 @@ impl Compiler {
         // parenthesis for a top-level `=`, so a destructured name without a default
         // stays a plain function-scope binding.
         state.in_params = false;
-        state.has_parameter_expressions = func
-            .params
-            .iter()
-            .any(|param| matches!(param.kind, PatternKind::Assign { .. }));
+        // The reference scans the parenthesis for *any* `=`, including one nested inside
+        // a pattern, so `function f({a = 1})` has parameter expressions even though the
+        // parameter itself carries no initialiser.
+        state.has_parameter_expressions = func.params.iter().any(pattern_has_default);
         // A function born inside a parameter list inherits the prohibition: it must not
         // see the body bindings of the function it was created in.
         state.created_in_params = self.cur().in_params || self.cur().created_in_params;
@@ -6884,10 +6979,10 @@ impl Compiler {
         // fills a missing argument in, and a rest parameter absorbs the rest.
         let mut defined_args = func.params.len() as u32;
         for (index, param) in func.params.iter().enumerate() {
-            match &param.kind {
-                PatternKind::Ident(name) => state.args.push(VarDef::var(name.name.clone())),
-                _ => {
-                    state.args.push(VarDef::var("<null>"));
+            match simple_parameter(param) {
+                Some(name) => state.args.push(VarDef::var(name.name.clone())),
+                None => {
+                    state.args.push(VarDef::var(ANONYMOUS_BINDING));
                     prologue.push((index, param.clone()));
                 }
             }
@@ -6950,9 +7045,33 @@ impl Compiler {
                 .statements()
                 .ok_or_else(|| SyntaxError::new("unsupported function body", func.span))?,
         };
-        // A pattern parameter binds its names as function-scope locals, so they have to
-        // exist — and be unpicked from the argument — before the body runs.
         let prologue = std::mem::take(&mut self.state().param_prologue);
+        let has_param_scope = self.cur().has_parameter_expressions;
+        // The parameter scope's own bindings, declared in source order.
+        //
+        // With parameter expressions the list gets a variable environment of its own, and
+        // every name it binds is a `let` there. That is what puts the *list* in the
+        // temporal dead zone: `function f(a = a){}` reads an uninitialised `a` and throws,
+        // and `function f(x = y, y){}` does the same, where a single shared environment
+        // would answer `undefined` to both.
+        if has_param_scope {
+            let mut declared: Vec<String> = Vec::new();
+            for param in &func.params {
+                let mut names = Vec::new();
+                param.bound_names(&mut names);
+                for name in names {
+                    if declared.contains(&name.name) {
+                        continue;
+                    }
+                    declared.push(name.name.clone());
+                    self.declare_param_binding(&name.name);
+                }
+            }
+        }
+        // A pattern parameter binds its names as function-scope locals, so they have to
+        // exist — and be unpicked from the argument — before the body runs. With a
+        // parameter scope these are the *second* environment: the pattern fills the
+        // parameter's copy, and the body's binding is filled from it afterwards.
         for (_, pattern) in &prologue {
             let mut names = Vec::new();
             pattern.bound_names(&mut names);
@@ -6960,22 +7079,7 @@ impl Compiler {
                 self.declare_var(&name.name.clone(), VarDef::var(name.name.clone()));
             }
         }
-        // With parameter expressions, every parameter also gets a binding in the
-        // parameter scope, which is what the defaults and any closure created among them
-        // resolve against. A simple parameter needs both: the argument slot for the body
-        // and the parameter binding for the list.
-        let has_param_scope = self.cur().has_parameter_expressions;
-        if has_param_scope {
-            for param in &func.params {
-                let mut names = Vec::new();
-                param.bound_names(&mut names);
-                for name in names {
-                    self.declare_param_var(&name.name.clone());
-                }
-            }
-        }
         self.hoist(body, body_key)?;
-        self.emit_scope_enter(body_key);
         // A constructor's prologue is not a parameter unpacking but the `this` binding:
         // a base constructor takes the receiver, a derived one starts in the dead zone
         // because only `super()` may produce it.
@@ -6997,44 +7101,111 @@ impl Compiler {
                 self.emit(Opcode::CheckCtor, &[]);
             }
         }
+        // Entering the parameter list: everything it binds starts in the dead zone.
+        // The order is the reference's — it walks the scope chain, which is prepended, so
+        // the bindings come out newest first.
+        for name in self.param_binding_names().into_iter().rev() {
+            if let Some(slot) = self.param_binding_slot(&name) {
+                self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(slot))]);
+            }
+        }
         // The whole parameter list is one scope, and nothing in the body exists yet, so
         // every name it mentions resolves against the parameter bindings and outward.
         self.state().in_params = has_param_scope;
         for (index, param) in func.params.iter().enumerate() {
-            if let Some((_, pattern)) = prologue.iter().find(|(at, _)| *at == index) {
+            if let Some(pattern) = prologue_pattern(&prologue, index) {
+                // A destructuring parameter *initialises* its bindings: with a parameter
+                // scope they are the list's own `let`s, which is why the stores skip the
+                // dead-zone check, and why the reference reads their properties with
+                // `get_field2` — a `let` needs no reference.
+                let kind = if has_param_scope {
+                    VarDeclKind::Let
+                } else {
+                    VarDeclKind::Var
+                };
                 match &pattern.kind {
                     // `...rest` collects what is left rather than reading one slot.
                     PatternKind::Rest(inner) => {
                         self.emit(Opcode::Rest, &[Op::Int(index as i32)]);
-                        self.destructure(inner, Some(VarDeclKind::Var))?;
+                        self.destructure(inner, Some(kind))?;
                     }
                     _ => {
                         self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))]);
-                        self.destructure(pattern, Some(VarDeclKind::Var))?;
+                        self.destructure(pattern, Some(kind))?;
                     }
                 }
-            }
-            if !has_param_scope {
                 continue;
             }
-            // Mirror the value into the parameter scope. For a plain parameter that is
-            // a copy of its argument slot; for a pattern, one copy per name it bound.
-            let mut names = Vec::new();
-            param.bound_names(&mut names);
-            for name in names {
-                let Some(var) = self.cur().vars.iter().enumerate().position(|(index, var)| {
-                    var.name == name.name
-                        && self.cur().var_block.get(index).copied() == Some(FUNCTION_SCOPE)
-                }) else {
-                    continue;
-                };
-                let target = self.declare_param_var(&name.name);
-                self.emit(Opcode::GetLoc, &[Op::Slot(Slot::Loc(var as u32))]);
-                self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(target))]);
+            // A plain name binds straight from its argument slot. With a parameter scope
+            // the slot is also copied into the parameter binding, which is what a later
+            // default (or a closure made among the defaults) reads.
+            let Some(name) = simple_parameter(param) else {
+                continue;
+            };
+            let target = self.param_binding_slot(&name.name);
+            if matches!(param.kind, PatternKind::Rest(_)) {
+                self.emit(Opcode::Rest, &[Op::Int(index as i32)]);
+                if let Some(slot) = target {
+                    self.emit(Opcode::SetLoc, &[Op::Slot(Slot::Loc(slot))]);
+                }
+                // `put_arg` rather than `set_arg`: the array is the last thing on the
+                // stack and nothing keeps it. Named by hand because a name in the
+                // parameter list resolves to the parameter binding, and this store has to
+                // reach the *argument* — that is what the body reads.
+                self.emit(Opcode::PutArg, &[Op::Slot(Slot::Arg(index as u32))]);
+                continue;
+            }
+            if let PatternKind::Assign { default, .. } = &param.kind {
+                self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))]);
+                let has_value = self.new_label();
+                self.emit(Opcode::Dup, &[]);
+                self.emit(Opcode::IsUndefined, &[]);
+                self.emit_jump(Opcode::IfFalse, has_value, &[]);
+                self.emit(Opcode::Drop, &[]);
+                self.expr(default)?;
+                self.set_name_if_anonymous(default, &name.name);
+                // The argument slot keeps the substituted value, because the *body* reads
+                // the slot rather than the parameter binding — so this store is named
+                // explicitly, like the rest parameter's.
+                self.emit(Opcode::SetArg, &[Op::Slot(Slot::Arg(index as u32))]);
+                self.place_label(has_value);
+                if let Some(slot) = target {
+                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(slot))]);
+                }
+                continue;
+            }
+            if let Some(slot) = target {
+                self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))]);
+                self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(slot))]);
+            }
+        }
+        // Copy the parameter scope into the body. A plain parameter needs nothing: the
+        // body reads its argument slot, and the list kept the two in step. A name a
+        // pattern bound has no argument slot of its own, so the body gets a `var` filled
+        // from the parameter's copy — and *that* is why an assignment inside a default
+        // does not reach the body.
+        if has_param_scope {
+            for (_, pattern) in &prologue {
+                let mut names = Vec::new();
+                pattern.bound_names(&mut names);
+                for name in names {
+                    let Some(slot) = self.param_binding_slot(&name.name) else {
+                        continue;
+                    };
+                    let Some(body) = self.body_var_slot(&name.name) else {
+                        continue;
+                    };
+                    self.emit(Opcode::GetLocCheck, &[Op::Slot(Slot::Loc(slot))]);
+                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(body))]);
+                }
             }
         }
         // The parameter list is over; from here on a direct `eval` belongs to the body.
         self.state().in_params = false;
+        // Entering the body's own scope comes *after* the parameter list: the body's
+        // `let`s are not in existence while the defaults run, and the reference emits
+        // their `set_loc_uninitialized` only once the parameters are bound.
+        self.emit_scope_enter(body_key);
         // A generator starts suspended: `initial_yield` parks the body so that creating one
         // runs no body code until the first `next()`.
         //
@@ -7213,6 +7384,12 @@ fn rebuild_scope_chain(state: &mut FnState) {
         })
         .collect();
     for (index, key) in keys.into_iter().enumerate() {
+        // The parameter scope is not a block: it is a level of its own with no parent,
+        // assigned below. Letting it land in level 0 would chain the body's bindings onto
+        // it, which the reference does not do — the two environments are siblings.
+        if key == PARAM_SCOPE {
+            continue;
+        }
         let level = level_of(key);
         state.vars[index].scope_level = level as u32;
         // A `catch` parameter is part of the runtime scope chain even though it is
@@ -7243,6 +7420,23 @@ fn rebuild_scope_chain(state: &mut FnState) {
         }
     }
     state.block_heads = head;
+
+    // The parameter list is a scope of its own, and it has no parent: the reference pops
+    // it before the body exists, so its chain ends in `ARG_SCOPE_END` (`-2`) rather than
+    // the `-1` a block uses. A level past every real block keeps it out of the walk above
+    // — nothing but the dump reads it — and the links run newest-to-oldest through the
+    // bindings themselves, which is the order `set_loc_uninitialized` walks.
+    let param_level = levels.len() as u32;
+    let mut previous: Option<usize> = None;
+    for index in 0..state.vars.len() {
+        if state.var_block.get(index).copied() != Some(PARAM_SCOPE) || !state.vars[index].is_lexical
+        {
+            continue;
+        }
+        state.vars[index].scope_level = param_level;
+        state.vars[index].scope_next = Some(previous.map_or(-2, |previous| previous as i32));
+        previous = Some(index);
+    }
 }
 
 /// This is where names become slots and where the temporal dead zone shows up in
@@ -7298,12 +7492,12 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                 block,
                 in_params,
             } => {
-                // Only a *read* prefers the parameter scope. A store in the parameter
-                // list is binding its parameter or assigning inside a default; either
-                // way it has to reach the slot the body reads, and the mirror into the
-                // parameter scope is emitted separately (see `compile_function_body`).
-                let reads = matches!(action, VarAction::Get | VarAction::GetUndef);
-                let slot = resolve_slot(stack, current, name, *block, *in_params && reads);
+                // Both reads and writes in the parameter list address the parameter
+                // scope. That is what puts the list in the temporal dead zone — a read of
+                // a later parameter is `get_loc_check` on an uninitialised slot — and it
+                // is also what keeps an assignment made inside a default away from the
+                // body, which sees a separate environment.
+                let slot = resolve_slot(stack, current, name, *block, *in_params);
                 // A store to the name of a named function expression is special: the
                 // reference drops it in sloppy mode and throws in strict mode, because
                 // the binding is immutable but only *checked* when the body is strict.
@@ -7502,6 +7696,70 @@ fn declare_param_var_at(state: &mut FnState, name: &str) -> u32 {
     state.vars.len() as u32 - 1
 }
 
+/// The name a parameter binds straight from its argument slot, if it has one.
+///
+/// A plain name does — with or without a default, and with or without `...`. Everything
+/// else is a pattern, which takes an anonymous slot for the parameter list to unpick; the
+/// reference names the argument in the first case and leaves it `<null>` in the second,
+/// so both the dump and the closures that capture the argument depend on this.
+fn simple_parameter(param: &Pattern) -> Option<&Ident> {
+    match &param.kind {
+        PatternKind::Ident(name) => Some(name),
+        PatternKind::Assign { target, .. } => match &target.kind {
+            PatternKind::Ident(name) => Some(name),
+            _ => None,
+        },
+        PatternKind::Rest(inner) => match &inner.kind {
+            PatternKind::Ident(name) => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The pattern a parameter list has to unpick, if `index` is one of them.
+fn prologue_pattern(prologue: &[(usize, Pattern)], index: usize) -> Option<&Pattern> {
+    prologue
+        .iter()
+        .find(|(at, _)| *at == index)
+        .map(|(_, pattern)| pattern)
+}
+
+/// Whether a parameter pattern contains a default anywhere, at any depth.
+///
+/// The reference decides "this function has parameter expressions" by scanning the
+/// parenthesis for a top-level `=`, which a default buried in a pattern still counts as —
+/// `function f({a = 1})` has a parameter scope just like `function f(a = 1)`.
+fn pattern_has_default(pattern: &Pattern) -> bool {
+    match &pattern.kind {
+        PatternKind::Assign { .. } => true,
+        PatternKind::Rest(inner) => pattern_has_default(inner),
+        PatternKind::Array { elements, rest } => {
+            elements.iter().flatten().any(element_has_default)
+                || rest.as_deref().is_some_and(rest_has_default)
+        }
+        PatternKind::Object { properties, rest } => {
+            properties.iter().flatten().any(element_has_default)
+                || rest.as_deref().is_some_and(rest_has_default)
+        }
+        _ => false,
+    }
+}
+
+fn element_has_default(element: &PatternElement) -> bool {
+    match element {
+        PatternElement::Pattern(pattern) => pattern_has_default(pattern),
+        PatternElement::Property { value, .. } => pattern_has_default(value),
+    }
+}
+
+fn rest_has_default(rest: &RestElement) -> bool {
+    match rest {
+        RestElement::Pattern(pattern) => pattern_has_default(pattern),
+        RestElement::Member(_) => false,
+    }
+}
+
 /// Whether a function-scope binding is visible to the parameter list.
 ///
 /// The parameter list runs before the body, so the body's `var`s and function
@@ -7541,15 +7799,16 @@ fn resolve_slot(
     {
         return Slot::Loc(index as u32);
     }
-    if let Some(index) = stack[current].args.iter().position(|a| a.name == name) {
-        return Slot::Arg(index as u32);
-    }
     // A name can be bound more than once: two `catch` parameters in nested
     // handlers are two slots. The binding that wins is the one whose scope encloses
     // the access, and among those the innermost — so the blocks are walked outward
     // and the first binding found on the way is the one that counts. A binding in
     // no block (`var`) is reachable from anywhere, which is why the function scope
     // is the end of the walk.
+    //
+    // The block walk comes *before* the argument slots, because a block may shadow a
+    // parameter: `function f(a){ { let a = 2 } }` writes the inner `a`, and the argument
+    // slot is only the answer once nothing nearer claims the name.
     let chain = block_chain(&stack[current], block);
     for scope in &chain {
         let found = stack[current]
@@ -7563,6 +7822,11 @@ fn resolve_slot(
         if let Some(index) = found {
             return Slot::Loc(index as u32);
         }
+    }
+    // A parameter, which is neither block-scoped nor a plain function-scope `var`: it has
+    // its own slot, and `var` of the same name in the body is the same binding.
+    if let Some(index) = stack[current].args.iter().position(|a| a.name == name) {
+        return Slot::Arg(index as u32);
     }
     // Function-scope bindings — `var` and function declarations — are recorded with
     // the sentinel block `0`, which no real scope uses, so the walk above cannot see

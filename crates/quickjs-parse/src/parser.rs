@@ -1333,7 +1333,14 @@ impl<'a> Parser<'a> {
             self.semicolon()?;
             return Ok(Stmt::new(StmtKind::VarDecl(decl), self.span_from(start)));
         }
-        if self.module && self.at_keyword(Keyword::Import) {
+        // `import`/`export` declarations belong to the module's own statement list and
+        // nowhere else: not inside a function, not inside a block. The scope depth is what
+        // tells the two apart — the program's scope is the only one at depth 1 — and asking
+        // it here is what turns `class C { m() { export default 1 } }` into the parse error
+        // the reference reports instead of letting the compiler run into an `export` with
+        // no module tables behind it.
+        let at_module_top_level = self.module && self.scopes.len() == 1;
+        if at_module_top_level && self.at_keyword(Keyword::Import) {
             let peek = self.peek()?;
             // `import(` and `import.meta` are expressions, not declarations.
             if !matches!(
@@ -1343,7 +1350,7 @@ impl<'a> Parser<'a> {
                 return self.parse_import_decl();
             }
         }
-        if self.module && self.at_keyword(Keyword::Export) {
+        if at_module_top_level && self.at_keyword(Keyword::Export) {
             return self.parse_export_decl();
         }
         self.parse_statement()
@@ -4271,7 +4278,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::new(ExprKind::String(value), self.span_from(start)))
             }
-            TokenKind::Ident(name) if name == "async" => {
+            // A *contextual* keyword, so only its own spelling counts: `\u0061sync
+            // function(){}` is an identifier followed by a declaration, which is a syntax
+            // error rather than an async function expression.
+            TokenKind::Ident(name) if name == "async" && !self.current.escaped => {
                 let peek = self.peek()?;
                 if matches!(peek.kind, TokenKind::Keyword(Keyword::Function))
                     && !peek.newline_before

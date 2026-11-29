@@ -7492,10 +7492,11 @@ impl<'a> Interp<'a> {
                 let value = self.pop();
                 let object = self.pop();
                 let key = self.atom_text(a as usize);
-                // `{m: function(){}}` names the function `m`, the same way assigning
-                // it to a property does. Without this the frame is anonymous and a
-                // stack trace reads `at  (file:1:2)`.
-                self.set_function_name(&value, &key);
+                // No naming here. `{m: function(){}}` is named by the *compiler*, which
+                // emits `set_name` — and only where `NamedEvaluation` applies, so
+                // `{m: (0, function(){})}` stays anonymous. Naming every function that
+                // reaches a property definition got that case wrong, and the compiler is
+                // the only place that can tell the two apart.
                 if let Some(target) = object.as_object() {
                     // Only an *array* stores into the element vector. A numeric key
                     // on an ordinary object is an ordinary property, which is what

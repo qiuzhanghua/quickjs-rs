@@ -406,7 +406,7 @@ callee**。箭头函数没有自己的 `this`/`new.target`/`super`，它读的�
 照参考的做法给外层函数加 `this.active_func` / `new.target` 两个本地变量，箭头通过闭包读它们。
 顺带把这两个本地变量的名字改成参考 dump 里的拼写（`1: var new.target`）。
 
-### 本轮数字
+### 数字（异步生成器那一轮）
 
 - test262 `language`：18778 → **20267（+1489，-0）**
 - test262 `built-ins`：14926 → **14947（+21，-0）**
@@ -455,24 +455,61 @@ is_undefined / if_true / … / label_assign: to_object … / label_parse: <initi
 `try/catch` 的外层形状（我们的 `catch` 偏移与 `<ret>` 存储位置都不同）。改它要重写 `var` 声明
 与模式的交织方式，收益是纯字节码匹配，风险是真实的——留给需要它的那一轮。
 
-### 剩下的最大一块：参数作用域
+### 4sexies. 参数作用域（完成）
 
-`async-generator` 目录剩下的 38 条几乎全是 `dstr/` 与 `dflt-params-*`。根因不在生成器：有参数
-默认值/解构的函数，参考保留 `args: a` 并在参数作用域里另建一个 `let a`（`set_loc_uninitialized`
-+ `put_loc`），我们把参数整个搬成了两个普通本地，`args` 也就空了。这是一个独立的编译单元
-（参数作用域），影响所有函数而不只是生成器，记在 §6。
+有默认值的函数有两个变量环境：参数列表自己一个，函数体另一个。参考把它们做成两个作用域级别
+（`fd->scope_level = -1` 后 `push_scope` 得到级别 0，参数结束后再 `push_scope` 得到函数体的
+级别 1），并在参数列表末尾把前者拷进后者。
 
-### 排在 M10a 之后的三个大头（按收益排序）
+补上的东西：
 
-1. **参数作用域**：有默认值或解构的函数，参考保留 `args: a` 并在参数作用域里另建一个 `let a`
-   （`set_loc_uninitialized` + `put_loc`），我们把参数整个搬成两个普通本地。后果里最贵的一条是
-   **参数作用域没有 TDZ**：`function f(a = a){}`、`function f(x = y, y){}` 都不抛 `ReferenceError`，
-   而规范要求抛。`eval-code/direct` 的 137 条「应有 SyntaxError」、`dflt-params-ref-*`、
-   `generators` 的 44 条、`async-generator` 的 38 条都与它同源。影响所有函数。
-2. **`class` 字节码的四条分歧**（§4ter 末表）：冗余 `goto`、方法体的 `this` 本地、
+| 项 | 内容 |
+|---|---|
+| `args:` 的命名 | 普通名字（含带默认值、带 `...`）的槽按名字建；只有模式是 `<null>` |
+| 参数作用域 | 每个绑定一个 `let`，带 `[next:-2]` 链尾（`ARG_SCOPE_END`），进列表时逐个 `set_loc_uninitialized`（新的在前） |
+| 默认值 | `get_arg; dup; is_undefined; if_false; drop; <expr>; set_arg; (label:) put_loc` —— 写回**参数槽**，因为函数体读槽 |
+| 拷贝 | 只对模式绑定的名字：`get_loc_check <参数>; put_loc <函数体 var>`。普通名字不拷，函数体直接读槽 |
+| `arguments` | 有参数表达式时恒为 unmapped（`special_object 0`） |
+| 函数体作用域 | `emit_scope_enter` 移到参数之后——默认值跑的时候函数体的 `let` 还不存在 |
+
+**这一条才是 TDZ**：`function f(a = a){}`、`function f(x = y, y){}` 现在抛 `ReferenceError`。
+之前两个环境都退化成「两个普通本地」，读到的永远是 `undefined`。
+
+顺带修掉三个与「名字」有关的错（都是 `NamedEvaluation` 的边界）：括号要被看穿
+（`[f = (function(){})]`），自带 `static name` 的匿名类不能改名，以及 `define_field` 在**运行时**
+给每个函数值命名的老做法——命名是编译期决定，只有 `NamedEvaluation` 的形态才该有。
+
+以及两个作用域错：块的 `let` 没盖住参数（`function f(a){ { let a = 2 } }` 写进了参数槽，因为
+`resolve_slot` 在走块链之前就返回了 `Slot::Arg`），`export`/`import` 声明在非模块顶层被接受
+（一路编译到 `module_meta()` panic，34 条）。
+
+### 数字（参数作用域那一轮）
+
+- test262 `language`：21046 → **21612（+566，-0）**
+- `crates/quickjs-cli/tests/parameters.rs`：5 组整进程对拍（参数作用域的 TDZ、`.length`、
+  块遮蔽、unmapped `arguments`、默认值命名）
+- `disasm_diff` 新增 `parameter_scopes_match_the_reference`（19 条，逐指令一致，未忽略）
+
+### 排在后面的三个大头（按收益排序）
+
+1. **早期错误长尾**（约 560 条）：`eval-code/direct` 137 条「应抛 SyntaxError 却没抛」（`eval` 的
+   直接调用里 `let` 与参数重名、`var arguments` 之类）、`with` 64 条、`block-scope/syntax` 与
+   各目录 `syntax/` 下的负例。它们没有共同根因，是一条条语法规则的缺失，适合单独开一轮。
+2. **解构时的迭代器关闭**：`dstr/*` 里剩下的几十条都是「元素赋值抛出时必须关闭迭代器」——
+   我们的 `iterator_close` 只在正常路径上，缺的是参考那套 `catch` 包裹。
+3. **`class` 字节码的四条分歧**（§4ter 末表）：冗余 `goto`、方法体的 `this` 本地、
    static 成员的函数位置、计算属性方法的发射顺序。都是"字节码不同、行为相同"。
-3. **直接 `eval` 里能看到私有名**（19 条）：`eval` 在字段初始化器里求值时，
-   `private_scopes` 是编译器状态，而 `eval` 走的是新编译单元。
+
+### 已知但没做
+
+- **对象/数组解构的外层形状**：参考把初始化器排到模式代码**之后**（`undefined / dup /
+  is_undefined / if_true <parse> … <assign>`），形成回环；我们把初始化器内联在默认值分支里。
+  行为一致，字节码不一致。改它要重写 `var` 声明与模式的交织方式（见 §4quinquies）。
+- **mapped `arguments`**：sloppy 模式下 `function f(a){ a = 2; return arguments[0] }` 应得 2，
+  我们得 7。映射本身没实现，与参数作用域无关（有参数表达式时 `arguments` 恒为 unmapped，
+  这部分现在是对的）。
+- **直接 `eval` 里能看到私有名**（19 条）：`eval` 在字段初始化器里求值时，`private_scopes` 是
+  编译器状态，而 `eval` 走的是新编译单元。
 
 ---
 

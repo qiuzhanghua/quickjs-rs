@@ -387,6 +387,24 @@ pub struct Class {
     pub body_end: Position,
 }
 
+impl Class {
+    /// Whether the class body itself defines `name`, which an anonymous class then keeps.
+    ///
+    /// `class { static name(){} }` has an own `name` property, so assigning one from the
+    /// binding would either fail or be shadowed — `NamedEvaluation` checks for it and
+    /// leaves the class alone.
+    pub fn has_own_name(&self) -> bool {
+        self.elements.iter().any(|element| match element {
+            ClassElement::Method { key, is_static, .. }
+            | ClassElement::Field { key, is_static, .. } => {
+                *is_static
+                    && matches!(key.static_name(), Some(PropKeyRef::Str(name)) if name == "name")
+            }
+            ClassElement::StaticBlock { .. } => false,
+        })
+    }
+}
+
 /// The binding a computed field key is stored in.
 ///
 /// `js_atom_concat_num(ctx, JS_ATOM_computed_field + is_static, n)` produces
@@ -696,14 +714,21 @@ impl Expr {
 
     /// Whether this expression is an anonymous function definition, which takes
     /// its name from the binding it is assigned to (`var f = function(){}`).
+    ///
+    /// Parentheses are looked through: `[f = (function(){})] = []` still names the
+    /// function `f`. A sequence expression does **not** — `(0, function(){})` is an
+    /// anonymous function used as a value, and `NamedEvaluation` only reaches a form
+    /// that *is* a function definition.
     pub fn is_anonymous_function_definition(&self) -> bool {
-        match &self.kind {
+        match &self.unparen().kind {
             ExprKind::Function(f) => f.name.is_none() && !f.is_arrow,
             // An arrow is anonymous by construction — it has no name of its own to
             // write — and still takes one from the binding: `var f = () => {}` leaves
             // `f.name === "f"`, which is what a stack frame prints.
             ExprKind::Arrow(_) => true,
-            ExprKind::Class(c) => c.name.is_none(),
+            // A class that already has an own `name` — `class { static name(){} }` — keeps
+            // it: `NamedEvaluation` only sets the name when the class has none.
+            ExprKind::Class(c) => c.name.is_none() && !c.has_own_name(),
             _ => false,
         }
     }

@@ -178,6 +178,14 @@ impl VarKind {
     }
 }
 
+/// The name of a binding the source never named.
+///
+/// A pattern parameter occupies one argument slot but binds several names, so the slot
+/// itself has no name; the reference gives it `JS_ATOM_NULL`, which its dump prints as
+/// `<null>`. Keeping the same spelling here keeps the dump byte-identical and makes the
+/// anonymous slots easy to spot.
+pub const ANONYMOUS_BINDING: &str = "<null>";
+
 /// A declared variable: an argument or a local.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VarDef {

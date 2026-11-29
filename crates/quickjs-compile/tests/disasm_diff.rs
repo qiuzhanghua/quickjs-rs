@@ -266,6 +266,39 @@ fn variables_match_the_reference() {
     assert_cases("variables_match_the_reference", &cases);
 }
 
+/// Parameter lists, instruction for instruction.
+///
+/// A default anywhere in the parenthesis gives the function a second variable environment,
+/// and the reference's shape for it is visible: one `set_loc_uninitialized` per parameter
+/// (newest first), the parameter's own binding code, then a copy for the names a *pattern*
+/// bound — never for a plain name, whose body reads the argument slot.
+#[test]
+fn parameter_scopes_match_the_reference() {
+    require_oracle!();
+    let cases = [
+        "function f(a = 1){ return a }",
+        "function f(a, b = 2){ return a + b }",
+        "function f(a = 1, b){ return a + b }",
+        "function f(a = 1, ...r){ return r }",
+        "function f(a = a){ return a }",
+        "function f(x = y, y){ return x }",
+        "function f(a = 1){ return () => a }",
+        "function f(a = 1){ let q; return q }",
+        "function f(a = 1){ return arguments }",
+        "function f(a = 1, b = 2){ b = 3 }",
+        "function f(a = 1){ { let a = 2; } }",
+        "function f(...a){ return a }",
+        "function f(a, ...b){ return b }",
+        "function f({a}, b = 1){ return a + b }",
+        "function f(a = 1, {b}){ return a + b }",
+        "function f({a}, {b}) { return a + b }",
+        "(a = 1) => a",
+        "(a, b = 2) => a + b",
+        "function f(a = 1){ function g(){} return g }",
+    ];
+    assert_cases("parameter_scopes_match_the_reference", &cases);
+}
+
 /// Constructs the compiler rejects with a clear error rather than compiling them
 /// wrongly. Each one is a known gap, listed here so the list cannot silently
 /// grow without a test noticing.

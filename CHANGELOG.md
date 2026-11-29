@@ -156,18 +156,55 @@ rejection 正是它抛出的值。
 test262：`language` 20267 → **21046（+779 / -0）**，`built-ins` 14947 不变。
 新增 `crates/quickjs-cli/tests/binding_patterns.rs`（3 组整进程对拍）。
 
+### 参数作用域
+
+有默认值（含模式内嵌套的默认值）的函数，参考给它**两个**变量环境：参数列表自己一个，函数体
+另一个。这一轮补上了这两个环境的分离，以及它带来的全部后果。
+
+| 之前 | 现在 |
+|---|---|
+| `function f(a = a){}` 返回 `undefined` | 抛 `ReferenceError`——参数作用域**在 TDZ 里** |
+| `function f(x = y, y){}` 返回 `undefined` | 抛 `ReferenceError`——后面的参数还不存在 |
+| `args: <null>`（有默认值的普通参数也是） | `args: a`——参考按 `add_arg(name)` 命名 |
+| 参数映射成两个 `var` 本地 | 一个 `let`（参数作用域）+ `set_loc_uninitialized`，字节码逐指令一致 |
+
+关键设计：**函数体读的是参数槽，不是参数作用域的那个 `let`**。列表用 `set_arg` 把替换值写回槽，
+所以 `function f(a = 1){ a = 9; return a }` 得到 9；而在默认值里写 `a = 5` 只动参数作用域的
+副本，函数体看不见——`function f(a = 1, b = (a = 5)){ return a }` 因此是 1，与参考一致。
+模式绑定的名字没有槽，于是列表结束后有一趟「参数作用域 → 函数体 `var`」的拷贝，读用
+`get_loc_check`。
+
+`arguments` 在有参数表达式时永远是 **unmapped**（`special_object 0`），因为没有任何一个参数能被
+反射进去；`emit_scope_enter` 也移到参数之后——函数体的 `let` 在默认值跑的时候还不存在。
+
+### 顺带修掉三个名字相关的错
+
+| bug | 症状 |
+|---|---|
+| `is_anonymous_function_definition` 不看括号 | `[f = (function(){})] = []` 的 `f.name` 是 `""`，应为 `"f"` |
+| 匿名类若自带 `static name` | `xCls2 = class { static name(){} }` 被改名，规范要求「已有 own `name` 就不命名」 |
+| `define_field` 在**运行时**给每个函数值命名 | `{xId: (0, function(){})}` 得到 `xId`。命名是编译期决定（`set_name`），只有 `NamedEvaluation` 的形态才该有 |
+
+### 顺带修掉三个作用域/早期错误
+
+- **块的 `let` 没有盖住参数**：`function f(a){ { let a = 2 } }` 写进了参数槽——`resolve_slot` 在
+  走块链之前就返回了 `Slot::Arg`。参数槽现在是块链之后的答案。
+- **`export`/`import` 声明只允许模块顶层**：`class C { m() { export default 1 } }` 之前一路编译到
+  `module_meta()` 里 panic（34 条）。解析器现在按作用域深度拒绝。
+- 转义拼写的 `\u0061sync` 在表达式位置仍被当成 `async` 关键字（`{ async function(){} }` 的反面），
+  现在只有未转义的拼写才算。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
 - `scripts/check.sh` 全绿：lang-diff 80/85、realworld 2/2、verify-claims 21/21、NFR-6/NFR-7
 - test262 `built-ins` 14907 → **14947**/17822（**+40 / -0**）
-- test262 `language` 15144/23743 → **21046/23743**（**+5902 / -1** 累计）
+- test262 `language` 15144/23743 → **21612/23743**（**+6468 / -1** 累计）
 
-分四段计：M10b（尺子）15144→15548，私有元素 15548→18778（+2230），异步生成器与 `yield*`
-18778→20267（+1489），模式绑定 20267→21046（+779）。剩下的最大一块仍然与**参数作用域**有关：
-有默认值或解构的函数，参考保留 `args: a` 并在参数作用域里另建一个 `let a`（并对它做 TDZ），
-我们把参数整个搬成了两个普通本地，于是 `function f(a = a){}` 不抛 `ReferenceError`。它与
-`eval` 里那 137 条「应有 SyntaxError」一起记在 `docs/m10-plan.md` §6。
+分五段计：M10b（尺子）15144→15548，私有元素 15548→18778（+2230），异步生成器与 `yield*`
+18778→20267（+1489），模式绑定 20267→21046（+779），参数作用域与命名 21046→21612（+566）。
+剩下的最大一团是**早期错误长尾**（约 560 条「应抛 SyntaxError 却没抛」），散在 `eval` 的
+直接调用、`with`、模块语法与解构目标检查里，记在 `docs/m10-plan.md` §6。
 
 ## v0.7.0 — 2026-11-28
 
