@@ -25,3 +25,6 @@ quickjs-host = { path = "../quickjs-host" }
 
 [dev-dependencies]
 quickjs-conformance = { path = "../quickjs-conformance" }
+# The AOT tool is a dev-dependency because the end-to-end test builds a product *through*
+# it: the library is what the binary is argument parsing around.
+quickjs-aot = { path = "../quickjs-aot" }

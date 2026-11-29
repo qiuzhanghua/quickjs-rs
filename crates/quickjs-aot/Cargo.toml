@@ -1,0 +1,24 @@
+[package]
+name = "quickjs-aot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Ahead-of-time compiler for the pure-Rust QuickJS port (qjsc equivalent)"
+# 与上游 `qjsc` 同名，装上会和 C 版抢同一个命令名，因此不发布。
+publish = false
+
+[lib]
+name = "quickjs_aot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qjsc"
+path = "src/main.rs"
+
+[dependencies]
+quickjs-parse.workspace = true
+quickjs-compile.workspace = true

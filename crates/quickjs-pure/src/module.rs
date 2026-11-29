@@ -24,6 +24,7 @@ use js_gc::{Gc, Trace, Tracer};
 use crate::interp::{Interp, JsResult, Signal, WellKnown};
 use crate::object::{Callable, ClosureEnv, CompiledCode, JsObject, Property};
 use crate::value::{Cell, Value};
+use js_compile::bytecode::Function as CompiledFunction;
 
 /// Where a module is in its lifetime.
 ///
@@ -186,6 +187,36 @@ impl<'a> Interp<'a> {
         self.module_namespace(&module)
     }
 
+    /// Run a module whose bytecode the caller already has.
+    ///
+    /// This is `qjs`'s `-m` for an AOT binary: nothing is parsed or compiled, but the
+    /// module's *requests* still go through the host loader, so a precompiled entry
+    /// module can import ordinary source files. The blob's own file name is what those
+    /// requests are resolved against, which is why it has to travel in the blob rather
+    /// than be supplied at the call site.
+    pub fn run_precompiled_module(&mut self, code: CompiledFunction) -> JsResult<Value> {
+        let name = code
+            .filename
+            .clone()
+            .unwrap_or_else(|| "<bytecode>".to_string());
+        let url = name.clone();
+        let module = self.module_record_from_code(&name, &url, code)?;
+        self.main_module_name = Some(name.clone());
+        // Registered under its own name before linking, so a module that imports itself
+        // finds this record instead of re-entering the loader for a file that may not
+        // exist at all.
+        self.modules.insert(cache_key(&name, &[]), module.clone());
+        if let Some(meta) = module.with(|r| r.import_meta.clone()) {
+            meta.define_data("main", Value::Bool(true));
+        }
+        self.link_module(&module)?;
+        self.module_stack.push(name);
+        let result = self.evaluate_module_body(&module);
+        self.module_stack.pop();
+        result?;
+        self.module_namespace(&module)
+    }
+
     /// Load and compile one module.
     pub fn load_module(
         &mut self,
@@ -256,6 +287,22 @@ impl<'a> Interp<'a> {
             }
         };
         code.set_filename(&loaded.name);
+        self.module_record_from_code(&loaded.name, &loaded.url, code)
+    }
+
+    /// Build a module record around bytecode the caller already has.
+    ///
+    /// The one thing that separates this from [`Interp::compile_module_record`] is where
+    /// the bytecode came from — source, or a blob written by an AOT compiler. Everything
+    /// after that point is the same work: one cell per closure variable, a dependency slot
+    /// per request, `import.meta`, and the record itself. Keeping it in one place is what
+    /// makes a precompiled module behave like a compiled one rather than *almost* like one.
+    fn module_record_from_code(
+        &mut self,
+        name: &str,
+        url: &str,
+        code: CompiledFunction,
+    ) -> JsResult<Gc<ModuleRecord>> {
         let meta = code
             .module
             .as_ref()
@@ -279,8 +326,8 @@ impl<'a> Interp<'a> {
         let record = Gc::new(
             self.heap,
             ModuleRecord::new(ModuleInner {
-                name: loaded.name.clone(),
-                url: loaded.url.clone(),
+                name: name.to_string(),
+                url: url.to_string(),
                 code: Some(compiled),
                 meta,
                 cells,

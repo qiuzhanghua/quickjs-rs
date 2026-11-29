@@ -26,13 +26,26 @@
 //!   stack_size  u32
 //!   var_refs    u32
 //!   positions   u32 count, then pc/line/column u32 each
+//!   filename    optional string (tag u8: 0 none, 1 + string)
+//!   source      optional string, present only when the writer kept it
+//!   module      u8 tag: 0 = a script, 1 = module tables follow
+//!                 requests  u32 count, then specifier + attribute pairs
+//!                 imports   u32 count, then module/var_idx/name/is_star
+//!                 exports   u32 count, then a tagged entry
 //! ```
+//!
+//! The last three are not bytecode. They are what the *host* needs in order to run the
+//! bytecode without the source: the file name a stack frame prints and a module records,
+//! the source text `Function.prototype.toString` reports (dropped unless the writer asks,
+//! which is what `qjsc`'s `--keep-source` is for), and the module tables — data the host
+//! wires imports up from before the body runs.
 //!
 //! A version bump is required for any change to this layout; [`MAGIC`] plus
 //! [`VERSION`] make a stale blob fail loudly instead of being misinterpreted.
 
 use crate::bytecode::{
-    Atom, ClosureType, ClosureVar, Constant, Function, FunctionKind, LineCol, VarDef, VarKind,
+    Atom, ClosureType, ClosureVar, Constant, ExportEntry, Function, FunctionKind, ImportEntry,
+    LineCol, ModuleMeta, ModuleRequest, VarDef, VarKind,
 };
 use std::fmt;
 
@@ -40,7 +53,11 @@ use std::fmt;
 pub const MAGIC: [u8; 4] = *b"QJSB";
 
 /// Format version. Bumped whenever the layout below changes.
-pub const VERSION: u16 = 8;
+///
+/// 9 added the file name, the optional source text and the module tables. A blob written
+/// by 8 still *loads* its bytecode correctly, but it cannot say which file it came from
+/// or what it imports, so it is rejected rather than half-run.
+pub const VERSION: u16 = 9;
 
 /// Why a blob could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,12 +88,27 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Write a compiled function, including its nested functions.
+/// What to keep besides the bytecode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Keep the source text, which is what `Function.prototype.toString` and a stack
+    /// trace's `file:line` context read from. Off by default: `qjsc` strips it unless
+    /// asked (`--keep-source`), and a stripped blob is both smaller and not a copy of the
+    /// original program.
+    pub keep_source: bool,
+}
+
+/// Write a compiled function, including its nested functions, without its source text.
 pub fn serialize(function: &Function) -> Vec<u8> {
+    serialize_with(function, Options::default())
+}
+
+/// [`serialize`], with control over what is kept.
+pub fn serialize_with(function: &Function, options: Options) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_be_bytes());
-    write_function(&mut out, function);
+    write_function(&mut out, function, options);
     out
 }
 
@@ -147,7 +179,7 @@ fn write_var(out: &mut Vec<u8>, var: &VarDef) {
     }
 }
 
-fn write_function(out: &mut Vec<u8>, function: &Function) {
+fn write_function(out: &mut Vec<u8>, function: &Function, options: Options) {
     write_string(out, &function.name);
     out.push(kind_tag(function.kind));
     out.push(
@@ -192,7 +224,7 @@ fn write_function(out: &mut Vec<u8>, function: &Function) {
 
     out.extend_from_slice(&(function.cpool.len() as u32).to_be_bytes());
     for constant in &function.cpool {
-        write_constant(out, constant);
+        write_constant(out, constant, options);
     }
 
     out.extend_from_slice(&(function.code.len() as u32).to_be_bytes());
@@ -223,9 +255,95 @@ fn write_function(out: &mut Vec<u8>, function: &Function) {
         out.extend_from_slice(&entry.line.to_be_bytes());
         out.extend_from_slice(&entry.column.to_be_bytes());
     }
+
+    // The file name a frame prints. The parser never sees it, so it cannot be recovered
+    // from the bytecode: it is the host's to supply, and an AOT binary that dropped it
+    // would report every frame as `<input>`.
+    write_optional_string(out, function.filename.as_deref());
+    // The source text, only when the writer kept it.
+    write_optional_string(
+        out,
+        if options.keep_source {
+            function.source.as_deref()
+        } else {
+            None
+        },
+    );
+    write_module_meta(out, function.module.as_deref());
 }
 
-fn write_constant(out: &mut Vec<u8>, constant: &Constant) {
+fn write_optional_string(out: &mut Vec<u8>, text: Option<&str>) {
+    match text {
+        Some(text) => {
+            out.push(1);
+            write_string(out, text);
+        }
+        None => out.push(0),
+    }
+}
+
+/// The module tables, which are data rather than instructions: the host needs them in
+/// order to wire the body's import cells to their exporters before the body runs.
+fn write_module_meta(out: &mut Vec<u8>, meta: Option<&ModuleMeta>) {
+    let Some(meta) = meta else {
+        out.push(0);
+        return;
+    };
+    out.push(1);
+    out.extend_from_slice(&(meta.requests.len() as u32).to_be_bytes());
+    for request in &meta.requests {
+        write_string(out, &request.specifier);
+        out.extend_from_slice(&(request.attributes.len() as u32).to_be_bytes());
+        for (key, value) in &request.attributes {
+            write_string(out, key);
+            write_string(out, value);
+        }
+    }
+    out.extend_from_slice(&(meta.imports.len() as u32).to_be_bytes());
+    for import in &meta.imports {
+        out.extend_from_slice(&import.module.to_be_bytes());
+        write_string(out, &import.name);
+        out.extend_from_slice(&import.var_idx.to_be_bytes());
+        out.push(u8::from(import.is_star));
+    }
+    out.extend_from_slice(&(meta.exports.len() as u32).to_be_bytes());
+    for export in &meta.exports {
+        match export {
+            ExportEntry::Local {
+                export_name,
+                var_idx,
+            } => {
+                out.push(0);
+                write_string(out, export_name);
+                out.extend_from_slice(&var_idx.to_be_bytes());
+            }
+            ExportEntry::Indirect {
+                export_name,
+                module,
+                import_name,
+            } => {
+                out.push(1);
+                write_string(out, export_name);
+                out.extend_from_slice(&module.to_be_bytes());
+                write_string(out, import_name);
+            }
+            ExportEntry::Star { module } => {
+                out.push(2);
+                out.extend_from_slice(&module.to_be_bytes());
+            }
+            ExportEntry::StarAs {
+                export_name,
+                module,
+            } => {
+                out.push(3);
+                write_string(out, export_name);
+                out.extend_from_slice(&module.to_be_bytes());
+            }
+        }
+    }
+}
+
+fn write_constant(out: &mut Vec<u8>, constant: &Constant, options: Options) {
     match constant {
         Constant::Number(value) => {
             out.push(0);
@@ -242,7 +360,7 @@ fn write_constant(out: &mut Vec<u8>, constant: &Constant) {
         }
         Constant::Function(function) => {
             out.push(3);
-            write_function(out, function);
+            write_function(out, function, options);
         }
         Constant::Template { cooked, raw } => {
             out.push(4);
@@ -420,6 +538,10 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
             column: reader.u32()?,
         });
     }
+    // The harness fields, in the order `write_function` wrote them.
+    let filename = read_optional_string(reader)?;
+    let source = read_optional_string(reader)?;
+    let module = read_module_meta(reader)?;
     Ok(Function {
         name,
         kind,
@@ -437,13 +559,87 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
         stack_size,
         positions,
         var_ref_count,
-        source: None,
+        source,
         line,
         column,
-        filename: None,
+        filename,
         eval_sites,
-        module: None,
+        module,
     })
+}
+
+fn read_optional_string(reader: &mut Reader<'_>) -> Result<Option<String>, DecodeError> {
+    match reader.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(reader.string()?)),
+        other => Err(DecodeError::BadTag("optional string", other)),
+    }
+}
+
+fn read_module_meta(reader: &mut Reader<'_>) -> Result<Option<Box<ModuleMeta>>, DecodeError> {
+    match reader.u8()? {
+        0 => return Ok(None),
+        1 => {}
+        other => return Err(DecodeError::BadTag("module", other)),
+    }
+    let request_count = reader.u32()? as usize;
+    let mut requests = Vec::with_capacity(request_count);
+    for _ in 0..request_count {
+        let specifier = reader.string()?;
+        let attribute_count = reader.u32()? as usize;
+        let mut attributes = Vec::with_capacity(attribute_count);
+        for _ in 0..attribute_count {
+            let key = reader.string()?;
+            let value = reader.string()?;
+            attributes.push((key, value));
+        }
+        requests.push(ModuleRequest {
+            specifier,
+            attributes,
+        });
+    }
+    let import_count = reader.u32()? as usize;
+    let mut imports = Vec::with_capacity(import_count);
+    for _ in 0..import_count {
+        let module = reader.u32()?;
+        let name = reader.string()?;
+        let var_idx = reader.u32()?;
+        let is_star = reader.u8()? != 0;
+        imports.push(ImportEntry {
+            module,
+            name,
+            var_idx,
+            is_star,
+        });
+    }
+    let export_count = reader.u32()? as usize;
+    let mut exports = Vec::with_capacity(export_count);
+    for _ in 0..export_count {
+        exports.push(match reader.u8()? {
+            0 => ExportEntry::Local {
+                export_name: reader.string()?,
+                var_idx: reader.u32()?,
+            },
+            1 => ExportEntry::Indirect {
+                export_name: reader.string()?,
+                module: reader.u32()?,
+                import_name: reader.string()?,
+            },
+            2 => ExportEntry::Star {
+                module: reader.u32()?,
+            },
+            3 => ExportEntry::StarAs {
+                export_name: reader.string()?,
+                module: reader.u32()?,
+            },
+            other => return Err(DecodeError::BadTag("export", other)),
+        });
+    }
+    Ok(Some(Box::new(ModuleMeta {
+        requests,
+        imports,
+        exports,
+    })))
 }
 
 fn read_constant(reader: &mut Reader<'_>) -> Result<Constant, DecodeError> {

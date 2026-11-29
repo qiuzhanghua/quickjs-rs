@@ -131,64 +131,12 @@ impl std::error::Error for Error {}
 /// Convenience alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Whether `source` should be evaluated as a module, decided the way `qjs` decides.
+/// [`js_parse::is_module_source`], which is the rule `qjs` uses to decide module mode.
 ///
-/// The rule is deliberately shallow: the **first token** must be `import` or `export`
-/// (an `import` followed by `.` or `(` is `import.meta` or `import()`, both of which are
-/// expressions, so a script may use them). Nothing else makes a file a module.
-///
-/// It has to be this shallow to match the reference, and the difference is observable:
-/// a file that merely *mentions* `import.meta` further down is a script, so it fails with
-/// "import.meta only valid in module code" rather than silently becoming a module.
-pub fn is_module_source(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let mut index = 0;
-    // A shebang line is not code.
-    if bytes.starts_with(b"#!") {
-        while index < bytes.len() && bytes[index] != b'\n' {
-            index += 1;
-        }
-    }
-    loop {
-        // Whitespace.
-        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if bytes[index..].starts_with(b"//") {
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if bytes[index..].starts_with(b"/*") {
-            index += 2;
-            while index < bytes.len() && !bytes[index..].starts_with(b"*/") {
-                index += 1;
-            }
-            index = (index + 2).min(bytes.len());
-            continue;
-        }
-        break;
-    }
-    let rest = &source[index.min(source.len())..];
-    let word = |w: &str| -> Option<&str> { rest.strip_prefix(w) };
-    if let Some(tail) = word("export") {
-        // `exportedThing` is an identifier, not the keyword.
-        return !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
-    }
-    if let Some(tail) = word("import") {
-        if tail.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$') {
-            return false;
-        }
-        let tail = tail.trim_start();
-        // `import.meta` and `import(...)` are expressions.
-        if tail.starts_with('.') || tail.starts_with('(') {
-            return false;
-        }
-        return true;
-    }
-    false
-}
+/// It lives in the parser because it is a question about source text, not about the
+/// engine: `qjsc` needs the same answer and has no business linking an interpreter to
+/// get it.
+pub use js_parse::is_module_source;
 
 /// A JavaScript runtime: one heap, one memory limit, one set of host hooks.
 ///
@@ -363,6 +311,57 @@ impl<'rt> Context<'rt> {
         }
         match interp.run_main_module(specifier) {
             Ok(value) => {
+                let drained = interp.drain_jobs();
+                let unhandled = interp.take_unhandled_rejections();
+                if let Err(Signal::Throw(reason)) = drained {
+                    let text = interp.describe_exception(&reason);
+                    return Err(Error::Exception(text));
+                }
+                if !unhandled.is_empty() {
+                    return Err(Error::Exception(unhandled.join("\n")));
+                }
+                self.last_value = value.clone();
+                Ok(value)
+            }
+            Err(Signal::Throw(value)) => {
+                let text = interp.describe_exception(&value);
+                Err(Error::Exception(text))
+            }
+            Err(Signal::OutOfMemory) => Err(Error::OutOfMemory),
+        }
+    }
+
+    /// Evaluate an already-compiled bytecode blob, as an AOT binary does.
+    ///
+    /// Nothing is parsed and nothing is compiled: the input is
+    /// [`js_compile::serialize::serialize`]'s output, which carries the file name, the
+    /// optional source text and the module tables alongside the code. A blob with module
+    /// tables is run the way `qjs -m` runs a file — its requests are resolved through the
+    /// installed module loader, so a precompiled entry module can still import ordinary
+    /// source files.
+    ///
+    /// A blob is only accepted when its format *version* matches this build. Bytecode and
+    /// the opcode table are one unit, so a stale blob is rejected instead of being read
+    /// as different instructions.
+    pub fn eval_bytecode(&mut self, bytes: &[u8]) -> Result<Value> {
+        let code = js_compile::serialize::deserialize(bytes)
+            .map_err(|error| Error::Syntax(format!("invalid bytecode: {error}")))?;
+        let is_module = code.module.is_some();
+        let loader = self.module_loader.take();
+        let interp = self.interp();
+        if interp.module_loader.is_none() {
+            interp.module_loader = loader;
+        }
+        let outcome = if is_module {
+            interp.run_precompiled_module(code)
+        } else {
+            interp.run_script(code)
+        };
+        match outcome {
+            Ok(value) => {
+                // An unhandled rejection is fatal *after* the body finishes, which is when
+                // the reference decides nothing else will claim it. The body's own output
+                // has already been buffered, so it still prints first.
                 let drained = interp.drain_jobs();
                 let unhandled = interp.take_unhandled_rejections();
                 if let Err(Signal::Throw(reason)) = drained {

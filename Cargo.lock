@@ -54,9 +54,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "quickjs-aot"
+version = "0.8.0"
+dependencies = [
+ "quickjs-compile",
+ "quickjs-parse",
+]
+
+[[package]]
 name = "quickjs-cli"
 version = "0.8.0"
 dependencies = [
+ "quickjs-aot",
  "quickjs-conformance",
  "quickjs-host",
  "quickjs-pure",

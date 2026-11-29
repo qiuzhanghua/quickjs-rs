@@ -2,6 +2,69 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## 未发布 — M11 进行中
+
+### M11a：字节码脱离源码运行（序列化补全 + `eval_bytecode`）
+
+序列化写了 668 行、有 round-trip 测试，但**全仓没有一处把它读回来执行**——所以三个字段一直
+是 `None`，而没有任何测试会红。往返相等测不出"两端都没写"。
+
+| 字段 | 丢了会怎样（都是静默的） |
+|---|---|
+| `filename` | 每一帧报 `<input>`；模块也失去 import 的解析基准 |
+| `module`（requests/imports/exports） | 模块 blob 能跑，但没有任何导入被接线 |
+| `source` | `Function.prototype.toString` 报 `[native code]`（原本就是 README 的已知缺口） |
+
+格式 version 8 → 9；`Options::keep_source` 决定源码是否随行（参考的 `--keep-source`/`-s`）。
+运行时加 `Context::eval_bytecode`：按 blob 是否带模块表分派到 `run_script` 或新的
+`run_precompiled_module`，后者与源码模块只差"字节从哪来"——每变量一个 cell、每个 request
+一个坑位、`import.meta`、link 全部共用 `module_record_from_code`（把这段抽出来，是为了让
+"预编译的模块"不是"几乎像编译出来的模块"）。
+
+`crates/quickjs-pure/tests/bytecode.rs`：6 组"同一段源码跑两次"（源码 vs blob），比的是
+**输出**而不是结构体：普通脚本、栈帧（`<test>:2:28` 这种）、可选源码、直接 `eval` 的
+同名遮蔽、模块导入源码文件、坏 blob（magic/截断）响亮失败。
+
+### M11b：`qjsc` 等价工具
+
+新增 `quickjs-aot`（bin `qjsc`）。参考的三形态照抄语义、换掉产物语言：`-c` 出 `.rs` 里的
+`pub static qjsc_<stem>: &[u8]`；`-e` 再加 `fn main()`；默认生成临时 crate 调 `cargo build
+--release` 出一个真二进制。产物里的 `main()` 与参考同形：`scriptArgs`（元素 0 是产物自身，
+对齐 `js_std_add_helpers`）、错误走 stderr 并退 1（对齐 `js_std_dump_error` + `exit(1)`）。
+
+`-x`（byte swap）、`-M`/`-D`（C 模块与动态模块）、`-m`（模块）都**响亮报错**而不是接受即忽略；
+`-p`/`-S` 只影响 C 符号名与 C 侧栈大小，这里没有对应物，接受并忽略。
+
+一个真踩到的坑：产物默认依赖 registry 上的 `quickjs-pure`，而本树的能力比已发布版本新时，
+那个版本没有 `eval_bytecode`，产物在 `cargo build` 阶段就挂。加了 `--lib-path`（非参考选项）
+指向仓库内 crate，失败信息也直接给出这条提示。并发也修了：产物名按输出路径哈希，否则两个
+`qjsc` 共用 target 目录时会在同一个 artifact 上打架。
+
+### M11c：端到端对拍
+
+`quickjs-cli/tests/aot.rs` 六组，**整进程**比 stdout + stderr + 退出码：普通打印、未捕获异常、
+栈帧、`scriptArgs`、直接 `eval`、语法错误。6 组 2.2 秒（共享一个 target 目录）。
+`quickjs-aot/tests/cli.rs` 另有 7 组选项面。
+
+### 顺带：`is_module_source` 搬到 `quickjs-parse`
+
+`qjsc` 需要"这段源码是脚本还是模块"这个判断，而它不该为此链接一个解释器。判定只关乎源代码
+文本，于是搬进解析器；`quickjs::is_module_source` 仍然可用（重新导出）。
+
+### BJSON 划出 M11
+
+需求文档把 `write_object`/`read_object` 与 BJSON 写在同一行，容易读成 BJSON 属于 AOT。实测：
+参考的 BJSON 测试 `import * as bjson from "./bjson.so"`，那个 `.so` 由 **`tests/bjson.c`** 用
+C API 编出来；参考的 `std` 导出表里没有 bjson。它是 C API 能力，验收对象是 M15 的
+`tests/bjson.c` 与 `examples/*.c`。留在 M11 只会让 AOT 的验收押在 M15 之前。
+
+### 验收
+
+- `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
+- `scripts/check.sh` 全绿：lang-diff 80/85、realworld 2/2、verify-claims 21/21、NFR-6/NFR-7
+- 新增 crate `quickjs-aot`（`publish = false`，与 `qjs` 同理：会和 C 版 `qjsc` 抢命令名）
+- 拆解与 BJSON 的归属证据：新文件 [`docs/m11-plan.md`](docs/m11-plan.md)
+
 ## v0.8.0 — 2026-11-29
 
 **这一版抬的是"现代 JS 库能不能跑"，不是"里程碑清单走到第几行"。** v0.7.0 能跑自包含脚本、
