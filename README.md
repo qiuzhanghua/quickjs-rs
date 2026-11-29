@@ -8,7 +8,12 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 当前版本：**v0.9.0** —— **能交付成品了**：JS 编译成**不依赖源码的可执行文件**
+- 📌 当前版本：**v0.10.0** —— **限制真的会停住**：`--memory-limit` / `--stack-size` 不再是
+  帮助里的谎话。`var a = []; for(;;) a.push(1.5)` 现在抛可 `catch` 的 `InternalError: out of
+  memory`，深递归抛 `InternalError: stack overflow`（参考的错误形状，不是 V8 的字符串）。
+  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能第一次有基线：12 个用例
+  **0.04×–0.18× C 版**（字符串拼接 250 倍 → 20 倍），**未达 0.5×**，差距在每指令开销
+- 📌 上一版 **v0.9.0** —— **能交付成品了**：JS 编译成**不依赖源码的可执行文件**
   （`qjsc` 等价），脚本与模块都行——`-m` 把整张 `import` 图连同数据模块一起打包，产物启动时
   按名字注册，运行期不读文件、不带解析器。产物与 `qjs`/`qjs -m` 的 stdout、stderr、退出码
   逐字节一致（10 组整进程对拍）。此前已到位：语言（私有类元素 `#x`、两个变量环境、
@@ -109,7 +114,7 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.9.0）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.10.0）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
 `quickjs-aot` 与 `quickjs-conformance` 标了 `publish = false`：宿主层依赖 `tokio`/`rustix`，

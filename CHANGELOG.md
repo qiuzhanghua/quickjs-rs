@@ -2,7 +2,18 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
-## 未发布 — M12a（资源限制）
+## v0.10.0 — 2026-11-29
+
+这一版把 `--memory-limit` / `--stack-size` 从"帮助里写着"变成"**真的会停住**"，并且第一次给出
+性能基线 —— 以及它离目标还有多远。
+
+**为什么是 minor**：能力边界变了（限制从声明变成执行），而且带一处 **pub 破坏性变更**。
+
+**pub 破坏性变更（`quickjs-pure`）**：`JsObject` 的八个数组/集合方法多了一个
+`heap: &js_gc::Heap` 参数 —— `array_push`、`array_push_hole`、`array_set`、`array_store`、
+`array_set_length`、`array_truncate`、`set_collection`、`set_weak_collection`。原因是载荷记账
+必须在**增长点**拿到堆（不然 `--memory-limit` 数不到元素占的字节），而"从作用域里摸一个全局堆"
+会让记账变成测不了的状态。除此之外没有删除任何 pub 项（新增 19 个 `pub fn`），没有新增 `unsafe`。
 
 ### `--memory-limit` 与 `--stack-size` 真正生效
 
@@ -158,6 +169,16 @@ ns/指令。一条 `get_loc1` 要经过两层函数调用、带边界检查的�
   NFR-6/NFR-7、bench checksums；`cargo test --workspace` 全绿
 - test262 `built-ins` **+0 / −0**（14953/17822）
 - `./scripts/bench.sh`：12 个用例的完整比值表在 [`docs/m12-plan.md`](docs/m12-plan.md) §4
+
+### 没做
+
+- **性能目标 0.5× 没达到**（现在 0.04×–0.18×）。差距是每指令开销，要重写执行内核：预解码/直接
+  线程化、操作数栈改裸 `sp`、超指令、帧 arena。这是 M12b 剩下的部分，也是 v0.11.0 的主题。
+- 字符串 rope 的深度上限是**折中**（超 2048 层整体 flatten，`O(n²/2048)`），参考是在 60 层做
+  再平衡（`O(n log n)`）。
+- NaN boxing、peephole 优化：没动。前者是表示层重写，后者要先有超指令。
+- `--memory-limit` 的迟滞是 64 KiB：`catch` 之后仍能继续分配到再次越界。比"限制形同虚设"好，
+  但不是参考那种"分配当场失败"。
 
 ## v0.9.0 — 2026-11-29
 
