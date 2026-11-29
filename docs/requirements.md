@@ -265,14 +265,14 @@ crates/
 | M2 | 字节码编译器 + 作用域解析 + 序列化 | 反汇编输出可读；往返稳定 |
 | M3 | VM 核心（调用/对象/异常/闭包/原型）+ ~60 opcode | ✅ 能跑递归/fib/数组/闭包脚本 |
 | M4 | 内建库第一波（Object/Function/Array/String/Number/Math/JSON/Error/栈回溯） | ✅ M4 范围内 `test_builtin.js` 全通过；`Date` 未做 |
-| M5 ✅ | ES6+ 语法运行期（class/generator/async/迭代/解构/模板/Proxy） | 已完成：`test_language.js`、`test_closure.js` 全部通过；`Promise`/async/`for await`/async generator 就位。**残留**：私有类字段（`#x`）编译器明确报错，19 个私有 opcode 已定义、VM 未实现 |
+| M5 ✅ | ES6+ 语法运行期（class/generator/async/迭代/解构/模板/Proxy） | 已完成：`test_language.js`、`test_closure.js` 全部通过；`Promise`/async/`for await`/async generator 就位。原残留的私有类元素已在 M10a 补齐（字段、方法、访问器、brand） |
 | M6 ✅ | 模块系统 + 动态 import + JSON 模块 | 已完成：`test_cyclic_import.js`、`hello_module.js` 与参考**逐字节一致**；循环导入、live binding、`export *`、`with { type }`、`import.meta`、`import()` 全对拍 |
 | M7 | 正则引擎 + Unicode 表 | 🟡 `\p{…}` 已补到 606/613；缺 `RegExp.escape`、lookbehind、`v` 模式字符串属性 |
 | M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView/弱引用一族已完成；缺 resizable `ArrayBuffer` 与 `TypedArray` 个别方法 |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ 不做：单线程引擎，`wait` 无法真阻塞、`notify` 无等待者 |
 | M9 ✅ | `std`/`os`/事件循环 + CLI + REPL | 已完成：`test_std.js`、CLI 选项矩阵、`qjs -i` 跑参考的 `repl.js`。Worker 随 `Atomics` 一起不做 |
-| **M10** | **语言收尾：私有类元素 `#x` + test262 尺子 + 早期错误收口** | ⬜ **下一项**：`language` 里 3451 条私有元素用例逐条翻绿；拆解见 [`m10-plan.md`](m10-plan.md) |
-| M11 | 字节码 AOT（qjsc 等价）+ BJSON | 产物可执行且输出一致。**顺延自原 M10**：语言跑不动时 AOT 只是打包一个跑不动的引擎 |
+| **M10** ✅ | **语言收尾：私有类元素 `#x` + test262 尺子 + 早期错误收口** | M10a/M10b 已完成：`language` 可运行通过率 63.8% → **91.0%**（+6468/-1）。M10c 早期错误按 [`m10-plan.md`](m10-plan.md) §5 **不设完成日期**，按"类"分批长期推进 |
+| M11 | 字节码 AOT（qjsc 等价）+ BJSON | 产物可执行且输出一致。**顺延自原 M10**：语言跑不动时 AOT 只是打包一个跑不动的引擎。前提（M10a）已就位 |
 | M12 | 性能优化（内联缓存、NaN boxing、字符串 rope、peephole）+ 资源限制（`--memory-limit`/`--stack-size` 真正生效） | microbench ≥ 0.5× C 版；NFR-3/NFR-5 |
 | M15 | C ABI 兼容层（`quickjs-capi`，233 个符号） | 上游 `examples/*.c`、`tests/bjson.c` 链接后运行一致。**编号跳过 M13/M14**：那两位是已取消的 Temporal/Intl，不复用 |
 | ~~M13~~ | ~~Temporal（tzdata + ISO 日历，9 个类型）~~ | ❌ 不做：4624 条用例，与"能嵌入使用"无关 |
@@ -316,7 +316,17 @@ dtoa ~2k、std ~6k、CLI/REPL ~3k、Intl ~10k / Temporal ~12k、C ABI 层 ~4k。
 
 ### 发布策略
 
-**结论：v0.2.0、v0.3.0、v0.4.0、v0.5.0 均已发布**（决策 5，经 M3/M4 两次修订，M5 完成后按同一策略再发一版）。
+**结论：v0.2.0、v0.3.0、v0.4.0、v0.5.0、v0.6.x、v0.7.0、v0.8.0 均已发布**（决策 5，经 M3/M4 两次修订）。
+
+v0.8.0（2026-11-29）的边界是"现代 JS 库跑得动"：私有类元素 `#x` 不再编译报错、带默认值与
+解构的函数有了规范要求的两个变量环境、异步生成器按请求队列服务。`language` 可运行通过率
+63.8% → **91.0%**（+6468 / -1），`built-ins` 83.7% → **83.9%**（+26 / -0）。已发布的 `pub` 项
+**零破坏性变更**（全是新增），抬 minor 是因为能力边界变了。
+
+**为什么不等 M10c 再发**：M10c 是"应抛未抛"的长尾，`m10-plan.md` §5 已明确它按"类"分批、
+不设完成日期。把它当发布门槛等于没有发布门槛——而这一版的收益（真实库里 `#priv` 与带默认值
+的函数从"SyntaxError"变成"能跑"）不需要等它。剩下多少、剩下什么，写在 CHANGELOG 的
+「已知但这一版没做」里，不在这一版里假装不存在。
 
 v0.5.0（2026-11-27）是第一个"标准库算补齐一截"的版本：`DataView`、TypedArray 的数组方法
 与 `Symbol.iterator`、`Iterator` helpers、`Array.fromAsync`、`BigInt64Array` 一族。

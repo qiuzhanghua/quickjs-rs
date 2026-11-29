@@ -2,7 +2,39 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
-## 未发布 — M10 进行中
+## v0.8.0 — 2026-11-29
+
+**这一版抬的是"现代 JS 库能不能跑"，不是"里程碑清单走到第几行"。** v0.7.0 能跑自包含脚本、
+能跑 `std`/`os`，但只要 `import` 到的库里有 `#priv`，或者用了带默认值/解构的函数，就当场
+SyntaxError——真实库两条都占。现在这一类跑得动了。
+
+**为什么是 minor，且这次没有破坏性变更。** 已发布的 `pub` 项一个都没改签名，全是新增
+（`Class::has_own_name`、`Interp::propkey`/`eval_strict`/`script_or_module_name`、
+私有 brand 一族、`Symbol::new_private`/`is_private`、`AsyncRequest`、`computed_field_binding`、
+`ANONYMOUS_BINDING`）。抬 minor 是因为能力边界变了，不是因为得跟着改调用方。
+
+| | v0.7.0 | v0.8.0 |
+|---|---|---|
+| test262 `language`（可运行） | 15144/23743（63.8%） | **21612/23743（91.0%）** |
+| test262 `built-ins`（可运行） | 14921/17822（83.7%） | **14947/17822（83.9%）** |
+| 私有类元素 `#x`（字段/方法/访问器/brand） | 编译器报错 | 可用，含 `#x in o`、计算属性私有名 |
+| 异步生成器 | `next` 直接打进函数体 | 请求队列 + `yield*` 异步协议 |
+| 有默认值的函数 | 参数与函数体共用一个环境 | **两个**变量环境，参数列表在 TDZ 里 |
+| 函数/类的 `name`（`NamedEvaluation`） | 三处漏命名、一处多命名 | 与参考一致 |
+
+`language` 一次抬 **+6468 / −1**（分母不变），是项目至今最大的一跳，分五段：M10b 尺子
++405、私有类元素 +2230、异步生成器与 `yield*` +1489、模式绑定 +779、参数作用域 +566。
+
+**已知但这一版没做**（都写在下面，不是藏在后面）：
+
+- **`M10c` 早期错误长尾**：约 470 条「应抛 SyntaxError 却没抛」。`docs/m10-plan.md` §5 明确
+  写了它**不设完成日期**——按"类"分批，每批独立可停。等它等于永远等，所以这一版不等它。
+- `import.source` / `import.defer` / `import()` 的第二个参数（import attributes）：约 290 条，
+  是三个**提案**特性，不是缺陷。
+- **mapped `arguments`**：sloppy 模式下 `function f(a){ a = 2; return arguments[0] }` 应得 2，
+  我们得 7。映射本身没实现（有参数表达式时恒为 unmapped，那部分是对的）。
+- **解构的外层形状**：参考把初始化器排到模式代码之后形成回环，我们内联在默认值分支里。
+  行为一致，字节码不一致。
 
 ### M10b：把尺子修准（+405 / −1）
 
@@ -194,17 +226,31 @@ test262：`language` 20267 → **21046（+779 / -0）**，`built-ins` 14947 不�
 - 转义拼写的 `\u0061sync` 在表达式位置仍被当成 `async` 关键字（`{ async function(){} }` 的反面），
   现在只有未转义的拼写才算。
 
+### 发布后验证（从 crates.io 上的包，不是从本仓库）
+
+按惯例用一个独立项目 `quickjs = { package = "quickjs-pure", version = "0.8" }` 拉回来验，
+**只测这一版新增的能力**，不重测 0.7.0 就已经好的东西：
+
+```
+2,g,2,true,false          class C { #x = 1; static #s = 2; #m(){} get #g(){} static has(o){#x in o} }
+closure sees param: 1     function f(a = 1, p = () => a) { a = 2; return p() }  —— 闭包读参数作用域
+body sees arg: 7          (function ({a = 7}) { return a })({})
+tdz: ReferenceError       (function (x = x) {})()
+async gen: 1+2+3          for await (const v of outer()) push —— yield* 走异步协议
+names: ["f","","cls","function"]   [f = (function(){}), xF = (0, function(){}), cls = class {}, xCls = class { static name(){} }] = []
+```
+
+最后一行是这一版修的三处命名边界同时在场：括号要看穿（`"f"`）、序列表达式不算
+（`""`）、自带 `static name` 的类保持自己的方法（仍然是 `function`，不是被改名的字符串）。
+
 ### 验收
 
 - `cargo test` 全绿；`cargo fmt` / `cargo clippy -D warnings` 干净
 - `scripts/check.sh` 全绿：lang-diff 80/85、realworld 2/2、verify-claims 21/21、NFR-6/NFR-7
-- test262 `built-ins` 14907 → **14947**/17822（**+40 / -0**）
-- test262 `language` 15144/23743 → **21612/23743**（**+6468 / -1** 累计）
-
-分五段计：M10b（尺子）15144→15548，私有元素 15548→18778（+2230），异步生成器与 `yield*`
-18778→20267（+1489），模式绑定 20267→21046（+779），参数作用域与命名 21046→21612（+566）。
-剩下的最大一团是**早期错误长尾**（约 560 条「应抛 SyntaxError 却没抛」），散在 `eval` 的
-直接调用、`with`、模块语法与解构目标检查里，记在 `docs/m10-plan.md` §6。
+- 新增 `crates/quickjs-cli/tests/parameters.rs`（5 组整进程对拍）；`disasm_diff` 累计 422 条
+  字节码用例逐指令一致，本轮新增的 `parameter_scopes_match_the_reference` 一条不忽略
+- `docs/test262-baseline.txt.gz` **在发布前重新冻结**（17822 可运行 / 14947 通过 / 2875 失败 /
+  6063 跳过），此后任何回归都能拿它做集合差分
 
 ## v0.7.0 — 2026-11-28
 
