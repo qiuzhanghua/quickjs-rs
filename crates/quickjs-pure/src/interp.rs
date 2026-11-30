@@ -3685,7 +3685,23 @@ impl<'a> Interp<'a> {
                 self.put_loc(slot, taken);
             }
         }
+        // The two-number case, without an operand stack round trip. Everything below
+        // this point is the *general* path: push both, call `binary_add`, pop the answer,
+        // store it — five operations and two `Value` clones for what is one integer add.
+        // `AddImmLoc` already answers this shape that way; the fusion above it was written
+        // for string append and never got the numeric half, so `t += i` — a counting loop
+        // — was paying more than the unfused `get_loc; get_loc; add; put_loc` it replaced.
         let left = self.get_loc(slot);
+        if let (Value::Int(a), Value::Int(b)) = (&left, &right) {
+            self.put_loc(
+                slot,
+                match a.checked_add(*b) {
+                    Some(sum) => Value::Int(sum),
+                    None => Value::Float(*a as f64 + *b as f64),
+                },
+            );
+            return Ok(());
+        }
         self.push(left);
         self.push(right);
         self.binary_add()?;
