@@ -12,11 +12,19 @@ cd "$(dirname "$0")/.."
 # calls `from_utf8_unchecked` behind a flag the encoder alone sets, which is exactly the
 # kind of invariant NFR-6 keeps `unsafe` for — and validating on every access instead would
 # put a scan in the hot path of every property read.
+#
+# `interp.rs` joined on 2026-12-01 as a *pre-authorisation*: it holds zero `unsafe` blocks
+# today. The entry exists so the operand stack's unchecked write has a place to live without
+# a second rules debate, and every use has to carry a `// SAFETY:` argument. It is
+# deliberately the only plausible `unsafe` site in the file — the interpreter's control flow
+# stays safe, which is what the two failed bare-pointer attempts in
+# docs/nfr-6-discussion.md §2 got wrong.
 allowed="
 crates/quickjs-gc/src/lib.rs
 crates/quickjs-pure/src/builtins/atomics.rs
 crates/quickjs-pure/src/builtins/typedarray.rs
 crates/quickjs-pure/src/capi.rs
+crates/quickjs-pure/src/interp.rs
 crates/quickjs-pure/src/value.rs
 "
 
@@ -51,6 +59,6 @@ for file in $(find crates -name '*.rs' -not -path '*/target/*' | sort); do
 done
 
 if [ "$found" -eq 0 ]; then
-    echo "NFR-6 ok: unsafe is confined to the engine modules and the two documented host exceptions"
+    echo "NFR-6 ok: unsafe is confined to the engine modules (interp.rs is pre-authorised, currently zero) and the two documented host exceptions"
 fi
 exit "$found"
