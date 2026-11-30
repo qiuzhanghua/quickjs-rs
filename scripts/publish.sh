@@ -78,10 +78,24 @@ already_released() {
 #    it is not to start from an empty cache every time. A stable directory keeps
 #    credentials and the real index between runs, so a second run is fast, while still
 #    being a directory nothing else writes to.
+#
+# **It answers two lines: the home to use, then either `scratch` or `caller`.**
+#
+# That second line is not decoration. This function has two return paths — the caller's
+# own `CARGO_HOME` when it is already clean, and a copy under `target/` when it is not —
+# and the cleanup trap used to `rm -rf` whichever came back. On a machine whose
+# `CARGO_HOME` is the real toolchain directory (`/home/q/cot/repo/cargo` here, because
+# `cargo install` had been pointed at it), the "already clean" path handed the toolchain
+# itself to `rm -rf`, and running `./scripts/publish.sh` **deleted cargo and rustc**. The
+# preflight had already printed every crate's metadata correctly; the damage happened at
+# `EXIT`, after the interesting-looking output.
+#
+# So the trap no longer decides what to delete. `clean_cargo_home` says whether the
+# directory is its own, and only its own is removed.
 clean_cargo_home() {
     home="${CARGO_HOME:-$HOME/.cargo}"
     if [[ ! -f "$home/config.toml" ]] || ! grep -q '^\[source\.crates-io\]' "$home/config.toml"; then
-        printf '%s' "$home"
+        printf '%s\ncaller\n' "$home"
         return
     fi
     scratch="$PWD/target/publish-home"
@@ -94,7 +108,7 @@ clean_cargo_home() {
     # is harmless, because nothing points at it any more.
     awk '/^\[/ { skip = ($0 ~ /^\[source\.crates-io\]/) } !skip' \
         "$home/config.toml" > "$scratch/config.toml"
-    printf '%s' "$scratch"
+    printf '%s\nscratch\n' "$scratch"
 }
 
 upload=0
@@ -156,8 +170,25 @@ done
 # From here on cargo must see crates.io itself, not the mirror. The cleanup trap lives
 # here and not inside the function: a command substitution runs in a subshell, so a trap
 # set there would be discarded with it and the directory would leak.
-PUBLISH_HOME=$(clean_cargo_home)
-trap 'rm -rf "$PUBLISH_HOME"' EXIT
+#
+# The trap removes only a directory `clean_cargo_home` created itself. It used to remove
+# whatever the function returned, which deleted the toolchain on a machine whose
+# `CARGO_HOME` pointed at it — see the note on `clean_cargo_home`.
+read -r PUBLISH_HOME PUBLISH_HOME_ORIGIN <<<"$(clean_cargo_home)"
+if [[ "$PUBLISH_HOME_ORIGIN" == "scratch" ]]; then
+    trap 'rm -rf "$PUBLISH_HOME"' EXIT
+fi
+# Defence in depth: even a `scratch` answer is refused if it is not under this repo's
+# `target/`. A wrong answer here costs a toolchain, and the check is one string compare.
+case "$PUBLISH_HOME" in
+    "$PWD"/target/publish-home) ;;
+    *)
+        if [[ "$PUBLISH_HOME_ORIGIN" == "scratch" ]]; then
+            echo "refusing to use a scratch CARGO_HOME outside target/: $PUBLISH_HOME" >&2
+            exit 1
+        fi
+        ;;
+esac
 CARGO_HOME=$PUBLISH_HOME
 export CARGO_HOME
 

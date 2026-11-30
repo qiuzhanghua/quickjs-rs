@@ -177,3 +177,72 @@ more than the object and the name"——这句话是对的，但下结论"所以
 
 `scripts/check.sh` 全绿才提交。它已经抓到过：稀疏数组答错、`FinalizationRegistry` 不触发、
 `test_with` 的 `ReferenceError`、以及一个永远绿的回归检查。**这些都不是靠读代码发现的。**
+
+---
+
+## 9. 事故：`scripts/publish.sh` 删掉了 Rust 工具链（2026-12-02）
+
+**症状**：跑完 `./scripts/publish.sh` 之后 `cargo: command not found`，`rustc` 也没了，
+`/home/q/cot/repo/cargo/` 整个目录消失。已构建的 `target/release/qjs` 还在（所以引擎本身
+没坏），但任何新代码都无法编译。
+
+**根因**是两行单独看都没问题的代码凑在一起：
+
+```sh
+clean_cargo_home() {
+    home="${CARGO_HOME:-$HOME/.cargo}"
+    if [[ ! -f "$home/config.toml" ]] || ! grep -q '^\[source\.crates-io\]' "$home/config.toml"; then
+        printf '%s' "$home"        # ← 干净时返回**调用者的真实 CARGO_HOME**
+        return
+    fi
+    ...
+}
+
+PUBLISH_HOME=$(clean_cargo_home)
+trap 'rm -rf "$PUBLISH_HOME"' EXIT   # ← 无条件删掉那个返回值
+```
+
+这个函数有两条返回路径：`CARGO_HOME` 干净时返回调用者自己的目录，需要清理时返回
+`target/publish-home` 的副本。而 trap **不看是哪种**，退出时一律 `rm -rf`。
+
+这台机器的 `CARGO_HOME` 是 `/home/q/cot/repo/cargo`——真实的工具链目录（cargo 由 cot
+管理）。它没有 `config.toml`，于是被判为"已经干净"，原样返回，然后被 `rm -rf` 删掉。
+
+**最坑的地方是它看起来完全成功**：`== metadata` 阶段把所有 crate 的版本号都正确打印了，
+`== package` 才开始调 cargo —— 而目录是在 `EXIT` 被删的，也就是所有输出之后。所以屏幕上
+没有一行错误，退出码也是 0。
+
+### 修法
+
+`clean_cargo_home` 现在返回**两行**：目录，然后是 `caller` 或 `scratch`。只有 `scratch`
+才注册 trap：
+
+```sh
+read -r PUBLISH_HOME PUBLISH_HOME_ORIGIN <<<"$(clean_cargo_home)"
+if [[ "$PUBLISH_HOME_ORIGIN" == "scratch" ]]; then
+    trap 'rm -rf "$PUBLISH_HOME"' EXIT
+fi
+case "$PUBLISH_HOME" in
+    "$PWD"/target/publish-home) ;;
+    *) [[ "$PUBLISH_HOME_ORIGIN" == "scratch" ]] && { echo "refusing …" >&2; exit 1; } ;;
+esac
+```
+
+纵深防御那一段是第二条线：即使答案标着 `scratch`，只要不在本仓库的 `target/` 下就拒绝。
+一次错误的代价是一个工具链，而检查是一次字符串比较。
+
+### 验证
+
+四条分支（干净 / mirror / 不存在 / 无 `config.toml`）下只有 `mirror` 返回 `scratch`，
+其余都 `caller`。修复后在**本机真实环境**（`CARGO_HOME=/home/q/cot/repo/cargo`，正是会
+触发事故的那个配置）跑完整 preflight：工具链跑前跑后都在，`Preflight passed`。
+
+### 教训
+
+1. **`$(...)` 的返回值如果会被 `rm -rf`，它必须携带"我是谁创建的"。** 一个函数有两条返回
+   路径、其中一条指向用户资产时，调用者不能只用"值"，还要用"来源"。
+2. **退出码 0 + 输出全对，不等于没有破坏。** 这次的删除发生在 `EXIT` trap 里，晚于所有
+   输出。验收要检查**副作用**（工具链还在吗），不能只看日志。
+3. **`edit_file` 会丢掉文件的可执行位。** `scripts/publish.sh` 改完变成 `100644`，
+   `./scripts/publish.sh` 直接 `权限不够`。改脚本后必须 `git diff --summary` 看 mode，
+   用 `chmod +x` 补回来——`git ls-tree HEAD` 里是 `100755`。

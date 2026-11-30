@@ -1647,3 +1647,232 @@ profile 是帧管理 45%：`push` 17%（内含 `frames.push(Frame)`）、`take_v
 
 `call:loop` 是 `call:recursion` 的同一个问题，没有独立的浪费。两者的差距都在 23.3 那个
 1852 vs 138 里。
+
+---
+
+## 24. 决定（2026-12-02）：目标不下调，走 unsafe 路线
+
+§5/§6 记的是 2026-11-30 的决定：**A + C**——保留 NFR-6 不动，把 NFR-2 的目标下调成可验证的
+形式。这一节推翻它。理由是**它依赖的第 3 节那张表，被后来的测量证伪了**。
+
+### 24.1 推翻的是前提，不是结论
+
+§3 的核心论证是一张表，说离目标最远的五个用例"没有一个是被操作数栈挡住的"，所以放开
+`unsafe` 只会让已经最快的两个（dispatch 系列）再快一点。那张表里 `call:recursion`(0.09) 一行
+写的是：
+
+| 用例 | 现在/参考 | 时间花在哪（采样） | 放开 NFR-6 有用吗 |
+|---|---|---|---|
+| call:recursion | 0.09 | `lookup_key` 线性扫描 19%，`get_global` 20% | ❌ 需要隐藏类 |
+
+**这一行在当时是对的，现在不对了。** §20/§21 把 `get_var` 的快路径和全局读的 `String` 分配
+都去掉了，`lookup_key` 和 `get_global` 已经从 profile 里消失。§23.3 重新采样，`call:recursion`
+现在是：
+
+| 项目 | 占 `call:recursion` 的 |
+|---|---|
+| 帧管理（`push` + `take_values` + `pop_frame` + `call_or_push` + `memmove`） | **45%** |
+| `execute`（分发骨架） | 29.6% |
+
+用「一次调用 + 计数循环」的最小程序做差分（§23.3），得到**每次完整调用**：
+
+| | 条指令 |
+|---|---|
+| 我们 | **1852** |
+| 参考 | **138** |
+
+13.4×。`Frame` 是 **240 字节**（汇编里的 `imulq $0xf0` 按下标走这个步长），每次调用要把它移进
+`Vec<Frame>`；参考的 `JSStackFrame` 压在一条 push-down 栈上、`sp` 指针推进。**这正是 §3 说
+"只影响 dispatch 系列"的那片区域，只不过它现在长在了最慢的用例上。**
+
+所以 §3 的那句话——"挡住 0.5× 的不是操作数栈"——**已经从真的变成假的**。§5/§6 的决定建立在
+它上面，跟着作废。
+
+### 24.2 为什么不下调目标
+
+下调到 0.3× 有一个诚实的理由（§4 C 那段写了：现在的文档一边写"目标 0.5×"一边写"未达标"，
+读者分不清是失败还是进行中）。但那个理由**解决的是文档表述，不是工程判断**：它把"这件事有多
+难"和"要不要做"混成了一件事。
+
+- 目标 0.5× 不是拍脑袋：它是"能替换现有 quickjs 使用场景"这个项目目标的下限（`requirements.md`
+  开头）。慢 2 倍以内是"可以用"，慢 10 倍是"演示品"。
+- 而 §23.3 证明了**差距有一个具体的、非算法的地址**：帧的表示。不是"还差很多不知道在哪"，
+  是"在这里，13.4×，45% 的 profile"。
+- 有地址而不去，只因为要走的路要 `unsafe`——那是把安全边界当成了不比性能值得付的代价。这个
+  判断在 §2 写那两次失败时是对的（**当时没有可信的收益数字**），现在有了：1852 → 目标 ~400
+  量级，是 4 倍以上，落在 **NFR-2 最慢的一档**上。
+
+**决定：NFR-2 的目标保持 0.5× 不下调。NFR-6 的 `interp.rs` 白名单条目从"留着不用"改成"要用"。**
+
+### 24.3 §2 那两次失败，为什么这次不会再发生
+
+§2 记了两次裸指针操作数栈的失败，都答错而不是崩溃。它们的根因是**两套真相**：
+
+| 失败 | 根因 | 这次的防法 |
+|---|---|---|
+| 第一次 | `peek` 用 `ptr.read()` 按位复制 → 同一个 `Gc` 两个所有者 | 不按位复制：读出来的位置**立即**用 `ptr::read` 交给一个所有者，或原地 `mem::replace`，不产生别名 |
+| 第二次 | 寄存器 `sp` 与 `Vec::len` 不一致 → 算术臂读旧的 `len` | **只有一个真相**：不引入第二个长度。栈的指针和长度仍是 `Vec` 的，只是访问走 `get_unchecked` |
+
+换句话说：**这次的 `unsafe` 只做一件事——去掉边界检查，不改所有权模型、不引入第二套状态。**
+`Vec` 依然是唯一的长度真相，`Gc` 依然是唯一的引用计数真相。§2 那两次都是想同时改这两件事。
+
+这也是唯一一个能被 `scripts/check-unsafe.sh` 逐处断言、并且能被 `// SAFETY:` 写成一句话的
+形态：*"容量由编译器在 `push_frame` 时按 `stack_size` 保证，且 `run_fast` 里每条会推栈的指令
+之后都检查过 `len < capacity`。"*
+
+### 24.4 具体要做什么
+
+**把 `Frame` 的五个 `Vec` 换成一条 push-down 缓冲 + 偏移。** 不是"给操作数栈加
+`get_unchecked`"——那是 §4 B 那个方案，收益未测且只影响 dispatch。要做的是帧本身：
+
+`Frame` 现在是：
+
+```rust
+pub struct Frame {
+    code: Gc<CompiledCode>,          // 8
+    env: Gc<ClosureEnv>,             // 8
+    this: Value,                     // 16
+    args: Vec<Value>,                // 24
+    arg_count: usize,                // 8
+    passed: Option<Vec<Value>>,      // 24
+    locals: Vec<Value>,              // 24
+    stack: Vec<Value>,               // 24
+    cells: Vec<Gc<ValueCell>>,       // 24
+    callee: Option<Gc<JsObject>>,    // 8+
+    new_target: Value,               // 16
+    pc: usize,                       // 8
+    slot_records: usize,             // 8
+    strict: bool,                    // 1
+}                                    // ≈ 240，实测 0xf0
+```
+
+五个 `Vec` 是 120 字节，且每次调用要各自 `Vec::new`/从池里取/搬进去。改成：
+
+```rust
+pub struct Frame {
+    // 元数据照旧（~120 字节）
+    buffers: FrameSlots,   // 一个 (start, args_end, locals_end, stack_end) 的偏移组合
+}
+
+// `Interp` 上的一条 push-down 缓冲：
+//   values: Vec<Value>          —— args 和 locals 和 stack 都在这里，靠偏移区分
+//   cells:  Vec<Gc<ValueCell>>  —— 只有真的要闭包时才占位
+```
+
+一次调用就是：记 `base = values.len()`，连续 `resize` 出 `arg_count + locals + stack_size` 个
+槽，帧只存四个 `usize`。返回时 `values.truncate(base)`。**一次长度变化，不是五次分配。**
+
+这一步做完之后，§24.3 那个 `unsafe`（`get_unchecked` 访问 `values[base + off]`）才有意义——
+它省的是每条指令一次边界检查，而那个检查现在每次都要算 `base + off`。
+
+### 24.5 这一版不做的部分
+
+这个改动**不在 v0.11.0 范围内**。v0.11.0 是在它之前的账（三个用例 + 三个 `[[Set]]` 修复），
+已经提交。帧的重写是独立的一次改动，规矩照旧：改一处、量一次、对拍参考，而且这次加一条——
+**每个 `unsafe` 块必须有 `// SAFETY:`，且 `scripts/check-unsafe.sh` 逐文件断言**（它已经在
+`check.sh` 里，只是此前 `interp.rs` 零个 `unsafe` 块，所以那条断言一直空转）。
+
+---
+
+## 25. 帧重写：设计、规模、以及它为什么停在这里
+
+§24 做了决定（不下调目标、走 `unsafe`），§24.4 说了要做什么。这一节是那个改动的执行计划，
+以及**它没能在本轮完成的原因**。
+
+### 25.1 `Frame` 的真实形状
+
+```rust
+struct Frame {
+    code: Gc<CompiledCode>,            //  8
+    env: Gc<ClosureEnv>,               //  8
+    this: Value,                       // 16
+    args: Vec<Value>,                  // 24   ┐
+    passed_count: usize,               //  8   │
+    passed_overflow: Option<Vec<Value>>, // 24 │ 这五个一起 120 字节，
+    locals: Vec<Value>,                // 24   │ 而且各自分配、各自回收
+    cells: Vec<Gc<Cell>>,              // 24   │
+    stack: Vec<Value>,                 // 24   ┘
+    local_vars: Option<Gc<LocalVars>>, //  8
+    pc: usize, at: usize,              // 16
+    callee: Value, new_target: Value,  // 32
+    cost: usize, stack_base: usize,    // 16
+    tail: bool,                        //  1
+}                                      // ≈ 240（汇编 `imulq $0xf0`）
+```
+
+### 25.2 目标形状
+
+`args`、`locals`、`stack` 合成**一条** push-down 缓冲；`cells` 单独一条（它装的是
+`Gc<Cell>` 而不是 `Value`，且只有真被闭包捕获时才占位）：
+
+```rust
+struct Frame {
+    // 元数据不变
+    slots: Slots,   // 4×usize: base / args_end / locals_end / stack_end
+}
+
+struct Interp {
+    values: Vec<Value>,        // args、locals、stack 都在这里，靠偏移切分
+    cells: Vec<Gc<Cell>>,
+}
+```
+
+一次调用：记 `base = values.len()`，一次 `resize` 出
+`arg_count + locals.len() + stack_size` 个槽；帧只存 4 个 `usize`。
+一次返回：`values.truncate(base)`。**一次长度变化，取代五次分配。**
+
+### 25.3 规模
+
+| 项 | 数量 |
+|---|---|
+| `frame().stack` / `.args` / `.locals` / `.cells` 访问点 | **约 66 处** |
+| `frame()` / `frame_mut()` 调用点 | 75 处 |
+| 需要改成 `unsafe { values.get_unchecked(base + off) }` 的热路径 | `run_fast` 里所有推栈/读栈的臂 |
+
+这不是"改几个指针"。它要动 `push_frame`、`pop_frame`、`recycle`、`run_fast` 的每一个臂、
+`execute_fused`、以及所有走 `frame().stack` 的辅助函数。**任何一处漏改都会答错而不是崩溃**——
+§2 的两次失败和 §5 的坑表都在说这件事。
+
+### 25.4 按 §24.3 的纪律，改动分三步做
+
+1. **只换结构，不加 `unsafe`。** 把三个 `Vec` 合成一条 `Vec<Value>` + 偏移，访问照旧走
+   `values[base + off]`（带边界检查）。这一步应该**几乎不提速**——它省的是分配次数，但如果
+   `resize` 的填充开销更大就会像 §23.5 那样变慢。**必须先量到它不慢，才走第二步。**
+2. **加 `get_unchecked`。** 只有第 1 步量到基线不塌，这一步省下的每次边界检查才是有意义的。
+   每个 `unsafe` 块配一句 `// SAFETY:`，`scripts/check-unsafe.sh` 逐文件断言。
+3. **`cells` 也进 push-down**（如果第 1、2 步之后 `cells` 还在 profile 里）。
+
+**第 1 步就要先量。** §23.5 已经证明过"合并缓冲"这件事可能更慢（`pop_n` 池化 +39%），
+所以这一步的验收标准是"指令数不高于现在"，不是"看起来更整齐"。
+
+### 25.5 为什么停在这里（阻塞）
+
+**`cargo` 和 `rustc` 在本机消失了。** `/home/q/cot/repo/cargo/`（PATH 里的工具链目录）
+整个不在了，系统里也没有别的副本：
+
+```
+$ ls /home/q/cot/repo/
+go  node_global  uv          # 原本的 cargo/ 目录不见了
+$ find / -name rustc -o -name cargo 2>/dev/null | grep -v /proc/
+(空)
+$ cargo --version
+zsh:1: command not found: cargo
+```
+
+已构建的 `target/release/qjs`（15:58，即版本号改成 0.11.0 之后那次构建）还能跑，但**任何新
+代码都无法编译**。
+
+对一个 66 处访问点、漏一处就静默答错的重写来说，"写完不能编译"不是可接受的中间状态——那正是
+§2 两次失败的形式（`unsafe` 块类型检查通过，错的是不变量）。而这次连类型检查都没有。
+
+所以这一轮停在第 1 步之前，把设计、规模、纪律（§25.2–§25.4）写下来，等工具链回来再按那三步
+走。**本轮没有改动 `interp.rs` 一个字节。**
+
+### 25.6 工具链恢复后的第一条命令
+
+```sh
+cargo build --release -p quickjs-cli --bin qjs   # 先确认能编
+BENCH_SCALE=1 BENCH_REPEAT=3 ./scripts/bench.sh call:recursion   # 先记下基线
+```
+
+第二步那个数字（`call:recursion` 0.09–0.10，每次调用 1852 条指令）就是第 1 步要打败的东西。
