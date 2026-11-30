@@ -73,6 +73,13 @@
 > 真正的候选见 `docs/nfr-6-discussion.md` §25.3：`Frame` 的 240 字节搬运（`execute` 里
 > `imulq $0xf0` 占 7.8%）和纯分派（34 vs 19 条指令）。NFR-6 的决定不变。
 
+### 发布
+
+5 个 crate 已上传 crates.io（`quickjs-gc` / `quickjs-parse` / `quickjs-regexp` /
+`quickjs-compile` / `quickjs-pure`），顺序由依赖决定——前一个上架后，后一个才能从 registry
+解析到它的版本。第一次 `--upload` 撞上 `[56] Connection reset by peer`，`cargo search`
+确认 `quickjs-gc` 仍是 0.10.1（未落地）后重试成功。
+
 ### 验收
 
 - 门禁全绿：`cargo test --workspace`（157 个 `builtins` 测试）、`lang-diff` 80/85、
