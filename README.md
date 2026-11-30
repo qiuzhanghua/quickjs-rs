@@ -13,7 +13,7 @@
 - 📌 当前版本：**v0.10.1** —— **限制真的会停住**：`--memory-limit` / `--stack-size` 不再是
   帮助里的谎话。`var a = []; for(;;) a.push(1.5)` 现在抛可 `catch` 的 `InternalError: out of
   memory`，深递归抛 `InternalError: stack overflow`（参考的错误形状，不是 V8 的字符串）。
-  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能：13 个用例 **0.06×–0.45× C 版**
+  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能：13 个用例 **0.08×–0.45× C 版**
   （`string:concat` 是唯一接近 0.5× 的用例，`dispatch:empty-loop` 次之），**NFR-2 的 0.5× 整体未达标**，
   差距是属性查表、每 `+=` 的三次分配和每元素的借用，见 [`docs/m12-plan.md`](docs/m12-plan.md) §4
   与 [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md)
@@ -26,7 +26,7 @@
   `for await`、ES 模块（`import`/`export`、循环导入、`import()`、JSON/text 模块）、`RegExp`、
   `Symbol`、`Map`/`Set`、`BigInt`、TypedArray（`DataView`、29 个数组方法中的 28 个）、
   `Iterator` helpers、`Array.fromAsync`
-- 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11、M12a 已完成，M12b 进行中（五轮，0.06×–0.45×）**；
+- 🚧 当前进度：**M0–M6、M9、M10a/M10b、M11、M12a 已完成，M12b 进行中（六轮，0.08×–0.45×）**；
   M7/M8 各有残留，M10c 早期错误是按批推进的长尾。下一步见
   [`docs/m12-plan.md`](docs/m12-plan.md) §5——按“收益 × 可验证性”排，不是按“看起来像优化”排
 - 🔁 换一台机器接手：先跑 `./scripts/setup-oracle.sh`——**否则差分与基准只会打印 SKIPPED
@@ -61,7 +61,7 @@
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
-| M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）五轮后 **0.06×–0.45×**（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存），**NFR-2 的 0.5× 整体未达标**：剩下的是属性表线性扫描与每元素的 `RefCell` 借用——**不是** `unsafe` 的限制，证据见 [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) |
+| M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）六轮后 **0.08×–0.45×**（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存），**NFR-2 的 0.5× 整体未达标**：剩下的是属性表线性扫描与通用调用路径（`CallMethod`）——**不是** `unsafe` 的限制，证据见 [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) |
 | M15 | C ABI 层 | ⬜（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |

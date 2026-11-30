@@ -72,25 +72,25 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 | `6a0119c` | NFR-2 改成四条可判定的目标 + `bench.sh --assert` |
 | `75462f8` | `string:concat` 就地追加（0.05× → **0.52×**） |
 
-**当前 13 个用例：0.08×–0.52×。** 逐用例的账在
+**当前 13 个用例：0.08×–0.45×（本机基线，见 §3 的机器指纹）。** 逐用例的账在
 [`docs/m12-plan.md`](m12-plan.md) §4——**那张表是 NFR-2 ③ 的唯一来源**，`bench.sh --assert`
 和 `verify-claims.py` 都从它读数字，所以改了实现就要改那张表。
 
 | 用例 | 现在/参考 | 卡在哪 |
 |---|---|---|
-| string:concat | **0.52** ✅ | 已解决：就地追加 |
-| dispatch:empty-loop | 0.29 | 分派本身 |
-| dispatch:arith | 0.31 | 分派 + 算术 |
-| array:map | 0.22 | — |
-| object:allocate | 0.17 | `DefineField` 每字段一次插入 |
-| call:loop | 0.16 | — |
-| property:polymorphic | 0.15 | 属性表线性扫描 |
-| property:monomorphic | 0.14 | 同上 |
-| global:read | 0.14 | 同上 |
-| property:method-call | 0.11 | 同上 |
-| array:indexed | 0.09 | 属性表扫描 + `RefCell` 借用 |
-| call:recursion | 0.09 | `lookup_key` 线性扫描 |
-| array:push | 0.08 | 元素写入 + 增长 |
+| string:concat | **0.45** ✅ | 已解决：就地追加 |
+| dispatch:empty-loop | 0.30 | 分派本身 |
+| array:map | 0.17 | — |
+| object:allocate | 0.16 | `DefineField` 每字段一次插入 |
+| dispatch:arith | 0.15 | 分派 + 算术 |
+| array:indexed | **0.14** | 已解决：整数下标的字符串往返（**不是** `RefCell`） |
+| call:loop | 0.12 | — |
+| property:polymorphic | 0.10 | 属性表线性扫描 |
+| property:monomorphic | 0.10 | 同上 |
+| global:read | 0.10 | 同上 |
+| array:push | 0.10 | 通用调用路径（`CallMethod` 无快路） |
+| property:method-call | 0.09 | 属性表扫描 + 调用 |
+| call:recursion | 0.08 | `lookup_key` 线性扫描 |
 
 ---
 
@@ -98,10 +98,19 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 
 按“收益 × 可验证性”，不要按“看起来最像 optimization”：
 
-1. **元素路径去 `RefCell`**（`array:indexed` 0.09、`array:push` 0.08）——两个最慢的用例，
-   且成因已经量出来了
-2. **形状/隐藏类**（`call:recursion`、`property:*`、`object:allocate`）——**最大的一次重构**，
+1. ~~**元素路径去 `RefCell`**~~ **已完成，而且原名是错的**（第六步，见
+   `docs/m12-plan.md` §4）。`RefCell::borrow()` 从来不是主因；真正的开销是整数下标被
+   `propkey` 转成字符串、再由 `array_index` 解析回来，而 `run_fast` 里根本没有
+   `GetArrayEl` 快路。补上快路后 1013 → 478 ms（0.06 → 0.14）。
+2. **`CallMethod` 的快路**（`array:push` 0.10）——`a.push(i)` 编译成 `get_field2` +
+   `call_method`，不走 `ArrayPush`；每次 push ~290 ns 而参考 ~27 ns。
+3. **形状/隐藏类**（`call:recursion`、`property:*`、`object:allocate`）——**最大的一次重构**，
    放在最后，因为它会同时动属性表、内联缓存和对象布局
+
+**教训（这是第二次同一类错误）**：`string:concat` 那轮把原因猜成"rope 造得不好"，实际是
+`JS_ConcatStringInPlace`；这一轮把原因猜成"`RefCell` 借用"，实际是字符串往返。**两次都是
+先有诊断、后有测量**。诊断写进文档前必须先隔离测一遍——`m12-plan` §4 那两个 224 ns 和
+290 ns 的数字才是可以据以动手的东西。
 
 `string:concat` 那一轮的经验值得沿用：**先读参考实现怎么做的，再猜自己哪里慢**。我那轮的
 诊断（“rope 造得不好”）是错的，真正的答案是 `OP_add_loc` + `JS_ConcatStringInPlace`。

@@ -7354,6 +7354,20 @@ impl<'a> Interp<'a> {
                         let value = self.pop();
                         self.put_arg(insn.a as usize, value);
                     }
+                    // `a[i]` with an integer index on a dense array: see `fast_array_get`
+                    // for why a non-hole own element is exactly the slow path's answer.
+                    // The two operands are *peeked*, so a miss leaves the stack as the
+                    // slow path expects to find it.
+                    Opcode::GetArrayEl if self.fast_array_get().is_some() => {
+                        // The guard already ran the lookup; take it again so the arm needs
+                        // no unwrapping. Cheap: one `peek` and a `Vec::get`.
+                        let Some(value) = self.fast_array_get() else {
+                            return self.stop(pc);
+                        };
+                        self.pop();
+                        self.pop();
+                        self.push(value);
+                    }
                     // -- constants ---------------------------------------------------
                     Opcode::PushMinus1
                     | Opcode::Push0
@@ -7435,6 +7449,46 @@ impl<'a> Interp<'a> {
     /// cannot run script, so the arm may not throw and may not change frames.
     fn numeric_pair(&self) -> bool {
         is_number(&self.peek(0)) && is_number(&self.peek(1))
+    }
+
+    /// `a[i]` for a dense array and an integer index, without the string round trip.
+    ///
+    /// The slow path answers this by turning `i` into a string (`propkey` →
+    /// `number_to_string`) and then parsing it straight back (`read_field_key` →
+    /// `array_index`). Measured on `array:indexed`: the element access costs 224ns per
+    /// iteration beyond the loop it sits in, and that往返 is the bulk of it — a `String`
+    /// key is *slower* still (6.00s vs 5.42s for 5M reads) because it pays the parse
+    /// without even the cheap `Int` formatting.
+    ///
+    /// Returns `None` — leaving the stack untouched for the slow path — unless the answer is
+    /// unambiguously the one the slow path would give:
+    ///
+    /// * the key is a non-negative integer below `2^32-1` (that bound is `array_index`'s:
+    ///   `2^32-1` is the length, not an index),
+    /// * the receiver is an array's dense prefix (`array_get` answers `None` for a proxy, a
+    ///   typed array or an ordinary object, all of which have their own rules),
+    /// * the slot holds a real value, not a [`Value::Hole`] — a hole is where the slow path
+    ///   starts walking the prototype chain, and `a[i]` on a hole must find
+    ///   `Array.prototype[i]` if it exists rather than `undefined`.
+    ///
+    /// The last condition is the one that makes this safe rather than merely fast: an own
+    /// element always wins over the prototype, so a non-hole hit needs no further lookup.
+    fn fast_array_get(&self) -> Option<Value> {
+        let Value::Int(index) = self.peek(0) else {
+            return None;
+        };
+        // `array_index` rejects `2^32-1` and every negative number; `0..u32::MAX` is that
+        // set for an `i32`.
+        if index < 0 {
+            return None;
+        }
+        let Value::Object(object) = self.peek(1) else {
+            return None;
+        };
+        match object.array_get(index as usize) {
+            Some(value) if !matches!(value, Value::Hole) => Some(value),
+            _ => None,
+        }
     }
 
     /// Leave the fast loop in front of the record at `pc`, having executed nothing of it.

@@ -240,7 +240,7 @@ NFR-2 的 0.5× 仍未达标，还差 2.5–8 倍。**
 | 用例 | 它现在的时间花在哪 |
 |---|---|
 | `dispatch:*` | 每次分派仍要：取记录 → 两次 `frames.last()`（各带一个 panic 分支）→ 写 `at`/`pc` → `check_memory` → 间接跳转 → opcode 臂里的 `frame_mut()` + `Vec::push` 容量检查。参考的对应 opcode 是 `*++sp = fp[idx]` 加一次 `goto *dispatch[*pc++]` |
-| `array:indexed` 0.06 | 元素读写走 `JsObject` 的 `RefCell` 借用（`data.borrow_mut()`），每元素一次借用检查 + 一次稀疏/稠密分支 |
+| `array:indexed` 0.06（**已解决，见下**） | 原以为卡在 `RefCell` 借用。实测是整数下标被 `propkey` 转成字符串（`number_to_string` 分配 `Wtf8`），再由 `read_field_key` 的 `array_index` 解析回整数；`run_fast` 里根本没有 `GetArrayEl` 快路，每次元素读取都要 `stop(pc)` 回慢路。第六步补上快路后 1013 → 478 ms |
 | `call:recursion` 0.09 | 每次调用 **4 次堆分配**（`args`、`passed`、`locals`、`cells`）+ 一次 `Frame` 拷贝 |
 | `string:concat` 0.06 | 每次 `+=` **3 次 GC 分配**（合并右子、新 rope 节点、外层 `Gc::new`），参考是 1 次 |
 
@@ -250,7 +250,8 @@ NFR-2 的 0.5× 仍未达标，还差 2.5–8 倍。**
    而且每次都带一条 panic 分支。改成"当前帧的 stack/locals 是 `Interp` 的字段、调用时把旧帧
    换进 `Vec`"，这些全部变成一次指针+长度加载。**这是最大的一笔，也是剩下最值得做的。**
 2. **帧分配进 arena**：一次调用一次分配，而不是四次。
-3. **元素路径去借用**：`array:indexed` 的 0.06× 主要是 `RefCell` 的借用计数与分支。
+3. **元素路径去借用**：**已证明不是 `RefCell`**——见第六步。真正的开销是整数下标的
+   字符串往返，已经用 `GetArrayEl` 快路绕开。
 4. **更多超指令**：`a[i] += 1`、`x -= k`、`get_loc; get_field`（带内联缓存的那一对）。
 
 **还有一件必须说清楚的事**：参考的 1.5 ns/指令里没有边界检查，而 NFR-6 规定 `unsafe` 只能出现在
@@ -339,18 +340,21 @@ NFR-2 的 0.5× 仍未达标，还差 2.5–8 倍。**
 | 用例 | v0.10.0 | 第三步 | 现在 | 现在/参考 |
 |---|---|---|---|---|
 | dispatch:empty-loop | 2828 | 1114 | **553** | 0.04 → **0.30** |
-| dispatch:arith | 1805 | 1165 | **807** | 0.10 → **0.16** |
-| property:monomorphic | 1463 | 1011 | **786** | 0.08 → **0.09** |
-| property:polymorphic | 1984 | 1391 | **1070** | 0.07 → **0.10** |
-| property:method-call | 1037 | 846 | **806** | 0.08 → **0.09** |
-| global:read | — | — | **632** | **0.09**（新用例） |
-| array:indexed | 1582 | 1069 | **1013** | 0.04 → **0.06** |
-| array:push | 406 | 325 | **314** | 0.06 → **0.09** |
-| array:map | 607 | 576 | **698** | 0.18 → **0.17** |
-| call:recursion | 157 | 153 | **172** | 0.07 → **0.08** |
-| call:loop | 632 | 465 | **401** | 0.08 → **0.11** |
+| dispatch:arith | 1805 | 1165 | **806** | 0.10 → **0.15** |
+| property:monomorphic | 1463 | 1011 | **781** | 0.08 → **0.10** |
+| property:polymorphic | 1984 | 1391 | **1065** | 0.07 → **0.10** |
+| property:method-call | 1037 | 846 | **781** | 0.08 → **0.09** |
+| global:read | — | — | **626** | **0.10**（新用例） |
+| array:indexed | 1582 | 1069 | **478** | 0.04 → **0.14** |
+| array:push | 406 | 325 | **310** | 0.06 → **0.10** |
+| array:map | 607 | 576 | **671** | 0.18 → **0.17** |
+| call:recursion | 157 | 153 | **167** | 0.07 → **0.08** |
+| call:loop | 632 | 465 | **382** | 0.08 → **0.12** |
 | string:concat | 163 | 142 | **22** | 0.05 → **0.45** |
-| object:allocate | 884 | 707 | **637** | 0.12 → **0.16** |
+| object:allocate | 884 | 707 | **630** | 0.12 → **0.16** |
+
+`array:indexed` 那一行是第六步（`GetArrayEl` 快路）之后的账：1013 → 478 ms，比值
+0.06 → 0.14。它是本轮唯一一个**越过 0.15 线**的用例改动（虽然仍在线下 0.01）。
 
 ### 基线为什么分手记
 
@@ -394,7 +398,8 @@ NFR-2 的 0.5× 整体仍未达标，剩下六个用例卡在属性表线性扫�
 |---|---|
 | `call:recursion` 0.09 卡在属性查表 | 采样：`get_global` → `lookup_key` 19%。全局缓存已经在，但 `fib` 的 `fib` 名字每次仍要 `PropertyKey` 比较；剩下的是 `own_property_including_array` 的线性扫描，要**隐藏类/形状**才能去掉 |
 | `string:concat` 0.07 卡在每次 `+=` 三次 GC 分配 | 合并右子、新 rope 节点、外层 `Gc::new`，参考是 1 次 |
-| `array:indexed` 0.08 卡在每元素一次 `RefCell` 借用 | `data.borrow()` + 稀疏/稠密分支 |
+| `array:indexed` 0.14 已解决——**成因不是 `RefCell`** | 原先记的是"每元素一次 `RefCell` 借用"，实测是**整数下标被转成字符串再解析回来**：`propkey` 走 `number_to_string` 分配一个 `Wtf8`，`read_field_key` 又用 `array_index` 解析回整数。`RefCell::borrow()` 只是一次计数器自增，从来不是主因。第六步加了 `GetArrayEl` 快路（`run_fast` 里原先**完全没有**这个指令），1013 → 478 ms |
+| `array:push` 0.10 卡在方法调用路径 | `a.push(i)` 编译成 `get_field2 push` + `call_method`，**不走 `ArrayPush` 指令**，而 `CallMethod` 同样没有快路。实测每次 push 约 290ns（参考 ~27ns），空循环只有 50ns/次——差的是整个通用调用机制，不是元素写入 |
 | `object:allocate` 0.17 卡在字段定义 | `DefineField` 14%：每个字段一次属性插入 |
 | `dispatch` 0.21–0.27 卡在慢路本身 | 剩下的是 `check_memory`（−2%，已排除）、`frame_mut()` + `Vec::push` 容量检查、opcode `match` 的间接跳转 |
 
@@ -452,6 +457,50 @@ rope 造得不够好。采样和读参考源码之后，真正的原因有两个
 `dispatch:empty-loop` **629 → 445ms（0.21 → 0.29）**，`dispatch:arith` 667 → 569（0.27 → 0.33），
 `call:loop` 330 → 296（0.15 → 0.18）。
 
+### 第六步：`array:indexed` 从 0.06 到 0.14 —— 诊断是错的，不是 `RefCell`
+
+交接文档把下一步写成"元素路径去 `RefCell`"，理由是 `array:indexed` 0.09 卡在每元素一次
+`data.borrow()`。**这个诊断错了，而且错得像个陷阱**：`RefCell::borrow()` 只是一次计数器
+自增，一次几纳秒，而两个引擎在这个用例上差了一个数量级。
+
+隔离测量（500 万次迭代，本机）：
+
+| 变体 | 时间 |
+|---|---|
+| `total += (j & 63)` 纯算术 | 4.30 s |
+| `total += values[j & 63]` | 5.42 s |
+| 差（数组元素访问） | 1.12 s = **224 ns/次** |
+| `total += o.a`（对象属性，有内联缓存） | 4.65 s |
+
+对照参考：整个用例 68 ms。所以差的不是一次借用，是**每次元素访问 224 ns**。
+
+读代码找到真相：`values[j & 63]` 在字节码里是 `GetArrayEl`，而 **`run_fast` 里根本没有
+这个指令**——每次元素读取都 `stop(pc)` 回慢路，慢路做的是：
+
+1. `propkey(&key)`：`Value::Int` 走 `propkey_of` → `number_to_string` → **分配一个 `Wtf8`**
+2. `read_field_key`：`key.as_str()` → `array_index(text)` **解析回整数**
+3. `object.array_get(index)`：`data.borrow()` 里一次 `Vec::get`
+
+一次遍历里两次字符串操作、一次堆分配。旁证：用字符串下标绕开第 1 步反而**更慢**
+（6.00 s vs 5.42 s），因为它付了第 2 步却不省第 1 步的整数格式化。
+
+**改法**是给 `run_fast` 补 `GetArrayEl` 快路，判据写成"当且仅当答案与慢路完全一致时才接管"：
+
+- 键是非负 `Int`（`array_index` 拒绝负数与 `2^32-1`，后者是 length 不是下标）
+- 接收者是数组的稠密前缀（`array_get` 对 proxy/typed array/普通对象答 `None`，各有各的规则）
+- 槽位是真实值而非 `Value::Hole`——**这条是安全性所在**：hole 必须走慢路沿原型链找
+  `Array.prototype[i]`，而命中的自有元素一定压过原型，无需再查
+
+两个操作数都是 `peek` 而非 `pop`，所以任何一条不满足都不会改变栈，慢路接手时看到的现场
+和它自己期望的一致（与 `Opcode::Add if self.numeric_pair()` 同一套约定）。
+
+`array:indexed` **1013 → 478 ms，0.06 → 0.14**。`array:push` 顺带 314 → 310。
+
+`array:push` 没有跟着变快，因为它的瓶颈在别处：`a.push(i)` 编译成 `get_field2 push` +
+`call_method`（**不走 `ArrayPush` 指令**），而 `CallMethod` 同样没有快路。实测每次 push
+约 290 ns（参考 ~27 ns），而同一循环去掉 push 只要 50 ns/次——差的是整个通用调用机制。
+那是下一步的事。
+
 ### 进 check.sh 的是什么
 
 `BENCH_MODE=check`：把每个用例压到 ≤200 次迭代，只比 checksum，0.4 秒。**速度不进 check.sh**
@@ -478,7 +527,8 @@ rope 造得不够好。采样和读参考源码之后，真正的原因有两个
       要求两个 `Int`）、帧缓冲回收池、全局读缓存、新增 `global:read` 用例。总账
       **0.07×–0.27×**，`dispatch:empty-loop` 1114 → 629ms
 - [ ] M12b 第五步（下一轮）：形状/隐藏类（`call:recursion` 的 19% 在 `lookup_key`）、
-      `string:concat` 的分配、元素路径去 `RefCell` 借用、`define_field` 批量插入
+      `string:concat` 的分配、`define_field` 批量插入，以及 `CallMethod` 的快路
+      （`array:push` 卡在这里）
 - [ ] **NFR-6 的决定**：`0.5×` 需要操作数栈的免检访问，而 `interp.rs` 不在 `unsafe` 白名单里。
       要么搬进白名单模块并逐处 `// SAFETY:`，要么把 NFR-2 的目标下调 —— 见 §4 末尾
 - [ ] 字符串 rope 的深度上限是**折中**：超过 2048 层整体 flatten（`O(n²/2048)`），参考是在
