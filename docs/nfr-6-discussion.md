@@ -313,3 +313,39 @@ perf record -e task-clock -F 4000 -o /tmp/p.data ./target/release/qjs /tmp/long.
 要验证的话，最小的实验是：给 `Value` 里那几个 `Gc` 变体做一个不需要 drop 的表示（或者
 干脆先量一个只有 `Int`/`Float`/`Undefined` 的窄 `Value` 走同一条路径差多少指令）。在那之前
 不动 `Value`——它是全库最大的类型改动，和 §2 的搬栈重构同级风险。
+
+### 9.1 一个历史误判：`m12-plan.md` 的"16 字节所以 NaN boxing 无用"
+
+`docs/m12-plan.md:192` 记着：
+
+> `Value` 与参考的 `JSValue` | 都是 **16 字节** —— NaN boxing 在这个代码库里**不是**收益点
+
+**大小一样，ABI 不一样，而 ABI 才是判据。** 今天的反汇编把这件事摆得很清楚：
+
+```asm
+; 热循环里 GetLoc 那一臂（execute+0x148 起）
+155750:  mov  0x1c0(%r13),%rax      ; insns.ptr
+15575a:  shl  $0x4,%rcx             ; pc * 16
+15575e:  mov  (%rax,%rcx,1),%r14d   ; insn.op
+...
+1557ac:  lea  0x50(%rsp),%rdi       ; ← 结果写进栈上的 Value
+1557b4:  call <Interp>::get_loc
+1557b7:  mov  0x220(%r15),%rdi
+1557c7:  lea  0x50(%rsp),%rdx       ; ← 再把栈上那个 Value 的地址传出去
+1557cc:  call <Interp>::push
+```
+
+每次 `get_loc`/`push` 都要把 16 字节的 `Value` 摆到 `0x50(%rsp)`，再用指针传参、再读回来。
+SysV x86-64 的规则是：`struct`/`enum` 超过 16 字节、或者 16 字节但字段不是两个整数，就
+**必须走内存**。`Value` 是 enum，走内存。参考的 `JSValue` 是 NaN boxing 的 8 字节整数，
+两个都用单寄存器传。
+
+所以 `perf annotate` 里那些数字才有了解释：
+
+- `push` 里 65.6% 在 `movups %xmm0, (%rax,%rcx)` —— 栈缓冲区写入（本身不贵，但前面
+  还有 load/store 的栈往返）
+- `execute` 里 29.5% 在 `movapd %xmm0, 0x10(%rsp)` —— `relational` 的结果 spill 到栈
+- 每次分派 105 条硬件指令 vs 参考 30.9
+
+**修正**：NaN boxing 的收益点不是"省字节"，是"让 `Value` 在比较、压栈、槽位访问时都走
+单寄存器"，从而让这些微操作从 `lea`+`mov`+`call` 的栈往返变成寄存器直传。
