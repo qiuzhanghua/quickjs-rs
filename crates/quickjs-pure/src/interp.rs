@@ -4708,6 +4708,44 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Ignore => Ok(()),
                     };
                 }
+                // The element vector is only half of `[[Set]]` for an index: the
+                // prototype chain is consulted first, and a setter there answers instead
+                // of the element store. This branch used to write the element directly, so
+                // an `Object.defineProperty(Array.prototype, '0', {set})` never ran —
+                // `arr[0] = 7` stored 7 in the array and left the setter untouched, where
+                // the reference calls the setter and the array keeps no own index.
+                if let Some((owner, property)) = lookup_key(object, key)
+                    && !owner.ptr_eq(object)
+                {
+                    match &property {
+                        property if property.is_accessor() => {
+                            match &property.setter {
+                                Some(setter) if !matches!(setter, Value::Undefined) => {
+                                    let receiver = Value::Object(object.clone());
+                                    self.call_value(setter.clone(), receiver, vec![value])?;
+                                }
+                                _ => {
+                                    return match on_failure {
+                                        DeleteFailure::Throw => Err(self.type_error(format!(
+                                            "cannot set property '{text}', it has only a getter"
+                                        ))),
+                                        DeleteFailure::Ignore => Ok(()),
+                                    };
+                                }
+                            }
+                            return Ok(());
+                        }
+                        property if !property.writable => {
+                            return match on_failure {
+                                DeleteFailure::Throw => {
+                                    Err(self.type_error(format!("'{text}' is read-only")))
+                                }
+                                DeleteFailure::Ignore => Ok(()),
+                            };
+                        }
+                        _ => {}
+                    }
+                }
                 if object.array_set(self.heap, index as usize, value.clone()) {
                     return Ok(());
                 }
@@ -4769,17 +4807,38 @@ impl<'a> Interp<'a> {
         }
         if let Some((owner, property)) = lookup_key(object, key) {
             if property.is_accessor() {
-                if let Some(setter) = &property.setter
-                    && !matches!(setter, Value::Undefined)
-                {
-                    let receiver = Value::Object(object.clone());
-                    self.call_value(setter.clone(), receiver, vec![value])?;
+                match &property.setter {
+                    Some(setter) if !matches!(setter, Value::Undefined) => {
+                        let receiver = Value::Object(object.clone());
+                        self.call_value(setter.clone(), receiver, vec![value])?;
+                    }
+                    // §10.1.9.2 step 3: an accessor with no setter refuses the write.
+                    // Sloppy code swallows that refusal, strict code raises — the same
+                    // rule the read-only *data* property below follows, and skipping it
+                    // made `(function(){"use strict"; o.x = 9})()` on a getter-only `x`
+                    // return silently. The reference answers `TypeError: 'x' is
+                    // read-only`.
+                    _ => {
+                        return match on_failure {
+                            DeleteFailure::Throw => {
+                                Err(self.type_error(format!("'{key}' is read-only")))
+                            }
+                            DeleteFailure::Ignore => Ok(()),
+                        };
+                    }
                 }
                 return Ok(());
             }
-            // An inherited *data* property is shadowed by an own property on the
-            // receiver; a non-writable one is not.
-            if owner.ptr_eq(object) && !property.writable {
+            // A non-writable data property refuses the write, own **or inherited**: an
+            // own one stops here because nothing may change it, and an inherited one
+            // because §10.1.9.2 step 4 refuses to create the shadowing own property.
+            //
+            // The `ptr_eq` this used to carry meant an inherited read-only property fell
+            // through to `define_data_key` and *did* create the shadow — `var o =
+            // Object.create(Object.freeze({x: 1})); o.x = 9` answered `9` and
+            // `o.hasOwnProperty('x')` answered `true`, where the reference answers `1`
+            // and `false`.
+            if !property.writable {
                 return match on_failure {
                     DeleteFailure::Throw => Err(self.type_error(format!("'{key}' is read-only"))),
                     DeleteFailure::Ignore => Ok(()),
@@ -8685,8 +8744,13 @@ impl<'a> Interp<'a> {
             PutField => {
                 let value = self.pop();
                 let object = self.pop();
-                let key = self.atom_key(a as usize);
-                self.write_field_key(&object, &key, value)?;
+                // Borrowed, like the `get_field` arm: `atom_key` would return an owned
+                // `PropertyKey`, which is an `Rc` bump plus its drop for a key the callee
+                // only reads. `this.value = …` is the write half of the hottest loop in
+                // `property:method-call`, and `own_property_key` was 4.8% of the case.
+                let code = self.frame().code.clone();
+                let key = &code.atom_keys[a as usize];
+                self.write_field_key(&object, key, value)?;
             }
             PutArrayEl => {
                 let value = self.pop();
@@ -9218,15 +9282,6 @@ impl<'a> Interp<'a> {
     /// instead — as this used to — ran `Wtf8::from_rc_str`, and that *allocates*: it
     /// makes a fresh `Rc<[u8]>` and copies the bytes. A `malloc` per property read was
     /// 5.3% of `property:monomorphic`.
-    fn atom_key(&self, index: usize) -> PropertyKey {
-        self.frame()
-            .code
-            .atom_keys
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| PropertyKey::String(crate::value::Wtf8::new(String::new())))
-    }
-
     fn atom_text(&self, index: usize) -> String {
         self.frame()
             .code
@@ -10281,6 +10336,27 @@ impl<'a> Interp<'a> {
                 &format!("cannot set property '{key}' of {}", object.to_js_string()),
             )));
         };
+        // The write half of the property inline cache, in effect: an own, writable,
+        // non-accessor data property already holds this key, so `[[Set]]` has nothing to
+        // decide — no prototype walk (an own property shadows the chain before a setter
+        // there could matter), no extensibility check (the object already has the key),
+        // and no `[[DefineOwnProperty]]`.
+        //
+        // `this.value = …` inside a method is the whole write side of
+        // `property:method-call`, and it was reaching `set_property_with_key` with its
+        // proxy test, its typed-array test, its array-index test and finally a linear
+        // scan — 5.3% `own_property_key` plus the `memcmp` inside it.
+        //
+        // Every disqualifier is checked here: a proxy traps the set, an array index and
+        // `length` live outside the property table, and a typed array's element is stored
+        // through its view's element type.
+        if object.proxy_state().is_none()
+            && !object.is_array()
+            && object.typed_array_element_type().is_none()
+            && object.write_value_key(key, value.clone())
+        {
+            return Ok(());
+        }
         // `put_field`/`put_array_el` are plain assignments, so the mode decides.
         let on_failure = if self.frame().code.code.strict {
             DeleteFailure::Throw

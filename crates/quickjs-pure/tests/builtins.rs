@@ -4299,3 +4299,92 @@ print(tag(function* () {}));
          [object Function]\n"
     );
 }
+
+/// `[[Set]]` refuses where it must, and refuses *silently* in sloppy code only.
+///
+/// Four clauses of §10.1.9.2, each one a case the engine used to answer differently from
+/// the reference. The two that matter most are the inherited ones: an inherited read-only
+/// **data** property must not be shadowed by a new own property, and an inherited
+/// **accessor with no setter** must not be shadowed either. Both used to fall through to
+/// `define_data_key` and create the shadow, which is a silent wrong answer to a legal
+/// program — the write "succeeded" and the value the script read back was its own.
+///
+/// The accessor cases are also why the sloppy/strict split has to be exact: the same
+/// refusal is a `TypeError` in strict code and a no-op in sloppy code.
+#[test]
+fn an_assignment_that_cannot_stick_refuses_the_way_the_spec_says() {
+    // §10.1.9.2 step 3 — an accessor with no setter.
+    assert_eq!(
+        eval(
+            "function t(f){ try { f(); return 'no throw' } catch (e) { return e.name } }\n\
+             var own = {}; Object.defineProperty(own, 'q', { get: function () { return 4; } });\n\
+             print(t(function () { (function () { 'use strict'; own.q = 9; })(); }));\n\
+             own.q = 9;\n\
+             print(own.q);"
+        ),
+        "TypeError\n4\n"
+    );
+    // §10.1.9.2 step 4 — an inherited non-writable data property is neither written nor
+    // shadowed, in either mode.
+    assert_eq!(
+        eval(
+            "function t(f){ try { f(); return 'no throw' } catch (e) { return e.name } }\n\
+             var frozen = Object.freeze({ x: 1 });\n\
+             print(t(function () { var a = Object.create(frozen);\n\
+                 (function () { 'use strict'; a.x = 2; })(); }));\n\
+             var b = Object.create(frozen); b.x = 2;\n\
+             print(b.x, b.hasOwnProperty('x'));\n\
+             var deep = Object.create(Object.create(frozen)); deep.x = 2;\n\
+             print(deep.x, deep.hasOwnProperty('x'));"
+        ),
+        "TypeError\n1 false\n1 false\n"
+    );
+    // The same refusal through a class's own getter, which is the shape real code hits.
+    assert_eq!(
+        eval(
+            "function t(f){ try { f(); return 'no throw' } catch (e) { return e.name } }\n\
+             class K { get m() { return 1 } }\n\
+             print(t(function () { var k = new K();\n\
+                 (function () { 'use strict'; k.m = 9; })(); }));\n\
+             var k2 = new K(); k2.m = 9;\n\
+             print(k2.m, k2.hasOwnProperty('m'));"
+        ),
+        "TypeError\n1 false\n"
+    );
+    // An inherited *writable* property is shadowed, and an inherited setter runs.
+    assert_eq!(
+        eval(
+            "var base = { y: 1 };\n\
+             var c = Object.create(base); c.y = 5;\n\
+             print(c.y, c.hasOwnProperty('y'), base.y);\n\
+             var st = Object.create({ set w(v) { this._w = v * 3 } }); st.w = 2;\n\
+             print(st._w);"
+        ),
+        "5 true 1\n6\n"
+    );
+}
+
+/// An array index follows the same `[[Set]]` order as any other key: the prototype chain
+/// is consulted **before** the element vector.
+///
+/// The element store used to run first, so a setter installed on `Array.prototype` for an
+/// index was never called and the array kept an own element the reference never creates.
+/// `arr[0] = 7` answered `arr[0] === 7` and `arr._s === undefined`; the reference answers
+/// the opposite.
+#[test]
+fn an_array_index_consults_the_prototype_chain_before_the_element_vector() {
+    assert_eq!(
+        eval(
+            "Object.defineProperty(Array.prototype, '0', {\n\
+                 set: function (v) { this._s = v; },\n\
+                 configurable: true,\n\
+             });\n\
+             var arr = []; arr[0] = 7;\n\
+             print(arr._s, arr.hasOwnProperty('0'));\n\
+             delete Array.prototype['0'];\n\
+             var plain = []; plain[0] = 7;\n\
+             print(plain[0], plain.length);"
+        ),
+        "7 false\n7 1\n"
+    );
+}

@@ -1447,3 +1447,89 @@ get_array_el
 我把这一点写进了测试的注释里，而不是留一个看起来在守它的用例。`eval` 那条路径同理：
 `eval("var g=99")` 进的是**调用者**的 `local_vars`，而 `r()` 里的 `g` 编译期就解析到了
 全局，读到的仍是 1——两个引擎一致，但也不是这个守卫在起作用。
+
+---
+
+## 22. `[[Set]]` 的三个漏判，和写路径的一条捷径（2026-12-01）
+
+一开始只是为了 `property:method-call`（0.12×）。目标是 `this.value += by` 的写那一半：
+`own_property_key` 5.3% + 它内部的 `memcmp`。加了一条捷径，量到 −7.5% 指令。
+
+然后给这条捷径写正确性用例，**发现三个和参考不一致的行为，而且都不是这轮引入的**
+（用 `git stash` 回测确认过：改动前后一模一样）。
+
+### 22.1 三个漏判
+
+**（a）继承的只读数据属性被遮蔽了。** `set_property_with_key` 里那一行是：
+
+```rust
+if owner.ptr_eq(object) && !property.writable {   // ← ptr_eq 让继承的漏了
+```
+
+`Object.create(Object.freeze({x: 1}))` 之后 `o.x = 9`，规范说 §10.1.9.2 step 4 拒绝，
+不创建自有属性。实际答案：
+
+| | `o.x` | `o.hasOwnProperty('x')` |
+|---|---|---|
+| 我们 | `9` | `true` |
+| 参考 | `1` | `false` |
+
+**（b）getter-only 在严格模式下静默。** 同一个函数里，访问器分支是「没有 setter 就
+`return Ok(())`」，两种模式一样。规范要的是 sloppy 静默、strict 抛 `TypeError`——和紧挨着
+的只读数据属性分支遵循的是同一条规则，那一支本来就分了模式，这一支漏了。
+
+**（c）数组索引不查原型链。** `arr[0] = 7` 直接写元素向量，而 `[[Set]]` 要求先查原型链。
+`Object.defineProperty(Array.prototype, '0', {set})` 之后：
+
+| | `arr._s` | `arr.hasOwnProperty('0')` |
+|---|---|---|
+| 我们 | `undefined` | `true` |
+| 参考 | `7` | `false` |
+
+setter 从没被调用，数组还多了个规范不会有的自有索引。
+
+三处都修了。第三处顺手也覆盖了数组索引上的继承只读和继承 getter-only。
+
+### 22.2 捷径本身
+
+写路径没有 inline cache，每次赋值走完整的 `set_property_with_key`：proxy 测试、
+typed-array 测试、数组索引测试、`length` 测试，最后才线性扫一遍属性表。
+
+但 `this.value = …` 的绝大多数情况是「自有、可写、非访问器的数据属性已经在那」——
+那时 `[[Set]]` 没有任何决定要做：自有属性本来就遮蔽原型链，对象本来就有这个键所以
+不用查可扩展性，`[[DefineOwnProperty]]` 也不用跑。所以在 `write_field_key` 最前面加：
+
+```rust
+if object.proxy_state().is_none()
+    && !object.is_array()
+    && object.typed_array_element_type().is_none()
+    && object.write_value_key(key, value.clone())
+{
+    return Ok(());
+}
+```
+
+`write_value_key` 自带「找不到就 `false`」和「访问器/只读也 `false`」，所以三个排除项
+之外它只会在等价的情况下成功。**4397 → 4075 指令/迭代（−7.5%），`property:method-call`
+0.12 → 0.14。**
+
+### 22.3 测试
+
+`builtins.rs` 新增两个，都验证过能抓到 bug（逐个 `git revert` 那一行，测试失败）：
+
+* `an_assignment_that_cannot_stick_refuses_the_way_the_spec_says` —— 5 组断言：自有
+  getter-only（两种模式）、继承只读（两种模式 + 深层原型）、类的 getter、继承可写属性
+  被正常遮蔽、继承 setter 被调用。**回退 `ptr_eq`：`"no throw\n2 true\n2 true\n"`
+  vs 期望 `"TypeError\n1 false\n1 false\n"`。回退 getter-only 分支：`"no throw\n4\n"`
+  vs 期望 `"TypeError\n4\n"`。**
+* `an_array_index_consults_the_prototype_chain_before_the_element_vector` ——
+  **回退那段原型链检查：`"undefined true\n7 1\n"` vs 期望 `"7 false\n7 1\n"`。**
+
+### 22.4 一个观察
+
+这一轮的收益（7.5%）和它挖出来的东西不成比例：**三个沉默的错误答案**，全都在
+`sloppy` 模式下最不易察觉的位置（静默失败、静默遮蔽、静默漏调 setter）。
+
+写「快路径」的时候最容易犯的错就是拿「常见情况」代替「全部情况」。我加捷径时列的排除项
+（proxy / array / typed array）是对的，但如果没有为它写那十几行边界用例，那三个 bug
+会原样留在里面——而 `check.sh` 的差分测试一直是通过的，因为它们不在那 85 个用例里。
