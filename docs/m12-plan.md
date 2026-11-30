@@ -743,7 +743,7 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 `Frame::read_loc`/`read_arg` 成了单一实现，`Interp::get_loc`/`get_arg` 委托给它；融合臂里一
 次借用读两个槽。3 行，无重复逻辑，−7.2%。
 
-#### 下一刀：`Call` 回到快循环
+#### 下一刀：`Call` 回到快循环（已做完，见第十一步）
 
 `call:recursion` 的 profile 里有一处很反常的数字：**`execute_instruction` 占 20.4%**——那是
 慢速执行器。原因是 `fib` 的每次递归调用都是 `Call1`，而 `run_fast` **没有 `Call` 臂**，于是
@@ -757,6 +757,50 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 
 这就是当前的账：**0.15× 需要的不止一处结构性改动**。要么这条路上再叠两三个这样的改动，要么
 回到操作数栈免检（`unsafe`，NFR-6 已放行但至今零个块）。
+
+### 第十一步：`Call` 接回快循环 —— 2.7%，以及一次读错的 profile
+
+第十步留下的靶子是「`Call` 接回 `run_fast`」，理由是 profile 里 `execute_instruction` 占
+`call:recursion` 的 **20.4%**。做完了，收益 **2.7%**。差得远，而差在哪值得写下来。
+
+**改动**：`run_fast` 的签名从 `Option<Value>` 改成 `JsResult<Option<Value>>`（`call_or_push`
+会抛 `stack overflow`），加 `Call|Call0..3` 臂，外层套一个 `'outer` 循环——字节码被调用方的帧
+推上来之后，`insns`（借用**调用者**的 `CompiledCode`）和 `pc` 都描述的是错的那个函数，所以
+`continue 'outer` 重新从栈顶帧取。两个正确性要点：调用者的 `pc` 必须在调用**之前**写回帧里
+（`step` 就是这么做的，否则返回后重跑这次调用），`check_memory` 也必须调（`step` 每指令一次，
+而一次调用要分配帧、局部变量和 cells——跳过就让 `--memory-limit` 每指令多冲一次）。
+
+**收益**（交错测量，两个二进制轮流跑）：
+
+| 用例 | 改前 | 改后 |
+|---|---|---|
+| `call:recursion` | 113 | **110**（−2.7%） |
+| `call:loop` | 254 | **245**（−3.5%） |
+| `property:method-call` | 504 | **496**（−1.6%） |
+
+其余持平（`array:push`/`array:indexed`/`object:allocate` 在噪声内）。
+
+**为什么 20.4% 只换来 2.7%：那个 20.4% 是包含式的。** 采样脚本对每个符号取的是**栈上最深
+出现时的值**，也就是 inclusive time——`execute_instruction` 那 20.4% 里绝大部分是嵌在它下面的
+`call_or_push`(18.1%)、`push_frame`(11.6%)、`pop_frame`(10.4%)，这些**现在仍然要付**。真正
+被省掉的只是「`step()` 的分派 + 覆盖全部 opcode 的大 match + 回到 `execute` 循环再重新进
+`run_fast`」这一圈。改完再采样，`execute_instruction` 已从榜上消失，`call_or_push` 升到第一
+位——臂确实被走到了，省下的就是那一小圈。
+
+**教训（第三次同类）**：§25.1 是"把规模当收益"，第六步是"把 `RefCell` 当瓶颈"，这次是
+**"把 inclusive 当 exclusive"**。三次都是同一个毛病的三个变体：**没有先问"这个数字里哪部分
+是我能拿走的"**。下次读 profile 先看自耗（叶子行），再看包含。
+
+**它够不着任何判定**：`call:recursion` 0.11×，仍在地板下；离散度 0.11 对 0.47 仍不满足
+（需 ≥0.235）。所以这一轮**没有任何一条 NFR-2 判定因此转绿**——留下它是因为它确实减少了工作
+且无回退，不是因为达标。
+
+#### 现在的账
+
+三条判定都没动：① 一个用例破地板（`call:recursion` 0.11），② 离散度不满足，③ 无回退。要
+把 ① 从 0.11 推到 0.15 需要 `call:recursion` 从 110 ms 降到 93 ms（−15%），而它现在的 40% 是
+`execute`+`call_or_push`，往下的每一块都只有个位数百分比。**剩下唯一可能一次拿到两位数的，
+是操作数栈免检（`unsafe`，NFR-6 已放行，`interp.rs` 至今零个块）。**
 
 ### 进 check.sh 的是什么
 
@@ -798,9 +842,13 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
       持平，且会恶化 NFR-2 ② 的离散度）。只留下 `Frame::read_loc`/`read_arg` 一次借用读两槽，
       `dispatch:empty-loop` 0.35 → 0.38。**下一刀是 `Call` 接回快循环**（`execute_instruction`
       占 `call:recursion` 的 20.4%），见第十步
+- [x] M12b 第十一步：`Call` 接回快循环（`run_fast` 改 `JsResult` + `'outer` 重取帧）。
+      `call:recursion` −2.7%、`call:loop` −3.5%，其余持平。**没有判定因此转绿**；profile 的
+      20.4% 是 inclusive，自耗只有 2.7%，见第十一步
 - [ ] **帧的下一刀（下一版）**：原计划"五个 `Vec` 合成一条 push-down 缓冲"**已作废**——
       实测 `locals`/`cells`/`passed_overflow` 在最慢用例里都是空的，合并省到零。(a) 缩
-      `Frame` **已做完，1%，见第九步**；**(b) 帧缓存已否决**（见第十步）。剩下 **(c) `Call`
-      接回快循环** 和 **(d) 纯分派 34 vs 19 条/指令**（空循环差分，这才需要 `unsafe`）
+      `Frame` **已做完，1%，见第九步**；**(b) 帧缓存已否决**（见第十步）；**(c) `Call` 接回
+      快循环已做完，2.7%，见第十一步**。剩下只剩 **(d) 纯分派 34 vs 19 条/指令**——操作数栈
+      免检，需要 `unsafe`
 - [ ] 字符串 rope 的深度上限是**折中**：超过 2048 层整体 flatten（`O(n²/2048)`），参考是在
       60 层**再平衡**（`O(n log n)`）。§4 记了为什么先选前者

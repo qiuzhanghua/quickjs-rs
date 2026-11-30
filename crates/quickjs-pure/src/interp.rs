@@ -3244,8 +3244,9 @@ impl<'a> Interp<'a> {
             // `Some(value)` means the function ended by running off the end of its
             // instruction array, which is a normal return.
             let step = match self.run_fast() {
-                Some(value) => Ok(Step::Return(value)),
-                None => self.step(),
+                Ok(Some(value)) => Ok(Step::Return(value)),
+                Ok(None) => self.step(),
+                Err(signal) => Err(signal),
             };
             match step {
                 Ok(Step::Continue) => {}
@@ -7436,318 +7437,388 @@ impl<'a> Interp<'a> {
     ///
     /// Each arm below is the *same* helper the slow arm calls (`get_loc`, `put_loc`,
     /// `push`, `pop`, `binary_add`), so only the dispatch bookkeeping is new.
-    fn run_fast(&mut self) -> Option<Value> {
+    fn run_fast(&mut self) -> JsResult<Option<Value>> {
         use crate::insn::Fused;
-        // One reference-count bump per *slow* instruction (a call, an allocation, a
-        // property access), never one per instruction — that distinction is worth
-        // two orders of magnitude and was measured as such.
-        let (code, mut pc) = {
-            let frame = self.frame();
-            (frame.code.clone(), frame.pc)
-        };
-        let insns = &code.insns;
-        loop {
-            let Some(insn) = insns.get(pc).copied() else {
-                self.frame_mut().pc = pc;
-                return Some(Value::Undefined);
+        // The outer loop exists only so a `Call` can come back through here: once a
+        // bytecode callee's frame is on top, `insns` — which borrows the *caller's*
+        // `CompiledCode` — describes the wrong function, and `pc` belongs to that wrong
+        // frame. Re-entering re-reads both from whichever frame is now on top. Every
+        // other exit from the inner loop returns, so this costs one loop per call.
+        'outer: loop {
+            // One reference-count bump per *slow* instruction (a call, an allocation, a
+            // property access), never one per instruction — that distinction is worth
+            // two orders of magnitude and was measured as such.
+            let (code, mut pc) = {
+                let frame = self.frame();
+                (frame.code.clone(), frame.pc)
             };
-            match insn.fused {
-                // `x = k`
-                Fused::StoreImm => self.put_loc(insn.a as usize, Value::Int(insn.b as i32)),
-                // `x += k` on an integer. Anything else — a string, a float, a BigInt, an
-                // object — stops the loop so `binary_add` can decide.
-                Fused::AddImmLoc => {
-                    let slot = insn.a as usize;
-                    let delta = insn.b as i32;
-                    let Value::Int(left) = self.get_loc(slot) else {
-                        return self.stop(pc);
-                    };
-                    let sum = match left.checked_add(delta) {
-                        Some(sum) => Value::Int(sum),
-                        None => Value::Float(left as f64 + delta as f64),
-                    };
-                    self.put_loc(slot, sum);
-                }
-                // `x += "literal"` / `x += y`: the operand is a string, so the append
-                // either allocates one or grows one. Both are the slow path's business;
-                // the fusion's job is only to make the *slot* the sole owner, which is what
-                // `execute_fused` needs and what `get_loc` alone destroys.
-                Fused::AddAtomLoc | Fused::AddLocLoc | Fused::AddArgLoc => return self.stop(pc),
-                // `x++` on an integer, old value dropped.
-                Fused::PostIncLoc => {
-                    // One borrow, one `loc_cell` lookup, and no `Value::clone`: the old
-                    // value is read in place and overwritten in place, so the reference
-                    // count it held is released by the same assignment that stores the
-                    // new one. `get_loc` plus `put_loc` did two borrows, two table
-                    // lookups and a clone, and this arm is the whole body of a counting
-                    // loop's increment — 32% of an empty `for (j = 0; j < n; j++)`.
-                    let slot = insn.a as usize;
-                    let frame = self.frames.last_mut().expect("a frame is live");
-                    let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
-                    let target = if cell < 0 {
-                        frame.locals.get_mut(slot)
-                    } else {
-                        None
-                    };
-                    let Some(target) = target else {
-                        return self.stop(pc);
-                    };
-                    let Value::Int(left) = *target else {
-                        return self.stop(pc);
-                    };
-                    *target = match left.checked_add(1) {
-                        Some(sum) => Value::Int(sum),
-                        None => Value::Float(left as f64 + 1.0),
-                    };
-                }
-                // A loop header, `if (!(x < arg)) goto target`, with both sides already
-                // integers — which is every `for (i = 0; i < n; i++)` whose counter and
-                // bound stayed small integers.
-                Fused::LtLocArgJump => {
-                    let loc = (insn.a >> 16) as usize;
-                    let arg = (insn.a & 0xFFFF) as usize;
-                    // One borrow for both slots: this arm *is* the whole loop of a
-                    // `for (i = 0; i < n; i++)` with an argument bound, so a second
-                    // `frames.last()` here is paid on every iteration. Measured 7.5% on
-                    // `dispatch:empty-loop`.
-                    let (left, right) = {
-                        let frame = self.frame();
-                        (frame.read_loc(loc), frame.read_arg(arg))
-                    };
-                    // Heavily measured: the bound is very often a `Float` even when the
-                    // counter is an `Int` — anything that came from `+scriptArgs[2]`,
-                    // `JSON.parse` or a division is one — so requiring both sides to be
-                    // `Int` sent every iteration of those loops down the slow path. The
-                    // comparison below is the same one `relational` makes for two numbers.
-                    if !is_number(&left) || !is_number(&right) {
-                        return self.stop(pc);
+            let insns = &code.insns;
+            loop {
+                let Some(insn) = insns.get(pc).copied() else {
+                    self.frame_mut().pc = pc;
+                    return Ok(Some(Value::Undefined));
+                };
+                match insn.fused {
+                    // `x = k`
+                    Fused::StoreImm => self.put_loc(insn.a as usize, Value::Int(insn.b as i32)),
+                    // `x += k` on an integer. Anything else — a string, a float, a BigInt, an
+                    // object — stops the loop so `binary_add` can decide.
+                    Fused::AddImmLoc => {
+                        let slot = insn.a as usize;
+                        let delta = insn.b as i32;
+                        let Value::Int(left) = self.get_loc(slot) else {
+                            return Ok(self.stop(pc));
+                        };
+                        let sum = match left.checked_add(delta) {
+                            Some(sum) => Value::Int(sum),
+                            None => Value::Float(left as f64 + delta as f64),
+                        };
+                        self.put_loc(slot, sum);
                     }
-                    // `if_false` branches on the comparison being false, which is **not**
-                    // `a >= b`: a `NaN` bound makes `<` false, so the loop exits, while
-                    // `>=` is also false and would keep it running forever. Clippy wants the
-                    // negation folded; that would be a wrong answer.
-                    let ordered = left.to_number() < right.to_number();
-                    let take_branch = !ordered;
-                    if take_branch {
-                        pc = insn.b as usize;
-                        continue;
+                    // `x += "literal"` / `x += y`: the operand is a string, so the append
+                    // either allocates one or grows one. Both are the slow path's business;
+                    // the fusion's job is only to make the *slot* the sole owner, which is what
+                    // `execute_fused` needs and what `get_loc` alone destroys.
+                    Fused::AddAtomLoc | Fused::AddLocLoc | Fused::AddArgLoc => {
+                        return Ok(self.stop(pc));
                     }
-                }
-                // The same header with a literal bound: `if (!(x < k)) goto target`.
-                // The bound is an immediate, so only the counter needs a type test.
-                #[allow(clippy::neg_cmp_op_on_partial_ord)]
-                Fused::LtLocImmJump => {
-                    let left = self.get_loc(insn.a as usize);
-                    if !is_number(&left) {
-                        return self.stop(pc);
+                    // `x++` on an integer, old value dropped.
+                    Fused::PostIncLoc => {
+                        // One borrow, one `loc_cell` lookup, and no `Value::clone`: the old
+                        // value is read in place and overwritten in place, so the reference
+                        // count it held is released by the same assignment that stores the
+                        // new one. `get_loc` plus `put_loc` did two borrows, two table
+                        // lookups and a clone, and this arm is the whole body of a counting
+                        // loop's increment — 32% of an empty `for (j = 0; j < n; j++)`.
+                        let slot = insn.a as usize;
+                        let frame = self.frames.last_mut().expect("a frame is live");
+                        let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
+                        let target = if cell < 0 {
+                            frame.locals.get_mut(slot)
+                        } else {
+                            None
+                        };
+                        let Some(target) = target else {
+                            return Ok(self.stop(pc));
+                        };
+                        let Value::Int(left) = *target else {
+                            return Ok(self.stop(pc));
+                        };
+                        *target = match left.checked_add(1) {
+                            Some(sum) => Value::Int(sum),
+                            None => Value::Float(left as f64 + 1.0),
+                        };
                     }
-                    let take_branch = !(left.to_number() < insn.imm as i32 as f64);
-                    if take_branch {
-                        pc = insn.b as usize;
-                        continue;
-                    }
-                }
-                Fused::None => match insn.op {
-                    // -- branches ---------------------------------------------------
-                    // A jump is an assignment now, because the target is an instruction
-                    // index. No arithmetic, no resolution table.
-                    Opcode::Goto | Opcode::Goto8 | Opcode::Goto16 => {
-                        pc = insn.a as usize;
-                        continue;
-                    }
-                    // `if_true`/`if_false` pop and test. `to_boolean` cannot run script.
-                    Opcode::IfTrue | Opcode::IfTrue8 | Opcode::IfFalse | Opcode::IfFalse8 => {
-                        let taken = self.pop().to_boolean();
-                        let want = matches!(insn.op, Opcode::IfTrue | Opcode::IfTrue8);
-                        if taken == want {
-                            pc = insn.a as usize;
+                    // A loop header, `if (!(x < arg)) goto target`, with both sides already
+                    // integers — which is every `for (i = 0; i < n; i++)` whose counter and
+                    // bound stayed small integers.
+                    Fused::LtLocArgJump => {
+                        let loc = (insn.a >> 16) as usize;
+                        let arg = (insn.a & 0xFFFF) as usize;
+                        // One borrow for both slots: this arm *is* the whole loop of a
+                        // `for (i = 0; i < n; i++)` with an argument bound, so a second
+                        // `frames.last()` here is paid on every iteration. Measured 7.5% on
+                        // `dispatch:empty-loop`.
+                        let (left, right) = {
+                            let frame = self.frame();
+                            (frame.read_loc(loc), frame.read_arg(arg))
+                        };
+                        // Heavily measured: the bound is very often a `Float` even when the
+                        // counter is an `Int` — anything that came from `+scriptArgs[2]`,
+                        // `JSON.parse` or a division is one — so requiring both sides to be
+                        // `Int` sent every iteration of those loops down the slow path. The
+                        // comparison below is the same one `relational` makes for two numbers.
+                        if !is_number(&left) || !is_number(&right) {
+                            return Ok(self.stop(pc));
+                        }
+                        // `if_false` branches on the comparison being false, which is **not**
+                        // `a >= b`: a `NaN` bound makes `<` false, so the loop exits, while
+                        // `>=` is also false and would keep it running forever. Clippy wants the
+                        // negation folded; that would be a wrong answer.
+                        let ordered = left.to_number() < right.to_number();
+                        let take_branch = !ordered;
+                        if take_branch {
+                            pc = insn.b as usize;
                             continue;
                         }
                     }
-                    // -- slot access -------------------------------------------------
-                    // A load's slot is already an operand (see `insn::implicit_operand`);
-                    // a captured one goes through its cell, which runs no script.
-                    Opcode::GetLoc
-                    | Opcode::GetLoc8
-                    | Opcode::GetLoc0
-                    | Opcode::GetLoc1
-                    | Opcode::GetLoc2
-                    | Opcode::GetLoc3 => {
-                        let value = self.get_loc(insn.a as usize);
-                        self.push(value);
-                    }
-                    Opcode::PutLoc
-                    | Opcode::PutLoc8
-                    | Opcode::PutLoc0
-                    | Opcode::PutLoc1
-                    | Opcode::PutLoc2
-                    | Opcode::PutLoc3 => {
-                        let value = self.pop();
-                        self.put_loc(insn.a as usize, value);
-                    }
-                    Opcode::GetArg
-                    | Opcode::GetArg0
-                    | Opcode::GetArg1
-                    | Opcode::GetArg2
-                    | Opcode::GetArg3 => {
-                        let value = self.get_arg(insn.a as usize);
-                        self.push(value);
-                    }
-                    Opcode::PutArg
-                    | Opcode::PutArg0
-                    | Opcode::PutArg1
-                    | Opcode::PutArg2
-                    | Opcode::PutArg3 => {
-                        let value = self.pop();
-                        self.put_arg(insn.a as usize, value);
-                    }
-                    // `a[i]` with an integer index on a dense array: see `fast_array_get`
-                    // for why a non-hole own element is exactly the slow path's answer.
-                    // The two operands are *peeked*, so a miss leaves the stack as the
-                    // slow path expects to find it.
-                    Opcode::GetArrayEl => {
-                        // One lookup, not two. The guard used `if …is_some()` and the arm
-                        // then called it again to get the value — two `peek`s, two
-                        // `array_get`s and two `Value` clones for one element.
-                        // `fast_array_get` was 13.1% of `array:indexed`, and the same
-                        // double call was the first version of the `get_field` fast path.
-                        let Some(value) = self.fast_array_get() else {
-                            return self.stop(pc);
-                        };
-                        // `a[i]` consumes both operands and leaves the element in their
-                        // place: one `truncate` and one write, no `pop`/`push` pair.
-                        let frame = self.frame_mut();
-                        frame.stack.truncate(frame.stack.len() - 2);
-                        frame.stack.push(value);
-                    }
-                    // `a[i] = v` on a dense array with an integer index: see
-                    // `fast_array_set` for why the whole store is one step.
-                    Opcode::PutArrayEl if self.fast_array_set() => {}
-                    // `o.x` resolved from the inline cache without leaving the loop.
-                    //
-                    // The cache is keyed by `(receiver identity, atom, site)` and a
-                    // monomorphic read re-validates the same chain every iteration, so
-                    // each one used to cost a `stop(pc)` — a write of `pc` into the
-                    // frame, a return out of this loop, a re-dispatch through `step` and
-                    // a re-entry. `property:monomorphic` spent 18% in
-                    // `read_field_cached` and 21% in `push`, both across that boundary.
-                    //
-                    // The site is `pc + width`, which is exactly the `next` the slow arm
-                    // passes — the two must agree or every fast lookup misses and
-                    // re-records the same entry forever.
-                    //
-                    // A miss leaves the stack untouched (`fast_field_get` peeks) so the
-                    // slow arm finds the receiver where it expects it.
-                    // `name` resolved from the global-variable cache inside the loop.
-                    //
-                    // Same shape as `get_field` above and for the same reason: `get_var`
-                    // was not in the fast loop, so reading a global — which `fib` does
-                    // once per recursive call, for its own name — cost a `stop(pc)`, a
-                    // return out of the loop, a `step` re-dispatch and a re-entry, before
-                    // `get_global` even started its `scopes_are_plain` checks.
-                    //
-                    // Everything here is exactly `get_global`'s first branch: not lexical,
-                    // no `eval` scope, cache hit. Anything else leaves the stack untouched
-                    // and lets the slow arm decide.
-                    Opcode::GetVar => {
-                        let Some(value) = self.fast_get_plain_global(insn.a as usize) else {
-                            return self.stop(pc);
-                        };
-                        self.push(value);
-                    }
-                    Opcode::GetField | Opcode::GetField2 => {
-                        let Some(value) = self.fast_field_get(insn.a as usize, pc + insn.width())
-                        else {
-                            return self.stop(pc);
-                        };
-                        if insn.op == Opcode::GetField2 {
-                            // `get_field2` keeps the receiver for the `call_method` that
-                            // follows.
-                            self.push(value);
-                        } else {
-                            // `get_field` replaces the receiver, so this is one store over
-                            // the top slot rather than a `pop` and a `push`: the length
-                            // never changes, so neither `Vec` arm has a capacity check or a
-                            // drop to run beyond the one the overwrite itself does.
-                            let frame = self.frame_mut();
-                            match frame.stack.last_mut() {
-                                Some(slot) => *slot = value,
-                                None => return self.stop(pc),
-                            }
+                    // The same header with a literal bound: `if (!(x < k)) goto target`.
+                    // The bound is an immediate, so only the counter needs a type test.
+                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                    Fused::LtLocImmJump => {
+                        let left = self.get_loc(insn.a as usize);
+                        if !is_number(&left) {
+                            return Ok(self.stop(pc));
+                        }
+                        let take_branch = !(left.to_number() < insn.imm as i32 as f64);
+                        if take_branch {
+                            pc = insn.b as usize;
+                            continue;
                         }
                     }
-                    // -- constants ---------------------------------------------------
-                    Opcode::PushMinus1
-                    | Opcode::Push0
-                    | Opcode::Push1
-                    | Opcode::Push2
-                    | Opcode::Push3
-                    | Opcode::Push4
-                    | Opcode::Push5
-                    | Opcode::Push6
-                    | Opcode::Push7
-                    | Opcode::PushI8
-                    | Opcode::PushI16
-                    | Opcode::PushI32 => self.push(Value::Int(insn.a as i32)),
-                    // -- stack shuffling ---------------------------------------------
-                    Opcode::Drop => {
-                        self.pop();
-                    }
-                    // -- arithmetic on two integers ----------------------------------
-                    //
-                    // The operands are *looked at* before they are popped, so a non-integer
-                    // pair leaves the stack exactly as the slow path expects to find it.
-                    Opcode::Add if self.numeric_pair() => {
-                        let right = self.pop();
-                        let left = self.pop();
-                        // Exactly [`add_numbers`], which is what the slow arm reaches.
-                        let answer = match (&left, &right) {
-                            (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
-                                Some(sum) => Value::Int(sum),
-                                None => Value::Float(*a as f64 + *b as f64),
-                            },
-                            _ => Value::Float(left.to_number() + right.to_number()),
-                        };
-                        self.push(answer);
-                    }
-                    Opcode::Sub
-                    | Opcode::And
-                    | Opcode::Or
-                    | Opcode::Xor
-                    | Opcode::Shl
-                    | Opcode::Sar
-                    | Opcode::Shr
-                        if self.numeric_pair() =>
-                    {
-                        let right = self.pop();
-                        let left = self.pop();
-                        let answer =
-                            arithmetic(insn.op, left, right).expect("numbers cannot throw");
-                        self.push(answer);
-                    }
-                    Opcode::Lt | Opcode::Lte | Opcode::Gt | Opcode::Gte if self.numeric_pair() => {
-                        let right = self.pop();
-                        let left = self.pop();
-                        let answer = self
-                            .relational(insn.op, left, right)
-                            .expect("numbers cannot throw");
-                        self.push(answer);
-                    }
-                    // -- return ------------------------------------------------------
-                    Opcode::Return => {
-                        let value = self.pop();
-                        self.frame_mut().pc = pc + insn.width();
-                        return Some(value);
-                    }
-                    Opcode::ReturnUndef => {
-                        self.frame_mut().pc = pc + insn.width();
-                        return Some(Value::Undefined);
-                    }
-                    // Everything else needs the slow path.
-                    _ => return self.stop(pc),
-                },
+                    Fused::None => match insn.op {
+                        // -- branches ---------------------------------------------------
+                        // A jump is an assignment now, because the target is an instruction
+                        // index. No arithmetic, no resolution table.
+                        Opcode::Goto | Opcode::Goto8 | Opcode::Goto16 => {
+                            pc = insn.a as usize;
+                            continue;
+                        }
+                        // `if_true`/`if_false` pop and test. `to_boolean` cannot run script.
+                        Opcode::IfTrue | Opcode::IfTrue8 | Opcode::IfFalse | Opcode::IfFalse8 => {
+                            let taken = self.pop().to_boolean();
+                            let want = matches!(insn.op, Opcode::IfTrue | Opcode::IfTrue8);
+                            if taken == want {
+                                pc = insn.a as usize;
+                                continue;
+                            }
+                        }
+                        // -- slot access -------------------------------------------------
+                        // A load's slot is already an operand (see `insn::implicit_operand`);
+                        // a captured one goes through its cell, which runs no script.
+                        Opcode::GetLoc
+                        | Opcode::GetLoc8
+                        | Opcode::GetLoc0
+                        | Opcode::GetLoc1
+                        | Opcode::GetLoc2
+                        | Opcode::GetLoc3 => {
+                            let value = self.get_loc(insn.a as usize);
+                            self.push(value);
+                        }
+                        Opcode::PutLoc
+                        | Opcode::PutLoc8
+                        | Opcode::PutLoc0
+                        | Opcode::PutLoc1
+                        | Opcode::PutLoc2
+                        | Opcode::PutLoc3 => {
+                            let value = self.pop();
+                            self.put_loc(insn.a as usize, value);
+                        }
+                        Opcode::GetArg
+                        | Opcode::GetArg0
+                        | Opcode::GetArg1
+                        | Opcode::GetArg2
+                        | Opcode::GetArg3 => {
+                            let value = self.get_arg(insn.a as usize);
+                            self.push(value);
+                        }
+                        Opcode::PutArg
+                        | Opcode::PutArg0
+                        | Opcode::PutArg1
+                        | Opcode::PutArg2
+                        | Opcode::PutArg3 => {
+                            let value = self.pop();
+                            self.put_arg(insn.a as usize, value);
+                        }
+                        // `a[i]` with an integer index on a dense array: see `fast_array_get`
+                        // for why a non-hole own element is exactly the slow path's answer.
+                        // The two operands are *peeked*, so a miss leaves the stack as the
+                        // slow path expects to find it.
+                        Opcode::GetArrayEl => {
+                            // One lookup, not two. The guard used `if …is_some()` and the arm
+                            // then called it again to get the value — two `peek`s, two
+                            // `array_get`s and two `Value` clones for one element.
+                            // `fast_array_get` was 13.1% of `array:indexed`, and the same
+                            // double call was the first version of the `get_field` fast path.
+                            let Some(value) = self.fast_array_get() else {
+                                return Ok(self.stop(pc));
+                            };
+                            // `a[i]` consumes both operands and leaves the element in their
+                            // place: one `truncate` and one write, no `pop`/`push` pair.
+                            let frame = self.frame_mut();
+                            frame.stack.truncate(frame.stack.len() - 2);
+                            frame.stack.push(value);
+                        }
+                        // `a[i] = v` on a dense array with an integer index: see
+                        // `fast_array_set` for why the whole store is one step.
+                        Opcode::PutArrayEl if self.fast_array_set() => {}
+                        // `o.x` resolved from the inline cache without leaving the loop.
+                        //
+                        // The cache is keyed by `(receiver identity, atom, site)` and a
+                        // monomorphic read re-validates the same chain every iteration, so
+                        // each one used to cost a `stop(pc)` — a write of `pc` into the
+                        // frame, a return out of this loop, a re-dispatch through `step` and
+                        // a re-entry. `property:monomorphic` spent 18% in
+                        // `read_field_cached` and 21% in `push`, both across that boundary.
+                        //
+                        // The site is `pc + width`, which is exactly the `next` the slow arm
+                        // passes — the two must agree or every fast lookup misses and
+                        // re-records the same entry forever.
+                        //
+                        // A miss leaves the stack untouched (`fast_field_get` peeks) so the
+                        // slow arm finds the receiver where it expects it.
+                        // `name` resolved from the global-variable cache inside the loop.
+                        //
+                        // Same shape as `get_field` above and for the same reason: `get_var`
+                        // was not in the fast loop, so reading a global — which `fib` does
+                        // once per recursive call, for its own name — cost a `stop(pc)`, a
+                        // return out of the loop, a `step` re-dispatch and a re-entry, before
+                        // `get_global` even started its `scopes_are_plain` checks.
+                        //
+                        // Everything here is exactly `get_global`'s first branch: not lexical,
+                        // no `eval` scope, cache hit. Anything else leaves the stack untouched
+                        // and lets the slow arm decide.
+                        Opcode::GetVar => {
+                            let Some(value) = self.fast_get_plain_global(insn.a as usize) else {
+                                return Ok(self.stop(pc));
+                            };
+                            self.push(value);
+                        }
+                        Opcode::GetField | Opcode::GetField2 => {
+                            let Some(value) =
+                                self.fast_field_get(insn.a as usize, pc + insn.width())
+                            else {
+                                return Ok(self.stop(pc));
+                            };
+                            if insn.op == Opcode::GetField2 {
+                                // `get_field2` keeps the receiver for the `call_method` that
+                                // follows.
+                                self.push(value);
+                            } else {
+                                // `get_field` replaces the receiver, so this is one store over
+                                // the top slot rather than a `pop` and a `push`: the length
+                                // never changes, so neither `Vec` arm has a capacity check or a
+                                // drop to run beyond the one the overwrite itself does.
+                                let frame = self.frame_mut();
+                                match frame.stack.last_mut() {
+                                    Some(slot) => *slot = value,
+                                    None => return Ok(self.stop(pc)),
+                                }
+                            }
+                        }
+                        // -- constants ---------------------------------------------------
+                        Opcode::PushMinus1
+                        | Opcode::Push0
+                        | Opcode::Push1
+                        | Opcode::Push2
+                        | Opcode::Push3
+                        | Opcode::Push4
+                        | Opcode::Push5
+                        | Opcode::Push6
+                        | Opcode::Push7
+                        | Opcode::PushI8
+                        | Opcode::PushI16
+                        | Opcode::PushI32 => self.push(Value::Int(insn.a as i32)),
+                        // -- stack shuffling ---------------------------------------------
+                        Opcode::Drop => {
+                            self.pop();
+                        }
+                        // -- arithmetic on two integers ----------------------------------
+                        //
+                        // The operands are *looked at* before they are popped, so a non-integer
+                        // pair leaves the stack exactly as the slow path expects to find it.
+                        Opcode::Add if self.numeric_pair() => {
+                            let right = self.pop();
+                            let left = self.pop();
+                            // Exactly [`add_numbers`], which is what the slow arm reaches.
+                            let answer = match (&left, &right) {
+                                (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
+                                    Some(sum) => Value::Int(sum),
+                                    None => Value::Float(*a as f64 + *b as f64),
+                                },
+                                _ => Value::Float(left.to_number() + right.to_number()),
+                            };
+                            self.push(answer);
+                        }
+                        Opcode::Sub
+                        | Opcode::And
+                        | Opcode::Or
+                        | Opcode::Xor
+                        | Opcode::Shl
+                        | Opcode::Sar
+                        | Opcode::Shr
+                            if self.numeric_pair() =>
+                        {
+                            let right = self.pop();
+                            let left = self.pop();
+                            let answer =
+                                arithmetic(insn.op, left, right).expect("numbers cannot throw");
+                            self.push(answer);
+                        }
+                        Opcode::Lt | Opcode::Lte | Opcode::Gt | Opcode::Gte
+                            if self.numeric_pair() =>
+                        {
+                            let right = self.pop();
+                            let left = self.pop();
+                            let answer = self
+                                .relational(insn.op, left, right)
+                                .expect("numbers cannot throw");
+                            self.push(answer);
+                        }
+                        // -- calls -------------------------------------------------------
+                        //
+                        // A plain call: `callee(arg0, …, argN) -> result`.
+                        //
+                        // This arm exists because of one measurement. `call:recursion` had
+                        // **20.4% of its profile in `execute_instruction`** — the *slow*
+                        // executor — and `fib`'s recursive call is the only thing in that
+                        // function which is not a fast arm. Every call therefore left this
+                        // loop via `stop()`, went through `step()`'s dispatch and
+                        // `execute_instruction`'s match over every opcode, and came back here
+                        // by re-reading the frame and re-cloning the `Gc<CompiledCode>`.
+                        //
+                        // Two things make it safe to do here rather than only in the slow path:
+                        //
+                        // * the caller's `pc` is stored *before* the call, which is what
+                        //   `step` does too — so when the callee returns, the caller resumes
+                        //   after the call and not at it;
+                        // * `check_memory` runs, because `step` calls it once per instruction
+                        //   and a call allocates a frame, its locals and its cells. Skipping
+                        //   the checkpoint here would let a `--memory-limit` script overshoot
+                        //   by one call per instruction.
+                        Opcode::Call
+                        | Opcode::Call0
+                        | Opcode::Call1
+                        | Opcode::Call2
+                        | Opcode::Call3 => {
+                            let argc = self.argc_operand(insn.op, insn.a);
+                            let next = pc + insn.width();
+                            {
+                                let frame = self
+                                    .frames
+                                    .last_mut()
+                                    .expect("run_fast() is only called with a live frame");
+                                // `at` is what a stack trace reports for this frame, so a throw
+                                // inside the callee has to see the call site and not whatever
+                                // the last `stop()` left there.
+                                frame.at = insn.offset as usize;
+                                frame.pc = next;
+                            }
+                            self.check_memory()?;
+                            let args = self.pop_n(argc);
+                            let callee = self.pop();
+                            // A plain call has no receiver; the callee decides what to do with
+                            // `undefined` (a sloppy function substitutes the global object).
+                            if let Some(result) =
+                                self.call_or_push(callee, Value::Undefined, args)?
+                            {
+                                // Native, host, generator, async, bound — no frame was pushed,
+                                // so this loop is still describing the right function. `pc`
+                                // is advanced by the loop tail like every other arm; only the
+                                // frame's copy had to be written here, and it already was.
+                                self.push(result);
+                            } else {
+                                // A bytecode callee: its frame is on top now, and `insns` and
+                                // `pc` both belong to the caller. Start over on the new frame.
+                                continue 'outer;
+                            }
+                        }
+                        // -- return ------------------------------------------------------
+                        Opcode::Return => {
+                            let value = self.pop();
+                            self.frame_mut().pc = pc + insn.width();
+                            return Ok(Some(value));
+                        }
+                        Opcode::ReturnUndef => {
+                            self.frame_mut().pc = pc + insn.width();
+                            return Ok(Some(Value::Undefined));
+                        }
+                        // Everything else needs the slow path.
+                        _ => return Ok(self.stop(pc)),
+                    },
+                }
+                pc += insn.width();
             }
-            pc += insn.width();
         }
     }
 
