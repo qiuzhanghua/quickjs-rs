@@ -56,6 +56,9 @@ clean() {
 }
 
 echo "downloading bellard/quickjs master -> $TARBALL"
+# `oracle/` is git-ignored, so a fresh clone does not have it and `curl -o` would fail
+# with error 23 ("Failure writing output to destination") before downloading anything.
+mkdir -p "$PARENT"
 curl -fsSL -o "$TARBALL" https://codeload.github.com/bellard/quickjs/tar.gz/refs/heads/master
 
 # A pre-existing `$DEST` whose binaries failed the check above is in the way: a stale or

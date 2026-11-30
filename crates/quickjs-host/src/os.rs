@@ -244,7 +244,7 @@ fn os_open(
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
     let flags = OFlags::from_bits_truncate(args.get(1).map_or(0, |v| v.to_number() as u32));
-    let mode = Mode::from_bits_truncate(args.get(2).map_or(0o666, |v| v.to_number() as u16));
+    let mode = Mode::from_bits_truncate(args.get(2).map_or(0o666, |v| v.to_number() as u32) as _);
     // Bare, not a pair: `js_os_open` ends with `return JS_NewInt32(ctx, ret)`.
     match rustix::fs::open(&name, flags | OFlags::CLOEXEC, mode) {
         Ok(fd) => Ok(Value::Int(table.adopt(fd))),
@@ -477,7 +477,12 @@ fn stat_into(
         Err(error) => return Ok(pair(interp, Value::Null, errno_of(&error))),
     };
     let object = interp.new_object(None);
-    let ms = |seconds: i64, nanos: i64| Value::Float(seconds as f64 * 1000.0 + nanos as f64 / 1e6);
+    // `st_*time` is `i64` on Linux and macOS but `st_*time_nsec` is `u64` on Linux and
+    // `i64` on macOS, so the parameters are `f64`: converting at the call site keeps this
+    // free of same-type casts that differ per platform (clippy rejects those on Linux).
+    // `mode_t` has the same split (`u32` Linux / `u16` macOS), hence the `as _` at the
+    // `Mode` call sites.
+    let ms = |seconds: f64, nanos: f64| Value::Float(seconds * 1000.0 + nanos / 1e6);
     let fields: [(&str, Value); 12] = [
         ("dev", Value::Float(stat.st_dev as f64)),
         ("ino", Value::Float(stat.st_ino as f64)),
@@ -488,9 +493,9 @@ fn stat_into(
         ("rdev", Value::Float(stat.st_rdev as f64)),
         ("size", Value::Float(stat.st_size as f64)),
         ("blocks", Value::Float(stat.st_blocks as f64)),
-        ("atime", ms(stat.st_atime, stat.st_atime_nsec)),
-        ("mtime", ms(stat.st_mtime, stat.st_mtime_nsec)),
-        ("ctime", ms(stat.st_ctime, stat.st_ctime_nsec)),
+        ("atime", ms(stat.st_atime as f64, stat.st_atime_nsec as f64)),
+        ("mtime", ms(stat.st_mtime as f64, stat.st_mtime_nsec as f64)),
+        ("ctime", ms(stat.st_ctime as f64, stat.st_ctime_nsec as f64)),
     ];
     let _ = interp;
     for (name, value) in fields {
@@ -590,7 +595,7 @@ fn os_mkdir(
     _table: &FdTable,
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
-    let mode = Mode::from_bits_truncate(args.get(1).map_or(0o777, |v| v.to_number() as u16));
+    let mode = Mode::from_bits_truncate(args.get(1).map_or(0o777, |v| v.to_number() as u32) as _);
     Ok(signed_zero(rustix::fs::mkdir(&name, mode)))
 }
 
