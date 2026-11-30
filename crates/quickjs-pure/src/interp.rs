@@ -7460,6 +7460,42 @@ impl<'a> Interp<'a> {
                     // `a[i] = v` on a dense array with an integer index: see
                     // `fast_array_set` for why the whole store is one step.
                     Opcode::PutArrayEl if self.fast_array_set() => {}
+                    // `o.x` resolved from the inline cache without leaving the loop.
+                    //
+                    // The cache is keyed by `(receiver identity, atom, site)` and a
+                    // monomorphic read re-validates the same chain every iteration, so
+                    // each one used to cost a `stop(pc)` — a write of `pc` into the
+                    // frame, a return out of this loop, a re-dispatch through `step` and
+                    // a re-entry. `property:monomorphic` spent 18% in
+                    // `read_field_cached` and 21% in `push`, both across that boundary.
+                    //
+                    // The site is `pc + width`, which is exactly the `next` the slow arm
+                    // passes — the two must agree or every fast lookup misses and
+                    // re-records the same entry forever.
+                    //
+                    // A miss leaves the stack untouched (`fast_field_get` peeks) so the
+                    // slow arm finds the receiver where it expects it.
+                    Opcode::GetField | Opcode::GetField2 => {
+                        let Some(value) = self.fast_field_get(insn.a as usize, pc + insn.width())
+                        else {
+                            return self.stop(pc);
+                        };
+                        if insn.op == Opcode::GetField2 {
+                            // `get_field2` keeps the receiver for the `call_method` that
+                            // follows.
+                            self.push(value);
+                        } else {
+                            // `get_field` replaces the receiver, so this is one store over
+                            // the top slot rather than a `pop` and a `push`: the length
+                            // never changes, so neither `Vec` arm has a capacity check or a
+                            // drop to run beyond the one the overwrite itself does.
+                            let frame = self.frame_mut();
+                            match frame.stack.last_mut() {
+                                Some(slot) => *slot = value,
+                                None => return self.stop(pc),
+                            }
+                        }
+                    }
                     // -- constants ---------------------------------------------------
                     Opcode::PushMinus1
                     | Opcode::Push0
@@ -7565,6 +7601,32 @@ impl<'a> Interp<'a> {
     ///
     /// The last condition is the one that makes this safe rather than merely fast: an own
     /// element always wins over the prototype, so a non-hole hit needs no further lookup.
+    /// `o.x` answered entirely from the inline cache, or `None`.
+    ///
+    /// Read-only on purpose: a miss must not record an entry, because the slow arm is
+    /// about to do exactly that and recording it twice would rebuild the chain for every
+    /// first access. The hit test is the same one [`Self::read_field_cached`] makes — same
+    /// slot, same key, same [`Self::cached_hit`] guard — so a hit here is that answer.
+    fn fast_field_get(&self, atom: usize, site: usize) -> Option<Value> {
+        // Borrowed straight out of the operand stack: `peek` clones a `Value`, which for
+        // an object receiver is a reference-count bump that the answer never needs.
+        let frame = self.frame();
+        let object = frame.stack.last()?;
+        let Value::Object(target) = object else {
+            return None;
+        };
+        // A proxy traps the lookup, so no cache entry ever describes it.
+        if target.proxy_state().is_some() {
+            return None;
+        }
+        let key = frame.code.atom_keys.get(atom)?;
+        let cached = self.field_cache[Self::field_cache_slot(object, key, site)].as_ref()?;
+        if cached.key != *key {
+            return None;
+        }
+        Self::cached_hit(target, cached)
+    }
+
     fn fast_array_get(&self) -> Option<Value> {
         let Value::Int(index) = self.peek(0) else {
             return None;
@@ -9836,8 +9898,22 @@ impl<'a> Interp<'a> {
     /// every level walked. Re-checked per level rather than once at the receiving end,
     /// because a shadowing property can appear anywhere along the chain.
     fn cached_hit(target: &Gc<JsObject>, cached: &FieldCache) -> Option<Value> {
-        let mut level = 0;
-        let mut current = target.clone();
+        // Level 0 — the receiver itself answered — without the `Gc` clone this loop
+        // starts with: a clone is a reference-count bump and a drop, and for
+        // `property:monomorphic` every single hit takes only this arm.
+        let (weak, len) = cached.chain[0].as_ref()?;
+        if !target.upgrades_to(weak) {
+            return None;
+        }
+        if cached.level == 0 {
+            // Length and key and accessor-ness in one borrow: see `cached_property_at`.
+            return target.cached_property_at(cached.index, &cached.key, *len);
+        }
+        if target.props_len() != *len {
+            return None;
+        }
+        let mut level = 1;
+        let mut current = target.proto()?;
         loop {
             let (weak, len) = cached.chain[level].as_ref()?;
             if !current.upgrades_to(weak) || current.props_len() != *len {

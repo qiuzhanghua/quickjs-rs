@@ -184,3 +184,110 @@ fn array_elements_do_not_go_through_the_property_cache() {
          delete Array.prototype[0];";
     assert_eq!(eval(source), "8,proto\n");
 }
+
+#[test]
+fn the_fast_loop_and_the_slow_arm_agree_on_every_lookup() {
+    // `run_fast` answers a `get_field` hit without leaving the loop; the slow arm answers
+    // everything else. Both must return what `read_field_key` would, so this is the
+    // agreement test: each case below is first *primed* inside a loop (where the fast
+    // path runs) and then observed through the same bytecode site.
+    //
+    // The site matters twice over. The fast loop passes `pc + width` as the cache site and
+    // the slow arm passes `next`; if those two ever disagree every fast lookup misses,
+    // records the same entry again and stays slow — wrong only in speed, which no
+    // correctness test would notice, but `property:monomorphic` would.
+    //
+    // Every expected value comes from `oracle/quickjs-master/qjs`.
+    let cases = [
+        // A plain own data property, the monomorphic case the fast path exists for.
+        ("var o = { x: 1 };", 200, "", "o.x", "1"),
+        // The receiver answering through the fast loop repeatedly, then disappearing.
+        ("var o = { x: 1 };", 200, "delete o.x;", "o.x", "undefined"),
+        // An accessor must never be answered from the cache; the fast arm has to miss.
+        ("var o = { get x() { return 7; } };", 200, "", "o.x", "7"),
+        // …and an own data property turned into an accessor between two reads.
+        (
+            "var o = { x: 1 };",
+            200,
+            "Object.defineProperty(o, 'x', { get: function () { return 9; } });",
+            "o.x",
+            "9",
+        ),
+        // A proxy traps the lookup, so no entry ever describes it.
+        (
+            "var o = new Proxy({ x: 1 }, { get: function (t, k) { return 42; } });",
+            200,
+            "",
+            "o.x",
+            "42",
+        ),
+        // A getter that changes the object it is called on, per read.
+        (
+            "var n = 0; var o = { get x() { return ++n; } };",
+            200,
+            "",
+            "o.x",
+            "201",
+        ),
+        // A prototype hit, which is what `a.push(i)` depends on.
+        (
+            "function F() {} F.prototype.p = 3; var o = new F();",
+            200,
+            "",
+            "o.p",
+            "3",
+        ),
+        // A shadow added on the receiver over a cached prototype hit.
+        (
+            "function F() {} F.prototype.p = 3; var o = new F();",
+            200,
+            "o.p = 8;",
+            "o.p",
+            "8",
+        ),
+        // A third read after the shadow is removed goes back down the chain.
+        (
+            "function F() {} F.prototype.p = 3; var o = new F(); o.p = 8;",
+            200,
+            "delete o.p;",
+            "o.p",
+            "3",
+        ),
+        // `get_field2` keeps the receiver for the call that follows, so the fast arm has to
+        // leave the stack one element higher than `get_field` does.
+        (
+            "var o = { v: 5, m: function () { return this.v; } };",
+            200,
+            "",
+            "o.m()",
+            "5",
+        ),
+        // The receiver replaced *and* the value being an object, which the overwrite over
+        // the top slot has to hand out with the right reference count.
+        ("var o = { k: { inner: 1 } };", 200, "", "o.k.inner", "1"),
+        // A string receiver, which is not an object at all and must fall to the slow arm.
+        ("var o = { x: 1 };", 200, "", "'abc'.length", "3"),
+        // Reading past the end of an array, which is a hole and then undefined.
+        ("var a = [1, 2]; var o = a;", 200, "", "o[5]", "undefined"),
+    ];
+    for (setup, prime, mutate, read, expected) in cases {
+        let got = probe_after(setup, prime, mutate, read);
+        assert_eq!(
+            got,
+            format!("{expected}\n"),
+            "case: {setup} {mutate} {read}"
+        );
+    }
+}
+
+#[test]
+fn a_frozen_object_still_reads_through_the_cache() {
+    // Sealing changes attributes, not the property table length or the values, so the entry
+    // stays valid — but a read must come back with the value either way.
+    let source = "var o = { x: 1 };\n\
+         function probe() { return o.x; }\n\
+         for (var i = 0; i < 200; i++) probe();\n\
+         Object.freeze(o);\n\
+         print(probe());";
+    assert_eq!(eval(source), "1\n");
+}

@@ -1127,3 +1127,127 @@ atom 时多两个分支，量到是 7%）。这里两边确实指向同一个 `a
 实参数量的关系**都覆盖到了：多传（`(1,2,3)` 对 `function a()`）、少传（`()` 对
 `function b(x)`）、不传、`undefined` 当实参、`...rest` 从传入值切片、`arguments[1]`
 越过形参数量。这正是「两个缓冲」曾经不同的地方。
+
+---
+
+## 19. 属性读进快循环：`get_field` 不再每次出圈（2026-12-01）
+
+`property:monomorphic` 0.13×、`polymorphic` 0.13×。这两个一直是同一个原因，这轮把它
+从两头都动了一下。**这是这几轮里最大的一次收益。**
+
+### 19.1 单次属性读是 800 条指令
+
+还是差分法，这次量的是「一次 `get_field` 值多少」：
+
+| 循环体 | 指令/迭代 |
+|---|---|
+| `t += 1`（基线） | 314 |
+| `t += o.x` | **1135** |
+| `t += o.x + o.x` | **1890** |
+| `t += o.x + o.y` | **1890** |
+| 原型链 2 级 `t += o.x` | **1182** |
+| 20 个属性的对象 `t += o.p0` | **1182** |
+
+一次属性读 = **821 条指令**。
+
+第一反应是缓存没命中，插桩验了一下：
+
+```
+HIT=4999999 MISS=4
+```
+
+**命中率 100%。** 那 821 条全在命中路径上。
+
+### 19.2 慢在哪里：一个 `stop` 的往返
+
+`run_fast` 是那个把 `pc` 放进寄存器的循环，它有一批内联的指令快路径——常量、局部变量
+、算术、数组下标、融合记录。**`get_field` 不在里面。**
+
+所以每次 `o.x` 都走：
+
+```
+run_fast → 不认识的 opcode → stop(pc)   写回 pc
+        → 返回 execute          ret + 重新 match
+        → step()                重新取指、重新算宽度、写回 pc、再 match
+        → execute_instruction   真正的属性读
+        → 回到 run_fast         重新加载 code、pc、insns
+```
+
+`read_field_cached` 本身只占 profile 的 18%，但它是**被打断了一整圈之后**才被调用的。
+
+### 19.3 第一版是错的，而且更慢
+
+照 `fast_array_get` 的样子加了个 `fast_field_get`，结果 **1890 → 2295 指令，慢了**。
+
+原因两个，都很值得记：
+
+1. **守卫和取值各调用了一次。** 我写了 `if self.fast_field_get(..).is_some()` 然后在体内
+   再调用一次，哈希算了两次、链走了两遍。
+2. **`site` 传的是 `insn.offset`（字节偏移），而慢路径传的是 `next`（指令索引）。**
+   两者不一致 → **每次都快路径 miss → 每次都走完整慢路径 → 还多付了一次哈希**。
+   慢 31%（902 → 1282 指令），而且**没有任何测试能发现**——它只是慢，不是错。
+
+   `get_field` 慢路径的 `next` 是 `pc + insn.width()`，快路径必须传同一个值。
+
+### 19.4 正确的版本
+
+```rust
+Opcode::GetField | Opcode::GetField2 => {
+    let Some(value) = self.fast_field_get(insn.a as usize, pc + insn.width()) else {
+        return self.stop(pc);
+    };
+    if insn.op == Opcode::GetField2 {
+        self.push(value);            // 保留接收者给 call_method
+    } else {
+        let frame = self.frame_mut();
+        match frame.stack.last_mut() {
+            Some(slot) => *slot = value,   // get_field 是原地替换，不是 pop+push
+            None => return self.stop(pc),
+        }
+    }
+}
+```
+
+`fast_field_get` 只读：miss 时不记缓存（慢路径马上会记，记两次等于每次首次访问都建两遍
+链），命中测试和 `read_field_cached` 完全相同——同一个槽、同一个键、同一个 `cached_hit`。
+
+`get_field` 是**栈顶原地覆盖**：长度不变，`Vec` 不用做容量检查，旧值只 drop 一次。
+
+### 19.5 顺手的两处
+
+`cached_hit` 加了 level 0 的短路。它原来无条件 `target.clone()`（引用计数加）再进循环，
+而单态读**永远**只走第一级。现在 level 0 直接 `target.upgrades_to(weak)` + 一次
+`cached_property_at`，不 clone、不 `proto()`。
+
+新增 `JsObject::cached_property_at(index, key, expected_len)`：把 `props_len()` 和
+`cached_data_property()` 的**两次 `RefCell` 借用合成一次**，长度、键、是否访问器在同一个
+借用里查完。原形式是两次借用、两次 `props.get`，而这两次调用就是单态命中的全部内容。
+
+### 19.6 效果
+
+| 用例 | 改前 | 改后 |
+|---|---|---|
+| `property:monomorphic` | 0.13 | **0.15–0.16** |
+| `property:polymorphic` | 0.13 | **0.14** |
+| `property:method-call` | 0.11 | **0.12–0.13** |
+| `array:push` | 0.16 | **0.20–0.26** |
+
+`property:monomorphic` 单次属性读 **821 → 902−314 = 588 条**（整个用例 1890 → 1550 指令，
+0.66 s → 0.50 s，−24%）；`polymorphic` 2455 → 2117 指令，1.02 s → 0.77 s（−25%）。
+`method-call` 也沾光，因为它循环体里的 `get_field2 add` 走同一条快路径。
+
+`property:monomorphic` 和 `polymorphic` **跨过了 0.15× 门槛**（0.13 → 0.15/0.14，
+polymorphic 还在门槛线上浮动）。`global:read` 仍在 0.10–0.11——它不是回归，这轮之前
+就是，之前那一轮我数 below-floor 个数时漏看了它。
+
+### 19.7 测试
+
+`inline_cache.rs` 新增两个，其中 `the_fast_loop_and_the_slow_arm_agree_on_every_lookup`
+是 13 个用例的一致性表：每个用例在循环里**先预热**（快路径跑），再通过**同一个字节码
+site** 观察。覆盖自有数据属性、删除后读、访问器、数据属性改成访问器、Proxy、每次读都变
+的 getter、原型命中、接收者上新增阴影、删阴影后回落到原型链、`get_field2` 的接收者、
+值是对象、字符串接收者、数组越界。
+
+**它抓不到 19.3 里那个 bug**——我特意用 `insn.offset` 破坏了 site 验证过：12 个测试全过，
+只是慢了 31%。所以注释里写明了这一点：那条不一致只能靠性能发现，测试能担保的只是「答案
+一样」。这个限制是真实的，写下来比假装没有好。
