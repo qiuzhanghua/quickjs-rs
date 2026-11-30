@@ -7228,6 +7228,18 @@ impl<'a> Interp<'a> {
                     self.frame_mut().pc = insn.b as usize;
                 }
             }
+            // `i < k` in a loop header, where `k` is an integer literal.
+            Fused::LtLocImmJump => {
+                let left = self.get_loc(insn.a as usize);
+                let right = Value::Int(insn.imm as i32);
+                let taken = match &left {
+                    Value::Int(left) => !(*left < insn.imm as i32),
+                    _ => !self.relational(Opcode::Lt, left, right)?.to_boolean(),
+                };
+                if taken {
+                    self.frame_mut().pc = insn.b as usize;
+                }
+            }
             Fused::None => unreachable!("only called for a fused record"),
         }
         Ok(Step::Continue)
@@ -7321,6 +7333,20 @@ impl<'a> Interp<'a> {
                     // negation folded; that would be a wrong answer.
                     let ordered = left.to_number() < right.to_number();
                     let take_branch = !ordered;
+                    if take_branch {
+                        pc = insn.b as usize;
+                        continue;
+                    }
+                }
+                // The same header with a literal bound: `if (!(x < k)) goto target`.
+                // The bound is an immediate, so only the counter needs a type test.
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
+                Fused::LtLocImmJump => {
+                    let left = self.get_loc(insn.a as usize);
+                    if !is_number(&left) {
+                        return self.stop(pc);
+                    }
+                    let take_branch = !(left.to_number() < insn.imm as i32 as f64);
                     if take_branch {
                         pc = insn.b as usize;
                         continue;

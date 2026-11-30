@@ -782,7 +782,7 @@ impl Trace for CompiledCode {
     /// The decoded instruction array, which is the one thing here that is not shared
     /// with the compiler's own table.
     ///
-    /// Counted because `--memory-limit` has to see it: sixteen bytes per instruction
+    /// Counted because `--memory-limit` has to see it: twenty bytes per instruction
     /// for every function in the program, and a program with ten thousand small
     /// functions is a few megabytes that used to be invisible.
     fn external_bytes(&self) -> usize {
