@@ -243,6 +243,13 @@ pub enum ClassSet {
     },
     /// One of several strings, from `\q{…}`. A member may be longer than one character.
     Strings(Vec<Vec<u32>>),
+    /// A property of strings (`v` mode only): `\p{RGI_Emoji}` and friends.
+    ///
+    /// Borrowed from the generated table rather than copied into the tree. The whole point
+    /// of `Strings` is that a set can have members longer than one character, and an emoji
+    /// property has thousands of them — `RGI_Emoji` alone is over three thousand — so
+    /// cloning them per compiled pattern would be a copy of a static for no reason.
+    Sequences(&'static [&'static [u32]]),
     /// Any member of any operand.
     Union(Vec<ClassSet>),
     /// Members present in every operand.
@@ -262,6 +269,7 @@ pub enum ClassSet {
 fn set_has_strings(set: &ClassSet) -> bool {
     match set {
         ClassSet::Strings(members) => members.iter().any(|member| member.len() > 1),
+        ClassSet::Sequences(members) => members.iter().any(|member| member.len() > 1),
         ClassSet::Union(operands) | ClassSet::Intersection(operands) => {
             operands.iter().any(set_has_strings)
         }

@@ -2121,6 +2121,81 @@ fn regexp_escape_output_is_a_valid_pattern() {
 }
 
 #[test]
+fn regexp_v_mode_matches_emoji_sequences() {
+    // A property *of strings* is a different kind of thing from `\p{L}`: its members are
+    // code point *sequences*, so it is the only place in the engine where a set matches
+    // more than one character. Both spellings — bare and inside a class — have to work.
+    assert_eq!(value(r"/\p{Basic_Emoji}/v.test('\u{231A}')"), "true");
+    assert_eq!(value(r"/[\p{Basic_Emoji}]/v.test('\u{231A}')"), "true");
+    // A one-code-point member (from a range in the data) and a two-code-point one, which is
+    // the distinction the table generator has to get right.
+    assert_eq!(
+        value(r"/\p{Basic_Emoji}/v.test('\u{00A9}\u{FE0F}')"),
+        "true"
+    );
+    // One sequence per kind: keycap, flag, modifier, tag, ZWJ.
+    assert_eq!(
+        value(r"/\p{Emoji_Keycap_Sequence}/v.test('#\u{FE0F}\u{20E3}')"),
+        "true"
+    );
+    assert_eq!(
+        value(r"/\p{RGI_Emoji_Flag_Sequence}/v.test('\u{1F1E8}\u{1F1F3}')"),
+        "true"
+    );
+    assert_eq!(
+        value(r"/\p{RGI_Emoji_Modifier_Sequence}/v.test('\u{1F44D}\u{1F3FD}')"),
+        "true"
+    );
+    // `RGI_Emoji` is the union of the six, so a member of any of them is a member of it.
+    assert_eq!(value(r"/\p{RGI_Emoji}/v.test('\u{231A}')"), "true");
+    assert_eq!(
+        value(r"/\p{RGI_Emoji}/v.test('\u{1F1E8}\u{1F1F3}')"),
+        "true"
+    );
+    assert_eq!(value(r"/\p{RGI_Emoji}/v.test('x')"), "false");
+    // The whole match is the whole sequence, which is what makes this usable in `replace`.
+    assert_eq!(
+        value(r"'\u{1F1E8}\u{1F1F3}'.replace(/\p{RGI_Emoji_Flag_Sequence}/v, 'flag')"),
+        "flag"
+    );
+    assert_eq!(
+        value(r"'a\u{1F1E8}\u{1F1F3}b'.replace(/\p{RGI_Emoji_Flag_Sequence}/v, '-')"),
+        "a-b"
+    );
+}
+
+#[test]
+fn regexp_v_mode_rejects_what_the_grammar_rejects() {
+    // Three separate early errors, all about the same fact: a property of strings has no
+    // sensible complement, and it is not available without `v`.
+    for source in [
+        r"new RegExp('\\p{Basic_Emoji}', 'u')",
+        r"new RegExp('\\P{Basic_Emoji}', 'v')",
+        r"new RegExp('[^\\p{Basic_Emoji}]', 'v')",
+    ] {
+        assert!(
+            throws(source).contains("SyntaxError"),
+            "{source} should be a SyntaxError, got {:?}",
+            throws(source)
+        );
+    }
+    // Without `u` or `v` there is no `\p` at all: Annex B makes it the identity escape for
+    // `p`, so the pattern is legal and means the literal text. That is a different rule
+    // from the three above and reads like a bug if it is not stated.
+    // `\p` becomes `p`, so the pattern is the literal text `p{RGI_Emoji}` — which is why
+    // it matches a string that contains that, and `.source` still shows the escape as
+    // written because `.source` reports the original text rather than the cooked pattern.
+    assert_eq!(
+        value(r"new RegExp('\\p{RGI_Emoji}', '').test('p{RGI_Emoji}')"),
+        "true"
+    );
+    assert_eq!(
+        value(r"new RegExp('\\p{RGI_Emoji}', '').source"),
+        r"\p{RGI_Emoji}"
+    );
+}
+
+#[test]
 fn regexp_flags_change_meaning() {
     assert_eq!(eval("print(/^b/m.test('a\\nb'))"), "true\n");
     assert_eq!(eval("print(/a.c/s.test('a\\nc'))"), "true\n");

@@ -171,6 +171,44 @@ fn extension_ranges(name: &str) -> &'static [(u32, u32)] {
     include!("unicode_extension_tables.inc")
 }
 
+/// The sequences of a property **of strings**, or `None` if the name is not one.
+///
+/// These are a separate kind of thing from a [`Property`], not a special case of one:
+///
+/// * A `Property` is answered at a single code point (`does U+1F600 have Emoji?`), while a
+///   property of strings has *members* — `RGI_Emoji_Flag_Sequence` contains the two-code-point
+///   `🇨🇳`. There is no code point to ask about.
+/// * They are `v`-only syntax. With `u`, `\p{Basic_Emoji}` is a `SyntaxError`, which the
+///   caller enforces by not calling this at all outside `v` mode.
+/// * They cannot be negated: `[^\p{Basic_Emoji}]` would have to mean "one character that is
+///   not one of these sequences", which has no meaning for a member that is longer than
+///   one character.
+///
+/// `RGI_Emoji` is **not** in the table. The grammar defines it as the union of the other
+/// six, so the parser builds a union of six lookups instead of storing a seventh table
+/// that would have to be kept identical to them by hand.
+pub fn string_property(name: &str) -> Option<&'static [&'static [u32]]> {
+    macro_rules! emoji_sequences {
+        ($($canonical:literal => $table:ident),* $(,)?) => {
+            match name {
+                $($canonical => Some(tables::$table),)*
+                _ => None,
+            }
+        };
+    }
+    include!("unicode_emoji_tables.inc")
+}
+
+/// The names that make up `RGI_Emoji`, in the order the grammar lists them.
+pub const RGI_EMOJI_MEMBERS: &[&str] = &[
+    "Basic_Emoji",
+    "Emoji_Keycap_Sequence",
+    "RGI_Emoji_Modifier_Sequence",
+    "RGI_Emoji_Flag_Sequence",
+    "RGI_Emoji_Tag_Sequence",
+    "RGI_Emoji_ZWJ_Sequence",
+];
+
 /// The table for a canonical binary property name.
 fn binary_ranges(name: &str) -> &'static [(u32, u32)] {
     macro_rules! binaries {

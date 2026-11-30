@@ -11,7 +11,7 @@
 //! `char`s, which is already code-point granular. That matches the common cases and is
 //! documented as a limitation rather than pretended away.
 
-use super::{ClassSet, Node, PropertyKind, set_has_strings};
+use super::{ClassSet, Node, set_has_strings};
 
 /// Why a pattern could not be parsed.
 #[derive(Debug, Clone)]
@@ -482,12 +482,63 @@ impl Parser {
             return Err(self.error("expecting '}' after property name"));
         }
         let name: String = self.chars[start..self.pos - 1].iter().collect();
+        // A property *of strings* first: it is `v`-only, so with `u` the same name has to
+        // fall through to the "invalid Unicode property" error below rather than being
+        // accepted.
+        if self.sets
+            && let Some(set) = self.string_property_set(&name, negated)?
+        {
+            return Ok(Node::Set(Box::new(set)));
+        }
         // The name has to resolve to a real property, or the pattern is a `SyntaxError`.
         // Answering "the empty set" instead would turn a typo into a pattern that silently
         // never matches, which test262 checks in 163 cases.
         let kind = super::unicode::lookup(&name)
             .ok_or_else(|| self.error(&format!("invalid Unicode property '{name}'")))?;
         Ok(Node::Property { kind, negated })
+    }
+
+    /// The set for a property of strings, if `name` is one.
+    ///
+    /// `RGI_Emoji` resolves to a union of the six real tables rather than to a seventh
+    /// table: the grammar defines it that way, so a disagreement is impossible by
+    /// construction.
+    fn string_property_set(
+        &self,
+        name: &str,
+        negated: bool,
+    ) -> Result<Option<ClassSet>, PatternError> {
+        let members = if name == "RGI_Emoji" {
+            Some(
+                super::unicode::RGI_EMOJI_MEMBERS
+                    .iter()
+                    .map(|member| {
+                        super::unicode::string_property(member).expect("member table exists")
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            super::unicode::string_property(name).map(|table| vec![table])
+        };
+        let Some(members) = members else {
+            return Ok(None);
+        };
+        if negated {
+            // `[^\p{RGI_Emoji}]` has no meaning: the complement of a set whose members are
+            // several code points long is not a set of characters. The grammar makes it a
+            // `SyntaxError` rather than picking one character out of a sequence.
+            return Err(self.error("properties of strings may not be negated"));
+        }
+        Ok(Some(if members.len() == 1 {
+            ClassSet::Sequences(members[0])
+        } else {
+            ClassSet::Union(
+                members
+                    .into_iter()
+                    .map(ClassSet::Sequences)
+                    .collect::<Vec<_>>(),
+            )
+        }))
     }
 
     /// The character a `\x` escape stands for, with `c` already consumed.
@@ -726,6 +777,7 @@ impl Parser {
                 let node = self.property_escape(c == 'P')?;
                 Ok(match node {
                     Node::Property { kind, negated } => ClassSet::Property { kind, negated },
+                    Node::Set(set) => *set,
                     Node::Char(character) => ClassSet::Char(character),
                     _ => return Err(self.error("invalid property escape")),
                 })
@@ -860,7 +912,7 @@ impl Parser {
                     }
                 }
             }
-            if let ClassAtom::Property { .. } = atom {
+            if let ClassAtom::Nested(_) = atom {
                 properties.push(atom.as_set());
             } else {
                 atom.push_into(&mut ranges);
@@ -919,7 +971,10 @@ impl Parser {
                 self.pos += 1;
                 let node = self.property_escape(e == 'P')?;
                 match node {
-                    Node::Property { kind, negated } => Ok(ClassAtom::Property { kind, negated }),
+                    Node::Property { kind, negated } => {
+                        Ok(ClassAtom::Nested(ClassSet::Property { kind, negated }))
+                    }
+                    Node::Set(set) => Ok(ClassAtom::Nested(*set)),
                     Node::Char(character) => Ok(ClassAtom::Range(character, character)),
                     _ => Err(self.error("invalid property escape")),
                 }
@@ -939,13 +994,9 @@ enum ClassAtom {
     Range(u32, u32),
     /// Several ranges, from a `\d`-style escape.
     Set(Vec<(u32, u32)>),
-    /// A Unicode property escape, which only the strict grammars allow inside a class.
-    Property {
-        /// Which property.
-        kind: PropertyKind,
-        /// `\P{…}` rather than `\p{…}`.
-        negated: bool,
-    },
+    /// A whole set rather than a range list: a Unicode property escape, or — in `v` mode —
+    /// a property *of strings*, which is not even a set of characters.
+    Nested(ClassSet),
 }
 
 impl ClassAtom {
@@ -963,7 +1014,7 @@ impl ClassAtom {
             ClassAtom::Set(ranges) => out.extend_from_slice(ranges),
             // A property is not a range, so it never lands in the range list; the caller
             // notices it separately and builds a [`ClassSet`] instead.
-            ClassAtom::Property { .. } => {}
+            ClassAtom::Nested(_) => {}
         }
     }
 
@@ -978,10 +1029,7 @@ impl ClassAtom {
                     .map(|(lo, hi)| ClassSet::Range(*lo, *hi))
                     .collect(),
             ),
-            ClassAtom::Property { kind, negated } => ClassSet::Property {
-                kind: *kind,
-                negated: *negated,
-            },
+            ClassAtom::Nested(set) => set.clone(),
         }
     }
 }

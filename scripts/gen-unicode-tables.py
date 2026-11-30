@@ -87,6 +87,7 @@ class Ucd:
 
     def load(self):
         self.load_unicode_data()
+        self.load_emoji_sequences()
         self.load_property_file(os.path.join(self.root, "Scripts.txt"), self.set_script)
         self.load_script_extensions(os.path.join(self.root, "ScriptExtensions.txt"))
         for name in (
@@ -105,6 +106,51 @@ class Ucd:
         self.load_property_value_aliases(
             os.path.join(self.root, "PropertyValueAliases.txt")
         )
+
+    def load_emoji_sequences(self):
+        """The `v`-mode properties *of strings*, from the two emoji sequence files.
+
+        These are not in the UCD proper: `emoji-sequences.txt` and `emoji-zwj-sequences.txt`
+        are published alongside it, and for a given Unicode version they may lag the UCD
+        (17.0's are still only in the Unicode GitHub repository, not in
+        `Public/17.0.0/ucd/`). Missing files are a hard error rather than a silently empty
+        property, because the failure mode otherwise is a pattern that never matches.
+        """
+        self.emoji_strings = {}
+        for filename in ("emoji-sequences.txt", "emoji-zwj-sequences.txt"):
+            path = os.path.join(self.root, filename)
+            if not os.path.exists(path):
+                sys.exit(
+                    f"{path} is missing. The `v`-mode string properties need the emoji "
+                    f"sequence files from the same Unicode version as the rest of the "
+                    f"UCD; see the header of this script for where to get them."
+                )
+            for line in read_lines(path):
+                fields = [field.strip() for field in line.split(";")]
+                if len(fields) < 2:
+                    continue
+                elements = fields[0].split()
+                name = fields[1]
+                if len(elements) == 1:
+                    # A lone element, possibly a range. Each code point in the range is its
+                    # *own* member: `231A..231B ; Basic_Emoji` means the two one-character
+                    # sequences U+231A and U+231B, not the two-character sequence
+                    # `U+231A U+231B`. Reading it the other way turns every range in the
+                    # file into a bogus sequence.
+                    lo, hi = parse_range(elements[0])
+                    for cp in range(lo, hi + 1):
+                        self.emoji_strings.setdefault(name, []).append((cp,))
+                else:
+                    sequence = []
+                    for element in elements:
+                        lo, hi = parse_range(element)
+                        # A range inside a longer sequence would have to be read as a
+                        # cartesian product, which is a different meaning from anything the
+                        # data uses. Refuse rather than guess.
+                        if hi != lo:
+                            sys.exit(f"range inside a sequence is not handled: {line!r}")
+                        sequence.append(lo)
+                    self.emoji_strings.setdefault(name, []).append(tuple(sequence))
 
     def load_unicode_data(self):
         """`UnicodeData.txt` carries General_Category, one line per code point.
@@ -422,6 +468,36 @@ def main():
     out.append("];")
     out.append("")
 
+    # -- Properties of strings (`v` mode) ------------------------------------
+    # A property of strings has members several code points long, so it is a list of
+    # sequences rather than a range list. `RGI_Emoji` is deliberately absent: the grammar
+    # defines it as the union of the other six, so the parser builds a union instead of a
+    # table that would have to be kept identical to the six by hand.
+    GRAMMAR_STRING_PROPERTIES = [
+        "Basic_Emoji",
+        "Emoji_Keycap_Sequence",
+        "RGI_Emoji_Modifier_Sequence",
+        "RGI_Emoji_Flag_Sequence",
+        "RGI_Emoji_Tag_Sequence",
+        "RGI_Emoji_ZWJ_Sequence",
+    ]
+    missing = [name for name in GRAMMAR_STRING_PROPERTIES if name not in ucd.emoji_strings]
+    if missing:
+        sys.exit(f"the grammar lists string properties the emoji data does not define: {missing}")
+    string_properties = []
+    for name in GRAMMAR_STRING_PROPERTIES:
+        # Sorted and de-duplicated so the table is a stable artefact: regenerating from the
+        # same UCD must not produce a diff.
+        members = sorted(set(ucd.emoji_strings[name]))
+        string_properties.append(name)
+        out.append(f"/// `{name}`, from the emoji sequence data.")
+        out.append(f"pub static EMOJI_{rust_name(name)}: &[&[u32]] = &[")
+        for member in members:
+            codepoints = ", ".join(f"0x{cp:x}" for cp in member)
+            out.append(f"    &[{codepoints}],")
+        out.append("];")
+        out.append("")
+
     # The match tables the query layer reaches: canonical name -> table identifier.
     # Emitted as separate files because 174 + 99 + 77 match arms is too much to keep in
     # sync by hand, and a missing arm would silently match nothing.
@@ -436,6 +512,7 @@ def main():
         ("unicode_script_tables.inc", "scripts", "SCRIPT_", scripts),
         ("unicode_extension_tables.inc", "extensions", "SCX_", extensions_long),
         ("unicode_binary_tables.inc", "binaries", "BIN_", supported),
+        ("unicode_emoji_tables.inc", "emoji_sequences", "EMOJI_", string_properties),
     ):
         with open(os.path.join(outdir, filename), "w", encoding="utf-8") as handle:
             handle.write("// Generated by scripts/gen-unicode-tables.py; do not edit by hand.\n")
@@ -448,7 +525,7 @@ def main():
     sys.stdout.write("\n".join(out))
     sys.stderr.write(
         f"gc={len(gc_tables)} script={len(scripts)} scx={len(extension_names)} "
-        f"binary={len(supported)}\n"
+        f"binary={len(supported)} strings={len(string_properties)}\n"
     )
 
 

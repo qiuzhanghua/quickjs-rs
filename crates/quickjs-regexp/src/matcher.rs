@@ -171,6 +171,14 @@ impl Matcher<'_> {
                 .filter(|member| self.matches_sequence(member, position))
                 .map(|member| member.len())
                 .collect(),
+            // A property of strings matches exactly like `\q{…}`: every member is checked
+            // at this position and the matching lengths become the candidates. Nothing is
+            // special-cased for emoji, which is the point of representing it this way.
+            ClassSet::Sequences(members) => members
+                .iter()
+                .filter(|member| self.matches_sequence(member, position))
+                .map(|member| member.len())
+                .collect(),
             ClassSet::Union(operands) => operands
                 .iter()
                 .flat_map(|operand| self.set_lengths_unsorted(operand, position))

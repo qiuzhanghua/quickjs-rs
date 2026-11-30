@@ -91,26 +91,79 @@ fn named_groups_agree() {
 }
 
 #[test]
+fn string_properties_agree_with_a_hand_checked_table() {
+    // `regress` has no support for `v`-mode properties of strings, so this one is not
+    // differential: the members are taken from the emoji data itself, which is what the
+    // spec points at. The point of the assertions is the *shape* of the feature — a
+    // property of strings matches sequences, and a one-code-point member is a sequence of
+    // length one rather than a separate kind of thing. Getting that wrong is what the
+    // first version of the table generator did.
+    let flags = Flags::parse("v").expect("flags");
+    let matches = |pattern: &str, text: &str| {
+        let re = Regex::compile(pattern, flags).expect("pattern");
+        let input: Vec<u32> = text.chars().map(|c| c as u32).collect();
+        re.exec_at(&input, 0).is_some()
+    };
+    // One-code-point member of `Basic_Emoji` (from the range `231A..231B`).
+    assert!(matches(r"\p{Basic_Emoji}", "\u{231A}"));
+    // A two-code-point member, spelled with a variation selector.
+    assert!(matches(r"\p{Basic_Emoji}", "\u{00A9}\u{FE0F}"));
+    // A keycap sequence, a flag (a pair of regional indicators), and a modifier.
+    assert!(matches(r"\p{Emoji_Keycap_Sequence}", "#\u{FE0F}\u{20E3}"));
+    assert!(matches(
+        r"\p{RGI_Emoji_Flag_Sequence}",
+        "\u{1F1E8}\u{1F1F3}"
+    ));
+    assert!(matches(
+        r"\p{RGI_Emoji_Modifier_Sequence}",
+        "\u{1F44D}\u{1F3FD}"
+    ));
+    // A ZWJ sequence is the long one: family, ten code points at most.
+    assert!(matches(
+        r"\p{RGI_Emoji_ZWJ_Sequence}",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+    ));
+    // `RGI_Emoji` is the union, so it accepts a member of any of the six.
+    assert!(matches(r"\p{RGI_Emoji}", "\u{231A}"));
+    assert!(matches(r"\p{RGI_Emoji}", "\u{1F1E8}\u{1F1F3}"));
+    // And it is a *set*, not a wildcard.
+    assert!(!matches(r"\p{RGI_Emoji}", "x"));
+    // Two adjacent one-code-point members are two matches, not one long one: the set is a
+    // list of members, and the longest member that fits here is one code point. (Asserting
+    // "no match" would be wrong — `exec` searches, so it finds the first one.)
+    let re = Regex::compile(r"\p{Basic_Emoji}", flags).expect("pattern");
+    let input: Vec<u32> = "\u{231A}\u{231A}".chars().map(|c| c as u32).collect();
+    assert_eq!(
+        re.exec_at(&input, 0).map(|m| (m.start, m.end)),
+        Some((0, 1))
+    );
+}
+
+#[test]
 fn unicode_mode_agrees() {
     agree(r"\p{L}+", "u", "abc123");
     agree(r"\p{Lu}", "u", "aBc");
     agree(r"[^\p{L}]", "u", "ab1");
 }
 
-/// Constructs this crate does **not** support yet, recorded so the gap is a fact rather
-/// than a surprise.
+/// The boundary of what is supported, asserted so the gap is a fact rather than a
+/// surprise in either direction.
 ///
-/// `regress` supports all three; the point of listing them is that a future round knows
-/// where the boundary is. `\p{RGI_Emoji}` is the one from `docs/requirements.md`'s M7 row
-/// ("606/613 property escapes — the remaining 7 are `v`-mode emoji string properties").
+/// This started as a list of *unsupported* constructs. Two of the three it named —
+/// `\p{RGI_Emoji}` and `RegExp.escape` — are now implemented, and the assertions below
+/// flipped with them rather than being deleted: a test that fails when the boundary moves
+/// is how the docs stay honest.
 #[test]
-fn known_gaps_are_still_gaps() {
-    // `\p{RGI_Emoji}` and friends: the `v`-mode *string* properties.
-    let flags = Flags::parse("v").expect("flags");
-    assert!(
-        Regex::compile(r"`\p{RGI_Emoji}`".trim_matches('`'), flags).is_err(),
-        "emoji string properties became supported — update the M7 row"
-    );
-    // `RegExp.escape` is a built-in, not syntax, so it is not asserted here; it is absent
-    // and `typeof RegExp.escape === "undefined"`.
+fn supported_boundary_is_where_the_docs_say() {
+    let v = Flags::parse("v").expect("flags");
+    let u = Flags::parse("u").expect("flags");
+
+    // A property of strings is `v`-only syntax. With `u` the same name is a `SyntaxError`,
+    // not a silently empty set.
+    assert!(Regex::compile(r"\p{RGI_Emoji}", v).is_ok());
+    assert!(Regex::compile(r"\p{RGI_Emoji}", u).is_err());
+    // And it cannot be negated, because a member longer than one character has no
+    // complement in a set of characters.
+    assert!(Regex::compile(r"\P{RGI_Emoji}", v).is_err());
+    assert!(Regex::compile(r"[^\p{Basic_Emoji}]", v).is_err());
 }
