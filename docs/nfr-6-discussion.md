@@ -821,3 +821,98 @@ put_loc`），要动它得融合，不是省 `push`。
   差一位。**从 `throws()` 的实测值抄**，这正是 §14.6 同一条教训。
 - 已有的 5 处 `(native)` 栈追踪断言（`toISOString`、`getTime`、`RegExp`、`BigInt64Array` …）
   全部通过，是这个改动的现成回归覆盖。
+
+---
+
+## 16. `PostIncLoc` 就地读写：空循环 268 → 204 指令/迭代（2026-12-01）
+
+§15.6 说 `array:indexed` 的瓶颈是「每条指令都调 `push`」，属分派问题。查下去发现
+**分派之后还有一层浪费：一次借用做两遍。**
+
+### 16.1 先量一条记录到底多少钱
+
+用两个 `n` 值做差分，把启动开销排除掉（这个方法本轮才用起来，之前一直在看总量的绝对值）：
+
+| 循环体 | 指令/迭代 |
+|---|---|
+| `for(j=0;j<n;j++){}`（空） | **268** |
+| `t+=1`（`AddImmLoc` 已融合） | 446 |
+| `t+=j`（未融合） | 996 |
+
+**空循环 268 条指令**，而参考实现整个 `array:indexed` 循环（读元素 + 相加 + 递增）才 270。
+也就是说光循环骨架就吃掉了一个完整循环的预算。
+
+空循环的 profile：`execute` 60%、**`put_loc` 32%**、`get_loc` 6.6%。
+
+### 16.2 根因：`PostIncLoc` 把同一个槽借了两次
+
+`Fused::PostIncLoc` 是空循环的全部增量，它原来是：
+
+```rust
+let Value::Int(left) = self.get_loc(slot) else { return self.stop(pc) };
+self.put_loc(slot, ...);
+```
+
+`get_loc` 和 `put_loc` 各自 `frames.last_mut()` 一次、`code.loc_cell.get(slot)` 查表一次，
+`get_loc` 还要 `clone` 出一个 `Value`。**两次借用、两次查表、一次 clone**，为的只是
+对一个槽做 `+= 1`。
+
+改成一次借用、就地读、就地写：
+
+```rust
+let frame = self.frames.last_mut().expect("a frame is live");
+let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
+let target = if cell < 0 { frame.locals.get_mut(slot) } else { None };
+let Some(target) = target else { return self.stop(pc) };
+let Value::Int(left) = *target else { return self.stop(pc) };
+*target = ...;
+```
+
+`*target = ...` 这一次赋值同时**释放旧 `Value` 的引用计数**并写入新的——原来的 `clone`
+和它配对的 `drop` 都没了。
+
+**空循环 268 → 204 指令/迭代（−24%）。**
+
+捕获槽（`cell >= 0`）直接 `stop`，语义上交给慢路径，行为不变。
+
+### 16.3 试过但放弃的：`AddLocLoc` 的数字快路
+
+`t += j` 的 `AddLocLoc` 在 `run_fast` 里是 `return self.stop(pc)`，看着像白丢了一个快路
+（两个槽相加不跑脚本、不抛）。改成两个 `Int` 就地加：
+
+| | 指令数 | 墙钟 |
+|---|---|---|
+| 改前 | 4.98 G | 0.35 s |
+| 改后 | **5.43 G** | 0.36 s |
+
+**更差。** 已回退。慢路径的 `stop` + 重推两个操作数 + `binary_add` 看着浪费，但它和分派
+成本重叠，乱序引擎吃掉了；我这个版本在循环里多了一次 `match insn.fused` 分支和两次
+`get_loc` 借用。
+
+这是 §10.2 第三次被验证：**「看到一个 `stop(pc)` 就以为有收益」是错的直觉。**
+
+### 16.4 效果
+
+bench 口径（NFR-2 的 0.15× 门槛）：
+
+| 用例 | 改前 | 改后 | |
+|---|---|---|---|
+| `dispatch:empty-loop` | 0.30 | **0.37** | |
+| `dispatch:arith` | 0.15 | **0.16** | ok |
+| `array:indexed` | 0.14 | **0.15** | **ok**（新跨门槛） |
+| `object:allocate` | 0.14 | **0.15** | **ok**（新跨门槛） |
+| `string:concat` | 0.66 | **0.86** | |
+| `array:push` | 0.16 | 0.16 | ok |
+| **below floor 个数** | **8** | **6** | |
+
+`array:indexed` 和 `object:allocate` 两个用例跨过门槛。`string:concat` 的大幅改善是
+同一个 `PostIncLoc` —— 它也在那个循环里。
+
+### 16.5 测试
+
+新增 `a_fused_increment_keeps_every_case_the_slow_path_handles`，5 个断言，覆盖这个臂
+处理**和**拒绝的每一类：捕获计数器（闭包必须看到增量）、`i32` 溢出到 `Float`、浮点
+计数器、字符串计数器（`ToNumber` + `toString`，不是 `+ 1`）。
+
+期望值先写后验（`3.5`、`number 3`）——这次猜对了，但那是运气不是方法；本系列已经有
+两次猜错的记录（§14.6、§15.7）。规矩是从 `qjs` 实测抄。

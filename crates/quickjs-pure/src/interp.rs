@@ -7299,15 +7299,30 @@ impl<'a> Interp<'a> {
                 Fused::AddAtomLoc | Fused::AddLocLoc | Fused::AddArgLoc => return self.stop(pc),
                 // `x++` on an integer, old value dropped.
                 Fused::PostIncLoc => {
+                    // One borrow, one `loc_cell` lookup, and no `Value::clone`: the old
+                    // value is read in place and overwritten in place, so the reference
+                    // count it held is released by the same assignment that stores the
+                    // new one. `get_loc` plus `put_loc` did two borrows, two table
+                    // lookups and a clone, and this arm is the whole body of a counting
+                    // loop's increment — 32% of an empty `for (j = 0; j < n; j++)`.
                     let slot = insn.a as usize;
-                    let Value::Int(left) = self.get_loc(slot) else {
+                    let frame = self.frames.last_mut().expect("a frame is live");
+                    let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
+                    let target = if cell < 0 {
+                        frame.locals.get_mut(slot)
+                    } else {
+                        None
+                    };
+                    let Some(target) = target else {
                         return self.stop(pc);
                     };
-                    let sum = match left.checked_add(1) {
+                    let Value::Int(left) = *target else {
+                        return self.stop(pc);
+                    };
+                    *target = match left.checked_add(1) {
                         Some(sum) => Value::Int(sum),
                         None => Value::Float(left as f64 + 1.0),
                     };
-                    self.put_loc(slot, sum);
                 }
                 // A loop header, `if (!(x < arg)) goto target`, with both sides already
                 // integers — which is every `for (i = 0; i < n; i++)` whose counter and

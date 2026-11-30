@@ -181,6 +181,45 @@ fn an_array_element_store_is_fast_but_not_too_fast() {
     );
 }
 
+/// `x++` on a loop counter, in every shape the fused arm has to handle or refuse.
+///
+/// The arm reads the slot in place and overwrites it in place — one borrow instead of
+/// `get_loc` plus `put_loc`'s two, which was 32% of an empty `for (j = 0; j < n; j++)`.
+/// It only does that for an *uncaptured* slot, so the cases below are the ones that have
+/// to keep working: a captured counter goes back to the slow path, and a float or an
+/// `i32` overflow leaves `Int` entirely.
+#[test]
+fn a_fused_increment_keeps_every_case_the_slow_path_handles() {
+    // A captured counter: the closure must see the increments.
+    assert_eq!(
+        eval(
+            "function o(){var i=0;var f=function(){return i};for(i=0;i<5;i++){}return [i,f()]} print(o())"
+        ),
+        "[ 5, 5 ]\n"
+    );
+    assert_eq!(
+        eval(
+            "function g(){var n=0;var get=function(){return n};for(var k=0;k<10;k++){n++}return [n,get()]} print(g())"
+        ),
+        "[ 10, 10 ]\n"
+    );
+    // `2147483647 + 1` leaves `Int` for `Float`, which is the arm's other branch.
+    assert_eq!(
+        eval("function b(){var x=2147483646;for(var k=0;k<3;k++){x++}return x} print(b())"),
+        "2147483649\n"
+    );
+    // A float counter is not an `Int`, so the arm refuses and the slow path adds 1.0.
+    assert_eq!(
+        eval("var t=0.5; for(var k=0;k<3;k++){t++} print(t)"),
+        "3.5\n"
+    );
+    // A string counter is `ToNumber` + `toString`, not `+ 1`.
+    assert_eq!(
+        eval("var s='1'; for(var k=0;k<2;k++){s++} print(typeof s, s)"),
+        "number 3\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Array
 // ---------------------------------------------------------------------------
