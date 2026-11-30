@@ -54,7 +54,7 @@
 | M4 | 内建库第一波（Object/Function/Array/String/Number/Math/JSON/Error/Reflect） | ✅ `test_builtin.js` 的 M4 部分 229/237 语句通过 |
 | M5 | ES6+ 运行期（class/generator/async/迭代/解构/模板/Proxy） | ✅ 私有类元素 `#x` 已在 M10a 补齐 |
 | M6 | 模块系统 + 动态 `import()` + JSON/text 模块 | ✅ `hello_module.js` 与参考逐字节一致 |
-| M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用，Unicode 属性表（`\p{…}`）606/613，`v` 模式集合运算（差/交/`\q{}`）与参考一致；**lookbehind（含变长）与命名捕获组已补**（`m.groups` / `$<name>` / 重复名报错），test262 RegExp **+15 / 0 回归**；缺 `RegExp.escape` 与 `\p{RGI_Emoji}` 一类 emoji 字符串属性 |
+| M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用，Unicode 属性表（`\p{…}`）606/613，`v` 模式集合运算（差/交/`\q{}`）与参考一致；**lookbehind（含变长）、命名捕获组**（`m.groups` / `$<name>` / 重复名报错）、**`RegExp.escape`** 均已补，test262 RegExp **+33 / 0 回归**；缺 `\p{RGI_Emoji}` 一类 emoji 字符串属性，以及 `\uXXXX` 字符串字面量存不下孤立代理（独立 bug，仅影响含此类字面量的脚本） |
 | M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView 可用，`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry` 已补；缺 resizable `ArrayBuffer` 与 `TypedArray` 个别方法 |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ **不做**（见下） |
 | ~~M9.5~~ | ~~`os.setReadHandler`/`setWriteHandler`~~ | ❌ **不做**（见下） |
@@ -148,7 +148,7 @@ quickjs = { package = "quickjs-pure", version = "0.9" }
 | BJSON（M15） | 是 C API 能力（参考靠 `tests/bjson.c` 编出的 `bjson.so`），随 C ABI 层一起做 |
 | AOT 产物的 `std`/`os` 与事件循环 | 没有：宿主层是独立的不可发布 crate，产物里摸到 `os.setTimeout` 会响亮失败 |
 | `Atomics`/`SharedArrayBuffer`（M8） | `undefined`；相关用例按 feature 跳过 |
-| `RegExp.escape`、lookbehind、`v` 模式的 emoji 字符串属性（M7） | `RegExp.escape` 为 `undefined`；lookbehind 报 `lookbehind and named groups are not supported`；`\p{Basic_Emoji}` 报 `invalid Unicode property`（`\p{ASCII_Hex_Digit}` 等单码点属性已可用） |
+| `v` 模式的 emoji 字符串属性（M7） | `\p{Basic_Emoji}` 报 `invalid Unicode property`（`\p{ASCII_Hex_Digit}` 等单码点属性已可用）；`RegExp.escape` 与 lookbehind 已可用 |
 | resizable `ArrayBuffer`（`rab.resize`） | `undefined`，test262 里 76 条据此失败 |
 | `Uint8Array.prototype.toSpliced`  等个别方法 | 为 `undefined`（TypedArray 的 29 个数组方法里已有 28 个） |
 | `Function.prototype.toString` | 用户函数返回 `[native code]` 而不是源码文本 |

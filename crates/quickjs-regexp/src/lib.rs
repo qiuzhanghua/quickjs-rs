@@ -114,6 +114,8 @@ impl Flags {
 /// so a pattern's properties are resolved exactly once, at parse time.
 pub use unicode::Property as PropertyKind;
 
+pub use parser::is_space;
+
 /// One node of the pattern's syntax tree.
 #[derive(Debug, Clone)]
 pub enum Node {

@@ -70,6 +70,9 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsObj
         );
     }
 
+    // `RegExp.escape` is a static: it is on the constructor, not the prototype.
+    define_method(&constructor, "escape", 1, escape, interp);
+
     // `Symbol.match` and friends are what `String.prototype.match` looks up; without them
     // a regexp is not recognised as a pattern by those methods.
     install_symbol_methods(interp, &prototype, &constructor);
@@ -102,6 +105,116 @@ fn install_symbol_methods(
         );
     }
     let _ = constructor;
+}
+
+/// `RegExp.escape(string)`: escape `string` so it can be used as a literal pattern.
+///
+/// Two things make this more than a backslash loop:
+///
+/// * **The first character is escaped differently.** A leading ASCII letter or digit
+///   becomes `\xNN`, because `"1"` after a `\0` or `\c` would otherwise be read as part
+///   of the preceding escape rather than as a digit.
+/// * **Most characters need no escape at all.** Only the syntax characters, `/`, the
+///   control escapes, a fixed list of other punctuators, whitespace, line terminators and
+///   lone surrogates are touched; everything else — including all non-ASCII letters — is
+///   copied through, because a literal character in a pattern is already literal outside
+///   syntax positions.
+///
+/// Note `\s`'s set is reused for "whitespace or line terminator" (see
+/// [`quickjs_regexp::is_space`]) rather than restated, so the two cannot drift.
+fn escape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let arg = arg(args, 0);
+    // Not `ToString`: the spec is explicit that a non-string is a TypeError rather than
+    // being coerced, so `RegExp.escape(1)` throws instead of returning `"1"`.
+    if !matches!(arg, Value::String(_)) {
+        return Err(interp.type_error("not a string"));
+    }
+    let source = interp.checked_to_wtf8(&arg)?.code_point_values();
+    let mut out: Vec<u32> = Vec::with_capacity(source.len());
+    for (position, cp) in source.iter().enumerate() {
+        // `escaped` is empty exactly at the first code point, since every branch below
+        // emits at least one code unit.
+        let leading = position == 0;
+        encode_for_regexp_escape(*cp, leading, &mut out);
+    }
+    Ok(interp.string_wtf8(points_to_wtf8(&out)))
+}
+
+/// The per-code-point half of `RegExp.escape`: `EncodeForRegExpEscape`, plus the leading
+/// alphanumeric rule that the caller knows about and this does not.
+fn encode_for_regexp_escape(c: u32, leading: bool, out: &mut Vec<u32>) {
+    let backslash = u32::from(b'\\');
+    // A leading ASCII letter or digit is always hex-escaped: it may otherwise be read as
+    // part of a preceding `\0…` or `\c…`.
+    let ascii_alnum = matches!(c, 0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A);
+    if leading && ascii_alnum {
+        push_hex_escape(c, out);
+        return;
+    }
+    // SyntaxCharacter, plus `/` — the one character a pattern literal would terminate on.
+    if matches!(
+        c,
+        0x2E | 0x2A | 0x2B | 0x3F | 0x5E | 0x24 | 0x7C // . * + ? ^ $ |
+        | 0x28 | 0x29 | 0x5B | 0x5D | 0x7B | 0x7D    // ( ) [ ] { }
+        | 0x5C | 0x2F // \ /
+    ) {
+        out.push(backslash);
+        out.push(c);
+        return;
+    }
+    // The five control escapes that have a short spelling.
+    if let Some(letter) = match c {
+        0x09 => Some('t'),
+        0x0A => Some('n'),
+        0x0B => Some('v'),
+        0x0C => Some('f'),
+        0x0D => Some('r'),
+        _ => None,
+    } {
+        out.push(backslash);
+        out.push(u32::from(letter as u8));
+        return;
+    }
+    // `otherPunctuators` from the spec, then whitespace, line terminators and lone
+    // surrogates: all of these become `\xNN` or `\uNNNN`.
+    let other_punctuator = matches!(
+        c,
+        0x2C | 0x2D | 0x3D | 0x3C | 0x3E | 0x23 | 0x26 | 0x21 // , - = < > # & !
+        | 0x25 | 0x3A | 0x3B | 0x40 | 0x7E | 0x27 | 0x60 | 0x22 // % : ; @ ~ ' ` "
+    );
+    if other_punctuator || quickjs_regexp::is_space(c) || (0xD800..=0xDFFF).contains(&c) {
+        if c <= 0xFF {
+            push_hex_escape(c, out);
+        } else {
+            // `\uNNNN`, per code unit. Every code point in this branch is below 0x10000
+            // (the spaces, the line separators, the surrogates), so one unit is enough;
+            // anything astral falls through to the literal case below.
+            out.push(backslash);
+            out.push(u32::from(b'u'));
+            for shift in [12, 8, 4, 0] {
+                out.push(u32::from(hex_digit((c >> shift) & 0xF)));
+            }
+        }
+        return;
+    }
+    // Everything else is already literal in a pattern, so it is copied through.
+    out.push(c);
+}
+
+/// `\xNN` for a code point below 0x100.
+fn push_hex_escape(c: u32, out: &mut Vec<u32>) {
+    out.push(u32::from(b'\\'));
+    out.push(u32::from(b'x'));
+    out.push(u32::from(hex_digit((c >> 4) & 0xF)));
+    out.push(u32::from(hex_digit(c & 0xF)));
+}
+
+/// Lowercase hex, which is the case both `\x` and `\u` escapes are expected in.
+fn hex_digit(nibble: u32) -> u8 {
+    match nibble {
+        0..=9 => b'0' + nibble as u8,
+        _ => b'a' + (nibble as u8 - 10),
+    }
 }
 
 /// `new RegExp(pattern, flags)`.

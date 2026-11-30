@@ -986,21 +986,31 @@ impl ClassAtom {
     }
 }
 
+/// The code points `\s` matches: WhiteSpace and LineTerminator, which is what the
+/// grammar spells out and what the engine matched before the tables existed.
+///
+/// Module-level rather than a constant inside [`class_for`] because `RegExp.escape` needs
+/// the *same* set — `EncodeForRegExpEscape` decides between `\xNN` and a literal by
+/// asking whether a code point is WhiteSpace or LineTerminator. Two copies would drift.
+pub(crate) const SPACE: &[(u32, u32)] = &[
+    (0x09, 0x0D),
+    (0x20, 0x20),
+    (0xA0, 0xA0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200A),
+    (0x2028, 0x2029),
+    (0x202F, 0x202F),
+    (0x205F, 0x205F),
+    (0x3000, 0x3000),
+    (0xFEFF, 0xFEFF),
+];
+
+/// Whether `cp` is WhiteSpace or LineTerminator — the set `\s` matches.
+pub fn is_space(cp: u32) -> bool {
+    SPACE.iter().any(|(lo, hi)| (*lo..=*hi).contains(&cp))
+}
+
 fn class_for(c: char) -> (bool, Vec<(u32, u32)>) {
-    /// The code points `\s` matches: WhiteSpace and LineTerminator, which is what the
-    /// grammar spells out and what the engine matched before the tables existed.
-    const SPACE: &[(u32, u32)] = &[
-        (0x09, 0x0D),
-        (0x20, 0x20),
-        (0xA0, 0xA0),
-        (0x1680, 0x1680),
-        (0x2000, 0x200A),
-        (0x2028, 0x2029),
-        (0x202F, 0x202F),
-        (0x205F, 0x205F),
-        (0x3000, 0x3000),
-        (0xFEFF, 0xFEFF),
-    ];
     /// `\d` is `[0-9]` and `\w` is `[0-9A-Z_a-z]` — the *ASCII* sets, in both grammars.
     /// The Unicode-aware `\w` that `u`/`v` imply is expressed through `\p{…}` instead.
     const DIGIT: &[(u32, u32)] = &[(0x30, 0x39)];

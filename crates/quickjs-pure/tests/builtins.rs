@@ -1978,6 +1978,149 @@ fn string_methods_dispatch_to_the_regexp_symbol_methods() {
 }
 
 #[test]
+fn regexp_escape_escapes_only_what_has_to_be() {
+    // `RegExp.escape` is a *minimal* escaping: a character that is already literal in a
+    // pattern is copied through. So the rule is not "escape everything", and a test that
+    // only checks the escaping cases would pass on an implementation that over-escapes.
+    //
+    // Expectation provenance differs from the rest of this file, deliberately: these were
+    // checked against V8 as well as read off the spec, because the reference `qjs`
+    // disagrees with both here. See `regexp_escape_keeps_controls_literal` below.
+    assert_eq!(value(r"RegExp.escape('abc')"), r"\x61bc");
+    assert_eq!(value(r"RegExp.escape('a b')"), r"\x61\x20b");
+    assert_eq!(value(r"RegExp.escape('')"), "");
+    // Syntax characters and the solidus get a backslash.
+    assert_eq!(
+        value(r"RegExp.escape('^$|?*+()[]{}.\\/')"),
+        r"\^\$\|\?\*\+\(\)\[\]\{\}\.\\\/"
+    );
+    // Non-ASCII letters are already literal.
+    assert_eq!(value(r"RegExp.escape('中')"), "中");
+    assert_eq!(value(r"RegExp.escape('Привет')"), "Привет");
+    // The control escapes that have a short spelling keep it.
+    assert_eq!(value(r"RegExp.escape('\t\n\v\f\r')"), r"\t\n\v\f\r");
+    // Whitespace and line terminators have no short spelling, so they get `\x`/`\u`.
+    assert_eq!(value(r"RegExp.escape('\u00a0')"), r"\xa0");
+    assert_eq!(value(r"RegExp.escape('a\u2028')"), r"\x61\u2028");
+    // `$` is escaped, `_` is not — the two that read like they belong to a group.
+    assert_eq!(value(r"RegExp.escape('_')"), "_");
+}
+
+#[test]
+fn regexp_escape_hex_escapes_a_leading_digit() {
+    // Only the *first* character gets this treatment: `"1"` after a `\0` or `\c` would
+    // otherwise be read as part of the preceding escape rather than as a digit.
+    assert_eq!(value(r"RegExp.escape('1')"), r"\x31");
+    assert_eq!(value(r"RegExp.escape('1a')"), r"\x31a");
+    assert_eq!(value(r"RegExp.escape('a1')"), r"\x611");
+    assert_eq!(value(r"RegExp.escape('.1')"), r"\.1");
+    // A leading letter is hex-escaped for the same reason (`\cX`), so `_` and non-ASCII
+    // are the only leading characters that survive untouched.
+    assert_eq!(value(r"RegExp.escape('_1')"), "_1");
+}
+
+#[test]
+fn regexp_escape_keeps_controls_literal() {
+    // The reference `qjs` escapes every control character and DEL (`\x00`, and a
+    // backslash before DEL). The spec's `EncodeForRegExpEscape` lists exactly which code
+    // points are escaped — syntax characters, `/`, five control escapes, a fixed
+    // punctuator set, whitespace, line terminators and lone surrogates — and a control
+    // character such as NUL is in none of them. V8 agrees with the spec, so the reference
+    // is the one that is wrong, and this asserts the spec rather than the reference.
+    assert_eq!(value(r"RegExp.escape('\u0000').charCodeAt(0)"), "0");
+    assert_eq!(value(r"RegExp.escape('\u0001').length"), "1");
+    assert_eq!(value(r"RegExp.escape('\u007f').charCodeAt(0)"), "127");
+    // And the result is still a usable literal pattern, which is the point of the rule.
+    assert_eq!(
+        value(r"new RegExp(RegExp.escape('\u0001')).test('\u0001')"),
+        "true"
+    );
+}
+
+#[test]
+fn regexp_escape_escapes_lone_surrogates() {
+    // A lone surrogate is one of the code points `EncodeForRegExpEscape` escapes, because
+    // it cannot appear literally in a `u`-mode pattern and has no single-code-point
+    // spelling. Built from `fromCharCode` so the string really holds one.
+    assert_eq!(
+        value(
+            r"(function(){var e=RegExp.escape(String.fromCharCode(0xD800));return e+'|'+e.length})()"
+        ),
+        r"\ud800|6"
+    );
+    assert_eq!(
+        value(r"RegExp.escape('a'+String.fromCharCode(0xDC00)+'b')"),
+        r"\x61\udc00b"
+    );
+    // A *valid* pair is one astral code point, so it is not escaped at all.
+    assert_eq!(value(r"RegExp.escape('\u{1F600}')"), "\u{1F600}");
+}
+
+#[test]
+#[ignore = "blocked by a separate bug: a `\\uXXXX` string literal loses a lone surrogate"]
+fn regexp_escape_escapes_surrogate_literals() {
+    // `escaped-surrogates.js` in test262 writes its surrogates as `\uD870` *literals*, and
+    // this engine's lexer builds a string literal in a `String`, which cannot hold one, so
+    // the value arrives as U+FFFD. The escape logic itself is right — the test above
+    // proves it with a string built by `String.fromCharCode` — so this is a lexer bug, not
+    // a `RegExp.escape` bug, and it is ignored rather than deleted so that fixing the
+    // lexer turns it green instead of leaving a silent hole.
+    assert_eq!(value(r"RegExp.escape('\uD800')"), r"\ud800");
+}
+
+#[test]
+fn regexp_escape_rejects_non_strings() {
+    // Not `ToString`: the spec makes a non-string a `TypeError` rather than coercing it.
+    for source in [
+        r"RegExp.escape(1)",
+        r"RegExp.escape()",
+        r"RegExp.escape(null)",
+        r"RegExp.escape(Symbol())",
+        r"RegExp.escape({toString:function(){return 'a'}})",
+    ] {
+        assert!(
+            throws(source).contains("TypeError"),
+            "{source} should throw a TypeError, got {:?}",
+            throws(source)
+        );
+    }
+}
+
+#[test]
+fn regexp_escape_has_the_function_shape_of_a_static() {
+    assert_eq!(value(r"typeof RegExp.escape"), "function");
+    assert_eq!(value(r"RegExp.escape.length"), "1");
+    assert_eq!(value(r"RegExp.escape.name"), "escape");
+    // Writable, non-enumerable, configurable — the shape every built-in static has.
+    assert_eq!(
+        value(
+            r"(function(){var d=Object.getOwnPropertyDescriptor(RegExp,'escape');               return [d.writable,d.enumerable,d.configurable].join()})()"
+        ),
+        "true,false,true"
+    );
+    // A method, not a constructor.
+    assert!(throws(r"new RegExp.escape('a')").contains("TypeError"));
+}
+
+#[test]
+fn regexp_escape_output_is_a_valid_pattern() {
+    // The whole contract: the escaped text matches the original literally, including for
+    // strings made of escapes-looking punctuation.
+    assert_eq!(
+        value(r"new RegExp(RegExp.escape('a.b*c')).test('a.b*c')"),
+        "true"
+    );
+    assert_eq!(
+        value(r"new RegExp('^' + RegExp.escape('1+1=2') + '$').test('1+1=2')"),
+        "true"
+    );
+    assert_eq!(
+        value(r"new RegExp('^' + RegExp.escape('a\\d') + '$').test('a\\d')"),
+        "true"
+    );
+}
+
+#[test]
 fn regexp_flags_change_meaning() {
     assert_eq!(eval("print(/^b/m.test('a\\nb'))"), "true\n");
     assert_eq!(eval("print(/a.c/s.test('a\\nc'))"), "true\n");
