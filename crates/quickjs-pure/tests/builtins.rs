@@ -1956,6 +1956,148 @@ fn regexp_literals_and_exec_match_the_reference() {
 }
 
 #[test]
+fn string_normalize_produces_the_four_forms() {
+    // The case test262 pins, and the one that separates the four forms: `NFKC` of a
+    // long-s-with-dot-above and a dot below is a *single* code point, while `NFKD` is three.
+    assert_eq!(
+        value(r"'\u1E9B\u0323'.normalize('NFC')"),
+        "\u{1E9B}\u{0323}"
+    );
+    assert_eq!(
+        value(r"'\u1E9B\u0323'.normalize('NFD')"),
+        "\u{017F}\u{0323}\u{0307}"
+    );
+    assert_eq!(value(r"'\u1E9B\u0323'.normalize('NFKC')"), "\u{1E69}");
+    assert_eq!(
+        value(r"'\u1E9B\u0323'.normalize('NFKD')"),
+        "s\u{0323}\u{0307}"
+    );
+    // Composing, reordering marks by combining class, and Hangul as arithmetic.
+    assert_eq!(value(r"'e\u0301'.normalize()"), "\u{00E9}");
+    assert_eq!(
+        value(r"'a\u0301\u0323'.normalize('NFC')"),
+        "\u{1EA1}\u{0301}"
+    );
+    assert_eq!(value(r"'\u1100\u1161\u11A8'.normalize('NFC')"), "\u{AC01}");
+    assert_eq!(
+        value(r"'\uAC01'.normalize('NFD')"),
+        "\u{1100}\u{1161}\u{11A8}"
+    );
+}
+
+#[test]
+fn string_normalize_defaults_to_nfc_and_reads_the_argument_as_to_string() {
+    // The default is on the parameter, so it is the *value* that matters: an absent
+    // argument and an explicit `undefined` are the same thing.
+    assert_eq!(value(r"'e\u0301'.normalize()"), "\u{00E9}");
+    assert_eq!(value(r"'e\u0301'.normalize(undefined)"), "\u{00E9}");
+    // `ToString(form)`, so an object with a `toString` is a form like any other.
+    assert_eq!(
+        value(r"'e\u0301'.normalize({toString(){return 'NFD'}})"),
+        "e\u{0301}"
+    );
+    // A boxed String receiver normalizes like the primitive it wraps.
+    assert_eq!(value(r"new String('e\u0301').normalize('NFC')"), "\u{00E9}");
+    assert_eq!(value(r"String.prototype.normalize.length"), "0");
+    assert_eq!(value(r"String.prototype.normalize.name"), "normalize");
+}
+
+#[test]
+fn string_normalize_rejects_what_the_spec_says_to_reject() {
+    // The four spellings are exact: lowercase, a near-miss, and the empty string are all
+    // RangeError rather than being folded to a synonym.
+    for form in ["'nfc'", "'NFCC'", "''", "'NFKC '", "null", "0"] {
+        assert_eq!(
+            value(&format!(
+                r"(function(){{try{{'a'.normalize({form});return 'no throw'}}catch(e){{return e.name}}}})()"
+            )),
+            "RangeError",
+            "form {form}"
+        );
+    }
+    // `ToString` of a Symbol is a TypeError, *before* any form check happens.
+    assert_eq!(
+        value(r"(function(){try{'a'.normalize(Symbol())}catch(e){return e.name}})()"),
+        "TypeError"
+    );
+    // `RequireObjectCoercible`, so a null-ish receiver is a TypeError and never reaches the
+    // form at all.
+    assert_eq!(
+        value(r"(function(){try{String.prototype.normalize.call(null)}catch(e){return e.name}})()"),
+        "TypeError"
+    );
+    // The receiver is converted first, which is why this throws that object's error rather
+    // than a RangeError about the form.
+    assert_eq!(
+        value(
+            r"(function(){try{String.prototype.normalize.call({toString(){throw new Error('receiver')}}, 'bogus')}catch(e){return e.message}})()"
+        ),
+        "receiver"
+    );
+    // A native method, not a constructor.
+    assert_eq!(
+        value(r"(function(){try{new String.prototype.normalize()}catch(e){return e.name}})()"),
+        "TypeError"
+    );
+}
+
+#[test]
+fn string_normalize_carries_an_unpaired_surrogate_through() {
+    // A surrogate is not a code point, so it has no decomposition — every form leaves it
+    // alone, and it still counts as one code unit afterwards.
+    for form in ["NFC", "NFD", "NFKC", "NFKD"] {
+        assert_eq!(
+            value(&format!(r"('\uD800'.normalize('{form}')).length")),
+            "1",
+            "form {form}"
+        );
+        assert_eq!(
+            value(&format!(r"('\uD800'.normalize('{form}')).charCodeAt(0)")),
+            "55296",
+            "form {form}"
+        );
+    }
+    // And the text around it still normalizes.
+    assert_eq!(
+        value(r"('\uD800e\u0301'.normalize('NFC')).charCodeAt(1)"),
+        "233"
+    );
+}
+
+#[test]
+fn string_well_formedness_answers_per_code_point() {
+    // The predicate is about unpaired surrogates and nothing else.
+    assert_eq!(value(r"'ab'.isWellFormed()"), "true");
+    assert_eq!(value(r"'\uD800'.isWellFormed()"), "false");
+    assert_eq!(value(r"'a\uDC00b'.isWellFormed()"), "false");
+    // A valid pair is *not* two unpaired halves — the trap `to_units` would walk into.
+    assert_eq!(value(r"'\uD83D\uDE00'.isWellFormed()"), "true");
+    assert_eq!(value(r"'\u{1F600}'.isWellFormed()"), "true");
+
+    // And the fixer replaces only the unpaired ones, leaving astral characters whole.
+    assert_eq!(value(r"'a\uD800b'.toWellFormed().length"), "3");
+    assert_eq!(value(r"'a\uD800b'.toWellFormed().charCodeAt(1)"), "65533");
+    assert_eq!(
+        value(r"'\uD83D\uDE00'.toWellFormed() === '\u{1F600}'"),
+        "true"
+    );
+    assert_eq!(value(r"'\uD83D\uDE00\uD800'.toWellFormed().length"), "3");
+    // Both are ordinary methods: no receiver brand check, no construction.
+    assert_eq!(value(r"String.prototype.isWellFormed.call(123)"), "true");
+    assert_eq!(value(r"String.prototype.toWellFormed.length"), "0");
+    assert_eq!(
+        value(r"(function(){try{new String.prototype.toWellFormed()}catch(e){return e.name}})()"),
+        "TypeError"
+    );
+    assert_eq!(
+        value(
+            r"(function(){try{String.prototype.isWellFormed.call(null)}catch(e){return e.name}})()"
+        ),
+        "TypeError"
+    );
+}
+
+#[test]
 fn string_methods_dispatch_to_the_regexp_symbol_methods() {
     // `replace`, `split`, `search` and `match` reach the pattern through
     // `Symbol.replace` and friends, so a `RegExp` decides what they mean.

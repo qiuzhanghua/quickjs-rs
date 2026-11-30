@@ -2,6 +2,51 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## 未发布
+
+**Unicode 归一化：`String.prototype.normalize` 与两种 well-formedness 方法。**
+
+`normalize` 此前是整个缺失的——`String.prototype` 上根本没有这个属性，14 条 test262 全红。
+这次按 UAX #15 实现了四种形式，并把 `isWellFormed`/`toWellFormed` 一并补上（FR-8 同一句里
+列出的三个方法）。
+
+### 数据从哪来
+
+`scripts/gen-normalize-tables.py` 读 UCD 的两份文件，生成 7329 行表：
+
+| 表 | 来源 | 规模 |
+|---|---|---|
+| 规范分解 / 兼容分解 | `UnicodeData.txt` 第 5 字段 | 2081 / 3833 条 |
+| 规范组合类 | `UnicodeData.txt` 第 3 字段 | 968 个码点 → **403 个区间** |
+| 主组合对 | **推导**：长度为 2 的规范分解，减去 `Full_Composition_Exclusion` | 961 条 |
+| Hangul | 无（算术式） | 11172 个音节不需要表 |
+
+两个刻意的选择：
+
+- **单步映射，不存闭包。** `UnicodeData.txt` 怎么写就怎么存，展开成闭包是算法的活。表里存闭包
+  等于在数据之外引入一条推导规则，规则错了表还是"对"的。
+- **不读 `CompositionExclusions.txt`。** `DerivedNormalizationProps.txt` 的
+  `Full_Composition_Exclusion` 是同一集合加上 UAX #15 要求的脚本特定排除和单例排除，严格更全。
+
+### 三个只有对着数据才会发现的问题
+
+1. **ASCII 不变性是个假设，所以让生成器断言它。** 快路径对全 ASCII 串直接返回，依据是"ASCII
+   码点不分解、无组合类、两个 ASCII 码点不组合"。第一版断言写错成"组合对任一成员是 ASCII 就报错"，
+   于是 `(U+0041, U+0300)` 也被判违规——但那对 ASCII 输入无害，因为输入里根本不可能出现 `U+0300`。
+   正确的条件是**两端都是 ASCII**。
+2. **`isWellFormed` 不能按码元判断。** 一个合法代理对在码元上是两个 `0xD800..0xDFFF`，按码元
+   替换会把每个星面字符的字节都改成 U+FFFD。必须走 `code_point_values`：合法对是一个码点。
+3. **`JSON.parse` 那个 harness 的坑不是引擎的。** 生成的是数组**字面量**，`JSON.parse(...)` 会先
+   把它 stringify 成 `"44,7690,…"` 再解析，报错信息（一串裸数字）看起来像数据坏了。JSON 是 JS
+   的子集，直接赋值即可。
+
+### 验收
+
+Unicode 官方的 `NormalizationTest.txt`，20034 行 × 20 条断言 = **400680 条，全过**。同一 harness
+也跑 node（ICU）：也是 0 失败——这是为了证明 harness 本身，一个把数据编码错的 harness 会让坏引擎
+看起来是干净的。脚本 `scripts/normalize-conformance.py`，首次使用自动下载并缓存，不进
+`check.sh`（理由与 `test262.sh` 相同：数据来自仓库外）。
+
 ## v0.11.0 — 2026-12-01
 
 **性能：三个用例跨过或接近门槛，外加三个静默错误答案的修复。**

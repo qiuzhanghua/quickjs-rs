@@ -54,7 +54,7 @@
 | M4 | 内建库第一波（Object/Function/Array/String/Number/Math/JSON/Error/Reflect） | ✅ `test_builtin.js` 的 M4 部分 229/237 语句通过 |
 | M5 | ES6+ 运行期（class/generator/async/迭代/解构/模板/Proxy） | ✅ 私有类元素 `#x` 已在 M10a 补齐 |
 | M6 | 模块系统 + 动态 `import()` + JSON/text 模块 | ✅ `hello_module.js` 与参考逐字节一致 |
-| M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用；Unicode 属性表（`\p{…}`）**613/613**，含 `v` 模式 emoji 字符串属性（`\p{RGI_Emoji}` 等 7 个，`RGI_Emoji` 按规范实现为其余 6 个的并集）；`v` 模式集合运算（差/交/`\q{}`）、**lookbehind（含变长）**、**命名捕获组**（`m.groups` / `$<name>`）、**`RegExp.escape`** 均已补；**`\uXXXX` 字符串字面量现已保留孤立代理**（`Wtf8` 下沉到 `quickjs-parse`，字面量/AST/常量池/运行时同一表示）。 |
+| M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用；Unicode 属性表（`\p{…}`）**613/613**，含 `v` 模式 emoji 字符串属性（`\p{RGI_Emoji}` 等 7 个，`RGI_Emoji` 按规范实现为其余 6 个的并集）；`v` 模式集合运算（差/交/`\q{}`）、**lookbehind（含变长）**、**命名捕获组**（`m.groups` / `$<name>`）、**`RegExp.escape`** 均已补；**`\uXXXX` 字符串字面量现已保留孤立代理**（`Wtf8` 下沉到 `quickjs-parse`，字面量/AST/常量池/运行时同一表示）。Unicode 归一化（`String.prototype.{normalize,isWellFormed,toWellFormed}`）已实现，四种形式对 `NormalizationTest.txt` 全量一致，见 `scripts/normalize-conformance.py`。 |
 | M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView 可用，`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry` 已补；缺 resizable `ArrayBuffer` 与 `TypedArray` 个别方法 |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ **不做**（见下） |
 | ~~M9.5~~ | ~~`os.setReadHandler`/`setWriteHandler`~~ | ❌ **不做**（见下） |
@@ -148,7 +148,6 @@ quickjs = { package = "quickjs-pure", version = "0.9" }
 | BJSON（M15） | 是 C API 能力（参考靠 `tests/bjson.c` 编出的 `bjson.so`），随 C ABI 层一起做 |
 | AOT 产物的 `std`/`os` 与事件循环 | 没有：宿主层是独立的不可发布 crate，产物里摸到 `os.setTimeout` 会响亮失败 |
 | `Atomics`/`SharedArrayBuffer`（M8） | `undefined`；相关用例按 feature 跳过 |
-| `String.prototype.normalize` 等 Unicode 归一化 | 未实现 `normalize`（与孤立代理无关，属 Unicode 表之外的功能缺口） |
 | resizable `ArrayBuffer`（`rab.resize`） | `undefined`，test262 里 76 条据此失败 |
 | `Uint8Array.prototype.toSpliced`  等个别方法 | 为 `undefined`（TypedArray 的 29 个数组方法里已有 28 个） |
 | `Function.prototype.toString` | 用户函数返回 `[native code]` 而不是源码文本 |

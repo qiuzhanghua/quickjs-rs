@@ -8,6 +8,7 @@
 
 use crate::builtins::{arg, arg_int_or, define_method};
 use crate::interp::{Interp, JsResult, WellKnown};
+use crate::normalize::{Form, normalize as normalize_text};
 use crate::object::{JsObject, Property};
 use crate::value::Value;
 use js_gc::Gc;
@@ -33,6 +34,9 @@ pub fn install(interp: &mut Interp<'_>, string_proto: &Gc<JsObject>) {
         ("concat", 1, concat),
         ("toUpperCase", 0, to_upper_case),
         ("toLowerCase", 0, to_lower_case),
+        ("normalize", 0, normalize),
+        ("isWellFormed", 0, is_well_formed),
+        ("toWellFormed", 0, to_well_formed),
         ("trim", 0, trim),
         ("trimStart", 0, trim_start),
         ("trimEnd", 0, trim_end),
@@ -638,6 +642,68 @@ fn search(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
 // ---------------------------------------------------------------------------
 // Case, whitespace, repetition
 // ---------------------------------------------------------------------------
+
+/// `String.prototype.normalize([form])` — the four Unicode Normalization Forms.
+///
+/// The argument is read *after* the receiver is converted, because §22.1.3.13 does
+/// `RequireObjectCoercible`, then `ToString`, then `ToString(form)`: `"x".normalize({toString
+/// (){throw …}})` therefore throws from the receiver's conversion first, and
+/// `null.normalize(bad)` is a TypeError about the receiver rather than a RangeError.
+fn normalize(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // Not `text_of`: a receiver may hold an unpaired surrogate, which normalization carries
+    // through rather than flattening to U+FFFD.
+    let text = wtf8_of(interp, &this)?;
+    let form = match arg(args, 0) {
+        // `undefined` — written, or absent — means NFC. The spec's default is on the
+        // parameter, so it is the *value* that matters, not how many arguments arrived.
+        Value::Undefined => Form::Nfc,
+        value => {
+            // `checked_to_wtf8` is `ToString`, which refuses a Symbol; `to_js_string` is
+            // `String()`, which turns one into `"Symbol(…)"` and would make
+            // `normalize(Symbol())` a RangeError instead of the TypeError it must be.
+            let name = interp.checked_to_wtf8(&value)?;
+            // A form holding an unpaired surrogate has no `&str` form, so it can never name
+            // one of the four and falls through to the same RangeError.
+            match name.as_str().and_then(Form::parse) {
+                Some(form) => form,
+                // The message is the reference's; the spec gives none, and a script that
+                // catches this only looks at `name`.
+                None => return Err(interp.range_error("bad normalization form")),
+            }
+        }
+    };
+    Ok(interp.string_wtf8(normalize_text(&text, form)))
+}
+
+/// `String.prototype.isWellFormed()` — §22.1.3.10.
+///
+/// The only question is whether the string has an unpaired surrogate, which is exactly what
+/// [`crate::value::Wtf8::is_valid`] records when the string is built.
+fn is_well_formed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(wtf8_of(interp, &this)?.is_valid()))
+}
+
+/// `String.prototype.toWellFormed()` — §22.1.3.30: every unpaired surrogate becomes U+FFFD.
+///
+/// The replacement is per *code point*, not per code unit: a valid pair is one code point and
+/// must survive whole. Mapping the units would replace both halves of every astral character,
+/// which is why this goes through `code_point_values` rather than `to_units`.
+fn to_well_formed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let text = wtf8_of(interp, &this)?;
+    if text.is_valid() {
+        // Already well-formed: nothing to replace, and no reason to rebuild the bytes.
+        return Ok(interp.string_wtf8(text));
+    }
+    let points: Vec<u32> = text
+        .code_point_values()
+        .iter()
+        .map(|&point| match point {
+            0xD800..=0xDFFF => 0xFFFD,
+            other => other,
+        })
+        .collect();
+    Ok(interp.string_wtf8(crate::value::Wtf8::from_code_points(&points)))
+}
 
 fn to_upper_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?.to_uppercase();

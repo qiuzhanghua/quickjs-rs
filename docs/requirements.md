@@ -117,6 +117,10 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 ### FR-8 Unicode 与日期
 - Unicode 表由脚本生成（对标 `unicode_gen.c`）：大小写映射、`NFKC`/`NFC` 规范化、`ID_Start/ID_Continue`、
   `Script`/`General_Category`/`Emoji` 属性、`String.prototype.{isWellFormed,toWellFormed,normalize}`。
+- 归一化表由 `scripts/gen-normalize-tables.py` 从 `UnicodeData.txt` 与 `DerivedNormalizationProps.txt`
+  生成（单步映射，闭包由算法展开；Hangul 用算术式）；四种形式的验收是 Unicode 官方的
+  `NormalizationTest.txt`，由 `scripts/normalize-conformance.py` 跑全部 20034 行（每行 20 条断言，
+  共 400680 条），同一 harness 也跑 node/ICU 以证明 harness 本身正确。
 - `Date`：全 ES2025 语义（含 `toString` 依赖时区）、`Date.parse` 各 ISO 形式。
 - 验收：Unicode 用例 + `Date` 边界用例（DST、负年份、极值 ±8.64e15）与 C 版一致。
 
@@ -412,7 +416,6 @@ M4 交付后，标准库第一波可用：`Object.keys`、`[1,2,3].map(x=>x*2)`�
 | `Atomics` / `SharedArrayBuffer` | `undefined`；487 条按 feature 跳过 | ❌ 不做（单线程，语义无法真实执行） |
 | resizable `ArrayBuffer`（`rab.resize`/`transfer`） | `undefined`；test262 里 76 条据此失败 | M8 |
 | TypedArray 的 `toSpliced` 等个别方法 | 29 个数组方法里已有 28 个，缺 `toSpliced` | M8 收尾 |
-| `String.prototype.normalize` | 未实现；与孤立代理无关，属 Unicode 归一化表的缺口 | M7 |
 | 通用语法错误的输出格式 | 已带 `SyntaxError:` 前缀，但仍缺参考的 `at file:line:col` 位置行 | 未排期 |
 | `Function.prototype.toString` | 用户函数返回 `[native code]` 而非源码文本 | 未排期 |
 | 字符串拼接 | O(n²)，大循环慢 | M12 |

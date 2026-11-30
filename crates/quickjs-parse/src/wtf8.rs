@@ -153,6 +153,25 @@ impl Wtf8 {
         self.valid
     }
 
+    /// Build from code points, folding astral ones into the pair they spell.
+    ///
+    /// The inverse of [`Wtf8::code_point_values`]: a value in `0xD800..=0xDFFF` is taken to
+    /// be a lone surrogate rather than an error, because that is what a code point list from
+    /// this type can legitimately contain.
+    pub fn from_code_points(points: &[u32]) -> Wtf8 {
+        let mut units = Vec::with_capacity(points.len());
+        for &point in points {
+            if point > 0xFFFF {
+                let value = point - 0x10000;
+                units.push(0xD800 + (value >> 10) as u16);
+                units.push(0xDC00 + (value & 0x3FF) as u16);
+            } else {
+                units.push(point as u16);
+            }
+        }
+        Wtf8::from_units(&units)
+    }
+
     /// Build from UTF-16 code units, which is the form a JS string really has.
     ///
     /// An unpaired surrogate survives; a pair is folded into its astral code point.

@@ -71,6 +71,8 @@ pub mod builtins;
 pub mod insn;
 pub mod interp;
 pub mod module;
+pub mod normalize;
+mod normalize_tables;
 pub mod object;
 /// The reference's `JS_PrintValue`, which lives in the *engine* (`quickjs.c`) and not in
 /// the host library. `std.__printObject` is a one-line wrapper over it, and so is the
