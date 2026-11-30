@@ -701,3 +701,123 @@ GAP  test_array_extension: FAIL — expected exception
 
 `b_array` 现在的热点是 `Vec::extend_with` 4.4% 加 `malloc`/`_int_free`/`cfree` 共 18% ——
 是 `new Array(n)` 的向量分配与填充，属对象系统，不是这条路径能解决的。
+
+---
+
+## 15. 分配器：`array:push` 跨过门槛，`b_array` 再快 37%（2026-12-01）
+
+用户说「先分配器，它似乎也影响 push」。**方向对，但归因和预想的不一样。**
+
+### 15.1 先量，再动手
+
+`array:push` 的 `perf` 头名不是分配器，而是一个**字符串**：
+
+```
+16.19%  JsObject::own_property_key          <- 属性表线性扫描 + 字符串比较
+ 7.42%  JsObject::write_value_key
+ 6.50%  malloc / 5.55% _int_free / 2.73% cfree
+ 2.87%  Value::to_js_string / 2.69% Wtf8::new
+```
+
+`malloc` 合计 12.6%，但 `own_property_key` 16% 更大。两个都要查。
+
+### 15.2 第一个来源：我自己上一轮写的重复检查
+
+`PutArrayEl` 快路里我写了 `object.element_attributes(index)`，防 `defineProperty` 记录的
+描述符。它是这样实现的：
+
+```rust
+pub fn element_attributes(&self, index: u32) -> Option<Property> {
+    self.own_property(&index.to_string())      // 整数 -> 字符串，再扫 props
+}
+```
+
+**每次元素写入都做一次 `index.to_string()` 加一次 `props` 线性扫描** —— 这正是上一轮
+刚消掉的那个整数转字符串，我换个入口又请回来了。
+
+而且它是**多余的**：`array_store` 第一句就是
+
+```rust
+if self.elements_writable() { return self.array_set(...) }
+```
+
+可写时根本不看描述符。快路已经把 `elements_writable()` 查过了，这次检查纯属重复。
+
+删掉：`b_array` 0.19 s → **0.12 s**（−37%），`array:indexed` 不变。
+
+### 15.3 第二个来源：native 帧预存函数名
+
+`to_js_string` + `Wtf8::new` 那 5.5% 的来源是 `call_value`：
+
+```rust
+let name = function.own_property("name")
+    .and_then(|p| p.value).map(|v| v.to_js_string()).unwrap_or_default();
+self.native_frames.push((name, function.clone(), self.frames.len()));
+```
+
+**每调用一次 native 函数**（`values.push(i)` 就是一次）读一遍 `name` 属性、分配一个
+`String`、存进帧里 —— 而这个字符串**只在构建栈追踪时**被读一次（`interp.rs:11007`）。
+栈追踪是罕见事件；`push` 是热循环。
+
+改成帧里只存函数对象，名字在追踪时现读：
+
+```rust
+native_frames: Vec<(Gc<JsObject>, usize)>
+```
+
+**这个改动顺带更正确。** 名字来自函数**对象**，所以 `Object.defineProperty(Array.prototype.map,
+'name', {value:'zzz'})` 之后，追踪要报 `zzz (native)`——预存的旧名字报不出来。
+实测与参考逐字符一致：
+
+```
+    at zzz (native)
+    at <eval> (/tmp/tn.js:2:79)
+```
+
+`p1`：0.26 s → **0.20 s**（−23%），指令数 3.84 G → **2.98 G**（−22%）。
+
+### 15.4 试过但放弃的：`pop_n` 的 `Vec`
+
+`pop_n` 用 `frame.stack.split_off(start)` 返回一个新的 `Vec<Value>`，每个 `call` /
+`call_method` 都分配一次，看着很像 malloc 的来源。直接量它：
+
+```
+3000 万次 split_off：47.7 ms  =  1.6 ns/次
+```
+
+**1.6 ns。** 1e6 次调用是 1.6 ms，占 0.20 s 的 0.8%。不值得动 —— 要改 `call_value`
+的签名（`Vec<Value>` → `&[Value]`），牵连 `push_frame`/`construct`/`apply`，为一个
+测不到的收益。
+
+`malloc` 那 8% 的调用者符号级追不出来（内联打散了），没有证据就不改。这是 §14 那两
+个 bug 的教训：改不动的 8% 和改错的 5% 不是一个价钱。
+
+### 15.5 效果
+
+| 用例 | 改前 | 改后 | 变化 |
+|---|---|---|---|
+| `array:push`（bench 口径） | 0.12–0.14× | **0.16× ok** | 跨过 0.15 门槛 |
+| `array:push`（墙钟，1e6） | 0.26 s | **0.20 s** | −23% |
+| `p1` instructions | 3.84 G | **2.98 G** | −22% |
+| `b_array`（`a[i]=i`, 2e6） | 0.19 s | **0.12 s** | −37% |
+
+`array:push` 从 `below floor` 变成 `ok` —— 这是 NFR-2 里第一个真的被这个系列改动推过
+门槛的用例。其余无回归：`huge` 2.60×、`argbound` 3.26×、`b_while` 2.86×、
+`b_addloc` 3.93×、`b_array` 4.00×。
+
+### 15.6 `array:indexed` 为什么没动
+
+8.00×，profile 是 `execute` 28.8% + `Interp::push` 28.6% + `fast_array_get` 13.3%。
+`push` 只是 `frames.last_mut().stack.push()` —— 它高是因为**每条指令都调它**，不是它
+本身贵。这是 §10.2 已经论证过的东西：单条指令的微优化被乱序引擎吃掉，**串行的是分派**。
+`array:indexed` 的循环体是 6 条指令一条链（`get_loc; push; and; get_array_el; add;
+put_loc`），要动它得融合，不是省 `push`。
+
+### 15.7 测试
+
+- 新增 `a_native_frame_reports_the_name_it_has_now`：断言 `at map (native)`，以及改名后
+  变成 `at zzz (native)`——后者是预存名字做不到的，锁住了「名字来自哪个对象」。
+- 期望值第一版是我猜的（`not a function`），实际是 `callback is not a function`，列号也
+  差一位。**从 `throws()` 的实测值抄**，这正是 §14.6 同一条教训。
+- 已有的 5 处 `(native)` 栈追踪断言（`toISOString`、`getTime`、`RegExp`、`BigInt64Array` …）
+  全部通过，是这个改动的现成回归覆盖。

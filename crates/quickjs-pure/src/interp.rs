@@ -948,7 +948,14 @@ pub struct Interp<'a> {
     /// which is what places it *among* them rather than before all of them. Native
     /// functions used to be emitted up front on the grounds that they never re-enter
     /// JavaScript; `std.evalScript` does, so that reasoning no longer holds.
-    native_frames: Vec<(String, Gc<JsObject>, usize)>,
+    /// The natives currently running, innermost last: the function object and the
+    /// depth it was entered at.
+    ///
+    /// The *name* is deliberately not stored. It used to be, read with
+    /// `own_property("name")` plus `to_js_string` on **every** native call, which is a
+    /// property lookup and a `String` allocation per `values.push(i)` — 5% of the push
+    /// benchmark. A stack trace is built rarely; it can read the name then.
+    native_frames: Vec<(Gc<JsObject>, usize)>,
     /// The native function currently executing, for the ones that have to know *which*
     /// function they are — a typed-array constructor reads its element type off itself.
     ///
@@ -5563,16 +5570,11 @@ impl<'a> Interp<'a> {
                     .own_property("_frame_less")
                     .and_then(|property| property.value)
                     .is_some_and(|value| value.to_boolean());
-                let name = function
-                    .own_property("name")
-                    .and_then(|property| property.value)
-                    .map(|value| value.to_js_string())
-                    .unwrap_or_default();
                 let outer = if frame_less {
                     None
                 } else {
                     self.native_frames
-                        .push((name, function.clone(), self.frames.len()));
+                        .push((function.clone(), self.frames.len()));
                     Some(self.current_native.replace(function.clone()))
                 };
                 let result = {
@@ -5592,16 +5594,11 @@ impl<'a> Interp<'a> {
                     .own_property("_frame_less")
                     .and_then(|property| property.value)
                     .is_some_and(|value| value.to_boolean());
-                let name = function
-                    .own_property("name")
-                    .and_then(|property| property.value)
-                    .map(|value| value.to_js_string())
-                    .unwrap_or_default();
                 let outer = if frame_less {
                     None
                 } else {
                     self.native_frames
-                        .push((name, function.clone(), self.frames.len()));
+                        .push((function.clone(), self.frames.len()));
                     Some(self.current_native.replace(function.clone()))
                 };
                 let result = func(self, this, &args);
@@ -7602,11 +7599,6 @@ impl<'a> Interp<'a> {
         // The bound `array_set` refuses past. Checking it here keeps that arm from having
         // to report a failure after the operands are gone.
         if index as usize + 1 > crate::object::ARRAY_ELEMENT_LIMIT {
-            return false;
-        }
-        // A recorded descriptor makes the store the slow path's decision: `array_store`
-        // consults it, and that is not something this arm can answer without the key.
-        if object.element_attributes(index as u32).is_some() {
             return false;
         }
         let value = self.pop();
@@ -10983,7 +10975,7 @@ impl<'a> Interp<'a> {
         // innermost of those, so it belongs between frame `at` and frame `at - 1`. Natives
         // entered at the current depth are therefore innermost of all.
         let push_natives = |order: &mut Vec<(bool, usize)>, wanted: usize| {
-            for (index, (_, _, at)) in self.native_frames.iter().enumerate().rev() {
+            for (index, (_, at)) in self.native_frames.iter().enumerate().rev() {
                 if *at == wanted {
                     order.push((true, index));
                 }
@@ -10999,7 +10991,7 @@ impl<'a> Interp<'a> {
         // itself (`evalScript (native)`), and the reference leaves those out too.
         if let Some(barrier) = self.trace_barriers.last().copied() {
             order.retain(|(is_native, index)| match is_native {
-                true => *index == usize::MAX || self.native_frames[*index].2 > barrier,
+                true => *index == usize::MAX || self.native_frames[*index].1 > barrier,
                 false => *index >= barrier,
             });
         }
@@ -11009,7 +11001,13 @@ impl<'a> Interp<'a> {
             match is_native {
                 true => {
                     out.push_str("    at ");
-                    out.push_str(&self.native_frames[index].0);
+                    let (native, _) = &self.native_frames[index];
+                    let name = native
+                        .own_property("name")
+                        .and_then(|property| property.value)
+                        .map(|value| value.to_js_string())
+                        .unwrap_or_default();
+                    out.push_str(&name);
                     out.push_str(" (native)\n");
                 }
                 false => {

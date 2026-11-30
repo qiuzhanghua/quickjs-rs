@@ -941,6 +941,27 @@ fn date_is_tagged_and_its_default_hint_is_json_safe() {
     );
 }
 
+/// A native frame's name is read from the function **object** when the trace is built.
+///
+/// It used to be read on every native call and stored in the frame, which cost a
+/// `own_property("name")` plus a `String` allocation per `values.push(i)` — worth about
+/// 5% of that benchmark for a trace that is almost never built. Reading it late is also
+/// what the reference does, and the two differ observably: renaming the function changes
+/// the name that later traces report.
+#[test]
+fn a_native_frame_reports_the_name_it_has_now() {
+    assert_eq!(
+        throws("[1].map(1)"),
+        "TypeError: callback is not a function\n    at map (native)\n    at <eval> (<input>:1:8)"
+    );
+    // Renaming the shared builtin changes what the trace says, which a name captured at
+    // call time could not do.
+    assert_eq!(
+        throws("Object.defineProperty(Array.prototype.map, 'name', {value: 'zzz'}); [1].map(1)"),
+        "TypeError: callback is not a function\n    at zzz (native)\n    at <eval> (<input>:1:76)"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Spread calls and eval
 // ---------------------------------------------------------------------------
