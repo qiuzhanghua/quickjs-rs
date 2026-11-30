@@ -1991,3 +1991,37 @@ BENCH_SCALE=1 BENCH_REPEAT=3 ./scripts/bench.sh call:recursion   # 先记下基�
 ```
 
 第二步那个数字（`call:recursion` 0.09–0.10，每次调用 1852 条指令）就是第 1 步要打败的东西。
+
+## 26. 操作数栈免检的评估：不值得（2026-11-30，macOS/M1 Max）
+
+§24 把 `interp.rs` 写进白名单、§25 把它解释成"这是要用的"，理由是帧的重写需要它。帧的重写
+那条（§25.3）已经做完并只留下 1%（`docs/m12-plan.md` 第九步）。这一节回答最后那个悬着的问题：
+**操作数栈免检到底值多少。**
+
+做法：`push`/`pop` 换成裸指针写入，`push_frame` 里 `stack.reserve(stack_depth)` 立住"容量恒够"
+的不变量，`debug_assert` 守住。对 HEAD 交错测量（两个二进制轮流跑）：
+
+| 用例 | HEAD | 免检栈 | 差 |
+|---|---|---|---|
+| `call:recursion` | 114–115 | 114–116 | **0** |
+| `dispatch:empty-loop` | 345–367 | 346–359 | 0 |
+| `dispatch:arith` | 556–561 | 542–549 | −2% |
+| `property:polymorphic` | 604–607 | 598–599 | −1% |
+
+**`call:recursion` 是唯一失败的用例，而它是 0。** 算一下就知道为什么：它每次调用约 573 个周期
+（114 ms ÷ 635621 次 ÷ 3.2 GHz），参考 70；`fib` 每次调用约 8 次栈操作，4 周期一个 = 32 周期，
+占差距的 6%，其中一半还是 `frames.last()` 而不是 `Vec` 的检查。`Vec::push` 的容量比较被分支
+预测吃掉了。
+
+自耗采样给出周期的真实落点：`execute`（分派）45%、`push_frame` 14%、`pop_frame` 13.5%、
+`take_values` 4%、`numeric_pair` 3.5%、`dec_strong`+`malloc`/`free` 7%。**没有一项是免检能碰的。**
+
+**所以 NFR-6 回到"留着不用"。** 2026-12-02 那条"从留口子变成要用"的措辞在需求文档里被保留，
+但依据已经没了：`interp.rs` 至今零个 `unsafe` 块，而两次认真的尝试（§25 的帧重写、本节的
+操作数栈）分别拿到 1% 和 0%。`scripts/check-unsafe.sh` 的断言里"pre-authorised, currently
+zero"这句话现在是**结论**而不是**待办**。
+
+**一个测量上的教训**（写在这里因为它差点变成错误结论）：第一次测免检栈时拿的是旧二进制当
+基准——那时 `read_loc` 和 `Call` 臂都还没进——于是"`dispatch:empty-loop` −7.2%"看着很像真的。
+从 HEAD 重新构建基准后归零。**A/B 的 B 端只要比 A 端多任何一个已提交的改进，测出来的就不只是
+这一个改动的价值。**

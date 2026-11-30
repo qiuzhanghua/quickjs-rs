@@ -13,7 +13,7 @@
 - 📌 当前版本：**v0.10.1** —— **限制真的会停住**：`--memory-limit` / `--stack-size` 不再是
   帮助里的谎话。`var a = []; for(;;) a.push(1.5)` 现在抛可 `catch` 的 `InternalError: out of
   memory`，深递归抛 `InternalError: stack overflow`（参考的错误形状，不是 V8 的字符串）。
-  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能：13 个用例 **0.11×–0.47× C 版**
+  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能：13 个用例 **0.12×–0.47× C 版**
   （`string:concat` 0.52、`dispatch:empty-loop` 0.39 最快；`call:recursion` 0.10 最慢），
   **NFR-2 的 0.5× 整体未达标**，差距是通用调用路径（每次调用 1852 条指令对参考的 138 条），见 [`docs/m12-plan.md`](docs/m12-plan.md) §4
   与 [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md)

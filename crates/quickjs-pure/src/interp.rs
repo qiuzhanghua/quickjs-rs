@@ -3445,7 +3445,7 @@ impl<'a> Interp<'a> {
     }
 
     /// Return a finished frame's value buffers for the next call to reuse.
-    fn recycle(&mut self, frame: &mut Frame) {
+    fn recycle(free_values: &mut Vec<Vec<Value>>, frame: &mut Frame) {
         for mut buffer in [
             std::mem::take(&mut frame.locals),
             frame
@@ -3464,11 +3464,11 @@ impl<'a> Interp<'a> {
             buffer.clear();
             // A buffer with no capacity is what `Vec::new` is; putting it back would just
             // fill the pool with nothing to offer.
-            if self.free_values.len() < RECYCLE_SLOTS
+            if free_values.len() < RECYCLE_SLOTS
                 && buffer.capacity() > 0
                 && buffer.capacity() <= RECYCLE_MAX_CAPACITY
             {
-                self.free_values.push(buffer);
+                free_values.push(buffer);
             }
         }
     }
@@ -3478,10 +3478,13 @@ impl<'a> Interp<'a> {
     /// Every place that drops a frame goes through here: a recycled buffer is also where
     /// the values it held are dropped (`clear` runs the drops), so skipping this loses
     /// nothing but the reuse.
-    fn pop_frame(&mut self) -> Option<Frame> {
-        let mut frame = self.frames.pop()?;
-        self.recycle(&mut frame);
-        Some(frame)
+    fn pop_frame(&mut self) -> Option<()> {
+        // PROBE: 原地回收再 truncate。`Vec::pop` 会把 224 字节的 `Frame` 整个搬到栈上
+        // 就为了取三个 `Vec` 缓冲；`truncate` 在原地 drop，一次搬运都没有。
+        let last = self.frames.len().checked_sub(1)?;
+        Self::recycle(&mut self.free_values, &mut self.frames[last]);
+        self.frames.truncate(last);
+        Some(())
     }
 
     /// A memory checkpoint: does the heap still fit under its limit?
