@@ -303,8 +303,8 @@ crates/
 | M4 | 内建库第一波（Object/Function/Array/String/Number/Math/JSON/Error/栈回溯） | ✅ M4 范围内 `test_builtin.js` 全通过；`Date` 未做 |
 | M5 ✅ | ES6+ 语法运行期（class/generator/async/迭代/解构/模板/Proxy） | 已完成：`test_language.js`、`test_closure.js` 全部通过；`Promise`/async/`for await`/async generator 就位。原残留的私有类元素已在 M10a 补齐（字段、方法、访问器、brand） |
 | M6 ✅ | 模块系统 + 动态 import + JSON 模块 | 已完成：`test_cyclic_import.js`、`hello_module.js` 与参考**逐字节一致**；循环导入、live binding、`export *`、`with { type }`、`import.meta`、`import()` 全对拍 |
-| M7 | 正则引擎 + Unicode 表 | 🟡 `\p{…}` 已补到 606/613；缺 `RegExp.escape`、lookbehind、`v` 模式字符串属性 |
-| M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView/弱引用一族已完成；缺 resizable `ArrayBuffer` 与 `TypedArray` 个别方法 |
+| M7 | 正则引擎 + Unicode 表 | 🟡 `\p{…}` 已补到 606/613，`v` 模式的集合运算（差/交/`\q{}`）实测与参考一致；缺 lookbehind（18 例）、**命名捕获组 `(?<n>)`（25 例，原先漏记）**、`RegExp.escape`、`\p{RGI_Emoji}` 一类的 emoji 字符串属性 |
+| M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView/弱引用一族已完成，`ArrayBuffer.prototype.transfer`、`TypedArray.prototype.toReversed`/`with` 已有；缺 **resizable `ArrayBuffer`**（`new ArrayBuffer(n,{maxByteLength})` 无 `.resize`）、`Uint8Array.fromBase64`/`toBase64` |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ 不做：单线程引擎，`wait` 无法真阻塞、`notify` 无等待者 |
 | M9 ✅ | `std`/`os`/事件循环 + CLI + REPL | 已完成：`test_std.js`、CLI 选项矩阵、`qjs -i` 跑参考的 `repl.js`。Worker 随 `Atomics` 一起不做 |
 | **M10** ✅ | **语言收尾：私有类元素 `#x` + test262 尺子 + 早期错误收口** | M10a/M10b 已完成：`language` 可运行通过率 63.8% → **91.0%**（+6468/-1）。M10c 早期错误按 [`m10-plan.md`](m10-plan.md) §5 **不设完成日期**，按"类"分批长期推进 |
