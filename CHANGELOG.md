@@ -66,6 +66,13 @@
 （`interp.rs` 已在白名单里，目前零个 `unsafe` 块，见 `docs/nfr-6-discussion.md` §24）。
 这不在本版范围内，是下一版的主体。
 
+> **更正（2026-12-02，发版后同日）**：上面那句"把五个 `Vec` 拆成一条缓冲"**是错的**。
+> 照它动手前先量了一遍，那五个 `Vec` 里 `locals`/`cells`/`passed_overflow` 在最慢的用例
+> （`call:loop`/`call:recursion`）里**都是空的**——`take_values(0)` 直接返回空 `Vec`。
+> 合并能省到的是零，而三条同方向的替代方案实测都更慢（`pop_n` 池化 +36%）。
+> 真正的候选见 `docs/nfr-6-discussion.md` §25.3：`Frame` 的 240 字节搬运（`execute` 里
+> `imulq $0xf0` 占 7.8%）和纯分派（34 vs 19 条指令）。NFR-6 的决定不变。
+
 ### 验收
 
 - 门禁全绿：`cargo test --workspace`（157 个 `builtins` 测试）、`lang-diff` 80/85、
