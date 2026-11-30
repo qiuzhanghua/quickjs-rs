@@ -1622,3 +1622,28 @@ profile 是帧管理 45%：`push` 17%（内含 `frames.push(Frame)`）、`take_v
 | `array:indexed` | 0.15 | **0.16** |
 | `property:polymorphic` | 0.14 | 0.14（无浪费可除） |
 | `call:loop` | 0.14 | 0.14（同 23.3） |
+
+### 23.5 `call:loop`：同一个结论，再试三条
+
+`call:loop` 0.14，profile 和 `call:recursion` 几乎一样：`execute` 31.3%、`push` 13.1%、
+`pop_frame` 8.0%、`call_or_push` 7.9%、`memmove` 7.6%、`take_values` 7.4%、
+`_int_free` 2.5%。
+
+那 2.5% 的 `_int_free` 是 `pop_n` 的 `split_off`：它给参数尾巴分配一个新 `Vec`，frame
+被丢弃时再 `free`。看起来是明确的浪费，试了：
+
+| 试法 | 结果 |
+|---|---|
+| `pop_n` 从池里取 buffer + `drain` 搬值 | 2183 → 3045（+39%） |
+| `pop_n(0)` 直接 `Vec::new()` | 无参调用变快，但 0 参不在 bench 里；`call:loop` 2220（+2%） |
+| `args` 纳入 `recycle` 池（上一轮试过） | +20% |
+| `stack` 不走池化 | +35% |
+
+前两条都回退了。原因和上一轮 `args` 池化那条一样：**`take_values(count)` 的 `resize`
+填充比它省下的那次 `malloc` 更贵**——池里的 buffer 长度是 0，要重新写 `count` 个
+`Value`，而 `split_off` 只是把已有的 `count` 个值搬过去。
+
+所以 `_int_free` 的 2.5% 买的是「不用重新填充」，是划算的。
+
+`call:loop` 是 `call:recursion` 的同一个问题，没有独立的浪费。两者的差距都在 23.3 那个
+1852 vs 138 里。
