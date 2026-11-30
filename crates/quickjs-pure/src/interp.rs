@@ -7565,15 +7565,20 @@ impl<'a> Interp<'a> {
                     // for why a non-hole own element is exactly the slow path's answer.
                     // The two operands are *peeked*, so a miss leaves the stack as the
                     // slow path expects to find it.
-                    Opcode::GetArrayEl if self.fast_array_get().is_some() => {
-                        // The guard already ran the lookup; take it again so the arm needs
-                        // no unwrapping. Cheap: one `peek` and a `Vec::get`.
+                    Opcode::GetArrayEl => {
+                        // One lookup, not two. The guard used `if …is_some()` and the arm
+                        // then called it again to get the value — two `peek`s, two
+                        // `array_get`s and two `Value` clones for one element.
+                        // `fast_array_get` was 13.1% of `array:indexed`, and the same
+                        // double call was the first version of the `get_field` fast path.
                         let Some(value) = self.fast_array_get() else {
                             return self.stop(pc);
                         };
-                        self.pop();
-                        self.pop();
-                        self.push(value);
+                        // `a[i]` consumes both operands and leaves the element in their
+                        // place: one `truncate` and one write, no `pop`/`push` pair.
+                        let frame = self.frame_mut();
+                        frame.stack.truncate(frame.stack.len() - 2);
+                        frame.stack.push(value);
                     }
                     // `a[i] = v` on a dense array with an integer index: see
                     // `fast_array_set` for why the whole store is one step.

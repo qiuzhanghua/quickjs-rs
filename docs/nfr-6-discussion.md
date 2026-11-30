@@ -1533,3 +1533,92 @@ if object.proxy_state().is_none()
 写「快路径」的时候最容易犯的错就是拿「常见情况」代替「全部情况」。我加捷径时列的排除项
 （proxy / array / typed array）是对的，但如果没有为它写那十几行边界用例，那三个 bug
 会原样留在里面——而 `check.sh` 的差分测试一直是通过的，因为它们不在那 85 个用例里。
+
+---
+
+## 23. `a[i]` 每次算了两次，和一次调用到底多贵（2026-12-01）
+
+这轮做了三件事：`array:indexed` 的一个明确浪费、`polymorphic` 的逐项排查（结论是
+没有浪费）、以及把 `call:recursion` 的差距量到一个能写成结论的程度。
+
+### 23.1 `fast_array_get` 被调用两次
+
+`run_fast` 里那一条是：
+
+```rust
+Opcode::GetArrayEl if self.fast_array_get().is_some() => {
+    let Some(value) = self.fast_array_get() else { return self.stop(pc); };
+    self.pop(); self.pop(); self.push(value);
+}
+```
+
+守卫跑一遍查询，手臂里**再跑一遍**去取值：两次 `peek`、两次 `array_get`、两次
+`Value` clone 换一个元素。`fast_array_get` 占 `array:indexed` 的 **13.1%**。
+
+这和 `get_field` 快路径的第一版是**同一个错误**（上一轮 19.3 记过）。改成只查一次，并且
+用「截两个再推一个」代替 `pop`+`pop`+`push`：
+
+```rust
+let frame = self.frame_mut();
+frame.stack.truncate(frame.stack.len() - 2);
+frame.stack.push(value);
+```
+
+**1217 → 1079 指令/迭代（−11%），`array:indexed` 0.15 → 0.16。**
+
+### 23.2 `polymorphic` 的逐项排查，没有找到浪费
+
+`polymorphic` 0.14。和 `monomorphic` 的差别只在循环体 15 条指令 vs 11 条（多了三元
+运算的 `and`/`if_false`/两个 `get_loc`）。
+
+**单条字节码指令的成本两边一致**：`polymorphic` 2117/15 ≈ 141，`monomorphic`
+1550/11 ≈ 141。所以它不是「某个用例特别慢」，就是指令多。
+
+profile 是 `execute` 44.7% + `push` 28%。查了 `push` 的汇编，是 `movups` + `inc` +
+store length + `ret`，四条，编译得很紧——占比高只因为它在最内层执行次数最多。
+
+试过并回退的：`AddLocLoc` 的数字快路径（`add_into_loc` 原来对数字走
+push/push/`binary_add`/pop/put_loc，比它替换掉的融合前形式还多一次 `get_loc`）。
+插桩确认这条路径确实被走（`AIL` 计数等于迭代数），但**指令数一点没变**（844 → 844），
+说明省下的栈往返本来就不在那个循环的指令预算里。改动保留了（更直接、少两次 `Value`
+clone），但不声称收益。
+
+### 23.3 一次函数调用：1852 指令对 138
+
+`call:recursion` 0.09–0.14，是所有用例里最差的。它在参考侧只有 12–19 ms，
+`Date.now()` 的分辨率让墙钟读数信噪比很差，所以改用指令数。
+
+用「一次调用 + 计数循环」的最小程序，两个迭代数做差分：
+
+| | 每轮 | 减去空循环 314 |
+|---|---|---|
+| 我们 | 2166 | **1852** |
+| 参考 | 452 | **138** |
+
+**一次完整的函数调用，我们 1852 条指令，参考 138 条 —— 13.4×。**
+
+`fib` 上验算：1519M / 83 万次调用 ≈ 1830，参考 259M / 83 万 ≈ 312，同一个量级。
+
+profile 是帧管理 45%：`push` 17%（内含 `frames.push(Frame)`）、`take_values` 8.4%、
+`pop_frame` 7.0%、`call_or_push` 7.2%、`memmove` 5.6%。
+
+`Frame` 是 **240 字节**（汇编里的 `imulq $0xf0, %rsi, %r12` 就是按下标走这个大小的
+步长），每次调用要把它移进 `Vec<Frame>`。参考的 `JSStackFrame` 是压在一条 push-down
+栈上、`sp` 指针推进，没有这次移动。
+
+**试过并回退的六条**：`args` 纳入池化（+20%）；`RECYCLE_SLOTS` 8→32（0.6%）；
+`take_values(0)` 之外的 `clear`+`resize` 合并成一趟（−1%，更慢）；`stack` 不走池化
+直接 `vec![Undefined; n]`（+35%）；`frames` 预分配容量（0%）；`AddLocLoc` 数字路径
+（0%）。
+
+**结论：这一条不是单点浪费，是帧管理的架构。** 要把 1852 降到接近 138，需要把
+`Frame` 的五个 `Vec` 拆成一条 push-down 缓冲 + 偏移，那是一次解释器重写，不是优化。
+把它写下来，是为了让这个 0.09 有一个明确的、量过的解释，而不是留成「也许再找找就有」。
+
+### 23.4 效果
+
+| 用例 | 改前 | 改后 |
+|---|---|---|
+| `array:indexed` | 0.15 | **0.16** |
+| `property:polymorphic` | 0.14 | 0.14（无浪费可除） |
+| `call:loop` | 0.14 | 0.14（同 23.3） |
