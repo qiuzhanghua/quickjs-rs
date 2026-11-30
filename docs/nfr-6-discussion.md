@@ -1355,3 +1355,95 @@ if let Some(cached) = &self.global_cache[site]
 都抛 `TypeError: cannot redefine property`——`var` 全局是不可配置的。隐式全局（`B = 1`
 无声明）才可以，改成那个之后两引擎一致答 `77`。这条注释写进了测试里，因为它解释的正是
 那个用例为什么长成那样。
+
+---
+
+## 21. 递归调用：`get_var` 进快循环，空帧不再借缓冲（2026-12-01）
+
+`call:recursion` 0.08×，`fib(27)` 约 83 万次调用。这是**纯建帧 + 调用开销**，没有别的。
+
+### 21.1 量
+
+| | 指令 | 每次调用 |
+|---|---|---|
+| 我们 | 1741M | ~2100 |
+| 参考 | 259M | ~312 |
+
+**6.7×**。profile：`execute` 23.9%、`push` 13.1%、`push_frame` 9.3%、`pop_frame` 8.0%、
+`get_global` 5.3%、`call_or_push` 5.2%、`memmove` 3.9%、`_int_free` 2.4%。
+
+先把「一次调用多少」单独量出来，用空函数：
+
+| 循环体 | 指令/迭代 |
+|---|---|
+| `t += 1`（基线） | 314 |
+| `g()`（无参、空体） | **1537** |
+| `t += g(1)`（一个参数、返回值） | **2141** |
+
+一次调用 **1223–1827 条指令**。
+
+### 21.2 三处，按收益排
+
+**（a）`get_var` 不在快循环里。** 和上一轮的 `get_field` 完全同构：`fib` 每次递归都要
+读它自己的名字（一个全局 `get_var`），而 `get_var` 不在 `run_fast`，于是一次属性缓存
+命中要付 `stop(pc)` + 返回 + `step` 重派发 + 重入。
+
+加了 `Opcode::GetVar` 的快路径，守卫就是 `get_global` 的第一个分支，只读不写：
+
+```rust
+fn fast_get_plain_global(&self, slot: usize) -> Option<Value> {
+    let name = frame.code.code.closure_vars.get(slot)?.name.as_str();
+    if self.realm.globals.contains_key(name) { return None; }   // lexical
+    if !self.scopes_are_plain() { return None; }                 // eval/with 在作用域里
+    let cached = self.global_cache[slot & (GLOBAL_CACHE_SLOTS - 1)].as_ref()?;
+    if !object.upgrades_to(&cached.object) { return None; }
+    object.data_property_at(cached.index, name)
+}
+```
+
+1631 → **1519M**（−6.9%）。顺带 `global:read` 也从 1447 掉到 **1307** 指令。
+
+**（b）空帧也去借缓冲。** `take_values(0, …)` 会从池子里 pop 一个 buffer、`clear`、
+`resize(0)` —— 四次操作换来一个空的 `Vec`。一个没有局部变量的函数（`fib` 就是）
+每次调用都这样。改成 `if len == 0 { return Vec::new(); }`。1727 → **1631M**（−5.6%）。
+
+**（c）`args.resize` + `truncate` 在等长时是空操作。** 实参数等于形参数量是绝大多数
+调用，那时这两个调用只是两次长度比较。加 `if passed != arg_count` 包起来。1748 → **1727M**。
+
+### 21.3 试了但更慢的两条
+
+**把 `args` 纳入池化：1741 → 2087M，慢了 20%。** 池子是 LIFO 的 `Vec<Vec<Value>>`
+（`RECYCLE_SLOTS = 8`），加进第四类 buffer 后 `args` 和 `stack`、`locals` 抢同样的槽，
+而 `args` 每次都要重新 `resize` 填充——填充的开销超过省下的那次 `malloc`。回退了。
+
+**`RECYCLE_SLOTS` 8 → 32：1519 → 1510M。** 0.6%，不值得为它改一个解释池行为的常量。
+
+### 21.4 效果
+
+`call:recursion` **0.08 → 0.10–0.14**，指令 **1741M → 1519M**（−13%），墙钟
+0.13 s → **0.11–0.12 s**。这个用例参考侧只有 14–19 ms，测量噪声占比大，所以区间宽。
+
+### 21.5 测试写了但证明不了什么——写下来
+
+新增三个测试里，`a_scoped_read_never_answers_from_the_global_cache` 本来想覆盖
+「`with` 里的名字必须回落」。**写完之后故意删掉 `fast_get_plain_global` 里的
+`scopes_are_plain()` 守卫，17 个测试全过。**
+
+原因查清楚了：`with (o) { x }` 根本不编译成 `get_var`。反汇编出来是：
+
+```
+push_atom_value x
+get_loc1 1: "<with>"
+in
+if_false8 …
+get_loc1 1: "<with>"
+push_atom_value x
+get_array_el
+```
+
+一个 `in` 测试加一次 `get_array_el`，和全局变量缓存没有关系。所以那个守卫删掉也不会被
+这组测试发现——它是 `get_global` 文档里写的条件，保留是对的，但测试担保不了它。
+
+我把这一点写进了测试的注释里，而不是留一个看起来在守它的用例。`eval` 那条路径同理：
+`eval("var g=99")` 进的是**调用者**的 `local_vars`，而 `r()` 里的 `g` 编译期就解析到了
+全局，读到的仍是 1——两个引擎一致，但也不是这个守卫在起作用。

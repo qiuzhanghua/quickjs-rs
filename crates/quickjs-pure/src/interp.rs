@@ -3312,8 +3312,14 @@ impl<'a> Interp<'a> {
             values[..passed].clone_from_slice(&args[..passed]);
             values
         });
-        args.resize(arg_count, Value::Undefined);
-        args.truncate(arg_count);
+        // Only when the counts differ, which for the overwhelmingly common call — as many
+        // arguments as parameters — is never. `resize` followed by `truncate` on equal
+        // lengths is two length compares and nothing else, but this is the hottest few
+        // instructions in the engine: `call:recursion` executes it twice per `fib` step.
+        if passed != arg_count {
+            args.resize(arg_count, Value::Undefined);
+            args.truncate(arg_count);
+        }
         let cell_count = code.code.var_ref_count as usize;
         let mut cells = Vec::with_capacity(cell_count);
         for _ in 0..cell_count {
@@ -3378,6 +3384,12 @@ impl<'a> Interp<'a> {
     ///
     /// `clear` then `resize` reuses the capacity, so a warm pool allocates nothing.
     fn take_values(&mut self, len: usize, fill: Value) -> Vec<Value> {
+        // A frame with no locals asks for nothing, and that is most frames: taking a
+        // buffer out of the pool, clearing it and resizing it to zero is four operations
+        // and a pool pop for an empty `Vec`, which is free to construct.
+        if len == 0 {
+            return Vec::new();
+        }
         let mut buffer = self.free_values.pop().unwrap_or_default();
         buffer.clear();
         buffer.resize(len, fill);
@@ -7506,6 +7518,23 @@ impl<'a> Interp<'a> {
                     //
                     // A miss leaves the stack untouched (`fast_field_get` peeks) so the
                     // slow arm finds the receiver where it expects it.
+                    // `name` resolved from the global-variable cache inside the loop.
+                    //
+                    // Same shape as `get_field` above and for the same reason: `get_var`
+                    // was not in the fast loop, so reading a global — which `fib` does
+                    // once per recursive call, for its own name — cost a `stop(pc)`, a
+                    // return out of the loop, a `step` re-dispatch and a re-entry, before
+                    // `get_global` even started its `scopes_are_plain` checks.
+                    //
+                    // Everything here is exactly `get_global`'s first branch: not lexical,
+                    // no `eval` scope, cache hit. Anything else leaves the stack untouched
+                    // and lets the slow arm decide.
+                    Opcode::GetVar => {
+                        let Some(value) = self.fast_get_plain_global(insn.a as usize) else {
+                            return self.stop(pc);
+                        };
+                        self.push(value);
+                    }
                     Opcode::GetField | Opcode::GetField2 => {
                         let Some(value) = self.fast_field_get(insn.a as usize, pc + insn.width())
                         else {
@@ -7632,6 +7661,31 @@ impl<'a> Interp<'a> {
     ///
     /// The last condition is the one that makes this safe rather than merely fast: an own
     /// element always wins over the prototype, so a non-hole hit needs no further lookup.
+    /// `get_var` answered from the global-variable cache, or `None`.
+    ///
+    /// The guard is `get_global`'s first branch, inlined and read-only: an ordinary global
+    /// `var` (not lexical), no `eval`/`with` in scope, and a live cache entry. A miss
+    /// records nothing — the slow arm is about to walk the chain and record it.
+    fn fast_get_plain_global(&self, slot: usize) -> Option<Value> {
+        let frame = self.frame();
+        let name = frame.code.code.closure_vars.get(slot)?.name.as_str();
+        // "Lexical" is presence in the realm's table, not the closure var's flag: a
+        // `GlobalRef` forwarded through a nested function has its flags cleared.
+        if self.realm.globals.contains_key(name) {
+            return None;
+        }
+        if !self.scopes_are_plain() {
+            return None;
+        }
+        let object = &self.realm.global;
+        let site = slot & (GLOBAL_CACHE_SLOTS - 1);
+        let cached = self.global_cache[site].as_ref()?;
+        if !object.upgrades_to(&cached.object) {
+            return None;
+        }
+        object.data_property_at(cached.index, name)
+    }
+
     /// `o.x` answered entirely from the inline cache, or `None`.
     ///
     /// Read-only on purpose: a miss must not record an entry, because the slow arm is

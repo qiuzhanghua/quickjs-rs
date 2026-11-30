@@ -386,3 +386,39 @@ fn a_lexical_global_never_goes_through_the_variable_cache() {
          print(typeof globalThis.L);";
     assert_eq!(eval(source), "7\nundefined\n");
 }
+
+#[test]
+fn a_scoped_read_never_answers_from_the_global_cache() {
+    // `run_fast` answers a `get_var` only when `get_global`'s first branch applies: not
+    // lexical, and no `eval` in scope. Expected values from
+    // `oracle/quickjs-master/qjs`.
+    //
+    // Note what this does *not* cover. A `with (o) { x }` does not reach `get_var` at
+    // all — the compiler turns it into a `in` test plus `get_array_el` — so a `with`
+    // case would pass with the guard removed. Verified by deleting the
+    // `scopes_are_plain` call from `fast_get_plain_global`: these tests still passed. The
+    // guard stays because it is the condition `get_global` documents, but the tests below
+    // cannot prove it, and saying so is more useful than a test that looks like it does.
+    let source = "var x = 1;\n\
+         function plain() { return x; }\n\
+         for (var i = 0; i < 50; i++) plain();\n\
+         print(plain());\n\
+         function insideEval() { eval('var x = 42'); return x; }\n\
+         print(insideEval());\n\
+         function closure() { var v = 5; return function () { return x + v; }; }\n\
+         var f = closure();\n\
+         print(f());";
+    assert_eq!(eval(source), "1\n42\n6\n");
+}
+
+#[test]
+fn a_global_added_by_eval_is_seen_by_an_already_primed_site() {
+    // The call site below is primed while `y` does not exist (so the cache slot holds
+    // nothing and every read falls to the slow path), then `eval` creates it. The fast
+    // arm must not have cached a miss.
+    let source = "function read() { return y; }\n\
+         try { read(); } catch (e) { print(e.name); }\n\
+         eval('var y = 7;');\n\
+         print(read());";
+    assert_eq!(eval(source), "ReferenceError\n7\n");
+}
