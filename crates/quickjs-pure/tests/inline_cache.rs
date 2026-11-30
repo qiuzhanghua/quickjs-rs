@@ -291,3 +291,98 @@ fn a_frozen_object_still_reads_through_the_cache() {
          print(probe());";
     assert_eq!(eval(source), "1\n");
 }
+
+#[test]
+fn the_global_variable_cache_is_keyed_by_name_not_just_slot() {
+    // `Interp::get_plain_global` is keyed on `slot & (GLOBAL_CACHE_SLOTS - 1)`, and two
+    // functions that read *different* globals can have the same slot number. The entry
+    // records only the object and the index now — the name comparison is made against the
+    // property table's entry, which is what catches the collision. Priming one and reading
+    // the other through the same slot is the case that must not answer the wrong value.
+    let source = "var A1 = 11, B1 = 22;\n\
+         function f1() { return A1; }\n\
+         function f2() { return B1; }\n\
+         var seen = [];\n\
+         for (var i = 0; i < 50; i++) { seen.push(f1(), f2()); }\n\
+         print(seen[0], seen[1], seen[98], seen[99]);";
+    assert_eq!(eval(source), "11 22 11 22\n");
+}
+
+#[test]
+fn the_global_variable_cache_notices_every_way_a_global_can_change() {
+    // Each case primes one `get_var` site in a loop and then changes the global that site
+    // reads. Expected values are from `oracle/quickjs-master/qjs`.
+    let cases = [
+        // Redefined in place, same index, same length.
+        (
+            "var A = 11; function p() { return A; } for (var i = 0; i < 20; i++) p();",
+            "Object.defineProperty(globalThis, 'A', { value: 99, writable: true });",
+            "p()",
+            "99",
+        ),
+        // An own data property turned into an accessor: the read must run the getter, so
+        // the cached index may not be answered. The global has to be *implicit* (`B = 1`
+        // with no declaration) — a `var` global is non-configurable, so redefining it
+        // throws in the reference too, and the case would test nothing.
+        (
+            "B = 1; function p() { return B; } for (var i = 0; i < 20; i++) p();",
+            "Object.defineProperty(globalThis, 'B', { get: function () { return 77; } });",
+            "p()",
+            "77",
+        ),
+        // Another global appears, which the entry's index would survive but must not
+        // answer for.
+        (
+            "var C = 1; function p() { return C; } for (var i = 0; i < 20; i++) p();",
+            "globalThis.ZZ = 9;",
+            "p()",
+            "1",
+        ),
+        // A plain write.
+        (
+            "var D = 1; function p() { return D; } for (var i = 0; i < 20; i++) p();",
+            "D = 5;",
+            "p()",
+            "5",
+        ),
+        // A closure reading a global: `get_var` again, through the closure's own code.
+        (
+            "var E = 3; function outer() { return function () { return E; } } \
+             var p = outer(); for (var i = 0; i < 20; i++) p();",
+            "E = 4;",
+            "p()",
+            "4",
+        ),
+        // A `var` a direct `eval` added, read through a call site that had already been
+        // primed reading something else on the same slot.
+        (
+            "var F = 1; function p() { return F; } for (var i = 0; i < 20; i++) p(); \
+             eval('var added = 8;');",
+            "",
+            "p() + ',' + added",
+            "1,8",
+        ),
+    ];
+    for (setup, mutate, read, expected) in cases {
+        let got = eval(&format!("{setup}\n{mutate}\nprint({read});"));
+        assert_eq!(
+            got,
+            format!("{expected}\n"),
+            "case: {setup} {mutate} {read}"
+        );
+    }
+}
+
+#[test]
+fn a_lexical_global_never_goes_through_the_variable_cache() {
+    // `let`/`const` live in a side table, not on the global object, so the cache — which
+    // remembers an index into the object's property table — cannot describe them. The
+    // presence test in `global_binding` is what keeps them off that path.
+    let source = "let L = 3; const C = 4;\n\
+         function p() { return L + C; }\n\
+         for (var i = 0; i < 20; i++) p();\n\
+         print(p());\n\
+         try { L } catch (e) { print('no'); }\n\
+         print(typeof globalThis.L);";
+    assert_eq!(eval(source), "7\nundefined\n");
+}

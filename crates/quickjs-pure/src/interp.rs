@@ -545,9 +545,6 @@ const MAX_CACHED_CHAIN: usize = 3;
 pub struct GlobalCache {
     /// The global object the lookup was resolved on, weakly.
     object: js_gc::WeakGc<JsObject>,
-    /// The binding's name, to separate two globals that share a slot number in different
-    /// functions.
-    name: String,
     /// Index of the data property in the global object's table.
     index: usize,
 }
@@ -3526,6 +3523,26 @@ impl<'a> Interp<'a> {
     /// is the caller's, which is why `eval("var c = 1")` leaves `c` behind. Everywhere
     /// else it is the current frame's, falling back to the frame the closure was created
     /// in.
+    /// Whether [`Self::visible_local_vars`] would find any, without building the handle.
+    ///
+    /// The only caller that does not need the `LocalVars` itself is `scopes_are_plain`,
+    /// which runs on every global read — and the `Option` it was handed cost two `Gc`
+    /// refcount operations (the clone out of the frame, the drop at the end of the match)
+    /// just to be asked `is_none`.
+    fn has_visible_local_vars(&self) -> bool {
+        let index = match self.eval_caller.flatten() {
+            Some(caller) => caller,
+            None => match self.frames.len().checked_sub(1) {
+                Some(top) => top,
+                None => return false,
+            },
+        };
+        match self.frames.get(index) {
+            Some(frame) => frame.local_vars.is_some() || frame.env.local_vars.is_some(),
+            None => false,
+        }
+    }
+
     fn visible_local_vars(&self) -> Option<(Gc<LocalVars>, u8)> {
         // While an `eval` runs, its own frame is on top but its variable environment is
         // the *caller's* — so the caller is what the lookup has to start from.
@@ -3831,18 +3848,34 @@ impl<'a> Interp<'a> {
             // its `ClosureEnv`, so the test has to be the same one the general path makes.
             // Asking the frame only was a wrong answer — `test_with` lost `z`, which the
             // upstream corpus caught and no unit test did.
-            && self.visible_local_vars().is_none()
+            && !self.has_visible_local_vars()
             && self.frame().env.eval_scope.is_none()
     }
 
     fn get_global(&mut self, slot: usize) -> JsResult<Value> {
-        let (name, lexical, _) = self.global_binding(slot);
+        // Borrowed, not copied. `global_binding` builds a `String` for the name, so a
+        // `get_var` in a loop was one allocation *and* one `HashMap` hash per read — 17.7%
+        // of `global:read` in `global_binding` plus 4.2% in `malloc`, for a name that sits
+        // in the code object unchanged. The `Gc` clone is a refcount bump that lets the
+        // borrow outlive the `&mut self` the lookup needs.
+        //
+        // "Lexical" stays the presence test `global_binding` documents — a `GlobalRef`
+        // forwarded through a nested function has its flags cleared, so the flag cannot
+        // be believed.
+        let code = self.frame().code.clone();
+        let name = code
+            .code
+            .closure_vars
+            .get(slot)
+            .map(|c| c.name.as_str())
+            .unwrap_or_default();
+        let lexical = self.realm.globals.contains_key(name);
         // The common case, first: an ordinary global `var`, with a cache in front of the
         // prototype walk. Everything below is the `eval`/`with`/lexical ordering, which
         // cannot apply when `scopes_are_plain` — and when it does not apply we take the
         // cache hit and return without touching any of it.
         if !lexical && self.scopes_are_plain() {
-            return self.get_plain_global(&name, slot);
+            return self.get_plain_global(name, slot);
         }
         if name == "arguments"
             && let Some(arguments) = &self.eval_arguments
@@ -3854,20 +3887,20 @@ impl<'a> Interp<'a> {
         // snapshot is taken at entry rather than scanning the frames on every read: a
         // block that has already finished still leaves its object in the slot, and a
         // bytecode read outside the block must not see it.
-        if let Some(value) = self.with_lookup(&name)? {
+        if let Some(value) = self.with_lookup(name)? {
             return Ok(value);
         }
         // A variable a direct `eval` declared shadows everything the compiler resolved,
         // including an enclosing function's binding: the eval put it in the caller's own
         // variable environment, which is nearer than any captured scope.
         if let Some((local_vars, phase)) = self.visible_local_vars()
-            && let Some(cell) = local_vars.get(&name, phase)
+            && let Some(cell) = local_vars.get(name, phase)
         {
             return Ok(cell.get());
         }
         // The frame that called `eval` is the innermost scope the eval'd code sees, so
         // its local `a` wins over a global `a`.
-        if let Some(value) = self.eval_binding_value(&name) {
+        if let Some(value) = self.eval_binding_value(name) {
             return Ok(value);
         }
         // A closure created by an `eval` resolves its free names against the bindings
@@ -3877,38 +3910,38 @@ impl<'a> Interp<'a> {
             .env
             .eval_scope
             .as_ref()
-            .and_then(|scope| scope.get(&name))
+            .and_then(|scope| scope.get(name))
         {
             let value = cell.get();
             if matches!(value, Value::Uninitialized) {
-                return Err(self.throw_reference(&name));
+                return Err(self.throw_reference(name));
             }
             return Ok(value);
         }
         // A binding declared by the strict `eval` currently running shadows anything
         // further out, so `eval("var v = 1")`'s `v` is found before `globalThis.v`.
         if let Some(scope) = &self.eval_scope
-            && let Some(value) = scope.get(&name)
+            && let Some(value) = scope.get(name)
         {
             return Ok(value.clone());
         }
         if lexical {
             // A lexical global is a binding in a side table, so the dead zone is
             // visible and it is nowhere on the global object.
-            if let Some(cell) = self.realm.globals.get(&name) {
+            if let Some(cell) = self.realm.globals.get(name) {
                 let value = cell.get();
                 if matches!(value, Value::Uninitialized) {
-                    return Err(self.throw_reference(&name));
+                    return Err(self.throw_reference(name));
                 }
                 return Ok(value);
             }
-            return Err(self.throw_reference(&name));
+            return Err(self.throw_reference(name));
         }
         // A `var` global is an ordinary property, so the prototype chain and the
         // global object's own builtins are all reachable through it.
-        match self.get_property(&self.realm.global.clone(), &name)? {
+        match self.get_property(&self.realm.global.clone(), name)? {
             Some(value) => Ok(value),
-            None => Err(self.throw_reference(&name)),
+            None => Err(self.throw_reference(name)),
         }
     }
 
@@ -3920,7 +3953,6 @@ impl<'a> Interp<'a> {
         let object = self.realm.global.clone();
         let site = slot & (GLOBAL_CACHE_SLOTS - 1);
         if let Some(cached) = &self.global_cache[site]
-            && cached.name == name
             && object.upgrades_to(&cached.object)
             && let Some(value) = object.data_property_at(cached.index, name)
         {
@@ -3934,7 +3966,6 @@ impl<'a> Interp<'a> {
         if let Some(index) = object.own_data_index(name) {
             self.global_cache[site] = Some(GlobalCache {
                 object: object.downgrade(),
-                name: name.to_string(),
                 index,
             });
         }

@@ -2095,6 +2095,14 @@ impl JsObject {
     /// `PropertyKey` on purpose: building a key allocates, and a cache that allocates on
     /// every hit is not a cache. The index and the name together are enough — the caller
     /// has already compared the name to the one it recorded.
+    /// The own data property at `index`, if the key there is still `name`.
+    ///
+    /// The global-variable cache's validation. The caller passes the name it is looking
+    /// for and this compares it against *the table's* entry — catching both the property
+    /// being replaced by an accessor and the entry moving when a delete shifted the `Vec`.
+    ///
+    /// It takes a `&str` rather than a `PropertyKey` on purpose: building a key allocates,
+    /// and a cache that allocates on every hit is not a cache.
     pub fn data_property_at(&self, index: usize, name: &str) -> Option<Value> {
         let data = self.data.borrow();
         let (existing, property) = data.props.get(index)?;

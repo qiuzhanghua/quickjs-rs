@@ -1251,3 +1251,107 @@ site** 观察。覆盖自有数据属性、删除后读、访问器、数据属�
 **它抓不到 19.3 里那个 bug**——我特意用 `insn.offset` 破坏了 site 验证过：12 个测试全过，
 只是慢了 31%。所以注释里写明了这一点：那条不一致只能靠性能发现，测试能担保的只是「答案
 一样」。这个限制是真实的，写下来比假装没有好。
+
+---
+
+## 20. 全局变量读：不再每次分配一个名字（2026-12-01）
+
+`global:read` 0.10×。这轮去掉的是**每次全局读一次 `String` 分配**，和一次多余的
+`Gc` 引用计数。
+
+### 20.1 量
+
+用例是 `total += GLOBAL_A + GLOBAL_B`，两个 `get_var`：
+
+| 循环体 | 指令/迭代 |
+|---|---|
+| `t += 1`（基线） | 314 |
+| `t += GA` | **1208** |
+| `t += GA + GB` | **2034** |
+
+单次 `get_var` = **894 条指令**。profile：
+
+```
+17.70%  global_binding
+13.91%  get_global
+13.50%  push
+ 4.17%  malloc
+ 1.88%  String::clone
+12.50%  memcmp          （这一项在第一处修完之后才露出来）
+```
+
+### 20.2 每个全局读分配一个 `String`
+
+`get_global` 的第一行是 `let (name, lexical, _) = self.global_binding(slot)`，而
+`global_binding` 这么开头：
+
+```rust
+let name = self.global_name(slot);   // closure_vars[slot].name.clone() —— 一次堆分配
+let lexical = self.realm.globals.contains_key(&name);   // 一次哈希
+```
+
+**名字在代码对象里躺着不动，而每次读都复制一份。** 一个循环里的全局读就是每轮一次
+`malloc` + 一次 `free` + 一次 `HashMap` 哈希 + 一次 `String` 析构。
+
+改成借用：
+
+```rust
+let code = self.frame().code.clone();        // 引用计数加，让借用活过 &mut self
+let name = code.code.closure_vars.get(slot).map(|c| c.name.as_str()).unwrap_or_default();
+let lexical = self.realm.globals.contains_key(name);
+```
+
+`global_binding` 从 profile 里消失了（17.7% → 0），`malloc` 4.2% → 0。
+
+`global_binding` 本身留着：`put_global` 和 `init_global` 要 **move** 名字进表里，那里
+一次分配是必需的。热的只有读。
+
+### 20.3 `scopes_are_plain` 每次 clone 一个 `Gc` 只为问 `is_none`
+
+第一处修完，`visible_local_vars` 露出 4.1%。它返回 `Option<(Gc<LocalVars>, u8)>`，而
+`scopes_are_plain` 只问 `.is_none()` —— 那个 `Option` 换来一次 `Gc` 引用计数加和一次减。
+
+加了 `has_visible_local_vars()`，同样的判断，不构造句柄。1580 → 1513 指令。
+
+### 20.4 名字被比了两次
+
+第三处是 `memcmp` 12.5%：
+
+```rust
+&& cached.name == name                                   // 第一次比较
+&& object.data_property_at(cached.index, name)           // 里面又比一次
+```
+
+两个比较的**字节来源不同**，但都是同一个 `name`。`cached.name` 那个字段存在的理由是
+「slot 会碰撞」；而 `data_property_at` 比较的是**属性表里那个位置的名字**，它同时抓住了
+碰撞和表被 delete 重排两种情况。
+
+所以 `GlobalCache.name` 整个删掉了，只留 `data_property_at(cached.index, name)`：
+
+```rust
+if let Some(cached) = &self.global_cache[site]
+    && object.upgrades_to(&cached.object)
+    && let Some(value) = object.data_property_at(cached.index, name)
+```
+
+这还顺手去掉了一次 `name.to_string()`（每次记录缓存条目时的分配）。
+
+### 20.5 效果
+
+`global:read` **0.10 → 0.14–0.16**（跨过 0.15× 门槛），指令 **2034 → 1447**（−29%）。
+
+### 20.6 测试
+
+`inline_cache.rs` 新增三个：
+
+* `the_global_variable_cache_is_keyed_by_name_not_just_slot` —— 两个函数读不同全局、
+  槽号相同，交替预热后各读各的。这是 `GlobalCache.name` 删掉后最该担保的事。
+* `the_global_variable_cache_notices_every_way_a_global_can_change` —— 6 个用例：原地
+  重定义、数据属性改成访问器、别的全局出现、普通写入、闭包读、`eval` 加的 `var`。
+* `a_lexical_global_never_goes_through_the_variable_cache` —— `let`/`const` 在侧表里，
+  缓存记的是属性表下标，描述不了它们。
+
+写这条时踩了一次自己的坑：一开始用 `var B = 1` 再 `defineProperty` 改成访问器，两个引擎
+都抛 `TypeError: cannot redefine property`——`var` 全局是不可配置的。隐式全局（`B = 1`
+无声明）才可以，改成那个之后两引擎一致答 `77`。这条注释写进了测试里，因为它解释的正是
+那个用例为什么长成那样。
