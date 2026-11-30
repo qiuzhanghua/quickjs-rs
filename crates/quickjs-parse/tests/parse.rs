@@ -40,7 +40,7 @@ fn render(e: &Expr) -> String {
                 format!("{n}")
             }
         }
-        ExprKind::String(s) => format!("\"{s}\""),
+        ExprKind::String(s) => format!("\"{}\"", s.to_string_lossy()),
         ExprKind::This => "this".to_string(),
         ExprKind::Paren(inner) => format!("({})", render(inner)),
         ExprKind::Sequence(items) => {
@@ -166,7 +166,13 @@ fn render(e: &Expr) -> String {
         ExprKind::Template(t) => {
             let mut out = String::from("`");
             for (index, quasi) in t.quasis.iter().enumerate() {
-                out.push_str(quasi.cooked.as_deref().unwrap_or("?"));
+                out.push_str(
+                    &quasi
+                        .cooked
+                        .as_ref()
+                        .map(|text| text.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "?".to_string()),
+                );
                 if let Some(expression) = t.expressions.get(index) {
                     out.push_str(&format!("${{{}}}", render(expression)));
                 }
@@ -204,7 +210,7 @@ fn render(e: &Expr) -> String {
 
 fn render_key(key: &PropName) -> String {
     match key {
-        PropName::Literal(PropKey::Str(s)) => s.clone(),
+        PropName::Literal(PropKey::Str(s)) => s.to_string_lossy().into_owned(),
         PropName::Literal(PropKey::Num(n)) => format!("{n}"),
         PropName::Computed(e) => format!("[{}]", render(e)),
         PropName::Private(id) => format!("#{}", id.name),

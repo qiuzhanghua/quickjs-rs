@@ -264,9 +264,19 @@ fn huge_hex_literals_match_their_double_value() {
 
 fn string_token(src: &str) -> String {
     match kinds(src).pop().expect("one token") {
-        TokenKind::String(s) => s,
+        // Lossy on purpose: every assertion below spells its expectation as a `&str`, and a
+        // surrogate in one of them could not be written that way. The lone-surrogate cases
+        // assert code units instead (see `lone_surrogate_is_preserved`).
+        TokenKind::String(s) => s.to_string_lossy().into_owned(),
         other => panic!("expected a string, got {other:?}"),
     }
+}
+
+/// A cooked chunk's text, as a `&str` for the same reason as [`string_token`].
+fn cooked_text(chunk: &Option<js_parse::Wtf8>) -> Option<String> {
+    chunk
+        .clone()
+        .map(|text| text.to_string_lossy().into_owned())
 }
 
 #[test]
@@ -322,7 +332,7 @@ fn template_without_substitution() {
         panic!()
     };
     assert_eq!(chunk.kind, TemplateKind::NoSubstitution);
-    assert_eq!(chunk.cooked.as_deref(), Some("plain"));
+    assert_eq!(cooked_text(&chunk.cooked).as_deref(), Some("plain"));
     assert_eq!(chunk.raw, "plain");
 }
 
@@ -334,7 +344,7 @@ fn template_with_substitution() {
         panic!()
     };
     assert_eq!(head.kind, TemplateKind::Head);
-    assert_eq!(head.cooked.as_deref(), Some("a"));
+    assert_eq!(cooked_text(&head.cooked).as_deref(), Some("a"));
     assert_eq!(head.raw, "a");
 
     assert_eq!(lexer.next_token().expect("1").kind, int(1));
@@ -345,7 +355,7 @@ fn template_with_substitution() {
         panic!()
     };
     assert_eq!(middle.kind, TemplateKind::Middle);
-    assert_eq!(middle.cooked.as_deref(), Some("b"));
+    assert_eq!(cooked_text(&middle.cooked).as_deref(), Some("b"));
 
     assert_eq!(lexer.next_token().expect("2").kind, int(2));
 
@@ -355,7 +365,7 @@ fn template_with_substitution() {
         panic!()
     };
     assert_eq!(tail.kind, TemplateKind::Tail);
-    assert_eq!(tail.cooked.as_deref(), Some("c"));
+    assert_eq!(cooked_text(&tail.cooked).as_deref(), Some("c"));
 
     assert_eq!(lexer.next_token().expect("eof").kind, TokenKind::Eof);
 }
@@ -365,7 +375,7 @@ fn template_escapes_and_raw_text() {
     let TokenKind::Template(chunk) = kinds(r"`a\nb\u{41}`").remove(0) else {
         panic!()
     };
-    assert_eq!(chunk.cooked.as_deref(), Some("a\nbA"));
+    assert_eq!(cooked_text(&chunk.cooked).as_deref(), Some("a\nbA"));
     assert_eq!(chunk.raw, r"a\nb\u{41}");
 }
 
@@ -380,7 +390,7 @@ fn invalid_template_escape_makes_cooked_undefined() {
     let TokenKind::Template(ok) = kinds(r"`a\0b`").remove(0) else {
         panic!()
     };
-    assert_eq!(ok.cooked.as_deref(), Some("a\0b"));
+    assert_eq!(cooked_text(&ok.cooked).as_deref(), Some("a\0b"));
 }
 
 #[test]
@@ -388,7 +398,7 @@ fn template_crlf_is_normalised() {
     let TokenKind::Template(chunk) = kinds("`a\r\nb`").remove(0) else {
         panic!()
     };
-    assert_eq!(chunk.cooked.as_deref(), Some("a\nb"));
+    assert_eq!(cooked_text(&chunk.cooked).as_deref(), Some("a\nb"));
     assert_eq!(chunk.raw, "a\r\nb");
 }
 
@@ -397,7 +407,7 @@ fn template_line_continuation() {
     let TokenKind::Template(chunk) = kinds("`a\\\nb`").remove(0) else {
         panic!()
     };
-    assert_eq!(chunk.cooked.as_deref(), Some("ab"));
+    assert_eq!(cooked_text(&chunk.cooked).as_deref(), Some("ab"));
 }
 
 #[test]

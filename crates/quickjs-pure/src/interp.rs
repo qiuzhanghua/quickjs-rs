@@ -7350,8 +7350,8 @@ impl<'a> Interp<'a> {
             }
             // `x += "literal"` and `x += y`: the two shapes that can append in place.
             Fused::AddAtomLoc => {
-                let text = self.atom_text(insn.b as usize);
-                let right = self.string(text);
+                let text = self.atom_wtf8(insn.b as usize);
+                let right = self.string_wtf8(text);
                 self.add_into_loc(slot, right)?;
             }
             Fused::AddLocLoc => {
@@ -8062,8 +8062,8 @@ impl<'a> Interp<'a> {
                 self.push(value);
             }
             PushAtomValue => {
-                let text = self.atom_text(a as usize);
-                self.push(self.string(text));
+                let text = self.atom_wtf8(a as usize);
+                self.push(self.string_wtf8(text));
             }
             Dup => {
                 let value = self.peek(0);
@@ -8897,7 +8897,12 @@ impl<'a> Interp<'a> {
             DefineField => {
                 let value = self.pop();
                 let object = self.pop();
-                let key = self.atom_text(a as usize);
+                // `atom_keys`, not `atom_text`: the key may hold an unpaired surrogate
+                // (`{ "\uD800": 1 }`), and going through a `String` would turn that into
+                // three U+FFFD — a property under a different name from the one
+                // `o["\uD800"]` reads.
+                let code = self.frame().code.clone();
+                let key = code.atom_keys[a as usize].clone();
                 // No naming here. `{m: function(){}}` is named by the *compiler*, which
                 // emits `set_name` — and only where `NamedEvaluation` applies, so
                 // `{m: (0, function(){})}` stays anonymous. Naming every function that
@@ -8908,11 +8913,11 @@ impl<'a> Interp<'a> {
                     // on an ordinary object is an ordinary property, which is what
                     // makes `{1: 'a'}` iterate as a key rather than disappear.
                     let stored = target.is_array()
-                        && array_index(&key).is_some_and(|index| {
+                        && key.as_str().and_then(array_index).is_some_and(|index| {
                             target.array_set(self.heap, index as usize, value.clone())
                         });
                     if !stored {
-                        target.define_data(&key, value);
+                        target.define_data_key(&key, value);
                     }
                 }
                 self.push(object);
@@ -9048,15 +9053,26 @@ impl<'a> Interp<'a> {
             DefineMethod => {
                 let function = self.pop();
                 let object = self.pop();
-                let key = self.atom_text(a as usize);
+                // The exact key, like `define_field`: a quoted method key may hold an
+                // unpaired surrogate, and `{ "\uD800"(){} }` has to define the property
+                // that `o["\uD800"]` finds.
+                let code = self.frame().code.clone();
+                let key = code.atom_keys[a as usize].clone();
                 // A method's `[[HomeObject]]` is the object it was defined on, which is
                 // what `super` inside it resolves against.
                 if let (Value::Object(function), Value::Object(object)) = (&function, &object) {
                     function.set_home_object(Some(object.clone()));
                 }
-                self.set_function_name(&function, &key_with_accessor_prefix(&key, b));
+                if let Some(text) = key.as_wtf8() {
+                    self.set_function_name_wtf8(&function, &accessor_prefixed(text, b));
+                } else {
+                    self.set_function_name(
+                        &function,
+                        &key_with_accessor_prefix(&key.to_string(), b),
+                    );
+                }
                 if let Some(array) = object.as_object() {
-                    define_function_property(array, &PropertyKey::from(key.as_str()), function, b);
+                    define_function_property(array, &key, function, b);
                 }
                 self.push(object);
             }
@@ -9065,7 +9081,16 @@ impl<'a> Interp<'a> {
                 let key = self.pop();
                 let object = self.pop();
                 let key = self.propkey(&key)?;
-                self.set_function_name(&function, &key_with_accessor_prefix(&key.to_string(), a));
+                match key.as_wtf8() {
+                    Some(text) => {
+                        let name = accessor_prefixed(text, a);
+                        self.set_function_name_wtf8(&function, &name);
+                    }
+                    None => self.set_function_name(
+                        &function,
+                        &key_with_accessor_prefix(&key.to_string(), a),
+                    ),
+                }
                 if let Some(array) = object.as_object() {
                     define_function_property(array, &key, function, a);
                 }
@@ -9100,8 +9125,8 @@ impl<'a> Interp<'a> {
             }
             SetName => {
                 let function = self.peek(0);
-                let name = self.atom_text(a as usize);
-                self.set_function_name(&function, &name);
+                let name = self.atom_wtf8(a as usize);
+                self.set_function_name_wtf8(&function, &name);
             }
             SetNameComputed => {
                 let key = self.peek(1);
@@ -9417,7 +9442,13 @@ impl<'a> Interp<'a> {
     /// instead — as this used to — ran `Wtf8::from_rc_str`, and that *allocates*: it
     /// makes a fresh `Rc<[u8]>` and copies the bytes. A `malloc` per property read was
     /// 5.3% of `property:monomorphic`.
-    fn atom_text(&self, index: usize) -> String {
+    /// The atom's text, exactly — including an unpaired surrogate.
+    ///
+    /// Used wherever the atom *is* a string value the script can observe: `push_atom_value`
+    /// for a literal, `add_atom_loc` for string concatenation, and `set_name`. The lossy
+    /// `atom_text` below is for the other kind of use, where the atom is a key in the
+    /// engine's own tables.
+    fn atom_wtf8(&self, index: usize) -> crate::value::Wtf8 {
         self.frame()
             .code
             .code
@@ -9425,6 +9456,24 @@ impl<'a> Interp<'a> {
             .get(index)
             .map(|atom| match atom {
                 Atom::Str(text) => text.clone(),
+                Atom::Index(value) => crate::value::Wtf8::new(value.to_string()),
+                // `JS_ATOM_NULL`: no name, and the opcodes that take one never read it.
+                Atom::Null => crate::value::Wtf8::new(String::new()),
+            })
+            .unwrap_or_default()
+    }
+
+    fn atom_text(&self, index: usize) -> String {
+        self.frame()
+            .code
+            .code
+            .atoms
+            .get(index)
+            .map(|atom| match atom {
+                // Lossy on purpose: these callers put the atom in a `HashMap<String, _>` or
+                // compare it to an identifier, and a surrogate-bearing name is reachable
+                // through `atom_wtf8` where it matters.
+                Atom::Str(text) => text.to_string_lossy().into_owned(),
                 Atom::Index(value) => value.to_string(),
                 // `JS_ATOM_NULL`: no name. The opcodes that take one (the generic
                 // `throw_error`, `delete super.x`) never read it.
@@ -9437,7 +9486,7 @@ impl<'a> Interp<'a> {
         let constant = self.frame().code.code.cpool.get(index).cloned();
         Ok(match &constant {
             Some(Constant::Number(number)) => Value::Float(*number),
-            Some(Constant::String(text)) => self.string(text.clone()),
+            Some(Constant::String(text)) => self.string_wtf8(text.clone()),
             Some(Constant::BigInt { digits, radix }) => {
                 match crate::bigint::BigInt::from_radix(digits, *radix) {
                     Some(big) => self.bigint(big),
@@ -9461,7 +9510,7 @@ impl<'a> Interp<'a> {
                 let cooked_values: Vec<Value> = cooked
                     .iter()
                     .map(|chunk| match chunk {
-                        Some(text) => self.string(text.clone()),
+                        Some(text) => self.string_wtf8(text.clone()),
                         None => Value::Undefined,
                     })
                     .collect();
@@ -11484,7 +11533,14 @@ impl<'a> Interp<'a> {
     /// a `name` of `""` so the property exists on all of them, and treating that empty
     /// string as a name left every anonymous function nameless — which is how a stack
     /// trace came out as `at  (file:1:2)` instead of `at valueOf (file:1:2)`.
+    /// `SetFunctionName`, for a name that came from source text.
     fn set_function_name(&mut self, function: &Value, name: &str) {
+        self.set_function_name_wtf8(function, &crate::value::Wtf8::new(name));
+    }
+
+    /// `SetFunctionName` with the exact name, which may hold an unpaired surrogate:
+    /// `{ "\uD800": function () {} }.name` is that surrogate, not U+FFFD.
+    fn set_function_name_wtf8(&mut self, function: &Value, name: &crate::value::Wtf8) {
         let Value::Object(object) = function else {
             return;
         };
@@ -11502,7 +11558,7 @@ impl<'a> Interp<'a> {
         {
             return;
         }
-        let text = self.string(name);
+        let text = self.string_wtf8(name.clone());
         object.define("name", Property::name_or_length(text));
     }
 
@@ -11704,6 +11760,18 @@ pub(crate) struct Iterator {
 /// The reference prefixes accessors (`js_method_set_properties`), and the prefix is
 /// visible: `{get a(){}}.a.name` is `"get a"`, and a stack trace from inside a getter
 /// reads `at get a (file:1:2)`.
+/// The same prefixing, for a name that may hold an unpaired surrogate.
+fn accessor_prefixed(key: &crate::value::Wtf8, flags: u32) -> crate::value::Wtf8 {
+    let prefix = match flags & 3 {
+        1 => "get ",
+        2 => "set ",
+        _ => return key.clone(),
+    };
+    let mut units: Vec<u16> = prefix.encode_utf16().collect();
+    units.extend_from_slice(&key.to_units());
+    crate::value::Wtf8::from_units(&units)
+}
+
 fn key_with_accessor_prefix(key: &str, flags: u32) -> String {
     match flags & 3 {
         1 => format!("get {key}"),

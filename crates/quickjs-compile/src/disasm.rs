@@ -13,6 +13,7 @@ use crate::bytecode::{
     ANONYMOUS_BINDING, Atom, ClosureType, Constant, Function, FunctionKind, Instruction, Operand,
 };
 use crate::opcode::{OpFormat, Opcode};
+use js_parse::Wtf8;
 use std::fmt::Write;
 
 /// Print a function the way `js_dump_function_bytecode` does.
@@ -281,7 +282,7 @@ fn print_var_name(out: &mut String, function: &Function, slot: Slot) {
         // Otherwise the reference prints variable names as atoms, so `<ret>` comes out
         // quoted and `a` does not. A variable can never be named with a bare index, so
         // the string form is always the right one here.
-        let _ = write!(out, "{}", print_atom(&Atom::Str(name.to_string())));
+        let _ = write!(out, "{}", print_atom(&Atom::Str(Wtf8::new(name))));
     }
 }
 

@@ -8,10 +8,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-# The engine modules NFR-6 allows. `value.rs` is the string representation: `Wtf8::as_str`
-# calls `from_utf8_unchecked` behind a flag the encoder alone sets, which is exactly the
-# kind of invariant NFR-6 keeps `unsafe` for — and validating on every access instead would
-# put a scan in the hot path of every property read.
+# The engine modules NFR-6 allows. `quickjs-parse/src/wtf8.rs` is the string
+# representation: `Wtf8::as_str` calls `from_utf8_unchecked` behind a flag the encoder alone
+# sets, which is exactly the kind of invariant NFR-6 keeps `unsafe` for — and validating on
+# every access instead would put a scan in the hot path of every property read. It moved
+# there from `quickjs-pure/src/value.rs` when the lexer needed to build strings: the type
+# belongs below the parser, and the exception moved with it rather than being duplicated.
 #
 # `interp.rs` joined on 2026-12-01 as a *pre-authorisation*: it holds zero `unsafe` blocks
 # today. The entry exists so the operand stack's unchecked write has a place to live without
@@ -24,8 +26,8 @@ crates/quickjs-gc/src/lib.rs
 crates/quickjs-pure/src/builtins/atomics.rs
 crates/quickjs-pure/src/builtins/typedarray.rs
 crates/quickjs-pure/src/capi.rs
+crates/quickjs-parse/src/wtf8.rs
 crates/quickjs-pure/src/interp.rs
-crates/quickjs-pure/src/value.rs
 "
 
 # The two host exceptions, each with its argument in the file itself:

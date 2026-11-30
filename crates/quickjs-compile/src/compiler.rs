@@ -32,6 +32,7 @@ use crate::opcode::Opcode;
 use js_parse::Position;
 use js_parse::Span;
 use js_parse::SyntaxError;
+use js_parse::Wtf8;
 use js_parse::ast::{self, *};
 
 /// A label id, local to the function being compiled.
@@ -3656,7 +3657,7 @@ impl Compiler {
             match &declarator.target.kind {
                 PatternKind::Ident(name) => {
                     self.expr(init)?;
-                    self.set_name_if_anonymous(init, &name.name);
+                    self.set_name_if_anonymous(init, &Wtf8::new(&name.name));
                     if decl.kind.is_using() {
                         // `using_check` validates the value and snapshots its dispose
                         // method: `value -> value, method`. The snapshot is what makes a
@@ -3739,7 +3740,7 @@ impl Compiler {
                 // `[f = () => {}] = []` also leaves `f.name === "f"`. A member target has
                 // no name to give, which is why only an identifier qualifies.
                 if let PatternKind::Ident(name) = &target.kind {
-                    self.set_name_if_anonymous(default, &name.name);
+                    self.set_name_if_anonymous(default, &Wtf8::new(&name.name));
                 }
                 self.place_label(has_value);
                 self.destructure(target, decl)
@@ -3851,7 +3852,7 @@ impl Compiler {
         // `ToObject` is what refuses `null`/`undefined`, and it also puts the source
         // aside for the rest element below.
         self.emit(Opcode::ToObject, &[]);
-        let mut taken: Vec<String> = Vec::new();
+        let mut taken: Vec<Wtf8> = Vec::new();
         // Whether any key was computed, which a rest element cannot exclude.
         let mut computed = false;
         for property in properties {
@@ -3890,7 +3891,7 @@ impl Compiler {
                         } else {
                             Opcode::GetField
                         },
-                        &[Op::Atom(Atom::from_text(&name))],
+                        &[Op::Atom(Atom::from_wtf8(&name))],
                     );
                 }
                 PropName::Computed(index) => {
@@ -3923,7 +3924,7 @@ impl Compiler {
                 self.emit(Opcode::Object, &[]);
                 self.emit(Opcode::Swap, &[]);
                 for name in &taken {
-                    self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_text(name))]);
+                    self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(name))]);
                 }
                 self.emit(Opcode::ArrayFrom, &[Op::Int(taken.len() as i32)]);
                 self.emit(Opcode::CopyDataProperties, &[Op::Int(COPY_ALL_PROPERTIES)]);
@@ -4308,8 +4309,8 @@ impl Compiler {
                 // the object. A dedicated opcode (rather than a call to the constructor) is
                 // what the reference does too, so that a literal never goes through the
                 // public `RegExp` function and its string-coercion rules.
-                self.push_string(pattern);
-                self.push_string(flags);
+                self.push_string(&Wtf8::new(pattern));
+                self.push_string(&Wtf8::new(flags));
                 self.emit(Opcode::Regexp, &[]);
             }
             ExprKind::Arrow(func) => {
@@ -4392,7 +4393,7 @@ impl Compiler {
         let first = template.quasis.first();
         match first.and_then(|quasi| quasi.cooked.clone()) {
             Some(text) if !text.is_empty() => {
-                self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_text(&text))]);
+                self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&text))]);
             }
             // Either the template begins with a substitution, or the chunk is
             // empty — in both cases the chain needs a string to start from.
@@ -4408,7 +4409,7 @@ impl Compiler {
                 .and_then(|quasi| quasi.cooked.clone())
                 && !text.is_empty()
             {
-                self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_text(&text))]);
+                self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&text))]);
                 self.emit(Opcode::Add, &[]);
             }
         }
@@ -4543,7 +4544,7 @@ impl Compiler {
                                 self.emit(
                                     Opcode::DefineMethod,
                                     &[
-                                        Op::Atom(Atom::from_text(&name)),
+                                        Op::Atom(Atom::from_wtf8(&name)),
                                         Op::Int(define_method_flags(*kind)),
                                     ],
                                 );
@@ -4559,7 +4560,7 @@ impl Compiler {
                                     self.set_name_if_anonymous(value, &name);
                                     self.emit(
                                         Opcode::DefineField,
-                                        &[Op::Atom(Atom::from_text(&name))],
+                                        &[Op::Atom(Atom::from_wtf8(&name))],
                                     );
                                 }
                             }
@@ -4588,10 +4589,10 @@ impl Compiler {
     /// String keys are used as written. A numeric key is converted the way
     /// `ToString` would convert it, because the atom is made from that spelling:
     /// `{ 1e2: x }` and `{ 0x10: x }` both become `define_field 100` / `16`.
-    fn property_key_text(&self, key: &PropKey, span: Span) -> Result<String, SyntaxError> {
+    fn property_key_text(&self, key: &PropKey, span: Span) -> Result<Wtf8, SyntaxError> {
         match key {
             PropKey::Str(text) => Ok(text.clone()),
-            PropKey::Num(value) => numeric_key_text(*value, span),
+            PropKey::Num(value) => numeric_key_text(*value, span).map(Wtf8::new),
         }
     }
 
@@ -4966,12 +4967,12 @@ impl Compiler {
         self.emit(Opcode::PushConst, &[Op::Const(index)]);
     }
 
-    fn push_string(&mut self, text: &str) {
+    fn push_string(&mut self, text: &Wtf8) {
         if text.is_empty() {
             self.emit(Opcode::PushEmptyString, &[]);
             return;
         }
-        self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_text(text))]);
+        self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(text))]);
     }
 
     /// Name an anonymous function from the binding it is assigned to.
@@ -4979,9 +4980,9 @@ impl Compiler {
     /// `var f = function(){}` produces a function whose `name` is `f`, which the
     /// runtime cannot know without being told: the function object is created
     /// before the store. `set_name` carries the name across.
-    fn set_name_if_anonymous(&mut self, value: &Expr, name: &str) {
+    fn set_name_if_anonymous(&mut self, value: &Expr, name: &Wtf8) {
         if value.is_anonymous_function_definition() {
-            self.emit(Opcode::SetName, &[Op::Atom(Atom::from_text(name))]);
+            self.emit(Opcode::SetName, &[Op::Atom(Atom::from_wtf8(name))]);
         }
     }
 
@@ -5493,7 +5494,7 @@ impl Compiler {
                             FieldKey::Literal(literal) => {
                                 let text = compiler.property_key_text(literal, span)?;
                                 compiler
-                                    .emit(Opcode::DefineField, &[Op::Atom(Atom::from_text(&text))]);
+                                    .emit(Opcode::DefineField, &[Op::Atom(Atom::from_wtf8(&text))]);
                             }
                             FieldKey::Computed(_) => {
                                 compiler.emit(Opcode::DefineArrayEl, &[]);
@@ -5743,7 +5744,7 @@ impl Compiler {
                             self.emit(
                                 Opcode::DefineMethod,
                                 &[
-                                    Op::Atom(Atom::from_text(&text)),
+                                    Op::Atom(Atom::from_wtf8(&text)),
                                     Op::Int(class_method_flags(*kind)),
                                 ],
                             );
@@ -6293,7 +6294,7 @@ impl Compiler {
                 match op {
                     AssignOp::Assign => {
                         self.expr(value)?;
-                        self.set_name_if_anonymous(value, &name.name);
+                        self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
                         // A discarded store to a *slot* consumes its value, so no copy
                         // is needed. A global store goes through `put_var`, which the
                         // reference always pairs with a `dup` — matching it keeps the
@@ -7163,7 +7164,7 @@ impl Compiler {
                 self.emit_jump(Opcode::IfFalse, has_value, &[]);
                 self.emit(Opcode::Drop, &[]);
                 self.expr(default)?;
-                self.set_name_if_anonymous(default, &name.name);
+                self.set_name_if_anonymous(default, &Wtf8::new(&name.name));
                 // The argument slot keeps the substituted value, because the *body* reads
                 // the slot rather than the parameter binding — so this store is named
                 // explicitly, like the rest parameter's.

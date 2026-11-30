@@ -12,6 +12,7 @@
 //! corresponding pass of the reference compiler.
 
 use crate::opcode::Opcode;
+use js_parse::Wtf8;
 use std::fmt;
 
 /// One entry of a function's atom table.
@@ -25,7 +26,11 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Atom {
     /// An interned string.
-    Str(String),
+    ///
+    /// A [`Wtf8`], because a string *literal* is interned as an atom and may hold an
+    /// unpaired surrogate (`"\uD800"`). Every other atom is an identifier or a property
+    /// name taken from source text, which is valid UTF-8 by construction.
+    Str(Wtf8),
     /// A canonical array index, held as a number rather than a string.
     Index(u32),
     /// The reference's `JS_ATOM_NULL`: no name at all.
@@ -45,12 +50,32 @@ impl Atom {
     pub fn from_text(text: &str) -> Atom {
         match canonical_array_index(text) {
             Some(index) => Atom::Index(index),
-            None => Atom::Str(text.to_string()),
+            None => Atom::Str(Wtf8::new(text)),
+        }
+    }
+
+    /// The same, for a string that may hold an unpaired surrogate.
+    ///
+    /// The index rule still applies, and only to text that has a `&str` form at all: a
+    /// surrogate-containing string cannot be a canonical array index, so it keeps its
+    /// bytes and is interned as a string.
+    pub fn from_wtf8(text: &Wtf8) -> Atom {
+        match text.as_str() {
+            Some(plain) => Atom::from_text(plain),
+            None => Atom::Str(text.clone()),
         }
     }
 
     /// The text form, for callers that only care about the name.
     pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Atom::Str(text) => text.as_str(),
+            Atom::Index(_) | Atom::Null => None,
+        }
+    }
+
+    /// The text form even when it holds an unpaired surrogate.
+    pub fn as_wtf8(&self) -> Option<&Wtf8> {
         match self {
             Atom::Str(text) => Some(text),
             Atom::Index(_) | Atom::Null => None,
@@ -61,7 +86,7 @@ impl Atom {
 impl fmt::Display for Atom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Atom::Str(text) => write!(f, "{text}"),
+            Atom::Str(text) => write!(f, "{}", text.to_string_lossy()),
             Atom::Index(index) => write!(f, "{index}"),
             Atom::Null => write!(f, "null"),
         }
@@ -328,7 +353,10 @@ pub enum Constant {
     /// A number.
     Number(f64),
     /// A string.
-    String(String),
+    ///
+    /// A [`Wtf8`] for the same reason an atom is one: the literal may hold an unpaired
+    /// surrogate, and the constant is the literal.
+    String(Wtf8),
     /// A BigInt literal: digits and radix.
     BigInt {
         /// Digits, without prefix or separators.
@@ -345,7 +373,7 @@ pub enum Constant {
     /// sequence whose cooked form is `undefined`.
     Template {
         /// Cooked text; `None` for a chunk with an invalid escape sequence.
-        cooked: Vec<Option<String>>,
+        cooked: Vec<Option<Wtf8>>,
         /// Source text of each chunk, verbatim.
         raw: Vec<String>,
     },
@@ -357,7 +385,7 @@ impl Constant {
     pub fn describe(&self) -> String {
         match self {
             Constant::Number(n) => format_number(*n),
-            Constant::String(s) => format!("\"{}\"", escape_js_string(s)),
+            Constant::String(s) => format!("\"{}\"", escape_js_string(&s.to_string_lossy())),
             // The reference prints BigInts in decimal, whatever the source radix.
             Constant::BigInt { digits, .. } => format!("{digits}n"),
             Constant::Function(f) => {
@@ -372,7 +400,11 @@ impl Constant {
             Constant::Template { cooked, .. } => {
                 let parts: Vec<String> = cooked
                     .iter()
-                    .map(|q| q.clone().unwrap_or_else(|| "undefined".to_string()))
+                    .map(|q| {
+                        q.clone()
+                            .map(|text| text.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "undefined".to_string())
+                    })
                     .collect();
                 format!("template object [{}]", parts.join(", "))
             }

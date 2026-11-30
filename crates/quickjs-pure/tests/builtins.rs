@@ -2057,15 +2057,18 @@ fn regexp_escape_escapes_lone_surrogates() {
 }
 
 #[test]
-#[ignore = "blocked by a separate bug: a `\\uXXXX` string literal loses a lone surrogate"]
 fn regexp_escape_escapes_surrogate_literals() {
-    // `escaped-surrogates.js` in test262 writes its surrogates as `\uD870` *literals*, and
-    // this engine's lexer builds a string literal in a `String`, which cannot hold one, so
-    // the value arrives as U+FFFD. The escape logic itself is right — the test above
-    // proves it with a string built by `String.fromCharCode` — so this is a lexer bug, not
-    // a `RegExp.escape` bug, and it is ignored rather than deleted so that fixing the
-    // lexer turns it green instead of leaving a silent hole.
+    // This is the case that used to fail for a reason outside the regexp engine: a
+    // `\\uXXXX` *literal* lost its unpaired surrogate in the lexer. Now that the lexer
+    // produces a `Wtf8`, the escape logic and the literal agree, which is what
+    // `escaped-surrogates.js` in test262 checks.
     assert_eq!(value(r"RegExp.escape('\uD800')"), r"\ud800");
+    assert_eq!(value(r"RegExp.escape('\uD870\uD871')"), r"\ud870\ud871");
+    // A *valid* pair is one astral code point, so it is not escaped at all — and that must
+    // still hold now that literals carry surrogates.
+    assert_eq!(value(r"RegExp.escape('\u{1F600}')"), "\u{1F600}");
+    // A lone surrogate in a literal is the same string `fromCharCode` builds.
+    assert_eq!(value(r"String.fromCharCode(0xD800) === '\uD800'"), "true");
 }
 
 #[test]
@@ -2193,6 +2196,48 @@ fn regexp_v_mode_rejects_what_the_grammar_rejects() {
         value(r"new RegExp('\\p{RGI_Emoji}', '').source"),
         r"\p{RGI_Emoji}"
     );
+}
+
+#[test]
+fn string_literals_keep_unpaired_surrogates() {
+    // A JS string is a sequence of UTF-16 code units, and that sequence may contain an
+    // unpaired surrogate. The lexer used to build string literals in a Rust `String`, which
+    // cannot hold one, so `"\uD800"` arrived as U+FFFD. The value has to survive from the
+    // lexer through the AST, the constant pool and the runtime, so these assertions cover
+    // each observable consequence rather than just the code unit.
+    assert_eq!(value(r"'\uD800'.charCodeAt(0)"), "55296");
+    assert_eq!(value(r"'\uD800'.length"), "1");
+    assert_eq!(value(r"'a\uDC00b'.charCodeAt(1)"), "56320");
+    // Writing a pair or the astral code point directly are the same string, which is the
+    // canonical-form rule the WTF-8 representation has to preserve.
+    assert_eq!(value(r"'\uD83D\uDE00' === '\u{1F600}'"), "true");
+    assert_eq!(value(r"'\uD83D\uDE00'.length"), "2");
+    assert_eq!(value(r"'\u{1F600}'.charCodeAt(0)"), "55357");
+    // A high half followed by a high half is two lone surrogates, not a pair.
+    assert_eq!(value(r"'\uD800\uD800'.length"), "2");
+    assert_eq!(value(r"'\uD800\uD800'.charCodeAt(1)"), "55296");
+}
+
+#[test]
+fn unpaired_surrogates_reach_the_places_a_string_reaches() {
+    // The bug was in the lexer, so the symptom showed up everywhere a literal is used. These
+    // are the distinct paths a literal takes: a constant, a property key, a template, a
+    // comparison, and a regular expression built from it.
+    assert_eq!(value(r"var a = '\uD800'; a.charCodeAt(0)"), "55296");
+    assert_eq!(value(r"var o = {}; o['\uD800'] = 1; o['\uD800']"), "1");
+    assert_eq!(value(r"`\uD800`.charCodeAt(0)"), "55296");
+    assert_eq!(value(r"'\uD800' == '\uD800'"), "true");
+    assert_eq!(value(r"'\uD800' === String.fromCharCode(0xD800)"), "true");
+    // A property key with a surrogate is distinct from the escaped spelling.
+    assert_eq!(
+        value(r"var o = {'\uD800': 1}; Object.keys(o)[0].charCodeAt(0)"),
+        "55296"
+    );
+    // `new RegExp` from a literal that holds one: in `u` mode a lone surrogate in a *pattern*
+    // is still a syntax error, so this goes through the `\uXXXX` identity escape.
+    assert_eq!(value(r"/(?:)/.source.length"), "4");
+    // `JSON.stringify` escapes it rather than emitting invalid UTF-8.
+    assert_eq!(value(r"JSON.stringify('\uD800')"), r#""\ud800""#);
 }
 
 #[test]

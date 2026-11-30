@@ -47,12 +47,20 @@ use crate::bytecode::{
     Atom, ClosureType, ClosureVar, Constant, ExportEntry, Function, FunctionKind, ImportEntry,
     LineCol, ModuleMeta, ModuleRequest, VarDef, VarKind,
 };
+use js_parse::Wtf8;
 use std::fmt;
 
 /// File magic.
 pub const MAGIC: [u8; 4] = *b"QJSB";
 
-/// Format version. Bumped whenever the layout below changes.
+/// Format version. Bumped whenever the layout below changes — and *only* then.
+///
+/// A product built by `qjsc` links the **published** `quickjs-pure` unless it is given a
+/// path, so the reader on the other side of this format can be an older release. Bumping
+/// for a change the old reader could still decode makes every such product refuse to load.
+/// (Widening a text field from UTF-8 to WTF-8 is that kind of change: the framing is
+/// unchanged, and only a blob whose literal holds an unpaired surrogate can be rejected by
+/// an old reader.)
 ///
 /// 9 added the file name, the optional source text and the module tables. A blob written
 /// by 8 still *loads* its bytecode correctly, but it cannot say which file it came from
@@ -131,7 +139,7 @@ fn write_atom(out: &mut Vec<u8>, atom: &Atom) {
     match atom {
         Atom::Str(text) => {
             out.push(0);
-            write_string(out, text);
+            write_wtf8(out, text);
         }
         Atom::Index(index) => {
             out.push(1);
@@ -143,7 +151,7 @@ fn write_atom(out: &mut Vec<u8>, atom: &Atom) {
 
 fn read_atom(reader: &mut Reader<'_>) -> Result<Atom, DecodeError> {
     match reader.u8()? {
-        0 => Ok(Atom::Str(reader.string()?)),
+        0 => Ok(Atom::Str(reader.wtf8()?)),
         1 => Ok(Atom::Index(u32::from_be_bytes(reader.array::<4>()?))),
         2 => Ok(Atom::Null),
         tag => Err(DecodeError::BadAtomTag(tag)),
@@ -152,6 +160,14 @@ fn read_atom(reader: &mut Reader<'_>) -> Result<Atom, DecodeError> {
 
 fn write_string(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// A string that may hold an unpaired surrogate, which [`write_string`] already writes
+/// byte-for-byte: WTF-8 is a self-synchronising encoding, so the length prefix is all the
+/// framing it needs.
+fn write_wtf8(out: &mut Vec<u8>, text: &Wtf8) {
+    out.extend_from_slice(&(text.as_bytes().len() as u32).to_be_bytes());
     out.extend_from_slice(text.as_bytes());
 }
 
@@ -351,7 +367,7 @@ fn write_constant(out: &mut Vec<u8>, constant: &Constant, options: Options) {
         }
         Constant::String(text) => {
             out.push(1);
-            write_string(out, text);
+            write_wtf8(out, text);
         }
         Constant::BigInt { digits, radix } => {
             out.push(2);
@@ -369,7 +385,7 @@ fn write_constant(out: &mut Vec<u8>, constant: &Constant, options: Options) {
                 match quasi {
                     Some(text) => {
                         out.push(1);
-                        write_string(out, text);
+                        write_wtf8(out, text);
                     }
                     None => out.push(0),
                 }
@@ -425,6 +441,17 @@ impl<'a> Reader<'a> {
         let length = self.u32()? as usize;
         let bytes = self.take(length)?;
         String::from_utf8(bytes.to_vec()).map_err(|_| DecodeError::Truncated)
+    }
+
+    /// A string constant or atom, which may be WTF-8 rather than UTF-8.
+    ///
+    /// Not `string()`: a constant holding `"\uD800"` is not valid UTF-8, and treating that
+    /// as a truncated blob would make a bundle that loads fine in one build fail in the
+    /// next for no stated reason.
+    fn wtf8(&mut self) -> Result<Wtf8, DecodeError> {
+        let length = self.u32()? as usize;
+        let bytes = self.take(length)?;
+        Wtf8::from_wtf8_bytes(bytes).ok_or(DecodeError::Truncated)
     }
 }
 
@@ -647,7 +674,7 @@ fn read_constant(reader: &mut Reader<'_>) -> Result<Constant, DecodeError> {
         0 => Ok(Constant::Number(f64::from_bits(u64::from_be_bytes(
             reader.array::<8>()?,
         )))),
-        1 => Ok(Constant::String(reader.string()?)),
+        1 => Ok(Constant::String(reader.wtf8()?)),
         2 => {
             let digits = reader.string()?;
             let radix = reader.u8()? as u32;
@@ -660,7 +687,7 @@ fn read_constant(reader: &mut Reader<'_>) -> Result<Constant, DecodeError> {
             for _ in 0..count {
                 cooked.push(match reader.u8()? {
                     0 => None,
-                    1 => Some(reader.string()?),
+                    1 => Some(reader.wtf8()?),
                     other => return Err(DecodeError::BadTag("template", other)),
                 });
             }
@@ -804,7 +831,7 @@ mod tests {
                 closure_type: ClosureType::GlobalDecl,
                 var_idx: 0,
             }],
-            cpool: vec![Constant::Number(1.5), Constant::String("s".to_string())],
+            cpool: vec![Constant::Number(1.5), Constant::String(Wtf8::new("s"))],
             // One of each kind, so the round trip covers the atom tag.
             atoms: vec![Atom::from_text("a"), Atom::from_text("2")],
             code: vec![0x2c, 0x00, 0x00],

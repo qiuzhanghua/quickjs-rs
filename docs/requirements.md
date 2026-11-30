@@ -303,7 +303,7 @@ crates/
 | M4 | 内建库第一波（Object/Function/Array/String/Number/Math/JSON/Error/栈回溯） | ✅ M4 范围内 `test_builtin.js` 全通过；`Date` 未做 |
 | M5 ✅ | ES6+ 语法运行期（class/generator/async/迭代/解构/模板/Proxy） | 已完成：`test_language.js`、`test_closure.js` 全部通过；`Promise`/async/`for await`/async generator 就位。原残留的私有类元素已在 M10a 补齐（字段、方法、访问器、brand） |
 | M6 ✅ | 模块系统 + 动态 import + JSON 模块 | 已完成：`test_cyclic_import.js`、`hello_module.js` 与参考**逐字节一致**；循环导入、live binding、`export *`、`with { type }`、`import.meta`、`import()` 全对拍 |
-| M7 | 正则引擎 + Unicode 表 | ✅ `\p{…}` **613/613**，含 `v` 模式 7 个 emoji 字符串属性（`RGI_Emoji` 按规范实现为其余 6 个的并集，不另存一份表）；`v` 模式集合运算与参考一致；lookbehind（含变长）、命名捕获组 `(?<n>)`、`RegExp.escape` 均已补，test262 RegExp 区域 **+79 修好 / 0 回归**。遗留独立缺陷：`\uXXXX` 字符串字面量存不下孤立代理（词法器用 `String` 累积，需跨 parse/compile 改型） |
+| M7 | 正则引擎 + Unicode 表 | ✅ `\p{…}` **613/613**，含 `v` 模式 7 个 emoji 字符串属性（`RGI_Emoji` 按规范实现为其余 6 个的并集，不另存一份表）；`v` 模式集合运算与参考一致；lookbehind（含变长）、命名捕获组 `(?<n>)`、`RegExp.escape` 均已补，test262 RegExp 区域 **+81 修好 / 0 回归**；`\uXXXX` 字符串字面量现保留孤立代理（`Wtf8` 下沉到 `quickjs-parse`，词法/AST/常量池/原子/运行时同一表示） |
 | M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView/弱引用一族已完成，`ArrayBuffer.prototype.transfer`、`TypedArray.prototype.toReversed`/`with` 已有；缺 **resizable `ArrayBuffer`**（`new ArrayBuffer(n,{maxByteLength})` 无 `.resize`）、`Uint8Array.fromBase64`/`toBase64` |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ 不做：单线程引擎，`wait` 无法真阻塞、`notify` 无等待者 |
 | M9 ✅ | `std`/`os`/事件循环 + CLI + REPL | 已完成：`test_std.js`、CLI 选项矩阵、`qjs -i` 跑参考的 `repl.js`。Worker 随 `Atomics` 一起不做 |
@@ -412,7 +412,7 @@ M4 交付后，标准库第一波可用：`Object.keys`、`[1,2,3].map(x=>x*2)`�
 | `Atomics` / `SharedArrayBuffer` | `undefined`；487 条按 feature 跳过 | ❌ 不做（单线程，语义无法真实执行） |
 | resizable `ArrayBuffer`（`rab.resize`/`transfer`） | `undefined`；test262 里 76 条据此失败 | M8 |
 | TypedArray 的 `toSpliced` 等个别方法 | 29 个数组方法里已有 28 个，缺 `toSpliced` | M8 收尾 |
-| `\uXXXX` 字面量中的孤立代理 | `"\uD800".charCodeAt(0)` 得 65533 而非 55296；词法器把字符串字面量累积进 `String`，而 `Wtf8` 在 `quickjs-pure`（解析层之上）。用 `String.fromCharCode` 构造的字符串正常 | M7 |
+| `String.prototype.normalize` | 未实现；与孤立代理无关，属 Unicode 归一化表的缺口 | M7 |
 | 通用语法错误的输出格式 | 已带 `SyntaxError:` 前缀，但仍缺参考的 `at file:line:col` 位置行 | 未排期 |
 | `Function.prototype.toString` | 用户函数返回 `[native code]` 而非源码文本 | 未排期 |
 | 字符串拼接 | O(n²)，大循环慢 | M12 |

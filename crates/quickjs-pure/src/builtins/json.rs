@@ -245,7 +245,7 @@ fn write_value(
             Ok(true)
         }
         Value::String(text) => {
-            write_string(&text.to_string_lossy(), out);
+            write_string(text.wtf8(), out);
             Ok(true)
         }
         Value::Object(object) => {
@@ -356,7 +356,12 @@ fn write_object(
     let mut written = 0usize;
     let mut body = String::new();
     for key in keys {
+        // Two views of the same key: the replacer's plumbing takes a `&str` (it compares
+        // against the replacer array and hands the key to a user function), while the
+        // emitted JSON must keep the key's own code units — a key may hold an unpaired
+        // surrogate, and flattening it here would print a different property name.
         let key_text = key.as_str().unwrap_or_default().to_string();
+        let key_json = key.as_wtf8().cloned().unwrap_or_default();
         let Some(value) = interp.get_property_key(object, &key)? else {
             continue;
         };
@@ -381,7 +386,7 @@ fn write_object(
         }
         newline(&mut body, indent, depth + 1);
         let mut escaped = String::new();
-        write_string(&key_text, &mut escaped);
+        write_string(&key_json, &mut escaped);
         body.push_str(&escaped);
         body.push(':');
         if !indent.is_empty() {
@@ -417,24 +422,51 @@ fn newline(out: &mut String, indent: &str, depth: usize) {
 /// The escapes are the spec's twenty-odd: the two mandatory ones, the two that are
 /// required for well-formed JSON in a script (`\u2028`/`\u2029`), and control
 /// characters below `0x20` as `\u00XX`.
-fn write_string(text: &str, out: &mut String) {
+fn write_string(text: &crate::value::Wtf8, out: &mut String) {
     out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+    // Code *units*, because a string may hold an unpaired surrogate and JSON requires one
+    // to be written as `\udXXX` rather than dropped or replaced by U+FFFD. A valid pair is
+    // folded back into its astral character, which is what the reference prints and what
+    // keeps well-formed text readable in the output.
+    let units = text.to_units();
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..0xDC00).contains(&unit)
+            && let Some(&low) = units.get(index + 1)
+            && (0xDC00..0xE000).contains(&low)
+        {
+            let code = 0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+            write_char(char::from_u32(code).unwrap_or('\u{fffd}'), out);
+            index += 2;
+            continue;
         }
+        if (0xD800..0xE000).contains(&unit) {
+            out.push_str(&format!("\\u{unit:04x}"));
+            index += 1;
+            continue;
+        }
+        write_char(char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'), out);
+        index += 1;
     }
     out.push('"');
+}
+
+/// One non-surrogate code unit's escape.
+fn write_char(character: char, out: &mut String) {
+    match character {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        c if (c as u32) < 0x20 => {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        }
+        c => out.push(c),
+    }
 }
 
 // ---------------------------------------------------------------------------

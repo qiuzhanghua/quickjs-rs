@@ -812,7 +812,9 @@ impl Trace for CompiledCode {
 fn atom_key_of(atom: &js_compile::bytecode::Atom) -> PropertyKey {
     use js_compile::bytecode::Atom;
     PropertyKey::String(match atom {
-        Atom::Str(text) => crate::value::Wtf8::from_rc_str(text),
+        // Already a `Wtf8`, and cloning one is a refcount bump, so the atom's bytes are
+        // shared rather than re-scanned the way `from_rc_str` would.
+        Atom::Str(text) => text.clone(),
         Atom::Index(value) => crate::value::Wtf8::new(value.to_string()),
         // `JS_ATOM_NULL`: no name. The opcodes that take one never read it.
         Atom::Null => crate::value::Wtf8::new(String::new()),

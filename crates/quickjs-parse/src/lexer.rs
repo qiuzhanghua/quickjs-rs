@@ -18,6 +18,7 @@ use crate::token::{
     Token, TokenKind,
 };
 use crate::unicode_id::{is_id_continue, is_id_start};
+use crate::wtf8::Wtf8;
 
 /// A streaming lexer over one source text.
 ///
@@ -38,12 +39,6 @@ pub struct Lexer<'a> {
     /// `{\u0067et x() {}}` is not a getter and `\u0069f (x)` is not an `if`. The parser
     /// consults this through [`Token::escaped`] before matching a contextual keyword.
     saw_escape: bool,
-    /// A high surrogate seen in an escape, waiting for its low half.
-    ///
-    /// `"\ud83d\ude00"` spells one code point as two escapes, and the pairing has to
-    /// survive between them, so the pending half lives here rather than being local to
-    /// one escape.
-    pending_high_surrogate: Option<u32>,
 }
 
 /// Every punctuator, longest first so that a prefix test picks the longest form.
@@ -120,7 +115,6 @@ impl<'a> Lexer<'a> {
             strict: false,
             legacy_octal: false,
             saw_escape: false,
-            pending_high_surrogate: None,
         }
     }
 
@@ -632,16 +626,16 @@ impl<'a> Lexer<'a> {
     fn scan_string(&mut self, quote: char) -> Result<TokenKind> {
         let start = self.position();
         self.bump(); // opening quote
-        let mut out = String::new();
-        self.pending_high_surrogate = None;
+        let mut out: Vec<u16> = Vec::new();
         loop {
             let Some(c) = self.peek_char() else {
                 return Err(self.error("unexpected end of string", start));
             };
             if c == quote {
                 self.bump();
-                self.flush_pending_surrogate(&mut out);
-                return Ok(TokenKind::String(out));
+                // Pairing and canonicalisation are `Wtf8`'s job, not the lexer's: the
+                // accumulator is plain code units, so a lone surrogate is simply held.
+                return Ok(TokenKind::String(Wtf8::from_units(&out)));
             }
             if is_line_terminator(c) {
                 return Err(self.error("unexpected end of string", start));
@@ -650,10 +644,7 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 self.scan_escape(&mut out, start, EscapeContext::String)?;
             } else {
-                // A literal character after a pending high half means no low half
-                // followed, so the pair never completes.
-                self.flush_pending_surrogate(&mut out);
-                out.push(c);
+                push_char_units(&mut out, c);
                 self.bump();
             }
         }
@@ -718,53 +709,36 @@ impl<'a> Lexer<'a> {
     /// which is what makes `"\u{dbff}\u{dfff}"` and `"\u{10ffff}"` the same string.
     fn scan_escape(
         &mut self,
-        out: &mut String,
+        out: &mut Vec<u16>,
         start: Position,
         context: EscapeContext,
     ) -> Result<()> {
         self.scan_escape_inner(out, start, context)
     }
 
-    /// Emit any half-finished surrogate as U+FFFD.
+    /// Append a decoded code unit.
     ///
-    /// Called when the string ends: a high half with no low half after it cannot be
-    /// represented, so it degrades to the replacement character, matching what an
-    /// engine sees when it converts the unpaired code unit to UTF-8.
-    fn flush_pending_surrogate(&mut self, out: &mut String) {
-        if self.pending_high_surrogate.take().is_some() {
-            out.push('\u{fffd}');
-        }
-    }
-
-    /// Append a decoded code unit, combining a surrogate pair written as two escapes.
-    fn push_code_unit(&mut self, out: &mut String, value: u32) {
-        const HIGH_START: u32 = 0xd800;
-        const HIGH_END: u32 = 0xdc00;
-        const LOW_END: u32 = 0xe000;
-        if let Some(high) = self.pending_high_surrogate.take() {
-            if (HIGH_START..HIGH_END).contains(&value) || !(HIGH_START..LOW_END).contains(&value) {
-                // A second high half, or a normal character: the first one stands
-                // alone. Nothing can rescue it, so it becomes the replacement.
-                out.push('\u{fffd}');
-            } else {
-                let combined = 0x10000 + ((high - HIGH_START) << 10) + (value - HIGH_START - 0x400);
-                out.push(char::from_u32(combined).unwrap_or('\u{fffd}'));
-                return;
-            }
-        }
-        if (HIGH_START..HIGH_END).contains(&value) {
-            self.pending_high_surrogate = Some(value);
-        } else if (HIGH_END..LOW_END).contains(&value) {
-            // A lone low half.
-            out.push('\u{fffd}');
+    /// A `\uXXXX` escape is one code unit, which may be half of a surrogate pair written
+    /// as two escapes (`"\uD83D\uDE00"`). No combining happens here: the pair is left as two
+    /// units and [`Wtf8::from_units`] folds it into the astral code point, because *that*
+    /// is where the encoding's canonical form is enforced. Doing it in both places is how
+    /// the two would drift.
+    ///
+    /// A `\u{…}` escape is a whole code point and may be above the BMP, so it becomes a
+    /// surrogate pair of its own.
+    fn push_code_unit(&mut self, out: &mut Vec<u16>, value: u32) {
+        if value > 0xffff {
+            let value = value - 0x10000;
+            out.push(0xd800 + (value >> 10) as u16);
+            out.push(0xdc00 + (value & 0x3ff) as u16);
         } else {
-            out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            out.push(value as u16);
         }
     }
 
     fn scan_escape_inner(
         &mut self,
-        out: &mut String,
+        out: &mut Vec<u16>,
         start: Position,
         context: EscapeContext,
     ) -> Result<()> {
@@ -772,13 +746,15 @@ impl<'a> Lexer<'a> {
             return Err(self.error("unexpected end of string", start));
         };
         match c {
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'b' => out.push('\u{8}'),
-            'f' => out.push('\u{c}'),
-            'v' => out.push('\u{b}'),
-            '0' if !self.peek_char().is_some_and(|c| c.is_ascii_digit()) => out.push('\0'),
+            'n' => push_char_units(out, '\n'),
+            'r' => push_char_units(out, '\r'),
+            't' => push_char_units(out, '\t'),
+            'b' => push_char_units(out, '\u{8}'),
+            'f' => push_char_units(out, '\u{c}'),
+            'v' => push_char_units(out, '\u{b}'),
+            '0' if !self.peek_char().is_some_and(|c| c.is_ascii_digit()) => {
+                push_char_units(out, '\0')
+            }
             '0' => {
                 // `\0` followed by a digit is a legacy octal escape.
                 self.legacy_octal = true;
@@ -801,7 +777,7 @@ impl<'a> Lexer<'a> {
                         _ => break,
                     }
                 }
-                out.push(char::from_u32(value).expect("value <= 63"));
+                out.push(value as u16);
             }
             'x' => {
                 let mut value = 0u32;
@@ -816,7 +792,7 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                out.push(char::from_u32(value).expect("value <= 0xff"));
+                out.push(value as u16);
             }
             'u' => {
                 let unit = self.scan_unicode_escape_body(start, context)?;
@@ -853,7 +829,7 @@ impl<'a> Lexer<'a> {
                         _ => break,
                     }
                 }
-                out.push(char::from_u32(value).expect("value <= 0xff"));
+                out.push(value as u16);
             }
             '8' | '9' => {
                 self.legacy_octal = true;
@@ -866,9 +842,9 @@ impl<'a> Lexer<'a> {
                         start,
                     ));
                 }
-                out.push(c);
+                out.push(c as u16);
             }
-            other => out.push(other),
+            other => push_char_units(out, other),
         }
         Ok(())
     }
@@ -923,7 +899,7 @@ impl<'a> Lexer<'a> {
         opening: bool,
     ) -> Result<TemplateToken> {
         let content_start = self.pos;
-        let mut cooked = String::new();
+        let mut cooked: Vec<u16> = Vec::new();
         let mut valid_escape = true;
         let kind;
         loop {
@@ -953,9 +929,9 @@ impl<'a> Lexer<'a> {
                 '\\' => {
                     let before = self.position();
                     self.bump();
-                    let mut scratch = String::new();
+                    let mut scratch: Vec<u16> = Vec::new();
                     match self.scan_escape(&mut scratch, chunk_start, EscapeContext::Template) {
-                        Ok(()) => cooked.push_str(&scratch),
+                        Ok(()) => cooked.extend_from_slice(&scratch),
                         Err(_) => {
                             // Invalid escapes are legal in tagged templates,
                             // where `cooked` becomes `undefined`. The raw text
@@ -977,10 +953,10 @@ impl<'a> Lexer<'a> {
                 c if is_line_terminator(c) => {
                     // Line terminators are normalised to LF in templates.
                     self.bump();
-                    cooked.push('\n');
+                    push_char_units(&mut cooked, '\n');
                 }
                 other => {
-                    cooked.push(other);
+                    push_char_units(&mut cooked, other);
                     self.bump();
                 }
             }
@@ -993,7 +969,11 @@ impl<'a> Lexer<'a> {
         let raw = self.src[content_start..content_end].to_string();
         Ok(TemplateToken {
             kind,
-            cooked: if valid_escape { Some(cooked) } else { None },
+            cooked: if valid_escape {
+                Some(Wtf8::from_units(&cooked))
+            } else {
+                None
+            },
             raw,
         })
     }
@@ -1142,4 +1122,14 @@ pub(crate) fn radix_digits_to_f64(digits: &str, radix: u32) -> f64 {
         value = value * radix as f64 + digit as f64;
     }
     value
+}
+
+/// Append a `char` as its UTF-16 code units.
+///
+/// The accumulators in this file collect *code units*, not `char`s: that is what a JS
+/// string is, and it is the only representation in which an unpaired surrogate — which
+/// `"\uD800"` and `"\u{...}"` half-pairs produce — is expressible at all.
+fn push_char_units(out: &mut Vec<u16>, c: char) {
+    let mut buffer = [0u16; 2];
+    out.extend_from_slice(c.encode_utf16(&mut buffer));
 }

@@ -129,7 +129,9 @@ fn a_field_key_and_a_string_key_are_different_atoms() {
 
     let function = inner("function f(x){ return {1.5:x}; }");
     assert!(
-        function.atoms.contains(&Atom::Str("1.5".to_string())),
+        function
+            .atoms
+            .contains(&Atom::Str(js_parse::Wtf8::new("1.5"))),
         "decimal key must be a string atom: {:?}\n{}",
         function.atoms,
         disassemble(&function)
@@ -293,6 +295,10 @@ fn atom_kind_survives_serialisation() {
     let restored = js_compile::serialize::deserialize(&bytes).expect("round trip");
     assert_eq!(restored.atoms, function.atoms);
     assert!(restored.atoms.contains(&Atom::Index(2)));
-    assert!(restored.atoms.contains(&Atom::Str("1.5".to_string())));
+    assert!(
+        restored
+            .atoms
+            .contains(&Atom::Str(js_parse::Wtf8::new("1.5")))
+    );
     assert_eq!(disassemble(&restored), disassemble(&function));
 }

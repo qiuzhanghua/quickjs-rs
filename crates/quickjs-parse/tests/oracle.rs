@@ -105,7 +105,10 @@ fn decode_json_string(json: &str) -> Option<String> {
 fn our_string(literal: &str) -> String {
     let tokens = Lexer::new(literal).tokenize().expect("literal should lex");
     match tokens[0].kind {
-        TokenKind::String(ref s) => s.clone(),
+        // These cases are compared to what the reference prints as a JSON string, which a
+        // lone surrogate could not all be — the surrogate cases are in `lex.rs`, asserted
+        // as code units.
+        TokenKind::String(ref s) => s.to_string_lossy().into_owned(),
         ref other => panic!("expected a string, got {other:?}"),
     }
 }

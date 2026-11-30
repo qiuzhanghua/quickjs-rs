@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use crate::wtf8::Wtf8;
+
 /// Byte offset, line (1-based) and column (1-based) of a source position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Position {
@@ -423,7 +425,7 @@ pub struct TemplateToken {
     pub kind: TemplateKind,
     /// Escape-expanded text, `None` for an invalid escape sequence (only legal
     /// in tagged templates, where `cooked` is `undefined`).
-    pub cooked: Option<String>,
+    pub cooked: Option<Wtf8>,
     /// Source text between the delimiters, verbatim.
     pub raw: String,
 }
@@ -442,7 +444,10 @@ pub enum TokenKind {
     /// BigInt literal.
     BigInt(BigIntLiteral),
     /// String literal with escapes already decoded.
-    String(String),
+    ///
+    /// A [`Wtf8`] rather than a `String`: a literal may hold an unpaired surrogate
+    /// (`"\uD800"`), which `String` cannot represent at all.
+    String(Wtf8),
     /// Regular expression literal (needs a re-scan from `/`).
     RegExp {
         /// Pattern source, without the slashes.

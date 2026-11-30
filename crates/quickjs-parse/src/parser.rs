@@ -38,6 +38,7 @@ use crate::ast::*;
 use crate::error::{Result, SyntaxError};
 use crate::lexer::Lexer;
 use crate::token::{Keyword, NumberLiteral, Position, Punct, Span, TemplateKind, Token, TokenKind};
+use crate::wtf8::Wtf8;
 
 /// Everything that has to be saved to backtrack.
 struct Snapshot<'a> {
@@ -1190,7 +1191,9 @@ impl<'a> Parser<'a> {
         if raw.trim_matches(|c| c == '"' || c == '\'').contains('\\') {
             return None;
         }
-        Some(value.clone())
+        // A directive is ASCII by construction (`"use strict"` and friends), so the lossy
+        // conversion cannot be lossy here.
+        Some(value.to_string_lossy().into_owned())
     }
 
     fn slice(&self, span: Span) -> &'a str {
@@ -2334,7 +2337,7 @@ impl<'a> Parser<'a> {
                 };
                 let span = self.span_from(property_start);
                 let ident = Ident {
-                    name: name.clone(),
+                    name: name.to_string_lossy().into_owned(),
                     span,
                 };
                 self.check_binding_name(&ident.name, ident.span)?;
@@ -2372,12 +2375,12 @@ impl<'a> Parser<'a> {
         match self.current.kind.clone() {
             TokenKind::Ident(name) => {
                 self.bump()?;
-                Ok(PropName::Literal(PropKey::Str(name)))
+                Ok(PropName::Literal(PropKey::Str(Wtf8::new(name))))
             }
             TokenKind::Keyword(kw) => {
                 // Reserved words are valid property names (`{ if: 1 }`).
                 self.bump()?;
-                Ok(PropName::Literal(PropKey::Str(kw.as_str().to_string())))
+                Ok(PropName::Literal(PropKey::Str(Wtf8::new(kw.as_str()))))
             }
             TokenKind::String(value) => {
                 self.bump()?;
@@ -2842,7 +2845,7 @@ impl<'a> Parser<'a> {
         // message.
         if !is_static
             && (is_generator || is_async || accessor.is_some())
-            && matches!(&key, PropName::Literal(PropKey::Str(name)) if name == "constructor")
+            && matches!(&key, PropName::Literal(PropKey::Str(name)) if name.as_str() == Some("constructor"))
         {
             return Err(self.error("invalid method name"));
         }
@@ -2868,7 +2871,7 @@ impl<'a> Parser<'a> {
                     let is_constructor = !is_static
                         && !is_generator
                         && !is_async
-                        && matches!(&key, PropName::Literal(PropKey::Str(s)) if s == "constructor");
+                        && matches!(&key, PropName::Literal(PropKey::Str(s)) if s.as_str() == Some("constructor"));
                     if is_constructor {
                         if *seen_constructor {
                             return Err(self.error_at(
@@ -2997,6 +3000,7 @@ impl<'a> Parser<'a> {
         self.bump()?; // import
         let mut specifiers = Vec::new();
         if let TokenKind::String(source) = self.current.kind.clone() {
+            let source = as_specifier(&source);
             self.bump()?;
             let attributes = self.parse_import_attributes()?;
             self.semicolon()?;
@@ -3067,6 +3071,7 @@ impl<'a> Parser<'a> {
         let TokenKind::String(source) = self.current.kind.clone() else {
             return Err(self.error("string expected"));
         };
+        let source = as_specifier(&source);
         self.bump()?;
         let attributes = self.parse_import_attributes()?;
         self.semicolon()?;
@@ -3111,7 +3116,7 @@ impl<'a> Parser<'a> {
             let attr_start = self.current.span.start;
             let key = match self.current.kind.clone() {
                 TokenKind::Ident(name) => name,
-                TokenKind::String(value) => value,
+                TokenKind::String(value) => as_specifier(&value),
                 _ => return Err(self.error("expecting an import attribute name")),
             };
             self.bump()?;
@@ -3119,6 +3124,7 @@ impl<'a> Parser<'a> {
             let TokenKind::String(value) = self.current.kind.clone() else {
                 return Err(self.error("expecting an import attribute value string"));
             };
+            let value = as_specifier(&value);
             self.bump()?;
             attributes.push(ImportAttribute {
                 key,
@@ -3137,7 +3143,7 @@ impl<'a> Parser<'a> {
         match self.current.kind.clone() {
             TokenKind::String(value) => {
                 self.bump()?;
-                Ok(ModuleName::Str(value))
+                Ok(ModuleName::Str(as_specifier(&value)))
             }
             TokenKind::Ident(_) => Ok(ModuleName::Ident(self.expect_ident()?)),
             TokenKind::Keyword(kw) => {
@@ -3169,6 +3175,7 @@ impl<'a> Parser<'a> {
             let TokenKind::String(source) = self.current.kind.clone() else {
                 return Err(self.error("string expected"));
             };
+            let source = as_specifier(&source);
             self.bump()?;
             let attributes = self.parse_import_attributes()?;
             self.semicolon()?;
@@ -3286,6 +3293,7 @@ impl<'a> Parser<'a> {
                 let TokenKind::String(value) = self.current.kind.clone() else {
                     return Err(self.error("string expected"));
                 };
+                let value = as_specifier(&value);
                 self.bump()?;
                 source = Some(value);
                 attributes = self.parse_import_attributes()?;
@@ -4686,15 +4694,16 @@ impl<'a> Parser<'a> {
                     });
                 } else if self.eat_punct(Punct::Colon)? {
                     let value = self.parse_assignment(true)?;
-                    if !is_computed {
-                        if let Some(PropKeyRef::Str("__proto__")) = key.static_name() {
-                            proto_count += 1;
-                            if proto_count > 1 {
-                                return Err(self.error_at(
-                                    "duplicate __proto__ property name",
-                                    self.span_from(property_start),
-                                ));
-                            }
+                    if !is_computed
+                        && let Some(PropKeyRef::Str(name)) = key.static_name()
+                        && name == "__proto__"
+                    {
+                        proto_count += 1;
+                        if proto_count > 1 {
+                            return Err(self.error_at(
+                                "duplicate __proto__ property name",
+                                self.span_from(property_start),
+                            ));
                         }
                     }
                     properties.push(ObjectProperty::Property {
@@ -4712,7 +4721,10 @@ impl<'a> Parser<'a> {
                     };
                     let ident_span = self.span_from(property_start);
                     let ident = Ident {
-                        name: name.clone(),
+                        // A shorthand `{"\uD800" as a name}` is not a thing: a binding name
+                        // is an identifier, so this path is only reached for text that is
+                        // already valid; the lossy conversion cannot lose anything here.
+                        name: name.to_string_lossy().into_owned(),
                         span: ident_span,
                     };
                     self.check_identifier(&ident.name, ident.span)?;
@@ -5165,4 +5177,14 @@ fn deletes_a_private_member(expr: &Expr) -> bool {
         ExprKind::Call { callee, .. } => deletes_a_private_member(callee),
         _ => false,
     }
+}
+
+/// A string that has to be a `&str` — a module specifier or an import attribute.
+///
+/// These reach the loader and the filesystem, neither of which can do anything with an
+/// unpaired surrogate, so the lossy conversion is the honest one: it is what a path
+/// encoding would do anyway. Every *other* cooked string in the tree keeps the surrogate,
+/// because the language can observe it there.
+fn as_specifier(value: &Wtf8) -> String {
+    value.to_string_lossy().into_owned()
 }

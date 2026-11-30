@@ -12,6 +12,7 @@
 //! duplicated.
 
 use crate::token::{Position, Punct, Span};
+use crate::wtf8::Wtf8;
 use std::fmt;
 
 /// A whole program: a script or a module.
@@ -398,7 +399,7 @@ impl Class {
             ClassElement::Method { key, is_static, .. }
             | ClassElement::Field { key, is_static, .. } => {
                 *is_static
-                    && matches!(key.static_name(), Some(PropKeyRef::Str(name)) if name == "name")
+                    && matches!(key.static_name(), Some(PropKeyRef::Str(name)) if name.as_str() == Some("name"))
             }
             ClassElement::StaticBlock { .. } => false,
         })
@@ -499,7 +500,10 @@ impl PropName {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PropKey {
     /// `foo` or `"foo"` — identical once the value is interned.
-    Str(String),
+    ///
+    /// A [`Wtf8`]: the quoted form can hold a surrogate the identifier form cannot, so
+    /// the wider type is the one that has to hold both.
+    Str(Wtf8),
     /// `1`, `1.5`, `0x10` — the numeric value matters for array indexing.
     Num(f64),
 }
@@ -518,7 +522,7 @@ impl PropKey {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PropKeyRef<'a> {
     /// A string key.
-    Str(&'a str),
+    Str(&'a Wtf8),
     /// A numeric key.
     Num(f64),
     /// A private name.
@@ -753,7 +757,9 @@ pub enum ExprKind {
         radix: u32,
     },
     /// `"text"`
-    String(String),
+    ///
+    /// A [`Wtf8`] because a literal may hold an unpaired surrogate, which `String` cannot.
+    String(Wtf8),
     /// `/pattern/flags`
     RegExp {
         /// Pattern source.
@@ -962,7 +968,10 @@ pub struct TemplateLiteral {
 pub struct TemplateChunk {
     /// Escape-expanded text; `None` when the chunk has an invalid escape
     /// sequence (legal in tagged templates only, where it becomes `undefined`).
-    pub cooked: Option<String>,
+    ///
+    /// A [`Wtf8`] because a template may hold an unpaired surrogate, just as a string
+    /// literal may.
+    pub cooked: Option<Wtf8>,
     /// Source text, verbatim.
     pub raw: String,
     /// Whether this chunk ends with the closing backtick.
@@ -1277,6 +1286,11 @@ pub enum ModuleName {
     /// `foo`
     Ident(Ident),
     /// `"foo bar"`
+    ///
+    /// A `String`, unlike every other cooked string in this tree: a module specifier names
+    /// a file, so it has to reach the loader as `&str`, and a path cannot contain a lone
+    /// surrogate. The parser converts with `to_string_lossy` when it builds one, which is
+    /// also what a filesystem would do with it.
     Str(String),
 }
 

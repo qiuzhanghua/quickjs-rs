@@ -19,18 +19,22 @@
 //! assert_eq!(kinds.len(), 8);
 //! ```
 //!
-//! # Known limitation
+//! # Strings are WTF-8
 //!
-//! String values are Rust `String`s, so a lone surrogate (`"\ud800"`) cannot be
-//! represented yet: it is decoded to U+FFFD. QuickJS keeps UTF-16 code units
-//! and reports `"\ud800".length === 1`, so the string representation must gain
-//! WTF-8 (or UTF-16) support in the `js-value` milestone. This is tracked as a
-//! `TODO(js-value)` and only affects lone surrogates, never well-formed text.
+//! A JS string is a sequence of UTF-16 code units, which may include an unpaired
+//! surrogate: `"\ud800".length === 1`. A Rust `String` cannot hold that, so the cooked
+//! value of every literal is a [`Wtf8`] — see [`wtf8`]. This used to be a documented
+//! limitation (a lone surrogate became U+FFFD); the type moved down into this crate when
+//! the lexer needed it, because the alternative was one representation here and another in
+//! the runtime, with a conversion in between where the surrogate would be lost.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
 pub mod ast;
+pub mod wtf8;
+
+pub use wtf8::Wtf8;
 
 /// The name `specifier` resolves to when imported from `base`, textually.
 ///
