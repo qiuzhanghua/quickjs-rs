@@ -339,22 +339,22 @@ NFR-2 的 0.5× 仍未达标，还差 2.5–8 倍。**
 
 | 用例 | v0.10.0 | 第三步 | 现在 | 现在/参考 |
 |---|---|---|---|---|
-| dispatch:empty-loop | 2828 | 1114 | **553** | 0.04 → **0.30** |
-| dispatch:arith | 1805 | 1165 | **806** | 0.10 → **0.15** |
-| property:monomorphic | 1463 | 1011 | **781** | 0.08 → **0.10** |
-| property:polymorphic | 1984 | 1391 | **1065** | 0.07 → **0.10** |
-| property:method-call | 1037 | 846 | **781** | 0.08 → **0.09** |
-| global:read | — | — | **626** | **0.10**（新用例） |
-| array:indexed | 1582 | 1069 | **478** | 0.04 → **0.14** |
-| array:push | 406 | 325 | **310** | 0.06 → **0.10** |
-| array:map | 607 | 576 | **671** | 0.18 → **0.17** |
-| call:recursion | 157 | 153 | **167** | 0.07 → **0.08** |
-| call:loop | 632 | 465 | **382** | 0.08 → **0.12** |
+| dispatch:empty-loop | 2828 | 1114 | **546** | 0.04 → **0.30** |
+| dispatch:arith | 1805 | 1165 | **806** | 0.10 → **0.16** |
+| property:monomorphic | 1463 | 1011 | **790** | 0.08 → **0.09** |
+| property:polymorphic | 1984 | 1391 | **1071** | 0.07 → **0.10** |
+| property:method-call | 1037 | 846 | **797** | 0.08 → **0.09** |
+| global:read | — | — | **623** | **0.10**（新用例） |
+| array:indexed | 1582 | 1069 | **480** | 0.04 → **0.14** |
+| array:push | 406 | 325 | **261** | 0.06 → **0.11** |
+| array:map | 607 | 576 | **656** | 0.18 → **0.18** |
+| call:recursion | 157 | 153 | **171** | 0.07 → **0.08** |
+| call:loop | 632 | 465 | **382** | 0.08 → **0.11** |
 | string:concat | 163 | 142 | **22** | 0.05 → **0.45** |
-| object:allocate | 884 | 707 | **630** | 0.12 → **0.16** |
+| object:allocate | 884 | 707 | **666** | 0.12 → **0.15** |
 
-`array:indexed` 那一行是第六步（`GetArrayEl` 快路）之后的账：1013 → 478 ms，比值
-0.06 → 0.14。它是本轮唯一一个**越过 0.15 线**的用例改动（虽然仍在线下 0.01）。
+`array:indexed` 1013 → 480 ms（0.06 → 0.14，第六步的 `GetArrayEl` 快路），
+`array:push` 310 → 261 ms（0.10 → 0.11，第七步的原型命中缓存）。
 
 ### 基线为什么分手记
 
@@ -500,6 +500,43 @@ rope 造得不够好。采样和读参考源码之后，真正的原因有两个
 `call_method`（**不走 `ArrayPush` 指令**），而 `CallMethod` 同样没有快路。实测每次 push
 约 290 ns（参考 ~27 ns），而同一循环去掉 push 只要 50 ns/次——差的是整个通用调用机制。
 那是下一步的事。
+
+### 第七步：`array:push` 0.10 → 0.11 —— 原型命中也进缓存
+
+第六步之后 `array:push` 没跟着变快。逐段隔离测量（100 万次迭代，空循环 50 ms）：
+
+| 变体 | 时间 | 每次 |
+|---|---|---|
+| 空循环 | 50 ms | 50 ns |
+| `f = a.push`（只取属性） | 150 ms | +100 ns |
+| `a.m(i)`（空函数方法调用） | 200 ms | +50 ns |
+| `a.push(i)` 完整 | 330 ms | +130 ns |
+
+最贵的一段是**取属性**，不是调用。原因是 `read_field_cached` 只缓存自有数据属性：
+
+> Only own *data* properties of ordinary objects are cached. Everything else — a prototype
+> hit, … — goes straight through, because those are the cases whose answer depends on more
+> than "the object and the name".
+
+而 `a.push` 恰好在 `Array.prototype` 上，所以每次 `get_field2 push` 都遍历原型链、
+逐字符比较约 40 个属性名。
+
+**判断"不能缓存"是对的，但结论"所以不缓存"过早。** 原型命中可以缓存，只要校验得够全。
+现有实现改成：
+
+- 记录**走过的整条链**（接收者到命中层），每层存 `(WeakGc, props_len)`
+- 命中时逐层校验身份与属性表**长度**——任何新增/删除都会改变长度
+- 命中层再用 `cached_data_property` 复查 key 且拒绝 accessor
+- 链长超过 3 层（`MAX_CACHED_CHAIN`）就不记录，退回每次遍历——正确性不依赖链条能装下
+
+**为什么必须记录整条链而不是只记命中的那层**：属性可能出现在**中间**原型上并遮蔽原来
+的答案。只校验最终命中层会答错，而"答错"是本项目最贵的一类 bug。这条有专门的回归测试
+（`crates/quickjs-pure/tests/inline_cache.rs`），并且做了变异验证——把校验从逐层退化成
+只查命中层，那个测试立刻变红。
+
+`array:push` **310 → 261 ms（0.10 → 0.11）**，`array:indexed` 顺带 485 → 480。
+`property:method-call` 没变（797 ms），因为它的 `m` 本来就是自有属性，走的是旧路径——
+那一项卡在调用本身，和属性查表无关。
 
 ### 进 check.sh 的是什么
 

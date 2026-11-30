@@ -88,8 +88,8 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 | property:polymorphic | 0.10 | 属性表线性扫描 |
 | property:monomorphic | 0.10 | 同上 |
 | global:read | 0.10 | 同上 |
-| array:push | 0.10 | 通用调用路径（`CallMethod` 无快路） |
-| property:method-call | 0.09 | 属性表扫描 + 调用 |
+| array:push | 0.11 | 已解决：原型命中原先不缓存（`a.push` 在 `Array.prototype` 上）；剩下的是调用本身 |
+| property:method-call | 0.09 | 调用本身（自有属性，早已命中缓存） |
 | call:recursion | 0.08 | `lookup_key` 线性扫描 |
 
 ---
@@ -102,18 +102,23 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
    `docs/m12-plan.md` §4）。`RefCell::borrow()` 从来不是主因；真正的开销是整数下标被
    `propkey` 转成字符串、再由 `array_index` 解析回来，而 `run_fast` 里根本没有
    `GetArrayEl` 快路。补上快路后 1013 → 478 ms（0.06 → 0.14）。
-2. **`CallMethod` 的快路**（`array:push` 0.10）——`a.push(i)` 编译成 `get_field2` +
-   `call_method`，不走 `ArrayPush`；每次 push ~290 ns 而参考 ~27 ns。
+2. ~~**`CallMethod` 的快路**~~ **已做一半**（第七步）：真正的瓶颈不是调用而是**取属性**
+   ——`a.push` 在 `Array.prototype` 上，而缓存只记自有属性。改成缓存原型命中后
+   310 → 261 ms。剩下的 `array:push` 0.11 与 `property:method-call` 0.09 卡在调用机制
+   本身（每次 ~50 ns），那是下一步。
 3. **形状/隐藏类**（`call:recursion`、`property:*`、`object:allocate`）——**最大的一次重构**，
    放在最后，因为它会同时动属性表、内联缓存和对象布局
 
-**教训（这是第二次同一类错误）**：`string:concat` 那轮把原因猜成"rope 造得不好"，实际是
-`JS_ConcatStringInPlace`；这一轮把原因猜成"`RefCell` 借用"，实际是字符串往返。**两次都是
-先有诊断、后有测量**。诊断写进文档前必须先隔离测一遍——`m12-plan` §4 那两个 224 ns 和
-290 ns 的数字才是可以据以动手的东西。
+**教训（这两轮各犯一次，都是同一类）**：`string:concat` 猜"rope 造得不好"（实际是
+`JS_ConcatStringInPlace`）；第六步猜"`RefCell` 借用"（实际是整数字符串往返）；第七步
+猜"`CallMethod` 没快路"（实际是属性查表）。**三次都是先有诊断、后有测量。** 诊断写进
+文档前必须先隔离测一遍——`m12-plan` §4 里那些 224 ns / 100 ns / 50 ns 的量测，才是可以
+据以动手的东西。
 
-`string:concat` 那一轮的经验值得沿用：**先读参考实现怎么做的，再猜自己哪里慢**。我那轮的
-诊断（“rope 造得不好”）是错的，真正的答案是 `OP_add_loc` + `JS_ConcatStringInPlace`。
+**同类陷阱：把"不能缓存"当成"不缓存"**（第七步）。原注释说原型命中的答案"depends on
+more than the object and the name"——这句话是对的，但下结论"所以不缓存"就漏掉了一大块
+热点。正确的读法是：那句话是在说**校验要覆盖什么**，不是**所以放弃**。缓存原型命中需要
+记录整条走过的链（任何中间层出现遮蔽属性都会改变答案），这个代价完全付得起。
 
 ---
 

@@ -479,14 +479,40 @@ pub(crate) struct FdHandlers {
 const BRAND_DESCRIPTION: &str = "brand";
 
 /// One validated property lookup.
+///
+/// Covers both own-property hits and prototype hits. The second kind was deliberately left
+/// uncached at first ("a prototype hit depends on more than the object and the name"), and
+/// that is true — but it is checkable. What it costs is `array:push`: `a.push` lives on
+/// `Array.prototype`, so `get_field2 push` walked the chain and string-compared ~40 property
+/// names on every iteration (measured: 100 ns per call over an empty loop).
 pub struct FieldCache {
-    /// The object the lookup was made on, weakly.
-    object: js_gc::WeakGc<JsObject>,
     /// The name, so two different properties of one object do not collide.
     key: PropertyKey,
-    /// Where the value was found in that object's property table.
+    /// Where the value was found, relative to the chain below.
     index: usize,
+    /// Which level of [`Self::chain`] held it: 0 is the receiver, 1 its prototype, and so on.
+    level: u8,
+    /// The receiver and every prototype down to (and including) the level that answered,
+    /// each with the length of its property table at the time.
+    ///
+    /// That length is the whole guard, and it is sufficient for the ways the answer can
+    /// change without a lookup: adding or deleting any property moves it, and a
+    /// same-length rewrite is caught by `cached_data_property` re-checking the key and
+    /// refusing an accessor. Storing the *whole* chain — not just the object that answered
+    /// — is what catches a property appearing on an *intermediate* prototype and shadowing
+    /// the one that was cached.
+    ///
+    /// Fixed size because a chain longer than this (a deep `extends` hierarchy) simply does
+    /// not get cached: a miss costs a walk, which is what the uncached code did anyway.
+    chain: [Option<(js_gc::WeakGc<JsObject>, usize)>; MAX_CACHED_CHAIN],
 }
+
+/// How many links of a prototype chain a [`FieldCache`] remembers.
+///
+/// Three covers the shape that matters — receiver → `Array.prototype` → `Object.prototype`
+/// — with one to spare. Raising it costs 16 bytes per cache slot (4096 slots), so it stays
+/// at three.
+const MAX_CACHED_CHAIN: usize = 3;
 
 /// A remembered global-variable lookup.
 ///
@@ -9633,15 +9659,20 @@ impl<'a> Interp<'a> {
     /// property that a string primitive cannot have.
     /// [`Interp::read_field_key`], with an inline cache in front of it.
     ///
-    /// Only own *data* properties of ordinary objects are cached. Everything else — a
-    /// prototype hit, a getter, a proxy, a string primitive, a missing property — goes
-    /// straight through, because those are the cases whose answer depends on more than "the
-    /// object and the name", and caching them would need the shape machinery this engine
-    /// deliberately does not have.
+    /// Caches own *data* properties and — since the sixth step of M12b — prototype hits,
+    /// which is the case every method call takes: `a.push` lives on `Array.prototype`, so
+    /// without this the engine walked the chain and compared ~40 property names on each
+    /// iteration of `for (i…) a.push(i)` (measured at 100 ns per call over an empty loop).
     ///
-    /// A hit is re-validated: the object must still be the same one (weakly, so a collected
-    /// and reallocated object is a miss, not a wrong answer) and the property table must
-    /// still have this key at this index as a plain value.
+    /// Still never cached: a getter, a proxy, a string primitive, an array index, and a
+    /// missing property. Those answers depend on running code or on state the guard below
+    /// does not cover, and a wrong answer here is far more expensive than a lookup.
+    ///
+    /// A hit is re-validated against the *whole* walked chain, not just the level that
+    /// answered: the receiver and every prototype down to that level must still be the same
+    /// object (weakly, so a collected and reallocated object is a miss) with unchanged
+    /// property-table *lengths* — which is what catches a property appearing on an
+    /// intermediate prototype and shadowing the cached one.
     pub fn read_field_cached(
         &mut self,
         object: &Value,
@@ -9656,23 +9687,67 @@ impl<'a> Interp<'a> {
             return self.read_field_key(object, key);
         }
         if let Some(cached) = &self.field_cache[index]
-            && target.upgrades_to(&cached.object)
             && cached.key == *key
-            && let Some(value) = target.cached_data_property(cached.index, key)
+            && let Some(value) = Self::cached_hit(target, cached)
         {
             return Ok(value);
         }
         let value = self.read_field_key(object, key)?;
-        // Only a successful own-data lookup is worth remembering. `own_property_index`
-        // declines an accessor, which is exactly the case that must not be cached.
-        if let Some((found, _)) = target.own_property_index(key) {
-            self.field_cache[index] = Some(FieldCache {
-                object: target.downgrade(),
-                key: key.clone(),
-                index: found,
-            });
-        }
+        self.field_cache[index] = Self::record_field_lookup(target, key, value.clone());
         Ok(value)
+    }
+
+    /// Whether a cache entry still describes this lookup, and if so the value.
+    ///
+    /// The guard is the whole point of the entry: identity plus property-table length for
+    /// every level walked. Re-checked per level rather than once at the receiving end,
+    /// because a shadowing property can appear anywhere along the chain.
+    fn cached_hit(target: &Gc<JsObject>, cached: &FieldCache) -> Option<Value> {
+        let mut level = 0;
+        let mut current = target.clone();
+        loop {
+            let (weak, len) = cached.chain[level].as_ref()?;
+            if !current.upgrades_to(weak) || current.props_len() != *len {
+                return None;
+            }
+            if level == cached.level as usize {
+                // The level that answered: the value is only reusable while the key is
+                // still there and still a plain data property.
+                return current.cached_data_property(cached.index, &cached.key);
+            }
+            current = current.proto()?;
+            level += 1;
+        }
+    }
+
+    /// Build a cache entry for a lookup that just went through the slow path.
+    ///
+    /// Records the chain only when the answer came from a plain data property at a level
+    /// the fixed-size array can hold; everything else simply leaves the slot empty, which
+    /// costs the next lookup the walk it would have cost anyway.
+    fn record_field_lookup(
+        target: &Gc<JsObject>,
+        key: &PropertyKey,
+        _value: Value,
+    ) -> Option<FieldCache> {
+        let mut chain: [Option<(js_gc::WeakGc<JsObject>, usize)>; MAX_CACHED_CHAIN] =
+            [None, None, None];
+        let mut current = target.clone();
+        for level in 0..MAX_CACHED_CHAIN {
+            chain[level] = Some((current.downgrade(), current.props_len()));
+            if let Some((found, _)) = current.own_property_index(key) {
+                // `own_property_index` declines an accessor and a hole, which is exactly
+                // the set that must not be cached.
+                return Some(FieldCache {
+                    key: key.clone(),
+                    index: found,
+                    level: level as u8,
+                    chain,
+                });
+            }
+            current = current.proto()?;
+        }
+        None
     }
 
     /// Which cache slot a lookup uses.

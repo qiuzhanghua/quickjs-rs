@@ -2035,6 +2035,15 @@ impl JsObject {
         property.value.clone()
     }
 
+    /// The number of own properties, for an inline cache's invalidation guard.
+    ///
+    /// A prototype-hit cache records this for every link of the chain it walked: adding or
+    /// deleting *any* property moves it, which is what makes a stale entry a miss rather
+    /// than a wrong answer.
+    pub fn props_len(&self) -> usize {
+        self.data.borrow().props.len()
+    }
+
     /// The index of the own **data** property `name`, for filling a cache.
     ///
     /// An accessor answers `None` — it must never be cached, because running its getter
