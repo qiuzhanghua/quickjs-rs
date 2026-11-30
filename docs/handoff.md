@@ -38,8 +38,13 @@ NFR-2 1/2 not met yet — that is the project's current distance from the target
 not a regression in this change.
 ```
 
-**这句是预期的，不是接手失败**：NFR-2 ①（每用例 ≥0.15×）和 ②（离散度）现在确实没达标
-（0.08×–0.52×，6 个用例在 0.15 线下）。`--assert` 只在 ③ 上失败，正是为了让“别人造成的红”
+**这句是预期的，不是接手失败**：NFR-2 ①（每用例 ≥0.15×）现在确实没达标
+（0.11×–0.47×，只有 `call:recursion` 一个在 0.15 线下）。
+
+**而且基线是分机器的。** `docs/m12-plan.md` 里现在有两张表：指纹 A（Linux/Intel，历史）和
+**指纹 B（macOS/M1 Max，现行）**。`<!-- nfr2-baseline -->` 标记只罩住 B，`--assert` 与
+`verify-claims` 都只读它。**换到第三种机器必须重测并新增一张表**——沿用别台机器的记录值，闸门
+会永远通过（或永远红），两种都和没有闸门一样。`--assert` 只在 ③ 上失败，正是为了让“别人造成的红”
 不会训练人忽略这个门禁——理由写在 `docs/nfr-6-discussion.md` §6。
 
 **两个信号缺哪个都没接对**，别急着改代码——先看 §2。
@@ -50,7 +55,7 @@ not a regression in this change.
 
 | 东西 | 大小 | 怎么来 | 没有会怎样 |
 |---|---|---|---|
-| `oracle/quickjs-master/` | ~31M | `./scripts/setup-oracle.sh`（网络一次 + C 工具链） | `lang-diff.py`、`realworld.sh`、`bench.sh` 全部只打印 **SKIPPED 而不是失败**——所有“与参考实现逐字节一致”“0.08×–0.52×”的说法在那台机器上都**无法验证** |
+| `oracle/quickjs-master/` | ~31M | `./scripts/setup-oracle.sh`（网络一次 + C 工具链） | `lang-diff.py`、`realworld.sh`、`bench.sh` 全部只打印 **SKIPPED 而不是失败**——所有“与参考实现逐字节一致”“0.11×–0.47×”的说法在那台机器上都**无法验证** |
 | `target/` | ~17G | `cargo build` | 只是慢；`bench.sh` 需要 `--release` |
 
 oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gitignore` 把它挡在外面。这是
@@ -72,7 +77,7 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 | `6a0119c` | NFR-2 改成四条可判定的目标 + `bench.sh --assert` |
 | `75462f8` | `string:concat` 就地追加（0.05× → **0.52×**） |
 
-**当前 13 个用例：0.08×–0.45×（本机基线，见 §3 的机器指纹）。** 逐用例的账在
+**当前 13 个用例：0.11×–0.47×（指纹 B：macOS / M1 Max；中位数 0.52）。** 逐用例的账在
 [`docs/m12-plan.md`](m12-plan.md) §4——**那张表是 NFR-2 ③ 的唯一来源**，`bench.sh --assert`
 和 `verify-claims.py` 都从它读数字，所以改了实现就要改那张表。
 

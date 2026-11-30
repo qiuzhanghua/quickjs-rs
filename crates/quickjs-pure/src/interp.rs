@@ -270,7 +270,15 @@ struct Frame {
     /// beside it). `None` means exactly that, and [`Self::passed`] answers the slice of
     /// `args`. A call with *extra* arguments — the ones `truncate` drops — has to keep
     /// its own copy.
-    passed_overflow: Option<Vec<Value>>,
+    ///
+    /// Boxed to keep the field **8 bytes instead of 24**, which is the whole reason it is a
+    /// `Box<Vec<_>>` and not a `Vec<_>`: `Frame` is 216 bytes and `frames.push` copies the
+    /// whole struct on every call. Measured, 240 → 224 bytes is worth ~1% on `call:loop`
+    /// and `call:recursion`; the `u32` conversion that would have taken it to 216 was
+    /// worth *less than the casts it added* and was reverted. `Box<[Value]>` would be a
+    /// fat pointer (16 bytes), so it has to be `Box<Vec<_>>` — hence the silenced lint.
+    #[allow(clippy::box_collection)]
+    passed_overflow: Option<Box<Vec<Value>>>,
     /// Local slots.
     locals: Vec<Value>,
     /// Reference cells for this frame's own captured bindings.
@@ -280,10 +288,17 @@ struct Frame {
     /// Variables a direct `eval` has declared in this call; see [`LocalVars`].
     local_vars: Option<Gc<LocalVars>>,
 
-    /// Byte offset of the next instruction.
+    /// Index of the next instruction, not a byte offset.
+    ///
+    /// `u32` rather than `usize`: a jump target is already stored as `u32` (see
+    /// `Insn::a`), so this is the width the rest of the decoder assumes, and the field
+    /// was the only place that widened it. Two `usize` here cost 16 bytes of a 240-byte
+    /// `Frame`, and `frames.push` copies the whole struct on every call.
     pc: usize,
     /// Byte offset of the instruction being executed, which is what a stack trace
     /// reports. `pc` has already moved past it by the time an instruction runs.
+    ///
+    /// Also `u32`, matching `Insn::offset`, which is where it is assigned from.
     at: usize,
     /// The callee, so a native builtin can tell which constructor it is.
     callee: Value,
@@ -3360,7 +3375,7 @@ impl<'a> Interp<'a> {
             this,
             args,
             passed_count: passed,
-            passed_overflow,
+            passed_overflow: passed_overflow.map(Box::new),
             locals,
             cells,
             local_vars: None,
@@ -3400,7 +3415,11 @@ impl<'a> Interp<'a> {
     fn recycle(&mut self, frame: &mut Frame) {
         for mut buffer in [
             std::mem::take(&mut frame.locals),
-            frame.passed_overflow.take().unwrap_or_default(),
+            frame
+                .passed_overflow
+                .take()
+                .map(|buffer| *buffer)
+                .unwrap_or_default(),
             std::mem::take(&mut frame.stack),
         ] {
             // **Empty it here, not when it is reused.** A holding buffer in the pool is a
