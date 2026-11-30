@@ -153,6 +153,10 @@ pub enum Node {
     Group {
         /// Which capture register the group fills; `None` for `(?:…)`.
         index: Option<usize>,
+        /// `(?<name>…)`, if the group is named. A named group is *also* numbered — the
+        /// name is an alias for `index`, which is why both live here rather than one
+        /// replacing the other: `m.groups.name` and `m[2]` must report the same capture.
+        name: Option<String>,
         /// The group's contents.
         node: Box<Node>,
     },
@@ -173,13 +177,13 @@ pub enum Node {
     },
     /// `\1`
     Backref(usize),
-    /// `(?=…)` / `(?!…)`.
+    /// `(?=…)` / `(?!…)` / `(?<=…)` / `(?<!…)`.
     Look {
         /// The assertion's contents.
         node: Box<Node>,
-        /// Always `true`: lookbehind is not implemented.
+        /// `true` for lookahead, `false` for lookbehind.
         ahead: bool,
-        /// `(?!)` rather than `(?=)`.
+        /// `(?!)` / `(?<!)` rather than `(?=)` / `(?<=)`.
         negated: bool,
     },
 }
@@ -276,6 +280,8 @@ pub struct Regex {
     pub node: Node,
     /// How many capture groups it has, excluding the whole-match register.
     pub groups: usize,
+    /// The named groups as `(name, capture index)`, for building `m.groups`.
+    pub names: Vec<(String, usize)>,
     /// Whether it can match the empty string.
     pub nullable: bool,
 }
@@ -289,6 +295,7 @@ impl Regex {
             flags,
             node: parsed.node,
             groups: parsed.groups,
+            names: parsed.names,
             nullable: parsed.nullable,
         })
     }
@@ -408,13 +415,40 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_syntax_is_reported() {
-        assert!(Regex::compile("(?<=a)b", Flags::default()).is_err());
-        assert!(Regex::compile("(?<name>a)", Flags::default()).is_err());
+    fn malformed_syntax_is_reported() {
         assert!(Regex::compile("(a", Flags::default()).is_err());
         assert!(Regex::compile("a)", Flags::default()).is_err());
         assert!(Regex::compile("*a", Flags::default()).is_err());
         assert!(Regex::compile("[z-a]", Flags::default()).is_err());
+        // Named groups and lookbehind are supported now, so what must fail is the
+        // *malformed* form of them: an empty name, a missing `>`, and a duplicate name
+        // (`(?<a>x)(?<a>y)` is a `SyntaxError` in every flag mode).
+        assert!(Regex::compile("(?<>a)", Flags::default()).is_err());
+        assert!(Regex::compile("(?<n a)", Flags::default()).is_err());
+        assert!(Regex::compile("(?<a>x)(?<a>y)", Flags::default()).is_err());
+        // A lookbehind still has to be closed.
+        assert!(Regex::compile("(?<=a", Flags::default()).is_err());
+    }
+
+    #[test]
+    fn lookbehind_and_named_groups_work() {
+        assert_eq!(find("(?<=a)b", "", "ab").as_deref(), Some("b"));
+        assert_eq!(find("(?<=a)b", "", "xb"), None);
+        assert_eq!(find("(?<!a)b", "", "xb").as_deref(), Some("b"));
+        // Variable width, which a fixed-width implementation would miss.
+        assert_eq!(find("(?<=a+)b", "", "aaab").as_deref(), Some("b"));
+
+        let regex =
+            Regex::compile("(?<year>\\d{4})-(?<mon>\\d{2})", Flags::default()).expect("pattern");
+        assert_eq!(
+            regex.names,
+            vec![("year".to_string(), 1), ("mon".to_string(), 2)]
+        );
+        // A named group is *also* numbered: the name is an alias, not a replacement.
+        let input = points("2026-11");
+        let found = regex.exec_at(&input, 0).expect("match");
+        assert_eq!(found.captures[1], Some((0, 4)));
+        assert_eq!(found.captures[2], Some((5, 7)));
     }
 
     /// A code point list for a `&str`, which is what the engine matches against.

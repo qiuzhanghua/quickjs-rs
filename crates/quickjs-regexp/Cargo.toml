@@ -14,5 +14,19 @@ description = "Regular expression engine for quickjs-rs (parse, match, Unicode p
 
 # No dependencies at all, and deliberately so: this crate sits *below* `quickjs-compile`, which
 # has to validate a `/…/u` literal at parse time, and below `quickjs-pure`, which has to run it.
-# Anything it pulled in would be pulled into both.
+# Anything it pulled in would be pulled into both. That is NFR-7, asserted by
+# `scripts/check-no-engine-deps.sh`.
 [dependencies]
+
+# Dev-only, and NFR-7 explicitly exempts dev-dependencies — nothing here reaches an embedder.
+#
+# `regress` is a *differential oracle*, not a dependency of the engine: it is a backtracking
+# engine that targets EcmaScript syntax (lookbehind, named groups, backreferences, `v` sets),
+# so a disagreement between it and this crate is a bug in one of us. The tests in
+# `tests/regress_diff.rs` assert agreement on the constructs below, which is what let
+# lookbehind and named groups be added here without hand-copied expected values.
+#
+# `regex` is absent on purpose: it is a non-backtracking engine and does not implement
+# backreferences at all, so it disagrees with JavaScript by design.
+[dev-dependencies]
+regress = { version = "0.12", features = ["utf16"] }

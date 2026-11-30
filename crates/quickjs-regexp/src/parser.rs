@@ -26,6 +26,12 @@ pub struct PatternError {
 pub struct Parsed {
     /// Root of the syntax tree.
     pub node: Node,
+    /// The named groups, in declaration order, as `(name, capture index)`.
+    ///
+    /// Carried on the parse result rather than read back off the tree because the tree is
+    /// walked during matching and the names are only needed once, when `exec` builds the
+    /// `groups` object.
+    pub names: Vec<(String, usize)>,
     /// Number of capturing groups, so the engine can size its capture array.
     pub groups: usize,
     /// `true` when the pattern can match an empty string, which `String.prototype.split`
@@ -37,6 +43,12 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     groups: usize,
+    /// Group names seen so far, so a duplicate can be rejected (the spec makes it a
+    /// `SyntaxError`).
+    names: Vec<String>,
+    /// The same names with their capture indices, which is what `exec` needs to build the
+    /// `groups` object.
+    names_with_index: Vec<(String, usize)>,
     /// Whether the `u` or `v` flag is set, which turns several Annex B liberties into
     /// syntax errors. See [`Parser::annex_b_char`].
     unicode: bool,
@@ -53,6 +65,8 @@ pub fn parse(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError> 
         chars: source.chars().collect(),
         pos: 0,
         groups: 0,
+        names: Vec::new(),
+        names_with_index: Vec::new(),
         unicode: flags.unicode || flags.unicode_sets,
         sets: flags.unicode_sets,
     };
@@ -64,6 +78,7 @@ pub fn parse(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError> 
     let nullable = node.nullable();
     Ok(Parsed {
         node,
+        names: parser.names_with_index,
         groups: parser.groups,
         nullable,
     })
@@ -257,6 +272,7 @@ impl Parser {
                     self.expect_close()?;
                     return Ok(Node::Group {
                         index: None,
+                        name: None,
                         node: Box::new(inner),
                     });
                 }
@@ -281,11 +297,48 @@ impl Parser {
                     });
                 }
                 Some('<') => {
-                    // `(?<=` / `(?<!` are lookbehind, `(?<name>` is a named group; this
-                    // engine implements neither, and guessing would be worse than saying
-                    // so.
+                    // Two constructs share the `(?<` prefix, so one character decides:
+                    // `=` and `!` open a lookbehind, anything else starts a group *name*.
                     self.pos += 1;
-                    return Err(self.error("lookbehind and named groups are not supported"));
+                    match self.peek() {
+                        Some('=') => {
+                            self.pos += 1;
+                            let inner = self.disjunction(depth + 1)?;
+                            self.expect_close()?;
+                            return Ok(Node::Look {
+                                node: Box::new(inner),
+                                ahead: false,
+                                negated: false,
+                            });
+                        }
+                        Some('!') => {
+                            self.pos += 1;
+                            let inner = self.disjunction(depth + 1)?;
+                            self.expect_close()?;
+                            return Ok(Node::Look {
+                                node: Box::new(inner),
+                                ahead: false,
+                                negated: true,
+                            });
+                        }
+                        _ => {
+                            // A named group. It is numbered like any other — the name is an
+                            // alias for that index — so it takes the same slot below and
+                            // only gains a name.
+                            let name = self.group_name()?;
+                            self.expect_close_after_name()?;
+                            self.groups += 1;
+                            let index = self.groups;
+                            self.names_with_index.push((name.clone(), index));
+                            let inner = self.disjunction(depth + 1)?;
+                            self.expect_close()?;
+                            return Ok(Node::Group {
+                                index: Some(index),
+                                name: Some(name),
+                                node: Box::new(inner),
+                            });
+                        }
+                    }
                 }
                 _ => return Err(self.error("invalid group")),
             }
@@ -296,8 +349,50 @@ impl Parser {
         self.expect_close()?;
         Ok(Node::Group {
             index: Some(index),
+            name: None,
             node: Box::new(inner),
         })
+    }
+
+    /// Read a group name: an `IdentifierName`.
+    ///
+    /// The spec restricts this to `RegExpIdentifierName`, which is `ID_Start
+    /// ID_Continue*` with `\u` escapes allowed. This accepts the ASCII subset plus `$`
+    /// and `_` and *rejects* everything else rather than silently accepting it: a group
+    /// name is user-visible (`m.groups[name]`), so a name the spec rejects must be a
+    /// `SyntaxError`, not a working pattern with an odd key.
+    fn group_name(&mut self) -> Result<String, PatternError> {
+        let mut name = String::new();
+        while let Some(c) = self.peek() {
+            let ok = if name.is_empty() {
+                c.is_alphabetic() || c == '$' || c == '_'
+            } else {
+                c.is_alphanumeric() || c == '$' || c == '_'
+            };
+            if !ok {
+                break;
+            }
+            name.push(c);
+            self.pos += 1;
+        }
+        if name.is_empty() {
+            return Err(self.error("expecting group name"));
+        }
+        if self.names.contains(&name) {
+            // Duplicate names are a `SyntaxError` in every flag mode; the reference says
+            // `duplicate group name`.
+            return Err(self.error("duplicate group name"));
+        }
+        self.names.push(name.clone());
+        Ok(name)
+    }
+
+    /// `>` after a group name, which `group_name` stops in front of.
+    fn expect_close_after_name(&mut self) -> Result<(), PatternError> {
+        if self.eat('>') {
+            return Ok(());
+        }
+        Err(self.error("expecting '>'"))
     }
 
     fn expect_close(&mut self) -> Result<(), PatternError> {

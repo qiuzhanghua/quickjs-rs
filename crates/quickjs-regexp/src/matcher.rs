@@ -351,7 +351,7 @@ impl Matcher<'_> {
                     false
                 }
             }
-            Node::Group { index, node } => match index {
+            Node::Group { index, node, .. } => match index {
                 // A non-capturing group only scopes its contents.
                 None => self.node(node, position, caps, k),
                 Some(index) => {
@@ -406,8 +406,59 @@ impl Matcher<'_> {
                 negated,
             } => {
                 if !*ahead {
-                    // Lookbehind is rejected by the parser, so this arm is unreachable.
-                    return false;
+                    // A lookbehind asks: does this body end **exactly here** when started
+                    // somewhere earlier? So the search is over start positions, tried from
+                    // the nearest backwards (leftmost-longest is not the rule — the body's
+                    // own backtracking order decides), and the body is run forwards from
+                    // each with a continuation that accepts only `position`.
+                    //
+                    // This is the reason a lookbehind cannot be a simple "step back one
+                    // character": the body may be variable-width (`(?<=a+)`), so the
+                    // start is not a constant, and the body may contain capture groups
+                    // whose captures must survive into the match.
+                    //
+                    // Non-atomic, like the reference: if the body matches from a nearer
+                    // start but the *rest* of the pattern then fails, an earlier start is
+                    // still tried. Doing that by recursion — rather than collecting the
+                    // candidate starts first — keeps the capture semantics identical to
+                    // the lookahead arm below.
+                    let mut start = position;
+                    loop {
+                        let mut captured: Option<Captures> = None;
+                        let body_ends_here = self.node(node, start, caps, &mut |end, inner| {
+                            if end == position {
+                                captured = Some(inner.clone());
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        let matched = if body_ends_here { captured } else { None };
+                        if let Some(inner) = matched {
+                            match negated {
+                                false => {
+                                    if k(position, &inner) {
+                                        return true;
+                                    }
+                                    // The assertion held but the rest of the pattern
+                                    // failed; try an earlier start before giving up.
+                                }
+                                true => return true, // a negated assertion that held fails
+                            }
+                        } else if *negated {
+                            // The body did not end here from this start. A negated
+                            // lookbehind succeeds as soon as **no** start works, which is
+                            // only known after every start has been tried — so it has to
+                            // wait until `start == 0`.
+                            if start == 0 {
+                                return k(position, caps);
+                            }
+                        }
+                        if start == 0 {
+                            return false;
+                        }
+                        start -= 1;
+                    }
                 }
                 // A lookahead matches the empty string: `position` does not move, and the
                 // captures it makes are kept when it succeeds.
@@ -598,7 +649,7 @@ fn inner_groups(node: &Node) -> Option<(usize, usize)> {
     let mut high = 0usize;
     fn walk(node: &Node, low: &mut usize, high: &mut usize) {
         match node {
-            Node::Group { index, node } => {
+            Node::Group { index, node, .. } => {
                 if let Some(index) = index {
                     *low = (*low).min(*index);
                     *high = (*high).max(*index);

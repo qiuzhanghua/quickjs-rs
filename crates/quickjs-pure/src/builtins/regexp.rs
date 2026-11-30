@@ -213,16 +213,26 @@ pub fn exec_on(
     let input_value = interp.string_wtf8(text.clone());
     interp.set_property(&array, "index", Value::Int(index as i32))?;
     interp.set_property(&array, "input", input_value.clone())?;
-    interp.set_property(
-        &array,
-        "groups",
-        if found.captures.len() > 1 {
-            // Named groups are not supported, so there is nothing to report.
-            Value::Undefined
-        } else {
-            Value::Undefined
-        },
-    )?;
+    // `m.groups`: a null-prototype object mapping each *named* group to its capture, or
+    // `undefined` when the pattern has no named groups at all — which is what the spec
+    // says, and what `m.groups === undefined` tests check.
+    //
+    // The object has a `null` prototype (`Object.create(null)`), so `m.groups.toString`
+    // is `undefined` and a group named `toString` does not collide with `Object.prototype`.
+    let groups = if data.regex.names.is_empty() {
+        Value::Undefined
+    } else {
+        let groups = interp.new_object(None);
+        for (name, index) in &data.regex.names {
+            let value = match found.captures.get(*index).copied().flatten() {
+                Some((start, end)) => interp.string_wtf8(slice(&input, start, end)),
+                None => Value::Undefined,
+            };
+            interp.set_property(&groups, name, value)?;
+        }
+        Value::Object(groups)
+    };
+    interp.set_property(&array, "groups", groups)?;
     if data.regex.flags.has_indices {
         let mut pairs = Vec::with_capacity(found.captures.len());
         for capture in &found.captures {
@@ -489,7 +499,14 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         };
         out.extend_from_slice(&input[last..found.start]);
         let matched = slice(&input, found.start, found.end);
-        let substituted = substitute(interp, &replacement, &matched, &input, &found)?;
+        let substituted = substitute(
+            interp,
+            &replacement,
+            &matched,
+            &input,
+            &found,
+            &data.regex.names,
+        )?;
         out.extend_from_slice(&substituted);
         last = found.end;
         let empty = found.start == found.end;
@@ -510,13 +527,14 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
 }
 
 /// Apply a replacement: a function receives the match and its groups, a string
-/// understands `$&`, `$1`, `$\``, `$'` and `$$`.
+/// understands `$&`, `$1`, `$<name>`, `$\``, `$'` and `$$`.
 fn substitute(
     interp: &mut Interp<'_>,
     replacement: &Value,
     matched: &crate::value::Wtf8,
     input: &[u32],
     found: &crate::regexp::Match,
+    names: &[(String, usize)],
 ) -> JsResult<Vec<u32>> {
     if let Value::Object(function) = replacement
         && function.is_callable()
@@ -559,6 +577,42 @@ fn substitute(
             Some(quote) if quote == u32::from(b'\'') => {
                 chars.next();
                 out.extend_from_slice(&input[found.end..]);
+            }
+            // `$<name>`, which is only special when the pattern actually has a group by
+            // that name: `"$<foo>"` on a pattern without `foo` is the literal text, which
+            // is the same rule `$n` follows for an out-of-range index.
+            Some(open) if open == u32::from(b'<') => {
+                let mut name = String::new();
+                let mut lookahead = chars.clone();
+                lookahead.next(); // '<'
+                let mut closed = false;
+                while let Some(c) = lookahead.peek().copied() {
+                    if c == u32::from(b'>') {
+                        closed = true;
+                        break;
+                    }
+                    match char::from_u32(c) {
+                        Some(ch) => name.push(ch),
+                        None => break,
+                    }
+                    lookahead.next();
+                }
+                let index = closed
+                    .then(|| names.iter().find(|(n, _)| *n == name).map(|(_, i)| *i))
+                    .flatten();
+                match index.and_then(|i| found.captures.get(i).copied().flatten()) {
+                    Some((start, end)) => {
+                        // Consume `<name>` — that is `name.len() + 2` code points, the
+                        // brackets included. Consuming one too few leaves `>` in the
+                        // output (`11>/2026>`); one too many eats the next literal.
+                        for _ in 0..name.chars().count() + 2 {
+                            chars.next();
+                        }
+                        out.extend_from_slice(&input[start..end]);
+                    }
+                    // No such group: emit the `$` and let the rest be copied literally.
+                    None => out.push(u32::from(b'$')),
+                }
             }
             Some(digit) if (u32::from(b'0')..=u32::from(b'9')).contains(&digit) => {
                 let mut digits = String::new();
