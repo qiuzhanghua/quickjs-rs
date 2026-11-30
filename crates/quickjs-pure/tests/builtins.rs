@@ -256,6 +256,43 @@ fn an_atom_becomes_the_same_property_key_every_time() {
     );
 }
 
+/// `arguments` and `...rest` after the passed-value copy stopped being unconditional.
+///
+/// A frame used to copy every passed value into a second buffer, on every call, so that
+/// `arguments` could see the ones `truncate` drops from the parameter slots. Now it
+/// copies only when more were passed than the function declares — the rest of the time
+/// `arguments` is a slice of the parameter slots. Everything below is a case where the
+/// two buffers used to differ, or where the count matters rather than the values.
+#[test]
+fn arguments_sees_exactly_what_the_caller_passed() {
+    // More than declared, fewer than declared, and none: the three counts.
+    assert_eq!(
+        eval("function a(){return arguments.length} print(a(1,2,3), a(), a(undefined))"),
+        "3 0 1\n"
+    );
+    // A declared parameter does not fill `arguments` in.
+    assert_eq!(
+        eval("function b(x){return [arguments.length, x]} print(b(1), b(1,2,3), b())"),
+        "[ 1, 1 ] [ 3, 1 ] [ 0, undefined ]\n"
+    );
+    // `...rest` slices from the passed values, not from the parameter slots.
+    assert_eq!(
+        eval("function c(...r){return r} print(c(1,2,3), c(), c(undefined))"),
+        "[ 1, 2, 3 ] [  ] [ undefined ]\n"
+    );
+    // Indexing past the declared parameters.
+    assert_eq!(
+        eval("function d(x,y){return arguments[1]} print(d(1,2,3), d(1))"),
+        "2 undefined\n"
+    );
+    // An extra argument that happens to equal the first: `arguments[0]` must be the
+    // parameter's value, and both must still be the *same* value after a write.
+    assert_eq!(
+        eval("function e(x){return [x, arguments[0]]} print(e(9), e(9,8))"),
+        "[ 9, 9 ] [ 9, 9 ]\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Array
 // ---------------------------------------------------------------------------

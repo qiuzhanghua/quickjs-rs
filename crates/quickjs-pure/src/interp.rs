@@ -258,8 +258,19 @@ struct Frame {
     this: Value,
     /// Argument slots, sized to the declared parameter count.
     args: Vec<Value>,
-    /// The values the caller actually passed, which is what `arguments` exposes.
-    passed: Vec<Value>,
+    /// How many values the caller actually passed, which is what `arguments.length`
+    /// reports and what `...rest` slices from.
+    passed_count: usize,
+    /// The passed values, **only when they do not fit in [`Self::args`]**.
+    ///
+    /// `args` is sized to the declared parameters, so a call that passes no more than
+    /// that already holds every passed value in its first `passed_count` slots — copying
+    /// them here as well was two writes and a buffer per call, on the hottest path in
+    /// the engine (11.6% of `property:method-call` in `memmove`, plus the `Vec::resize`
+    /// beside it). `None` means exactly that, and [`Self::passed`] answers the slice of
+    /// `args`. A call with *extra* arguments — the ones `truncate` drops — has to keep
+    /// its own copy.
+    passed_overflow: Option<Vec<Value>>,
     /// Local slots.
     locals: Vec<Value>,
     /// Reference cells for this frame's own captured bindings.
@@ -302,6 +313,16 @@ struct Frame {
 }
 
 impl Frame {
+    /// The values the caller actually passed, which is what `arguments` exposes.
+    ///
+    /// Borrowed from `args` in the common case; see [`Self::passed_overflow`].
+    fn passed(&self) -> &[Value] {
+        match &self.passed_overflow {
+            Some(values) => values,
+            None => &self.args[..self.passed_count],
+        }
+    }
+
     /// The decoded instructions of the function this frame runs.
     ///
     /// A method rather than `frame.code.insns` at the call site so that the borrow is
@@ -319,7 +340,7 @@ impl js_gc::Trace for Frame {
         for value in &self.args {
             value.trace(tracer);
         }
-        for value in &self.passed {
+        for value in self.passed() {
             value.trace(tracer);
         }
         for value in &self.locals {
@@ -2855,7 +2876,7 @@ impl<'a> Interp<'a> {
         let env_index = self.frames.len().checked_sub(1);
         let caller = caller_index.and_then(|index| self.frames.get(index));
         let (this, passed) = match caller {
-            Some(frame) => (frame.this.clone(), frame.passed.clone()),
+            Some(frame) => (frame.this.clone(), frame.passed().to_vec()),
             // No frame at all: the eval is running at the top level, so there is
             // nothing to inherit and the global receiver is right.
             None => (Value::Object(self.realm.global.clone()), Vec::new()),
@@ -3283,14 +3304,17 @@ impl<'a> Interp<'a> {
         let passed = args.len();
         // Missing arguments are `undefined` in their slots; extra ones are dropped
         // from the slots but still reachable through `arguments`.
-        // What the caller actually passed, for `arguments`. Built as one exact-size copy
-        // before the resize, rather than `args.clone()` followed by a `drain().collect()`:
-        // that was two heap allocations per call, on the path that `call:recursion` spends
-        // all its time in — and for a function that never mentions `arguments`.
-        let mut passed_values = self.take_values(passed, Value::Undefined);
-        for (slot, value) in passed_values.iter_mut().zip(&args[..passed]) {
-            *slot = value.clone();
-        }
+        //
+        // A call that passes no more than the declared parameters needs **no** copy:
+        // after the resize below, `args[..passed]` *is* the passed values. Only the
+        // extra ones — which `truncate` is about to drop — have to be kept, and they are
+        // the rare case. This used to copy every call: one `Value` clone per argument
+        // into a recycled buffer, 11.6% of `property:method-call` in the `memmove`.
+        let passed_overflow = (passed > arg_count).then(|| {
+            let mut values = self.take_values(passed, Value::Undefined);
+            values[..passed].clone_from_slice(&args[..passed]);
+            values
+        });
         args.resize(arg_count, Value::Undefined);
         args.truncate(arg_count);
         let cell_count = code.code.var_ref_count as usize;
@@ -3332,7 +3356,8 @@ impl<'a> Interp<'a> {
             env,
             this,
             args,
-            passed: passed_values,
+            passed_count: passed,
+            passed_overflow,
             locals,
             cells,
             local_vars: None,
@@ -3366,7 +3391,7 @@ impl<'a> Interp<'a> {
     fn recycle(&mut self, frame: &mut Frame) {
         for mut buffer in [
             std::mem::take(&mut frame.locals),
-            std::mem::take(&mut frame.passed),
+            frame.passed_overflow.take().unwrap_or_default(),
             std::mem::take(&mut frame.stack),
         ] {
             // **Empty it here, not when it is reused.** A holding buffer in the pool is a
@@ -5810,7 +5835,7 @@ impl<'a> Interp<'a> {
     fn special_object(&mut self, magic: u32) -> JsResult<Value> {
         match magic {
             0 | 1 => {
-                let args = self.frame().passed.clone();
+                let args = self.frame().passed().to_vec();
                 let proto = self.realm.object_proto.clone();
                 let object = self.new_object(Some(proto));
                 // The marker `Object.prototype.toString` needs: an arguments object is an
@@ -7834,7 +7859,7 @@ impl<'a> Interp<'a> {
                 // frame, not on it.
                 let frame = self.frame();
                 let from = a as usize;
-                let collected: Vec<Value> = frame.passed.iter().skip(from).cloned().collect();
+                let collected: Vec<Value> = frame.passed().iter().skip(from).cloned().collect();
                 let array = self.new_array(collected);
                 self.push(Value::Object(array));
             }
@@ -7927,7 +7952,7 @@ impl<'a> Interp<'a> {
                 };
                 let parent = callee.proto().map_or(Value::Null, Value::Object);
                 let new_target = self.frame().new_target.clone();
-                let args = self.frame().passed.clone();
+                let args = self.frame().passed().to_vec();
                 let result = self.construct(parent, new_target, args)?;
                 self.push(result);
             }
@@ -8479,8 +8504,14 @@ impl<'a> Interp<'a> {
             }
             GetField | GetField2 => {
                 let object = self.pop();
-                let key = self.atom_key(a as usize);
-                let value = self.read_field_cached(&object, &key, next)?;
+                // Borrowed out of the code object, not cloned: `atom_key` returns an owned
+                // `PropertyKey` (an `Rc` bump) and the lookup only reads it. The `Gc` clone
+                // just below is what lets the borrow outlive the `&mut self` the lookup
+                // needs — one refcount bump instead of a key clone plus its drop, on the
+                // hottest property path there is: every `o.x` and every `o.m()` receiver.
+                let code = self.frame().code.clone();
+                let key = &code.atom_keys[a as usize];
+                let value = self.read_field_cached(&object, key, next)?;
                 if op == GetField2 {
                     self.push(object);
                 }

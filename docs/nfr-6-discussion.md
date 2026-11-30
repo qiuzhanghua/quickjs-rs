@@ -1029,3 +1029,101 @@ hit=9999998 miss=5
 
 与 `qjs` 逐行核对。`\uD800` 在 Rust 字符串里要写成 `\\uD800` 才能让 JS 看到字面量——
 第一次写成 `\uD800` 编译不过，是编译器抓的。
+
+---
+
+## 18. 方法调用：passed 缓冲不再无条件复制（2026-12-01）
+
+`property:method-call` 0.10×。**这轮收益最小的一个**，记下来主要是因为它量得很清楚，
+以及顺手发现 `call:loop` 也跨了门槛。
+
+### 18.1 分解
+
+先把这个用例拆成三份，还是差分法：
+
+| 场景 | 指令/迭代 |
+|---|---|
+| 空循环 | 204 |
+| `g(1)`（直接调用一个空函数） | **1932** |
+| `c.add(1)`（一次属性读 + 调用） | **2531** |
+| 完整（`this.value += by`） | **5117** |
+| 参考实现，完整 | **750** |
+
+**一次函数调用本身就是 1700 条指令。** 参考实现整个方法调用是 750。
+
+### 18.2 找到的第一处：passed 缓冲
+
+`push_frame` 里原来无条件做这件事：
+
+```rust
+let mut passed_values = self.take_values(passed, Value::Undefined);
+for (slot, value) in passed_values.iter_mut().zip(&args[..passed]) {
+    *slot = value.clone();
+}
+args.resize(arg_count, Value::Undefined);
+args.truncate(arg_count);
+```
+
+每个传入参数被 `clone` 进第二个缓冲，为的是让 `arguments` 能看到 `truncate` 会从形参槽
+里丢掉的那些多余参数。profile 里 `memmove` 11.6% + `Vec::resize` 4.1%。
+
+**但多数调用没有多余参数。** 那种情况下 `args[..passed]` 本身就是全部传入值——复制一份
+是纯粹的浪费。
+
+改成只在 `passed > arg_count` 时复制：
+
+```rust
+let passed_overflow = (passed > arg_count).then(|| { … });
+```
+
+`Frame` 从 `passed: Vec<Value>` 变成 `passed_count: usize` + `passed_overflow: Option<Vec<Value>>`，
+加一个 `Frame::passed()` 访问器：`None` 时返回 `&self.args[..self.passed_count]`。
+
+`memmove` 11.6% → **3.3%**（剩下的是池化缓冲的 `resize`），指令 5117 → 4985。
+
+### 18.3 找到的第二处：键被克隆了
+
+`get_field` 原来是 `let key = self.atom_key(a)` —— 上一轮已经把分配去掉了，但**仍然是
+一个所有权的 `PropertyKey`**，也就是一次 `Rc` 计数加，用完再减。
+
+`read_field_cached` 只读这个键。改成借用：
+
+```rust
+let code = self.frame().code.clone();
+let key = &code.atom_keys[a as usize];
+```
+
+`Gc` 的 clone 是一次引用计数，但比「键 clone + 析构」便宜，而且它让借用能活过
+`read_field_cached` 需要的 `&mut self`。
+
+0.67 s → **0.64 s**（−4.5%），指令 4985 → **4935**。
+
+### 18.4 停在这里的理由
+
+剩下的 0.11× 是：`read_field_cached` 18% + `memcmp` 8.2% + `push_frame` 5% +
+`pop_frame` 3.2% + `own_property_key` 3.2%。
+
+**这些全是每次方法调用必须付的**：一次属性查找（带完整链校验）、一次建帧、一次拆帧。
+参考实现也要付，它只是每样都更紧。上一轮已经量过 inline cache 命中率是 100%，所以那
+18% 不是浪费。
+
+`memcmp` 是两次键比较。上一轮引用过 `Wtf8::eq` 里的记录：加指针短路反而更贵（atom 对
+atom 时多两个分支，量到是 7%）。这里两边确实指向同一个 `atom_keys[i]`，但改 `eq` 会
+影响所有比较点，而收益上限是 8% 里的一部分——不值得在没量的情况下动一个交叉点。
+
+### 18.5 效果
+
+| 用例 | 改前 | 改后 | |
+|---|---|---|---|
+| `property:method-call` | 0.10 | **0.11** | |
+| `call:loop` | 0.13 | **0.15** | **ok**（新跨门槛） |
+| `array:push` | 0.16 | **0.19** | |
+| `dispatch:empty-loop` | 0.37 | 0.39 | |
+| **below floor 个数** | **6** | **5** | |
+
+### 18.6 测试
+
+新增 `arguments_sees_exactly_what_the_caller_passed`，5 个断言——**每一种形参数量与
+实参数量的关系**都覆盖到了：多传（`(1,2,3)` 对 `function a()`）、少传（`()` 对
+`function b(x)`）、不传、`undefined` 当实参、`...rest` 从传入值切片、`arguments[1]`
+越过形参数量。这正是「两个缓冲」曾经不同的地方。
