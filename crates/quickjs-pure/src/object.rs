@@ -1834,6 +1834,18 @@ impl JsObject {
         }
     }
 
+    /// How many elements are actually allocated, which is at most the length.
+    ///
+    /// Distinct from [`Self::array_length`] on purpose: `new Array(5)` has a length of 5
+    /// and nothing allocated, and the difference is what tells a store that fills a hole
+    /// (it has to grow the vector) from one that overwrites an existing element.
+    pub fn array_allocated(&self) -> usize {
+        match &self.data.borrow().kind {
+            ObjectKind::Array { elements, .. } => elements.len(),
+            _ => 0,
+        }
+    }
+
     /// Read one array element.
     pub fn array_get(&self, index: usize) -> Option<Value> {
         match &self.data.borrow().kind {

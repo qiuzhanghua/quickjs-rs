@@ -125,6 +125,62 @@ fn a_frozen_array_refuses_writes() {
     );
 }
 
+/// The boundaries of the `put_array_el` fast path.
+///
+/// The fast path is one store instead of `propkey` (integer → string → parsed back) plus
+/// a generic property write. Every test here is a store it must *refuse*, because the
+/// answer depends on something only the slow path may look at — and refusing after the
+/// operands are popped is how a stack got emptied silently.
+#[test]
+fn an_array_element_store_is_fast_but_not_too_fast() {
+    // A hole filled in the dense prefix: fast, and `length` must not move.
+    assert_eq!(
+        eval("var a=new Array(3); a[1]='m'; print(a.length, a[1])"),
+        "3 m
+"
+    );
+    // Filling from the front is the shape the fast path exists for.
+    assert_eq!(
+        eval("var a=new Array(4); for(var i=0;i<4;i++)a[i]=i; print(a)"),
+        "[ 0, 1, 2, 3 ]
+"
+    );
+    // Past the length grows the array, which the fast path leaves to the slow path.
+    assert_eq!(
+        eval("var a=[]; a[5]=1; print(a.length, a)"),
+        "6 [ 5: 1 ]
+"
+    );
+    // A non-integer key is a property, not an element.
+    assert_eq!(
+        eval("var a=[]; a['x']=1; print(a.length, a.x)"),
+        "0 1
+"
+    );
+
+    // `preventExtensions` and `seal` both make a growing store a strict-mode `TypeError`.
+    // The fast path must not swallow that: reporting `false` after popping the operands
+    // left the slow path with an empty stack and no exception at all.
+    assert_eq!(
+        eval(
+            "'use strict'; var b=[1,,3]; Object.preventExtensions(b); try{b[3]=9}catch(e){print(e.name)} print(b.length)"
+        ),
+        "TypeError\n3\n"
+    );
+    assert_eq!(
+        eval(
+            "'use strict'; var s=[1,,3]; Object.seal(s); try{s[5]=1}catch(e){print(e.name)} print(s.length)"
+        ),
+        "TypeError\n3\n"
+    );
+    // A typed array's elements are a window onto a buffer, not an element vector.
+    assert_eq!(
+        eval("var u=new Uint8Array(2); u[5]=1; print(u[5], u.length)"),
+        "undefined 2
+"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Array
 // ---------------------------------------------------------------------------

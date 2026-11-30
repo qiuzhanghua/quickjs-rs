@@ -7420,6 +7420,9 @@ impl<'a> Interp<'a> {
                         self.pop();
                         self.push(value);
                     }
+                    // `a[i] = v` on a dense array with an integer index: see
+                    // `fast_array_set` for why the whole store is one step.
+                    Opcode::PutArrayEl if self.fast_array_set() => {}
                     // -- constants ---------------------------------------------------
                     Opcode::PushMinus1
                     | Opcode::Push0
@@ -7541,6 +7544,75 @@ impl<'a> Interp<'a> {
             Some(value) if !matches!(value, Value::Hole) => Some(value),
             _ => None,
         }
+    }
+
+    /// `a[i] = v` on a dense array with an integer index, as one store.
+    ///
+    /// The slow path for `put_array_el` is `propkey` → `write_field_key`, and `propkey`
+    /// turns an integer key into a *string* (`number_to_string`, which is `grisu`'s
+    /// shortest-round-trip search) only for `array_index` to parse it back to a `usize`.
+    /// That round trip was 20% of `for (a[i] = i)` — the single biggest gap against the
+    /// reference at the time it was measured (14.7x).
+    ///
+    /// Every condition here is one the slow path would also have to satisfy before
+    /// storing into the element vector:
+    ///
+    /// * the key is an `Int` in `0..=u32::MAX-1`, which is exactly what `array_index`
+    ///   accepts as an index;
+    /// * the target is an array whose elements are writable (`Object.freeze` clears it);
+    /// * `array_store` itself decides the rest — an index beyond `ARRAY_ELEMENT_LIMIT`, or
+    ///   one inside a recorded descriptor, reports `false` and the caller stops.
+    ///
+    /// A prototype setter cannot intercept: an *own* element shadows it, and the slow path
+    /// writes the own element too once `array_set` says it did.
+    fn fast_array_set(&mut self) -> bool {
+        // Every test runs *before* anything is popped: a refusal has to leave the stack
+        // exactly as the slow path expects to find it. Popping first and reporting the
+        // failure afterwards silently emptied the stack — `new Uint8Array(2); a[5] = 1`
+        // then ran the slow path with nothing to write.
+        let Value::Int(index) = self.peek(1) else {
+            return false;
+        };
+        // `array_index` accepts `0..u32::MAX`, which for an `i32` is `0..=i32::MAX`.
+        if index < 0 {
+            return false;
+        }
+        // Only a real array: a typed array's elements live in its buffer, a string-like
+        // object has no element vector, and `array_set` on either does nothing.
+        let Value::Object(object) = self.peek(2) else {
+            return false;
+        };
+        if !object.is_array() || !object.elements_writable() {
+            return false;
+        }
+        // A non-extensible array reports `false` here, but the *slow* path has to decide
+        // whether that is a silent no-op or a `TypeError` (strict mode), and it can only do
+        // that with the key and the stack still intact.
+        if !object.is_extensible() {
+            return false;
+        }
+        // Inside the logical length, so the store cannot change `length`. Combined with
+        // extensibility above, the only growth left for `array_set` is filling a hole in
+        // the dense prefix — `new Array(n)` followed by `a[0], a[1], …`, which is the
+        // shape this fast path exists for. A store past the length would grow the array,
+        // and whether that is allowed is the slow path's question.
+        if index as usize >= object.array_length().unwrap_or(0) {
+            return false;
+        }
+        // The bound `array_set` refuses past. Checking it here keeps that arm from having
+        // to report a failure after the operands are gone.
+        if index as usize + 1 > crate::object::ARRAY_ELEMENT_LIMIT {
+            return false;
+        }
+        // A recorded descriptor makes the store the slow path's decision: `array_store`
+        // consults it, and that is not something this arm can answer without the key.
+        if object.element_attributes(index as u32).is_some() {
+            return false;
+        }
+        let value = self.pop();
+        self.pop();
+        self.pop();
+        object.array_store(self.heap, index as usize, value)
     }
 
     /// Leave the fast loop in front of the record at `pc`, having executed nothing of it.

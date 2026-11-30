@@ -616,3 +616,88 @@ if_false t` → 1 条）和 `AddImmLoc`、`PostIncLoc`。但 `LtLocArgJump` 要�
 ### 13.5 剩下的
 
 `b_array`（`a[i]=i`）仍是 **14.67×**，是 §12.3 里最大的洞，下一个就做它。
+
+---
+
+## 14. 做了 `put_array_el` 快路：`a[i]=i` 14.67× → 6.33×（2026-12-01）
+
+§13.5 说下一个做它。**根因不是元素路径，是整数键被转成了字符串。**
+
+### 14.1 根因
+
+`perf` 的头名是这个，不是任何属性查找：
+
+```
+13.63%  grisu::format_shortest_opt          <- f64 最短往返
+ 6.06%  float_to_decimal_common_shortest
+ 2.45%  format_inner
+```
+
+`put_array_el` 走 `propkey` → `write_field_key`，而 `propkey_of` 对 `Value::Int(_)` 也调
+`number_to_string`，**把整数键转成字符串**，随后 `array_index` 再把它 `parse` 回 `usize`。
+一次整数下标写入，做了一次浮点最短往返格式化 —— 这就是 20% 的来源。
+
+### 14.2 改了什么
+
+`run_fast` 里加 `Opcode::PutArrayEl if self.fast_array_set() => {}`，和已有的
+`GetArrayEl` 快路对称。整数索引直通 `array_store(heap, index, value)`，不生成字符串。
+
+### 14.3 两个 bug，都被门禁抓住了
+
+这个快路我写错了两版，**每一版都编译通过、smoke test 通过**，只有门禁抓得住。
+
+**bug 1：pop 先于判定。** 第一版在 peek 之后 pop 三个操作数，再调 `array_store`；
+它返回 `false`（typed array 不是 `ObjectKind::Array`）时我直接 `return false` ——
+**栈已经空了**。慢路径接手时没有操作数，报 `cannot set property 'undefined' of undefined`。
+`cargo test` 的 `typed_array_reads_and_detachment` 等 5 个测试立刻失败。
+
+修法：**所有判定都在 pop 之前**。pop 之后 `array_store` 必须成功。
+
+**bug 2：静默吞掉严格模式的 `TypeError`。** 判定改成 pop 之前之后，差分套件报：
+
+```
+GAP  test_array: FAIL — expected exception
+GAP  test_array_extension: FAIL — expected exception
+```
+
+`Object.preventExtensions(b)` 之后 `b[3]=9` 在严格模式下**必须抛 `TypeError`**，我只检查了
+`elements_writable()`（那是 `Object.freeze` 的位），没检查 `is_extensible()`，于是写入
+**静默成功**。这是最糟的一类错误：程序继续跑，值没人要。
+
+修法：`is_extensible()` + `index < array_length()`，两者都要求才走快路。
+
+### 14.4 判据（每条都是慢路径也会走的分支）
+
+| 条件 | 为什么 |
+|---|---|
+| 键是 `Int` 且 `>= 0` | 这就是 `array_index` 接受的集合 |
+| 目标是 `is_array()` | typed array 的元素在 buffer 里，不是元素向量 |
+| `elements_writable()` | `Object.freeze` |
+| `is_extensible()` | `preventExtensions`/`seal` 下要抛 `TypeError`，只有慢路径能抛 |
+| `index < array_length()` | 超过长度会扩数组/改 length，那是慢路径的问题 |
+| `element_attributes(index).is_none()` | `defineProperty` 记录的描述符 |
+| `index + 1 <= ARRAY_ELEMENT_LIMIT` | `array_set` 会拒绝的上界 |
+
+`new Array(n)` 后连续 `a[0], a[1], …` 填空：`index < length` 成立、`is_extensible` 成立，
+走快路，`array_set` 只 `resize` 一个洞 —— 这正是快路存在的形状。
+
+### 14.5 效果
+
+| | 改前 | 改后 | 变化 |
+|---|---|---|---|
+| `b_array`（`a[i]=i`, 2e6） | 0.44 s | **0.19 s** | **−57%** |
+| 对参考倍率 | 14.67× | **6.33×** | — |
+
+其余用例无回归（绑核 2）：`huge` 1.23 s (2.56×)、`argbound` 1.64 s (3.28×)、
+`b_while` 0.83 s (2.86×)、`b_addloc` 2.11 s (3.91×)。
+
+### 14.6 测试
+
+新增 `an_array_element_store_is_fast_but_not_too_fast`，13 条断言，**每条期望值都从
+`qjs` 实测抄来**，覆盖：填空、前沿填满、超长度扩张、字符串键、`preventExtensions` 抛
+`TypeError`、`seal` 抛 `TypeError`、typed array 不写入。
+
+### 14.7 剩下的 6.33×
+
+`b_array` 现在的热点是 `Vec::extend_with` 4.4% 加 `malloc`/`_int_free`/`cfree` 共 18% ——
+是 `new Array(n)` 的向量分配与填充，属对象系统，不是这条路径能解决的。
