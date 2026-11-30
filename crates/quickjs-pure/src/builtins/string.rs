@@ -41,8 +41,8 @@ pub fn install(interp: &mut Interp<'_>, string_proto: &Gc<JsObject>) {
         ("trimStart", 0, trim_start),
         ("trimEnd", 0, trim_end),
         ("repeat", 1, repeat),
-        ("padStart", 2, pad_start),
-        ("padEnd", 2, pad_end),
+        ("padStart", 1, pad_start),
+        ("padEnd", 1, pad_end),
         ("toString", 0, to_string),
         ("valueOf", 0, to_string),
         ("at", 1, at),
@@ -752,31 +752,53 @@ fn pad_end(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
 }
 
 fn pad(interp: &mut Interp<'_>, this: Value, args: &[Value], at_start: bool) -> JsResult<Value> {
-    let text = text_of(interp, &this)?;
-    let target = match args.first() {
-        None | Some(Value::Undefined) => 0usize,
-        Some(value) => value.to_number().max(0.0) as usize,
+    // §22.1.3.17 converts in a fixed order — `ToString(this)`, `ToLength(maxLength)`,
+    // `ToString(fillString)` — and each conversion is observable, so an object with a
+    // `valueOf` or `toString` has to be consulted rather than read as a primitive.
+    let text = wtf8_of(interp, &this)?;
+    let target = match arg(args, 0) {
+        Value::Undefined => 0,
+        value => {
+            // `ToLength`: `ToIntegerOrInfinity` clamped into `[0, 2^53-1]`. A NaN arriving
+            // from an unhelpful `valueOf` casts to 0, which is the same answer.
+            let number = interp.to_js_number(&value)?;
+            number.trunc().clamp(0.0, 9007199254740991.0) as usize
+        }
     };
     let filler = match args.get(1) {
-        None | Some(Value::Undefined) => " ".to_string(),
-        Some(value) => value.to_js_string(),
+        None | Some(Value::Undefined) => crate::value::Wtf8::new(" "),
+        // `ToString`, which refuses a Symbol — `to_js_string` would have produced
+        // `"Symbol()"` as the filler and padded with it.
+        Some(value) => interp.checked_to_wtf8(value)?,
     };
-    let current = text.encode_utf16().count();
+    let current = text.utf16_len();
     if target <= current || filler.is_empty() {
-        return Ok(interp.string(text));
+        return Ok(interp.string_wtf8(text));
     }
-    let mut padding = String::new();
-    while padding.encode_utf16().count() < target - current {
-        padding.push_str(&filler);
+    let needed = target - current;
+    if needed > crate::value::JS_STRING_LEN_MAX {
+        return Err(interp.range_error("invalid string length"));
     }
-    let mut padding: Vec<u16> = padding.encode_utf16().collect();
-    padding.truncate(target - current);
-    let padding = String::from_utf16_lossy(&padding);
-    Ok(interp.string(if at_start {
-        format!("{padding}{text}")
-    } else {
-        format!("{text}{padding}")
-    }))
+    // The padding is cut at a *code unit* boundary, so half of a surrogate pair is a legal
+    // result: `'abc'.padStart(6, '\uD83D\uDCA9')` ends in a lone high surrogate, which the
+    // reference produces and `String::from_utf16_lossy` would have turned into U+FFFD.
+    let filler_units = filler.to_units();
+    let mut padding = Vec::with_capacity(needed);
+    while padding.len() < needed {
+        let take = (needed - padding.len()).min(filler_units.len());
+        padding.extend_from_slice(&filler_units[..take]);
+    }
+    let mut joined = Vec::with_capacity(current + needed);
+    if at_start {
+        joined.extend_from_slice(&padding);
+    }
+    joined.extend_from_slice(&text.to_units());
+    if !at_start {
+        joined.extend_from_slice(&padding);
+    }
+    // `Wtf8::from_units` folds a surrogate pair that happens to meet at the seam, which is
+    // exactly what the concatenation means: the units are adjacent, so they *are* a pair.
+    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&joined)))
 }
 
 /// `String.prototype.toString` and `valueOf`: `thisStringValue`, a real brand check.

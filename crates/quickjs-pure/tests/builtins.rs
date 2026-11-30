@@ -2098,6 +2098,48 @@ fn string_well_formedness_answers_per_code_point() {
 }
 
 #[test]
+fn string_pad_truncates_the_filler_at_a_code_unit_boundary() {
+    // The filler is cut by *code units*, so half a surrogate pair is a legal result: the
+    // reference leaves a lone high surrogate where the padding stops mid-pair. Cutting
+    // through `String::from_utf16_lossy` turned that into U+FFFD instead.
+    assert_eq!(
+        value(r"'abc'.padStart(6, '\uD83D\uDCA9').charCodeAt(2)"),
+        "55357"
+    );
+    assert_eq!(
+        value(r"'abc'.padEnd(6, '\uD83D\uDCA9').charCodeAt(3)"),
+        "55357"
+    );
+    // A filler that fits arrives whole, so the pair is intact when nothing is cut.
+    assert_eq!(
+        value(r"'a'.padStart(3, '\uD83D\uDCA9').charCodeAt(1)"),
+        "56489"
+    );
+    // The receiver keeps its own units too: a lone surrogate in it is not replaced.
+    assert_eq!(value(r"'\uD800'.padStart(3, 'x').charCodeAt(2)"), "55296");
+}
+
+#[test]
+fn string_pad_follows_the_specified_conversion_order() {
+    // Only `maxLength` is required, so `length` is 1 and not 2.
+    assert_eq!(value(r"String.prototype.padStart.length"), "1");
+    assert_eq!(value(r"String.prototype.padEnd.length"), "1");
+    // `ToLength(maxLength)`: an object argument contributes through `valueOf`, and a NaN
+    // (which is what a bare object gives) clamps to zero rather than padding.
+    assert_eq!(
+        value(r"'abc'.padStart({valueOf(){return 6}}, '*').length"),
+        "6"
+    );
+    assert_eq!(value(r"'abc'.padStart({}, '*')"), "abc");
+    // `ToString(fillString)`, which refuses a Symbol — `to_js_string` would have padded
+    // with the text `"Symbol()"`.
+    assert_eq!(
+        value(r"(function(){try{'abc'.padStart(6, Symbol())}catch(e){return e.name}})()"),
+        "TypeError"
+    );
+}
+
+#[test]
 fn string_methods_dispatch_to_the_regexp_symbol_methods() {
     // `replace`, `split`, `search` and `match` reach the pattern through
     // `Symbol.replace` and friends, so a `RegExp` decides what they mean.

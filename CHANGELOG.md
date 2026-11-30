@@ -47,6 +47,16 @@ Unicode 官方的 `NormalizationTest.txt`，20034 行 × 20 条断言 = **400680
 看起来是干净的。脚本 `scripts/normalize-conformance.py`，首次使用自动下载并缓存，不进
 `check.sh`（理由与 `test262.sh` 相同：数据来自仓库外）。
 
+### 顺带修掉：`padStart`/`padEnd` 的四个缺陷
+
+跑 test262 时 `padStart/normal-operation` 报"回归"，深挖后发现是**上一轮修字面量后暴露的真 bug**：
+`pad` 用 `String::from_utf16_lossy` 截断填充串，把截断处的孤立高代理变成 U+FFFD。此前这条用例是
+**两个错误互相抵消**才通过的——期望值里的孤立代理也被词法器丢成了 U+FFFD。
+
+同一个函数里还有三个独立缺陷，一起改对：`length` 元数据是 2（应为 1）、`maxLength` 没走
+`ToNumber`（对象参数被当 NaN → 不填充）、`fillString` 没走 `ToString`（Symbol 该抛 TypeError）。
+`padStart`/`padEnd` 因此 22/26 → 26/26。
+
 ## v0.11.0 — 2026-12-01
 
 **性能：三个用例跨过或接近门槛，外加三个静默错误答案的修复。**
