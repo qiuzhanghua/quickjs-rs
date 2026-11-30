@@ -743,6 +743,17 @@ pub struct CompiledCode {
     /// immutable once compiled — so doing it at compile time is free and doing it on
     /// every dispatch is not. See [`crate::insn`].
     pub insns: Vec<crate::insn::Insn>,
+    /// The atom table as property keys, built once.
+    ///
+    /// `get_field x` needs `x` as a [`PropertyKey`], and building one per access meant
+    /// `Wtf8::from_rc_str`, which allocates a fresh `Rc<[u8]>` and copies the bytes —
+    /// despite its name, it does not share the atom's storage. That put a `malloc` on
+    /// every property read: 5.3% of `property:monomorphic`, plus 1.6% in the `memmove`
+    /// inside it.
+    ///
+    /// Built here instead, so a lookup clones an `Rc` — a pointer bump — rather than
+    /// allocating. Same trick, and the same reason, as `arg_cell` and `insns`.
+    pub atom_keys: Vec<PropertyKey>,
 }
 
 impl CompiledCode {
@@ -767,11 +778,13 @@ impl CompiledCode {
             }
         }
         let insns = crate::insn::predecode(&code.code);
+        let atom_keys = code.atoms.iter().map(atom_key_of).collect();
         CompiledCode {
             code,
             arg_cell,
             loc_cell,
             insns,
+            atom_keys,
         }
     }
 }
@@ -787,7 +800,23 @@ impl Trace for CompiledCode {
     /// functions is a few megabytes that used to be invisible.
     fn external_bytes(&self) -> usize {
         self.insns.len() * std::mem::size_of::<crate::insn::Insn>()
+            + self.atom_keys.len() * std::mem::size_of::<PropertyKey>()
     }
+}
+
+/// One atom of a compiled function's atom table, as the property key a lookup needs.
+///
+/// Kept beside [`CompiledCode::new`] rather than inline in it so the three `Atom`
+/// variants are matched in one place: `Str` shares its bytes through the `Rc` in
+/// [`Wtf8::from_rc_str`], and `Index` formats the number once instead of once per read.
+fn atom_key_of(atom: &js_compile::bytecode::Atom) -> PropertyKey {
+    use js_compile::bytecode::Atom;
+    PropertyKey::String(match atom {
+        Atom::Str(text) => crate::value::Wtf8::from_rc_str(text),
+        Atom::Index(value) => crate::value::Wtf8::new(value.to_string()),
+        // `JS_ATOM_NULL`: no name. The opcodes that take one never read it.
+        Atom::Null => crate::value::Wtf8::new(String::new()),
+    })
 }
 
 /// The reference cells a closure captured from enclosing scopes.

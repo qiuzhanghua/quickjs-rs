@@ -916,3 +916,116 @@ bench 口径（NFR-2 的 0.15× 门槛）：
 
 期望值先写后验（`3.5`、`number 3`）——这次猜对了，但那是运气不是方法；本系列已经有
 两次猜错的记录（§14.6、§15.7）。规矩是从 `qjs` 实测抄。
+
+---
+
+## 17. atom 表预先转成属性键：属性读不再每次 malloc（2026-12-01）
+
+`property:monomorphic` 0.09×，最慢。查下去不是 inline cache 的问题，**是每读一次属性就分配一次内存。**
+
+### 17.1 2408 指令/迭代，其中 2200 是浪费
+
+还是用差分法量单次迭代（空循环是 204）：
+
+| | 指令/迭代 |
+|---|---|
+| 空循环 | 204 |
+| `total += shape.x + shape.y` | **2408** |
+
+profile 里出现了不该有的东西：
+
+```
+20.49%  read_field_cached
+ 5.32%  malloc                      <- 属性读不该分配
+ 2.77%  rc_inner_layout_for_value_layout
+ 1.56%  __memmove_avx_unaligned_erms
+ 2.86%  atom_key
+```
+
+### 17.2 根因：`from_rc_str` 的名字和注释都在说谎
+
+`get_field x` 要先拿到 `x` 的 `PropertyKey`，走的是 `atom_key`：
+
+```rust
+Atom::Str(text) => PropertyKey::String(Wtf8::from_rc_str(text)),
+```
+
+而 `from_rc_str` 是：
+
+```rust
+pub fn from_rc_str(text: &str) -> Wtf8 {
+    Wtf8 { bytes: Bytes::Shared(std::rc::Rc::from(text.as_bytes())), valid: true }
+}
+```
+
+**`Rc::from(slice)` 分配一个新的 `Rc<[u8]>` 并把字节拷进去。** 它的文档注释写的是
+「Build from a `&str` without copying it … sharing the bytes is free」，`Wtf8.bytes` 的
+注释也写着「with a `Box` each clone deep-copied the bytes」—— 注释描述的意图是对的，
+但 `Rc::from` 从来就不共享任何已经存在的 `Rc`，它只能新建一个。
+
+所以每次 `shape.x` 都是：malloc + memcpy + 之后一次 free。一个纯读循环里。
+
+### 17.3 改法：和 `arg_cell`／`insns` 同一个套路
+
+`CompiledCode` 里已经有两个「编译期算好、运行期只读」的表。加第三个：
+
+```rust
+/// The atom table as property keys, built once.
+pub atom_keys: Vec<PropertyKey>,
+```
+
+`CompiledCode::new` 里一次性转换，`atom_key` 改成 `self.frame().code.atom_keys.get(index).cloned()`
+—— 一次 `Rc` 引用计数加一，零分配。也计入了 `external_bytes`，`--memory-limit` 看得见。
+
+**`malloc` 从 profile 里完全消失**，指令 2408 → **1923**/迭代，墙钟 0.81 s → 0.58 s。
+
+顺带修好了 `Wtf8::new(value.to_string())` 那条：`Atom::Index` 的数字键现在也只格式化
+一次，不是每次读。
+
+### 17.4 试过但放弃的两件
+
+**`get_field` 的 `run_fast` 快路。** 加了一个「只命中、不写缓存」的
+`cached_field_read`，命中就一次分派搞完。**0.58 s → 0.57 s**，1.7%，不值得为它加一个和
+`read_field_cached` 平行的实现（那正是 `run_fast` 的注释警告的「同一语义的第二份实现」）。
+已回退。
+
+**`Wtf8::eq` 加指针短路。** 它的注释里已经写着试过了：
+
+> Comparing pointers first would be one branch cheaper for two atoms — but it is two *more*
+> branches for the atom-against-atom comparison this actually sees … measured, it cost 7% of
+> `property:monomorphic`.
+
+信这条记录，不重复踩。
+
+### 17.5 剩下的 0.13× 是什么
+
+改动后 `read_field_cached` 26%、`cached_data_property` 8.7%、`memcmp` 5.1%。先确认
+inline cache 是不是在命中——插了计数器量：
+
+```
+hit=9999998 miss=5
+```
+
+**命中率 100%。** 那 26% 就是命中的必要成本：一次哈希、两次键比较（一次比请求键，
+一次确认那个槽位上的键没变——**两个比较不同，都必要**）、一次走链、一次取值。不是浪费。
+
+### 17.6 效果
+
+| 用例 | 改前 | 改后 | |
+|---|---|---|---|
+| `property:monomorphic` | 0.09 | **0.13** | |
+| `property:polymorphic` | 0.10 | **0.13** | |
+| `property:method-call` | 0.08 | **0.10** | |
+| `dispatch:empty-loop` | 0.37 | **0.40** | |
+| `array:push` | 0.16 | **0.20** | |
+
+三个 property 用例同步改善，因为它们的每一次读都走同一个 `atom_key`。
+
+### 17.7 测试
+
+新增 `an_atom_becomes_the_same_property_key_every_time`，6 个断言，覆盖共用这条路径且
+必须保持答案的情形：普通字段、整数 atom（`Atom::Index` 存的是数字，键要是十进制串）、
+含未配对代理的键、原型链查找，以及 cache 变陈旧的两种方式（改已 cache 的属性、加新属性）。
+
+与 `qjs` 逐行核对。`\uD800` 在 Rust 字符串里要写成 `\\uD800` 才能让 JS 看到字面量——
+第一次写成 `\uD800` 编译不过，是编译器抓的。

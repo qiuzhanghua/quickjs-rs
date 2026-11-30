@@ -9034,21 +9034,18 @@ impl<'a> Interp<'a> {
     /// A `PropertyKey` rather than a `String` because that is what every caller needs, and
     /// because `Wtf8` is reference-counted: building the key is a refcount bump, while
     /// `String::clone` was a heap allocation and a copy — per property access.
+    /// The atom at `index`, as a property key.
+    ///
+    /// Clones out of the prebuilt table, which is an `Rc` bump. Building the key here
+    /// instead — as this used to — ran `Wtf8::from_rc_str`, and that *allocates*: it
+    /// makes a fresh `Rc<[u8]>` and copies the bytes. A `malloc` per property read was
+    /// 5.3% of `property:monomorphic`.
     fn atom_key(&self, index: usize) -> PropertyKey {
         self.frame()
             .code
-            .code
-            .atoms
+            .atom_keys
             .get(index)
-            .map(|atom| match atom {
-                Atom::Str(text) => PropertyKey::String(crate::value::Wtf8::from_rc_str(text)),
-                Atom::Index(value) => {
-                    PropertyKey::String(crate::value::Wtf8::new(value.to_string()))
-                }
-                // `JS_ATOM_NULL`: no name. The opcodes that take one (the generic
-                // `throw_error`, `delete super.x`) never read it.
-                Atom::Null => PropertyKey::String(crate::value::Wtf8::new(String::new())),
-            })
+            .cloned()
             .unwrap_or_else(|| PropertyKey::String(crate::value::Wtf8::new(String::new())))
     }
 

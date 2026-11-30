@@ -220,6 +220,42 @@ fn a_fused_increment_keeps_every_case_the_slow_path_handles() {
     );
 }
 
+/// The atom table is turned into property keys once, when the code is compiled.
+///
+/// `get_field x` needs `x` as a `PropertyKey`. Building it per read ran
+/// `Wtf8::from_rc_str`, which allocates a fresh `Rc<[u8]>` and copies the bytes — a
+/// `malloc` on every property read, 5.3% of `property:monomorphic`. The keys now live
+/// beside the decoded instructions, so a read clones an `Rc` instead.
+///
+/// These are the cases that share that path and must keep their answers: plain fields,
+/// integer atoms (a canonical index is *not* a string in the atom table), a key with an
+/// unpaired surrogate, a prototype lookup, and the two ways a cached answer goes stale.
+#[test]
+fn an_atom_becomes_the_same_property_key_every_time() {
+    assert_eq!(eval("var o={x:1,y:2}; print(o.x, o.y)"), "1 2\n");
+    // `Atom::Index` holds the number, so its key has to be the decimal string.
+    assert_eq!(
+        eval("var n={}; n[0]='zero'; n[7]='seven'; print(n[0], n[7])"),
+        "zero seven\n"
+    );
+    // A key with an unpaired surrogate is one property, not two that collide.
+    assert_eq!(
+        eval("var s={}; s['\\uD800']=1; print(s['\\uD800'], Object.keys(s).length)"),
+        "1 1\n"
+    );
+    assert_eq!(
+        eval("function P(){} P.prototype.z=9; print(new P().z)"),
+        "9\n"
+    );
+    // Writing a property the cache already saw must not serve the old value.
+    assert_eq!(eval("var c={v:1}; print(c.v); c.v=5; print(c.v)"), "1\n5\n");
+    // Nor must adding one.
+    assert_eq!(
+        eval("var d={v:1}; print(d.v); d.w=2; print(d.v, d.w)"),
+        "1\n1 2\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Array
 // ---------------------------------------------------------------------------
