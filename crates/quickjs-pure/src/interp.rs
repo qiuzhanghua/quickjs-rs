@@ -328,6 +328,38 @@ struct Frame {
 }
 
 impl Frame {
+    /// Read a local slot, taking the frame as `self`.
+    ///
+    /// This lives on `Frame` rather than only on `Interp` so that an instruction that reads
+    /// **two** slots (`LtLocArgJump` reads the counter and the bound) pays for
+    /// `frames.last()` once instead of twice. That lookup is a length load, an `imul` by
+    /// `size_of::<Frame>()` and a panic branch; halving it in one fused arm measured 7.5%
+    /// on `dispatch:empty-loop`, which is the arm that makes up that whole loop.
+    #[inline]
+    fn read_loc(&self, slot: usize) -> Value {
+        let cell = self.code.loc_cell.get(slot).copied().unwrap_or(-1);
+        if cell == -1 {
+            return self.locals.get(slot).cloned().unwrap_or(Value::Undefined);
+        }
+        match self.cells.get(cell as usize) {
+            Some(cell) => cell.get(),
+            None => Value::Undefined,
+        }
+    }
+
+    /// [`Self::read_loc`] for an argument slot.
+    #[inline]
+    fn read_arg(&self, slot: usize) -> Value {
+        let cell = self.code.arg_cell.get(slot).copied().unwrap_or(-1);
+        if cell == -1 {
+            return self.args.get(slot).cloned().unwrap_or(Value::Undefined);
+        }
+        match self.cells.get(cell as usize) {
+            Some(cell) => cell.get(),
+            None => Value::Undefined,
+        }
+    }
+
     /// The values the caller actually passed, which is what `arguments` exposes.
     ///
     /// Borrowed from `args` in the common case; see [`Self::passed_overflow`].
@@ -3730,15 +3762,7 @@ impl<'a> Interp<'a> {
     }
 
     fn get_arg(&self, slot: usize) -> Value {
-        let frame = self.frame();
-        let cell = frame.code.arg_cell.get(slot).copied().unwrap_or(-1);
-        if cell == -1 {
-            return frame.args.get(slot).cloned().unwrap_or(Value::Undefined);
-        }
-        match frame.cells.get(cell as usize) {
-            Some(cell) => cell.get(),
-            None => Value::Undefined,
-        }
+        self.frame().read_arg(slot)
     }
 
     fn put_arg(&mut self, slot: usize, value: Value) {
@@ -3753,22 +3777,12 @@ impl<'a> Interp<'a> {
     }
 
     fn get_loc(&self, slot: usize) -> Value {
-        let frame = self.frame();
         // The cell mapping is `-1` for every slot that was not captured — which is all of
-        // them in a function that creates no closure. Testing that first means the common
-        // case is one array read and a clone: 20% of every loop iteration used to go
-        // through a helper call for it (`get_loc` 10.8% + `read_slot` 6.4% in a sample of
-        // `dispatch:arith`), and inlining took `dispatch:arith` from 629 to 445 ms.
-        let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
-        if cell == -1 {
-            return frame.locals.get(slot).cloned().unwrap_or(Value::Undefined);
-        }
-        // A captured slot reads through its cell and ignores the slot entirely — the rule
-        // the helper this replaced applied, kept identical.
-        match frame.cells.get(cell as usize) {
-            Some(cell) => cell.get(),
-            None => Value::Undefined,
-        }
+        // them in a function that creates no closure. `Frame::read_loc` tests that first,
+        // so the common case is one array read and a clone: 20% of every loop iteration
+        // used to go through a helper call for it (`get_loc` 10.8% + `read_slot` 6.4% in a
+        // sample of `dispatch:arith`).
+        self.frame().read_loc(slot)
     }
 
     fn put_loc(&mut self, slot: usize, value: Value) {
@@ -7492,7 +7506,14 @@ impl<'a> Interp<'a> {
                 Fused::LtLocArgJump => {
                     let loc = (insn.a >> 16) as usize;
                     let arg = (insn.a & 0xFFFF) as usize;
-                    let (left, right) = (self.get_loc(loc), self.get_arg(arg));
+                    // One borrow for both slots: this arm *is* the whole loop of a
+                    // `for (i = 0; i < n; i++)` with an argument bound, so a second
+                    // `frames.last()` here is paid on every iteration. Measured 7.5% on
+                    // `dispatch:empty-loop`.
+                    let (left, right) = {
+                        let frame = self.frame();
+                        (frame.read_loc(loc), frame.read_arg(arg))
+                    };
                     // Heavily measured: the bound is very often a `Float` even when the
                     // counter is an `Int` — anything that came from `+scriptArgs[2]`,
                     // `JSON.parse` or a division is one — so requiring both sides to be
