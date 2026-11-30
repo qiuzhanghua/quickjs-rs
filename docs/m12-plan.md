@@ -827,19 +827,20 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 ——占差距的 **6%**，且这 6% 里还有一半是 `frames.last()` 而不是 `Vec` 的检查。**`Vec::push`
 那一条容量比较早被分支预测吃掉了。**
 
-自耗（self time）采样说明了周期真正的落点：
+自耗（self time）采样说明了周期真正的落点（`sample` 5 秒、`fib(27)`×60、2729 个样本，
+采的是**免检探针那个构建**、`pop_frame` 原地回收之前；换成原地回收后 `pop_frame` 会再低一点）：
 
 | 符号 | 自耗 |
 |---|---|
-| `execute`（分派本身） | **45%** |
-| `push_frame` | **14%** |
-| `pop_frame` | **13.5%** |
-| `take_values` | 4% |
-| `numeric_pair` | 3.5% |
-| `dec_strong` + `malloc`/`free` | 7% |
+| `execute`（分派本身） | **39.5%** |
+| `push_frame` | **12.2%** |
+| `pop_frame` | **11.9%** |
+| `take_values` | 3.6% |
+| `numeric_pair` | 3.2% |
+| `dec_strong` + `malloc`/`free` | 7.9% |
 
 **结论：NFR-6 不动。** `interp.rs` 保持零个 `unsafe` 块。文档从 2026-12-02 起写的"这一项把它改
-成要用"现在没有证据支撑——免检买 0–2%，而瓶颈在帧的建立与拆除（27.5%）和分派本身（45%）上，
+成要用"现在没有证据支撑——免检买 0–2%，而瓶颈在帧的建立与拆除（24.1%）和分派本身（39.5%）上，
 两个都不是免检能碰的。
 
 #### 换到的：`pop_frame` 原地回收，−3.9%
@@ -867,9 +868,9 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 ② 离散度 0.12 对 0.47（需 ≥0.235）
 ③ 无回退
 
-要够到 ① 得再省 17 ms。按自耗表，只剩 `push_frame`（14%）和 `execute`（45%）两块；`push_frame`
+要够到 ① 得再省 17 ms。按自耗表，只剩 `push_frame`（12.2%）和 `execute`（39.5%）两块；`push_frame`
 里已经有 `this` 替换的消融（只值 1%）、`check_memory` 已知约 2%、`Frame` 尺寸已走完（1%）。把
-它们全加起来也不到 5%。**剩下的 45% 是 `match` 分派本身**，那是 Rust 无法表达"computed goto"
+它们全加起来也不到 5%。**剩下的 39.5% 是 `match` 分派本身**，那是 Rust 无法表达"computed goto"
 的地方——不是免检能解决的，也不是这一轮能解决的。
 
 ### 进 check.sh 的是什么
@@ -923,6 +924,6 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
       `Frame` **已做完，1%，见第九步**；**(b) 帧缓存已否决**（见第十步）；**(c) `Call` 接回
       快循环已做完，2.7%，见第十一步**；**(d) 操作数栈免检已评估并否决**（0–2%，`call:recursion`
       上是 0，见第十二步）。**到此为止没有剩余的安全或 `unsafe` 杠杆能补上 ① 差的 15%**——
-      剩下的是 `match` 分派本身（自耗 45%）
+      剩下的是 `match` 分派本身（自耗 39.5%）
 - [ ] 字符串 rope 的深度上限是**折中**：超过 2048 层整体 flatten（`O(n²/2048)`），参考是在
       60 层**再平衡**（`O(n log n)`）。§4 记了为什么先选前者

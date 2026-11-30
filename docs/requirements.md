@@ -164,17 +164,53 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 | 编号 | 要求 | 验收方式 |
 |---|---|---|
 | NFR-1 | **纯 Rust**：默认构建不调用 C 编译器、不链接 C 代码；`cargo build` 即可 | CI 在无 clang 容器内构建通过 |
-| NFR-2 | 性能（对着本机 C 版 `qjs`，13 个用例）：**① 每用例 ≥ 0.15×**；**② 离散度：最慢一档 ≥ 最快一档的一半**；**③ 不回退**（任何用例不得低于 `docs/m12-plan.md` §4 记录的值）；**④ 阶段目标 0.15× → 0.25× → 0.5×**；启动 < 2 ms | `scripts/bench.sh --assert`（②③ 逐用例判定；墙钟阈值不进 `check.sh`，见下）+ `scripts/verify-claims.py` 校验公开数字 |
+| NFR-2 | 性能（对着本机 C 版 `qjs`，13 个用例）：**① 每用例 ≥ 0.15×**；**② 离散度：最慢一档 ≥ 最快一档的一半**；**③ 不回退**（任何用例不得低于 `docs/m12-plan.md` §4 记录的值）；**④ 阶段目标 0.15× → 0.25× → 0.5×**；启动 < 2 ms。**当前状态（2026-11-30）：① ② 未达标，按"已知缺口"记录，不是待修项**——见下方"NFR-2 的已知缺口" | `scripts/bench.sh --assert`（②③ 逐用例判定；墙钟阈值不进 `check.sh`，见下）+ `scripts/verify-claims.py` 校验公开数字 |
 | NFR-3 | 内存：空 Runtime < 1 MB；`--memory-limit` 精确生效（超限抛 `InternalError: out of memory`） | 内存测试 + `-d` 统计对比 |
 | NFR-4 | 确定性释放：`Rc` 语义，作用域结束即释放；循环引用由周期性 collector 回收（对齐上游 RD/GC 行为） | 析构计数器测试（finalizer 触发时机） |
 | NFR-5 | 无 panic 逃逸：宿主回调 panic 转为 `InternalError`；`catch_unwind` 边界；`--stack-size` 防爆栈 | fuzz + 深递归测试 |
-| NFR-6 | 安全：`unsafe` 只允许在 `gc`/`atomics`/`typed_array`/`c-api`/`value`/`interp` 六个引擎模块，另加**两处宿主例外** `quickjs-host/src/env.rs` 与 `crates/quickjs-host/src/signal.rs`（见下），逐处 `// SAFETY:`。**`interp.rs` 于 2026-12-01 加入**（见 `nfr-6-discussion.md` §7）：它目前清单里仍为零个 `unsafe` 块，纳入是为操作数栈的免检写入留出入口；任何一次使用都必须带 `// SAFETY:` 说明不变量。**2026-12-02 起这条从"留口子"变成"要用"**：帧的重写（§24/§25）需要它，目标不下调 | `#![warn(unsafe_op_in_unsafe_fn)]` + `scripts/check-unsafe.sh` 逐文件断言 `unsafe` 只出现在白名单里（进 `scripts/check.sh`） |
+| NFR-6 | 安全：`unsafe` 只允许在 `gc`/`atomics`/`typed_array`/`c-api`/`value`/`interp` 六个引擎模块，另加**两处宿主例外** `quickjs-host/src/env.rs` 与 `crates/quickjs-host/src/signal.rs`（见下），逐处 `// SAFETY:`。**`interp.rs` 于 2026-12-01 加入**（见 `nfr-6-discussion.md` §7）：它目前清单里仍为零个 `unsafe` 块，纳入是为操作数栈的免检写入留出入口；任何一次使用都必须带 `// SAFETY:` 说明不变量。**2026-11-30 起回到"留着不用"**：2026-12-02 曾因帧的重写（§24/§25）把这条改成"要用"，但那次重写做完只拿到 1%，而操作数栈免检的评估是 0–2%（在唯一失败的 `call:recursion` 上是 0）——依据没了，见 `nfr-6-discussion.md` §26。**目标仍不下调**：0.5× 是需求，只是已知当前架构够不到（见 NFR-2 的已知缺口） | `#![warn(unsafe_op_in_unsafe_fn)]` + `scripts/check-unsafe.sh` 逐文件断言 `unsafe` 只出现在白名单里（进 `scripts/check.sh`） |
 | NFR-7 | 依赖最小化：**引擎 crate 零第三方依赖**（`quickjs-pure`/`parse`/`compile`/`regexp`/`gc` 及其传递闭包，`libc` 也避免）；**宿主层**（`quickjs-host`/`quickjs-cli`）允许 `tokio`（Unix 的 fd 就绪）+ `libc`（`fcntl` 设 non-blocking）+ `windows-sys`（Windows 的 `WaitForMultipleObjects`），仅用于事件循环与 fd 就绪；dev-deps 不限 | `cargo tree -p quickjs-pure` 审计为空（`scripts/check.sh` 断言）+ `scripts/check.sh` 校验宿主层的依赖白名单 |
 | NFR-8 | 平台：macOS(arm64/x64)、Linux(x64/arm64)、Windows(msvc)；WASM 列为可选 | CI 矩阵 |
 | NFR-9 | 可调试：`--dump`、字节码反汇编、`trace` 分配跟踪、错误栈含行列与函数名 | 手工验收 |
 | NFR-10 | 可测试：差分 oracle 框架（跑 C 版 `qjs` vs Rust `qjs`）+ test262 harness + fuzz 目标 | `cargo test` 一键运行；test262 见 `docs/test262-status.md`（`scripts/test262.sh`，因需外部 checkout 与一分钟墙钟，不进 `check.sh`） |
 | NFR-11 | 可嵌入：`no_std` 不支持（明确），但 `std` 访问集中在 `sys` 层，便于后续移植 | 架构评审 |
 | NFR-12 | MSRV：edition 2024（rustc ≥ 1.85） | CI |
+
+**NFR-2 的已知缺口（2026-11-30 记录）**
+
+判据**不做下调**。0.15× / 0.5× 是需求，下面记的是"离它有多远、以及为什么剩下的路走不通"，
+用来防止下一个人（或下一个 agent）把它当成"再攒几个小改动就能到"的待办。
+
+| 判定 | 现在 | 差多少 |
+|---|---|---|
+| ① 每用例 ≥ 0.15× | 12 个达标（`property:method-call` 压线 0.15），`call:recursion` **0.12×** | 需 ≤93 ms，现在 110 ms，还差 −15% |
+| ② 离散度：最慢 ≥ 最快之半 | 最慢 0.12、最快 0.47 → 门槛 0.235，**0.12 < 0.235，未达** | 与 ① 同一个原因：卡在 `call:recursion` |
+| ③ 不回退 | 达标 | — |
+| ④ 阶段目标 | 0.15× 这一档未过 | — |
+
+**为什么"再攒几个小改动"不成立**，依据是自耗采样（`call:recursion`，CPU 采样 5 秒）：
+
+| 符号 | 自耗 | 能否再压 |
+|---|---|---|
+| `execute`（`match` 分派本身） | **39.5%** | **不能**——Rust 表达不了 computed goto |
+| `push_frame` | **12.2%** | 已试过 `this` 替换（1%）、`check_memory`（2%）、`Frame` 尺寸（1%） |
+| `pop_frame` | **11.9%** | 已压到 110（原地回收，−3.9%），剩余是 `recycle` 的 `clear` |
+| 其余（`take_values`/`numeric_pair`/`malloc`/`free`/`dec_strong`） | ~27% | 单次调用的固定成本，`fib` 每步都要付 |
+
+把它们**全加起来也不到 5%**，而需要 15%。**所以 ① 在当前架构（每个 JS 调用推一个 `Frame`、
+`match` 分派）下不可达**，要动的是架构，不是再叠一轮优化。
+
+同一轮还证伪了两条曾经被写进计划的路线，都留下记录以防重走：
+- **帧缓存**（把 `locals`/`stack` 提成 `Interp` 的字段）：只让已经通过的快用例变快，对
+  `call:recursion` 持平或变慢，而离散度（②）看的是最慢/最快之比——抬高最快那一档只会让它
+  更红。见 `m12-plan.md` 第十步。
+- **操作数栈免检（`unsafe`）**：0–2%，在 `call:recursion` 上是 0。见 `nfr-6-discussion.md` §26。
+
+**"已知缺口"意味着什么**：CI 的红是**预期的**，`scripts/bench.sh --assert` 在 ① ② 上失败
+是对的，不该被关掉或放宽；`README.md` 公开的区间（0.12×–0.47×）必须与实测一致，由
+`verify-claims.py` 把关。**缺口靠一次架构级改动关闭，不靠调低判据。**
+
+---
 
 **NFR-6 的宿主例外（两处）**
 

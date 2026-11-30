@@ -330,6 +330,7 @@ if [ "$ASSERT" -eq 1 ]; then
     if [ "$slow" -gt 0 ] || [ "$spread_ok" -eq 0 ]; then
         echo ""
         echo "NFR-2 1/2 not met yet — that is the project's current distance from the target,"
-        echo "not a regression in this change. See docs/m12-plan.md for the causes."
+        echo "not a regression in this change. It is recorded as a known gap, not a pending"
+        echo "fix: docs/requirements.md §4 'NFR-2 的已知缺口' (causes in docs/m12-plan.md)."
     fi
 fi

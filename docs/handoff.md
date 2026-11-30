@@ -38,8 +38,17 @@ NFR-2 1/2 not met yet — that is the project's current distance from the target
 not a regression in this change.
 ```
 
-**这句是预期的，不是接手失败**：NFR-2 ①（每用例 ≥0.15×）现在确实没达标
-（0.11×–0.47×，只有 `call:recursion` 一个在 0.15 线下）。
+**这句是预期的，不是接手失败**：NFR-2 ①（每用例 ≥0.15×）和 ②（离散度）现在确实没达标
+（0.12×–0.47×，只有 `call:recursion` 一个在 0.15 线下）。
+
+**而且它已经被记成"已知缺口"，不是待办。** 权威记录在 `docs/requirements.md` §4
+"NFR-2 的已知缺口"：判据**不下调**，但依据自耗采样写明"剩下的路走不通"——`execute` 的
+`match` 分派占 39.5%，那是 Rust 表达不了 computed goto 的地方，而 `push_frame` 里能挖的
+（`this` 替换 1%、`check_memory` 2%、`Frame` 尺寸 1%）全加起来不到 5%，需要的是 15%。
+
+**所以不要**为了把它变绿而：调低 0.15×、放宽容差、或再叠一轮 1% 的改动假装在逼近。三件事
+这一档都试过了（帧缓存被否决、操作数栈免检 0%、`Frame` 缩小 1%），记录在
+`docs/m12-plan.md` 第九至十二步和 `docs/nfr-6-discussion.md` §26。要动就动架构，不动判据。
 
 **而且基线是分机器的。** `docs/m12-plan.md` 里现在有两张表：指纹 A（Linux/Intel，历史）和
 **指纹 B（macOS/M1 Max，现行）**。`<!-- nfr2-baseline -->` 标记只罩住 B，`--assert` 与

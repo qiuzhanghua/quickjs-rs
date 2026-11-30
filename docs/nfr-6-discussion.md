@@ -2013,8 +2013,8 @@ BENCH_SCALE=1 BENCH_REPEAT=3 ./scripts/bench.sh call:recursion   # 先记下基�
 占差距的 6%，其中一半还是 `frames.last()` 而不是 `Vec` 的检查。`Vec::push` 的容量比较被分支
 预测吃掉了。
 
-自耗采样给出周期的真实落点：`execute`（分派）45%、`push_frame` 14%、`pop_frame` 13.5%、
-`take_values` 4%、`numeric_pair` 3.5%、`dec_strong`+`malloc`/`free` 7%。**没有一项是免检能碰的。**
+自耗采样给出周期的真实落点（2729 个样本，采的是本节免检探针那个构建）：`execute`（分派）39.5%、`push_frame` 12.2%、`pop_frame` 11.9%、
+`take_values` 3.6%、`numeric_pair` 3.2%、`dec_strong`+`malloc`/`free` 7.9%。**没有一项是免检能碰的。**
 
 **所以 NFR-6 回到"留着不用"。** 2026-12-02 那条"从留口子变成要用"的措辞在需求文档里被保留，
 但依据已经没了：`interp.rs` 至今零个 `unsafe` 块，而两次认真的尝试（§25 的帧重写、本节的
