@@ -57,6 +57,26 @@ Unicode 官方的 `NormalizationTest.txt`，20034 行 × 20 条断言 = **400680
 `ToNumber`（对象参数被当 NaN → 不填充）、`fillString` 没走 `ToString`（Symbol 该抛 TypeError）。
 `padStart`/`padEnd` 因此 22/26 → 26/26。
 
+### 顺带修掉：数组元素描述符被稠密存储快路径绕过
+
+尾数上跑全量 test262 时出现 5 条回归，根因不在字符串侧：
+
+```js
+var a = [];
+Object.defineProperty(a, "0", { get(){ return 7; }, set(v){} });
+a[0] = 13;          // 直接写进了元素向量，访问器被一个数据属性盖掉
+```
+
+`array_store` 先看 `elements_writable()`，为真就直接写元素向量——只有当整个对象被 `Object.freeze`
+时它才会去查属性表。所以**任何**逐元素描述符都被无视：访问器、`writable: false` 都一样。
+字符串键 `a["0"] = 13` 走的是另一条路，一直是对的，这也是它没被发现的原因。
+
+修法是给数组加一个 `element_descriptors` 标记：元素一旦以非默认属性落进属性表就置位，此后
+`array_store` 与 `fast_array_set` 都退到慢路径（慢路径本来就会调 setter、按严格模式抛错）。标记
+永不回退——`delete` 只留洞、不留属性，让标记回 false 就得重新证明属性表是干净的。热路径只多读一个
+bool，`array:indexed` 仍是 0.26×。顺带修了 `array_store` 用 `element_is_locked`（要求"既不可写
+**又**不可配置"）判断存储，而存储只需要"不可写"。
+
 ## v0.11.0 — 2026-12-01
 
 **性能：三个用例跨过或接近门槛，外加三个静默错误答案的修复。**

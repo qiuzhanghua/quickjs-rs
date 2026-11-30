@@ -2140,6 +2140,50 @@ fn string_pad_follows_the_specified_conversion_order() {
 }
 
 #[test]
+fn an_element_accessor_is_not_shadowed_by_a_store() {
+    // An accessor for an array index lives in the property table while the element slot is
+    // a hole. The dense store path wrote the vector directly and so replaced the accessor
+    // with a plain data property: the setter never ran and the getter was gone.
+    let setup = r"var a=[];Object.defineProperty(a,'0',{get(){return 7},set(v){this.hit=v}});";
+    // A literal index, a computed one and `Reflect.set` each reach the store differently.
+    assert_eq!(
+        value(&format!(r"{setup}a[0]=13;a[0]+':'+a.hit")),
+        "7:13",
+        "literal index"
+    );
+    assert_eq!(
+        value(&format!(r"{setup}var i=0;a[i]=13;a[0]+':'+a.hit")),
+        "7:13",
+        "computed index"
+    );
+    assert_eq!(
+        value(&format!(r"{setup}Reflect.set(a,'0',13);a[0]+':'+a.hit")),
+        "7:13",
+        "Reflect.set"
+    );
+}
+
+#[test]
+fn a_read_only_element_survives_a_store() {
+    // `writable: false` is enough to refuse a store; `element_is_locked` asking for
+    // "non-writable *and* non-configurable" let a writable=false element be overwritten.
+    assert_eq!(
+        value(r"var a=[1];Object.defineProperty(a,'0',{writable:false});a[0]=5;a[0]"),
+        "1"
+    );
+    assert_eq!(
+        value(
+            r"(function(){'use strict';var a=[1];Object.defineProperty(a,'0',{writable:false});try{a[0]=5}catch(e){return e.name}})()"
+        ),
+        "TypeError"
+    );
+    // An array with no element descriptors still stores normally: the new flag is a
+    // "this array needs the slow path" marker, not a global switch.
+    assert_eq!(value(r"var a=[1,2,3];a[0]=9;a[0]"), "9");
+    assert_eq!(value(r"var a=[];a[0]=1;a[1]=2;a.length"), "2");
+}
+
+#[test]
 fn string_methods_dispatch_to_the_regexp_symbol_methods() {
     // `replace`, `split`, `search` and `match` reach the pattern through
     // `Symbol.replace` and friends, so a `RegExp` decides what they mean.

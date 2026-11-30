@@ -1481,6 +1481,14 @@ pub struct ObjectData {
     /// non-writable element is recorded in the property table instead, which is what
     /// `Object.defineProperty(a, "3", {configurable: false})` does.
     pub elements_writable: bool,
+    /// Whether any element of this array has a descriptor of its own — an accessor, or a
+    /// `writable`/`enumerable`/`configurable` that is not the default.
+    ///
+    /// An array with none has nothing in its property table that a direct slot write could
+    /// shadow, which is what makes the dense store path safe. Set once and never cleared:
+    /// `delete` leaves a hole but not the attributes, and a flag that went back to `false`
+    /// would have to prove the table is clean again.
+    pub element_descriptors: bool,
     /// Whether an array's `length` may be changed.
     ///
     /// `Object.defineProperty(a, "length", {writable: false})` makes it read-only without
@@ -1564,6 +1572,7 @@ impl JsObject {
                 kind,
                 extensible: true,
                 elements_writable: true,
+                element_descriptors: false,
                 length_writable: true,
                 home_object: None,
                 private_brand: None,
@@ -1947,14 +1956,20 @@ impl JsObject {
     /// than [`Self::array_set`]: the spec has them go through `[[Set]]`, so a frozen
     /// element makes them throw instead of being quietly overwritten.
     pub fn array_store(&self, heap: &js_gc::Heap, index: usize, value: Value) -> bool {
-        if self.elements_writable() {
-            return self.array_set(heap, index, value);
+        // The ordinary array — nothing in it has ever been given an attribute of its own —
+        // has no table entry that a slot write could shadow, so the vector is the answer.
+        if !self.has_element_descriptors() {
+            return self.elements_writable() && self.array_set(heap, index, value);
         }
-        if self.element_attributes(index as u32).is_some() {
-            // A recorded descriptor decides on its own.
-            return !self.element_is_locked(index as u32) && self.array_set(heap, index, value);
+        // Otherwise this index may be an accessor (which is not a slot at all) or
+        // read-only. `false` sends the caller down the slow path, which is the only one
+        // that can call a setter or raise the strict-mode `TypeError`.
+        if let Some(property) = self.element_attributes(index as u32)
+            && (property.is_accessor() || !property.writable)
+        {
+            return false;
         }
-        false
+        self.elements_writable() && self.array_set(heap, index, value)
     }
 
     /// Store `value` as a plain element without creating holes, used by `push`.
@@ -2256,6 +2271,19 @@ impl JsObject {
     /// Whether array elements may be replaced.
     pub fn elements_writable(&self) -> bool {
         self.data.borrow().elements_writable
+    }
+
+    /// Whether any element of this array has a descriptor of its own.
+    ///
+    /// Until something has, [`JsObject::array_store`] may write the element vector
+    /// directly; after, every store has to consult the property table for that index.
+    pub fn has_element_descriptors(&self) -> bool {
+        self.data.borrow().element_descriptors
+    }
+
+    /// Record that an element now has a descriptor of its own.
+    pub fn note_element_descriptor(&self) {
+        self.data.borrow_mut().element_descriptors = true;
     }
 
     /// Whether an array's `length` may be changed.

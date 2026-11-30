@@ -2512,6 +2512,8 @@ impl<'a> Interp<'a> {
                 if object.array_set(self.heap, index as usize, value) {
                     return Ok(true);
                 }
+                // Past the dense limit the element lives in the table like any property.
+                object.note_element_descriptor();
                 object.define_key(key, property);
                 // A sparse store past the dense limit still extends `length`, which is what
                 // `a[a.length] = v` relies on — but only extends: shortening would delete
@@ -2521,6 +2523,12 @@ impl<'a> Interp<'a> {
                 }
                 return Ok(true);
             }
+            // A non-plain element — an accessor, or an attribute that is not the default —
+            // lives in the table while the slot becomes a hole. Recording it keeps every
+            // later `a[i] = v` off the dense path, where the write would have shadowed the
+            // descriptor: `Object.defineProperty(a, "0", {get(){…}}); a[0] = 1` used to
+            // replace the accessor with a plain data property.
+            object.note_element_descriptor();
             object.define_key(key, property);
             // The slot stays, so `length` does not shrink; a hole is not an element, so
             // the table entry is now what a read finds.
@@ -7960,7 +7968,7 @@ impl<'a> Interp<'a> {
         let Value::Object(object) = self.peek(2) else {
             return false;
         };
-        if !object.is_array() || !object.elements_writable() {
+        if !object.is_array() || !object.elements_writable() || object.has_element_descriptors() {
             return false;
         }
         // A non-extensible array reports `false` here, but the *slow* path has to decide
