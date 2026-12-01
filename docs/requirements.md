@@ -24,7 +24,7 @@
 | CLI / REPL | `qjs.c` + `repl.js` | 587 + 39KB JS | 交互式解释器 |
 | AOT | `qjsc.c` | 920 | 源码 → 独立可执行文件 |
 | 字节码/原子定义 | `quickjs-opcode.h` / `quickjs-atom.h` | 252 opcode / 251 atom | |
-| 公共 C API | `quickjs.h` | 1,289 / **233 个导出符号** | |
+| 公共 C API | `quickjs.h` | 1,289 / **211 个导出符号**（233 是头文件的声明行数，见 [`m15-plan.md`](m15-plan.md) §1） | |
 | 内建函数 | `quickjs.c` | 176 个 `JS_CFUNC_DEF` + 44 个 getter/setter | |
 
 语言能力（`doc/quickjs.texi` + `Changelog`）：
@@ -46,7 +46,7 @@
 | 方案 | 含义 | 一致性要求 | 代价 |
 |---|---|---|---|
 | A. 替换**引擎**（推荐） | 提供惯用 Rust API（`Runtime`/`Context`/`Value`/`Object`），同时提供可选的 `extern "C"` 兼容层 | 语义一致 + 可选符号兼容 | 中 |
-| B. 1:1 复刻 **C API** | `quickjs.h` 233 个符号逐个 `extern "C"` 导出，产出 `libquickjs.dylib/.so/.a` | ABI 级 | 高（值表示/GC 语义被 C 布局绑死） |
+| B. 1:1 复刻 **C API** | `quickjs.h` 的 211 个导出符号逐个 `extern "C"` 导出（验收只要 30 个），产出 `libquickjs.so/.a` | ABI 级 | 高（值表示/GC 语义被 C 布局绑死） |
 | C. 兼容 **rquickjs** API | 让现有 `rquickjs` 用户零改动迁移 | Rust 层 API 级 | 中（受制于他人设计，且需跟随其版本） |
 
 **已确认（v0.1 评审）：采用方案 A**，B 设计成可插拔的独立 crate（`quickjs-capi`，feature `c-api`），
@@ -156,10 +156,16 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 - 验收：公共 API 0 `unsafe`；`#![deny(unsafe_op_in_unsafe_fn)]`；文档示例全部 doctest 通过。
 
 ### FR-13 C ABI 兼容层（`quickjs-capi`，feature `c-api`，M15）
-- 导出 `quickjs.h` 的 233 个符号（`extern "C"`），`JSValue` 按上游当前平台布局（64 位 NaN boxing 或 tag+union）实现。
+- 导出 `quickjs.h` 的 **211 个**符号（`extern "C"`；233 是头文件里的声明行数，实际动态符号表 211，
+  含 2 个 `__JS_*`）。`JSValue` 按上游当前平台布局实现——x86-64 上是 **8 字节 NaN boxing**
+  （tag 在 bit 47 以上），而头文件里的 `JS_DupValue`/`JS_FreeValue` 是 `static inline`，
+  会直接读写载荷指针 `-4` 处的 `ref_count`，所以这层必须**位兼容**而不是边界转换，
+  见 [`m15-plan.md`](m15-plan.md) §2。
 - 目的：让现有 C/其他语言绑定（如 `quickjs-ng` 用户、Go/Python 绑定）可直接链接替换。
 - 代价：值表示被 ABI 绑死 → 放在独立 crate，内部用 `Value ↔ JSValue` 转换，仅牺牲少量性能。
-- 验收：用上游 `examples/*.c`、`tests/bjson.c` 编译链接通过并运行一致。
+- 验收：用上游 `examples/*.c`、`tests/bjson.c` 编译链接通过并运行一致。实测这三个文件只用到
+  **30 个外部符号**（27 个导出 + `__JS_FreeValue` + `js_mallocz`/`js_free`）；判据是
+  `scripts/m15-capi.sh` 对三份 JS 驱动的 stdout/stderr/退出码逐字节对拍。
 
 ---
 
@@ -314,7 +320,7 @@ crates/
 | **M10** ✅ | **语言收尾：私有类元素 `#x` + test262 尺子 + 早期错误收口** | M10a/M10b 已完成：`language` 可运行通过率 63.8% → **91.0%**（+6468/-1）。M10c 早期错误按 [`m10-plan.md`](m10-plan.md) §5 **不设完成日期**，按"类"分批长期推进 |
 | **M11** ✅ | 字节码 AOT（qjsc 等价） | 脚本与模块都出可执行文件，与 `qjs script.js`/`qjs -m` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）；`-m` 打包整张 import 图，`-D` 追加按名字要用的模块，数据模块也打包。**BJSON 移到 M15**：实测参考的 bjson 是 `tests/bjson.c` 用 C API 编出的模块，`std` 里没有它 |
 | M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size` 真正生效） | 🟡 **资源限制已完成**（M12a）：`--stack-size` 按帧状态计量、`--memory-limit` 把容器载荷算进去，两者超限都是可 catch 的 `InternalError`。性能（M12b）五轮后 **0.08×–0.52×**：预解码成定长记录、七条超指令、数字快路、寄存器化 `pc`、帧缓冲回收、全局读缓存、cell 检查内联、字符串就地追加（`+=` 摊还零分配）、属性内联缓存。`string:concat` 是第一个越过 0.5× 的用例。**整体 0.5× 未达标**，剩下的是属性表线性扫描与每元素的借用——已量过**不是** NFR-6 的限制，见 [`nfr-6-discussion.md`](nfr-6-discussion.md) |
-| M15 | C ABI 兼容层（`quickjs-capi`，233 个符号） | 上游 `examples/*.c`、`tests/bjson.c` 链接后运行一致。**编号跳过 M13/M14**：那两位是已取消的 Temporal/Intl，不复用 |
+| M15 | C ABI 兼容层（`quickjs-capi`，211 个符号，验收只需 30 个） | 上游 `examples/*.c`、`tests/bjson.c` 链接后运行一致（`./scripts/m15-capi.sh`）。计划见 [`m15-plan.md`](m15-plan.md)。**编号跳过 M13/M14**：那两位是已取消的 Temporal/Intl，不复用 |
 | ~~M13~~ | ~~Temporal（tzdata + ISO 日历，9 个类型）~~ | ❌ 不做：4624 条用例，与"能嵌入使用"无关 |
 | ~~M14~~ | ~~Intl / ECMA-402（CLDR 子集）~~ | ❌ 不做：需要 CLDR 数据，与零依赖前提冲突 |
 
