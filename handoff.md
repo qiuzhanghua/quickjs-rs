@@ -8,14 +8,15 @@
 
 | 项 | 值 |
 |---|---|
-| 分支 | `main`，领先 `gh/main` **13 个提交**（换机器前先 `git push`） |
-| 本轮新增提交 | `4afa166` / `19563d5` / `70b6361`（上一轮）；**`String.prototype.replaceAll`**（本轮，见下节） |
+| 分支 | `main`，领先 `gh/main` **1 个提交**（`4ca89ea`；换机器前先 `git push`） |
+| 本轮新增提交 | **`4ca89ea`**（`replaceAll`）；上一轮是 `4afa166` / `19563d5` / `70b6361` |
 | 备份分支 | `backup-before-split`（拆分前的 `cda0c7a`，**仅本地**、不会 push；看过没问题就 `git branch -D`） |
 | Rust 测试 | **733 通过** |
 | test262 全量 | **15173 PASS / 2650 FAIL / 6073 SKIP**（23896 条，可运行 17823，85.1%） |
 | 门禁 | `./scripts/check.sh` 全绿，23 个发布数字自校验通过 |
 | 性能 | `dispatch:arith` 0.34× / `property:monomorphic` 0.28× / `array:indexed` 0.26×（NFR-2 2 已知未达标，非本轮引入） |
 | 机器 | 本轮在 **Linux** 上测；上一轮的数字来自 macOS（差别见「测试环境」一节） |
+| 备份分支清理 | `git worktree remove /tmp/base`（本轮为对比基线建的，别忘） |
 
 ---
 
