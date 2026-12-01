@@ -37,29 +37,20 @@
 use core::ffi::c_void;
 
 pub mod alloc;
+pub mod cdefs;
 pub mod convert;
 pub mod jsvalue;
+pub mod objects;
+pub mod runtime;
 
 pub use jsvalue::JsValue;
 
-/// `JSRuntime`.
-///
-/// Empty until S7 wires the engine in: the exports that take one today (`js_malloc_rt` and
-/// friends) do not look at it, exactly as the reference's allocator does not when no memory
-/// limit is set. The type exists now so that those signatures are the final ones — a
-/// signature that changes later is a second ABI break, and there is no reason to have two.
-#[repr(C)]
-pub struct JsRuntime {
-    _reserved: [u8; 0],
-}
+pub use runtime::{JsContext, JsRuntime};
 
-/// `JSContext`.
-///
-/// Same reasoning as [`JsRuntime`]: it is a pointer C passes around and we do not yet read.
-#[repr(C)]
-pub struct JsContext {
-    _reserved: [u8; 0],
-}
+// `release` and `argument` are the two halves of the ownership rule the whole API follows
+// (a returned value is a new reference; an argument is borrowed), so they are reachable
+// from a Rust-side caller as well as from this crate's own exports.
+pub use runtime::{argument, release};
 
 // ---------------------------------------------------------------------------
 // js_malloc and friends

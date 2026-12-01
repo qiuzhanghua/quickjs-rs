@@ -5,10 +5,13 @@ The QuickJS C API, on top of the pure-Rust engine. This is M15 in
 the library that makes `libquickjs.so` replaceable at link time, so the existing Go, Python
 and Rust bindings — and every C module written against `quickjs.h` — keep working.
 
-**Status: in progress.** S1 (host classes, in the engine) and S2 (the value/allocator
-layer, below) are done. S3–S7 are the remaining 184 symbols. The crate is
-`publish = false` until the surface is complete: a `libquickjs` missing half its symbols is
-worse than no `libquickjs`.
+**Status: in progress.** S1 (host classes, in the engine), S2 (the value/allocator layer)
+and S3 (objects, properties, C functions, classes) are done: 47 of the reference's 211
+symbols are exported, and a real C class — `Point`, with an opaque payload, magic
+accessors and a finalizer — compiles against the reference header, links against this
+library and passes 12 assertions. S4–S7 are the rest. The crate is `publish = false` until
+the surface is complete: a `libquickjs` missing half its symbols is worse than no
+`libquickjs`.
 
 ## Why this is not a shim
 
@@ -46,6 +49,21 @@ have to be bit-compatible:
 * `src/convert.rs` — engine `Value` ⇄ `JsValue`. Primitives map to bits; anything with a
   reference count is boxed with a count of one, and the last `JS_FreeValue` drops the box
   and with it the engine's handle. That is where a host class's `finalizer` runs.
+* `src/cdefs.rs` — the C structs C fills in and we read (`JSCFunctionListEntry`,
+  `JSClassDef`, the exotic traps), every offset asserted against `offsetof` on this
+  platform.
+* `src/runtime.rs` — `JSRuntime`/`JSContext`, `JS_Eval`, pending exceptions, and the
+  thread-local that lets a C callback find the live interpreter it was called from.
+* `src/objects.rs` — the object/property/function/class API: 34 exported symbols.
+
+## The re-entrancy channel
+
+A C function installed by a module is called with nothing but a `JSContext *`, and the
+engine is *inside* a call while it runs — it holds the `&mut Interp` that `JS_ToInt32` has
+to use. There is no second interpreter to hand out, so a callback reaches the live one
+through a thread-local raw pointer that every entry point installs and every API function
+reads. Miss that and the failure looks like a broken module: each API call answers an
+exception with no message, because there is no current context to describe it.
 
 ## Checking it
 

@@ -202,11 +202,195 @@ int main(void)
 }
 C
 
+    # A second program, this one doing what `point.c` does without the module layer: a C
+    # class with opaque payload, magic getters/setters and a finalizer, driven by JS eval'd
+    # through JS_Eval. Everything in it is the reference's own `quickjs.h` inlines and our
+    # exported symbols, so it is the S3 acceptance.
+    cat >"$dir/klass.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "quickjs.h"
+
+#define countof(x) (sizeof(x) / sizeof((x)[0]))
+
+typedef struct {
+    int x;
+    int y;
+} PointData;
+
+static JSClassID point_class_id;
+static int finalized;
+
+static void point_finalizer(JSRuntime *rt, JSValue val)
+{
+    PointData *s = JS_GetOpaque(val, point_class_id);
+    finalized++;
+    js_free_rt(rt, s);
+}
+
+static JSValue point_ctor(JSContext *ctx, JSValueConst new_target,
+                          int argc, JSValueConst *argv)
+{
+    PointData *s;
+    JSValue obj = JS_UNDEFINED, proto;
+
+    s = js_mallocz(ctx, sizeof(*s));
+    if (!s)
+        return JS_EXCEPTION;
+    if (JS_ToInt32(ctx, &s->x, argv[0]) < 0 || JS_ToInt32(ctx, &s->y, argv[1]) < 0)
+        goto fail;
+    proto = JS_GetPropertyStr(ctx, new_target, "prototype");
+    if (JS_IsException(proto))
+        goto fail;
+    obj = JS_NewObjectProtoClass(ctx, proto, point_class_id);
+    JS_FreeValue(ctx, proto);
+    if (JS_IsException(obj))
+        goto fail;
+    JS_SetOpaque(obj, s);
+    return obj;
+ fail:
+    js_free(ctx, s);
+    return JS_EXCEPTION;
+}
+
+static JSValue point_get(JSContext *ctx, JSValueConst this_val, int magic)
+{
+    PointData *s = JS_GetOpaque2(ctx, this_val, point_class_id);
+    if (!s)
+        return JS_EXCEPTION;
+    return JS_NewInt32(ctx, magic == 0 ? s->x : s->y);
+}
+
+static JSValue point_set(JSContext *ctx, JSValueConst this_val, JSValueConst val, int magic)
+{
+    PointData *s = JS_GetOpaque2(ctx, this_val, point_class_id);
+    int v;
+    if (!s)
+        return JS_EXCEPTION;
+    if (JS_ToInt32(ctx, &v, val) < 0)
+        return JS_EXCEPTION;
+    if (magic == 0) s->x = v; else s->y = v;
+    return JS_UNDEFINED;
+}
+
+static JSValue point_norm(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    PointData *s = JS_GetOpaque2(ctx, this_val, point_class_id);
+    if (!s)
+        return JS_EXCEPTION;
+    return JS_NewFloat64(ctx, sqrt((double)s->x * s->x + (double)s->y * s->y));
+}
+
+static JSClassDef point_class = {
+    "Point", .finalizer = point_finalizer,
+};
+
+static const JSCFunctionListEntry point_proto_funcs[] = {
+    JS_CGETSET_MAGIC_DEF("x", point_get, point_set, 0),
+    JS_CGETSET_MAGIC_DEF("y", point_get, point_set, 1),
+    JS_CFUNC_DEF("norm", 0, point_norm),
+};
+
+static int failures;
+
+static void check(int ok, const char *what)
+{
+    if (!ok) {
+        printf("  FAIL %s\n", what);
+        failures++;
+    }
+}
+
+/* Evaluate and hand back the completion value, or NULL after printing the exception. */
+static JSValue run(JSContext *ctx, const char *source)
+{
+    JSValue v = JS_Eval(ctx, source, strlen(source), "<klass>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) {
+        JSValue e = JS_GetException(ctx);
+        const char *text = JS_ToCString(ctx, e);
+        printf("  JS threw: %s\n", text ? text : "?");
+        JS_FreeCString(ctx, text);
+        JS_FreeValue(ctx, e);
+        failures++;
+        return JS_NULL;
+    }
+    return v;
+}
+
+static double number(JSContext *ctx, const char *source)
+{
+    JSValue v = run(ctx, source);
+    double d = -12345;
+    if (JS_IsNumber(v))
+        JS_ToFloat64(ctx, &d, v);
+    JS_FreeValue(ctx, v);
+    return d;
+}
+
+int main(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue proto, ctor, global;
+
+    JS_NewClassID(&point_class_id);
+    check(JS_NewClass(rt, point_class_id, &point_class) == 0, "JS_NewClass");
+    check(JS_IsRegisteredClass(rt, point_class_id), "JS_IsRegisteredClass");
+
+    proto = JS_NewObject(ctx);
+    check(JS_SetPropertyFunctionList(ctx, proto, point_proto_funcs,
+                                     countof(point_proto_funcs)) == 0,
+          "JS_SetPropertyFunctionList");
+    ctor = JS_NewCFunction2(ctx, point_ctor, "Point", 2, JS_CFUNC_constructor, 0);
+    check(!JS_IsException(ctor), "JS_NewCFunction2");
+    check(JS_SetConstructor(ctx, ctor, proto) == 0, "JS_SetConstructor");
+    JS_SetClassProto(ctx, point_class_id, JS_DupValue(ctx, ctor));
+    global = JS_GetGlobalObject(ctx);
+    check(JS_SetPropertyStr(ctx, global, "Point", ctor) == 0, "JS_SetPropertyStr");
+    JS_FreeValue(ctx, global);
+    JS_FreeValue(ctx, proto);
+
+    check(number(ctx, "var p = new Point(2, 3); p.x") == 2, "constructor stored x");
+    check(number(ctx, "p.y") == 3, "constructor stored y");
+    check(number(ctx, "p.x = 4; p.x") == 4, "magic setter");
+    check(number(ctx, "p.norm()") == 5, "norm()");
+    check(number(ctx, "p instanceof Point ? 1 : 0") == 1, "instanceof");
+    check(number(ctx,
+                 "class C extends Point { constructor(x, y) { super(x, y); } }\n"
+                 "var c = new C(6, 8); c.norm()") == 10, "subclass via new.target");
+    check(number(ctx, "Object.keys(p).length") == 0, "prototype methods are not enumerable");
+    check(number(ctx,
+                 "try { new Point(Symbol(), 0); 0 } catch (e) { e.name === 'TypeError' ? 1 : 0 }")
+          == 1, "ToInt32 propagates a TypeError");
+    check(number(ctx,
+                 "try { Point.prototype.x.call({}); 0 } catch (e) { /Point/.test(e.message) ? 1 : 0 }")
+          == 1, "JS_GetOpaque2 names the class");
+
+    /* Drop every instance and confirm the finalizer ran once per instance. */
+    run(ctx, "p = null;");
+    if (finalized != 1)
+        printf("  (finalized = %d)\n", finalized);
+    check(finalized == 1, "the finalizer ran once");
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    printf("klass: %d failure(s)\n", failures);
+    return failures != 0;
+}
+C
+
     echo "linking against ${lib#$ROOT/}/libquickjs.so"
-    gcc -O1 -Wall -Wextra -Wno-unused-parameter -o "$dir/smoke" "$dir/smoke.c" \
-        -I"$ORACLE" -L"$lib" -lquickjs -Wl,-rpath,"$lib" ||
+    gcc -O1 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -o "$dir/smoke" \
+        "$dir/smoke.c" -I"$ORACLE" -L"$lib" -lquickjs -Wl,-rpath,"$lib" ||
         die "could not compile/link the C smoke test"
     "$dir/smoke"
+
+    gcc -O1 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -o "$dir/klass" \
+        "$dir/klass.c" -I"$ORACLE" -L"$lib" -lquickjs -lm -Wl,-rpath,"$lib" ||
+        die "could not compile/link the C class test"
+    "$dir/klass"
 }
 
 cmd_symbols() {

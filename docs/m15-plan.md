@@ -298,12 +298,43 @@ B2–B5 是"任何真实嵌入方都会碰"的一层；B6/B7 是 `JS_NewRuntime`
 - **payload 必须在低 47 位**：`mkptr` 直接 `assert!`，不静默截断。
 
 
-### S3：值、对象、属性三件套（约 3–4 天）
+### S3：值、对象、属性三件套（约 3–4 天）✅ 已完成
 
 - `JS_NewObject` / `JS_NewObjectProtoClass` / `JS_SetPropertyFunctionList`
   （读 `JSCFunctionListEntry` 的 32 字节布局）/ `JS_GetPropertyStr`。
 - **出口**：`point.c` 能编译链接进 `point.so`，且 `import { Point } from "./point.so"` 在
   我们的 `qjs` 里能拿到一个 `function`。
+
+**结果**（`src/cdefs.rs` + `src/objects.rs` + `src/runtime.rs`；库共导出 **47** 个符号，
+S2 的 13 个 + 本步 34 个）：
+
+- `cdefs.rs`：C 的结构体镜像。`JSCFunctionListEntry` 32 字节（`u` 在 16，
+  `u.func.cfunc` 在 24）、`JSClassDef` 40 字节、`JSClassExoticMethods` 八个陷阱，
+  逐个 `offset_of!` 断言——字段偏了是编译失败，不是运行时读错。
+- `objects.rs`：对象/属性/函数/类/运算符转换，加上
+  `JS_NewRuntime`/`JS_NewContext`/`JS_Eval`/`JS_GetException`/`JS_ToCString(List2)`/
+  `JS_FreeCString` 等入口。
+- `JS_SetPropertyFunctionList` 支持 `JS_DEF_CFUNC`、`JS_DEF_CGETSET(_MAGIC)`、
+  `PROP_STRING/INT32/INT64/DOUBLE/UNDEFINED/BOOL`；`JS_DEF_ALIAS`/`PROP_ATOM` 留给 S6
+  （要 atom 表）。
+- **`--abi` 里新增第二个 C 程序 `klass.c`**：不用模块层，直接用参考实现的 `quickjs.h`
+  写一个 `Point` 类（opaque 载荷、magic getter/setter、finalizer、子类继承），
+  链接**我们的** `libquickjs.so` 跑 12 条断言，全过。这是 S3 的出口：`point.c` 的每一行
+  C 代码路径都走过了，只差 S4 的 `dlopen` 把它装成模块。
+
+四个实测结论（都是先写错才发现的）：
+
+- **每次进入引擎都必须装线程局部的解释器指针**。`JS_Eval` 最初直接
+  `context.engine.borrow_mut()`，于是脚本里调用 C 函数时 `current_context()` 是 null，
+  C 函数里的每个 API 调用都返回一个连描述都没有的异常——现象像"模块写错了"，实际是漏了
+  一层 guard。现在所有入口走 `with_context`，所有 API 走 `with_current_interp`。
+- **`JS_CGETSET_DEF` 与 `JS_CGETSET_MAGIC_DEF` 是两种调用约定**，选错不报错：magic 版
+  的 `magic` 参数会读到寄存器里的垃圾。`point.c` 用的是 magic 版。
+- **释放必须递减而不是直接 free**。`JS_SetClassProto(ctx, id, JS_DupValue(ctx, ctor))`
+  是参考实现自己的写法，无条件析构把另一个持有者的载荷也释放了。
+- **`this` 编码出去之后要回收**。C 函数被以某个对象为 `this` 调用时，我们把 `this` 装箱
+  传过去；第一版忘了回收，于是被宿主方法碰过的每个对象都活着——finalizer 永远不跑。
+  这条是 C 侧测试测出来的（`a_nulled_global_releases_its_instance` 四条路径）。
 
 ### S4：原生模块加载（前置 + 接线，约 2–3 天）
 
@@ -344,7 +375,7 @@ B2–B5 是"任何真实嵌入方都会碰"的一层；B6/B7 是 `JS_NewRuntime`
   外加 `JS_SetMemoryLimit`/`JS_SetInterruptHandler` 映射到已有能力。
 - 写 `crates/quickjs-capi/README.md`：给 Go/Python 绑定作者的一段可编译示例。
 
-**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1、S2 已用掉 3 天），S6–S7 再 10–16 天（到 211 个符号）。**
+**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1–S3 已用掉 5 天），S6–S7 再 10–16 天（到 211 个符号）。**
 
 ## 6. 风险与已否决的选项
 

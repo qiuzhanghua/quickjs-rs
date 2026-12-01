@@ -92,6 +92,22 @@ pub use value::{Cell, JsString, Value};
 /// Version string of the upstream QuickJS release this port tracks.
 pub const COMPAT_VERSION: &str = "2026-06-04";
 
+/// Why [`Context::eval_detailed`] failed, keeping the thrown value intact.
+///
+/// The distinction from [`Error`] is the whole reason this type exists: an embedding has to
+/// hand the thrown object back to its caller (the C API's `JS_GetException`), and once it
+/// has been turned into text that is no longer possible.
+#[derive(Debug, Clone)]
+pub enum EvalError {
+    /// The source did not compile. The text is already a rendered `SyntaxError`, because a
+    /// compile error has no object behind it — nothing ran, so there is nothing to throw.
+    Syntax(String),
+    /// The script threw this value.
+    Throw(Value),
+    /// The runtime ran out of memory.
+    OutOfMemory,
+}
+
 /// Error raised by the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -304,6 +320,19 @@ impl<'rt> Context<'rt> {
         self.interp.as_ref().map_or("", |interp| &interp.output)
     }
 
+    /// The interpreter, for a host layer that has to run JavaScript from inside a native
+    /// callback.
+    ///
+    /// This is the same interpreter [`Context::interp`] builds on first use; it is public
+    /// because a callback C code re-enters (the C ABI layer's `JS_GetPropertyStr` and
+    /// friends) needs a `&mut Interp` that outlives the one closure invocation it was
+    /// handed. The interpreter's address is stable — the `Context` owns it behind an
+    /// `Option` in a boxed struct, so it never moves once created — and that is exactly the
+    /// property the C side depends on.
+    pub fn interp_mut(&mut self) -> &mut Interp<'rt> {
+        self.interp()
+    }
+
     /// The interpreter, creating it and its realm on first use.
     fn interp(&mut self) -> &mut Interp<'rt> {
         let heap: &'rt Heap = &self.runtime.heap;
@@ -467,6 +496,38 @@ impl<'rt> Context<'rt> {
     /// down, with `JS_EVAL_FLAG_STRICT`.
     pub fn eval_strict(&mut self, source: &str) -> Result<Value> {
         self.eval_in(source, true)
+    }
+
+    /// Evaluate a global script, keeping the thrown *value* rather than a rendering of it.
+    ///
+    /// [`Context::eval`] answers an [`Error`] whose exception case is already text — that is
+    /// what a CLI prints. An embedding needs the value itself: the C API's `JS_Eval` stores
+    /// it as the context's pending exception and `JS_GetException` hands the very object a
+    /// script threw to C, which then reads `.name`, `.message` or any custom property off
+    /// it.
+    ///
+    /// `name` becomes the script name, which is what stack frames and syntax errors report;
+    /// it is scoped to this call so two `JS_Eval`s with different names do not leak into
+    /// each other's traces.
+    pub fn eval_detailed(
+        &mut self,
+        source: &str,
+        name: &str,
+    ) -> std::result::Result<Value, EvalError> {
+        let program = js_parse::parse_script(source)
+            .map_err(|error| EvalError::Syntax(Error::syntax(&error, name).to_string()))?;
+        let mut code = js_compile::compile_script(&program)
+            .map_err(|error| EvalError::Syntax(Error::syntax(&error, name).to_string()))?;
+        code.set_filename(name);
+        let interp = self.interp();
+        match interp.run_script(code) {
+            Ok(value) => {
+                self.last_value = value.clone();
+                Ok(value)
+            }
+            Err(Signal::Throw(value)) => Err(EvalError::Throw(value)),
+            Err(Signal::OutOfMemory) => Err(EvalError::OutOfMemory),
+        }
     }
 
     fn eval_in(&mut self, source: &str, strict: bool) -> Result<Value> {

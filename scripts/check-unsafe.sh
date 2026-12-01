@@ -38,6 +38,11 @@ crates/quickjs-pure/src/interp.rs
 #   src/alloc.rs   — magic-header 分配器：块头布局、`ref_count` 在 `+4`、按 kind 释放。
 #   src/lib.rs     — `js_malloc` 家族与 `__JS_FreeValue` 的 extern "C" 入口。
 #   src/convert.rs — `decode` 从裸载荷指针还原 `Value`，前提由调用方给出。
+#   src/runtime.rs — 线程局部的解释器指针（C 回调回到引擎的唯一通道）、finalizer
+#                    哨兵值、以及 `JS_Eval` 这类入口对 `Context<'static>` 的借用。
+#   src/objects.rs — `*mut JSContext` 的裸指针解引用，和 C 函数指针的 transmute。
+#   src/cdefs.rs  — 读 C 的结构体/联合体字段（`JSCFunctionListEntry` 的 `u`），
+#                    以及调用 C 传进来的 finalizer/gc_mark 函数指针。
 #
 # 位编码（src/jsvalue.rs）是**零 unsafe**的：它只做整数运算，能不要 unsafe 就不要。
 #
@@ -47,8 +52,12 @@ crates/quickjs-pure/src/interp.rs
 allowed="$allowed
 crates/quickjs-capi/src/alloc.rs
 crates/quickjs-capi/src/convert.rs
+crates/quickjs-capi/src/cdefs.rs
 crates/quickjs-capi/src/lib.rs
+crates/quickjs-capi/src/objects.rs
+crates/quickjs-capi/src/runtime.rs
 crates/quickjs-capi/tests/abi.rs
+crates/quickjs-capi/tests/objects.rs
 "
 
 # The two host exceptions, each with its argument in the file itself:

@@ -7373,11 +7373,29 @@ impl<'a> Interp<'a> {
         })
     }
 
+    /// `new.target` for the call currently being made.
+    ///
+    /// A native constructor normally gets it as an argument ([`Interp::construct`] passes
+    /// it as `this`), but a *host* constructor that builds its own instance is handed
+    /// `undefined` for `this` — which is the shape the C API's `JS_CFUNC_constructor` has.
+    /// Its `new_target` is the one thing such a closure cannot otherwise see, so it reads
+    /// it here.
+    ///
+    /// Answers `undefined` outside a `new` call, matching the `this_val` a C function
+    /// receives for a plain call.
+    pub fn current_new_target(&self) -> Value {
+        self.pending_new_target.clone().unwrap_or(Value::Undefined)
+    }
+
     /// A `TypeError`/`ReferenceError`/`RangeError` object, as the value to throw.
     ///
     /// The error classes themselves arrive with the builtins milestone; what
     /// matters here is that the thrown value stringifies the way a script printing
     /// the caught value expects.
+    ///
+    /// `name` and `message` become own properties, which is what makes `e.name` cheap and
+    /// `Error.prototype.name` merely the fallback — the same shape `make_error`'s callers
+    /// rely on when they print a caught value.
     pub fn make_error(&self, name: &str, message: &str) -> Value {
         let proto = self
             .realm
