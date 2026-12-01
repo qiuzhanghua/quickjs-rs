@@ -30,6 +30,27 @@ crates/quickjs-parse/src/wtf8.rs
 crates/quickjs-pure/src/interp.rs
 "
 
+# `quickjs-capi` 是 NFR-6 的第四个引擎侧例外，理由是这一层的**全部内容**就是 `unsafe`：
+# C 侧内联的 `JS_DupValue` / `JS_FreeValue` 通过裸指针直接读写 `payload - 4` 的
+# `ref_count`，而 `JS_WriteObject` 交回来的缓冲区也是裸指针。这不是"顺手用了 unsafe"，
+# 是一个必须在 Rust 之外被读写的 ABI。每个文件都逐块写了 SAFETY 论证：
+#
+#   src/alloc.rs   — magic-header 分配器：块头布局、`ref_count` 在 `+4`、按 kind 释放。
+#   src/lib.rs     — `js_malloc` 家族与 `__JS_FreeValue` 的 extern "C" 入口。
+#   src/convert.rs — `decode` 从裸载荷指针还原 `Value`，前提由调用方给出。
+#
+# 位编码（src/jsvalue.rs）是**零 unsafe**的：它只做整数运算，能不要 unsafe 就不要。
+#
+# 测试文件也在扫描范围内，所以 `tests/abi.rs` 单独列出来：它的职责就是做 C 侧的算术
+# （`(uint32_t *)payload - 4` 的读写、`__JS_FreeValue` 的调用），不做这些就证明不了
+# 布局对得上。把测试排除在扫描外会让这条规则对测试失效。
+allowed="$allowed
+crates/quickjs-capi/src/alloc.rs
+crates/quickjs-capi/src/convert.rs
+crates/quickjs-capi/src/lib.rs
+crates/quickjs-capi/tests/abi.rs
+"
+
 # The two host exceptions, each with its argument in the file itself:
 #
 #   env.rs    — `setenv(3)` has no safe wrapper in any available crate.
@@ -61,6 +82,6 @@ for file in $(find crates -name '*.rs' -not -path '*/target/*' | sort); do
 done
 
 if [ "$found" -eq 0 ]; then
-    echo "NFR-6 ok: unsafe is confined to the engine modules (interp.rs is pre-authorised, currently zero) and the two documented host exceptions"
+    echo "NFR-6 ok: unsafe is confined to the engine modules, the C ABI layer and the two documented host exceptions"
 fi
 exit "$found"

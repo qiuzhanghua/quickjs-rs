@@ -8,6 +8,11 @@
 #                "we must export this" vs "the C compiler inlines it into the caller"
 #                vs "not a JS_* symbol at all" (js_malloc/js_free live in
 #                quickjs-libc and are lowercase; easy to miss)
+#   --abi        compile a C program against the *reference* header and link it
+#                against OUR libquickjs.so, then run it. This is the only check that
+#                proves the ABI from the C side: the header's inline constructors
+#                expand in that translation unit, and the js_malloc/__JS_FreeValue
+#                symbols resolve from our library at link time.
 #   --baseline   build the reference .so modules and record what the reference qjs
 #                prints for each driver. Run once per oracle build; committed nowhere
 #                (the output lives in target/m15/baseline, which is gitignored).
@@ -18,6 +23,7 @@
 # until they land it reports the gap instead of pretending.
 #
 #   ./scripts/m15-capi.sh --symbols
+#   ./scripts/m15-capi.sh --abi
 #   ./scripts/m15-capi.sh --baseline
 #   ./scripts/m15-capi.sh
 #
@@ -106,6 +112,101 @@ cmd_baseline() {
             "$(cat "$BASELINE/$d.code")" "$(wc -c <"$BASELINE/$d.out" | tr -d ' ')"
     done
     echo "recorded in ${BASELINE#$ROOT/}"
+}
+
+# A C program compiled against the reference header and linked against OUR library.
+# This is the only check that proves the ABI from the C side: the header's inline
+# JS_NewInt32 / JS_VALUE_GET_TAG expand in *this* translation unit, and js_mallocz /
+# js_free / js_malloc_usable_size are resolved from libquickjs.so at link time.
+#
+# It covers what S2 delivers (docs/m15-plan.md §5). Once S3-S5 land, the three real
+# drivers in the default mode are the acceptance; this stays as the fast check.
+cmd_abi() {
+    # Skipped loudly rather than failed: `scripts/check.sh` runs this, and the reference
+    # header is an oracle checkout that is not committed. lang-diff.py does the same.
+    if [ ! -f "$ORACLE/quickjs.h" ] || ! command -v gcc >/dev/null 2>&1; then
+        echo "m15-capi abi: SKIPPED (need gcc and $ORACLE/quickjs.h)" >&2
+        exit 0
+    fi
+    cargo build -q -p quickjs-capi || die "could not build quickjs-capi"
+    lib=$ROOT/target/debug
+    [ -f "$lib/libquickjs.so" ] || die "no libquickjs.so in target/debug"
+
+    dir=$WORK/abi
+    mkdir -p "$dir"
+    cat >"$dir/smoke.c" <<'C'
+#include <stdio.h>
+#include <string.h>
+#include "quickjs.h"
+
+static int failures;
+
+static void check(int ok, const char *what)
+{
+    if (!ok) {
+        printf("  FAIL %s\n", what);
+        failures++;
+    }
+}
+
+int main(void)
+{
+    /* The three offsets every other assertion rests on. */
+    check(sizeof(JSValue) == 8, "sizeof(JSValue) == 8");
+    check(sizeof(JSRefCountHeader) == 4, "sizeof(JSRefCountHeader) == 4");
+
+    /* Inline constructors: no symbol of ours is involved, so these can only pass if
+       our bits match the header's decoding. */
+    check(JS_VALUE_GET_TAG(JS_UNDEFINED) == JS_TAG_UNDEFINED, "JS_UNDEFINED tag");
+    check(JS_IsNumber(JS_NewInt32(NULL, 42)), "JS_NewInt32 is a number");
+    check(JS_VALUE_GET_INT(JS_NewInt32(NULL, -1)) == -1, "JS_NewInt32(-1)");
+    check(JS_NewFloat64(NULL, 1.5) == 0xbffc000000000000ULL, "JS_NewFloat64(1.5) bits");
+    check(JS_VALUE_GET_FLOAT64(JS_NewFloat64(NULL, 1.5)) == 1.5, "float round trip");
+
+    /* js_mallocz: allocated by us, readable and freeable from C. */
+    unsigned char *p = js_mallocz(NULL, 64);
+    check(p != NULL, "js_mallocz(64)");
+    if (p) {
+        int zeroed = 1;
+        for (int i = 0; i < 64; i++)
+            zeroed &= p[i] == 0;
+        check(zeroed, "js_mallocz zeroes");
+        check(js_malloc_usable_size(NULL, p) == 64, "usable size is 64");
+        check((uintptr_t)p % 8 == 0, "payload is 8-byte aligned");
+    }
+
+    /* js_realloc keeps the contents and moves the size. */
+    if (p) {
+        p[0] = 0x5a;
+        unsigned char *q = js_realloc(NULL, p, 4096);
+        check(q != NULL, "js_realloc(4096)");
+        if (q) {
+            check(q[0] == 0x5a, "js_realloc keeps the contents");
+            check(js_malloc_usable_size(NULL, q) == 4096, "usable size follows realloc");
+            js_free(NULL, q);
+        }
+    }
+
+    /* Null is a no-op in both directions, and a zero-byte block still round trips. */
+    js_free(NULL, NULL);
+    unsigned char *z = js_mallocz(NULL, 0);
+    check(z != NULL, "js_mallocz(0) answers a pointer");
+    js_free(NULL, z);
+
+    /* __JS_FreeValue on a primitive: nothing to release, nothing to crash. */
+    __JS_FreeValue(NULL, JS_UNDEFINED);
+    __JS_FreeValue(NULL, JS_NewInt32(NULL, 7));
+
+    printf(failures ? "abi: %d failure(s)\n" : "abi: %d failure(s)\n", failures);
+    return failures != 0;
+}
+C
+
+    echo "linking against ${lib#$ROOT/}/libquickjs.so"
+    gcc -O1 -Wall -Wextra -Wno-unused-parameter -o "$dir/smoke" "$dir/smoke.c" \
+        -I"$ORACLE" -L"$lib" -lquickjs -Wl,-rpath,"$lib" ||
+        die "could not compile/link the C smoke test"
+    "$dir/smoke"
 }
 
 cmd_symbols() {
@@ -206,6 +307,7 @@ cmd_accept() {
 
 case "${1-}" in
 --symbols) shift || true; cmd_symbols "${1-}" ;;
+--abi) cmd_abi ;;
 --baseline) cmd_baseline ;;
 --help | -h)
     sed -n '2,30p' "$0" | sed 's/^# \?//'

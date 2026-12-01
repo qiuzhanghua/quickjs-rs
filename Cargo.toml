@@ -9,6 +9,7 @@ members = [
     "crates/quickjs-host",
     "crates/quickjs-aot",
     "crates/quickjs-cli",
+    "crates/quickjs-capi",
     "crates/quickjs-conformance",
 ]
 

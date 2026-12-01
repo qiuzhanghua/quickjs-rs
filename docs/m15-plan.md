@@ -263,7 +263,7 @@ B2–B5 是"任何真实嵌入方都会碰"的一层；B6/B7 是 `JS_NewRuntime`
   `JS_GetOwnPropertyInternal`），写入也走它（`JS_SetPropertyInternal` 拿描述符判属性）。
 - `Object.prototype.toString` 对 host 对象答 `[object Object]`，不是类名。
 
-### S2：`quickjs-capi` 骨架 + D1/D2 的位层（约 2–3 天）
+### S2：`quickjs-capi` 骨架 + D1/D2 的位层（约 2–3 天）✅ 已完成
 
 - 新 crate，`crate-type = ["rlib", "cdylib", "staticlib"]`。
 - `jsvalue.rs`：`encode`/`decode` + 全部 tag 常量；单测把 §2 的表逐行钉成断言
@@ -271,6 +271,32 @@ B2–B5 是"任何真实嵌入方都会碰"的一层；B6/B7 是 `JS_NewRuntime`
 - `alloc.rs`：magic-header 分配器，`js_malloc`/`js_mallocz`/`js_free`/`js_free_rt`，`ref_count` 在 `+4`。
 - **出口**：`cargo test -p quickjs-capi` 覆盖位编码往返 + `ptr-4` 可读写；
   `cargo build` 后 `nm -D libquickjs.so | grep js_mallocz` 有符号。
+
+**结果**（crate 在 `crates/quickjs-capi/`，lib 名 `quickjs`）：
+
+- `src/jsvalue.rs`：tag 常量 + `mkval`/`mkptr`/`to_float` 等，**零 `unsafe`**。
+  `tests/abi.rs` 把 §2 表里的字面量逐个钉成断言；同一文件还从 Rust 做 C 侧的算术
+  （`payload - 4` 的读与写、`__JS_FreeValue` 的调用），因为布局光靠注释证明不了。
+- `src/alloc.rs`：块头 `[u32 kind+size][i32 ref_count][payload]`，`ref_count` 在 `+4`，
+  payload 在 `+8`；`const _: () = assert!(offset_of!(ValueBox, value) == 8)` 让偏移写错
+  直接编译失败，而不是靠测试碰运气。字节块与值盒共用同一分配器，因为 `bjson.c` 会用
+  `js_free` 释放 `JS_WriteObject` 给的缓冲。
+- `src/convert.rs`：引擎 `Value` ⇄ `JsValue`；带引用计数的值装箱，计数归零时
+  `__JS_FreeValue` 丢盒、连带丢掉引擎句柄——这是 S1 的 finalizer 被调用的时刻。
+- 已导出 13 个符号（`js_malloc`/`js_mallocz`/`js_free`/`js_realloc`/`js_realloc2`/
+  `js_malloc_usable_size` 及四个 `_rt` 变体 + `__JS_FreeValue(RT)`）。
+- **新增 `scripts/m15-capi.sh --abi`**：用参考实现的 `quickjs.h` 编一个 C 程序、链接
+  **我们的** `libquickjs.so`，跑通分配/`realloc`/释放与四个内联构造函数的位比较。
+  这是唯一从 C 侧证明 ABI 的检查，已并入 `scripts/check.sh`（缺 gcc 或 oracle 时大声跳过）。
+
+三条实测结论：
+
+- **`0` 不是 `undefined`**：`JSValue` 全零解码成整数 `0`，所以 C 侧零初始化的值必须
+  显式写成 `JS_UNDEFINED`。`Default for JsValue` 因此是 `UNDEFINED` 而不是默认零值。
+- **NaN 必须归一化**，否则方案不是单射：`0x7ffb_8000_0000_0000` 这个 NaN 编码后正好
+  得到 tag `-1`（字符串/对象的 tag），C 的 `JS_VALUE_HAS_REF_COUNT` 会把它当指针解引用。
+- **payload 必须在低 47 位**：`mkptr` 直接 `assert!`，不静默截断。
+
 
 ### S3：值、对象、属性三件套（约 3–4 天）
 
@@ -318,7 +344,7 @@ B2–B5 是"任何真实嵌入方都会碰"的一层；B6/B7 是 `JS_NewRuntime`
   外加 `JS_SetMemoryLimit`/`JS_SetInterruptHandler` 映射到已有能力。
 - 写 `crates/quickjs-capi/README.md`：给 Go/Python 绑定作者的一段可编译示例。
 
-**合计：S1–S5 约 13–19 天（到三个验收文件全绿，S1 已用掉 2 天），S6–S7 再 10–16 天（到 211 个符号）。**
+**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1、S2 已用掉 3 天），S6–S7 再 10–16 天（到 211 个符号）。**
 
 ## 6. 风险与已否决的选项
 

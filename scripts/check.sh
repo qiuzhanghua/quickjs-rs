@@ -26,6 +26,13 @@ echo "== scripts/check-unsafe.sh (NFR-6)"
 echo "== scripts/check-no-engine-deps.sh (NFR-7)"
 ./scripts/check-no-engine-deps.sh
 
+# The C ABI from the C side: a C program compiled against the reference `quickjs.h` and
+# linked against our `libquickjs.so`. It is cheap and it is the only thing that proves the
+# header's inline constructors decode our bits (docs/m15-plan.md §2). Skips loudly when
+# gcc or the oracle checkout is missing.
+echo "== scripts/m15-capi.sh --abi (C ABI smoke test)"
+./scripts/m15-capi.sh --abi
+
 # The upstream suite, test by test. This is the step that used to be ad hoc, and the
 # reason `test_loop.js` and `test_bigint.js` went unmeasured: it is skipped, loudly,
 # when the reference interpreter is not built.

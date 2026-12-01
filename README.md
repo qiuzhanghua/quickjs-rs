@@ -62,7 +62,7 @@
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
 | M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.12×–0.47×**（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.12× 是唯一破 0.15× 地板的用例，它的自耗 39.5% 是 `match` 分派本身——Rust 表达不了 computed goto。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
-| M15 | C ABI 层 | ⬜ 计划见 [`docs/m15-plan.md`](docs/m15-plan.md)：验收面实测只有 3 个 C 文件、30 个外部符号，但要求 `JSValue` 位兼容（`static inline` 的 `JS_DupValue` 直接写载荷 `-4`），详见该文 §2（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
+| M15 | C ABI 层 | 🟡 进行中（S1 host-class、S2 值/分配器层已完成）：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)：验收面实测只有 3 个 C 文件、30 个外部符号，但要求 `JSValue` 位兼容（`static inline` 的 `JS_DupValue` 直接写载荷 `-4`），详见该文 §2（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
 
@@ -93,6 +93,7 @@ crates/quickjs-compile/      字节码编译器 + 反汇编 + 序列化         
 crates/quickjs-pure/         VM + 对象模型 + Value + 公共 API        lib: quickjs
 crates/quickjs-cli/          CLI：选项面与上游逐字节一致，且真正执行   bin: qjs
 crates/quickjs-aot/          字节码 AOT（qjsc 等价）                   bin: qjsc
+crates/quickjs-capi/         C ABI 兼容层（M15）                       lib: quickjs
 crates/quickjs-conformance/  差分测试 harness（候选 vs C 参考实现）
 scripts/setup-oracle.sh      下载并构建 C 参考实现（oracle）
 scripts/check.sh             提交前的门禁：fmt + clippy -D warnings + test
@@ -123,7 +124,8 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **已发布到 crates.io（v0.10.1）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
-`quickjs-aot` 与 `quickjs-conformance` 标了 `publish = false`：宿主层依赖 `tokio`/`rustix`，
+`quickjs-aot`、`quickjs-capi`（C ABI 层，库名 `libquickjs`）与 `quickjs-conformance`
+标了 `publish = false`：宿主层依赖 `tokio`/`rustix`，
 不该被"零依赖引擎"的使用者连带拉进来；另外三个分别因为会跟 C 版 `qjs`/`qjsc` 抢命令名、以及
 只是 dev-dependency。用法：
 
