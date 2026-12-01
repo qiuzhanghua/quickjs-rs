@@ -22,8 +22,9 @@ use js_compile::opcode::Opcode;
 use js_gc::{Gc, Heap, WeakGc};
 
 use crate::object::{
-    Callable, ClosureEnv, CompiledCode, EvalScope, JsObject, LocalVars, NativeFn, ObjectKind,
-    Property, PropertyKey, array_index, has_own, lookup_key, same_proto,
+    Callable, ClassDef, ClassId, ClosureEnv, CompiledCode, EvalScope, JsObject, LocalVars,
+    NativeFn, ObjectKind, Opaque, Property, PropertyKey, array_index, has_own, lookup_key,
+    lookup_key_above, same_proto,
 };
 use crate::value::{Cell, Value, number_to_string};
 
@@ -224,6 +225,92 @@ pub struct Realm {
     /// asks for them on every `for…of` and every `ToPrimitive`, and a realm field is
     /// both faster and impossible to break from a script.
     well_known_symbols: WellKnownSymbols,
+    /// The classes the host registered, and the prototype each one hands its instances.
+    pub host_classes: HostClasses,
+}
+
+/// The host's class registry: the `JS_NewClass` / `JS_SetClassProto` half of the class API.
+///
+/// One per realm, because a class id is only meaningful within the runtime that handed it
+/// out — the reference keeps one array per `JSRuntime` for the same reason, so a `Date` and
+/// a host class cannot collide.
+pub struct HostClasses {
+    /// The next id to hand out. Starts at 1: zero is `JS_INVALID_CLASS_ID`, and
+    /// `JS_GetOpaque(val, 0)` has to match nothing.
+    next_id: u32,
+    /// What each registered class does.
+    defs: std::collections::BTreeMap<ClassId, std::rc::Rc<ClassDef>>,
+    /// The prototype `JS_NewObjectClass` uses for each class, when the host installed one.
+    ///
+    /// A strong reference, so the prototype a host installed outlives every script
+    /// reference to it — which is what `JS_SetClassProto` promises.
+    protos: std::collections::BTreeMap<ClassId, Gc<JsObject>>,
+}
+
+impl HostClasses {
+    fn new() -> HostClasses {
+        HostClasses {
+            next_id: 1,
+            defs: std::collections::BTreeMap::new(),
+            protos: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Allocate an id and register `def` under it (`JS_NewClassID` + `JS_NewClass`).
+    pub fn register(&mut self, def: ClassDef) -> ClassId {
+        let id = ClassId::from_raw(self.next_id);
+        self.next_id += 1;
+        self.defs.insert(id, std::rc::Rc::new(def));
+        id
+    }
+
+    /// Register `def` under an id the caller already has (`JS_NewClass`).
+    ///
+    /// The C API splits "get an id" from "register a class" because a module may be
+    /// initialised lazily; registering twice under one id replaces the definition, and an
+    /// object created under the old one keeps the old behaviour, since it carries its own
+    /// reference.
+    pub fn define(&mut self, id: ClassId, def: ClassDef) -> bool {
+        if !id.is_valid() {
+            return false;
+        }
+        // Keep the counter past any id handed out explicitly, so a later `register` cannot
+        // reuse one.
+        self.next_id = self.next_id.max(id.get() + 1);
+        self.defs.insert(id, std::rc::Rc::new(def));
+        true
+    }
+
+    /// What `id` was registered with.
+    pub fn def(&self, id: ClassId) -> Option<std::rc::Rc<ClassDef>> {
+        self.defs.get(&id).cloned()
+    }
+
+    /// Install the prototype instances of `id` inherit (`JS_SetClassProto`).
+    pub fn set_proto(&mut self, id: ClassId, proto: Gc<JsObject>) {
+        self.protos.insert(id, proto);
+    }
+
+    /// The prototype installed for `id`, if the host installed one.
+    pub fn proto(&self, id: ClassId) -> Option<Gc<JsObject>> {
+        self.protos.get(&id).cloned()
+    }
+
+    /// How many classes the host registered.
+    pub fn len(&self) -> usize {
+        self.defs.len()
+    }
+
+    /// Whether no class has been registered.
+    pub fn is_empty(&self) -> bool {
+        self.defs.is_empty()
+    }
+}
+
+impl Default for HostClasses {
+    fn default() -> HostClasses {
+        HostClasses::new()
+    }
 }
 
 /// One binding of the frame that called `eval`, so the eval'd code can read and
@@ -1196,6 +1283,7 @@ impl<'a> Interp<'a> {
                 async_generator_function_proto: None,
                 iterator_protos: std::collections::BTreeMap::new(),
                 well_known_symbols: WellKnownSymbols::default(),
+                host_classes: HostClasses::new(),
             },
             frames: Vec::new(),
             free_values: Vec::new(),
@@ -1266,6 +1354,74 @@ impl<'a> Interp<'a> {
     /// A new ordinary object with the given prototype.
     pub fn new_object(&self, proto: Option<Gc<JsObject>>) -> Gc<JsObject> {
         JsObject::ordinary(self.heap, proto)
+    }
+
+    // -- host classes -------------------------------------------------------
+
+    /// Register a class and get its id: `JS_NewClassID` followed by `JS_NewClass`.
+    pub fn register_host_class(&mut self, def: ClassDef) -> ClassId {
+        self.realm.host_classes.register(def)
+    }
+
+    /// Register `def` under an id the host already holds (`JS_NewClass`).
+    ///
+    /// Answers `false` for [`ClassId::INVALID`], which the C API reports as a failed
+    /// `JS_NewClass`.
+    pub fn define_host_class(&mut self, id: ClassId, def: ClassDef) -> bool {
+        self.realm.host_classes.define(id, def)
+    }
+
+    /// Install the prototype instances of `id` inherit (`JS_SetClassProto`).
+    pub fn set_host_class_proto(&mut self, id: ClassId, proto: Gc<JsObject>) {
+        self.realm.host_classes.set_proto(id, proto);
+    }
+
+    /// The prototype installed for `id`, if any.
+    pub fn host_class_proto(&self, id: ClassId) -> Option<Gc<JsObject>> {
+        self.realm.host_classes.proto(id)
+    }
+
+    /// A new instance of `id` (`JS_NewObjectProtoClass`).
+    ///
+    /// An explicit `proto` wins — that is what makes `class Point extends Base` hand the
+    /// subclass's prototype through `new.target.prototype`. With `None` the prototype
+    /// installed by [`Interp::set_host_class_proto`] is used, and `Object.prototype` if the
+    /// host installed none.
+    ///
+    /// Answers `None` for an id that was never registered: the C API would return an
+    /// exception, and silently making an ordinary object instead would move the failure to
+    /// the first `JS_GetOpaque` that no longer matches.
+    pub fn new_host_object(
+        &mut self,
+        proto: Option<Gc<JsObject>>,
+        class_id: ClassId,
+    ) -> Option<Gc<JsObject>> {
+        let class = self.realm.host_classes.def(class_id)?;
+        let proto = proto
+            .or_else(|| self.realm.host_classes.proto(class_id))
+            .or_else(|| Some(self.realm.object_proto.clone()));
+        Some(JsObject::host_object(self.heap, proto, class_id, class))
+    }
+
+    /// `JS_GetOpaque`: the payload of `value` when it is an instance of `class_id`.
+    ///
+    /// `None` covers both answers the C API gives as a null pointer — the value is not an
+    /// object, it is an object of another class, or the class never got a payload. A host
+    /// that has to tell them apart uses [`JsObject::host_class_id`].
+    pub fn host_opaque(&self, value: &Value, class_id: ClassId) -> Option<Opaque> {
+        let object = value.as_object()?;
+        if object.host_class_id()? != class_id {
+            return None;
+        }
+        object.host_opaque()
+    }
+
+    /// `JS_SetOpaque`: store `opaque` on `value`, answering whether it worked.
+    pub fn set_host_opaque(&self, value: &Value, opaque: Opaque) -> bool {
+        match value.as_object() {
+            Some(object) => object.set_host_opaque(opaque),
+            None => false,
+        }
     }
 
     /// A prototype for a built-in iterator, inheriting from `Iterator.prototype`.
@@ -2425,6 +2581,11 @@ impl<'a> Interp<'a> {
         if let Some(answer) = self.proxy_get_own_property(object, key)? {
             return Ok(answer);
         }
+        if let Some(exotic) = object.exotic()
+            && let Some(answer) = exotic.get_own_property(self, object, key)?
+        {
+            return Ok(answer);
+        }
         Ok(Self::ordinary_own_property(object, key))
     }
 
@@ -2436,6 +2597,13 @@ impl<'a> Interp<'a> {
         property: Property,
     ) -> JsResult<bool> {
         if let Some(accepted) = self.proxy_define_property(object, key, property.clone())? {
+            return Ok(accepted);
+        }
+        // A host class that intercepts definitions owns the attributes of the properties it
+        // defines: `_class`-style storage on the native side is the usual reason.
+        if let Some(exotic) = object.exotic()
+            && let Some(accepted) = exotic.define_own_property(self, object, key, &property)?
+        {
             return Ok(accepted);
         }
         // An array index is stored in the element vector, which can hold a plain value and
@@ -4429,6 +4597,30 @@ impl<'a> Interp<'a> {
                 .unwrap_or_else(|| Value::Object(object.clone()));
             return self.proxy_get(object, &receiver, key);
         }
+        // A host class's `get_property` trap replaces the whole read, prototype walk
+        // included — that is what makes a native accessor free rather than a JavaScript
+        // getter call.
+        if let Some(exotic) = object.exotic() {
+            let receiver_value = receiver
+                .cloned()
+                .unwrap_or_else(|| Value::Object(object.clone()));
+            if let Some(value) = exotic.get_property(self, object, key, &receiver_value)? {
+                return Ok(Some(value));
+            }
+            // With no `get_property` trap, a `get_own_property` trap still answers for the
+            // object itself: `[[Get]]` asks each object in the chain for its own descriptor
+            // and the hook lives exactly there. A key the trap reports as absent is still
+            // looked for on the prototype, which is why the search resumes *above*.
+            if let Some(property) = exotic.get_own_property(self, object, key)? {
+                return match property {
+                    Some(property) => self.read_property(property, object, receiver),
+                    None => match lookup_key_above(object, key) {
+                        Some((_, property)) => self.read_property(property, object, receiver),
+                        None => Ok(None),
+                    },
+                };
+            }
+        }
         // The element-vector and `length` shortcuts are string-only: an array index
         // has no symbol spelling.
         if let Some(text) = key.as_str() {
@@ -4446,24 +4638,36 @@ impl<'a> Interp<'a> {
             }
         }
         match lookup_key(object, key) {
-            Some((_, property)) => {
-                if property.is_accessor() {
-                    match &property.getter {
-                        Some(getter) if !matches!(getter, Value::Undefined) => {
-                            let receiver = receiver
-                                .cloned()
-                                .unwrap_or_else(|| Value::Object(object.clone()));
-                            self.call_value(getter.clone(), receiver, Vec::new())
-                                .map(Some)
-                        }
-                        // An accessor with no getter reads as `undefined`.
-                        _ => Ok(Some(Value::Undefined)),
-                    }
-                } else {
-                    Ok(property.value)
-                }
-            }
+            Some((_, property)) => self.read_property(property, object, receiver),
             None => Ok(None),
+        }
+    }
+
+    /// The value a property read answers.
+    ///
+    /// One place rather than three, because an accessor has to run with the *receiver* as
+    /// `this` whether the descriptor came from the property table, an exotic
+    /// `get_own_property` trap, or a prototype above one.
+    fn read_property(
+        &mut self,
+        property: Property,
+        object: &Gc<JsObject>,
+        receiver: Option<&Value>,
+    ) -> JsResult<Option<Value>> {
+        if property.is_accessor() {
+            match &property.getter {
+                Some(getter) if !matches!(getter, Value::Undefined) => {
+                    let receiver = receiver
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(object.clone()));
+                    self.call_value(getter.clone(), receiver, Vec::new())
+                        .map(Some)
+                }
+                // An accessor with no getter reads as `undefined`.
+                _ => Ok(Some(Value::Undefined)),
+            }
+        } else {
+            Ok(property.value)
         }
     }
 
@@ -4682,6 +4886,19 @@ impl<'a> Interp<'a> {
                 };
             }
         }
+        // A host class's `set_property` trap decides for itself. `Some(false)` is a
+        // refusal and means exactly what a proxy's `false` means.
+        if let Some(exotic) = object.exotic() {
+            let receiver = Value::Object(object.clone());
+            if let Some(accepted) = exotic.set_property(self, object, key, &value, &receiver)? {
+                return match (accepted, on_failure) {
+                    (true, _) | (false, DeleteFailure::Ignore) => Ok(()),
+                    (false, DeleteFailure::Throw) => {
+                        Err(self.type_error(format!("property '{key}' is read-only")))
+                    }
+                };
+            }
+        }
         // The element and `length` shortcuts only exist for string keys: an array
         // index has no symbol spelling, and a symbol named `length` is an ordinary
         // property.
@@ -4866,7 +5083,7 @@ impl<'a> Interp<'a> {
                 DeleteFailure::Ignore => Ok(()),
             };
         }
-        if let Some((owner, property)) = lookup_key(object, key) {
+        if let Some((owner, property)) = self.lookup_for_write(object, key)? {
             if property.is_accessor() {
                 match &property.setter {
                     Some(setter) if !matches!(setter, Value::Undefined) => {
@@ -4917,6 +5134,28 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    /// [`lookup_key`] for a store, with a host class's `get_own_property` trap first.
+    ///
+    /// The reference's `JS_SetPropertyInternal` asks the exotic `set_property` trap, and
+    /// *failing that* asks `get_own_property` for the descriptor — which is how a class with
+    /// a virtual accessor gets its setter run without implementing `set_property` at all.
+    /// Answering `Some(None)` from the hook does not end the search: the key may still be on
+    /// the prototype, so the walk resumes above the object.
+    fn lookup_for_write(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+    ) -> JsResult<Option<(Gc<JsObject>, Property)>> {
+        let Some(exotic) = object.exotic() else {
+            return Ok(lookup_key(object, key));
+        };
+        Ok(match exotic.get_own_property(self, object, key)? {
+            Some(Some(property)) => Some((object.clone(), property)),
+            Some(None) => lookup_key_above(object, key),
+            None => lookup_key(object, key),
+        })
+    }
+
     /// Delete `object[key]`.
     pub fn delete_property(&mut self, object: &Gc<JsObject>, key: &str) -> JsResult<bool> {
         self.delete_property_key(object, &PropertyKey::from(key))
@@ -4931,6 +5170,13 @@ impl<'a> Interp<'a> {
         // A proxy decides for itself, and may even throw; the invariant checks live in
         // `proxy_delete`.
         if let Some(answer) = self.proxy_delete(object, key)? {
+            return Ok(answer);
+        }
+        // A host class's `delete_property` trap decides; `false` is a refusal, which the
+        // caller reports as a failed delete.
+        if let Some(exotic) = object.exotic()
+            && let Some(answer) = exotic.delete_property(self, object, key)?
+        {
             return Ok(answer);
         }
         if let Some(index) = key.as_str().and_then(array_index)
@@ -5516,9 +5762,20 @@ impl<'a> Interp<'a> {
         if let Some(answer) = self.proxy_has(object, key)? {
             return Ok(answer);
         }
+        // A host class answers `in` for its own keys, which may live nowhere in a property
+        // table — `"x" in point` is true because the class says so, not because a property
+        // exists.
+        if let Some(exotic) = object.exotic()
+            && let Some(answer) = exotic.has_property(self, object, key)?
+        {
+            return Ok(answer);
+        }
         // `has_own` rather than `own_property_key`: an array's elements and its derived
         // `length` are invisible to the property table, and `Array.prototype` is an array.
-        if has_own(object, key) {
+        // A host class's `get_own_property` counts too, because the reference's
+        // `JS_HasProperty` asks `JS_GetOwnPropertyInternal`, and that is where the hook
+        // lives — a class with only `get_own_property` answers `in` through it.
+        if self.exotic_has_own(object, key)? {
             return Ok(true);
         }
         // A hole is *not* the end of the search: the chain may still have the key, which
@@ -5528,11 +5785,31 @@ impl<'a> Interp<'a> {
             if let Some(answer) = self.proxy_has(&ancestor, key)? {
                 return Ok(answer);
             }
-            if has_own(&ancestor, key) {
+            // Same for a host class: a prototype may be one, and `in` reaches it.
+            if let Some(exotic) = ancestor.exotic()
+                && let Some(answer) = exotic.has_property(self, &ancestor, key)?
+            {
+                return Ok(answer);
+            }
+            if self.exotic_has_own(&ancestor, key)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Whether `object` reports `key` as an own property, its class's `get_own_property`
+    /// trap included.
+    ///
+    /// The trap's `Some(Some(_))` means the key exists even though nothing in the property
+    /// table has it, which is what makes `"x" in nativeObject` true for a virtual property.
+    fn exotic_has_own(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool> {
+        if let Some(exotic) = object.exotic()
+            && let Some(answer) = exotic.get_own_property(self, object, key)?
+        {
+            return Ok(answer.is_some());
+        }
+        Ok(has_own(object, key))
     }
 
     /// `CreateListFromArrayLike`, optionally restricted to property keys.
@@ -10804,6 +11081,11 @@ impl<'a> Interp<'a> {
         if let Some(proto) = self.proxy_get_prototype_of(object)? {
             return Ok(proto);
         }
+        if let Some(exotic) = object.exotic()
+            && let Some(proto) = exotic.get_prototype(self, object)?
+        {
+            return Ok(proto);
+        }
         Ok(object.proto())
     }
 
@@ -10816,6 +11098,11 @@ impl<'a> Interp<'a> {
         if let Some(answer) = self.proxy_set_prototype_of(object, proto.clone())? {
             return Ok(answer);
         }
+        if let Some(exotic) = object.exotic()
+            && let Some(answer) = exotic.set_prototype(self, object, proto.clone())?
+        {
+            return Ok(answer);
+        }
         object.set_proto(proto);
         Ok(true)
     }
@@ -10825,12 +11112,22 @@ impl<'a> Interp<'a> {
         if let Some(answer) = self.proxy_is_extensible(object)? {
             return Ok(answer);
         }
+        if let Some(exotic) = object.exotic()
+            && let Some(answer) = exotic.is_extensible(self, object)?
+        {
+            return Ok(answer);
+        }
         Ok(object.is_extensible())
     }
 
     /// `[[PreventExtensions]]`, with the proxy trap when there is one.
     pub fn object_prevent_extensions(&mut self, object: &Gc<JsObject>) -> JsResult<bool> {
         if let Some(answer) = self.proxy_prevent_extensions(object)? {
+            return Ok(answer);
+        }
+        if let Some(exotic) = object.exotic()
+            && let Some(answer) = exotic.prevent_extensions(self, object)?
+        {
             return Ok(answer);
         }
         object.set_extensible(false);

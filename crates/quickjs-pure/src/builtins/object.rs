@@ -168,6 +168,10 @@ fn tag_of(interp: &Interp<'_>, value: &Value) -> String {
             ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. } => "Object",
             ObjectKind::Ordinary => "Object",
             ObjectKind::Promise(_) => "Promise",
+            // A host object answers `[object Object]`, not its class name: the reference
+            // names only its own built-in class ids here, so a `Point` from `point.c` is
+            // `[object Object]` and has to stay that way.
+            ObjectKind::HostClass(_) => "Object",
             // A *revoked* proxy has no target to recurse into, and answers `Object`.
             ObjectKind::Proxy(_) => "Object",
             // These four all name themselves through `Symbol.toStringTag` on their

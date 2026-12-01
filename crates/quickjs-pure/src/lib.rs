@@ -86,7 +86,7 @@ mod tzif;
 pub mod value;
 
 pub use interp::{FdInterest, Interp, JsResult, Signal, Task, Turn};
-pub use object::{Callable, JsObject, ObjectKind, Property};
+pub use object::{Callable, ClassDef, ClassId, Exotic, JsObject, ObjectKind, Opaque, Property};
 pub use value::{Cell, JsString, Value};
 
 /// Version string of the upstream QuickJS release this port tracks.
@@ -652,6 +652,72 @@ impl<'rt> Context<'rt> {
     pub fn global(&mut self) -> Value {
         let interp = self.interp();
         Value::Object(interp.realm.global.clone())
+    }
+
+    // -----------------------------------------------------------------------
+    // Host classes: the `JS_NewClass` / `JS_NewObjectProtoClass` / `JS_GetOpaque`
+    // surface an embedding needs to expose its own native object types.
+    // -----------------------------------------------------------------------
+
+    /// Register a class and get the id its instances will answer to (`JS_NewClassID` +
+    /// `JS_NewClass`).
+    ///
+    /// The definition carries the finalizer, the `gc_mark` callback and the exotic
+    /// methods; instances carry their own opaque payload from then on.
+    pub fn register_class(&mut self, def: crate::object::ClassDef) -> crate::object::ClassId {
+        self.interp().register_host_class(def)
+    }
+
+    /// Install the prototype that [`Context::new_class_instance`] uses when the host does
+    /// not name one (`JS_SetClassProto`).
+    pub fn set_class_proto(&mut self, id: crate::object::ClassId, proto: &Value) -> Result<()> {
+        let Some(proto) = proto.as_object() else {
+            return Err(Error::Exception(
+                "class prototype is not an object".to_string(),
+            ));
+        };
+        let proto = proto.clone();
+        self.interp().set_host_class_proto(id, proto);
+        Ok(())
+    }
+
+    /// A new instance of class `id` (`JS_NewObjectProtoClass`).
+    ///
+    /// `proto` is the `new.target.prototype` a constructor pass-through would use; `None`
+    /// takes the registered prototype. An id that was never registered is an error: the C
+    /// API answers an exception there, and quietly making an ordinary object instead would
+    /// move the failure to the first `JS_GetOpaque` that no longer matches.
+    pub fn new_class_instance(
+        &mut self,
+        id: crate::object::ClassId,
+        proto: Option<&Value>,
+    ) -> Result<Value> {
+        let proto = match proto {
+            None => None,
+            Some(value) => match value.as_object() {
+                Some(object) => Some(object.clone()),
+                None => return Err(Error::Exception("prototype is not an object".to_string())),
+            },
+        };
+        self.interp()
+            .new_host_object(proto, id)
+            .map(Value::Object)
+            .ok_or_else(|| Error::Exception(format!("class {id} is not registered")))
+    }
+
+    /// `JS_GetOpaque`: the payload of `value` when it is an instance of `id`.
+    pub fn class_opaque(
+        &mut self,
+        value: &Value,
+        id: crate::object::ClassId,
+    ) -> Option<crate::object::Opaque> {
+        self.interp().host_opaque(value, id)
+    }
+
+    /// `JS_SetOpaque`: store a payload on `value`, answering whether it is an instance of
+    /// *some* host class.
+    pub fn set_class_opaque(&mut self, value: &Value, opaque: crate::object::Opaque) -> bool {
+        self.interp().set_host_opaque(value, opaque)
     }
 
     /// A string value.

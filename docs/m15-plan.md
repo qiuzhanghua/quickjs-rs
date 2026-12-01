@@ -10,11 +10,11 @@ M15 的验收面比需求文档写的**小得多**（3 个 C 文件、30 个外�
 被编译，直接对 `JSValue` 做位运算、直接对 `object_ptr - 4` 上的 `ref_count` 做 `--`
 和 `++`。所以 ABI 不能在边界"转换"，必须**位兼容**。真正的工作量在这里，不在符号个数。
 
-另外有三个**引擎侧前置**在 M15 里躲不开，其中两个今天完全没有：
+另外有三个**引擎侧前置**在 M15 里躲不开：
 
-| 前置 | 今天 | 谁需要它 |
+| 前置 | 状态 | 谁需要它 |
 |---|---|---|
-| host-class（opaque / finalizer / exotic / 类 ID） | **不存在**（`ObjectKind` 是封闭枚举，没有 opaque 槽） | `point.c` 的全部功能 |
+| host-class（opaque / finalizer / exotic / 类 ID） | ✅ **S1 已补**（`ObjectKind::HostClass` + `Context::register_class` 一族，见 §5） | `point.c` 的全部功能 |
 | 原生模块加载（`dlopen` 一个 `.so`） | **不存在**（`fib.so` 被当源码读，报 `SyntaxError: ... not valid UTF-8`） | 三个验收文件全部 |
 | resizable `ArrayBuffer` | **不存在**（`maxByteLength` 是 `undefined`） | `tests/test_bjson.js` |
 
@@ -238,15 +238,30 @@ B2–B5 是"任何真实嵌入方都会碰"的一层；B6/B7 是 `JS_NewRuntime`
 
 每步都有可运行的出口，不允许"写完了但没法验证"。
 
-### S1：引擎长出 host-class（前置，约 3–5 天）
+### S1：引擎长出 host-class（前置，约 3–5 天）✅ 已完成
 
-- `ObjectKind` 增加 `HostClass { class_id, opaque, finalizer, gc_mark, exotic, call }`
-  或给 `JsObject` 加一个 `host: Option<Box<HostData>>` 槽位。
-- 公开一个对齐 FR-12 `ClassDef` 的入口：注册类（拿 `class_id`）、按原型+类创建对象、
-  读写 opaque、注册 finalizer、exotic 陷阱（`get_own_property`/`get_property`/`has_property`…）。
-- **出口**：Rust 测试里造一个带 finalizer 的 host class，drop 时 finalizer 被调一次；
-  `Value::Object` 上挂 opaque 取回来 `ptr::eq` 相同。
-- 这一条今天**完全没有**（`grep -rn "class_id\|Opaque" crates/quickjs-pure/src` 无命中）。
+- `ObjectKind::HostClass(Box<HostData>)`——载荷 `{ class_id, Rc<ClassDef>, opaque }`。
+  独立变体而非 `Ordinary` + 私有属性，因为 `JS_GetOpaque` 必须是**类检查**：
+  把 `Date` 传给要 `Point` 的方法得是 `TypeError`，不能是重新解释的指针。
+- 公开入口：`Context::register_class` / `set_class_proto` / `new_class_instance` /
+  `class_opaque` / `set_class_opaque`，对齐 FR-12 的 `ClassDef`。
+- finalizer 挂在 `HostData::drop`，所以"恰好一次"由所有权保证，而不是靠调用点自觉。
+- exotic 十个陷阱接进 `get_property_key_for` / `set_property_with_key` /
+  `delete_property_key` / `has_own_or_inherited` / `object_get_own_property` /
+  `object_define_own_property` / 四个原型与可扩展性内部方法。
+- **出口**：`crates/quickjs-pure/tests/host_class.rs`，19 个测试全绿——
+  finalizer 恰好一次（引用计数路径、收集器路径、无载荷实例三条）、
+  opaque `ptr::eq` 往返且按类隔离、`get_own_property` 单独就能撑起 `in`/`hasOwn`/
+  只读写入、`gc_mark` 的有无用两个 realm 对照（无 `gc_mark` 的环形垃圾确实收不掉）。
+
+三条语义按参考实现核过，不是猜的：
+
+- `get_prototype` 只影响 `[[GetPrototypeOf]]`，**不**影响属性读取——`JS_GetPropertyInternal`
+  走 `p->shape->proto`，不调该陷阱。手编模块实测：`Object.getPrototypeOf(o) === target`
+  为真而 `o.tag` 是 `undefined`。
+- 只有 `get_own_property` 的类，`in` 与 `Object.hasOwn` 都走它（`JS_HasProperty` 调
+  `JS_GetOwnPropertyInternal`），写入也走它（`JS_SetPropertyInternal` 拿描述符判属性）。
+- `Object.prototype.toString` 对 host 对象答 `[object Object]`，不是类名。
 
 ### S2：`quickjs-capi` 骨架 + D1/D2 的位层（约 2–3 天）
 
@@ -303,7 +318,7 @@ B2–B5 是"任何真实嵌入方都会碰"的一层；B6/B7 是 `JS_NewRuntime`
   外加 `JS_SetMemoryLimit`/`JS_SetInterruptHandler` 映射到已有能力。
 - 写 `crates/quickjs-capi/README.md`：给 Go/Python 绑定作者的一段可编译示例。
 
-**合计：S1–S5 约 13–19 天（到三个验收文件全绿），S6–S7 再 10–16 天（到 211 个符号）。**
+**合计：S1–S5 约 13–19 天（到三个验收文件全绿，S1 已用掉 2 天），S6–S7 再 10–16 天（到 211 个符号）。**
 
 ## 6. 风险与已否决的选项
 

@@ -447,6 +447,332 @@ impl Trace for Property {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Host classes
+// ---------------------------------------------------------------------------
+
+/// The id a host class is registered under: what `JS_NewClassID` hands out.
+///
+/// Zero means "no class" (`JS_INVALID_CLASS_ID`), which is why allocation starts at one:
+/// `JS_GetOpaque(val, 0)` has to match nothing, or every object in the realm would answer
+/// for a class that was never registered.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ClassId(u32);
+
+impl ClassId {
+    /// The id that matches no object (`JS_INVALID_CLASS_ID`).
+    pub const INVALID: ClassId = ClassId(0);
+
+    /// The id as the integer the C API speaks.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Whether this id could name a registered class.
+    pub fn is_valid(self) -> bool {
+        self.0 != ClassId::INVALID.0
+    }
+
+    /// Build one from the integer a host kept on its side.
+    pub fn from_raw(raw: u32) -> ClassId {
+        ClassId(raw)
+    }
+}
+
+impl fmt::Display for ClassId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A pointer the engine never dereferences.
+///
+/// This is the payload of `JS_SetOpaque`: the host owns whatever it points at, and the
+/// engine's whole involvement is handing it back unchanged, showing it to `gc_mark`, and
+/// passing it to the finalizer. Storing, copying and comparing a raw pointer are safe
+/// operations in Rust — only the host's own code ever dereferences it — which is what lets
+/// this live in `quickjs-pure` without the crate growing an `unsafe` block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Opaque(*mut ());
+
+impl Opaque {
+    /// The "nothing is set" pointer: what `JS_GetOpaque` answers for a host object whose
+    /// `JS_SetOpaque` never ran.
+    pub const NULL: Opaque = Opaque(std::ptr::null_mut());
+
+    /// Wrap a pointer the host owns.
+    pub fn new(pointer: *mut ()) -> Opaque {
+        Opaque(pointer)
+    }
+
+    /// The pointer back, for the host to dereference.
+    pub fn as_ptr(self) -> *mut () {
+        self.0
+    }
+
+    /// Whether nothing has been stored.
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+}
+
+impl fmt::Debug for Opaque {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Opaque({:p})", self.0)
+    }
+}
+
+/// The property behaviour a host class may override: the exotic half of `JSClassDef`.
+///
+/// Every method's default is "no opinion", so an implementation names only the traps it
+/// actually wants and everything else keeps the ordinary algorithm. That is what makes
+/// `point.c`'s class — which has no exotic methods at all — work with an empty impl.
+///
+/// The `Option` in each answer is the same two-level question `JSClassExoticMethods` asks:
+///
+/// * outer `None` — not my business, run the ordinary algorithm;
+/// * outer `Some(None)` — this object has no such property;
+/// * outer `Some(Some(x))` — here is the answer.
+///
+/// # Re-entrancy
+///
+/// A trap receives the interpreter and may call back into it, because a host property can
+/// be a JavaScript getter or a function on another object. It must not re-enter the *same*
+/// operation on the *same* object (`get_property` calling `interp.get_property(object, …)`
+/// for the key it was asked about), which recurses until the stack ends. The C API has the
+/// identical hazard.
+pub trait Exotic: 'static {
+    /// `[[GetOwnProperty]]` (`JSClassExoticMethods::get_own_property`).
+    fn get_own_property(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+        _key: &PropertyKey,
+    ) -> crate::interp::JsResult<Option<Option<Property>>> {
+        Ok(None)
+    }
+
+    /// `[[DefineOwnProperty]]` (`JSClassExoticMethods::define_own_property`).
+    fn define_own_property(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+        _key: &PropertyKey,
+        _property: &Property,
+    ) -> crate::interp::JsResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// `[[HasProperty]]` (`JSClassExoticMethods::has_property`).
+    fn has_property(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+        _key: &PropertyKey,
+    ) -> crate::interp::JsResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// `[[Delete]]` (`JSClassExoticMethods::delete_property`).
+    fn delete_property(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+        _key: &PropertyKey,
+    ) -> crate::interp::JsResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// `[[Get]]` (`JSClassExoticMethods::get_property`).
+    ///
+    /// Answers the *value*, and does its own prototype walk if it wants one; returning
+    /// `None` leaves the read to the ordinary algorithm.
+    fn get_property(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+        _key: &PropertyKey,
+        _receiver: &Value,
+    ) -> crate::interp::JsResult<Option<Value>> {
+        Ok(None)
+    }
+
+    /// `[[Set]]` (`JSClassExoticMethods::set_property`).
+    ///
+    /// `Some(false)` is a refusal, which the caller turns into a `TypeError` in strict code
+    /// and silence in sloppy code — exactly like a proxy's `set` trap.
+    fn set_property(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+        _key: &PropertyKey,
+        _value: &Value,
+        _receiver: &Value,
+    ) -> crate::interp::JsResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// `[[GetPrototypeOf]]` (`JSClassExoticMethods::get_prototype`).
+    fn get_prototype(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+    ) -> crate::interp::JsResult<Option<Option<Gc<JsObject>>>> {
+        Ok(None)
+    }
+
+    /// `[[SetPrototypeOf]]` (`JSClassExoticMethods::set_prototype`).
+    fn set_prototype(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+        _proto: Option<Gc<JsObject>>,
+    ) -> crate::interp::JsResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// `[[IsExtensible]]` (`JSClassExoticMethods::is_extensible`).
+    fn is_extensible(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+    ) -> crate::interp::JsResult<Option<bool>> {
+        Ok(None)
+    }
+
+    /// `[[PreventExtensions]]` (`JSClassExoticMethods::prevent_extensions`).
+    fn prevent_extensions(
+        &self,
+        _interp: &mut crate::interp::Interp<'_>,
+        _object: &Gc<JsObject>,
+    ) -> crate::interp::JsResult<Option<bool>> {
+        Ok(None)
+    }
+}
+
+/// A host class's finalizer: `JSClassDef::finalizer`.
+///
+/// Receives the class id and the payload, and nothing else — no interpreter, no context —
+/// because it runs from [`Drop`], at which point there may be neither.
+pub type HostFinalizer = Box<dyn Fn(ClassId, Opaque)>;
+
+/// A host class's `gc_mark` callback: `JSClassDef::gc_mark`.
+pub type HostGcMark = Box<dyn Fn(Opaque, &mut Tracer)>;
+
+/// What every instance of one host class shares: the engine's half of `JSClassDef`.
+///
+/// Shared by `Rc` with each instance rather than looked up in a table when needed, because
+/// the finalizer runs from `Drop` — at which point there is no interpreter, and often no
+/// `Context`, left to look anything up in.
+pub struct ClassDef {
+    /// The class name (`JSClassDef::class_name`). Used in diagnostics.
+    ///
+    /// It is deliberately *not* the `Object.prototype.toString` tag: the reference answers
+    /// `[object Object]` for a host object named `Point`, and only names its own built-in
+    /// class ids. Making this the tag would be a visible difference.
+    pub name: String,
+    /// Run once when an instance is released (`JSClassDef::finalizer`).
+    ///
+    /// Called from `Drop`, so it must not touch the object being destroyed and must not
+    /// allocate JavaScript values — it is not given an interpreter, which is what makes
+    /// both mistakes impossible rather than merely discouraged.
+    pub finalizer: Option<HostFinalizer>,
+    /// Report the JavaScript values an instance's opaque state points at
+    /// (`JSClassDef::gc_mark`).
+    ///
+    /// An instance whose Rust state holds a [`Gc`] has to say so here. The collector cannot
+    /// see inside an opaque pointer, so a hidden handle counts as a reference from *outside*
+    /// the heap — which makes the object it holds look like a root, and every garbage cycle
+    /// closed through it immortal. It is a leak rather than a use-after-free (an invisible
+    /// reference is still a reference), but it is a leak a host class creates without
+    /// noticing, which is why the C API makes the callback part of the class definition.
+    ///
+    /// The callback must only report edges: it runs from [`Trace::trace`], which the
+    /// collector calls while it holds a snapshot of the heap.
+    pub gc_mark: Option<HostGcMark>,
+    /// Property behaviour (`JSClassDef::exotic`).
+    pub exotic: Option<Rc<dyn Exotic>>,
+}
+
+impl ClassDef {
+    /// A class with no behaviour beyond being its own class id.
+    pub fn new(name: impl Into<String>) -> ClassDef {
+        ClassDef {
+            name: name.into(),
+            finalizer: None,
+            gc_mark: None,
+            exotic: None,
+        }
+    }
+
+    /// Attach the finalizer `JSClassDef::finalizer` would carry.
+    pub fn with_finalizer(mut self, finalizer: impl Fn(ClassId, Opaque) + 'static) -> ClassDef {
+        self.finalizer = Some(Box::new(finalizer));
+        self
+    }
+
+    /// Attach the `gc_mark` callback.
+    pub fn with_gc_mark(mut self, mark: impl Fn(Opaque, &mut Tracer) + 'static) -> ClassDef {
+        self.gc_mark = Some(Box::new(mark));
+        self
+    }
+
+    /// Attach the exotic methods.
+    pub fn with_exotic(mut self, exotic: Rc<dyn Exotic>) -> ClassDef {
+        self.exotic = Some(exotic);
+        self
+    }
+}
+
+impl fmt::Debug for ClassDef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClassDef")
+            .field("name", &self.name)
+            .field("finalizer", &self.finalizer.is_some())
+            .field("gc_mark", &self.gc_mark.is_some())
+            .field("exotic", &self.exotic.is_some())
+            .finish()
+    }
+}
+
+/// One instance of a host class: the class id, the class, and the host's payload.
+///
+/// Boxed inside [`ObjectKind`] because every `ObjectKind` is stored inline in the object
+/// header: an unboxed `Rc` plus a pointer plus an id would widen *every* object in the
+/// realm to no purpose.
+pub struct HostData {
+    /// Which class this is an instance of.
+    pub class_id: ClassId,
+    /// The class's shared behaviour.
+    pub class: Rc<ClassDef>,
+    /// The host's payload. See [`Opaque`].
+    pub opaque: Opaque,
+}
+
+impl Drop for HostData {
+    /// The finalizer's one and only call site.
+    ///
+    /// `HostData` is owned by exactly one `ObjectKind`, which is owned by exactly one
+    /// `ObjectData`, so this runs exactly once — when the last strong reference goes away
+    /// or when the cycle collector reclaims an unreachable object, which is the same two
+    /// moments the reference implementation runs `JSClassDef::finalizer`.
+    fn drop(&mut self) {
+        if let Some(finalizer) = &self.class.finalizer {
+            finalizer(self.class_id, self.opaque);
+        }
+    }
+}
+
+impl Trace for HostData {
+    fn trace(&self, tracer: &mut Tracer) {
+        // Nothing in the opaque state is visible to the collector unless the class says
+        // so: `gc_mark` is the host's declaration that its Rust state holds `Gc` handles.
+        if let Some(mark) = &self.class.gc_mark {
+            mark(self.opaque, tracer);
+        }
+    }
+}
+
 /// A host function: a native function plus the state it captured.
 ///
 /// `NativeFn` is a bare `fn` pointer, so a builtin that needs state (an open-file table,
@@ -1066,6 +1392,13 @@ pub enum ObjectKind {
     },
     /// A `FinalizationRegistry`: the cleanup callback and its live registrations.
     Finalization(Box<FinalizationState>),
+    /// An instance of a class the host registered (`JS_NewObjectProtoClass`).
+    ///
+    /// Deliberately not folded into `Ordinary` with the payload in a private property:
+    /// `JS_GetOpaque` has to be a class check as well as a pointer read, so that handing a
+    /// `Date` to a method expecting a `Point` is a `TypeError` rather than a reinterpreted
+    /// pointer.
+    HostClass(Box<HostData>),
 }
 
 /// The mutable half of a `FinalizationRegistry`.
@@ -1342,6 +1675,8 @@ impl Trace for ObjectKind {
                     registration.token.trace(tracer);
                 }
             }
+            // An instance's own state is invisible unless the class declared a `gc_mark`.
+            ObjectKind::HostClass(data) => data.trace(tracer),
         }
     }
 }
@@ -1604,6 +1939,87 @@ impl JsObject {
                 proto,
             ),
         )
+    }
+
+    /// An instance of a host class (`JS_NewObjectProtoClass`).
+    ///
+    /// The opaque starts null; the host fills it with [`JsObject::set_host_opaque`], which
+    /// is the order `point.c` uses (create the object, then hand it the payload) and the
+    /// order that makes a finalizer's "the opaqued may still be null" note true.
+    pub fn host_object(
+        heap: &js_gc::Heap,
+        proto: Option<Gc<JsObject>>,
+        class_id: ClassId,
+        class: Rc<ClassDef>,
+    ) -> Gc<JsObject> {
+        Gc::new(
+            heap,
+            JsObject::new(
+                ObjectKind::HostClass(Box::new(HostData {
+                    class_id,
+                    class,
+                    opaque: Opaque::NULL,
+                })),
+                proto,
+            ),
+        )
+    }
+
+    /// Whether this object is an instance of a host class.
+    pub fn is_host_class(&self) -> bool {
+        matches!(self.data.borrow().kind, ObjectKind::HostClass(_))
+    }
+
+    /// This object's class id, when it is a host class instance.
+    pub fn host_class_id(&self) -> Option<ClassId> {
+        match &self.data.borrow().kind {
+            ObjectKind::HostClass(data) => Some(data.class_id),
+            _ => None,
+        }
+    }
+
+    /// The class definition this object belongs to, when it is a host class instance.
+    pub fn host_class(&self) -> Option<Rc<ClassDef>> {
+        match &self.data.borrow().kind {
+            ObjectKind::HostClass(data) => Some(data.class.clone()),
+            _ => None,
+        }
+    }
+
+    /// The exotic methods of this object's class, if it has a class and the class has any.
+    ///
+    /// Cloned out of the object's data rather than borrowed, because every caller is about
+    /// to call back into the interpreter and the trap may reach this very object.
+    pub fn exotic(&self) -> Option<Rc<dyn Exotic>> {
+        match &self.data.borrow().kind {
+            ObjectKind::HostClass(data) => data.class.exotic.clone(),
+            _ => None,
+        }
+    }
+
+    /// The opaque payload, when this object is a host instance.
+    ///
+    /// `None` distinguishes "not a host instance" from an instance whose `JS_SetOpaque`
+    /// never ran, which is the distinction `JS_GetOpaque` versus `JS_GetOpaque2` exists
+    /// for: the first answers `NULL` for both, the second raises a `TypeError` for the
+    /// class mismatch.
+    pub fn host_opaque(&self) -> Option<Opaque> {
+        match &self.data.borrow().kind {
+            ObjectKind::HostClass(data) => Some(data.opaque),
+            _ => None,
+        }
+    }
+
+    /// Store the opaque payload (`JS_SetOpaque`). Answers whether the object is a host
+    /// instance at all.
+    pub fn set_host_opaque(&self, opaque: Opaque) -> bool {
+        match &mut self.data.borrow_mut().kind {
+            ObjectKind::HostClass(data) => {
+                data.opaque = opaque;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A callable object.
@@ -2541,6 +2957,17 @@ pub fn lookup_key(object: &Gc<JsObject>, key: &PropertyKey) -> Option<(Gc<JsObje
     if let Some(property) = own_property_including_array(object, key) {
         return Some((object.clone(), property));
     }
+    lookup_key_above(object, key)
+}
+
+/// [`lookup_key`] starting *above* `object`: its prototype and upwards.
+///
+/// Split out for the exotic `[[GetOwnProperty]]` hook, which can report a key as absent on
+/// the object itself — after which the read still has to find it on the prototype.
+pub fn lookup_key_above(
+    object: &Gc<JsObject>,
+    key: &PropertyKey,
+) -> Option<(Gc<JsObject>, Property)> {
     for ancestor in object.chain() {
         if let Some(property) = own_property_including_array(&ancestor, key) {
             return Some((ancestor, property));
