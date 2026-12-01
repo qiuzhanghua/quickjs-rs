@@ -26,9 +26,54 @@ use crate::value::{Cell, JsSymbol, Value};
 /// view of a detached buffer reads `undefined` from every index.
 pub struct BufferStorage {
     /// The bytes, in memory order.
+    ///
+    /// `bytes.len()` *is* the byte length: resizing is `Vec::resize`, which is what keeps the
+    /// length, the capacity and the pointer from ever disagreeing.
     pub bytes: Vec<u8>,
     /// Whether `transfer()` has taken the bytes away.
     pub detached: bool,
+    /// The most bytes this buffer may grow to, or `None` when it cannot grow at all.
+    ///
+    /// `Some(max)` is what `new ArrayBuffer(n, {maxByteLength: max})` asks for: `resizable`
+    /// answers `true`, `maxByteLength` answers `max`, and `resize` may move the length
+    /// anywhere up to it. A fixed-length buffer answers `false`/the byte length.
+    pub max_byte_length: Option<usize>,
+}
+
+impl BufferStorage {
+    /// Storage for a fixed-length buffer, which is what every caller but a resizable
+    /// constructor wants.
+    pub fn fixed(bytes: Vec<u8>) -> BufferStorage {
+        BufferStorage {
+            bytes,
+            detached: false,
+            max_byte_length: None,
+        }
+    }
+
+    /// Storage for a resizable buffer of `bytes` bytes that may grow to `max`.
+    pub fn resizable(bytes: Vec<u8>, max: usize) -> BufferStorage {
+        BufferStorage {
+            bytes,
+            detached: false,
+            max_byte_length: Some(max),
+        }
+    }
+
+    /// Whether `resize` can change this buffer's length.
+    pub fn is_resizable(&self) -> bool {
+        self.max_byte_length.is_some()
+    }
+
+    /// What `maxByteLength` reports: the ceiling for a resizable buffer, and the current
+    /// length for a fixed one — which is what the getter's `IsDetachedBuffer`/`IsFixedLength`
+    /// split in the spec amounts to once the length stops changing.
+    pub fn max_byte_length(&self) -> usize {
+        match self.max_byte_length {
+            Some(max) => max,
+            None => self.bytes.len(),
+        }
+    }
 }
 
 impl JsObject {

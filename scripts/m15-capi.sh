@@ -401,7 +401,8 @@ C
 # dynamic symbol table — which means this stage failing is the honest signal that `qjs`
 # stopped exporting the C API (a missing `-rdynamic`, or a symbol nobody implemented).
 #
-# fib and point only: bjson needs the object reader/writer, so it belongs to S5.
+# All three: fib and point are plain C modules, bjson is the one that needs the object
+# reader/writer — so this stage is also the S5 check, in the place a user would hit it.
 native_module_stage() {
     command -v cargo >/dev/null 2>&1 || die "no cargo"
     cargo build -q -p quickjs-cli || die "could not build qjs"
@@ -411,15 +412,17 @@ native_module_stage() {
     dir=$WORK/native
     rm -rf "$dir"
     mkdir -p "$dir"
-    for name in fib point; do
+    for src in examples/fib examples/point tests/bjson; do
+        name=$(basename "$src")
         gcc -c -fPIC -O2 -DJS_SHARED_LIBRARY -I"$ORACLE" -o "$dir/$name.pic.o" \
-            "$ORACLE/examples/$name.c" || die "could not compile $name.c"
+            "$ORACLE/$src.c" || die "could not compile $src.c"
         gcc -shared -o "$dir/$name.so" "$dir/$name.pic.o" -lm || die "could not link $name.so"
     done
-    cp "$ORACLE/examples/test_fib.js" "$ORACLE/examples/test_point.js" "$dir/"
+    cp "$ORACLE/examples/test_fib.js" "$ORACLE/examples/test_point.js" \
+       "$ORACLE/tests/test_bjson.js" "$dir/"
 
     fail=0
-    for name in fib point; do
+    for name in fib point bjson; do
         driver="test_$name.js"
         if ! ( cd "$dir" && "$qjs" -m "$driver" >"$dir/$driver.ours" 2>&1 ); then
             printf '  FAIL %s\n' "$driver"
@@ -441,7 +444,7 @@ native_module_stage() {
         fi
     done
     [ "$fail" -eq 0 ] || die "a native module did not run"
-    echo "native: fib and point modules loaded by qjs"
+    echo "native: fib, point and bjson modules loaded by qjs"
 }
 
 cmd_symbols() {

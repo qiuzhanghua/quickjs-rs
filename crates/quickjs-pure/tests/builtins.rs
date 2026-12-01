@@ -5184,3 +5184,64 @@ fn an_array_index_consults_the_prototype_chain_before_the_element_vector() {
         "7 false\n7 1\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Resizable ArrayBuffer
+// ---------------------------------------------------------------------------
+
+/// Run `source` and answer what it prints, with `.` failures reported through the message.
+fn resizable(source: &str) -> String {
+    let runtime = quickjs::Runtime::new();
+    let mut context = quickjs::Context::new(&runtime);
+    match context.eval(source) {
+        Ok(_) => context.take_output(),
+        Err(error) => panic!("{source} failed: {error}"),
+    }
+}
+
+#[test]
+fn a_fixed_buffer_reports_its_own_length_as_the_maximum() {
+    // `maxByteLength` on a fixed buffer is its length, not `undefined`: every caller that
+    // reads it does so before asking whether the buffer is resizable at all.
+    assert_eq!(
+        resizable(
+            "let b = new ArrayBuffer(4);\n\
+             print(b.byteLength, b.maxByteLength, b.resizable);\n"
+        ),
+        "4 4 false\n"
+    );
+}
+
+#[test]
+fn a_resizable_buffer_remembers_its_ceiling() {
+    // The two numbers being equal does not make the buffers the same: this is the case that
+    // a comparison-based implementation gets wrong.
+    assert_eq!(
+        resizable(
+            "let b = new ArrayBuffer(4, {maxByteLength: 4});\n\
+             print(b.byteLength, b.maxByteLength, b.resizable);\n\
+             let c = new ArrayBuffer(4, {maxByteLength: 8});\n\
+             c.resize(8); print(c.byteLength, c.maxByteLength);\n\
+             c.resize(2); print(c.byteLength);\n"
+        ),
+        "4 4 true\n8 8\n2\n"
+    );
+}
+
+#[test]
+fn resizing_past_the_ceiling_throws_and_growing_zero_fills() {
+    assert_eq!(
+        resizable(
+            "let b = new ArrayBuffer(2, {maxByteLength: 8});\n\
+             new Uint8Array(b)[0] = 7;\n\
+             b.resize(8);\n\
+             let v = new Uint8Array(b);\n\
+             print(v[0], v[7], v.buffer === b);\n\
+             try { b.resize(9); } catch (e) { print(e.name); }\n\
+             try { new ArrayBuffer(2).resize(4); } catch (e) { print(e.name); }\n\
+             new Uint8Array(b).fill(1);\n\
+             try { new ArrayBuffer(4, {maxByteLength: 2}); } catch (e) { print(e.name); }\n"
+        ),
+        "7 0 true\nRangeError\nTypeError\nRangeError\n"
+    );
+}

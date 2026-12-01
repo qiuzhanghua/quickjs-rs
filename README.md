@@ -55,14 +55,14 @@
 | M5 | ES6+ 运行期（class/generator/async/迭代/解构/模板/Proxy） | ✅ 私有类元素 `#x` 已在 M10a 补齐 |
 | M6 | 模块系统 + 动态 `import()` + JSON/text 模块 | ✅ `hello_module.js` 与参考逐字节一致 |
 | M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用；Unicode 属性表（`\p{…}`）**613/613**，含 `v` 模式 emoji 字符串属性（`\p{RGI_Emoji}` 等 7 个，`RGI_Emoji` 按规范实现为其余 6 个的并集）；`v` 模式集合运算（差/交/`\q{}`）、**lookbehind（含变长）**、**命名捕获组**（`m.groups` / `$<name>`）、**`RegExp.escape`** 均已补；**`\uXXXX` 字符串字面量现已保留孤立代理**（`Wtf8` 下沉到 `quickjs-parse`，字面量/AST/常量池/运行时同一表示）。Unicode 归一化（`String.prototype.{normalize,isWellFormed,toWellFormed}`）已实现，四种形式对 `NormalizationTest.txt` 全量一致，见 `scripts/normalize-conformance.py`。`String.prototype.replaceAll` 与 `$` 展开的共用实现 `GetSubstitution` 已补（`replaceAll` 45/45、`replace` 55/55，全部按 UTF-16 码元），正则子类的 `@@replace` 也因此可达。 |
-| M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView 可用，`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry` 已补；缺 resizable `ArrayBuffer` 与 `TypedArray` 个别方法 |
+| M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView 可用，`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry` 已补；resizable `ArrayBuffer` 的构造/`maxByteLength`/`resizable`/`resize` 已补（M15 S5 需要），缺的是它的视图语义与 `TypedArray` 个别方法 |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ **不做**（见下） |
 | ~~M9.5~~ | ~~`os.setReadHandler`/`setWriteHandler`~~ | ❌ **不做**（见下） |
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
 | M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.12×–0.47×**（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.12× 是唯一破 0.15× 地板的用例，它的自耗 39.5% 是 `match` 分派本身——Rust 表达不了 computed goto。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
-| M15 | C ABI 层 | 🟡 进行中（S1–S4 完成：`.so` 原生模块已被 `qjs -m` 加载，`test_fib.js`/`test_point.js` 与参考实现逐字节一致；库导出 52 个符号）：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)：验收面实测只有 3 个 C 文件、30 个外部符号，但要求 `JSValue` 位兼容（`static inline` 的 `JS_DupValue` 直接写载荷 `-4`），详见该文 §2（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
+| M15 | C ABI 层 | 🟡 进行中（S1–S5 完成：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；库导出 56 个符号）：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)：验收面实测只有 3 个 C 文件、30 个外部符号，但要求 `JSValue` 位兼容（`static inline` 的 `JS_DupValue` 直接写载荷 `-4`），详见该文 §2（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
 
@@ -150,7 +150,7 @@ quickjs = { package = "quickjs-pure", version = "0.9" }
 | BJSON（M15） | 是 C API 能力（参考靠 `tests/bjson.c` 编出的 `bjson.so`），随 C ABI 层一起做 |
 | AOT 产物的 `std`/`os` 与事件循环 | 没有：宿主层是独立的不可发布 crate，产物里摸到 `os.setTimeout` 会响亮失败 |
 | `Atomics`/`SharedArrayBuffer`（M8） | `undefined`；相关用例按 feature 跳过 |
-| resizable `ArrayBuffer`（`rab.resize`） | `undefined`，test262 里 76 条据此失败 |
+| resizable `ArrayBuffer` 的视图语义 | 构造/`maxByteLength`/`resizable`/`resize` 已有；缺长度跟随缓冲区的视图、收缩即分离、`transferToFixedLength`（解除 feature 跳过实测 +91/0/仍 370 失败） |
 | `Uint8Array.prototype.toSpliced`  等个别方法 | 为 `undefined`（TypedArray 的 29 个数组方法里已有 28 个） |
 | `Function.prototype.toString` | 用户函数返回 `[native code]` 而不是源码文本 |
 

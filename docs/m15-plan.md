@@ -378,7 +378,7 @@ S2 的 13 个 + 本步 34 个）：
   发布，而 `JS_SetModuleExportList` 还要调 `JS_NewCFunction2`——任何用函数表导出值的
   模块都会直接 abort。现在发布范围包住整个 `instantiate`。
 
-### S5：BJSON（约 3–4 天）
+### S5：BJSON（约 3–4 天）✅ 已完成
 
 - `JS_WriteObject`/`JS_ReadObject` + `JS_GetArrayBuffer`/`JS_NewArrayBufferCopy`。
 - **好消息**：`tests/test_bjson.js` 里**没有任何硬编码的十六进制期望值**（`toHex` 只在
@@ -393,6 +393,38 @@ S2 的 13 个 + 本步 34 个）：
   验收里带一个空洞，正是本项目一直在修的那类问题。
 - **出口**：`./qjs -m tests/test_bjson.js` exit 0 且无输出。
 
+**结果**：出口达成——`test_bjson.js` 静默通过，且与参考实现**逐字节一致**（stdout/stderr/
+退出码三项）。三个验收驱动因此全部绿，`scripts/m15-capi.sh` 报
+`three drivers byte-identical to the reference`。
+
+- `src/bjson.rs`：`JS_WriteObject`/`JS_ReadObject` + `JS_GetArrayBuffer`/
+  `JS_NewArrayBufferCopy`，共 4 个新符号（lib 现在导出 56 个）。
+- 引擎：`BufferStorage` 增加 `max_byte_length`，`ArrayBuffer` 补上
+  `new ArrayBuffer(n, {maxByteLength})`、`maxByteLength`、`resizable`、`resize`。
+
+五条实测结论：
+
+- **格式可以自己定，但只因为驱动不检查字节**。`test_bjson.js` 里唯一的 `toHex` 调用在
+  `if (0)` 里，它断言的是 `toStr(write(x)) == toStr(read(write(x)))` 以及引用同一性。所以
+  写的是自己的 LEB128 tag 流，模块注释里写明了这一点，而不是假装是上游格式。
+- **对象必须先登记、后填内容**。`TAG_REFERENCE` 的索引是「首次见到」的顺序，而写入端在
+  写对象体之前就登记了它。第一版读取端在填完之后才登记，于是 `bjson_test_reference`
+  的环状引用全部指向错的对象——报的是 `invalid object format`，因为索引越界了。
+- **`resizable` 需要独立的标志字节**。`new ArrayBuffer(4)` 和
+  `new ArrayBuffer(4, {maxByteLength: 4})` 的 `byteLength`/`maxByteLength` 都是 4 和 4，
+  靠比较两个数来推断可调性会让 `assert(ab.resizable)` 失败。
+- **空洞要写成 `undefined`**。参考实现的 fast-array 写入循环就是这么做的，所以
+  `[1,,3]` 往返成 `[1,undefined,3]`。把它当「不支持的内置标记」报错，驱动在
+  `[1, , 2, , 3]` 上直接挂掉。
+- **`new ArrayBuffer(2^53-1)` 必须是 `RangeError`**。改成可失败分配（`try_reserve_exact`）
+  之前，`vec![0; length]` 直接 abort 进程；`ArrayBuffer/allocation-limit.js` 因此从通过变
+  成崩溃。这是这一轮唯一一次 test262 回归，修完后 diff 是 **+0/−0**。
+
+**一个必须记下来的取舍**：resizable `ArrayBuffer` 只补到 M15 需要的那一层，test262 的
+`resizable-arraybuffer` feature **仍然跳过**。实测解除跳过是 **+91 通过 / 0 回归 / 370 仍
+失败**——剩下的是长度跟随缓冲区的视图、收缩即分离既有视图、`transferToFixedLength`。
+把 feature 标成支持会让公开数字从 85.1% 掉到 83.7%，那才是把缺口藏起来。
+
 ### S6：B2–B5 收口（约 5–8 天）
 
 - 把 129 个符号做完，重点是 `JS_GetOwnPropertyNames`/`JS_DefineProperty*` 的 flags
@@ -406,7 +438,7 @@ S2 的 13 个 + 本步 34 个）：
   外加 `JS_SetMemoryLimit`/`JS_SetInterruptHandler` 映射到已有能力。
 - 写 `crates/quickjs-capi/README.md`：给 Go/Python 绑定作者的一段可编译示例。
 
-**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1–S4 已用掉 7 天），S6–S7 再 10–16 天（到 211 个符号）。**
+**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1–S5 已用掉 9 天），S6–S7 再 10–16 天（到 211 个符号）。**
 
 ## 6. 风险与已否决的选项
 

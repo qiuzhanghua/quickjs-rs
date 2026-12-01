@@ -314,7 +314,7 @@ crates/
 | M5 ✅ | ES6+ 语法运行期（class/generator/async/迭代/解构/模板/Proxy） | 已完成：`test_language.js`、`test_closure.js` 全部通过；`Promise`/async/`for await`/async generator 就位。原残留的私有类元素已在 M10a 补齐（字段、方法、访问器、brand） |
 | M6 ✅ | 模块系统 + 动态 import + JSON 模块 | 已完成：`test_cyclic_import.js`、`hello_module.js` 与参考**逐字节一致**；循环导入、live binding、`export *`、`with { type }`、`import.meta`、`import()` 全对拍 |
 | M7 | 正则引擎 + Unicode 表 | ✅ `\p{…}` **613/613**，含 `v` 模式 7 个 emoji 字符串属性（`RGI_Emoji` 按规范实现为其余 6 个的并集，不另存一份表）；`v` 模式集合运算与参考一致；lookbehind（含变长）、命名捕获组 `(?<n>)`、`RegExp.escape` 均已补，test262 RegExp 区域 **+81 修好 / 0 回归**；`\uXXXX` 字符串字面量现保留孤立代理（`Wtf8` 下沉到 `quickjs-parse`，词法/AST/常量池/原子/运行时同一表示） |
-| M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView/弱引用一族已完成，`ArrayBuffer.prototype.transfer`、`TypedArray.prototype.toReversed`/`with` 已有；缺 **resizable `ArrayBuffer`**（`new ArrayBuffer(n,{maxByteLength})` 无 `.resize`）、`Uint8Array.fromBase64`/`toBase64` |
+| M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView/弱引用一族已完成，`ArrayBuffer.prototype.transfer`、`TypedArray.prototype.toReversed`/`with` 已有；**resizable `ArrayBuffer` 的构造/`maxByteLength`/`resizable`/`resize` 已补**（M15 S5 需要），但 resizable 的*视图*语义（长度跟随缓冲区、收缩即分离、`transferToFixedLength`）还没有，所以 test262 的 `resizable-arraybuffer` 仍按 feature 跳过（实测解除跳过：+91 / 0 回归 / 仍 370 失败）；缺 `Uint8Array.fromBase64`/`toBase64` |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ 不做：单线程引擎，`wait` 无法真阻塞、`notify` 无等待者 |
 | M9 ✅ | `std`/`os`/事件循环 + CLI + REPL | 已完成：`test_std.js`、CLI 选项矩阵、`qjs -i` 跑参考的 `repl.js`。Worker 随 `Atomics` 一起不做 |
 | **M10** ✅ | **语言收尾：私有类元素 `#x` + test262 尺子 + 早期错误收口** | M10a/M10b 已完成：`language` 可运行通过率 63.8% → **91.0%**（+6468/-1）。M10c 早期错误按 [`m10-plan.md`](m10-plan.md) §5 **不设完成日期**，按"类"分批长期推进 |
@@ -420,7 +420,7 @@ M4 交付后，标准库第一波可用：`Object.keys`、`[1,2,3].map(x=>x*2)`�
 | `Worker` | 不存在；与 `Atomics` 一起不做（没有并发模型） | ❌ 不做 |
 | 私有类字段/方法 `#x` | 编译器报 `private class fields are not supported`；19 个 `private_*` opcode 已定义、VM 未实现 | M5 残留 |
 | `Atomics` / `SharedArrayBuffer` | `undefined`；487 条按 feature 跳过 | ❌ 不做（单线程，语义无法真实执行） |
-| resizable `ArrayBuffer`（`rab.resize`/`transfer`） | `undefined`；test262 里 76 条据此失败 | M8 |
+| resizable `ArrayBuffer` 的视图语义 | 构造函数、`maxByteLength`、`resizable`、`resize` 已有；仍缺长度跟随缓冲区的视图、收缩时分离既有视图、`transferToFixedLength`——test262 里 `resizable-arraybuffer` 解除跳过会 **+91 / 0 回归 / 370 仍失败**，所以仍按 feature 跳过 | M8 |
 | TypedArray 的 `toSpliced` 等个别方法 | 29 个数组方法里已有 28 个，缺 `toSpliced` | M8 收尾 |
 | 通用语法错误的输出格式 | 已带 `SyntaxError:` 前缀，但仍缺参考的 `at file:line:col` 位置行 | 未排期 |
 | `Function.prototype.toString` | 用户函数返回 `[native code]` 而非源码文本 | 未排期 |

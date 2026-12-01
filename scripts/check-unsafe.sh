@@ -46,15 +46,19 @@ crates/quickjs-pure/src/interp.rs
 #   src/modules.rs — `dlopen`/`dlsym`、调用模块的 `js_init_module` 函数指针。
 #   src/host.rs   — 把 `&mut Interp` 的生命周期擦除后交给 C 回调（守卫保证不越界）。
 #   src/value_helpers.rs — 转调 `convert` 的安全封装；本身只有一处 SAFETY 注释里的 unsafe。
+#   src/bjson.rs  — 序列化器的两个 C 入口（`JS_WriteObject`/`JS_ReadObject`）要接裸指针，
+#                    `JS_GetArrayBuffer` 还要把缓冲区里的字节借出去。
 #
 # 位编码（src/jsvalue.rs）是**零 unsafe**的：它只做整数运算，能不要 unsafe 就不要。
 #
-# 测试文件也在扫描范围内，所以 `tests/abi.rs` 单独列出来：它的职责就是做 C 侧的算术
+# 测试文件也在扫描范围内，所以 `tests/abi.rs` 和 `tests/bjson.rs` 单独列出来：它们的职责
+# 就是按 C 的方式调用（前者做位算术，后者拿 `JS_WriteObject` 的裸指针），
 # （`(uint32_t *)payload - 4` 的读写、`__JS_FreeValue` 的调用），不做这些就证明不了
 # 布局对得上。把测试排除在扫描外会让这条规则对测试失效。
 allowed="$allowed
 crates/quickjs-capi/src/alloc.rs
 crates/quickjs-capi/src/convert.rs
+crates/quickjs-capi/src/bjson.rs
 crates/quickjs-capi/src/cdefs.rs
 crates/quickjs-capi/src/host.rs
 crates/quickjs-capi/src/lib.rs
@@ -63,6 +67,7 @@ crates/quickjs-capi/src/value_helpers.rs
 crates/quickjs-capi/src/objects.rs
 crates/quickjs-capi/src/runtime.rs
 crates/quickjs-capi/tests/abi.rs
+crates/quickjs-capi/tests/bjson.rs
 crates/quickjs-capi/tests/objects.rs
 "
 

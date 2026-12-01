@@ -37,6 +37,7 @@
 use core::ffi::c_void;
 
 pub mod alloc;
+pub mod bjson;
 pub mod cdefs;
 pub mod convert;
 pub mod host;

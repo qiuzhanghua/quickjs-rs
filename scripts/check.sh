@@ -33,6 +33,13 @@ echo "== scripts/check-no-engine-deps.sh (NFR-7)"
 echo "== scripts/m15-capi.sh --abi (C ABI smoke test)"
 ./scripts/m15-capi.sh --abi
 
+# The three acceptance drivers, whole-process: `qjs -m` against the reference `qjs -m`,
+# with the `.so` modules built here and *not* linked against our library. This is the
+# real acceptance test from docs/m15-plan.md §1 — exit code, stdout and stderr all have to
+# match byte for byte, which is why it is separate from the smoke test above.
+echo "== scripts/m15-capi.sh (native modules, three drivers)"
+./scripts/m15-capi.sh
+
 # The upstream suite, test by test. This is the step that used to be ad hoc, and the
 # reason `test_loop.js` and `test_bigint.js` went unmeasured: it is skipped, loudly,
 # when the reference interpreter is not built.

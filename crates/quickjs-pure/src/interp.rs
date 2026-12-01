@@ -10993,7 +10993,7 @@ impl<'a> Interp<'a> {
     /// throws. The wrapper carries its primitive in `_value` — the same slot
     /// `new Number(x)` and friends fill in — so `valueOf` and the prototype methods work
     /// on a boxed value no constructor ever built.
-    pub(crate) fn object_from(&mut self, value: &Value) -> JsResult<Gc<JsObject>> {
+    pub fn object_from(&mut self, value: &Value) -> JsResult<Gc<JsObject>> {
         let (prototype, primitive) = match value {
             Value::Object(object) => return Ok(object.clone()),
             Value::String(text) => {
@@ -11021,6 +11021,36 @@ impl<'a> Interp<'a> {
         let object = self.new_object(prototype);
         self.internal_set(&object, "_value", primitive);
         Ok(object)
+    }
+
+    /// Make `object` a wrapper of `value`, the way [`Interp::object_from`] would build one.
+    ///
+    /// Split out for a reader that has to create the object *before* it knows what it wraps:
+    /// `JS_ReadObject` registers every object in the order it was written, and a wrapper is
+    /// written before its primitive, so the placeholder has to exist first and be filled in
+    /// afterwards. Doing it here keeps one implementation of "what makes a wrapper" rather
+    /// than a second in the deserialiser.
+    pub fn fill_wrapper(&mut self, object: &Gc<JsObject>, value: &Value) -> JsResult<()> {
+        let prototype = match value {
+            Value::String(_) => self.realm.string_proto.clone(),
+            Value::Int(_) | Value::Float(_) => self.realm.number_proto.clone(),
+            Value::Bool(_) => self.realm.boolean_proto.clone(),
+            Value::Symbol(_) => self.realm.symbol_proto.clone(),
+            Value::BigInt(_) => self.realm.bigint_proto.clone(),
+            _ => {
+                return Err(Signal::Throw(self.make_error(
+                    "TypeError",
+                    &format!("cannot box {}", value.to_js_string()),
+                )));
+            }
+        };
+        object.set_proto(prototype);
+        if let Value::String(text) = value {
+            self.init_string_wrapper(object, text);
+            return Ok(());
+        }
+        self.internal_set(object, "_value", value.clone());
+        Ok(())
     }
 
     /// `a == b`, the coercing comparison.

@@ -336,6 +336,29 @@ fn install_array_buffer(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     );
     define_method(&proto, "transfer", 0, buffer_transfer, interp);
     define_method(&proto, "slice", 2, buffer_slice, interp);
+    define_method(&proto, "resize", 1, buffer_resize, interp);
+    // `maxByteLength` and `resizable` are accessors for the same reason `byteLength` is: a
+    // detached buffer answers `0`/`false` rather than a stale number.
+    let max_getter = interp.new_native("get maxByteLength", 0, buffer_max_byte_length_getter);
+    proto.define(
+        "maxByteLength",
+        Property {
+            getter: Some(Value::Object(max_getter)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
+    );
+    let resizable_getter = interp.new_native("get resizable", 0, buffer_resizable);
+    proto.define(
+        "resizable",
+        Property {
+            getter: Some(Value::Object(resizable_getter)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
+    );
     // `byteLength` is an accessor so a detached buffer reports `0` instead of a stale size.
     let getter = interp.new_native("get byteLength", 0, buffer_byte_length);
     proto.define(
@@ -477,12 +500,30 @@ fn install_views(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
 /// `new ArrayBuffer(length)`.
 fn buffer_constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let length = arg(args, 0).to_number();
-    if length < 0.0 || length.fract() != 0.0 || length > 4294967295.0 {
+    // 2^53 - 1 is the largest byte length the spec allows, and the bound matters: a script
+    // asking for 2^60 bytes has to get a `RangeError` rather than an abort.
+    if length < 0.0 || length.fract() != 0.0 || length > 9_007_199_254_740_991.0 {
         return Err(interp.range_error("invalid array buffer length"));
     }
+    let length = length as usize;
+    // The optional second argument is the options bag: `{maxByteLength}` makes the buffer
+    // resizable. Absent means fixed-length, which is the case every other caller wants.
+    let max_byte_length = buffer_max_byte_length(interp, &arg(args, 1))?;
+    if max_byte_length.is_some_and(|max| max < length) {
+        return Err(interp.range_error("invalid max byte length"));
+    }
+    // The allocation can fail, and the spec makes that a `RangeError`
+    // (`CreateByteDataBlock`: "if it is impossible to create such a Data Block, throw a
+    // RangeError"). Letting `vec![0; length]` abort the process made
+    // `new ArrayBuffer(7 * 1024**5)` a crash instead of an exception — which is also what
+    // `ArrayBuffer/allocation-limit.js` asserts, so it has to be caught here rather than
+    // left to the allocator.
+    let bytes =
+        allocate_zeroed(length).ok_or_else(|| interp.range_error("invalid array buffer length"))?;
     let storage = Rc::new(RefCell::new(BufferStorage {
-        bytes: vec![0; length as usize],
+        bytes,
         detached: false,
+        max_byte_length,
     }));
     let default_proto = interp
         .realm
@@ -492,6 +533,84 @@ fn buffer_constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> 
     let object = interp.new_ctor_instance(default_proto)?;
     object.set_array_buffer(storage);
     Ok(Value::Object(object))
+}
+
+/// A zeroed byte vector of `length` bytes, or `None` if the allocation would fail.
+///
+/// `try_reserve_exact` rather than `vec![0; length]`: the latter aborts on failure, and a
+/// script must not be able to abort the engine by asking for a buffer the machine cannot
+/// give it. The reserve is done in one step so that a huge length fails immediately instead
+/// of zeroing page by page until the process dies.
+fn allocate_zeroed(length: usize) -> Option<Vec<u8>> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.try_reserve_exact(length).ok()?;
+    bytes.resize(length, 0);
+    Some(bytes)
+}
+
+/// `maxByteLength` from the constructor's options bag, or `None` for a fixed-length buffer.
+///
+/// Read the way the spec reads an options object: only an *object* argument has properties to
+/// read, and a non-number `maxByteLength` is a `RangeError` rather than being ignored — a
+/// buffer silently not resizable would be the wrong answer for `assert(ab.resizable)`.
+fn buffer_max_byte_length(interp: &mut Interp<'_>, options: &Value) -> JsResult<Option<usize>> {
+    let Some(object) = options.as_object().cloned() else {
+        return Ok(None);
+    };
+    let max = interp.get_property(&object, "maxByteLength")?;
+    match max {
+        None | Some(Value::Undefined) => Ok(None),
+        Some(value) => {
+            let number = to_integer_or_infinity(interp, &value)?;
+            if !(0.0..=9_007_199_254_740_991.0).contains(&number) {
+                return Err(interp.range_error("invalid max byte length"));
+            }
+            Ok(Some(number as usize))
+        }
+    }
+}
+
+/// `ArrayBuffer.prototype.maxByteLength`.
+fn buffer_max_byte_length_getter(
+    interp: &mut Interp<'_>,
+    this: Value,
+    _args: &[Value],
+) -> JsResult<Value> {
+    let storage = buffer_storage_of(interp, &this)?;
+    let storage = storage.borrow();
+    Ok(Value::Float(if storage.detached {
+        0.0
+    } else {
+        storage.max_byte_length() as f64
+    }))
+}
+
+/// `ArrayBuffer.prototype.resizable`.
+fn buffer_resizable(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let storage = buffer_storage_of(interp, &this)?;
+    let storage = storage.borrow();
+    Ok(Value::Bool(!storage.detached && storage.is_resizable()))
+}
+
+/// `ArrayBuffer.prototype.resize(newLength)`.
+///
+/// Growing zero-fills and shrinking truncates, which is what `Vec::resize` does — the two
+/// behaviours the spec asks for and the reason the old bytes are kept intact across a grow.
+fn buffer_resize(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let storage = buffer_storage_of(interp, &this)?;
+    let requested = to_integer_or_infinity(interp, &arg(args, 0))?;
+    let mut storage = storage.borrow_mut();
+    if storage.detached {
+        return Err(interp.type_error("ArrayBuffer has already been detached"));
+    }
+    let Some(max) = storage.max_byte_length else {
+        return Err(interp.type_error("ArrayBuffer is not resizable"));
+    };
+    if requested < 0.0 || requested > max as f64 || requested > 9_007_199_254_740_991.0 {
+        return Err(interp.range_error("invalid array buffer length"));
+    }
+    storage.bytes.resize(requested as usize, 0);
+    Ok(Value::Undefined)
 }
 
 /// The storage of `this`, which must be an `ArrayBuffer`.
@@ -523,10 +642,7 @@ fn buffer_transfer(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsR
         storage.detached = true;
         std::mem::take(&mut storage.bytes)
     };
-    let fresh_storage = Rc::new(RefCell::new(BufferStorage {
-        bytes,
-        detached: false,
-    }));
+    let fresh_storage = Rc::new(RefCell::new(BufferStorage::fixed(bytes)));
     let proto = interp
         .realm
         .array_buffer_proto
@@ -555,10 +671,7 @@ fn buffer_slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let object = interp.new_object(Some(proto));
-    object.set_array_buffer(Rc::new(RefCell::new(BufferStorage {
-        bytes,
-        detached: false,
-    })));
+    object.set_array_buffer(Rc::new(RefCell::new(BufferStorage::fixed(bytes))));
     Ok(Value::Object(object))
 }
 
@@ -695,10 +808,10 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 .clone()
                 .unwrap_or_else(|| interp.realm.object_proto.clone());
             let buffer = interp.new_object(Some(proto));
-            buffer.set_array_buffer(Rc::new(RefCell::new(BufferStorage {
-                bytes: vec![0; count * element.size()],
-                detached: false,
-            })));
+            buffer.set_array_buffer(Rc::new(RefCell::new(BufferStorage::fixed(vec![
+                0;
+                count * element.size()
+            ]))));
             (buffer, 0, count)
         }
         // `new X(iterable)`: a buffer sized by the source, filled from it.
@@ -718,10 +831,11 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 .clone()
                 .unwrap_or_else(|| interp.realm.object_proto.clone());
             let buffer = interp.new_object(Some(proto));
-            let storage = Rc::new(RefCell::new(BufferStorage {
-                bytes: vec![0; values.len() * element.size()],
-                detached: false,
-            }));
+            let storage = Rc::new(RefCell::new(BufferStorage::fixed(vec![
+                0;
+                values.len()
+                    * element.size()
+            ])));
             buffer.set_array_buffer(storage);
             let count = values.len();
             for (index, value) in values.into_iter().enumerate() {
@@ -1035,10 +1149,10 @@ fn new_view(
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let buffer = interp.new_object(Some(proto));
-    buffer.set_array_buffer(Rc::new(RefCell::new(BufferStorage {
-        bytes: vec![0; values.len() * element.size()],
-        detached: false,
-    })));
+    buffer.set_array_buffer(Rc::new(RefCell::new(BufferStorage::fixed(vec![
+        0;
+        values.len() * element.size()
+    ]))));
     for (index, value) in values.iter().enumerate() {
         write_element(interp, &buffer, element, 0, index, value.clone())?;
     }

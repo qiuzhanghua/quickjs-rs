@@ -5,13 +5,13 @@ The QuickJS C API, on top of the pure-Rust engine. This is M15 in
 the library that makes `libquickjs.so` replaceable at link time, so the existing Go, Python
 and Rust bindings — and every C module written against `quickjs.h` — keep working.
 
-**Status: in progress.** S1 (host classes, in the engine) through S4 (native module loading)
-are done: 52 of the reference's 211 symbols are exported, a real C class — `Point`, with an
-opaque payload, magic accessors and a finalizer — compiles against the reference header and
-links against this library, and `qjs -m` loads `fib.so`/`point.so` with output
-**byte-identical** to the reference. Only `test_bjson.js` is left (S5). The crate is
-`publish = false` until the surface is complete: a `libquickjs` missing half its symbols is
-worse than no `libquickjs`.
+**Status: in progress.** S1 (host classes, in the engine) through S5 (binary JSON) are done:
+56 of the reference's 211 symbols are exported, a real C class — `Point`, with an opaque
+payload, magic accessors and a finalizer — compiles against the reference header and links
+against this library, and `qjs -m` loads `fib.so`/`point.so`/`bjson.so` with output
+**byte-identical** to the reference. All three acceptance drivers pass. The crate is
+`publish = false` until the surface is complete: a `libquickjs` missing three quarters of its
+symbols is worse than no `libquickjs`.
 
 ## Why this is not a shim
 
@@ -59,6 +59,8 @@ have to be bit-compatible:
   `.so`'s `js_init_module`.
 * `src/host.rs` — the host session: publishes the running interpreter so a C function
   called from a script can reach the API.
+* `src/bjson.rs` — `JS_WriteObject`/`JS_ReadObject` (a format of this crate's own; see the
+  module docs for why that is legitimate) and the `ArrayBuffer` bridge.
 
 ## The re-entrancy channel
 
