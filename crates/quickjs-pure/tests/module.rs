@@ -460,3 +460,120 @@ fn a_module_body_frame_is_anonymous() {
         "expected an anonymous module frame, got: {text}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Native modules
+// ---------------------------------------------------------------------------
+
+/// A loader that answers one name with a *record* rather than bytes, which is the shape a C
+/// module takes: by the time the loader runs, the exports are already values.
+struct NativeLoader {
+    /// Text sources, keyed by the name [`MemoryLoader`] would produce.
+    sources: BTreeMap<String, Vec<u8>>,
+    /// Root of the native module's name, e.g. `native.so`.
+    native: String,
+    /// The exports, taken once: a module is loaded once.
+    exports: std::cell::RefCell<Option<Vec<(String, quickjs::Value)>>>,
+}
+
+impl ModuleLoader for NativeLoader {
+    fn load(
+        &self,
+        specifier: &str,
+        _attributes: &[(String, String)],
+        referrer: &str,
+    ) -> Result<LoadedModule, String> {
+        // The same textual rule [`MemoryLoader`] uses, so a specifier resolves the same way
+        // whether or not a native module is in play.
+        let name = MemoryLoader::resolve(specifier, referrer);
+        let source = self
+            .sources
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("could not load module filename '{specifier}'"))?;
+        Ok(LoadedModule {
+            url: format!("file://{name}"),
+            name,
+            source,
+        })
+    }
+
+    fn load_native(
+        &self,
+        interp: &mut quickjs::Interp<'_>,
+        name: &str,
+    ) -> Option<Result<quickjs::Gc<quickjs::module::ModuleRecord>, String>> {
+        if !name.ends_with(&self.native) {
+            return None;
+        }
+        let exports = self.exports.borrow_mut().take()?;
+        Some(Ok(interp.register_native_module(name, exports)))
+    }
+}
+
+/// Run `/m/main.js` with a native module available under `/m/native.so`.
+fn run_with_native(exports: Vec<(String, quickjs::Value)>) -> String {
+    let rt = quickjs::Runtime::new();
+    let mut ctx = quickjs::Context::new(&rt);
+    let mut sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    sources.insert(
+        "/m/main.js".to_string(),
+        br#"
+            import * as native from "./native.so";
+            print(Object.keys(native).join(","));
+            print(native.alpha, native.zeta);
+            print(Object.prototype.toString.call(native));
+            print(native[Symbol.toStringTag]);
+            try { native.alpha = 9; print("wrote", native.alpha); }
+            catch (e) { print("threw", e.name); }
+        "#
+        .to_vec(),
+    );
+    ctx.set_module_loader(Box::new(NativeLoader {
+        sources,
+        native: "native.so".to_string(),
+        exports: std::cell::RefCell::new(Some(exports)),
+    }));
+    match ctx.eval_module("/m/main.js") {
+        Ok(_) => ctx.output().to_string(),
+        Err(error) => panic!("failed: {error}\noutput so far:\n{}", ctx.output()),
+    }
+}
+
+#[test]
+fn a_native_module_is_a_module() {
+    // A C module is not a special case in the module system: its exports sort, its
+    // namespace is `[object Module]`, and it is not writable. Anything else would be a
+    // second implementation of namespaces, and the difference would show up in a script.
+    let output = run_with_native(vec![
+        ("zeta".to_string(), quickjs::Value::Int(2)),
+        ("alpha".to_string(), quickjs::Value::Int(1)),
+    ]);
+    assert_eq!(
+        output.trim_end(),
+        "alpha,zeta\n1 2\n[object Module]\nModule\nthrew TypeError"
+    );
+}
+
+#[test]
+fn a_missing_native_module_is_a_load_error() {
+    let rt = quickjs::Runtime::new();
+    let mut ctx = quickjs::Context::new(&rt);
+    let mut sources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    sources.insert(
+        "/m/main.js".to_string(),
+        br#"import * as m from "./native.so";"#.to_vec(),
+    );
+    ctx.set_module_loader(Box::new(NativeLoader {
+        sources,
+        // Nothing answers `native.so`, so the loader falls through to reading bytes and
+        // fails there — which is the message the reference prints for a missing `.so`.
+        native: "other.so".to_string(),
+        exports: std::cell::RefCell::new(None),
+    }));
+    let error = ctx.eval_module("/m/main.js").unwrap_err().to_string();
+    assert!(
+        error.contains("could not load module filename"),
+        "unexpected error: {error}"
+    );
+}

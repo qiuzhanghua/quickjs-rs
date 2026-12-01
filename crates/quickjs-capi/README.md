@@ -5,13 +5,13 @@ The QuickJS C API, on top of the pure-Rust engine. This is M15 in
 the library that makes `libquickjs.so` replaceable at link time, so the existing Go, Python
 and Rust bindings — and every C module written against `quickjs.h` — keep working.
 
-**Status: in progress.** S1 (host classes, in the engine), S2 (the value/allocator layer)
-and S3 (objects, properties, C functions, classes) are done: 47 of the reference's 211
-symbols are exported, and a real C class — `Point`, with an opaque payload, magic
-accessors and a finalizer — compiles against the reference header, links against this
-library and passes 12 assertions. S4–S7 are the rest. The crate is `publish = false` until
-the surface is complete: a `libquickjs` missing half its symbols is worse than no
-`libquickjs`.
+**Status: in progress.** S1 (host classes, in the engine) through S4 (native module loading)
+are done: 52 of the reference's 211 symbols are exported, a real C class — `Point`, with an
+opaque payload, magic accessors and a finalizer — compiles against the reference header and
+links against this library, and `qjs -m` loads `fib.so`/`point.so` with output
+**byte-identical** to the reference. Only `test_bjson.js` is left (S5). The crate is
+`publish = false` until the surface is complete: a `libquickjs` missing half its symbols is
+worse than no `libquickjs`.
 
 ## Why this is not a shim
 
@@ -54,7 +54,11 @@ have to be bit-compatible:
   platform.
 * `src/runtime.rs` — `JSRuntime`/`JSContext`, `JS_Eval`, pending exceptions, and the
   thread-local that lets a C callback find the live interpreter it was called from.
-* `src/objects.rs` — the object/property/function/class API: 34 exported symbols.
+* `src/objects.rs` — the object/property/function/class API.
+* `src/modules.rs` — `JS_NewCModule` and friends, and the `dlopen`/`dlsym` that finds a
+  `.so`'s `js_init_module`.
+* `src/host.rs` — the host session: publishes the running interpreter so a C function
+  called from a script can reach the API.
 
 ## The re-entrancy channel
 

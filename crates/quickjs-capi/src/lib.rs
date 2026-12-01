@@ -39,9 +39,12 @@ use core::ffi::c_void;
 pub mod alloc;
 pub mod cdefs;
 pub mod convert;
+pub mod host;
 pub mod jsvalue;
+pub mod modules;
 pub mod objects;
 pub mod runtime;
+pub mod value_helpers;
 
 pub use jsvalue::JsValue;
 

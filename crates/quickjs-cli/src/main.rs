@@ -89,6 +89,25 @@ fn unknown_option(display: &str) -> ExitCode {
 /// output stays on stdout, so a run that throws halfway still shows what it got
 /// through. With `-e` the completion value is printed when it is not `undefined`,
 /// which is what makes `qjs -e '1+1'` print `2`.
+/// Evaluate a script with the C API published for the duration.
+///
+/// A script can `import "./x.so"`, and every function that module installs expects to call
+/// back into the interpreter that is running it. `capi::host::enter` is what publishes that
+/// interpreter; without it the first `JS_ToInt32` inside a C function answers
+/// `JS_EXCEPTION` and the failure names no reason at all.
+fn eval_script(
+    ctx: &mut quickjs::Context<'_>,
+    source: &str,
+    strict: bool,
+) -> Result<quickjs::Value, quickjs::Error> {
+    let _session = capi::host::session(ctx);
+    if strict {
+        ctx.eval_strict(source)
+    } else {
+        ctx.eval(source)
+    }
+}
+
 /// Evaluate one script and report its outcome the way `qjs` does.
 ///
 /// `strict` is `qjs --strict`: the whole script is strict from the first token, which the
@@ -97,11 +116,7 @@ fn unknown_option(display: &str) -> ExitCode {
 fn run(ctx: &mut quickjs::Context<'_>, source: &str, filename: &str, strict: bool) -> ExitCode {
     // Stack traces name the script, so the context has to know it before compiling.
     ctx.set_script_name(filename);
-    let result = if strict {
-        ctx.eval_strict(source)
-    } else {
-        ctx.eval(source)
-    };
+    let result = eval_script(ctx, source, strict);
     // The sink already wrote every line as it was printed; the buffer is only a copy and
     // would grow without bound in a long-running script, so it is drained here.
     ctx.take_output();
@@ -396,11 +411,7 @@ fn run_include(
     strict: bool,
 ) -> Result<(), ExitCode> {
     ctx.set_script_name(filename);
-    let result = if strict {
-        ctx.eval_strict(source)
-    } else {
-        ctx.eval(source)
-    };
+    let result = eval_script(ctx, source, strict);
     ctx.take_output();
     let _ = std::io::stdout().flush();
     match result {
@@ -457,7 +468,10 @@ fn mount_std_and_os(ctx: &mut quickjs::Context<'_>) -> Result<(), String> {
 fn interactive(ctx: &mut quickjs::Context<'_>) -> ExitCode {
     // Written by `std.puts`, flushed per line, so the prompt appears before the input that
     // answers it. No sink is installed for the REPL: the terminal is already the output.
-    let result = ctx.eval(REPL_SOURCE);
+    let result = {
+        let _session = capi::host::session(ctx);
+        ctx.eval(REPL_SOURCE)
+    };
     ctx.take_output();
     let _ = std::io::stdout().flush();
     if let Err(error) = result {
@@ -490,7 +504,10 @@ const REPL_SOURCE: &str = include_str!("repl.js");
 /// The module is loaded through the same loader the script path uses, so `import`ing it
 /// again from somewhere else finds one record rather than two.
 fn run_module(ctx: &mut quickjs::Context<'_>, path: &str) -> ExitCode {
-    let result = ctx.eval_module(path);
+    let result = {
+        let _session = capi::host::session(ctx);
+        ctx.eval_module(path)
+    };
     // Written live by the sink; drained rather than reprinted.
     ctx.take_output();
     let _ = std::io::stdout().flush();

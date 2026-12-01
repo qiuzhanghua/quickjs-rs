@@ -64,6 +64,12 @@ pub enum ModuleKind {
     Text,
     /// A `Uint8Array`, exported as `default`.
     Bytes,
+    /// A native module: exports supplied by the host, with no source at all.
+    ///
+    /// This is the C API's `JS_NewCModule`. The values are already built when the module
+    /// appears, so the record is born evaluated — the same shape a data module has, with
+    /// several exports instead of one.
+    Native,
 }
 
 /// One loaded module.
@@ -169,6 +175,24 @@ pub trait ModuleLoader {
         attributes: &[(String, String)],
         referrer: &str,
     ) -> Result<LoadedModule, String>;
+
+    /// Load a native module, if this loader has one at `name`.
+    ///
+    /// The answer is a *record*, not bytes: a `.so` is not text to compile, it is a library
+    /// that hands back exports. `None` means "this name is not native", which sends the
+    /// engine on to [`ModuleLoader::load`] — so a loader that knows nothing about native
+    /// modules needs no change at all.
+    ///
+    /// `interp` is the interpreter doing the load, because the library's entry point takes
+    /// a `JSContext *` and will call back into this very interpreter.
+    fn load_native(
+        &self,
+        interp: &mut Interp<'_>,
+        name: &str,
+    ) -> Option<Result<Gc<ModuleRecord>, String>> {
+        let _ = (interp, name);
+        None
+    }
 
     /// The name `specifier` resolves to from `referrer`, without reading anything.
     ///
@@ -290,6 +314,56 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    /// Register a native module: a name and the exports a library handed back.
+    ///
+    /// This is what `JS_NewCModule` amounts to. The record is born evaluated and carries one
+    /// cell per export, so the namespace machinery — sorted names, read-only getters,
+    /// `[object Module]` — is the ordinary one rather than a second implementation for C
+    /// modules.
+    ///
+    /// The exports are in the order the library declared them, which is the order
+    /// `JS_AddModuleExport` was called in; the namespace sorts them, as it does for every
+    /// module.
+    pub fn register_native_module(
+        &mut self,
+        name: &str,
+        exports: Vec<(String, Value)>,
+    ) -> Gc<ModuleRecord> {
+        let mut cells = Vec::with_capacity(exports.len());
+        let mut entries = Vec::with_capacity(exports.len());
+        for (index, (export_name, value)) in exports.into_iter().enumerate() {
+            cells.push(self.new_cell(value));
+            entries.push(js_compile::bytecode::ExportEntry::Local {
+                export_name,
+                var_idx: index as u32,
+            });
+        }
+        let record = Gc::new(
+            self.heap,
+            ModuleRecord::new(ModuleInner {
+                name: name.to_string(),
+                url: name.to_string(),
+                code: None,
+                meta: js_compile::bytecode::ModuleMeta {
+                    requests: Vec::new(),
+                    imports: Vec::new(),
+                    exports: entries,
+                },
+                cells,
+                // A native module's exports are values, not bindings to wire up: there is
+                // nothing to resolve and nothing to run, so it starts evaluated. That is
+                // also what lets an ordinary module import one inside a cycle.
+                dependencies: Vec::new(),
+                status: ModuleStatus::Evaluated,
+                kind: ModuleKind::Native,
+                namespace: None,
+                import_meta: None,
+            }),
+        );
+        self.modules.insert(cache_key(name, &[]), record.clone());
+        record
+    }
+
     /// Load and compile one module.
     pub fn load_module(
         &mut self,
@@ -325,7 +399,30 @@ impl<'a> Interp<'a> {
                 &format!("could not load module filename '{name}'"),
             )));
         };
-        let loaded = loader.load(specifier, attributes, referrer);
+        // A native module is a record, not bytes: ask before reading anything. The name to
+        // ask about is the one textual resolution produced, so a loader does not have to
+        // repeat that rule.
+        let native_name = resolved.clone().unwrap_or_else(|| specifier.to_string());
+        let native = if attributes.is_empty() {
+            loader.load_native(self, &native_name)
+        } else {
+            // A C module has no `with { type: … }` form; an attribute means the loader
+            // must not treat this name as native.
+            None
+        };
+        let loaded = match native {
+            Some(Ok(record)) => {
+                self.module_loader = Some(loader);
+                let key = cache_key(&record.with(|r| r.name.clone()), attributes);
+                self.modules.insert(key, record.clone());
+                return Ok(record);
+            }
+            Some(Err(message)) => {
+                self.module_loader = Some(loader);
+                return Err(Signal::Throw(self.make_error("ReferenceError", &message)));
+            }
+            None => loader.load(specifier, attributes, referrer),
+        };
         // Put the loader back whatever happened: it is the host's, and the interpreter
         // only borrows it so that `&mut self` stays available for compiling.
         self.module_loader = Some(loader);
@@ -502,7 +599,9 @@ impl<'a> Interp<'a> {
                     vec![Value::Object(elements)],
                 )?
             }
-            ModuleKind::JavaScript => unreachable!("handled by `compile_module_record`"),
+            ModuleKind::JavaScript | ModuleKind::Native => {
+                unreachable!("handled by `compile_module_record`")
+            }
         };
         let cell = self.new_cell(value.clone());
         let record = Gc::new(

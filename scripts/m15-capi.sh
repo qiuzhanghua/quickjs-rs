@@ -391,6 +391,57 @@ C
         "$dir/klass.c" -I"$ORACLE" -L"$lib" -lquickjs -lm -Wl,-rpath,"$lib" ||
         die "could not compile/link the C class test"
     "$dir/klass"
+
+    native_module_stage
+}
+
+# A real `.so` module loaded by `qjs -m`, which is the whole point of the C ABI layer.
+#
+# The module is compiled WITHOUT -lquickjs, so its JS_* symbols resolve from the *host's*
+# dynamic symbol table — which means this stage failing is the honest signal that `qjs`
+# stopped exporting the C API (a missing `-rdynamic`, or a symbol nobody implemented).
+#
+# fib and point only: bjson needs the object reader/writer, so it belongs to S5.
+native_module_stage() {
+    command -v cargo >/dev/null 2>&1 || die "no cargo"
+    cargo build -q -p quickjs-cli || die "could not build qjs"
+    qjs=$ROOT/target/debug/qjs
+    [ -x "$qjs" ] || die "no qjs at $qjs"
+
+    dir=$WORK/native
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    for name in fib point; do
+        gcc -c -fPIC -O2 -DJS_SHARED_LIBRARY -I"$ORACLE" -o "$dir/$name.pic.o" \
+            "$ORACLE/examples/$name.c" || die "could not compile $name.c"
+        gcc -shared -o "$dir/$name.so" "$dir/$name.pic.o" -lm || die "could not link $name.so"
+    done
+    cp "$ORACLE/examples/test_fib.js" "$ORACLE/examples/test_point.js" "$dir/"
+
+    fail=0
+    for name in fib point; do
+        driver="test_$name.js"
+        if ! ( cd "$dir" && "$qjs" -m "$driver" >"$dir/$driver.ours" 2>&1 ); then
+            printf '  FAIL %s\n' "$driver"
+            sed 's/^/       /' "$dir/$driver.ours" | head -10
+            fail=1
+            continue
+        fi
+        if [ -x "$REF_QJS" ]; then
+            ( cd "$dir" && "$REF_QJS" -m "$driver" >"$dir/$driver.ref" 2>&1 )
+            if diff -u "$dir/$driver.ref" "$dir/$driver.ours" >/dev/null; then
+                printf '  ok   %s (native .so, byte-identical to the reference)\n' "$driver"
+            else
+                printf '  FAIL %s\n' "$driver"
+                diff -u "$dir/$driver.ref" "$dir/$driver.ours" | sed 's/^/       /' | head -20
+                fail=1
+            fi
+        else
+            printf '  ok   %s (native .so, exit 0)\n' "$driver"
+        fi
+    done
+    [ "$fail" -eq 0 ] || die "a native module did not run"
+    echo "native: fib and point modules loaded by qjs"
 }
 
 cmd_symbols() {

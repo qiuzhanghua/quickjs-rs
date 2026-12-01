@@ -71,6 +71,7 @@ dependencies = [
 name = "quickjs-capi"
 version = "0.11.0"
 dependencies = [
+ "libc",
  "quickjs-pure",
 ]
 
@@ -79,6 +80,7 @@ name = "quickjs-cli"
 version = "0.11.0"
 dependencies = [
  "quickjs-aot",
+ "quickjs-capi",
  "quickjs-conformance",
  "quickjs-host",
  "quickjs-pure",

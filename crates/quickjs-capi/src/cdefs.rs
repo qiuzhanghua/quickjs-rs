@@ -330,7 +330,8 @@ pub struct JSClassDef {
 ///
 /// The C side only passes it back, so the fields are ours — but it has to be a real
 /// allocation with a stable address, because `JS_AddModuleExport` is called with the same
-/// pointer the init function was given.
+/// pointer the init function was given. It is `repr(C)` for the same reason: nothing on the
+/// C side looks inside, and a plain Rust layout is all it needs.
 #[repr(C)]
 pub struct JsModuleDef {
     /// The module name, as `JS_NewCModule` received it.
@@ -338,7 +339,14 @@ pub struct JsModuleDef {
     /// The exports added with `JS_AddModuleExport`/`JS_AddModuleExportList`.
     pub declared: Vec<String>,
     /// The values set with `JS_SetModuleExport`.
-    pub values: Vec<(String, JsValue)>,
+    ///
+    /// Engine values, not `JSValue`s: `JS_SetModuleExport` consumes the reference it is
+    /// given (as the C API says it does), so what is kept is the engine's own handle. That
+    /// keeps the module definition out of the reference-counting business entirely, and a
+    /// definition therefore needs no `Drop`.
+    pub values: Vec<(String, engine::Value)>,
+    /// The function that fills the exports in, run when the module is instantiated.
+    pub init: crate::modules::ModuleInitFunc,
 }
 
 const _: () = {

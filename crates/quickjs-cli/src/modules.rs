@@ -1,10 +1,11 @@
 //! Resolving module specifiers to files, the way `quickjs-libc`'s loader does.
 //!
-//! Two responsibilities that look like one: turning a specifier into a path (which needs
-//! to know the importer's location) and reporting the canonical *name* the cache and
-//! `import.meta.url` use. The name is the canonicalised path, because `./a.js` from two
-//! different directories is two modules while `./a.js` and `a.js` from one directory are
-//! one — and getting that wrong makes a cyclic import look like two separate cycles.
+//! Three responsibilities that look like one: turning a specifier into a path (which needs
+//! to know the importer's location), reporting the canonical *name* the cache and
+//! `import.meta.url` use, and loading a `.so` as a native module. The name is the
+//! canonicalised path, because `./a.js` from two different directories is two modules while
+//! `./a.js` and `a.js` from one directory are one — and getting that wrong makes a cyclic
+//! import look like two separate cycles.
 
 use std::path::{Path, PathBuf};
 
@@ -64,6 +65,30 @@ impl ModuleLoader for FileModuleLoader {
         Some(Self::normalize(referrer, specifier))
     }
 
+    /// A name ending in `.so` is a native module: hand it to the C ABI layer, which
+    /// `dlopen`s it and calls its `js_init_module`.
+    ///
+    /// The extension is not a heuristic — it is what the reference uses, in the same place.
+    /// `quickjs-libc.c`'s `js_module_loader` dispatches on it before reading any bytes,
+    /// because a `.so` is not text and reading it first would turn a working import into
+    /// "not valid UTF-8".
+    fn load_native(
+        &self,
+        interp: &mut quickjs::Interp<'_>,
+        name: &str,
+    ) -> Option<Result<quickjs::Gc<quickjs::module::ModuleRecord>, String>> {
+        if !name.ends_with(".so") {
+            return None;
+        }
+        // The runtime comes from the host session, not from this loader: a class id lives in
+        // a module's static data and is registered against a runtime, so every native import
+        // in the process has to see the same one.
+        Some(
+            capi::modules::load_native_module(interp, capi::host::runtime_ptr(), name)
+                .map(|exports| interp.register_native_module(name, exports)),
+        )
+    }
+
     fn load(
         &self,
         specifier: &str,
@@ -80,16 +105,18 @@ impl ModuleLoader for FileModuleLoader {
             || specifier.starts_with("../")
             || specifier.starts_with('/'))
         {
-            // A bare specifier is not a file: the reference looks for a shared object or
-            // fails, and this engine has no C modules to load.
-            return Err(format!("could not load module filename '{specifier}'"));
+            // A bare specifier is not a file. The reference reaches its `.so` branch here —
+            // `import "point.so"` with no `./` is a native import — so the message names the
+            // shared-library case, which is the one that would have worked.
+            return Err(format!(
+                "could not load module filename '{specifier}' as shared library"
+            ));
         };
         let source = std::fs::read(&path).map_err(|_| {
-            // The reference registers a `.so` handler for native modules, so a missing one
-            // says so explicitly ("as shared library"). Every other extension gets the
-            // plain message. Matching the wording matters here because a `.so` import is
-            // the one case where the failure is not about a missing file at all — it is
-            // about a C module this engine cannot load.
+            // A `.so` reaches `load_native` before this point whenever it can be loaded, so
+            // getting here with that extension means `dlopen` refused it. Saying so is what
+            // the reference does, and it is the difference between "the file is missing" and
+            // "the library could not be loaded".
             if name.ends_with(".so") {
                 format!("could not load module filename '{name}' as shared library")
             } else {

@@ -31,6 +31,9 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # 成包名，改不了名。version 与 workspace 同步的规则见根 Cargo.toml 的注释。
 engine = { package = "quickjs-pure", path = "../quickjs-pure", version = "0.11" }
 
-# 还没有依赖。`libc` 会在 S4 加进来：原生模块加载要 `dlopen`/`dlsym`/`dlclose`
-# 和 `RTLD_NOW`/`RTLD_LOCAL`。现在就写进 Cargo.toml 只会换来一条
-# `unused_dependencies` 警告，而那条警告在 `clippy -D warnings` 下是错误。
+# `libc` 只为一件事而来：`dlopen`/`dlsym` 和 `RTLD_NOW`/`RTLD_LOCAL`。原生模块加载
+# 没有安全封装可用——`libloading` 是一个第三方 crate，而这一层的依赖面已经写进
+# scripts/check-no-engine-deps.sh 的注释里：引擎零依赖，宿主层可以有 tokio/rustix，
+# C ABI 层只有 libc，因为 `dlopen` 没有别的入口。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

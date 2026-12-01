@@ -43,6 +43,9 @@ crates/quickjs-pure/src/interp.rs
 #   src/objects.rs — `*mut JSContext` 的裸指针解引用，和 C 函数指针的 transmute。
 #   src/cdefs.rs  — 读 C 的结构体/联合体字段（`JSCFunctionListEntry` 的 `u`），
 #                    以及调用 C 传进来的 finalizer/gc_mark 函数指针。
+#   src/modules.rs — `dlopen`/`dlsym`、调用模块的 `js_init_module` 函数指针。
+#   src/host.rs   — 把 `&mut Interp` 的生命周期擦除后交给 C 回调（守卫保证不越界）。
+#   src/value_helpers.rs — 转调 `convert` 的安全封装；本身只有一处 SAFETY 注释里的 unsafe。
 #
 # 位编码（src/jsvalue.rs）是**零 unsafe**的：它只做整数运算，能不要 unsafe 就不要。
 #
@@ -53,7 +56,10 @@ allowed="$allowed
 crates/quickjs-capi/src/alloc.rs
 crates/quickjs-capi/src/convert.rs
 crates/quickjs-capi/src/cdefs.rs
+crates/quickjs-capi/src/host.rs
 crates/quickjs-capi/src/lib.rs
+crates/quickjs-capi/src/modules.rs
+crates/quickjs-capi/src/value_helpers.rs
 crates/quickjs-capi/src/objects.rs
 crates/quickjs-capi/src/runtime.rs
 crates/quickjs-capi/tests/abi.rs

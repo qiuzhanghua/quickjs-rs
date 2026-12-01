@@ -336,7 +336,7 @@ S2 的 13 个 + 本步 34 个）：
   传过去；第一版忘了回收，于是被宿主方法碰过的每个对象都活着——finalizer 永远不跑。
   这条是 C 侧测试测出来的（`a_nulled_global_releases_its_instance` 四条路径）。
 
-### S4：原生模块加载（前置 + 接线，约 2–3 天）
+### S4：原生模块加载（前置 + 接线，约 2–3 天）✅ 已完成
 
 - `quickjs-host` 实现 `ModuleLoader` 的原生分支：`.so` → `dlopen(RTLD_NOW|RTLD_LOCAL)` →
   `dlsym("js_init_module")`（`JS_SHARED_LIBRARY` 下 `JS_INIT_MODULE` 展开成这个名字）→
@@ -346,6 +346,37 @@ S2 的 13 个 + 本步 34 个）：
   符号只能从宿主进程的全局符号表解析。
 - **出口**：`./qjs -m examples/test_fib.js` 打印 `Hello World` / `fib(10)= 55`，
   与参考逐字节相同。
+
+**结果**：出口达成，而且 `test_point.js` 也一起过了——**三个驱动里两个逐字节一致**，
+只剩 `test_bjson.js`（S5）。
+
+- `src/modules.rs`：`JS_NewCModule`/`JS_AddModuleExport(List)`/`JS_SetModuleExport(List)`
+  五个符号 + `load_native_module`（`dlopen` → `dlsym` → 调用 → 收集导出）。
+  `dlopen` 的句柄**永不关闭**：模块的代码、静态字符串、函数指针都住在里面，
+  卸载任一可达指针就是跳进未映射内存。参考实现的 `js_module_loader_so` 同样只在失败
+  路径上 `dlclose`。
+- `src/host.rs`：宿主会话。`qjs` 跑脚本时把解释器发布给 C API（`SessionGuard`），
+  否则脚本里调用 C 函数时 `current_context()` 是 null。
+- 引擎：`ModuleKind::Native` + `Interp::register_native_module`，以及
+  `ModuleLoader::load_native` 这个默认返回 `None` 的新方法——不认识原生模块的 loader
+  一行都不用改。
+- `quickjs-cli`：`build.rs` 的 `-rdynamic`、loader 的 `.so` 分支、四处求值点包上会话。
+- 验收：`scripts/m15-capi.sh --abi` 多了一段 `native_module_stage`——现场编 `fib.so`/
+  `point.so`，用我们的 `qjs -m` 跑，与参考实现逐字节对比。它同时是「`qjs` 还导不导出
+  C API」的哨兵。
+
+三条实测结论：
+
+- **`JS_NewCModule` 不执行 init 函数**。参考实现在模块实例化时才调它，而
+  `js_init_module` 里的 `JS_AddModuleExport` 发生在 `JS_NewCModule` **之后**：提前执行会
+  让 `JS_SetModuleExport` 找不到导出项而失败。顺序必须是「建模块 → 声明名字 → 跑 init →
+  收值」。
+- **`-rdynamic` 不是可选的**。没有它，`point.so` 加载时报
+  `undefined symbol: JS_NewClass`——现象像"模块写坏了"，实际是宿主没把符号放进
+  `.dynsym`。
+- **guarded 范围要覆盖 init 之后的一切**。第一版在 `js_init_module` 返回后立刻撤掉
+  发布，而 `JS_SetModuleExportList` 还要调 `JS_NewCFunction2`——任何用函数表导出值的
+  模块都会直接 abort。现在发布范围包住整个 `instantiate`。
 
 ### S5：BJSON（约 3–4 天）
 
@@ -375,7 +406,7 @@ S2 的 13 个 + 本步 34 个）：
   外加 `JS_SetMemoryLimit`/`JS_SetInterruptHandler` 映射到已有能力。
 - 写 `crates/quickjs-capi/README.md`：给 Go/Python 绑定作者的一段可编译示例。
 
-**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1–S3 已用掉 5 天），S6–S7 再 10–16 天（到 211 个符号）。**
+**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1–S4 已用掉 7 天），S6–S7 再 10–16 天（到 211 个符号）。**
 
 ## 6. 风险与已否决的选项
 

@@ -58,6 +58,8 @@ pub struct JsRuntime {
     pub(crate) engine: Box<engine::Runtime>,
     /// Every live context, so `JS_FreeRuntime` can drop them before the runtime goes.
     contexts: RefCell<Vec<*mut JsContext>>,
+    /// Of those, the ones a host session owns and the runtime must not free.
+    session_contexts: RefCell<Vec<*mut JsContext>>,
     /// The class table: what each id registered on this runtime does.
     ///
     /// Classes live on the runtime in the C API and on the interpreter here, so this table
@@ -106,12 +108,8 @@ pub struct ClassDecl {
 
 /// `JSContext`: one interpreter, its pending exception, and its runtime back-pointer.
 pub struct JsContext {
-    /// The engine context.
-    ///
-    /// Behind a `RefCell` so the API's `*mut JSContext` can be a shared reference: the
-    /// alternative is one long-lived `&mut` per entry point, which the re-entrant callback
-    /// path would then alias on every call.
-    engine: RefCell<Box<engine::Context<'static>>>,
+    /// Where this context's interpreter comes from.
+    source: ContextSource,
     /// The exception a failed API call left for `JS_GetException`.
     ///
     /// The reference keeps exactly one per context, and the rule is the same: a C function
@@ -120,6 +118,28 @@ pub struct JsContext {
     pending: RefCell<Option<Value>>,
     /// The runtime this context belongs to, for `JS_GetRuntime`.
     runtime: Cell<*mut JsRuntime>,
+    /// The C modules this context created, so they are freed with it.
+    ///
+    /// `JS_NewCModule` hands C a `JSModuleDef *` that C keeps for as long as the module
+    /// lives, and the reference frees it with the context. Ownership therefore sits here,
+    /// with the pointers leaked on purpose until [`JsContext::free_modules`] runs.
+    modules: RefCell<Vec<*mut crate::cdefs::JsModuleDef>>,
+}
+
+/// Where a context's interpreter comes from.
+pub enum ContextSource {
+    /// A context that owns one (`JS_NewContext`). The `RefCell` is what lets the API's
+    /// `*mut JSContext` be a shared reference: the alternative is one long-lived `&mut` per
+    /// entry point, which the re-entrant callback path would alias on every call.
+    Owned(RefCell<Box<engine::Context<'static>>>),
+    /// A context that *is* whatever interpreter is current — the one a `.so` module's
+    /// `js_init_module` runs against.
+    ///
+    /// A native module is loaded from inside a running script, so its `JSContext *` has to
+    /// be the interpreter the engine is already inside. There is no second interpreter to
+    /// own, and owning one would be wrong: `JS_GetOpaque` and class registration have to
+    /// reach the same objects the importing script sees.
+    Attached,
 }
 
 thread_local! {
@@ -157,6 +177,7 @@ impl JsRuntime {
         Box::new(JsRuntime {
             engine: Box::new(engine::Runtime::new()),
             contexts: RefCell::new(Vec::new()),
+            session_contexts: RefCell::new(Vec::new()),
             classes: RefCell::new(std::collections::BTreeMap::new()),
         })
     }
@@ -201,9 +222,31 @@ impl JsRuntime {
         self.contexts.borrow_mut().push(context);
     }
 
-    /// Forget a context that is being freed on its own.
-    fn disown(&self, context: *mut JsContext) {
+    /// Track a context the host owns, for as long as a script runs.
+    ///
+    /// The context is *not* dropped with the runtime: the host session owns it, and the
+    /// runtime only borrows it to reach the interpreter class registration has to write to.
+    /// `JS_FreeRuntime` therefore skips it, which is why this is a separate entry point from
+    /// [`JsRuntime::adopt`].
+    ///
+    /// # Safety
+    ///
+    /// `context` must stay alive until [`JsRuntime::disown`] is called with it.
+    pub unsafe fn adopt_for_session(&self, context: *mut JsContext) {
+        self.session_contexts.borrow_mut().push(context);
+        self.adopt(context);
+    }
+
+    /// Forget a context from [`JsRuntime::adopt_for_session`].
+    ///
+    /// # Safety
+    ///
+    /// `context` must have been adopted by `adopt_for_session` and not disowned since.
+    pub unsafe fn disown(&self, context: *mut JsContext) {
         self.contexts.borrow_mut().retain(|&live| live != context);
+        self.session_contexts
+            .borrow_mut()
+            .retain(|&live| live != context);
     }
 
     /// `JS_FreeRuntime`: drop every context, then the runtime.
@@ -221,7 +264,14 @@ impl JsRuntime {
         // Contexts first: each one borrows the runtime, so dropping them afterwards would
         // be a use-after-free. `drain` also keeps the vector from being seen half-empty.
         let contexts: Vec<*mut JsContext> = runtime.contexts.borrow_mut().drain(..).collect();
+        let borrowed: Vec<*mut JsContext> =
+            runtime.session_contexts.borrow_mut().drain(..).collect();
         for context in contexts {
+            if borrowed.contains(&context) {
+                // A host session's context: someone else owns it, and it is about to be
+                // dropped by them. Freeing it here would be a double free.
+                continue;
+            }
             // SAFETY: each pointer was created by `Box::into_raw` in `JsContext::new` and is
             // still owned here.
             drop(unsafe { Box::from_raw(context) });
@@ -240,9 +290,10 @@ impl JsContext {
         let runtime_ref = unsafe { &*runtime };
         let engine = engine::Context::new(runtime_ref.engine_ref());
         let context = Box::new(JsContext {
-            engine: RefCell::new(Box::new(engine)),
+            source: ContextSource::Owned(RefCell::new(Box::new(engine))),
             pending: RefCell::new(None),
             runtime: Cell::new(runtime),
+            modules: RefCell::new(Vec::new()),
         });
         // The classes the runtime already knows about have to exist in this interpreter
         // too: `JS_NewClass` may well have been called before `JS_NewContext`.
@@ -252,7 +303,7 @@ impl JsContext {
             .iter()
             .map(|(&id, decl)| (id, **decl))
             .collect();
-        let mut context = context;
+        let context = context;
         for (id, decl) in classes {
             context.register_class(id, decl);
         }
@@ -261,18 +312,32 @@ impl JsContext {
         raw
     }
 
+    /// A context standing for whatever interpreter is running.
+    ///
+    /// Used by the native module loader: `js_init_module` is called from inside a script's
+    /// `import`, so the `JSContext *` it receives has to address the interpreter that is
+    /// already executing. The returned handle borrows nothing for the same reason — it has
+    /// no interpreter of its own, and only ever reads the published one.
+    pub fn attached(runtime: *mut JsRuntime) -> JsContext {
+        JsContext {
+            source: ContextSource::Attached,
+            pending: RefCell::new(None),
+            runtime: Cell::new(runtime),
+            modules: RefCell::new(Vec::new()),
+        }
+    }
+
     /// The runtime this context belongs to.
     pub fn runtime(&self) -> *mut JsRuntime {
         self.runtime.get()
     }
 
     /// Register `decl` under `id` in this context's interpreter.
-    fn register_class(&mut self, id: ClassId, decl: ClassDecl) {
+    fn register_class(&self, id: ClassId, decl: ClassDecl) {
         let definition = self.class_definition(id, decl);
-        self.engine
-            .get_mut()
-            .interp_mut()
-            .define_host_class(engine::ClassId::from_raw(id), definition);
+        self.with_current_interp(|interp| {
+            interp.define_host_class(engine::ClassId::from_raw(id), definition);
+        });
     }
 
     /// Turn a C class declaration into the engine's `ClassDef`.
@@ -330,7 +395,10 @@ impl JsContext {
     /// it cannot even describe. The failure looks like a broken C module rather than a
     /// missed guard, which is why this is the one helper everything funnels through.
     pub fn with_context<R>(&self, f: impl FnOnce(&mut engine::Context<'static>) -> R) -> R {
-        let mut engine = self.engine.borrow_mut();
+        let ContextSource::Owned(engine) = &self.source else {
+            panic!("an attached context has no engine of its own");
+        };
+        let mut engine = engine.borrow_mut();
         let engine: &mut engine::Context<'static> = &mut engine;
         // SAFETY: the pointer is only used while the borrow lives, and the guard clears it
         // before this scope ends.
@@ -394,6 +462,15 @@ impl Drop for InterpGuard {
         CURRENT_INTERP.with(|cell| cell.set(self.previous_interp));
         CURRENT_CONTEXT.with(|cell| cell.set(self.previous_context));
     }
+}
+
+/// Publish `interp` (and `context`) for as long as the guard lives.
+///
+/// The native module loader uses this: it has the running interpreter as a `&mut` and needs
+/// the C API to see it. Everything the module does — `JS_NewClass`, `JS_ToInt32`,
+/// `JS_NewObject` — then runs against that interpreter rather than a second one.
+pub fn publish(interp: *mut Interp<'static>, context: &JsContext) -> InterpGuard {
+    InterpGuard::enter(interp, context)
 }
 
 /// The interpreter of the C code currently running.
@@ -487,6 +564,23 @@ pub fn result_value(context: &JsContext, result: JsResult<Value>) -> JsValue {
 }
 
 impl JsContext {
+    /// Free the C modules this context created.
+    ///
+    /// Called from `JS_FreeContext`, before the context's interpreter goes: a module's
+    /// `JSModuleDef` holds export values, which are engine handles.
+    fn free_modules(&self) {
+        for pointer in self.modules.borrow_mut().drain(..) {
+            // SAFETY: each pointer was created by `JS_NewCModule` in this context and is
+            // still owned here.
+            drop(unsafe { Box::from_raw(pointer) });
+        }
+    }
+
+    /// The C modules this context created.
+    pub fn module_table(&self) -> &RefCell<Vec<*mut crate::cdefs::JsModuleDef>> {
+        &self.modules
+    }
+
     /// A `RangeError`/`InternalError` for a failed allocation, as a pending exception.
     fn throw_out_of_memory(&self) -> Value {
         // Through `with_current_interp`, not `engine.borrow_mut()`: this is reached from a
@@ -603,10 +697,13 @@ pub unsafe extern "C" fn JS_FreeContext(ctx: *mut JsContext) {
     }
     // SAFETY: the caller's contract.
     let context = unsafe { Box::from_raw(ctx) };
+    context.free_modules();
     // SAFETY: the runtime outlives every context it adopted — `JS_FreeRuntime` drops
     // contexts first — so the back-pointer is still valid here.
     if let Some(runtime) = unsafe { context.runtime().as_ref() } {
-        runtime.disown(ctx);
+        // SAFETY: `ctx` is the context being freed, and it is removed from the runtime's
+        // lists before the runtime could ever reach it again.
+        unsafe { runtime.disown(ctx) };
     }
 }
 

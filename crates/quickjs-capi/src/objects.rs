@@ -22,6 +22,7 @@ use engine::{ClassId, Value};
 use crate::cdefs::{self, CFunctionEnum, JSCFunctionListEntry, JSCFunctionType, JSClassDef, prop};
 use crate::jsvalue::{self, JsValue};
 use crate::runtime::{self, JsContext, JsRuntime};
+use crate::value_helpers::jsvalue_of;
 
 /// Read a `JSValue` argument.
 ///
@@ -792,11 +793,6 @@ fn wrap_accessor(
         call_c_function(context, interp, pointer, kind, magic, this, args)
     });
     Some(Value::Object(interp.new_host_function(which, 0, body)))
-}
-
-/// Box an engine value as a `JSValue` the caller owns.
-fn jsvalue_of(value: Value) -> JsValue {
-    crate::convert::encode(&value)
 }
 
 // ---------------------------------------------------------------------------

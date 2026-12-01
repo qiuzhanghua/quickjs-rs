@@ -22,6 +22,15 @@ path = "src/main.rs"
 [dependencies]
 quickjs-pure.workspace = true
 quickjs-host = { path = "../quickjs-host" }
+# The C ABI layer, for two reasons that are really one: a native module's `.so` resolves its
+# `JS_*` symbols against *this process*, so `qjs` has to export them (`-rdynamic`, set in
+# build.rs) and therefore has to link them. `modules.rs` then calls the loader that turns a
+# `.so` into a module record.
+#
+# Renamed to `capi` because both crates have lib name `quickjs` (`quickjs-pure` for the
+# engine, `quickjs-capi` so the C side links `-lquickjs`), and two extern crates with one
+# name do not compile. The rename changes the *extern* name only, not the file names.
+capi = { package = "quickjs-capi", path = "../quickjs-capi" }
 
 [dev-dependencies]
 quickjs-conformance = { path = "../quickjs-conformance" }

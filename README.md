@@ -62,7 +62,7 @@
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
 | M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.12×–0.47×**（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.12× 是唯一破 0.15× 地板的用例，它的自耗 39.5% 是 `match` 分派本身——Rust 表达不了 computed goto。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
-| M15 | C ABI 层 | 🟡 进行中（S1 host-class、S2 值/分配器层、S3 对象/属性/类已完成，库已导出 47 个符号）：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)：验收面实测只有 3 个 C 文件、30 个外部符号，但要求 `JSValue` 位兼容（`static inline` 的 `JS_DupValue` 直接写载荷 `-4`），详见该文 §2（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
+| M15 | C ABI 层 | 🟡 进行中（S1–S4 完成：`.so` 原生模块已被 `qjs -m` 加载，`test_fib.js`/`test_point.js` 与参考实现逐字节一致；库导出 52 个符号）：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)：验收面实测只有 3 个 C 文件、30 个外部符号，但要求 `JSValue` 位兼容（`static inline` 的 `JS_DupValue` 直接写载荷 `-4`），详见该文 §2（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
 
