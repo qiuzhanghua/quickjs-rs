@@ -6,6 +6,7 @@
 //! the two places that difference shows up (`charAt`/`charCodeAt` versus
 //! `codePointAt`) are called out where they occur.
 
+use crate::builtins::substitution::{Substitution, get_substitution};
 use crate::builtins::{arg, arg_int_or, define_method};
 use crate::interp::{Interp, JsResult, WellKnown};
 use crate::normalize::{Form, normalize as normalize_text};
@@ -47,6 +48,7 @@ pub fn install(interp: &mut Interp<'_>, string_proto: &Gc<JsObject>) {
         ("valueOf", 0, to_string),
         ("at", 1, at),
         ("replace", 2, replace),
+        ("replaceAll", 2, replace_all),
         ("localeCompare", 1, locale_compare),
     ] {
         define_method(string_proto, name, length, func, interp);
@@ -543,31 +545,190 @@ fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     Ok(interp.string(text))
 }
 
+/// `String.prototype.replace(searchValue, replaceValue)` — §22.1.3.18.
 fn replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = text_of(interp, &this)?;
-    if let Some(result) = symbol_dispatch(interp, &this, WellKnown::Replace, args)? {
+    replace_shared(interp, this, args, false)
+}
+
+/// `String.prototype.replaceAll(searchValue, replaceValue)` — §22.1.3.19.
+///
+/// Differs from `replace` in exactly two places, both of them in the shared body: a
+/// `RegExp` without `g` is a `TypeError` instead of replacing once, and the search loops.
+fn replace_all(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    replace_shared(interp, this, args, true)
+}
+
+/// The steps `replace` and `replaceAll` share, with `every` deciding the loop.
+///
+/// **The order of the observable steps is the point, and it is not the order the code reads
+/// in**: `RequireObjectCoercible(this)`, then `IsRegExp` and the `g` check, then
+/// `GetMethod(searchValue, @@replace)`, and only *then* `ToString(this)`, then
+/// `ToString(searchValue)`, then `ToString(replaceValue)`. test262 counts each conversion
+/// separately (`searchValue-tostring-abrupt.js`), so converting the receiver up front — as
+/// this did before — both converts something the spec has not asked for yet and, on a
+/// poisoned receiver, throws from the wrong step.
+fn replace_shared(
+    interp: &mut Interp<'_>,
+    this: Value,
+    args: &[Value],
+    every: bool,
+) -> JsResult<Value> {
+    // Step 1. The receiver is only *checked* here; its conversion waits for step 3.
+    require_object_coercible(interp, &this)?;
+    // Step 2a-b. `replaceAll` refuses a non-global `RegExp` before anything else happens,
+    // `@@replace` lookup included: `searchValue-flags-no-g-throws.js` poisons both `this`
+    // and `replaceValue` to prove no conversion ran first.
+    let search_value = arg(args, 0);
+    if every && !search_value.is_nullish() && is_regexp(interp, &search_value)? {
+        let flags = match search_value.as_object() {
+            Some(object) => interp
+                .get_property(object, "flags")?
+                .unwrap_or(Value::Undefined),
+            None => Value::Undefined,
+        };
+        // `RequireObjectCoercible(flags)`: a `RegExp` whose `flags` was deleted throws a
+        // `TypeError` about conversion, not about the missing `g`.
+        if flags.is_nullish() {
+            return Err(interp.type_error("cannot convert to object"));
+        }
+        let flags = interp.checked_to_wtf8(&flags)?;
+        if !flags.to_units().contains(&u16::from(b'g')) {
+            return Err(interp.type_error("regexp must have the 'g' flag"));
+        }
+    }
+    // Step 2c. Exactly two arguments reach `@@replace`, whether or not the caller passed
+    // them: `''.replace(searchValue)` calls it with `(this, undefined)`.
+    let call_args = [search_value.clone(), arg(args, 1)];
+    if let Some(result) = symbol_dispatch(interp, &this, WellKnown::Replace, &call_args)? {
         return Ok(result);
     }
-    let pattern = arg(args, 0).to_js_string();
-    let replacement = arg(args, 1);
-    let Some(offset) = text.find(&pattern) else {
-        return Ok(interp.string(text));
+    // Step 3. Now the receiver converts. Its *units* are taken, not a `String`: the loop
+    // indexes code units and the output is rebuilt from them, so an unpaired surrogate has
+    // to survive the round trip.
+    let text = require_string(interp, &this)?.units_cached();
+    // Step 4.
+    let pattern = interp.checked_to_wtf8(&search_value)?.to_units();
+    // Step 5-6: a callable replacement is called, and only a non-callable one is converted
+    // — but that conversion happens even when nothing matches
+    // (`replaceValue-evaluation-order.js` counts exactly one `toString` on a receiver the
+    // pattern never matches).
+    let replace_value = arg(args, 1);
+    let function = match &replace_value {
+        Value::Object(object) if object.is_callable() => Some(Value::Object(object.clone())),
+        _ => None,
     };
-    let before = &text[..offset];
-    let after = &text[offset + pattern.len()..];
-    // A function replacement receives the match and its offset; a string one has its
-    // `$&` and `$1`-style sequences expanded (there are no groups without regex).
-    let substituted = match &replacement {
-        Value::Object(object) if object.is_callable() => interp
-            .call_value(
-                replacement.clone(),
-                Value::Undefined,
-                vec![interp.string(pattern.clone()), Value::Int(offset as i32)],
-            )?
-            .to_js_string(),
-        other => other.to_js_string().replace("$&", &pattern),
+    let template = match &function {
+        Some(_) => None,
+        None => Some(interp.checked_to_wtf8(&replace_value)?),
     };
-    Ok(interp.string(format!("{before}{substituted}{after}")))
+    let mut out: Vec<u16> = Vec::with_capacity(text.len());
+    let mut end_of_last_match = 0usize;
+    let mut first = true;
+    loop {
+        let position = if pattern.is_empty() {
+            // An empty pattern matches at every index, the end included, and the step is one
+            // *code unit* — which is why `"🐱".replaceAll("", "-")` inserts between the two
+            // halves of the pair.
+            if first {
+                Some(0)
+            } else if end_of_last_match >= text.len() {
+                None
+            } else {
+                Some(end_of_last_match + 1)
+            }
+        } else {
+            find_units(&text, &pattern, end_of_last_match)
+        };
+        let Some(position) = position else {
+            break;
+        };
+        out.extend_from_slice(&text[end_of_last_match..position]);
+        match (&function, &template) {
+            (Some(function), _) => {
+                let matched = crate::value::Wtf8::from_units(
+                    text.get(position..position + pattern.len())
+                        .unwrap_or_default(),
+                );
+                let result = interp.call_value(
+                    function.clone(),
+                    Value::Undefined,
+                    vec![
+                        interp.string_wtf8(matched),
+                        Value::Int(position as i32),
+                        interp.string_wtf8(crate::value::Wtf8::from_units(&text)),
+                    ],
+                )?;
+                out.extend_from_slice(&interp.checked_to_wtf8(&result)?.to_units());
+            }
+            (None, Some(template)) => get_substitution(
+                &mut out,
+                template,
+                &Substitution {
+                    input: &text,
+                    position,
+                    match_len: pattern.len(),
+                    // A string pattern has no capture groups, which is what makes `$1` and
+                    // `$<name>` literal text rather than empty expansions.
+                    captures: &[],
+                    names: None,
+                },
+            ),
+            (None, None) => unreachable!("a replacement is either callable or converted"),
+        }
+        end_of_last_match = position + pattern.len();
+        first = false;
+        if !every {
+            break;
+        }
+    }
+    // Nothing matched: the receiver comes back as it was, not rebuilt.
+    if first {
+        return Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&text)));
+    }
+    out.extend_from_slice(text.get(end_of_last_match..).unwrap_or_default());
+    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&out)))
+}
+
+/// `StringIndexOf` over code units, starting at `from`.
+fn find_units(text: &[u16], pattern: &[u16], from: usize) -> Option<usize> {
+    // `windows` over the haystack rather than a two-pointer scan: this runs once per match,
+    // not once per character, and the slice comparison compiles to a `memcmp`.
+    if pattern.is_empty() || pattern.len() > text.len() || from > text.len() - pattern.len() {
+        return None;
+    }
+    text[from..]
+        .windows(pattern.len())
+        .position(|window| window == pattern)
+        .map(|offset| from + offset)
+}
+
+/// `IsRegExp` — §7.2.8, which is *not* the internal-slot test.
+///
+/// `@@match` overrides the answer: an object with `[Symbol.match]: false` is not a regexp
+/// for `replaceAll`'s purposes even when it is one, and a plain object with
+/// `[Symbol.match]: true` is. Reading the slot first would make
+/// `searchValue-get-flags-abrupt.js`'s plain-object cases unreachable.
+fn is_regexp(interp: &mut Interp<'_>, value: &Value) -> JsResult<bool> {
+    let Some(object) = value.as_object() else {
+        return Ok(false);
+    };
+    let matcher =
+        interp.get_property_key(object, &interp.realm.well_known_key(WellKnown::Match))?;
+    if let Some(matcher) = matcher
+        && !matches!(matcher, Value::Undefined)
+    {
+        return Ok(matcher.to_boolean());
+    }
+    Ok(object.regexp().is_some())
+}
+
+/// `RequireObjectCoercible` — refuses the two nullish values and nothing else.
+fn require_object_coercible(interp: &Interp<'_>, value: &Value) -> JsResult<()> {
+    match value {
+        Value::Null => Err(interp.type_error("cannot convert null to a string")),
+        Value::Undefined => Err(interp.type_error("cannot convert undefined to a string")),
+        _ => Ok(()),
+    }
 }
 
 /// Hand `args` to the pattern's `Symbol.replace`-style method, when it has one.
@@ -594,9 +755,6 @@ fn symbol_dispatch(
     }
     let mut call_args: Vec<Value> = vec![this.clone()];
     call_args.extend(args.iter().skip(1).cloned());
-    if call_args.len() < 2 && which == WellKnown::Replace {
-        call_args.push(Value::Undefined);
-    }
     let result = interp.call_value(method, pattern, call_args)?;
     Ok(Some(result))
 }

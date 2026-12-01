@@ -31,6 +31,7 @@ pub mod proxy;
 mod reflect;
 pub mod regexp;
 mod string;
+mod substitution;
 mod symbol;
 pub mod typedarray;
 pub mod weak;

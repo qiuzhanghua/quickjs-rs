@@ -1448,6 +1448,52 @@ fn class_members_land_on_the_right_object() {
 }
 
 #[test]
+fn a_class_computed_member_key_lands_on_the_right_object() {
+    // A computed key is evaluated before the method's closure and sits under it, because
+    // `define_method_computed` pops `function, key, object`. Emitting the key after the
+    // `fclosure` and swapping the two put the prototype below the closure: the method landed
+    // on the function and `class A { ['m'](){} }` left `A` itself `undefined`.
+    assert_eq!(
+        eval(r#"class A{['m'](){return 1}} print(typeof A, new A().m())"#),
+        "function 1\n"
+    );
+    assert_eq!(
+        eval(r#"class A{static ['s'](){return 2}} print(A.s())"#),
+        "2\n"
+    );
+    assert_eq!(
+        eval(r#"class A{get ['g'](){return 3}} print(new A().g)"#),
+        "3\n"
+    );
+    assert_eq!(
+        eval(r#"class A{['m'](){}} print(Object.keys(A.prototype).length, typeof new A().m)"#),
+        "0 function\n"
+    );
+    // The name is inferred from the key, and a duplicated key overwrites like a literal one.
+    assert_eq!(eval(r#"class A{['m'](){}} print(new A().m.name)"#), "m\n");
+    assert_eq!(
+        eval(
+            r#"class A{['a'+'b'](){return 4} ['m'](){return 5}} print(Object.getOwnPropertyNames(A.prototype).join())"#
+        ),
+        "constructor,ab,m\n"
+    );
+    // Keys are evaluated once each, in source order, before their functions.
+    assert_eq!(
+        eval(
+            "var log=[]; class A{[log.push('k1')](){} static [log.push('k2')](){} ['f']=1} print(log.join())"
+        ),
+        "k1,k2\n"
+    );
+    // `super` needs the method's `[[HomeObject]]`, which a computed method has to carry too.
+    assert_eq!(
+        eval(
+            "class A{m(){return 6}} class B extends A{['m'](){return super.m()}} print(new B().m())"
+        ),
+        "6\n"
+    );
+}
+
+#[test]
 fn a_class_binds_its_own_name_inside_the_body() {
     assert_eq!(
         eval("var E1=class E{static F(){return E}}; print(E1===E1.F())"),
@@ -1519,6 +1565,19 @@ fn super_reads_writes_and_calls_through_the_home_object() {
     assert_eq!(
         eval("var a={f(){delete super.a}}; try{a.f()}catch(e){print(e.name)}"),
         "ReferenceError\n"
+    );
+    // A spread argument has no tail form — `tail_call` takes its arguments one at a time,
+    // while `f(...xs)` builds an array and goes through `apply` — so a call in tail position
+    // falls back to an ordinary one. Neither shape compiled at all before that fallback.
+    assert_eq!(
+        eval(
+            r"class A{f(a,b){return a+b}} class B extends A{h(){return super.f(...[1,2])}} print(new B().h())"
+        ),
+        "3\n"
+    );
+    assert_eq!(
+        eval("function f(a){return a} function g(){return f(...[7])} print(g())"),
+        "7\n"
     );
 }
 
@@ -1956,6 +2015,59 @@ fn regexp_literals_and_exec_match_the_reference() {
 }
 
 #[test]
+fn regexp_constructor_reads_the_flags_even_without_a_pattern() {
+    // `RegExpCreate(undefined, flags)` empties the *pattern* only. Dropping the flags made
+    // `new RegExp(x, 'g')` a non-global regexp, so a `replace` over it replaced once instead
+    // of five times (test262 `replace/S15.5.4.11_A1_T17`).
+    assert_eq!(eval("print(new RegExp(undefined, 'g').global)"), "true\n");
+    assert_eq!(eval("print(RegExp(undefined, 'im').flags)"), "im\n");
+    assert_eq!(
+        eval("var x; print('asdf'.replace(new RegExp(x, 'g'), '1'))"),
+        "1a1s1d1f1\n"
+    );
+    // `ToString(flags)` still runs, so an object there is observable.
+    assert_eq!(
+        eval("print(new RegExp(undefined, {toString(){return 'i'}}).flags)"),
+        "i\n"
+    );
+    // With no flag argument the constructor is still the empty regexp.
+    assert_eq!(
+        eval("print(new RegExp().source, new RegExp().flags === '')"),
+        "(?:) true\n"
+    );
+}
+
+#[test]
+fn a_regexp_subclass_gets_its_own_prototype() {
+    // `RegExpAlloc(new.target)` reads the prototype from `new.target`, so the `super()` of
+    // a derived constructor fills in a *subclass* object rather than a plain `RegExp`. With
+    // a fixed `%RegExp.prototype%` the instance had no subclass prototype at all, so
+    // `class R extends RegExp { [Symbol.replace](){} }` never ran its own method.
+    assert_eq!(
+        eval(
+            "class R extends RegExp{m(){return 1}} var r=new R('a'); print(Object.getPrototypeOf(r)===R.prototype, r instanceof R, typeof r.m)"
+        ),
+        "true true function\n"
+    );
+    assert_eq!(
+        eval(
+            "class R extends RegExp{[Symbol.replace](s,v){return 'D:'+v}} print('ab'.replaceAll(new R('b','g'), 'z'))"
+        ),
+        "D:z\n"
+    );
+    // A plain call has no `new.target` and so keeps `%RegExp.prototype%`.
+    assert_eq!(
+        eval("print(Object.getPrototypeOf(RegExp('a')) === RegExp.prototype)"),
+        "true\n"
+    );
+    // …and the object still matches: the matcher is installed after allocation.
+    assert_eq!(
+        eval("print(new RegExp('a+').test('caaa'), /x/ instanceof RegExp)"),
+        "true true\n"
+    );
+}
+
+#[test]
 fn string_normalize_produces_the_four_forms() {
     // The case test262 pins, and the one that separates the four forms: `NFKC` of a
     // long-s-with-dot-above and a dot below is a *single* code point, while `NFKD` is three.
@@ -2203,6 +2315,199 @@ fn string_methods_dispatch_to_the_regexp_symbol_methods() {
     // A dollar in the replacement template refers to a group, and `$&` to the match.
     assert_eq!(eval("print('ab'.replace(/b/, '[$&]'))"), "a[b]\n");
     assert_eq!(eval("print('ab'.replace(/b/, '$1'))"), "a$1\n");
+}
+
+#[test]
+fn string_replace_all_replaces_every_match() {
+    assert_eq!(eval("print('abcabc'.replaceAll('a', 'X'))"), "XbcXbc\n");
+    // Matches do not overlap: the scan resumes at the end of what it replaced, so `aa`
+    // in `aaa` leaves a third `a` behind.
+    assert_eq!(eval("print('aaa'.replaceAll('aa', 'b'))"), "ba\n");
+    // An empty pattern matches at every code *unit* — one before the first character, one
+    // between each pair, one after the last — so a surrogate pair is split in two.
+    assert_eq!(eval("print('abc'.replaceAll('', '-'))"), "-a-b-c-\n");
+    assert_eq!(
+        eval("print('\\u{1F431}'.replaceAll('', '-').length)"),
+        "5\n"
+    );
+    assert_eq!(
+        eval("print('\\u{1F431}'.replaceAll('', '-').charCodeAt(1))"),
+        "55357\n"
+    );
+    // Nothing to replace: the receiver is handed back, and no template is expanded.
+    assert_eq!(eval("print('abc'.replaceAll('x', '$&'))"), "abc\n");
+    // `undefined` is the six-letter word, exactly as it is for `replace`.
+    assert_eq!(
+        eval("print('undefined'.replaceAll(undefined, '').length)"),
+        "0\n"
+    );
+    // A non-string search value is converted, and so is a boxed receiver.
+    assert_eq!(eval("print('a1b1'.replaceAll(1, '-'))"), "a-b-\n");
+    assert_eq!(
+        eval("print(String.prototype.replaceAll.call(new String('ab'), 'a', '-'))"),
+        "-b\n"
+    );
+    assert_eq!(
+        eval("print(String.prototype.replaceAll.length, String.prototype.replaceAll.name)"),
+        "2 replaceAll\n"
+    );
+    assert!(throws("String.prototype.replaceAll.call(null, 'a', 'b')").starts_with("TypeError"));
+}
+
+#[test]
+fn string_replace_all_refuses_a_regexp_without_the_g_flag() {
+    // The one rule that separates `replaceAll` from `replace`. It is checked before
+    // anything is converted, which is why neither the receiver nor the replacement value
+    // gets a chance to be observed here.
+    assert_eq!(
+        eval("try{'abc'.replaceAll(/b/, 'x')}catch(e){print(e.name)}"),
+        "TypeError\n"
+    );
+    assert_eq!(
+        eval(
+            "var n=0; try{'abc'.replaceAll(/b/, {toString(){n++;return 'x'}})}catch(e){} print(n)"
+        ),
+        "0\n"
+    );
+    assert_eq!(
+        eval(
+            "try{String.prototype.replaceAll.call({toString(){throw 'receiver'}}, /b/, 'y')}catch(e){print(e.name)}"
+        ),
+        "TypeError\n"
+    );
+    assert_eq!(eval("print('abcb'.replaceAll(/b/g, 'x'))"), "axcx\n");
+    // `IsRegExp` asks `@@match`, so a `RegExp` can opt out and a plain object can opt in —
+    // reading the internal slot instead would answer both of these the wrong way round.
+    assert_eq!(
+        eval(
+            "var o={toString(){return 'b'}}; o[Symbol.match]=false; print('abc'.replaceAll(o, 'x'))"
+        ),
+        "axc\n"
+    );
+    assert_eq!(
+        eval("var r=/b/; r[Symbol.match]=false; print('abc'.replaceAll(r, 'x'))"),
+        "axc\n"
+    );
+    assert_eq!(
+        eval(
+            "var o={toString(){return 'b'}}; o[Symbol.match]=true; try{'abc'.replaceAll(o, 'x')}catch(e){print(e.name)}"
+        ),
+        "TypeError\n"
+    );
+    // A regexp without its `flags` property is a conversion failure, not a missing `g`.
+    assert_eq!(
+        eval("var r=/b/; delete r.flags; try{'abc'.replaceAll(r, 'x')}catch(e){print(e.name)}"),
+        "TypeError\n"
+    );
+}
+
+#[test]
+fn string_replace_and_replace_all_hand_the_pattern_to_symbol_replace() {
+    // Step 2c: `GetMethod(searchValue, @@replace)`, called with the receiver *unconverted*
+    // and exactly two arguments whether or not the caller passed them.
+    assert_eq!(
+        eval(
+            "var sv={}; sv[Symbol.replace]=function(s,r){return 'D:'+s+':'+r}; print('abc'.replace(sv,'z'), 'abc'.replaceAll(sv,'z'))"
+        ),
+        "D:abc:z D:abc:z\n"
+    );
+    assert_eq!(
+        eval(
+            "var sv={}; sv[Symbol.replace]=function(s,r){return r===undefined}; print('abc'.replace(sv))"
+        ),
+        "true\n"
+    );
+    // The dispatch comes before `ToString(this)`: a receiver whose `toString` throws never
+    // runs when the pattern answers by itself.
+    assert_eq!(
+        eval(
+            "var sv={}; sv[Symbol.replace]=function(){return 'ok'}; print(String.prototype.replaceAll.call({toString(){throw 'receiver'}}, sv, 'x'))"
+        ),
+        "ok\n"
+    );
+    // For a real regexp the loop lives in `RegExp.prototype[Symbol.replace]`, which is what
+    // makes a global pattern replace every match.
+    assert_eq!(
+        eval("print('a1b2'.replaceAll(/\\d/g, '<$&>'))"),
+        "a<1>b<2>\n"
+    );
+}
+
+#[test]
+fn string_replace_and_replace_all_expand_the_same_dollar_sequences() {
+    // `$&`, `` $` `` and `$'` need only the match, so a string pattern expands them.
+    assert_eq!(eval("print('abc'.replace('b', '[$&]'))"), "a[b]c\n");
+    assert_eq!(eval("print('abc'.replace('b', '[$`]'))"), "a[a]c\n");
+    assert_eq!(eval(r#"print('abc'.replace('b', "[$']"))"#), "a[c]c\n");
+    assert_eq!(eval("print('abc'.replace('b', '[$$]'))"), "a[$]c\n");
+    assert_eq!(
+        eval(r#"print('abcabc'.replaceAll('b', "[$`|$']"))"#),
+        "a[a|cabc]ca[abca|c]c\n"
+    );
+    // A string pattern has no capture groups, so `$1`, `$0` and `$<name>` name nothing and
+    // are *literal*. `$<` with no `>` after it is literal for the same reason.
+    assert_eq!(
+        eval("print('abc'.replace('b', '[$1|$0|$<x>|$<]'))"),
+        "a[$1|$0|$<x>|$<]c\n"
+    );
+    assert_eq!(eval("print('abc'.replaceAll('b', '$12'))"), "a$12c\n");
+    // The regexp path shares the expansion, so the group rules are the regexp ones: a
+    // non-participating group is empty, `$nn` falls back to `$n` plus a literal digit, and a
+    // name the pattern does not have is empty — but only when it has names at all.
+    assert_eq!(
+        eval("print('abc'.replaceAll(/(b)/g, '[$1|$2|$10]'))"),
+        "a[b|$2|b0]c\n"
+    );
+    assert_eq!(
+        eval("print('abc'.replace(/(?<m>b)/, '[$<m>|$<zz>|$<>]'))"),
+        "a[b||]c\n"
+    );
+    assert_eq!(eval("print('abc'.replace(/b/, '[$<m>]'))"), "a[$<m>]c\n");
+    // `$-` (anything else after the dollar) is the dollar itself.
+    assert_eq!(
+        eval("print('abc'.replace('b', '[$-|$|$$$]'))"),
+        "a[$-|$|$$]c\n"
+    );
+}
+
+#[test]
+fn string_replace_calls_a_function_replacement_once_per_match() {
+    // The arguments are the match, its offset in **code units** and the whole string — and
+    // the empty pattern gives four of them for a three-character receiver.
+    assert_eq!(
+        eval(
+            "var log=[]; print('abc'.replaceAll('', function(m,i,s){log.push(m+':'+i+':'+s);return '|'})); print(log.join(' '))"
+        ),
+        "|a|b|c|\n:0:abc :1:abc :2:abc :3:abc\n"
+    );
+    // `replace` loops once. The offset is a code unit index, not a character index.
+    assert_eq!(
+        eval("var n=0; 'aaa'.replace('a', function(m,i){n++; return i}); print(n)"),
+        "1\n"
+    );
+    assert_eq!(
+        eval("print('\\u{1F431}x'.replace('x', function(m,i){return i}).length)"),
+        "3\n"
+    );
+    // A function's result is used as it is: no `$` expansion on the way out.
+    assert_eq!(
+        eval("print('abc'.replace('b', function(){return '$&'}))"),
+        "a$&c\n"
+    );
+    // A non-callable replacement is converted exactly once, whether or not anything matches.
+    assert_eq!(
+        eval("var n=0; 'abc'.replace('x', {toString(){n++;return 'y'}}); print(n)"),
+        "1\n"
+    );
+    assert_eq!(
+        eval("var n=0; 'abcabc'.replaceAll('b', {toString(){n++;return '-'}}); print(n)"),
+        "1\n"
+    );
+    // The receiver of the callback is `undefined`, so a sloppy function sees the global.
+    assert_eq!(
+        eval("print('ab'.replaceAll('b', function(){return typeof this}))"),
+        "aobject\n"
+    );
 }
 
 #[test]

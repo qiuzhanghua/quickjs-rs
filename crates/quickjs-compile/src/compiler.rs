@@ -4856,6 +4856,16 @@ impl Compiler {
         else {
             return Ok(false);
         };
+        // A spread call has no tail form: `tail_call` takes its arguments one at a time off
+        // the stack, while `f(...xs)` builds an array and goes through `apply`. Compiling it
+        // as an ordinary call costs the one frame the optimisation was saving and keeps the
+        // semantics — the alternative was reaching the spread expression below and failing
+        // with "this expression form is not supported", which is how `return super.m(...a)`
+        // stopped compiling. Checked before anything is emitted, because the decision cannot
+        // be taken back once `super_base` or a `get_field2` is on the stack.
+        if Self::has_spread(arguments) {
+            return Ok(false);
+        }
         let end = self.new_label();
         if let ExprKind::Member {
             object,
@@ -5705,6 +5715,18 @@ impl Compiler {
                     if *is_static {
                         self.emit(Opcode::Swap, &[]);
                     }
+                    // A computed key is evaluated *here*, before the method's closure
+                    // exists, and stays under it: `define_method_computed` pops
+                    // `function, key, object`, so the stack has to read
+                    // `[class, prototype, key, function]`. Evaluating the key after the
+                    // `fclosure` and swapping the two put the prototype *below* the
+                    // closure, which defined the method on the function and lost the
+                    // prototype: `class C { [k]() {} }` left `C` undefined. The order is
+                    // also the spec's — a class body evaluates every element's name before
+                    // that element's function.
+                    if let PropName::Computed(key) = member_key {
+                        self.expr(key)?;
+                    }
                     let function = self.compile_function_with_name(func, true)?;
                     let index = self.push_constant(Constant::Function(Box::new(function)));
                     self.emit(Opcode::Fclosure, &[Op::Const(index)]);
@@ -5729,15 +5751,11 @@ impl Compiler {
                             }
                             self.emit_var(VarAction::PutInit, &binding);
                         }
-                        PropName::Computed(key) => {
-                            self.emit(Opcode::Swap, &[]);
-                            self.expr(key)?;
+                        PropName::Computed(_) => {
                             self.emit(
                                 Opcode::DefineMethodComputed,
                                 &[Op::Int(class_method_flags(*kind))],
                             );
-                            // `define_method_computed` leaves the key; drop it.
-                            self.emit(Opcode::Drop, &[]);
                         }
                         PropName::Literal(literal) => {
                             let text = self.property_key_text(literal, *span)?;

@@ -9089,6 +9089,13 @@ impl<'a> Interp<'a> {
                 let key = self.pop();
                 let object = self.pop();
                 let key = self.propkey(&key)?;
+                // Same `[[HomeObject]]` as `define_method`, and it has to be set *before*
+                // the name: `super` inside a computed method resolves through it. Without
+                // this, `class B extends A { [k]() { return super.m() } }` read the
+                // home object as null and threw.
+                if let (Value::Object(function), Value::Object(object)) = (&function, &object) {
+                    function.set_home_object(Some(object.clone()));
+                }
                 match key.as_wtf8() {
                     Some(text) => {
                         let name = accessor_prefixed(text, a);

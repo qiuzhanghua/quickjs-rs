@@ -11,8 +11,8 @@
 
 原基线：2026-11-22（提交 `4a30079`，最后一轮修复到 `93ecc32`，均在 v0.4.0 之后）
 
-**可复现**：逐用例结果已入库为 `docs/test262-baseline.txt.gz`（23885 行，
-`PASS`/`FAIL`/`SKIP` + 用例名 + 跳过原因）。任何一次新跑都能和它做集合差分：
+**可复现**：逐用例结果已入库为 `docs/test262-baseline.txt.gz`（首行是 test262 提交号，其后
+23896 行 `PASS`/`FAIL`/`SKIP` + 用例名 + 跳过原因）。任何一次新跑都能和它做集合差分：
 
 ```sh
 TEST262_OUTCOMES=/tmp/now.txt ./scripts/test262.sh
@@ -49,11 +49,16 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 
 | | 数量 |
 |---|---|
-| `test/built-ins` 用例总数 | 23886 |
-| 可运行（runner 不跳过） | 17822 |
-| **可运行中通过** | **14953（83.9%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 2869 |
-| 跳过（引擎完全没这功能） | 6063 |
+| `test/built-ins` 用例总数 | 23896 |
+| 可运行（runner 不跳过） | 17823 |
+| **可运行中通过** | **15173（85.1%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 2650 |
+| 跳过（引擎完全没这功能） | 6073 |
+
+> 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
+> 了这次的结果（上一次钉的是 `4db99ac4`，在 macOS 上测）。换机器重测是必要的：4.32 末尾那条
+> "环境性回归"就是 macOS 上 `ulimit -v` 静默失效留下的痕迹。`scripts/verify-claims.py` 会拿这张
+> 表和基线文件对账，所以两者必须同源。
 
 与上一次记录（10845/17665）相比净 +371 例、回归 0 例，但那一次 6220 条跳过里有 822 条
 是被过期的跳过表挡住的（`flag:async` 与 `explicit-resource-management`），解锁后分母
@@ -68,11 +73,13 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 `ToBigInt`（4.24）得 +219、`String.prototype` 的 `ToString`（4.25）得 +358、
 B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Unicode 属性转义（4.28）
 得 +648，回归都是 0，
-到 80.7%（14910/18487）。
+到 80.7%（14910/18487）。之后三轮：`normalize`/well-formedness 与 `pad` 四缺陷、
+数组元素描述符（见 `CHANGELOG` 的 v0.11.0 段）到 84.5%（15072/17823），
+`replaceAll` + `GetSubstitution`（4.32）再 +101 例到 **85.1%（15173/17823）**。
 
 **基线绑定了 test262 的提交。** `docs/test262-baseline.txt.gz` 首行现在是
 `# test262 <commit>`。没有这一行时，检出被清掉后重新克隆会落到新的 HEAD，
-分母悄悄变化（实测从 23885 变成 23888），存下来的数字就对不上了。
+分母悄悄变化（实测从 23885 变成 23888，再变成 23896），存下来的数字就对不上了。
 
 跳过不是"通过"，所以它单列。按原因：
 
@@ -107,44 +114,48 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | 部件 | 失败数 |
 |---|---|
-| RegExp | 1081 |
-| Promise | 461 |
-| TypedArray | 415 |
-| Array | 363 |
-| String | 320 |
-| Object | 157 |
-| ArrayBuffer | 155 |
-| TypedArrayConstructors | 137 |
-| Function | 113 |
+| Promise | 372 |
+| RegExp | 333 |
+| Array | 276 |
+| String | 223 |
+| TypedArray | 210 |
+| Object | 141 |
+| TypedArrayConstructors | 128 |
 | Iterator | 101 |
-| JSON | 77 |
-| Proxy | 72 |
-| ArrayBuffer | 155 |
-| WeakMap | 140 |
-| Function | 113 |
-| Iterator | 101 |
+| Function | 92 |
+| ArrayBuffer | 87 |
+| Map | 71 |
+| Proxy | 66 |
+| Set | 58 |
+| Math | 58 |
+| Error | 50 |
+| DataView | 35 |
 
-`Array` 从 912 条降到 363 条（4.21 修两个根因与七个缺件，4.23 补 `fromAsync`）；
-`Object` 从 1567 降到 166、`Iterator` 从 664 降到 101，是此前几轮（4.16–4.20）的结果，
-本表已随之更新。
+`Array` 从 912 条降到 276 条（4.21 修两个根因与七个缺件，4.23 补 `fromAsync`）；
+`Object` 从 1567 降到 141、`Iterator` 从 664 降到 101，是此前几轮（4.16–4.20）的结果；
+`String` 从 320 降到 223 是 4.25（`ToString`）、`normalize` 与 4.32（`replaceAll`）三轮之和。
+本表已随之更新，且不再重复列同一部件。
 
-按失败形态（同一缺陷会聚成一类）：
+按失败形态（同一缺陷会聚成一类；`TEST262_SIGNATURES=1` 的实测输出）：
 
 | 数量 | 形态 | 等价于 |
 |---|---|---|
-| 463 | `TypeError: undefined is not a function` | 缺失方法（`RegExp.escape`、部分 TypedArray 方法、`WeakRef` 一族） |
-| 344 | `SameValue` 不符 | 逐条语义 |
-| 243 | 期望抛 `TypeError` 却没抛 | 缺参数/类型校验 |
-| 192 | 期望 parse 期 `SyntaxError` 却执行了 | 早期错误检查缺失 |
-| 134 | `cannot convert a Number to a BigInt` | harness 的 `makeArray` 路径 |
-| 106 | `String method on a non-string` | 字符串方法对接收者的校验过松 |
-| 102 | 期望 `TypeError` 得到 `ReferenceError` | 缺失全局（`WeakMap`/`WeakSet`/`ShadowRealm`） |
-| 98 | 期望抛 `Test262Error` 却没抛 | 断言本身没被触发，即被测行为没有发生 |
-| 89+47+42 | `WeakMap`/`WeakSet`/`FinalizationRegistry is not defined` | 未实现 |
-| 76 | `implements ArrayBuffer.prototype.resize` | **resizable ArrayBuffer 未实现** |
-| 70+58 | 正则 `invalid group`／lookbehind 不支持 | 正则文法不完整 |
-| 54 | `ShadowRealm is not defined` | 未实现（非目标） |
-| 31 | `unsupported property name 'ASCII_Hex_Digit'` | 缺 Unicode 属性表 |
+| 222 | 期望抛 `TypeError` 却没抛 | 缺参数/类型校验 |
+| 218 | `SameValue` 不符 | 逐条语义 |
+| 147 | `TypeError: undefined is not a function` | 缺失方法（部分 TypedArray 方法、`Symbol.species` 一族） |
+| 91 | 期望抛 `Test262Error` 却没抛 | 断言本身没被触发，即被测行为没有发生 |
+| 75 | async 用例：期望 reject 却抛出 | Promise/async 语义 |
+| 70 | 正则 `invalid group` | `v` 模式的语法边角 |
+| 58 | `cannot read property 'get' of undefined` | 缺失访问器（`Symbol.species`、`RegExp` 协议方法） |
+| 56 | `target is not an object` | `Proxy`/`Reflect` 参数校验 |
+| 29 | `method called on a non-RegExp` | `RegExp.prototype` 方法对非正则接收者过严 |
+| 27 | 期望 parse 期 `SyntaxError` 却执行了 | 早期错误检查缺失（M10c） |
+| 26 | `cannot read property 'set' of undefined` | 同上，缺失访问器 |
+| 17 | `memory allocation of 536870912 bytes failed` | 见 4.32：稠密数组 + runner 的 512MiB `ulimit` |
+
+**这张表会过期，而且没有机制提醒**——上一版里"lookbehind 不支持""`WeakRef` 一族未实现"
+"缺 `ASCII_Hex_Digit`"三条在写下的那天之后就被修掉了，却继续挂在表上充当"失败面"。
+所以它现在只作**当时**的分布参考：要判断某个形态是否还在，重跑 `TEST262_SIGNATURES=1`。
 
 ## 4. 已确认的引擎缺陷（有最小复现）
 
@@ -1015,6 +1026,53 @@ var x = new Array(2); x[1] = 1; x.sort((a,b) => a-b);
 ```
 
 修法是把空洞数出来、只排有值的部分、再把空洞写回尾部（尾部空洞在存储里就是"截断"）。
+
+### 4.32 `String.prototype.replaceAll`，与一份共用的 `GetSubstitution`（✅ 已补，+101 例）
+
+`replaceAll` 此前整个不存在（`String.prototype` 上没有这个属性），45 条全红，现在 45/45。
+`String/prototype/replace` 由 41/55 到 55/55。两件事必须一起做，因为它们的规则是同一套：
+
+- `$` 展开原先有两份实现，两份都残：字符串一侧只认 `$&`，正则一侧把"指向不存在组的 `$n`"丢掉
+  而不是原样复制。现在只有一份（`builtins/substitution.rs`），三个调用方（`replace`、
+  `replaceAll`、`RegExp.prototype[@@replace]`）都走它。
+- **`$n` 无名是字面、"`$<name>` 无名是空串"** ——方向相反的两条规则，唯一判据是"模式有没有
+  命名组"：完全没有命名组时 `$<` 是两个普通字符（`names: None`），有命名组但名字匹配不上才是空串
+  （`names: Some(&[])` 或非空列表里查不到）。
+- **全部按 UTF-16 码元。** 空模式在每个**码元**位置插入一次，所以 `"🐱".replaceAll("", "-")` 是
+  `"-\uD83D-\uDC31-"`（5 个）而不是 3 个；函数替换收到的 `position` 也是码元偏移。正则一侧原先按
+  码点算，两处一起改。
+
+`replace` 还有一处**顺序**错误，与 `$` 无关：它第一步就 `ToString(this)`，然后才查 `@@replace`；
+规范是 `RequireObjectCoercible` → `IsRegExp`+`g` 检查 → `GetMethod(@@replace)` → 之后才三次
+`ToString`。顺序可观测（`searchValue-tostring-abrupt`、`searchValue-replacer-before-tostring`），
+毒化接收者时抛出的错来自错误的那一步。两个方法现在共用一个函数，`every` 只决定"无 `g` 抛错"与
+"循环"。
+
+**四个顺带修掉的缺陷**，都是这个方法的用例逼出来的：
+
+| 缺陷 | 症状 | 根因 |
+|---|---|---|
+| 类的计算键方法 | `class C { [k](){} }` 让 `C` 自己变成 `undefined` | 编译器先 `fclosure` 再 `Swap` 后求键；`define_method_computed` 弹 `function, key, object`，于是原型落到闭包下面、成员定义到了构造函数上 |
+| 计算键方法的 `[[HomeObject]]` | `[k](){ super.m() }` 抛 "cannot read property of null" | 解释器里 `DefineMethodComputed` 漏了 `DefineMethod` 有的 `set_home_object` |
+| 尾位置的展开调用 | `return super.m(...a)` 编译期报 "this expression form is not supported" | `tail_call` 逐个从栈上取实参，而 `f(...xs)` 先建数组再 `apply`——尾位置没有展开形式，得在发指令前就退回普通调用 |
+| `RegExp(pattern, flags)` 的 flags | `new RegExp(undefined, "g")` 丢掉 flags，`replace` 只替换一次 | `Value::Undefined` 分支把 flags 也清空了 |
+
+顺着最后一条还发现 `RegExpAlloc` 用的是**固定**的 `%RegExp.prototype%`，而不是
+`new.target.prototype`：`class RE extends RegExp` 的 `super()` 造出的是普通 `RegExp`，子类覆写的
+`@@replace` 永远不被调用——这正是 `replaceAll` 最后两条用例的根因。拆成 `allocate`
+（`OrdinaryCreateFromConstructor`）+ `initialise` 后二者皆绿。
+
+**一条环境性"回归"，与本轮改动无关。** `Array/S15.4_A1.1_T10` 在 Linux 上 abort：
+
+```
+memory allocation of 536870912 bytes failed
+```
+
+它把下标 `2^i - 2`（i 从 1 到 32）逐个存进数组，第 25 次要 512MiB 的稠密元素向量，而 runner 给每个
+进程 `ulimit -v 512MiB`。用 worktree 在基线提交 `f4c95f9` 上跑同一测试，**同样 abort**；入库基线里
+这条是 PASS，因为那台机器是 macOS，`ulimit -v` 不支持、`2>/dev/null || true` 把失败吞了，限制根本
+没生效。根因是本文件早已登记的表示层缺口（数组没有稀疏表示，`2^26` 以内一律稠密），不是新问题。
+教训与 4.29 同源：**一条门禁在某台机器上"通过"，不等于它执行过。**
 
 ## 5. 对里程碑结论的修正
 

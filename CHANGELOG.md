@@ -4,6 +4,79 @@
 
 ## 未发布
 
+**`String.prototype.replaceAll`，以及 `$` 展开的一份共用实现。**
+
+`replaceAll` 此前整个不存在（`String.prototype` 上没有这个属性），45 条 test262 全红，**现在 45/45**。
+同时把 `replace` 与 `RegExp.prototype[Symbol.replace]` 的 `$` 展开抽成同一份 `GetSubstitution`
+（`crates/quickjs-pure/src/builtins/substitution.rs`），`String/prototype/replace` 由基线 41/55 到
+**55/55**。
+
+### 三条容易踩的规则
+
+`GetSubstitution`（§22.1.3.19.1）只有五种 `$` 序列，但其中两条的方向与直觉相反，第三条是
+"按码元还是按码点"：
+
+1. **`$n` 指向不存在的组时是字面文本。** `"a".replace("a", "$1")` 是 `"$1"`，因为字符串模式没有组；
+   `"a".replace(/(a)/, "$2")` 也是 `"$2"`。`$12` 在只有 2 个组时退回 `$1` + 字面 `2`，不是 `$12`。
+2. **`$<name>` 指向不存在的名字时是空串，不是字面文本。** 那是 groups 对象上一个缺失属性的
+   `ToString`。但**模式完全没有命名组**时 `$<` 是字面两字符——两者规则不同，所以
+   `Substitution::names` 用 `None` 表示"没有命名组"，`Some(&[])` 表示"有命名组但一个都匹配不上"。
+3. **全部按 UTF-16 码元。** `"🐱".replaceAll("", "-")` 是 `"-\uD83D-\uDC31-"`（5 个），因为空模式在每个
+   码元位置各插入一次，代理对的两半是分开的插入点。同理 `"🐱"` 里**确实**含有孤立高代理
+   `"\uD83D"`。此前正则一侧按码点算，函数替换收到的 `position` 也是码点偏移，两处一起改成码元。
+
+### `replace` 的顺序错误，不只是 `$` 展开残
+
+`replace` 原先第一步就 `ToString(this)`，再查 `@@replace`。规范是：
+`RequireObjectCoercible(this)` → `IsRegExp` 与 `g` 检查 → `GetMethod(@@replace)` → **然后**才
+`ToString(this)`、`ToString(searchValue)`、`ToString(replaceValue)`。顺序是可观测的
+（`searchValue-tostring-abrupt.js`、`searchValue-replacer-before-tostring.js` 逐条数），所以接收者
+被毒化时抛的错来自错误的那一步。`replaceAll` 与 `replace` 现在共用一个 `replace_shared`，`every`
+只决定两件事：`RegExp` 没有 `g` 是 `TypeError`，以及搜索循环。
+
+### 顺带修掉的四个缺陷（都是 replaceAll 的用例逼出来的）
+
+| 缺陷 | 症状 |
+|---|---|
+| 类的计算键方法 | `class C { [k]() {} }` 让 `C` 变成 `undefined` |
+| 计算键方法的 `[[HomeObject]]` | `[k]() { super.m() }` 抛"cannot read property of null" |
+| 尾位置的展开调用 | `return super.m(...a)` 编译期报"this expression form is not supported" |
+| `RegExp(pattern, flags)` 的 flags | `new RegExp(undefined, "g")` 丢掉了 flags |
+
+前两个是同一处相邻代码：`define_method_computed` 弹 `function, key, object`，而编译器先 `fclosure`
+再 `Swap` 后求键，于是原型落到了闭包下面——方法定义到了构造函数上，原型自己丢了。改成**先求键再
+生成闭包**（这也是规范的求值顺序：先元素名、后元素函数），并在解释器里补上与 `define_method` 相同的
+`set_home_object`。
+
+第三个是优化与语法的冲突：`tail_call` 逐个从栈上取实参，而 `f(...xs)` 是先建数组再 `apply`，所以
+尾位置没有展开调用的形式。判据放在 `expr_if_tail_call` 的最前面（发出任何指令之前），返回 `false`
+让它退回普通调用——语义正确，代价是少省一帧。
+
+第四个让 `"asdf".replace(new RegExp(x, "g"), "1")` 只替换一次（`replace/S15.5.4.11_A1_T17`）。
+顺着这条线还发现 `RegExpAlloc` 用的是**固定的** `%RegExp.prototype%` 而不是 `new.target.prototype`，
+于是 `class RE extends RegExp` 的 `super()` 造出的是普通 `RegExp`，子类覆写的 `@@replace` 永远不被
+调用——这正是 `replaceAll` 剩余两条用例的根因。现在拆成 `allocate`（`OrdinaryCreateFromConstructor`）
++ `initialise`，两条用例跟着绿。
+
+### 验收
+
+```
+String/prototype/replaceAll   45/45  (100.0%)   ← 0/45
+String/prototype/replace      55/55  (100.0%)   ← 基线 41/55
+全量 built-ins                15173/17823 runnable (85.1%)，本轮 +101 例、回归 0 例
+```
+
+新增 Rust 用例 8 个（`crates/quickjs-pure/tests/builtins.rs`）：空模式与代理对拆分、无 `g` 抛
+`TypeError` 且**在转换之前**、`IsRegExp` 走 `@@match`、`@@replace` 分派与参数个数、四种 `$` 展开 +
+正则的分组规则、函数替换的调用次数与码元偏移、`RegExp` 构造器的 flags 与子类原型、类计算键。
+
+**一条环境性"回归"，不是本轮引入的**：`Array/S15.4_A1.1_T10` 在 Linux 上 abort
+（`memory allocation of 536870912 bytes failed`）。它把 32 次幂的数组下标一个个存进去，第 25 次
+（下标 `2^25-2`）让稠密元素向量要 512MiB，而 test262 runner 给每个进程 `ulimit -v 512MiB`。同一个
+测试在**基线提交 `f4c95f9` 上同样 abort**（已用 worktree 复现），入库基线里的 PASS 是在
+`ulimit -v` 不生效的机器（macOS 不支持该选项，`2>/dev/null || true` 把失败吞了）上记的。根因是
+早已登记的表示层缺口——数组没有稀疏表示，`2^26` 以内一律稠密——不是这一轮的改动。
+
 **Unicode 归一化：`String.prototype.normalize` 与两种 well-formedness 方法。**
 
 `normalize` 此前是整个缺失的——`String.prototype` 上根本没有这个属性，14 条 test262 全红。

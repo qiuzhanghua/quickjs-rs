@@ -7,6 +7,7 @@
 //! `lastIndex`, a failed match resets it to zero, and the returned array carries the
 //! captured groups plus `index`, `input` and (for the `d` flag) `indices`.
 
+use crate::builtins::substitution::{Substitution, get_substitution};
 use crate::builtins::{arg, define_method};
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property};
@@ -232,7 +233,19 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
             };
             (data.source.clone(), flags)
         }
-        Value::Undefined => (String::new(), String::new()),
+        // `RegExpCreate(undefined, flags)`: the *pattern* is empty, the flags are not.
+        // Dropping them made `new RegExp(x, "g")` a non-global regexp, so
+        // `"asdf".replace(new RegExp(undefined, "g"), "1")` replaced once rather than five
+        // times — test262's `replace/S15.5.4.11_A1_T17`. `ToString(flags)` happens whether
+        // or not the pattern is undefined, so it is spelled the same as the arm below.
+        Value::Undefined => (
+            String::new(),
+            if matches!(flags, Value::Undefined) {
+                String::new()
+            } else {
+                interp.to_js_string(&flags)?
+            },
+        ),
         other => (
             interp.to_js_string(other)?,
             if matches!(flags, Value::Undefined) {
@@ -242,7 +255,8 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
             },
         ),
     };
-    Ok(Value::Object(new_regexp(interp, &source, &flags)?))
+    let object = allocate(interp)?;
+    Ok(Value::Object(initialise(interp, object, &source, &flags)?))
 }
 
 /// `RegExp.prototype.exec(string)`.
@@ -587,7 +601,8 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     Ok(Value::Object(interp.new_array(parts)))
 }
 
-/// `String.prototype.replace`'s hook, for a regexp pattern.
+/// `RegExp.prototype[Symbol.replace]` — §22.2.6.11, the half `String.prototype.replace` and
+/// `replaceAll` delegate to.
 fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let Some(object) = this.as_object() else {
         return Err(interp.type_error("Symbol.replace called on a non-object"));
@@ -599,10 +614,19 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         .unwrap_or(Value::Undefined)
         .to_boolean();
     let data = data_of(interp, &Value::Object(object.clone()))?;
+    // The matcher is character-based; every index a script sees is a code unit. `unit_start`
+    // bridges the two, with an extra entry for the end (§22.1 counts UTF-16 units).
     let input: Vec<u32> = text.code_point_values();
-    // Code points, not bytes or `char`s: a replacement can contain a lone surrogate and a
-    // `String` would turn it into U+FFFD.
-    let mut out: Vec<u32> = Vec::new();
+    let units = text.to_units();
+    let mut unit_start = Vec::with_capacity(input.len() + 1);
+    let mut at = 0usize;
+    for character in &input {
+        unit_start.push(at);
+        at += if *character > 0xFFFF { 2 } else { 1 };
+    }
+    unit_start.push(at);
+    let to_units = |position: usize| unit_start[position.min(unit_start.len() - 1)];
+    let mut out: Vec<u16> = Vec::new();
     let mut last = 0usize;
     let mut scan = 0usize;
     let mut replaced = false;
@@ -610,13 +634,13 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         let Some(found) = data.regex.exec_at(&input, scan) else {
             break;
         };
-        out.extend_from_slice(&input[last..found.start]);
-        let matched = slice(&input, found.start, found.end);
+        out.extend_from_slice(&units[to_units(last)..to_units(found.start)]);
         let substituted = substitute(
             interp,
             &replacement,
-            &matched,
             &input,
+            &units,
+            &unit_start,
             &found,
             &data.regex.names,
         )?;
@@ -635,126 +659,105 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     if !replaced {
         return Ok(interp.string_wtf8(text.clone()));
     }
-    out.extend_from_slice(&input[last.min(input.len())..]);
-    Ok(interp.string_wtf8(points_to_wtf8(&out)))
+    out.extend_from_slice(&units[to_units(last)..]);
+    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&out)))
 }
 
-/// Apply a replacement: a function receives the match and its groups, a string
-/// understands `$&`, `$1`, `$<name>`, `$\``, `$'` and `$$`.
+/// Apply a replacement: a function receives the match and its groups, a string has its
+/// `$&`, `$n`, `$<name>`, `` $` ``, `$'` and `$$` expanded by the shared
+/// [`get_substitution`], which is also what `String.prototype.replace{,All}` use — one
+/// implementation so the two cannot disagree about `$`.
+#[allow(clippy::too_many_arguments)]
 fn substitute(
     interp: &mut Interp<'_>,
     replacement: &Value,
-    matched: &crate::value::Wtf8,
     input: &[u32],
+    units: &[u16],
+    unit_start: &[usize],
     found: &crate::regexp::Match,
     names: &[(String, usize)],
-) -> JsResult<Vec<u32>> {
+) -> JsResult<Vec<u16>> {
+    let to_units = |position: usize| unit_start[position.min(unit_start.len() - 1)];
+    let start = to_units(found.start);
+    let end = to_units(found.end);
     if let Value::Object(function) = replacement
         && function.is_callable()
     {
-        let mut args: Vec<Value> = vec![interp.string_wtf8(matched.clone())];
+        let mut args: Vec<Value> = vec![interp.string_wtf8(slice(input, found.start, found.end))];
         for group in found.captures.iter().skip(1) {
             args.push(match group {
                 Some((start, end)) => interp.string_wtf8(slice(input, *start, *end)),
                 None => Value::Undefined,
             });
         }
-        args.push(Value::Int(found.start as i32));
-        args.push(interp.string_wtf8(points_to_wtf8(input)));
-        let this = Value::Undefined;
-        let result = interp.call_value(Value::Object(function.clone()), this, args)?;
+        // `position` is a code unit offset; the matched text is the match itself rather than
+        // a re-slice, so a match that split a surrogate pair keeps both halves.
+        args.push(Value::Int(start as i32));
+        args.push(interp.string_wtf8(crate::value::Wtf8::from_units(units)));
+        let result = interp.call_value(Value::Object(function.clone()), Value::Undefined, args)?;
         // The function's result keeps any unpaired surrogate it produced.
-        return Ok(interp.checked_to_wtf8(&result)?.code_point_values());
+        return Ok(interp.checked_to_wtf8(&result)?.to_units());
     }
     let template = interp.checked_to_wtf8(replacement)?;
-    let mut out: Vec<u32> = Vec::new();
-    let mut chars = template.code_point_values().into_iter().peekable();
-    while let Some(c) = chars.next() {
-        if c != u32::from(b'$') {
-            out.push(c);
-            continue;
-        }
-        match chars.peek().copied() {
-            Some(dollar) if dollar == u32::from(b'$') => {
-                chars.next();
-                out.push(u32::from(b'$'));
-            }
-            Some(amp) if amp == u32::from(b'&') => {
-                chars.next();
-                out.extend_from_slice(&matched.code_point_values());
-            }
-            Some(back) if back == u32::from(b'`') => {
-                chars.next();
-                out.extend_from_slice(&input[..found.start]);
-            }
-            Some(quote) if quote == u32::from(b'\'') => {
-                chars.next();
-                out.extend_from_slice(&input[found.end..]);
-            }
-            // `$<name>`, which is only special when the pattern actually has a group by
-            // that name: `"$<foo>"` on a pattern without `foo` is the literal text, which
-            // is the same rule `$n` follows for an out-of-range index.
-            Some(open) if open == u32::from(b'<') => {
-                let mut name = String::new();
-                let mut lookahead = chars.clone();
-                lookahead.next(); // '<'
-                let mut closed = false;
-                while let Some(c) = lookahead.peek().copied() {
-                    if c == u32::from(b'>') {
-                        closed = true;
-                        break;
-                    }
-                    match char::from_u32(c) {
-                        Some(ch) => name.push(ch),
-                        None => break,
-                    }
-                    lookahead.next();
-                }
-                let index = closed
-                    .then(|| names.iter().find(|(n, _)| *n == name).map(|(_, i)| *i))
-                    .flatten();
-                match index.and_then(|i| found.captures.get(i).copied().flatten()) {
-                    Some((start, end)) => {
-                        // Consume `<name>` — that is `name.len() + 2` code points, the
-                        // brackets included. Consuming one too few leaves `>` in the
-                        // output (`11>/2026>`); one too many eats the next literal.
-                        for _ in 0..name.chars().count() + 2 {
-                            chars.next();
-                        }
-                        out.extend_from_slice(&input[start..end]);
-                    }
-                    // No such group: emit the `$` and let the rest be copied literally.
-                    None => out.push(u32::from(b'$')),
-                }
-            }
-            Some(digit) if (u32::from(b'0')..=u32::from(b'9')).contains(&digit) => {
-                let mut digits = String::new();
-                while let Some(digit) = chars.peek().copied() {
-                    if !(u32::from(b'0')..=u32::from(b'9')).contains(&digit) || digits.len() == 2 {
-                        break;
-                    }
-                    digits.push(char::from_u32(digit).unwrap_or('0'));
-                    chars.next();
-                }
-                let index: usize = digits.parse().unwrap_or(0);
-                match found.captures.get(index) {
-                    Some(Some((start, end))) => out.extend_from_slice(&input[*start..*end]),
-                    // An index beyond the group count leaves the `$n` as written.
-                    _ => {
-                        out.push(u32::from(b'$'));
-                        out.extend(digits.chars().map(|c| c as u32));
-                    }
-                }
-            }
-            _ => out.push(u32::from(b'$')),
-        }
-    }
+    // The captures in code units, capture 0 being the whole match: the shared expansion
+    // indexes `input` with them.
+    let captures: Vec<Option<(usize, usize)>> = found
+        .captures
+        .iter()
+        .map(|group| group.map(|(start, end)| (to_units(start), to_units(end))))
+        .collect();
+    let mut out: Vec<u16> = Vec::new();
+    get_substitution(
+        &mut out,
+        &template,
+        &Substitution {
+            input: units,
+            position: start,
+            match_len: end - start,
+            captures: &captures,
+            // `None` when the pattern has no named groups at all, which is a different rule
+            // from "no group by that name" — see `Substitution::names`.
+            names: (!names.is_empty()).then_some(names),
+        },
+    );
     Ok(out)
 }
 
 /// Build a `RegExp` object for `source`/`flags`, reusing an existing one when the same
 /// pattern was compiled before.
 pub fn new_regexp(interp: &mut Interp<'_>, source: &str, flags: &str) -> JsResult<Gc<JsObject>> {
+    let prototype = default_prototype(interp);
+    let object = interp.new_object(Some(prototype));
+    initialise(interp, object, source, flags)
+}
+
+/// The realm's `%RegExp.prototype%`.
+fn default_prototype(interp: &Interp<'_>) -> Gc<JsObject> {
+    interp
+        .realm
+        .regexp_proto
+        .clone()
+        .unwrap_or_else(|| interp.realm.object_proto.clone())
+}
+
+/// `RegExpAlloc(new.target)` — the empty object `new RegExp` fills in.
+///
+/// The prototype comes from `new.target` through `OrdinaryCreateFromConstructor`, which is
+/// what makes `class RE extends RegExp` an instance of `RE`: the derived constructor's
+/// `super()` runs this same native, and a fixed `%RegExp.prototype%` here produced a plain
+/// `RegExp`, so a subclass's override of `@@replace` was never reached.
+fn allocate(interp: &mut Interp<'_>) -> JsResult<Gc<JsObject>> {
+    let fallback = default_prototype(interp);
+    interp.new_ctor_instance(fallback)
+}
+
+/// `RegExpInitialize(object, source, flags)`: compile the pattern and install the matcher.
+fn initialise(
+    interp: &mut Interp<'_>,
+    object: Gc<JsObject>,
+    source: &str,
+    flags: &str,
+) -> JsResult<Gc<JsObject>> {
     let Some(parsed) = Flags::parse(flags) else {
         return Err(invalid_pattern(interp, String::new(), "flags"));
     };
@@ -765,12 +768,6 @@ pub fn new_regexp(interp: &mut Interp<'_>, source: &str, flags: &str) -> JsResul
             return Err(invalid_pattern(interp, error.message, ""));
         }
     };
-    let prototype = interp
-        .realm
-        .regexp_proto
-        .clone()
-        .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let object = interp.new_object(Some(prototype));
     object.set_regexp(RegExpData {
         regex: std::rc::Rc::new(regex),
         source: source.to_string(),
