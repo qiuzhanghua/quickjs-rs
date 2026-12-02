@@ -60,16 +60,40 @@ die() { echo "m15-capi: $*" >&2; exit 2; }
 # Skipping loudly is the same policy the oracle-dependent steps already use: the number
 # of checks that ran drops, and the drop is printed. The CI matrix (`.github/workflows/
 # ci.yml`) runs the gate on ubuntu-latest, which is where this suite actually executes.
-case "$(uname -s)" in
+#
+# `M15_PLATFORM` overrides the detection so `scripts/check.sh` can exercise the *other*
+# skip guards on any host. It exists because of a real miss: the oracle guard below was
+# broken on ELF for two commits, and this machine is Darwin, so the ELF guard fired first
+# every time and the broken guard was never reached. Forcing the platform is what makes
+# "every oracle-dependent step exits 0 without an oracle" a property this tree can test
+# where it is developed, instead of a property only CI learns.
+PLATFORM=${M15_PLATFORM:-$(uname -s)}
+case "$PLATFORM" in
     Linux) ;;
     *)
-        echo "m15-capi: SKIPPED (the C ABI acceptance needs ELF: .so, nm -D, -rdynamic; on $(uname -s) run it in the ubuntu CI job)" >&2
+        echo "m15-capi: SKIPPED (the C ABI acceptance needs ELF: .so, nm -D, -rdynamic; on $PLATFORM run it in the ubuntu CI job)" >&2
         exit 0
         ;;
 esac
 
+# "The reference build is not here" and "the reference build is here but incomplete" are
+# different situations and must not share an exit code.
+#
+#   absent      → skip loudly (exit 0). `scripts/check.sh` runs every command in this
+#                 script unconditionally, and `oracle/` is a build product that is never
+#                 committed — so in CI the reference is *always* absent, and dying here made
+#                 the gate red on ubuntu and macos for a suite that never had a chance to
+#                 run. That is exactly what the first CI run of this repository reported.
+#   incomplete  → die. A missing `.o`, a missing `--baseline`, a missing gcc: those mean
+#                 somebody ran `setup-oracle.sh` and it half-worked, which is worth an error.
+#
+# `cmd_abi` and `cmd_exports` already made this split by hand; this is the same rule moved
+# to the one guard the rest of the script calls.
 need_reference() {
-    [ -x "$REF_QJS" ] || die "no reference qjs at $REF_QJS (run ./scripts/setup-oracle.sh)"
+    if [ ! -x "$REF_QJS" ] || [ ! -f "$ORACLE/quickjs.h" ]; then
+        echo "m15-capi: SKIPPED (no reference build at $ORACLE; run ./scripts/setup-oracle.sh)" >&2
+        exit 0
+    fi
 }
 
 # Compile the three shared modules. They are compiled WITHOUT -lquickjs on purpose:
@@ -644,6 +668,9 @@ cmd_exports() {
 }
 
 cmd_accept() {
+    # Skips when the reference is absent; a missing baseline with a *present* reference is a
+    # developer mistake and stays an error. See `need_reference` for why the two differ.
+    need_reference
     [ -f "$BASELINE/test_fib.js.code" ] ||
         die "no baseline; run '$0 --baseline' first (it needs the reference build)"
     [ -x "$OUR_QJS" ] || die "no qjs at $OUR_QJS (cargo build --release)"

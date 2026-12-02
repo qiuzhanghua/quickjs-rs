@@ -36,6 +36,34 @@ echo "== scripts/check-no-engine-deps.sh (NFR-7)"
 echo "== scripts/host-gaps.py (host layer: std/os modules, os.seek, -d)"
 python3 ./scripts/host-gaps.py
 
+# NFR-8: "macOS / Linux / Windows(msvc)", verified by a CI matrix. The CI half lives in
+# `.github/workflows/ci.yml`; this is the half that can run on any machine with a Windows
+# target installed, and it skips loudly when there is none. It is here because the Windows
+# branch was 40 compile errors deep for two releases while every gate was green — a
+# requirement whose verification only exists in a file nobody opens is not verified
+# (docs/test262-status.md §4.38).
+echo "== scripts/check-windows.sh (NFR-8: the Windows branch type-checks)"
+./scripts/check-windows.sh
+
+# Every oracle-dependent step must *skip*, not fail, when the oracle is absent — because in
+# CI it always is (`oracle/` is a build product, never committed). This is asserted rather
+# than assumed: the first CI run of this repository was red on ubuntu and macos for exactly
+# this reason, in a guard that no local run could reach (`m15-capi.sh` exits at its ELF
+# check first on macOS, one line above the broken guard). `M15_PLATFORM=linux` gets past
+# that check so the oracle guard below it is actually executed.
+#
+# What is being tested is a *policy*, not a feature: "the number of checks that ran drops,
+# and the drop is printed". A step that cannot run must say so and exit 0, or the gate
+# measures the developer's environment instead of the commit.
+echo "== scripts/m15-capi.sh without an oracle (all four modes must skip, exit 0)"
+for mode in "" --abi --exports --embed --symbols; do
+    if ! M15_PLATFORM=linux ORACLE=/nonexistent ./scripts/m15-capi.sh $mode >/dev/null 2>&1; then
+        echo "  FAIL  '$mode' exits non-zero without an oracle (CI runs with no oracle)" >&2
+        exit 1
+    fi
+done
+echo "   all four modes skipped cleanly"
+
 # The C ABI from the C side: a C program compiled against the reference `quickjs.h` and
 # linked against our `libquickjs.so`. It is cheap and it is the only thing that proves the
 # header's inline constructors decode our bits (docs/m15-plan.md §2). Skips loudly when
