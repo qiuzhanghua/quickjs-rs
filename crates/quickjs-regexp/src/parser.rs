@@ -11,7 +11,7 @@
 //! `char`s, which is already code-point granular. That matches the common cases and is
 //! documented as a limitation rather than pretended away.
 
-use super::{ClassSet, Node, set_has_strings};
+use super::{ClassSet, Modifiers, Node, set_has_strings};
 
 /// Why a pattern could not be parsed.
 #[derive(Debug, Clone)]
@@ -262,9 +262,68 @@ impl Parser {
         })
     }
 
+    /// `(?ims-ims:…)`: a group whose contents match with flags changed.
+    ///
+    /// Answers `None` when the source is not this construct after all, so the caller can try
+    /// the other `(?` forms — `(?-` is the only ambiguous prefix and it belongs to nothing
+    /// else, so in practice this only fails on malformed input.
+    ///
+    /// The early error §22.2.1.1 is that no code point may appear in both halves:
+    /// `(?ims-m:…)` is a `SyntaxError`, not "add `m` and then remove it". A duplicate
+    /// *within* one half (`(?ii:…)`) is one too.
+    fn modifier_group(&mut self, depth: usize) -> Result<Option<Node>, PatternError> {
+        let start = self.pos;
+        let (add, remove) = self.modifier_flags()?;
+        if !self.eat(':') {
+            // Not a modifier group: rewind and let `group` report whatever it finds.
+            self.pos = start;
+            return Ok(None);
+        }
+        let modifiers = combine_modifiers(add.as_str(), remove.as_str())?;
+        let inner = self.disjunction(depth + 1)?;
+        self.expect_close()?;
+        Ok(Some(Node::Group {
+            index: None,
+            name: None,
+            modifiers: Some(modifiers),
+            node: Box::new(inner),
+        }))
+    }
+
+    /// The `RegularExpressionFlags` on either side of the `-`, each rejected if it repeats
+    /// a letter.
+    fn modifier_flags(&mut self) -> Result<(String, String), PatternError> {
+        let mut add = String::new();
+        while let Some(c @ ('i' | 'm' | 's')) = self.peek() {
+            if add.contains(c) {
+                return Err(self.error("duplicate regular expression flag"));
+            }
+            add.push(c);
+            self.pos += 1;
+        }
+        let mut remove = String::new();
+        if self.eat('-') {
+            while let Some(c @ ('i' | 'm' | 's')) = self.peek() {
+                if remove.contains(c) {
+                    return Err(self.error("duplicate regular expression flag"));
+                }
+                remove.push(c);
+                self.pos += 1;
+            }
+        }
+        Ok((add, remove))
+    }
+
     fn group(&mut self, depth: usize) -> Result<Node, PatternError> {
         self.pos += 1; // '('
         if self.eat('?') {
+            // `(?ims-ims:…)` — the ES2025 "regexp-modifiers" group. Recognised before the
+            // other `(?` forms because it *starts* with a letter, and none of them do.
+            if matches!(self.peek(), Some('i' | 'm' | 's' | '-')) {
+                if let Some(node) = self.modifier_group(depth)? {
+                    return Ok(node);
+                }
+            }
             match self.peek() {
                 Some(':') => {
                     self.pos += 1;
@@ -273,6 +332,7 @@ impl Parser {
                     return Ok(Node::Group {
                         index: None,
                         name: None,
+                        modifiers: None,
                         node: Box::new(inner),
                     });
                 }
@@ -335,6 +395,7 @@ impl Parser {
                             return Ok(Node::Group {
                                 index: Some(index),
                                 name: Some(name),
+                                modifiers: None,
                                 node: Box::new(inner),
                             });
                         }
@@ -350,6 +411,7 @@ impl Parser {
         Ok(Node::Group {
             index: Some(index),
             name: None,
+            modifiers: None,
             node: Box::new(inner),
         })
     }
@@ -1071,4 +1133,45 @@ fn class_for(c: char) -> (bool, Vec<(u32, u32)>) {
         's' => (false, SPACE.to_vec()),
         _ => (true, SPACE.to_vec()),
     }
+}
+
+/// Turn the two flag strings of `(?add-remove:…)` into [`Modifiers`].
+///
+/// The early error is on the *pair*: a letter in both halves, or in neither position that
+/// makes sense, is a `SyntaxError`. `(?ims-:…)` is legal — the `-` with nothing after it
+/// removes nothing.
+fn combine_modifiers(add: &str, remove: &str) -> Result<Modifiers, PatternError> {
+    // Both halves empty is an early error (`(?-:a)`), because the `-` then separates
+    // nothing from nothing — the grammar is `RegularExpressionFlags - RegularExpressionFlags`
+    // with at least one nonterminal having to match something.
+    if add.is_empty() && remove.is_empty() {
+        return Err(PatternError {
+            message: "invalid regular expression: modifiers cannot both be empty".to_string(),
+            position: 0,
+        });
+    }
+    if let Some(shared) = add.chars().find(|c| remove.contains(*c)) {
+        return Err(PatternError {
+            message: format!("invalid regular expression: '{shared}' is both added and removed"),
+            position: 0,
+        });
+    }
+    let mut modifiers = Modifiers::default();
+    for c in add.chars() {
+        match c {
+            'i' => modifiers.ignore_case = Some(true),
+            'm' => modifiers.multiline = Some(true),
+            's' => modifiers.dot_all = Some(true),
+            _ => {}
+        }
+    }
+    for c in remove.chars() {
+        match c {
+            'i' => modifiers.ignore_case = Some(false),
+            'm' => modifiers.multiline = Some(false),
+            's' => modifiers.dot_all = Some(false),
+            _ => {}
+        }
+    }
+    Ok(modifiers)
 }

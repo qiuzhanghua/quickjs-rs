@@ -67,7 +67,7 @@ pub fn exec(
             // the match, because alternatives and greedy repeats are tried in order.
             true
         };
-        if matcher.seq(std::slice::from_ref(node), start, &caps, &mut record) {
+        if matcher.seq(flags, std::slice::from_ref(node), start, &caps, &mut record) {
             return found;
         }
     }
@@ -76,6 +76,10 @@ pub fn exec(
 
 struct Matcher<'a> {
     input: &'a [u32],
+    /// The pattern's own flags. The *effective* flags are a parameter of the recursive
+    /// functions, because a `(?i:…)` group changes them for its contents only; this copy is
+    /// what the entry point was given and is not read during matching.
+    #[allow(dead_code)]
     flags: Flags,
     /// How deep the backtracking recursion may go.
     ///
@@ -108,8 +112,8 @@ impl Matcher<'_> {
     ///
     /// A code point that is not a `char` — an unpaired surrogate — has no case mapping, so
     /// it folds to itself rather than to U+FFFD.
-    fn fold(&self, cp: u32) -> u32 {
-        if !self.flags.ignore_case {
+    fn fold(&self, flags: Flags, cp: u32) -> u32 {
+        if !flags.ignore_case {
             return cp;
         }
         // Full Unicode case folding needs the case tables; the simple mapping covers
@@ -120,9 +124,9 @@ impl Matcher<'_> {
         }
     }
 
-    fn chars_equal(&self, a: u32, b: u32) -> bool {
-        if self.flags.ignore_case {
-            self.fold(a) == self.fold(b)
+    fn chars_equal(&self, flags: Flags, a: u32, b: u32) -> bool {
+        if flags.ignore_case {
+            self.fold(flags, a) == self.fold(flags, b)
         } else {
             a == b
         }
@@ -134,30 +138,32 @@ impl Matcher<'_> {
     /// the lengths rather than the strings is what makes intersection and subtraction
     /// expressible: two sets agree on a string exactly when they agree on a length at the
     /// same position, because the string is the input either way.
-    fn set_lengths(&self, set: &ClassSet, position: usize) -> Vec<usize> {
-        let mut lengths = self.set_lengths_unsorted(set, position);
+    fn set_lengths(&self, flags: Flags, set: &ClassSet, position: usize) -> Vec<usize> {
+        let mut lengths = self.set_lengths_unsorted(flags, set, position);
         lengths.sort_unstable_by(|a, b| b.cmp(a));
         lengths.dedup();
         lengths
     }
 
-    fn set_lengths_unsorted(&self, set: &ClassSet, position: usize) -> Vec<usize> {
+    fn set_lengths_unsorted(&self, flags: Flags, set: &ClassSet, position: usize) -> Vec<usize> {
         match set {
             ClassSet::Char(expected) => match self.at(position) {
-                Some(actual) if self.chars_equal(actual, *expected) => vec![1],
+                Some(actual) if self.chars_equal(flags, actual, *expected) => vec![1],
                 _ => Vec::new(),
             },
             ClassSet::Range(lo, hi) => match self.at(position) {
-                Some(c) if self.in_range(c, *lo, *hi) => vec![1],
+                Some(c) if self.in_range(flags, c, *lo, *hi) => vec![1],
                 _ => Vec::new(),
             },
             ClassSet::Property { kind, negated } => match self.at(position) {
-                Some(c) if self.property_holds(*kind, *negated, c) => vec![1],
+                Some(c) if self.property_holds(flags, *kind, *negated, c) => vec![1],
                 _ => Vec::new(),
             },
             ClassSet::Predefined { negated, ranges } => match self.at(position) {
                 Some(c) => {
-                    let inside = ranges.iter().any(|(lo, hi)| self.in_range(c, *lo, *hi));
+                    let inside = ranges
+                        .iter()
+                        .any(|(lo, hi)| self.in_range(flags, c, *lo, *hi));
                     if inside != *negated {
                         vec![1]
                     } else {
@@ -168,7 +174,7 @@ impl Matcher<'_> {
             },
             ClassSet::Strings(members) => members
                 .iter()
-                .filter(|member| self.matches_sequence(member, position))
+                .filter(|member| self.matches_sequence(flags, member, position))
                 .map(|member| member.len())
                 .collect(),
             // A property of strings matches exactly like `\q{…}`: every member is checked
@@ -176,35 +182,35 @@ impl Matcher<'_> {
             // special-cased for emoji, which is the point of representing it this way.
             ClassSet::Sequences(members) => members
                 .iter()
-                .filter(|member| self.matches_sequence(member, position))
+                .filter(|member| self.matches_sequence(flags, member, position))
                 .map(|member| member.len())
                 .collect(),
             ClassSet::Union(operands) => operands
                 .iter()
-                .flat_map(|operand| self.set_lengths_unsorted(operand, position))
+                .flat_map(|operand| self.set_lengths_unsorted(flags, operand, position))
                 .collect(),
             ClassSet::Intersection(operands) => {
                 let mut iter = operands.iter();
                 let Some(first) = iter.next() else {
                     return Vec::new();
                 };
-                let mut lengths = self.set_lengths(first, position);
+                let mut lengths = self.set_lengths(flags, first, position);
                 for operand in iter {
-                    let other = self.set_lengths(operand, position);
+                    let other = self.set_lengths(flags, operand, position);
                     lengths.retain(|length| other.contains(length));
                 }
                 lengths
             }
             ClassSet::Difference(left, right) => {
-                let mut lengths = self.set_lengths(left, position);
-                let excluded = self.set_lengths(right, position);
+                let mut lengths = self.set_lengths(flags, left, position);
+                let excluded = self.set_lengths(flags, right, position);
                 lengths.retain(|length| !excluded.contains(length));
                 lengths
             }
             // A negated set is a complement of *characters*: it consumes exactly one, and
             // only when the inner set does not accept that one character.
             ClassSet::Negated(inner) => match self.at(position) {
-                Some(c) if !self.set_lengths(inner, position).contains(&1) => {
+                Some(c) if !self.set_lengths(flags, inner, position).contains(&1) => {
                     let _ = c;
                     vec![1]
                 }
@@ -214,19 +220,19 @@ impl Matcher<'_> {
     }
 
     /// Whether `member` matches the input starting at `position`.
-    fn matches_sequence(&self, member: &[u32], position: usize) -> bool {
+    fn matches_sequence(&self, flags: Flags, member: &[u32], position: usize) -> bool {
         member
             .iter()
             .enumerate()
             .all(|(index, expected)| match self.at(position + index) {
-                Some(actual) => self.chars_equal(actual, *expected),
+                Some(actual) => self.chars_equal(flags, actual, *expected),
                 None => false,
             })
     }
 
     /// Whether `c` lies in a range, honouring case-insensitivity.
-    fn in_range(&self, c: u32, lo: u32, hi: u32) -> bool {
-        self.in_class(c, &[(lo, hi)])
+    fn in_range(&self, flags: Flags, c: u32, lo: u32, hi: u32) -> bool {
+        self.in_class(flags, c, &[(lo, hi)])
     }
 
     /// Whether `c` has a property, honouring `\P` and case-insensitivity.
@@ -236,10 +242,10 @@ impl Matcher<'_> {
     /// `a` canonicalises to the non-lowercase `A`), while `\P{Lower}/vi` does not (the set is
     /// case-closed first and only then complemented, so `a` stays inside). The test suite
     /// pins both, so the dialect decides.
-    fn property_holds(&self, kind: PropertyKind, negated: bool, c: u32) -> bool {
+    fn property_holds(&self, flags: Flags, kind: PropertyKind, negated: bool, c: u32) -> bool {
         let mut candidates = vec![c];
-        if self.flags.ignore_case {
-            candidates.push(self.fold(c));
+        if flags.ignore_case {
+            candidates.push(self.fold(flags, c));
             if let Some(ch) = char::from_u32(c) {
                 if let Some(upper) = ch.to_uppercase().next() {
                     candidates.push(upper as u32);
@@ -249,7 +255,7 @@ impl Matcher<'_> {
                 }
             }
         }
-        if self.flags.unicode_sets {
+        if flags.unicode_sets {
             // `v`: close over case, then negate.
             let holds = candidates
                 .into_iter()
@@ -271,11 +277,11 @@ impl Matcher<'_> {
     /// therefore matches `a`. The folded form is only used while it is still ordered —
     /// `[A-_]` has a non-letter upper bound, and folding `A` to `a` would put the bound
     /// *below* `_`, so the unfolded comparison stays authoritative for that range.
-    fn in_class(&self, c: u32, ranges: &[(u32, u32)]) -> bool {
-        let folded = self.fold(c);
+    fn in_class(&self, flags: Flags, c: u32, ranges: &[(u32, u32)]) -> bool {
+        let folded = self.fold(flags, c);
         ranges.iter().any(|(lo, hi)| {
             (*lo..=*hi).contains(&c) || (*lo..=*hi).contains(&folded) || {
-                let (folded_lo, folded_hi) = (self.fold(*lo), self.fold(*hi));
+                let (folded_lo, folded_hi) = (self.fold(flags, *lo), self.fold(flags, *hi));
                 folded_lo <= folded_hi && (folded_lo..=folded_hi).contains(&folded)
             }
         })
@@ -284,6 +290,7 @@ impl Matcher<'_> {
     /// Match a sequence of nodes, calling `k` at each position the whole sequence can end.
     fn seq(
         &self,
+        flags: Flags,
         nodes: &[Node],
         position: usize,
         caps: &Captures,
@@ -292,14 +299,15 @@ impl Matcher<'_> {
         let Some((first, rest)) = nodes.split_first() else {
             return k(position, caps);
         };
-        self.node(first, position, caps, &mut |next, caps| {
-            self.seq(rest, next, caps, k)
+        self.node(flags, first, position, caps, &mut |next, caps| {
+            self.seq(flags, rest, next, caps, k)
         })
     }
 
     /// Match one node, calling `k` for each position it can end at.
     fn node(
         &self,
+        flags: Flags,
         node: &Node,
         position: usize,
         caps: &Captures,
@@ -308,21 +316,21 @@ impl Matcher<'_> {
         match node {
             Node::Empty => k(position, caps),
             Node::Char(expected) => match self.at(position) {
-                Some(actual) if self.chars_equal(actual, *expected) => k(position + 1, caps),
+                Some(actual) if self.chars_equal(flags, actual, *expected) => k(position + 1, caps),
                 _ => false,
             },
             Node::Any => match self.at(position) {
-                Some(c) if self.flags.dot_all || c != LINE_FEED => k(position + 1, caps),
+                Some(c) if flags.dot_all || c != LINE_FEED => k(position + 1, caps),
                 _ => false,
             },
             Node::Class(negated, ranges) => match self.at(position) {
-                Some(c) if self.in_class(c, ranges) != *negated => k(position + 1, caps),
+                Some(c) if self.in_class(flags, c, ranges) != *negated => k(position + 1, caps),
                 _ => false,
             },
             // A property escape outside a class. `property_holds` decides where the negation
             // goes for the dialect in force, which is the one place `u` and `v` disagree.
             Node::Property { kind, negated } => match self.at(position) {
-                Some(c) if self.property_holds(*kind, *negated, c) => k(position + 1, caps),
+                Some(c) if self.property_holds(flags, *kind, *negated, c) => k(position + 1, caps),
                 _ => false,
             },
             // A `v`-mode set may consume one character or several (`\q{BC}`), so matching it
@@ -330,7 +338,7 @@ impl Matcher<'_> {
             // longest-first, which is the greedy reading every engine gives an alternation
             // of literals.
             Node::Set(set) => {
-                for length in self.set_lengths(set, position) {
+                for length in self.set_lengths(flags, set, position) {
                     if k(position + length, caps) {
                         return true;
                     }
@@ -338,16 +346,36 @@ impl Matcher<'_> {
                 false
             }
             Node::Start => {
-                let at_start =
-                    position == 0 || (self.flags.multiline && self.after_newline(position));
+                let at_start = position == 0 || (flags.multiline && self.after_newline(position));
                 if at_start { k(position, caps) } else { false }
             }
             Node::End => {
-                let at_end = position == self.input.len()
-                    || (self.flags.multiline && self.at_newline(position));
+                let at_end =
+                    position == self.input.len() || (flags.multiline && self.at_newline(position));
                 if at_end { k(position, caps) } else { false }
             }
             Node::WordBoundary(want) => {
+                // §22.2.2.9 `WordCharacters` is `[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200C\u200D]`
+                // and, **under `iu`, the case-folding orbit of that set**: U+017F (LATIN SMALL
+                // LETTER LONG S) folds to `s` and U+212A (KELVIN SIGN) to `k`, so both are word
+                // characters there. `` inside `(?-i:…)` therefore stops seeing them, which is
+                // what `remove-ignoreCase-affects-slash-lower-b` asserts.
+                let is_word = |cp: u32| -> bool {
+                    if flags.ignore_case && flags.unicode {
+                        let mut candidates = vec![cp];
+                        candidates.push(self.fold(flags, cp));
+                        if let Some(ch) = char::from_u32(cp) {
+                            if let Some(upper) = ch.to_uppercase().next() {
+                                candidates.push(upper as u32);
+                            }
+                            if let Some(lower) = ch.to_lowercase().next() {
+                                candidates.push(lower as u32);
+                            }
+                        }
+                        return candidates.into_iter().any(is_word_char);
+                    }
+                    is_word_char(cp)
+                };
                 let before = position
                     .checked_sub(1)
                     .and_then(|p| self.at(p))
@@ -359,25 +387,40 @@ impl Matcher<'_> {
                     false
                 }
             }
-            Node::Group { index, node, .. } => match index {
-                // A non-capturing group only scopes its contents.
-                None => self.node(node, position, caps, k),
-                Some(index) => {
-                    // The capture is committed only if the continuation accepts, so a
-                    // branch that later fails leaves the register untouched.
-                    self.node(node, position, caps, &mut |end, inner| {
-                        let mut inner = inner.clone();
-                        if let Some(slot) = inner.get_mut(*index) {
-                            *slot = Some((position, end));
-                        }
-                        k(end, &inner)
-                    })
+            Node::Group {
+                index,
+                modifiers,
+                node,
+                ..
+            } => {
+                // `(?i:…)` and friends change the flags for the group's *contents* only.
+                // `k` was built by the caller and captured the outer `flags`, so the rest of
+                // the pattern keeps matching with them — which is exactly what
+                // "does-not-affect-alternatives-outside" asserts.
+                let inner_flags = match modifiers {
+                    Some(modifiers) => modifiers.apply(flags),
+                    None => flags,
+                };
+                match index {
+                    // A non-capturing group only scopes its contents.
+                    None => self.node(inner_flags, node, position, caps, k),
+                    Some(index) => {
+                        // The capture is committed only if the continuation accepts, so a
+                        // branch that later fails leaves the register untouched.
+                        self.node(inner_flags, node, position, caps, &mut |end, inner| {
+                            let mut inner = inner.clone();
+                            if let Some(slot) = inner.get_mut(*index) {
+                                *slot = Some((position, end));
+                            }
+                            k(end, &inner)
+                        })
+                    }
                 }
-            },
-            Node::Concat(nodes) => self.seq(nodes, position, caps, k),
+            }
+            Node::Concat(nodes) => self.seq(flags, nodes, position, caps, k),
             Node::Alt(branches) => {
                 for branch in branches {
-                    if self.node(branch, position, caps, k) {
+                    if self.node(flags, branch, position, caps, k) {
                         return true;
                     }
                 }
@@ -388,7 +431,7 @@ impl Matcher<'_> {
                 min,
                 max,
                 greedy,
-            } => self.repeat(node, *min, *max, *greedy, 0, position, caps, k),
+            } => self.repeat(flags, node, *min, *max, *greedy, 0, position, caps, k),
             Node::Backref(index) => {
                 let Some(Some((start, end))) = caps.get(*index) else {
                     // A backreference to a group that did not participate matches the
@@ -400,7 +443,11 @@ impl Matcher<'_> {
                     return false;
                 }
                 let ok = (0..end - start).all(|offset| {
-                    self.chars_equal(self.input[start + offset], self.input[position + offset])
+                    self.chars_equal(
+                        flags,
+                        self.input[start + offset],
+                        self.input[position + offset],
+                    )
                 });
                 if ok {
                     k(position + (end - start), caps)
@@ -433,14 +480,15 @@ impl Matcher<'_> {
                     let mut start = position;
                     loop {
                         let mut captured: Option<Captures> = None;
-                        let body_ends_here = self.node(node, start, caps, &mut |end, inner| {
-                            if end == position {
-                                captured = Some(inner.clone());
-                                true
-                            } else {
-                                false
-                            }
-                        });
+                        let body_ends_here =
+                            self.node(flags, node, start, caps, &mut |end, inner| {
+                                if end == position {
+                                    captured = Some(inner.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
                         let matched = if body_ends_here { captured } else { None };
                         if let Some(inner) = matched {
                             match negated {
@@ -471,7 +519,7 @@ impl Matcher<'_> {
                 // A lookahead matches the empty string: `position` does not move, and the
                 // captures it makes are kept when it succeeds.
                 let mut captured = None;
-                let found = self.node(node, position, caps, &mut |_, inner| {
+                let found = self.node(flags, node, position, caps, &mut |_, inner| {
                     captured = Some(inner.clone());
                     true
                 });
@@ -496,6 +544,7 @@ impl Matcher<'_> {
     #[allow(clippy::too_many_arguments)]
     fn repeat(
         &self,
+        flags: Flags,
         node: &Node,
         min: u32,
         max: Option<u32>,
@@ -528,7 +577,7 @@ impl Matcher<'_> {
             let mut end = position;
             // `end` is exclusive, so the run may grow while it is still shorter than `max`.
             while max.is_none_or(|max| ((end - position) as u32) < max) && end < self.input.len() {
-                if !self.single_char_matches(node, end) {
+                if !self.single_char_matches(flags, node, end) {
                     break;
                 }
                 end += 1;
@@ -581,14 +630,14 @@ impl Matcher<'_> {
                 }
             }
             let caps = &entry;
-            self.node(node, position, caps, &mut |end, inner| {
+            self.node(flags, node, position, caps, &mut |end, inner| {
                 // A repeat that can match the empty string would loop forever, so an
                 // iteration that consumed nothing is not taken unless the minimum still
                 // has to be met.
                 if end == position && count >= min {
                     return false;
                 }
-                self.repeat(node, min, max, greedy, count + 1, end, inner, k)
+                self.repeat(flags, node, min, max, greedy, count + 1, end, inner, k)
             })
         };
         if greedy {
@@ -612,15 +661,17 @@ impl Matcher<'_> {
     ///
     /// Only the nodes the repeat fast path accepts are handled; the caller has already
     /// narrowed the type, so anything else is a programming error rather than a pattern.
-    fn single_char_matches(&self, node: &Node, at: usize) -> bool {
+    fn single_char_matches(&self, flags: Flags, node: &Node, at: usize) -> bool {
         match node {
-            Node::Char(c) => self.at(at).is_some_and(|input| self.chars_equal(*c, input)),
+            Node::Char(c) => self
+                .at(at)
+                .is_some_and(|input| self.chars_equal(flags, *c, input)),
             Node::Any => match self.at(at) {
-                Some(c) => self.flags.dot_all || !is_line_terminator(c),
+                Some(c) => flags.dot_all || !is_line_terminator(c),
                 None => false,
             },
             Node::Class(negated, ranges) => match self.at(at) {
-                Some(c) => self.in_class(c, ranges) != *negated,
+                Some(c) => self.in_class(flags, c, ranges) != *negated,
                 None => false,
             },
             // A `v`-mode set can contain multi-character members, so it only belongs on this
@@ -632,10 +683,10 @@ impl Matcher<'_> {
                 !set_has_strings(set)
                     && self
                         .at(at)
-                        .is_some_and(|_| self.set_lengths(set, at).first() == Some(&1))
+                        .is_some_and(|_| self.set_lengths(flags, set, at).first() == Some(&1))
             }
             Node::Property { kind, negated } => match self.at(at) {
-                Some(c) => self.property_holds(*kind, *negated, c),
+                Some(c) => self.property_holds(flags, *kind, *negated, c),
                 None => false,
             },
             _ => false,
@@ -686,12 +737,12 @@ fn is_line_terminator(cp: u32) -> bool {
     matches!(cp, 0x0A | 0x0D | 0x2028 | 0x2029)
 }
 
-fn is_word(cp: u32) -> bool {
-    match char::from_u32(cp) {
-        Some(c) => c.is_alphanumeric() || c == '_',
-        // A surrogate is a word character: `\w` is `[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200C\u200D]`,
-        // and the reference treats a lone surrogate as belonging to no category, which for
-        // `\b` means "not a word boundary" on both sides.
-        None => false,
-    }
+/// §22.2.2.9 `WordCharacters` without the case-folding orbit: the 63 ASCII characters
+/// `[A-Za-z0-9_]` and nothing else.
+///
+/// This used to be `char::is_alphanumeric()`, which is a *Unicode* reading and made
+/// `/\b/.test("é")` true where both the spec and the reference answer false. `\w` was
+/// already ASCII-only, so `\b` and `\w` disagreed about the same character.
+fn is_word_char(cp: u32) -> bool {
+    matches!(cp, 0x30..=0x39 | 0x41..=0x5A | 0x5F | 0x61..=0x7A)
 }

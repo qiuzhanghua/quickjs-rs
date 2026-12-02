@@ -116,6 +116,42 @@ pub use unicode::Property as PropertyKind;
 
 pub use parser::is_space;
 
+/// The flag changes a `(?ims-ims:…)` group makes, each side optional.
+///
+/// `None` means "leave it alone", which is what makes `(?-s:…)` inside an `s`-flagged
+/// pattern keep `i` and `m` exactly as they were.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    /// `i` — added when `Some(true)`, removed when `Some(false)`.
+    pub ignore_case: Option<bool>,
+    /// `m`.
+    pub multiline: Option<bool>,
+    /// `s`.
+    pub dot_all: Option<bool>,
+}
+
+impl Modifiers {
+    /// This set of changes applied to `flags`, which is what a group's contents see.
+    pub fn apply(self, flags: Flags) -> Flags {
+        let mut out = flags;
+        if let Some(value) = self.ignore_case {
+            out.ignore_case = value;
+        }
+        if let Some(value) = self.multiline {
+            out.multiline = value;
+        }
+        if let Some(value) = self.dot_all {
+            out.dot_all = value;
+        }
+        out
+    }
+
+    /// Whether this changes nothing, in which case the group need not carry it.
+    pub fn is_empty(self) -> bool {
+        self.ignore_case.is_none() && self.multiline.is_none() && self.dot_all.is_none()
+    }
+}
+
 /// One node of the pattern's syntax tree.
 #[derive(Debug, Clone)]
 pub enum Node {
@@ -159,6 +195,9 @@ pub enum Node {
         /// name is an alias for `index`, which is why both live here rather than one
         /// replacing the other: `m.groups.name` and `m[2]` must report the same capture.
         name: Option<String>,
+        /// `(?i:…)`, `(?-s:…)` and friends: flag changes that apply **inside** the group
+        /// and nowhere else (§22.2.2.4 `CompileAtom`, ES2025 "regexp-modifiers").
+        modifiers: Option<Modifiers>,
         /// The group's contents.
         node: Box<Node>,
     },
