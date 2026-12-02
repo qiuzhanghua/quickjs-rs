@@ -472,7 +472,23 @@ fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // `TypeError` from the failed `Set`.
     let array = receiver(interp, &this)?;
     let mut length = receiver_length(interp, &array)?;
+    // The hot path, and the reason it exists: `push` is the single most common write in
+    // real code, and going through `[[Set]]` for the index *and* for `length` on every
+    // element costs ~10x (`array:push` measured 0.19x of the reference before this).
+    //
+    // The conditions are the ones that make the element vector the authority for both the
+    // index and `length`: a plain array, extensible, writable elements, no recorded element
+    // descriptor. `array_set` extends `length` itself, so the `Set(O, "length", …)` step the
+    // spec spells out per iteration has nothing left to do.
+    let dense = array.is_array()
+        && array.elements_writable()
+        && !array.has_element_descriptors()
+        && array.is_extensible();
     for value in args {
+        if dense && array.array_set(interp.heap, length, value.clone()) {
+            length += 1;
+            continue;
+        }
         // `Set(O, key, value, true)`: a non-extensible receiver refuses the new index, and
         // a length that cannot be represented is a `TypeError` rather than a wrapped number.
         write_element(interp, &array, length, value.clone())?;

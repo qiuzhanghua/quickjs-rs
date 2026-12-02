@@ -4,6 +4,98 @@
 
 ## 未发布
 
+（当前没有未发布的改动。）
+
+## v0.13.0 — 2026-12-02
+
+**test262 可运行通过率 85.1% → 88.2%（15173 → 15720 / 17823），逐用例差分 +547 / -0。**
+这一轮的六个根因都是"失败聚类"里排在最前面的形状，各自一个提交，各自可独立复现。
+
+### `Symbol.species` 与派生实例（+240 例）
+
+八个内建构造器上**一个 `Symbol.species` 都没有**（`Object.getOwnPropertyDescriptor(Array,
+Symbol.species)` 是 `undefined`），84 条用例直接因此失败，还有一批是"间接"的：`Array` 子类
+`class A extends Array {}` 的 `new A(3)` 根本不是 `A`。
+
+现在：访问器答 `this`（`install_species_accessor`）；`Array` 构造器按 `new.target` 建实例；
+`slice`/`splice`/`concat`/`map`/`filter`/`flat`/`flatMap` 走 `ArraySpeciesCreate`；
+`Array.from`/`of` 走 `this`。三个容易做反的细节写在代码注释里：species 要在回调循环**之前**建、
+写元素要用 `CreateDataPropertyOrThrow` 而不是 `Set`、`toReversed`/`toSorted`/`toSpliced`/`with`
+**不看** species（它们是 `ArrayCreate`）。
+
+### `NewPromiseCapability(C)`（Promise 组 372 → 46 条失败）
+
+`Promise.all` 忽略 `this`，`Promise.all(false)` 还**同步抛出**而不是返回一个已 reject 的 promise
+——`IfAbruptRejectPromise` 的意义就是让 `Promise.all(x).catch(…)` 成立。
+
+现在 `Promise.all/allSettled/any/race/try/resolve/reject/then/catch/finally` 全部按 `this` 走：
+- `NewPromiseCapability(C)` 会 `new C(executor)`，executor 二次调用的判据是"槽里是否已非 undefined"
+  而不是调用次数（`executor()` 之后 `executor(f, g)` 是合法的）；
+- `GetPromiseResolve` 只读一次 `C.resolve`，迭代中出错先 `IteratorClose` 再 reject；
+- `then` 走 `SpeciesConstructor`，用户 handler 必须挂在 capability 的 shim 上——直接交给
+  `PerformPromiseThen` 会去结算引擎自己的 derived promise，链子永远不落定；
+- `catch`/`finally` 是 `Invoke(this, "then")`（先读属性）；
+- 每个元素一个 `alreadyCalled`，thenable 同步调两次 handler 时第二次是空操作；
+- `Promise.any` 的拒绝带 `errors` 数组。
+
+### `ArrayBuffer.isView`
+
+§25.1.3.1 看的是 `[[ViewedArrayBuffer]]` 槽，所以它必须对"代理了类型化数组的代理"答 `false`。
+判定放在 `JsObject::is_array_buffer_view`，一处定义这条规则。
+
+### 被吞掉的 abrupt completion
+
+- `entries`/`keys`/`values` 把 `ToObject(this)` 推迟到第一次 `next`，于是
+  `Array.prototype.entries.call(undefined)` 返回了一个能用的迭代器；
+- `copyWithin` 用 `[[Get]] != undefined` 判断存在性，而规范问的是 `HasProperty`——代理对缺失元素
+  答 `undefined` 不等于存在，那条路径要走 `DeletePropertyOrThrow`；
+- `fill` 写的是拷贝而不是接收者，两个边界走 `Number` 而不是 `ToIntegerOrInfinity`，于是
+  `fill(1, Symbol())` 是 `NaN` 而不是 `TypeError`；
+- `push`/`pop`/`shift`/`unshift` 是"拷一份再改拷贝"：`push.call({length:0}, 1)` 什么也没写，
+  `length` 超过拷贝上限时抛的还是 `RangeError`。四个都改成按 `Get`/`Set`/`DeletePropertyOrThrow`
+  直接改接收者；
+- `OrdinaryDefineOwnProperty` 没查可扩展性（§10.1.6.3 step 2.a）。`Object.defineProperty` 的入口
+  查了，内部走 `CreateDataPropertyOrThrow` 的路径没查。
+
+### `(?ims-ims:…)` 正则修饰符（ES2025）
+
+匹配器现在把"生效 flags"作为递归参数传下去，而不是读 `self.flags`：`(?i:…)` 只改组内内容，
+continuation 由外层构建并捕获外层 flags，所以"不影响组外分支"自然成立。63 条用例 54 条转正，
+剩下 7 条是两条已登记的表示层缺口（见 `docs/test262-status.md` 第 4.33 节末）。
+
+顺带对齐两处：`(?-:a)` 是对 early error 的；**`` 的 `WordCharacters` 是 63 个 ASCII 字符加它们在
+`i` 下的折叠 orbit**，不是 `char::is_alphanumeric()`——原来 `//.test("é")` 我们答 `true`、参考答
+`false`，而且和同文件里按 ASCII 实现的 `\w` 自相矛盾。
+
+### `for (const x of …)` 每次迭代一个新绑定
+
+`for (const x of [1,2,3]) fs.push(() => x)` 打印 `3,3,3`。§14.7.5.6 的
+`CreatePerIterationEnvironment` 复用 C 式 `for` 已有的 `CloseCaptured`（换一个装着当前值的引用
+单元），位置是循环体**末尾**——放在开头的话闭包指向的单元会被下一轮 `put_loc` 改写，得回
+`2,3,3`。`for-of`/`for-in`/解构/`continue`/`break`/生成器内都已验证；`var` 头不变。
+
+### 一个"接受了但被忽略"的选项，和一条测量口径
+
+`--no-unhandled-rejection` 从 CLI 存在起就只被解析、从没被读过。参考实现把它当 **context** 属性
+（`eval` 自己就把未处理的 rejection 变成错误，在事件循环里判断已经太晚），现在语义一致：
+同一个脚本两边的退出码相同。
+
+同时纠正**尺子**：test262 的 runner 现在用 `--no-unhandled-rejection` 跑。INTERPRETING.md 判的是
+"代码有没有抛异常"，不是宿主怎么报告游离的 rejection（`d8` 根本不报告）。不纠正的话，`Promise`
+实现越正确分数越低——正确的 `IfAbruptRejectPromise` 真的会留下没人接的 rejection。
+
+### 一个性能回归，被门禁抓住
+
+`fill` 改写成 `[[Set]]` 之后，每个元素都走通用属性 setter（字符串键、原型链、代理检查），
+`new Array(64 << 20).fill(0)` 从不到 1 秒变成 **16 秒**，`m15-capi --embed` 的 120 秒上限因此超时。
+`write_element` 补了一条元素向量快路径（前提写在注释里：元素向量仍是权威）。回到 1.2 秒。
+
+---
+
+**以下四组改动自 v0.12.0 起一直挂在"未发布"里，这次随 0.13.0 一起发布。**
+
+### `String.prototype.replaceAll`，与一份共用的 `GetSubstitution`
+
 **`String.prototype.replaceAll`，以及 `$` 展开的一份共用实现。**
 
 `replaceAll` 此前整个不存在（`String.prototype` 上没有这个属性），45 条 test262 全红，**现在 45/45**。

@@ -10,10 +10,24 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 当前版本：**v0.10.1** —— **限制真的会停住**：`--memory-limit` / `--stack-size` 不再是
+- 📌 当前版本：**v0.13.0** —— **一致性上了一个台阶**：test262 可运行通过率
+  **88.2%（15720/17823）**，逐用例与上一份基线相比 **+547 / -0**。这一轮六个根因：
+  `Symbol.species` 全家桶与 `ArraySpeciesCreate`（`class A extends Array` 的派生实例终于是 `A`）、
+  `NewPromiseCapability(C)`（`Promise.all.call(Sub, …)` 由 `Sub` 决定 capability；
+  `Promise.all(false)` reject 而不是同步抛）、`ArrayBuffer.isView`、五处被吞掉的 abrupt completion
+  （`HasProperty` 写成 `[[Get]] != undefined`、`push`/`fill` 改的是拷贝）、ES2025 的
+  `(?ims-ims:…)` 正则修饰符（63 条用例 54 条转正）、以及
+  `for (const x of …)` 每次迭代的新绑定（闭包此前捕获到最后一个值）。
+  顺带修掉一个"接受了但被忽略"的选项 `--no-unhandled-rejection`，并纠正了尺子的口径
+  ——原因写在 [`CHANGELOG.md`](CHANGELOG.md) 与 [`docs/test262-status.md`](docs/test262-status.md) §4.33。
+  性能：13 个用例 **0.10×–0.58× C 版**（换机器后按**指纹 C** 重测并重记基线，见
+  [`docs/m12-plan.md`](docs/m12-plan.md) 最后一节；`array:push` 因为改写接收者掉到 0.07×，
+  补了元素向量快路径后回到 0.19×）
+- 📌 上一版 **v0.10.1** —— **限制真的会停住**：`--memory-limit` / `--stack-size` 不再是
   帮助里的谎话。`var a = []; for(;;) a.push(1.5)` 现在抛可 `catch` 的 `InternalError: out of
   memory`，深递归抛 `InternalError: stack overflow`（参考的错误形状，不是 V8 的字符串）。
-  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能：13 个用例 **0.12×–0.47× C 版**
+  顺带修掉两个**合法程序拿错答案**的稀疏数组错误。性能（v0.10.1 时、指纹 B 记录）：
+  13 个用例 0.12×–0.47× C 版
   （`string:concat` 0.52、`dispatch:empty-loop` 0.39 最快；`call:recursion` 0.10 最慢），
   **NFR-2 的 0.5× 整体未达标**，差距是通用调用路径（每次调用 1852 条指令对参考的 138 条），见 [`docs/m12-plan.md`](docs/m12-plan.md) §4
   与 [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md)
@@ -54,8 +68,8 @@
 | M4 | 内建库第一波（Object/Function/Array/String/Number/Math/JSON/Error/Reflect） | ✅ `test_builtin.js` 的 M4 部分 229/237 语句通过 |
 | M5 | ES6+ 运行期（class/generator/async/迭代/解构/模板/Proxy） | ✅ 私有类元素 `#x` 已在 M10a 补齐 |
 | M6 | 模块系统 + 动态 `import()` + JSON/text 模块 | ✅ `hello_module.js` 与参考逐字节一致 |
-| M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用；Unicode 属性表（`\p{…}`）**613/613**，含 `v` 模式 emoji 字符串属性（`\p{RGI_Emoji}` 等 7 个，`RGI_Emoji` 按规范实现为其余 6 个的并集）；`v` 模式集合运算（差/交/`\q{}`）、**lookbehind（含变长）**、**命名捕获组**（`m.groups` / `$<name>`）、**`RegExp.escape`** 均已补；**`\uXXXX` 字符串字面量现已保留孤立代理**（`Wtf8` 下沉到 `quickjs-parse`，字面量/AST/常量池/运行时同一表示）。Unicode 归一化（`String.prototype.{normalize,isWellFormed,toWellFormed}`）已实现，四种形式对 `NormalizationTest.txt` 全量一致，见 `scripts/normalize-conformance.py`。`String.prototype.replaceAll` 与 `$` 展开的共用实现 `GetSubstitution` 已补（`replaceAll` 45/45、`replace` 55/55，全部按 UTF-16 码元），正则子类的 `@@replace` 也因此可达。 |
-| M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView 可用，`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry` 已补；resizable `ArrayBuffer` 的构造/`maxByteLength`/`resizable`/`resize` 已补（M15 S5 需要），缺的是它的视图语义与 `TypedArray` 个别方法 |
+| M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用；Unicode 属性表（`\p{…}`）**613/613**，含 `v` 模式 emoji 字符串属性（`\p{RGI_Emoji}` 等 7 个，`RGI_Emoji` 按规范实现为其余 6 个的并集）；`v` 模式集合运算（差/交/`\q{}`）、**lookbehind（含变长）**、**命名捕获组**（`m.groups` / `$<name>`）、**`RegExp.escape`** 均已补；**`\uXXXX` 字符串字面量现已保留孤立代理**（`Wtf8` 下沉到 `quickjs-parse`，字面量/AST/常量池/运行时同一表示）。Unicode 归一化（`String.prototype.{normalize,isWellFormed,toWellFormed}`）已实现，四种形式对 `NormalizationTest.txt` 全量一致，见 `scripts/normalize-conformance.py`。`String.prototype.replaceAll` 与 `$` 展开的共用实现 `GetSubstitution` 已补（`replaceAll` 45/45、`replace` 55/55，全部按 UTF-16 码元），正则子类的 `@@replace` 也因此可达。**ES2025 的 `(?ims-ims:…)` 修饰符已实现**（匹配器把"生效 flags"作为递归参数传下去；63 条用例 54 条转正），`\b` 的 `WordCharacters` 也按规范收成 ASCII 加折叠 orbit。**两处残留**：非 `u` 模式目前按码点而非 UTF-16 码元匹配（`/^.$/.test("𐌀")` 我们答 `true`），`\w` 在 `ui` 下缺完整 case folding（`\u017F`）——两者都是表示层缺口，逐条记在 [`docs/test262-status.md`](docs/test262-status.md) 的"仍然是缺口的"。 |
+| M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView 可用，`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry` 已补；resizable `ArrayBuffer` 的构造/`maxByteLength`/`resizable`/`resize` 已补（M15 S5 需要），`ArrayBuffer.isView` 也已补（且按规范**拒绝代理**），缺的是 resizable 的视图语义与 `TypedArray` 个别方法 |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ **不做**（见下） |
 | ~~M9.5~~ | ~~`os.setReadHandler`/`setWriteHandler`~~ | ❌ **不做**（见下） |
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
@@ -121,7 +135,7 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.10.1）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.13.0）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
 `quickjs-aot`、`quickjs-capi`（C ABI 层，库名 `libquickjs`）与 `quickjs-conformance`

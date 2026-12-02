@@ -335,7 +335,11 @@ def main():
     plan = read(ROOT / "docs" / "m12-plan.md")
     # Only the table after the `nfr2-baseline` marker: the file keeps every earlier step's
     # table as history, and the earliest one holds the *original* numbers (0.04x).
-    baseline = plan.split("<!-- nfr2-baseline -->", 1)
+    # The **last** marker wins, which is what `bench.sh --assert` does too: the file keeps one
+    # table per machine (`A`, `B`, `C` …), and each new machine appends its own marker and
+    # table. Splitting on the first marker instead would mix three machines into one range and
+    # publish a "0.04×–0.58×" that no single machine ever measured.
+    baseline = plan.rsplit("<!-- nfr2-baseline -->", 1)
     if len(baseline) == 2:
         ratios = [
             float(m.group(1))

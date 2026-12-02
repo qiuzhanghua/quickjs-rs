@@ -1,6 +1,6 @@
 # test262 现状（基线测量）
 
-测量时间：**2026-11-29（v0.8.0 发布前重新冻结基线）**
+测量时间：**2026-12-02（v0.13.0 发布前重新冻结基线）**
 
 > 第 2 节的数字与入库的 `docs/test262-baseline.txt.gz` 是**同一份测量**，`scripts/verify-claims.py`
 > 拿它们俩互相校验，所以两者必须一起改。
@@ -23,8 +23,9 @@ python3 ./scripts/test262-diff.py /tmp/now.txt     # +N fixed / -M regressed
 这类结论，全部靠这个比较得出；而总数相同的两次运行，完全可能是一次回归加一次修好
 互相抵消。`test262-diff.py` 遇到任何回归就返回非零。
 
-**当前可运行通过率 83.9%（14953/17822），M12a 时重新冻结，逐用例与上一份基线相比 +6 / -0**
-（稀疏数组的索引存进属性表之后，`Array` 的 `14.4.4.*`/`15.4.5.2_*` 一族由错转对）。
+**当前可运行通过率 88.2%（15720/17823），v0.13.0 前重新冻结，逐用例与上一份基线相比
++547 / -0**（Promise 的 capability 与 species、`ArraySpeciesCreate`、`Symbol.species` 全家桶、
+`Array.prototype` 的四个写方法改写接收者、`(?ims-ims:…)` 修饰符——下一节逐条列）。
 每一节的数字都是逐用例差分得来的。
 
 复现：
@@ -51,8 +52,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 17823 |
-| **可运行中通过** | **15173（85.1%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 2650 |
+| **可运行中通过** | **15720（88.2%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 2103 |
 | 跳过（引擎完全没这功能） | 6073 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -1223,11 +1224,76 @@ memory allocation of 536870912 bytes failed
 改完后同一个"无限申请"用例变成一个普通 `FAIL`（`memory allocation ... failed`），
 机器内存全程稳定，全量跑 3 分半结束。
 
+### 4.33 `Symbol.species` 与 `NewPromiseCapability`：一个根因、十来个症状（✅ 已修，+547 例）
+
+一次运行的失败聚类（`TEST262_SIGNATURES=1`）把 2649 条失败的前几名摆在一起看，其中五条是同一个
+东西的两面：内建对象「派生实例」的协议没实现。
+
+| 症状 | 条数 | 根因 |
+|---|---|---|
+| `TypeError: cannot read property 'get' of undefined` | 84 | 八个内建构造器上**没有 `Symbol.species` 访问器** |
+| `Promise.all(x)` 同步抛出而不是 reject | 282 | `NewPromiseCapability(C)` 不存在，组合器用引擎自己的 promise |
+| `ArrayBuffer.isView` 不存在 | 94 | 缺一个静态方法，而且它必须**拒绝代理** |
+| 「应抛 Test262Error 却没抛」 | ~164 | 存在性判据写成「`[[Get]]` 不是 undefined」 |
+| `(?i:…)` 是 `SyntaxError` | 70 | 匹配器没有「生效 flags」这个概念 |
+
+具体做的：
+
+- **`Symbol.species` 访问器**：`Array`/`Map`/`Set`/`Promise`/`RegExp`/`ArrayBuffer`/`%TypedArray%`
+  各一个，都答 `this`（`builtins/mod.rs::install_species_accessor`）。是访问器而不是数据属性，
+  子类才能继承「我被用哪个构造器调用的」。
+- **`ArraySpeciesCreate`**（`interp.rs`）：`slice`/`splice`/`concat`/`map`/`filter`/`flat`/`flatMap`
+  都走它，`Array.from`/`of` 走 `this`。两处容易做反：
+  - species 必须在回调循环**之前**建（`create-species-abrupt` 断言 `callCount === 0`）；
+  - 写元素用 `CreateDataPropertyOrThrow` 而不是 `Set`（否则 `target-array-with-non-writable-property`
+    一族反向失败）。
+  - 而 `toReversed`/`toSorted`/`toSpliced`/`with` **不看** species —— 它们是 `ArrayCreate`。
+- **`NewPromiseCapability(C)`**：组合器、`resolve`/`reject`/`then`/`finally`/`try` 全部走 `this`。
+  `then` 的用户 handler 不能直接交给 `perform_then`（那会去结算引擎自己的 derived promise，
+  链子永远不落定），要挂在 capability 的 shim 上。
+- **`ArrayBuffer.isView`** 放在 `JsObject::is_array_buffer_view`：它必须对「代理了类型化数组的
+  代理」答 `false`，因为代理没有 `[[ViewedArrayBuffer]]` 槽。
+- **`(?ims-ims:…)`**：匹配器把「生效 flags」作为递归参数传下去，而不是读 `self.flags`。continuation
+  由外层构建、捕获外层 flags，所以「不影响组外的分支」自然成立。63 例里 54 例转正。
+
+**另外三个真缺陷**，都是被这批用例顺带逼出来的：
+
+- `OrdinaryDefineOwnProperty` 没查可扩展性（§10.1.6.3 step 2.a）。`Object.defineProperty` 入口查了，
+  但内部走 `CreateDataPropertyOrThrow` 的路径（`filter` 的 species 结果）没查。
+- `Array.prototype.push/pop/shift/unshift` 是「拷一份再改拷贝」，于是 `push.call({length:0}, 1)`
+  什么也没写；`length` 超过拷贝上限时抛的还是 `RangeError`（规范是 `TypeError`）。四个都改成按
+  `Get`/`Set`/`DeletePropertyOrThrow` 直接改接收者。
+- `entries`/`keys`/`values` 把 `ToObject(this)` 推迟到第一次 `next`，于是
+  `Array.prototype.entries.call(undefined)` 返回了一个能用的迭代器。
+
+**`` 的 `WordCharacters`** 也在这轮对齐：它是 63 个 ASCII 字符加它们在 `i` 下的折叠 orbit，
+不是 `char::is_alphanumeric()`。原来 `//.test("é")` 我们答 true、参考答 false，而且和同文件里
+按 ASCII 实现的 `\w` 自相矛盾。
+
+**一条测量口径的纠正**：test262 的 runner 现在用 `--no-unhandled-rejection` 跑。
+INTERPRETING.md 判的是「代码有没有抛异常」，不是宿主怎么报告游离的 rejection（`d8` 根本不报告）。
+不纠正的话，`Promise` 实现越正确分数越低：正确的 `IfAbruptRejectPromise` 真的会留下没人接的
+rejection（`capability-resolve-throws-no-close` 就是这种）——我们修好 capability 的当天，
+全量分数因为这个口径掉了 2 条。CLI 默认值保持与参考一致（同一个脚本两边退出码相同），
+只有尺子关掉它。
+
+**顺带修掉一个「接受了但被忽略」的选项**：`--no-unhandled-rejection` 从 CLI 存在起就只被解析、
+从没被读过（`track_unhandled_rejection` 是死字段）。参考实现把它当 **context** 属性，因为
+`eval` 自己就把未处理的 rejection 变成错误——在事件循环里判断已经太晚。
+
 ### 仍然是缺口的
 
-- **`--memory-limit` / `--stack-size` 没有实现。** 这是**响亮失败原则的空白**：
-  选项被接受、被写进 `--help`、被 `Runtime` 存下，然后什么也不做。
-  按本项目的尺子，它应该抛错而不是静默忽略。
+- **非 `u` 模式按码点而不是 UTF-16 码元匹配。** 匹配器的输入是 `&[u32]` 码点，所以
+  `/^.$/.test("\u{10300}")` 答 `true`，而参考实现答 `false`（无 `u` 时 `.` 匹配一个**码元**，
+  而 U+10300 是两个）。这是表示层缺口：修它要么把匹配器输入换成码元（`\u{…}`、大小写折叠、
+  Unicode 属性全都要跟着按码点解释），要么给非 `u` 模式单独一条码元路径。它现在是
+  `regexp-modifiers` 剩下 5 条失败的唯一原因（`add-dotAll`/`remove-dotAll` 一族用
+  `/(?s:^.$)/` 断言补充平面字符不被单个 `.` 匹配）。
+- **`\w` 在 `ui` 下缺完整 case folding。** `WordCharacters` 是「63 个 ASCII 字符 + 折叠 orbit」，
+  而 `fold` 只有 simple lowercase，所以 `\w/ui.test("\u017f")`（LONG S，折叠到 `s`）答 `false`。
+  U+212A KELVIN 恰好 lowercases 到 `k` 所以能过。修它需要一张 case-folding 表——
+  `quickjs-pure` 有归一化表，`quickjs-regexp` 没有，且不能反向依赖。
+  这是 `regexp-modifiers` 另外 2 条失败的原因。
 - **分配失败应走 `Error::OutOfMemory`**，而不是让 Rust 的分配器 abort。
   没有 `set_error_hook` 式的兜底，任何 OOM 都会变成核心转储。这需要把
   `Vec` 的分配点收进一个可控的分配器，属于跨模块改动。
