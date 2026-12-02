@@ -711,6 +711,13 @@ const OOM_HYSTERESIS: usize = 64 * 1024;
 /// The stack budget when the host sets none: the reference's `JS_DEFAULT_STACK_SIZE`.
 pub const DEFAULT_STACK_SIZE: usize = 1024 * 1024;
 
+/// How many instructions run between polls of [`Interp::interrupt`].
+///
+/// The reference's `JS_INTERRUPT_COUNTER_INIT`, so a handler that counts polls sees the same
+/// order of magnitude on both implementations — which is what lets a C driver compare its
+/// output byte for byte (see `scripts/m15-capi.sh --embed`).
+pub const INTERRUPT_POLL_INTERVAL: u32 = 10_000;
+
 /// The frame-count ceiling that backs up [`DEFAULT_STACK_SIZE`].
 ///
 /// Chosen so that the byte budget is what actually decides for every ordinary
@@ -1146,6 +1153,26 @@ pub struct Interp<'a> {
     /// The heap total at which `out of memory` was last raised, or 0 when the heap is
     /// under its limit. See [`Interp::check_memory`].
     pub oom_reported_at: usize,
+    /// A host hook that may abort execution, polled every [`INTERRUPT_POLL_INTERVAL`]
+    /// instructions. `Some` asks for the poll; the closure answers `true` to abort.
+    ///
+    /// This is where the C API's `JS_SetInterruptHandler` lands. The reference polls the same
+    /// way (`js_poll_interrupts`, whose counter starts at 10000) and for the same reason: a
+    /// host that wants to stop a runaway script must not have to wait for it to return.
+    ///
+    /// Two things this cannot do, both of them differences a host can observe:
+    ///
+    /// * **The abort is catchable.** The reference marks its `InternalError: interrupted`
+    ///   uncatchable, so a `catch` cannot swallow it there and can here. Implementing that
+    ///   needs a signal that the `catch` machinery does not see, which is a change to
+    ///   [`Signal`]'s shape and every handler of it — not worth it while the only caller is
+    ///   a host that stops the script itself.
+    /// * **The poll is per instruction, not at the sites the reference picks.** The reference
+    ///   also polls at calls and at loop back-edges; a counter over the dispatch loop covers
+    ///   both, so the difference is when the counter hits zero, not whether it will.
+    pub interrupt: Option<Box<dyn FnMut() -> bool>>,
+    /// Instructions until the next [`Interp::interrupt`] poll.
+    pub interrupt_counter: u32,
     /// The most stack a JavaScript call chain may use, in bytes of frame state.
     ///
     /// The reference rations the **C stack** here: each call `alloca`s its value slots and
@@ -1311,6 +1338,8 @@ impl<'a> Interp<'a> {
                 cache
             },
             oom_reported_at: 0,
+            interrupt: None,
+            interrupt_counter: INTERRUPT_POLL_INTERVAL,
             // `JS_DEFAULT_STACK_SIZE`, which is what `qjs` uses when `--stack-size` is
             // absent.
             stack_limit: DEFAULT_STACK_SIZE,
@@ -3672,6 +3701,35 @@ impl<'a> Interp<'a> {
         Self::recycle(&mut self.free_values, &mut self.frames[last]);
         self.frames.truncate(last);
         Some(())
+    }
+
+    /// Poll the host's interrupt handler, if one is installed.
+    ///
+    /// The counter is what keeps this off the hot path when nobody asked: the early return is
+    /// one `Option` test, and with no handler installed the whole function is that test —
+    /// `check_memory` next door already costs more, so this cannot be what shows up in a
+    /// benchmark. [`bench.sh`]'s checksums would have caught it if it were.
+    #[inline]
+    fn check_interrupt(&mut self) -> JsResult<()> {
+        if self.interrupt.is_none() {
+            return Ok(());
+        }
+        if self.interrupt_counter > 0 {
+            self.interrupt_counter -= 1;
+            return Ok(());
+        }
+        self.interrupt_counter = INTERRUPT_POLL_INTERVAL;
+        // The closure is taken out for the duration so that a handler which re-enters the
+        // engine (it should not, but a C callback can do anything) cannot alias the `&mut`.
+        let mut handler = self.interrupt.take().expect("checked above");
+        let abort = handler();
+        self.interrupt = Some(handler);
+        if abort {
+            return Err(Signal::Throw(
+                self.make_error("InternalError", "interrupted"),
+            ));
+        }
+        Ok(())
     }
 
     /// A memory checkpoint: does the heap still fit under its limit?
@@ -7618,6 +7676,7 @@ impl<'a> Interp<'a> {
             return Ok(Step::Return(Value::Undefined));
         };
         self.check_memory()?;
+        self.check_interrupt()?;
         if insn.fused == crate::insn::Fused::None {
             self.execute_instruction(insn.op, insn.a, insn.b, next)
         } else {
@@ -7878,7 +7937,25 @@ impl<'a> Interp<'a> {
                         // A jump is an assignment now, because the target is an instruction
                         // index. No arithmetic, no resolution table.
                         Opcode::Goto | Opcode::Goto8 | Opcode::Goto16 => {
-                            pc = insn.a as usize;
+                            let target = insn.a as usize;
+                            // A **back-edge** is a loop, and it is the only place an
+                            // instruction-level checkpoint can stop one: `for(;;){}` compiles
+                            // to a jump to itself and never leaves this loop, so the
+                            // per-instruction checks in `step` never run. That is exactly the
+                            // hole this arm closes — a host's `JS_SetInterruptHandler` did
+                            // nothing to a `for(;;){}` until it did, which is what
+                            // `tests/c/embed.c` is for.
+                            //
+                            // Polling here rather than on every instruction in this loop is
+                            // also the reference's choice (`OP_goto` calls
+                            // `js_poll_interrupts`), and it costs one compare per branch
+                            // instead of one decrement per instruction.
+                            if target <= pc {
+                                self.frame_mut().pc = target;
+                                self.check_memory()?;
+                                self.check_interrupt()?;
+                            }
+                            pc = target;
                             continue;
                         }
                         // `if_true`/`if_false` pop and test. `to_boolean` cannot run script.
@@ -8102,6 +8179,7 @@ impl<'a> Interp<'a> {
                                 frame.pc = next;
                             }
                             self.check_memory()?;
+                            self.check_interrupt()?;
                             let args = self.pop_n(argc);
                             let callee = self.pop();
                             // A plain call has no receiver; the callee decides what to do with

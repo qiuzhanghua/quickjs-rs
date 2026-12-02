@@ -467,7 +467,7 @@ S2 的 13 个 + 本步 34 个）：
 新增门禁：`scripts/m15-capi.sh --exports` 把我们的 `nm -D` 与参考实现的逐名比对，已接进
 `scripts/check.sh`。它和 `--abi` 一样在没有参考构建时大声跳过。
 
-### S7：从零建引擎 + 文档（约 5–8 天）
+### S7：从零建引擎 + 文档（约 5–8 天）✅ 已完成
 
 S6 把 B6/B7 的符号做完了，S7 剩下的不是符号而是**证据**：
 
@@ -476,7 +476,36 @@ S6 把 B6/B7 的符号做完了，S7 剩下的不是符号而是**证据**：
   `JS_Eval` 一段脚本、把结果写回 stdout、拆掉。这一条现在没有 C 侧证据。
 - `crates/quickjs-capi/README.md`：给 Go/Python 绑定作者的一段可编译示例。
 
-**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1–S5 已用掉 9 天），S6–S7 再 10–16 天（到 211 个符号；S6 已用掉约 2 天，211 个符号全到）。**
+**结果**：`crates/quickjs-capi/tests/c/embed.c`（约 330 行）就是那个 C 程序，`--embed` 把它
+**编译两遍**再逐字节比：一遍用参考实现自己的 `.obj/*.o`（它没有 `libquickjs.so`，但 `qjs`
+的构建留下了目标文件），一遍用参考的 `quickjs.h` + 我们的 `.so`。九步覆盖：建引擎、内存限额、
+栈限额、中断、全局与属性、宿主类（不透明载荷往返）、JSON、内存报告、按头文件顺序拆掉。
+两遍的 stdout/stderr/退出码**逐字节相同**，已接进 `scripts/check.sh`。README 的嵌入示例
+也真的编码跑过（`{"sum":6}`，两套库输出相同）。
+
+四条实测结论，其中三条是 C 侧证据抓出来的**真缺陷**：
+
+- **`JS_SetMemoryLimit` 在第一次求值之后设无效**。引擎的 `Runtime::set_memory_limit` 只记录
+  字段，真正生效是在 `Context::interp()` 建解释器时把它交给 `heap`。所以宿主"先跑一句、再设
+  限额"就完全没有限额——`embed.c` 打印出一个限额本该拒绝的 64 MiB 数组才暴露。修法是在
+  `Runtime::set_memory_limit` 里同时写 heap（heap 比解释器活得久）。
+- **`JS_SetMaxStackSize` 有同一个毛病**，修法不同：栈预算是解释器的字段，只能逐个活上下文写。
+- **`JS_SetInterruptHandler` 只记录、从没被轮询过**。补上引擎侧的 `Interp::interrupt` 之后仍有
+  一半不工作：`for(;;){}` 编译成一条跳回自己的 `goto`，而 `run_fast()` 的快速循环整段跑完
+  不回到 `step()`，所以"每条指令检查一次"根本没执行到。参考实现也只在 `OP_goto` 这类指令上
+  轮询；现在快速循环在**回边**（`target <= pc`）和调用处轮询，与参考对齐。
+- **`JS_SetMemoryLimit(rt, 0)` 不是"取消限额"**。参考的 `malloc_limit` 是 `size_t`，初值 `-1`；
+  `0` 意味着一个字节都不许分配。我们原来把 `0` 映射成"无上限"，方向正好相反——这个错在
+  `embed.c` 里表现为"限额之后所有操作都 OOM"，一眼可辨。现在 `0` 就是真限额，取消请传
+  `(size_t)-1`。
+
+**明确保留的一条差异**：中断抛出的 `InternalError: interrupted` 在参考里是**不可捕获**的
+（它调 `JS_SetUncatchableException`），在我们的引擎里可被 `catch` 捕获。做对需要一个 `catch`
+机制看不到的错误通道，即要动 `Signal` 的形状和它全部 20 多个处理点——而目前唯一的使用者是
+"宿主自己叫停脚本"，不值得。差异写在 `Interp::interrupt` 的文档、`tests/symbols.rs` 的行和
+`crates/quickjs-capi/README.md` 的 Limitations 里，三处一致。
+
+**合计：S1–S5 约 13–19 天（到三个验收文件全绿；实际 9 天），S6–S7 再 10–16 天（到 211 个符号，实际约 2 天）。S1–S7 全部完成。**
 
 ## 6. 风险与已否决的选项
 

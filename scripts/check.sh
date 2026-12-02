@@ -46,6 +46,12 @@ echo "== scripts/m15-capi.sh (native modules, three drivers)"
 echo "== scripts/m15-capi.sh --exports (the 211-symbol surface)"
 ./scripts/m15-capi.sh --exports
 
+# A C program that builds the engine itself — the path a Go or Python binding takes, and the
+# one thing the three acceptance drivers cannot prove: they are scripts run by `qjs -m`, so
+# they never call JS_NewRuntime. Compiled twice (reference objects, our .so) and compared.
+echo "== scripts/m15-capi.sh --embed (a from-scratch C host)"
+./scripts/m15-capi.sh --embed
+
 # The upstream suite, test by test. This is the step that used to be ad hoc, and the
 # reason `test_loop.js` and `test_bigint.js` went unmeasured: it is skipped, loudly,
 # when the reference interpreter is not built.

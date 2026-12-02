@@ -204,8 +204,14 @@ impl Runtime {
     }
 
     /// Equivalent of `JS_SetMemoryLimit`.
+    ///
+    /// Applied to the heap as well as recorded, because the heap is what enforces it and it
+    /// outlives every interpreter a context creates. Recording alone was a real bug: a host
+    /// that called `JS_SetMemoryLimit` *after* its first evaluation had no limit at all, and
+    /// `tests/c/embed.c` caught it by printing a 64 MiB array the limit should have refused.
     pub fn set_memory_limit(&mut self, limit: Option<usize>) {
         self.memory_limit = limit;
+        self.heap.set_memory_limit(limit);
     }
 
     /// Configured memory limit, if any.

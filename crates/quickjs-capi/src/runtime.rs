@@ -63,7 +63,16 @@ pub struct JsRuntime {
     /// `JS_SetGCThreshold`: when the heap should collect.
     gc_threshold: Cell<usize>,
     /// `JS_SetInterruptHandler`'s callback and its opaque argument.
-    interrupt: Cell<Option<(crate::cdefs::InterruptHandler, *mut core::ffi::c_void)>>,
+    ///
+    /// One `Option` deep, not two: [`crate::cdefs::InterruptHandler`] is itself
+    /// `Option<unsafe extern "C" fn>`, because that is how the header spells a nullable
+    /// function pointer. Storing it with the opaque keeps the pair in one `Cell` read.
+    interrupt: Cell<
+        Option<(
+            unsafe extern "C" fn(*mut JsRuntime, *mut core::ffi::c_void) -> core::ffi::c_int,
+            *mut core::ffi::c_void,
+        )>,
+    >,
     /// `JS_SetCanBlock`.
     can_block: Cell<bool>,
     /// `JS_SetStripInfo`'s flags, recorded and not acted on.
@@ -266,14 +275,18 @@ impl JsRuntime {
         callback: crate::cdefs::InterruptHandler,
         opaque: *mut core::ffi::c_void,
     ) {
+        // `callback` is already an `Option<fn>`: the header's handler pointer, null or not.
         self.interrupt
-            .set(callback.map(|callback| (Some(callback), opaque)));
+            .set(callback.map(|callback| (callback, opaque)));
     }
 
     /// The installed interrupt handler, if any.
     pub fn interrupt_handler(
         &self,
-    ) -> Option<(crate::cdefs::InterruptHandler, *mut core::ffi::c_void)> {
+    ) -> Option<(
+        unsafe extern "C" fn(*mut JsRuntime, *mut core::ffi::c_void) -> core::ffi::c_int,
+        *mut core::ffi::c_void,
+    )> {
         self.interrupt.get()
     }
 
@@ -563,6 +576,7 @@ impl JsContext {
         };
         let mut engine = engine.borrow_mut();
         let engine: &mut engine::Context<'static> = &mut engine;
+        self.sync_interrupt_hook(engine.interp_mut());
         // SAFETY: the pointer is only used while the borrow lives, and the guard clears it
         // before this scope ends.
         let interp: *mut Interp<'static> = engine.interp_mut();
@@ -570,6 +584,83 @@ impl JsContext {
         let result = f(engine);
         drop(guard);
         result
+    }
+
+    /// Set the interpreter's stack budget, for a limit set after the context was created.
+    pub fn set_stack_limit(&self, limit: usize) {
+        if matches!(self.source, ContextSource::Attached) {
+            // An attached context has no engine of its own: its stack budget belongs to the
+            // host's interpreter, which the host already set.
+            return;
+        }
+        self.with_context(|engine| {
+            // `with_context` installs the *interrupt* hook on the way in; the budget is a
+            // plain field of the interpreter, so it is written here.
+            engine.interp_mut().stack_limit = limit;
+        });
+    }
+
+    /// Install the interrupt closure into this context's interpreter, if it has one.
+    ///
+    /// Called from `JS_SetInterruptHandler`, because a context that already evaluated
+    /// something owns its interpreter and would otherwise never see a handler set afterwards.
+    pub fn install_interrupt_hook(&self) {
+        let runtime = self.runtime.get();
+        // SAFETY: the runtime outlives this context, and the pointer is only read.
+        if unsafe { runtime.as_ref() }.is_none() {
+            return;
+        }
+        if matches!(self.source, ContextSource::Attached) {
+            // An attached context has no engine of its own: it is the C API's view of the
+            // interpreter the *host* is running, so the hook belongs to the host's engine.
+            return;
+        }
+        self.with_context(|engine| {
+            let _ = engine;
+        });
+    }
+
+    /// Whether the runtime has no interrupt handler, read through the back-pointer.
+    fn runtime_interrupt_is_unset(&self) -> bool {
+        // SAFETY: the runtime outlives this context.
+        match unsafe { self.runtime.get().as_ref() } {
+            Some(runtime) => runtime.interrupt_handler().is_none(),
+            None => true,
+        }
+    }
+
+    /// Make sure the engine polls this runtime's interrupt handler.
+    ///
+    /// Installed once per interpreter, as a closure that re-reads the runtime's `Cell` on every
+    /// poll — so a handler set *after* the first evaluation still takes effect, which is the
+    /// ordering a host that sets it late expects. The pointer is the runtime's, and the runtime
+    /// outlives every context it adopted, which is what makes the `'static` box sound.
+    pub(crate) fn sync_interrupt_hook(&self, interp: &mut Interp<'static>) {
+        if interp.interrupt.is_some() || self.runtime_interrupt_is_unset() {
+            // Nothing to install, or nothing to install it *for*: a runtime whose host never
+            // asked for an interrupt keeps the zero-cost path, which is every benchmark and
+            // every test262 run.
+            return;
+        }
+        // SAFETY: the runtime outlives the interpreter (a context is freed before its
+        // runtime), so the raw pointer stays valid for as long as the closure can run.
+        let runtime: *const JsRuntime = self.runtime.get();
+        interp.interrupt = Some(Box::new(move || {
+            let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+                return false;
+            };
+            match runtime.interrupt_handler() {
+                // SAFETY: the callback is the host's; the header's contract is that it is a
+                // `JSInterruptHandler` and the runtime is live, both of which the setter
+                // guarantees.
+                Some((callback, opaque)) => {
+                    // SAFETY: the callback is the host's `JSInterruptHandler`, set through
+                    // `JS_SetInterruptHandler`, and the runtime it was given is this one.
+                    unsafe { callback(runtime as *const _ as *mut _, opaque) != 0 }
+                }
+                None => false,
+            }
+        }));
     }
 
     /// Run `f` with the interpreter, publishing it for the C code `f` may call.

@@ -34,10 +34,14 @@ use crate::value_helpers::jsvalue_of;
 // Limits
 // ---------------------------------------------------------------------------
 
-/// `JS_SetMemoryLimit`: cap the heap at `limit` bytes, `0` for no limit.
+/// `JS_SetMemoryLimit`: refuse an allocation that would take the heap past `limit` bytes.
 ///
-/// The engine's `Runtime::set_memory_limit` is what the allocator consults, so this is
-/// enforced rather than recorded.
+/// **`0` means "no memory at all", not "no limit".** The reference's `malloc_limit` is a
+/// `size_t` initialised to `-1`, and `js_malloc` fails when `malloc_size + size > limit`, so
+/// a host that wants to remove a limit passes `(size_t)-1`. That is worth stating because it
+/// is the opposite of what a "0 disables it" instinct expects, and getting it wrong here
+/// would have made every allocation after the call fail — which is exactly what happened
+/// when this layer first mapped `0` onto "unlimited" and `tests/c/embed.c` caught it.
 ///
 /// # Safety
 ///
@@ -51,7 +55,14 @@ pub unsafe extern "C" fn JS_SetMemoryLimit(rt: *mut JsRuntime, limit: usize) {
     // single-threaded per runtime by contract, and `&mut` through a raw pointer is how a
     // `*mut JSRuntime` reaches it.
     let engine = unsafe { &mut *(runtime.engine_ptr() as *mut engine::Runtime) };
-    engine.set_memory_limit(if limit == 0 { None } else { Some(limit) });
+    // `Some(limit)`, always: a limit of zero is a real limit (nothing may be allocated),
+    // which is what the reference does. The engine's `Option` is only for "no limit", and
+    // that arrives as `(size_t)-1` from the host.
+    engine.set_memory_limit(if limit == usize::MAX {
+        None
+    } else {
+        Some(limit)
+    });
 }
 
 /// `JS_SetMaxStackSize`: cap the call depth, `0` to disable the check.
@@ -66,11 +77,23 @@ pub unsafe extern "C" fn JS_SetMaxStackSize(rt: *mut JsRuntime, stack_size: usiz
     };
     // SAFETY: as `JS_SetMemoryLimit`.
     let engine = unsafe { &mut *(runtime.engine_ptr() as *mut engine::Runtime) };
-    engine.set_stack_size(if stack_size == 0 {
+    let limit = if stack_size == 0 {
         None
     } else {
         Some(stack_size)
-    });
+    };
+    engine.set_stack_size(limit);
+    // The engine's field is what a *later* context picks up; a context that already ran
+    // something owns its interpreter, and it has to be told now — the same ordering problem
+    // [`JS_SetMemoryLimit`] had, which the heap solves for memory and the interpreter cannot.
+    if let Some(limit) = limit {
+        for context in runtime.live_contexts() {
+            // SAFETY: every pointer in the list is live until `JS_FreeContext`.
+            if let Some(context) = unsafe { context.as_ref() } {
+                context.set_stack_limit(limit);
+            }
+        }
+    }
 }
 
 /// `JS_SetGCThreshold`: collect once the heap holds `threshold` bytes.
@@ -107,6 +130,15 @@ pub unsafe extern "C" fn JS_SetInterruptHandler(
         return;
     };
     runtime.set_interrupt_handler(cb, opaque);
+    // A context that already ran something has a live interpreter, and it has to learn about
+    // the handler now rather than at its next entry point: `JS_SetInterruptHandler` is
+    // documented as taking effect for the *next* evaluation, which is also the next poll.
+    for context in runtime.live_contexts() {
+        // SAFETY: every pointer in the list is live until `JS_FreeContext`.
+        if let Some(context) = unsafe { context.as_ref() } {
+            context.install_interrupt_hook();
+        }
+    }
 }
 
 /// `JS_RunGC`: collect now.

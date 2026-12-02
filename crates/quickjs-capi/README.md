@@ -131,6 +131,7 @@ cargo test -p quickjs-capi                 # bit encoding, allocator, C's own ar
 cargo test -p quickjs-capi --test symbols  # one test per behaviour, plus the 211-symbol table
 ./scripts/m15-capi.sh --abi                # a C program linked against libquickjs.so
 ./scripts/m15-capi.sh --exports            # our nm -D vs the reference's, name for name
+./scripts/m15-capi.sh --embed              # tests/c/embed.c built twice and compared
 ./scripts/m15-capi.sh --symbols            # what the acceptance files need vs what we export
 ```
 
@@ -141,3 +142,74 @@ matters for a *binding*: a Go or Python binding links against whatever its cgo/c
 names, and the only honest proof that one can work is that our `nm -D` listing is a superset
 of the reference's. Both are part of `scripts/check.sh`, and both skip loudly when the
 reference build is absent.
+
+`--embed` is the one that matters for an *embedder*: [`tests/c/embed.c`](tests/c/embed.c)
+builds the runtime itself instead of running a script through `qjs`, and the script compiles it
+twice — once against the reference's own object files, once against our `.so` — then compares
+stdout and stderr byte for byte. Read that file if you are writing a binding; it is the
+shortest complete host.
+
+## Embedding it
+
+A Go/Python/Rust binding and this file are the same program shape. The whole thing, minus the
+error handling [`tests/c/embed.c`](tests/c/embed.c) demonstrates:
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include "quickjs.h"
+
+int main(void) {
+    /* 1. Engine. Nothing is installed yet; `JS_NewContext` is what brings the intrinsics. */
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+
+    /* 2. Limits. `(size_t)-1` means "no limit" — and **not** `0`, which refuses every
+     *    allocation. Both limits may be set after the first evaluation. */
+    JS_SetMemoryLimit(rt, 64u * 1024 * 1024);
+    JS_SetMaxStackSize(rt, 1024 * 1024);
+
+    /* 3. Evaluation. The completion value is a new reference: you own it. */
+    const char *src = "JSON.stringify({sum: [1,2,3].reduce((a, b) => a + b)})";
+    JSValue v = JS_Eval(ctx, src, strlen(src), "<host>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) {
+        JSValue e = JS_GetException(ctx);            /* takes the pending exception */
+        const char *text = JS_ToCString(ctx, e);
+        fprintf(stderr, "host: %s\n", text ? text : "?");
+        JS_FreeCString(ctx, text);
+        JS_FreeValue(ctx, e);
+    } else {
+        const char *text = JS_ToCString(ctx, v);
+        printf("%s\n", text);                       /* {"sum":6} */
+        JS_FreeCString(ctx, text);
+    }
+    JS_FreeValue(ctx, v);
+
+    /* 4. Teardown, in this order: the context borrows the runtime. */
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return 0;
+}
+```
+
+Three rules that are not obvious from `quickjs.h` and that cost the most to discover:
+
+1. **`JS_SetPropertyStr` and `JS_DefineProperty*` consume the value's reference.** Passing a
+   value and then `JS_FreeValue`-ing it yourself is a double free — it corrupts the heap and
+   the crash lands somewhere else, often after the test suite has passed.
+2. **A `JSValue` returned by any API function is a *new* reference.** `JS_GetPropertyStr`,
+   `JS_Eval`, `JS_GetException` — all of them. The header's `static inline` `JS_FreeValue`
+   decrements the count in the caller's translation unit, so an engine that did not box
+   exactly the way the header expects would corrupt memory on the first free.
+3. **A C function called from script may re-enter the API.** `JS_ToInt32`, `JS_GetPropertyStr`
+   and friends all work inside a callback; they go through the interpreter the engine is
+   already running. What does *not* work is calling `JS_Eval` from a callback and expecting a
+   separate interpreter — it evaluates in the same global scope, on the same stack.
+
+For an interrupt — "this script has run too long" — install the handler with
+`JS_SetInterruptHandler(rt, cb, opaque)` then return non-zero from `cb`. It is polled every
+10000 instructions and at every loop back-edge; the script fails with
+`InternalError: interrupted`. Two differences from the reference, both visible: the error is
+*catchable* here (the reference makes it uncatchable), and a `catch` around the call therefore
+behaves differently. `JS_SetUncatchableException` is accepted and does nothing, which is
+honest rather than silent: a *pending* exception is already past every script `catch`.

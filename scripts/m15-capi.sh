@@ -510,6 +510,77 @@ cmd_symbols() {
 # "what does a third-party binding need". A Go or Python binding links against whatever its
 # cgo/cffi preamble names, and the only honest check that we can support one is that the two
 # `nm -D` listings agree.
+# A C host that builds the engine itself: runtime, context, limits, interrupt, evaluation,
+# a C function, a host class, JSON, teardown. `tests/c/embed.c` is that program.
+#
+# This is the S7 exit criterion, and it is deliberately *not* one of the acceptance drivers:
+# those are scripts run by `qjs -m`, so they never exercise `JS_NewRuntime` — the CLI already
+# did. A Go or Python binding starts exactly where embed.c starts.
+#
+# The program is compiled twice and the outputs compared, byte for byte:
+#
+#   * against the reference: the reference has no `libquickjs.so`, but its `qjs` build leaves
+#     `.obj/*.o` behind, so the same object files are linked into a standalone executable;
+#   * against ours: the reference `quickjs.h` plus `-lquickjs` from `target/debug`.
+#
+# Using the reference's own header for both is the point: a host links against *a* header and
+# *our* library, and if our ABI disagreed with the header the program would answer nonsense.
+cmd_embed() {
+    need_reference
+    command -v gcc >/dev/null 2>&1 ||
+        die "no gcc; an embedded host is a C program"
+    objdir=$ORACLE/.obj
+    if [ ! -f "$objdir/quickjs.o" ]; then
+        echo "m15-capi embed: SKIPPED (no $objdir/quickjs.o; run ./scripts/setup-oracle.sh)" >&2
+        exit 0
+    fi
+    cargo build -q -p quickjs-capi || die "could not build quickjs-capi"
+    lib=$ROOT/target/debug/libquickjs.so
+    [ -f "$lib" ] || die "no libquickjs.so in target/debug"
+    src=$ROOT/crates/quickjs-capi/tests/c/embed.c
+    [ -f "$src" ] || die "no $src"
+
+    dir=$WORK/embed
+    mkdir -p "$dir"
+    # The reference's objects need the same libraries `qjs` links: intl and temporal are
+    # part of its build (M13/M14 are cancelled here, but the reference has them), and
+    # `-ldl -lpthread` is what quickjs-libc.o asks for.
+    gcc -O1 -Wall -Wextra -Wno-unused-parameter -o "$dir/embed-reference" "$src" \
+        -I"$ORACLE" "$objdir"/quickjs.o "$objdir"/dtoa.o "$objdir"/libregexp.o \
+        "$objdir"/libunicode.o "$objdir"/cutils.o "$objdir"/quickjs-libc.o \
+        "$objdir"/intl/*.o "$objdir"/temporal/*.o -lm -ldl -lpthread ||
+        die "could not link embed.c against the reference objects"
+
+    gcc -O1 -Wall -Wextra -Wno-unused-parameter -o "$dir/embed-ours" "$src" \
+        -I"$ORACLE" -L"$ROOT/target/debug" -lquickjs -lm -Wl,-rpath,"$ROOT/target/debug" ||
+        die "could not link embed.c against our libquickjs.so"
+
+    # A runaway loop is what the interrupt step exists for; the timeout is the belt to that
+    # braces, so a regression is a failure rather than a hung CI job.
+    ref_rc=0 our_rc=0
+    ( cd "$dir" && timeout 120 ./embed-reference >reference.out 2>reference.err ) || ref_rc=$?
+    ( cd "$dir" && timeout 120 ./embed-ours >ours.out 2>ours.err ) || our_rc=$?
+
+    fail=0
+    if [ "$ref_rc" != "$our_rc" ]; then
+        printf '  FAIL exit %s vs %s\n' "$our_rc" "$ref_rc"
+        fail=1
+    fi
+    for stream in out err; do
+        if ! diff -q "$dir/reference.$stream" "$dir/ours.$stream" >/dev/null; then
+            printf '  FAIL %s differs\n' "$stream"
+            diff -u "$dir/reference.$stream" "$dir/ours.$stream" | sed 's/^/       /' | head -30
+            fail=1
+        fi
+    done
+    [ "$fail" -eq 0 ] ||
+        die "embed.c differs from the reference (files in ${dir#$ROOT/})"
+    # The transcript is short and says what was proved; printing it makes a silent change to
+    # what the driver checks visible in the gate's own output.
+    sed 's/^/  /' "$dir/ours.out"
+    echo "m15-capi embed ok: a from-scratch C host behaves identically on both libraries"
+}
+
 cmd_exports() {
     # Skipped loudly, like --abi: the reference build is an oracle checkout that is not
     # committed, and a machine without it still has to be able to run the rest of check.sh.
@@ -593,6 +664,7 @@ case "${1-}" in
 --symbols) shift || true; cmd_symbols "${1-}" ;;
 --abi) cmd_abi ;;
 --exports) cmd_exports ;;
+--embed) cmd_embed ;;
 --baseline) cmd_baseline ;;
 --help | -h)
     sed -n '2,30p' "$0" | sed 's/^# \?//'

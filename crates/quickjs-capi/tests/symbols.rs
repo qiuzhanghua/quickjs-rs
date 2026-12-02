@@ -527,7 +527,8 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "JS_SetInterruptHandler",
-        "partly — checked at loop back-edges and calls",
+        "partly — polled every 10000 instructions, at back-edges and at calls; the abort is a \
+         catchable InternalError, where the reference makes it uncatchable",
     ),
     (
         "JS_SetIsHTMLDDA",
@@ -537,8 +538,14 @@ pub const SYMBOLS: &[(&str, &str)] = &[
         "JS_SetLocaleCallbacks",
         "no — accepted; nothing consults locale callbacks",
     ),
-    ("JS_SetMaxStackSize", "yes — the engine's call-depth check"),
-    ("JS_SetMemoryLimit", "yes — the engine's allocation limit"),
+    (
+        "JS_SetMaxStackSize",
+        "yes — the engine's frame budget, applied to live interpreters too; `0` means no limit",
+    ),
+    (
+        "JS_SetMemoryLimit",
+        "yes — the engine's allocation limit; `0` means zero bytes, `(size_t)-1` means none",
+    ),
     ("JS_SetModuleExport", "yes — the value for a declared name"),
     (
         "JS_SetModuleExportList",
