@@ -30,6 +30,14 @@ bench checksum + `verify-claims`，**退出码 0 且最后一行是**：
 all 26 published numbers match what the suites measure
 ```
 
+**但"退码 0"里有一部分是 SKIPPED，而且它在不同的机器上是不同的四步。** `m15-capi.sh` 的
+四个模式（`--abi` / 三个驱动 / `--exports` / `--embed`）依赖 ELF 的四个东西
+（`libquickjs.so`、`nm -D`、`-rdynamic`、`.so` 原生模块），所以在 macOS 上它们**全部跳过**，
+在 Linux 上才真跑。此前没有这道平台判断，macOS 上 `check.sh` 直接死在
+`m15-capi: no libquickjs.so in target/debug`（`cargo build` 是成功的，产物叫 `.dylib`）——
+也就是说这台机器的门禁在 2026-12-02 之前一直不是绿的，只是没人在这台机器上跑过。
+C ABI 的 211 个符号现在**只在 CI 的 ubuntu 任务里被检查**（`.github/workflows/ci.yml`）。
+
 `bench.sh --assert` 是**另一条命令**，因为它测量的墙钟不进 `check.sh`（共享机器上的时间阈值
 按构造就是 flaky，而 flaky 的门禁会被关掉）。它的输出里要找的是这一行：
 
