@@ -29,6 +29,14 @@
 939 个属性塞进 120 个共享 shape 里。缺的 `shapes` 就是这 29.6× 的原因，要动就是动对象模型。`-q -d` 的 instantiation 计时也实现了
 （参考 `qjs.c` 的 `empty_run && dump_memory` 分支，100 次取最优）。
 
+### `quickjs-host` 少五个依赖
+
+`tokio` 从 M9 起就声明在 `quickjs-host` 里，**一次都没被调用过**——事件循环的就绪等待最终是
+`rustix::event::poll`，即 `poll(2)` 本身。它连同 `bytes`/`mio`/`socket2`/`pin-project-lite`
+一起删了，`cargo tree -p quickjs-host` 现在只剩 6 行（`libc`、`rustix` 及其
+`bitflags`/`errno`/`linux-raw-sys`）。对嵌入者（NFR-11）是实打实的收益，对构建则是不再每次
+都印一行 `unused_dependencies`。`NFR-7` 的白名单同步收窄。
+
 ### `--memory-limit` 的两处 CLI 分歧
 
 `-d` 和内存限额一碰就露出来的两条，都是照着 `qjs.c` 改的：
