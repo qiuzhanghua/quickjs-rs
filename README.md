@@ -100,17 +100,25 @@
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
 | M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.10×–0.58×**（指纹 C；换机器前的指纹 B 记的是 0.12×–0.47×）（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.10× 是唯一破 0.15× 地板的用例（指纹 C 上 `property:method-call` 0.14 也压线失效），它的自耗 39.5% 是 `match` 分派本身——Rust 表达不了 computed goto。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
 | M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——194 个行为一致、17 个部分实现、12 个在位但拒绝（`Intl`/`Temporal`/SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
+| **M16** | **Windows 宿主层（方案 C）** | 🟡 **计划已定、未开工**：`quickjs-pure`/`parse`/`regexp`/`compile`/`gc`/`aot` 在 Windows 上 `cargo check` **已通过**（引擎零依赖）；`quickjs-host`/`cli`/`capi` **编译不过**（40 错，全是 `rustix`/`libc`/`std::os::fd`）。目标是对齐 C 版 `quickjs-libc.c` 的 `_WIN32` 分支（`os` 全套 + stdin-only 的读写处理器），`Worker` 不做。见 [`docs/m16-plan.md`](docs/m16-plan.md) |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
 
-**四项明确不做，理由不是"难"，而是"做了也不是真的"。**
+**三项明确不做，理由不是"难"，而是"做了也不是真的"。**
 
 - **`Atomics` / `SharedArrayBuffer`**：本引擎单线程，没有 Worker。`Atomics.wait` 无法真的
   阻塞，`Atomics.notify` 没有等待者——实现出来的会是一个永不执行其语义的 API 外壳。这正是
   本项目一直在修的那类问题（"接受即忽略，等于假的安全"）。487 条用例继续按 feature 跳过。
+  **这里原先写的理由是「单线程引擎，`wait` 无法真阻塞」，那句话是错的**：C 版用的是真
+  pthread（`quickjs.c:65431` 的 `pthread_cond_wait`），真线程本来就能阻塞。不做的真正理由是
+  「`Runtime` 单线程 + Worker 隔离 + SAB 显式共享」这套模型要在引擎外再开一层线程与共享内存，
+  与「零依赖、可嵌入」冲突；而 C 版自己在 Windows 上也是靠 MinGW 的 winpthreads 才编得过
+  （`quickjs-libc.c:69` 无条件 `#include <pthread.h>`），MSVC 上编不过。
 - **`Temporal`**（4624 条）：独立于引擎核心的巨型 API，对"qjs 能不能跑真实程序"几乎无影响
   ——真实程序极少用。它与 M9 争夺同一段时间，而 M9 决定这个引擎能不能被嵌入使用。
-- **`Intl`**：需要 CLDR 数据与 ICU 级别的区域设置支持，纯 Rust 零依赖的前提不成立。
+- **`Intl`**：需要 CLDR 数据与 ICU 级别的区域设置支持，纯 Rust 零依赖的前提不成立。不过要注意
+  C 版默认构建里 `Intl`/`Temporal` 也是 `undefined`（要 `--experimental`），所以这两项本来
+  就不构成与默认 `qjs` 的差距。
 
 **fd 多路复用（`os.setReadHandler`/`setWriteHandler`）改为要做**，但依赖分层：引擎
 （`quickjs-pure` 及其闭包）仍然零第三方依赖，`tokio` + `libc` 只进宿主层

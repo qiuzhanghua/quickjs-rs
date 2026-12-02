@@ -1,7 +1,13 @@
 # 交接：换一台机器继续
 
-写于 2026-12-02，提交 `df58448` 之上（v0.13.1；`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，
+写于 2026-12-02，提交 `f11bf5d`（v0.13.1 已发布，六个 crate 都在 crates.io 上；
+`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，
 工作区干净，无未推送提交，**stash 为空**——没有东西藏在 git 的边角里，全部工作都在提交里）。
+
+> **接手第一件事：读 §3 末尾的「现在的头号问题」。** 那一段列的是**已经查实但没修**的缺口
+> （宿主层的 `import 'std'`/`'os'`、`std` 缺 5 个导出、`-d` 没接线、Windows 编译不过）。
+> 它们不在 `check.sh` 的任何断言里，所以**门禁全绿不代表它们不存在**。
+> 权威记录在 [`test262-status.md`](test262-status.md) §4.37 / §4.38。
 
 ---
 
@@ -42,6 +48,10 @@ not a regression in this change.
 （指纹 C 上 0.10×–0.58×，`property:polymorphic` 0.14、`property:method-call` 0.13、
 `call:recursion` 0.10 在 0.15 线下）。
 
+**而且「跌破地板的用例数」本身会抖。** 同一台机器上重跑，那三个用例的实测值在
+0.10–0.11 / 0.13–0.14 / 0.14–0.16 之间浮动，所以 `below floor` 的行数会在 **1 到 3** 之间变化。
+判「有没有回归」只看 `bench.sh --assert` 末尾那行 **`NFR-2 3`**（不回退），不要数那几行。
+
 **而且它已经被记成"已知缺口"，不是待办。** 权威记录在 `docs/requirements.md` §4
 "NFR-2 的已知缺口"：判据**不下调**，但依据自耗采样写明"剩下的路走不通"——`execute` 的
 `match` 分派占 39.5%，那是 Rust 表达不了 computed goto 的地方，而 `push_frame` 里能挖的
@@ -77,72 +87,124 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 
 ## 3. 现在做到哪
 
-`main` 上最近 6 个提交是 M12b 的连续五轮，每一轮都自带完整的账：
+`main` 上的版本线：**v0.13.1**（2026-12-02 发布，六个 crate 都在 crates.io）。
+
+最近几轮的主线不是性能，是一致性。开头的数字是 test262 的可运行通过率：
 
 | 提交 | 内容 |
 |---|---|
-| `9389c54` | 预解码成定长记录 + 四条超指令 + 整数快路（0.004×–0.18× → 0.06×–0.21×） |
-| `8710f37` | 寄存器化 `pc` + 帧缓冲回收 + 全局读缓存（→ 0.07×–0.27×） |
-| `173b61c` | `get_loc`/`get_arg`/`put_loc` 内联 cell 检查（dispatch 再快 27%） |
-| `8f6bda5` | NFR-6 的取舍记录（两次失败的裸指针实验） |
-| `6a0119c` | NFR-2 改成四条可判定的目标 + `bench.sh --assert` |
-| `75462f8` | `string:concat` 就地追加（0.05× → **0.52×**） |
+| `f11bf5d` | 文档更正：§3 失败面表整整落后两轮（Promise 372→46 等）、新增 §4.37 宿主层缺口、§4.38 Windows |
+| `29fb615` | 内部依赖改精确版本（宽版本 `^0.13.0` 会让 patch 发布的 tarball 拉回旧 crate） |
+| `5d75421` | **release v0.13.1** —— 89.6%（16330/18232），+612 / -2 |
+| `df58448` | `Array.prototype` 在 typed array 上：写回 receiver、迭代先 `HasProperty`（§4.36，+48） |
+| `e42dffd` | `TypedArray` 的参数转换会跑脚本（§4.35，+153） |
+| `992dfa7` | resizable `ArrayBuffer` 的视图语义（§4.34 的主体，该批合计 +411，另含码元级正则与一个编译 bug） |
+| `7c939e0` | 嵌套块里的函数声明被外层 scope-enter 丢掉（就是这个「被 RAB 缺口藏起来的编译 bug」，是 +411 的一部分） |
+| `00d27f5` | **release v0.13.0** —— 88.2%（15720/17823），+547 / -0 |
 
-**当前 13 个用例：0.11×–0.47×（指纹 B：macOS / M1 Max；中位数 0.52）。** 逐用例的账在
-[`docs/m12-plan.md`](m12-plan.md) §4——**那张表是 NFR-2 ③ 的唯一来源**，`bench.sh --assert`
-和 `verify-claims.py` 都从它读数字，所以改了实现就要改那张表。
+**当前 test262：16330/18232（89.6%）**，逐用例对 v0.13.0 基线是 **+612 / -2**。
+数字与 `docs/test262-baseline.txt.gz` 是同一份测量，`verify-claims.py` 拿两者互校。
+逐节账在 [`docs/test262-status.md`](test262-status.md) §2–§4。
 
-| 用例 | 现在/参考 | 卡在哪 |
+> **分母变过，别直接相减百分比。** 17823 → 18232 不是新加了用例：`resizable-arraybuffer`
+> 不再按 feature 跳过，409 条原本「跑不通」的用例进入了可运行集合。可比的是逐用例差分。
+> 剩下跳过的 5664 条里 4634 是 `feature:Temporal`（决定不做）。
+
+**性能（NFR-2）：13 个用例 0.10×–0.58×（指纹 C：Linux / AMD EPYC）。** 逐用例的账在
+[`docs/m12-plan.md`](m12-plan.md) 最后一节——**那张表是 NFR-2 ③ 的唯一来源**，
+`bench.sh --assert` 和 `verify-claims.py` 都从它读数字，所以改了实现就要改那张表。
+
+下面这张表是 `m12-plan.md` 里的**记录值**（2026-12-02 指纹 C 测的），不是某次跑出来的数——
+`bench.sh --assert` 拿它判回归，所以它是权威值：
+
+| 用例 | 记录值 | 说明 |
 |---|---|---|
-| string:concat | **0.45** ✅ | 已解决：就地追加 |
-| dispatch:empty-loop | 0.30 | 分派本身 |
+| string:concat | **0.58** | 最快；噪声大，按实测下限记 |
+| dispatch:empty-loop | 0.38 | 分派本身 |
+| object:allocate | 0.19 | `DefineField` 每字段一次插入 |
+| array:push | 0.19 | 元素向量快路径（曾掉到 0.07，见 `m12-plan` 末） |
+| global:read | 0.18 | 属性表线性扫描 |
 | array:map | 0.17 | — |
-| object:allocate | 0.16 | `DefineField` 每字段一次插入 |
-| dispatch:arith | 0.15 | 分派 + 算术 |
-| array:indexed | **0.14** | 已解决：整数下标的字符串往返（**不是** `RefCell`） |
-| call:loop | 0.12 | — |
-| property:polymorphic | 0.10 | 属性表线性扫描 |
-| property:monomorphic | 0.10 | 同上 |
-| global:read | 0.10 | 同上 |
-| array:push | 0.11 | 已解决：原型命中原先不缓存（`a.push` 在 `Array.prototype` 上）；剩下的是调用本身 |
-| property:method-call | 0.09 | 调用本身（自有属性，早已命中缓存） |
-| call:recursion | 0.08 | `lookup_key` 线性扫描 |
+| dispatch:arith | 0.16 | 分派 + 算术 |
+| array:indexed | 0.15 | — |
+| call:loop | 0.15 | — |
+| property:monomorphic | 0.15 | 属性表线性扫描 |
+| **property:polymorphic** | **0.14** | 同上 |
+| **property:method-call** | **0.13** | 调用本身 |
+| **call:recursion** | **0.10** | `match` 分派占 39.5%（Rust 表达不了 computed goto） |
+
+抖动幅度与「怎么判回归」见 §1（`below floor` 的行数是 1–3 个，不是固定值）。
+
+### 现在的头号问题
+
+**不是性能，是「门禁覆盖不到的地方」。** 下面四条都已经查实、都没修，而且
+`check.sh` 一条都抓不到——它们全在宿主层，而宿主层没有任何测试进门禁：
+
+| 缺口 | 现状 | 权威记录 |
+|---|---|---|
+| `import * as std from "std"` / `'os'` | ❌ `ReferenceError: could not load module filename`。`std`/`os` 只被 `set_global` 成全局变量，没注册成**内建模块名** | §4.37 |
+| `std` 少 5 个导出 | 我方 23 / 参考 28，缺 `err`/`Error`/`in`/`out`/`urlGet`（`os` 已等价：74 vs 72，只差 `Worker`） | §4.37 |
+| `-d` / `--dump` | 解析了但**零输出**。NFR-3 的「`-d` 统计对比」与 NFR-9 的「`--dump`」都挂在这个选项上 | §4.37 |
+| Windows | `quickjs-pure` 等 6 个 crate **编译通过**；`quickjs-host`/`cli`/`capi` **40 个错误**（`rustix`/`libc`/`std::os::fd`） | §4.38、[`m16-plan.md`](m16-plan.md) |
+
+**为什么这些一直没显形**：上游 `tests/test_std.js` 第 2–3 行就是那两个 `import`，而
+`lang-diff.py` 用 `EXCLUDED_FILES` 把整个文件排除了，理由是「需要 `std`/`os` 宿主模块」——
+**`m9-plan.md` 的验收基准正是「`test_std.js` 通过」**。一边立验收、一边把验收对象排除掉。
+
+所以接手后**先补验证，再修功能**：CI 矩阵 + 把 `test_std.js` 接进 `check.sh` + 给 `-d` 加
+「输出非空」断言。顺序与理由见 [`m16-plan.md`](m16-plan.md) §7。
 
 ---
 
 ## 4. 下一步按什么顺序
 
-按“收益 × 可验证性”，不要按“看起来最像 optimization”：
+**先补验证，再修功能。** 理由在 §3 的「现在的头号问题」：那四条缺口全部落在
+`check.sh` 覆盖不到的地方，而 `check.sh` 本身很严（26 个数字、三段 C ABI、80/85 差分）——
+严的门禁加上一个整块没人测的宿主层，等于「绿得没意义」。
 
-1. ~~**元素路径去 `RefCell`**~~ **已完成，而且原名是错的**（第六步，见
-   `docs/m12-plan.md` §4）。`RefCell::borrow()` 从来不是主因；真正的开销是整数下标被
-   `propkey` 转成字符串、再由 `array_index` 解析回来，而 `run_fast` 里根本没有
-   `GetArrayEl` 快路。补上快路后 1013 → 478 ms（0.06 → 0.14）。
-2. ~~**`CallMethod` 的快路**~~ **已做一半**（第七步）：真正的瓶颈不是调用而是**取属性**
-   ——`a.push` 在 `Array.prototype` 上，而缓存只记自有属性。改成缓存原型命中后
-   310 → 261 ms。剩下的 `array:push` 0.11 与 `property:method-call` 0.09 卡在调用机制
-   本身（每次 ~50 ns），那是下一步。
-3. **分派地板（先量，再决定要不要动）**（第八步，见 `docs/m12-plan.md` §4）——最简计数
-   循环 `for(i=0;i<5e6;i++){}` 我们 0.20 s、参考 0.02 s，**差约 10 倍**，和属性表/调用/
-   隐藏类都无关。`property:*`、`call:*`、`global:read` 全部压在这个基础上，所以它是它们
-   共同的上限。**已经试过一个改动（`has_captured_locals` 跳过 `loc_cell` 查询），零收益，
-   已回退**——那次实验的教训是：部件找对了也可能让步不够，测量同样要能说"到此为止"。
-   真正要动的是操作数栈与帧的表示（每指令一次 `frames.last()`、`Vec<Value>` 的边界检查
-   和克隆），那正是 NFR-6 悬着的那片区域：两次裸指针尝试都在几十分钟内写出答案错误的
-   代码。**没有先决定 NFR-6 之前不要碰。**
-4. **形状/隐藏类**（`call:recursion`、`property:*`、`object:allocate`）——**最大的一次重构**，
-   放在最后：它同时动属性表、内联缓存和对象布局，而且它的收益上限受第 3 项压制。
+### 第 0 批：让缺口能被自动发现（半天）
 
-**教训（这两轮各犯一次，都是同一类）**：`string:concat` 猜"rope 造得不好"（实际是
-`JS_ConcatStringInPlace`）；第六步猜"`RefCell` 借用"（实际是整数字符串往返）；第七步
-猜"`CallMethod` 没快路"（实际是属性查表）。**三次都是先有诊断、后有测量。** 诊断写进
-文档前必须先隔离测一遍——`m12-plan` §4 里那些 224 ns / 100 ns / 50 ns 的量测，才是可以
-据以动手的东西。
+| 动作 | 为什么 |
+|---|---|
+| 加 `.github/workflows/ci.yml`，三平台矩阵 | NFR-8 写着「CI 矩阵」而仓库里没有 `.github/`。Windows 编不过已存在很久，没人知道 |
+| `check.sh` 加 `test_std.js`（至少 Unix） | `m9-plan.md` 立了这条验收基准，`lang-diff.py` 却把对象排除了 |
+| 给 `-d` 加一条「输出非空」断言 | 否则它永远可以静默无输出，而 NFR-3/NFR-9 挂在它上面 |
 
-**同类陷阱：把"不能缓存"当成"不缓存"**（第七步）。原注释说原型命中的答案"depends on
-more than the object and the name"——这句话是对的，但下结论"所以不缓存"就漏掉了一大块
-热点。正确的读法是：那句话是在说**校验要覆盖什么**，不是**所以放弃**。缓存原型命中需要
-记录整条走过的链（任何中间层出现遮蔽属性都会改变答案），这个代价完全付得起。
+**这一批的价值不是修复，是止损**：不做它，后面每一步修完都会重新滑回「没人测」的状态。
+
+### 第 1 批：`import 'std'`/`'os'` + `std` 的 5 个导出（1–2 天）
+
+基础设施已经在了，不用新建：
+
+- `ModuleLoader::load_native()` 钩子存在（`crates/quickjs-pure/src/module.rs:188`）；
+- `crates/quickjs-cli/src/modules.rs:75` 已经实现了它，但只认 `.so` 后缀，加两个名字的分支即可。
+
+**为什么排第一**：这是唯一一条「C 版能跑、我们直接 ReferenceError」的硬缺口，影响面是
+**所有宿主层脚本**。做完 `test_std.js` 才能进 CI。
+
+顺带修 `os.seek(fd, BigInt(6), …)`（参考答 `6n`，我们答 `0`），以及 `std` 缺的
+`err`/`Error`/`in`/`out`/`urlGet`。
+
+### 第 2 批：`-d` / `--dump`（2–3 天）
+
+C 版输出七类统计（objects / properties / shapes / C functions / arrays / strings …），
+要有这些计数器才谈得上对齐。**务实做法**：先输出能数出来的（对象、字符串、数组），明确标注
+「参考有 shapes / C functions 两行我们没有」——比空白强，也让 NFR-9 的「可调试」至少成立。
+
+### 第 3 批：Windows（见 [`m16-plan.md`](m16-plan.md)，1–2 周）
+
+已经定方案 C（对齐 C 版 `quickjs-libc.c` 的 `_WIN32` 分支）。工作量主要在**描述符表抽象**
+（`fdtable.rs` + `stdio.rs`），不在调 Windows API——因为 C 版已经把「Windows 上该有什么」
+列成了一张明确的表，照表裁剪即可。
+
+### 性能（NFR-2）不在这个队列里
+
+**别把它当成待办。** 它已按「已知缺口」归档，判据不下调，依据是自耗采样：
+`execute` 的 `match` 分派占 39.5%（Rust 表达不了 computed goto），`push_frame`+`pop_frame`
+合计 24% 且逐项压过只剩个位数，**所有可压项加起来不到 5% 而需要 15%**。
+帧缓存与 `unsafe` 操作数栈两条路线都已实测证伪并留了记录
+（`docs/requirements.md` §4「NFR-2 的已知缺口」、`docs/m12-plan.md` 第九至十二步、
+`docs/nfr-6-discussion.md` §26）。要动它得是架构级改动，不是再叠一轮 1%。
 
 ---
 
@@ -167,14 +229,21 @@ more than the object and the name"——这句话是对的，但下结论"所以
 | 想知道 | 看 |
 |---|---|
 | 目标与非功能需求（NFR-1…12） | [`docs/requirements.md`](requirements.md) |
-| M12b 每一轮的账、为什么这么排 | [`docs/m12-plan.md`](m12-plan.md) |
+| **test262 现在多少、差距在哪、每条修了什么** | [`docs/test262-status.md`](test262-status.md)（§2 数字、§3 失败面、§4.37 宿主层缺口、§4.38 Windows） |
+| **Windows 方案的每一步** | [`docs/m16-plan.md`](m16-plan.md)（方案 C：对齐 `quickjs-libc.c` 的 `_WIN32` 分支） |
+| `std`/`os` 怎么设计的、fd 多路为什么分层 | [`docs/m9-plan.md`](m9-plan.md) |
+| M12b 每一轮的账、为什么这么排 | [`docs/m12-plan.md`](m12-plan.md)（§4 末是真·指纹 C 表） |
 | NFR-6 该不该放开、0.5× 的障碍是什么 | [`docs/nfr-6-discussion.md`](nfr-6-discussion.md) |
+| C ABI 层为什么必须位兼容 | [`docs/m15-plan.md`](m15-plan.md) |
 | 这轮改了什么 | [`CHANGELOG.md`](../CHANGELOG.md) |
 | 解释器 | `crates/quickjs-pure/src/interp.rs`（`run_fast` 快路、`execute_fused` 融合、`step` 慢路） |
 | 指令解码与融合 | `crates/quickjs-pure/src/insn.rs` |
 | 字符串/值表示 | `crates/quickjs-pure/src/value.rs`（`Wtf8`、`Bytes`、`JsString`） |
 | GC 与 `Gc::get_mut` | `crates/quickjs-gc/src/lib.rs` |
+| 宿主层（`std`/`os`/事件循环） | `crates/quickjs-host/src/`（`os.rs` 1223 行、`stdio.rs` 811 行是 M16 的主战场） |
+| 模块解析 / 内建模块名 | `crates/quickjs-pure/src/module.rs`（`load_native` 钩子在 188 行）、`crates/quickjs-cli/src/modules.rs` |
 | 基准 | `scripts/bench/microbench.js`、`scripts/bench.sh`（`--assert` 跑回归判定） |
+| 上游 C 源码（对照用） | `oracle/quickjs-master/`（`quickjs-libc.c` 的 `_WIN32` 分支是 M16 的规格） |
 
 ---
 

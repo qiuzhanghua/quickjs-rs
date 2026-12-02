@@ -1575,11 +1575,11 @@ test262 里最典型的形状是 `for (const ctor of ctors) { function f(){} …
   还没有跟着视图走。
 - **`sort` 的比较器与 `includes` 的 fromIndex** 在转换后没有重取长度，各 1–2 条。
 
-### 4.37 宿主层：`import 'std'`/`'os'` 不存在，`-d` 没接线（❌ 未修）
+### 4.37 宿主层：`import 'std'`/`'os'` 不存在、`std` 缺 5 个导出、`-d` 没接线（❌ 未修）
 
-这一节记的是**发布 v0.13.1 时顺手查出来的**三条缺口。它们不在 test262 的视野里（那套件只跑
+这一节记的是**发布 v0.13.1 时顺手查出来的**宿主层缺口。它们不在 test262 的视野里（那套件只跑
 `test/built-ins`，不碰宿主模块），所以从上面的通过率里完全看不出来，但对着 C 版 `qjs` 的
-FR-1/FR-8/NFR-3 验收口径逐条比，三条都是实打实的。
+FR-1/FR-8/FR-10/NFR-3 验收口径逐条比，每一条都是实打实的。
 
 **其一：`std`/`os` 只是全局变量，不是内建模块名。**
 
@@ -1628,14 +1628,30 @@ $ ./oracle/quickjs-master/qjs -d /dev/null   # 内存统计表
 NFR-3（内存「`-d` 统计对比」）与 NFR-9（可调试，`--dump`）都把验收挂在这个选项上，而 FR-8 要求
 `-d` 与 `qjs` 行为一致。目前这三条验收**都无法执行**。
 
-#### 这三条的处置
+**其四：`std` 少 5 个导出。**
+
+同一份测量，`std` 我方 **23** 个键、参考 **28** 个：
+
+| 缺的 | 参考里的形状 | 用在哪 |
+|---|---|---|
+| `err` | 标准错误输出 | 写 stderr 的正路；`test_std.js` 的 `test_printf` |
+| `Error` | `std` 错误的构造器 | 错误处理的公共面 |
+| `in` | stdin 的 `FILE` 封装 | `test_getline` |
+| `out` | stdout 的 `FILE` 封装 | 同上 |
+| `urlGet` | 取网络资源 | 唯一带网络的导出 |
+
+对照一下 `os`：我方 **74** / 参考 **72**，差集实测只有「我方无 `Worker`」一项
+（`SEEK_CUR`/`SEEK_END`/`SEEK_SET` 两边都在 `std` 里，不在 `os` 里）。
+**所以宿主层的缺口全在 `std`，`os` 的导出面在 Unix 上已经等价。**
+
+#### 这几条的处置
 
 都没有修，因为都不是 test262 驱动的改动，各自要独立的设计决定：模块名要往
 `ModuleLoader` 里加内建解析前缀；`os.seek` 要区分「`BigInt` 输入 → `BigInt` 输出」；
 `-d` 要有一份能对着参考数出「184 objects / 11776 bytes」的统计结构（那就是 `debug` 一节
 的形状，不是计数器加一加）。
 
-留给下一次专门做。**下面这张表是这三条的实际状态，不要按 `docs/requirements.md` 的
+留给下一次专门做。**下面这张表是这几条的实际状态，不要按 `docs/requirements.md` 的
 M9 ✅ / NFR-3 达标去理解：**
 
 | 项 | 参考 | 我们 | 验收挂在哪 |
@@ -1644,6 +1660,39 @@ M9 ✅ / NFR-3 达标去理解：**
 | `import * as os from "os"` | ✅ | ❌ 同上 | 同上 |
 | `os.seek(fd, BigInt(6), 0)` | `6n` | `0` | `test_std.js:191` |
 | `-d` / `--dump` | 内存统计表 | 无输出 | NFR-3、NFR-9、FR-8 |
+| `std.err` / `std.Error` / `std.in` / `std.out` / `std.urlGet` | ✅（`std` 共 28 个导出） | ❌（共 23 个，缺这 5 个） | FR-10、`test_std.js` 的 `test_printf`/`test_getline` |
+
+> `os` 的导出面在 Unix 上**已经等价**（我方 74 / 参考 72，差集只有「我方无 `Worker`」，
+> 而 `SEEK_*` 两边都在 `std` 里）。缺的是 `std` 那 5 个。
+
+### 4.38 Windows：`quickjs-host` 在 Windows 上编译不过（❌ 未修，计划见 `m16-plan.md`）
+
+`requirements.md` NFR-8 写的是「平台：macOS / Linux / **Windows(msvc)**，验收：**CI 矩阵**」。
+实测（`cargo check --target x86_64-pc-windows-gnullvm`）：
+
+| crate | 结果 |
+|---|---|
+| `quickjs-gc`/`parse`/`regexp`/`compile`/`pure`/`aot` | ✅ 通过（引擎零依赖、真跨平台） |
+| `quickjs-host` | ❌ **40 错**（21× `rustix`、7× `libc`、3× `std::os::fd`、6× `as_fd`、2× 模块缺失、2× 函数缺失） |
+| `quickjs-cli` / `quickjs-capi` | ❌（依赖 host） |
+
+对照 macOS(arm64)：host/cli 均 0 错。**所以不是「跨平台没做好」，是「Windows 这一支从来没写过」。**
+
+两处「看起来做了」的证据：
+
+- `quickjs-host/Cargo.toml` 已声明 `[target.'cfg(windows)'.dependencies] windows-sys`（3 个 feature），
+  但整个 `crates/` 树下对它的引用是 **0 处**；
+- `lib.rs` 是 `#[cfg(unix)] pub mod os;` —— 模块级 `cfg`，整个 `os` 在 Windows 上不存在。
+
+顺带一条对 C 版的观察，影响我们的目标设定：**上游自己也不是 MSVC**。`Makefile:92` 指定
+`CROSS_PREFIX?=x86_64-w64-mingw32-`，而 `quickjs-libc.c:69` 无条件 `#define USE_WORKER` 并
+`#include <pthread.h>`——靠 MinGW 的 winpthreads 才编得过。所以 NFR-8 的「msvc」比上游还严格，
+我们要做到就得自己填 `Worker` 的坑。方案 C 的口径是：**MSVC 上 `os`/`std` 等价，`Worker` 不做**。
+
+三处必须照抄 C 版语义而不是照抄 POSIX（详见 `m16-plan.md` §2.3）：`os.open` 必须
+`flags |= O_BINARY`（否则 CRLF 折叠让 `os.read` 字节数失真）、`os.seek` 必须 64 位、
+`os.setReadHandler` 在 Windows 上只认 fd 0（上游 `js_os_poll` 的 `WaitForMultipleObjects`
+列表里只放 stdin，`Makefile:477` 因此把 `test_rw_handler.js` 整个排除）。
 
 ### 仍然是缺口的
 
