@@ -111,8 +111,37 @@ pub fn install(interp: &mut Interp<'_>, array_proto: &Gc<JsObject>) {
     let global = interp.realm.global.clone();
     global.define(
         "Array",
-        Property::with_attributes(Value::Object(constructor), true, false),
+        Property::with_attributes(Value::Object(constructor.clone()), true, false),
     );
+    // The constructor has to be reachable from the realm for two reasons: `ArraySpeciesCreate`
+    // treats "`constructor` is the intrinsic `Array`" as "use the default", and the species
+    // getter has to answer *this* function.
+    interp.realm.array_constructor = Some(constructor.clone());
+    // `get Array[Symbol.species]` answers `this`, so a subclass that does not override it
+    // still produces instances of itself.
+    let species = interp.new_native("get [Symbol.species]", 0, species_getter);
+    let key = interp
+        .realm
+        .well_known_key(crate::interp::WellKnown::Species);
+    constructor.define_key(
+        &key,
+        Property {
+            getter: Some(Value::Object(species)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
+    );
+}
+
+/// The shared `[Symbol.species]` getter: identity.
+///
+/// `Array`, `Map`, `Set`, `Promise`, `RegExp`, `ArrayBuffer` and `%TypedArray%` all define
+/// the same accessor, which answers the receiver. It is an accessor rather than a data
+/// property so that `class A extends Array {}` inherits "the constructor I was called on"
+/// instead of a frozen `Array`.
+fn species_getter(_interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(this)
 }
 
 /// `Array(n)` makes `n` holes; `Array(a, b)` makes a two-element array.
@@ -126,13 +155,18 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         if length < 0.0 || length.fract() != 0.0 || length > 4294967295.0 {
             return Err(interp.range_error("invalid array length"));
         }
-        let array = interp.new_array(Vec::new());
+        // The prototype comes from `new.target`: `class A extends Array {}` has to make
+        // `new A(3)` an `A`, and the reference builds the instance that way too.
+        let array = interp.new_ctor_array()?;
         // Holes, not `undefined`: `new Array(3)` has three empty slots, so
         // `2 in new Array(3)` is false while `new Array(3).length` is 3.
         array.array_set_length(interp.heap, length as usize);
         return Ok(Value::Object(array));
     }
-    let array = interp.new_array(args.to_vec());
+    let array = interp.new_ctor_array()?;
+    for (index, value) in args.iter().enumerate() {
+        array.array_set(interp.heap, index, value.clone());
+    }
     Ok(Value::Object(array))
 }
 
@@ -144,7 +178,12 @@ fn is_array(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     ))
 }
 
-fn from(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+/// `Array.from(source, mapfn, thisArg)`.
+///
+/// `this` is the constructor to build the result with (§23.1.2.1 step 2: `Construct(C)`),
+/// which is what makes `MyArray.from(...)` answer a `MyArray`. A non-constructor `this` —
+/// including the plain `Array.from.call({}, ...)` case — falls back to a fresh array.
+fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let source = arg(args, 0);
     let mut out = Vec::new();
     // An iterable is read through `Symbol.iterator` first: a `Map` and a `Set` have no
@@ -192,21 +231,83 @@ fn from(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value
         }
         out = mapped;
     }
-    let array = interp.new_array(out);
-    Ok(Value::Object(array))
+    fill_from_constructor(interp, &this, out)
 }
 
-fn of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let array = interp.new_array(args.to_vec());
-    Ok(Value::Object(array))
+/// `Array.of(...items)`: the same "build through `this`" rule as `from`, without a source.
+fn of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    fill_from_constructor(interp, &this, args.to_vec())
+}
+
+/// Build `values` into `Construct(C, «values.len()»)` when `C` is a constructor.
+///
+/// The `IsConstructor(C)` test comes *after* the source has been read, as the spec orders
+/// it, and a non-constructor `this` is not an error — it means "the intrinsic array".
+fn fill_from_constructor(
+    interp: &mut Interp<'_>,
+    this: &Value,
+    values: Vec<Value>,
+) -> JsResult<Value> {
+    let constructor = match this {
+        Value::Object(object) if object.is_constructor() => Some(this.clone()),
+        _ => None,
+    };
+    let Some(constructor) = constructor else {
+        let array = interp.new_array(values);
+        return Ok(Value::Object(array));
+    };
+    let created = interp.construct(
+        constructor.clone(),
+        constructor,
+        vec![Value::Int(values.len() as i32)],
+    )?;
+    let Some(object) = created.as_object().cloned() else {
+        return Err(interp.type_error("constructor did not answer an object"));
+    };
+    for (index, value) in values.into_iter().enumerate() {
+        interp.create_data_property_or_throw(&object, index, value)?;
+    }
+    Ok(Value::Object(object))
 }
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// The receiver as an array, or as an array-like copied into one.
+/// `Set(A, "length", len, true)`: the last step of the methods that grow their result.
 ///
+/// A species may answer a plain object, and a plain object's `length` is an ordinary
+/// property rather than the element vector's derived count.
+fn set_result_length(interp: &mut Interp<'_>, object: &Gc<JsObject>, len: usize) -> JsResult<()> {
+    if object.is_array() {
+        object.array_set_length(interp.heap, len);
+        return Ok(());
+    }
+    interp.set_property(object, "length", Value::Int(len as i32))
+}
+
+/// `ArraySpeciesCreate(original, values.len())`, filled with `values`.
+///
+/// Every Array method that answers a new array goes through here, which is what makes
+/// `class A extends Array {}` hand back an `A` from `map`/`slice`/`filter` and what makes a
+/// `constructor[Symbol.species]` override observable. A [`Value::Hole`] is skipped rather
+/// than written as `undefined`, so `[1,,3].slice(0)` keeps its gap.
+fn species_result(
+    interp: &mut Interp<'_>,
+    original: &Value,
+    values: Vec<Value>,
+) -> JsResult<Value> {
+    let array = interp.array_species_create(original, values.len())?;
+    for (index, value) in values.into_iter().enumerate() {
+        if matches!(value, Value::Hole) {
+            continue;
+        }
+        interp.create_data_property_or_throw(&array, index, value)?;
+    }
+    Ok(Value::Object(array))
+}
+
+/// The receiver as an array, or as an array-like copied into one.
 /// Array methods are generic in the spec: `Array.prototype.join.call({length:2,0:'a',1:'b'})`
 /// has to work. Rather than thread "maybe not an array" through every method, a
 /// non-array receiver is copied up front, which is correct for every method that only
@@ -448,12 +549,15 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
         },
         length,
     );
-    let mut out = Vec::new();
+    let count = end.max(start) - start;
+    // `ArraySpeciesCreate(O, count)` before any element is read.
+    let result = interp.array_species_create(&this, count)?;
     for index in start..end.max(start) {
         // A hole stays a hole: `[1,,3].slice(0)` keeps the gap.
-        out.push(receiver_element(interp, &array, index)?.unwrap_or(Value::Hole));
+        if let Some(value) = receiver_element(interp, &array, index)? {
+            interp.create_data_property_or_throw(&result, index - start, value)?;
+        }
     }
-    let result = interp.new_array(out);
     Ok(Value::Object(result))
 }
 
@@ -485,6 +589,9 @@ fn is_concat_spreadable(interp: &mut Interp<'_>, value: &Value) -> JsResult<bool
 
 fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let array = receiver(interp, &this)?;
+    // `concat` reads every item to learn the result length before creating the array, so
+    // unlike `map` the elements are gathered first and the species is asked at the end —
+    // that ordering is the spec's, not an oversight.
     let mut out = Vec::new();
     // The receiver is spread when it is spreadable, and otherwise appended whole:
     // `concat.call(1)` is `[1]`, not the (empty) list of the box's indexed properties.
@@ -505,8 +612,7 @@ fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
             out.push(value.clone());
         }
     }
-    let result = interp.new_array(out);
-    Ok(Value::Object(result))
+    species_result(interp, &this, out)
 }
 
 fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -864,15 +970,16 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
         return Err(interp.type_error("callback is not a function"));
     }
     let this_arg = callback_this(args);
-    // Held to the receiver's length from the start, with `Hole` where the source had
-    // one: `[1,,3].map(f)` is `[f(1), <hole>, f(3)]`, not the two-element `[f(1), f(3)]`
-    // that dropping holes produced.
-    let mut out = vec![Value::Hole; length];
-    for (index, slot) in out.iter_mut().enumerate() {
+    // `ArraySpeciesCreate` runs *before* the loop: `create-species-abrupt` asserts the
+    // callback was never called when the species throws, so this cannot move to the tail.
+    let result = interp.array_species_create(&this, length)?;
+    // Holes stay holes: `[1,,3].map(f)` is `[f(1), <hole>, f(3)]`, not the two-element
+    // `[f(1), f(3)]` that dropping holes produced.
+    for index in 0..length {
         let Some(value) = receiver_element(interp, &array, index)? else {
             continue;
         };
-        *slot = interp.call_value(
+        let mapped = interp.call_value(
             callback.clone(),
             this_arg.clone(),
             vec![
@@ -881,8 +988,8 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
                 Value::Object(array.clone()),
             ],
         )?;
+        interp.create_data_property_or_throw(&result, index, mapped)?;
     }
-    let result = interp.new_array(out);
     Ok(Value::Object(result))
 }
 
@@ -897,7 +1004,10 @@ fn filter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
         return Err(interp.type_error("callback is not a function"));
     }
     let this_arg = callback_this(args);
-    let mut out = Vec::new();
+    // `filter` creates the species array with length 0 and grows it, and — like `map` —
+    // does so before the callback runs.
+    let result = interp.array_species_create(&this, 0)?;
+    let mut kept = 0;
     for index in 0..length {
         let Some(value) = receiver_element(interp, &array, index)? else {
             continue;
@@ -912,10 +1022,11 @@ fn filter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
             ],
         )?;
         if keep.to_boolean() {
-            out.push(value);
+            interp.create_data_property_or_throw(&result, kept, value)?;
+            kept += 1;
         }
     }
-    let result = interp.new_array(out);
+    set_result_length(interp, &result, kept)?;
     Ok(Value::Object(result))
 }
 
@@ -1150,9 +1261,9 @@ fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
         store_or_throw(interp, &array, index, value)?;
     }
     // `removed` keeps its holes: `new Array(3).splice(0,1)` is one hole, not `undefined`.
-    let result = interp.new_array(removed);
-    result.array_set_length(interp.heap, remove);
-    Ok(Value::Object(result))
+    // The species array is created after the removal, because its length is only known
+    // once the range arithmetic above has run.
+    species_result(interp, &this, removed)
 }
 
 fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -1335,8 +1446,9 @@ fn flat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     let mut out = Vec::new();
     let items = receiver_items(interp, &array)?;
     flatten(interp, &items, depth, &mut out)?;
-    let result = interp.new_array(out);
-    Ok(Value::Object(result))
+    // `flat` reads everything before it can know the length, so the species array is
+    // created at the end.
+    species_result(interp, &this, out)
 }
 
 /// Every element of the receiver, holes included, read through the generic path.
@@ -1374,15 +1486,43 @@ fn flatten(
     Ok(())
 }
 
+/// `a.flatMap(fn, thisArg)`: `map` then flatten one level, in one pass.
+///
+/// It is not `map` followed by `flat`: the species array is created once, with length 0,
+/// *before* the callback runs, and each callback's answer is flattened into it. Routing
+/// through `map` built an intermediate species array — one the spec never creates — and
+/// made a `Symbol.species` counter observe two constructions instead of one.
 fn flat_map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let mapped = map(interp, this, args)?;
-    let Some(array) = mapped.as_object() else {
-        return Ok(mapped);
-    };
-    let mut out = Vec::new();
-    let items = elements(interp, array)?;
-    flatten(interp, &items, 1, &mut out)?;
-    let result = interp.new_array(out);
+    let array = receiver(interp, &this)?;
+    let length = receiver_length(interp, &array)?;
+    let callback = arg(args, 0);
+    if !matches!(&callback, Value::Object(object) if object.is_callable()) {
+        return Err(interp.type_error("callback is not a function"));
+    }
+    let this_arg = callback_this(args);
+    let result = interp.array_species_create(&this, 0)?;
+    let mut next = 0;
+    for index in 0..length {
+        let Some(value) = receiver_element(interp, &array, index)? else {
+            continue;
+        };
+        let mapped = interp.call_value(
+            callback.clone(),
+            this_arg.clone(),
+            vec![
+                value,
+                crate::object::index_value(index),
+                Value::Object(array.clone()),
+            ],
+        )?;
+        let mut flat = Vec::new();
+        flatten(interp, &[mapped], 1, &mut flat)?;
+        for value in flat {
+            interp.create_data_property_or_throw(&result, next, value)?;
+            next += 1;
+        }
+    }
+    set_result_length(interp, &result, next)?;
     Ok(Value::Object(result))
 }
 
@@ -1543,9 +1683,16 @@ fn dense_elements(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Ve
 /// `a.toReversed()`: a reversed copy, receiver untouched.
 fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let object = receiver(interp, &this)?;
+    let length = receiver_length(interp, &object)?;
+    // `toReversed` ignores `@@species` on purpose — §23.1.3.34 says `ArrayCreate(len)`, and
+    // `ignores-species` asserts `.constructor` is never even read.
+    let result = interp.new_array_of_length(length);
     let mut items = dense_elements(interp, &object)?;
     items.reverse();
-    Ok(Value::Object(interp.new_array(items)))
+    for (index, value) in items.into_iter().enumerate() {
+        interp.create_data_property_or_throw(&result, index, value)?;
+    }
+    Ok(Value::Object(result))
 }
 
 /// `a.with(index, value)`: a copy with one element replaced.
@@ -1571,7 +1718,13 @@ fn array_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
             items.push(receiver_element(interp, &object, position)?.unwrap_or(Value::Undefined));
         }
     }
-    Ok(Value::Object(interp.new_array(items)))
+    // `with`, like the rest of the change-by-copy family, uses `ArrayCreate` and never
+    // consults `@@species`.
+    let result = interp.new_array_of_length(items.len());
+    for (position, value) in items.into_iter().enumerate() {
+        interp.create_data_property_or_throw(&result, position, value)?;
+    }
+    Ok(Value::Object(result))
 }
 
 /// `a.toSorted(compareFn)`: a sorted copy, receiver untouched.
@@ -1595,7 +1748,11 @@ fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
         Some(comparator) => merge_sort(interp, &mut items, &comparator.clone())?,
         None => items.sort_by_key(|value| SortKey(value.to_js_string())),
     }
-    Ok(Value::Object(interp.new_array(items)))
+    let result = interp.new_array_of_length(items.len());
+    for (index, value) in items.into_iter().enumerate() {
+        interp.create_data_property_or_throw(&result, index, value)?;
+    }
+    Ok(Value::Object(result))
 }
 
 /// `a.toSpliced(start, deleteCount, ...items)`: a spliced copy, receiver untouched.
@@ -1627,7 +1784,11 @@ fn to_spliced(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
     for index in (actual_start + delete_count)..length {
         out.push(receiver_element(interp, &object, index)?.unwrap_or(Value::Undefined));
     }
-    Ok(Value::Object(interp.new_array(out)))
+    let result = interp.new_array_of_length(out.len());
+    for (index, value) in out.into_iter().enumerate() {
+        interp.create_data_property_or_throw(&result, index, value)?;
+    }
+    Ok(Value::Object(result))
 }
 
 /// `a.toLocaleString()`: each element through its own `toLocaleString`, joined by `,`.

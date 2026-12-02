@@ -89,6 +89,8 @@ pub struct Realm {
     pub function_proto: Gc<JsObject>,
     /// `Array.prototype`.
     pub array_proto: Gc<JsObject>,
+    /// The `%Array%` constructor, so `ArraySpeciesCreate` can recognise "the default".
+    pub array_constructor: Option<Gc<JsObject>>,
     /// Reference cells for globals declared by the script.
     ///
     /// A declared global is read with `get_var` (by name) but written with
@@ -1294,6 +1296,7 @@ impl<'a> Interp<'a> {
                 object_proto,
                 function_proto,
                 array_proto,
+                array_constructor: None,
                 globals: BTreeMap::new(),
                 declared: Vec::new(),
                 lexical_consts: BTreeSet::new(),
@@ -11842,17 +11845,179 @@ impl<'a> Interp<'a> {
     /// never reached. The prototype comes from `new.target` when it is an object, and from
     /// `default_proto` otherwise.
     pub fn new_ctor_instance(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>> {
+        let proto = self.ctor_prototype(default_proto)?;
+        Ok(self.new_object(Some(proto)))
+    }
+
+    /// An **array** whose prototype comes from `new.target`.
+    ///
+    /// `class A extends Array {}` has to make `new A(3)` an `A` — the reference builds the
+    /// instance from `new.target.prototype`, and building a plain array instead made every
+    /// subclass lose its identity, which in turn made `ArraySpeciesCreate` useless.
+    pub fn new_ctor_array(&mut self) -> JsResult<Gc<JsObject>> {
+        let proto = self.ctor_prototype(self.realm.array_proto.clone())?;
+        Ok(JsObject::array(self.heap, Some(proto), 0))
+    }
+
+    /// `new.target.prototype`, or `default_proto` when this is a plain call.
+    fn ctor_prototype(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>> {
         let Some(target) = self.pending_new_target.clone() else {
-            return Ok(self.new_object(Some(default_proto)));
+            return Ok(default_proto);
         };
         let Some(target) = target.as_object().cloned() else {
-            return Ok(self.new_object(Some(default_proto)));
+            return Ok(default_proto);
         };
-        let proto = match self.get_property(&target, "prototype")? {
-            Some(Value::Object(proto)) => proto,
-            _ => default_proto,
+        match self.get_property(&target, "prototype")? {
+            Some(Value::Object(proto)) => Ok(proto),
+            _ => Ok(default_proto),
+        }
+    }
+
+    /// `CreateDataPropertyOrThrow(O, key, value)`.
+    ///
+    /// A *definition*, not an assignment. The difference is visible the moment the target
+    /// has a non-writable index — `Array.of.call(A, 2)` where `A`'s constructor froze
+    /// `"0"` — because `Set` would silently skip the write while `CreateDataProperty`
+    /// replaces the descriptor. It is a `TypeError` only when the definition itself is
+    /// refused (`configurable: false`).
+    ///
+    /// The fast path exists because this is called once per element by `map`, `filter`,
+    /// `slice` and friends: a plain array with no custom element descriptors and a writable
+    /// `length` can store straight into its element vector.
+    pub fn create_data_property_or_throw(
+        &mut self,
+        object: &Gc<JsObject>,
+        index: usize,
+        value: Value,
+    ) -> JsResult<()> {
+        if object.is_array()
+            && object.elements_writable()
+            && !object.has_element_descriptors()
+            && object.is_extensible()
+            && object.array_set(self.heap, index, value.clone())
+        {
+            return Ok(());
+        }
+        let key = PropertyKey::from(index.to_string());
+        let property = Property {
+            value: Some(value),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+            ..Property::default()
         };
-        Ok(self.new_object(Some(proto)))
+        if self.object_define_own_property(object, &key, property)? {
+            return Ok(());
+        }
+        Err(self.type_error("cannot create the property"))
+    }
+
+    /// §7.3.20 `SpeciesConstructor(O, defaultConstructor)`.
+    ///
+    /// `O.constructor[Symbol.species]` decides what a derived array/collection is built
+    /// from: `undefined`/`null` falls back to the intrinsic, anything that is not a
+    /// constructor is a `TypeError`. A non-object `constructor` is a `TypeError` too, and
+    /// note it is `Get` *twice* — once for `constructor`, once for the symbol — so both can
+    /// run user code and both can throw.
+    pub fn species_constructor(
+        &mut self,
+        object: &Gc<JsObject>,
+        default: Value,
+    ) -> JsResult<Value> {
+        let Some(constructor) = self.get_property(object, "constructor")? else {
+            return Ok(default);
+        };
+        let constructor = match constructor {
+            Value::Undefined => return Ok(default),
+            Value::Object(constructor) => constructor,
+            _ => return Err(self.type_error("constructor is not an object")),
+        };
+        let key = self.realm.well_known_key(WellKnown::Species);
+        let species = self.get_property_key(&constructor, &key)?;
+        match species {
+            None | Some(Value::Undefined) | Some(Value::Null) => Ok(default),
+            Some(Value::Object(object)) if object.is_constructor() => {
+                Ok(Value::Object(object))
+            }
+            Some(_) => Err(self.type_error("species is not a constructor")),
+        }
+    }
+
+    /// §7.3.21 `ArraySpeciesCreate(originalArray, length)`.
+    ///
+    /// The result is an array of `length` holes whose prototype comes from
+    /// `originalArray.constructor[Symbol.species]`. Only an *array* receiver takes the
+    /// species route: `Array.prototype.map.call({length: 2}, f)` makes a plain array, which
+    /// is why the `IsArray` check is the first step and not an optimisation.
+    pub fn array_species_create(
+        &mut self,
+        original: &Value,
+        length: usize,
+    ) -> JsResult<Gc<JsObject>> {
+        let Some(object) = original.as_object().cloned() else {
+            return Ok(self.new_array_of_length(length));
+        };
+        if !object.is_array() {
+            return Ok(self.new_array_of_length(length));
+        }
+        // A `constructor` that *is* this realm's `Array` means "the default", and skipping
+        // it here is what keeps `Array.prototype.map` from calling `Array` at all.
+        let Some(constructor) = self.get_property(&object, "constructor")? else {
+            return Ok(self.new_array_of_length(length));
+        };
+        let species = match constructor {
+            Value::Undefined => return Ok(self.new_array_of_length(length)),
+            Value::Object(constructor) if self.is_intrinsic_array(&constructor) => {
+                return Ok(self.new_array_of_length(length));
+            }
+            Value::Object(constructor) => {
+                let key = self.realm.well_known_key(WellKnown::Species);
+                match self.get_property_key(&constructor, &key)? {
+                    None | Some(Value::Undefined) | Some(Value::Null) => {
+                        return Ok(self.new_array_of_length(length));
+                    }
+                    Some(species) => species,
+                }
+            }
+            _ => return Ok(self.new_array_of_length(length)),
+        };
+        // `IsConstructor(species)` decides whether step 7 may construct at all; a species
+        // that is merely callable is the `create-species-non-ctor` case.
+        if !matches!(&species, Value::Object(object) if object.is_constructor()) {
+            return Err(self.type_error("species is not a constructor"));
+        }
+        let created = self.construct(
+            species.clone(),
+            species,
+            vec![Value::Int(length as i32)],
+        )?;
+        let Some(created) = created.as_object().cloned() else {
+            return Err(self.type_error("species constructor did not answer an object"));
+        };
+        // `ArraySpeciesCreate` does **not** require an array here — that check belongs to
+        // `TypedArraySpeciesCreate`. `Array.prototype.concat`'s species may answer a plain
+        // object, and `create-species-with-non-writable-property` asserts exactly that.
+        // The length is set for the array case; the generic case is the caller's
+        // `Set(A, "length", …)`.
+        if created.is_array() {
+            created.array_set_length(self.heap, length);
+        }
+        Ok(created)
+    }
+
+    /// Whether `object` is this realm's `%Array%`.
+    fn is_intrinsic_array(&self, object: &Gc<JsObject>) -> bool {
+        self.realm
+            .array_constructor
+            .as_ref()
+            .is_some_and(|array| array.ptr_eq(object))
+    }
+
+    /// A fresh `length`-hole array with the intrinsic prototype.
+    pub fn new_array_of_length(&self, length: usize) -> Gc<JsObject> {
+        let array = JsObject::array(self.heap, Some(self.realm.array_proto.clone()), 0);
+        array.array_set_length(self.heap, length);
+        array
     }
 
     /// Whether this call is a construction, i.e. `new.target` is defined.
