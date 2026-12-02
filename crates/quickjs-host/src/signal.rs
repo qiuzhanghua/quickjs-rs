@@ -142,8 +142,13 @@ pub fn ignore(signal: i32) -> Result<(), i32> {
 ///
 /// `SetConsoleCtrlHandler` passes the event type: `CTRL_C_EVENT` is 0, which is also
 /// `SIGINT`, so the value maps onto the same bit the Unix handler sets without translation.
+///
+/// Declared `unsafe extern` to match `PHANDLER_ROUTINE` exactly, so it can be passed to
+/// `SetConsoleCtrlHandler` as-is. The first version wrapped a safe `extern "system" fn` in a
+/// `transmute` to the unsafe type — which clippy rejects as a transmute to the same type, and
+/// rightly: the marker belongs on the declaration, not on a cast at the call site.
 #[cfg(windows)]
-extern "system" fn console_control(event: u32) -> i32 {
+unsafe extern "system" fn console_control(event: u32) -> i32 {
     if event < 64 {
         PENDING.fetch_or(1 << event, Ordering::Relaxed);
     }
@@ -163,13 +168,10 @@ pub fn install(signal: i32) -> Result<(), i32> {
         return Err(crate::sys::errno::EINVAL);
     }
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    // SAFETY: `console_control` matches the `PHANDLER_ROUTINE` signature
-    // (`extern "system" fn(u32) -> i32`), and adding it is what makes this `unsafe`: the
-    // system will call that pointer later, on a thread of its own.
-    let added = unsafe {
-        let handler: unsafe extern "system" fn(u32) -> i32 = console_control;
-        SetConsoleCtrlHandler(Some(std::mem::transmute(handler)), 1)
-    };
+    // SAFETY: adding a handler is what makes this `unsafe` — the system will call that
+    // pointer later, on a thread of its own. `console_control` has the `PHANDLER_ROUTINE`
+    // signature by construction, and it only touches an `AtomicU64`.
+    let added = unsafe { SetConsoleCtrlHandler(Some(console_control), 1) };
     if added == 0 {
         return Err(crate::sys::errno::EINVAL);
     }
@@ -207,10 +209,7 @@ fn remove_console_handler(signal: i32) -> Result<(), i32> {
     }
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     // SAFETY: the same function pointer that was added; Windows matches by value.
-    let removed = unsafe {
-        let handler: unsafe extern "system" fn(u32) -> i32 = console_control;
-        SetConsoleCtrlHandler(Some(std::mem::transmute(handler)), 0)
-    };
+    let removed = unsafe { SetConsoleCtrlHandler(Some(console_control), 0) };
     if removed == 0 {
         return Err(crate::sys::errno::EINVAL);
     }

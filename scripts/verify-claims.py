@@ -121,8 +121,34 @@ def rows_starting_with(body, prefix):
     return len(re.findall(rf"^\s*{re.escape(prefix)}", body or "", re.M))
 
 
+ORACLE = ROOT / "oracle" / "quickjs-master"
+
+
+def have_disassembler():
+    """Whether the reference's disassembling `qjsc` is available.
+
+    The bytecode rows are the only ones measured by *running* something (the rest are
+    counted by parsing the corpora), and that something needs the reference build.
+    `crates/quickjs-compile/tests/disasm_diff.rs` skips without it, which writes no counts
+    file — so this script has to ask the same question the test asks, or it reports a skip
+    as a failure. It did exactly that in CI, where `oracle/` is never present.
+    """
+    # Mirrors `quickjs_conformance::locate_disassembler` exactly, because asking a
+    # *different* question than the test asks is how the two drifted apart in the first
+    # place: `$QJSC_DUMP_ORACLE`, else `qjsc-dump` in the reference checkout. `qjsc` is
+    # deliberately not accepted — it does not disassemble, so its presence says nothing.
+    if os.environ.get("QJSC_DUMP_ORACLE"):
+        return Path(os.environ["QJSC_DUMP_ORACLE"]).is_file()
+    return any((ORACLE / name).is_file() for name in ("qjsc-dump", "qjsc-dump.exe"))
+
+
 def bytecode_counts():
-    """Ask the disassembly tests how many cases they actually compared."""
+    """Ask the disassembly tests how many cases they actually compared.
+
+    `None` when the tests could not run at all (no reference build). A *present* reference
+    that produces no counts file is a different thing — the tests ran and recorded nothing —
+    and [`main`] reports that as a problem, because it means the counting itself broke.
+    """
     with tempfile.TemporaryDirectory() as scratch:
         env = dict(os.environ, QUICKJS_CASE_COUNTS=scratch)
         subprocess.run(
@@ -170,9 +196,24 @@ def main():
     print("verify-claims: checking every number README.md publishes")
 
     # -- bytecode rows, counted at runtime ---------------------------------
+    #
+    # Two kinds of "no counts", and they must not be confused:
+    #
+    #   no reference build  → the measurement is impossible here. Skip loudly: CI never has
+    #                         `oracle/`, and reporting that as a wrong number meant the gate
+    #                         was red on every push for a reason no commit could fix.
+    #   reference present,
+    #   still no counts     → the tests ran and recorded nothing, which is a broken counter,
+    #                         not a missing dependency. That stays an error.
     counts = bytecode_counts()
-    if counts is None:
-        problems.append("bytecode counts: the disassembly tests produced no counts")
+    if counts is None and not have_disassembler():
+        print("  SKIPPED: bytecode rows need the reference's disassembling qjsc "
+              "(run scripts/setup-oracle.sh); every other row is still checked")
+    elif counts is None:
+        problems.append(
+            "bytecode counts: the reference build is present but the disassembly tests "
+            "recorded nothing — the counting in disasm_diff.rs is broken"
+        )
     else:
         total_given = sum(given for given, _ in counts.values())
         total_compared = sum(compared for _, compared in counts.values())

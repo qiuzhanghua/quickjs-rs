@@ -55,18 +55,26 @@ fi
 # `--all-targets` so the test modules are type-checked too: a `#[cfg(unix)]` test that calls
 # a function only Unix has would otherwise stay invisible until someone built on Windows.
 #
-# `RUSTFLAGS="-D warnings"` rather than a separate clippy pass: clippy needs its own
-# component and, for a foreign target, a matching linker for anything that links. `check`
-# with warnings denied catches the class of bug this gate is for — code that is `cfg`-ed
-# onto a platform where what it calls does not exist — without that machinery.
+# Two passes, because they catch different things and the first CI run proved it:
+#
+#   clippy   lints the *Windows-only* code paths. `cargo check` on the host target never
+#            compiles them at all, so `transmute from a type to itself` in the console
+#            handler (a real CI failure) was invisible locally.
+#   check    with `RUSTFLAGS=-D warnings`, because clippy does not imply every rustc lint
+#            and a foreign target is cheap to type-check twice.
+if ! output=$(cargo clippy --target "$target" --workspace --all-targets 2>&1); then
+    echo "windows: FAILED clippy ($target)"
+    echo "$output" | grep -E '^(error|warning)' -A 6 | head -60
+    exit 1
+fi
 if ! output=$(RUSTFLAGS="-D warnings" cargo check --target "$target" --workspace --all-targets 2>&1); then
-    echo "windows: FAILED ($target)"
+    echo "windows: FAILED check ($target)"
     echo "$output" | grep -E '^(error|warning)' -A 6 | head -60
     exit 1
 fi
 
 if [ "$quiet" -eq 0 ]; then
     crates=$(ls crates | wc -l | tr -d ' ')
-    echo "windows: ok ($target) — $crates crates type-check with warnings denied"
+    echo "windows: ok ($target) — $crates crates pass clippy and type-check with warnings denied"
 fi
 exit 0
