@@ -630,6 +630,15 @@ impl Runner {
         if let Some(prelude) = &prelude {
             command.arg("-I").arg(prelude);
         }
+        // A stray rejection is a *host* report, not a thrown exception: INTERPRETING.md
+        // judges a non-async test by whether the code completed, and the canonical runner
+        // (`d8`) does not report unhandled rejections at all. The engine's exit status
+        // would otherwise fold that policy into the score — and would do so *worse* the
+        // more faithful the `Promise` implementation gets, because a correct
+        // `IfAbruptRejectPromise` really does leave a rejection nobody listens to.
+        //
+        // The CLI keeps the reference's default; only the ruler turns it off.
+        command.arg("--no-unhandled-rejection");
         command
             .arg(&entry)
             .stdin(Stdio::null())

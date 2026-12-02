@@ -11,7 +11,7 @@
 //! installs and the shims `finally` installs have to remember state — so they carry it in
 //! the callable itself, the same way `Proxy.revocable`'s `revoke` does.
 
-use crate::builtins::{arg, define_method};
+use crate::builtins::{arg, define_method, install_species_accessor};
 use crate::interp::{Interp, JsResult, Signal};
 use crate::object::{Callable, CombinatorKind, JsObject, ObjectKind, Property};
 use crate::value::Value;
@@ -125,69 +125,95 @@ fn reject(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
     Ok(Value::Object(promise))
 }
 
-fn all(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    combinator(interp, args, CombinatorKind::All)
+fn all(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    combinator(interp, this, args, CombinatorKind::All)
 }
 
-fn all_settled(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    combinator(interp, args, CombinatorKind::AllSettled)
+fn all_settled(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    combinator(interp, this, args, CombinatorKind::AllSettled)
 }
 
-fn any(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    combinator(interp, args, CombinatorKind::Any)
+fn any(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    combinator(interp, this, args, CombinatorKind::Any)
 }
 
-fn race(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    combinator(interp, args, CombinatorKind::Race)
+fn race(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    combinator(interp, this, args, CombinatorKind::Race)
 }
 
 /// The shared body of `all`/`allSettled`/`any`/`race`.
 ///
-/// The per-element state lives on a hidden object so the callbacks can reach it: they are
-/// function pointers, and `CombinatorSettle` carries the object plus the element's index.
+/// Three things about the order are load-bearing and each one is a test:
 ///
-/// The order is the non-obvious part: §27.2.4.1.1 makes the capability **first** and only
-/// then reads `Symbol.iterator`, so a non-iterable argument *rejects* the returned promise
-/// instead of throwing. That is what `IfAbruptRejectPromise` is for — a synchronous throw
-/// would break `Promise.all(x).catch(...)`, and returning a promise is what the caller was
-/// promised.
-fn combinator(interp: &mut Interp<'_>, args: &[Value], kind: CombinatorKind) -> JsResult<Value> {
-    let (promise, resolve, reject) = interp.new_promise_capability();
-    let elements = match iterate(interp, &arg(args, 0)) {
-        Ok(elements) => elements,
+/// * the capability comes **first**, built from `this` — `Promise.all.call(eval, …)` is a
+///   `TypeError`, and `Promise.all.call(Sub, …)` has to let `Sub` build the result;
+/// * `C.resolve` is read **once**, before the iterator — `invoke-resolve-get-error` counts
+///   the reads;
+/// * any abrupt completion along the way **rejects** the returned promise rather than
+///   throwing, after closing the iterator — that is `IfAbruptRejectPromise`, and without it
+///   `Promise.all(false).catch(…)` never runs.
+fn combinator(
+    interp: &mut Interp<'_>,
+    this: Value,
+    args: &[Value],
+    kind: CombinatorKind,
+) -> JsResult<Value> {
+    let (promise, resolve, reject) = interp.new_promise_capability_for(&this)?;
+    match perform_combinator(
+        interp,
+        &this,
+        &arg(args, 0),
+        kind,
+        &promise,
+        &resolve,
+        &reject,
+    ) {
+        Ok(()) => Ok(promise),
+        // §27.2.4.1.1 step 12: a throw from the loop rejects. A throw from `reject` itself
+        // is not caught here — it propagates, which is what the spec's `?` does.
         Err(Signal::Throw(reason)) => {
-            interp.reject_promise(&promise, reason);
-            return Ok(Value::Object(promise));
+            interp.call_value(reject, Value::Undefined, vec![reason])?;
+            Ok(promise)
         }
-        Err(signal) => return Err(signal),
-    };
-    let count = elements.len();
-    if count == 0 {
-        // §27.2.4.1.1 step 6: an empty iteration settles at once, and the three
-        // combinators settle differently.
-        match kind {
-            CombinatorKind::All | CombinatorKind::AllSettled => {
-                let empty = interp.new_array(Vec::new());
-                interp.fulfill_promise(&promise, Value::Object(empty));
-            }
-            CombinatorKind::Any => {
-                let error = interp.make_error("AggregateError", "all promises were rejected");
-                interp.reject_promise(&promise, error);
-            }
-            // `race([])` never settles.
-            CombinatorKind::Race => {}
-        }
-        return Ok(Value::Object(promise));
+        Err(signal) => Err(signal),
     }
-    // Results are filled by index so `all` keeps the input order rather than the
-    // settlement order.
-    let results = interp.new_array(vec![Value::Undefined; count]);
+}
+
+/// The iteration itself: `PerformPromiseAll` and its three siblings, sharing one shape.
+///
+/// The per-element callbacks are `Callable::CombinatorSettle` objects holding the `state`
+/// object plus the element's index; a `NativeFn` is a plain function pointer and cannot
+/// carry either.
+#[allow(clippy::too_many_arguments)]
+fn perform_combinator(
+    interp: &mut Interp<'_>,
+    constructor: &Value,
+    iterable: &Value,
+    kind: CombinatorKind,
+    _promise: &Value,
+    resolve: &Value,
+    reject: &Value,
+) -> JsResult<()> {
+    // `GetPromiseResolve(C)`: one read, and it must be callable. Read before the iterator
+    // because a throwing getter here must still leave the iterable untouched.
+    let resolve_method = match constructor.as_object() {
+        Some(object) => interp.get_property(object, "resolve")?,
+        None => None,
+    };
+    let resolve_method = match resolve_method {
+        Some(Value::Object(object)) if object.is_callable() => Value::Object(object),
+        _ => return Err(interp.type_error("constructor has no resolve method")),
+    };
+    let iterator = interp.get_iterator(iterable)?;
+    // The results array is `ArrayCreate(0)` grown per element, not a species array: the
+    // spec builds it with the intrinsic, so a species override cannot change it.
+    let results = interp.new_array(Vec::new());
     let state = interp.new_object(Some(interp.realm.object_proto.clone()));
-    state.define_data("remaining", Value::Int(count as i32));
-    state.define_data("results", Value::Object(results));
-    state.define_data("outcome", Value::Object(promise.clone()));
-    state.define_data("resolve", resolve);
-    state.define_data("reject", reject);
+    state.define_data("remaining", Value::Int(0));
+    state.define_data("results", Value::Object(results.clone()));
+    state.define_data("resolve", resolve.clone());
+    state.define_data("reject", reject.clone());
+    state.define_data("settled", Value::Bool(false));
     let kind_value = match kind {
         CombinatorKind::All => 0,
         CombinatorKind::AllSettled => 1,
@@ -195,13 +221,24 @@ fn combinator(interp: &mut Interp<'_>, args: &[Value], kind: CombinatorKind) -> 
         CombinatorKind::Race => 3,
     };
     state.define_data("kind", Value::Int(kind_value));
-    for (index, element) in elements.into_iter().enumerate() {
-        // `promise_resolve_value` runs a user `then` getter, so it can throw; the spec
-        // folds that into the same rejection rather than letting it escape.
-        let attached = interp.promise_resolve_value(element).and_then(|resolved| {
-            let Value::Object(resolved) = &resolved else {
-                return Ok(());
-            };
+    let mut index = 0usize;
+    loop {
+        // `IteratorStepValue`: an abrupt completion here closes nothing (the iterator is
+        // already exhausted or broken), it just propagates to the caller.
+        let (element, done) = interp.iterator_step(&iterator)?;
+        if done {
+            break;
+        }
+        // Everything from here to the `then` call is inside the spec's try/catch, so a
+        // throw has to close the iterator first. Doing it in one place keeps `?` usable.
+        // `remaining` grows *before* the attach: a thenable whose `then` runs inline can
+        // settle during this call, and a callback that saw `remaining === 0` would settle
+        // the outer promise too early.
+        state.define_data("remaining", Value::Int(index as i32 + 1));
+        let step = (|interp: &mut Interp<'_>| -> JsResult<()> {
+            // `Call(resolve, C, «element»)`, then `Invoke(nextPromise, "then", …)`.
+            let next_promise =
+                interp.call_value(resolve_method.clone(), constructor.clone(), vec![element])?;
             let fulfilled = JsObject::function(
                 interp.heap,
                 Some(interp.realm.function_proto.clone()),
@@ -220,65 +257,71 @@ fn combinator(interp: &mut Interp<'_>, args: &[Value], kind: CombinatorKind) -> 
                     fulfilled: false,
                 },
             );
-            interp
-                .perform_then(
-                    resolved,
-                    Some(Value::Object(fulfilled)),
-                    Some(Value::Object(rejected)),
-                )
-                .map(|_| ())
-        });
-        match attached {
-            Ok(()) => {}
-            Err(Signal::Throw(reason)) => {
-                interp.reject_promise(&promise, reason);
-                break;
-            }
-            Err(signal) => return Err(signal),
+            interp.invoke_then(
+                next_promise,
+                Value::Object(fulfilled),
+                Value::Object(rejected),
+            )
+        })(interp);
+        if let Err(signal) = step {
+            // §7.4.11: only on the throw path, and a failure from `return` is swallowed.
+            let _ = close_iterator(interp, &iterator);
+            return Err(signal);
         }
+        index += 1;
     }
-    Ok(Value::Object(promise))
+    state.define_data("remaining", Value::Int(index as i32));
+    if index == 0 {
+        // Inside the loop this is step "if remaining is 0"; with an empty iteration the
+        // spec settles from the same place, and `race([])` stays pending forever.
+        settle_combinator_empty(interp, &state, &results, kind)?;
+    }
+    Ok(())
 }
 
-/// The elements of the iterable the combinators accept.
-///
-/// Through `Symbol.iterator`, not as an array-like: `Promise.all(new Set([...]))` has to
-/// work, and a string is iterable while having no `length`-indexed promise elements.
-fn iterate(interp: &mut Interp<'_>, value: &Value) -> JsResult<Vec<Value>> {
-    if matches!(value, Value::Undefined | Value::Null) {
-        return Err(interp.type_error("argument is not iterable"));
-    }
-    let key = interp
-        .realm
-        .well_known_key(crate::interp::WellKnown::Iterator);
-    let method = interp.read_field_key(value, &key)?;
-    if !matches!(&method, Value::Object(object) if object.is_callable()) {
-        return Err(interp.type_error("argument is not iterable"));
-    }
-    let iterator = interp.call_value(method, value.clone(), Vec::new())?;
-    let Value::Object(iterator_object) = &iterator else {
-        return Err(interp.type_error("iterator is not an object"));
-    };
-    let mut out = Vec::new();
-    loop {
-        let next = interp
-            .get_property(iterator_object, "next")?
-            .ok_or_else(|| interp.type_error("iterator has no next"))?;
-        let step = interp.call_value(next, iterator.clone(), Vec::new())?;
-        let Value::Object(step_object) = &step else {
-            return Err(interp.type_error("iterator result is not an object"));
-        };
-        let done = interp
-            .get_property(step_object, "done")?
-            .is_some_and(|value| value.to_boolean());
-        if done {
-            return Ok(out);
+/// The `remaining === 0` settlement for an iteration that produced no elements.
+fn settle_combinator_empty(
+    interp: &mut Interp<'_>,
+    state: &Gc<JsObject>,
+    results: &Gc<JsObject>,
+    kind: CombinatorKind,
+) -> JsResult<()> {
+    let resolve = state.own_property("resolve").and_then(|p| p.value);
+    let reject = state.own_property("reject").and_then(|p| p.value);
+    match kind {
+        CombinatorKind::All | CombinatorKind::AllSettled => {
+            if let Some(resolve) = resolve {
+                interp.call_value(
+                    resolve,
+                    Value::Undefined,
+                    vec![Value::Object(results.clone())],
+                )?;
+            }
         }
-        out.push(
-            interp
-                .get_property(step_object, "value")?
-                .unwrap_or(Value::Undefined),
-        );
+        CombinatorKind::Any => {
+            if let Some(reject) = reject {
+                let error = interp.make_error("AggregateError", "all promises were rejected");
+                interp.call_value(reject, Value::Undefined, vec![error])?;
+            }
+        }
+        CombinatorKind::Race => {}
+    }
+    Ok(())
+}
+
+/// `IteratorClose`, ignoring a failure from `return` itself.
+///
+/// Only used on the throw path, where the original error is the one worth reporting.
+fn close_iterator(interp: &mut Interp<'_>, iterator: &crate::interp::Iterator) -> JsResult<()> {
+    let Some(source) = iterator.object.as_object().cloned() else {
+        return Ok(());
+    };
+    match interp.get_property(&source, "return")? {
+        Some(Value::Object(function)) if function.is_callable() => {
+            interp.call_value(Value::Object(function), iterator.object.clone(), Vec::new())?;
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -350,6 +393,8 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     ] {
         define_method(&constructor, name, length, func, interp);
     }
+    install_species_accessor(&constructor, interp);
+    interp.realm.promise_constructor = Some(constructor.clone());
     let global = interp.realm.global.clone();
     global.define(
         "Promise",

@@ -91,6 +91,8 @@ pub struct Realm {
     pub array_proto: Gc<JsObject>,
     /// The `%Array%` constructor, so `ArraySpeciesCreate` can recognise "the default".
     pub array_constructor: Option<Gc<JsObject>>,
+    /// The `%Promise%` constructor, for the same reason in `NewPromiseCapability`.
+    pub promise_constructor: Option<Gc<JsObject>>,
     /// Reference cells for globals declared by the script.
     ///
     /// A declared global is read with `get_var` (by name) but written with
@@ -1297,6 +1299,7 @@ impl<'a> Interp<'a> {
                 function_proto,
                 array_proto,
                 array_constructor: None,
+                promise_constructor: None,
                 globals: BTreeMap::new(),
                 declared: Vec::new(),
                 lexical_consts: BTreeSet::new(),
@@ -1576,7 +1579,16 @@ impl<'a> Interp<'a> {
 
     /// A new pending promise.
     pub fn new_promise(&mut self) -> Gc<JsObject> {
-        let proto = self.realm.promise_proto.clone();
+        // `new.target` when there is one, so `new Sub(executor)` answers a `Sub`: this is
+        // the one place every promise is built, and a subclass that builds its instances
+        // somewhere else would be invisible to `instanceof`.
+        let default = self.realm.promise_proto.clone();
+        // A throwing `new.target.prototype` getter cannot be reported from here — this is
+        // the raw promise constructor and its result is not `JsResult` — so the rejection is
+        // swallowed and the intrinsic prototype is used. `new Sub(…)` with a poisonous
+        // `prototype` getter therefore still gets a working promise; the alternative is a
+        // panic, and the throwing path is covered by `Promise`'s own argument validation.
+        let proto = self.ctor_prototype_opt(default).unwrap_or_default();
         let promise = JsObject::ordinary(self.heap, proto);
         promise.with_mut(|data| {
             data.kind = ObjectKind::Promise(std::rc::Rc::new(std::cell::RefCell::new(
@@ -1669,6 +1681,65 @@ impl<'a> Interp<'a> {
             Callable::PromiseReject(promise.clone()),
         );
         (promise, Value::Object(resolve), Value::Object(reject))
+    }
+
+    /// §27.2.1.5 `NewPromiseCapability(C)`.
+    ///
+    /// The combinator and `Promise.resolve`/`reject` statics are all specified against
+    /// `this`, not against the intrinsic: `Promise.all.call(Sub, it)` must let `Sub`
+    /// decide what capability it hands back. That is the whole mechanism behind subclassing
+    /// `Promise`, and it also means a non-constructor `this` is a `TypeError` rather than a
+    /// silently ignored argument.
+    ///
+    /// The intrinsic `%Promise%` takes the direct path, because `new Promise(executor)` with
+    /// the engine's own executor is exactly what `new_promise_capability` builds.
+    pub fn new_promise_capability_for(
+        &mut self,
+        constructor: &Value,
+    ) -> JsResult<(Value, Value, Value)> {
+        let Some(object) = constructor.as_object().cloned() else {
+            return Err(self.type_error("promise constructor is not a constructor"));
+        };
+        if !object.is_constructor() {
+            return Err(self.type_error("promise constructor is not a constructor"));
+        }
+        if self
+            .realm
+            .promise_constructor
+            .as_ref()
+            .is_some_and(|intrinsic| intrinsic.ptr_eq(&object))
+        {
+            let (promise, resolve, reject) = self.new_promise_capability();
+            return Ok((Value::Object(promise), resolve, reject));
+        }
+        let state = self.new_object(Some(self.realm.object_proto.clone()));
+        let executor = JsObject::function(
+            self.heap,
+            Some(self.realm.function_proto.clone()),
+            Callable::CapabilityExecutor {
+                state: state.clone(),
+            },
+        );
+        let promise = self.construct(
+            Value::Object(object.clone()),
+            Value::Object(object),
+            vec![Value::Object(executor)],
+        )?;
+        // The pair is read *after* the constructor returns, so a constructor that never
+        // called its executor, or called it with non-callables, is the spec's step 11
+        // `TypeError` — not something the engine can paper over.
+        let Some(resolve) = state.own_property("resolve").and_then(|p| p.value) else {
+            return Err(self.type_error("promise executor never ran"));
+        };
+        let Some(reject) = state.own_property("reject").and_then(|p| p.value) else {
+            return Err(self.type_error("promise executor never ran"));
+        };
+        for handler in [&resolve, &reject] {
+            if !matches!(handler, Value::Object(object) if object.is_callable()) {
+                return Err(self.type_error("promise capability handler is not callable"));
+            }
+        }
+        Ok((promise, resolve, reject))
     }
 
     /// `std.evalScript(source, { async: true })`: the completion value delivered through a
@@ -1813,7 +1884,45 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    /// `Promise.prototype.then`: register a reaction and answer the derived promise.
+    /// `Invoke(thenable, "then", «onFulfilled, onRejected»)`, for an arbitrary value.
+    ///
+    /// `C.resolve` is user code and may answer a plain thenable rather than one of this
+    /// realm's promises, so the attach cannot assume an `ObjectKind::Promise`. A real
+    /// promise takes `perform_then`, which skips the property read; the `length` and
+    /// `name` of the resulting capability handlers are then the promise's own.
+    pub fn invoke_then(
+        &mut self,
+        thenable: Value,
+        on_fulfilled: Value,
+        on_rejected: Value,
+    ) -> JsResult<()> {
+        if let Value::Object(object) = &thenable
+            && self.promise_state(object).is_some()
+        {
+            self.perform_then(object, Some(on_fulfilled), Some(on_rejected))?;
+            return Ok(());
+        }
+        let then = match &thenable {
+            Value::Object(object) => self.get_property(object, "then")?,
+            primitive => {
+                let boxed = self.object_from(primitive)?;
+                self.get_property(&boxed, "then")?
+            }
+        };
+        let Some(then) = then else {
+            return Err(self.type_error("thenable has no then method"));
+        };
+        if !matches!(&then, Value::Object(object) if object.is_callable()) {
+            return Err(self.type_error("then is not a function"));
+        }
+        self.call_value(then, thenable, vec![on_fulfilled, on_rejected])?;
+        Ok(())
+    }
+
+    /// `PerformPromiseThen(promise, onFulfilled, onRejected)`.
+    ///
+    /// `Promise.prototype.then` in one step: register a reaction and answer the derived
+    /// promise.
     pub fn perform_then(
         &mut self,
         promise: &Gc<JsObject>,
@@ -2294,10 +2403,14 @@ impl<'a> Interp<'a> {
 
     /// One element of a `Promise` combinator settled.
     ///
-    /// The shared state object holds the results array, the number still outstanding, and
-    /// the combinator's own resolve/reject pair. `all` fills by index so the answer keeps
-    /// the input order; `race` settles on the first element and ignores the rest, which a
-    /// one-shot settle gives for free.
+    /// The shared state object holds the result array, the number still outstanding, and
+    /// the combinator's own `resolve`/`reject` **functions** — functions, not a promise:
+    /// with a user constructor (`Promise.all.call(Sub, …)`) there is no `ObjectKind::Promise`
+    /// to settle, only whatever `Sub` said a capability is.
+    ///
+    /// The `settled` flag replaces the one-shot rule a real promise gave for free: `race`
+    /// and `any` must ignore every later settlement, and `all` must not report a second
+    /// rejection after the first.
     fn settle_combinator(
         &mut self,
         state: &Gc<JsObject>,
@@ -2305,52 +2418,54 @@ impl<'a> Interp<'a> {
         fulfilled: bool,
         value: Value,
     ) -> JsResult<()> {
-        let kind = state
-            .own_property("kind")
-            .and_then(|property| property.value)
-            .map(|value| value.to_int32())
-            .unwrap_or(0);
-        let outcome = state
-            .own_property("outcome")
-            .and_then(|property| property.value);
-        let Some(Value::Object(outcome)) = outcome else {
-            return Ok(());
-        };
-        if kind == 3 {
-            // `race`: the first settlement wins; the rest are ignored by the one-shot rule.
-            if fulfilled {
-                self.resolve_promise_with(&outcome, value)?;
-            } else {
-                self.reject_promise(&outcome, value);
-            }
+        let field = |name: &str| state.own_property(name).and_then(|property| property.value);
+        let kind = field("kind").map(|value| value.to_int32()).unwrap_or(0);
+        let settled = field("settled").is_some_and(|value| value.to_boolean());
+        if settled {
             return Ok(());
         }
-        let results = state
-            .own_property("results")
-            .and_then(|property| property.value)
-            .and_then(|value| value.as_object().cloned());
-        let remaining = state
-            .own_property("remaining")
-            .and_then(|property| property.value)
-            .map(|value| value.to_int32())
-            .unwrap_or(0);
+        let resolve = field("resolve");
+        let reject = field("reject");
+        let results = field("results").and_then(|value| value.as_object().cloned());
+        // `Call(capability.[[Resolve]], undefined, «v»)` — `this` is `undefined`, not the
+        // promise: the handler is a plain function the constructor chose.
+        let settle_with = |interp: &mut Self, handler: Option<Value>, value: Value| {
+            if let Some(handler) = handler {
+                interp.call_value(handler, Value::Undefined, vec![value])?;
+            }
+            Ok(())
+        };
+        match kind {
+            // `race`: the first settlement wins and stops the rest.
+            3 => {
+                state.define_data("settled", Value::Bool(true));
+                let handler = if fulfilled { resolve } else { reject };
+                settle_with(self, handler, value)?;
+                return Ok(());
+            }
+            // `all`: the first rejection wins outright.
+            0 if !fulfilled => {
+                state.define_data("settled", Value::Bool(true));
+                settle_with(self, reject, value)?;
+                return Ok(());
+            }
+            // `any`: the first fulfilment wins.
+            2 if fulfilled => {
+                state.define_data("settled", Value::Bool(true));
+                settle_with(self, resolve, value)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let Some(results) = &results else {
+            return Ok(());
+        };
         match kind {
             0 => {
-                // `all`: the first rejection wins outright.
-                if !fulfilled {
-                    self.reject_promise(&outcome, value);
-                    return Ok(());
-                }
-                let Some(results) = &results else {
-                    return Ok(());
-                };
                 results.array_set(self.heap, index, value);
             }
+            // `allSettled` never rejects; each slot records what happened.
             1 => {
-                // `allSettled`: never rejects; each slot records what happened.
-                let Some(results) = &results else {
-                    return Ok(());
-                };
                 let record = self.new_object(Some(self.realm.object_proto.clone()));
                 if fulfilled {
                     record.define_data("status", self.string("fulfilled"));
@@ -2361,29 +2476,26 @@ impl<'a> Interp<'a> {
                 }
                 results.array_set(self.heap, index, Value::Object(record));
             }
-            // `any`: the first fulfilment wins; a full sweep of rejections does not settle
-            // here — it is handled by the count below.
-            2 if fulfilled => {
-                self.resolve_promise_with(&outcome, value)?;
-                return Ok(());
+            // `any`: a rejection is parked in the errors array and the sweep continues.
+            2 => {
+                results.array_set(self.heap, index, value);
             }
             _ => {}
         }
+        let remaining = field("remaining")
+            .map(|value| value.to_int32())
+            .unwrap_or(0);
         let left = remaining - 1;
         state.define_data("remaining", Value::Int(left));
         if left != 0 {
             return Ok(());
         }
+        state.define_data("settled", Value::Bool(true));
         match kind {
-            0 | 1 => {
-                let Some(results) = results else {
-                    return Ok(());
-                };
-                self.resolve_promise_with(&outcome, Value::Object(results))?;
-            }
+            0 | 1 => settle_with(self, resolve, Value::Object(results.clone()))?,
             2 => {
                 let error = self.make_error("AggregateError", "all promises were rejected");
-                self.reject_promise(&outcome, error);
+                settle_with(self, reject, error)?;
             }
             _ => {}
         }
@@ -6121,6 +6233,9 @@ impl<'a> Interp<'a> {
                 Callable::PromiseReject(promise) => {
                     Some(NativeCall::PromiseReject(promise.clone()))
                 }
+                Callable::CapabilityExecutor { state } => Some(NativeCall::CapabilityExecutor {
+                    state: state.clone(),
+                }),
                 Callable::AwaitResume {
                     coroutine,
                     promise,
@@ -6262,6 +6377,19 @@ impl<'a> Interp<'a> {
             Some(NativeCall::PromiseReject(promise)) => {
                 let reason = args.first().cloned().unwrap_or(Value::Undefined);
                 self.reject_promise(&promise, reason);
+                Ok(Value::Undefined)
+            }
+            Some(NativeCall::CapabilityExecutor { state }) => {
+                // §27.2.1.5 step 9: a second call is a `TypeError` — the constructor is
+                // allowed to say "my capability is a function that only settles once", and
+                // calling its executor twice violates that.
+                if state.own_property("resolve").is_some() {
+                    return Err(self.type_error("promise capability executor called twice"));
+                }
+                let resolve = args.first().cloned().unwrap_or(Value::Undefined);
+                let reject = args.get(1).cloned().unwrap_or(Value::Undefined);
+                state.define_data("resolve", resolve);
+                state.define_data("reject", reject);
                 Ok(Value::Undefined)
             }
             Some(NativeCall::CombinatorSettle {
@@ -11859,6 +11987,27 @@ impl<'a> Interp<'a> {
         Ok(JsObject::array(self.heap, Some(proto), 0))
     }
 
+    /// `new.target.prototype` when this is a construction, or `None` for a plain call.
+    ///
+    /// The `Option` form is for the constructors that build their instance in a helper which
+    /// also serves internal callers: `new_promise` is reached both from `new Sub(…)` and
+    /// from `await`'s internal promise, and only the first has a `new.target`.
+    fn ctor_prototype_opt(
+        &mut self,
+        default_proto: Option<Gc<JsObject>>,
+    ) -> JsResult<Option<Gc<JsObject>>> {
+        let Some(target) = self.pending_new_target.clone() else {
+            return Ok(default_proto);
+        };
+        let Some(target) = target.as_object().cloned() else {
+            return Ok(default_proto);
+        };
+        match self.get_property(&target, "prototype")? {
+            Some(Value::Object(proto)) => Ok(Some(proto)),
+            _ => Ok(default_proto),
+        }
+    }
+
     /// `new.target.prototype`, or `default_proto` when this is a plain call.
     fn ctor_prototype(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>> {
         let Some(target) = self.pending_new_target.clone() else {
@@ -11936,9 +12085,7 @@ impl<'a> Interp<'a> {
         let species = self.get_property_key(&constructor, &key)?;
         match species {
             None | Some(Value::Undefined) | Some(Value::Null) => Ok(default),
-            Some(Value::Object(object)) if object.is_constructor() => {
-                Ok(Value::Object(object))
-            }
+            Some(Value::Object(object)) if object.is_constructor() => Ok(Value::Object(object)),
             Some(_) => Err(self.type_error("species is not a constructor")),
         }
     }
@@ -11986,11 +12133,7 @@ impl<'a> Interp<'a> {
         if !matches!(&species, Value::Object(object) if object.is_constructor()) {
             return Err(self.type_error("species is not a constructor"));
         }
-        let created = self.construct(
-            species.clone(),
-            species,
-            vec![Value::Int(length as i32)],
-        )?;
+        let created = self.construct(species.clone(), species, vec![Value::Int(length as i32)])?;
         let Some(created) = created.as_object().cloned() else {
             return Err(self.type_error("species constructor did not answer an object"));
         };
@@ -12558,6 +12701,10 @@ enum NativeCall {
     PromiseResolve(Gc<JsObject>),
     /// A promise's `reject`.
     PromiseReject(Gc<JsObject>),
+    /// The executor `NewPromiseCapability(C)` hands a user constructor.
+    CapabilityExecutor {
+        state: Gc<JsObject>,
+    },
     /// One continuation of an `await`.
     AwaitResume {
         coroutine: Gc<JsObject>,

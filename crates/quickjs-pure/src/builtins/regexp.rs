@@ -8,7 +8,7 @@
 //! captured groups plus `index`, `input` and (for the `d` flag) `indices`.
 
 use crate::builtins::substitution::{Substitution, get_substitution};
-use crate::builtins::{arg, define_method};
+use crate::builtins::{arg, define_method, install_species_accessor};
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property};
 use crate::regexp::{Flags, Regex};
@@ -73,6 +73,7 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsObj
 
     // `RegExp.escape` is a static: it is on the constructor, not the prototype.
     define_method(&constructor, "escape", 1, escape, interp);
+    install_species_accessor(&constructor, interp);
 
     // `Symbol.match` and friends are what `String.prototype.match` looks up; without them
     // a regexp is not recognised as a pattern by those methods.

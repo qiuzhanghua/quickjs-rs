@@ -19,7 +19,7 @@
 //! iterator implementation in the engine, and no test here distinguishes the two.
 
 use crate::builtins::array::{IteratorKind, iterator};
-use crate::builtins::{arg, define_method, method};
+use crate::builtins::{arg, define_method, install_species_accessor, method};
 use crate::interp::{Interp, JsResult, WellKnown};
 use crate::object::{JsObject, Property};
 use crate::value::Value;
@@ -57,6 +57,7 @@ fn install_map(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     }
     install_size(&proto, interp);
     install_iterable(&proto, interp, true);
+    install_species_accessor(&constructor, interp);
     interp.realm.map_proto = Some(proto);
     let global = interp.realm.global.clone();
     global.define(
@@ -100,6 +101,7 @@ fn install_set(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     }
     install_size(&proto, interp);
     install_iterable(&proto, interp, false);
+    install_species_accessor(&constructor, interp);
     interp.realm.set_proto = Some(proto);
     let global = interp.realm.global.clone();
     global.define(

@@ -254,6 +254,13 @@ pub struct Context<'rt> {
     /// Kept here and installed into the realm on first use, because the interpreter (and
     /// so the global object) does not exist until something runs.
     script_args: Option<Vec<String>>,
+    /// Whether a rejection nobody handled is reported as an error.
+    ///
+    /// The reference's `--no-unhandled-rejection` clears the host's rejection tracker, so
+    /// this is a *context* setting there — not a decision the CLI makes after the fact.
+    /// It has to be that way round: `eval` reports an unhandled rejection as an error the
+    /// moment the script returns, long before any event loop sees it.
+    track_unhandled_rejection: bool,
 }
 
 impl<'rt> Context<'rt> {
@@ -266,7 +273,24 @@ impl<'rt> Context<'rt> {
             last_value: Value::Undefined,
             script_name: None,
             script_args: None,
+            track_unhandled_rejection: true,
         }
+    }
+
+    /// `qjs --no-unhandled-rejection`: forget unhandled rejections instead of failing.
+    ///
+    /// Off means a rejection nobody listened to is neither printed nor reported — the
+    /// script's outcome is what it would have been had the promise been handled. This is
+    /// the reference's semantics, and it is what a conformance runner wants: test262 judges
+    /// a test by what it asserts, and the policy on stray rejections is the host's.
+    pub fn set_track_unhandled_rejection(&mut self, track: bool) {
+        self.track_unhandled_rejection = track;
+    }
+
+    /// Whether unhandled rejections are reported. See
+    /// [`Context::set_track_unhandled_rejection`].
+    pub fn tracks_unhandled_rejection(&self) -> bool {
+        self.track_unhandled_rejection
     }
 
     /// Install how module specifiers are resolved and read.
@@ -369,6 +393,7 @@ impl<'rt> Context<'rt> {
     /// async task has finished it by the time this returns.
     pub fn eval_module(&mut self, specifier: &str) -> Result<Value> {
         let loader = self.module_loader.take();
+        let track = self.track_unhandled_rejection;
         let interp = self.interp();
         if interp.module_loader.is_none() {
             interp.module_loader = loader;
@@ -376,7 +401,7 @@ impl<'rt> Context<'rt> {
         match interp.run_main_module(specifier) {
             Ok(value) => {
                 let drained = interp.drain_jobs();
-                let unhandled = interp.take_unhandled_rejections();
+                let unhandled = reported_unhandled(interp, track);
                 if let Err(Signal::Throw(reason)) = drained {
                     let text = interp.describe_exception(&reason);
                     return Err(Error::Exception(text));
@@ -412,6 +437,7 @@ impl<'rt> Context<'rt> {
             .map_err(|error| Error::Syntax(format!("invalid bytecode: {error}")))?;
         let is_module = code.module.is_some();
         let loader = self.module_loader.take();
+        let track = self.track_unhandled_rejection;
         let interp = self.interp();
         if interp.module_loader.is_none() {
             interp.module_loader = loader;
@@ -427,7 +453,7 @@ impl<'rt> Context<'rt> {
                 // the reference decides nothing else will claim it. The body's own output
                 // has already been buffered, so it still prints first.
                 let drained = interp.drain_jobs();
-                let unhandled = interp.take_unhandled_rejections();
+                let unhandled = reported_unhandled(interp, track);
                 if let Err(Signal::Throw(reason)) = drained {
                     let text = interp.describe_exception(&reason);
                     return Err(Error::Exception(text));
@@ -549,13 +575,14 @@ impl<'rt> Context<'rt> {
         // Position information travels with the code, but the file name is the host's
         // to supply — the parser never sees it.
         code.set_filename(self.script_name.as_deref().unwrap_or("<input>"));
+        let track = self.track_unhandled_rejection;
         let interp = self.interp();
         match interp.run_script(code) {
             Ok(value) => {
                 // An unhandled rejection is fatal *after* the script finishes, which is
                 // when the reference decides nothing else will claim it. The script's own
                 // output has already been buffered, so it still prints first.
-                let unhandled = interp.take_unhandled_rejections();
+                let unhandled = reported_unhandled(interp, track);
                 if !unhandled.is_empty() {
                     return Err(Error::Exception(unhandled.join("\n")));
                 }
@@ -921,9 +948,13 @@ impl<'rt> Context<'rt> {
     /// [`Context::eval`] turns these into an error, but an event loop needs them *after*
     /// every turn rather than at the end of one script: a promise may only become
     /// unhandled later.
+    ///
+    /// Empty when [`Context::set_track_unhandled_rejection`] is off — the entries are still
+    /// drained, so a later turn cannot report one either.
     pub fn take_unhandled_rejections(&mut self) -> Vec<String> {
+        let track = self.track_unhandled_rejection;
         match self.interp.as_mut() {
-            Some(interp) => interp.take_unhandled_rejections(),
+            Some(interp) => reported_unhandled(interp, track),
             None => Vec::new(),
         }
     }
@@ -966,4 +997,13 @@ fn install_script_args(interp: &mut Interp<'_>, args: &[String]) {
         .global
         .clone()
         .define_data("scriptArgs", Value::Object(array));
+}
+
+/// The rejections to report, honouring the tracking switch.
+///
+/// A free function rather than a method because the call sites hold a mutable borrow of the
+/// interpreter — `self.interp()` — and `&self` cannot be taken while that is alive.
+fn reported_unhandled(interp: &mut Interp<'_>, track: bool) -> Vec<String> {
+    let unhandled = interp.take_unhandled_rejections();
+    if track { unhandled } else { Vec::new() }
 }

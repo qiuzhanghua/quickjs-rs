@@ -50,6 +50,23 @@ impl std::error::Error for RunError {}
 /// host that reports one, so the number of turns is capped: at the cap the loop returns
 /// what it has and names the problem, rather than spinning until the process is killed.
 pub fn run_until_idle(ctx: &mut Context<'_>) -> Result<Vec<String>, RunError> {
+    run_until_idle_with(ctx, true)
+}
+
+/// [`run_until_idle`], with the reference's `--no-unhandled-rejection` switch.
+///
+/// `qjs --no-unhandled-rejection` makes an unhandled rejection invisible: the reference
+/// does not print it and does not fail. The flag existed in this CLI for a while and was
+/// **accepted and ignored** — `track_unhandled_rejection` was parsed and never read — so
+/// the option did nothing, which is the failure mode this project treats as a bug rather
+/// than a gap.
+///
+/// `false` also stops the rejection from being *reported*: the engine stops tracking them
+/// only if the check happens before the drain, so it is the drain that is skipped.
+pub fn run_until_idle_with(
+    ctx: &mut Context<'_>,
+    track_unhandled_rejection: bool,
+) -> Result<Vec<String>, RunError> {
     // Generous enough that no legitimate script reaches it, small enough to notice.
     const MAX_TURNS: usize = 1_000_000;
     let mut turns = 0usize;
@@ -74,7 +91,12 @@ pub fn run_until_idle(ctx: &mut Context<'_>) -> Result<Vec<String>, RunError> {
     // Collected after the loop: a callback that throws does not stop its successors, so
     // there can be several, and the host reports them all rather than the first.
     let mut errors = ctx.take_timer_errors();
-    errors.extend(ctx.take_unhandled_rejections());
+    if track_unhandled_rejection {
+        errors.extend(ctx.take_unhandled_rejections());
+    } else {
+        // Dropping them keeps a later `run_once` from reporting them either.
+        let _ = ctx.take_unhandled_rejections();
+    }
     Ok(errors)
 }
 

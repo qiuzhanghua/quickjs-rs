@@ -340,6 +340,11 @@ fn main() -> ExitCode {
     // `scriptArgs` is the positional list as `qjs` defines it: element 0 is the script
     // when a script was named, and the trailing arguments when `-e` supplied the source.
     ctx.set_script_args(opts.script_args.clone());
+    // `--no-unhandled-rejection`. This has to reach the *context*: `eval` reports an
+    // unhandled rejection as an error the moment the script returns, so a flag consulted
+    // only by the event loop would come too late. It was parsed and never read for the
+    // whole life of the CLI, which made the option a silent no-op.
+    ctx.set_track_unhandled_rejection(opts.track_unhandled_rejection);
 
     // `-I`/`--include` (the reference's `include_list`): each file is evaluated as a
     // *global script* in this same realm, in the order given, before `-e` or the main file.

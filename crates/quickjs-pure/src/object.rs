@@ -977,6 +977,16 @@ pub enum Callable {
     PromiseResolve(Gc<JsObject>),
     /// The `reject` half of that pair.
     PromiseReject(Gc<JsObject>),
+    /// The executor handed to a *user* promise constructor by `NewPromiseCapability(C)`.
+    ///
+    /// `Promise.all.call(MyPromise, …)` has to let `MyPromise` decide what a capability is,
+    /// so the executor cannot be a Rust closure: it has to be a function object the script
+    /// can call, and it records whatever `resolve`/`reject` it is given into `state` so the
+    /// combinator can read them back after the constructor returns.
+    CapabilityExecutor {
+        /// The hidden object the pair is recorded on.
+        state: Gc<JsObject>,
+    },
     /// One of the two continuations an `await` parks on.
     ///
     /// Reached through the ordinary reaction machinery, which is why it has to be a
@@ -1094,6 +1104,7 @@ impl Trace for Callable {
             // `HostFn`'s documentation.
             Callable::Host { .. } => {}
             Callable::Revoker(slots) => slots.borrow().trace(tracer),
+            Callable::CapabilityExecutor { state } => tracer.visit(state),
             Callable::PromiseResolve(promise) | Callable::PromiseReject(promise) => {
                 tracer.visit(promise)
             }

@@ -202,6 +202,39 @@ pub fn install_tag(object: &Gc<JsObject>, tag: &str, interp: &Interp<'_>) {
     );
 }
 
+/// Give `constructor` the `[Symbol.species]` accessor every derived-result constructor has.
+///
+/// It answers `this`, so `class A extends Array {}` inherits "the constructor I was called
+/// on" instead of a frozen `Array`. An accessor rather than a data property is also what
+/// `Object.getOwnPropertyDescriptor(Array, Symbol.species).get` finds, and the `length`,
+/// `name` and `symbol-species-name` cases of `Array/Symbol.species` read exactly those.
+pub fn install_species_accessor(constructor: &Gc<JsObject>, interp: &Interp<'_>) {
+    let getter = interp.new_native("get [Symbol.species]", 0, species_getter);
+    constructor.define_key(
+        &interp
+            .realm
+            .well_known_key(crate::interp::WellKnown::Species),
+        Property {
+            getter: Some(Value::Object(getter)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
+    );
+}
+
+/// The shared `[Symbol.species]` getter: identity.
+///
+/// `Array`, `Map`, `Set`, `Promise`, `RegExp`, `ArrayBuffer` and `%TypedArray%` all define
+/// the same accessor, which answers the receiver.
+fn species_getter(
+    _interp: &mut Interp<'_>,
+    this: Value,
+    _args: &[Value],
+) -> crate::interp::JsResult<Value> {
+    Ok(this)
+}
+
 /// The `this` of a method call, as an object.
 ///
 /// A primitive receiver is boxed: `"abc".indexOf(…)` reaches a method on

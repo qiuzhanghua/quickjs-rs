@@ -32,7 +32,7 @@
 //! length of `0`, which is what the reference does; the storage stays behind the `Rc` so all
 //! the views see the transition at once.
 
-use crate::builtins::{arg, define_method, install_tag};
+use crate::builtins::{arg, define_method, install_species_accessor, install_tag};
 use crate::interp::{Interp, JsResult};
 use crate::object::{BufferStorage, JsObject, Property};
 use crate::value::Value;
@@ -372,6 +372,7 @@ fn install_array_buffer(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         },
     );
     install_tag(&proto, "ArrayBuffer", interp);
+    install_species_accessor(&constructor, interp);
     interp.realm.array_buffer_proto = Some(proto);
     let global = interp.realm.global.clone();
     global.define(
@@ -1046,19 +1047,7 @@ fn install_typed_array_intrinsic(interp: &mut Interp<'_>, shared: &Gc<JsObject>)
     );
     // `get %TypedArray%[Symbol.species]` answers `this`, so a subclass that does not
     // override it still produces instances of itself.
-    let species = interp.new_native("[Symbol.species]", 0, species_getter);
-    let key = interp
-        .realm
-        .well_known_key(crate::interp::WellKnown::Species);
-    intrinsic.define_key(
-        &key,
-        Property {
-            getter: Some(Value::Object(species)),
-            enumerable: false,
-            configurable: true,
-            ..Property::default()
-        },
-    );
+    install_species_accessor(&intrinsic, interp);
     intrinsic
 }
 
@@ -1069,10 +1058,6 @@ fn typed_array_intrinsic_call(
     _args: &[Value],
 ) -> JsResult<Value> {
     Err(interp.type_error("Abstract class TypedArray not directly constructable"))
-}
-
-fn species_getter(_interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    Ok(this)
 }
 
 /// `%TypedArray%.from(source, mapfn, thisArg)`.

@@ -10,7 +10,7 @@
 //! * **Method names are non-enumerable.** `for (k in [])` must not list them, which
 //!   is why every install goes through [`define_method`].
 
-use crate::builtins::{arg, arg_int_or, define_method, this_object};
+use crate::builtins::{arg, arg_int_or, define_method, install_species_accessor, this_object};
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property, PropertyKey};
 use crate::value::Value;
@@ -117,31 +117,7 @@ pub fn install(interp: &mut Interp<'_>, array_proto: &Gc<JsObject>) {
     // treats "`constructor` is the intrinsic `Array`" as "use the default", and the species
     // getter has to answer *this* function.
     interp.realm.array_constructor = Some(constructor.clone());
-    // `get Array[Symbol.species]` answers `this`, so a subclass that does not override it
-    // still produces instances of itself.
-    let species = interp.new_native("get [Symbol.species]", 0, species_getter);
-    let key = interp
-        .realm
-        .well_known_key(crate::interp::WellKnown::Species);
-    constructor.define_key(
-        &key,
-        Property {
-            getter: Some(Value::Object(species)),
-            enumerable: false,
-            configurable: true,
-            ..Property::default()
-        },
-    );
-}
-
-/// The shared `[Symbol.species]` getter: identity.
-///
-/// `Array`, `Map`, `Set`, `Promise`, `RegExp`, `ArrayBuffer` and `%TypedArray%` all define
-/// the same accessor, which answers the receiver. It is an accessor rather than a data
-/// property so that `class A extends Array {}` inherits "the constructor I was called on"
-/// instead of a frozen `Array`.
-fn species_getter(_interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    Ok(this)
+    install_species_accessor(&constructor, interp);
 }
 
 /// `Array(n)` makes `n` holes; `Array(a, b)` makes a two-element array.
