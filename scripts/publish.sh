@@ -38,7 +38,10 @@ cd "$(dirname "$0")/.."
 # on the registry. Leaving it out of this list is not a cosmetic omission — the preflight
 # still passes (it tolerates "not published yet") while the upload fails on
 # `quickjs-compile`.
-ORDER=(quickjs-gc quickjs-parse quickjs-regexp quickjs-compile quickjs-pure)
+# `quickjs-capi` is last because it depends on both `quickjs-pure` and `quickjs-gc` — and
+# because it is the crate a consumer wants: publishing it before its engine would advertise a
+# `libquickjs` whose dependencies are not on the registry yet.
+ORDER=(quickjs-gc quickjs-parse quickjs-regexp quickjs-compile quickjs-pure quickjs-capi)
 
 # Whether a cargo failure is the "my dependency is not on the registry yet" case,
 # which is *expected* on a first release of a version and must not be reported as a
