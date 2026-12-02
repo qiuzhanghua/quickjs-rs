@@ -1,8 +1,23 @@
 # M9 拆解：`std`/`os` 宿主模块 + 事件循环 + CLI/REPL
 
-状态：**M9 全部完成**（M9a/M9b/M9c/M9d，提交见 git log），随 v0.7.0 发布
+状态：**M9a/M9b/M9c/M9d 的代码都在**（提交见 git log），随 v0.7.0 发布。
+但**验收基准没有真正跑过**，因此 M9 不能算「全部完成」——见下面的缺口说明。
 验收基准：参考实现 `tests/test_std.js` 通过、CLI 选项矩阵与 `qjs.c` 一致。
 `tests/test_rw_handler.js` **不在验收范围内**——fd 多路已决定不做（见 2.2）。
+
+> **2026-12-02 更正：这个验收基准从未被执行。**
+>
+> `tests/test_std.js` 不在 `scripts/check.sh` 里，也不在 `scripts/lang-diff.py` 里——后者用
+> `EXCLUDED_FILES` 把整个文件排除了，理由是「needs the `std`/`os` host modules」。§7 表格最后
+> 一行「`check.sh` 要新增 `test_std.js` 的逐字节 diff」也一直是个待办，没有落地。
+>
+> 实际跑一次就会发现两件事（详见 [`test262-status.md`](test262-status.md) §4.37）：
+> 文件第 2–3 行的 `import * as std from "std"` / `import * as os from "os"` **在引擎里直接失败**
+> （`ReferenceError: could not load module filename 'std' as shared library`）——`std`/`os` 只被
+> `set_global` 成了全局变量，没有注册成内建模块名；把这两行绕过去之后，`test_os` 又在
+> `os.seek(fd, BigInt(6), std.SEEK_SET)` 上失败（我们答 `0`，参考答 `6n`）。
+>
+> 所以 M9 的实际状态是「代码在、验收没做」。
 
 ---
 

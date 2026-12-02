@@ -117,31 +117,37 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 ## 3. 失败面在哪
 
-按部件（仅可运行，本轮全量跑的实测值）：
+按部件（仅可运行，取自 `docs/test262-baseline.txt.gz`，与第 2 节同一份测量）：
 
-| 部件 | 失败数 |
-|---|---|
-| Promise | 372 |
-| RegExp | 333 |
-| Array | 276 |
-| String | 223 |
-| TypedArray | 210 |
-| Object | 141 |
-| TypedArrayConstructors | 128 |
-| Iterator | 101 |
-| Function | 92 |
-| ArrayBuffer | 87 |
-| Map | 71 |
-| Proxy | 66 |
-| Set | 58 |
-| Math | 58 |
-| Error | 50 |
-| DataView | 35 |
+| 部件 | 失败数 | 可运行 |
+|---|---|---|
+| RegExp | 255 | 1854 |
+| String | 222 | 1218 |
+| Array | 147 | 3067 |
+| Object | 142 | 3409 |
+| TypedArrayConstructors | 114 | 666 |
+| Iterator | 101 | 683 |
+| Function | 91 | 496 |
+| TypedArray | 74 | 1446 |
+| Map | 67 | 203 |
+| Proxy | 65 | 274 |
+| Math | 58 | 327 |
+| Set | 54 | 382 |
+| Error | 50 | 88 |
+| Promise | 46 | 642 |
+| ArrayBuffer | 36 | 208 |
+| DataView | 35 | 520 |
 
-`Array` 从 912 条降到 276 条（4.21 修两个根因与七个缺件，4.23 补 `fromAsync`）；
-`Object` 从 1567 降到 141、`Iterator` 从 664 降到 101，是此前几轮（4.16–4.20）的结果；
-`String` 从 320 降到 223 是 4.25（`ToString`）、`normalize` 与 4.32（`replaceAll`）三轮之和。
-本表已随之更新，且不再重复列同一部件。
+合计 1902 条，对上第 2 节的「可运行中失败」。
+
+**这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
+`TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
+跟着基线一起改。现在表里加了「可运行」一列，乘一下就能和第 2 节的 18232 对账，抄错会立刻
+显形（`scripts/verify-claims.py` 目前只校第 2 节的数字，这一列是给人看的自查把手）。
+
+`Promise` 从 372 降到 46 是 v0.13.0 的 `NewPromiseCapability(C)`；`Array` 从 912 降到 147
+是 4.21/4.23/4.36 三轮之和；`TypedArray` 从 210 降到 74 是 4.34–4.36。
+`RegExp` 现在是最大的一簇（255 条），集中在 `v` 模式的语法边角。
 
 按失败形态（同一缺陷会聚成一类；`TEST262_SIGNATURES=1` 的实测输出）：
 
@@ -1568,6 +1574,76 @@ test262 里最典型的形状是 `for (const ctor of ctors) { function f(){} …
 - **`Object.freeze`/`defineProperty` 作用在 resizable 视图上**：键列表与索引有效性判定
   还没有跟着视图走。
 - **`sort` 的比较器与 `includes` 的 fromIndex** 在转换后没有重取长度，各 1–2 条。
+
+### 4.37 宿主层：`import 'std'`/`'os'` 不存在，`-d` 没接线（❌ 未修）
+
+这一节记的是**发布 v0.13.1 时顺手查出来的**三条缺口。它们不在 test262 的视野里（那套件只跑
+`test/built-ins`，不碰宿主模块），所以从上面的通过率里完全看不出来，但对着 C 版 `qjs` 的
+FR-1/FR-8/NFR-3 验收口径逐条比，三条都是实打实的。
+
+**其一：`std`/`os` 只是全局变量，不是内建模块名。**
+
+```sh
+$ ./target/release/qjs -m -e 'import * as os from "os"'     # 我们
+ReferenceError: could not load module filename 'os' as shared library
+$ ./oracle/quickjs-master/qjs -m -e 'import * as os from "os"'   # 参考
+（正常，os 有 72 个导出）
+```
+
+`quickjs-cli` 里只有 `ctx.set_global("os", os)` / `ctx.set_global("std", std)`，没有往模块解析器
+注册这两个名字。于是 `--std` 之后 `os.now()` 能用，而 `import * as os from "os"` 走的是通用
+「按路径加载共享库」那条路，必然失败。参考实现的两个名字是 `js_init_module_os` /
+`js_init_module_std` 注册的**内建模块**，与全局变量是两条独立入口。
+
+**为什么一直没被发现**：上游自己的 `tests/test_std.js` 第 2–3 行就是
+`import * as std from "std"` / `import * as os from "os"`，而 `scripts/lang-diff.py` 的
+`EXCLUDED_FILES` 把整个文件排除了，理由写的是「needs the `std`/`os` host modules」——
+**`docs/m9-plan.md` 的验收基准正是「`tests/test_std.js` 通过」**。一边立验收，一边把验收对象
+排除掉，这个组合让缺口一直没显形。
+
+把两行 import 注释掉、用 `--std` 全局变量跑，能跑到 `test_os` 的 `os.seek` 才失败；参考在同一份
+改造过的文件上失败在 `test_print_value`（它自己那条用例本来就 fail）。也就是说模块名补上之后
+这个文件大体能跑。
+
+**其二：`os.seek` 忽略 `BigInt` 偏移量。**
+
+```js
+os.seek(fd, BigInt(6), 0)    // 参考 → 6n，我们 → 0
+os.seek(fd, 6, 0)            // 两边都 → 6
+```
+
+`test_std.js:191` 抓的正是这一条（`assert(os.seek(fd, BigInt(6), std.SEEK_SET), BigInt(6))`，
+背后是 `String.prototype` 那套 `ToBigInt64`）。同一个 `ToNumber` 家族的老毛病：参数走
+`to_number()` 时 `BigInt` 被折成 0 而不是被保留成 `BigInt` 原路返回。
+
+**其三：`-d`/`--dump` 解析了但没有任何输出。**
+
+```sh
+$ ./target/release/qjs -d /dev/null      # 无输出
+$ ./oracle/quickjs-master/qjs -d /dev/null   # 内存统计表
+```
+
+`crates/quickjs-cli/src/main.rs` 里 `dump_memory` 出现三次：结构体字段、`--dump` 分支、`-d`
+短选项——**没有任何一处读它**。这条不只是「少个调试开关」：`docs/requirements.md` 的
+NFR-3（内存「`-d` 统计对比」）与 NFR-9（可调试，`--dump`）都把验收挂在这个选项上，而 FR-8 要求
+`-d` 与 `qjs` 行为一致。目前这三条验收**都无法执行**。
+
+#### 这三条的处置
+
+都没有修，因为都不是 test262 驱动的改动，各自要独立的设计决定：模块名要往
+`ModuleLoader` 里加内建解析前缀；`os.seek` 要区分「`BigInt` 输入 → `BigInt` 输出」；
+`-d` 要有一份能对着参考数出「184 objects / 11776 bytes」的统计结构（那就是 `debug` 一节
+的形状，不是计数器加一加）。
+
+留给下一次专门做。**下面这张表是这三条的实际状态，不要按 `docs/requirements.md` 的
+M9 ✅ / NFR-3 达标去理解：**
+
+| 项 | 参考 | 我们 | 验收挂在哪 |
+|---|---|---|---|
+| `import * as std from "std"` | ✅ | ❌ `could not load module filename` | FR-1/FR-8、`m9-plan.md` 验收基准 |
+| `import * as os from "os"` | ✅ | ❌ 同上 | 同上 |
+| `os.seek(fd, BigInt(6), 0)` | `6n` | `0` | `test_std.js:191` |
+| `-d` / `--dump` | 内存统计表 | 无输出 | NFR-3、NFR-9、FR-8 |
 
 ### 仍然是缺口的
 
