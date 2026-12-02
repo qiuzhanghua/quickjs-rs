@@ -10,12 +10,16 @@
 //! it.
 //!
 //! This layer takes the first option and is explicit about it: the bytes are copied into the
-//! engine's storage and `free_func` is called right away, so a caller that expects
-//! `free_func` to run at collection time gets it earlier. The alternative — a foreign-pointer
-//! storage kind threaded through every typed-array operation — would be a second
-//! representation of the same thing, and the callers of `JS_NewArrayBuffer` in the acceptance
-//! surface (`tests/bjson.c`) hand over a block they never touch again. `JS_NewArrayBufferCopy`
-//! is the obvious spelling for what this does, and the plain one documents the difference.
+//! engine's storage. What it does **not** do any more is call `free_func` right away — the
+//! block is released when the buffer is collected, which is what the header says and what a
+//! host that counts its own allocations can observe. The copy stays, because the alternative —
+//! a foreign-pointer storage kind threaded through every typed-array operation — would be a
+//! second representation of the same thing, and the callers of `JS_NewArrayBuffer` in the
+//! acceptance surface (`tests/bjson.c`) hand over a block they never touch again.
+//!
+//! The one difference left: a host that keeps writing into its block after the call does not
+//! see those writes in script, because script reads the copy. `JS_NewArrayBufferCopy` is the
+//! spelling that admits the copy; the plain one now at least releases at the documented time.
 //!
 //! # Detachment
 //!
@@ -107,16 +111,25 @@ pub unsafe extern "C" fn JS_NewArrayBuffer(
         // SAFETY: the caller guarantees `len` readable bytes.
         unsafe { core::slice::from_raw_parts(buf, len) }.to_vec()
     };
-    let result = context.with_current_interp(|interp| {
-        let buffer = builtins_typed::new_array_buffer(interp, bytes);
-        jsvalue_of(Value::Object(buffer))
+    // The callback is attached to the storage and runs when *that* dies, which is when the
+    // reference runs it too. The closure captures the raw pointers, and the C API's contract
+    // is what makes that sound: `buf` belongs to the library from this call until `free_func`
+    // runs, so nothing else may release it in between.
+    let release: Option<Box<dyn FnOnce()>> = free_func.map(|free_func| {
+        let buf = buf.cast::<c_void>();
+        Box::new(move || {
+            // SAFETY: `free_func` and `opaque` are the caller's, and the block is still
+            // ours — this closure runs exactly once, from the storage's `Drop`.
+            unsafe { free_func(opaque, buf) };
+        }) as Box<dyn FnOnce()>
     });
-    if let Some(free_func) = free_func {
-        // SAFETY: the caller guarantees the block and this callback match the header's
-        // contract; the bytes have been copied out, so releasing now is safe.
-        unsafe { free_func(opaque, buf.cast()) };
-    }
-    result
+    context.with_current_interp(|interp| {
+        let buffer = match release {
+            Some(release) => builtins_typed::new_array_buffer_with_release(interp, bytes, release),
+            None => builtins_typed::new_array_buffer(interp, bytes),
+        };
+        jsvalue_of(Value::Object(buffer))
+    })
 }
 
 /// `JS_DetachArrayBuffer`: take the storage away, leaving an empty detached buffer.

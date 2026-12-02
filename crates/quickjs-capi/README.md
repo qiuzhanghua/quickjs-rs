@@ -5,17 +5,17 @@ The QuickJS C API, on top of the pure-Rust engine. This is M15 in
 the library that makes `libquickjs.so` replaceable at link time, so the existing Go, Python
 and Rust bindings — and every C module written against `quickjs.h` — keep working.
 
-**Status: S1–S6 done.** All **211** symbols the reference exports are exported here, plus the
+**Status: M15 done (S1–S7).** All **211** symbols the reference exports are exported here, plus the
 11 `js_*` allocator entry points and `JS_IsException` (the header's `static inline`, exported
 so Rust tests can take its address) — **223** in all. A real C class — `Point`, with an
 opaque payload, magic accessors and a finalizer — compiles against the reference header and
 links against this library, and
 `qjs -m` loads `fib.so`/`point.so`/`bjson.so` with output **byte-identical** to the reference.
 
-"All 223 exported" is not "all 223 behave identically": 13 are *present and refuse*, 21 are
-partial, and each one says so in [`tests/symbols.rs`](tests/symbols.rs) — a literal 223-row
-table of symbol plus a one-line verdict (`yes`, `partly`, `no`), with a test that fails when a
-symbol is added without a row or a row outlives its symbol. The gaps are named and reasoned
+"All 223 exported" is not "all 223 behave identically": 194 are exact, 17 are partial and 12
+are *present and refuse*, and each one says so in [`tests/symbols.rs`](tests/symbols.rs) — a
+literal 223-row table of symbol plus a one-line verdict (`yes`, `partly`, `no`), with a test
+that fails when a symbol is added without a row or a row outlives its symbol. The gaps are named and reasoned
 below. The crate stays `publish = false` until S7's from-scratch embedding path is exercised
 from C.
 
@@ -100,14 +100,14 @@ exception with no message, because there is no current context to describe it.
 
 ## Limitations
 
-Thirty-four symbols are exported so a binding links, and either refuse or do a documented
+Twenty-nine symbols are exported so a binding links, and either refuse or do a documented
 subset rather than pretend. Grouped by why:
 
 * **Not in the engine at all** — `JS_AddIntrinsicIntl`, `JS_SetLocaleCallbacks` (no `Intl`,
   no locale database; `toLocaleString` is `toString`), `JS_AddIntrinsicTemporal` (M13,
   unstarted), `JS_SetSharedArrayBufferFunctions`, `JS_AtomicsSetAsyncWaker` (no threads, so
   nothing waits), `JS_SetHostPromiseRejectionTracker` (the engine reports unhandled
-  rejections itself), `JS_SetIsHTMLDDA`, `JS_SetUncatchableException`.
+  rejections itself), `JS_SetIsHTMLDDA`.
 * **A representation this engine does not have** — `JS_IsImmutableArrayBuffer` (always `0`)
   and `JS_SetImmutableArrayBuffer` (`-1`), `JS_NewUint8ArrayCopy2` (refuses `is_immutable`),
   `JS_NewRuntime2` (a per-runtime C allocator would have to be threaded through the GC, so
@@ -117,18 +117,21 @@ subset rather than pretend. Grouped by why:
   (debug info is never stripped), `JS_SetRuntimeInfo`, `JS_UpdateStackTop` (depth is measured
   in frames, not bytes), `JS_MarkValue` (reference counting, not tracing).
 * **Partial by design, documented at the call site** — `JS_NewArrayBuffer`/`JS_NewUint8Array`
-  copy the C block and call `free_func` immediately instead of at collection;
-  `JS_SetInterruptHandler` is checked at loop back-edges and calls, not per opcode;
-  `JS_EvalThis` evaluates with the global object as `this`; `JS_NewContextRaw` is
-  `JS_NewContext`; `JS_DupContext` has no count to raise; `JS_ComputeMemoryUsage` fills the
-  two fields it can account for and zeroes the rest; `JS_PrintValue` honours `show_hidden`
-  and not the three limits; `JS_WriteObject2` always answers an empty shared-buffer table.
+  copy the C block (so writes the host makes afterwards are invisible to script) though
+  `free_func` now runs at collection, as the header says; `JS_SetInterruptHandler` is polled
+  at loop back-edges and calls, which is where the reference polls too; `JS_NewContextRaw` is
+  `JS_NewContext` (a context here is born with every intrinsic, so a host that adds them gets
+  a superset); `JS_ComputeMemoryUsage` fills the fields it can account for and zeroes the
+  rest; `JS_PrintValue` honours all three limits but renders a class the engine's printer
+  does not walk as its class name; `JS_IsLiveObject`/`JS_IsCFunction` answer for values the
+  caller can legitimately hold; `JS_ValueToAtom` refuses a symbol, whose atom would have to
+  keep its symbolness; `JS_WriteObject2` always answers an empty shared-buffer table.
 
 ## Checking it
 
 ```sh
 cargo test -p quickjs-capi                 # bit encoding, allocator, C's own arithmetic
-cargo test -p quickjs-capi --test symbols  # one test per behaviour, plus the 211-symbol table
+cargo test -p quickjs-capi --test symbols  # one test per behaviour, plus the 223-row table
 ./scripts/m15-capi.sh --abi                # a C program linked against libquickjs.so
 ./scripts/m15-capi.sh --exports            # our nm -D vs the reference's, name for name
 ./scripts/m15-capi.sh --embed              # tests/c/embed.c built twice and compared

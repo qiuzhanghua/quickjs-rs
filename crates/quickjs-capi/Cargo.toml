@@ -10,9 +10,9 @@ readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
 description = "C ABI compatibility layer: the QuickJS C API on top of the pure-Rust engine"
-# 不发布：M15 的符号面还没做全（docs/m15-plan.md §4 的 B2–B7 未完成），
-# 现在发布出去只会让人链接到一个缺一半符号的 `libquickjs`。等 §5 的 S7 收口再改。
-publish = false
+# 发布：M15 收口（docs/m15-plan.md §5 的 S1–S7）。223 个导出符号、逐符号行为表在
+# tests/symbols.rs、从零建引擎的 C 宿主在 tests/c/embed.c；`crates/quickjs-capi/README.md`
+# 的 Limitations 一节是"在位但拒绝/部分实现"的权威清单，宿主据此可以判断自己能不能用。
 
 # 库名必须是 `quickjs`：C 侧链接的是 `libquickjs.so` / `-lquickjs`，而
 # `quickjs-libc.c` 和 `examples/*.c` 的 Makefile 把这条写死了。包名带
@@ -29,12 +29,12 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 #
 # 这里写 path + version 而不是 `workspace = true`：workspace 继承会把依赖名固定
 # 成包名，改不了名。version 与 workspace 同步的规则见根 Cargo.toml 的注释。
-engine = { package = "quickjs-pure", path = "../quickjs-pure", version = "0.11" }
+engine = { package = "quickjs-pure", path = "../quickjs-pure", version = "0.12" }
 
 # `js-gc` is named directly because a `Gc<T>` handle appears in the signatures this layer
 # bridges (`new_array_buffer` returns one). Re-exporting it from the engine would work but
 # would make the engine's public API grow for this layer's convenience.
-js-gc = { package = "quickjs-gc", path = "../quickjs-gc", version = "0.11" }
+js-gc = { package = "quickjs-gc", path = "../quickjs-gc", version = "0.12" }
 
 # `libc` 只为一件事而来：`dlopen`/`dlsym` 和 `RTLD_NOW`/`RTLD_LOCAL`。原生模块加载
 # 没有安全封装可用——`libloading` 是一个第三方 crate，而这一层的依赖面已经写进

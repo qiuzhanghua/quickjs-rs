@@ -150,6 +150,68 @@ a[0] = 13;          // 直接写进了元素向量，访问器被一个数据属
 bool，`array:indexed` 仍是 0.26×。顺带修了 `array_store` 用 `element_is_locked`（要求"既不可写
 **又**不可配置"）判断存储，而存储只需要"不可写"。
 
+## v0.12.0 — 2026-12-02
+
+**M15 完成：C ABI 兼容层可以替代 `libquickjs.so`，`quickjs-capi` 首次发布。**
+
+这一版的主题是一个可验证的结论：把参考实现的 `quickjs.h` 放进 C 编译器、把我们的
+`libquickjs.so` 放进链接器，程序的行为与链接参考实现时逐字节相同。四条证据互不重叠：
+
+| 证据 | 是什么 | 结论 |
+|---|---|---|
+| 三个验收驱动 | `tests/bjson.c`/`examples/fib.c`/`examples/point.c` 编成 `.so`，被我们的 `qjs -m` 加载 | stdout/stderr/退出码与参考**逐字节一致** |
+| `--exports` | 我们的 `nm -D` 与参考的逐名比对 | 参考导出的 **211** 个符号全在（另有 11 个 `js_*` 分配器与 `JS_IsException`，共 **223** 个） |
+| `--embed` | `tests/c/embed.c`：不经过 `qjs`、自己建 runtime/context/限额/中断 | 两套库各编一遍，输出**逐字节一致** |
+| `--abi` | 一个 C 文件用参考 `quickjs.h` 编译、链接我们的 `.so` | 位兼容：`static inline` 的 `JS_DupValue` 直接写 `payload - 4` |
+
+### 223 个符号，逐条写在表里
+
+`crates/quickjs-capi/tests/symbols.rs` 是一张 **223 行**的字面表：每个符号一行判定
+（`yes`/`partly`/`no`）加一句行为说明，并有一条测试拿参考实现自己的 `nm -D` 输出双向比对——
+**加了符号不写表会失败，表里的条目没有对应符号也会失败**。当前分布：**194 一致 / 17 部分 /
+12 在位但拒绝**。拒绝的 12 个都有具体理由（没有 `Intl`、没有 `Temporal`、没有
+`SharedArrayBuffer`、没有不可变 `ArrayBuffer`、不能替换每运行时分配器……），写在
+`crates/quickjs-capi/README.md` 的 Limitations 一节，而不是靠"能链接"混过去。
+
+### 本轮补掉的五个 partial，以及它们各自的坑
+
+1. **不可捕获的抛出。** `JS_SetUncatchableException` 原来是空函数，中断抛的
+   `InternalError: interrupted` 能被脚本 `catch` 吞掉。做对不需要给 `Signal` 加变体（那要改
+   115 个 match 分支）：`Interp` 上两个标志——`uncatchable_next`（宿主的请求）与
+   `uncatchable`（正在回卷的这条异常）——由 `execute` 的唯一回卷入口读。失败过的第一版把两者
+   合成一个字段，于是最外层 `execute` 在脚本抛出之前就把它清掉了，一行有效代码都没跑到。
+2. **`JS_EvalThis` 真的给了 receiver。** 但它不能走 direct-eval 那条路径：`class` 在 eval 体里是
+   词法的，`JS_EvalThis` 之后再跑一个普通脚本，变量环境已经处于下一次求值会踩到的状态
+   （测试里表现为 SIGSEGV）。改成复用 `run_script` 这条脚本路径。
+3. **`JS_DupContext` 有了引用计数。** 原来是"返回同一个指针"，配对的 `JS_FreeContext` 直接
+   use-after-free。
+4. **`JS_PrintValue` 的三个上限**（depth / 字符串长度 / 条目数）生效。顺带发现
+   `JS_PrintValueSetDefaultOptions` 写的是全零，还声称"头文件如此"——参考实现写的是
+   2/1000/100。
+5. **`JS_NewArrayBuffer`/`JS_NewUint8Array` 的 `free_func` 改为回收时调用**，与头文件一致。
+   字节仍然是拷贝的（引擎的存储是 `Vec<u8>`，别名外部指针要引入第二种表示），所以宿主在创建
+   之后继续写自己的块，脚本看不到——这条差异留在 `partly` 里。
+
+### 三个 C 侧证据才抓得出来的引擎缺陷
+
+都是同一个形状：**限制存在，但只在宿主碰不到的时刻生效**。
+
+- `JS_SetMemoryLimit` 在第一次求值之后设无效（只记录字段，真正生效是在建解释器时交给 heap）。
+  `embed.c` 打印出一个限额本该拒绝的 64 MiB 数组才暴露。
+- `JS_SetMaxStackSize` 同形状，修法不同：栈预算是解释器的字段，只能逐个活上下文写。
+- `JS_SetInterruptHandler` 只记录、从不轮询。补上轮询后仍有一半不工作：`for(;;){}` 编译成一条
+  跳回自己的 `goto`，而 `run_fast()` 整段跑完不回到 `step()`。现在快速循环在**回边**和调用处
+  轮询，间隔 10000 与参考的 `JS_INTERRUPT_COUNTER_INIT` 相同。
+
+另外一条方向搞反的语义：`JS_SetMemoryLimit(rt, 0)` 在参考里是"一个字节都不许分配"
+（`malloc_limit` 是 `size_t`，初值 `-1`），这一层原来当成"取消限制"。
+
+### 发版
+
+版本号抬到 **0.12.0**（`JS_SetMemoryLimit` 的语义修正 + 新 crate，strictly 不是 patch）。
+`quickjs-capi` 从 `publish = false` 改为发布——M15 的全部内容都在这个 crate 里，不发等于
+M15 没进 crates.io。
+
 ## v0.11.0 — 2026-12-01
 
 **性能：三个用例跨过或接近门槛，外加三个静默错误答案的修复。**

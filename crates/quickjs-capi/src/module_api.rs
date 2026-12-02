@@ -196,6 +196,10 @@ pub unsafe extern "C" fn JS_GetImportMeta(ctx: *mut JsContext, m: *mut JsModuleD
 
 /// `JS_GetScriptOrModuleName`: the file name of the code at `n_stack_levels` up.
 ///
+/// Level 0 is whatever is running now, which for a top-level evaluation is the `<eval>` name
+/// the host passed to `JS_Eval`; a larger level walks outwards through the call stack, and a
+/// level past the end answers `JS_ATOM_NULL` — the reference's `NULL`.
+///
 /// # Safety
 ///
 /// `ctx` must be a live context.
@@ -207,11 +211,9 @@ pub unsafe extern "C" fn JS_GetScriptOrModuleName(
     let Some(context) = (unsafe { ctx.as_ref() }) else {
         return crate::atoms::ATOM_NULL;
     };
-    // The engine reports the *current* frame's name; a caller that asks for a level further
-    // up gets the same answer, which is the honest one because the engine does not expose its
-    // frame stack to this layer.
-    let _ = n_stack_levels;
-    let name: Option<String> = context.with_current_interp(|interp| interp.script_or_module_name());
+    let level = n_stack_levels.max(0) as usize;
+    let name: Option<String> =
+        context.with_current_interp(|interp| interp.script_or_module_name_at(level));
     match name {
         Some(name) => crate::properties::with_atoms(context, |table| table.intern(&name)),
         None => crate::atoms::ATOM_NULL,
@@ -331,25 +333,36 @@ pub unsafe extern "C" fn JS_ResolveModule(_ctx: *mut JsContext, _obj: JsValue) -
 
 /// `JS_EvalThis`: evaluate with an explicit `this`.
 ///
-/// The engine's script evaluation runs in the global scope with the global object as `this`;
-/// an alternate `this` is a `with`-like binding that direct evaluation does not have. Rather
-/// than fake it, this evaluates normally — which is right for the common case (the caller
-/// passed the global object) and wrong for the rare one, which the README records.
+/// The reference's `JS_EvalThis` is `JS_Eval` with a receiver: inside the script, `this` is
+/// the object the host named instead of the global object. Everything else — which globals a
+/// `var` creates, whether a strict body starts strict, the pending-exception protocol — is
+/// `JS_Eval`'s, so this hands the value to the same evaluation path with one extra parameter
+/// rather than duplicating it.
+///
+/// A module evaluation ignores `this_obj`, as it must: a module has no receiver. That path
+/// answers `JS_Eval`'s own error for a module, which is the same message a host would get
+/// from `JS_Eval` with `JS_EVAL_TYPE_MODULE`.
 ///
 /// # Safety
 ///
-/// As [`crate::runtime::JS_Eval`]; `this_obj` must be a live `JSValue`.
+/// As [`crate::runtime::JS_Eval`]; `this_obj` must be a live `JSValue`, whose reference this
+/// call does **not** consume.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_EvalThis(
     ctx: *mut JsContext,
-    _this_obj: JsValue,
+    this_obj: JsValue,
     input: *const c_char,
     input_len: usize,
     filename: *const c_char,
     eval_flags: c_int,
 ) -> JsValue {
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        return crate::jsvalue::EXCEPTION;
+    };
+    // The receiver is borrowed, not consumed: `arg` decodes a copy of the engine handle.
+    let this = unsafe { crate::conversions::arg(this_obj) };
     // SAFETY: the caller's contract is `JS_Eval`'s.
-    unsafe { crate::runtime::JS_Eval(ctx, input, input_len, filename, eval_flags) }
+    unsafe { crate::runtime::eval_with_this(context, input, input_len, filename, eval_flags, this) }
 }
 
 /// `JS_DetectModule`: whether `input` parses as a module rather than a script.

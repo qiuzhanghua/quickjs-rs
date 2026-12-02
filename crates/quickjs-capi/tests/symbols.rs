@@ -182,7 +182,7 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "JS_DupContext",
-        "partly — no count exists; the same pointer (free exactly once)",
+        "yes — raises the context's count and answers the same pointer",
     ),
     (
         "JS_EnqueueJob",
@@ -195,7 +195,7 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "JS_EvalThis",
-        "partly — evaluates with the global as this; see the README",
+        "yes — the script runs with the receiver the caller named",
     ),
     ("JS_ExecutePendingJob", "yes — drains the microtask queue"),
     ("JS_FreeAtom", "yes — no-op for the reason JS_DupAtom is"),
@@ -292,7 +292,7 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("JS_GetRuntimeOpaque", "yes — the host's pointer"),
     (
         "JS_GetScriptOrModuleName",
-        "partly — the current frame's name; levels collapse",
+        "yes — the name at the caller's stack level, JS_ATOM_NULL past the end",
     ),
     (
         "JS_GetStripInfo",
@@ -369,7 +369,8 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("JS_NewArray", "yes — an empty array"),
     (
         "JS_NewArrayBuffer",
-        "partly — copies the block and calls free_func immediately",
+        "partly — copies the block; free_func runs at collection, as the header says, but \
+         writes to the block after the call are not visible to script",
     ),
     (
         "JS_NewArrayBufferCopy",
@@ -452,7 +453,7 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "JS_NewUint8Array",
-        "partly — copies the block; free_func runs immediately",
+        "partly — as JS_NewArrayBuffer: the copy is made, free_func runs at collection",
     ),
     ("JS_NewUint8ArrayCopy", "yes — a Uint8Array over a copy"),
     (
@@ -475,7 +476,8 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("JS_PreventExtensions", "yes — [[PreventExtensions]]"),
     (
         "JS_PrintValue",
-        "partly — the engine's describe; only show_hidden is honoured",
+        "partly — every limit is honoured; an object of a class the printer does not walk \
+         falls back to its class name",
     ),
     (
         "JS_PrintValueRT",
@@ -483,7 +485,7 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "JS_PrintValueSetDefaultOptions",
-        "yes — every field zero, as the header says",
+        "yes — depth 2, 1000 characters, 100 items: the reference's defaults",
     ),
     (
         "JS_PromiseResult",
@@ -527,8 +529,8 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "JS_SetInterruptHandler",
-        "partly — polled every 10000 instructions, at back-edges and at calls; the abort is a \
-         catchable InternalError, where the reference makes it uncatchable",
+        "yes — polled every 10000 instructions, at back-edges and at calls; the abort is an \
+         uncatchable InternalError, as in the reference",
     ),
     (
         "JS_SetIsHTMLDDA",
@@ -591,7 +593,7 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "JS_SetUncatchableException",
-        "no — accepted; every exception is catchable",
+        "yes — the flag the unwind reads, cleared when the next evaluation starts",
     ),
     ("JS_StrictEq", "yes — ==="),
     (
@@ -732,6 +734,62 @@ impl Engine {
         };
         assert!(!value.is_exception(), "{source} threw");
         value
+    }
+
+    /// `JS_Eval` that expects an exception, without asserting one way or the other.
+    ///
+    /// The pending exception is left for [`Engine::pending`], which is how a host that wants
+    /// to inspect a failure reads it.
+    fn eval_quiet(&self, source: &str) -> JsValue {
+        let mut text = source.as_bytes().to_vec();
+        text.push(0);
+        // SAFETY: the buffer outlives the call and is NUL-terminated.
+        unsafe {
+            quickjs::runtime::JS_Eval(
+                self.context,
+                text.as_ptr().cast(),
+                source.len(),
+                c"<test>".as_ptr(),
+                0,
+            )
+        }
+    }
+
+    /// `JS_EvalThis` with `this_obj` as the script's receiver.
+    fn eval_this(&self, this: JsValue, source: &str) -> JsValue {
+        let mut text = source.as_bytes().to_vec();
+        text.push(0);
+        // SAFETY: the buffer outlives the call, and `this` is a live reference.
+        unsafe {
+            quickjs::module_api::JS_EvalThis(
+                self.context,
+                this,
+                text.as_ptr().cast(),
+                source.len(),
+                c"<test>".as_ptr(),
+                0,
+            )
+        }
+    }
+
+    /// `ToString` of a value and release it, for the assertions that do not need the handle.
+    fn text_of(&self, value: JsValue) -> String {
+        let text = self.text(value);
+        // SAFETY: the caller hands over the reference it owns.
+        unsafe { quickjs::runtime::release(value) };
+        text
+    }
+
+    /// Whether a pending exception is present, without taking it.
+    fn pending_or_null(&self) -> String {
+        // SAFETY: the context is live.
+        unsafe {
+            if quickjs::state::JS_HasException(self.context) == 0 {
+                String::new()
+            } else {
+                self.pending()
+            }
+        }
     }
 
     /// Evaluate and answer the text of the completion value.
@@ -1694,9 +1752,11 @@ fn the_throw_family_leaves_the_named_error_pending() {
         assert!(quickjs::state::JS_ThrowOutOfMemory(ctx).is_exception());
         assert!(engine.pending().contains("memory"));
 
-        // `JS_SetUncatchableException` is accepted and has no effect: the exception above was
-        // already catchable, and stays so.
+        // `JS_SetUncatchableException` sets the mode the unwind reads; with the mode on, a
+        // `try` in the script cannot swallow the throw. The mode is cleared when the next
+        // outermost evaluation starts, so the value below is the *next* one's business.
         quickjs::properties::JS_SetUncatchableException(ctx, 1);
+        assert!(engine.pending_or_null().is_empty());
 
         // A pending exception is taken exactly once.
         quickjs::state::JS_ThrowTypeError(ctx, c"once".as_ptr());
@@ -1758,15 +1818,83 @@ fn print_value_writes_the_engines_rendering() {
         assert_eq!(sink.text, "42");
         quickjs::runtime::release(value);
     }
-    // The default options are all zero; that is what a caller memcpy'd from a static expects.
+    // The defaults are the reference's own (`quickjs.c`'s `JS_PrintValueSetDefaultOptions`):
+    // depth 2, 1000 characters, 100 items. They were zeros here for a while, and the symbol
+    // table claimed the header said so — it does not.
     let mut options = std::mem::MaybeUninit::<JSPrintValueOptions>::zeroed();
     // SAFETY: the pointer is writable.
     unsafe {
         quickjs::state::JS_PrintValueSetDefaultOptions(options.as_mut_ptr());
         let options = options.assume_init();
-        assert_eq!(options.max_depth, 0);
-        assert_eq!(options.max_string_length, 0);
-        assert_eq!(options.max_item_count, 0);
+        assert_eq!(options.max_depth, 2);
+        assert_eq!(options.max_string_length, 1000);
+        assert_eq!(options.max_item_count, 100);
+    }
+    // A depth limit of 1 turns a nested object into `[Object]`, which is what the option is
+    // for; the same value with no limit prints the nested expansion.
+    let nested = engine.eval("({a: {b: 1}})");
+    let mut shallow = JSPrintValueOptions {
+        show_hidden: 0,
+        raw_dump: 0,
+        max_depth: 1,
+        max_string_length: 0,
+        max_item_count: 0,
+    };
+    sink.text.clear();
+    // SAFETY: the context and value are live, and `opaque` points at `sink`.
+    unsafe {
+        quickjs::state::JS_PrintValue(
+            engine.context,
+            Some(sink_write),
+            opaque,
+            nested,
+            &raw const shallow,
+        );
+        assert_eq!(sink.text, "{ a: [Object] }");
+        shallow.max_depth = 0;
+        sink.text.clear();
+        quickjs::state::JS_PrintValue(
+            engine.context,
+            Some(sink_write),
+            opaque,
+            nested,
+            &raw const shallow,
+        );
+        // Zero means "no limit", not "print nothing".
+        assert_eq!(sink.text, "{ a: { b: 1 } }");
+        quickjs::runtime::release(nested);
+    }
+    // `max_string_length` truncates a string and says how much it left out.
+    let long = engine.eval("'x'.repeat(20)");
+    let mut options = JSPrintValueOptions {
+        show_hidden: 0,
+        raw_dump: 0,
+        max_depth: 0,
+        max_string_length: 5,
+        max_item_count: 0,
+    };
+    sink.text.clear();
+    // SAFETY: as above.
+    unsafe {
+        quickjs::state::JS_PrintValue(
+            engine.context,
+            Some(sink_write),
+            opaque,
+            long,
+            &raw const options,
+        );
+        assert_eq!(sink.text, "\"xxxxx\"... 15 more characters");
+        options.max_string_length = 0;
+        sink.text.clear();
+        quickjs::state::JS_PrintValue(
+            engine.context,
+            Some(sink_write),
+            opaque,
+            long,
+            &raw const options,
+        );
+        assert_eq!(sink.text, format!("\"{}\"", "x".repeat(20)));
+        quickjs::runtime::release(long);
     }
 }
 
@@ -2109,4 +2237,161 @@ fn json_parsing_and_stringifying() {
         assert!(!value.is_exception());
         quickjs::runtime::release(value);
     }
+}
+
+#[test]
+fn an_uncatchable_throw_walks_past_every_catch() {
+    let engine = Engine::new();
+    // The host sets the mode and then runs a script whose whole body is a `try` that would
+    // otherwise swallow the throw.
+    let script = "var r = 0; try { throw new TypeError('inner'); } catch (e) { r = 99; } r";
+    // SAFETY: the context is live, and the source buffer outlives the call.
+    unsafe {
+        // `JS_SetUncatchableException` applies to the exception *about to be raised*, and a
+        // script that raises one is exactly this. Setting it before `JS_Eval` is the shape a
+        // host uses, because the raise happens inside the evaluation.
+        quickjs::properties::JS_SetUncatchableException(engine.context, 1);
+        let value = engine.eval_quiet(script);
+        // The `catch` did not run, so the evaluation did not produce `99` — it produced the
+        // exception.
+        assert!(
+            value.is_exception(),
+            "the catch swallowed an uncatchable throw"
+        );
+        let text = engine.pending();
+        assert!(text.contains("inner"), "{text}");
+    }
+    // The mode does not survive into the next evaluation: this one catches normally and
+    // answers 99.
+    assert_eq!(engine.eval_text(script), "99");
+}
+
+#[test]
+fn an_interrupted_loop_cannot_be_caught() {
+    let engine = Engine::new();
+    // The reference's `JS_ThrowInterrupted` marks its error uncatchable, so a script cannot
+    // keep the host's abort from landing. Counting the polls rather than the instructions
+    // keeps this independent of `INTERRUPT_POLL_INTERVAL`.
+    static POLLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn stop_soon(_rt: *mut JsRuntime, _opaque: *mut c_void) -> c_int {
+        POLLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        c_int::from(POLLS.load(std::sync::atomic::Ordering::Relaxed) >= 2)
+    }
+    POLLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the runtime is live and the callback matches `JSInterruptHandler`.
+    unsafe {
+        quickjs::state::JS_SetInterruptHandler(
+            engine.runtime,
+            Some(stop_soon),
+            std::ptr::null_mut(),
+        );
+    }
+    // A `try` around the loop would catch an ordinary error; `interrupted` is not ordinary.
+    let value = engine.eval_quiet("var n = 0; try { for (;;) { n++; } } catch (e) { n = -1; } n");
+    assert!(value.is_exception(), "the script caught the interrupt");
+    let text = engine.pending();
+    assert!(text.contains("interrupted"), "{text}");
+    // SAFETY: as above; removing the handler is what a host does once it has stopped a script.
+    unsafe { quickjs::state::JS_SetInterruptHandler(engine.runtime, None, std::ptr::null_mut()) };
+    // With nothing installed the same loop shape reaches its end and the catch never runs.
+    assert_eq!(
+        engine.eval_text("var n = 0; for (var i = 0; i < 1000; i++) n++; n"),
+        "1000"
+    );
+}
+
+#[test]
+fn eval_this_gives_the_script_a_receiver() {
+    let engine = Engine::new();
+    // SAFETY: every value here is a live reference, released below.
+    unsafe {
+        let receiver = engine.eval("({tag: 'receiver'})");
+        // `undefined` as a receiver means "no receiver", which a sloppy script resolves to
+        // the global object — the same answer `JS_Eval` gives.
+        let undef = engine.eval_this(quickjs::jsvalue::UNDEFINED, "this === globalThis");
+        assert_eq!(engine.text_of(undef), "true");
+        let simple = engine.eval_this(receiver, "1 + 1");
+        assert_eq!(engine.text_of(simple), "2");
+        let value = engine.eval_this(receiver, "this.tag");
+        // `text_of` releases the reference it is handed.
+        assert_eq!(engine.text_of(value), "receiver");
+        // A script with no `this` of its own sees the global object, so the difference is
+        // observable rather than cosmetic.
+        let global = engine.eval("this === globalThis");
+        assert_eq!(engine.text_of(global), "true");
+        quickjs::runtime::release(receiver);
+    }
+}
+
+#[test]
+fn a_duplicated_context_survives_one_release() {
+    let engine = Engine::new();
+    // SAFETY: the context belongs to `engine`, which was created by `JS_DupContext`'s user.
+    unsafe {
+        let duplicated = quickjs::state::JS_DupContext(engine.context);
+        assert_eq!(
+            duplicated, engine.context,
+            "JS_DupContext answers the same pointer"
+        );
+        // One release is absorbed by the count; the context is still usable afterwards.
+        quickjs::runtime::JS_FreeContext(duplicated);
+        assert_eq!(engine.eval_text("2 + 2"), "4");
+    }
+}
+
+/// A `free_func` that records what it was handed, so the test can assert *when* it ran.
+struct ReleaseLog {
+    calls: std::cell::Cell<usize>,
+    pointer: std::cell::Cell<*mut c_void>,
+}
+
+unsafe extern "C" fn record_release(opaque: *mut c_void, buf: *mut c_void) {
+    // SAFETY: `opaque` is the `ReleaseLog` the test parked there.
+    let log = unsafe { &*opaque.cast::<ReleaseLog>() };
+    log.calls.set(log.calls.get() + 1);
+    log.pointer.set(buf);
+}
+
+#[test]
+fn a_host_block_is_released_at_collection_not_at_creation() {
+    let engine = Engine::new();
+    let mut block = vec![7u8; 16];
+    let log = ReleaseLog {
+        calls: std::cell::Cell::new(0),
+        pointer: std::cell::Cell::new(core::ptr::null_mut()),
+    };
+    let expected = block.as_mut_ptr().cast::<c_void>();
+    // SAFETY: the block is leaked to the library below, so nothing here frees it; the
+    // callback and the log outlive the buffer.
+    unsafe {
+        let value = quickjs::buffers::JS_NewArrayBuffer(
+            engine.context,
+            block.as_mut_ptr(),
+            block.len(),
+            Some(record_release),
+            (&raw const log).cast_mut().cast(),
+            0,
+        );
+        assert!(!value.is_exception(), "JS_NewArrayBuffer");
+        // The header's contract: the block belongs to the library now, and the callback has
+        // *not* run yet. Calling it at construction — which this layer used to do — tells a
+        // host its block is gone while the buffer it backs is still alive.
+        assert_eq!(log.calls.get(), 0, "free_func ran before the buffer died");
+        // The bytes are readable through the C API, and they are the ones the host passed.
+        // The bytes are readable through the C API's own accessor.
+        let mut length: usize = 0;
+        let pointer = quickjs::bjson::JS_GetArrayBuffer(engine.context, &raw mut length, value);
+        assert!(!pointer.is_null(), "JS_GetArrayBuffer");
+        assert_eq!(length, 16);
+        // SAFETY: the accessor promises `length` readable bytes.
+        assert_eq!(core::slice::from_raw_parts(pointer, length)[0], 7);
+        // Dropping the last reference to the buffer is what runs the callback: the storage
+        // lives inside the handle, so releasing it drops the block.
+        quickjs::runtime::release(value);
+        quickjs::state::JS_RunGC(engine.runtime);
+        assert_eq!(log.calls.get(), 1, "free_func did not run at collection");
+        assert_eq!(log.pointer.get(), expected, "free_func got the wrong block");
+    }
+    // Freed by the callback above, so the Rust side must not touch it again.
+    std::mem::forget(block);
 }

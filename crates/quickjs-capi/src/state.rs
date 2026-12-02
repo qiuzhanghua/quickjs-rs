@@ -267,18 +267,20 @@ pub unsafe extern "C" fn JS_NewRuntime2(
 // Contexts
 // ---------------------------------------------------------------------------
 
-/// `JS_DupContext`: keep a context alive past one `JS_FreeContext`.
+/// `JS_DupContext`: raise the context's reference count and answer the same pointer.
 ///
-/// Contexts here are owned by their runtime and freed with it, with no count to raise. A
-/// paired `JS_FreeContext` is therefore not safe with this library, so the honest answer is
-/// the same pointer — and `JS_FreeContext`'s contract (freed exactly once) is what a caller
-/// must honour. The README states this.
+/// The reference does exactly this — a context is not copyable, only reference-counted — and
+/// the count is what makes the documented idiom safe: hand a context to a callback, release
+/// it when the callback returns, and the host's own release still finds it alive.
 ///
 /// # Safety
 ///
 /// `ctx` must be a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_DupContext(ctx: *mut JsContext) -> *mut JsContext {
+    if let Some(context) = unsafe { ctx.as_ref() } {
+        context.raise_refs();
+    }
     ctx
 }
 
@@ -436,6 +438,12 @@ pub unsafe extern "C" fn JS_DumpMemoryUsage(
 
 /// `JS_PrintValueSetDefaultOptions`: the options a fresh `JSPrintValueOptions` should hold.
 ///
+/// **Not** zeros: the reference fills in `max_depth = 2`, `max_string_length = 1000` and
+/// `max_item_count = 100`. This function used to write zeros and the symbol table said that
+/// was "the header's default" — the header says nothing of the kind, and its implementation
+/// in `quickjs.c` is five lines of explicit assignment. A host that called this and then
+/// `JS_PrintValue` got an unbounded dump where the reference truncates at depth 2.
+///
 /// # Safety
 ///
 /// `options` must be writable.
@@ -449,9 +457,9 @@ pub unsafe extern "C" fn JS_PrintValueSetDefaultOptions(options: *mut JSPrintVal
         options.write(JSPrintValueOptions {
             show_hidden: 0,
             raw_dump: 0,
-            max_depth: 0,
-            max_string_length: 0,
-            max_item_count: 0,
+            max_depth: 2,
+            max_string_length: 1000,
+            max_item_count: 100,
         });
     }
 }
@@ -472,7 +480,7 @@ pub unsafe extern "C" fn JS_PrintValue(
     write_func: PrintValueWrite,
     write_opaque: *mut c_void,
     val: JsValue,
-    _options: *const JSPrintValueOptions,
+    options: *const JSPrintValueOptions,
 ) {
     let Some(context) = (unsafe { ctx.as_ref() }) else {
         return;
@@ -480,9 +488,42 @@ pub unsafe extern "C" fn JS_PrintValue(
     let Some(value) = (unsafe { arg(val) }) else {
         return;
     };
-    let text = context.with_current_interp(|interp| interp.describe_exception(&value));
-    // A describe answer is already the text a REPL prints; the reference wraps it in the same
-    // quotes it uses for a string, so a `undefined` prints as `undefined` in both.
+    // `options` may be null, and then the reference's defaults apply (depth 2, 1000
+    // characters, 100 items) — the same numbers `JS_PrintValueSetDefaultOptions` writes.
+    let limits = if options.is_null() {
+        engine::print::PrintLimits::default()
+    } else {
+        // SAFETY: the caller guarantees the pointer is readable for the duration of the call.
+        let options = unsafe { &*options };
+        engine::print::PrintLimits {
+            // Zero does **not** mean "print nothing": the header says "0 = no limit", so it
+            // has to become a number large enough to never trigger. The fields are
+            // `uint32_t` in the header, which is why `as usize` is a widening conversion.
+            max_depth: if options.max_depth == 0 {
+                usize::MAX
+            } else {
+                options.max_depth as usize
+            },
+            max_string_length: if options.max_string_length == 0 {
+                usize::MAX
+            } else {
+                options.max_string_length as usize
+            },
+            max_item_count: if options.max_item_count == 0 {
+                usize::MAX
+            } else {
+                options.max_item_count as usize
+            },
+        }
+    };
+    let text = context.with_current_interp(|interp| {
+        match engine::print::sprint_limited(interp, &value, limits) {
+            Ok(text) => text,
+            // A printer that fails must not take the reporter down with it; the reference falls
+            // back to the class name, and so does this.
+            Err(_) => format!("[{}]", value.type_of()),
+        }
+    });
     emit(write_func, write_opaque, &text);
 }
 

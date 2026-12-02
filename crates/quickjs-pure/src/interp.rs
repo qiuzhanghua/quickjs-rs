@@ -1173,6 +1173,26 @@ pub struct Interp<'a> {
     pub interrupt: Option<Box<dyn FnMut() -> bool>>,
     /// Instructions until the next [`Interp::interrupt`] poll.
     pub interrupt_counter: u32,
+    /// A request that the *next* throw be uncatchable: `JS_SetUncatchableException(true)`.
+    ///
+    /// A separate field from [`Interp::uncatchable`] because the two live for different
+    /// spans. This one is the host's standing request; it survives the start of an
+    /// evaluation (a host sets it and *then* calls `JS_Eval`), and is consumed by the first
+    /// throw, which promotes it to `uncatchable` for the duration of that unwind. One field
+    /// for both was the first attempt and it did nothing at all: the outermost `execute`
+    /// cleared it before the script it was set for had a chance to throw.
+    pub uncatchable_next: bool,
+    /// Whether the exception now unwinding may be caught by a `catch`.
+    ///
+    /// This is what `JS_SetInterruptHandler` needs to match the reference: there, an
+    /// interrupted script fails with an `InternalError` that no `try`/`catch` can swallow, so
+    /// a host stopping a runaway loop is not fought by the loop.
+    ///
+    /// Read in exactly one place — the unwind in `execute` — and cleared when the outermost
+    /// evaluation starts, so a throw that reaches the host ends the mode. Deliberately not
+    /// part of [`Signal::Throw`]: that type is threaded through 115 match arms, and a flag
+    /// consulted at that one choke point buys the same behaviour for a fraction of the churn.
+    pub uncatchable: bool,
     /// The most stack a JavaScript call chain may use, in bytes of frame state.
     ///
     /// The reference rations the **C stack** here: each call `alloca`s its value slots and
@@ -1340,6 +1360,8 @@ impl<'a> Interp<'a> {
             oom_reported_at: 0,
             interrupt: None,
             interrupt_counter: INTERRUPT_POLL_INTERVAL,
+            uncatchable_next: false,
+            uncatchable: false,
             // `JS_DEFAULT_STACK_SIZE`, which is what `qjs` uses when `--stack-size` is
             // absent.
             stack_limit: DEFAULT_STACK_SIZE,
@@ -2968,10 +2990,21 @@ impl<'a> Interp<'a> {
     /// The drain is what lets an `async` function's body advance past its first `await`
     /// before the host sees the result: nothing else pumps the job queue.
     pub fn run_script(&mut self, code: CompiledFunction) -> JsResult<Value> {
+        let this = Value::Object(self.realm.global.clone());
+        self.run_script_with_this(code, this)
+    }
+
+    /// [`Interp::run_script`] with an explicit receiver — the C API's `JS_EvalThis`.
+    ///
+    /// The reference evaluates a global script with whatever `this_obj` the host passed, and
+    /// it does so on the *script* path, not on the direct-eval one: a top-level `class` is
+    /// script-scoped there, and `var` becomes a global. Sharing `run_script` guarantees that,
+    /// where reusing the eval path made `JS_EvalThis` leave the variable environment in a
+    /// state the next script evaluation tripped over.
+    pub fn run_script_with_this(&mut self, code: CompiledFunction, this: Value) -> JsResult<Value> {
         let compiled = Gc::new(self.heap, CompiledCode::new(code));
         let closure_vars = compiled.code.closure_vars.clone();
         let env = self.global_env(&closure_vars);
-        let this = Value::Object(self.realm.global.clone());
         let callee = Value::Undefined;
         let result = self.execute(compiled, env, this, Vec::new(), callee)?;
         // The script is done, so the microtasks it queued run before the host sees the
@@ -3031,6 +3064,44 @@ impl<'a> Interp<'a> {
         let compiled = self.compile_global_script(source, file, false)?;
         let strict = compiled.strict;
         self.run_eval_script(compiled, strict)
+    }
+
+    /// `JS_EvalThis`: compile `source` as a script and run it with the caller's receiver.
+    ///
+    /// Compiling is `parse_script` + `compile_script` — the script grammar, not the eval one,
+    /// because that is what the reference's `JS_EVAL_TYPE_GLOBAL` means: a top-level `class`
+    /// is script-scoped, `var` becomes a global, and the body is not confined the way a
+    /// direct eval's is.
+    pub fn eval_script_with_this(
+        &mut self,
+        source: &str,
+        file: &str,
+        this: Value,
+    ) -> JsResult<Value> {
+        let program = match js_parse::parse_script(source) {
+            Ok(program) => program,
+            Err(error) => {
+                return Err(Signal::Throw(self.syntax_error_at(
+                    file,
+                    error.span.start.line,
+                    error.span.start.column,
+                    &error.message,
+                )));
+            }
+        };
+        let mut compiled = match js_compile::compile_script(&program) {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                return Err(Signal::Throw(self.syntax_error_at(
+                    file,
+                    error.span.start.line,
+                    error.span.start.column,
+                    &error.message,
+                )));
+            }
+        };
+        compiled.set_filename(file);
+        self.run_script_with_this(compiled, this)
     }
 
     /// Parse and compile `source` as a global script, without running it.
@@ -3448,6 +3519,13 @@ impl<'a> Interp<'a> {
         callee: Value,
     ) -> JsResult<Value> {
         let depth = self.frames.len();
+        if depth == 0 {
+            // A throw that reached the host ends the *active* mode: the next one is catchable
+            // again. The standing request (`uncatchable_next`) is deliberately untouched — a
+            // host that calls `JS_SetUncatchableException(true)` and then `JS_Eval` is asking
+            // for the throw that evaluation will raise.
+            self.uncatchable = false;
+        }
         self.push_frame(code, env, this, args, callee)?;
         loop {
             // The fast loop first: it runs whole runs of records with `pc` in a register.
@@ -3487,6 +3565,21 @@ impl<'a> Interp<'a> {
                         .push(value);
                 }
                 Err(Signal::Throw(value)) => {
+                    // The host's standing request becomes the active mode for this unwind,
+                    // and is consumed here so it does not leak into the next throw.
+                    if self.uncatchable_next {
+                        self.uncatchable_next = false;
+                        self.uncatchable = true;
+                    }
+                    // An uncatchable throw walks past every `catch` on the way out. The
+                    // frames are still popped, because the values they hold have to be
+                    // dropped — only the search for a handler is skipped.
+                    if self.uncatchable {
+                        while self.frames.len() > depth {
+                            self.frames.pop();
+                        }
+                        return Err(Signal::Throw(value));
+                    }
                     // A handler lives on the stack of the frame that is throwing —
                     // `catch` pushed it there — so this frame gets the first chance
                     // to catch before it is popped.
@@ -3725,6 +3818,11 @@ impl<'a> Interp<'a> {
         let abort = handler();
         self.interrupt = Some(handler);
         if abort {
+            // The reference marks this one uncatchable (`JS_ThrowInterrupted` calls
+            // `JS_SetUncatchableException`), so a script cannot keep the host's abort from
+            // landing. Doing the same is what makes `JS_SetInterruptHandler` mean what its
+            // documentation says.
+            self.uncatchable = true;
             return Err(Signal::Throw(
                 self.make_error("InternalError", "interrupted"),
             ));
@@ -12039,10 +12137,21 @@ impl<'a> Interp<'a> {
     /// `import('./x.js')` inside a script resolves next to the script and not next to the
     /// process's working directory.
     pub fn script_or_module_name(&self) -> Option<String> {
+        self.script_or_module_name_at(0)
+    }
+
+    /// [`Interp::script_or_module_name`] `level` frames further out.
+    ///
+    /// The C API's `JS_GetScriptOrModuleName(ctx, n)`: level 0 is the innermost frame, and a
+    /// level past the end answers `None` — which is what the reference's `NULL` becomes. A
+    /// frame without a file name is skipped rather than counted, because a native call
+    /// pushes no frame of its own and so cannot be a level.
+    pub fn script_or_module_name_at(&self, level: usize) -> Option<String> {
         self.frames
             .iter()
             .rev()
-            .find_map(|frame| frame.code.code.filename.clone())
+            .filter_map(|frame| frame.code.code.filename.clone())
+            .nth(level)
     }
 
     /// The current call stack, formatted the way `qjs` prints `error.stack`.

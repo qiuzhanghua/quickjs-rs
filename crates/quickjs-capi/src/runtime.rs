@@ -172,6 +172,13 @@ pub struct JsContext {
     /// `JS_SetContextValue`'s slots, indexed by `idx` (a `BTreeMap` so a sparse index
     /// costs only the slots used).
     values: RefCell<std::collections::BTreeMap<core::ffi::c_int, Value>>,
+    /// `JS_DupContext`'s count: how many `JS_FreeContext` calls are still owed.
+    ///
+    /// The reference keeps the same count in the context's header. Without it a host that
+    /// duplicates a context it hands to a callback — the documented reason the function
+    /// exists — would free the context out from under itself on the first release, which is
+    /// a use-after-free that shows up as a crash somewhere else entirely.
+    dups: Cell<usize>,
 }
 
 /// Where a context's interpreter comes from.
@@ -432,6 +439,24 @@ impl JsRuntime {
 }
 
 impl JsContext {
+    /// `JS_DupContext`: one more release is owed before this context dies.
+    pub fn raise_refs(&self) {
+        self.dups.set(self.dups.get().saturating_add(1));
+    }
+
+    /// `JS_FreeContext`: answer whether this call released the context or only a count.
+    ///
+    /// Split out so [`JS_FreeContext`] stays a three-line function: the count is only valid
+    /// while the context is alive, so it has to be read *before* the `Box` is rebuilt.
+    fn release_ref(&self) -> bool {
+        let count = self.dups.get();
+        if count == 0 {
+            return true;
+        }
+        self.dups.set(count - 1);
+        false
+    }
+
     /// `JS_NewContext`.
     ///
     /// # Safety
@@ -448,6 +473,7 @@ impl JsContext {
             modules: RefCell::new(Vec::new()),
             opaque: Cell::new(std::ptr::null_mut()),
             values: RefCell::new(std::collections::BTreeMap::new()),
+            dups: Cell::new(0),
         });
         // The classes the runtime already knows about have to exist in this interpreter
         // too: `JS_NewClass` may well have been called before `JS_NewContext`.
@@ -480,6 +506,9 @@ impl JsContext {
             modules: RefCell::new(Vec::new()),
             opaque: Cell::new(std::ptr::null_mut()),
             values: RefCell::new(std::collections::BTreeMap::new()),
+            // An attached context is a borrowed view of a running interpreter; it is never
+            // freed through `JS_FreeContext`, so it has no releases owed.
+            dups: Cell::new(0),
         }
     }
 
@@ -949,6 +978,13 @@ pub unsafe extern "C" fn JS_FreeContext(ctx: *mut JsContext) {
     if ctx.is_null() {
         return;
     }
+    // A duplicated context is not freed until every `JS_DupContext` has been paired with a
+    // release, which is the reference's contract and the whole point of the function.
+    if let Some(context) = unsafe { ctx.as_ref() } {
+        if !context.release_ref() {
+            return;
+        }
+    }
     // SAFETY: the caller's contract.
     let context = unsafe { Box::from_raw(ctx) };
     context.free_modules();
@@ -1019,6 +1055,28 @@ pub unsafe extern "C" fn JS_Eval(
     filename: *const core::ffi::c_char,
     eval_flags: core::ffi::c_int,
 ) -> JsValue {
+    // SAFETY: the caller's contract is this function's.
+    unsafe { eval_with_this_raw(ctx, input, input_len, filename, eval_flags, None) }
+}
+
+/// The body of `JS_Eval` and `JS_EvalThis`, which differ only in the receiver.
+///
+/// Split out rather than duplicated because everything below — the null and module checks,
+/// the choice between the running interpreter and this context's own, the pending-exception
+/// protocol — has to be identical for the two. A second copy is how `JS_EvalThis` came to
+/// ignore its `this_obj` in the first place.
+///
+/// # Safety
+///
+/// As [`JS_Eval`]; `this` must be a live engine value when present.
+pub(crate) unsafe fn eval_with_this_raw(
+    ctx: *mut JsContext,
+    input: *const core::ffi::c_char,
+    input_len: usize,
+    filename: *const core::ffi::c_char,
+    eval_flags: core::ffi::c_int,
+    this: Option<Value>,
+) -> JsValue {
     let Some(context) = (unsafe { ctx.as_ref() }) else {
         return jsvalue::EXCEPTION;
     };
@@ -1051,7 +1109,14 @@ pub unsafe extern "C" fn JS_Eval(
     // with "RefCell already borrowed". `with_current_interp` picks the right one, and answers
     // the same result shape, so the match below is shared.
     if let Some(interp) = current_interp() {
-        return match interp.eval_in_global_named(&source, &name, false) {
+        // Re-entrant: the engine is inside a call, so this is the eval path — a script
+        // compiled with `run_script_with_this` would be a *second* top-level script, and a
+        // script cannot start while another is running.
+        let outcome = match this {
+            Some(this) => interp.eval_script_with_this(&source, &name, this),
+            None => interp.eval_in_global_named(&source, &name, false),
+        };
+        return match outcome {
             Ok(value) => convert::encode(&value),
             Err(Signal::Throw(value)) => {
                 context.set_pending(value);
@@ -1065,28 +1130,79 @@ pub unsafe extern "C" fn JS_Eval(
         };
     }
 
-    context.with_context(|engine| match engine.eval_detailed(&source, &name) {
-        Ok(value) => convert::encode(&value),
-        Err(engine::EvalError::Throw(value)) => {
-            context.set_pending(value);
-            jsvalue::EXCEPTION
-        }
-        Err(engine::EvalError::Syntax(text)) => {
-            // A compile error has no object behind it, so the pending exception is a
-            // `SyntaxError` built from the message — which is what the reference does too
-            // (`JS_ThrowSyntaxError` from the compiler).
-            let error = engine.interp_mut().make_error("SyntaxError", &text);
-            context.set_pending(error);
-            jsvalue::EXCEPTION
-        }
-        Err(engine::EvalError::OutOfMemory) => {
-            let error = engine
-                .interp_mut()
-                .make_error("InternalError", "out of memory");
-            context.set_pending(error);
-            jsvalue::EXCEPTION
+    // No receiver asked for: `JS_Eval`'s own path, unchanged. It parses with
+    // `parse_script` rather than as an eval body, and the difference is visible — a `class`
+    // in an eval body is a *lexical* declaration confined to that eval, while a script's
+    // class is script-scoped. `tests/objects.rs` caught exactly that when this function
+    // served both entry points.
+    if this.is_none() {
+        return context.with_context(|engine| match engine.eval_detailed(&source, &name) {
+            Ok(value) => convert::encode(&value),
+            Err(engine::EvalError::Throw(value)) => {
+                context.set_pending(value);
+                jsvalue::EXCEPTION
+            }
+            Err(engine::EvalError::Syntax(text)) => {
+                // A compile error has no object behind it, so the pending exception is a
+                // `SyntaxError` built from the message — which is what the reference does too
+                // (`JS_ThrowSyntaxError` from the compiler).
+                let error = engine.interp_mut().make_error("SyntaxError", &text);
+                context.set_pending(error);
+                jsvalue::EXCEPTION
+            }
+            Err(engine::EvalError::OutOfMemory) => {
+                let error = engine
+                    .interp_mut()
+                    .make_error("InternalError", "out of memory");
+                context.set_pending(error);
+                jsvalue::EXCEPTION
+            }
+        });
+    }
+
+    // `JS_EvalThis`: the script path with the caller's receiver, which is what the
+    // reference does — its `this_obj` reaches the same evaluation `JS_Eval` uses.
+    context.with_context(|engine| {
+        let interp = engine.interp_mut();
+        match interp.eval_script_with_this(&source, &name, this.unwrap_or(Value::Undefined)) {
+            Ok(value) => convert::encode(&value),
+            Err(Signal::Throw(value)) => {
+                context.set_pending(value);
+                jsvalue::EXCEPTION
+            }
+            Err(Signal::OutOfMemory) => {
+                let error = interp.make_error("InternalError", "out of memory");
+                context.set_pending(error);
+                jsvalue::EXCEPTION
+            }
         }
     })
+}
+
+/// `JS_EvalThis`'s entry point into the shared body.
+///
+/// # Safety
+///
+/// As [`JS_Eval`].
+pub(crate) unsafe fn eval_with_this(
+    context: &JsContext,
+    input: *const core::ffi::c_char,
+    input_len: usize,
+    filename: *const core::ffi::c_char,
+    eval_flags: core::ffi::c_int,
+    this: Option<Value>,
+) -> JsValue {
+    // SAFETY: `context` came from a live `JSContext`; the rest is the caller's contract.
+    unsafe {
+        eval_with_this_raw(
+            context as *const JsContext as *mut JsContext,
+            input,
+            input_len,
+            filename,
+            eval_flags,
+            this,
+        )
+    }
 }
 
 /// `JS_IsException` — exported for the rare caller that takes its address.

@@ -1353,16 +1353,28 @@ pub unsafe extern "C" fn JS_SetIsHTMLDDA(_ctx: *mut JsContext, _obj: JsValue) {}
 
 /// `JS_SetUncatchableException`: prevent `try`/`catch` from seeing the pending exception.
 ///
-/// The engine has no uncatchable state (`docs/m15-plan.md` §5 rejects it), so the flag is
-/// accepted and ignored. A caller relying on it gets a catchable exception, which is the
-/// wrong answer for exactly one caller shape — an interrupt handler that wants to stop the
-/// script unconditionally — and that shape is documented in the README as unsupported.
+/// Sets the interpreter's unwind mode: while it is on, a throw walks past every `catch` on
+/// the stack. It is cleared when the next outermost evaluation starts, so the flag applies
+/// to the exception the caller is about to raise and not to the program's whole future —
+/// which is how the reference's single `ctx->is_uncatchable` flag behaves too (it is reset
+/// on every `JS_Throw*`).
+///
+/// The same flag is what an interrupt sets, so a host that stops a runaway loop with
+/// `JS_SetInterruptHandler` gets the reference's behaviour: the script cannot swallow the
+/// abort.
 ///
 /// # Safety
 ///
 /// `ctx` must be a live context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn JS_SetUncatchableException(_ctx: *mut JsContext, _flag: Bool) {}
+pub unsafe extern "C" fn JS_SetUncatchableException(ctx: *mut JsContext, flag: Bool) {
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    // The *standing request*, not the active mode: the host sets this and then evaluates,
+    // so the throw that evaluation raises is the one it applies to.
+    context.with_current_interp(|interp| interp.uncatchable_next = flag != 0);
+}
 
 /// A helper used by [`JS_Throw`]-family conversions that need `Signal`.
 #[allow(dead_code)]

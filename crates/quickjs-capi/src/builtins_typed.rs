@@ -42,6 +42,28 @@ pub fn new_array_buffer(interp: &mut Interp<'static>, bytes: Vec<u8>) -> Gc<JsOb
     object
 }
 
+/// [`new_array_buffer`] whose origin block is released when the buffer is collected.
+///
+/// The closure is the C API's `free_func`; the engine's `BufferStorage` runs it in `Drop`,
+/// which happens when the last handle to the buffer goes — the same moment the reference
+/// frees the block.
+pub fn new_array_buffer_with_release(
+    interp: &mut Interp<'static>,
+    bytes: Vec<u8>,
+    release: Box<dyn FnOnce()>,
+) -> Gc<JsObject> {
+    let proto = interp
+        .realm
+        .array_buffer_proto
+        .clone()
+        .unwrap_or_else(|| interp.realm.object_proto.clone());
+    let object = interp.new_object(Some(proto));
+    object.set_array_buffer(Rc::new(RefCell::new(BufferStorage::fixed_with_release(
+        bytes, release,
+    ))));
+    object
+}
+
 /// A typed-array view of `element` over `buffer[offset .. offset + length]`.
 ///
 /// The prototype is the realm's for that element type, which is what makes the view answer

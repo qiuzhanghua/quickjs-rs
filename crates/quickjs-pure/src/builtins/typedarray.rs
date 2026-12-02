@@ -524,6 +524,7 @@ fn buffer_constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> 
         bytes,
         detached: false,
         max_byte_length,
+        release: None,
     }));
     let default_proto = interp
         .realm

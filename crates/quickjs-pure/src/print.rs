@@ -37,12 +37,51 @@ const MAX_STRING_LENGTH: usize = 1000;
 /// How many items of a collection are printed.
 const MAX_ITEM_COUNT: usize = 100;
 
+/// The three limits a print may have. [`PrintLimits::default`] is the reference's
+/// `JS_PRINT_MAX_*` set, which is what `qjs` uses when it dumps an uncaught exception.
+///
+/// These exist so `JS_PrintValue` can honour the options a host passes: the C API's
+/// `JSPrintValueOptions` is this structure with a different spelling, and a host that sets
+/// `max_depth = 1` expects `{ a: [Object] }` rather than the engine's default expansion.
+/// Keeping them here rather than in the C layer is what makes the limits apply *inside* the
+/// walk instead of truncating the rendered text afterwards — which would cut a string in the
+/// middle of an escape and a structure in the middle of a bracket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrintLimits {
+    /// Objects nested deeper than this print as `[ClassName]`.
+    pub max_depth: usize,
+    /// Characters of a string before the `... N more characters` tail.
+    pub max_string_length: usize,
+    /// Items of a collection before the `... N more items` tail.
+    pub max_item_count: usize,
+}
+
+impl Default for PrintLimits {
+    fn default() -> PrintLimits {
+        PrintLimits {
+            max_depth: MAX_DEPTH,
+            max_string_length: MAX_STRING_LENGTH,
+            max_item_count: MAX_ITEM_COUNT,
+        }
+    }
+}
+
 /// `std.__sprintObject(value)` — the same text `std.__printObject` would write.
 pub fn sprint(interp: &mut Interp<'_>, value: &Value) -> JsResult<String> {
+    sprint_limited(interp, value, PrintLimits::default())
+}
+
+/// [`sprint`] with the limits a caller chooses.
+pub fn sprint_limited(
+    interp: &mut Interp<'_>,
+    value: &Value,
+    limits: PrintLimits,
+) -> JsResult<String> {
     let mut printer = Printer {
         interp,
         out: String::new(),
         stack: Vec::new(),
+        limits,
     };
     printer.print_value(value)?;
     Ok(printer.out)
@@ -53,6 +92,8 @@ struct Printer<'i, 'a> {
     out: String,
     /// The objects being printed, outermost first. A hit is a cycle, reported by index.
     stack: Vec<Gc<JsObject>>,
+    /// How deep, how long and how many, for this print.
+    limits: PrintLimits,
 }
 
 /// How the next separator should be written, the part of the reference's `comma_state` that
@@ -129,7 +170,7 @@ impl Printer<'_, '_> {
     fn print_string(&mut self, text: &str) {
         self.out.push('"');
         let chars: Vec<char> = text.chars().collect();
-        let shown = chars.len().min(MAX_STRING_LENGTH);
+        let shown = chars.len().min(self.limits.max_string_length);
         for &c in &chars[..shown] {
             match c {
                 '\t' => self.out.push_str("\\t"),
@@ -151,8 +192,8 @@ impl Printer<'_, '_> {
             }
         }
         self.out.push('"');
-        if chars.len() > MAX_STRING_LENGTH {
-            let more = chars.len() - MAX_STRING_LENGTH;
+        if chars.len() > self.limits.max_string_length {
+            let more = chars.len() - self.limits.max_string_length;
             let _ = write!(
                 self.out,
                 "... {more} more character{}",
@@ -168,7 +209,7 @@ impl Printer<'_, '_> {
             let _ = write!(self.out, "[circular {index}]");
             return Ok(());
         }
-        if self.stack.len() >= MAX_DEPTH {
+        if self.stack.len() >= self.limits.max_depth {
             let class = self.class_name(object);
             let _ = write!(self.out, "[{class}]");
             return Ok(());
@@ -242,7 +283,7 @@ impl Printer<'_, '_> {
             let mut comma = Comma::First;
             let mut shown = 0usize;
             for (key, value) in &entries {
-                if shown >= MAX_ITEM_COUNT {
+                if shown >= self.limits.max_item_count {
                     break;
                 }
                 comma.before(&mut self.out);
@@ -291,7 +332,7 @@ impl Printer<'_, '_> {
         if let Some((_, element, offset, length)) = object.typed_array_parts() {
             let _ = write!(self.out, "{}({length}) [ ", element.name());
             let mut comma = Comma::First;
-            let shown = length.min(MAX_ITEM_COUNT);
+            let shown = length.min(self.limits.max_item_count);
             // `BigInt64Array`/`BigUint64Array` print their elements as plain integers: the
             // reference formats them with `%lld`/`%llu`, not through the BigInt path, so
             // there is no `n` suffix.
@@ -385,7 +426,7 @@ impl Printer<'_, '_> {
         self.out.push_str("[ ");
         let mut comma = Comma::First;
         for (order, index) in present.iter().enumerate() {
-            if order >= MAX_ITEM_COUNT {
+            if order >= self.limits.max_item_count {
                 Self::print_more(&mut self.out, &mut comma, present.len() - order);
                 self.out.push_str(" ]");
                 return Ok(());
@@ -469,7 +510,7 @@ impl Printer<'_, '_> {
             if !property.enumerable {
                 continue;
             }
-            if shown >= MAX_ITEM_COUNT {
+            if shown >= self.limits.max_item_count {
                 Self::print_more(&mut self.out, &mut comma, keys.len() - shown);
                 break;
             }

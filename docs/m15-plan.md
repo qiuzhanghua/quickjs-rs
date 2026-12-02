@@ -499,11 +499,21 @@ S6 把 B6/B7 的符号做完了，S7 剩下的不是符号而是**证据**：
   `embed.c` 里表现为"限额之后所有操作都 OOM"，一眼可辨。现在 `0` 就是真限额，取消请传
   `(size_t)-1`。
 
-**明确保留的一条差异**：中断抛出的 `InternalError: interrupted` 在参考里是**不可捕获**的
-（它调 `JS_SetUncatchableException`），在我们的引擎里可被 `catch` 捕获。做对需要一个 `catch`
-机制看不到的错误通道，即要动 `Signal` 的形状和它全部 20 多个处理点——而目前唯一的使用者是
-"宿主自己叫停脚本"，不值得。差异写在 `Interp::interrupt` 的文档、`tests/symbols.rs` 的行和
-`crates/quickjs-capi/README.md` 的 Limitations 里，三处一致。
+**随后补掉的差异（S7 收口，0.12.0）**：中断抛出的 `InternalError: interrupted` 现在与参考
+一致地**不可捕获**。做法不是给 `Signal` 加变体（那会牵动 115 个 match 分支），而是在
+`Interp` 上加两个标志：`uncatchable_next`（宿主的请求，`JS_SetUncatchableException` 设）和
+`uncatchable`（正在回卷的这一条异常），回卷在 `execute` 的**唯一**入口读这两个标志。一次
+`JS_SetUncatchableException(true)` 恰好作用于它之后的下一次抛出，与参考的语义一致。
+
+同一轮还收口了另外四个 partial/no（详见 `crates/quickjs-capi/tests/symbols.rs` 的行）：
+`JS_EvalThis` 真的给了脚本一个 receiver（走 `run_script` 这条脚本路径，而不是 direct-eval
+那条）；`JS_DupContext` 有了真正的引用计数（原来"复制"之后第一次释放就 use-after-free）；
+`JS_PrintValue` 的三个上限（depth/字符串长度/条目数）生效，`JS_PrintValueSetDefaultOptions`
+也改成参考自己的 2/1000/100（原来写全零，并声称"头文件如此"——头文件并没有）；
+`JS_NewArrayBuffer`/`JS_NewUint8Array` 的 `free_func` 改为在回收时调用而不是创建时。
+
+还有一处是 C 侧证据才抓得出来的：`JS_SetMemoryLimit(rt, 0)` 在参考里意味着"一个字节都不许
+分配"（`malloc_limit` 是 `size_t`，初值 `-1`），而这一层原来把它当成"取消限制"、方向正好相反。
 
 **合计：S1–S5 约 13–19 天（到三个验收文件全绿；实际 9 天），S6–S7 再 10–16 天（到 211 个符号，实际约 2 天）。S1–S7 全部完成。**
 

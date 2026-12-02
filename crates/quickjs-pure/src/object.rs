@@ -38,6 +38,17 @@ pub struct BufferStorage {
     /// answers `true`, `maxByteLength` answers `max`, and `resize` may move the length
     /// anywhere up to it. A fixed-length buffer answers `false`/the byte length.
     pub max_byte_length: Option<usize>,
+    /// A host's "release this block" callback, run when the storage dies.
+    ///
+    /// This is what lets the C API's `JS_NewArrayBuffer` honour its `free_func` contract: the
+    /// header says the block is released when the buffer is collected, not when it is built,
+    /// and a host that counts allocations sees the difference. The bytes themselves are
+    /// *copied* — this engine's storage is a `Vec<u8>` and cannot alias a foreign pointer
+    /// without a second representation of every typed-array operation — so the callback
+    /// releases the host's original block while the storage keeps its own copy. Writes the
+    /// host makes to its block after the call are therefore not visible to script, which is
+    /// the one documented difference.
+    pub release: Option<Box<dyn FnOnce()>>,
 }
 
 impl BufferStorage {
@@ -48,6 +59,22 @@ impl BufferStorage {
             bytes,
             detached: false,
             max_byte_length: None,
+            release: None,
+        }
+    }
+
+    /// Storage for a fixed-length buffer whose origin block has to be released at collection.
+    ///
+    /// The C API's `JS_NewArrayBuffer(ctx, buf, len, free_func, opaque, …)`: the bytes are a
+    /// copy, and `release` is the closure that calls `free_func(opaque, buf)` when this
+    /// storage is dropped. Keeping the closure here rather than calling it at construction is
+    /// the whole difference between honouring the header and approximating it.
+    pub fn fixed_with_release(bytes: Vec<u8>, release: Box<dyn FnOnce()>) -> BufferStorage {
+        BufferStorage {
+            bytes,
+            detached: false,
+            max_byte_length: None,
+            release: Some(release),
         }
     }
 
@@ -57,6 +84,7 @@ impl BufferStorage {
             bytes,
             detached: false,
             max_byte_length: Some(max),
+            release: None,
         }
     }
 
@@ -72,6 +100,17 @@ impl BufferStorage {
         match self.max_byte_length {
             Some(max) => max,
             None => self.bytes.len(),
+        }
+    }
+}
+
+impl Drop for BufferStorage {
+    fn drop(&mut self) {
+        // The host's callback runs here rather than in the constructor: that is the contract
+        // `JS_NewArrayBuffer`'s `free_func` states, and the difference is observable to a
+        // host that counts how many blocks it owns at any moment.
+        if let Some(release) = self.release.take() {
+            release();
         }
     }
 }
