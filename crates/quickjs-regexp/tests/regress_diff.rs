@@ -18,8 +18,34 @@ fn ours(pattern: &str, flags: &str, text: &str) -> Option<(usize, usize)> {
         Ok(re) => re,
         Err(e) => panic!("our parser rejected /{pattern}/{:?}: {}", flags, e.message),
     };
-    let input: Vec<u32> = text.chars().map(|c| c as u32).collect();
-    re.exec_at(&input, 0).map(|m| (m.start, m.end))
+    // The matcher runs on code units for a non-Unicode pattern and on code points for a
+    // Unicode one (`Regex::per_code_unit`), but the comparison below is in code points, so
+    // both sides convert their offsets the same way: count the whole code points in the
+    // prefix, which is what `theirs` does with `from_utf16_lossy`.
+    let code_points = |units: &[u32], offset: usize| -> usize {
+        let prefix: Vec<u16> = units[..offset]
+            .iter()
+            .flat_map(|unit| {
+                if *unit > 0xFFFF {
+                    let value = unit - 0x10000;
+                    vec![
+                        0xD800 + (value >> 10) as u16,
+                        0xDC00 + (value & 0x3FF) as u16,
+                    ]
+                } else {
+                    vec![*unit as u16]
+                }
+            })
+            .collect();
+        String::from_utf16_lossy(&prefix).chars().count()
+    };
+    let input: Vec<u32> = if re.per_code_unit() {
+        text.encode_utf16().map(u32::from).collect()
+    } else {
+        text.chars().map(|c| c as u32).collect()
+    };
+    re.exec_at(&input, 0)
+        .map(|m| (code_points(&input, m.start), code_points(&input, m.end)))
 }
 
 /// The same match, answered by `regress`, translated to code-point offsets.

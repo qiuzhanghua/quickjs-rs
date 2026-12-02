@@ -279,7 +279,7 @@ pub fn exec_on(
         return Err(interp.type_error("method called on a non-RegExp"));
     };
     let sticky_or_global = data.regex.flags.global || data.regex.flags.sticky;
-    let mut start = if sticky_or_global {
+    let start = if sticky_or_global {
         let index = interp.get_property(object, "lastIndex")?;
         let index = interp.to_js_number(&index.unwrap_or(Value::Int(0)))?;
         if !index.is_finite() || index < 0.0 {
@@ -290,31 +290,19 @@ pub fn exec_on(
     } else {
         0
     };
-    let input: Vec<u32> = text.code_point_values();
-    // `lastIndex`, `index` and the `d` flag's pairs all count **UTF-16 code units**, while the
-    // matcher works in characters. `unit_start[i]` is the code-unit offset of character `i`,
-    // with one extra entry for the end, so the two unit systems convert both ways.
-    let mut unit_start = Vec::with_capacity(input.len() + 1);
-    let mut units = 0;
-    for character in &input {
-        unit_start.push(units);
-        units += if *character > 0xFFFF { 2 } else { 1 };
-    }
-    unit_start.push(units);
+    let input = MatchInput::new(&data.regex, text);
     // A `lastIndex` inside a surrogate pair has no character of its own; it belongs to the
-    // character that contains it, which is the same as rounding down to a code point
-    // boundary — what the reference does, and what makes `/(?:)/gu` with `lastIndex = 1` on
-    // `"🐱"` report `index === 0`.
-    if start > units {
+    // character that contains it, which is the same as rounding down to a unit boundary —
+    // what the reference does, and what makes `/(?:)/gu` with `lastIndex = 1` on `"🐱"`
+    // report `index === 0`.
+    if start > input.units_len() {
         if sticky_or_global {
             interp.set_property(object, "lastIndex", Value::Int(0))?;
         }
         return Ok(Value::Null);
     }
-    start = unit_start
-        .partition_point(|offset| *offset <= start)
-        .saturating_sub(1);
-    let found = data.regex.exec_at(&input, start);
+    let start = input.position(start);
+    let found = data.regex.exec_at(&input.units, start);
     let Some(found) = found else {
         if sticky_or_global {
             interp.set_property(object, "lastIndex", Value::Int(0))?;
@@ -322,22 +310,22 @@ pub fn exec_on(
         return Ok(Value::Null);
     };
     // `lastIndex` moves to the end of the match, in code units — not characters, which is
-    // why an astral match advances by two.
+    // why an astral match under `u` advances by two.
     if sticky_or_global {
-        let units = unit_start[found.end.min(unit_start.len() - 1)];
-        interp.set_property(object, "lastIndex", Value::Int(units as i32))?;
+        let end = input.offset(found.end);
+        interp.set_property(object, "lastIndex", Value::Int(end as i32))?;
     }
     // The result array: the whole match, then one element per group. A group that did not
     // participate is `undefined`, not a hole.
     let mut elements: Vec<Value> = Vec::with_capacity(found.captures.len());
     for capture in &found.captures {
         elements.push(match capture {
-            Some((start, end)) => interp.string_wtf8(slice(&input, *start, *end)),
+            Some((start, end)) => interp.string_wtf8(input.slice(*start, *end)),
             None => Value::Undefined,
         });
     }
     let array = interp.new_array(elements);
-    let index = unit_start[found.start.min(unit_start.len() - 1)];
+    let index = input.offset(found.start);
     let input_value = interp.string_wtf8(text.clone());
     interp.set_property(&array, "index", Value::Int(index as i32))?;
     interp.set_property(&array, "input", input_value.clone())?;
@@ -353,7 +341,7 @@ pub fn exec_on(
         let groups = interp.new_object(None);
         for (name, index) in &data.regex.names {
             let value = match found.captures.get(*index).copied().flatten() {
-                Some((start, end)) => interp.string_wtf8(slice(&input, start, end)),
+                Some((start, end)) => interp.string_wtf8(input.slice(start, end)),
                 None => Value::Undefined,
             };
             interp.set_property(&groups, name, value)?;
@@ -366,10 +354,7 @@ pub fn exec_on(
         for capture in &found.captures {
             pairs.push(match capture {
                 Some((start, end)) => {
-                    let (start, end) = (
-                        unit_start[(*start).min(unit_start.len() - 1)],
-                        unit_start[(*end).min(unit_start.len() - 1)],
-                    );
+                    let (start, end) = (input.offset(*start), input.offset(*end));
                     let pair =
                         interp.new_array(vec![Value::Int(start as i32), Value::Int(end as i32)]);
                     Value::Object(pair)
@@ -383,16 +368,81 @@ pub fn exec_on(
     Ok(Value::Object(array))
 }
 
-/// The text of `input[start..end]`, in code points.
+/// The matcher's view of a string, and the bridge back to the code units a script sees.
 ///
-/// Built through UTF-16 so that a lone surrogate survives: collecting code points into a
-/// `String` would turn one into U+FFFD, and then `exec` would report different text than
-/// the input it was given.
-fn slice(input: &[u32], start: usize, end: usize) -> crate::value::Wtf8 {
-    points_to_wtf8(input.get(start..end).unwrap_or_default())
+/// Which unit the matcher consumes is decided by the pattern, not by the caller
+/// ([`quickjs_regexp::Regex::per_code_unit`]):
+///
+/// * **No `u`/`v`.** A pattern is a sequence of UTF-16 code units, so `.` matches one unit,
+///   a quantifier binds to one unit, and `[😀]` is a two-unit class. `units` is therefore the
+///   string's code units, every offset the matcher reports is already a code-unit offset —
+///   the unit `lastIndex`, `index`, `.length` and `d`'s pairs are expressed in — and
+///   `unit_start` is the identity.
+/// * **`u`/`v`.** A pattern is a sequence of code points, so `units` is the code points and
+///   `unit_start` maps an offset back to code units.
+///
+/// Having one type for both is what keeps the four call sites (`exec`, `[Symbol.match]`,
+/// `[Symbol.split]`, `[Symbol.replace]`) from each carrying their own copy of the mapping —
+/// they had one, and `[Symbol.split]` was missing it entirely.
+struct MatchInput {
+    /// What the matcher consumes: code units, or code points.
+    units: Vec<u32>,
+    /// `unit_start[i]` is the code-unit offset of matcher position `i`, with one extra
+    /// entry for the end.
+    unit_start: Vec<usize>,
 }
 
-/// Code points to WTF-8, keeping a lone surrogate instead of replacing it.
+impl MatchInput {
+    fn new(regex: &quickjs_regexp::Regex, text: &crate::value::Wtf8) -> Self {
+        if regex.per_code_unit() {
+            let units: Vec<u32> = text.to_units().into_iter().map(u32::from).collect();
+            let unit_start = (0..=units.len()).collect();
+            Self { units, unit_start }
+        } else {
+            let units = text.code_point_values();
+            let mut unit_start = Vec::with_capacity(units.len() + 1);
+            let mut count = 0;
+            for point in &units {
+                unit_start.push(count);
+                count += if *point > 0xFFFF { 2 } else { 1 };
+            }
+            unit_start.push(count);
+            Self { units, unit_start }
+        }
+    }
+
+    /// How many positions the matcher can be at — code units, for both kinds of pattern,
+    /// since that is what `lastIndex` is compared against.
+    fn units_len(&self) -> usize {
+        self.unit_start[self.unit_start.len() - 1]
+    }
+
+    /// The matcher position a code-unit offset starts at, rounded down to a boundary.
+    ///
+    /// The rounding is what makes a `lastIndex` in the middle of a surrogate pair land on
+    /// the character that contains it instead of between two.
+    fn position(&self, offset: usize) -> usize {
+        self.unit_start
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1)
+    }
+
+    /// The code-unit offset of a matcher position.
+    fn offset(&self, position: usize) -> usize {
+        self.unit_start[position.min(self.unit_start.len() - 1)]
+    }
+
+    /// The text between two matcher positions.
+    ///
+    /// Built through UTF-16 so that a lone surrogate survives: collecting code points into a
+    /// `String` would turn one into U+FFFD, and then `exec` would report different text than
+    /// the input it was given.
+    fn slice(&self, start: usize, end: usize) -> crate::value::Wtf8 {
+        points_to_wtf8(self.units.get(start..end).unwrap_or_default())
+    }
+}
+
+/// Code points (or code units) to WTF-8, keeping a lone surrogate instead of replacing it.
 fn points_to_wtf8(points: &[u32]) -> crate::value::Wtf8 {
     let mut units = Vec::with_capacity(points.len());
     for point in points {
@@ -500,7 +550,10 @@ fn symbol_match(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     }
     interp.set_property(object, "lastIndex", Value::Int(0))?;
     let mut results = Vec::new();
-    let input: Vec<u32> = text.code_point_values();
+    let input = MatchInput::new(
+        &data_of(interp, &Value::Object(object.clone()))?.regex,
+        &text,
+    );
     loop {
         let result = exec_on(interp, object, &text)?;
         if matches!(result, Value::Null) {
@@ -518,7 +571,7 @@ fn symbol_match(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
                 .unwrap_or(Value::Int(0));
             let next = interp.to_js_number(&next)? as usize + 1;
             interp.set_property(object, "lastIndex", Value::Int(next as i32))?;
-            if next > input.len() {
+            if next > input.units_len() {
                 break;
             }
         }
@@ -569,12 +622,12 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         return Ok(Value::Object(interp.new_array(Vec::new())));
     }
     let data = data_of(interp, &Value::Object(object.clone()))?;
-    let input: Vec<u32> = text.code_point_values();
+    let input = MatchInput::new(&data.regex, &text);
     let mut parts: Vec<Value> = Vec::new();
     let mut last = 0usize;
     let mut scan = 0usize;
-    while scan <= input.len() {
-        let Some(found) = data.regex.exec_at(&input, scan) else {
+    while scan <= input.units.len() {
+        let Some(found) = data.regex.exec_at(&input.units, scan) else {
             break;
         };
         // A zero-length match cannot split anything, and taking it would loop forever.
@@ -582,13 +635,13 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
             scan = found.start + 1;
             continue;
         }
-        parts.push(interp.string_wtf8(slice(&input, last, found.start)));
+        parts.push(interp.string_wtf8(input.slice(last, found.start)));
         if parts.len() as u32 >= limit {
             return Ok(Value::Object(interp.new_array(parts)));
         }
         for group in found.captures.iter().skip(1) {
             parts.push(match group {
-                Some((start, end)) => interp.string_wtf8(slice(&input, *start, *end)),
+                Some((start, end)) => interp.string_wtf8(input.slice(*start, *end)),
                 None => Value::Undefined,
             });
             if parts.len() as u32 >= limit {
@@ -598,7 +651,7 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         last = found.end;
         scan = found.end;
     }
-    parts.push(interp.string_wtf8(slice(&input, last, input.len())));
+    parts.push(interp.string_wtf8(input.slice(last, input.units.len())));
     Ok(Value::Object(interp.new_array(parts)))
 }
 
@@ -615,33 +668,23 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         .unwrap_or(Value::Undefined)
         .to_boolean();
     let data = data_of(interp, &Value::Object(object.clone()))?;
-    // The matcher is character-based; every index a script sees is a code unit. `unit_start`
-    // bridges the two, with an extra entry for the end (§22.1 counts UTF-16 units).
-    let input: Vec<u32> = text.code_point_values();
+    let input = MatchInput::new(&data.regex, &text);
+    // The string's own code units, which is what the output is assembled in.
     let units = text.to_units();
-    let mut unit_start = Vec::with_capacity(input.len() + 1);
-    let mut at = 0usize;
-    for character in &input {
-        unit_start.push(at);
-        at += if *character > 0xFFFF { 2 } else { 1 };
-    }
-    unit_start.push(at);
-    let to_units = |position: usize| unit_start[position.min(unit_start.len() - 1)];
     let mut out: Vec<u16> = Vec::new();
     let mut last = 0usize;
     let mut scan = 0usize;
     let mut replaced = false;
-    while scan <= input.len() {
-        let Some(found) = data.regex.exec_at(&input, scan) else {
+    while scan <= input.units.len() {
+        let Some(found) = data.regex.exec_at(&input.units, scan) else {
             break;
         };
-        out.extend_from_slice(&units[to_units(last)..to_units(found.start)]);
+        out.extend_from_slice(&units[input.offset(last)..input.offset(found.start)]);
         let substituted = substitute(
             interp,
             &replacement,
             &input,
             &units,
-            &unit_start,
             &found,
             &data.regex.names,
         )?;
@@ -653,14 +696,14 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         if !is_global {
             break;
         }
-        if empty && found.end >= input.len() {
+        if empty && found.end >= input.units.len() {
             break;
         }
     }
     if !replaced {
         return Ok(interp.string_wtf8(text.clone()));
     }
-    out.extend_from_slice(&units[to_units(last)..]);
+    out.extend_from_slice(&units[input.offset(last)..]);
     Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&out)))
 }
 
@@ -672,22 +715,20 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
 fn substitute(
     interp: &mut Interp<'_>,
     replacement: &Value,
-    input: &[u32],
+    input: &MatchInput,
     units: &[u16],
-    unit_start: &[usize],
     found: &crate::regexp::Match,
     names: &[(String, usize)],
 ) -> JsResult<Vec<u16>> {
-    let to_units = |position: usize| unit_start[position.min(unit_start.len() - 1)];
-    let start = to_units(found.start);
-    let end = to_units(found.end);
+    let start = input.offset(found.start);
+    let end = input.offset(found.end);
     if let Value::Object(function) = replacement
         && function.is_callable()
     {
-        let mut args: Vec<Value> = vec![interp.string_wtf8(slice(input, found.start, found.end))];
+        let mut args: Vec<Value> = vec![interp.string_wtf8(input.slice(found.start, found.end))];
         for group in found.captures.iter().skip(1) {
             args.push(match group {
-                Some((start, end)) => interp.string_wtf8(slice(input, *start, *end)),
+                Some((start, end)) => interp.string_wtf8(input.slice(*start, *end)),
                 None => Value::Undefined,
             });
         }
@@ -705,7 +746,7 @@ fn substitute(
     let captures: Vec<Option<(usize, usize)>> = found
         .captures
         .iter()
-        .map(|group| group.map(|(start, end)| (to_units(start), to_units(end))))
+        .map(|group| group.map(|(start, end)| (input.offset(start), input.offset(end))))
         .collect();
     let mut out: Vec<u16> = Vec::new();
     get_substitution(

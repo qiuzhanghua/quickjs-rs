@@ -338,7 +338,16 @@ pub struct Regex {
 impl Regex {
     /// Compile `source` with `flags`.
     pub fn compile(source: &str, flags: Flags) -> Result<Regex, parser::PatternError> {
-        let parsed = parser::parse(source, flags)?;
+        // A pattern without `u`/`v` is a sequence of UTF-16 **code units**, not code points:
+        // `(?:😀)+` binds `+` to the low surrogate alone, and `[😀]` is a two-unit class.
+        // The parser reads `char`s, which cannot hold a lone surrogate and which read an
+        // astral character as one atom, so that view is spelled out first — see
+        // [`code_unit_source`].
+        let parsed = if flags.unicode || flags.unicode_sets {
+            parser::parse(source, flags)?
+        } else {
+            parser::parse(&code_unit_source(source), flags)?
+        };
         Ok(Regex {
             source: source.to_string(),
             flags,
@@ -349,7 +358,24 @@ impl Regex {
         })
     }
 
+    /// Whether matching proceeds per UTF-16 **code unit** rather than per code point.
+    ///
+    /// This decides what [`Regex::exec_at`]'s input means, so a caller that builds the
+    /// input itself has to ask:
+    ///
+    /// * `false` (`u` or `v`): the input is the string's code points, and the offsets a
+    ///   match reports count code points.
+    /// * `true`: the input is the string's UTF-16 code units, and the offsets count code
+    ///   units — which is the unit `lastIndex`, `index`, `.length` and the `d` flag's pairs
+    ///   are all expressed in, so those need no conversion at all.
+    pub fn per_code_unit(&self) -> bool {
+        !(self.flags.unicode || self.flags.unicode_sets)
+    }
+
     /// Run the pattern at `from`, returning the leftmost-first match.
+    ///
+    /// `input` and `from` are in the unit [`Regex::per_code_unit`] describes, and `from` has
+    /// to fall on a boundary of that kind.
     pub fn exec_at(&self, input: &[u32], from: usize) -> Option<Match> {
         let anchoring = if self.flags.sticky {
             Anchoring::At(from)
@@ -360,20 +386,97 @@ impl Regex {
     }
 }
 
+/// `source` rewritten so that every astral code point is read as its two code units.
+///
+/// Only non-Unicode patterns need this, and it has to happen before parsing rather than in
+/// the matcher: the unit a quantifier binds to and the unit a character class holds are both
+/// decided while parsing. `/😀+/` is `\uD83D\uDE00+` — two atoms, the second one repeated —
+/// and `/[\u{1F600}]/` is a class of two units, which is also why `/[😀-😁]/` is a
+/// `SyntaxError` (the range `\uDE00-\uD83D` is out of order).
+///
+/// Two forms need care because they are not "two atoms":
+///
+/// * `\😀` is an identity escape, and an identity escape is a single atom over both units, so
+///   it keeps its grouping (`(?:\uD83D\uDE00)`) — otherwise the `+` in `/\😀+/` would bind to
+///   the low surrogate alone.
+/// * Inside a class the same escape cannot open a group, so the backslash is simply dropped:
+///   `[\😀]` and `[😀]` are the same two-unit class.
+fn code_unit_source(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut escaped = false;
+    let mut in_class = false;
+    for c in source.chars() {
+        let backslash_before = std::mem::replace(&mut escaped, false);
+        if c == '\\' && !backslash_before {
+            escaped = true;
+            out.push(c);
+            continue;
+        }
+        if (c as u32) > 0xFFFF {
+            if backslash_before {
+                out.pop();
+                if !in_class {
+                    out.push_str("(?:");
+                    push_code_units(c as u32, &mut out);
+                    out.push(')');
+                    continue;
+                }
+            }
+            push_code_units(c as u32, &mut out);
+            continue;
+        }
+        if !backslash_before {
+            match c {
+                '[' if !in_class => in_class = true,
+                ']' => in_class = false,
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `\uNNNN\uNNNN` for an astral code point's surrogate pair.
+fn push_code_units(value: u32, out: &mut String) {
+    let offset = value - 0x10000;
+    for unit in [0xD800 + (offset >> 10), 0xDC00 + (offset & 0x3FF)] {
+        out.push_str(&format!("\\u{unit:04x}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Match `pattern` against `text`, returning the matched slice.
+    ///
+    /// The input is built in whichever unit the pattern matches in — code units without
+    /// `u`/`v`, code points with them — which is the contract [`Regex::per_code_unit`]
+    /// documents for `exec_at`.
     fn find(pattern: &str, flags: &str, text: &str) -> Option<String> {
         let regex = Regex::compile(pattern, Flags::parse(flags).expect("flags")).expect("pattern");
-        let input: Vec<u32> = text.chars().map(|c| c as u32).collect();
-        regex.exec_at(&input, 0).map(|m| {
-            input[m.start..m.end]
-                .iter()
-                .map(|cp| char::from_u32(*cp).unwrap_or('\u{fffd}'))
-                .collect()
-        })
+        let input: Vec<u32> = if regex.per_code_unit() {
+            text.encode_utf16().map(u32::from).collect()
+        } else {
+            text.chars().map(|c| c as u32).collect()
+        };
+        let matched = regex.exec_at(&input, 0)?;
+        let units: Vec<u16> = input[matched.start..matched.end]
+            .iter()
+            .flat_map(|unit| {
+                if *unit > 0xFFFF {
+                    let offset = unit - 0x10000;
+                    vec![
+                        0xD800 + (offset >> 10) as u16,
+                        0xDC00 + (offset & 0x3FF) as u16,
+                    ]
+                } else {
+                    vec![*unit as u16]
+                }
+            })
+            .collect();
+        Some(String::from_utf16_lossy(&units))
     }
 
     #[test]
@@ -595,5 +698,82 @@ mod tests {
             regex.exec_at(&input, 0).map(|m| (m.start, m.end)),
             Some((0, 0))
         );
+    }
+
+    // -- the matching unit: code unit without `u`/`v`, code point with them ---------
+
+    #[test]
+    fn a_dot_is_one_code_unit_without_the_unicode_flag() {
+        // §22.2.2.8: `.` matches one code unit, so an astral character is two of them.
+        assert_eq!(find("^.$", "", "\u{10300}"), None);
+        assert_eq!(find("^.$", "u", "\u{10300}").as_deref(), Some("\u{10300}"));
+        // The other three line terminators were only excluded on the repeat fast path
+        // before, so `/^.$/` and `/./` disagreed about them.
+        for terminator in ["\n", "\r", "\u{2028}", "\u{2029}"] {
+            assert_eq!(find(".", "", terminator), None, "{terminator:?}");
+            assert_eq!(find(".", "s", terminator).as_deref(), Some(terminator));
+        }
+    }
+
+    #[test]
+    fn a_quantifier_binds_to_one_code_unit_without_the_unicode_flag() {
+        // `/😀+/` is `\uD83D\uDE00+`: two atoms, and the repeat applies to the second.
+        assert_eq!(find("😀+", "", "😀😀").as_deref(), Some("😀"));
+        assert_eq!(find("😀+", "u", "😀😀").as_deref(), Some("😀😀"));
+        // A bare astral character is still two atoms that both have to be there.
+        assert_eq!(find("😀", "", "x😀").as_deref(), Some("😀"));
+        // An identity escape over an astral character is one atom, so `+` repeats the pair.
+        assert_eq!(find(r"\😀+", "", "😀😀").as_deref(), Some("😀😀"));
+    }
+
+    #[test]
+    fn a_class_without_the_unicode_flag_holds_code_units() {
+        // `[😀]` is `[\uD83D\uDE00]`, so it matches either half — including one on its own,
+        // which a `&str` cannot even spell (hence the raw `u32` input).
+        let regex = Regex::compile("[😀]", Flags::default()).expect("pattern");
+        let lone = [0xD83D];
+        assert_eq!(
+            regex.exec_at(&lone, 0).map(|m| (m.start, m.end)),
+            Some((0, 1))
+        );
+        let pair = [0xD83D, 0xDE00];
+        assert_eq!(
+            regex.exec_at(&pair, 0).map(|m| (m.start, m.end)),
+            Some((0, 1))
+        );
+        // The same class under `u` is one code point: the input is code points there, so
+        // the pair arrives as U+1F600 and the lone halves do not belong to the class.
+        let unicode = Regex::compile("[😀]", Flags::parse("u").expect("flags")).expect("pattern");
+        assert_eq!(
+            unicode.exec_at(&[0x1F600], 0).map(|m| (m.start, m.end)),
+            Some((0, 1))
+        );
+        assert!(unicode.exec_at(&lone, 0).is_none());
+        // A range over the halves is out of order, which the reference rejects too.
+        assert!(Regex::compile("[😀-😁]", Flags::default()).is_err());
+    }
+
+    #[test]
+    fn case_folding_differs_between_the_dialects() {
+        // `ſ` upper-cases to `S`, which crosses out of ASCII — and §22.2.2.9 step 2.e
+        // forbids that mapping in a non-Unicode pattern.
+        assert_eq!(find("s", "i", "\u{17F}"), None);
+        assert_eq!(find("s", "ui", "\u{17F}").as_deref(), Some("\u{17F}"));
+        // `K` KELVIN SIGN folds to `k` and is the other ASCII-crossing fold.
+        assert_eq!(find("k", "i", "\u{212A}"), None);
+        assert_eq!(find("k", "ui", "\u{212A}").as_deref(), Some("\u{212A}"));
+        // `\w` is `[A-Za-z0-9_]` plus its case-folding orbit under `i` in a Unicode
+        // pattern, which is where the two of them get in.
+        assert_eq!(find(r"\w", "i", "\u{17F}"), None);
+        assert_eq!(find(r"\w", "ui", "\u{17F}").as_deref(), Some("\u{17F}"));
+        assert_eq!(find(r"\w", "vi", "\u{212A}").as_deref(), Some("\u{212A}"));
+        // `ß` upper-cases to two characters (`"SS"`), so it only folds to itself without
+        // `u`; `ẞ` is in its simple case-folding orbit under `ui`.
+        assert_eq!(find("ß", "i", "ẞ"), None);
+        assert_eq!(find("ß", "ui", "ẞ").as_deref(), Some("ẞ"));
+        // `İ`.to_lowercase() is two code points (`i` + U+0307), and taking the first of
+        // them was how `\b/i` used to call U+0130 a word character.
+        assert_eq!(find("İ", "ui", "i"), None);
+        assert_eq!(find("i", "i", "İ"), None);
     }
 }

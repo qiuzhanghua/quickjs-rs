@@ -108,7 +108,24 @@ impl Matcher<'_> {
         self.input.get(position).copied()
     }
 
-    /// The simple lowercase mapping of a code point.
+    /// `Canonicalize` (§22.2.2.9): the form two characters are compared in.
+    ///
+    /// The two dialects disagree here in a way a script can see, so they are not one
+    /// function with a tweak:
+    ///
+    /// * A **non-Unicode** pattern canonicalises by upper-casing, and refuses a mapping
+    ///   that leaves the ASCII range (§22.2.2.9 step 2.e). `ß` upper-cases to two
+    ///   characters and so folds to itself; `ſ` (U+017F) upper-cases to `S`, but that
+    ///   crosses into ASCII, so `/\u017F/i` does **not** match `s`.
+    /// * A **Unicode** pattern canonicalises to the simple **case fold**, which has no such
+    ///   restriction: `/\u017F/ui` *does* match `s`, and `\w` therefore matches `ſ`.
+    ///
+    /// The fold table is not carried in full — that needs the Unicode case-folding data,
+    /// which this crate has no generator for. It does not need to be: a fold that lands in
+    /// ASCII can only come from one of the two code points below, so they are the whole
+    /// table for the ASCII-crossing case, and lower-casing covers the rest of the BMP
+    /// except for the handful of multi-character full folds (`İ`, `ß`, `ŉ`), which have no
+    /// *simple* fold and correctly answer themselves here.
     ///
     /// A code point that is not a `char` — an unpaired surrogate — has no case mapping, so
     /// it folds to itself rather than to U+FFFD.
@@ -116,12 +133,26 @@ impl Matcher<'_> {
         if !flags.ignore_case {
             return cp;
         }
-        // Full Unicode case folding needs the case tables; the simple mapping covers
-        // the ASCII and Latin-1 ranges scripts actually use.
-        match char::from_u32(cp) {
-            Some(c) => c.to_lowercase().next().unwrap_or(c) as u32,
-            None => cp,
+        let Some(c) = char::from_u32(cp) else {
+            return cp;
+        };
+        if flags.unicode || flags.unicode_sets {
+            // `LATIN SMALL LETTER LONG S` and `KELVIN SIGN`: whose case folding is `s` and `k`.
+            return match cp {
+                0x017F => u32::from(b's'),
+                0x212A => u32::from(b'k'),
+                _ => single(c.to_lowercase()).unwrap_or(cp),
+            };
         }
+        let Some(upper) = single(c.to_uppercase()) else {
+            return cp;
+        };
+        // §22.2.2.9 step 2.e: `ſ` upper-cases to `S`, but a non-ASCII character folding into
+        // ASCII is explicitly excluded, which is what separates `/i` from `/ui` here.
+        if cp >= 0x80 && upper < 0x80 {
+            return cp;
+        }
+        upper
     }
 
     fn chars_equal(&self, flags: Flags, a: u32, b: u32) -> bool {
@@ -320,7 +351,10 @@ impl Matcher<'_> {
                 _ => false,
             },
             Node::Any => match self.at(position) {
-                Some(c) if flags.dot_all || c != LINE_FEED => k(position + 1, caps),
+                // All four line terminators, not just `\n`: `single_char_matches` (the
+                // repeat fast path) already used `is_line_terminator`, so `/^.$/` and
+                // `/./` disagreed about U+2028 and U+2029.
+                Some(c) if flags.dot_all || !is_line_terminator(c) => k(position + 1, caps),
                 _ => false,
             },
             Node::Class(negated, ranges) => match self.at(position) {
@@ -355,27 +389,19 @@ impl Matcher<'_> {
                 if at_end { k(position, caps) } else { false }
             }
             Node::WordBoundary(want) => {
-                // §22.2.2.9 `WordCharacters` is `[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\u200C\u200D]`
-                // and, **under `iu`, the case-folding orbit of that set**: U+017F (LATIN SMALL
-                // LETTER LONG S) folds to `s` and U+212A (KELVIN SIGN) to `k`, so both are word
-                // characters there. `` inside `(?-i:…)` therefore stops seeing them, which is
-                // what `remove-ignoreCase-affects-slash-lower-b` asserts.
-                let is_word = |cp: u32| -> bool {
-                    if flags.ignore_case && flags.unicode {
-                        let mut candidates = vec![cp];
-                        candidates.push(self.fold(flags, cp));
-                        if let Some(ch) = char::from_u32(cp) {
-                            if let Some(upper) = ch.to_uppercase().next() {
-                                candidates.push(upper as u32);
-                            }
-                            if let Some(lower) = ch.to_lowercase().next() {
-                                candidates.push(lower as u32);
-                            }
-                        }
-                        return candidates.into_iter().any(is_word_char);
-                    }
-                    is_word_char(cp)
-                };
+                // §22.2.2.9 `WordCharacters` is `[A-Za-z0-9_]` and, **under `i` in a Unicode
+                // pattern, the case-folding orbit of that set**: U+017F (LATIN SMALL LETTER
+                // LONG S) folds to `s` and U+212A (KELVIN SIGN) to `k`, so both are word
+                // characters there, and `\b` treats them as such. `(?-i:…)` stops seeing them,
+                // which is what `remove-ignoreCase-affects-slash-lower-b` asserts.
+                //
+                // The orbit used to be spelled out here as a second copy of the folding rule
+                // (try the character, its upper case and its lower case). `fold` answers the
+                // same question in one place now, and the copy was wrong in a way the
+                // duplicate hid: `İ`.to_lowercase() is two characters, and taking the first
+                // made `\b/i` call U+0130 a word character.
+                let is_word =
+                    |cp: u32| -> bool { is_word_char(cp) || is_word_char(self.fold(flags, cp)) };
                 let before = position
                     .checked_sub(1)
                     .and_then(|p| self.at(p))
@@ -731,6 +757,18 @@ fn inner_groups(node: &Node) -> Option<(usize, usize)> {
 /// Whether `c` is a word character, as `\b` and `\w` define it.
 /// U+000A, the code point `\n` spells.
 const LINE_FEED: u32 = 0x0A;
+
+/// The single character an iterator yields, if it yields exactly one.
+///
+/// `ß`.to_uppercase() is `"SS"` and `İ`.to_lowercase() is `"i̇"`: neither is a *simple* case
+/// mapping, so a caller must treat the character as folding to itself rather than take the
+/// first character of the expansion.
+fn single<I: Iterator<Item = char>>(mut iterator: I) -> Option<u32> {
+    match (iterator.next(), iterator.next()) {
+        (Some(only), None) => Some(only as u32),
+        _ => None,
+    }
+}
 
 /// The four line terminators `.` does not match without the `s` flag.
 fn is_line_terminator(cp: u32) -> bool {
