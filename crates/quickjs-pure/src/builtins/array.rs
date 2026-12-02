@@ -1697,6 +1697,22 @@ fn write_element(
     index: usize,
     value: Value,
 ) -> JsResult<()> {
+    // The fast path is `[[Set]]` on a plain array, which is what the hot callers —
+    // `fill`, `copyWithin`, `push` — do millions of times: `new Array(64 << 20).fill(0)`
+    // took 16 seconds when every element went through the generic property setter.
+    //
+    // It is only safe while the element vector is the authority: no accessor or
+    // non-default attribute recorded for any index, and the array extensible and its
+    // elements writable. Inside the current length a store cannot even change `length`.
+    if object.is_array()
+        && object.elements_writable()
+        && !object.has_element_descriptors()
+        && object.is_extensible()
+        && index < object.array_length().unwrap_or(0)
+        && object.array_set(interp.heap, index, value.clone())
+    {
+        return Ok(());
+    }
     interp.set_property(object, &index.to_string(), value)
 }
 
