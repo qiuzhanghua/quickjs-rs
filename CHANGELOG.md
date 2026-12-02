@@ -41,7 +41,8 @@
 
 case folding 同时按方言分叉：非 Unicode 按大写折叠并拒绝「非 ASCII 折进 ASCII」
 （`/\u017F/i` 不匹配 `s`），Unicode 按简单 case fold（`ſ→s`、`K→k` 两个码点就够覆盖
-ASCII 跨越）。`regexp-modifiers` 因此 63 例全绿。
+ASCII 跨越）。`regexp-modifiers` 因此 **70/70** 全绿（含 5 条点号按码元、2 条 `\w` 的 orbit
+以及它的全部负向用例）。
 
 ### 一个被「RAB 缺口」藏起来的编译 bug
 

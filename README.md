@@ -18,7 +18,7 @@
   （长度跟随缓冲区、放不下即越界、`ValidateTypedArray` 对越界视图抛 `TypeError`、
   `transfer`/`transferToFixedLength`/`detached`，M8 最后一个挂着的缺口）、
   **非 `u` 正则按 UTF-16 码元匹配**（`/^.$/` 不再匹配 U+10300，case folding 按方言分叉，
-  `regexp-modifiers` 63 例全绿）、以及一个被「RAB 缺口」藏起来的**编译 bug**：
+  `regexp-modifiers` 70/70 全绿）、以及一个被「RAB 缺口」藏起来的**编译 bug**：
   `{ function g(){} }` 的函数声明被外层作用域的 scope-enter 丢掉（Annex B.3.3），
   test262 里 `for (const ctor of ctors) { function f(){} … }` 这一整族用例因此从未跑对过。
   原因与取舍写在 [`CHANGELOG.md`](CHANGELOG.md) 的「未发布」段
@@ -80,7 +80,7 @@
 | M4 | 内建库第一波（Object/Function/Array/String/Number/Math/JSON/Error/Reflect） | ✅ `test_builtin.js` 的 M4 部分 229/237 语句通过 |
 | M5 | ES6+ 运行期（class/generator/async/迭代/解构/模板/Proxy） | ✅ 私有类元素 `#x` 已在 M10a 补齐 |
 | M6 | 模块系统 + 动态 `import()` + JSON/text 模块 | ✅ `hello_module.js` 与参考逐字节一致 |
-| M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用；Unicode 属性表（`\p{…}`）**613/613**，含 `v` 模式 emoji 字符串属性（`\p{RGI_Emoji}` 等 7 个，`RGI_Emoji` 按规范实现为其余 6 个的并集）；`v` 模式集合运算（差/交/`\q{}`）、**lookbehind（含变长）**、**命名捕获组**（`m.groups` / `$<name>`）、**`RegExp.escape`** 均已补；**`\uXXXX` 字符串字面量现已保留孤立代理**（`Wtf8` 下沉到 `quickjs-parse`，字面量/AST/常量池/运行时同一表示）。Unicode 归一化（`String.prototype.{normalize,isWellFormed,toWellFormed}`）已实现，四种形式对 `NormalizationTest.txt` 全量一致，见 `scripts/normalize-conformance.py`。`String.prototype.replaceAll` 与 `$` 展开的共用实现 `GetSubstitution` 已补（`replaceAll` 45/45、`replace` 55/55，全部按 UTF-16 码元），正则子类的 `@@replace` 也因此可达。**ES2025 的 `(?ims-ims:…)` 修饰符已实现**（匹配器把"生效 flags"作为递归参数传下去；63 条用例 54 条转正），`\b` 的 `WordCharacters` 也按规范收成 ASCII 加折叠 orbit。**两处残留**：非 `u` 模式目前按码点而非 UTF-16 码元匹配（`/^.$/.test("𐌀")` 我们答 `true`），`\w` 在 `ui` 下缺完整 case folding（`\u017F`）——两者都是表示层缺口，逐条记在 [`docs/test262-status.md`](docs/test262-status.md) 的"仍然是缺口的"。 |
+| M7 | 正则引擎 + Unicode 表 | 🟡 `RegExp` 可用；Unicode 属性表（`\p{…}`）**613/613**，含 `v` 模式 emoji 字符串属性（`\p{RGI_Emoji}` 等 7 个，`RGI_Emoji` 按规范实现为其余 6 个的并集）；`v` 模式集合运算（差/交/`\q{}`）、**lookbehind（含变长）**、**命名捕获组**（`m.groups` / `$<name>`）、**`RegExp.escape`** 均已补；**`\uXXXX` 字符串字面量现已保留孤立代理**（`Wtf8` 下沉到 `quickjs-parse`，字面量/AST/常量池/运行时同一表示）。Unicode 归一化（`String.prototype.{normalize,isWellFormed,toWellFormed}`）已实现，四种形式对 `NormalizationTest.txt` 全量一致，见 `scripts/normalize-conformance.py`。`String.prototype.replaceAll` 与 `$` 展开的共用实现 `GetSubstitution` 已补（`replaceAll` 45/45、`replace` 55/55，全部按 UTF-16 码元），正则子类的 `@@replace` 也因此可达。**ES2025 的 `(?ims-ims:…)` 修饰符已实现**（匹配器把"生效 flags"作为递归参数传下去；63 条用例 54 条转正），`\b` 的 `WordCharacters` 也按规范收成 ASCII 加折叠 orbit。**非 `u` 模式现按 UTF-16 码元匹配**（匹配单位由 flags 决定；case folding 按方言分叉，`\u017F`/`U+212A` 两个 ASCII 跨越就是完整的表），`regexp-modifiers` 70/70，逐条记在 [`docs/test262-status.md`](docs/test262-status.md) §4.34。 |
 | M8 | BigInt / TypedArray / ArrayBuffer / WeakRef | 🟡 BigInt/TypedArray/DataView 可用，`WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry` 已补；resizable `ArrayBuffer` 的构造/`maxByteLength`/`resizable`/`resize` 已补（M15 S5 需要），`ArrayBuffer.isView` 也已补（且按规范**拒绝代理**），缺的是 resizable 的视图语义与 `TypedArray` 个别方法 |
 | ~~M8.5~~ | ~~`Atomics` / `SharedArrayBuffer`~~ | ❌ **不做**（见下） |
 | ~~M9.5~~ | ~~`os.setReadHandler`/`setWriteHandler`~~ | ❌ **不做**（见下） |

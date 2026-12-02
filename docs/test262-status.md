@@ -1371,7 +1371,7 @@ rejection（`capability-resolve-throws-no-close` 就是这种）——我们修�
 顺带一个**不是新缺口**的 bug：`.` 的递归路径只排除了 `\n`，而重复快路径用的是
 `is_line_terminator`，于是 `/^.$/` 和 `/./` 对 U+2028/U+2029 给出不同答案。
 
-`regexp-modifiers` 因此 63 例全绿（`dotall/with-dotall`、`without-dotall`、
+`regexp-modifiers` 因此 **70/70** 全绿（`dotall/with-dotall`、`without-dotall`、
 `without-dotall-unicode` 与 `Symbol.match/builtin-infer-unicode` 一并转正）。
 
 **解析器前瞻**：`(/😀/)` 曾报 `unexpected character '😀'`——`arrow_follows_paren` 用
