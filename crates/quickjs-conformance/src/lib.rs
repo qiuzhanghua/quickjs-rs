@@ -51,7 +51,19 @@ impl Engine {
     }
 
     fn run(&self, args: &[OsString]) -> std::io::Result<Output> {
-        let out = Command::new(&self.program).args(args).output()?;
+        let mut command = Command::new(&self.program);
+        command.args(args);
+        Self::finish(command.output()?)
+    }
+
+    /// Run with `dir` as the working directory.
+    fn run_in(&self, dir: &Path, args: &[OsString]) -> std::io::Result<Output> {
+        let mut command = Command::new(&self.program);
+        command.args(args).current_dir(dir);
+        Self::finish(command.output()?)
+    }
+
+    fn finish(out: std::process::Output) -> std::io::Result<Output> {
         Ok(Output {
             code: out.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -247,9 +259,10 @@ impl Harness {
         let mut report = Report::default();
         for case in cases {
             let args = case.args();
-            let verdict = match self.oracle.run(&args) {
+            let scratch = Scratch::new("self-check");
+            let verdict = match self.oracle.run_in(scratch.path(), &args) {
                 Err(err) => Verdict::Error(err.to_string()),
-                Ok(expected) => match self.oracle.run(&args) {
+                Ok(expected) => match self.oracle.run_in(scratch.path(), &args) {
                     Err(err) => Verdict::Error(err.to_string()),
                     Ok(actual) if actual == expected => Verdict::Match,
                     Ok(actual) => Verdict::Mismatch { expected, actual },
@@ -265,9 +278,22 @@ impl Harness {
         let mut report = Report::default();
         for case in cases {
             let args = case.args();
-            let verdict = match self.oracle.run(&args) {
+            // Each case gets its own working directory, and neither engine ever runs in
+            // the repository. `tests/test_std.js`'s `test_os()` writes to **relative**
+            // paths (`test_tmp_dir/tmp_file.txt`, `test_tmp_dir/test_link`), so running the
+            // corpus from the crate root left those artefacts in the source tree — every
+            // `cargo test` grew an untracked `crates/quickjs-cli/test_tmp_dir/`, and
+            // `git add -A` would have committed a symlink and a file stamped 1970 by
+            // `os.utimes`. Isolating the directory fixes the whole class rather than that
+            // one name: any future case that writes a file lands here too.
+            //
+            // Both engines share the directory, which is what keeps the comparison fair —
+            // a case that reads back what it wrote sees it on both sides. Sharing is safe
+            // because each case gets a fresh one.
+            let scratch = Scratch::new("case");
+            let verdict = match self.oracle.run_in(scratch.path(), &args) {
                 Err(err) => Verdict::Error(format!("reference: {err}")),
-                Ok(expected) => match self.candidate.run(&args) {
+                Ok(expected) => match self.candidate.run_in(scratch.path(), &args) {
                     Err(err) => Verdict::Error(format!("candidate: {err}")),
                     Ok(actual) if self.candidate.is_pending(&actual) => {
                         Verdict::Pending(first_line(&actual.stderr))
@@ -283,6 +309,40 @@ impl Harness {
             report.entries.push((case.clone(), verdict));
         }
         report
+    }
+}
+
+/// A working directory that removes itself.
+///
+/// Exists so no case can write into the repository: see the comment in
+/// [`Harness::run`] for what went wrong without it. `Drop` is best effort — on Windows a
+/// file still held open cannot be removed, and a leaked temp file is not a test failure.
+struct Scratch {
+    path: PathBuf,
+}
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "qjs-conformance-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("scratch working directory");
+        Scratch { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
