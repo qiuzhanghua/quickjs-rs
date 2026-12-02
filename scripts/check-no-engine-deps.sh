@@ -7,8 +7,8 @@
 #
 #   1. The engine — `quickjs-pure` and everything it pulls in — has an empty `cargo tree`.
 #      An embedder takes the interpreter, not an async runtime.
-#   2. The host layer may depend on tokio/libc/windows-sys, but only those, and only for
-#      the event loop. A new dependency there is a decision, so it has to be made
+#   2. The host layer may depend on the syscall layer (`libc`, `rustix`) and the Windows
+#      bindings, but only those. A new dependency there is a decision, so it has to be made
 #      deliberately by editing the list below.
 #
 #   ./scripts/check-no-engine-deps.sh
@@ -45,9 +45,14 @@ fi
 # (`linux-raw-sys`). All of it is the safe-syscall story NFR-6 needs rather than raw
 # `libc` in the host layer, so all of it is listed.
 #
+# `tokio` and its pull-ins (`bytes`, `mio`, `socket2`, `pin-project-lite`) were on this list
+# and in `Cargo.toml` from M9 until the `-d` batch: the event loop's readiness wait ended up
+# being `rustix::event::poll`, which is `poll(2)` itself, so nothing ever called tokio and
+# `cargo` warned about an unused dependency on every build. They are gone from both.
+#
 # One line on purpose: the loop below matches with surrounding spaces, and a newline
 # inside the string silently stopped `windows-sys` from matching.
-allowed=" libc bytes mio pin-project-lite socket2 tokio windows-link windows-sys rustix bitflags errno linux-raw-sys "
+allowed=" libc rustix bitflags errno linux-raw-sys windows-link windows-sys "
 
 for target in "" "--target x86_64-pc-windows-msvc" "--target x86_64-unknown-linux-gnu"; do
     # shellcheck disable=SC2086 # the empty case must expand to no argument at all

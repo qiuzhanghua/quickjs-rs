@@ -2,8 +2,8 @@
 //!
 //! The shape is `js_std_loop`'s, split in two. The engine owns the *logic* — what is due,
 //! what order to run it in — and this module owns the *waiting*, because the engine has no
-//! dependencies and cannot know whether "wait 10ms" means `thread::sleep`, a tokio timer or
-//! a test clock that jumps forward instantly.
+//! dependencies and cannot know whether "wait 10ms" means `thread::sleep`, an OS timer or a
+//! test clock that jumps forward instantly.
 //!
 //! ```text
 //! loop {
@@ -174,9 +174,9 @@ fn poll_and_fire(ctx: &mut Context<'_>, timeout: std::time::Duration) -> Result<
 
 /// Block for `delay`.
 ///
-/// `thread::sleep` rather than a tokio timer: the loop is synchronous — it calls into the
-/// engine between turns and the engine is not `async` — so there is no reactor to await on
-/// at this point. This is the same thing the reference does when `poll(2)` has only a
+/// `thread::sleep` rather than a reactor: the loop is synchronous — it calls into the engine
+/// between turns and the engine is not `async` — so there is nothing to await on at this
+/// point. This is the same thing the reference does when `poll(2)` has only a
 /// timeout and no descriptors.
 fn sleep(delay: std::time::Duration) {
     if !delay.is_zero() {

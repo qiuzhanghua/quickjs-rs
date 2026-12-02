@@ -38,7 +38,7 @@ js-gc = { package = "quickjs-gc", path = "../quickjs-gc", version = "0.13.1" }
 
 # `libc` 只为一件事而来：`dlopen`/`dlsym` 和 `RTLD_NOW`/`RTLD_LOCAL`。原生模块加载
 # 没有安全封装可用——`libloading` 是一个第三方 crate，而这一层的依赖面已经写进
-# scripts/check-no-engine-deps.sh 的注释里：引擎零依赖，宿主层可以有 tokio/rustix，
+# scripts/check-no-engine-deps.sh 的注释里：引擎零依赖，宿主层可以有 libc/rustix，
 # C ABI 层只有 libc，因为 `dlopen` 没有别的入口。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

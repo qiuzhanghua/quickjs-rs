@@ -179,7 +179,7 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 | NFR-4 | 确定性释放：`Rc` 语义，作用域结束即释放；循环引用由周期性 collector 回收（对齐上游 RD/GC 行为） | 析构计数器测试（finalizer 触发时机） |
 | NFR-5 | 无 panic 逃逸：宿主回调 panic 转为 `InternalError`；`catch_unwind` 边界；`--stack-size` 防爆栈 | fuzz + 深递归测试 |
 | NFR-6 | 安全：`unsafe` 只允许在 `gc`/`atomics`/`typed_array`/`c-api`/`value`/`interp` 六个引擎模块，另加**两处宿主例外** `quickjs-host/src/env.rs` 与 `crates/quickjs-host/src/signal.rs`（见下），逐处 `// SAFETY:`。**`interp.rs` 于 2026-12-01 加入**（见 `nfr-6-discussion.md` §7）：它目前清单里仍为零个 `unsafe` 块，纳入是为操作数栈的免检写入留出入口；任何一次使用都必须带 `// SAFETY:` 说明不变量。**2026-11-30 起回到"留着不用"**：2026-12-02 曾因帧的重写（§24/§25）把这条改成"要用"，但那次重写做完只拿到 1%，而操作数栈免检的评估是 0–2%（在唯一失败的 `call:recursion` 上是 0）——依据没了，见 `nfr-6-discussion.md` §26。**目标仍不下调**：0.5× 是需求，只是已知当前架构够不到（见 NFR-2 的已知缺口） | `#![warn(unsafe_op_in_unsafe_fn)]` + `scripts/check-unsafe.sh` 逐文件断言 `unsafe` 只出现在白名单里（进 `scripts/check.sh`） |
-| NFR-7 | 依赖最小化：**引擎 crate 零第三方依赖**（`quickjs-pure`/`parse`/`compile`/`regexp`/`gc` 及其传递闭包，`libc` 也避免）；**宿主层**（`quickjs-host`/`quickjs-cli`）在 **Unix** 上允许 `tokio`（fd 就绪）+ `libc`（`fcntl` 设 non-blocking），仅用于事件循环与 fd 就绪；**Windows 上改为 `windows-sys`**（见 NFR-8 / [`m16-plan.md`](m16-plan.md)：`rustix`/`libc` 全部走 `cfg(unix)`，Windows 分支只依赖 `windows-sys`，`std::os::windows::io` 替代 `std::os::fd`）；dev-deps 不限 | `cargo tree -p quickjs-pure` 审计为空（`scripts/check.sh` 断言）+ `scripts/check.sh` 校验宿主层的依赖白名单。**注**：Windows 分支落地前，宿主层在 Windows 上编译不过，这条白名单只在 Unix 上被真正验证过 |
+| NFR-7 | 依赖最小化：**引擎 crate 零第三方依赖**（`quickjs-pure`/`parse`/`compile`/`regexp`/`gc` 及其传递闭包，`libc` 也避免）；**宿主层**（`quickjs-host`/`quickjs-cli`）在 **Unix** 上允许 `rustix`（安全 syscall 层，含 `poll`）+ `libc`（`rustix` 没包的那几个调用），仅用于事件循环与 `os` 的 syscall 面；**Windows 上改为 `windows-sys`**（见 NFR-8 / [`m16-plan.md`](m16-plan.md)：`rustix`/`libc` 全部走 `cfg(unix)`，Windows 分支只依赖 `windows-sys`，`std::os::windows::io` 替代 `std::os::fd`）；dev-deps 不限 | `cargo tree -p quickjs-pure` 审计为空（`scripts/check.sh` 断言）+ `scripts/check.sh` 校验宿主层的依赖白名单。**注**：Windows 分支落地前，宿主层在 Windows 上编译不过，这条白名单只在 Unix 上被真正验证过 |
 | NFR-8 | 平台：macOS(arm64/x64)、Linux(x64/arm64)、Windows(msvc) | CI 矩阵。**已有矩阵（2026-12-02 新增，`.github/workflows/ci.yml`）**：`engine` 任务在 ubuntu/macos/windows 三格跑引擎七 crate 的 `cargo test`；`host` 任务在 ubuntu/macos 跑完整 `scripts/check.sh`（oracle 相关步骤在 CI 里响亮跳过）；`windows-host` 任务跑 `cargo check -p quickjs-host -p quickjs-cli -p quickjs-capi`，**`continue-on-error`，因为现在必红**。**当前状态（2026-12-02 实测）**：`quickjs-pure`/`parse`/`regexp`/`compile`/`gc`/`aot` 在 `x86_64-pc-windows-gnullvm` 上 `cargo check` **通过**（引擎零依赖、真跨平台）；`quickjs-host`/`quickjs-cli`/`quickjs-capi` **编译不过**（40 个错误，全是 `rustix`/`libc`/`std::os::fd`）。macOS(arm64) 通过。**这条 NFR 的「自动验证」到 `windows-host` 那一格转正才算成立**——`continue-on-error` 是「已知缺口」的写法，不是达标。Windows 对齐 C 版的方案与步骤见 [`m16-plan.md`](m16-plan.md) |
 | NFR-9 | 可调试：`--dump`、字节码反汇编、`trace` 分配跟踪、错误栈含行列与函数名 | 手工验收。`--dump` 已接线（第 2 批）；`-T`/`--trace` 与字节码反汇编仍未做 |
 | NFR-10 | 可测试：差分 oracle 框架（跑 C 版 `qjs` vs Rust `qjs`）+ test262 harness + fuzz 目标 | `cargo test` 一键运行；test262 见 `docs/test262-status.md`（`scripts/test262.sh`，因需外部 checkout 与一分钟墙钟，不进 `check.sh`） |
@@ -240,7 +240,7 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 - 宿主侧 overlay map 能避开 `unsafe`，但会让子进程看不到改动（`popen`/`os.exec` 直接用
   裸 `sh -c`），必须把 overlay 合并进每条 spawn 路径，四处不变量替代一次 `unsafe`。
 
-为什么此处是健全的：解释器全程单线程，`quickjs-host` 声明了 `tokio` 但不启动 runtime、
+为什么此处是健全的：解释器全程单线程，`quickjs-host` 用 `poll(2)` 在调用线程上等待、不起任何线程、
 不起工作线程，因此不存在与 `getenv` 的并发。若将来引入工作线程，`env.rs` 是必须重新论证
 的地方——把例外收敛到一个模块正是为了让这件事可审计。
 
@@ -257,7 +257,7 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 
 机制上有个实测结论：**`rustix` 1.1.6 把 `runtime` 模块标成 `pub(crate)`**，
 `kernel_sigaction` 对外不可达。改用 `libc::signal`——它本来就是宿主层的声明依赖
-（当初为 tokio/`AsyncFd` 计划带入，此前一直未被使用），且参考调的就是 `signal(3)`。
+且参考调的就是 `signal(3)`。
 
 ---
 

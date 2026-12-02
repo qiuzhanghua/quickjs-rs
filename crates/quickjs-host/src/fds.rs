@@ -57,7 +57,7 @@ mod tests {
         if cfg!(windows) {
             assert!(
                 !ARBITRARY_FDS,
-                "the reference never waited on arbitrary descriptors on Windows, and                  tokio's AsyncFd does not exist there; claiming otherwise would be a                  silently-never-firing handler"
+                "the reference never waited on arbitrary descriptors on Windows, and                  no portable mechanism exists there; claiming otherwise would be a                  silently-never-firing handler"
             );
         } else {
             assert!(ARBITRARY_FDS);

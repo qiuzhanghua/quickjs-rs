@@ -15,11 +15,10 @@
 //! # Why `libc` and not `rustix`
 //!
 //! `rustix` 1.1.6 keeps its `runtime` module `pub(crate)`, so `kernel_sigaction` — which is
-//! `pub unsafe fn` inside it — is not reachable from a dependent crate. `libc` is already a
-//! declared dependency of this crate (it was carried for the tokio/`AsyncFd` plan that never
-//! materialised, so until now nothing used it); this module is its first real use. `signal(3)`
-//! is also literally what the reference calls, so the disposition semantics match without
-//! translation.
+//! `pub unsafe fn` inside it — is not reachable from a dependent crate. `libc` is a declared
+//! dependency of this crate for the calls `rustix` does not wrap, and this module is one of
+//! them. `signal(3)` is also literally what the reference calls, so the disposition semantics
+//! match without translation.
 //!
 //! # Scope of the `unsafe`
 //!

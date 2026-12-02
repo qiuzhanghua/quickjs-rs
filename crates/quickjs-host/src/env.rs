@@ -31,10 +31,10 @@
 //! * The interpreter is single-threaded. Everything that reaches this module runs on the
 //!   thread that called into `Context::eval`, and this engine never runs JavaScript on
 //!   another thread.
-//! * `quickjs-host` declares `tokio` for descriptor readiness but starts no runtime and
-//!   spawns no worker thread, so there is no second thread to race with. If a future change
-//!   starts one, this module is where the argument has to be revisited — which is the point
-//!   of collecting it here.
+//! * `quickjs-host` starts no thread of its own. The event loop waits with `poll(2)` on the
+//!   calling thread and spawns nothing, so there is no second thread to race with. If a
+//!   future change starts one (`Worker`, say — see `docs/m16-plan.md`), this module is where
+//!   the argument has to be revisited, which is the point of collecting it here.
 //!
 //! # The panic these wrappers exist to prevent
 //!

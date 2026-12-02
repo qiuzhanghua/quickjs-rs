@@ -193,13 +193,13 @@ M9 悄悄破掉）。
 | 层 | 依赖 | 职责 | 约束 |
 |---|---|---|---|
 | `quickjs-pure` 及其闭包 | **无** | 引擎、字节码、内建对象 | `cargo tree` 必须为空，`scripts/check.sh` 断言 |
-| `quickjs-host` | `tokio`、`libc`、`windows-sys` | `std`/`os` 模块、事件循环 | 相当于参考实现的 `quickjs-libc.c` 之于 `quickjs.c` |
+| `quickjs-host` | `rustix`、`libc`、`windows-sys`（`tokio` 曾是计划，见本节末的「实施结果」） | `std`/`os` 模块、事件循环 | 相当于参考实现的 `quickjs-libc.c` 之于 `quickjs.c` |
 | `quickjs-cli` | 经 `quickjs-host` 传递 | 命令行与 REPL | 可以直接依赖宿主层 |
 
 理由不只是"干净"：嵌入者要的是解释器，不该被迫连带一个 async runtime。这与 NFR-11
 （可嵌入）是同一件事的两面。
 
-**Windows 的边界要说清**，因为 tokio 在这里帮不上忙：
+**Windows 的边界要说清**，因为异步运行时在这里帮不上忙：
 
 - `tokio::io::unix::AsyncFd` 是 `cfg(unix)` only。
 - `tokio::net::windows::named_pipe` 只覆盖**具名**管道，`os.pipe()` 是匿名管道。
@@ -242,6 +242,16 @@ let source_files = ["libregexp.c", "libunicode.c", "quickjs.c", "dtoa.c"];
 是**需要宿主手动调**的裸函数，`setTimeout` 只写在 `#[cfg(test)]` 里、靠 tokio 的
 `tokio::time::sleep` 实现。**结论：那个生态里没有"零依赖 fd 多路"的现成范例可以照抄**，
 它走的是"把定时器和事件循环外包给 tokio"这条路，而 tokio 对我们的 NFR-7 是一票否决。
+
+#### 实施结果（2026-12-03 补记）
+
+上面这一段是**当时的计划**，落地的结果比它窄：事件循环的就绪等待用了
+`rustix::event::poll`（就是 `poll(2)` 本身），tokio 一次都没被调用。于是
+`quickjs-host` 的 `Cargo.toml` 里那个 `tokio`（连同 `bytes`/`mio`/`socket2`/
+`pin-project-lite` 四个传递依赖）从 M9 起一直是**死重量**，`cargo` 每次构建都报
+`unused_dependencies`；做 `-d` 那一批时一并删掉了，`scripts/check-no-engine-deps.sh`
+的白名单同步收窄。**结论没变（宿主层可以有 syscall 依赖），只是清单比计划小了一圈**：
+现在是 `rustix` + `libc` + `windows-sys`，`cargo tree -p quickjs-host` 只剩 6 行。
 
 （它唯一值得借鉴的是 M9a：`Func::new` 把闭包 `Box` 起来作为函数对象自带的 opaque 数据，
 生命周期交给 JS 对象的 finalizer。但那依赖 `JS_NewClassID` 给 `RustFunction` 分配 class ID
