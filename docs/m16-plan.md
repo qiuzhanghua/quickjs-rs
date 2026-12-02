@@ -395,7 +395,9 @@ M16 第 5 步（CI 矩阵）                        ← 0.5 天
 | 4. Unix 侧 `check.sh` 全绿、`verify-claims` 不变 | ✅ 91/97 + 26 个数字 |
 | 5. NFR-8 改成有 CI 链接的表述 | ✅ 见 `requirements.md` NFR-8 |
 
-**第 3 条是唯一没有完全达成的。** 诚实的说法是：Windows 上「文件面等价」有 15 条断言，
+**第 3 条是唯一没有完全达成的。** 收工时记下了两条可选路和推荐理由（建议不做 A，因为
+参考在 Windows 上跑起来会混进 MinGW 与 ucrt 的差异，逐字比较的前提就破了），见
+[`handoff.md`](handoff.md) §4「M16 剩下的三项」第 1 项。 诚实的说法是：Windows 上「文件面等价」有 15 条断言，
 「与参考逐字相同」没有断言。要补的话，得让 `lang-diff.py` 能在 Windows 上跑，而它依赖
 `oracle/` 里的 C 构建——那是一个「在 Windows 上装 MinGW 编参考实现」的独立工程，
 不属于 M16 的范围。

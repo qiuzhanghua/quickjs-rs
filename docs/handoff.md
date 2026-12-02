@@ -16,6 +16,11 @@
 >
 > **四条全部修完，而且每条都有门禁**。这是第一次——上一版有四条「查实但没修」，
 > 再上一版连四条都没人知道。
+>
+> **但 M16 本身还剩三项没闭环**，明天从 §4 的「**M16 剩下的三项**」开始。最要紧的一句：
+> Windows 上「文件面等价」有 15 条断言，「与参考逐字相同」**零**断言 —— 这是唯一没过的
+> 验收，而它缺的不是代码，是一个判断（要不要在 Windows 上把参考解释器也编出来，我的建议
+> 是不要，理由在那节里）。
 > 权威记录：[`test262-status.md`](test262-status.md) §4.37 / §4.38。
 
 ---
@@ -158,8 +163,8 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 
 ### 现在的头号问题
 
-**不是性能，是「门禁覆盖不到的地方」。** 上一版这里有四条，两条已经修掉**并且进了门禁**，
-两条还在：
+**不是性能，是「门禁覆盖不到的地方」。** 上一版这里有四条，现在**四条全部修完并且都进了
+门禁**；M16 自己还剩三项没闭环，在 §4 的「M16 剩下的三项」：
 
 | 缺口 | 现状 | 权威记录 |
 |---|---|---|
@@ -171,8 +176,10 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 前三条的门禁是 `scripts/host-gaps.py`（10 个探针，全是 `must`，没有登记中的 gap）
 加上 `lang-diff.py` 里的 `test_std.js`（11/12，剩下那条参考自己也失败），再加大脑侧
 `crates/quickjs-pure/tests/memory.rs` 的 10 条精确断言（对象的增量必须恰好是 2，属性的
-增量必须恰好是 3 —— 「大于零」这种断言抓不到差一）。**只有 Windows 还没有任何断言**，
-所以「绿」依然不代表它不存在。
+增量必须恰好是 3 —— 「大于零」这种断言抓不到差一）。Windows 那一条的门禁是
+`scripts/check-windows.sh`（进 `check.sh`）加 `crates/quickjs-host/tests/fs_portable.rs`
+（15 条，两边都跑），**但它们是编译期与文件面，不含 `test_std.js` 的逐字比较** ——
+那条缺口连同另两项记在后面的「M16 剩下的」。
 
 **为什么这些一直没显形**：上游 `tests/test_std.js` 第 2–3 行就是那两个 `import`，而
 `lang-diff.py` 用 `EXCLUDED_FILES` 把整个文件排除了，理由是「需要 `std`/`os` 宿主模块」——
@@ -331,6 +338,86 @@ handler 注册成功、永不触发）。前者按平台选 shell，后者非 st
 它需要参考解释器做比较，而那是 Unix C 构建，所以 CI 跑的是 `fs_portable.rs`。
 「文件面等价」有 15 条断言，「与参考逐字相同」没有 —— 要补得先在 Windows 上装 MinGW
 编出参考实现，是独立工程。
+
+### M16 剩下的三项（2026-12-03 收工状态，明天从这里开始）
+
+M16 的五个实施步骤全做完了，`check.sh` 全绿。但**「计划做完了」不等于「验收全达成」** ——
+下面三项是收工时的真实状态，按「明天该不该动」排序。第一项有明确验收标准，第二项只需改
+措辞，第三项是「别再重复错话」。
+
+#### 1. Windows 上跑 `test_std.js`（❌ 未达成，M16 唯一没过的验收）
+
+`m16-plan.md` §6 第 3 条要求「Windows 上 `test_std.js` 的若干用例通过」。做不到，因为
+`lang-diff.py` 拿**参考解释器**做逐字比较，而参考是 Unix C 构建（`scripts/setup-oracle.sh`
+是个 sh 脚本，`Makefile:92` 指定 `CROSS_PREFIX?=x86_64-w64-mingw32-`，`quickjs-libc.c:69`
+无条件 `#include <pthread.h>`）。所以 CI 的 `host (windows-latest)` 跑的是
+`fs_portable.rs`：**「文件面等价」有 15 条断言，「与参考逐字相同」零断言。**
+
+明天第一步**不是写代码，是选路**：
+
+| 路 | 做什么 | 成本 | 得到的 |
+|---|---|---|---|
+| A | 在 Windows 上装 MinGW/msys2，把参考解释器编出来，再让 `lang-diff.py` 在那边跑 | 1–2 天，且 `setup-oracle.sh` 要port成 PowerShell | Windows 上「与参考逐字相同」也成立 |
+| B | 把 `test_std.js` 里**不需要 oracle** 的断言搬成 `fs_portable.rs` 用例 | 半天 | 「哪些行为被钉住了」变成清单，而不是「没测」 |
+
+**我倾向 B，理由不是成本低，是 A 的产出被高估了。** A 真正交付的是「Windows 上也有参考
+实现可跑」，而**参考实现自己也不是 MSVC**（MinGW + winpthreads 才编得过），所以在 Windows
+上跑出来的差异会混进「MinGW 的 libc 与 ucrt 的差异」，`lang-diff` 的逐字比较前提就破了。
+换句话说 A 花两天买到一个**判据本身可疑**的门禁 —— 这正是 §3 讲的「绿得没意义」的另一种形态。
+
+B 的具体做法：`test_std.js` 里每个用例读一遍，分成「读回自己刚写的」（可搬，`fs_portable`
+现在就是这个形态）、「与参考的打印逐字对比」（不可搬）两类；前者搬完，后者在
+`m16-plan.md` §9 的验收表里从「⚠️ 部分」改成一句明话：**「Windows 的验收口径是文件面
+等价，不是与参考逐字相同，理由是参考在 Windows 上不是一个可信判据。」**
+
+**判据**：Windows 上要么 `test_std.js` 通过（A），要么 `m16-plan.md` / `requirements.md`
+把口径改成上面那句话并且 `fs_portable.rs` 覆盖到了 `test_std.js` 里可搬的全部用例（B）。
+
+#### 2. `Worker` 在 Windows 上不存在（口径已定，但没写进 requirement）
+
+方案 C 的口径是「MSVC 上 `os`/`std` 等价，`Worker` 不做」，代码里也确实没有。问题是
+**这句话只活在 `m16-plan.md` 里**，而 `requirements.md` NFR-8 写的是「Windows(msvc)」，
+一句边界都没带。下一个读 requirement 的人会以为 `Worker` 在 Windows 上应该有。
+
+明天第一步（半小时）：在 NFR-8 的状态列里补一句「`Worker` 不在 Windows 覆盖面，理由：
+参考靠 MinGW 的 winpthreads，MSVC 上它自己也没有」；同时确认 `lib.rs` 里那个
+`#[cfg]`/`Worker` 定义旁有一行注释指回这句。
+
+**判据**：`grep -A2 -n Worker docs/requirements.md` 能读到这条边界，而不是只读到「Windows」。
+这一条**不要实现 Worker** —— 它是「上游自己也没有」的东西，做了等于替 MSVC 造一个
+winpthreads 的替代，与「对齐参考」的目标相反。
+
+#### 3. msvc 与 gnullvm 的分工（✅ 已覆盖，但别再写错话）
+
+收工时我一度以为「MSVC 没验过」，那是错的，值得记下来防止下次重犯：
+
+| 谁 | 跑在 | 目标 |
+|---|---|---|
+| CI `host (windows-latest)` | windows-latest 原生 | `x86_64-pc-windows-msvc`（ucrt） |
+| 本机 `scripts/check-windows.sh` | 这台 Mac | `x86_64-pc-windows-gnullvm`（MinGW CRT） |
+
+两个都绿，所以**两套 CRT 都过了**。而 `fs_portable.rs` 断言的是 errno **常量**而不是数字，
+所以它不依赖哪套 CRT —— 这不是漏洞，是刻意的（见 §4.38）。
+
+明天第一步：无。别再写「只验了 gnullvm，msvc 没验」。
+
+#### 收工时的 CI 状态（明天第一眼看这个）
+
+* run **46888058718** = **X**，但**只有 `engine (macos-latest)` 的结论是 `cancelled`**：
+  它排队排了 15 分钟（GitHub 的 macOS arm64 容量提示就挂在 annotation 里），被我下一次
+  push（`faa6d7a`）的 `concurrency: cancel-in-progress: true` 掐掉了。**不是代码红。**
+* run **46892655614**（`faa6d7a`）收工时在排队。明天先 `gh run view 46892655614`。
+* **教训（今天新学到的）**：`cancel-in-progress: true` 加 macOS 排队 15 分钟 = 下一个 push
+  会掐死上一个 run 里还在排队的 macOS job，**run 变红而代码没问题**。判断真红还是被掐，
+  看 step 级 `conclusion`（`cancelled` 对 `failure`），别只看 run 级的 X：
+  `gh api repos/qiu.../actions/jobs/<id> | jq '.conclusion, [.steps[]|{n:.number,c:.conclusion}]'`。
+  要么接受这个噪音，要么把 `engine` 的 macOS 那格从 `cancel-in-progress` 里摘出去 —— 我先
+  没动，因为它也可能是「运行中的 job 被掐」，那种情况取消是对的。
+
+#### 如果明天只有半小时
+
+按这个顺序：**2（改 NFR-8 措辞，半小时）→ 3（无动作）→ 1（选路，先不实施）**。
+选路这一步本身半小时能做完并且是明天唯一需要人脑判断的事，剩下的都是执行。
 
 ### 性能（NFR-2）不在这个队列里
 
