@@ -332,6 +332,28 @@ fn receiver_element(
     interp.get_property_key(object, &PropertyKey::from(index.to_string()))
 }
 
+/// `HasProperty(O, key)`: whether an index is present, proxy traps included.
+///
+/// Distinct from [`receiver_element`] answering `Some`: `[[Get]]` on a proxy forwards to the
+/// target and answers `undefined` for a key the target does not have, so a "get is not
+/// undefined" test reads an absent element as present. The spec only ever asks
+/// `HasProperty` — `copyWithin`, `sort`'s hole detection and `Object.keys` all depend on the
+/// difference.
+fn receiver_has(
+    interp: &mut Interp<'_>,
+    object: &Gc<JsObject>,
+    index: usize,
+) -> JsResult<bool> {
+    if object.proxy_state().is_none()
+        && object.is_array()
+        && let Some(value) = object.array_get(index)
+        && !matches!(value, Value::Hole)
+    {
+        return Ok(true);
+    }
+    interp.has_property_key(object, &PropertyKey::from(index.to_string()))
+}
+
 /// The copying receiver, still used by the methods that *write* to the receiver.
 ///
 /// Those have a second, larger problem: `push.call({length: 0}, 1)` must define `"0"` on
@@ -758,13 +780,24 @@ pub(crate) fn iterator(
     this: Value,
     kind: IteratorKind,
 ) -> JsResult<Value> {
-    // The source is kept as given, **not** materialised: the array methods copy an
+    // `ToObject(this)` happens *here*, not on the first `next`: §22.1.5.x step 1 is
+    // `Let O be ToObject(this value); ReturnIfAbrupt(O)`, so
+    // `Array.prototype.entries.call(undefined)` throws immediately. Deferring it to the
+    // first step made the same call answer a perfectly good iterator.
+    let source = match &this {
+        Value::Undefined | Value::Null => {
+            return Err(interp.type_error("cannot convert undefined or null to object"));
+        }
+        Value::Object(_) => this,
+        primitive => Value::Object(interp.object_from(primitive)?),
+    };
+    // The source is kept as an object, **not** materialised: the array methods copy an
     // array-like up front, but an iterator must not, because
     // `Array.prototype.keys.call({length: 2**32 + 1})` is legal and only advances a
     // few steps before `break`.
     let proto = interp.new_iterator_prototype("Array Iterator", array_iterator_next);
     let object = interp.new_object(Some(proto));
-    object.define_data("_source", this);
+    object.define_data("_source", source);
     object.define_data("_index", Value::Int(0));
     object.define_data(
         "_kind",
@@ -1191,21 +1224,22 @@ fn find_index(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
 }
 
 fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let array = receiver_copy(interp, &this)?;
+    // The receiver, not a copy: §23.1.3.6 step 11 is `Set(O, k, value, true)`, so
+    // `fill.call({length: 2}, 1)` writes the argument object and answers *it*.
+    let array = receiver(interp, &this)?;
     // The *logical* length, not the dense vector's: `new Array(3).fill(1)` has three
     // holes and no storage at all, and filling them has to reach index 2.
     let current_len = receiver_length(interp, &array)?;
     let value = arg(args, 0);
-    let start = normalise(arg_int_or(args, 1, 0) as f64, current_len);
-    let end = normalise(
-        match args.get(2) {
-            None | Some(Value::Undefined) => current_len as f64,
-            Some(value) => value.to_number(),
-        },
-        current_len,
-    );
+    // `ToIntegerOrInfinity` on both bounds: `fill(1, Symbol())` is a `TypeError`, and
+    // `Value::to_number` answers `NaN` for a symbol instead of refusing.
+    let start = relative_index(interp, args.get(1), current_len)?;
+    let end = match args.get(2) {
+        None | Some(Value::Undefined) => current_len,
+        Some(_) => relative_index(interp, args.get(2), current_len)?,
+    };
     for index in start..end {
-        store_or_throw(interp, &array, index, value.clone())?;
+        write_element(interp, &array, index, value.clone())?;
     }
     Ok(Value::Object(array))
 }
@@ -1593,9 +1627,15 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
         let offset = if backwards { count - 1 - step } else { step };
         let from = start + offset;
         let to = target + offset;
-        match receiver_element(interp, &object, from)? {
-            Some(value) => write_element(interp, &object, to, value)?,
-            None => {
+        // Presence is `HasProperty`, not `[[Get]] is not undefined`: a proxy that answers
+        // `undefined` for a missing element still has the element *absent*, and the spec
+        // then deletes the destination rather than writing `undefined` into it.
+        let present = receiver_has(interp, &object, from)?;
+        if present {
+            let value = receiver_element(interp, &object, from)?;
+            write_element(interp, &object, to, value.unwrap_or(Value::Undefined))?;
+        } else {
+            {
                 // §23.1.3.4 step 15.f.i is `DeletePropertyOrThrow`, so a non-configurable
                 // destination index is a `TypeError`, not a silent skip.
                 if !interp.delete_property(&object, &to.to_string())? {
