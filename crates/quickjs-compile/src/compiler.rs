@@ -1306,12 +1306,25 @@ impl Compiler {
     /// order, because the reference walks its scope chain, which is built by
     /// prepending.
     fn emit_scope_enter(&mut self, block: u64) {
-        let hoisted = std::mem::take(&mut self.state().hoisted);
-        let mut mine: Vec<(HoistTarget, u32)> = hoisted
-            .into_iter()
-            .filter(|(owner, _, _)| *owner == block)
-            .map(|(_, target, pool_index)| (target, pool_index))
-            .collect();
+        // Only *this* scope's hoisted declarations are consumed here; the rest stay in the
+        // list for the scope that owns them. `std::mem::take` used to empty the whole list,
+        // so entering an outer scope threw away every nested block's function
+        // declarations: `function h(){ { function k(){} } return k; }` answered
+        // `undefined`, and `{ function g(){} }` was `undefined` even *inside* the block.
+        // That is one Annex B rule the engine otherwise implements (a sloppy-mode function
+        // in a block is also a `var` of the enclosing function), and it is what makes the
+        // `for (const ctor of ctors) { function f(){} … }` shape in test262 work.
+        let mut hoisted = std::mem::take(&mut self.state().hoisted);
+        let mut rest = Vec::with_capacity(hoisted.len());
+        let mut mine: Vec<(HoistTarget, u32)> = Vec::new();
+        for (owner, target, pool_index) in hoisted.drain(..) {
+            if owner == block {
+                mine.push((target, pool_index));
+            } else {
+                rest.push((owner, target, pool_index));
+            }
+        }
+        self.state().hoisted = rest;
         mine.sort_by_key(|(target, _)| match target {
             HoistTarget::Arg(index) | HoistTarget::Loc(index) => *index,
             HoistTarget::Global(_) => u32::MAX,
