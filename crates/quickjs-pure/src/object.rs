@@ -318,6 +318,20 @@ impl JsObject {
         };
     }
 
+    /// Whether this object has a `[[ViewedArrayBuffer]]` internal slot.
+    ///
+    /// Deliberately *not* `typed_array_parts().is_some() || data_view_parts().is_some()`
+    /// written at each call site: `ArrayBuffer.isView` must answer `false` for a Proxy
+    /// whose target is a view, because a Proxy has no such slot and `[[Get]]` is never
+    /// reached. Keeping the predicate here means the "no proxy, no prototype" rule lives
+    /// in one place.
+    pub fn is_array_buffer_view(&self) -> bool {
+        matches!(
+            &self.data.borrow().kind,
+            ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. }
+        )
+    }
+
     /// The `(buffer, offset, length)` of a `DataView`, or `None` when this is not one.
     pub fn data_view_parts(&self) -> Option<(Gc<JsObject>, usize, usize)> {
         match &self.data.borrow().kind {

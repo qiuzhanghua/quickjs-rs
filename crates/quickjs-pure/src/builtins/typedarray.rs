@@ -337,6 +337,7 @@ fn install_array_buffer(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     define_method(&proto, "transfer", 0, buffer_transfer, interp);
     define_method(&proto, "slice", 2, buffer_slice, interp);
     define_method(&proto, "resize", 1, buffer_resize, interp);
+    define_method(&constructor, "isView", 1, buffer_is_view, interp);
     // `maxByteLength` and `resizable` are accessors for the same reason `byteLength` is: a
     // detached buffer answers `0`/`false` rather than a stale number.
     let max_getter = interp.new_native("get maxByteLength", 0, buffer_max_byte_length_getter);
@@ -619,6 +620,17 @@ fn buffer_storage_of(interp: &Interp<'_>, this: &Value) -> JsResult<Rc<RefCell<B
     this.as_object()
         .and_then(|object| object.array_buffer_storage())
         .ok_or_else(|| interp.type_error("not an ArrayBuffer"))
+}
+
+/// `ArrayBuffer.isView(arg)`.
+///
+/// The one predicate here that must *not* accept a Proxy: §25.1.3.1 tests for the
+/// `[[ViewedArrayBuffer]]` internal slot, and a Proxy over a typed array has none (it is
+/// not a view, it merely forwards to one). `isArrayBufferView` in the reference behaves
+/// the same way.
+fn buffer_is_view(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let view = matches!(arg(args, 0), Value::Object(object) if object.is_array_buffer_view());
+    Ok(Value::Bool(view))
 }
 
 /// `ArrayBuffer.prototype.byteLength`.
