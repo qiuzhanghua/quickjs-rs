@@ -226,7 +226,7 @@ impl<'a> Lexer<'a> {
         Some(c)
     }
 
-    fn reset_to(&mut self, position: Position) {
+    pub(crate) fn reset_to(&mut self, position: Position) {
         self.pos = position.offset as usize;
         self.line = position.line;
         self.column = position.column;

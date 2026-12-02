@@ -3739,6 +3739,18 @@ impl<'a> Parser<'a> {
             let token = lexer.next_token()?;
             match token.kind {
                 TokenKind::Eof => return Ok(false),
+                // A `/` may open a regular expression literal, and this scan has to agree
+                // with the parser about which it is. A pattern can contain `(`, `)` and `[`
+                // without balancing them, and lexing one as division also made the
+                // pattern's characters into tokens — `(/😀/)` was a `SyntaxError` about an
+                // identifier, because `😀` is not one. Re-scan from the slash; if no pattern
+                // terminates on this line there is none, and the scan carries on after the
+                // `/` exactly as division did.
+                TokenKind::Punct(Punct::Slash) | TokenKind::Punct(Punct::SlashEq) => {
+                    if lexer.re_scan_regex(token.span.start).is_err() {
+                        lexer.reset_to(token.span.end);
+                    }
+                }
                 TokenKind::Punct(Punct::LParen)
                 | TokenKind::Punct(Punct::LBracket)
                 | TokenKind::Punct(Punct::LBrace) => depth += 1,
