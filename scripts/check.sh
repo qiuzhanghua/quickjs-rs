@@ -26,6 +26,16 @@ echo "== scripts/check-unsafe.sh (NFR-6)"
 echo "== scripts/check-no-engine-deps.sh (NFR-7)"
 ./scripts/check-no-engine-deps.sh
 
+# The host layer: `import * as std from "std"`, `std`'s export surface, `os.seek` with a
+# BigInt offset, and the `-d` memory report. None of these is visible to test262 (it only
+# runs `test/built-ins`) or to `lang-diff.py` (which excluded `tests/test_std.js`) — which
+# is exactly how four hard gaps survived while five milestones were declared done
+# (docs/test262-status.md §4.37). Each probe is either a `must` or a declared gap, and a
+# declared gap that starts passing fails: a gap list nobody prunes stops describing the
+# tree.
+echo "== scripts/host-gaps.py (host layer: std/os modules, os.seek, -d)"
+python3 ./scripts/host-gaps.py
+
 # The C ABI from the C side: a C program compiled against the reference `quickjs.h` and
 # linked against our `libquickjs.so`. It is cheap and it is the only thing that proves the
 # header's inline constructors decode our bits (docs/m15-plan.md §2). Skips loudly when
