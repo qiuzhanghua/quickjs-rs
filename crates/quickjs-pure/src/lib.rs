@@ -70,6 +70,7 @@ pub mod bigint;
 pub mod builtins;
 pub mod insn;
 pub mod interp;
+pub mod memory;
 pub mod module;
 pub mod normalize;
 mod normalize_tables;
@@ -86,6 +87,7 @@ mod tzif;
 pub mod value;
 
 pub use interp::{FdInterest, Interp, JsResult, Signal, Task, Turn};
+pub use memory::{ClassCensus, MemoryUsage};
 pub use object::{Callable, ClassDef, ClassId, Exotic, JsObject, ObjectKind, Opaque, Property};
 pub use value::{Cell, JsString, Value};
 
@@ -965,6 +967,24 @@ impl<'rt> Context<'rt> {
             Some(interp) => interp.take_timer_errors(),
             None => Vec::new(),
         }
+    }
+
+    /// Measure what this context occupies, as `qjs -d` and `JS_ComputeMemoryUsage` report it.
+    ///
+    /// O(live heap blocks): it walks the registry rather than reading counters, so it cannot
+    /// drift the way a counter incremented at two hundred call sites can. Call it behind a
+    /// debug flag, not in a loop.
+    pub fn memory_usage(&mut self) -> (MemoryUsage, ClassCensus) {
+        // The interpreter has to exist for the realm's own objects to be in the measurement
+        // — building it here is the difference between "an empty heap" and "a realm".
+        self.interp();
+        memory::compute(&self.runtime.heap)
+    }
+
+    /// The same measurement, rendered as the report `qjs -d` prints.
+    pub fn dump_memory_usage(&mut self) -> String {
+        let (usage, census) = self.memory_usage();
+        memory::dump(&usage, &census)
     }
 
     /// Take the buffered output, leaving the buffer empty.

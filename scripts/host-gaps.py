@@ -74,8 +74,6 @@ OS_EXPORTS = [
 # The gaps this gate was written to find. Emptying an entry is the whole point; the
 # staleness check is what makes someone do it.
 GAPS = {
-    "dump:short": "`-d` is parsed and read nowhere: no output at all",
-    "dump:long": "`--dump` is the same field, so it prints nothing either",
 }
 
 problems = []
@@ -216,14 +214,53 @@ def main():
             detail = f"os.seek(fd, BigInt(6), 0) answered {got!r}, want 'bigint:6'"
         probe("os:seek-bigint", "`os.seek` keeps a BigInt offset a BigInt", ok, detail)
 
-        # `-d` / `--dump`: NFR-3 and NFR-9 both hang off this flag, and it printed
-        # nothing at all. "Non-empty" is a low bar on purpose — the shape of the report
-        # is M16-era work; the bug this gate catches is the flag being a no-op.
+        # `-d` / `--dump`: NFR-3 (memory stats) and NFR-9 (debuggability) both hang off this
+        # flag, and it printed nothing at all for the whole life of the CLI — accepted,
+        # stored in the options struct, read nowhere. The bar is the reference's own shape
+        # rather than "non-empty", because "non-empty" is satisfied by a stray newline and
+        # this is the gate that is supposed to stop that from ever being enough.
         for name, flag in (("dump:short", "-d"), ("dump:long", "--dump")):
-            code, out, err = run_js(ours, "", [flag])
-            probe(name, f"`{flag}` prints a memory report",
-                  code == 0 and out.strip() != "",
-                  f"exit {code}, {len(out)} bytes on stdout")
+            code, out, err = run_js(ours, "let o = { a: 1 }; let v = [1, 2, 3];", [flag])
+            missing = [
+                wanted
+                for wanted in ("QuickJS memory usage -- ", "NAME", "objects", "  properties")
+                if wanted not in out
+            ]
+            probe(
+                name,
+                f"`{flag}` prints the reference-shaped memory report",
+                code == 0 and not missing,
+                f"exit {code}, {len(out)} bytes on stdout, missing {missing}",
+            )
+        # `-q -d` is the reference's instantiation benchmark: the only measurement of what an
+        # interpreter costs to create. It has to be `-q` *and* `-d`, and it has to be timed.
+        code, out, err = run([ours, "-q", "-d"])
+        probe(
+            "dump:instantiation",
+            "`-q -d` also prints the instantiation timings",
+            code == 0 and "Instantiation times (ms):" in out,
+            f"exit {code}, {len(out)} bytes on stdout",
+        )
+
+        # Two `--memory-limit` behaviours that `qjs.c` pins down and that this CLI got
+        # wrong in opposite directions: a limit too small to hold a realm used to `panic!`
+        # (exit 101, a core dump for a supported flag), and `-m 0` used to mean "no memory at
+        # all" because the value was passed straight through — `qjs.c` guards with
+        # `if (memory_limit != 0)` and never calls the setter.
+        code, out, err = run([ours, "--memory-limit", "100000", "-e", "1"])
+        probe(
+            "limit:too-small",
+            "a limit too small for the realm reports it the way `qjs.c` does",
+            code == 2 and "qjs: cannot allocate JS context" in err,
+            f"exit {code}, stderr {err.strip().splitlines()[:1]}",
+        )
+        code, out, err = run([ours, "--memory-limit", "0", "-e", "1"])
+        probe(
+            "limit:zero",
+            "`--memory-limit 0` leaves the default, as `qjs.c`'s `!= 0` guard says",
+            code == 0,
+            f"exit {code}, stderr {err.strip()[:120]}",
+        )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

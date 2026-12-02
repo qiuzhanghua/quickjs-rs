@@ -1912,12 +1912,41 @@ fn memory_report_names_what_it_knows() {
     unsafe {
         quickjs::state::JS_ComputeMemoryUsage(engine.runtime, usage.as_mut_ptr());
         let usage = usage.assume_init();
-        // The two real fields: the atoms this runtime interned (at least the pinned 251) and
-        // a positive object count.
+        // The two fields that were real before the engine learned to classify its heap: the
+        // atoms this runtime interned (at least the pinned 251) and a positive object count.
         assert!(usage.atom_count >= 251, "atom_count = {}", usage.atom_count);
         assert!(usage.obj_count > 0, "obj_count = {}", usage.obj_count);
-        // The limit is zero when the host did not set one, which is the honest answer.
-        assert_eq!(usage.malloc_limit, 0);
+        // The rows the walk fills. Checked as *relations* rather than as numbers: a report
+        // whose strings outnumber its objects by nothing, or whose property count is zero,
+        // is wrong in a way that "> 0" would not catch.
+        assert!(usage.str_count > 0, "str_count = {}", usage.str_count);
+        assert!(
+            usage.str_size >= usage.str_count,
+            "a string holds at least one byte: {} bytes over {} strings",
+            usage.str_size,
+            usage.str_count
+        );
+        assert!(
+            usage.prop_count > usage.obj_count,
+            "the realm's builtins have more than one property each: {} props over {} objects",
+            usage.prop_count,
+            usage.obj_count
+        );
+        assert!(
+            usage.c_func_count > 100,
+            "hundreds of builtins: {}",
+            usage.c_func_count
+        );
+        assert_eq!(
+            usage.shape_count, 0,
+            "this engine has no shapes; a non-zero count would be invented"
+        );
+        // `memory allocated` has to cover the blocks it says it holds.
+        assert!(usage.malloc_count >= usage.obj_count);
+        assert!(usage.malloc_size > usage.obj_size);
+        // -1 when the host did not set one: the reference's `(size_t)-1`. Zero would be a
+        // different statement — "no memory at all" — and the two must not be confused.
+        assert_eq!(usage.malloc_limit, -1);
 
         // A limit set through `JS_SetMemoryLimit` shows up, and so does the engine's own.
         quickjs::state::JS_SetMemoryLimit(engine.runtime, 1 << 20);

@@ -47,6 +47,7 @@
 #![warn(missing_docs)]
 
 use std::alloc::{Layout, dealloc};
+use std::any::Any;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
 use std::ops::Deref;
@@ -82,6 +83,14 @@ pub trait Trace {
         0
     }
 }
+
+/// The visitor [`Heap::for_each_live`] drives: one `&dyn Any` per live box, which the caller
+/// downcasts to whatever it recognises.
+pub type LiveVisitor<'f> = dyn FnMut(&dyn Any) + 'f;
+
+/// How a box hands its value to a [`LiveVisitor`]: the monomorphised shim stored in each
+/// [`Header`].
+type VisitFn = unsafe fn(NonNull<Header>, &mut LiveVisitor<'_>);
 
 /// Visitor used by [`Trace`] implementations.
 ///
@@ -239,6 +248,15 @@ struct Header {
     heap: NonNull<Heap>,
     trace_fn: unsafe fn(NonNull<Header>, &mut Tracer),
     drop_fn: unsafe fn(NonNull<Header>),
+    /// Hands the value out as `&dyn Any`, which is how [`Heap::for_each_live`] can look at
+    /// what a box holds without knowing its type.
+    ///
+    /// One function pointer per box is what it costs, and it is worth it: without it the heap
+    /// can count boxes but cannot say what they are, and a memory report that can only say
+    /// "1151 blocks" is a report nobody can act on. The reference has the same shape for the
+    /// same reason — `JS_ComputeMemoryUsage` walks `gc_obj_list` and switches on
+    /// `gc_obj_type`.
+    visit_fn: VisitFn,
     /// [`Trace::external_bytes`] for the concrete type, so the heap can subtract a box's
     /// payload on the free path without knowing what it is.
     payload_fn: unsafe fn(NonNull<Header>) -> usize,
@@ -259,6 +277,20 @@ unsafe fn trace_impl<T: Trace + 'static>(h: NonNull<Header>, tracer: &mut Tracer
     let value = unsafe { &*(*b.as_ptr()).value.get() };
     if let Some(v) = value {
         v.trace(tracer);
+    }
+}
+
+/// Hand the box's value to `f` as `&dyn Any`.
+///
+/// The downcast is what makes a memory report possible: `quickjs-gc` cannot name a
+/// `JsObject`, and should not have to.
+unsafe fn visit_impl<T: Trace + 'static>(h: NonNull<Header>, f: &mut LiveVisitor<'_>) {
+    let b = h.cast::<GcBox<T>>();
+    // SAFETY: `h` came from a `GcBox<T>` allocation, and the caller of `for_each_live`
+    // promises not to free anything while it walks.
+    let value = unsafe { &*(*b.as_ptr()).value.get() };
+    if let Some(value) = value {
+        f(value as &dyn Any);
     }
 }
 
@@ -452,6 +484,28 @@ impl Heap {
     /// Number of live boxes.
     pub fn live_count(&self) -> usize {
         self.live.get()
+    }
+
+    /// Visit every live box's value as `&dyn Any`.
+    ///
+    /// This is what a memory report is built from: the heap knows how many boxes it holds
+    /// and how big they are, but only the types themselves know what is inside them, so the
+    /// caller downcasts. The reference's `JS_ComputeMemoryUsage` does the same thing by
+    /// walking `gc_obj_list` and switching on each entry's `gc_obj_type`.
+    ///
+    /// `f` **must not allocate from this heap or free anything**: the walk holds no borrow
+    /// (the box pointers are snapshotted first) but a value released mid-walk would leave a
+    /// dangling entry in that snapshot. Inspection only.
+    ///
+    /// O(live boxes), so this belongs behind a debug flag, not in a script-visible loop.
+    pub fn for_each_live(&self, f: &mut LiveVisitor<'_>) {
+        let snapshot: Vec<NonNull<Header>> =
+            self.boxes.borrow().iter().flatten().copied().collect();
+        for header in snapshot {
+            // SAFETY: the pointer came from the live registry and `f` may not free anything,
+            // so the box is still there and still holds its value.
+            unsafe { (header.as_ref().visit_fn)(header, f) };
+        }
     }
 
     /// Approximate number of bytes held by live boxes (excluding external
@@ -680,6 +734,7 @@ impl<T: Trace + 'static> Gc<T> {
                 heap: NonNull::from(heap),
                 trace_fn: trace_impl::<T>,
                 drop_fn: drop_impl::<T>,
+                visit_fn: visit_impl::<T>,
                 payload_fn: payload_impl::<T>,
                 size: std::mem::size_of::<GcBox<T>>(),
                 align: std::mem::align_of::<GcBox<T>>(),

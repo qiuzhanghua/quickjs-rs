@@ -15,10 +15,16 @@
 //! # Why the memory report is not a fabrication
 //!
 //! `JS_ComputeMemoryUsage` fills a `JSMemoryUsage` whose fields a C program prints. Filling
-//! them with plausible-looking zeros would be worse than filling the two that are actually
+//! them with plausible-looking zeros would be worse than filling the ones that are actually
 //! known: a host that logs `malloc_size` and sees `0` knows the number is unavailable, whereas
-//! one that sees an invented `4096` believes it. So the live-box count and its bytes are real,
-//! and the fields this engine cannot account for are zero with a comment naming which.
+//! one that sees an invented `4096` believes it.
+//!
+//! Every field is now measured by the engine's own walk (`engine::memory::compute`), which
+//! visits the live heap blocks and downcasts — the same design as the reference's
+//! `JS_ComputeMemoryUsage`, which walks its object lists. The one field pair left at zero is
+//! `shape_count`/`shape_size`: this engine has no hidden-class sharing, so there is nothing to
+//! count, and `JS_DumpMemoryUsage` prints it as `(not modelled)` rather than as a measured
+//! zero.
 
 use core::ffi::{c_char, c_int, c_void};
 
@@ -366,9 +372,9 @@ pub unsafe extern "C" fn JS_NewContextRaw(rt: *mut JsRuntime) -> *mut JsContext 
 
 /// `JS_ComputeMemoryUsage`: fill `s` with what this runtime occupies.
 ///
-/// Two fields are real (the live box count and its bytes); the rest are zero, because the
-/// engine does not account for them separately. See the module docs for why zero rather than
-/// a plausible number.
+/// Every field is measured, by the engine's own walk (`engine::memory::compute`). It used to
+/// fill two and zero the rest; now the only fields left at zero are the ones this engine
+/// genuinely has no equivalent for, and each is commented where it is set below.
 ///
 /// # Safety
 ///
@@ -380,22 +386,38 @@ pub unsafe extern "C" fn JS_ComputeMemoryUsage(rt: *mut JsRuntime, s: *mut JSMem
     }
     let mut usage = JSMemoryUsage::default();
     if let Some(runtime) = unsafe { rt.as_ref() } {
-        let heap = runtime.engine.heap();
-        let live = heap.live_count();
-        let bytes = heap.allocated_bytes();
-        // `obj_count`/`obj_size` are the only pair the engine can answer: every live box is
-        // an object, a string, a symbol or a cell, and the heap does not distinguish them.
-        usage.obj_count = i64::try_from(live).unwrap_or(i64::MAX);
-        usage.obj_size = i64::try_from(bytes).unwrap_or(i64::MAX);
-        usage.malloc_size = usage.obj_size;
-        usage.malloc_count = usage.obj_count;
-        // The limit, when the host set one, is what "can still be handed out" is relative to.
-        if let Some(limit) = runtime.engine.memory_limit() {
-            usage.malloc_limit = i64::try_from(limit).unwrap_or(i64::MAX);
-            let used = runtime.engine.heap().allocated_bytes();
-            usage.memory_used_size = i64::try_from(limit.saturating_sub(used)).unwrap_or(0);
-        }
-        usage.atom_count = i64::try_from(runtime.atoms.borrow().len()).unwrap_or(i64::MAX);
+        let (measured, _) = engine::memory::compute(runtime.engine.heap());
+        usage.malloc_count = measured.malloc_count;
+        usage.malloc_size = measured.malloc_size;
+        usage.memory_used_count = measured.memory_used_count;
+        usage.memory_used_size = measured.memory_used_size;
+        // -1 for "no limit", which is the reference's `(size_t)-1` and is what the table
+        // prints; `JS_SetMemoryLimit(rt, 0)` therefore reports 0, not "unlimited".
+        usage.malloc_limit = measured.malloc_limit;
+        usage.str_count = measured.str_count;
+        usage.str_size = measured.str_size;
+        usage.obj_count = measured.obj_count;
+        usage.obj_size = measured.obj_size;
+        usage.prop_count = measured.prop_count;
+        usage.prop_size = measured.prop_size;
+        usage.shape_count = measured.shape_count;
+        usage.shape_size = measured.shape_size;
+        usage.js_func_count = measured.js_func_count;
+        usage.js_func_size = measured.js_func_size;
+        usage.js_func_code_size = measured.js_func_code_size;
+        usage.js_func_pc2line_count = measured.js_func_pc2line_count;
+        usage.js_func_pc2line_size = measured.js_func_pc2line_size;
+        usage.c_func_count = measured.c_func_count;
+        usage.array_count = measured.array_count;
+        usage.fast_array_count = measured.fast_array_count;
+        usage.fast_array_elements = measured.fast_array_elements;
+        usage.binary_object_count = measured.binary_object_count;
+        usage.binary_object_size = measured.binary_object_size;
+        // `atom_count`/`atom_size` are the C API's own interned names: the engine has no atom
+        // table (property keys are ordinary strings there), but this layer *does* intern the
+        // names a C host passes in, and a binding that leaks atoms wants to see them.
+        let atoms = runtime.atoms.borrow();
+        usage.atom_count = i64::try_from(atoms.len()).unwrap_or(i64::MAX);
     }
     // SAFETY: the caller guarantees a writable pointer.
     unsafe { s.write(usage) };
@@ -403,8 +425,10 @@ pub unsafe extern "C" fn JS_ComputeMemoryUsage(rt: *mut JsRuntime, s: *mut JSMem
 
 /// `JS_DumpMemoryUsage`: print the report to `fp`.
 ///
-/// Rendered as `key: value` lines rather than the reference's formatted table, because the
-/// numbers behind the table do not exist here; the two that do are named exactly.
+/// The same table `qjs -d` prints, rendered by the same function
+/// (`engine::memory::dump`), so a C host and the CLI cannot drift apart. The reference's
+/// `JS_DumpMemoryUsage(stdout, &stats, rt)` needs `rt` for its per-class census; the caller
+/// passes the one it computed `s` from.
 ///
 /// # Safety
 ///
@@ -413,22 +437,54 @@ pub unsafe extern "C" fn JS_ComputeMemoryUsage(rt: *mut JsRuntime, s: *mut JSMem
 pub unsafe extern "C" fn JS_DumpMemoryUsage(
     fp: *mut c_void,
     s: *const JSMemoryUsage,
-    _rt: *mut JsRuntime,
+    rt: *mut JsRuntime,
 ) {
     if fp.is_null() || s.is_null() {
         return;
     }
     // SAFETY: the caller guarantees a live `FILE *` and a filled structure.
     let usage = unsafe { &*s };
-    let report = format!(
-        "objects: {}\nobject bytes: {}\natoms: {}\nmalloc limit: {}\n",
-        usage.obj_count, usage.obj_size, usage.atom_count, usage.malloc_limit
-    );
+    let census = match unsafe { rt.as_ref() } {
+        Some(runtime) => engine::memory::compute(runtime.engine.heap()).1,
+        None => engine::memory::ClassCensus::default(),
+    };
+    let report = engine::memory::dump(&memory_usage_of(usage), &census);
     // SAFETY: `fp` is a `FILE *` the caller opened; `fwrite` reads `len` bytes from `report`.
     unsafe {
         let write: unsafe extern "C" fn(*const c_void, usize, usize, *mut c_void) -> usize =
             core::mem::transmute(libc::fwrite as unsafe extern "C" fn(_, _, _, _) -> _);
         write(report.as_ptr().cast(), 1, report.len(), fp);
+    }
+}
+
+/// The C struct, as the engine's own structure — field for field, so the renderer takes one
+/// type rather than two.
+fn memory_usage_of(usage: &JSMemoryUsage) -> engine::memory::MemoryUsage {
+    engine::memory::MemoryUsage {
+        malloc_count: usage.malloc_count,
+        malloc_size: usage.malloc_size,
+        memory_used_count: usage.memory_used_count,
+        memory_used_size: usage.memory_used_size,
+        malloc_limit: usage.malloc_limit,
+        str_count: usage.str_count,
+        str_size: usage.str_size,
+        obj_count: usage.obj_count,
+        obj_size: usage.obj_size,
+        prop_count: usage.prop_count,
+        prop_size: usage.prop_size,
+        shape_count: usage.shape_count,
+        shape_size: usage.shape_size,
+        js_func_count: usage.js_func_count,
+        js_func_size: usage.js_func_size,
+        js_func_code_size: usage.js_func_code_size,
+        js_func_pc2line_count: usage.js_func_pc2line_count,
+        js_func_pc2line_size: usage.js_func_pc2line_size,
+        c_func_count: usage.c_func_count,
+        array_count: usage.array_count,
+        fast_array_count: usage.fast_array_count,
+        fast_array_elements: usage.fast_array_elements,
+        binary_object_count: usage.binary_object_count,
+        binary_object_size: usage.binary_object_size,
     }
 }
 

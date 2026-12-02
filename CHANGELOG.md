@@ -4,6 +4,45 @@
 
 ## 未发布
 
+### `-d` / `--dump`：内存报告
+
+`-d` 从 v0.13.1 之前就一直被解析、存进 `Options`、然后**没有任何一处读它**，所以 `qjs -d`
+输出零字节。这不只是少个调试开关：NFR-3 的「`-d` 统计对比」与 NFR-9 的「`--dump`」都把验收
+挂在这个选项上，而那两条验收因此一直无法执行。
+
+现在它输出参考形状的报告（`memory allocated` / `strings` / `objects` / `  properties` /
+`  shapes` / `bytecode functions` / `  bytecode` / `C functions` / `arrays` / `  fast arrays` /
+`  elements` / `binary objects`），并且 `JS_ComputeMemoryUsage` 从「填两个字段、其余为 0」
+变成填全部字段——两边调同一个渲染函数，不会漂。
+
+**做法是量，不是记。** 加计数器意味着在两百个定义属性、压元素的地方各写一句，漏一句就是
+静默错数——这正是 `Heap::measure_used` 拒绝维护运行总量的理由。所以 `quickjs-gc` 的 `Header`
+多了一个 `visit_fn`（每盒 8 字节），`Heap::for_each_live` 把每个活动盒子以 `&dyn Any` 交出
+来，`quickjs-pure/src/memory.rs` downcast 后累加。参考的 `JS_ComputeMemoryUsage` 同样是
+遍历（`gc_obj_list` 按 `gc_obj_type` 分派），所以这是同一个设计。
+
+两处刻意留白，都写在报告里而不是闷着：`shapes` 恒 0（本引擎没有隐藏类共享，渲染成
+`(not modelled)`），`atoms` 不印（属性键是普通字符串）。
+
+第一次能对比了（空 realm）：`memory allocated` 518737 B 对参考 175872 B，其中
+**属性表一项就占 248320 B（48%）**——一个属性槽在这里 80 字节，参考约 9 字节，因为参考把
+939 个属性塞进 120 个共享 shape 里。缺的 `shapes` 就是这 29.6× 的原因，要动就是动对象模型。`-q -d` 的 instantiation 计时也实现了
+（参考 `qjs.c` 的 `empty_run && dump_memory` 分支，100 次取最优）。
+
+### `--memory-limit` 的两处 CLI 分歧
+
+`-d` 和内存限额一碰就露出来的两条，都是照着 `qjs.c` 改的：
+
+* `--memory-limit 100000 -e 1` **panic，退出码 101**。`from_async::install` 里那句「装不上
+  就是引擎 bug」的 `panic!` 是对的，但「限额太小、装不下 realm」不是 bug 而是配置，所以
+  现在按 `qjs.c` 里 `JS_NewCustomContext` 返回 NULL 那条路走：`qjs: cannot allocate JS
+  context`，退出 2。判据是 `Heap::over_limit()` —— 引擎把分配拒绝折成可捕获的
+  `InternalError`，没有 NULL 可以看。
+* `--memory-limit 0` 原来被当作「一个字节都不给」。C API 那边 0 确实是这个意思，但 `qjs.c`
+  有 `if (memory_limit != 0)` 守卫，在 CLI 层它就是「不改默认值」。现在两个意思各自归位
+  （`--stack-size 0` 同一条守卫，一并改）。报告表头因此把「没设」印成 `-1`、「设成 0」
+  印成 `0` —— 差一字节的两个状态不能印成同一个数。
+
 ### 宿主层：`import "std"`/`"os"`、`std` 的导出面、`os.seek` 的 BigInt
 
 四条从 v0.13.1 起就登记在 `docs/test262-status.md` §4.37 的宿主层缺口，修了两条半：
@@ -34,7 +73,7 @@
 * `.github/workflows/ci.yml`：`engine` 三平台跑引擎 crate 测试、`host` 两平台跑完整
   `check.sh`、`windows-host` 跑 Windows 编译（`continue-on-error`，因为已知必红）。
   NFR-8 的「CI 矩阵」到这里才有第一个实现。
-* `scripts/host-gaps.py`：宿主层的 7 个探针（5 个 `must` + `-d` 的两条登记为 gap），
+* `scripts/host-gaps.py`：宿主层的探针（`-d` 修完后是 10 个 `must`、0 个 gap），
   一条登记过的缺口开始通过就算失败，逼人回来改表。
 * `scripts/m15-capi.sh` 在非 ELF 平台上响亮跳过。此前它在 macOS 上 `exit 2`
   （`libquickjs.so` 在那边叫 `.dylib`），所以**这台机器的 `check.sh` 从来不是绿的**。

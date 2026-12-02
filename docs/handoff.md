@@ -1,21 +1,22 @@
 # 交接：换一台机器继续
 
-写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1 批：CI、宿主层缺口）。
+写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1/2 批：CI、宿主层缺口、`-d`）。
 `main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.13.1 已发布，
 六个 crate 都在 crates.io 上；工作区干净，**stash 为空**。
 
 > **接手第一件事：读 §3 末尾的「现在的头号问题」。** 上一版列了四条「查实但没修」的缺口，
-> 现在**两条已修、两条还在**，而「修了一半」比「全没修」更容易骗人：
+> 现在**三条已修、一条还在**，而「修了一半」比「全没修」更容易骗人：
 >
 > | 缺口 | 现在 |
 > |---|---|
 > | `import * as std from "std"` / `"os"` | ✅ 已修（28 / 71 个导出，`test_std.js` 11/12 通过） |
 > | `std` 的导出面 | ✅ 已修（`Error`/`urlGet` 补上；`in`/`out`/`err` 已可枚举） |
-> | `-d` / `--dump` | ❌ 仍然零输出——**第 2 批**，`scripts/host-gaps.py` 把它登记成 gap |
+> | `-d` / `--dump` | ✅ 已修（参考形状的报告 + `-q -d` 的 instantiation 计时） |
 > | Windows | ❌ 仍然编不过——M16，见 [`m16-plan.md`](m16-plan.md) |
 >
-> 前两条现在**有门禁**（`scripts/host-gaps.py` + `lang-diff.py` 的 `test_std.js`），
-> 后两条还没有。权威记录：[`test262-status.md`](test262-status.md) §4.37 / §4.38。
+> 前三条现在**有门禁**（`scripts/host-gaps.py` 的 10 个 `must` + `lang-diff.py` 的
+> `test_std.js`），Windows 是唯一一条还没有任何断言的。
+> 权威记录：[`test262-status.md`](test262-status.md) §4.37 / §4.38。
 
 ---
 
@@ -164,12 +165,14 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 |---|---|---|
 | `import * as std from "std"` / `"os"` | ✅ **已修**。`load_native` 认这两个名字，与全局 `std`/`os` 共用同一份 `exports()` 列表。`--std` 仍是普通对象而不是命名空间（残留差异见 §4.37） | §4.37 |
 | `std` 的导出面 | ✅ **已修**。真正缺的只有 `Error`/`urlGet`（原文说缺 5 个是量错了，`Object.keys` vs `getOwnPropertyNames`）；`in`/`out`/`err` 现在可枚举；`os` 删掉了多余的 `SEEK_*` | §4.37 |
-| `-d` / `--dump` | ❌ **仍然零输出**，第 2 批。NFR-3 的「`-d` 统计对比」与 NFR-9 的「`--dump`」都挂在这个选项上 | §4.37 |
+| `-d` / `--dump` | ✅ **已修**。报告按参考的表形输出，`JS_ComputeMemoryUsage` 也从「填两个字段」变成填全部；`-q -d` 的 instantiation 计时一并实现 | §4.37 |
 | Windows | ❌ `quickjs-pure` 等 6 个 crate **编译通过**；`quickjs-host`/`cli`/`capi` **40 个错误**（`rustix`/`libc`/`std::os::fd`） | §4.38、[`m16-plan.md`](m16-plan.md) |
 
-前两条的门禁是 `scripts/host-gaps.py`（7 个探针：5 个 `must` + 2 个登记为 gap 的 `-d`）
-加上 `lang-diff.py` 里的 `test_std.js`（11/12，剩下那条参考自己也失败）。**后两条还没有
-任何断言**，所以「绿」依然不代表它们不存在。
+前三条的门禁是 `scripts/host-gaps.py`（10 个探针，全是 `must`，没有登记中的 gap）
+加上 `lang-diff.py` 里的 `test_std.js`（11/12，剩下那条参考自己也失败），再加大脑侧
+`crates/quickjs-pure/tests/memory.rs` 的 10 条精确断言（对象的增量必须恰好是 2，属性的
+增量必须恰好是 3 —— 「大于零」这种断言抓不到差一）。**只有 Windows 还没有任何断言**，
+所以「绿」依然不代表它不存在。
 
 **为什么这些一直没显形**：上游 `tests/test_std.js` 第 2–3 行就是那两个 `import`，而
 `lang-diff.py` 用 `EXCLUDED_FILES` 把整个文件排除了，理由是「需要 `std`/`os` 宿主模块」——
@@ -182,8 +185,9 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 
 **先补验证，再修功能。** 理由在 §3 的「现在的头号问题」：上一版那四条缺口全部落在
 `check.sh` 覆盖不到的地方，而 `check.sh` 本身很严（26 个数字、三段 C ABI、91/97 差分）——
-严的门禁加上一个整块没人测的宿主层，等于「绿得没意义」。**剩下的两条（`-d`、Windows）
-仍然处在这个状态**，所以下一步是继续第 2 批，而不是去做别的新功能。
+严的门禁加上一个整块没人测的宿主层，等于「绿得没意义」。**现在只剩 Windows 仍然处在
+这个状态**，其余三条都进了 `scripts/host-gaps.py`。所以下一步是第 3 批（Windows），
+而不是去做别的新功能。
 
 ### 第 0 批：让缺口能被自动发现（✅ 已完成）
 
@@ -191,7 +195,7 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 |---|---|
 | 三平台 CI 矩阵 | ✅ `.github/workflows/ci.yml`。`engine` 三平台、`host` 两平台跑 `check.sh`、`windows-host` 是 `continue-on-error` 的已知缺口 |
 | `test_std.js` 进差分 | ✅ 11/12 通过（余下一条参考自己失败） |
-| 给 `-d` 加「输出非空」断言 | ✅ `scripts/host-gaps.py` 的 `dump:short`/`dump:long`，现在登记为 gap |
+| 给 `-d` 加「输出非空」断言 | ✅ `scripts/host-gaps.py` 的 `dump:short`/`dump:long`，当时登记为 gap，第 2 批已转成 must |
 
 **这一批的价值不是修复，是止损**：不做它，后面每一步修完都会重新滑回「没人测」的状态。
 
@@ -213,11 +217,63 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 - `quickjs-pure` 的 `HostSurface` trait —— `Context`（`--std` 启动时）与 `Interp`
   （模块加载中）都实现它，宿主模块代码因此只有一份。
 
-### 第 2 批：`-d` / `--dump`（2–3 天，未开工）
+### 第 2 批：`-d` / `--dump`（✅ 已完成）
 
-C 版输出七类统计（objects / properties / shapes / C functions / arrays / strings …），
-要有这些计数器才谈得上对齐。**务实做法**：先输出能数出来的（对象、字符串、数组），明确标注
-「参考有 shapes / C functions 两行我们没有」——比空白强，也让 NFR-9 的「可调试」至少成立。
+**落地方式与计划不同，而且值得记下来**：计划说「要有这些计数器才谈得上对齐」，实际上
+一个计数器都没加。做法是**量而不是记**——`Heap::for_each_live` 遍历活动盒子，把每个值以
+`&dyn Any` 交出来，报告侧 downcast 后累加。理由和 `Heap::measure_used` 拒绝维护运行总量
+的理由是同一条：计数器要在两百个定义属性、压元素的地方各加一次，漏一处报告就静默错，
+而测量不会漏。参考的 `JS_ComputeMemoryUsage` 同样是遍历（走 `gc_obj_list` + 按
+`gc_obj_type` 分派），所以这是同一个设计，不是替代品。
+
+代价是 `Header` 多一个函数指针（`visit_fn`，每盒 8 字节）。`bench.sh` 的校验和没动。
+
+| 行 | 真假 |
+|---|---|
+| `memory allocated` | 真——活动盒子数与它们的总字节 |
+| `strings` / `objects` / `  properties` | 真——字符串按字节，属性按槽位容量 |
+| `  shapes` | **恒 0**，打印成 `(not modelled)`：这个引擎没有隐藏类共享 |
+| `bytecode functions` / `  bytecode` / `  pc2line` | 真 |
+| `C functions` | 真——`Native` 与 `Host` 两种 callable |
+| `arrays` / `  fast arrays` / `  elements` | 真；本引擎没有字典表示，所以两者只差空/非空 |
+| `binary objects` | 真；**视图不重复计字节**（字节归 buffer） |
+
+**顺带修掉两条 `--memory-limit` 的 CLI 分歧**（`-d` 与限额一碰就露出来）：
+`--memory-limit 100000` 原来是 **panic，退出码 101**（`from_async::install` 里那句
+「装不上就是引擎 bug」的 panic），现在按 `qjs.c` 的样子打 `qjs: cannot allocate JS context`
+并退出 2；`--memory-limit 0` 原来被当成「一个字节都不给」（因为值直接传给了
+`JS_SetMemoryLimit`，而 C API 那边 0 确实是这个意思），现在按 `qjs.c` 的 `if (memory_limit != 0)`
+守卫当成「不改默认值」。两条都进了 `host-gaps.py`（`limit:too-small` / `limit:zero`）。
+
+三处值得单独记的：
+
+1. **`-q -d` 的 instantiation timing 也实现了**（参考的 `qjs.c` 里 `empty_run && dump_memory`
+   那段，100 次取最优）。但我们必须先 `ctx.global()` 把 realm 逼出来——`Context::new` 是惰性的，
+   而参考的 `JS_NewContext` 是急的，不逼就是四个空操作。实测 **1.31 ms**，参考 0.069 ms：
+   这是建 realm 的真实成本差，不是 bug，但谁要动启动性能就从这里入手。
+2. **`JS_ComputeMemoryUsage` / `JS_DumpMemoryUsage` 从「填两个字段」变成填全部字段**，
+   并且和 CLI 走同一个渲染函数，两边不可能漂。`shape_count` 是唯一留 0 的，注释写明了。
+3. **测试里量出的语言事实**：脚本顶层的 `var a = {}` 会在全局对象上建属性，`let` 不会。
+   第一版测试断言「三个属性」而报告说五个，差别就是这个。现在两条都断言
+   （`objects_and_properties_are_counted_exactly` 用 `let`，
+   `a_top_level_var_is_a_global_property` 钉住 `var`），谁也不能漂回去。
+
+**报告第一次给出了可执行的结论**（`-q -d`，空 realm）：
+
+| | 我方 | 参考 |
+|---|---|---|
+| `memory allocated` | 518737 B | 175872 B |
+| `objects` | 571（152 B/个） | 176（64 B/个） |
+| `  properties` | 1779 个 / 248320 B | 939 个 / 8400 B |
+| `  shapes` | 0 | 120 个 / 19392 B |
+| `C functions` | 501 | 113 |
+| instantiation | 1.319 ms | 0.061 ms |
+
+**一句话：属性表占了总内存的 48%（29.6× 字节），而它正是 `shapes` 缺位造成的。** 一个属性槽
+在这里 80 字节（`PropertyKey` 24 + `Property` 56，再乘 Vec 的 1.75× 容量余量），参考约 9 字节，
+因为它把 939 个属性塞进 120 个共享 shape。多付 19 KB 换来属性表小 30 倍，净赚。
+**要动就是动对象模型**，已按 NFR-2 的已知缺口归档，不要当成「顺手优化」。
+NFR-3 的「空 Runtime < 1 MB」两个口径都满足（519 KB / 176 KB）。
 
 ### 第 3 批：Windows（见 [`m16-plan.md`](m16-plan.md)，1–2 周）
 

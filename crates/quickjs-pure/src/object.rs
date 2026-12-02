@@ -1719,6 +1719,39 @@ pub enum ObjectKind {
     HostClass(Box<HostData>),
 }
 
+impl ObjectKind {
+    /// This variant's name, for the memory report's per-class census.
+    ///
+    /// Not `Debug`: the census groups and sorts by these strings, so they have to be stable
+    /// and human-readable, and several variants carry payloads that `Debug` would print.
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            ObjectKind::Ordinary => "Object",
+            ObjectKind::Array { .. } => "Array",
+            ObjectKind::Function(_) => "Function",
+            ObjectKind::RegExp(_) => "RegExp",
+            ObjectKind::DisposableStack(_) => "DisposableStack",
+            ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
+            ObjectKind::Collection { is_set, .. } => {
+                if *is_set {
+                    "Set"
+                } else {
+                    "Map"
+                }
+            }
+            ObjectKind::DataView { .. } => "DataView",
+            ObjectKind::TypedArray { .. } => "TypedArray",
+            ObjectKind::Generator(_) => "Generator",
+            ObjectKind::Proxy(_) => "Proxy",
+            ObjectKind::Promise(_) => "Promise",
+            ObjectKind::WeakCollection { .. } => "WeakCollection",
+            ObjectKind::WeakRef { .. } => "WeakRef",
+            ObjectKind::Finalization(_) => "Finalization",
+            ObjectKind::HostClass(_) => "HostClass",
+        }
+    }
+}
+
 /// The mutable half of a `FinalizationRegistry`.
 ///
 /// Boxed inside the [`ObjectKind`] variant because it holds a vector plus a value, and every
@@ -2870,6 +2903,24 @@ impl JsObject {
     /// than a wrong answer.
     pub fn props_len(&self) -> usize {
         self.data.borrow().props.len()
+    }
+
+    /// The property table's allocated slot count.
+    ///
+    /// The memory report wants capacity rather than length: the difference is memory the
+    /// object is holding and nobody can see from `Object.keys`.
+    pub fn props_capacity(&self) -> usize {
+        self.data.borrow().props.capacity()
+    }
+
+    /// Run `f` on this object's kind.
+    ///
+    /// A closure rather than `&ObjectKind`, for the same reason
+    /// [`JsString::wtf8`](crate::value::JsString::wtf8) hands out a reference tied to
+    /// `&self`: the kind lives behind a `RefCell`, so a borrow cannot outlive this call.
+    /// Everything that needs to *inspect* rather than mutate goes through here.
+    pub fn with_kind<R>(&self, f: impl FnOnce(&ObjectKind) -> R) -> R {
+        f(&self.data.borrow().kind)
     }
 
     /// The index of the own **data** property `name`, for filling a cache.

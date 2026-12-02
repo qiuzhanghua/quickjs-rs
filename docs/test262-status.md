@@ -1694,8 +1694,9 @@ FILE 对象是用 `define_hidden` 装的（因为 `Object.keys(std.out)` 该是 
 
 **验收不再靠人眼**：
 
-* `scripts/host-gaps.py` 进 `check.sh`（上一个提交）。修前 6 条登记为 gap，现在只剩
-  `-d`/`--dump` 两条，其余 5 条是 `must`。
+* `scripts/host-gaps.py` 进 `check.sh`（上一个提交）。修前 6 条登记为 gap；
+  2026-12-03 第 2 批做完 `-d` 之后是 **10 条 `must`、0 条 gap**（多出来的两条是
+  `--memory-limit` 的两个分歧，见下）。
 * `scripts/lang-diff.py` 把 `tests/test_std.js` 从 `EXCLUDED_FILES` 挪进 `FILES`：
   **11/12 通过**，剩下那条 `test_print_value` 是**参考自己失败**的（它断言栈里带着
   `tests/` 前缀，换个工作目录就跑不过），runner 按既有规则忽略它。
@@ -1712,10 +1713,82 @@ FILE 对象是用 `define_hidden` 装的（因为 `Object.keys(std.out)` 该是 
 | `std.Error` / `std.urlGet` | ✅ | ❌ | ✅（`Error` 的 errno 值取平台，`urlGet` 跑 `curl`） |
 | `std.in`/`out`/`err` 可枚举 | ✅ | ❌ 不可枚举 | ✅ |
 | `os.SEEK_SET` 等三个 | `undefined` | `0`/`1`/`2` | `undefined` |
-| `-d` / `--dump` | 内存统计表 | 无输出 | **仍然无输出**（见下） |
+| `-d` / `--dump` | 内存统计表 | 无输出 | ✅ 参考形状的表（见「其三的修法」） |
 
-`-d` 是**第 2 批**，还没做：`qjs -d` 现在依然零输出，`scripts/host-gaps.py` 把
-`dump:short`/`dump:long` 两条明确登记为 gap，所以它是**被门禁记住的缺口**，不是被遗忘的。
+#### 其三的修法（2026-12-03，第 2 批）
+
+原计划是「要有 objects/properties/shapes/C functions 这些计数器才谈得上对齐」。实际做法
+**一个计数器都没加**，因为那需要在两百个「定义属性」「压入元素」的地方各写一句，而漏一句
+就是静默错数——这正是 `Heap::measure_used` 当初拒绝维护运行总量的理由。改成**量**：
+
+* `quickjs-gc` 的 `Header` 增加一个 `visit_fn`（每盒 8 字节），`Heap::for_each_live` 因此
+  能把每个活动盒子以 `&dyn Any` 交出来；
+* `quickjs-pure/src/memory.rs` 走一遍、downcast、累加，得到 `MemoryUsage`（字段名与 C 头文件
+  的 `JSMemoryUsage` 一一对应）；
+* `memory::dump` 按参考的表形渲染，CLI 的 `-d` 与 C 的 `JS_DumpMemoryUsage` **共用这一个
+  渲染函数**，两边不可能漂。
+
+参考的 `JS_ComputeMemoryUsage` 也是遍历（`gc_obj_list` + 按 `gc_obj_type` 分派），所以这是
+同一个设计，不是替代品——差别只在它数的是 C 结构体的 `sizeof`，我们数的是 Rust 类型。
+
+真/假逐行：
+
+| 行 | 真假 |
+|---|---|
+| `memory allocated` | 真：活动盒子数与总字节（含每盒 header） |
+| `strings` / `objects` / `  properties` | 真：字符串按字节，属性按**槽位容量**（这才是占着的内存） |
+| `  shapes` | **恒 0**，渲染成 `(not modelled)`：本引擎没有隐藏类共享 |
+| `bytecode functions` / `  bytecode` / `  pc2line` | 真 |
+| `C functions` | 真：`Callable::Native` 与 `Callable::Host` |
+| `arrays` / `  fast arrays` / `  elements` | 真。本引擎没有字典表示，所以「fast」在这里只等于「非空」——两行都印，因为 `elements` 才是内存所在 |
+| `binary objects` | 真。**视图不重复计字节**：字节归 buffer，视图记 0 |
+| `atoms` | 不印：属性键就是普通字符串，没有 atom 表。报告末尾一行说明 |
+
+**同时修掉两条 `--memory-limit` 的 CLI 分歧**——`-d` 与限额一碰就露出来：
+
+* `--memory-limit 100000 -e 1` 原来 **panic，退出码 101**：`from_async::install` 里有一句
+  「装不上就是引擎 bug」的 `panic!`，而「限额太小装不下 realm」不是 bug，是配置。
+  现在按 `qjs.c` 的 `JS_NewCustomContext` 返回 NULL 那条路走：`qjs: cannot allocate JS context`，
+  退出 2。判据是 `Heap::over_limit()`（引擎把拒绝折成可捕获的 `InternalError`，没有 NULL 可看）。
+* `--memory-limit 0` 原来等于「一个字节都不给」。C API 那边 0 确实是这个意思
+  （`m15-plan.md` 专门讲过），但 `qjs.c` 用 `if (memory_limit != 0)` 把 0 挡在 setter 之外，
+  即「不改默认值」。现在 CLI 照 `qjs.c`，C API 照 C API，两个意思各自归位，报告表头
+  也就把「没设」印成 `-1`、「设成 0」印成 `0`。
+* `--stack-size 0` 同一条守卫，一并改了。
+
+`-q -d` 的 instantiation 计时（参考 `qjs.c` 里 `empty_run && dump_memory` 那段，100 次取最优）
+也实现了。**必须先 `ctx.global()` 把 realm 逼出来**：`Context::new` 是惰性的而参考的
+`JS_NewContext` 是急的，不逼就是四个空操作。实测 **1.31 ms**（参考 0.069 ms），那是建一个
+realm 的真实成本差，`docs/handoff.md` 记了。
+
+**第一次能做的对比**（`-q -d`，两边都是「刚建好一个 realm、一行脚本都没跑」）：
+
+| | 我方 | 参考 | 比 |
+|---|---|---|---|
+| `memory allocated`（字节） | 518737 | 175872 | 2.95× |
+| `objects` | 571（152 B/个） | 176（64 B/个） | 3.2× 数量 |
+| `  properties` | 1779 个属性 / 248320 字节 | 939 个属性 / 8400 字节 | **29.6× 字节** |
+| `  shapes` | 0（无此概念） | 120 个 / 19392 字节 | — |
+| `C functions` | 501 | 113 | 4.4× |
+| instantiation | 1.319 ms | 0.061 ms | 22× |
+
+**结论一句话：属性表占了总内存的 48%，而它正是 `shapes` 缺位造成的。** 一个属性槽在这里是
+80 字节（`PropertyKey` 24 + `Property` 56），参考约 9 字节——因为它把 176 个对象的 939 个属性
+塞进 120 个**共享的 shape** 里，多付 19 KB 换来属性表小 30 倍，净赚。这条不是「顺手优化」，
+是要动对象模型，属于 M16 之后的架构级工作，NFR-2 里已按已知缺口归档。`NFR-3` 的
+「空 Runtime < 1 MB」两个口径都满足（519 KB / 176 KB）。
+
+**这里也修掉一个报告自身的 bug**：第一版把 `properties` 那一行算成 248 KB，却只报 270 KB
+的总量——因为 `Heap` 的记账**故意不含属性表**（`impl Trace for JsObject` 上报的 payload 里
+没有属性向量：一处「增长时不记账」的 payload 会在释放时被减两次，那条注释记的就是当初那个
+`subtract with overflow`）。但参考的 `malloc_size` 数的是每一次 `js_malloc`，属性数组在里面，
+所以报告把属性表**加回**总量，否则会印出一行比它所在总量还大的数字——那种算术一旦出现，
+整张表就没人信了。`the_rows_add_up_to_the_total` 这条测试钉住的就是这个。
+
+测试（`crates/quickjs-pure/tests/memory.rs`，10 条）断言的是**精确增量**而不是「大于零」：
+两个对象就必须多 2，三个属性就必须多 3，`new ArrayBuffer(1024)` 就必须多 1024 字节。
+写这条测试时量出一个语言事实并顺手钉住：脚本顶层的 `var a = {}` 会在**全局对象**上建属性
+（于是「三个属性」变成五个），`let` 不会——两条现在都有断言。
 
 ### 4.38 Windows：`quickjs-host` 在 Windows 上编译不过（❌ 未修，计划见 `m16-plan.md`）
 

@@ -386,10 +386,19 @@ pub fn install(interp: &mut Interp<'_>) {
     };
     let function = match build(interp) {
         Ok(value) => value,
-        // A failure here is an engine bug; leaving `Array.fromAsync` undefined makes it
-        // visible (`typeof Array.fromAsync === "undefined"`) instead of fabricating a
-        // half-working method.
+        // A failure with the heap over its limit is the host's setting talking, not a bug: leaving `Array.fromAsync`
+        // undefined makes it visible (`typeof Array.fromAsync === "undefined"`) instead of
+        // fabricating a half-working method, and the panic is what makes it audible.
+        //
+        // A realm under a `--memory-limit` too small to hold it is a configuration, and
+        // `qjs.c` reports it as `cannot allocate JS context` rather than crashing. Aborting
+        // here would turn a supported flag into a core dump, so this returns and lets the
+        // caller's own check report the shortage once. Every other failure is an engine bug
+        // and deserves the panic.
         Err(Signal::Throw(reason)) => {
+            if interp.heap.over_limit() {
+                return;
+            }
             let text = interp.describe_exception(&reason);
             panic!("fromAsync source failed: {text}");
         }

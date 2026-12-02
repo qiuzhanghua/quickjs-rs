@@ -215,18 +215,23 @@ fn parse_args(args: &[String]) -> Result<Options, ExitCode> {
                     "memory-limit" => {
                         let value =
                             next_value(args, &mut i, || die_raw("expecting memory limit", 1))?;
-                        opts.memory_limit =
-                            Some(parse_size(&value).ok_or_else(|| {
-                                die(&format!("invalid memory limit '{value}'"), 1)
-                            })?);
+                        // `qjs.c` guards with `if (memory_limit != 0)` before calling
+                        // `JS_SetMemoryLimit`, so `-m 0` means "no limit" at the CLI — while
+                        // the C API's `JS_SetMemoryLimit(rt, 0)` means "no memory at all"
+                        // (`docs/m15-plan.md`). Two different meanings for the same number,
+                        // one flag apart, and the reference is the authority for both.
+                        let limit = parse_size(&value)
+                            .ok_or_else(|| die(&format!("invalid memory limit '{value}'"), 1))?;
+                        opts.memory_limit = (limit != 0).then_some(limit);
                     }
                     "stack-size" => {
                         let value =
                             next_value(args, &mut i, || die_raw("expecting stack size", 1))?;
-                        opts.stack_size = Some(
-                            parse_size(&value)
-                                .ok_or_else(|| die(&format!("invalid stack size '{value}'"), 1))?,
-                        );
+                        // Zero means "leave the default" here for the same reason, and by the
+                        // same `if (stack_size != 0)` guard.
+                        let size = parse_size(&value)
+                            .ok_or_else(|| die(&format!("invalid stack size '{value}'"), 1))?;
+                        opts.stack_size = (size != 0).then_some(size);
                     }
                     _ => return Err(unknown_option(&format!("--{long}"))),
                 }
@@ -316,11 +321,27 @@ fn main() -> ExitCode {
     rt.set_memory_limit(opts.memory_limit);
     rt.set_stack_size(opts.stack_size);
 
-    if opts.quit_only {
+    // `-q` asks for nothing but "did the interpreter start", and without `-d` there is
+    // nothing to observe — so the realm is not built, which is the whole point of the flag.
+    // With `-d` the reference reports what a freshly built realm occupies, so it has to be
+    // built; that combination is also where it prints the instantiation timings.
+    if opts.quit_only && !opts.dump_memory {
         return ExitCode::SUCCESS;
     }
 
     let mut ctx = quickjs::Context::new(&rt);
+    // Build the realm now and check it, the way `qjs.c` checks `JS_NewCustomContext`:
+    // `if (!ctx) { cannot allocate JS context; exit 2 }`. The realm is built lazily here, so
+    // without forcing it a limit too small to hold one would surface later as a script that
+    // silently lacks builtins — a wrong answer rather than an error. The signal is "is the
+    // heap over its limit", because the engine turns a refusal into a catchable
+    // `InternalError` rather than a NULL, so there is no failed allocation to look for; a
+    // realm that installed completely never leaves the heap above the limit.
+    ctx.global();
+    if rt.heap().over_limit() {
+        let _ = writeln!(std::io::stderr(), "qjs: cannot allocate JS context");
+        return ExitCode::from(2);
+    }
     // One descriptor table for the whole process: the module loader and the global
     // `std`/`os` objects both need it, and `FdTable::shared` is also what the event loop
     // looks up.
@@ -375,37 +396,105 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Some(expr) = opts.eval {
-        return run(&mut ctx, &expr, "<cmdline>", opts.strict);
-    }
-    if let Some(path) = opts.file {
-        let source = match std::fs::read_to_string(&path) {
-            Ok(source) => source,
-            // `eval_file` calls `perror(filename); exit(1)` for the main file too, and its
-            // text is `<name>: <strerror>` with no prefix. This used to say
-            // `qjs: cannot read …: … (os error 2)`, which matched nothing.
-            Err(error) => {
-                let _ = writeln!(std::io::stderr(), "{path}: {}", os_error(&error));
-                return ExitCode::from(1);
-            }
-        };
-        // `-m` forces module mode, `--script` forces script mode, and the default
-        // autodetects: the reference compiles as a script and falls back to a module only
-        // when the script parse rejects it, which is why a file with no `import`/`export`
-        // runs either way.
-        let as_module = match opts.module {
-            Some(explicit) => explicit,
-            None => quickjs::is_module_source(&source),
-        };
-        if as_module {
-            return run_module(&mut ctx, &path);
+    // Everything that evaluates runs inside this closure, so the memory report below can sit
+    // after it without six `return`s ahead of it. An error skips the report: `qjs.c` jumps to
+    // `fail`, which frees the runtime and returns, and printing "what it occupied" for a run
+    // that never completed would be a measurement of the failure path.
+    let code = (|| {
+        if let Some(expr) = opts.eval {
+            return run(&mut ctx, &expr, "<cmdline>", opts.strict);
         }
-        return run(&mut ctx, &source, &path, opts.strict);
+        if let Some(path) = opts.file {
+            let source = match std::fs::read_to_string(&path) {
+                Ok(source) => source,
+                // `eval_file` calls `perror(filename); exit(1)` for the main file too, and its
+                // text is `<name>: <strerror>` with no prefix. This used to say
+                // `qjs: cannot read …: … (os error 2)`, which matched nothing.
+                Err(error) => {
+                    let _ = writeln!(std::io::stderr(), "{path}: {}", os_error(&error));
+                    return ExitCode::from(1);
+                }
+            };
+            // `-m` forces module mode, `--script` forces script mode, and the default
+            // autodetects: the reference compiles as a script and falls back to a module only
+            // when the script parse rejects it, which is why a file with no `import`/`export`
+            // runs either way.
+            let as_module = match opts.module {
+                Some(explicit) => explicit,
+                None => quickjs::is_module_source(&source),
+            };
+            if as_module {
+                return run_module(&mut ctx, &path);
+            }
+            return run(&mut ctx, &source, &path, opts.strict);
+        }
+        if opts.interactive || args.is_empty() {
+            return interactive(&mut ctx);
+        }
+        ExitCode::SUCCESS
+    })();
+
+    if opts.dump_memory && code == ExitCode::SUCCESS {
+        // After the script *and* after the event loop, which is where `qjs.c` puts it: the
+        // report is of the runtime at the end of the run, so timers that fired are counted.
+        // Not `print!`: it panics on `EPIPE`, and `qjs -d | head` — paging a long report —
+        // is exactly how this flag gets used. Every other write in this file ignores the
+        // error for the same reason.
+        let report = ctx.dump_memory_usage();
+        let _ = std::io::stdout().write_all(report.as_bytes());
+        let _ = std::io::stdout().flush();
+        if opts.quit_only {
+            // `-q -d`: the reference times 100 runtime/context constructions and prints the
+            // best. It is the only measurement of "what does it cost to have an interpreter
+            // at all", and it is why `-q` and `-d` exist as a pair.
+            let timings = instantiation_timings();
+            let _ = std::io::stdout().write_all(timings.as_bytes());
+            let _ = std::io::stdout().flush();
+        }
     }
-    if opts.interactive || args.is_empty() {
-        return interactive(&mut ctx);
+    code
+}
+
+/// `qjs -q -d`: the best of 100 `new runtime → new context → free context → free runtime`
+/// cycles, in milliseconds, as the reference prints them.
+///
+/// The four deltas are the reference's own segmentation, so a reader can compare the shapes
+/// even though the absolute numbers are this engine's. `Context::global()` is what forces the
+/// interpreter to exist: `Context::new` here is lazy (the realm is built on first use), while
+/// the reference's `JS_NewContext` builds it eagerly — without the nudge this would time four
+/// no-ops.
+fn instantiation_timings() -> String {
+    use std::time::Instant;
+    let mut best = [f64::MAX; 5];
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let rt = quickjs::Runtime::new();
+        let t1 = Instant::now();
+        let mut ctx = quickjs::Context::new(&rt);
+        let _ = ctx.global();
+        let t2 = Instant::now();
+        drop(ctx);
+        let t3 = Instant::now();
+        drop(rt);
+        let t4 = Instant::now();
+        for (slot, (from, to)) in [(t0, t1), (t1, t2), (t2, t3), (t3, t4)]
+            .into_iter()
+            .enumerate()
+        {
+            let ms = to.duration_since(from).as_secs_f64() * 1000.0;
+            if ms < best[slot + 1] {
+                best[slot + 1] = ms;
+            }
+        }
     }
-    ExitCode::SUCCESS
+    format!(
+        "\nInstantiation times (ms): {:.3} = {:.3}+{:.3}+{:.3}+{:.3}\n",
+        best[1] + best[2] + best[3] + best[4],
+        best[1],
+        best[2],
+        best[3],
+        best[4]
+    )
 }
 
 /// Evaluate one `-I`/`--include` file, reporting a failure the way `eval_buf` does.
