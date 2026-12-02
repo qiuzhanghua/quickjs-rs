@@ -109,6 +109,8 @@ pub mod errno {
     pub const ENOMEM: i32 = platform_errno!(ENOMEM, NOMEM, 12);
     /// Invalid cross-device link.
     pub const EXDEV: i32 = platform_errno!(EXDEV, XDEV, 18);
+    /// Interrupted system call — the one errno a retry loop must recognise.
+    pub const EINTR: i32 = platform_errno!(EINTR, INTR, 4);
 }
 
 /// The errno a failed `io::Error` reports to script.
@@ -241,46 +243,54 @@ impl std::fmt::Debug for Handle {
 
 impl Handle {
     /// Read up to `buf.len()` bytes. A zero-length answer is end of file.
-    pub fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    ///
+    /// `Result<_, i32>` rather than `std::io::Result`: the `Err` case is an **errno in the
+    /// script's vocabulary**, and returning an `io::Error` forced every caller to translate
+    /// it through [`errno`] — which then translated *manufactured* errors too. That is not
+    /// hypothetical: `read` on a write-only descriptor returned
+    /// `io::Error::from_raw_os_error(EBADF)`, [`errno`] read the 9 as a Win32
+    /// `ERROR_INVALID_HANDLE`, found no mapping and answered `EIO`. windows-latest caught it
+    /// (`read-write-only -5`, where the reference answers `-9`). Saying "errno" in the type
+    /// makes that class of mistake impossible.
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
         match self {
             Handle::File(file, caps) => {
                 // `EBADF`, not the OS's answer: see the variant's comment.
                 if !caps.read {
-                    return Err(badf());
+                    return Err(errno::EBADF);
                 }
-                file.read(buf)
+                file.read(buf).map_err(errno_of)
             }
-            Handle::Stdin => std::io::stdin().lock().read(buf),
+            Handle::Stdin => std::io::stdin().lock().read(buf).map_err(errno_of),
             // Reading stdout/stderr is `EBADF` at the OS level on Unix, and the reference
             // would report the same. Reporting it here rather than letting the CRT decide
             // keeps the two platforms agreeing.
-            Handle::Stdout | Handle::Stderr => Err(badf()),
+            Handle::Stdout | Handle::Stderr => Err(errno::EBADF),
         }
     }
 
     /// Write `buf`, reporting a short write rather than retrying.
-    pub fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    pub fn write(&mut self, buf: &[u8]) -> Result<usize, i32> {
         match self {
             Handle::File(file, caps) => {
                 if !caps.write {
-                    return Err(badf());
+                    return Err(errno::EBADF);
                 }
-                file.write(buf)
+                file.write(buf).map_err(errno_of)
             }
-            Handle::Stdout => std::io::stdout().lock().write(buf),
-            Handle::Stderr => std::io::stderr().lock().write(buf),
-            Handle::Stdin => Err(badf()),
+            Handle::Stdout => std::io::stdout().lock().write(buf).map_err(errno_of),
+            Handle::Stderr => std::io::stderr().lock().write(buf).map_err(errno_of),
+            Handle::Stdin => Err(errno::EBADF),
         }
     }
 
     /// Move the read/write position, or `ESPIPE` when the stream is not seekable.
-    pub fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+    pub fn seek(&mut self, from: SeekFrom) -> Result<u64, i32> {
         match self {
-            Handle::File(file, _) => file.seek(from),
+            Handle::File(file, _) => file.seek(from).map_err(errno_of),
             // A terminal is not seekable, and neither is a redirected pipe. This is what
-            // `lseek` answers for every one of them, so no special case is invented —
-            // `ESPIPE` is 29 in both the POSIX and the CRT numbering.
-            Handle::Stdin | Handle::Stdout | Handle::Stderr => Err(espipe()),
+            // `lseek` answers for every one of them, so no special case is invented.
+            Handle::Stdin | Handle::Stdout | Handle::Stderr => Err(errno::ESPIPE),
         }
     }
 
@@ -312,19 +322,9 @@ impl Handle {
     }
 }
 
-/// `EBADF` as an `io::Error`, for the two directions that make no sense.
-fn badf() -> std::io::Error {
-    std::io::Error::from_raw_os_error(errno::EBADF)
-}
-
-/// `ESPIPE` as an `io::Error`.
-pub fn espipe() -> std::io::Error {
-    std::io::Error::from_raw_os_error(errno::ESPIPE)
-}
-
-/// `EINVAL` as an `io::Error`.
-pub fn einval() -> std::io::Error {
-    std::io::Error::from_raw_os_error(errno::EINVAL)
+/// [`errno`] as a plain function, for `Result::map_err`.
+fn errno_of(error: std::io::Error) -> i32 {
+    errno(&error)
 }
 
 // ---------------------------------------------------------------------------
@@ -654,5 +654,94 @@ impl Handle {
             Handle::Stdin => Caps::READ,
             Handle::Stdout | Handle::Stderr => Caps::WRITE,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every errno `std.Error` exports is non-zero and distinct on this platform.
+    ///
+    /// Cheap, and it catches the one way a hand-written table goes wrong: two constants
+    /// given the same number, or one left at `0` (which would collide with success).
+    #[test]
+    fn the_errno_constants_are_distinct() {
+        let all = [
+            ("EINVAL", errno::EINVAL),
+            ("EIO", errno::EIO),
+            ("EACCES", errno::EACCES),
+            ("EEXIST", errno::EEXIST),
+            ("ENOSPC", errno::ENOSPC),
+            ("ENOSYS", errno::ENOSYS),
+            ("EBUSY", errno::EBUSY),
+            ("ENOENT", errno::ENOENT),
+            ("EPERM", errno::EPERM),
+            ("EPIPE", errno::EPIPE),
+            ("EBADF", errno::EBADF),
+            ("ESPIPE", errno::ESPIPE),
+            ("EISDIR", errno::EISDIR),
+            ("ENOTDIR", errno::ENOTDIR),
+            ("ENOTEMPTY", errno::ENOTEMPTY),
+            ("ENOMEM", errno::ENOMEM),
+            ("EXDEV", errno::EXDEV),
+            ("EINTR", errno::EINTR),
+        ];
+        for (name, value) in all {
+            assert_ne!(value, 0, "{name} must not be 0 — that is success");
+            assert!(value > 0, "{name} = {value} must be a positive errno");
+        }
+        for (index, (name, value)) in all.iter().enumerate() {
+            for (other_name, other) in &all[index + 1..] {
+                assert_ne!(
+                    value, other,
+                    "{name} and {other_name} share the number {value}"
+                );
+            }
+        }
+    }
+
+    /// The Win32 → CRT translation table, asserted on the platform that uses it.
+    ///
+    /// Every entry below is a code a script can actually provoke through `os.open` /
+    /// `os.read` / `os.mkdir`, paired with the constant `std.Error` exports for it. This
+    /// test only runs on Windows — that is the point: the table is Windows-only code, and
+    /// before `fs_portable.rs` existed nothing on any machine executed it.
+    #[test]
+    #[cfg(windows)]
+    fn win32_codes_translate_to_the_crt_errnos_scripts_compare_against() {
+        // `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`
+        assert_eq!(win32_to_crt(2), errno::ENOENT);
+        assert_eq!(win32_to_crt(3), errno::ENOENT);
+        // `ERROR_ACCESS_DENIED` — what `ReadFile` on a write-only handle used to leak
+        // instead of the CRT's own `EBADF`.
+        assert_eq!(win32_to_crt(5), errno::EACCES);
+        // `ERROR_INVALID_HANDLE`
+        assert_eq!(win32_to_crt(6), errno::EBADF);
+        // `ERROR_ALREADY_EXISTS`
+        assert_eq!(win32_to_crt(183), errno::EEXIST);
+        // `ERROR_DIR_NOT_EMPTY`
+        assert_eq!(win32_to_crt(145), errno::ENOTEMPTY);
+        // `ERROR_BROKEN_PIPE`, which is a hangup rather than a failure
+        assert_eq!(win32_to_crt(109), errno::EPIPE);
+        // Success stays success.
+        assert_eq!(win32_to_crt(0), 0);
+    }
+
+    /// An `io::Error` carrying an OS number keeps that number on Unix.
+    ///
+    /// The Windows half of this is in `win32_to_crt`, and the reason this test exists is the
+    /// bug that made it necessary: `errno` used to be applied to errors that were *already*
+    /// errnos, and a manufactured `EBADF` (9) came back as `EIO` because 9 is a Win32
+    /// `ERROR_INVALID_HANDLE` with no CRT mapping. The types now separate the two paths —
+    /// [`Handle::read`] answers `Result<_, i32>` — so this asserts the remaining leg: a real
+    /// OS error passes through unchanged where the OS speaks errno.
+    #[test]
+    #[cfg(unix)]
+    fn an_os_error_keeps_its_errno_on_unix() {
+        let error = std::io::Error::from_raw_os_error(errno::ENOENT);
+        assert_eq!(errno(&error), errno::ENOENT);
+        let error = std::io::Error::from_raw_os_error(errno::EACCES);
+        assert_eq!(errno(&error), errno::EACCES);
     }
 }

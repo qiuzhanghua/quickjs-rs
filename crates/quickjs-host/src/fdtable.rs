@@ -182,7 +182,7 @@ impl FdTable {
     pub fn read(&self, fd: i32, buffer: &mut [u8]) -> Result<usize, i32> {
         match self.with_mut(fd, |handle| handle.read(buffer)) {
             Some(Ok(count)) => Ok(count),
-            Some(Err(error)) => Err(crate::sys::errno(&error)),
+            Some(Err(errno)) => Err(errno),
             None => Err(errno::EBADF),
         }
     }
@@ -191,7 +191,7 @@ impl FdTable {
     pub fn write(&self, fd: i32, bytes: &[u8]) -> Result<usize, i32> {
         match self.with_mut(fd, |handle| handle.write(bytes)) {
             Some(Ok(count)) => Ok(count),
-            Some(Err(error)) => Err(crate::sys::errno(&error)),
+            Some(Err(errno)) => Err(errno),
             None => Err(errno::EBADF),
         }
     }
@@ -200,7 +200,7 @@ impl FdTable {
     pub fn seek(&self, fd: i32, from: SeekFrom) -> Result<u64, i32> {
         match self.with_mut(fd, |handle| handle.seek(from)) {
             Some(Ok(position)) => Ok(position),
-            Some(Err(error)) => Err(crate::sys::errno(&error)),
+            Some(Err(errno)) => Err(errno),
             None => Err(errno::EBADF),
         }
     }

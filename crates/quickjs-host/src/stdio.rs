@@ -240,7 +240,10 @@ impl FileState {
                 self.read_buf.extend_from_slice(&chunk[..count]);
                 true
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => self.refill(),
+            // `EINTR`: a signal arrived mid-read and the call should be retried. The
+            // reference's `fread` would not see it (the CRT's stdio loops internally), and
+            // neither should a script.
+            Err(errno) if errno == crate::sys::errno::EINTR => self.refill(),
             Err(_) => {
                 self.error = true;
                 false
@@ -365,7 +368,7 @@ impl FileState {
                 self.error = false;
                 0
             }
-            Err(error) => crate::sys::errno(&error),
+            Err(errno) => errno,
         }
     }
 }
@@ -378,8 +381,8 @@ fn write_all(fd: &mut Handle, bytes: &[u8]) -> Result<(), i32> {
         match fd.write(rest) {
             Ok(0) => return Err(EIO),
             Ok(count) => rest = &rest[count..],
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(crate::sys::errno(&error)),
+            Err(errno) if errno == crate::sys::errno::EINTR => {}
+            Err(errno) => return Err(errno),
         }
     }
     Ok(())

@@ -79,10 +79,27 @@ fn errno_of(error: &io::Error) -> i32 {
     sys::errno(error)
 }
 
-/// Turn an errno the table already resolved back into an `io::Error`, so the bare-errno
-/// helpers can be shared with the calls that report `io::Result` directly.
-fn errno_error(errno: i32) -> io::Error {
-    io::Error::from_raw_os_error(errno)
+/// The bare convention for a call that already answers an errno.
+///
+/// Two spellings of `signed`/`signed_zero` exist because there are two sources: an
+/// `io::Result` from `std`, whose error still has to be translated ([`errno_of`]), and an
+/// errno the descriptor table already resolved. Converting the second into an `io::Error`
+/// just so this could re-translate it is what produced a real bug — `errno(9)` on Windows
+/// means `ERROR_INVALID_HANDLE`, not `EBADF`, so a manufactured `EBADF` came back as `EIO`.
+/// Keep the two paths apart instead.
+fn signed_errno(result: Result<i64, i32>) -> Value {
+    match result {
+        Ok(value) => Value::Float(value as f64),
+        Err(errno) => Value::Int(-errno),
+    }
+}
+
+/// [`signed_errno`] for functions whose success value is an errno-shaped zero.
+fn signed_zero_errno(result: Result<(), i32>) -> Value {
+    match result {
+        Ok(()) => Value::Int(0),
+        Err(errno) => Value::Int(-errno),
+    }
 }
 
 /// `dup(2)` against the descriptor table.
@@ -101,17 +118,6 @@ fn owned_fd(handle: sys::Handle) -> Option<std::os::fd::OwnedFd> {
         sys::Handle::File(file, _) => Some(file.into()),
         // `try_clone` always answers a `File`; the standard variants cannot appear here.
         _ => None,
-    }
-}
-
-/// `js_get_errno`: the bare convention, where failure is reported as a *negative* errno.
-///
-/// `ret == -1` in C means "look at errno"; the Rust equivalent is the `Err` arm.
-fn signed(interp: &mut Interp<'_>, result: io::Result<i64>) -> Value {
-    let _ = interp;
-    match result {
-        Ok(value) => Value::Float(value as f64),
-        Err(error) => Value::Int(-errno_of(&error)),
     }
 }
 
@@ -560,12 +566,9 @@ fn os_write(
         return Ok(Value::Int(0));
     };
     let chunk = bytes.borrow().bytes[offset..end].to_vec();
-    Ok(signed(
-        interp,
-        table
-            .write(fd, &chunk)
-            .map(|count| count as i64)
-            .map_err(errno_error),
+    let _ = interp;
+    Ok(signed_errno(
+        table.write(fd, &chunk).map(|count| count as i64),
     ))
 }
 
@@ -793,9 +796,9 @@ fn os_utimes(
             last_access: to_timespec(milliseconds(1)),
             last_modification: to_timespec(milliseconds(2)),
         };
-        Ok(signed_zero(
+        Ok(signed_zero_errno(
             rustix::fs::utimensat(rustix::fs::CWD, &name, &times, rustix::fs::AtFlags::empty())
-                .map_err(|error| errno_error(errno_of(&error.into()))),
+                .map_err(|error| errno_of(&error.into())),
         ))
     }
     #[cfg(windows)]
@@ -905,7 +908,7 @@ fn os_mkdir(
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
     let mode = args.get(1).map_or(0o777, |v| v.to_number() as u32);
-    let created = std::fs::create_dir(&name).map_err(|error| errno_error(errno_of(&error)));
+    let created = std::fs::create_dir(&name).map_err(|error| errno_of(&error));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -918,7 +921,7 @@ fn os_mkdir(
     }
     #[cfg(windows)]
     let _ = mode;
-    Ok(signed_zero(created))
+    Ok(signed_zero_errno(created))
 }
 
 /// `os.readdir(path)` → `[names, errno]`, sorted.
