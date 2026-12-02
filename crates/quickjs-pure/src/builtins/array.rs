@@ -329,7 +329,35 @@ fn receiver_element(
     // table and then the prototype chain, in that order, and answers `None` only when the
     // property is genuinely absent. A hole is not an own property, so
     // `Array.prototype[4] = 5` is still seen through `[1,2,3,4,]`.
+    //
+    // Note that this is deliberately *only* `[[Get]]`. On a typed array an index the buffer
+    // no longer covers answers `undefined` here — that is what `[[Get]]` says — even though
+    // `[[HasProperty]]` says the index is absent. The methods that the spec makes ask
+    // `HasProperty` first therefore call [`receiver_has_index`]; `includes` and `find` do not
+    // ask, and must keep seeing `undefined`.
     interp.get_property_key(object, &PropertyKey::from(index.to_string()))
+}
+
+/// `HasProperty(O, 𝔽(index))`, which the iteration methods ask before every `[[Get]]`.
+///
+/// The dense shortcut keeps a plain array cheap; everything else goes through the real
+/// internal method. The distinction is observable on an integer-indexed exotic object: an
+/// index the buffer no longer covers is *absent*, so `Array.prototype.every` over a typed
+/// array must skip it rather than pass `undefined` to the callback — which is what
+/// `every/callbackfn-resize-arraybuffer` asserts after a mid-iteration `resize`.
+fn receiver_has_index(
+    interp: &mut Interp<'_>,
+    object: &Gc<JsObject>,
+    index: usize,
+) -> JsResult<bool> {
+    if object.proxy_state().is_none()
+        && object.is_array()
+        && let Some(value) = object.array_get(index)
+        && !matches!(value, Value::Hole)
+    {
+        return Ok(true);
+    }
+    interp.has_own_or_inherited(object, &PropertyKey::from(index.to_string()))
 }
 
 /// `HasProperty(O, key)`: whether an index is present, proxy traps included.
@@ -864,6 +892,41 @@ fn array_iterator_next(interp: &mut Interp<'_>, this: Value, _args: &[Value]) ->
         .get_property(&object, "_kind")?
         .map(|value| value.to_number() as i32)
         .unwrap_or(0);
+    // §23.1.5.2.1 steps 6.a–6.e, the typed-array branch, which is not the same as the
+    // array-like branch below in two ways:
+    //
+    // * a view the buffer has been resized away from is a `TypeError` on `next`, not an
+    //   empty iteration — `TestIterationAndResize` asserts exactly that for a fixed-length
+    //   view, and the opposite for a length-tracking one;
+    // * once the walk is exhausted the iterated object is cleared, so a buffer that grows
+    //   afterwards does not bring the iterator back to life
+    //   (`values/make-in-bounds-after-exhausted`).
+    if let Value::Object(array) = &source
+        && let Some((_, _, _, length, out_of_bounds)) = array.typed_array_geometry()
+    {
+        if out_of_bounds {
+            return Err(interp.type_error("the buffer was detached or resized out of bounds"));
+        }
+        let proto = interp.realm.object_proto.clone();
+        if index >= length {
+            interp.set_property(&object, "_source", Value::Undefined)?;
+            let result = interp.new_object(Some(proto));
+            result.define_data("value", Value::Undefined);
+            result.define_data("done", Value::Bool(true));
+            return Ok(Value::Object(result));
+        }
+        interp.set_property(&object, "_index", Value::Int(index as i32 + 1))?;
+        let element = element_at(interp, &source, index)?;
+        let value = match kind {
+            1 => crate::object::index_value(index),
+            2 => Value::Object(interp.new_array(vec![crate::object::index_value(index), element])),
+            _ => element,
+        };
+        let result = interp.new_object(Some(proto));
+        result.define_data("value", value);
+        result.define_data("done", Value::Bool(false));
+        return Ok(Value::Object(result));
+    }
     let length = length_of(interp, &source)?;
     let proto = interp.realm.object_proto.clone();
     let result = interp.new_object(Some(proto));
@@ -982,7 +1045,12 @@ fn iterate(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Vec
     for index in 0..length {
         // A hole is not an element: the iteration methods skip it entirely, so
         // `[1,,3].forEach(f)` calls `f` twice and the index passed is the real one.
-        // Read now rather than up front, so a callback that changes the array is seen.
+        // `HasProperty` first and `[[Get]]` second, both read *now* rather than up front, so
+        // a callback that resizes a typed array's buffer makes the remaining indices absent
+        // (`every/callbackfn-resize-arraybuffer`) and one that fills a hole makes it appear.
+        if !receiver_has_index(interp, &array, index)? {
+            continue;
+        }
         let Some(value) = receiver_element(interp, &array, index)? else {
             continue;
         };
@@ -1023,6 +1091,10 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
     // Holes stay holes: `[1,,3].map(f)` is `[f(1), <hole>, f(3)]`, not the two-element
     // `[f(1), f(3)]` that dropping holes produced.
     for index in 0..length {
+        // `HasProperty` before `[[Get]]` (§23.1.3.x step 8.a): see `receiver_has_index`.
+        if !receiver_has_index(interp, &array, index)? {
+            continue;
+        }
         let Some(value) = receiver_element(interp, &array, index)? else {
             continue;
         };
@@ -1056,6 +1128,10 @@ fn filter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     let result = interp.array_species_create(&this, 0)?;
     let mut kept = 0;
     for index in 0..length {
+        // `HasProperty` before `[[Get]]` (§23.1.3.x step 8.a): see `receiver_has_index`.
+        if !receiver_has_index(interp, &array, index)? {
+            continue;
+        }
         let Some(value) = receiver_element(interp, &array, index)? else {
             continue;
         };
@@ -1107,26 +1183,35 @@ fn reduce_with(
     } else {
         (0..length).collect()
     };
-    let mut ordered = indices
-        .into_iter()
-        .filter_map(|index| match receiver_element(interp, &array, index) {
-            // A hole is skipped, so `[1,,3].reduce(f)` adds two elements.
-            Ok(Some(value)) => Some(Ok((index, value))),
-            Ok(None) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect::<JsResult<Vec<(usize, Value)>>>()?
-        .into_iter();
+    // The walk has to stay lazy: an earlier version collected every present element up
+    // front, which read the whole view before the first callback ran — so a callback that
+    // resized the buffer was invisible to it
+    // (`reduce/resizable-buffer-shrink-mid-iteration`). `HasProperty` and `[[Get]]` are both
+    // asked per index, after the previous callback returned, exactly like `every`.
+    let mut ordered = indices.into_iter();
+    // `[[Get]]` for one index, or `None` when it is absent — a hole, or a typed array index
+    // the buffer no longer covers.
+    let mut next_present = |interp: &mut Interp<'_>| -> JsResult<Option<(usize, Value)>> {
+        for index in ordered.by_ref() {
+            if !receiver_has_index(interp, &array, index)? {
+                continue;
+            }
+            if let Some(value) = receiver_element(interp, &array, index)? {
+                return Ok(Some((index, value)));
+            }
+        }
+        Ok(None)
+    };
     let mut accumulator = match args.get(1) {
         Some(value) if !matches!(value, Value::Undefined) => value.clone(),
-        _ => match ordered.next() {
+        _ => match next_present(interp)? {
             Some((_, value)) => value,
             None => {
                 return Err(interp.type_error("Reduce of empty array with no initial value"));
             }
         },
     };
-    for (index, value) in ordered {
+    while let Some((index, value)) = next_present(interp)? {
         accumulator = interp.call_value(
             callback.clone(),
             Value::Undefined,
@@ -1153,6 +1238,10 @@ fn some(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     }
     let this_arg = callback_this(args);
     for index in 0..length {
+        // `HasProperty` before `[[Get]]` (§23.1.3.x step 8.a): see `receiver_has_index`.
+        if !receiver_has_index(interp, &array, index)? {
+            continue;
+        }
         let Some(value) = receiver_element(interp, &array, index)? else {
             continue;
         };
@@ -1184,6 +1273,10 @@ fn every(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     }
     let this_arg = callback_this(args);
     for index in 0..length {
+        // `HasProperty` before `[[Get]]` (§23.1.3.x step 8.a): see `receiver_has_index`.
+        if !receiver_has_index(interp, &array, index)? {
+            continue;
+        }
         let Some(value) = receiver_element(interp, &array, index)? else {
             continue;
         };
@@ -1287,11 +1380,13 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 // ---------------------------------------------------------------------------
 
 fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let array = receiver_copy(interp, &this)?;
+    let source = receiver_copy(interp, &this)?;
+    // Written back to the receiver, for the reason `reverse` gives.
+    let array = this_object(interp, &this)?;
     // Padded: `new Array(3).splice(0, 1)` removes one of the three holes and leaves two,
     // so the logical length has to be what the range arithmetic sees.
-    let mut current = padded_elements(interp, &array)?;
-    let length = receiver_length(interp, &array)?.max(current.len());
+    let mut current = padded_elements(interp, &source)?;
+    let length = receiver_length(interp, &source)?.max(current.len());
     let start = normalise(arg_int_or(args, 0, 0) as f64, length);
     let remove = if args.len() > 1 {
         (arg_int_or(args, 1, 0).max(0) as usize).min(length - start)
@@ -1315,10 +1410,16 @@ fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
 }
 
 fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let array = receiver_copy(interp, &this)?;
+    // Read from a copy — which caps an absurd array-like `length`, and turns a string
+    // receiver into the read-only array that makes `sort.call("aa")` throw — but write to
+    // the **receiver itself**. Writing into the copy is a silent no-op for anything that is
+    // not a plain array, and a typed array is exactly that: `Array.prototype.reverse.call(ta)`
+    // has to reverse `ta` in place (`Array/prototype/reverse/resizable-buffer`).
+    let source = receiver_copy(interp, &this)?;
+    let array = this_object(interp, &this)?;
     // The *logical* length, padded with holes: `new Array(3).reverse()` is still
     // `[<3 empty items>]`, and reading only the dense vector made it a zero-length array.
-    let mut current = padded_elements(interp, &array)?;
+    let mut current = padded_elements(interp, &source)?;
     current.reverse();
     for (index, value) in current.into_iter().enumerate() {
         store_or_throw(interp, &array, index, value)?;
@@ -1331,9 +1432,11 @@ fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
 /// That default is the surprising part of the spec: `[10, 9].sort()` is `[10, 9]`
 /// because `"10" < "9"`. Kept as-is because the reference does the same.
 fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let array = receiver_copy(interp, &this)?;
+    let source = receiver_copy(interp, &this)?;
+    // Written back to the receiver, for the reason `reverse` gives.
+    let array = this_object(interp, &this)?;
     // See `reverse`: the trailing holes are part of the array.
-    let padded = padded_elements(interp, &array)?;
+    let padded = padded_elements(interp, &source)?;
     // Holes sort *after* every present element and are never passed to the comparator
     // (SortCompare is only called for defined values). Sorting them in place turned them
     // into `undefined`, so `new Array(2)` with `x[1] = 1` came back with `0 in x` false —
@@ -1394,13 +1497,44 @@ fn padded_elements(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<V
 /// Store one element of a write-back, raising when the array refuses.
 ///
 /// The array methods all go through `[[Set]]` in the spec, so a frozen element makes
-/// `sort`/`reverse`/`splice` throw rather than silently keep the old value.
+/// `sort`/`reverse`/`splice` throw rather than silently keep the old value. That is also
+/// why a typed array cannot use the dense shortcut: its elements are a window onto a
+/// buffer, and `array_store` only knows the vector, so
+/// `Array.prototype.reverse.call(new Uint8Array([1,2,3]))` would answer "wrote it" while
+/// changing nothing (`Array/prototype/reverse/resizable-buffer`).
+///
+/// A `Hole` is not a value to store but an index to *delete*: it is how `sort` and
+/// `reverse` reproduce a trailing hole. Writing `Value::Hole` into an array's vector would
+/// leave the element there with an unreadable value.
 fn store_or_throw(
-    interp: &Interp<'_>,
+    interp: &mut Interp<'_>,
     array: &Gc<JsObject>,
     index: usize,
     value: Value,
 ) -> JsResult<()> {
+    if matches!(value, Value::Hole) {
+        return match interp.delete_property_key(array, &PropertyKey::from(index.to_string()))? {
+            true => Ok(()),
+            false => Err(interp.type_error(format!("'{index}' is not deletable"))),
+        };
+    }
+    // An exotic object (a string's read-only indices, a host class) and a proxy both answer
+    // `[[Set]]` themselves; `array_store` only knows the dense vector and would report
+    // success while changing nothing. A typed array is neither — `exotic()` is about host
+    // classes — but its elements are a window onto a buffer, so it is excluded by its own
+    // test. This is why `Array.prototype.reverse.call(new Uint8Array([1,2,3]))` used to be
+    // a silent no-op (`Array/prototype/reverse/resizable-buffer`).
+    if array.exotic().is_some()
+        || array.proxy_state().is_some()
+        || array.typed_array_element_type().is_some()
+    {
+        return interp.set_property_with_key(
+            array,
+            &PropertyKey::from(index.to_string()),
+            value,
+            crate::interp::DeleteFailure::Throw,
+        );
+    }
     if array.array_store(interp.heap, index, value.clone()) {
         return Ok(());
     }

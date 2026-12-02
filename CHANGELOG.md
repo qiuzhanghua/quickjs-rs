@@ -4,11 +4,36 @@
 
 ## 未发布
 
-**test262 可运行通过率 89.3%（16282/18232），逐用例差分 +153 / -0**
-（在 88.5%／+411 的那一版之上）。分母从 17823 涨到 18232 是因为
+**test262 可运行通过率 89.6%（16330/18232），逐用例差分 +48 / -0**
+（在 89.3%／+153 的那一版之上）。分母从 17823 涨到 18232 是因为
 `resizable-arraybuffer` 不再按 feature 跳过——409 条原本「跑不通」的用例进入了可运行集合，
 所以**通过率不能直接和 88.2% 相减**，可比的是逐用例差分。§4.34 里那 2 条「回归」
 在当时的 HEAD 上同样失败，逐条解释见该节末。
+
+### `Array.prototype` 在 typed array 上：写回 receiver，迭代先 `HasProperty`
+
+`reverse`/`splice`/`sort` 原来先把接收者复制一份，再读写那个副本。对普通数组
+`receiver_copy` 恰好返回接收者本身，所以看不出问题；对 typed array 它返回一个新数组，
+于是 `Array.prototype.reverse.call(new Uint8Array([1,2,3,4]))` 改的是一个马上就丢掉的
+临时数组。现在读仍走副本（保留「过长 array-like 拒掉」「字符串接收者只读」两条既有语义），
+写走接收者。
+
+**只改这个不够**：`store_or_throw` 走的是 `array_store`，那只是往稠密向量里塞值，
+对 typed array 会「成功」而什么也没写。它现在先看对象是不是异质对象或代理，是就走真正的
+`[[Set]]`；顺带把 `Value::Hole` 从「一个要写进去的值」改成「一个要 `[[Delete]]` 的索引」。
+
+迭代方法（`every`/`some`/`map`/`filter`/`reduce`/`reduceRight`）原来各自手写循环、直接
+`[[Get]]`。规范是 `HasProperty` 之后才 `Get`，而这两件事在 typed array 上分叉：一个缓冲区
+收缩后再也覆盖不到的规范数字索引，`[[HasProperty]]` 答 **absent**（§10.4.5.4 只看
+`IsValidIntegerIndex`，不走原型链），`[[Get]]` 答 **`undefined`**（§10.4.5.8）。所以
+`every` 必须**跳过**它而不是把 `undefined` 交给回调。`includes` 与 `find` **故意不加**：
+规范对它们说的是 `Get`，加了会让 `[,,].includes(undefined)` 从 `true` 变 `false`。
+
+`reduce` 还多一层：它原来先把所有存在的元素收集成 `Vec` 再开始回调，于是回调里那次
+`resize` 对本次遍历完全不可见。改成逐个索引取，上一个回调返回之后才问下一个。
+
+数字：`Array` 2876 → **2920/3067（95.2%）**，`TypedArray` 1369 → **1372/1446（94.9%）**，
+逐用例 **+48 / -0**。
 
 ### `TypedArray` 的每一次参数转换都会跑脚本
 

@@ -23,9 +23,9 @@ python3 ./scripts/test262-diff.py /tmp/now.txt     # +N fixed / -M regressed
 这类结论，全部靠这个比较得出；而总数相同的两次运行，完全可能是一次回归加一次修好
 互相抵消。`test262-diff.py` 遇到任何回归就返回非零。
 
-**当前可运行通过率 89.3%（16282/18232），v0.13.1 前重新冻结，逐用例与上一份基线相比
-+153 / -0**（`TypedArray` 的参数转换与重校验、`Object.prototype.toLocaleString`、
-`Reflect.set` 的 receiver、整数索引对象的 `in`/`ownKeys`/`[[Set]]`——§4.35 逐条列）。
+**当前可运行通过率 89.6%（16330/18232），v0.13.1 前重新冻结，逐用例与上一份基线相比
++48 / -0**（`Array.prototype` 的写回落到 receiver、迭代方法与 `reduce` 逐步
+`HasProperty`+`[[Get]]`——§4.36 逐条列）。
 分母仍是 18232：这一批没有动跳过表。
 每一节的数字都是逐用例差分得来的。
 
@@ -57,8 +57,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18232 |
-| **可运行中通过** | **16282（89.3%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1950 |
+| **可运行中通过** | **16330（89.6%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1902 |
 | 跳过（引擎完全没这功能） | 5664 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -1483,12 +1483,15 @@ test262 里最典型的形状是 `for (const ctor of ctors) { function f(){} …
 
 #### 仍然是缺口的（这一批之后还剩 45 条）
 
-- **`TypedArray` 的迭代器不是迭代器。** `keys`/`values`/`entries` 复用 `Array.prototype` 的
-  共享迭代器，而它只认 `length` 属性和整数索引，不会在每次 `next` 时跑一遍
-  `ValidateTypedArray`。所以视图在迭代中途越界时参考实现抛 `TypeError`、我们照旧往下走
-  （`keys/resizable-buffer-shrink-mid-iteration`、`values/make-in-bounds-after-exhausted`），
-  以及 `Array.prototype.{every,map,filter,reduce,…}` 作用在 typed array 上时看不到中途 resize。
-  这**一个根因**覆盖剩下的 45 条里的约 20 条。
+> 这一节写于 4.35，其中前两条（typed array 的迭代器、`Array.prototype` 迭代看不到
+> 中途 resize）已在 §4.36 修掉。保留原文是为了让每一条缺口都有出处；当前仍然成立的是
+> `set` 的 typed-array 源路径、`sort`/`includes` 的转换后重取、`immutable ArrayBuffer`，
+> 以及 `Object.freeze`/`defineProperty` 作用在 resizable 视图上。
+
+- ~~**`TypedArray` 的迭代器不是迭代器。**~~ 已由 §4.36 修掉：`keys`/`values`/`entries`
+  现在在每次 `next` 跑 `ValidateTypedArray`，耗尽后还会清空源，使缓冲区之后再放大不会
+  复活迭代器。
+- ~~**`Array.prototype.{every,map,filter,reduce,…}` 看不到中途 resize。**~~ 已由 §4.36 修掉。
 - **`set` 的 typed-array 源路径缺失。** `set(source)` 现在一律走 array-like 路径（逐元素
   `Get`+转换），而规范对 typed array 源用 `SetTypedArrayFromTypedArray`：源要过
   witness record（越界即 `TypeError`），目标长度在读源之前快照。
@@ -1498,6 +1501,72 @@ test262 里最典型的形状是 `for (const ctor of ctors) { function f(){} …
   `resize` 对不可变缓冲区抛错）整个不存在，3 条。这是独立 feature，不是 resizable 的缺口。
 - **`Object.freeze`/`defineProperty` 作用在 resizable 视图上**（4 条）：它们的键列表
   与索引有效性判定还没有跟着视图走。
+
+### 4.36 `Array.prototype` 的写回落到 receiver、迭代逐步 `HasProperty`（✅ 已修，+48 例）
+
+4.34／4.35 把「视图跟着缓冲区变」和「参数转换会跑脚本」都补上了，但 `Array.prototype`
+那一批方法仍然把**自己的副本**当成写回目标，而且迭代时只问 `[[Get]]`、不问
+`[[HasProperty]]`。两件事在普通数组上看不出差别，在 typed array 上都是静默错答案。
+
+#### 写回的是 receiver，不是副本
+
+`reverse`/`splice`/`sort` 原来先 `receiver_copy(&this)` 再对那个副本读写。对普通数组
+`receiver_copy` 恰好返回接收者本身，所以看不出问题；对 typed array 它返回一个新数组，
+于是 `Array.prototype.reverse.call(new Uint8Array([1,2,3,4]))` **改的是一个马上就丢掉的
+临时数组**，答案还是 `[1,2,3,4]`。
+
+现在读仍走副本（它保留了两条既有语义：`length` 过大的 array-like 会被拒，字符串接收者
+变成只读数组好让 `sort.call("aa")` 抛错），写走 `this_object(&this)`。
+
+**光改这个还不够。** `store_or_throw` 走的是 `array_store`，那只是往稠密向量里塞值，
+对 typed array 根本不存在那条向量——它会「成功」而什么也没写。所以 `store_or_throw` 现在
+先看对象是不是异质对象（typed array、字符串索引、host class）或代理，是就走真正的
+`[[Set]]`，否则才用稠密快路。顺带把 `Value::Hole` 从「一个要写进去的值」改成
+「一个要 `[[Delete]]` 的索引」——`sort`/`reverse` 尾部空位本来就是这么表示的。
+
+#### 迭代方法：`HasProperty` 先，`[[Get]]` 后
+
+`every`/`some`/`map`/`filter`/`reduce`/`reduceRight` 各自手写循环，都直接调
+`receiver_element`。而 §23.1.3.x 都是 `HasProperty(O, k)` 之后才 `Get(O, k)`。
+
+这两件事在 typed array 上是分叉的：一个缓冲区收缩后再也覆盖不到的规范数字索引，
+`[[HasProperty]]` 答 **absent**（§10.4.5.4 只看 `IsValidIntegerIndex`，不走原型链），
+而 `[[Get]]` 答 **`undefined`**（§10.4.5.8）。所以 `every` 应当**跳过**它，而不是把
+`undefined` 交给回调——`every/callbackfn-resize-arraybuffer` 期望的就是 `[0,0]` 而不是
+`[0,0,undefined]`。
+
+`receiver_has_index` 就是干这个的，加在 `for_each`/`map`/`filter`/`some`/`every`/
+`reduce`/`reduceRight` 的循环头上（`iterate` 早已有）。**`includes` 与 `find` 故意不加**：
+规范对它们说的是 `Get`，索引消失后读到的就是 `undefined`，加了会让
+`[,,].includes(undefined)` 从 `true` 变 `false`。
+
+`reduce` 还有一层：它原来是**先把所有存在的元素收集成 `Vec` 再开始回调**。于是回调里
+那次 `resize` 对这次遍历完全不可见——它读的是 resize 之前的快照。改成逐个索引取，
+上一个回调返回之后才问下一个。
+
+#### 这一批修好的 48 条
+
+| 类别 | 条数 |
+|---|---|
+| `Array/prototype/{every,some,map,filter}/…resize-arraybuffer` 与 `…-shrink-mid-iteration` | 12 |
+| `Array/prototype/{reduce,reduceRight}` 的 `15.4.4.2x-9-*`（空位与惰性取值） | 17 |
+| `Array/prototype/{reverse,splice,sort}` 写回 receiver | 8 |
+| `Array/prototype/{keys,values,entries}` 与 `ArrayIteratorPrototype/next` 的 typed array 分支 | 9 |
+| 其余（`sort/comparefn-grow`、`call-with-*` 等） | 2 |
+
+数字：`Array` 2876 → **2920/3067（95.2%）**，`TypedArray` 1369 → **1372/1446（94.9%）**，
+全量 16282 → **16330/18232（89.6%）**，逐用例 **+48 / -0**。
+
+#### 仍然是缺口的（这一批之后）
+
+- **`immutable ArrayBuffer`** 整个不存在（`sliceToImmutable`、`ArrayBuffer.prototype.immutable`、
+  `resize`/`transfer` 对不可变缓冲区抛错、`DataView.prototype.set*` 对它的 11 条写入）。
+  这是独立 feature，不是 resizable 的缺口。
+- **`set` 的 typed-array 源路径**：`set(source)` 一律走 array-like 路径，规范用
+  `SetTypedArrayFromTypedArray`（源要过 witness record，越界即 `TypeError`）。
+- **`Object.freeze`/`defineProperty` 作用在 resizable 视图上**：键列表与索引有效性判定
+  还没有跟着视图走。
+- **`sort` 的比较器与 `includes` 的 fromIndex** 在转换后没有重取长度，各 1–2 条。
 
 ### 仍然是缺口的
 

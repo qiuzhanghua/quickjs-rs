@@ -10,8 +10,8 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 未发布（v0.13.0 之后的两个批次）—— test262 可运行通过率
-  **89.3%（16282/18232）**，逐用例 **+153 / -0**（在 88.5%／+411 的那一版之上）。
+- 📌 未发布（v0.13.0 之后的三个批次）—— test262 可运行通过率
+  **89.6%（16330/18232）**，逐用例 **+195 / -0**（在 88.5%／+411 的那一版之上）。
   **通过率不能与 v0.13.0 的 88.2% 直接相减**：分母从 17823 涨到 18232，因为
   `resizable-arraybuffer` 不再按 feature 跳过，409 条原本「跑不通」的用例进入了可运行集合；
   可比的是逐用例差分。
@@ -26,6 +26,11 @@
   各有规定（`slice` 复制的是**字节**、`copyWithin` 的源端用新长度而目标端用旧长度）。
   顺带修掉 `Object.prototype.toLocaleString`（它答 `this.toString()`，此前是 `toString` 的别名）、
   `Reflect.set` 丢掉 receiver、以及整数索引对象的 `in`/`ownKeys`/`[[Set]]` 三条规则。
+  第三批接着补 `Array.prototype` 在 typed array 上的两种语义：`reverse`/`splice`/`sort`
+  的**写回目标是 receiver**（原来写在一个马上丢掉的副本上，`Array.prototype.reverse.call(ta)`
+  因此什么也没改），以及迭代方法逐步先 `HasProperty` 再 `[[Get]]`——缓冲区收缩后消失的
+  索引在 `[[HasProperty]]` 下是 absent、在 `[[Get]]` 下是 `undefined`，`every` 必须跳过它；
+  `reduce` 顺带改成惰性取值，回调里的 `resize` 从此可见。
   原因与取舍写在 [`CHANGELOG.md`](CHANGELOG.md) 的「未发布」段
 - 📌 上一版 **v0.13.0** —— **一致性上了一个台阶**：test262 可运行通过率
   **88.2%（15720/17823）**，逐用例与上一份基线相比 **+547 / -0**。这一轮六个根因：
