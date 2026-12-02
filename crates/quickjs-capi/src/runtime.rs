@@ -56,6 +56,22 @@ pub struct JsRuntime {
     /// move when the `JSRuntime` itself is moved, which is what makes the `'static` borrow
     /// in `JS_NewContext` honest.
     pub(crate) engine: Box<engine::Runtime>,
+    /// `JS_SetRuntimeOpaque`: the host's pointer, handed back untouched.
+    opaque: Cell<*mut core::ffi::c_void>,
+    /// `JS_SetRuntimeInfo`: a diagnostic label. Borrowed, per the header's lifetime note.
+    info: Cell<*const core::ffi::c_char>,
+    /// `JS_SetGCThreshold`: when the heap should collect.
+    gc_threshold: Cell<usize>,
+    /// `JS_SetInterruptHandler`'s callback and its opaque argument.
+    interrupt: Cell<Option<(crate::cdefs::InterruptHandler, *mut core::ffi::c_void)>>,
+    /// `JS_SetCanBlock`.
+    can_block: Cell<bool>,
+    /// `JS_SetStripInfo`'s flags, recorded and not acted on.
+    strip_info: Cell<core::ffi::c_int>,
+    /// The atoms this runtime has interned.
+    pub(crate) atoms: RefCell<crate::atoms::AtomTable>,
+    /// `JS_SetModuleLoaderFunc`'s pair plus its opaque argument.
+    module_loader: RefCell<Option<ModuleLoaderHooks>>,
     /// Every live context, so `JS_FreeRuntime` can drop them before the runtime goes.
     contexts: RefCell<Vec<*mut JsContext>>,
     /// Of those, the ones a host session owns and the runtime must not free.
@@ -70,6 +86,24 @@ pub struct JsRuntime {
     /// [`allocate_class_id`]): a second runtime would otherwise have to allocate a slot for
     /// every id the first one ever handed out.
     classes: RefCell<std::collections::BTreeMap<ClassId, Rc<ClassDecl>>>,
+}
+
+/// What `JS_SetModuleLoaderFunc`/`JS_SetModuleLoaderFunc2` installed.
+///
+/// Kept on the runtime rather than pushed into a context, because the reference's signature
+/// takes a `JSRuntime *` and a context created later has to inherit it.
+#[derive(Clone, Copy)]
+pub struct ModuleLoaderHooks {
+    /// `JSModuleNormalizeFunc`.
+    pub normalize: crate::cdefs::ModuleNormalizeFunc,
+    /// `JSModuleLoaderFunc` — the one-argument form.
+    pub loader: crate::cdefs::ModuleLoaderFunc,
+    /// `JSModuleLoaderFunc2`, the form that also receives the import attributes.
+    pub loader2: crate::cdefs::ModuleLoaderFunc2,
+    /// `JSModuleCheckSupportedImportAttributes`.
+    pub check_attrs: crate::cdefs::ModuleCheckAttrs,
+    /// The host's context pointer.
+    pub opaque: *mut core::ffi::c_void,
 }
 
 /// The next class id, shared by every runtime in the process.
@@ -124,6 +158,11 @@ pub struct JsContext {
     /// lives, and the reference frees it with the context. Ownership therefore sits here,
     /// with the pointers leaked on purpose until [`JsContext::free_modules`] runs.
     modules: RefCell<Vec<*mut crate::cdefs::JsModuleDef>>,
+    /// `JS_SetContextOpaque`: the host's pointer.
+    opaque: Cell<*mut core::ffi::c_void>,
+    /// `JS_SetContextValue`'s slots, indexed by `idx` (a `BTreeMap` so a sparse index
+    /// costs only the slots used).
+    values: RefCell<std::collections::BTreeMap<core::ffi::c_int, Value>>,
 }
 
 /// Where a context's interpreter comes from.
@@ -176,10 +215,110 @@ impl JsRuntime {
     pub fn new() -> Box<JsRuntime> {
         Box::new(JsRuntime {
             engine: Box::new(engine::Runtime::new()),
+            opaque: Cell::new(std::ptr::null_mut()),
+            info: Cell::new(std::ptr::null()),
+            gc_threshold: Cell::new(0),
+            interrupt: Cell::new(None),
+            can_block: Cell::new(true),
+            strip_info: Cell::new(0),
+            atoms: RefCell::new(crate::atoms::AtomTable::new()),
+            module_loader: RefCell::new(None),
             contexts: RefCell::new(Vec::new()),
             session_contexts: RefCell::new(Vec::new()),
             classes: RefCell::new(std::collections::BTreeMap::new()),
         })
+    }
+
+    /// `JS_GetRuntimeOpaque`.
+    pub fn opaque(&self) -> *mut core::ffi::c_void {
+        self.opaque.get()
+    }
+
+    /// `JS_SetRuntimeOpaque`.
+    pub fn set_opaque(&self, opaque: *mut core::ffi::c_void) {
+        self.opaque.set(opaque);
+    }
+
+    /// `JS_GetRuntimeInfo`, which the reference does not export but `JS_SetRuntimeInfo` sets.
+    pub fn info(&self) -> *const core::ffi::c_char {
+        self.info.get()
+    }
+
+    /// `JS_SetRuntimeInfo`.
+    pub fn set_info(&self, info: *const core::ffi::c_char) {
+        self.info.set(info);
+    }
+
+    /// `JS_SetGCThreshold`. A threshold of `0` means "collect on every allocation", which is
+    /// not worth reproducing; the value is kept and used by [`JsRuntime::maybe_collect`].
+    pub fn set_gc_threshold(&self, threshold: usize) {
+        self.gc_threshold.set(threshold);
+    }
+
+    /// `JS_GetGCThreshold`, our addition: the threshold the host set.
+    pub fn gc_threshold(&self) -> usize {
+        self.gc_threshold.get()
+    }
+
+    /// `JS_SetInterruptHandler`.
+    pub fn set_interrupt_handler(
+        &self,
+        callback: crate::cdefs::InterruptHandler,
+        opaque: *mut core::ffi::c_void,
+    ) {
+        self.interrupt
+            .set(callback.map(|callback| (Some(callback), opaque)));
+    }
+
+    /// The installed interrupt handler, if any.
+    pub fn interrupt_handler(
+        &self,
+    ) -> Option<(crate::cdefs::InterruptHandler, *mut core::ffi::c_void)> {
+        self.interrupt.get()
+    }
+
+    /// `JS_SetCanBlock`.
+    pub fn set_can_block(&self, can_block: bool) {
+        self.can_block.set(can_block);
+    }
+
+    /// Whether a blocking operation is allowed (`JS_SetCanBlock`'s answer).
+    pub fn can_block(&self) -> bool {
+        self.can_block.get()
+    }
+
+    /// `JS_SetModuleLoaderFunc`/`JS_SetModuleLoaderFunc2`'s state.
+    pub fn module_loader_hooks(&self) -> Option<ModuleLoaderHooks> {
+        *self.module_loader.borrow()
+    }
+
+    /// Record the module loader hooks.
+    pub fn set_module_loader_hooks(&self, hooks: ModuleLoaderHooks) {
+        *self.module_loader.borrow_mut() = Some(hooks);
+    }
+
+    /// Every live context, for the API functions that take a `JSRuntime *`.
+    pub fn live_contexts(&self) -> Vec<*mut JsContext> {
+        self.contexts.borrow().clone()
+    }
+
+    /// The engine runtime as a raw pointer, for the API functions that need `&mut`.
+    ///
+    /// A `*mut` rather than a reference because `JS_SetMemoryLimit` takes a `JSRuntime *` and
+    /// has no borrow to hand out; the caller forms the `&mut` under the single-threaded-per-
+    /// runtime contract the C API states.
+    pub fn engine_ptr(&self) -> *const engine::Runtime {
+        self.engine.as_ref() as *const engine::Runtime
+    }
+
+    /// `JS_SetStripInfo`'s recorded flags.
+    pub fn strip_info(&self) -> core::ffi::c_int {
+        self.strip_info.get()
+    }
+
+    /// Record the strip-info flags.
+    pub fn set_strip_info(&self, flags: core::ffi::c_int) {
+        self.strip_info.set(flags);
     }
 
     /// The engine runtime, for the context that has to borrow it.
@@ -294,6 +433,8 @@ impl JsContext {
             pending: RefCell::new(None),
             runtime: Cell::new(runtime),
             modules: RefCell::new(Vec::new()),
+            opaque: Cell::new(std::ptr::null_mut()),
+            values: RefCell::new(std::collections::BTreeMap::new()),
         });
         // The classes the runtime already knows about have to exist in this interpreter
         // too: `JS_NewClass` may well have been called before `JS_NewContext`.
@@ -324,7 +465,29 @@ impl JsContext {
             pending: RefCell::new(None),
             runtime: Cell::new(runtime),
             modules: RefCell::new(Vec::new()),
+            opaque: Cell::new(std::ptr::null_mut()),
+            values: RefCell::new(std::collections::BTreeMap::new()),
         }
+    }
+
+    /// `JS_GetContextOpaque`.
+    pub fn opaque(&self) -> *mut core::ffi::c_void {
+        self.opaque.get()
+    }
+
+    /// `JS_SetContextOpaque`.
+    pub fn set_opaque(&self, opaque: *mut core::ffi::c_void) {
+        self.opaque.set(opaque);
+    }
+
+    /// `JS_GetContextValue`: the value at slot `idx`, if one was stored.
+    pub fn value(&self, idx: core::ffi::c_int) -> Option<Value> {
+        self.values.borrow().get(&idx).cloned()
+    }
+
+    /// `JS_SetContextValue`.
+    pub fn set_value(&self, idx: core::ffi::c_int, value: Value) {
+        self.values.borrow_mut().insert(idx, value);
     }
 
     /// The runtime this context belongs to.
@@ -582,7 +745,7 @@ impl JsContext {
     }
 
     /// A `RangeError`/`InternalError` for a failed allocation, as a pending exception.
-    fn throw_out_of_memory(&self) -> Value {
+    pub fn throw_out_of_memory(&self) -> Value {
         // Through `with_current_interp`, not `engine.borrow_mut()`: this is reached from a
         // failing allocation *inside* a callback, where the context's own borrow is already
         // held by the entry point that is running us.
@@ -790,6 +953,25 @@ pub unsafe extern "C" fn JS_Eval(
             "TypeError",
             "module evaluation arrives with native module loading (M15 S4)",
         );
+    }
+
+    // A nested `JS_Eval` — one called from inside a C function the engine is running — must
+    // use the interpreter the engine already holds; borrowing the context's own would panic
+    // with "RefCell already borrowed". `with_current_interp` picks the right one, and answers
+    // the same result shape, so the match below is shared.
+    if let Some(interp) = current_interp() {
+        return match interp.eval_in_global_named(&source, &name, false) {
+            Ok(value) => convert::encode(&value),
+            Err(Signal::Throw(value)) => {
+                context.set_pending(value);
+                jsvalue::EXCEPTION
+            }
+            Err(Signal::OutOfMemory) => {
+                let error = interp.make_error("InternalError", "out of memory");
+                context.set_pending(error);
+                jsvalue::EXCEPTION
+            }
+        };
     }
 
     context.with_context(|engine| match engine.eval_detailed(&source, &name) {

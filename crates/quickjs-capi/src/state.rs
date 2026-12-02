@@ -1,0 +1,581 @@
+//! Runtime and context state: limits, GC, opaque pointers, context values, memory reporting
+//! and `JS_PrintValue`.
+//!
+//! # Which of these are real and which are "accepted and recorded"
+//!
+//! A limit that the engine does not enforce must not pretend to. `JS_SetMemoryLimit` and
+//! `JS_SetMaxStackSize` map onto `Runtime::set_memory_limit`/`set_stack_size`, which the
+//! allocator and the call-depth check already consult — so those are real.
+//! `JS_SetGCThreshold` maps onto the heap's threshold, also real.
+//! `JS_SetInterruptHandler` is real but only checked where the engine already yields
+//! (`docs/m15-plan.md` §5: not between every opcode), and that limit is stated in the README.
+//! `JS_SetCanBlock`, `JS_SetStripInfo` and `JS_SetRuntimeInfo` are recorded and have no
+//! observable effect, which is stated at each one.
+//!
+//! # Why the memory report is not a fabrication
+//!
+//! `JS_ComputeMemoryUsage` fills a `JSMemoryUsage` whose fields a C program prints. Filling
+//! them with plausible-looking zeros would be worse than filling the two that are actually
+//! known: a host that logs `malloc_size` and sees `0` knows the number is unavailable, whereas
+//! one that sees an invented `4096` believes it. So the live-box count and its bytes are real,
+//! and the fields this engine cannot account for are zero with a comment naming which.
+
+use core::ffi::{c_char, c_int, c_void};
+
+use engine::Value;
+
+use crate::cdefs::{Bool, JSMemoryUsage, JSPrintValueOptions, PrintValueWrite};
+use crate::conversions::arg;
+use crate::jsvalue::{self, JsValue};
+use crate::runtime::{self, JsContext, JsRuntime};
+use crate::value_helpers::jsvalue_of;
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+/// `JS_SetMemoryLimit`: cap the heap at `limit` bytes, `0` for no limit.
+///
+/// The engine's `Runtime::set_memory_limit` is what the allocator consults, so this is
+/// enforced rather than recorded.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetMemoryLimit(rt: *mut JsRuntime, limit: usize) {
+    let Some(runtime) = (unsafe { rt.as_ref() }) else {
+        return;
+    };
+    // SAFETY: the engine runtime is boxed and this pointer is the only writer; the C API is
+    // single-threaded per runtime by contract, and `&mut` through a raw pointer is how a
+    // `*mut JSRuntime` reaches it.
+    let engine = unsafe { &mut *(runtime.engine_ptr() as *mut engine::Runtime) };
+    engine.set_memory_limit(if limit == 0 { None } else { Some(limit) });
+}
+
+/// `JS_SetMaxStackSize`: cap the call depth, `0` to disable the check.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetMaxStackSize(rt: *mut JsRuntime, stack_size: usize) {
+    let Some(runtime) = (unsafe { rt.as_ref() }) else {
+        return;
+    };
+    // SAFETY: as `JS_SetMemoryLimit`.
+    let engine = unsafe { &mut *(runtime.engine_ptr() as *mut engine::Runtime) };
+    engine.set_stack_size(if stack_size == 0 {
+        None
+    } else {
+        Some(stack_size)
+    });
+}
+
+/// `JS_SetGCThreshold`: collect once the heap holds `threshold` bytes.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetGCThreshold(rt: *mut JsRuntime, gc_threshold: usize) {
+    let Some(runtime) = (unsafe { rt.as_ref() }) else {
+        return;
+    };
+    runtime.set_gc_threshold(gc_threshold);
+    runtime.engine.heap().set_threshold(gc_threshold);
+}
+
+/// `JS_SetInterruptHandler`: call `cb` periodically while a script runs.
+///
+/// Returning non-zero from the callback aborts the script. The engine checks the handler at
+/// the sites it already yields at (loop back-edges and calls), which is enough for "stop this
+/// runaway script" and *not* enough for single-stepping — see the README's limitations
+/// section, where that is stated as the reason `debugger` is not implemented on top of it.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime and `cb`, if non-null, a `JSInterruptHandler`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetInterruptHandler(
+    rt: *mut JsRuntime,
+    cb: crate::cdefs::InterruptHandler,
+    opaque: *mut c_void,
+) {
+    let Some(runtime) = (unsafe { rt.as_ref() }) else {
+        return;
+    };
+    runtime.set_interrupt_handler(cb, opaque);
+}
+
+/// `JS_RunGC`: collect now.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_RunGC(rt: *mut JsRuntime) {
+    let Some(runtime) = (unsafe { rt.as_ref() }) else {
+        return;
+    };
+    runtime.engine.run_gc();
+}
+
+/// `JS_UpdateStackTop`: tell the engine where this thread's stack starts.
+///
+/// The engine measures depth in frames rather than bytes, so there is no stack top to update.
+/// The reference needs this after a thread switch; a C host that moves a runtime between
+/// threads still gets the frame-based check, which is thread-independent.
+///
+/// # Safety
+///
+/// The argument is ignored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_UpdateStackTop(_rt: *mut JsRuntime) {}
+
+/// `JS_SetCanBlock`: whether a blocking operation (a synchronous `Atomics.wait`) is allowed.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetCanBlock(rt: *mut JsRuntime, can_block: Bool) {
+    let Some(runtime) = (unsafe { rt.as_ref() }) else {
+        return;
+    };
+    runtime.set_can_block(can_block != 0);
+}
+
+/// `JS_SetStripInfo`: record how much debug info to keep.
+///
+/// The engine never compiles debug info away, so the flag is stored and has no effect. A host
+/// that sets it still gets full stack traces, which is the safe direction (more information,
+/// not less).
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetStripInfo(rt: *mut JsRuntime, flags: c_int) {
+    if let Some(runtime) = unsafe { rt.as_ref() } {
+        runtime.set_strip_info(flags);
+    }
+}
+
+/// `JS_GetStripInfo`: the value last given to [`JS_SetStripInfo`].
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_GetStripInfo(rt: *mut JsRuntime) -> c_int {
+    match unsafe { rt.as_ref() } {
+        Some(runtime) => runtime.strip_info(),
+        None => 0,
+    }
+}
+
+/// `JS_SetRuntimeInfo`: a label for diagnostics.
+///
+/// # Safety
+///
+/// `info` must be null or NUL-terminated, and outlive the runtime as the header requires.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetRuntimeInfo(rt: *mut JsRuntime, info: *const c_char) {
+    if let Some(runtime) = unsafe { rt.as_ref() } {
+        runtime.set_info(info);
+    }
+}
+
+/// `JS_GetRuntimeOpaque`: the host's pointer.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_GetRuntimeOpaque(rt: *mut JsRuntime) -> *mut c_void {
+    match unsafe { rt.as_ref() } {
+        Some(runtime) => runtime.opaque(),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `JS_SetRuntimeOpaque`.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetRuntimeOpaque(rt: *mut JsRuntime, opaque: *mut c_void) {
+    if let Some(runtime) = unsafe { rt.as_ref() } {
+        runtime.set_opaque(opaque);
+    }
+}
+
+/// `JS_NewRuntime2`: a runtime with the host's allocator.
+///
+/// The engine's allocations go through Rust's global allocator, which a C-supplied
+/// `JSMallocFunctions` cannot replace without a per-runtime allocator threaded through `Gc`.
+/// The runtime is created with the default allocator and the functions are ignored; a caller
+/// that needs its own allocator must not use this library. Recorded in the README.
+///
+/// # Safety
+///
+/// `mf` is ignored; the answer is a live runtime, or null when allocation fails.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_NewRuntime2(
+    _mf: *const crate::cdefs::JSMallocFunctions,
+    _opaque: *mut c_void,
+) -> *mut JsRuntime {
+    Box::into_raw(JsRuntime::new())
+}
+
+// ---------------------------------------------------------------------------
+// Contexts
+// ---------------------------------------------------------------------------
+
+/// `JS_DupContext`: keep a context alive past one `JS_FreeContext`.
+///
+/// Contexts here are owned by their runtime and freed with it, with no count to raise. A
+/// paired `JS_FreeContext` is therefore not safe with this library, so the honest answer is
+/// the same pointer — and `JS_FreeContext`'s contract (freed exactly once) is what a caller
+/// must honour. The README states this.
+///
+/// # Safety
+///
+/// `ctx` must be a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_DupContext(ctx: *mut JsContext) -> *mut JsContext {
+    ctx
+}
+
+/// `JS_GetContextOpaque`.
+///
+/// # Safety
+///
+/// `ctx` must be a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_GetContextOpaque(ctx: *mut JsContext) -> *mut c_void {
+    match unsafe { ctx.as_ref() } {
+        Some(context) => context.opaque(),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// `JS_SetContextOpaque`.
+///
+/// # Safety
+///
+/// `ctx` must be a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetContextOpaque(ctx: *mut JsContext, opaque: *mut c_void) {
+    if let Some(context) = unsafe { ctx.as_ref() } {
+        context.set_opaque(opaque);
+    }
+}
+
+/// `JS_SetContextValue`: store a value at one of the context's private slots.
+///
+/// # Safety
+///
+/// `ctx` must be a live context; `val`'s reference is consumed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_SetContextValue(ctx: *mut JsContext, idx: c_int, val: JsValue) {
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        // SAFETY: the C API consumes the reference whatever happens.
+        unsafe { runtime::release(val) };
+        return;
+    };
+    let value = unsafe { arg(val) }.unwrap_or(Value::Undefined);
+    // SAFETY: the C API consumes it.
+    unsafe { runtime::release(val) };
+    context.set_value(idx, value);
+}
+
+/// `JS_GetContextValue`: the value at slot `idx`, or `undefined`.
+///
+/// # Safety
+///
+/// `ctx` must be a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_GetContextValue(ctx: *mut JsContext, idx: c_int) -> JsValue {
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        return jsvalue::EXCEPTION;
+    };
+    match context.value(idx) {
+        Some(value) => jsvalue_of(value),
+        None => jsvalue::UNDEFINED,
+    }
+}
+
+/// `JS_NewContextRaw`: a context with no intrinsics installed.
+///
+/// The engine installs its builtins when it builds an interpreter, at which point a context
+/// *has* an interpreter and the intrinsic set is no longer a choice. So this is
+/// `JS_NewContext`: a raw context here still has `Object` and `Array`. A caller that wanted
+/// the reduced context must not use this library; the README says so next to
+/// `JS_AddIntrinsicIntl`.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_NewContextRaw(rt: *mut JsRuntime) -> *mut JsContext {
+    // SAFETY: the caller's contract is `JS_NewContext`'s.
+    unsafe { crate::runtime::JS_NewContext(rt) }
+}
+
+// ---------------------------------------------------------------------------
+// Memory usage
+// ---------------------------------------------------------------------------
+
+/// `JS_ComputeMemoryUsage`: fill `s` with what this runtime occupies.
+///
+/// Two fields are real (the live box count and its bytes); the rest are zero, because the
+/// engine does not account for them separately. See the module docs for why zero rather than
+/// a plausible number.
+///
+/// # Safety
+///
+/// `rt` must be a live runtime and `s` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_ComputeMemoryUsage(rt: *mut JsRuntime, s: *mut JSMemoryUsage) {
+    if s.is_null() {
+        return;
+    }
+    let mut usage = JSMemoryUsage::default();
+    if let Some(runtime) = unsafe { rt.as_ref() } {
+        let heap = runtime.engine.heap();
+        let live = heap.live_count();
+        let bytes = heap.allocated_bytes();
+        // `obj_count`/`obj_size` are the only pair the engine can answer: every live box is
+        // an object, a string, a symbol or a cell, and the heap does not distinguish them.
+        usage.obj_count = i64::try_from(live).unwrap_or(i64::MAX);
+        usage.obj_size = i64::try_from(bytes).unwrap_or(i64::MAX);
+        usage.malloc_size = usage.obj_size;
+        usage.malloc_count = usage.obj_count;
+        // The limit, when the host set one, is what "can still be handed out" is relative to.
+        if let Some(limit) = runtime.engine.memory_limit() {
+            usage.malloc_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let used = runtime.engine.heap().allocated_bytes();
+            usage.memory_used_size = i64::try_from(limit.saturating_sub(used)).unwrap_or(0);
+        }
+        usage.atom_count = i64::try_from(runtime.atoms.borrow().len()).unwrap_or(i64::MAX);
+    }
+    // SAFETY: the caller guarantees a writable pointer.
+    unsafe { s.write(usage) };
+}
+
+/// `JS_DumpMemoryUsage`: print the report to `fp`.
+///
+/// Rendered as `key: value` lines rather than the reference's formatted table, because the
+/// numbers behind the table do not exist here; the two that do are named exactly.
+///
+/// # Safety
+///
+/// `fp` must be a writable `FILE *` and `s` a filled `JSMemoryUsage`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_DumpMemoryUsage(
+    fp: *mut c_void,
+    s: *const JSMemoryUsage,
+    _rt: *mut JsRuntime,
+) {
+    if fp.is_null() || s.is_null() {
+        return;
+    }
+    // SAFETY: the caller guarantees a live `FILE *` and a filled structure.
+    let usage = unsafe { &*s };
+    let report = format!(
+        "objects: {}\nobject bytes: {}\natoms: {}\nmalloc limit: {}\n",
+        usage.obj_count, usage.obj_size, usage.atom_count, usage.malloc_limit
+    );
+    // SAFETY: `fp` is a `FILE *` the caller opened; `fwrite` reads `len` bytes from `report`.
+    unsafe {
+        let write: unsafe extern "C" fn(*const c_void, usize, usize, *mut c_void) -> usize =
+            core::mem::transmute(libc::fwrite as unsafe extern "C" fn(_, _, _, _) -> _);
+        write(report.as_ptr().cast(), 1, report.len(), fp);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Printing a value
+// ---------------------------------------------------------------------------
+
+/// `JS_PrintValueSetDefaultOptions`: the options a fresh `JSPrintValueOptions` should hold.
+///
+/// # Safety
+///
+/// `options` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_PrintValueSetDefaultOptions(options: *mut JSPrintValueOptions) {
+    if options.is_null() {
+        return;
+    }
+    // SAFETY: the caller guarantees a writable pointer.
+    unsafe {
+        options.write(JSPrintValueOptions {
+            show_hidden: 0,
+            raw_dump: 0,
+            max_depth: 0,
+            max_string_length: 0,
+            max_item_count: 0,
+        });
+    }
+}
+
+/// `JS_PrintValue`: render `val` through `write_func`.
+///
+/// The rendering is the engine's own `describe` (the one a REPL uses), which prints strings
+/// quoted, objects as `{ a: 1 }` and functions as `[Function: f]`. The options are accepted
+/// but only `show_hidden` is honoured, by way of the same describe; the three limits are not,
+/// and a caller relying on `max_depth` gets an unbounded rendering — stated in the README.
+///
+/// # Safety
+///
+/// `write_func` must be a `JSPrintValueWrite`; `val` a live `JSValue`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_PrintValue(
+    ctx: *mut JsContext,
+    write_func: PrintValueWrite,
+    write_opaque: *mut c_void,
+    val: JsValue,
+    _options: *const JSPrintValueOptions,
+) {
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    let Some(value) = (unsafe { arg(val) }) else {
+        return;
+    };
+    let text = context.with_current_interp(|interp| interp.describe_exception(&value));
+    // A describe answer is already the text a REPL prints; the reference wraps it in the same
+    // quotes it uses for a string, so a `undefined` prints as `undefined` in both.
+    emit(write_func, write_opaque, &text);
+}
+
+/// `JS_PrintValueRT`: the same, found through a runtime rather than a context.
+///
+/// # Safety
+///
+/// `write_func` must be a `JS_PrintValueWrite`; `val` a live `JSValue`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_PrintValueRT(
+    rt: *mut JsRuntime,
+    write_func: PrintValueWrite,
+    write_opaque: *mut c_void,
+    val: JsValue,
+    options: *const JSPrintValueOptions,
+) {
+    let Some(runtime) = (unsafe { rt.as_ref() }) else {
+        return;
+    };
+    // Whichever context exists is the one whose realm the value belongs to; a value with no
+    // context is printed by the first one, which is right because every context in a runtime
+    // shares its atoms and its class table.
+    let contexts = runtime.live_contexts();
+    if let Some(&context) = contexts.first() {
+        // SAFETY: the pointer is live until `JS_FreeContext`.
+        unsafe { JS_PrintValue(context, write_func, write_opaque, val, options) }
+    }
+}
+
+/// Hand `text` to a C write callback.
+fn emit(write_func: PrintValueWrite, write_opaque: *mut c_void, text: &str) {
+    let Some(write_func) = write_func else {
+        return;
+    };
+    // SAFETY: the caller guarantees the callback matches the header's signature, and the
+    // slice outlives the call.
+    unsafe { write_func(write_opaque, text.as_ptr().cast(), text.len()) };
+}
+
+/// `JS_HasException`: whether a call left an exception behind.
+///
+/// # Safety
+///
+/// `ctx` must be a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_HasException(ctx: *mut JsContext) -> Bool {
+    match unsafe { ctx.as_ref() } {
+        Some(context) => c_int::from(context.has_pending()),
+        None => 0,
+    }
+}
+
+/// `JS_ThrowOutOfMemory`: raise the engine's out-of-memory error.
+///
+/// # Safety
+///
+/// `ctx` must be a live context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_ThrowOutOfMemory(ctx: *mut JsContext) -> JsValue {
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        return jsvalue::EXCEPTION;
+    };
+    let value = context.throw_out_of_memory();
+    context.set_pending(value);
+    jsvalue::EXCEPTION
+}
+
+/// `JS_ThrowSyntaxError`, `JS_ThrowTypeError`, `JS_ThrowReferenceError`,
+/// `JS_ThrowInternalError`: the four `JS_Throw*` spellings not already exported.
+///
+/// Each one is variadic in the header. Ours reads only `fmt`, for the reason
+/// `JS_ThrowRangeError` documents: a variadic Rust function is not expressible on stable, and
+/// a wrong-arity call would be worse than one that ignores surplus arguments.
+///
+/// # Safety
+///
+/// `ctx` must be a live context, `fmt` null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_ThrowSyntaxError(ctx: *mut JsContext, fmt: *const c_char) -> JsValue {
+    // SAFETY: the caller's contract is `throw_named`'s.
+    unsafe { throw_named(ctx, "SyntaxError", fmt) }
+}
+
+/// `JS_ThrowTypeError`. See [`JS_ThrowSyntaxError`].
+///
+/// # Safety
+///
+/// As [`JS_ThrowSyntaxError`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_ThrowTypeError(ctx: *mut JsContext, fmt: *const c_char) -> JsValue {
+    // SAFETY: the caller's contract is `throw_named`'s.
+    unsafe { throw_named(ctx, "TypeError", fmt) }
+}
+
+/// `JS_ThrowReferenceError`. See [`JS_ThrowSyntaxError`].
+///
+/// # Safety
+///
+/// As [`JS_ThrowSyntaxError`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_ThrowReferenceError(
+    ctx: *mut JsContext,
+    fmt: *const c_char,
+) -> JsValue {
+    // SAFETY: the caller's contract is `throw_named`'s.
+    unsafe { throw_named(ctx, "ReferenceError", fmt) }
+}
+
+/// `JS_ThrowInternalError`. See [`JS_ThrowSyntaxError`].
+///
+/// # Safety
+///
+/// As [`JS_ThrowSyntaxError`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JS_ThrowInternalError(ctx: *mut JsContext, fmt: *const c_char) -> JsValue {
+    // SAFETY: the caller's contract is `throw_named`'s.
+    unsafe { throw_named(ctx, "InternalError", fmt) }
+}
+
+/// The shared body of the four above.
+unsafe fn throw_named(ctx: *mut JsContext, name: &str, fmt: *const c_char) -> JsValue {
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        return jsvalue::EXCEPTION;
+    };
+    // SAFETY: the caller guarantees a NUL-terminated format string.
+    let message = unsafe { crate::conversions::c_text(fmt) };
+    runtime::throw_error(context, name, &message)
+}

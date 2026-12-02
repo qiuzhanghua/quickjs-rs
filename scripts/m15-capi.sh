@@ -504,6 +504,52 @@ cmd_symbols() {
     fi
 }
 
+# Compare our exported symbol table against the reference's, name for name.
+#
+# `--symbols` answers "what do the acceptance files need", which is a different question from
+# "what does a third-party binding need". A Go or Python binding links against whatever its
+# cgo/cffi preamble names, and the only honest check that we can support one is that the two
+# `nm -D` listings agree.
+cmd_exports() {
+    # Skipped loudly, like --abi: the reference build is an oracle checkout that is not
+    # committed, and a machine without it still has to be able to run the rest of check.sh.
+    if [ ! -x "$REF_QJS" ]; then
+        echo "m15-capi exports: SKIPPED (need $REF_QJS; run ./scripts/setup-oracle.sh)" >&2
+        exit 0
+    fi
+    cargo build -q -p quickjs-capi || die "could not build quickjs-capi"
+    lib=$ROOT/target/debug/libquickjs.so
+    [ -f "$lib" ] || die "no libquickjs.so in target/debug"
+
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    nm -D --defined-only "$REF_QJS" | awk '$2=="T"{print $3}' |
+        grep -E '^(JS_|__JS_FreeValue)' | sort -u >"$tmp/reference"
+    nm -D --defined-only "$lib" | awk '$2=="T"{print $3}' |
+        grep -E '^(JS_|__JS_FreeValue)' | sort -u >"$tmp/ours"
+
+    echo "reference exports: $(wc -l <"$tmp/reference" | tr -d ' ')"
+    echo "our exports:       $(wc -l <"$tmp/ours" | tr -d ' ')"
+
+    comm -23 "$tmp/reference" "$tmp/ours" >"$tmp/missing"
+    comm -13 "$tmp/reference" "$tmp/ours" >"$tmp/extra"
+    if [ -s "$tmp/missing" ]; then
+        echo
+        echo "missing ($(wc -l <"$tmp/missing" | tr -d ' ')):"
+        sed 's/^/  /' "$tmp/missing"
+    fi
+    if [ -s "$tmp/extra" ]; then
+        # Extra symbols are harmless (a superset still links), but they are printed so a
+        # typo in an `#[unsafe(no_mangle)]` name shows up as one.
+        echo
+        echo "extra ($(wc -l <"$tmp/extra" | tr -d ' ')):"
+        sed 's/^/  /' "$tmp/extra"
+    fi
+    [ ! -s "$tmp/missing" ] ||
+        die "missing $(wc -l <"$tmp/missing" | tr -d ' ') symbol(s)"
+    echo "exports ok: every symbol the reference exports is present"
+}
+
 cmd_accept() {
     [ -f "$BASELINE/test_fib.js.code" ] ||
         die "no baseline; run '$0 --baseline' first (it needs the reference build)"
@@ -546,6 +592,7 @@ cmd_accept() {
 case "${1-}" in
 --symbols) shift || true; cmd_symbols "${1-}" ;;
 --abi) cmd_abi ;;
+--exports) cmd_exports ;;
 --baseline) cmd_baseline ;;
 --help | -h)
     sed -n '2,30p' "$0" | sed 's/^# \?//'

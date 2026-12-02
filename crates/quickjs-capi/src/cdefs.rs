@@ -326,6 +326,193 @@ pub struct JSClassDef {
     pub exotic: *const JSClassExoticMethods,
 }
 
+/// `JSModuleInitFunc`: fills a module's exports in.
+pub type ModuleInitFunc =
+    Option<unsafe extern "C" fn(*mut crate::runtime::JsContext, *mut JsModuleDef) -> c_int>;
+
+/// `JSCFunctionData`: `(ctx, this_val, argc, argv, magic, func_data)`.
+pub type CFunctionData = Option<
+    unsafe extern "C" fn(
+        *mut crate::runtime::JsContext,
+        JsValue,
+        c_int,
+        *const JsValue,
+        c_int,
+        *mut JsValue,
+    ) -> JsValue,
+>;
+
+/// `JSCFunction`: the plain `(ctx, this_val, argc, argv)` shape.
+pub type RawFunction = *const c_void;
+
+/// `JSInterruptHandler`: return non-zero to abort the running script.
+pub type InterruptHandler =
+    Option<unsafe extern "C" fn(*mut crate::runtime::JsRuntime, *mut c_void) -> c_int>;
+
+/// `JSModuleNormalizeFunc`: turn `(base_name, name)` into the module's key.
+pub type ModuleNormalizeFunc = Option<
+    unsafe extern "C" fn(
+        *mut crate::runtime::JsContext,
+        *const c_char,
+        *const c_char,
+        *mut c_void,
+    ) -> *mut c_char,
+>;
+
+/// `JSModuleLoaderFunc`: load the module a normalised key names.
+pub type ModuleLoaderFunc = Option<
+    unsafe extern "C" fn(*mut crate::runtime::JsContext, *const c_char, *mut c_void) -> JsValue,
+>;
+
+/// `JSModuleLoaderFunc2`: the same, plus the import attributes.
+pub type ModuleLoaderFunc2 = Option<
+    unsafe extern "C" fn(
+        *mut crate::runtime::JsContext,
+        *const c_char,
+        *mut crate::runtime::JsContext,
+        *const c_char,
+        *mut c_void,
+    ) -> JsValue,
+>;
+
+/// `JSModuleCheckSupportedImportAttributes`: refuse an attribute set the host cannot honour.
+pub type ModuleCheckAttrs = Option<
+    unsafe extern "C" fn(
+        *mut crate::runtime::JsContext,
+        *mut crate::runtime::JsContext,
+        *mut c_void,
+    ) -> c_int,
+>;
+
+/// `JSJobFunc`: a job the host enqueued with `JS_EnqueueJob`.
+pub type JobFunc =
+    Option<unsafe extern "C" fn(*mut crate::runtime::JsContext, c_int, *const JsValue) -> JsValue>;
+
+/// `JSHostPromiseRejectionTracker`.
+pub type PromiseRejectionTracker = Option<
+    unsafe extern "C" fn(*mut crate::runtime::JsContext, JsValue, JsValue, c_int, *mut c_void),
+>;
+
+/// `JSMallocFunctions`: a custom allocator for `JS_NewRuntime2`.
+#[repr(C)]
+pub struct JSMallocFunctions {
+    /// `js_malloc`.
+    pub js_malloc: Option<unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void>,
+    /// `js_free`.
+    pub js_free: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    /// `js_realloc`.
+    pub js_realloc: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void>,
+    /// `js_malloc_usable_size`.
+    pub js_malloc_usable_size: Option<unsafe extern "C" fn(*const c_void) -> usize>,
+}
+
+/// `JSPropertyEnum`: one entry of `JS_GetOwnPropertyNames`' answer.
+///
+/// 8 bytes, exactly as the header lays it out: `is_enumerable` is a `JS_BOOL` (4 bytes) and
+/// `atom` follows at offset 4.
+#[repr(C)]
+pub struct JSPropertyEnum {
+    /// Whether the property is enumerable, filled in when `JS_GPN_SET_ENUM` was asked for.
+    pub is_enumerable: crate::cdefs::Bool,
+    /// The property's atom.
+    pub atom: crate::atoms::Atom,
+}
+
+/// `JSPropertyDescriptor`: one complete property, as `JS_GetOwnProperty` reports it.
+///
+/// 32 bytes: `flags` at 0, then three `JSValue`s at 8/16/24.
+#[repr(C)]
+pub struct JSPropertyDescriptor {
+    /// `JS_PROP_*`: the attributes, plus `JS_PROP_GETSET` for an accessor.
+    pub flags: c_int,
+    /// The value, for a data property.
+    pub value: JsValue,
+    /// The getter, for an accessor.
+    pub getter: JsValue,
+    /// The setter, for an accessor.
+    pub setter: JsValue,
+}
+
+/// `JSPrintValueOptions`: how `JS_PrintValue` renders a value.
+#[repr(C)]
+pub struct JSPrintValueOptions {
+    /// `show_hidden`: `bool` in the header's bitfield, and this layer reads it as a byte.
+    pub show_hidden: u8,
+    /// `raw_dump`.
+    pub raw_dump: u8,
+    /// `max_depth`, 0 for no limit.
+    pub max_depth: u32,
+    /// `max_string_length`, 0 for no limit.
+    pub max_string_length: u32,
+    /// `max_item_count`, 0 for no limit.
+    pub max_item_count: u32,
+}
+
+/// `JSPrintValueWrite`: receives the rendered text in chunks.
+pub type PrintValueWrite = Option<unsafe extern "C" fn(*mut c_void, *const c_char, usize)>;
+
+/// `JSMemoryUsage`: the shape `JS_ComputeMemoryUsage` fills in.
+///
+/// Field-for-field with the header so that a C program reading `s->malloc_count` reads the
+/// number we wrote there. Every field is `int64_t` in the reference; the `size_t`-valued
+/// ones are widened on the way out.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct JSMemoryUsage {
+    /// Bytes the allocator holds.
+    pub malloc_size: i64,
+    /// Allocations outstanding.
+    pub malloc_count: i64,
+    /// Bytes the allocator can still hand out (0 when unlimited).
+    pub memory_used_size: i64,
+    /// Times the allocator was asked for memory.
+    pub malloc_limit: i64,
+    /// Bytes the allocator has borrowed from the system.
+    pub memory_used_count: i64,
+    /// Atoms interned.
+    pub atom_count: i64,
+    /// Bytes those atoms occupy.
+    pub atom_size: i64,
+    /// Strings.
+    pub str_count: i64,
+    /// Bytes those strings occupy.
+    pub str_size: i64,
+    /// Objects.
+    pub obj_count: i64,
+    /// Bytes those objects occupy.
+    pub obj_size: i64,
+    /// Properties.
+    pub prop_count: i64,
+    /// Bytes those properties occupy.
+    pub prop_size: i64,
+    /// Shapes (hidden classes).
+    pub shape_count: i64,
+    /// Bytes those shapes occupy.
+    pub shape_size: i64,
+    /// JavaScript functions.
+    pub js_func_count: i64,
+    /// Bytes of bytecode.
+    pub js_func_size: i64,
+    /// Bytecode instructions.
+    pub js_func_code_size: i64,
+    /// Bytecode instructions, as a running total.
+    pub js_func_pc2line_count: i64,
+    /// Bytes of the pc-to-line table.
+    pub js_func_pc2line_size: i64,
+    /// C functions.
+    pub c_func_count: i64,
+    /// Arrays.
+    pub array_count: i64,
+    /// Arrays stored as element vectors.
+    pub fast_array_count: i64,
+    /// Elements in those.
+    pub fast_array_elements: i64,
+    /// Binary objects.
+    pub binary_object_count: i64,
+    /// Bytes they occupy.
+    pub binary_object_size: i64,
+}
+
 /// `JSModuleDef`: a C module's definition, as `JS_NewCModule` answers it.
 ///
 /// The C side only passes it back, so the fields are ours — but it has to be a real
@@ -346,7 +533,10 @@ pub struct JsModuleDef {
     /// definition therefore needs no `Drop`.
     pub values: Vec<(String, engine::Value)>,
     /// The function that fills the exports in, run when the module is instantiated.
-    pub init: crate::modules::ModuleInitFunc,
+    pub init: ModuleInitFunc,
+    /// `JS_SetModulePrivateValue`'s value, which a host uses to reach its own data from a
+    /// module's callbacks.
+    pub private: Option<engine::Value>,
 }
 
 const _: () = {

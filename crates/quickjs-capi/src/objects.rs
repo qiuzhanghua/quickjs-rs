@@ -217,39 +217,6 @@ pub unsafe extern "C" fn JS_ToBool(ctx: *mut JsContext, val: JsValue) -> c_int {
     }
 }
 
-/// `JS_ToInt32`: `ToInt32`, or `-1` with a pending exception.
-///
-/// Not `as i32`: `ToInt32` runs `ToNumber` first, which calls `valueOf` on an object, and
-/// that can throw. The reference's callers rely on the difference — `JS_ToInt32` failing is
-/// how `new Point(Symbol(), 0)` reports a `TypeError` instead of storing garbage.
-///
-/// # Safety
-///
-/// `pres` must be writable and `val` a live `JSValue`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn JS_ToInt32(ctx: *mut JsContext, pres: *mut i32, val: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    match context.with_current_interp(|interp| interp.to_js_number(&value)) {
-        Ok(number) => {
-            if !pres.is_null() {
-                // SAFETY: the caller guarantees the pointer is writable.
-                unsafe { *pres = engine::value::to_int32(number) };
-            }
-            0
-        }
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            -1
-        }
-    }
-}
-
 /// `JS_ToIndex`: a valid array index, or a `RangeError`.
 ///
 /// # Safety
@@ -293,7 +260,7 @@ pub unsafe extern "C" fn JS_ToIndex(ctx: *mut JsContext, plen: *mut u64, val: Js
 /// One opaque type for fourteen signatures: which one applies is decided by the
 /// [`CFunctionEnum`] stored beside it, exactly as in the reference's `JSCFunctionType`
 /// union.
-type RawFunction = *const core::ffi::c_void;
+pub type RawFunction = *const core::ffi::c_void;
 
 /// `JS_NewCFunction2`: wrap a C function pointer as a JavaScript function.
 ///
@@ -331,7 +298,7 @@ pub unsafe extern "C" fn JS_NewCFunction2(
 }
 
 /// Build the engine function object for a C function pointer.
-fn make_c_function(
+pub(crate) fn make_c_function(
     interp: &mut engine::Interp<'static>,
     func: RawFunction,
     kind: CFunctionEnum,

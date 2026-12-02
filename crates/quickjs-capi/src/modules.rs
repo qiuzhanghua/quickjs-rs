@@ -39,13 +39,11 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 
 use engine::{Interp, Value};
 
+use crate::cdefs::ModuleInitFunc;
 use crate::cdefs::{self, JsModuleDef};
 use crate::jsvalue::{self, JsValue};
 use crate::runtime::{self, JsContext, JsRuntime};
 use crate::value_helpers::jsvalue_of;
-
-/// `JSModuleInitFunc`: `int (*)(JSContext *ctx, JSModuleDef *m)`.
-pub type ModuleInitFunc = Option<unsafe extern "C" fn(*mut JsContext, *mut JsModuleDef) -> c_int>;
 
 /// `JS_NewCModule`: create a module and remember how to fill it in.
 ///
@@ -79,6 +77,7 @@ pub unsafe extern "C" fn JS_NewCModule(
         declared: Vec::new(),
         values: Vec::new(),
         init: func,
+        private: None,
     });
     let raw = Box::into_raw(definition);
     context.module_table().borrow_mut().push(raw);

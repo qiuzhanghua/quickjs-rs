@@ -21,7 +21,7 @@ mod function;
 mod generator;
 mod global;
 pub mod iterator;
-pub(crate) mod json;
+pub mod json;
 pub mod map;
 mod math;
 mod number;
@@ -32,7 +32,7 @@ mod reflect;
 pub mod regexp;
 mod string;
 mod substitution;
-mod symbol;
+pub mod symbol;
 pub mod typedarray;
 pub mod weak;
 

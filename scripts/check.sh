@@ -40,6 +40,12 @@ echo "== scripts/m15-capi.sh --abi (C ABI smoke test)"
 echo "== scripts/m15-capi.sh (native modules, three drivers)"
 ./scripts/m15-capi.sh
 
+# The complete symbol surface, not just what the three drivers use. A Go or Python binding
+# links against whatever its cgo/cffi preamble names, so the check that we can support one is
+# that our `nm -D` listing is a superset of the reference's -- name for name, 211 of them.
+echo "== scripts/m15-capi.sh --exports (the 211-symbol surface)"
+./scripts/m15-capi.sh --exports
+
 # The upstream suite, test by test. This is the step that used to be ad hoc, and the
 # reason `test_loop.js` and `test_bigint.js` went unmeasured: it is skipped, loudly,
 # when the reference interpreter is not built.

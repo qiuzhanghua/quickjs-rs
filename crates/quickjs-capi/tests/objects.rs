@@ -170,11 +170,11 @@ unsafe extern "C" fn point_ctor(
         }
         let first = *argv;
         let second = if argc > 1 { *argv.add(1) } else { UNDEFINED };
-        if quickjs::objects::JS_ToInt32(ctx, &raw mut (*payload).x, first) < 0 {
+        if quickjs::conversions::JS_ToInt32(ctx, &raw mut (*payload).x, first) < 0 {
             quickjs::js_free(ctx, payload.cast());
             return EXCEPTION;
         }
-        if quickjs::objects::JS_ToInt32(ctx, &raw mut (*payload).y, second) < 0 {
+        if quickjs::conversions::JS_ToInt32(ctx, &raw mut (*payload).y, second) < 0 {
             quickjs::js_free(ctx, payload.cast());
             return EXCEPTION;
         }
@@ -225,7 +225,7 @@ unsafe extern "C" fn point_set(
             return EXCEPTION;
         }
         let mut number: i32 = 0;
-        if quickjs::objects::JS_ToInt32(ctx, &mut number, value) < 0 {
+        if quickjs::conversions::JS_ToInt32(ctx, &mut number, value) < 0 {
             return EXCEPTION;
         }
         if magic == 0 {

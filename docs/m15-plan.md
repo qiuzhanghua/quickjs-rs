@@ -214,18 +214,19 @@ A 唯一的优势（能碰私有字段）由 S1 用一个**公开的 host-class 
 
 ## 4. 符号分桶与优先级
 
-211 个导出符号 − 验收用的 27 个 = **184 个**待做。命名启发式分桶（`scripts/m15-capi.sh --symbols`
+211 个导出符号 − 验收用的 27 个 = **184 个**待做（S6 已完成全部 211 个；下表保留当时的
+分批理由，作为“先做哪些”的决策记录）。命名启发式分桶（`scripts/m15-capi.sh --symbols`
 打印权威全表）：
 
 | 桶 | 个数 | 内容 | 什么时候做 |
 |---|---|---|---|
 | **B1 验收集** | **30** | §1 的表（27 个导出的 + 3 个小写 `js_*`） | S2–S5，**只做这些就能过验收** |
 | B2 值/引用计数/转换 | 52 | `JS_NewContext`/`JS_DupValue`/`JS_Is*`/`JS_To*`/`JS_StrictEq`/`JS_Throw*`… | S5 顺带，按验收文件实际触达的补 |
-| B3 属性与 atom | 33 | `JS_GetProperty*`/`JS_SetProperty*`/`JS_DefineProperty*`/`JS_NewAtom*`/`JS_GetOwnPropertyNames` | S6 |
-| B4 对象/类/函数 | 26 | `JS_NewObjectClass`/`JS_GetPrototype`/`JS_NewCFunctionData`/`JS_CallConstructor` | S6 |
-| B5 字符串/缓冲 | 18 | `JS_NewStringLen`/`JS_ToCStringLen2`/`JS_NewArrayBuffer`/`JS_GetTypedArray*` | S6 |
-| B6 eval/模块/异步 | 24 | `JS_Eval*`/`JS_SetModuleLoaderFunc`/`JS_NewPromiseCapability`/`JS_ExecutePendingJob` | S7 |
-| B7 运行时/内建注入 | 31 | `JS_NewRuntime`/`JS_AddIntrinsic*`/`JS_SetMemoryLimit`/`JS_SetInterruptHandler`/`JS_ComputeMemoryUsage` | S7 |
+| B3 属性与 atom | 33 | `JS_GetProperty*`/`JS_SetProperty*`/`JS_DefineProperty*`/`JS_NewAtom*`/`JS_GetOwnPropertyNames` | S6 ✅ |
+| B4 对象/类/函数 | 26 | `JS_NewObjectClass`/`JS_GetPrototype`/`JS_NewCFunctionData`/`JS_CallConstructor` | S6 ✅ |
+| B5 字符串/缓冲 | 18 | `JS_NewStringLen`/`JS_ToCStringLen2`/`JS_NewArrayBuffer`/`JS_GetTypedArray*` | S6 ✅ |
+| B6 eval/模块/异步 | 24 | `JS_Eval*`/`JS_SetModuleLoaderFunc`/`JS_NewPromiseCapability`/`JS_ExecutePendingJob` | S6 ✅ |
+| B7 运行时/内建注入 | 31 | `JS_NewRuntime`/`JS_AddIntrinsic*`/`JS_SetMemoryLimit`/`JS_SetInterruptHandler`/`JS_ComputeMemoryUsage` | S6 ✅ |
 
 排序理由：B1 是**验收判据**，先把它做穿，能立刻回答"这条路通不通"；
 B2–B5 是"任何真实嵌入方都会碰"的一层；B6/B7 是 `JS_NewRuntime` + `JS_Eval` 那条
@@ -425,20 +426,57 @@ S2 的 13 个 + 本步 34 个）：
 失败**——剩下的是长度跟随缓冲区的视图、收缩即分离既有视图、`transferToFixedLength`。
 把 feature 标成支持会让公开数字从 85.1% 掉到 83.7%，那才是把缺口藏起来。
 
-### S6：B2–B5 收口（约 5–8 天）
+### S6：B2–B5 收口（约 5–8 天）✅ 已完成，211/211 符号
 
 - 把 129 个符号做完，重点是 `JS_GetOwnPropertyNames`/`JS_DefineProperty*` 的 flags
   语义（`JS_PROP_*` 是 16 个位，`JS_SetPropertyFunctionList` 逐条翻译）。
 - **出口**：`crates/quickjs-capi/tests/` 里一份逐符号的"符号 + 一行行为"表，
   每个符号至少一条测试（不是"能链接"，是"答对"）。
 
-### S7：B6/B7 + 文档（约 5–8 天）
+**结果**：出口达成，而且做多了——**211 个符号全部导出**（另加 `JS_IsException`，头文件里
+是 `static inline`，导出来是为了 Rust 测试能取地址）。B2–B7 一次做完，S7 因此只剩"从零
+建引擎"的那条路径和 README 示例。
 
-- `JS_NewRuntime`/`JS_NewContext`/`JS_Eval`/`JS_AddIntrinsic*` 那条"从零建引擎"的路，
-  外加 `JS_SetMemoryLimit`/`JS_SetInterruptHandler` 映射到已有能力。
-- 写 `crates/quickjs-capi/README.md`：给 Go/Python 绑定作者的一段可编译示例。
+新增的五个模块，按用途分而不是按符号前缀分（`calls.rs` 调用/构造/promise/job，
+`properties.rs`+`conversions.rs`+`atoms.rs` 属性与强制转换，`buffers.rs` 缓冲区/类型化
+数组/JSON/比较，`intrinsics.rs` 十六个 `JS_AddIntrinsic*`，`module_api.rs` 模块与
+`JS_EvalThis`/`JS_DetectModule`，`state.rs` 限额/GC/不透明指针/内存报告/`JS_PrintValue`）。
 
-**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1–S5 已用掉 9 天），S6–S7 再 10–16 天（到 211 个符号）。**
+**`tests/symbols.rs` 是出口本身**：`SYMBOLS` 是一张 212 行的字面表，每行是
+`(符号, "yes|partly|no — 一行行为")`；`every_reference_symbol_has_a_documented_behaviour`
+读参考实现自己的 `nm -D` 输出逐名比对，所以**加了符号不写表会失败，表里的条目没有对应
+符号也会失败**。其余测试按"一个调用者会怎么用它"分组（建上下文、装东西、转值、调用、
+观察、拆掉），而不是按符号字母序。
+
+**30 个符号是"在位但拒绝"而不是假装能用**，理由分三类（`crates/quickjs-capi/README.md`
+的 Limitations 一节是权威列表）：引擎根本没有的（`Intl`/`Temporal`/`SharedArrayBuffer`）、
+这个引擎没有那种表示的（不可变 `ArrayBuffer`、每运行时自定义分配器、`import.meta`）、
+接受了但没有可观察效果的（`JS_SetCanBlock`/`JS_SetStripInfo`/`JS_UpdateStackTop`）。
+`JS_AddIntrinsicIntl` 答 `-1` 而不是 `0` 是关键的一条：答 `0` 会让宿主以为脚本能用
+`Intl.NumberFormat`，之后脚本抛的 `TypeError` 看起来就像宿主的 bug。
+
+两条实测结论：
+
+- **`Object.setPrototypeOf(o, o)` 在引擎里原来是成功的**。补 `OrdinarySetPrototypeOf` 第 6
+  步的环检查之前，它返回 `true` 并留下一个继承自己的对象，之后每次原型链遍历都得自己防环。
+  这是 S6 写测试时发现的引擎缺陷（参考实现抛 `TypeError`），已修，test262 无回归。
+- **`JS_ExecutePendingJob` 在空队列上原来答 `1`**。`drain_jobs()` 在队列空时也返回
+  `Ok(())`，把它当成"跑了一个 job"会让宿主的 drain 循环永不退出。现在先看
+  `has_pending_timers_or_jobs()`，并且 `JS_IsJobPending` 改为真的去问各上下文。
+
+新增门禁：`scripts/m15-capi.sh --exports` 把我们的 `nm -D` 与参考实现的逐名比对，已接进
+`scripts/check.sh`。它和 `--abi` 一样在没有参考构建时大声跳过。
+
+### S7：从零建引擎 + 文档（约 5–8 天）
+
+S6 把 B6/B7 的符号做完了，S7 剩下的不是符号而是**证据**：
+
+- `JS_NewRuntime`/`JS_NewContext`/`JS_Eval` 那条"从零建引擎"的路，由一个**不经过 qjs**的
+  C 程序走通：建 runtime、设 `JS_SetMemoryLimit`、设 `JS_SetInterruptHandler` 打断一个死循环、
+  `JS_Eval` 一段脚本、把结果写回 stdout、拆掉。这一条现在没有 C 侧证据。
+- `crates/quickjs-capi/README.md`：给 Go/Python 绑定作者的一段可编译示例。
+
+**合计：S1–S5 约 13–19 天（到三个验收文件全绿；S1–S5 已用掉 9 天），S6–S7 再 10–16 天（到 211 个符号；S6 已用掉约 2 天，211 个符号全到）。**
 
 ## 6. 风险与已否决的选项
 

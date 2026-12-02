@@ -57,8 +57,17 @@ crates/quickjs-pure/src/interp.rs
 # 布局对得上。把测试排除在扫描外会让这条规则对测试失效。
 allowed="$allowed
 crates/quickjs-capi/src/alloc.rs
+crates/quickjs-capi/src/atoms.rs
 crates/quickjs-capi/src/convert.rs
 crates/quickjs-capi/src/bjson.rs
+crates/quickjs-capi/src/buffers.rs
+crates/quickjs-capi/src/builtins_typed.rs
+crates/quickjs-capi/src/calls.rs
+crates/quickjs-capi/src/conversions.rs
+crates/quickjs-capi/src/intrinsics.rs
+crates/quickjs-capi/src/module_api.rs
+crates/quickjs-capi/src/properties.rs
+crates/quickjs-capi/src/state.rs
 crates/quickjs-capi/src/cdefs.rs
 crates/quickjs-capi/src/host.rs
 crates/quickjs-capi/src/lib.rs
@@ -69,6 +78,7 @@ crates/quickjs-capi/src/runtime.rs
 crates/quickjs-capi/tests/abi.rs
 crates/quickjs-capi/tests/bjson.rs
 crates/quickjs-capi/tests/objects.rs
+crates/quickjs-capi/tests/symbols.rs
 "
 
 # The two host exceptions, each with its argument in the file itself:

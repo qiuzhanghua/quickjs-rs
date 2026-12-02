@@ -265,6 +265,68 @@ def main():
                 int(re.search(r"可运行（runner 不跳过） \| (\d+)", status).group(1)),
                 running)
 
+    # -- the C ABI surface (M15) -------------------------------------------
+    #
+    # README publishes "参考实现的 211 个导出符号全部导出" and "30 个是在位但拒绝". Both used to
+    # be uncountable claims: the first was written by hand and drifted from 56, the second
+    # would need someone to read a test file. The sources of truth are the sources themselves
+    # — every `#[unsafe(no_mangle)] extern "C" fn JS_*` is one exported symbol — and the
+    # verdict table in `tests/symbols.rs`, which is what the 30 is counted from.
+    capi = ROOT / "crates" / "quickjs-capi" / "src"
+    exported = set()
+    for path in sorted(capi.glob("*.rs")):
+        for match in re.finditer(r'pub (?:unsafe )?extern "C" fn (\w+)', read(path)):
+            exported.add(match.group(1))
+    # The reference's 211 are the `JS_*` names plus its two `__JS_FreeValue*`; our extra
+    # `JS_IsException` is the header's `static inline`, which the reference does not export.
+    ours = {name for name in exported if name.startswith(("JS_", "__JS_"))}
+    ours.discard("JS_IsException")
+
+    symbols_file = read(ROOT / "crates" / "quickjs-capi" / "tests" / "symbols.rs")
+    table = symbols_file.split("pub const SYMBOLS", 1)[1].split("\n];", 1)[0]
+    # rustfmt splits a long entry over three lines, so the pair is matched with `\s*`
+    # between the two literals rather than only on one line.
+    entries = re.findall(r'\(\s*"([^"]+)",\s*"([^"]*)",?\s*\)', table)
+    documented = {name for name, _ in entries}
+    declined = {name for name, verdict in entries if verdict.startswith("no ")}
+    partial = {name for name, verdict in entries if verdict.startswith("partly")}
+
+    readme = read(README)
+    match = re.search(r"参考实现的 (\d+) 个 `JS_\*` 导出符号全部导出", readme)
+    if match:
+        # Every symbol of the reference's set has to be both exported and documented, which is
+        # what "211 ... 全部导出" means. The count itself is the reference's, so it is checked
+        # against our own sources: one `#[unsafe(no_mangle)] extern "C" fn JS_*` is one symbol.
+        check("C ABI 导出符号数（无 JS_IsException）", match.group(1), f"{len(ours):d}")
+    match = re.search(r"共 (\d+) 个", readme)
+    if match:
+        check("C ABI 导出符号总数", match.group(1), f"{len(exported):d}")
+    match = re.search(r"的 (\d+) 行表里", readme)
+    if match:
+        check("C ABI 逐符号表条目数", match.group(1), f"{len(entries):d}")
+    match = re.search(r"其中 (\d+) 个“在位但拒绝”", readme)
+    if match:
+        check("C ABI 在位但拒绝的符号数", match.group(1), f"{len(declined):d}")
+    match = re.search(r"(\d+) 个“部分实现”", readme)
+    if match:
+        check("C ABI 部分实现的符号数", match.group(1), f"{len(partial):d}")
+
+    # The table and the exports have to be the same set, in both directions: a symbol nobody
+    # wrote a row for is a symbol whose bits nobody checked, and a row whose symbol is gone is
+    # a claim about code that no longer exists.
+    undocumented = sorted(exported - documented)
+    if undocumented:
+        problems.append(
+            f"C ABI: {len(undocumented)} exported symbol(s) with no row in "
+            f"tests/symbols.rs: {undocumented[:5]}"
+        )
+    phantom = sorted(documented - exported)
+    if phantom:
+        problems.append(
+            f"C ABI: tests/symbols.rs names {len(phantom)} symbol(s) this crate does not "
+            f"export: {phantom[:5]}"
+        )
+
     # -- the performance range, against the table `bench.sh --assert` reads -----
     #
     # README publishes "0.06x-0.33x" and `docs/m12-plan.md` holds the per-case table those

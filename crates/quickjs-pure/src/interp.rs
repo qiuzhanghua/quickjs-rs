@@ -2971,7 +2971,18 @@ impl<'a> Interp<'a> {
         self.eval_in_global_named(source, EVAL_SCRIPT_FILE, barrier)
     }
 
-    fn eval_in_global_named(&mut self, source: &str, file: &str, barrier: bool) -> JsResult<Value> {
+    /// Evaluate `source` as a global script, reported under `file`.
+    ///
+    /// `barrier` marks the call as a separate evaluation for stack-trace purposes, which is
+    /// what `std.evalScript` asks for. Public because the C API's `JS_Eval` needs to reach it
+    /// from inside a C callback, where the interpreter is the running one rather than a
+    /// context's own.
+    pub fn eval_in_global_named(
+        &mut self,
+        source: &str,
+        file: &str,
+        barrier: bool,
+    ) -> JsResult<Value> {
         // Marked for the duration, so `declare_var_global` knows a `var` from here is an
         // eval-created global binding — configurable, unlike a script's own `var`.
         self.eval_depth += 1;
@@ -11053,6 +11064,25 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    /// `Symbol.for(key)`: the registered symbol for `key`, created on first use.
+    ///
+    /// The C API's `JS_NewSymbol(ctx, description, is_global)` needs this without going
+    /// through the `Symbol` function object, so the registry is reachable as a method rather
+    /// than only from `builtins::symbol`.
+    pub fn symbol_for(&mut self, key: &str) -> Value {
+        if let Some(existing) = self.realm.symbol_registry.get(key) {
+            return existing.clone();
+        }
+        let symbol = crate::builtins::symbol::symbol_value(
+            self,
+            crate::value::JsSymbol::registered(key.to_string()),
+        );
+        self.realm
+            .symbol_registry
+            .insert(key.to_string(), symbol.clone());
+        symbol
+    }
+
     /// `a == b`, the coercing comparison.
     ///
     /// An object operand is converted with `ToPrimitive` *through the interpreter*,
@@ -11096,6 +11126,66 @@ impl<'a> Interp<'a> {
         // trap. One implementation, so an array's derived `length` and its inherited holes
         // cannot be right in one caller and wrong in another.
         self.has_own_or_inherited(object, &key)
+    }
+
+    /// `InstanceofOperator`: `Symbol.hasInstance` first, then the ordinary walk.
+    ///
+    /// The C API's `JS_IsInstanceOf` must honour a `Symbol.hasInstance` override, which is the
+    /// whole reason the operator is a hook rather than a prototype walk.
+    pub fn instance_of_operator(&mut self, object: &Value, constructor: &Value) -> JsResult<bool> {
+        if let Value::Object(function) = constructor {
+            let key = self.realm.well_known_key(WellKnown::HasInstance);
+            let method = self.get_property_key(function, &key)?;
+            if let Some(method) = method
+                && !matches!(method, Value::Undefined)
+            {
+                let answer = self.call_value(method, constructor.clone(), vec![object.clone()])?;
+                return Ok(answer.to_boolean());
+            }
+        }
+        self.instance_of(object, constructor)
+    }
+
+    /// `OrdinaryHasInstance`: the prototype walk on its own.
+    pub fn ordinary_instance_of(&mut self, object: &Value, constructor: &Value) -> JsResult<bool> {
+        self.instance_of(object, constructor)
+    }
+
+    /// `IsArray`: an array, or a proxy whose target is one.
+    ///
+    /// A proxy answers through `get_proxy_target` rather than through its kind, which is what
+    /// makes `Array.isArray(new Proxy([], {}))` true.
+    pub fn is_array_value(&self, value: &Value) -> bool {
+        match value {
+            Value::Object(object) => {
+                if let Some(state) = object.proxy_state() {
+                    return state.borrow().target.as_ref().is_some_and(|t| t.is_array());
+                }
+                object.is_array()
+            }
+            _ => false,
+        }
+    }
+
+    /// Queue one microtask (`Promise` reaction ordering, `JS_EnqueueJob`).
+    ///
+    /// The queue holds [`Job`]s rather than closures because a job that captured its arguments
+    /// in a Rust closure would hide GC values from the collector. A host-supplied job is
+    /// therefore wrapped in a native function and queued with `Job::Reaction`-like semantics:
+    /// see [`Interp::enqueue_job_function`].
+    pub fn enqueue_job_function(&mut self, function: Value) -> JsResult<()> {
+        // A settled, already-rejected-on-nothing promise is the carrier so that a throw out of
+        // the handler is reported rather than lost — the same reason a `then` reaction needs a
+        // promise to settle.
+        let promise = self.new_promise();
+        self.fulfill_promise(&promise, Value::Undefined);
+        self.jobs.push_back(Job::Reaction {
+            handler: Some(function),
+            argument: Value::Undefined,
+            rejected: false,
+            promise,
+        });
+        Ok(())
     }
 
     fn instance_of(&mut self, object: &Value, constructor: &Value) -> JsResult<bool> {
@@ -11151,8 +11241,110 @@ impl<'a> Interp<'a> {
         {
             return Ok(answer);
         }
+        // `OrdinarySetPrototypeOf` step 6: a prototype chain that loops is a `TypeError`.
+        // Without this `Object.setPrototypeOf(o, o)` returned `true` and left the object
+        // inheriting from itself, which every later prototype walk then had to defend
+        // against — and `Reflect.setPrototypeOf` reported success for an operation the
+        // language says is impossible.
+        if let Some(proto) = &proto {
+            let mut current = Some(proto.clone());
+            let mut guard = 0;
+            while let Some(node) = current {
+                if node.ptr_eq(object) {
+                    return Err(Signal::Throw(
+                        self.make_error("TypeError", "circular prototype chain"),
+                    ));
+                }
+                guard += 1;
+                if guard > 1000 {
+                    break;
+                }
+                current = node.proto();
+            }
+        }
         object.set_proto(proto);
         Ok(true)
+    }
+
+    /// `[[HasProperty]]` by key: whether `object` or its prototype chain has `key`.
+    ///
+    /// The C API's `JS_HasProperty` needs this without going through a `Value` key, which is
+    /// what `has_property` takes — and going through that would `ToPropertyKey` a key that is
+    /// already one.
+    pub fn has_property_key(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool> {
+        let mut current = Some(object.clone());
+        // Bounded by the chain, which `object_prototype_of` already guards against cycles in.
+        let mut guard = 0;
+        while let Some(node) = current {
+            guard += 1;
+            if guard > 1000 {
+                return Ok(false);
+            }
+            let own = self.object_get_own_property(&node, key)?;
+            if own.is_some() {
+                return Ok(true);
+            }
+            current = self.object_prototype_of(&node)?;
+        }
+        Ok(false)
+    }
+
+    /// `[[Set]]` with an explicit receiver, which is what a C caller's `this_obj` is.
+    ///
+    /// Answers whether the store was accepted. The plain [`Interp::set_property_with_key`]
+    /// reports a refusal as an error or a no-op depending on `on_failure`; the C API needs the
+    /// boolean as well, and it needs the receiver to be the one the caller named.
+    pub fn set_property_with_key_receiver(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+        value: Value,
+        receiver: Option<&Value>,
+        on_failure: DeleteFailure,
+    ) -> JsResult<bool> {
+        let receiver = receiver
+            .cloned()
+            .unwrap_or_else(|| Value::Object(object.clone()));
+        if object.proxy_state().is_some() {
+            return match self.proxy_set(object, key, value, &receiver)? {
+                Some(accepted) => Ok(accepted),
+                None => Ok(true),
+            };
+        }
+        // An own accessor, or one found up the chain, receives the call with `receiver` as
+        // `this` — which is the whole reason this variant exists.
+        if let Some(setter) = self.lookup_setter(object, key)? {
+            self.call_value(setter, receiver, vec![value])?;
+            return Ok(true);
+        }
+        // Otherwise it is an ordinary create-or-write, which the plain path already does.
+        self.set_property_with_key(object, key, value, on_failure)?;
+        Ok(true)
+    }
+
+    /// The setter `key` resolves to, if it resolves to an accessor.
+    fn lookup_setter(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+    ) -> JsResult<Option<Value>> {
+        let mut current = Some(object.clone());
+        let mut guard = 0;
+        while let Some(node) = current {
+            guard += 1;
+            if guard > 1000 {
+                return Ok(None);
+            }
+            if let Some(property) = self.object_get_own_property(&node, key)? {
+                if property.is_accessor() {
+                    return Ok(property.setter);
+                }
+                // A data property stops the walk: the store writes here, not further up.
+                return Ok(None);
+            }
+            current = self.object_prototype_of(&node)?;
+        }
+        Ok(None)
     }
 
     /// `[[IsExtensible]]`, with the proxy trap when there is one.
