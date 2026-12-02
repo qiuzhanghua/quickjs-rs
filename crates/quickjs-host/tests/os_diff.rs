@@ -118,15 +118,23 @@ fn constants_come_from_the_platform() {
     let output = run(r#"
         print(os.S_IFMT, os.S_IFDIR, os.S_IFREG, os.S_IFLNK);
         print(os.O_RDONLY, os.O_WRONLY, os.O_RDWR, os.O_CREAT, os.O_TRUNC, os.O_APPEND);
+        print(std.SEEK_SET, std.SEEK_CUR, std.SEEK_END);
         print(os.SEEK_SET, os.SEEK_CUR, os.SEEK_END);
         print(typeof os.platform, os.platform.length > 0);
         "#);
     // Values verified against `qjs --std` on macOS and Linux; the mask and the seek
     // constants are POSIX and identical on both.
+    //
+    // The seek origins are **`std`'s**, not `os`'s: the reference defines them in
+    // `js_std_funcs` only, so `os.SEEK_SET` is `undefined` there. We used to export all
+    // three from `os` as well, which was one of the two export-surface differences
+    // `docs/test262-status.md` §4.37 counted (ours 74 / reference 72). Both lines are
+    // asserted so neither can drift back.
     let markers: Vec<&str> = output.lines().collect();
     assert_eq!(markers[0], "61440 16384 32768 40960");
     assert_eq!(markers[2], "0 1 2");
-    assert_eq!(markers[3], "string true");
+    assert_eq!(markers[3], "undefined undefined undefined");
+    assert_eq!(markers[4], "string true");
     // The `O_*` values differ between platforms, so only their distinctness is asserted.
     let flags: Vec<i64> = markers[1]
         .split(' ')

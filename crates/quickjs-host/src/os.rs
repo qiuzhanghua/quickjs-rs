@@ -46,7 +46,7 @@
 //! through `os.open`/`os.pipe` reports `EBADF`, because this process genuinely does not own
 //! it — and saying so is better than guessing.
 
-use quickjs::{Context, Interp, JsResult, Value};
+use quickjs::{HostSurface, Interp, JsResult, Value};
 use rustix::fs::{FileType, Mode, OFlags};
 
 use crate::fdtable::{FdTable, Shared};
@@ -96,26 +96,50 @@ const EBADF: i32 = 9;
 /// `EINVAL`, reported for an argument of the wrong shape.
 const EINVAL: i32 = 22;
 
-/// Install `os` into `object`, sharing `table` with `std`.
+/// The members of `os`, as `(name, value)` — one list, two consumers.
+///
+/// `qjs --std` mounts them on the global object; `import * as os from "os"` registers them
+/// as a module's exports (`docs/test262-status.md` §4.37). Both have to see the *same*
+/// members, and until this function existed there was only one consumer, so the second one
+/// silently did not exist at all.
 ///
 /// The table is the caller's because `std.fdopen` has to see the descriptors `os.open` and
 /// `os.pipe` produced. See [`crate::fdtable::Shared`].
-pub fn install(ctx: &mut Context<'_>, object: &Value, table: &Shared) -> quickjs::Result<()> {
+pub fn exports<H: HostSurface>(
+    host: &mut H,
+    table: &Shared,
+) -> quickjs::Result<Vec<(String, Value)>> {
+    let mut out = Vec::with_capacity(functions(table).len() + constants().len() + 1);
+    for (name, length, body) in functions(table) {
+        let function = host.new_host_function_value(name, length, body)?;
+        out.push((name.to_string(), function));
+    }
+    for (name, value) in constants() {
+        out.push((name.to_string(), Value::Int(value)));
+    }
+    // `os.setTimeout`/`clearTimeout` live here in the reference too (`js_os_funcs`); they
+    // are in their own module because the engine owns the timer queue, not because they
+    // belong anywhere but `os`.
+    out.extend(crate::timers::exports(host)?);
+    // `os.platform` is a string property in the reference, not a function.
+    out.push(("platform".to_string(), host.new_string(PLATFORM)));
+    Ok(out)
+}
+
+/// Install `os` into `object`, sharing `table` with `std`.
+pub fn install<H: HostSurface>(
+    host: &mut H,
+    object: &Value,
+    table: &Shared,
+) -> quickjs::Result<()> {
     if object.as_object().is_none() {
         return Err(quickjs::Error::Exception(
             "os: target is not an object".to_string(),
         ));
     }
-    for (name, length, body) in functions(table) {
-        let function = ctx.new_host_function_value(name, length, body)?;
-        ctx.set_property(object, name, function)?;
+    for (name, value) in exports(host, table)? {
+        host.set_property(object, &name, value)?;
     }
-    for (name, value) in constants() {
-        ctx.set_property(object, name, Value::Int(value))?;
-    }
-    // `os.platform` is a string property in the reference, not a function.
-    let platform = ctx.new_string(PLATFORM);
-    ctx.set_property(object, "platform", platform)?;
     Ok(())
 }
 
@@ -187,9 +211,10 @@ fn constants() -> Vec<(&'static str, i32)> {
         ("O_CREAT", o(OFlags::CREATE)),
         ("O_EXCL", o(OFlags::EXCL)),
         ("O_TRUNC", o(OFlags::TRUNC)),
-        ("SEEK_SET", 0),
-        ("SEEK_CUR", 1),
-        ("SEEK_END", 2),
+        // `SEEK_SET`/`SEEK_CUR`/`SEEK_END` are **not** here: the reference defines them in
+        // `js_std_funcs` only (`std.SEEK_SET`), and `os` has never had them. We used to
+        // export all three from `os` too, which is one of the two differences
+        // `docs/test262-status.md` §4.37 counted (ours 74 / reference 72).
         // POSIX fixes the file-type mask at 0170000; Linux and macOS agree.
         ("S_IFMT", 0o170000),
         ("S_IFIFO", f(FileType::Fifo)),
@@ -276,18 +301,59 @@ fn os_seek(
 ) -> JsResult<Value> {
     use rustix::fs::{SeekFrom, seek};
     let fd = args.first().map_or(-1, |v| v.to_number() as i32);
-    let offset = args.get(1).map_or(0, |v| v.to_number() as i64);
+    // `js_os_seek` reads the offset twice: `is_bigint = JS_IsBigInt(ctx, argv[1])` *before*
+    // `JS_ToInt64Ext`, and the answer's type mirrors that flag — a BigInt in, a BigInt out.
+    // Folding the argument through `to_number()` (which answers `0` for a BigInt) is what
+    // made `os.seek(fd, BigInt(6), 0)` answer `0` where the reference answers `6n`.
+    let offset_arg = args.get(1);
+    let is_bigint = matches!(offset_arg, Some(Value::BigInt(_)));
+    let offset = offset_arg.map_or(0, to_int64_ext);
     let whence = args.get(2).map_or(0, |v| v.to_number() as i32);
+    // Bare: `js_os_seek` ends with `JS_NewInt64`, or `JS_NewBigInt64` for a BigInt offset.
+    // The error path goes through the same call in C — `ret = -errno`, one shared return —
+    // so a failure has to carry the type too: `6n`-style offsets fail as `-9n`, not `-9`.
+    let answer = |result: i64| {
+        if is_bigint {
+            interp.bigint(quickjs::bigint::BigInt::from_i64(result))
+        } else {
+            // `JS_NewInt64`: an int32 when it fits, a double otherwise.
+            match i32::try_from(result) {
+                Ok(small) => Value::Int(small),
+                Err(_) => Value::Float(result as f64),
+            }
+        }
+    };
     let from = match whence {
         0 => SeekFrom::Start(offset.max(0) as u64),
         1 => SeekFrom::Current(offset),
-        _ => SeekFrom::End(offset),
+        2 => SeekFrom::End(offset),
+        // `lseek` reports `EINVAL` for any other origin. This used to seek from the end,
+        // which is a wrong answer rather than an error — and on macOS `lseek` really does
+        // accept 3/4 (`SEEK_DATA`/`SEEK_HOLE`), so there is no portable number to copy;
+        // `rustix`'s `SeekFrom` cannot express them either.
+        _ => return Ok(answer(-EINVAL as i64)),
     };
-    // Bare: `js_os_seek` ends with `JS_NewInt64`.
-    let Some(result) = table.with(fd, |handle| seek(handle, from)) else {
-        return Ok(Value::Int(-EBADF));
+    let result = match table.with(fd, |handle| seek(handle, from)) {
+        Some(Ok(position)) => position as i64,
+        Some(Err(error)) => -errno_of(&error) as i64,
+        None => -EBADF as i64,
     };
-    Ok(signed(interp, result.map(|position| position as i64)))
+    Ok(answer(result))
+}
+
+/// `JS_ToInt64Ext`: a 64-bit conversion that accepts a `BigInt` and truncates it.
+///
+/// It is deliberately *not* `to_number()` — that answers `NaN` for a BigInt, and `NaN as
+/// i64` is `0`, which is how the offset vanished.
+fn to_int64_ext(value: &Value) -> i64 {
+    if let Value::BigInt(big) = value {
+        return big.to_i64_wrapping();
+    }
+    let number = value.to_number();
+    if number.is_nan() || number.is_infinite() {
+        return 0;
+    }
+    number as i64
 }
 
 /// The byte storage behind an `ArrayBuffer`, or behind a typed-array view of one.

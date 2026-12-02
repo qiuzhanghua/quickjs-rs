@@ -36,7 +36,7 @@ use std::rc::Rc;
 
 use quickjs::object::PropertyKey;
 use quickjs::value::Wtf8;
-use quickjs::{Context, Interp, JsResult, Value};
+use quickjs::{HostSurface, Interp, JsResult, Value};
 
 /// The property an instance uses to name its slot. See the module comment.
 pub const SLOT_KEY: &str = "\u{0}std.file";
@@ -412,8 +412,8 @@ pub fn adopt(slab: &Slab, state: FileState) -> i32 {
 /// The prototype is a plain object whose own prototype is `Object.prototype`, which is what
 /// `qjs --std` shows: `Object.getPrototypeOf(std.out) !== Object.prototype` while
 /// `Object.getPrototypeOf(std.out).constructor === Object`.
-pub fn build_prototype(ctx: &mut Context<'_>, slab: &Slab) -> quickjs::Result<Value> {
-    let proto = ctx.new_object();
+pub fn build_prototype<H: HostSurface>(host: &mut H, slab: &Slab) -> quickjs::Result<Value> {
+    let proto = host.new_plain_object();
     let mut out: Vec<(&'static str, u32, Body)> = Vec::new();
     macro_rules! method {
         ($name:literal, $length:expr, $body:path) => {{
@@ -446,8 +446,8 @@ pub fn build_prototype(ctx: &mut Context<'_>, slab: &Slab) -> quickjs::Result<Va
     method!("putByte", 1, method_put_byte);
 
     for (name, length, body) in out {
-        let function = ctx.new_host_function_value(name, length, body)?;
-        ctx.define_hidden(&proto, name, function)?;
+        let function = host.new_host_function_value(name, length, body)?;
+        host.define_hidden(&proto, name, function)?;
     }
     Ok(proto)
 }

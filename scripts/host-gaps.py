@@ -74,10 +74,6 @@ OS_EXPORTS = [
 # The gaps this gate was written to find. Emptying an entry is the whole point; the
 # staleness check is what makes someone do it.
 GAPS = {
-    "module:std": "`import * as std from \"std\"` — the name is a global, not a builtin module",
-    "module:os": "same for \"os\"",
-    "std:exports": "std is missing `Error` and `urlGet` (and `in`/`out`/`err` are non-enumerable)",
-    "os:seek-bigint": "`os.seek` folds its offset through `to_number()`, so a BigInt answers 0",
     "dump:short": "`-d` is parsed and read nowhere: no output at all",
     "dump:long": "`--dump` is the same field, so it prints nothing either",
 }
@@ -214,8 +210,10 @@ def main():
             detail = (err or out).strip().split("\n")[-1][:160]
         else:
             got = out.strip().split("\n")[-1]
-            ok = got == "bigint:6n"
-            detail = f"os.seek(fd, BigInt(6), 0) answered {got!r}, want 'bigint:6n'"
+            # `String(6n)` is `"6"`: the `n` is source syntax, not part of the value. What
+            # the probe is after is the *type*, which is what `to_number()` loses.
+            ok = got == "bigint:6"
+            detail = f"os.seek(fd, BigInt(6), 0) answered {got!r}, want 'bigint:6'"
         probe("os:seek-bigint", "`os.seek` keeps a BigInt offset a BigInt", ok, detail)
 
         # `-d` / `--dump`: NFR-3 and NFR-9 both hang off this flag, and it printed

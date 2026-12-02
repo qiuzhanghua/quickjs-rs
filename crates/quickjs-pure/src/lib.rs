@@ -980,6 +980,152 @@ impl<'rt> Context<'rt> {
     }
 }
 
+/// What a host module needs from the engine, whichever way the engine was reached.
+///
+/// A host module (`std`, `os`) is installed from two different places, and until this trait
+/// existed the two could not share one implementation:
+///
+/// * `qjs --std` installs at startup, holding a [`Context`] — that is what every host
+///   function value is created through;
+/// * `import * as std from "std"` installs *inside a running interpreter*, because
+///   [`module::ModuleLoader::load_native`] is handed `&mut Interp` and nothing else. A
+///   `Context` cannot be conjured from an `Interp`: the `Context` owns the interpreter.
+///
+/// So the handful of operations a host module actually performs are named here, and both
+/// types provide them. Keeping the five methods rather than "just call the interpreter"
+/// preserves the reason [`Context`]'s host surface exists at all: a `HostFn` closure may
+/// not capture a [`Gc`](crate::Gc), so host code reaches shared values through the global
+/// object, and that is one of the five.
+pub trait HostSurface {
+    /// A host function as a value, for putting on an object rather than the global.
+    fn new_host_function_value(
+        &mut self,
+        name: &str,
+        length: u32,
+        f: crate::object::HostFn,
+    ) -> Result<Value>;
+
+    /// A string value.
+    fn new_string(&mut self, text: &str) -> Value;
+
+    /// A fresh empty object whose prototype is `Object.prototype`.
+    ///
+    /// Named `new_plain_object` rather than `new_object` because [`Interp`] already has a
+    /// `new_object(Option<Gc<JsObject>>)`; two methods of the same name on one type would
+    /// make every call site ambiguous.
+    fn new_plain_object(&mut self) -> Value;
+
+    /// A fresh empty object whose prototype is `proto`.
+    fn new_object_with_prototype(&mut self, proto: &Value) -> Result<Value>;
+
+    /// The global object — where a host module parks what its closures cannot capture.
+    fn global(&mut self) -> Value;
+
+    /// Define `name` on `object` as a **non-enumerable** data property.
+    fn define_hidden(&mut self, object: &Value, name: &str, value: Value) -> Result<()>;
+
+    /// Define `name` on `object` as an **enumerable** data property.
+    fn set_property(&mut self, object: &Value, name: &str, value: Value) -> Result<()>;
+
+    /// The own data property `name` of `object`, if it has one.
+    fn hidden(&mut self, object: &Value, name: &str) -> Option<Value>;
+}
+
+impl HostSurface for Context<'_> {
+    fn new_host_function_value(
+        &mut self,
+        name: &str,
+        length: u32,
+        f: crate::object::HostFn,
+    ) -> Result<Value> {
+        Context::new_host_function_value(self, name, length, f)
+    }
+
+    fn new_string(&mut self, text: &str) -> Value {
+        Context::new_string(self, text)
+    }
+
+    fn new_plain_object(&mut self) -> Value {
+        Context::new_object(self)
+    }
+
+    fn new_object_with_prototype(&mut self, proto: &Value) -> Result<Value> {
+        Context::new_object_with_prototype(self, proto)
+    }
+
+    fn global(&mut self) -> Value {
+        Context::global(self)
+    }
+
+    fn define_hidden(&mut self, object: &Value, name: &str, value: Value) -> Result<()> {
+        Context::define_hidden(self, object, name, value)
+    }
+
+    fn set_property(&mut self, object: &Value, name: &str, value: Value) -> Result<()> {
+        Context::set_property(self, object, name, value)
+    }
+
+    fn hidden(&mut self, object: &Value, name: &str) -> Option<Value> {
+        let object = object.as_object()?;
+        object.own_property(name)?.value
+    }
+}
+
+impl HostSurface for Interp<'_> {
+    fn new_host_function_value(
+        &mut self,
+        name: &str,
+        length: u32,
+        f: crate::object::HostFn,
+    ) -> Result<Value> {
+        Ok(Value::Object(self.new_host_function(name, length, f)))
+    }
+
+    fn new_string(&mut self, text: &str) -> Value {
+        self.string(text)
+    }
+
+    fn new_plain_object(&mut self) -> Value {
+        let proto = self.realm.object_proto.clone();
+        Value::Object(self.new_object(Some(proto)))
+    }
+
+    fn new_object_with_prototype(&mut self, proto: &Value) -> Result<Value> {
+        let Some(proto) = proto.as_object() else {
+            return Err(Error::Exception("prototype is not an object".to_string()));
+        };
+        let proto = proto.clone();
+        Ok(Value::Object(self.new_object(Some(proto))))
+    }
+
+    fn global(&mut self) -> Value {
+        Value::Object(self.realm.global.clone())
+    }
+
+    fn define_hidden(&mut self, object: &Value, name: &str, value: Value) -> Result<()> {
+        let Some(object) = object.as_object() else {
+            return Err(Error::Exception(
+                "define_hidden on a non-object".to_string(),
+            ));
+        };
+        object.define(name, Property::with_attributes(value, true, false));
+        Ok(())
+    }
+
+    fn set_property(&mut self, object: &Value, name: &str, value: Value) -> Result<()> {
+        let Some(object) = object.as_object() else {
+            return Err(Error::Exception("set_property on a non-object".to_string()));
+        };
+        object.define(name, Property::with_attributes(value, true, true));
+        Ok(())
+    }
+
+    fn hidden(&mut self, object: &Value, name: &str) -> Option<Value> {
+        let object = object.as_object()?;
+        object.own_property(name)?.value
+    }
+}
+
 /// Put `scriptArgs` on the global object.
 ///
 /// `scriptArgs` is a host addition, like `print`, so it is installed from the host side

@@ -104,20 +104,19 @@ MSYS2/MinGW 路径。
 
 也就是说 `os` 的导出面在 Unix 上已经等价。所以 M16 的工作不是加功能，是**按平台裁剪**。
 
-### 2.2b `std` 的导出面：有 5 个真实缺口
+### 2.2b `std` 的导出面（✅ 2026-12-03 已补齐，本节保留原始测量）
 
-同一份测量，`std` 是 **我方 23 个 / 参考 28 个**：
+原文写的是「**我方 23 个 / 参考 28 个，缺 `err`/`Error`/`in`/`out`/`urlGet`**」。
+**这个测量是错的**：它用 `Object.keys` 数，而参考的 `--std` 装的是**模块命名空间**
+（导出全部可枚举），我方的 `std` 是普通对象，`in`/`out`/`err` 三个 FILE 对象用
+`define_hidden` 装着。换成 `Object.getOwnPropertyNames` 数：**26 / 28，真正缺的只有
+`Error` 与 `urlGet`**，外加「那三个该可枚举」。
 
-| 缺的 | 参考里的形状 | 影响 |
-|---|---|---|
-| `err` | `std.err`，标准错误输出 | 写 stderr 的正路；`test_std.js` 的 `test_printf` 用 |
-| `Error` | `std.Error`，`os` 错误的构造器 | 错误处理的公共面 |
-| `in` | `std.in`，stdin 的 `FILE` 封装 | `test_getline` 用 |
-| `out` | `std.out`，stdout 的 `FILE` 封装 | 同上 |
-| `urlGet` | `std.urlGet(url)`，取网络资源 | 唯一带网络的导出 |
+四条都已修（`docs/test262-status.md` §4.37「修法」）。对 M16 的两点遗留影响：
 
-这五个**不在 M16 的范围内**（它们是 Unix/Windows 共通的缺口，不是平台差异），记在这里是因为
-它们是「`std` 对齐」这件事的本体，而 §4.37 只记了模块名与 `os.seek` 两条。归到第 1 批一起做。
+* `os` 现在导出 **71** 个（参考 72，差 `Worker`，M8.5 的决定），`SEEK_*` 已从 `os` 删除；
+* Windows 分支要照 §2.2 的表裁剪时，`std`/`os` 的**成员列表**已经是 `exports()` 一份，
+  平台差异只需要在这份列表上 `cfg`，不必再维护第二份。
 
 ### 2.3 三处必须照抄的语义
 

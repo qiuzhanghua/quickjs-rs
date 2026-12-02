@@ -2,6 +2,43 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## 未发布
+
+### 宿主层：`import "std"`/`"os"`、`std` 的导出面、`os.seek` 的 BigInt
+
+四条从 v0.13.1 起就登记在 `docs/test262-status.md` §4.37 的宿主层缺口，修了两条半：
+
+* **`import * as std from "std"` / `"os"`** —— 之前只有 `set_global` 装的全局变量，
+  模块名根本没注册，所以 import 走「按路径 dlopen」那条路必然报
+  `could not load module filename 'std' as shared library`。现在 `load_native` 认这两个
+  名字，且与全局对象共用**同一份** `exports()` 列表，两个面不可能再漂移。
+* **`std` 的导出面** —— 真正缺的只有 `Error`（errno 常量对象）与 `urlGet`
+  （照参考的做法跑 `curl -s -i --`，不引入 TLS 依赖）；`in`/`out`/`err` 之前是
+  `define_hidden`，现在可枚举（参考那边它们是模块导出，天然可枚举）。顺带删掉
+  `os.SEEK_*` 三个多余导出——参考只在 `std` 里有。
+* **`os.seek` 的 BigInt** —— `js_os_seek` 先 `JS_IsBigInt` 记住方向，返回类型跟着输入走；
+  我们走 `to_number()`，BigInt 折成 0。现在 `os.seek(fd, BigInt(6), 0)` 答 `6n`，
+  失败值也保持类型（`-22n`），且 `whence` 不在 0/1/2 时按 `EINVAL` 处理，
+  而不再默默当成 `SEEK_END`（那是错答案，不是错误）。
+
+为此 `quickjs-pure` 新增 `HostSurface` trait：模块加载器只拿得到 `&mut Interp`，而装宿主
+模块需要 `new_host_function_value`/`define_hidden`/`global` 这些原本只有 `Context` 有的操作
+（`Context` 拥有 `Interp`，反向构造不出来）。宿主模块代码因此只有一份，`Context` 与
+`Interp` 各实现 trait 一次。
+
+验收：上游 `tests/test_std.js` 从 `lang-diff.py` 的排除表移进被测表，**11/12 通过**
+（余下 `test_print_value` 是参考自己也失败的用例）；`scripts/host-gaps.py` 进 `check.sh`。
+
+### 门禁与 CI
+
+* `.github/workflows/ci.yml`：`engine` 三平台跑引擎 crate 测试、`host` 两平台跑完整
+  `check.sh`、`windows-host` 跑 Windows 编译（`continue-on-error`，因为已知必红）。
+  NFR-8 的「CI 矩阵」到这里才有第一个实现。
+* `scripts/host-gaps.py`：宿主层的 7 个探针（5 个 `must` + `-d` 的两条登记为 gap），
+  一条登记过的缺口开始通过就算失败，逼人回来改表。
+* `scripts/m15-capi.sh` 在非 ELF 平台上响亮跳过。此前它在 macOS 上 `exit 2`
+  （`libquickjs.so` 在那边叫 `.dylib`），所以**这台机器的 `check.sh` 从来不是绿的**。
+
 ## v0.13.1 — 2026-12-02
 
 **patch 版本：无 API 变化，只有一致性与缺陷修复。** test262 可运行通过率

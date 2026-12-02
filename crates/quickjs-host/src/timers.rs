@@ -22,24 +22,37 @@
 //! ([`quickjs::Interp::schedule_timer`]), *waiting* belongs to [`crate::eventloop`], and
 //! what is left is argument marshalling.
 
-use quickjs::{Context, Interp, JsResult, Value};
+use quickjs::{HostSurface, Interp, JsResult, Value};
 
 /// Install `setTimeout` and `clearTimeout` on `object`.
 ///
 /// The reference puts them on the `os` module rather than on `globalThis`, so this installs
 /// into an object the caller owns instead of assuming a global name. That keeps the timer
 /// machinery testable before `os` exists, and lets M9d fill in the rest of `os` around it.
-pub fn install(ctx: &mut Context<'_>, object: &Value) -> quickjs::Result<()> {
+pub fn install<H: HostSurface>(host: &mut H, object: &Value) -> quickjs::Result<()> {
     if object.as_object().is_none() {
         return Err(quickjs::Error::Exception(
             "timers: target is not an object".to_string(),
         ));
     }
-    let set = ctx.new_host_function_value("setTimeout", 2, Box::new(set_timeout))?;
-    ctx.set_property(object, "setTimeout", set)?;
-    let clear = ctx.new_host_function_value("clearTimeout", 1, Box::new(clear_timeout))?;
-    ctx.set_property(object, "clearTimeout", clear)?;
+    for (name, value) in exports(host)? {
+        host.set_property(object, &name, value)?;
+    }
     Ok(())
+}
+
+/// The two members as `(name, value)`, so they can be part of `os`'s export list.
+///
+/// They are `os` members in the reference (`js_os_funcs`), which means an
+/// `import * as os from "os"` has to see them: keeping the timer install separate from the
+/// rest of `os` is what would make the module and the global disagree.
+pub fn exports<H: HostSurface>(host: &mut H) -> quickjs::Result<Vec<(String, Value)>> {
+    let set = host.new_host_function_value("setTimeout", 2, Box::new(set_timeout))?;
+    let clear = host.new_host_function_value("clearTimeout", 1, Box::new(clear_timeout))?;
+    Ok(vec![
+        ("setTimeout".to_string(), set),
+        ("clearTimeout".to_string(), clear),
+    ])
 }
 
 /// `setTimeout(callback, delay_ms)`.

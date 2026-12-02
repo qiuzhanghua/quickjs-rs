@@ -1,13 +1,21 @@
 # 交接：换一台机器继续
 
-写于 2026-12-02，提交 `f11bf5d`（v0.13.1 已发布，六个 crate 都在 crates.io 上；
-`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，
-工作区干净，无未推送提交，**stash 为空**——没有东西藏在 git 的边角里，全部工作都在提交里）。
+写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1 批：CI、宿主层缺口）。
+`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.13.1 已发布，
+六个 crate 都在 crates.io 上；工作区干净，**stash 为空**。
 
-> **接手第一件事：读 §3 末尾的「现在的头号问题」。** 那一段列的是**已经查实但没修**的缺口
-> （宿主层的 `import 'std'`/`'os'`、`std` 缺 5 个导出、`-d` 没接线、Windows 编译不过）。
-> 它们不在 `check.sh` 的任何断言里，所以**门禁全绿不代表它们不存在**。
-> 权威记录在 [`test262-status.md`](test262-status.md) §4.37 / §4.38。
+> **接手第一件事：读 §3 末尾的「现在的头号问题」。** 上一版列了四条「查实但没修」的缺口，
+> 现在**两条已修、两条还在**，而「修了一半」比「全没修」更容易骗人：
+>
+> | 缺口 | 现在 |
+> |---|---|
+> | `import * as std from "std"` / `"os"` | ✅ 已修（28 / 71 个导出，`test_std.js` 11/12 通过） |
+> | `std` 的导出面 | ✅ 已修（`Error`/`urlGet` 补上；`in`/`out`/`err` 已可枚举） |
+> | `-d` / `--dump` | ❌ 仍然零输出——**第 2 批**，`scripts/host-gaps.py` 把它登记成 gap |
+> | Windows | ❌ 仍然编不过——M16，见 [`m16-plan.md`](m16-plan.md) |
+>
+> 前两条现在**有门禁**（`scripts/host-gaps.py` + `lang-diff.py` 的 `test_std.js`），
+> 后两条还没有。权威记录：[`test262-status.md`](test262-status.md) §4.37 / §4.38。
 
 ---
 
@@ -145,55 +153,63 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 
 ### 现在的头号问题
 
-**不是性能，是「门禁覆盖不到的地方」。** 下面四条都已经查实、都没修，而且
-`check.sh` 一条都抓不到——它们全在宿主层，而宿主层没有任何测试进门禁：
+**不是性能，是「门禁覆盖不到的地方」。** 上一版这里有四条，两条已经修掉**并且进了门禁**，
+两条还在：
 
 | 缺口 | 现状 | 权威记录 |
 |---|---|---|
-| `import * as std from "std"` / `'os'` | ❌ `ReferenceError: could not load module filename`。`std`/`os` 只被 `set_global` 成全局变量，没注册成**内建模块名** | §4.37 |
-| `std` 少 5 个导出 | 我方 23 / 参考 28，缺 `err`/`Error`/`in`/`out`/`urlGet`（`os` 已等价：74 vs 72，只差 `Worker`） | §4.37 |
-| `-d` / `--dump` | 解析了但**零输出**。NFR-3 的「`-d` 统计对比」与 NFR-9 的「`--dump`」都挂在这个选项上 | §4.37 |
-| Windows | `quickjs-pure` 等 6 个 crate **编译通过**；`quickjs-host`/`cli`/`capi` **40 个错误**（`rustix`/`libc`/`std::os::fd`） | §4.38、[`m16-plan.md`](m16-plan.md) |
+| `import * as std from "std"` / `"os"` | ✅ **已修**。`load_native` 认这两个名字，与全局 `std`/`os` 共用同一份 `exports()` 列表。`--std` 仍是普通对象而不是命名空间（残留差异见 §4.37） | §4.37 |
+| `std` 的导出面 | ✅ **已修**。真正缺的只有 `Error`/`urlGet`（原文说缺 5 个是量错了，`Object.keys` vs `getOwnPropertyNames`）；`in`/`out`/`err` 现在可枚举；`os` 删掉了多余的 `SEEK_*` | §4.37 |
+| `-d` / `--dump` | ❌ **仍然零输出**，第 2 批。NFR-3 的「`-d` 统计对比」与 NFR-9 的「`--dump`」都挂在这个选项上 | §4.37 |
+| Windows | ❌ `quickjs-pure` 等 6 个 crate **编译通过**；`quickjs-host`/`cli`/`capi` **40 个错误**（`rustix`/`libc`/`std::os::fd`） | §4.38、[`m16-plan.md`](m16-plan.md) |
+
+前两条的门禁是 `scripts/host-gaps.py`（7 个探针：5 个 `must` + 2 个登记为 gap 的 `-d`）
+加上 `lang-diff.py` 里的 `test_std.js`（11/12，剩下那条参考自己也失败）。**后两条还没有
+任何断言**，所以「绿」依然不代表它们不存在。
 
 **为什么这些一直没显形**：上游 `tests/test_std.js` 第 2–3 行就是那两个 `import`，而
 `lang-diff.py` 用 `EXCLUDED_FILES` 把整个文件排除了，理由是「需要 `std`/`os` 宿主模块」——
 **`m9-plan.md` 的验收基准正是「`test_std.js` 通过」**。一边立验收、一边把验收对象排除掉。
-
-所以接手后**先补验证，再修功能**：CI 矩阵 + 把 `test_std.js` 接进 `check.sh` + 给 `-d` 加
-「输出非空」断言。顺序与理由见 [`m16-plan.md`](m16-plan.md) §7。
+同一个文件现在在 `FILES` 里，那 11 条用例就是这条验收第一次真正被执行。
 
 ---
 
 ## 4. 下一步按什么顺序
 
-**先补验证，再修功能。** 理由在 §3 的「现在的头号问题」：那四条缺口全部落在
-`check.sh` 覆盖不到的地方，而 `check.sh` 本身很严（26 个数字、三段 C ABI、80/85 差分）——
-严的门禁加上一个整块没人测的宿主层，等于「绿得没意义」。
+**先补验证，再修功能。** 理由在 §3 的「现在的头号问题」：上一版那四条缺口全部落在
+`check.sh` 覆盖不到的地方，而 `check.sh` 本身很严（26 个数字、三段 C ABI、91/97 差分）——
+严的门禁加上一个整块没人测的宿主层，等于「绿得没意义」。**剩下的两条（`-d`、Windows）
+仍然处在这个状态**，所以下一步是继续第 2 批，而不是去做别的新功能。
 
-### 第 0 批：让缺口能被自动发现（半天）
+### 第 0 批：让缺口能被自动发现（✅ 已完成）
 
-| 动作 | 为什么 |
+| 动作 | 结果 |
 |---|---|
-| 加 `.github/workflows/ci.yml`，三平台矩阵 | NFR-8 写着「CI 矩阵」而仓库里没有 `.github/`。Windows 编不过已存在很久，没人知道 |
-| `check.sh` 加 `test_std.js`（至少 Unix） | `m9-plan.md` 立了这条验收基准，`lang-diff.py` 却把对象排除了 |
-| 给 `-d` 加一条「输出非空」断言 | 否则它永远可以静默无输出，而 NFR-3/NFR-9 挂在它上面 |
+| 三平台 CI 矩阵 | ✅ `.github/workflows/ci.yml`。`engine` 三平台、`host` 两平台跑 `check.sh`、`windows-host` 是 `continue-on-error` 的已知缺口 |
+| `test_std.js` 进差分 | ✅ 11/12 通过（余下一条参考自己失败） |
+| 给 `-d` 加「输出非空」断言 | ✅ `scripts/host-gaps.py` 的 `dump:short`/`dump:long`，现在登记为 gap |
 
 **这一批的价值不是修复，是止损**：不做它，后面每一步修完都会重新滑回「没人测」的状态。
 
-### 第 1 批：`import 'std'`/`'os'` + `std` 的 5 个导出（1–2 天）
+顺带发现并修掉一条：`m15-capi.sh` 在非 ELF 平台上 `exit 2`，所以**这台 macOS 机器上
+`check.sh` 此前从来不是绿的**。现在它响亮跳过，而 C ABI 的 211 个符号只在 CI 的 ubuntu
+任务里跑。
 
-基础设施已经在了，不用新建：
+### 第 1 批：`import 'std'`/`'os'` + `std` 的导出面（✅ 已完成）
 
-- `ModuleLoader::load_native()` 钩子存在（`crates/quickjs-pure/src/module.rs:188`）；
-- `crates/quickjs-cli/src/modules.rs:75` 已经实现了它，但只认 `.so` 后缀，加两个名字的分支即可。
+原文估算 1–2 天，实际改动比预算小（基础设施都在），但**比计划多牵动三处**：
+`quickjs-pure` 新增 `HostSurface`（`Context` 与 `Interp` 都能装宿主模块；模块加载器只拿得到
+后者）、`os.setTimeout`/`clearTimeout` 从 `timers::install` 并入 `os::exports`（否则
+`import "os"` 看不见它们）、以及 `os.SEEK_*` 这三个多余导出被删掉（参考只在 `std` 里有）。
 
-**为什么排第一**：这是唯一一条「C 版能跑、我们直接 ReferenceError」的硬缺口，影响面是
-**所有宿主层脚本**。做完 `test_std.js` 才能进 CI。
+落地的三处入口，供第 2 批参照（也供 M16 的 `cfg` 裁剪）：
 
-顺带修 `os.seek(fd, BigInt(6), …)`（参考答 `6n`，我们答 `0`），以及 `std` 缺的
-`err`/`Error`/`in`/`out`/`urlGet`。
+- `quickjs_host::std::exports` / `quickjs_host::os::exports` —— **成员只有这一份**；
+- `quickjs-cli/src/modules.rs` 的 `load_native` 认 `"std"`/`"os"` 两个名字；
+- `quickjs-pure` 的 `HostSurface` trait —— `Context`（`--std` 启动时）与 `Interp`
+  （模块加载中）都实现它，宿主模块代码因此只有一份。
 
-### 第 2 批：`-d` / `--dump`（2–3 天）
+### 第 2 批：`-d` / `--dump`（2–3 天，未开工）
 
 C 版输出七类统计（objects / properties / shapes / C functions / arrays / strings …），
 要有这些计数器才谈得上对齐。**务实做法**：先输出能数出来的（对象、字符串、数组），明确标注

@@ -1575,9 +1575,10 @@ test262 里最典型的形状是 `for (const ctor of ctors) { function f(){} …
   还没有跟着视图走。
 - **`sort` 的比较器与 `includes` 的 fromIndex** 在转换后没有重取长度，各 1–2 条。
 
-### 4.37 宿主层：`import 'std'`/`'os'` 不存在、`std` 缺 5 个导出、`-d` 没接线（❌ 未修）
+### 4.37 宿主层：`import 'std'`/`'os'` 不存在、`std` 缺导出、`-d` 没接线（✅ 已修，+11 条上游用例）
 
-这一节记的是**发布 v0.13.1 时顺手查出来的**宿主层缺口。它们不在 test262 的视野里（那套件只跑
+这一节记的是**发布 v0.13.1 时顺手查出来的**宿主层缺口，2026-12-03 全部修好；诊断部分
+保留原文（它记录了「为什么一直没显形」），修法在「#### 修法」一节，数字勘误在「#### 量错了一处」。它们不在 test262 的视野里（那套件只跑
 `test/built-ins`，不碰宿主模块），所以从上面的通过率里完全看不出来，但对着 C 版 `qjs` 的
 FR-1/FR-8/FR-10/NFR-3 验收口径逐条比，每一条都是实打实的。
 
@@ -1628,9 +1629,9 @@ $ ./oracle/quickjs-master/qjs -d /dev/null   # 内存统计表
 NFR-3（内存「`-d` 统计对比」）与 NFR-9（可调试，`--dump`）都把验收挂在这个选项上，而 FR-8 要求
 `-d` 与 `qjs` 行为一致。目前这三条验收**都无法执行**。
 
-**其四：`std` 少 5 个导出。**
+**其四：`std` 少导出。**
 
-同一份测量，`std` 我方 **23** 个键、参考 **28** 个：
+同一份测量，`std` 我方 **23** 个键、参考 **28** 个（**这个数是错的，见「量错了一处」**）：
 
 | 缺的 | 参考里的形状 | 用在哪 |
 |---|---|---|
@@ -1644,26 +1645,77 @@ NFR-3（内存「`-d` 统计对比」）与 NFR-9（可调试，`--dump`）都�
 （`SEEK_CUR`/`SEEK_END`/`SEEK_SET` 两边都在 `std` 里，不在 `os` 里）。
 **所以宿主层的缺口全在 `std`，`os` 的导出面在 Unix 上已经等价。**
 
-#### 这几条的处置
+#### 量错了一处：`std` 缺的不是 5 个
 
-都没有修，因为都不是 test262 驱动的改动，各自要独立的设计决定：模块名要往
-`ModuleLoader` 里加内建解析前缀；`os.seek` 要区分「`BigInt` 输入 → `BigInt` 输出」；
-`-d` 要有一份能对着参考数出「184 objects / 11776 bytes」的统计结构（那就是 `debug` 一节
-的形状，不是计数器加一加）。
+上面「其四」是用 `Object.keys(std)` 数的：我方 23、参考 28。这个比较是**拿两件不同的
+东西在比**——参考的 `--std` 把 `globalThis.std` 设成**模块命名空间**（`import * as std`），
+命名空间的导出全部可枚举；我方的 `std` 是手搭的普通对象，其中 `in`/`out`/`err` 三个
+FILE 对象是用 `define_hidden` 装的（因为 `Object.keys(std.out)` 该是 `[]` —— 那是 FILE
+**实例**该有的样子，不是 `std` **成员**该有的样子）。
 
-留给下一次专门做。**下面这张表是这几条的实际状态，不要按 `docs/requirements.md` 的
-M9 ✅ / NFR-3 达标去理解：**
+用 `Object.getOwnPropertyNames` 数，我方 26 / 参考 28，**真正缺的只有 `Error` 和
+`urlGet`**，外加「`in`/`out`/`err` 该可枚举」。`docs/m16-plan.md` §2.2b 与
+`requirements.md` 的 FR-10 引用了那个 5，已一并订正。
 
-| 项 | 参考 | 我们 | 验收挂在哪 |
+教训与 §5 第 6 条同族：**两条测量路径（`keys` vs `getOwnPropertyNames`）会给出两个答案，
+而只有一条是对的**。这次的判别依据是参考那边的形状（命名空间 vs 普通对象），不是数的大小。
+
+#### 修法（2026-12-03）
+
+四条缺口有同一个结构性原因：**宿主模块只有「装到全局对象上」这一种投递方式**。参考有两
+种（`js_std_add_helpers` 装全局、`JS_AddModuleExportList` 注册成模块），所以它两个入口
+天然一致；我们只有一种，于是第二个入口干脆不存在。
+
+* **一份成员列表，两个消费者。** `quickjs_host::{std,os}::exports(host, fds)` 返回
+  `Vec<(String, Value)>`；`install` 是「把列表灌进对象」，模块加载器是「把列表交给
+  `register_native_module`」。`os` 的 `setTimeout`/`clearTimeout` 本来由 `timers::install`
+  单独装，这也是同一种分叉，现已并入同一份列表。
+* **`--std` 与 `import` 走同一条路。** 参考的 `--std` 其实是
+  `import * as std from 'std'; globalThis.std = std;`，我们照抄不了那四行（它需要一个
+  specifier 不是文件的模块），所以 `--std` 用同一份列表搭普通对象。**残留差异只有**：
+  `globalThis.std` 是普通对象而不是模块命名空间，`Object.getPrototypeOf(std)` 是
+  `Object.prototype` 而不是 `null`、对象可写。成员与可枚举性一致。
+* **引擎里新增 `HostSurface`。** 模块加载器拿到的是 `&mut Interp`，而装模块需要
+  `new_host_function_value`/`define_hidden`/`global` 这些原本只有 `Context` 有的操作
+  （`Context` 拥有 `Interp`，反向构造不出来）。trait 把这五个操作命名出来，两边各实现一次。
+* **`os.seek` 的 BigInt。** `js_os_seek` 先 `JS_IsBigInt` 记住方向，再 `JS_ToInt64Ext`
+  读值，**返回类型跟着输入走**；我们原来走 `to_number()`，BigInt 折成 0、类型也丢。
+  顺带两处：失败值也要保持类型（`-22n` 而不是 `-22`），以及 `whence` 不在 0/1/2 时
+  `lseek` 报 `EINVAL` ——原来一律当 `SEEK_END`，那是个**错答案**而不是错误。
+* **`std.Error` / `std.urlGet`。** `Error` 是 errno 常量对象（不是构造器，名字是参考的），
+  值取自 `rustix`，因为 `ENOSYS` 在 macOS 是 78、Linux 是 38。`urlGet` 照参考的做法
+  **跑 `curl -s -i --`**，然后自己解状态行与响应头——参考根本没有 HTTP 客户端，抄它的
+  形状比塞一个 TLS 依赖便宜，也保持 NFR-7。两处刻意的差异：curl 用参数向量而不是 shell
+  （URL 碰不到 shell 解析器）、用 `-g` 代替 C 版手写 `[`/`]`/`{`/`}`/`\` 的反斜杠转义。
+* **`os` 少三个多余的导出。** 参考的 `SEEK_*` 只存在于 `std`；我们 `os` 也导出了，
+  这是 74 vs 72 那条差的另一半。已删。`crates/quickjs-host/tests/os_diff.rs` 里那条
+  「`os.SEEK_SET` 是 0」的断言因此改成「`std` 是 0，`os` 是 `undefined`」——它原来
+  声称「已对 `qjs --std` 核对过」，而 `qjs --std` 说 `undefined`。
+
+**验收不再靠人眼**：
+
+* `scripts/host-gaps.py` 进 `check.sh`（上一个提交）。修前 6 条登记为 gap，现在只剩
+  `-d`/`--dump` 两条，其余 5 条是 `must`。
+* `scripts/lang-diff.py` 把 `tests/test_std.js` 从 `EXCLUDED_FILES` 挪进 `FILES`：
+  **11/12 通过**，剩下那条 `test_print_value` 是**参考自己失败**的（它断言栈里带着
+  `tests/` 前缀，换个工作目录就跑不过），runner 按既有规则忽略它。
+* 缺口修完之前，这项 M9 验收（`docs/m9-plan.md`「验收基准：`tests/test_std.js` 通过」）
+  一个字都没被验证过五年——这就是把被验收对象同时写进排除表的代价。
+
+#### 修前 / 修后
+
+| 项 | 参考 | 修前 | 修后 |
 |---|---|---|---|
-| `import * as std from "std"` | ✅ | ❌ `could not load module filename` | FR-1/FR-8、`m9-plan.md` 验收基准 |
-| `import * as os from "os"` | ✅ | ❌ 同上 | 同上 |
-| `os.seek(fd, BigInt(6), 0)` | `6n` | `0` | `test_std.js:191` |
-| `-d` / `--dump` | 内存统计表 | 无输出 | NFR-3、NFR-9、FR-8 |
-| `std.err` / `std.Error` / `std.in` / `std.out` / `std.urlGet` | ✅（`std` 共 28 个导出） | ❌（共 23 个，缺这 5 个） | FR-10、`test_std.js` 的 `test_printf`/`test_getline` |
+| `import * as std from "std"` | ✅ | ❌ `could not load module filename` | ✅ 28 个导出 |
+| `import * as os from "os"` | ✅ 72（含 `Worker`） | ❌ 同上 | ✅ 71（不含 `Worker`，M8.5 的决定） |
+| `os.seek(fd, BigInt(6), 0)` | `6n` | `0` | `6n` |
+| `std.Error` / `std.urlGet` | ✅ | ❌ | ✅（`Error` 的 errno 值取平台，`urlGet` 跑 `curl`） |
+| `std.in`/`out`/`err` 可枚举 | ✅ | ❌ 不可枚举 | ✅ |
+| `os.SEEK_SET` 等三个 | `undefined` | `0`/`1`/`2` | `undefined` |
+| `-d` / `--dump` | 内存统计表 | 无输出 | **仍然无输出**（见下） |
 
-> `os` 的导出面在 Unix 上**已经等价**（我方 74 / 参考 72，差集只有「我方无 `Worker`」，
-> 而 `SEEK_*` 两边都在 `std` 里）。缺的是 `std` 那 5 个。
+`-d` 是**第 2 批**，还没做：`qjs -d` 现在依然零输出，`scripts/host-gaps.py` 把
+`dump:short`/`dump:long` 两条明确登记为 gap，所以它是**被门禁记住的缺口**，不是被遗忘的。
 
 ### 4.38 Windows：`quickjs-host` 在 Windows 上编译不过（❌ 未修，计划见 `m16-plan.md`）
 

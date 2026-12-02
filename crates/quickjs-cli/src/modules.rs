@@ -14,12 +14,19 @@ use quickjs::module::{LoadedModule, ModuleLoader};
 pub struct FileModuleLoader {
     /// Where the entry module lives, for resolving specifiers it makes.
     entry_dir: PathBuf,
+    /// The descriptor table `std`/`os` share with the global `std`/`os` objects.
+    ///
+    /// A module loaded from `import "std"` has to reach the *same* table as the globals
+    /// `qjs --std` mounted, or `std.fdopen(os.pipe()[0], "r")` across the two paths would
+    /// name descriptors the other half cannot see.
+    fds: quickjs_host::fdtable::Shared,
 }
 
 impl FileModuleLoader {
-    pub fn new() -> FileModuleLoader {
+    pub fn new(fds: quickjs_host::fdtable::Shared) -> FileModuleLoader {
         FileModuleLoader {
             entry_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            fds,
         }
     }
 
@@ -77,6 +84,34 @@ impl ModuleLoader for FileModuleLoader {
         interp: &mut quickjs::Interp<'_>,
         name: &str,
     ) -> Option<Result<quickjs::Gc<quickjs::module::ModuleRecord>, String>> {
+        // `std` and `os` are **builtin module names**, not files and not shared libraries.
+        // The reference registers them with `js_init_module_std`/`js_init_module_os` at
+        // context creation, which is why `import * as std from "std"` works there before
+        // `--std` is even considered. Ours were only ever installed as *globals*, so the
+        // import fell through to the shared-library branch and reported
+        // "could not load module filename 'std' as shared library"
+        // (docs/test262-status.md §4.37).
+        //
+        // Both names come from the same `exports` lists the globals are built from, so the
+        // two surfaces cannot drift apart.
+        match name {
+            "std" => {
+                return Some(
+                    quickjs_host::std::exports(interp, &self.fds)
+                        .map(|exports| interp.register_native_module(name, exports))
+                        .map_err(|error| error.to_string()),
+                );
+            }
+            #[cfg(unix)]
+            "os" => {
+                return Some(
+                    quickjs_host::os::exports(interp, &self.fds)
+                        .map(|exports| interp.register_native_module(name, exports))
+                        .map_err(|error| error.to_string()),
+                );
+            }
+            _ => {}
+        }
         if !name.ends_with(".so") {
             return None;
         }

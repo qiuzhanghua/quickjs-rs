@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use quickjs::object::PropertyKey;
 use quickjs::value::Wtf8;
-use quickjs::{Context, Gc, Interp, JsObject, JsResult, Value};
+use quickjs::{Gc, HostSurface, Interp, JsObject, JsResult, Value};
 use rustix::fs::{Mode, OFlags};
 
 use crate::stdio::{self, FileState, Slab};
@@ -28,17 +28,17 @@ use crate::stdio::{self, FileState, Slab};
 /// Where the `FILE` prototype is parked. See [`prototype_of`].
 const PROTO_KEY: &str = "\u{0}std.FILE";
 
-/// Install the `std` members into `object`.
-pub fn install(
-    ctx: &mut Context<'_>,
-    object: &Value,
+/// The members of `std`, as `(name, value)` — one list, two consumers.
+///
+/// `qjs --std` mounts them on the global object and `import * as std from "std"` registers
+/// them as a module's exports. The reference does exactly this with one array
+/// (`js_std_funcs`) feeding both `js_std_add_helpers` and `JS_AddModuleExportList`; having
+/// only the first consumer is how `import * as std from "std"` came to be a
+/// `ReferenceError` in this tree (`docs/test262-status.md` §4.37).
+pub fn exports<H: HostSurface>(
+    host: &mut H,
     fds: &crate::fdtable::Shared,
-) -> quickjs::Result<()> {
-    if object.as_object().is_none() {
-        return Err(quickjs::Error::Exception(
-            "std: target is not an object".to_string(),
-        ));
-    }
+) -> quickjs::Result<Vec<(String, Value)>> {
     let slab: Slab = Rc::new(RefCell::new(Vec::new()));
     let fds = fds.clone();
     // So `os.read(std.in.fileno(), …)` works: `repl.js` does exactly that.
@@ -46,29 +46,57 @@ pub fn install(
 
     // The prototype lives on the global object rather than in the closures below: a
     // `HostFn` may not hold a `Gc`, because the collector cannot see into the closure.
-    let proto = stdio::build_prototype(ctx, &slab)?;
-    // Parked on the global so the host functions can reach it without capturing a `Gc`.
-    let global = ctx.global();
-    ctx.define_hidden(&global, PROTO_KEY, proto.clone())?;
+    //
+    // It is *reused* rather than rebuilt when one is already parked there, because
+    // `exports` can run any number of times (every `import "std"` in the process)
+    // and each rebuilt prototype would silently rehome the FILE objects the previous one
+    // had already produced.
+    let global = host.global();
+    let parked = host.hidden(&global, PROTO_KEY);
+    let proto = match parked.as_ref().and_then(|value| value.as_object()) {
+        Some(proto) => proto.clone(),
+        None => {
+            let built = stdio::build_prototype(host, &slab)?;
+            let Some(object) = built.as_object() else {
+                return Err(quickjs::Error::Exception(
+                    "std: the FILE prototype is not an object".to_string(),
+                ));
+            };
+            let object = object.clone();
+            host.define_hidden(&global, PROTO_KEY, built)?;
+            object
+        }
+    };
+
+    let mut out: Vec<(String, Value)> = Vec::new();
 
     // `printf` writes to stdout and returns the byte count; `sprintf` returns the string.
     // The two share every rule about the format string, which is why only the sink differs.
-    let sprintf = ctx.new_host_function_value("sprintf", 1, Box::new(js_sprintf))?;
-    ctx.set_property(object, "sprintf", sprintf)?;
-    let printf = ctx.new_host_function_value("printf", 1, Box::new(js_printf))?;
-    ctx.set_property(object, "printf", printf)?;
-    let parse_ext = ctx.new_host_function_value("parseExtJSON", 1, Box::new(js_parse_ext_json))?;
-    ctx.set_property(object, "parseExtJSON", parse_ext)?;
+    let sprintf = host.new_host_function_value("sprintf", 1, Box::new(js_sprintf))?;
+    out.push(("sprintf".to_string(), sprintf));
+    let printf = host.new_host_function_value("printf", 1, Box::new(js_printf))?;
+    out.push(("printf".to_string(), printf));
+    let parse_ext = host.new_host_function_value("parseExtJSON", 1, Box::new(js_parse_ext_json))?;
+    out.push(("parseExtJSON".to_string(), parse_ext));
 
     // `std.puts(...)` is `printf("%s")` per argument with no separator — it writes to
     // stdout, which is the sink here.
-    let puts = ctx.new_host_function_value("puts", 1, Box::new(js_puts))?;
-    ctx.set_property(object, "puts", puts)?;
+    let puts = host.new_host_function_value("puts", 1, Box::new(js_puts))?;
+    out.push(("puts".to_string(), puts));
 
     // The three seek origins, as plain numbers. `test_std.js` uses `std.SEEK_SET`.
     for (name, value) in [("SEEK_SET", 0), ("SEEK_CUR", 1), ("SEEK_END", 2)] {
-        ctx.set_property(object, name, Value::Int(value))?;
+        out.push((name.to_string(), Value::Int(value)));
     }
+
+    // `std.Error`: the errno constants, an object of its own (`JS_OBJECT_DEF("Error", …)`).
+    // It is not a constructor — the name is the reference's and it is misleading, but a
+    // `std.Error` that is a function would be a different export.
+    let error = host.new_plain_object();
+    for (name, errno) in ERRNO_CONSTANTS {
+        host.set_property(&error, name, Value::Int(*errno))?;
+    }
+    out.push(("Error".to_string(), error));
 
     // The file functions. Each takes the prototype from the global at call time, which is
     // why they are closures over the slab only.
@@ -82,17 +110,17 @@ pub fn install(
         let slab = slab.clone();
         let fds = fds.clone();
         let mut body = body;
-        let function = ctx.new_host_function_value(
+        let function = host.new_host_function_value(
             name,
             length,
             Box::new(move |interp: &mut Interp<'_>, _this, args: &[Value]| {
                 body(interp, args, &slab, &fds)
             }),
         )?;
-        ctx.set_property(object, name, function)?;
+        out.push((name.to_string(), function));
     }
 
-    let plain_functions: [(&str, u32, Body); 12] = [
+    let plain_functions: [(&str, u32, Body); 13] = [
         ("loadFile", 1, Box::new(js_load_file)),
         ("loadScript", 1, Box::new(js_load_script)),
         ("evalScript", 1, Box::new(js_eval_script)),
@@ -103,26 +131,81 @@ pub fn install(
         ("gc", 0, Box::new(js_gc)),
         ("setenv", 2, Box::new(js_setenv)),
         ("unsetenv", 1, Box::new(js_unsetenv)),
+        ("urlGet", 1, Box::new(js_url_get)),
         ("__sprintObject", 1, Box::new(js_sprint_object)),
         ("__printObject", 1, Box::new(js_print_object)),
     ];
     for (name, length, body) in plain_functions {
-        let function = ctx.new_host_function_value(name, length, body)?;
-        ctx.set_property(object, name, function)?;
+        let function = host.new_host_function_value(name, length, body)?;
+        out.push((name.to_string(), function));
     }
 
-    // `std.out`, `std.in` and `std.err` are file objects in the reference.
-    let out = new_file(ctx, &proto, FileState::sink(), &slab)?;
-    ctx.define_hidden(object, "out", out)?;
-    let err = new_file(ctx, &proto, FileState::stderr(), &slab)?;
-    ctx.define_hidden(object, "err", err)?;
+    // `std.out`, `std.in` and `std.err` are file objects in the reference. They are
+    // **enumerable**, because in the reference they are module exports
+    // (`JS_AddModuleExport`), and a module namespace's exports are enumerable by
+    // construction. Ours were hidden, which is why `Object.keys(std)` reported 23 where the
+    // reference reported 27.
+    let out_file = new_file(
+        host,
+        &Value::Object(proto.clone()),
+        FileState::sink(),
+        &slab,
+    )?;
+    out.push(("out".to_string(), out_file));
+    let err = new_file(
+        host,
+        &Value::Object(proto.clone()),
+        FileState::stderr(),
+        &slab,
+    )?;
+    out.push(("err".to_string(), err));
     // `std.in` is descriptor 0 itself, borrowed rather than duplicated: `fileno()` has to
     // answer 0, because `repl.js` reads stdin through `os.read(std.in.fileno(), …)` and a
     // `dup` would report 3 and wait on the wrong descriptor forever.
-    let input = new_file(ctx, &proto, FileState::stdin(), &slab)?;
-    ctx.define_hidden(object, "in", input)?;
+    let input = new_file(
+        host,
+        &Value::Object(proto.clone()),
+        FileState::stdin(),
+        &slab,
+    )?;
+    out.push(("in".to_string(), input));
+    Ok(out)
+}
+
+/// Install the `std` members into `object`.
+pub fn install<H: HostSurface>(
+    host: &mut H,
+    object: &Value,
+    fds: &crate::fdtable::Shared,
+) -> quickjs::Result<()> {
+    if object.as_object().is_none() {
+        return Err(quickjs::Error::Exception(
+            "std: target is not an object".to_string(),
+        ));
+    }
+    for (name, value) in exports(host, fds)? {
+        host.set_property(object, &name, value)?;
+    }
     Ok(())
 }
+
+/// The errno constants `std.Error` carries, in the reference's order (`js_std_error_props`).
+///
+/// Taken from `rustix` rather than written as numbers: `ENOSYS` is 78 on macOS and 38 on
+/// Linux, and a table of literals would be right on exactly one of them.
+const ERRNO_CONSTANTS: &[(&str, i32)] = &[
+    ("EINVAL", rustix::io::Errno::INVAL.raw_os_error()),
+    ("EIO", rustix::io::Errno::IO.raw_os_error()),
+    ("EACCES", rustix::io::Errno::ACCESS.raw_os_error()),
+    ("EEXIST", rustix::io::Errno::EXIST.raw_os_error()),
+    ("ENOSPC", rustix::io::Errno::NOSPC.raw_os_error()),
+    ("ENOSYS", rustix::io::Errno::NOSYS.raw_os_error()),
+    ("EBUSY", rustix::io::Errno::BUSY.raw_os_error()),
+    ("ENOENT", rustix::io::Errno::NOENT.raw_os_error()),
+    ("EPERM", rustix::io::Errno::PERM.raw_os_error()),
+    ("EPIPE", rustix::io::Errno::PIPE.raw_os_error()),
+    ("EBADF", rustix::io::Errno::BADF.raw_os_error()),
+];
 
 type Body = Box<dyn for<'i> FnMut(&mut Interp<'i>, Value, &[Value]) -> JsResult<Value>>;
 
@@ -149,17 +232,17 @@ fn prototype_of(interp: &mut Interp<'_>) -> JsResult<Gc<JsObject>> {
 /// Two versions because there are two contexts to build from: `install` runs before any
 /// script does and holds a [`Context`], while the file *functions* run inside host
 /// functions and hold an [`Interp`].
-fn new_file(
-    ctx: &mut Context<'_>,
+fn new_file<H: HostSurface>(
+    host: &mut H,
     proto: &Value,
     state: FileState,
     slab: &Slab,
 ) -> quickjs::Result<Value> {
-    let object = ctx.new_object_with_prototype(proto)?;
+    let object = host.new_object_with_prototype(proto)?;
     let slot = stdio::adopt(slab, state);
     // Non-enumerable, so `Object.keys(f)` stays `[]` and `JSON.stringify(f)` stays `"{}"`.
-    let key = ctx.new_string(stdio::SLOT_KEY);
-    ctx.define_hidden(&object, &key.to_js_string(), Value::Int(slot))?;
+    let key = host.new_string(stdio::SLOT_KEY);
+    host.define_hidden(&object, &key.to_js_string(), Value::Int(slot))?;
     Ok(object)
 }
 
@@ -444,6 +527,141 @@ fn js_strerror(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         None => text,
     };
     Ok(interp.string(message))
+}
+
+/// `std.urlGet(url[, options])` — fetch a URL by running `curl`, the way the reference does.
+///
+/// The reference has no HTTP client: `URL_GET_PROGRAM` is `"curl -s -i --"`, `js_std_urlGet`
+/// pipes it through `popen`, and then parses the status line and the headers out of that
+/// stream. Copying the shape rather than adding a client keeps NFR-7 intact (no TLS stack in
+/// the dependency tree) and keeps the behaviour identical — including "a failed request
+/// answers `null`" and "`full` turns it into `{response, responseHeaders, status}`".
+///
+/// `options.binary` gives an `ArrayBuffer` instead of a string; `options.full` lets a
+/// non-2xx status through.
+///
+/// Two deliberate differences from the C code, both unobservable:
+///
+/// * `curl` is spawned with an argument vector, not through a shell, so a URL can never
+///   reach a shell parser. The C version has to single-quote the URL and splice `'\''` for
+///   an embedded quote.
+/// * `-g` (globoff) replaces C's backslash-escaping of `[`, `]`, `{`, `}` and `\\`, which
+///   existed to stop curl reading them as a range or a set specification.
+fn js_url_get(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    const BUF_SIZE: usize = 4096;
+    let url = interp.to_js_string(args.first().unwrap_or(&Value::Undefined))?;
+
+    // `get_bool_option`: a missing options object leaves both flags false; anything else is
+    // read as a property, so a throwing getter escapes the way it does in the reference.
+    let mut binary = false;
+    let mut full = false;
+    if let Some(object) = args.get(1).and_then(Value::as_object).cloned() {
+        if let Some(value) = interp.get_property(&object, "binary")? {
+            binary = value.to_boolean();
+        }
+        if let Some(value) = interp.get_property(&object, "full")? {
+            full = value.to_boolean();
+        }
+    }
+
+    let output = match std::process::Command::new("curl")
+        .args(["-s", "-i", "-g", "--"])
+        .arg(&url)
+        .output()
+    {
+        Ok(output) => output.stdout,
+        // `popen` answering NULL is the reference's "could not start curl".
+        Err(_) => return Err(interp.type_error("could not start curl")),
+    };
+
+    // Status line, headers up to the first empty line, then the body. Anything wrong in the
+    // first two makes the response `null` — and with `full` that is still an object
+    // (`{response: null}`), which is what the reference's single `done:` label produces.
+    let mut offset = 0;
+    let mut status = 0;
+    let mut headers = String::new();
+    let mut ok = false;
+    if let Some(line) = next_line(&output, &mut offset, BUF_SIZE) {
+        status = http_status(&line);
+        if full || (200..=299).contains(&status) {
+            ok = true;
+            loop {
+                match next_line(&output, &mut offset, BUF_SIZE) {
+                    Some(line) if line == "\r\n" || line == "\n" => break,
+                    Some(line) => headers.push_str(&line),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if ok && headers.ends_with("\r\n") {
+        headers.truncate(headers.len() - 2);
+    }
+
+    let response = if !ok {
+        None
+    } else {
+        let body = &output[offset.min(output.len())..];
+        Some(if binary {
+            Value::Object(new_array_buffer(interp, body.to_vec()))
+        } else {
+            interp.string(String::from_utf8_lossy(body).into_owned())
+        })
+    };
+
+    if !full {
+        return Ok(response.unwrap_or(Value::Null));
+    }
+    let proto = interp.realm.object_proto.clone();
+    let object = interp.new_object(Some(proto));
+    object.define_data("response", response.clone().unwrap_or(Value::Null));
+    if response.is_some() {
+        object.define_data("responseHeaders", interp.string(headers));
+        object.define_data("status", Value::Int(status));
+    }
+    Ok(Value::Object(object))
+}
+
+/// An `ArrayBuffer` holding `bytes`, for `urlGet(..., {binary: true})`.
+fn new_array_buffer(interp: &mut Interp<'_>, bytes: Vec<u8>) -> Gc<JsObject> {
+    let proto = interp
+        .realm
+        .array_buffer_proto
+        .clone()
+        .unwrap_or_else(|| interp.realm.object_proto.clone());
+    let object = interp.new_object(Some(proto));
+    object.set_array_buffer(Rc::new(RefCell::new(
+        quickjs::object::BufferStorage::fixed(bytes),
+    )));
+    object
+}
+
+/// `http_get_header_line`: one line including its terminator, or `None` at end of stream.
+fn next_line(bytes: &[u8], offset: &mut usize, limit: usize) -> Option<String> {
+    if *offset >= bytes.len() {
+        return None;
+    }
+    let rest = &bytes[*offset..];
+    let end = rest
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(rest.len(), |at| at + 1)
+        .min(limit);
+    *offset += end;
+    Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+}
+
+/// `http_get_status`: the three digits after `HTTP/1.x `, or `0` when there are none.
+fn http_status(line: &str) -> i32 {
+    let mut parts = line.split(' ');
+    let _version = parts.next();
+    parts
+        .next()
+        .and_then(|code| code.trim().parse::<i32>().ok())
+        .unwrap_or(0)
 }
 
 /// `std.getenv(name)` — the value, or `undefined` when the name is not set.

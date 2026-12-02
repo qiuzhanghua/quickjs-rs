@@ -265,7 +265,7 @@ cargo run -p qjs -- --help    # 与上游 qjs --help 逐字节一致
 
 | 来源 | 总数 | 被测 | 未测原因 |
 |---|---|---|---|
-| `tests/*.js` | 15 | 8 | `assert.js`/`fixture_*` 是夹具；`microbench` 是基准；`test_intl`/`test_rw_handler`/`test_worker*` 依赖未实现的 Intl／std／Worker |
+| `tests/*.js` | 15 | 9 | `assert.js`/`fixture_*` 是夹具；`microbench` 是基准；`test_intl`/`test_rw_handler`/`test_worker*` 依赖未实现的 Intl／Worker。`test_std.js` **已从排除表移入**（11/12，余下一条参考自己也失败）：它是 `m9-plan.md` 的验收基准，此前被 `lang-diff.py` 以「需要 `std`/`os`」为由排除，而那个理由正是它要测的东西 |
 | `examples/*.js` | 6 | **全部 6** | —（原先只有 `hello_module.js` 被测，本轮补齐并修好两处差异） |
 
 补齐 `examples/` 时抓到两个真实缺陷：

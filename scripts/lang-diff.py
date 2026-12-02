@@ -65,6 +65,14 @@ FILES = {
     "test_bigint.js": {
         "skip": {},
     },
+    "test_std.js": {
+        # The host suite: `import * as std from "std"` and `"os"` at the top, then one test
+        # per member of each. It is the M9 acceptance criterion (`docs/m9-plan.md` §"验收"),
+        # and it sat in EXCLUDED_FILES for five milestones with the reason "needs the
+        # std/os host modules" — i.e. the file was excluded for needing exactly the thing
+        # it exists to test.
+        "skip": {},
+    },
     "test_builtin.js": {
         # Every test in this file that the reference passes, passes here too. The ones
         # it does not pass need `std`/`os` for GC assertions (`test_weak_map`,
@@ -82,7 +90,6 @@ EXCLUDED_FILES = {
     "test_bjson.js": "needs the `std` module for bytecode I/O",
     "test_intl.js": "needs an Intl-enabled build of the reference",
     "test_rw_handler.js": "needs Proxy (no Proxy in the realm yet)",
-    "test_std.js": "needs the `std`/`os` host modules",
     "test_worker.js": "needs the worker host API",
     "test_worker_module.js": "needs the worker host API and module loading",
     # Covered instead by the whole-file harness: it is one module with a cycle in it,
