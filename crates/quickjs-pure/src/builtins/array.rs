@@ -339,11 +339,7 @@ fn receiver_element(
 /// undefined" test reads an absent element as present. The spec only ever asks
 /// `HasProperty` — `copyWithin`, `sort`'s hole detection and `Object.keys` all depend on the
 /// difference.
-fn receiver_has(
-    interp: &mut Interp<'_>,
-    object: &Gc<JsObject>,
-    index: usize,
-) -> JsResult<bool> {
+fn receiver_has(interp: &mut Interp<'_>, object: &Gc<JsObject>, index: usize) -> JsResult<bool> {
     if object.proxy_state().is_none()
         && object.is_array()
         && let Some(value) = object.array_get(index)
@@ -469,66 +465,92 @@ fn normalise(index: f64, length: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let array = receiver_copy(interp, &this)?;
+    // The receiver itself, not a copy: §23.1.3.20 is `Set(O, ToString(len), E, true)`, so
+    // `push.call({length: 0}, 1)` has to define `"0"` on the argument object. Copying it
+    // first made every generic-receiver case silently do nothing — and made
+    // `push.call({length: 2**32})` a `RangeError` from the copy cap rather than a
+    // `TypeError` from the failed `Set`.
+    let array = receiver(interp, &this)?;
+    let mut length = receiver_length(interp, &array)?;
     for value in args {
-        let index = array.array_length().unwrap_or(0);
-        // `push` adds an index past the end, which a non-extensible array refuses.
-        if !array.is_extensible() {
-            return Err(interp.type_error("object is not extensible"));
-        }
-        store_or_throw(interp, &array, index, value.clone())?;
+        // `Set(O, key, value, true)`: a non-extensible receiver refuses the new index, and
+        // a length that cannot be represented is a `TypeError` rather than a wrapped number.
+        write_element(interp, &array, length, value.clone())?;
+        length += 1;
+        interp.set_property(&array, "length", crate::object::length_value(length))?;
     }
-    Ok(crate::object::length_value(
-        array.array_length().unwrap_or(0),
-    ))
+    Ok(crate::object::length_value(length))
 }
 
 fn pop(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let array = receiver_copy(interp, &this)?;
+    let array = receiver(interp, &this)?;
     // The *logical* length: `new Array(2)` has two holes and no storage, so popping it
     // has to shorten `length` to 1 and answer `undefined`. Reading the dense vector
     // instead saw an empty array and left the length alone.
     let length = receiver_length(interp, &array)?;
     if length == 0 {
+        interp.set_property(&array, "length", Value::Int(0))?;
         return Ok(Value::Undefined);
     }
-    let value = receiver_element(interp, &array, length - 1)?.unwrap_or(Value::Hole);
-    array.array_set_length(interp.heap, length - 1);
-    Ok(match value {
-        Value::Hole => Value::Undefined,
-        value => value,
-    })
+    let index = length - 1;
+    let value = receiver_element(interp, &array, index)?.unwrap_or(Value::Undefined);
+    // `DeletePropertyOrThrow` then `Set(O, "length", …)`: a non-configurable element is a
+    // `TypeError`, not a silently ignored deletion.
+    if !interp.delete_property(&array, &index.to_string())? {
+        return Err(interp.type_error(format!("cannot delete property '{index}'")));
+    }
+    interp.set_property(&array, "length", crate::object::length_value(index))?;
+    Ok(value)
 }
 
 fn shift(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let array = receiver_copy(interp, &this)?;
-    // Again the logical length, padded: `new Array(3).shift()` answers `undefined` and
-    // leaves two holes.
-    let mut current = padded_elements(interp, &array)?;
-    if current.is_empty() {
+    let array = receiver(interp, &this)?;
+    let length = receiver_length(interp, &array)?;
+    if length == 0 {
+        interp.set_property(&array, "length", Value::Int(0))?;
         return Ok(Value::Undefined);
     }
-    let value = current.remove(0);
-    array.array_set_length(interp.heap, current.len());
-    for (index, element) in current.into_iter().enumerate() {
-        store_or_throw(interp, &array, index, element)?;
+    let first = receiver_element(interp, &array, 0)?.unwrap_or(Value::Undefined);
+    // Each element moves down one, and a hole at the source deletes its destination
+    // (§23.1.3.29 step 10.c). The last slot is deleted rather than left behind.
+    for index in 1..length {
+        if receiver_has(interp, &array, index)? {
+            let value = receiver_element(interp, &array, index)?.unwrap_or(Value::Undefined);
+            write_element(interp, &array, index - 1, value)?;
+        } else if !interp.delete_property(&array, &(index - 1).to_string())? {
+            return Err(interp.type_error("cannot delete property"));
+        }
     }
-    Ok(match value {
-        Value::Hole => Value::Undefined,
-        value => value,
-    })
+    let last = length - 1;
+    if !interp.delete_property(&array, &last.to_string())? {
+        return Err(interp.type_error("cannot delete property"));
+    }
+    interp.set_property(&array, "length", crate::object::length_value(last))?;
+    Ok(first)
 }
 
 fn unshift(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let array = receiver_copy(interp, &this)?;
-    let current = padded_elements(interp, &array)?;
-    let mut combined: Vec<Value> = args.to_vec();
-    combined.extend(current);
-    let length = combined.len();
-    for (index, element) in combined.into_iter().enumerate() {
-        store_or_throw(interp, &array, index, element)?;
+    let array = receiver(interp, &this)?;
+    let length = receiver_length(interp, &array)?;
+    let count = args.len();
+    // Backwards, so an element is never overwritten before it has been read
+    // (§23.1.3.35 step 5.c).
+    for index in (0..length).rev() {
+        let from = index;
+        let to = index + count;
+        if receiver_has(interp, &array, from)? {
+            let value = receiver_element(interp, &array, from)?.unwrap_or(Value::Undefined);
+            write_element(interp, &array, to, value)?;
+        } else if !interp.delete_property(&array, &to.to_string())? {
+            return Err(interp.type_error("cannot delete property"));
+        }
     }
-    Ok(crate::object::length_value(length))
+    for (offset, value) in args.iter().enumerate() {
+        write_element(interp, &array, offset, value.clone())?;
+    }
+    let new_length = length + count;
+    interp.set_property(&array, "length", crate::object::length_value(new_length))?;
+    Ok(crate::object::length_value(new_length))
 }
 
 // ---------------------------------------------------------------------------

@@ -2802,6 +2802,15 @@ impl<'a> Interp<'a> {
         if let Some(accepted) = self.proxy_define_property(object, key, property.clone())? {
             return Ok(accepted);
         }
+        // §10.1.6.3 step 2.a: `OrdinaryDefineOwnProperty` refuses to *add* a property to a
+        // non-extensible object. The check lives here rather than in the callers because
+        // every one of them then has to remember it — `CreateDataPropertyOrThrow` is what
+        // `Array.prototype.filter` uses to store its result, and a species object made
+        // non-extensible by its own constructor must make that a `TypeError`
+        // (`target-array-non-extensible`).
+        if !object.is_extensible() && self.object_get_own_property(object, key)?.is_none() {
+            return Ok(false);
+        }
         // A host class that intercepts definitions owns the attributes of the properties it
         // defines: `_class`-style storage on the native side is the usual reason.
         if let Some(exotic) = object.exotic()
