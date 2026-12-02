@@ -1,6 +1,6 @@
 # 交接：换一台机器继续
 
-写于 2026-12-02，提交 `00d27f5`（v0.13.0；`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，
+写于 2026-12-02，提交 `df58448` 之上（v0.13.1；`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，
 工作区干净，无未推送提交，**stash 为空**——没有东西藏在 git 的边角里，全部工作都在提交里）。
 
 ---

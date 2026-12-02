@@ -10,12 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 未发布（v0.13.0 之后的三个批次）—— test262 可运行通过率
-  **89.6%（16330/18232）**，逐用例 **+195 / -0**（在 88.5%／+411 的那一版之上）。
-  **通过率不能与 v0.13.0 的 88.2% 直接相减**：分母从 17823 涨到 18232，因为
-  `resizable-arraybuffer` 不再按 feature 跳过，409 条原本「跑不通」的用例进入了可运行集合；
-  可比的是逐用例差分。
-  第一批补上了 resizable `ArrayBuffer` 的**视图语义**（长度跟随缓冲区、放不下即越界、
+- 📌 **v0.13.1**（patch）—— 无 API 变化，只修一致性。test262 可运行通过率
+  **88.2% → 89.6%（15720 → 16330 / 18232）**，逐用例 **+612 / -2**（那 2 条在
+  v0.13.0 的 HEAD 上同样失败，见下）。**通过率不能与 88.2% 直接相减**：分母从 17823
+  涨到 18232，因为 `resizable-arraybuffer` 不再按 feature 跳过，409 条原本「跑不通」的用例
+  进入了可运行集合；可比的是逐用例差分。三批改动是同一个根因家族：
+  **`TypedArray` 是缓冲区上的一扇窗，而代码把它当普通数组**。
+  第一批补上 resizable `ArrayBuffer` 的**视图语义**（长度跟随缓冲区、放不下即越界、
   `ValidateTypedArray` 对越界视图抛 `TypeError`、`transfer`/`transferToFixedLength`/`detached`，
   M8 最后一个挂着的缺口）、**非 `u` 正则按 UTF-16 码元匹配**（`/^.$/` 不再匹配 U+10300，
   case folding 按方言分叉，`regexp-modifiers` 70/70 全绿），以及一个被「RAB 缺口」藏起来的
@@ -31,7 +32,7 @@
   因此什么也没改），以及迭代方法逐步先 `HasProperty` 再 `[[Get]]`——缓冲区收缩后消失的
   索引在 `[[HasProperty]]` 下是 absent、在 `[[Get]]` 下是 `undefined`，`every` 必须跳过它；
   `reduce` 顺带改成惰性取值，回调里的 `resize` 从此可见。
-  原因与取舍写在 [`CHANGELOG.md`](CHANGELOG.md) 的「未发布」段
+  原因与取舍写在 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.13.1 段
 - 📌 上一版 **v0.13.0** —— **一致性上了一个台阶**：test262 可运行通过率
   **88.2%（15720/17823）**，逐用例与上一份基线相比 **+547 / -0**。这一轮六个根因：
   `Symbol.species` 全家桶与 `ArraySpeciesCreate`（`class A extends Array` 的派生实例终于是 `A`）、
@@ -157,7 +158,7 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.13.0）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.13.1）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
 `quickjs-aot`、`quickjs-capi`（C ABI 层，库名 `libquickjs`）与 `quickjs-conformance`

@@ -2,15 +2,20 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
-## 未发布
+## v0.13.1 — 2026-12-02
 
-**test262 可运行通过率 89.6%（16330/18232），逐用例差分 +48 / -0**
-（在 89.3%／+153 的那一版之上）。分母从 17823 涨到 18232 是因为
-`resizable-arraybuffer` 不再按 feature 跳过——409 条原本「跑不通」的用例进入了可运行集合，
-所以**通过率不能直接和 88.2% 相减**，可比的是逐用例差分。§4.34 里那 2 条「回归」
-在当时的 HEAD 上同样失败，逐条解释见该节末。
+**patch 版本：无 API 变化，只有一致性与缺陷修复。** test262 可运行通过率
+**88.2% → 89.6%（15720 → 16330 / 18232）**，逐用例 **+612 / -2**。
+这个数字不能与 88.2% 直接相减着讲——分母从 17823 涨到 18232，因为
+`resizable-arraybuffer` 不再按 feature 跳过，409 条原本「跑不通」的用例进入了可运行集合；
+可比的是逐用例差分：+411（§4.34）+153（§4.35）+48（§4.36）= +612。
+那 2 条「回归」是 `Array/prototype/push/set-length-array-{is-frozen,length-is-non-writable}`，
+**在 v0.13.0 的 HEAD 上同样失败**（stash 掉工作区重编译验证过）：`push` 的稠密快路径
+不查原型链上的元素 setter。属既有缺陷，逐条解释见 `docs/test262-status.md` §4.34 末。
 
-### `Array.prototype` 在 typed array 上：写回 receiver，迭代先 `HasProperty`
+三批改动都在同一个根因家族里：**`TypedArray` 是缓冲区上的一扇窗，而代码把它当普通数组**。
+
+### `Array.prototype` 在 typed array 上：写回 receiver，迭代先 `HasProperty`（+48 例）
 
 `reverse`/`splice`/`sort` 原来先把接收者复制一份，再读写那个副本。对普通数组
 `receiver_copy` 恰好返回接收者本身，所以看不出问题；对 typed array 它返回一个新数组，
@@ -32,10 +37,9 @@
 `reduce` 还多一层：它原来先把所有存在的元素收集成 `Vec` 再开始回调，于是回调里那次
 `resize` 对本次遍历完全不可见。改成逐个索引取，上一个回调返回之后才问下一个。
 
-数字：`Array` 2876 → **2920/3067（95.2%）**，`TypedArray` 1369 → **1372/1446（94.9%）**，
-逐用例 **+48 / -0**。
+数字：`Array` 2876 → **2920/3067（95.2%）**，`TypedArray` 1369 → **1372/1446（94.9%）**。
 
-### `TypedArray` 的每一次参数转换都会跑脚本
+### `TypedArray` 的每一次参数转换都会跑脚本（+153 例）
 
 `at`/`fill`/`with`/`slice`/`subarray`/`copyWithin` 里九处读参数的 `to_number()` 全部换成
 真正的 `ToIntegerOrInfinity`。`Value::to_number()` 对对象答 `NaN` 且**不调用 `valueOf`**，
