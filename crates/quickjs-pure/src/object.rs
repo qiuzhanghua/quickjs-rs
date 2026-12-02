@@ -115,6 +115,80 @@ impl Drop for BufferStorage {
     }
 }
 
+/// How long a view is, which for a resizable buffer is not a constant.
+///
+/// `new Uint8Array(resizableBuffer)` with no length argument is **length-tracking**
+/// (§23.2.5.1 step 8: the length comes out `auto`): the view has no length of its own, it
+/// has a rule for computing one from the buffer's *current* byte length. Growing the
+/// buffer therefore grows the view, and shrinking it to nothing empties the view without
+/// detaching anything. An explicit length — or a view of a fixed-length buffer — is the
+/// other case, and its length stays put while the buffer may not fit it any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewLength {
+    /// The length the view was created with, in its own units.
+    Fixed(usize),
+    /// Recomputed from the buffer's byte length on every access.
+    Tracking,
+}
+
+impl ViewLength {
+    /// The length as an integer, for the paths that know the view is in bounds.
+    pub fn stored(self) -> usize {
+        match self {
+            ViewLength::Fixed(length) => length,
+            // Only reachable for a view whose length was just computed; `geometry` is the
+            // one place that knows what a tracking view currently measures.
+            ViewLength::Tracking => 0,
+        }
+    }
+
+    /// Whether the length follows the buffer rather than being fixed at construction.
+    pub fn is_tracking(self) -> bool {
+        matches!(self, ViewLength::Tracking)
+    }
+}
+
+/// A view's geometry at this instant: its byte offset, its length in its own units, and
+/// whether it is out of bounds.
+///
+/// This is the whole of §10.4.5.12 (`IsTypedArrayOutOfBounds`, `TypedArrayLength`,
+/// `TypedArrayByteOffset`) shared between typed arrays and `DataView`, which differ only in
+/// what one unit is. Nothing is cached on the view: the same view goes out of bounds when
+/// its buffer shrinks and back in bounds when it grows again, and every read has to ask.
+///
+/// Out of bounds answers `(0, 0, true)` rather than the last good numbers, because that is
+/// what the spec's accessors report — `ta.byteOffset` is `0`, not the offset it was built
+/// with, once the buffer can no longer hold the view.
+fn view_geometry(
+    offset: usize,
+    length: ViewLength,
+    unit: usize,
+    buffer_bytes: usize,
+    detached: bool,
+) -> (usize, usize, bool) {
+    if detached {
+        return (0, 0, true);
+    }
+    match length {
+        // A tracking view only falls out of bounds when its *offset* alone is past the end;
+        // otherwise a partial element is simply not an element.
+        ViewLength::Tracking => {
+            if offset > buffer_bytes {
+                (0, 0, true)
+            } else {
+                (offset, (buffer_bytes - offset) / unit, false)
+            }
+        }
+        ViewLength::Fixed(count) => {
+            if offset.saturating_add(count.saturating_mul(unit)) > buffer_bytes {
+                (0, 0, true)
+            } else {
+                (offset, count, false)
+            }
+        }
+    }
+}
+
 impl JsObject {
     /// The storage of this object, when it is an `ArrayBuffer`.
     pub fn array_buffer_storage(&self) -> Option<Rc<RefCell<BufferStorage>>> {
@@ -268,6 +342,10 @@ impl JsObject {
     }
 
     /// `(buffer, element, offset, length)`, when this object is a typed-array view.
+    ///
+    /// The offset and length are **effective**: a view whose buffer has been resized out
+    /// from under it answers `(0, 0)`, and a length-tracking view answers what the buffer
+    /// measures now — see [`view_geometry`].
     pub fn typed_array_parts(
         &self,
     ) -> Option<(
@@ -276,15 +354,56 @@ impl JsObject {
         usize,
         usize,
     )> {
-        match &self.data.borrow().kind {
+        self.typed_array_geometry()
+            .map(|(buffer, element, offset, length, _)| (buffer, element, offset, length))
+    }
+
+    /// As [`JsObject::typed_array_parts`], plus whether the view is out of bounds.
+    ///
+    /// The extra flag cannot be recovered from the length: an empty view that legitimately
+    /// sits at the end of its buffer is in bounds and answers `0`, while a view that shrank
+    /// away is out of bounds and *also* answers `0`. Every method that runs
+    /// `ValidateTypedArray` has to tell them apart, since one is allowed to return and the
+    /// other has to throw.
+    pub fn typed_array_geometry(
+        &self,
+    ) -> Option<(
+        Gc<JsObject>,
+        crate::builtins::typedarray::ElementType,
+        usize,
+        usize,
+        bool,
+    )> {
+        let (buffer, element, offset, length) = match &self.data.borrow().kind {
             ObjectKind::TypedArray {
                 buffer,
                 element,
                 offset,
                 length,
-            } => Some((buffer.clone(), *element, *offset, *length)),
-            _ => None,
-        }
+            } => (buffer.clone(), *element, *offset, *length),
+            _ => return None,
+        };
+        let storage = buffer.array_buffer_storage()?;
+        let storage = storage.borrow();
+        let (offset, length, oob) = view_geometry(
+            offset,
+            length,
+            element.size(),
+            storage.bytes.len(),
+            storage.detached,
+        );
+        Some((buffer, element, offset, length, oob))
+    }
+
+    /// Whether this view's length follows its buffer rather than being fixed.
+    pub fn typed_array_tracks_length(&self) -> bool {
+        matches!(
+            &self.data.borrow().kind,
+            ObjectKind::TypedArray {
+                length: ViewLength::Tracking,
+                ..
+            }
+        )
     }
 
     /// Whether this callable is a native function rather than compiled JavaScript.
@@ -310,7 +429,7 @@ impl JsObject {
     }
 
     /// Make this object a `DataView` over `buffer`.
-    pub fn set_data_view(&self, buffer: Gc<JsObject>, offset: usize, length: usize) {
+    pub fn set_data_view(&self, buffer: Gc<JsObject>, offset: usize, length: ViewLength) {
         self.data.borrow_mut().kind = ObjectKind::DataView {
             buffer,
             offset,
@@ -333,15 +452,41 @@ impl JsObject {
     }
 
     /// The `(buffer, offset, length)` of a `DataView`, or `None` when this is not one.
+    ///
+    /// Like [`JsObject::typed_array_parts`], the offset and length are effective: a
+    /// `DataView` whose buffer shrank under it answers `(0, 0)`.
     pub fn data_view_parts(&self) -> Option<(Gc<JsObject>, usize, usize)> {
-        match &self.data.borrow().kind {
+        self.data_view_geometry()
+            .map(|(buffer, offset, length, _)| (buffer, offset, length))
+    }
+
+    /// As [`JsObject::data_view_parts`], plus whether the view is out of bounds.
+    pub fn data_view_geometry(&self) -> Option<(Gc<JsObject>, usize, usize, bool)> {
+        let (buffer, offset, length) = match &self.data.borrow().kind {
             ObjectKind::DataView {
                 buffer,
                 offset,
                 length,
-            } => Some((buffer.clone(), *offset, *length)),
-            _ => None,
-        }
+            } => (buffer.clone(), *offset, *length),
+            _ => return None,
+        };
+        let storage = buffer.array_buffer_storage()?;
+        let storage = storage.borrow();
+        // A `DataView`'s unit is the byte, so the typed-array rule applies unchanged.
+        let (offset, length, oob) =
+            view_geometry(offset, length, 1, storage.bytes.len(), storage.detached);
+        Some((buffer, offset, length, oob))
+    }
+
+    /// Whether this `DataView`'s length follows its buffer.
+    pub fn data_view_tracks_length(&self) -> bool {
+        matches!(
+            &self.data.borrow().kind,
+            ObjectKind::DataView {
+                length: ViewLength::Tracking,
+                ..
+            }
+        )
     }
 
     /// Make this object a typed-array view of `length` elements.
@@ -350,7 +495,7 @@ impl JsObject {
         buffer: Gc<JsObject>,
         element: crate::builtins::typedarray::ElementType,
         offset: usize,
-        length: usize,
+        length: ViewLength,
     ) {
         self.data.borrow_mut().kind = ObjectKind::TypedArray {
             buffer,
@@ -367,20 +512,19 @@ impl JsObject {
 
     /// How many elements the view exposes, or `None` when this is not a view.
     ///
-    /// A detached buffer reports `0`: the storage is gone, so there is nothing to index.
+    /// A detached or resized-away buffer reports `0`: there is nothing to index. A
+    /// length-tracking view reports what its buffer measures *now*, which is why this is
+    /// computed rather than read.
     pub fn typed_array_length(&self) -> Option<usize> {
-        let (buffer, _, _, length) = self.typed_array_parts()?;
-        let storage = buffer.array_buffer_storage()?;
-        if storage.borrow().detached {
-            return Some(0);
-        }
-        Some(length)
+        self.typed_array_geometry()
+            .map(|(_, _, _, length, _)| length)
     }
 
     /// Read one view element.
     ///
-    /// Out-of-range and detached reads are `undefined` rather than an error, which is what
-    /// makes `a[999]` and a detached `a[0]` behave the way the language says.
+    /// Out-of-range and out-of-bounds reads are `undefined` rather than an error, which is
+    /// what makes `a[999]`, `a[0]` after the buffer shrank, and every read of a detached
+    /// view behave the way the language says.
     pub fn typed_array_element(&self, index: usize) -> Option<Value> {
         let (buffer, element, offset, length) = self.typed_array_parts()?;
         let storage = buffer.array_buffer_storage()?;
@@ -1479,8 +1623,8 @@ pub enum ObjectKind {
         buffer: Gc<JsObject>,
         /// Byte offset of the view's first byte.
         offset: usize,
-        /// How many bytes the view exposes.
-        length: usize,
+        /// How many bytes the view exposes, or that it follows the buffer.
+        length: ViewLength,
     },
     /// A typed-array view: a window onto an `ArrayBuffer`.
     TypedArray {
@@ -1490,8 +1634,8 @@ pub enum ObjectKind {
         element: crate::builtins::typedarray::ElementType,
         /// Byte offset of element zero.
         offset: usize,
-        /// How many elements the view exposes.
-        length: usize,
+        /// How many elements the view exposes, or that it follows the buffer.
+        length: ViewLength,
     },
     /// A generator object: a detached frame plus how far it got.
     ///

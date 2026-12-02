@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 
 use engine::builtins::typedarray::ELEMENT_TYPES;
-use engine::object::{BufferStorage, JsObject, PropertyKey};
+use engine::object::{BufferStorage, JsObject, PropertyKey, ViewLength};
 use engine::{Gc, Interp, Value};
 
 use crate::jsvalue::{self, JsValue};
@@ -558,7 +558,7 @@ impl<'a, 'h, 'i> Reader<'a, 'h, 'i> {
                 let Some(buffer) = buffer.as_object().cloned() else {
                     return Err("invalid object format".to_string());
                 };
-                view.set_typed_array(buffer, element, offset, length);
+                view.set_typed_array(buffer, element, offset, ViewLength::Fixed(length));
                 Ok(Value::Object(view))
             }
             TAG_DATE => {

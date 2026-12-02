@@ -22,7 +22,7 @@ use std::rc::Rc;
 use engine::Value;
 use engine::builtins::typedarray::ElementType;
 use engine::interp::{Interp, JsResult, Signal};
-use engine::object::{BufferStorage, JsObject};
+use engine::object::{BufferStorage, JsObject, ViewLength};
 use js_gc::Gc;
 
 use crate::buffers::typed_array_kind;
@@ -89,7 +89,7 @@ pub fn new_view(
         .or_else(|| interp.realm.typed_array_proto.clone())
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let object = interp.new_object(Some(proto));
-    object.set_typed_array(buffer.clone(), element, offset, length);
+    object.set_typed_array(buffer.clone(), element, offset, ViewLength::Fixed(length));
     object
 }
 

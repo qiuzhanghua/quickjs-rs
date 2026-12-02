@@ -34,7 +34,7 @@
 
 use crate::builtins::{arg, define_method, install_species_accessor, install_tag};
 use crate::interp::{Interp, JsResult};
-use crate::object::{BufferStorage, JsObject, Property};
+use crate::object::{BufferStorage, JsObject, Property, ViewLength};
 use crate::value::Value;
 use js_gc::Gc;
 use std::cell::RefCell;
@@ -325,7 +325,10 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
 
 fn install_array_buffer(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     let proto = interp.new_object(Some(object_proto.clone()));
-    let constructor = interp.new_native_constructor("ArrayBuffer", 1, buffer_constructor);
+    // `new_native_ctor`, not `new_native_constructor`: every refusal here (a bad length, a
+    // `maxByteLength` below it, an allocation that cannot be made) has to happen before
+    // `new.target.prototype` is read, and only the former leaves the instance to us.
+    let constructor = interp.new_native_ctor("ArrayBuffer", 1, buffer_constructor);
     constructor.define(
         "prototype",
         Property::with_attributes(Value::Object(proto.clone()), false, false),
@@ -334,7 +337,14 @@ fn install_array_buffer(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         "constructor",
         Property::with_attributes(Value::Object(constructor.clone()), true, false),
     );
-    define_method(&proto, "transfer", 0, buffer_transfer, interp);
+    define_method(&proto, "transfer", 0, buffer_transfer_keep, interp);
+    define_method(
+        &proto,
+        "transferToFixedLength",
+        0,
+        buffer_transfer_to_fixed_length,
+        interp,
+    );
     define_method(&proto, "slice", 2, buffer_slice, interp);
     define_method(&proto, "resize", 1, buffer_resize, interp);
     define_method(&constructor, "isView", 1, buffer_is_view, interp);
@@ -355,6 +365,19 @@ fn install_array_buffer(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         "resizable",
         Property {
             getter: Some(Value::Object(resizable_getter)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
+    );
+    // `detached` (§25.1.5.1) answers the slot rather than the length: a buffer can be
+    // zero-length and alive, and only `transfer`/`transferToFixedLength` detach. It is the
+    // readable form of the state `transfer` leaves behind.
+    let detached_getter = interp.new_native("get detached", 0, buffer_detached);
+    proto.define(
+        "detached",
+        Property {
+            getter: Some(Value::Object(detached_getter)),
             enumerable: false,
             configurable: true,
             ..Property::default()
@@ -500,20 +523,49 @@ fn install_views(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
 
 /// `ArrayBuffer.prototype[Symbol.toStringTag]`.
 /// `new ArrayBuffer(length)`.
+/// `ArrayBuffer(length [, options])`.
+///
+/// Everything that can be refused is refused before the instance exists: §25.1.3.1 runs
+/// `ToIndex`, reads `options.maxByteLength`, compares the two and allocates the data block,
+/// and only then `OrdinaryCreateFromConstructor`. The order is observable, and
+/// `options-maxbytelength-compared-before-object-creation` observes it with a throwing
+/// `new.target.prototype` getter — so this constructor is registered as
+/// `new_native_ctor`, the one whose instance `new` does not build up front.
 fn buffer_constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let length = arg(args, 0).to_number();
-    // 2^53 - 1 is the largest byte length the spec allows, and the bound matters: a script
-    // asking for 2^60 bytes has to get a `RangeError` rather than an abort.
-    if length < 0.0 || length.fract() != 0.0 || length > 9_007_199_254_740_991.0 {
-        return Err(interp.range_error("invalid array buffer length"));
-    }
-    let length = length as usize;
+    let length = to_index(interp, &arg(args, 0), "array buffer length")?;
     // The optional second argument is the options bag: `{maxByteLength}` makes the buffer
     // resizable. Absent means fixed-length, which is the case every other caller wants.
     let max_byte_length = buffer_max_byte_length(interp, &arg(args, 1))?;
     if max_byte_length.is_some_and(|max| max < length) {
         return Err(interp.range_error("invalid max byte length"));
     }
+    // The *maximum* has to be allocatable too, even though nothing is allocated for it yet:
+    // `new ArrayBuffer(0, {maxByteLength: 7 * 1024**5})` is a `RangeError` in the reference,
+    // because a ceiling the machine could never reach makes the buffer a lie. The probe is a
+    // reservation rather than a fill, so it costs address space and no pages.
+    //
+    // It goes here, with the other argument checks, and not with the allocation below:
+    // `AllocateArrayBuffer` has no such step at all, so there is nothing to order it
+    // against, and everything the spec *does* order belongs before
+    // `OrdinaryCreateFromConstructor`.
+    if let Some(max) = max_byte_length
+        && max > length
+        && !can_allocate(max)
+    {
+        return Err(interp.range_error("invalid max byte length"));
+    }
+    // `OrdinaryCreateFromConstructor` before `CreateByteDataBlock`: a throwing
+    // `new.target.prototype` getter wins over an allocation that could not be made. The two
+    // orders are pinned by two tests pointing opposite ways —
+    // `data-allocation-after-object-creation` wants the getter first, and
+    // `options-maxbytelength-compared-before-object-creation` wants the `maxByteLength`
+    // comparison before the getter — which is why only *this* one moves.
+    let default_proto = interp
+        .realm
+        .array_buffer_proto
+        .clone()
+        .unwrap_or_else(|| interp.realm.object_proto.clone());
+    let object = interp.new_ctor_instance(default_proto)?;
     // The allocation can fail, and the spec makes that a `RangeError`
     // (`CreateByteDataBlock`: "if it is impossible to create such a Data Block, throw a
     // RangeError"). Letting `vec![0; length]` abort the process made
@@ -522,20 +574,22 @@ fn buffer_constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> 
     // left to the allocator.
     let bytes =
         allocate_zeroed(length).ok_or_else(|| interp.range_error("invalid array buffer length"))?;
-    let storage = Rc::new(RefCell::new(BufferStorage {
+    object.set_array_buffer(Rc::new(RefCell::new(BufferStorage {
         bytes,
         detached: false,
         max_byte_length,
         release: None,
-    }));
-    let default_proto = interp
-        .realm
-        .array_buffer_proto
-        .clone()
-        .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let object = interp.new_ctor_instance(default_proto)?;
-    object.set_array_buffer(storage);
+    })));
     Ok(Value::Object(object))
+}
+
+/// Whether `length` bytes can be reserved, without committing them.
+///
+/// `try_reserve_exact` asks the allocator and gives the block straight back; the pages are
+/// never touched, so this is a check rather than a second allocation.
+fn can_allocate(length: usize) -> bool {
+    let mut probe: Vec<u8> = Vec::new();
+    probe.try_reserve_exact(length).is_ok()
 }
 
 /// A zeroed byte vector of `length` bytes, or `None` if the allocation would fail.
@@ -591,8 +645,19 @@ fn buffer_max_byte_length_getter(
 /// `ArrayBuffer.prototype.resizable`.
 fn buffer_resizable(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let storage = buffer_storage_of(interp, &this)?;
-    let storage = storage.borrow();
-    Ok(Value::Bool(!storage.detached && storage.is_resizable()))
+    // `IsResizableArrayBuffer` looks at the `[[ArrayBufferMaxByteLength]]` *slot*, so a
+    // detached buffer keeps answering `true` — only `byteLength`/`maxByteLength` collapse to
+    // zero. Adding the detached check here made
+    // `ArrayBuffer/prototype/resizable/detached-buffer.js` fail on its second assertion.
+    let resizable = storage.borrow().is_resizable();
+    Ok(Value::Bool(resizable))
+}
+
+/// `ArrayBuffer.prototype.detached`.
+fn buffer_detached(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let storage = buffer_storage_of(interp, &this)?;
+    let detached = storage.borrow().detached;
+    Ok(Value::Bool(detached))
 }
 
 /// `ArrayBuffer.prototype.resize(newLength)`.
@@ -645,18 +710,56 @@ fn buffer_byte_length(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> 
     }))
 }
 
-/// `Buffer.prototype.transfer()`: hand the bytes to a new buffer and detach this one.
-fn buffer_transfer(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+/// `ArrayBuffer.prototype.transfer(newLength?)` and `transferToFixedLength(newLength?)`,
+/// which differ in one step of `ArrayBufferCopyAndDetach`: whether the new buffer keeps the
+/// old one's `[[ArrayBufferMaxByteLength]]`.
+///
+/// Two things are easy to get wrong and are pinned by test262 one case at a time:
+///
+/// * the new buffer is **resizable if the source was**, with the same `maxByteLength`,
+///   even when `newLength` is smaller — `transfer` is not "copy into a fixed buffer";
+/// * `newLength` above that maximum is a `RangeError`, because a resizable buffer whose
+///   length exceeds its own maximum cannot exist.
+fn buffer_transfer(
+    interp: &mut Interp<'_>,
+    this: Value,
+    args: &[Value],
+    preserve_resizability: bool,
+) -> JsResult<Value> {
     let storage = buffer_storage_of(interp, &this)?;
-    let bytes = {
+    // `ToIndex` runs before the detach check in the spec's step order, so a `valueOf` that
+    // detaches is still called — and `transfer(2**53)` is a `RangeError` either way.
+    let requested = if args.is_empty() || matches!(arg(args, 0), Value::Undefined) {
+        None
+    } else {
+        Some(to_index(interp, &arg(args, 0), "new length")?)
+    };
+    let (bytes, max) = {
         let mut storage = storage.borrow_mut();
         if storage.detached {
             return Err(interp.type_error("ArrayBuffer has already been detached"));
         }
+        let length = requested.unwrap_or(storage.bytes.len());
+        let max = match (preserve_resizability, storage.max_byte_length) {
+            (true, Some(max)) => {
+                if length > max {
+                    return Err(interp.range_error("invalid array buffer length"));
+                }
+                Some(max)
+            }
+            // A fixed-length source, or `transferToFixedLength`: the new buffer cannot grow.
+            _ => None,
+        };
         storage.detached = true;
-        std::mem::take(&mut storage.bytes)
+        let mut bytes = std::mem::take(&mut storage.bytes);
+        bytes.resize(length, 0);
+        bytes.truncate(length);
+        (bytes, max)
     };
-    let fresh_storage = Rc::new(RefCell::new(BufferStorage::fixed(bytes)));
+    let fresh_storage = Rc::new(RefCell::new(match max {
+        Some(max) => BufferStorage::resizable(bytes, max),
+        None => BufferStorage::fixed(bytes),
+    }));
     let proto = interp
         .realm
         .array_buffer_proto
@@ -665,6 +768,21 @@ fn buffer_transfer(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsR
     let object = interp.new_object(Some(proto));
     object.set_array_buffer(fresh_storage);
     Ok(Value::Object(object))
+}
+
+/// `ArrayBuffer.prototype.transfer(newLength?)`: move the bytes, keeping resizability.
+fn buffer_transfer_keep(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    buffer_transfer(interp, this, args, true)
+}
+
+/// `ArrayBuffer.prototype.transferToFixedLength(newLength?)`: move the bytes into a buffer
+/// that cannot be resized, whatever the source could do.
+fn buffer_transfer_to_fixed_length(
+    interp: &mut Interp<'_>,
+    this: Value,
+    args: &[Value],
+) -> JsResult<Value> {
+    buffer_transfer(interp, this, args, false)
 }
 
 /// `buffer.slice(begin, end)`: a copy, which is what keeps the two independent.
@@ -770,7 +888,10 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             let storage = object
                 .array_buffer_storage()
                 .expect("checked by the guard above");
-            let total = storage.borrow().bytes.len();
+            let storage = storage.borrow();
+            let total = storage.bytes.len();
+            let resizable = storage.is_resizable();
+            drop(storage);
             let byte_offset = to_index(interp, &arg(args, 1), "byte offset")?;
             // Misalignment is always `invalid offset`, but the two bounds failures are not
             // the same error and do not even happen in the same branch. Reading
@@ -783,25 +904,32 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             if byte_offset % element.size() != 0 {
                 return Err(interp.range_error("invalid offset"));
             }
-            let available = (total - byte_offset) / element.size();
             // No third argument means "the rest of the buffer", which is different from
             // `undefined` meaning 0 — hence a length check rather than a nullish one.
             let length = if args.len() < 3 || matches!(arg(args, 2), Value::Undefined) {
                 if byte_offset > total {
                     return Err(interp.range_error("invalid offset"));
                 }
-                // The remainder of the buffer has to be a whole number of elements:
-                // `04 00 00 00 05` is not a `Uint32Array` and cannot be one.
-                if total % element.size() != 0 {
-                    return Err(interp.range_error("invalid length"));
+                if resizable {
+                    // A view of a resizable buffer with no length **tracks** it: growing the
+                    // buffer grows the view, and no divisibility is required because the
+                    // length is not pinned to the current contents
+                    // (`new Uint32Array(rabOf5)` is one element, not an error).
+                    ViewLength::Tracking
+                } else {
+                    // The remainder of the buffer has to be a whole number of elements:
+                    // `04 00 00 00 05` is not a `Uint32Array` and cannot be one.
+                    if total % element.size() != 0 {
+                        return Err(interp.range_error("invalid length"));
+                    }
+                    ViewLength::Fixed((total - byte_offset) / element.size())
                 }
-                available
             } else {
                 let requested = to_index(interp, &arg(args, 2), "length")?;
                 if byte_offset + requested * element.size() > total {
                     return Err(interp.range_error("invalid length"));
                 }
-                requested
+                ViewLength::Fixed(requested)
             };
             (object.clone(), byte_offset, length)
         }
@@ -826,7 +954,7 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 0;
                 count * element.size()
             ]))));
-            (buffer, 0, count)
+            (buffer, 0, ViewLength::Fixed(count))
         }
         // `new X(iterable)`: a buffer sized by the source, filled from it.
         _ => {
@@ -857,7 +985,7 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 // `ToBigInt` on each value, and a Number is not convertible.
                 write_element(interp, &buffer, element, 0, index, value)?;
             }
-            (buffer, 0, count)
+            (buffer, 0, ViewLength::Fixed(count))
         }
     };
     let default_proto = interp
@@ -909,21 +1037,64 @@ fn write_element(
         })
 }
 
+/// A view's elements, read one at a time.
+///
+/// The length is fixed once, when the method starts (every one of these algorithms begins
+/// `Let len be TypedArrayLength(taRecord)`), but each element is read *when the walk gets
+/// there*, through the integer-indexed exotic `[[Get]]` — which answers `undefined` for an
+/// index the buffer no longer covers. Snapshotting the elements up front is what
+/// `every/callbackfn-resize` catches: a callback that shrinks the buffer has to make the
+/// remaining elements `undefined` (`[0, 0, undefined]`), not replay the bytes that were
+/// there when the method started.
+///
+/// No `Interp` is needed, because reading an element is a pure function of the object and
+/// the index; only the callback calls go through the interpreter.
+struct Elements {
+    object: Gc<JsObject>,
+    length: usize,
+}
+
+impl Elements {
+    fn len(&self) -> usize {
+        self.length
+    }
+
+    /// Element `index`, or `undefined` when it is no longer in bounds.
+    fn get(&self, index: usize) -> Value {
+        self.object
+            .typed_array_element(index)
+            .unwrap_or(Value::Undefined)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, Value)> + '_ {
+        (0..self.length).map(move |index| (index, self.get(index)))
+    }
+
+    /// Whether element `index` is still there, which is the `HasProperty` step
+    /// `indexOf`/`lastIndexOf`/`includes` run before reading: a view that went out of bounds
+    /// mid-call has no indices left, so those methods skip rather than compare against
+    /// `undefined`. That difference is exactly what
+    /// `indexOf/detached-buffer-during-fromIndex-returns-minus-one-for-undefined` pins.
+    fn has(&self, index: usize) -> bool {
+        index < self.object.typed_array_length().unwrap_or(0)
+    }
+
+    /// Every element as it stands right now, for the methods that permute their input.
+    fn to_vec(&self) -> Vec<Value> {
+        self.iter().map(|(_, value)| value).collect()
+    }
+}
+
 /// Read the elements of a typed array, which `join`/`set`/`slice` all need.
-fn elements_of(interp: &Interp<'_>, this: &Value) -> JsResult<Vec<Value>> {
+fn elements_of(interp: &Interp<'_>, this: &Value) -> JsResult<Elements> {
     let object = this
         .as_object()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let Some(length) = object.typed_array_length() else {
-        return Err(interp.type_error("not a typed array"));
-    };
-    Ok((0..length)
-        .map(|index| {
-            object
-                .typed_array_element(index)
-                .unwrap_or(Value::Undefined)
-        })
-        .collect())
+    let (_, _, _, length) = validate_view(interp, object)?;
+    Ok(Elements {
+        object: object.clone(),
+        length,
+    })
 }
 
 /// `a.join(separator)`; `toString` shares it, which is what `Array.prototype.toString` does.
@@ -934,7 +1105,7 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     };
     let elements = elements_of(interp, &this)?;
     let mut parts = Vec::with_capacity(elements.len());
-    for element in elements {
+    for (_, element) in elements.iter() {
         parts.push(match element {
             Value::Undefined | Value::Null => String::new(),
             other => interp.to_js_string(&other)?,
@@ -948,9 +1119,7 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     let object = this
         .as_object()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let Some(length) = object.typed_array_length() else {
-        return Err(interp.type_error("not a typed array"));
-    };
+    let (buffer, element, base, length) = validate_view(interp, object)?;
     let offset = to_index(interp, &arg(args, 1), "offset")?;
     let values = interp.array_like_to_args(&arg(args, 0))?;
     if offset + values.len() > length {
@@ -959,13 +1128,7 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     // Read every value first, so `a.set(a)` — a self-copy — sees the original contents
     // rather than a half-overwritten array.
     for (index, value) in values.into_iter().enumerate() {
-        if let Some(element) = object.typed_array_element_type() {
-            let (buffer, base) = object
-                .typed_array_parts()
-                .map(|(buffer, _, base, _)| (buffer, base))
-                .expect("a typed array has parts");
-            write_element(interp, &buffer, element, base, offset + index, value)?;
-        }
+        write_element(interp, &buffer, element, base, offset + index, value)?;
     }
     Ok(Value::Undefined)
 }
@@ -976,9 +1139,7 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .as_object()
         .ok_or_else(|| interp.type_error("not a typed array"))?
         .clone();
-    let Some(length) = object.typed_array_length() else {
-        return Err(interp.type_error("not a typed array"));
-    };
+    let (buffer, element, base, length) = validate_view(interp, &object)?;
     let value = arg(args, 0);
     let length_i = length as i64;
     let start = clamp_index(
@@ -997,13 +1158,6 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         length_i,
         length_i,
     );
-    let Some(element) = object.typed_array_element_type() else {
-        return Err(interp.type_error("not a typed array"));
-    };
-    let (buffer, base) = object
-        .typed_array_parts()
-        .map(|(buffer, _, base, _)| (buffer, base))
-        .expect("a typed array has parts");
     for index in start as usize..end.max(start) as usize {
         write_element(interp, &buffer, element, base, index, value.clone())?;
     }
@@ -1162,7 +1316,7 @@ fn new_view(
         .or_else(|| interp.realm.typed_array_proto.clone())
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let fresh = interp.new_object(Some(proto));
-    fresh.set_typed_array(buffer, element, 0, values.len());
+    fresh.set_typed_array(buffer, element, 0, ViewLength::Fixed(values.len()));
     Ok(fresh)
 }
 
@@ -1223,23 +1377,38 @@ fn species_create(
     Ok(object)
 }
 
+/// The receiver as `(buffer, element, byte offset, element count)` after
+/// `ValidateTypedArray`.
+///
+/// §10.4.5.13 step 3 makes a view whose bytes no longer fit a `TypeError`, exactly like a
+/// detached one — the two are the same "gone" state from the script's side, and the
+/// difference from an *empty* view is observable: `new Uint8Array(rab, 40)` on a 40-byte
+/// buffer is empty and legal, while the same view after `rab.resize(8)` is out of bounds
+/// and must throw. One test per method pins that (`return-abrupt-from-this-out-of-bounds`),
+/// so every method funnels through here rather than asking for its own length.
+fn validate_view(
+    interp: &Interp<'_>,
+    object: &Gc<JsObject>,
+) -> JsResult<(Gc<JsObject>, ElementType, usize, usize)> {
+    let Some((buffer, element, offset, length, out_of_bounds)) = object.typed_array_geometry()
+    else {
+        return Err(interp.type_error("not a typed array"));
+    };
+    if out_of_bounds {
+        return Err(interp.type_error("the buffer was detached or resized out of bounds"));
+    }
+    Ok((buffer, element, offset, length))
+}
+
 /// The receiver as `(elements, element type)`, the shape every method here starts from.
 ///
 /// A typed array is never a plain object: unlike `Array.prototype`'s methods, these do not
 /// run `ToObject` on anything, they refuse a receiver that is not a view.
-fn view_parts(interp: &mut Interp<'_>, this: &Value) -> JsResult<(Vec<Value>, ElementType)> {
+fn view_parts(interp: &mut Interp<'_>, this: &Value) -> JsResult<(Elements, ElementType)> {
     let Some(object) = this.as_object() else {
         return Err(interp.type_error("not a typed array"));
     };
-    let Some(element) = object.typed_array_element_type() else {
-        return Err(interp.type_error("not a typed array"));
-    };
-    // `ValidateTypedArray` runs `IsDetachedBuffer` and refuses. Without this a detached
-    // view silently behaved like an empty one, so every `detached-buffer` test — which
-    // expects a `TypeError` — saw a clean return instead.
-    if is_detached(object) {
-        return Err(interp.type_error("the buffer is detached"));
-    }
+    let (_, element, _, _) = validate_view(interp, object)?;
     Ok((elements_of(interp, this)?, element))
 }
 
@@ -1291,7 +1460,7 @@ fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     if index < 0.0 || index >= length {
         return Ok(Value::Undefined);
     }
-    Ok(elements[index as usize].clone())
+    Ok(elements.get(index as usize))
 }
 
 /// `a.every(f)` / `a.some(f)`.
@@ -1316,7 +1485,7 @@ fn quantify(
     let (elements, _) = view_parts(interp, &this)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
-    for (index, value) in elements.into_iter().enumerate() {
+    for (index, value) in elements.iter() {
         let answer = call_typed(interp, &callback, value, index, &receiver, this_arg.clone())?;
         // `every` stops on the first falsy answer, `some` on the first truthy one.
         if answer.to_boolean() == want_any {
@@ -1334,7 +1503,7 @@ fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     let (elements, _) = view_parts(interp, &this)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
-    for (index, value) in elements.into_iter().enumerate() {
+    for (index, value) in elements.iter() {
         call_typed(interp, &callback, value, index, &receiver, this_arg.clone())?;
     }
     Ok(Value::Undefined)
@@ -1349,7 +1518,7 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
     let mut out = Vec::with_capacity(elements.len());
-    for (index, value) in elements.into_iter().enumerate() {
+    for (index, value) in elements.iter() {
         out.push(call_typed(
             interp,
             &callback,
@@ -1376,7 +1545,7 @@ fn filter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
     let mut out = Vec::new();
-    for (index, value) in elements.into_iter().enumerate() {
+    for (index, value) in elements.iter() {
         let keep = call_typed(
             interp,
             &callback,
@@ -1425,7 +1594,7 @@ fn reduce_with(
     let mut accumulator = match args.get(1) {
         Some(value) if !matches!(value, Value::Undefined) => value.clone(),
         _ => match ordered.next() {
-            Some(index) => elements[index].clone(),
+            Some(index) => elements.get(index),
             None => {
                 return Err(interp.type_error("Reduce of empty array with no initial value"));
             }
@@ -1437,7 +1606,7 @@ fn reduce_with(
             Value::Undefined,
             vec![
                 accumulator,
-                elements[index].clone(),
+                elements.get(index),
                 Value::Int(index as i32),
                 Value::Object(receiver.clone()),
             ],
@@ -1487,7 +1656,7 @@ fn find_with(
         indices.reverse();
     }
     for index in indices {
-        let value = elements[index].clone();
+        let value = elements.get(index);
         let answer = call_typed(
             interp,
             &callback,
@@ -1585,7 +1754,10 @@ fn search(
         order.clear();
     }
     for index in order {
-        let value = &elements[index];
+        if !elements.has(index) {
+            continue;
+        }
+        let value = elements.get(index);
         let found = match kind {
             SearchKind::IndexOf => value.strict_equals(&needle),
             // `includes` uses SameValueZero, which finds a `NaN` that `indexOf` cannot.
@@ -1610,8 +1782,10 @@ fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (mut elements, element_type) = view_parts(interp, &this)?;
-    elements.reverse();
+    let (elements, element_type) = view_parts(interp, &this)?;
+    let mut items = elements.to_vec();
+    items.reverse();
+    let elements = items;
     write_back(interp, &object, element_type, &elements)?;
     Ok(Value::Object(object))
 }
@@ -1621,7 +1795,8 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (mut elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this)?;
+    let mut elements = elements.to_vec();
     match args.first() {
         // The default order is numeric for a typed array, unlike `Array.prototype.sort`'s
         // string order — `new Int32Array([10, 9]).sort()` is `[9, 10]`.
@@ -1714,7 +1889,7 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (mut elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this)?;
     let length_i = elements.len() as i64;
     let target = clamp_index(to_integer_or_infinity(interp, &arg(args, 0))?, length_i, 0);
     let start = clamp_index(to_integer_or_infinity(interp, &arg(args, 1))?, length_i, 0);
@@ -1732,12 +1907,13 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     // A temporary, because the ranges may overlap: `copyWithin(0, 1)` would otherwise read
     // values it had already overwritten.
     let source: Vec<Value> = (0..count)
-        .map(|offset| elements[start as usize + offset].clone())
+        .map(|offset| elements.get(start as usize + offset))
         .collect();
+    let mut updated = elements.to_vec();
     for (offset, value) in source.into_iter().enumerate() {
-        elements[target as usize + offset] = value;
+        updated[target as usize + offset] = value;
     }
-    write_back(interp, &object, element_type, &elements)?;
+    write_back(interp, &object, element_type, &updated)?;
     Ok(Value::Object(object))
 }
 
@@ -1745,7 +1921,7 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
 fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let elements = elements_of(interp, &this)?;
     let mut parts = Vec::with_capacity(elements.len());
-    for element in elements {
+    for (_, element) in elements.iter() {
         // `undefined` and `null` contribute an empty field, exactly as `join` does.
         if matches!(element, Value::Undefined | Value::Null) {
             parts.push(String::new());
@@ -1774,14 +1950,15 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
 
 /// `a.with(index, value)`: a copy with one element replaced.
 fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (mut elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this)?;
     let length = elements.len() as f64;
     let raw = arg(args, 0).to_number().trunc();
     let index = if raw < 0.0 { length + raw } else { raw };
     if index < 0.0 || index >= length {
         return Err(interp.range_error("index is out of range"));
     }
-    elements[index as usize] = arg(args, 1);
+    let mut items = elements.to_vec();
+    items[index as usize] = arg(args, 1);
     let receiver = this
         .as_object()
         .cloned()
@@ -1790,7 +1967,7 @@ fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         interp,
         &receiver,
         element_type,
-        &elements,
+        &items,
     )?))
 }
 
@@ -1799,8 +1976,10 @@ fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (mut elements, element_type) = view_parts(interp, &this)?;
-    elements.reverse();
+    let (elements, element_type) = view_parts(interp, &this)?;
+    let mut items = elements.to_vec();
+    items.reverse();
+    let elements = items;
     Ok(Value::Object(species_create(
         interp,
         &receiver,
@@ -1812,7 +1991,7 @@ fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
 fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (elements, element_type) = view_parts(interp, &this)?;
     // Reuse `sort` by handing it a fresh view of the same contents.
-    let copy = new_view(interp, element_type, &elements)?;
+    let copy = new_view(interp, element_type, &elements.to_vec())?;
     sort(interp, Value::Object(copy.clone()), args)?;
     Ok(Value::Object(copy))
 }
@@ -1861,7 +2040,7 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     // the result through `TypedArraySpeciesCreate`, and a species override may resize the
     // source, so the two must not be interleaved.
     let taken: Vec<Value> = (0..count)
-        .map(|index| elements[begin as usize + index].clone())
+        .map(|index| elements.get(begin as usize + index))
         .collect();
     Ok(Value::Object(species_create(
         interp,
@@ -1876,9 +2055,7 @@ fn subarray(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     let object = this
         .as_object()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let Some((buffer, element, base, length)) = object.typed_array_parts() else {
-        return Err(interp.type_error("not a typed array"));
-    };
+    let (buffer, element, base, length) = validate_view(interp, object)?;
     let length_i = length as i64;
     let begin = clamp_index(arg(args, 0).to_number(), length_i, 0);
     let end = clamp_index(
@@ -1897,11 +2074,24 @@ fn subarray(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
             .clone()
             .unwrap_or_else(|| interp.realm.object_proto.clone()),
     ));
+    // A subarray of a length-tracking view tracks too — but only when `end` was left out.
+    // §23.2.3.30: `newLength` becomes `auto` only when the receiver is `auto` *and* `end` is
+    // `undefined`, so `ta.subarray(2, 6)` pins four elements even though `ta` follows its
+    // buffer. Both halves are asserted by the resizable `subarray` tests.
+    let tracks = object.typed_array_tracks_length()
+        && args
+            .get(1)
+            .is_none_or(|end| matches!(end, Value::Undefined));
+    let length = if tracks {
+        ViewLength::Tracking
+    } else {
+        ViewLength::Fixed(count)
+    };
     fresh.set_typed_array(
         buffer,
         element,
         base + begin as usize * element.size(),
-        count,
+        length,
     );
     Ok(Value::Object(fresh))
 }
@@ -2069,6 +2259,27 @@ fn data_view_parts(
     Ok(parts)
 }
 
+/// The receiver as `(buffer, offset, length)` **after** `MakeDataViewWithBufferWitnessRecord`,
+/// which is what an accessor has to ask: the length is the one that holds now, and a view
+/// whose bytes no longer fit is out of bounds, which is a `TypeError` rather than a short
+/// view. `data_view_parts` answers the same numbers but cannot report that state, so this
+/// is the one the accessors use.
+fn data_view_witness(
+    interp: &mut Interp<'_>,
+    this: &Value,
+) -> JsResult<(Gc<JsObject>, usize, usize)> {
+    let Some(object) = this.as_object() else {
+        return Err(interp.type_error("not a DataView"));
+    };
+    let Some((buffer, offset, length, out_of_bounds)) = object.data_view_geometry() else {
+        return Err(interp.type_error("not a DataView"));
+    };
+    if out_of_bounds {
+        return Err(interp.type_error("the buffer was detached or resized out of bounds"));
+    }
+    Ok((buffer, offset, length))
+}
+
 /// Whether this view's buffer has been detached.
 fn data_view_is_detached(object: &Gc<JsObject>) -> bool {
     object
@@ -2103,18 +2314,15 @@ fn data_view_get(
     args: &[Value],
     element: ElementType,
 ) -> JsResult<Value> {
-    let (buffer, offset, length) = data_view_parts(interp, this)?;
-    // `ToIndex(byteOffset)` runs before the detached check, so a `valueOf` that detaches
-    // still runs and an `Infinity` offset is a `RangeError` either way.
-    // `GetViewByteLength` then bounds the access.
+    // `ToIndex(byteOffset)` runs before anything else, so a `valueOf` that detaches still
+    // runs and an `Infinity` offset is a `RangeError` either way.
     let byte_offset = to_index(interp, &arg(args, 0), "byte offset")?;
-    if data_view_is_detached(
-        this.as_object()
-            .ok_or_else(|| interp.type_error("not a DataView"))?,
-    ) {
-        return Err(interp.type_error("the buffer is detached"));
-    }
+    let (buffer, offset, length) = data_view_witness(interp, this)?;
     let size = element.size();
+    // Order matters and is observable: §25.3.1.1 step 6 makes an out-of-bounds *view* a
+    // `TypeError`, and only then does step 9 make a bad *index* a `RangeError`. Answering
+    // `RangeError` for both is what
+    // `DataView/prototype/getUint8/resizable-buffer` catches, one accessor at a time.
     if byte_offset + size > length {
         return Err(interp.range_error("byte offset is out of range"));
     }
@@ -2145,15 +2353,9 @@ fn data_view_set(
     args: &[Value],
     element: ElementType,
 ) -> JsResult<Value> {
-    let (buffer, offset, length) = data_view_parts(interp, this)?;
-    // Same order as `data_view_get`: `ToIndex` first, then the detached check.
+    // Same order as `data_view_get`: `ToIndex` first, then the witness record.
     let byte_offset = to_index(interp, &arg(args, 0), "byte offset")?;
-    if data_view_is_detached(
-        this.as_object()
-            .ok_or_else(|| interp.type_error("not a DataView"))?,
-    ) {
-        return Err(interp.type_error("the buffer is detached"));
-    }
+    let (buffer, offset, length) = data_view_witness(interp, this)?;
     let size = element.size();
     if byte_offset + size > length {
         return Err(interp.range_error("byte offset is out of range"));
@@ -2214,20 +2416,32 @@ fn data_view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -
     }
     let total = buffer
         .array_buffer_storage()
-        .map(|storage| storage.borrow().bytes.len())
-        .unwrap_or(0);
+        .map(|storage| {
+            let storage = storage.borrow();
+            (storage.bytes.len(), storage.is_resizable())
+        })
+        .unwrap_or((0, false));
+    let (total, resizable) = total;
     if offset > total {
         return Err(interp.range_error("byte offset is out of range"));
     }
     let length = match args.get(2) {
-        // An absent or explicit `undefined` length means "the rest of the buffer".
-        None | Some(Value::Undefined) => total - offset,
+        // An absent or explicit `undefined` length means "the rest of the buffer" — and on a
+        // resizable buffer that means "the rest, whatever it becomes": the view tracks the
+        // buffer instead of pinning today's remainder.
+        None | Some(Value::Undefined) => {
+            if resizable {
+                ViewLength::Tracking
+            } else {
+                ViewLength::Fixed(total - offset)
+            }
+        }
         Some(_) => {
             let requested = to_index(interp, &arg(args, 2), "byte length")?;
             if requested > total - offset {
                 return Err(interp.range_error("byte length is out of range"));
             }
-            requested
+            ViewLength::Fixed(requested)
         }
     };
     // The prototype lookup already happened — the engine builds `this` from
