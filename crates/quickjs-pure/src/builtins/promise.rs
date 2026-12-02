@@ -145,9 +145,22 @@ fn race(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value
 ///
 /// The per-element state lives on a hidden object so the callbacks can reach it: they are
 /// function pointers, and `CombinatorSettle` carries the object plus the element's index.
+///
+/// The order is the non-obvious part: §27.2.4.1.1 makes the capability **first** and only
+/// then reads `Symbol.iterator`, so a non-iterable argument *rejects* the returned promise
+/// instead of throwing. That is what `IfAbruptRejectPromise` is for — a synchronous throw
+/// would break `Promise.all(x).catch(...)`, and returning a promise is what the caller was
+/// promised.
 fn combinator(interp: &mut Interp<'_>, args: &[Value], kind: CombinatorKind) -> JsResult<Value> {
-    let elements = iterate(interp, &arg(args, 0))?;
     let (promise, resolve, reject) = interp.new_promise_capability();
+    let elements = match iterate(interp, &arg(args, 0)) {
+        Ok(elements) => elements,
+        Err(Signal::Throw(reason)) => {
+            interp.reject_promise(&promise, reason);
+            return Ok(Value::Object(promise));
+        }
+        Err(signal) => return Err(signal),
+    };
     let count = elements.len();
     if count == 0 {
         // §27.2.4.1.1 step 6: an empty iteration settles at once, and the three
@@ -183,33 +196,46 @@ fn combinator(interp: &mut Interp<'_>, args: &[Value], kind: CombinatorKind) -> 
     };
     state.define_data("kind", Value::Int(kind_value));
     for (index, element) in elements.into_iter().enumerate() {
-        let resolved = interp.promise_resolve_value(element)?;
-        let Value::Object(resolved) = resolved else {
-            continue;
-        };
-        let fulfilled = JsObject::function(
-            interp.heap,
-            Some(interp.realm.function_proto.clone()),
-            Callable::CombinatorSettle {
-                state: state.clone(),
-                index,
-                fulfilled: true,
-            },
-        );
-        let rejected = JsObject::function(
-            interp.heap,
-            Some(interp.realm.function_proto.clone()),
-            Callable::CombinatorSettle {
-                state: state.clone(),
-                index,
-                fulfilled: false,
-            },
-        );
-        interp.perform_then(
-            &resolved,
-            Some(Value::Object(fulfilled)),
-            Some(Value::Object(rejected)),
-        )?;
+        // `promise_resolve_value` runs a user `then` getter, so it can throw; the spec
+        // folds that into the same rejection rather than letting it escape.
+        let attached = interp.promise_resolve_value(element).and_then(|resolved| {
+            let Value::Object(resolved) = &resolved else {
+                return Ok(());
+            };
+            let fulfilled = JsObject::function(
+                interp.heap,
+                Some(interp.realm.function_proto.clone()),
+                Callable::CombinatorSettle {
+                    state: state.clone(),
+                    index,
+                    fulfilled: true,
+                },
+            );
+            let rejected = JsObject::function(
+                interp.heap,
+                Some(interp.realm.function_proto.clone()),
+                Callable::CombinatorSettle {
+                    state: state.clone(),
+                    index,
+                    fulfilled: false,
+                },
+            );
+            interp
+                .perform_then(
+                    resolved,
+                    Some(Value::Object(fulfilled)),
+                    Some(Value::Object(rejected)),
+                )
+                .map(|_| ())
+        });
+        match attached {
+            Ok(()) => {}
+            Err(Signal::Throw(reason)) => {
+                interp.reject_promise(&promise, reason);
+                break;
+            }
+            Err(signal) => return Err(signal),
+        }
     }
     Ok(Value::Object(promise))
 }
