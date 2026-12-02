@@ -1,6 +1,6 @@
 # 交接：换一台机器继续
 
-写于 2026-11-30，提交 `75462f8`（`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，
+写于 2026-12-02，提交 `00d27f5`（v0.13.0；`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，
 工作区干净，无未推送提交，**stash 为空**——没有东西藏在 git 的边角里，全部工作都在提交里）。
 
 ---
@@ -21,7 +21,7 @@ cargo build --release -p quickjs-cli
 bench checksum + `verify-claims`，**退出码 0 且最后一行是**：
 
 ```
-all 23 published numbers match what the suites measure
+all 26 published numbers match what the suites measure
 ```
 
 `bench.sh --assert` 是**另一条命令**，因为它测量的墙钟不进 `check.sh`（共享机器上的时间阈值
@@ -39,7 +39,8 @@ not a regression in this change.
 ```
 
 **这句是预期的，不是接手失败**：NFR-2 ①（每用例 ≥0.15×）和 ②（离散度）现在确实没达标
-（0.12×–0.47×，只有 `call:recursion` 一个在 0.15 线下）。
+（指纹 C 上 0.10×–0.58×，`property:polymorphic` 0.14、`property:method-call` 0.13、
+`call:recursion` 0.10 在 0.15 线下）。
 
 **而且它已经被记成"已知缺口"，不是待办。** 权威记录在 `docs/requirements.md` §4
 "NFR-2 的已知缺口"：判据**不下调**，但依据自耗采样写明"剩下的路走不通"——`execute` 的
@@ -50,10 +51,11 @@ not a regression in this change.
 这一档都试过了（帧缓存被否决、操作数栈免检 0%、`Frame` 缩小 1%），记录在
 `docs/m12-plan.md` 第九至十二步和 `docs/nfr-6-discussion.md` §26。要动就动架构，不动判据。
 
-**而且基线是分机器的。** `docs/m12-plan.md` 里现在有两张表：指纹 A（Linux/Intel，历史）和
-**指纹 B（macOS/M1 Max，现行）**。`<!-- nfr2-baseline -->` 标记只罩住 B，`--assert` 与
-`verify-claims` 都只读它。**换到第三种机器必须重测并新增一张表**——沿用别台机器的记录值，闸门
-会永远通过（或永远红），两种都和没有闸门一样。`--assert` 只在 ③ 上失败，正是为了让“别人造成的红”
+**而且基线是分机器的。** `docs/m12-plan.md` 里现在有三张表：指纹 A（Linux/Intel，历史）、
+指纹 B（macOS/M1 Max，历史）和 **指纹 C（Linux/AMD EPYC 28 核，现行）**。
+`--assert` 与 `verify-claims` 都读**最后一个** `<!-- nfr2-baseline -->` 标记之后的行，所以新机器
+只需在文件末尾追一个标记加一张表。**换到第四种机器也必须重测并新增一张表**——沿用别台机器的
+记录值，闸门会永远通过（或永远红），两种都和没有闸门一样。`--assert` 只在 ③ 上失败，正是为了让“别人造成的红”
 不会训练人忽略这个门禁——理由写在 `docs/nfr-6-discussion.md` §6。
 
 **两个信号缺哪个都没接对**，别急着改代码——先看 §2。
