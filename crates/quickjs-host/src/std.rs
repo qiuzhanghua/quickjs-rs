@@ -22,7 +22,7 @@ use quickjs::value::Wtf8;
 use quickjs::{Gc, HostSurface, Interp, JsObject, JsResult, Value};
 
 use crate::stdio::{self, FileState, Slab};
-use crate::sys::{self, Handle, OpenFlags};
+use crate::sys::{self, Caps, Handle, OpenFlags};
 
 /// Where the `FILE` prototype is parked. See [`prototype_of`].
 const PROTO_KEY: &str = "\u{0}std.FILE";
@@ -394,23 +394,26 @@ fn js_popen(
         }
     };
     // The two ends are different types, so they cannot meet in one `if`; both become a
-    // `Handle::File`, which is what the file state wants anyway. `std::process::ChildStdout`
-    // and `ChildStdin` both convert into `std::fs::File` on every platform.
-    // There is no `From<ChildStdout> for File`; the portable route is through the
-    // platform's owned descriptor, which `File` does convert from.
+    // `Handle::File`, which is what the file state wants anyway. There is no
+    // `From<ChildStdout> for File`; the portable route is through the platform's owned
+    // descriptor, which `File` does convert from.
+    //
+    // The capabilities are the *mode*'s, not "both": `popen`'s end is one-directional, and
+    // reading the write end has to answer `EBADF` the way the reference does.
+    let caps = if reading { Caps::READ } else { Caps::WRITE };
     #[cfg(unix)]
     let pipe: Option<Handle> = if reading {
         use std::os::fd::OwnedFd;
         child
             .stdout
             .take()
-            .map(|end| Handle::File(OwnedFd::from(end).into()))
+            .map(|end| Handle::File(OwnedFd::from(end).into(), caps))
     } else {
         use std::os::fd::OwnedFd;
         child
             .stdin
             .take()
-            .map(|end| Handle::File(OwnedFd::from(end).into()))
+            .map(|end| Handle::File(OwnedFd::from(end).into(), caps))
     };
     #[cfg(windows)]
     let pipe: Option<Handle> = if reading {
@@ -418,13 +421,13 @@ fn js_popen(
         child
             .stdout
             .take()
-            .map(|end| Handle::File(OwnedHandle::from(end).into()))
+            .map(|end| Handle::File(OwnedHandle::from(end).into(), caps))
     } else {
         use std::os::windows::io::OwnedHandle;
         child
             .stdin
             .take()
-            .map(|end| Handle::File(OwnedHandle::from(end).into()))
+            .map(|end| Handle::File(OwnedHandle::from(end).into(), caps))
     };
     let Some(pipe) = pipe else {
         set_errno(interp, args, 2, 0);

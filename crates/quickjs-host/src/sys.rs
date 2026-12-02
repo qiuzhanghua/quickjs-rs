@@ -179,8 +179,17 @@ fn win32_to_crt(code: i32) -> i32 {
 /// descriptor. Routing through them also keeps `fileno()` answering 0/1/2, which `repl.js`
 /// depends on (`os.setReadHandler(std.in.fileno(), …)`).
 pub enum Handle {
-    /// A descriptor this host owns, whatever the platform calls it.
-    File(std::fs::File),
+    /// A descriptor this host owns, whatever the platform calls it, plus the directions it
+    /// was opened for.
+    ///
+    /// The directions are carried rather than asked of the OS because asking gives a
+    /// *platform-specific wrong answer*: `read(2)` on a write-only Unix descriptor says
+    /// `EBADF`, which is what the reference reports, but `ReadFile` on a Windows handle
+    /// opened `GENERIC_WRITE` fails with `ERROR_ACCESS_DENIED` and would surface as
+    /// `EACCES`. The CRT does not have that problem — `_read` checks its own `_IOREAD` bit
+    /// first and answers `EBADF` — so this carries the same bit. A CI run on
+    /// windows-latest found it (`fs_portable::failures_report_the_platform_errno`).
+    File(std::fs::File, Caps),
     /// The process's stdin, borrowed.
     Stdin,
     /// The process's stdout.
@@ -189,12 +198,39 @@ pub enum Handle {
     Stderr,
 }
 
+/// Which directions a [`Handle::File`] was opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// Reading is allowed.
+    pub read: bool,
+    /// Writing is allowed.
+    pub write: bool,
+}
+
+impl Caps {
+    /// Both directions.
+    pub const RW: Caps = Caps {
+        read: true,
+        write: true,
+    };
+    /// Read only.
+    pub const READ: Caps = Caps {
+        read: true,
+        write: false,
+    };
+    /// Write only.
+    pub const WRITE: Caps = Caps {
+        read: false,
+        write: true,
+    };
+}
+
 impl std::fmt::Debug for Handle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // `File`'s own `Debug` prints the handle, which is meaningless in a test failure and
         // noisy in a log. The variant name is what a reader needs.
         let name = match self {
-            Handle::File(_) => "File",
+            Handle::File(..) => "File",
             Handle::Stdin => "Stdin",
             Handle::Stdout => "Stdout",
             Handle::Stderr => "Stderr",
@@ -207,7 +243,13 @@ impl Handle {
     /// Read up to `buf.len()` bytes. A zero-length answer is end of file.
     pub fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Handle::File(file) => file.read(buf),
+            Handle::File(file, caps) => {
+                // `EBADF`, not the OS's answer: see the variant's comment.
+                if !caps.read {
+                    return Err(badf());
+                }
+                file.read(buf)
+            }
             Handle::Stdin => std::io::stdin().lock().read(buf),
             // Reading stdout/stderr is `EBADF` at the OS level on Unix, and the reference
             // would report the same. Reporting it here rather than letting the CRT decide
@@ -219,7 +261,12 @@ impl Handle {
     /// Write `buf`, reporting a short write rather than retrying.
     pub fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Handle::File(file) => file.write(buf),
+            Handle::File(file, caps) => {
+                if !caps.write {
+                    return Err(badf());
+                }
+                file.write(buf)
+            }
             Handle::Stdout => std::io::stdout().lock().write(buf),
             Handle::Stderr => std::io::stderr().lock().write(buf),
             Handle::Stdin => Err(badf()),
@@ -229,7 +276,7 @@ impl Handle {
     /// Move the read/write position, or `ESPIPE` when the stream is not seekable.
     pub fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
         match self {
-            Handle::File(file) => file.seek(from),
+            Handle::File(file, _) => file.seek(from),
             // A terminal is not seekable, and neither is a redirected pipe. This is what
             // `lseek` answers for every one of them, so no special case is invented —
             // `ESPIPE` is 29 in both the POSIX and the CRT numbering.
@@ -252,12 +299,12 @@ impl Handle {
     pub fn number(&self) -> i32 {
         match self {
             #[cfg(unix)]
-            Handle::File(file) => {
+            Handle::File(file, _) => {
                 use std::os::fd::AsRawFd;
                 file.as_raw_fd()
             }
             #[cfg(windows)]
-            Handle::File(_) => -1,
+            Handle::File(..) => -1,
             Handle::Stdin => 0,
             Handle::Stdout => 1,
             Handle::Stderr => 2,
@@ -413,7 +460,11 @@ pub fn open(path: &str, flags: OpenFlags, mode: u32) -> std::io::Result<Handle> 
     {
         let _ = mode;
     }
-    options.open(path).map(Handle::File)
+    let caps = Caps {
+        read: flags.read,
+        write: flags.write,
+    };
+    options.open(path).map(|file| Handle::File(file, caps))
 }
 
 /// `pipe(2)`, for the platforms that have it.
@@ -425,7 +476,10 @@ pub fn open(path: &str, flags: OpenFlags, mode: u32) -> std::io::Result<Handle> 
 #[cfg(unix)]
 pub fn pipe() -> std::io::Result<(Handle, Handle)> {
     let (reader, writer) = rustix::pipe::pipe()?;
-    Ok((Handle::File(reader.into()), Handle::File(writer.into())))
+    Ok((
+        Handle::File(reader.into(), Caps::READ),
+        Handle::File(writer.into(), Caps::WRITE),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -438,7 +492,7 @@ impl Handle {
     pub fn is_terminal(&self) -> bool {
         use std::os::fd::AsFd;
         match self {
-            Handle::File(file) => rustix::termios::isatty(file.as_fd()),
+            Handle::File(file, _) => rustix::termios::isatty(file.as_fd()),
             Handle::Stdin => rustix::termios::isatty(rustix::stdio::stdin()),
             Handle::Stdout => rustix::termios::isatty(rustix::stdio::stdout()),
             Handle::Stderr => rustix::termios::isatty(rustix::stdio::stderr()),
@@ -460,7 +514,7 @@ impl Handle {
     pub fn terminal_size(&self) -> Option<(u16, u16)> {
         use std::os::fd::AsFd;
         let size = match self {
-            Handle::File(file) => rustix::termios::tcgetwinsize(file.as_fd()).ok()?,
+            Handle::File(file, _) => rustix::termios::tcgetwinsize(file.as_fd()).ok()?,
             Handle::Stdin => rustix::termios::tcgetwinsize(rustix::stdio::stdin()).ok()?,
             Handle::Stdout => rustix::termios::tcgetwinsize(rustix::stdio::stdout()).ok()?,
             Handle::Stderr => rustix::termios::tcgetwinsize(rustix::stdio::stderr()).ok()?,
@@ -502,7 +556,7 @@ impl Handle {
     pub fn set_raw(&self) -> bool {
         use std::os::fd::AsFd;
         let borrow = match self {
-            Handle::File(file) => file.as_fd(),
+            Handle::File(file, _) => file.as_fd(),
             Handle::Stdin => rustix::stdio::stdin(),
             Handle::Stdout => rustix::stdio::stdout(),
             Handle::Stderr => rustix::stdio::stderr(),
@@ -558,7 +612,7 @@ fn console_handle(handle: &Handle) -> Option<HANDLE> {
         // `GetConsoleMode` on it fails — but asking about the *standard* console is the
         // answer a script wants when it passes the slot number it got from `os.open`, and
         // it is wrong. So a file answers `None`, which is what `_isatty` does for it too.
-        Handle::File(_) => return None,
+        Handle::File(..) => return None,
         Handle::Stdin => STD_INPUT_HANDLE,
         Handle::Stdout => STD_OUTPUT_HANDLE,
         Handle::Stderr => STD_ERROR_HANDLE,
@@ -578,14 +632,27 @@ impl Handle {
     /// standard stream answers the borrowed variant directly rather than duplicating.
     #[cfg(unix)]
     pub fn try_clone(&self) -> std::io::Result<Handle> {
+        let caps = self.caps();
         let file = match self {
-            Handle::File(file) => file.try_clone()?,
+            Handle::File(file, _) => file.try_clone()?,
             // The standard streams are not ours to clone through `File`; `dup` is the only
             // way to get an owned handle on the same description.
             Handle::Stdin => std::fs::File::from(rustix::io::dup(rustix::stdio::stdin())?),
             Handle::Stdout => std::fs::File::from(rustix::io::dup(rustix::stdio::stdout())?),
             Handle::Stderr => std::fs::File::from(rustix::io::dup(rustix::stdio::stderr())?),
         };
-        Ok(Handle::File(file))
+        Ok(Handle::File(file, caps))
+    }
+
+    /// The directions this handle was opened for.
+    ///
+    /// A duplicate inherits them, which is what `dup(2)` does to the descriptor's access
+    /// mode — it cannot be changed after the fact.
+    pub fn caps(&self) -> Caps {
+        match self {
+            Handle::File(_, caps) => *caps,
+            Handle::Stdin => Caps::READ,
+            Handle::Stdout | Handle::Stderr => Caps::WRITE,
+        }
     }
 }

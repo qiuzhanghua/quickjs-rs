@@ -98,7 +98,7 @@ fn duplicate(table: &FdTable, fd: i32) -> Option<io::Result<sys::Handle>> {
 #[cfg(unix)]
 fn owned_fd(handle: sys::Handle) -> Option<std::os::fd::OwnedFd> {
     match handle {
-        sys::Handle::File(file) => Some(file.into()),
+        sys::Handle::File(file, _) => Some(file.into()),
         // `try_clone` always answers a `File`; the standard variants cannot appear here.
         _ => None,
     }
@@ -714,26 +714,49 @@ fn stat_into(interp: &mut Interp<'_>, result: io::Result<std::fs::Metadata>) -> 
     Ok(ok_pair(interp, Value::Object(object)))
 }
 
-/// `st_mode`, from what `Metadata` can tell.
+/// `st_mode`.
 ///
-/// Unix answers with the real permission bits; Windows only knows the read-only attribute,
-/// so the writability bits are the one thing it can express — which is also all the CRT's
-/// `_stat` reports there (it always fills `_S_IREAD | _S_IWRITE` unless the file is
-/// read-only).
+/// Unix answers with the metadata's own `mode()`, which is `stat(2)`'s field: every
+/// permission bit and the file-type bits. Synthesising it was the first version's mistake —
+/// the file type came from `is_dir()` alone, so `os.lstat` on a symbolic link reported
+/// `S_IFREG` and `test_std.js`'s `test_os` caught it:
+///
+/// ```text
+/// assertion failed: got |32768|, expected |40960|      (S_IFREG vs S_IFLNK)
+/// ```
+///
+/// It also dropped the real permission bits, and with them `os.S_ISUID`/`os.S_ISGID`, which
+/// this engine exports.
+#[cfg(unix)]
 fn stat_mode(meta: &std::fs::Metadata) -> i32 {
-    let file_type = if meta.is_dir() {
-        const S_IFDIR: u32 = 0o040000;
-        S_IFDIR
+    use std::os::unix::fs::MetadataExt;
+    meta.mode() as i32
+}
+
+/// The synthesis Windows needs, because `Metadata` there has no `mode`.
+///
+/// Three file types are expressible — directory, symlink (a reparse point), regular — and
+/// only one attribute, read-only, so the permission bits are the CRT's `_S_IREAD |
+/// _S_IWRITE` unless the file is read-only. That is what `_stat` reports too.
+#[cfg(windows)]
+fn stat_mode(meta: &std::fs::Metadata) -> i32 {
+    use std::os::windows::fs::MetadataExt;
+    // `FILE_ATTRIBUTE_REPARSE_POINT` is what a symlink or a junction carries; `std`'s
+    // `is_symlink` is the same test on both.
+    let file_type = if meta.is_symlink() {
+        0o120000 // S_IFLNK
+    } else if meta.is_dir() {
+        0o040000 // S_IFDIR
     } else {
-        const S_IFREG: u32 = 0o100000;
-        S_IFREG
+        0o100000 // S_IFREG
     };
     let permissions = if meta.permissions().readonly() {
         0o444
     } else {
         0o666
     };
-    (file_type | permissions) as i32
+    let _ = meta.file_attributes();
+    file_type | permissions
 }
 
 /// The milliseconds-since-epoch `os.stat` reports, or `-1` when the platform omits the time.

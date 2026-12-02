@@ -274,6 +274,46 @@ fn stat_reports_size_and_type() {
     assert!(output.contains("directory true"), "{output}");
 }
 
+/// `os.lstat` on a symbolic link reports the *link's* mode, not its target's.
+///
+/// `test_std.js`'s `test_os` asserts `os.lstat(link).mode & os.S_IFMT === os.S_IFLNK`, and
+/// this engine got it wrong in exactly the way that test description does not reveal: it
+/// derived the file type from `is_dir()` alone, so every link reported `S_IFREG`. Found by
+/// `lang-diff.py` (90/97, one GAP), fixed by taking Unix's `MetadataExt::mode()` instead of
+/// synthesising it.
+///
+/// Unix only, because `os.symlink` is: the reference's `_WIN32` branch omits it (a symlink
+/// there needs `SeCreateSymbolicLinkPrivilege`), and so does this one.
+#[cfg(unix)]
+#[test]
+fn lstat_reports_the_links_own_mode() {
+    let scratch = Scratch::new("lstat");
+    let dir = scratch.dir();
+    let output = run(&format!(
+        r#"
+        print("mkdir", os.mkdir({dir:?}, 0o755));
+        var fd = os.open({dir:?} + "/target", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666);
+        os.close(fd);
+        print("symlink", os.symlink("target", {dir:?} + "/link"));
+        var [link, err] = os.lstat({dir:?} + "/link");
+        print("lstat-err", err);
+        print("is-link", (link.mode & os.S_IFMT) === os.S_IFLNK);
+        var [target, _] = os.stat({dir:?} + "/link");
+        print("follows-to-regular", (target.mode & os.S_IFMT) === os.S_IFREG);
+        "#
+    ));
+    assert!(output.contains("symlink 0"), "{output}");
+    assert!(output.contains("lstat-err 0"), "{output}");
+    assert!(
+        output.contains("is-link true"),
+        "`lstat` must not follow the link:\n{output}"
+    );
+    assert!(
+        output.contains("follows-to-regular true"),
+        "`stat` must follow it:\n{output}"
+    );
+}
+
 /// `os.mkdir` / `os.readdir` / `os.remove` round-trip, sorted.
 ///
 /// `readdir` sorts because two listings of one directory have to compare equal in a script,

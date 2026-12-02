@@ -267,7 +267,7 @@ impl FdTable {
                 1 => Some(rustix::stdio::stdout()),
                 2 => Some(rustix::stdio::stderr()),
                 other => table.get(other).and_then(|handle| match handle {
-                    Handle::File(file) => Some(file.as_fd()),
+                    Handle::File(file, _) => Some(file.as_fd()),
                     _ => None,
                 }),
             })
@@ -308,7 +308,7 @@ pub type SlabRef = Rc<RefCell<Vec<Option<crate::stdio::FileState>>>>;
 #[cfg(unix)]
 pub fn release(table: &FdTable, fd: i32) -> Option<std::os::fd::OwnedFd> {
     match table.take(fd)? {
-        Handle::File(file) => Some(file.into()),
+        Handle::File(file, _) => Some(file.into()),
         // 0/1/2 are never in the table, so the standard variants cannot appear here.
         _ => None,
     }
