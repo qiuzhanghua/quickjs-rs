@@ -23,10 +23,14 @@ python3 ./scripts/test262-diff.py /tmp/now.txt     # +N fixed / -M regressed
 这类结论，全部靠这个比较得出；而总数相同的两次运行，完全可能是一次回归加一次修好
 互相抵消。`test262-diff.py` 遇到任何回归就返回非零。
 
-**当前可运行通过率 88.2%（15720/17823），v0.13.0 前重新冻结，逐用例与上一份基线相比
-+547 / -0**（Promise 的 capability 与 species、`ArraySpeciesCreate`、`Symbol.species` 全家桶、
-`Array.prototype` 的四个写方法改写接收者、`(?ims-ims:…)` 修饰符——下一节逐条列）。
+**当前可运行通过率 88.5%（16129/18232），v0.13.1 前重新冻结，逐用例与上一份基线相比
++411 / -2**（resizable `ArrayBuffer` 的视图语义、非 `u` 正则按 UTF-16 码元匹配、嵌套块里
+函数声明的丢失去——§4.34 逐条列，那 2 条「回归」也逐条解释了）。
 每一节的数字都是逐用例差分得来的。
+
+> 分母从 17823 涨到 18232 不是新加了用例：`resizable-arraybuffer` 不再按 feature 跳过，
+> 409 条原本「跑不通」的用例进入了可运行集合。**分母变了，所以 88.2% 与 88.5% 之间不能直接
+> 相减**——逐用例差分（+411 / -2）才是可比的那个数。
 
 复现：
 
@@ -51,10 +55,10 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | 数量 |
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
-| 可运行（runner 不跳过） | 17823 |
-| **可运行中通过** | **15720（88.2%）** ← 首个基线 7536（42.7%） |
+| 可运行（runner 不跳过） | 18232 |
+| **可运行中通过** | **16129（88.5%）** ← 首个基线 7536（42.7%） |
 | 可运行中失败 | 2103 |
-| 跳过（引擎完全没这功能） | 6073 |
+| 跳过（引擎完全没这功能） | 5664 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
 > 了这次的结果（上一次钉的是 `4db99ac4`，在 macOS 上测）。换机器重测是必要的：4.32 末尾那条
@@ -1281,19 +1285,125 @@ rejection（`capability-resolve-throws-no-close` 就是这种）——我们修�
 从没被读过（`track_unhandled_rejection` 是死字段）。参考实现把它当 **context** 属性，因为
 `eval` 自己就把未处理的 rejection 变成错误——在事件循环里判断已经太晚。
 
+### 4.34 resizable `ArrayBuffer` 的视图语义、码元级正则、以及一个被藏起来的编译 bug（✅ 已修，+411 例）
+
+三件事各自独立，但都是「失败聚类里排最前面」的形状。
+
+| 缺口 | 分母变化 | 根因 |
+|---|---|---|
+| resizable `ArrayBuffer` 的视图 | 17823 → **18232** | 视图是构造时钉死的字节区间，不跟随缓冲区 |
+| 非 `u` 正则按码点匹配 | — | 匹配器只有一种单位（码点），没有「这是码元模式」的概念 |
+| 嵌套块里的函数声明丢失 | — | `emit_scope_enter` 取空了整张 hoisted 列表 |
+
+#### resizable `ArrayBuffer`：视图每次重新问缓冲区
+
+上一版只补到 `test_bjson.js` 需要的那一层（构造、`maxByteLength`、`resizable`、`resize`），
+视图仍是一个构造时钉死的字节区间，所以 `resizable-arraybuffer` 只能按 feature 跳过。
+
+现在「视图多长」是视图自己每次重新算的量：
+
+- `ViewLength::{Fixed(n), Tracking}` 挂在 `TypedArray`/`DataView` 上。**没有长度参数**且缓冲区
+  可调 → `Tracking`，长度 = `floor((byteLength - offset)/unit)`，每次读取都算；给了长度、或者
+  缓冲区本来不可调 → `Fixed`。
+- `view_geometry` 是 `IsTypedArrayOutOfBounds`／`TypedArrayLength`／`TypedArrayByteOffset`
+  的唯一实现，typed array 与 `DataView` 只差一个 unit（元素 / 字节）。越界一律答 `(0, 0, true)`
+  —— `ta.byteOffset` 在缓冲区缩到放不下它之后是 **0**，不是构造时那个数。
+- `ValidateTypedArray` 现在也拒绝**越界**视图，而不只是分离的。这一条必须靠 geometry 的
+  `out_of_bounds` 位而不是 `length == 0`：`new Uint8Array(rab, 40)` 在 40 字节缓冲区上是
+  合法空视图，同一个视图在 `rab.resize(8)` 之后越界必须抛——两者都报 0。
+- **`Elements` 让迭代方法逐步 `Get`**：`len` 在开头取一次，元素走到哪读到哪。
+  快照会让 `every/callbackfn-resize` 看到 `[0,0,0]`，而参考给 `[0,0,undefined]`。
+  `indexOf`/`lastIndexOf`/`includes` 另走 `HasProperty`（`Elements::has`），越界即跳过——
+  这正是 `detached-buffer-during-fromIndex-returns-minus-one-for-undefined` 与它的 `-for-zero`
+  兄弟的分界：两条都要求答 `-1`，而「拿不到就当 undefined 比」会答 0。
+- `subarray`：源是 `Tracking` **且 `end` 省略**才继续 `Tracking`（§23.2.3.30），
+  `ta.subarray(2, 6)` 钉住 4 个元素。
+- `DataView`：无长度参数 → `Tracking`；`get`/`set` 先把 `ToIndex` 做掉，再取
+  `MakeDataViewWithBufferWitnessRecord`。**越界是 `TypeError`，索引超范围才是 `RangeError`**，
+  两个顺序都被用例钉着（`custom-proto-access-resizes-buffer-*`）。
+- `transfer(newLength)` 保留可调性（超过 `maxByteLength` 是 `RangeError`）；新增
+  `transferToFixedLength`；新增 `ArrayBuffer.prototype.detached`。
+- `ArrayBuffer` 构造器改用 `new_native_ctor`（自己建实例）。顺序是有观测性的，而且**两个方向
+  各有一条用例**：`maxByteLength < byteLength` 的比较必须在 `OrdinaryCreateFromConstructor`
+  之前（`options-maxbytelength-compared-before-object-creation`），数据块的分配必须在它之后
+  （`data-allocation-after-object-creation`）。所以只有分配那一步挪，比较那一步不动。
+- `maxByteLength` 本身也要**能**分配出来：`new ArrayBuffer(0, {maxByteLength: 7 PiB})` 是
+  `RangeError`。这条规范里没有对应步骤，是参考实现的实测行为，用一次 `try_reserve_exact`
+  探一下就够（不写页）。
+- `resizable` 只看 `[[ArrayBufferMaxByteLength]]` 槽，所以**分离之后仍然答 `true`**；
+  只有 `byteLength`/`maxByteLength` 归零。
+
+剩下 20 条 `resizable-arraybuffer` 失败集中在 `with`/`slice` 的索引在校验之后再被 resize
+（需要在每个可观测步骤后重新取长度）与 `TypedArray.from` 的 mapper 让结果越界，够不上
+「一个根因」，留作下一批。
+
+#### 非 `u` 正则：匹配单位成为一个显式概念
+
+匹配器的输入是 `&[u32]`，但那既可以是码点也可以是码元，而**由 flags 决定**：
+
+- 没有 `u`/`v` → 模式是 UTF-16 **码元**序列。`/^.$/` 不匹配 U+10300（两个码元），
+  `/(?:😀)+/` 的 `+` 绑在**低代理项**上，`[😀]` 是两码元字符类，`/[😀-😁]/` 是
+  `SyntaxError`（`\uDE00-\uD83D` 逆序）。
+- 有 `u`/`v` → 码点。同一个 `/^.$/u` 匹配 U+10300。
+
+修法不是再写一条码元路径，而是把这个单位**定义清楚**，两侧一起换：
+
+- **模式侧**：`Regex::compile` 在非 Unicode 时先把星面字符展开成 `\uXXXX` 转义
+  （`code_unit_source`），因为量词绑定和字符类成员都是**解析期**决定的。`\😀` 是一个
+  identity escape 覆盖两个码元，所以保留分组 `(?:\uD83D\uDE00)`。
+- **输入侧**：`Regex::per_code_unit()` 告诉调用方该喂什么；`builtins/regexp.rs` 用一个
+  `MatchInput` 承载「匹配单位 + 码元偏移映射」。非 `u` 时映射是恒等，于是 `lastIndex`、
+  `index`、`d` 的 pair 全都不用换算；`u` 模式仍按码点算。四个调用点（`exec`、
+  `[Symbol.match]`、`[Symbol.split]`、`[Symbol.replace]`）原来各有一份映射，`split` 的那份
+  还整个缺了。
+
+**case folding 按方言分叉**（§22.2.2.9 `Canonicalize`）：
+
+- 非 Unicode：按**大写**折叠，并拒绝「非 ASCII 折进 ASCII」。所以 `/\u017F/i` **不**匹配 `s`，
+  `/k/i` **不**匹配 U+212A KELVIN。
+- Unicode：按**简单 case fold**。ASCII 跨越只有 `ſ→s` 与 `K→k` 两个码点，所以那张表
+  （而不是整份 Unicode 数据）就是完整的。`ß` upper-case 成两个字符、`İ` lower-case 成两个
+  码点，两者都没有**简单**折叠，正确答自己。
+- `\b` 的 `WordCharacters` orbit 原来是这里第二份折叠规则的拷贝（试字符/大写/小写），
+  `fold` 统一之后这份拷贝既多余又错：`İ`.to_lowercase() 是两个字符，取第一个让 `\b/i`
+  把 U+0130 当词字符。
+
+顺带一个**不是新缺口**的 bug：`.` 的递归路径只排除了 `\n`，而重复快路径用的是
+`is_line_terminator`，于是 `/^.$/` 和 `/./` 对 U+2028/U+2029 给出不同答案。
+
+`regexp-modifiers` 因此 63 例全绿（`dotall/with-dotall`、`without-dotall`、
+`without-dotall-unicode` 与 `Symbol.match/builtin-infer-unicode` 一并转正）。
+
+**解析器前瞻**：`(/😀/)` 曾报 `unexpected character '😀'`——`arrow_follows_paren` 用
+`next_token` 扫到匹配的 `)`，把正则里的 `/` 当成了除法，模式里的字符被当成标识符。
+现在在 `/` 处先试 `re_scan_regex`，失败再当除法继续；猜错也无害，它只是「要不要试箭头函数头」
+的启发式。
+
+#### 嵌套块里的函数声明被丢掉
+
+`{ function g(){} }` 里的 `g` 在块内也是 `undefined`。Annex B.3.3 的实现本来在（块内函数同时
+是外层函数的 `var`），但 `emit_scope_enter` 用 `std::mem::take` 把整张 `hoisted` 列表取空，
+只保留 `owner == 本块` 的条目，**其余全部丢弃**。于是任何「先进入外层作用域、再进入内层块」
+的形状都会静默丢掉内层的函数声明。
+
+test262 里最典型的形状是 `for (const ctor of ctors) { function f(){} … }`：一整族
+`resizable-arraybuffer` 用例都因为块内 helper 是 `undefined` 而在第一条语句就死在
+`callback is not a function` 上。换句话说，**这个编译 bug 一直藏在「RAB 缺口」后面**——
+上一版把它记成「视图语义缺失」，其实有一半是编译器的。
+
+#### 那 2 条「回归」
+
+`Array/prototype/push/set-length-array-is-frozen.js` 与 `set-length-array-length-is-non-writable.js`
+在差分里显示 PASS → FAIL，但它们**在 HEAD 上同样失败**（把工作区 stash 掉重编译验证过）。
+原因是 `push` 的稠密快路径（`array_set`）不查原型链上的元素 setter：用例在
+`Array.prototype[0]` 的 setter 里 `Object.freeze(array)`，而快路径根本没调用那个 setter。
+这是既有缺陷，不是这一批引入的；差分为何把它记成回归，说明冻结基线的那一刻与 HEAD
+在这条路径上已经不一致了——记在这里，免得下次再花一次时间重查。修它要把快路径的判断
+从「接收者自己能不能写」扩到「链上没人能拦截」，与 `array:push` 的性能判据（0.19×）冲突，
+留给单独一次带测量的改动。
+
 ### 仍然是缺口的
 
-- **非 `u` 模式按码点而不是 UTF-16 码元匹配。** 匹配器的输入是 `&[u32]` 码点，所以
-  `/^.$/.test("\u{10300}")` 答 `true`，而参考实现答 `false`（无 `u` 时 `.` 匹配一个**码元**，
-  而 U+10300 是两个）。这是表示层缺口：修它要么把匹配器输入换成码元（`\u{…}`、大小写折叠、
-  Unicode 属性全都要跟着按码点解释），要么给非 `u` 模式单独一条码元路径。它现在是
-  `regexp-modifiers` 剩下 5 条失败的唯一原因（`add-dotAll`/`remove-dotAll` 一族用
-  `/(?s:^.$)/` 断言补充平面字符不被单个 `.` 匹配）。
-- **`\w` 在 `ui` 下缺完整 case folding。** `WordCharacters` 是「63 个 ASCII 字符 + 折叠 orbit」，
-  而 `fold` 只有 simple lowercase，所以 `\w/ui.test("\u017f")`（LONG S，折叠到 `s`）答 `false`。
-  U+212A KELVIN 恰好 lowercases 到 `k` 所以能过。修它需要一张 case-folding 表——
-  `quickjs-pure` 有归一化表，`quickjs-regexp` 没有，且不能反向依赖。
-  这是 `regexp-modifiers` 另外 2 条失败的原因。
 - **分配失败应走 `Error::OutOfMemory`**，而不是让 Rust 的分配器 abort。
   没有 `set_error_hook` 式的兜底，任何 OOM 都会变成核心转储。这需要把
   `Vec` 的分配点收进一个可控的分配器，属于跨模块改动。
@@ -1301,8 +1411,8 @@ rejection（`capability-resolve-throws-no-close` 就是这种）——我们修�
   `a.length = 2**32-1` 是 O(1)，但 `a[2**32-2] = 1` 仍然要真的填出 68 GB 的空洞——
   参考实现用哈希表，所以那里也是 O(1)。现在至少不会拖垮整机：越过
   `ARRAY_ELEMENT_LIMIT`（`2^26`）的 `array_set` 返回 `false`，由调用方转成 `RangeError`。
-  残留的 202 条 `resizable-arraybuffer` 与少数"在 `2^32` 附近存一个元素"的用例
-  仍会失败，这是已登记的表示层缺口，不是静默错答案。
+  少数「在 `2^32` 附近存一个元素」的用例仍会失败，这是已登记的表示层缺口，
+  不是静默错答案。
 
 ### 4.11 代理的可调用性在撤销后被丢掉（+9 例）
 

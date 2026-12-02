@@ -4,7 +4,52 @@
 
 ## 未发布
 
-（当前没有未发布的改动。）
+**test262 可运行通过率 88.5%（16129/18232），逐用例差分 +411 / -2。**
+分母从 17823 涨到 18232 是因为 `resizable-arraybuffer` 不再按 feature 跳过——
+409 条原本「跑不通」的用例进入了可运行集合，所以**通过率不能直接和 88.2% 相减**，
+可比的是逐用例差分。那 2 条「回归」在 HEAD 上同样失败，逐条解释见
+`docs/test262-status.md` §4.34 末。
+
+### resizable `ArrayBuffer` 的视图语义（M8 最后一个挂着的）
+
+上一版只补到 `test_bjson.js` 需要的那一层，视图仍是一个构造时钉死的字节区间。现在
+「视图多长」是视图每次重新问缓冲区的量：
+
+- `ViewLength::{Fixed(n), Tracking}` 挂在 `TypedArray`/`DataView` 上。无长度参数 + 可调缓冲区
+  → `Tracking`，长度每次重算；给了长度或缓冲区不可调 → `Fixed`。
+- `view_geometry` 是 `IsTypedArrayOutOfBounds`/`TypedArrayLength`/`TypedArrayByteOffset`
+  的唯一实现（typed array 与 `DataView` 只差一个 unit）。越界一律答 `(0, 0, true)`。
+- `ValidateTypedArray` 现在也拒绝**越界**视图，而不只是分离的——两者都报 `length 0`，
+  靠 geometry 的 `out_of_bounds` 位区分，因为「缓冲区末尾的合法空视图」必须不抛。
+- 迭代方法改成一个 `Elements` 逐步 `Get`（`len` 开头取一次，元素走到哪读到哪）；
+  快照会让 `every/callbackfn-resize` 看到 `[0,0,0]` 而不是 `[0,0,undefined]`。
+  `indexOf`/`lastIndexOf`/`includes` 另走 `HasProperty`，越界即跳过。
+- `subarray` 只在源为 `Tracking` **且 `end` 省略**时继续 `Tracking`。
+- `DataView` 的 `get`/`set`：**越界是 `TypeError`、索引超范围才是 `RangeError`**。
+- `transfer(newLength)` 保留可调性，新增 `transferToFixedLength` 与 `detached`。
+- `ArrayBuffer` 构造器的校验顺序被两条反方向的用例钉住：`maxByteLength` 的比较在
+  `OrdinaryCreateFromConstructor` 之前，数据块的分配在它之后。为此改用 `new_native_ctor`。
+
+### 非 `u` 正则按 UTF-16 码元匹配
+
+匹配器的输入一直是码点，而「单位」其实由 flags 决定：没有 `u`/`v` 时模式是**码元**序列
+（`/^.$/` 不匹配 U+10300，`/(?:😀)+/` 的 `+` 绑在低代理项上，`[😀]` 是两码元类，
+`/[😀-😁]/` 是 `SyntaxError`）。修法是把这个单位定义清楚：模式侧在编译前把星面字符展开成
+`\uXXXX`（量词绑定与字符类成员都是解析期决定的），输入侧由 `Regex::per_code_unit()` 告知，
+`builtins/regexp.rs` 用一个 `MatchInput` 统一四个调用点的码元/码点映射（`split` 原来那份
+整个缺了）。
+
+case folding 同时按方言分叉：非 Unicode 按大写折叠并拒绝「非 ASCII 折进 ASCII」
+（`/\u017F/i` 不匹配 `s`），Unicode 按简单 case fold（`ſ→s`、`K→k` 两个码点就够覆盖
+ASCII 跨越）。`regexp-modifiers` 因此 63 例全绿。
+
+### 一个被「RAB 缺口」藏起来的编译 bug
+
+`{ function g(){} }` 里的 `g` 在块内也是 `undefined`：`emit_scope_enter` 用
+`std::mem::take` 把整张 `hoisted` 列表取空，只保留本块的条目，其余全丢。于是任何
+「先进入外层作用域、再进入内层块」的形状都会静默丢掉内层块的函数声明。test262 里最典型的
+形状是 `for (const ctor of ctors) { function f(){} … }`——一整族 `resizable-arraybuffer`
+用例都死在 `callback is not a function` 上，上一版把它们记成了「视图语义缺失」。
 
 ## v0.13.0 — 2026-12-02
 

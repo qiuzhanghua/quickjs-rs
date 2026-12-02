@@ -10,7 +10,19 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 当前版本：**v0.13.0** —— **一致性上了一个台阶**：test262 可运行通过率
+- 📌 未发布（v0.13.0 之后的一批）—— **分母和分子一起动了**：test262 可运行通过率
+  **88.5%（16129/18232）**，逐用例 **+411 / -2**（那 2 条在上一版同样失败，逐条解释在
+  [`docs/test262-status.md`](docs/test262-status.md) §4.34 末）。分母从 17823 涨到 18232 是因为
+  `resizable-arraybuffer` 不再按 feature 跳过——409 条原本「跑不通」的用例进入了可运行集合，
+  所以**通过率不能与 88.2% 直接相减**。这一轮三件事：resizable `ArrayBuffer` 的**视图语义**
+  （长度跟随缓冲区、放不下即越界、`ValidateTypedArray` 对越界视图抛 `TypeError`、
+  `transfer`/`transferToFixedLength`/`detached`，M8 最后一个挂着的缺口）、
+  **非 `u` 正则按 UTF-16 码元匹配**（`/^.$/` 不再匹配 U+10300，case folding 按方言分叉，
+  `regexp-modifiers` 63 例全绿）、以及一个被「RAB 缺口」藏起来的**编译 bug**：
+  `{ function g(){} }` 的函数声明被外层作用域的 scope-enter 丢掉（Annex B.3.3），
+  test262 里 `for (const ctor of ctors) { function f(){} … }` 这一整族用例因此从未跑对过。
+  原因与取舍写在 [`CHANGELOG.md`](CHANGELOG.md) 的「未发布」段
+- 📌 上一版 **v0.13.0** —— **一致性上了一个台阶**：test262 可运行通过率
   **88.2%（15720/17823）**，逐用例与上一份基线相比 **+547 / -0**。这一轮六个根因：
   `Symbol.species` 全家桶与 `ArraySpeciesCreate`（`class A extends Array` 的派生实例终于是 `A`）、
   `NewPromiseCapability(C)`（`Promise.all.call(Sub, …)` 由 `Sub` 决定 capability；
