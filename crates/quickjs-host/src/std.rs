@@ -379,8 +379,29 @@ fn js_popen(
         return Ok(Value::Null);
     }
     let reading = mode_text == "r";
-    let mut command = std::process::Command::new("sh");
-    command.arg("-c").arg(&command_text);
+    // The shell is the platform's, not `sh`. The reference calls `popen(3)`, and the CRT's
+    // `_popen` on Windows runs `cmd.exe /c <command>`; hard-coding `sh` there spawns
+    // nothing, because stock Windows has no `sh` in `PATH`. That was a real hole: the
+    // function type-checked on Windows and every call failed with `ENOENT`, which
+    // `std.popen` reports as `null` + `.errno` — a wrong answer rather than a missing
+    // feature.
+    //
+    // `sh -c` and `cmd /c` differ in more than the program name (quoting, `&&` chaining,
+    // variable syntax), and this does not pretend otherwise: the command text is passed
+    // through verbatim, so a script written for one platform's shell gets that shell's
+    // rules. That is exactly what `popen` does on each platform in the reference too.
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(&command_text);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.arg("/c").arg(&command_text);
+        command
+    };
     if reading {
         command.stdout(std::process::Stdio::piped());
     } else {

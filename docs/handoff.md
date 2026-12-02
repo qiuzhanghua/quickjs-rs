@@ -1,21 +1,21 @@
 # 交接：换一台机器继续
 
-写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1/2 批：CI、宿主层缺口、`-d`）。
+写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1/2/3 批：CI、宿主层缺口、`-d`、Windows）。
 `main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.13.1 已发布，
 六个 crate 都在 crates.io 上；工作区干净，**stash 为空**。
 
 > **接手第一件事：读 §3 末尾的「现在的头号问题」。** 上一版列了四条「查实但没修」的缺口，
-> 现在**三条已修、一条还在**，而「修了一半」比「全没修」更容易骗人：
+> 现在**四条全部修完**。但「修了一半」曾经比「全没修」更容易骗人，所以每一条都补了门禁：
 >
 > | 缺口 | 现在 |
 > |---|---|
 > | `import * as std from "std"` / `"os"` | ✅ 已修（28 / 71 个导出，`test_std.js` 11/12 通过） |
 > | `std` 的导出面 | ✅ 已修（`Error`/`urlGet` 补上；`in`/`out`/`err` 已可枚举） |
 > | `-d` / `--dump` | ✅ 已修（参考形状的报告 + `-q -d` 的 instantiation 计时） |
-> | Windows | ❌ 仍然编不过——M16，见 [`m16-plan.md`](m16-plan.md) |
+> | Windows | ✅ 已修（10 个 crate 零错误零警告；CI 的 `host (windows-latest)` 真跑） |
 >
-> 前三条现在**有门禁**（`scripts/host-gaps.py` 的 10 个 `must` + `lang-diff.py` 的
-> `test_std.js`），Windows 是唯一一条还没有任何断言的。
+> **四条全部修完，而且每条都有门禁**。这是第一次——上一版有四条「查实但没修」，
+> 再上一版连四条都没人知道。
 > 权威记录：[`test262-status.md`](test262-status.md) §4.37 / §4.38。
 
 ---
@@ -166,7 +166,7 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 | `import * as std from "std"` / `"os"` | ✅ **已修**。`load_native` 认这两个名字，与全局 `std`/`os` 共用同一份 `exports()` 列表。`--std` 仍是普通对象而不是命名空间（残留差异见 §4.37） | §4.37 |
 | `std` 的导出面 | ✅ **已修**。真正缺的只有 `Error`/`urlGet`（原文说缺 5 个是量错了，`Object.keys` vs `getOwnPropertyNames`）；`in`/`out`/`err` 现在可枚举；`os` 删掉了多余的 `SEEK_*` | §4.37 |
 | `-d` / `--dump` | ✅ **已修**。报告按参考的表形输出，`JS_ComputeMemoryUsage` 也从「填两个字段」变成填全部；`-q -d` 的 instantiation 计时一并实现 | §4.37 |
-| Windows | ❌ `quickjs-pure` 等 6 个 crate **编译通过**；`quickjs-host`/`cli`/`capi` **40 个错误**（`rustix`/`libc`/`std::os::fd`） | §4.38、[`m16-plan.md`](m16-plan.md) |
+| Windows | ✅ **已修**。`quickjs-host` 新 `sys.rs` 收平台差异（`errno`/`Handle`/`oflag`），`os` 逐函数 `cfg`；10 个 crate 零错误零警告，CI 的 `host (windows-latest)` 从 `continue-on-error` 变成真门禁 | §4.38、[`m16-plan.md`](m16-plan.md) §9 |
 
 前三条的门禁是 `scripts/host-gaps.py`（10 个探针，全是 `must`，没有登记中的 gap）
 加上 `lang-diff.py` 里的 `test_std.js`（11/12，剩下那条参考自己也失败），再加大脑侧
@@ -185,9 +185,10 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 
 **先补验证，再修功能。** 理由在 §3 的「现在的头号问题」：上一版那四条缺口全部落在
 `check.sh` 覆盖不到的地方，而 `check.sh` 本身很严（26 个数字、三段 C ABI、91/97 差分）——
-严的门禁加上一个整块没人测的宿主层，等于「绿得没意义」。**现在只剩 Windows 仍然处在
-这个状态**，其余三条都进了 `scripts/host-gaps.py`。所以下一步是第 3 批（Windows），
-而不是去做别的新功能。
+严的门禁加上一个整块没人测的宿主层，等于「绿得没意义」。**四条里三条已进
+`scripts/host-gaps.py`，第四条（Windows）进了 `scripts/check-windows.sh` 与
+`crates/quickjs-host/tests/fs_portable.rs`。** 剩下要小心的是同一类盲区的新产地，判断标准
+不变：**一处代码如果在本机门禁里跑不到、在 CI 里也只跑一次，它就等于没测。**
 
 ### 第 0 批：让缺口能被自动发现（✅ 已完成）
 
@@ -275,11 +276,61 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 **要动就是动对象模型**，已按 NFR-2 的已知缺口归档，不要当成「顺手优化」。
 NFR-3 的「空 Runtime < 1 MB」两个口径都满足（519 KB / 176 KB）。
 
-### 第 3 批：Windows（见 [`m16-plan.md`](m16-plan.md)，1–2 周）
+### 第 3 批：Windows（✅ 已完成，2026-12-03）
 
-已经定方案 C（对齐 C 版 `quickjs-libc.c` 的 `_WIN32` 分支）。工作量主要在**描述符表抽象**
-（`fdtable.rs` + `stdio.rs`），不在调 Windows API——因为 C 版已经把「Windows 上该有什么」
-列成了一张明确的表，照表裁剪即可。
+方案 C 落地：`quickjs-host` 在 `x86_64-pc-windows-gnullvm` 上零错误零警告，CI 的
+`host (windows-latest)` 从 `continue-on-error` 变成真门禁（clippy + `cargo test`）。
+细节在 [`test262-status.md`](test262-status.md) §4.38「修法」与
+[`m16-plan.md`](m16-plan.md) §9，这里只记三件能省下下次工时的事。
+
+**一、第 2 步（描述符表抽象）比计划便宜三倍，因为一句观察。**
+计划担心「怎么在 Windows 上伪造 fd 数字表」，实际不需要伪造：**`std::fs::File` 就是 Unix
+的 `OwnedFd`，也是 Windows 的 `OwnedHandle`**，两边都实现 `Read`/`Write`/`Seek`。把
+`Handle::File` 定义成 `std::fs::File` 之后，读/写/seek 一行平台代码都没有，而计划
+§2.3(b) 要的 64 位 seek 是白送的。只剩槽位号要自己分配（`HANDLE` 没有 `int`），而它对
+脚本不可见。新文件 `quickjs-host/src/sys.rs` 把平台差异收成三个点：`errno`、`Handle`、
+`oflag`（`O_CREAT` 在 POSIX 是 0o100、Windows CRT 是 0x100 —— 照抄 POSIX 会让 Windows
+脚本静默开错东西）。
+
+**二、计划里「照抄参考」的三处，有一处不能照抄。**
+`os.setReadHandler` 参考用 `WaitForMultipleObjects`，但**控制台句柄不是可等待对象** ——
+后者在它上面立刻返回且永远返回。改用 `GetNumberOfConsoleInputEvents` + 1 ms 轮询。
+另外两处（二进制模式、64 位 seek）照抄是对的。
+
+**三、Windows 的 errno 有两个词表，而失误是静默的。**
+参考报 CRT 的 `errno`（它调 `_open`/`_read`），Rust 的 `raw_os_error` 给 Win32 码
+（`ACCESS_DENIED`=5 而非 `EACCES`=13）。所以有一张 `win32_to_crt` 表。**更进一步：
+errno 不能借道 `io::Error` 传递** —— 我造过一个 `io::Error::from_raw_os_error(EBADF)`，
+调用方再翻译一次，于是 9 被当成 `ERROR_INVALID_HANDLE`，落进 `_ => EIO`，CI 报出
+`read-write-only -5`（参考答 `-9`）。现在 `Handle::read` 直接的返回类型是
+`Result<_, i32>`，**类型自己说出这是 errno**。
+
+**这一批新加的、以后别再拆掉的门禁**（比修复本身更值钱）：
+
+| 门禁 | 抓到过什么 |
+|---|---|
+| `scripts/check-windows.sh`（进 `check.sh`，clippy + `check -D warnings`，无 target 时响亮跳过） | `transmute from a type to itself` —— 而这条在 `cargo check` 下**根本不出现**，宿主平台从不编译 `#[cfg(windows)]` |
+| `crates/quickjs-host/tests/fs_portable.rs`（15 条，两边都跑） | 读只写句柄答 `EACCES`（应 `EBADF`）；`lstat` 对符号链接答 `S_IFREG`（应 `S_IFLNK`，`lang-diff` 从 91/97 掉到 90/97 才发现） |
+| `sys.rs` 两条单元测试 | 18 个 errno 两两不同（手写表只有这两种错法）；`win32_to_crt` 的 7 个码（**只跑 Windows**，此前没有任何机器执行过这张表） |
+
+**为什么这三条非加不可**：`quickjs-host` 原有 8 个集成测试**全部**是 `#![cfg(unix)]`，
+所以 `cargo test -p quickjs-host` 在 windows-latest 上等于什么都没证明。这和 §3 那条教训
+同族 —— 门禁覆盖不到的地方，绿就没意义。
+
+**四、编译期绿了之后，还有两个「答错话」的。**
+逐函数对着参考的 `_WIN32` 分支走一遍，又发现两个过得了 `check-windows.sh` 的 bug：
+`std.popen` 硬写 `sh -c`（Windows 的 `PATH` 里没有 `sh`，于是每次调用 `ENOENT`、返回
+`null`、`.errno` 把错推给脚本）；`os.setReadHandler` 在 Windows 上接受非 stdin 的 fd
+（`fds.rs` 的 `ARBITRARY_FDS` 注释写着「调用方会检查」，而**没有任何代码读它**，于是
+handler 注册成功、永不触发）。前者按平台选 shell，后者非 stdin 一律 `TypeError` ——
+**后者故意偏离参考**，参考在该分支上也接受任意 fd 然后永不触发。教训是
+**编译期门禁抓不到「答错话」**，只有「对着参考逐函数走一遍」能抓到；抓到之后要立刻变成
+测试（`fs_portable.rs` 因此从 13 条变 15 条），否则下一个读代码的人还会以为那片是干净的。
+
+**唯一没完全达成的一条**：`m16-plan.md` §6 的第 3 条要求 Windows 上跑 `test_std.js`。
+它需要参考解释器做比较，而那是 Unix C 构建，所以 CI 跑的是 `fs_portable.rs`。
+「文件面等价」有 15 条断言，「与参考逐字相同」没有 —— 要补得先在 Windows 上装 MinGW
+编出参考实现，是独立工程。
 
 ### 性能（NFR-2）不在这个队列里
 

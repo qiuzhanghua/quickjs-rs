@@ -4,6 +4,101 @@
 
 ## 未发布
 
+### Windows：宿主层这一支写完了（NFR-8）
+
+`quickjs-host` 在 Windows 上曾**编译不过**（40 个错误，`rustix`/`libc`/`std::os::fd`）。
+`Cargo.toml` 里声明了 `windows-sys` 而整个 `crates/` 树下对它的引用是 **0 处**，
+`lib.rs` 是 `#[cfg(unix)] pub mod os;` —— 整个 `os` 模块在 Windows 上不存在。于是
+NFR-8 的「CI 矩阵」挂了两轮，而没有任何东西会变红。
+
+做法不是「把 `rustix` 换成 Windows API」，是**把平台差异收到三个点，上面全部写一次**。
+新文件 `quickjs-host/src/sys.rs`：
+
+* `errno` —— Unix 用 `rustix` 的真值（`ENOSYS` macOS 78 / Linux 38），Windows 用 **CRT 的**
+  值，因为参考报的就是 CRT 的（它调 `_open`/`_read`/`_close` 读 `errno`）。而 Rust 的
+  `raw_os_error` 在 Windows 上给 Win32 码（`ACCESS_DENIED`=5 而非 `EACCES`=13），
+  所以有一张 `win32_to_crt` 表。少了它脚本拿 `std.Error.EACCES` 永远匹配不上 ——
+  比错数字更糟：一个看起来对的错数字。
+* `Handle` —— **`std::fs::File` 就是 Unix 的 `OwnedFd`，也是 Windows 的 `OwnedHandle`**，
+  两边都实现 `Read`/`Write`/`Seek`。于是读、写、seek 一行平台代码都没有，而 64 位 seek
+  是白送的（`SetFilePointerEx`）。只剩槽位号要自己分配（`HANDLE` 没有 `int`：`os.open`
+  在 Windows 上返回本 host 的槽位，从 3 起，跳过 0/1/2），而这对脚本不可见。
+* `oflag` —— `O_CREAT` 在 POSIX 是 0o100、Windows CRT 是 0x100；`O_APPEND` 0o2000 对 0x8。
+  照抄 POSIX 的值会让每个传 `os.O_CREAT` 的 Windows 脚本开错东西，**静默地**。
+
+`os` 的导出面按参考的 `_WIN32` 分支**逐函数** `cfg`，不再让整个模块消失（模块级 `cfg`
+让「缺什么」不可见，而它已经不可见了两轮）。不做：`exec`/`waitpid`/`getpid`/`kill`/
+`pipe`/`dup`/`dup2`、`lstat`/`symlink`/`readlink`、`SIG*` 从 17 个收成 CRT 认的 6 个、
+`S_IF*` 收成 MinGW 有的 5 个。
+
+三个在 Windows 上写错会静默的地方：**`os.setReadHandler` 不能用
+`WaitForMultipleObjects`**（控制台句柄不是可等待对象，后者在它上面立刻返回且永远返回，
+改用 `GetNumberOfConsoleInputEvents`）；**读只写句柄必须答 `EBADF` 而不是 `EACCES`**
+（`ReadFile` 给 `ERROR_ACCESS_DENIED`，参考的 `_read` 先查自己的 `_IOREAD` 位）；
+**errno 不能借道 `io::Error` 传递**（会把已经翻译过的 errno 二次翻译：`EBADF`(9) 在
+Windows 是 `ERROR_INVALID_HANDLE`，落到 `_ => EIO`；现在 `Handle::read` 的返回类型是
+`Result<_, i32>`，类型自己说出这是 errno）。
+
+编译期修完之后，「对着参考的 `_WIN32` 分支逐函数走一遍」又找到两个**编译得挺好、行为是错的**：
+
+* `std.popen` 硬写 `sh -c`。参考调 `popen(3)`，Windows CRT 的 `_popen` 走 `cmd.exe /c`，
+  而出厂 Windows 的 `PATH` 里没有 `sh` —— 每次调用 `ENOENT`，函数类型检查通过、返回
+  `null`、`.errno` 把错推给脚本。现在按平台选 shell。
+* `os.setReadHandler` 在 Windows 上接受非 stdin 的 fd。`fds.rs` 里有个
+  `ARBITRARY_FDS = cfg!(unix)`，注释说「调用方会检查」，而**没有任何代码读它**。于是
+  `os.setReadHandler(3, fn)` 成功返回、handler 永不触发（事件循环只等 stdin）。现在非
+  stdin 直接 `TypeError` —— **故意偏离参考**，参考在该分支上也接受任意 fd 然后永不触发，
+  依赖它的脚本两个引擎上都坏，区别只在能不能知道。
+
+这两处**都过得了 `check-windows.sh`**：编译期门禁抓不到「答错话」。
+
+三处新门禁，全是「下次别靠人眼」：
+
+* `scripts/check-windows.sh` 进 `check.sh`：对已安装的 Windows target 跑 clippy +
+  `cargo check -D warnings`（`--all-targets`）。没有 target 时响亮跳过。
+  **两遍而非一遍**，因为 CI 抓到的第一个错误在 `cargo check` 下根本不出现 ——
+  宿主平台从不编译 `#[cfg(windows)]` 的代码。
+* `crates/quickjs-host/tests/fs_portable.rs`：15 条，两边都跑。`quickjs-host` 原有 8 个
+  集成测试**全部**是 `#![cfg(unix)]`，所以 `cargo test -p quickjs-host` 在 windows-latest
+  上等于什么都没证明。它抓到两个真 bug：读只写句柄答 `EACCES`、`lstat` 对符号链接答
+  `S_IFREG`。
+* `sys.rs` 两条单元测试：18 个 errno 两两不同；`win32_to_crt` 的 7 个码（只跑 Windows，
+  此前没有任何机器执行过这张表）。
+
+CI 的 `host (windows-latest)` 去掉 `continue-on-error`，改成真跑
+`clippy --workspace --all-targets -D warnings` + `cargo test`。
+
+**唯一没完全达成的一条**：`m16-plan.md` §6 要求 Windows 上跑 `test_std.js`。它需要参考
+解释器做比较，而那是 Unix C 构建。「文件面等价」有 15 条断言，「与参考逐字相同」没有。
+
+### 构建/门禁：三处「测不了」被当成「测坏了」
+
+CI 首次运行红了三个 job，三个原因不同，共同点是**门禁在测环境而不是提交**：
+
+* `scripts/m15-capi.sh` 无参数那条（`cmd_accept`）在缺 oracle 时 `die`，而 CI 里
+  `oracle/` 永远不存在（构建产物，不提交）。上一轮只把 `--abi` 改成跳过，漏了它。
+  现在 `need_reference` 统一：**缺参考就响亮跳过，参考在但缺 `--baseline` 才报错** ——
+  前者这台机器产不出 baseline，后者是开发者疏漏。
+* `verify-claims.py` 把「disassembly 测试跳过了」当成「字节码数字错了」。字节码那几行是
+  唯一**跑**出来数的，需要参考的 `qjsc-dump`。现在同样分开：缺参考则跳过并打印
+  `SKIPPED: bytecode rows need …`，其余 17 个数字照查；参考在但没产出 counts 仍是错误
+  （那意味着计数器本身坏了）。
+* `check.sh` 新增一步：`M15_PLATFORM=linux ORACLE=/nonexistent` 跑 `m15-capi.sh` 全部四种
+  模式，每种必须 exit 0。**这测的是策略，不是功能。** 加了它之后这类 bug 在开发机上就能
+  发现，不用等 CI —— 平台守卫在 macOS 上会先触发，坏掉的守卫根本执行不到。
+
+### 测试卫生：`cargo test` 不再往源码树里写文件
+
+`tests/test_std.js` 的 `test_os()` 用相对路径建 `test_tmp_dir/tmp_file.txt` 和
+`test_tmp_dir/test_link`，而 `quickjs-conformance` 的 `script_cases` 把该文件收进了语料，
+测试进程 cwd 又是 crate 根。于是每次 `cargo test` 都在 `crates/quickjs-cli/` 里长出一个
+目录（含一个符号链接和一个 mtime 1970 的文件，后者是 `os.utimes` 设的），`git status`
+一直脏，而 `git add -A` 会把它一起提交。
+
+现在 `Harness::run`/`self_check` 给**每个用例**一个临时工作目录，两个引擎都在里面跑
+（共用同一个目录是保持比较公平的关键：用例读回自己刚写的东西时两边看到同一份），跑完删掉。
+修的是这一整类，不是这一个名字。
+
 ### `-d` / `--dump`：内存报告
 
 `-d` 从 v0.13.1 之前就一直被解析、存进 `Options`、然后**没有任何一处读它**，所以 `qjs -d`

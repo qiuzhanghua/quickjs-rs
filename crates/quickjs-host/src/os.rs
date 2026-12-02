@@ -1496,6 +1496,19 @@ fn os_set_write_handler(
 /// The body both handlers share; `readable` picks the direction.
 fn set_fd_handler(interp: &mut Interp<'_>, args: &[Value], readable: bool) -> JsResult<Value> {
     let fd = args.first().map_or(-1, |value| value.to_number() as i32);
+    // A handler this host cannot ever fire is worse than an error: the script waits
+    // forever and nothing says why. `crate::fds::ARBITRARY_FDS` exists to make that
+    // checkable, and this is the caller that has to check it — the comment there claimed
+    // callers did, while nothing read the constant at all.
+    //
+    // This *deviates* from the reference, deliberately and in the honest direction: its
+    // `_WIN32` branch accepts a handler on any `fd` and then only ever puts `fd == 0` in
+    // the `WaitForMultipleObjects` list, so the handler silently never runs. A script that
+    // relies on that is broken on both engines; the difference is whether it finds out.
+    if !crate::fds::ARBITRARY_FDS && fd != 0 {
+        return Err(interp
+            .type_error("setReadHandler/setWriteHandler on this platform only supports stdin"));
+    }
     let callback = args.get(1).cloned().unwrap_or(Value::Undefined);
     match callback {
         // `null` clears the direction. `undefined` is *not* the same thing here: the

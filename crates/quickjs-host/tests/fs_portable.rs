@@ -513,3 +513,60 @@ fn remove_handles_a_directory() {
         "removing it twice is ENOENT, not a crash:\n{output}"
     );
 }
+
+/// `os.setReadHandler` accepts stdin everywhere, and *only* stdin where the host cannot
+/// watch other descriptors.
+///
+/// This one is a deliberate deviation from the reference, and the test exists to keep the
+/// deviation visible rather than tidy. `quickjs-libc.c`'s `_WIN32` branch accepts a handler
+/// on any `fd` and then puts only `fd == 0` in its `WaitForMultipleObjects` list, so the
+/// handler never fires and nothing says why. We answer `TypeError` instead: a script that
+/// waits forever and a script that throws both need fixing, but only one of them tells you.
+///
+/// `crate::fds::ARBITRARY_FDS` is the thing being tested — before this test it was a
+/// constant that described an intent no code read.
+#[test]
+fn set_read_handler_is_stdin_only_where_that_is_the_truth() {
+    let output = run(r#"
+        print("stdin", (function () {
+            try { os.setReadHandler(0, null); return "ok"; }
+            catch (e) { return e.name; }
+        })());
+        print("stdin-write", (function () {
+            try { os.setWriteHandler(0, null); return "ok"; }
+            catch (e) { return e.name; }
+        })());
+        print("other", (function () {
+            try { os.setReadHandler(3, null); return "ok"; }
+            catch (e) { return e.name; }
+        })());
+        "#);
+    assert!(output.contains("stdin ok"), "{output}");
+    assert!(output.contains("stdin-write ok"), "{output}");
+    let expected = if quickjs_host::fds::ARBITRARY_FDS {
+        "other ok"
+    } else {
+        "other TypeError"
+    };
+    assert!(
+        output.contains(expected),
+        "expected `{expected}` from the same constant the host branches on:\n{output}"
+    );
+}
+
+/// `std.popen` runs the platform's shell, not `sh`.
+///
+/// The reference calls `popen(3)`; on Windows the CRT's `_popen` runs `cmd.exe /c`. Spawning
+/// a hard-coded `sh` there fails with `ENOENT` on a stock install — the function type-checks,
+/// every call returns `null`, and `.errno` blames the script.
+#[test]
+fn popen_uses_the_platform_shell() {
+    let output = run(r#"
+        var f = std.popen("echo hi", "r");
+        print("open", f !== null);
+        print("read", f ? f.readAsString().trim() : "");
+        if (f) f.close();
+        "#);
+    assert!(output.contains("open true"), "{output}");
+    assert!(output.contains("read hi"), "{output}");
+}

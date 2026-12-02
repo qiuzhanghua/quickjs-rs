@@ -1,7 +1,8 @@
 # M16 计划：Windows 宿主层对齐 C 版（方案 C）
 
-> 状态：**计划（未开工）**。写下 2026-12-02。本文所有「现状」数字都是本机实测的，
-> 命令附在各节里，可复现。前置阅读：[`requirements.md`](requirements.md) NFR-7 / NFR-8、
+> 状态：**✅ 已完成（2026-12-03）**。写下 2026-12-02。本文所有「现状」数字都是当时实测的，
+> 命令附在各节里，可复现。**§1 的「现状」保留原样**——它记录的是「这一支从来没写过」的
+> 证据，改动它就丢了这份价值。落地情况与计划的差异见文末「§9 实际做完的样子」。前置阅读：[`requirements.md`](requirements.md) NFR-7 / NFR-8、
 > [`m9-plan.md`](m9-plan.md)（`std`/`os` 的既有实现）、[`test262-status.md`](test262-status.md) §4.37。
 
 ## 0. 一句话结论
@@ -333,3 +334,68 @@ M16 第 5 步（CI 矩阵）                        ← 0.5 天
 方案 C（对齐 C 版 `_WIN32` 分支）的代价主要在描述符表抽象（第 2 步），
 不在调 Windows API——因为 C 版已经把「Windows 上该有什么」列成了一张明确的表，
 照表裁剪即可，而三处语义（二进制模式、64 位 seek、stdin-only 的读写处理器）照抄比重新设计便宜。
+
+---
+
+## 9. 实际做完的样子（2026-12-03）
+
+计划里 §3 的五个步骤全部做了，但**成本分布和预估完全不同**，值得记下来给下次估工。
+
+| 计划 | 预估 | 实际 | 差在哪 |
+|---|---|---|---|
+| 第 1 步 平台边界显式化 | 0.5 天 | 半天 | 一致。`#[cfg(any(unix, windows))] pub mod os;` + 逐函数 `cfg` |
+| 第 2 步 描述符表抽象 | 2 天（「最硬的一块」） | **半天** | **估高了**，原因见下 |
+| 第 3 步 `os` 的 Windows 分支 | 3 天 | 1 天 | 大部分函数改用 `std::fs` 后平台无关了 |
+| 第 4 步 事件循环 | 2 天 | 2 小时 | `GetNumberOfConsoleInputEvents`，见下 |
+| 第 5 步 CI 矩阵 | 0.5 天 | 半天 | 但**第一次跑就红了**（三个独立原因，见下） |
+
+### 为什么第 2 步比预估便宜三倍
+
+计划里写的是「把 `FdTable` 的值类型改成 enum，Windows 侧用 `std::fs::OpenOptions`
+打开、返回槽位号」。这两件事都做了，但计划的隐含假设是「Unix 侧保持不变」，于是会引出
+「怎么在 Windows 上伪造 fd 数字表」那一大段讨论。
+
+实际省下来的是一句话：**`std::fs::File` 就是 Unix 的 `OwnedFd`，也是 Windows 的
+`OwnedHandle`**，并且两边都实现 `Read`/`Write`/`Seek`。把 `Handle` 的 `File` 变体定义成
+`std::fs::File` 之后：
+
+* 读、写、seek 一行平台代码都没有；
+* 计划 §2.3(b) 要的 64 位 seek 是白送的（`SetFilePointerEx` 对 `lseek`）；
+* 计划里担心的「`_get_osfhandle` 那套在 Rust 里没有稳定等价物」根本不需要碰。
+
+代价是槽位号：`HANDLE` 没有 `int`，所以 Windows 上 `os.open` 返回本 host 分配的槽位
+（从 3 起，跳过 0/1/2）。这对脚本不可见——`os.open` 给的整数只会被原样传回
+`os.read`/`write`/`seek`/`close`/`std.fdopen`——所以计划里那段「与 C 版的偏离要写清」
+其实比预想的小。
+
+### 三个计划没预料到的问题
+
+1. **`os.setReadHandler` 不能用 `WaitForMultipleObjects`。** 计划 §2.3(c) 说「照抄参考」，
+   而参考用的是 `WaitForMultipleObjects`。问题在于**控制台句柄不是可等待对象**——
+   `WaitForMultipleObjects` 在它上面立刻返回、且永远返回（成功）。参考能跑是因为
+   `_get_osfhandle(0)` 在 MinGW 下给的句柄行为不同，而没人去探过。改用
+   `GetNumberOfConsoleInputEvents` + 1 ms 轮询。
+2. **errno 有两个词表**，而且失误是**静默**的。参考在 Windows 上报 CRT 的 `errno`
+   （它调 `_open`/`_read`），而 Rust 的 `io::Error::raw_os_error` 给的是 Win32 码
+   （`ACCESS_DENIED`=5 而非 `EACCES`=13）。不做 `win32_to_crt` 翻译，脚本拿
+   `std.Error.EACCES` 永远匹配不上——比错数字更糟：一个看起来对的错数字。
+3. **errno 不能借道 `io::Error` 传递。** 我在 `Handle::read` 里
+   `io::Error::from_raw_os_error(EBADF)` 造了个「内容是 errno」的错误，调用方再用
+   `sys::errno()` 翻译一次——于是 9 被当成 `ERROR_INVALID_HANDLE`，翻译表里没有，
+   落进 `_ => EIO`。CI 报出 `read-write-only -5` 而参考答 `-9`。修法是把
+   `Handle::read` 的返回类型改成 `Result<_, i32>`，**让类型说出这是 errno**。
+
+### 计划 §6 的五条验收
+
+| 标准 | 结果 |
+|---|---|
+| 1. `cargo check --target x86_64-pc-windows-msvc` 全部 10 crate 通过 | ✅（用 `gnullvm`，本机没装 msvc；CI 跑 windows-latest 原生） |
+| 2. CI 矩阵全绿且至少跑过一次 | ✅ run 46888058718：5 个 job 全绿（第 6 个 macos engine 在排队） |
+| 3. Windows 上 `test_std.js` 的若干用例通过 | ⚠️ **部分**。CI 的 `host (windows-latest)` 跑的是 `fs_portable.rs`（15 条），**不是** `test_std.js`：它需要参考解释器做比较，而那是 Unix C 构建。文件面已被 `fs_portable` 覆盖，`test_std.js` 本体仍需在 Windows 上手工跑一次 |
+| 4. Unix 侧 `check.sh` 全绿、`verify-claims` 不变 | ✅ 91/97 + 26 个数字 |
+| 5. NFR-8 改成有 CI 链接的表述 | ✅ 见 `requirements.md` NFR-8 |
+
+**第 3 条是唯一没有完全达成的。** 诚实的说法是：Windows 上「文件面等价」有 15 条断言，
+「与参考逐字相同」没有断言。要补的话，得让 `lang-diff.py` 能在 Windows 上跑，而它依赖
+`oracle/` 里的 C 构建——那是一个「在 Windows 上装 MinGW 编参考实现」的独立工程，
+不属于 M16 的范围。

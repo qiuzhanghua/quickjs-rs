@@ -30,9 +30,13 @@
 /// Whether this build can register handlers for descriptors the script created itself
 /// (`os.pipe()` and friends).
 ///
-/// `false` on Windows, matching the reference: its wait list only ever holds stdin. Callers
-/// check this so a script gets "not supported" instead of a handler that silently never
-/// fires — the failure mode this project treats as worse than an honest error.
+/// `false` on Windows, matching the reference: its wait list only ever holds stdin.
+///
+/// [`crate::os`] is the caller that checks this, in `set_fd_handler` — a script asking for a
+/// handler on a descriptor this host cannot watch gets a `TypeError` instead of a handler
+/// that silently never fires, which is the failure mode this project treats as worse than an
+/// honest error. (That sentence described the intent before the check existed; the constant
+/// was read by nobody, and no test would have noticed.)
 pub const ARBITRARY_FDS: bool = cfg!(unix);
 
 /// Whether handlers on `stdin` can be registered.

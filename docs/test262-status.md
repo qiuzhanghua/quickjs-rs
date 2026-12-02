@@ -1790,7 +1790,9 @@ realm 的真实成本差，`docs/handoff.md` 记了。
 写这条测试时量出一个语言事实并顺手钉住：脚本顶层的 `var a = {}` 会在**全局对象**上建属性
 （于是「三个属性」变成五个），`let` 不会——两条现在都有断言。
 
-### 4.38 Windows：`quickjs-host` 在 Windows 上编译不过（❌ 未修，计划见 `m16-plan.md`）
+### 4.38 Windows：`quickjs-host` 在 Windows 上编译不过（✅ 已修，2026-12-03）
+
+> 诊断部分保留原文，它记录了「为什么两轮都以为做了」；修法在「#### 修法」。
 
 `requirements.md` NFR-8 写的是「平台：macOS / Linux / **Windows(msvc)**，验收：**CI 矩阵**」。
 实测（`cargo check --target x86_64-pc-windows-gnullvm`）：
@@ -1818,6 +1820,102 @@ realm 的真实成本差，`docs/handoff.md` 记了。
 `flags |= O_BINARY`（否则 CRLF 折叠让 `os.read` 字节数失真）、`os.seek` 必须 64 位、
 `os.setReadHandler` 在 Windows 上只认 fd 0（上游 `js_os_poll` 的 `WaitForMultipleObjects`
 列表里只放 stdin，`Makefile:477` 因此把 `test_rw_handler.js` 整个排除）。
+
+#### 修法（2026-12-03）
+
+40 个错误修完，`cargo check --target x86_64-pc-windows-gnullvm --workspace --all-targets`
+零错误零警告，CI 的 `host (windows-latest)` 从 `continue-on-error` 变成真门禁。
+
+**做法不是「把 rustix 换成 Windows API」，是「把平台差异收到三个点，上面全部写一次」。**
+新文件 `quickjs-host/src/sys.rs` 是唯一知道「平台」这件事的地方：
+
+| 点 | 为什么非收不可 |
+|---|---|
+| `errno` | Unix 用 `rustix` 的真值（`ENOSYS` macOS 78 / Linux 38），Windows 用 **CRT 的**值 —— 参考调 `_open`/`_read`/`_close` 读 `errno`，而 Rust 的 `raw_os_error` 在 Windows 上给 Win32 码（`ACCESS_DENIED`=5 而非 `EACCES`=13）。一张 `win32_to_crt` 翻译表，否则脚本拿 `std.Error.EACCES` 永远匹配不上 |
+| `Handle` | `std::fs::File` 就是 Unix 的 `OwnedFd`、Windows 的 `OwnedHandle`，两边都实现 `Read`/`Write`/`Seek`。于是读/写/seek 一行平台代码都没有，而要的 64 位 seek 是白送的（`SetFilePointerEx`） |
+| `oflag` | `O_CREAT` 在 POSIX 是 0o100、Windows CRT 是 0x100；`O_APPEND` 0o2000 对 0x8。照抄 POSIX 的值会让每个传 `os.O_CREAT` 的 Windows 脚本开错东西，**静默地** |
+
+`sys.rs` 之上只有一份代码：`fdtable` 的值类型从 `OwnedFd` 变成 `Handle`，`stdio` 的
+`Kind::Fd(OwnedFd)` 同理，`os` 的四十个函数里只有九处 `#[cfg]`。
+
+**Windows 上真正没有的东西按参考裁剪**，而且是**逐函数** `cfg`：`lib.rs` 从
+`#[cfg(unix)] pub mod os;` 改成 `#[cfg(any(unix, windows))]`。这一点是重点——
+模块级 `cfg` 让「缺什么」不可见，而它已经不可见了两轮。不做（与参考的 `_WIN32` 分支一致）：
+`exec`/`waitpid`/`getpid`/`kill`/`pipe`/`dup`/`dup2`、`lstat`/`symlink`/`readlink`、
+`SIG*` 从 17 个收成 CRT 认的 6 个、`S_IF*` 收成 MinGW 有的 5 个。
+
+#### 三个在 Windows 上写错会静默的地方
+
+1. **`os.setReadHandler` 不能用 `WaitForMultipleObjects`。** 参考用它，是因为
+   `_get_osfhandle(0)` 在 MinGW 下是个真句柄；而**控制台句柄不是可等待对象**，后者在它上面
+   立刻返回且永远返回。改用 `GetNumberOfConsoleInputEvents`：有待处理事件即"可读"，1 ms
+   轮询界定按键延迟。
+2. **读只写句柄必须答 `EBADF`。** `std::fs::File` 不知道自己为什么打开，`ReadFile` 在
+   `GENERIC_WRITE` 句柄上失败于 `ERROR_ACCESS_DENIED`，会经翻译成 `EACCES`；参考的
+   `_read` 先查自己的 `_IOREAD` 位，答 `EBADF`。所以 `Handle::File` 带上打开方向
+   （`Caps { read, write }`），`pipe`/`popen` 各按自己的方向填。
+3. **`Handle` 的错误类型是 `Result<_, i32>`（errno），不是 `io::Result`。** 中间借道
+   `io::Error` 会让**已经翻译过的** errno 被二次翻译：`EBADF`(9) 在 Windows 是
+   `ERROR_INVALID_HANDLE`，翻译表里没有，落进 `_ => EIO`。这不是假想——CI 上实测报出
+   `read-write-only -5`（参考答 `-9`），而这是修第 2 条时自己引入的。
+
+#### 两处「能编译、但答错话」的（第三轮补）
+
+上面 §4.38 的 40 个错误是**编译期**的。修完之后做「逐函数对着参考的 `_WIN32` 分支走一遍」
+时，又找到两个**编译得挺好、行为是错的**：
+
+1. **`std.popen` 硬写 `sh -c`。** 参考调 `popen(3)`，Windows CRT 的 `_popen` 走
+   `cmd.exe /c`。而出厂 Windows 的 `PATH` 里没有 `sh`，所以每次调用都 `ENOENT` —— 函数
+   类型检查通过、返回值是 `null`、`.errno` 把错推给脚本。现在按平台选 shell。
+   `sh -c` 与 `cmd /c` 在引号、`&&`、变量语法上都不同，这里**不假装相同**：命令文本
+   原样传递，跟参考在各平台上做的就是同一件事。
+2. **`os.setReadHandler` 在 Windows 上接受非 stdin 的 fd。** `crates/quickjs-host/src/fds.rs`
+   里有个 `ARBITRARY_FDS: bool = cfg!(unix)`，注释写着「调用方会检查这个常量」——
+   而 **`crates/` 下没有任何代码读它**。于是 `os.setReadHandler(3, fn)` 在 Windows 上
+   成功返回，而事件循环只等 stdin，handler **永不触发**。现在非 stdin 直接 `TypeError`。
+   这一条是**故意偏离参考**：参考的 `_WIN32` 分支也接受任意 fd 然后永不触发（它的
+   `WaitForMultipleObjects` 列表里只放 `fd == 0`）。依赖这一点的脚本在两个引擎上都是坏的，
+   区别只在于它能不能知道。`fs_portable.rs` 新加的那条测试按 `ARBITRARY_FDS` 本身
+   决定期望值，所以这个常量终于有了读者。
+
+**共同点：这两处都过得了 `check-windows.sh`。** 编译期门禁抓不到「答错话」，只有
+「对着参考逐函数走一遍」和「跑一条真的调用它的测试」能抓到。这也是 `fs_portable.rs`
+从 13 条变成 15 条的原因 —— 那两条新测试不是覆盖率，是这两个 bug 的回归测试。
+
+#### 门禁：三处新增，全为「下次别靠人眼」
+
+* `scripts/check-windows.sh`（新，进 `check.sh`）：对已安装的 Windows target 跑
+  **clippy + `cargo check -D warnings`**，`--all-targets`。没有 target 时**响亮跳过**
+  （和 `m15-capi.sh` 同一策略：「没检查」和「检查过且没问题」是两件事）。
+  两遍而非一遍，是因为 CI 抓到的第一个错误（`transmute from a type to itself`）在
+  `cargo check` 下**根本不出现** —— 宿主平台从不编译 `#[cfg(windows)]` 的代码。
+* `crates/quickjs-host/tests/fs_portable.rs`（新，15 条）：`quickjs-host` 原有 8 个集成
+  测试**全部**是 `#![cfg(unix)]`，所以 `cargo test -p quickjs-host` 在 windows-latest 上
+  等于什么都没证明。这个文件是补集，两边都跑：二进制往返（CRLF 不能被折成单字节）、
+  3 GB 的 seek、描述符号往返（Windows 上 `os.open` 给的是本 host 分配的槽位，因为
+  `HANDLE` 没有 `int`）、errno **常量**而非数字、`stat`/`mkdir`/`readdir`/`rename`/
+  `cwd`/`utimes`、`std.open`/`std.fdopen` 的所有权转移。
+  **它抓到两个真 bug**：读只写句柄答 `EACCES`（上面第 2 条）、`lstat` 对符号链接答
+  `S_IFREG`（`stat_mode` 只区分「目录/非目录」，顺带丢了权限位与 `S_ISUID`/`S_ISGID`）。
+* `sys.rs` 的两条单元测试：18 个 errno 非零且两两不同（手写表只有这两种错法，`0` 尤其
+  致命因为它和成功撞车）；`win32_to_crt` 里脚本真能触发的 7 个码（**只跑 Windows**——
+  这张表是 Windows-only 代码，此前没有任何机器执行过它）。
+
+#### NFR-6：`unsafe` 从两个宿主例外变成四个
+
+`sys.rs` 6 处、`fds.rs` 2 处，全部 `#[cfg(windows)]`，每处 SAFETY 注释说明句柄来源。
+**Unix 构建里这两个文件一个 `unsafe` 都没有。** 值得这个例外：替代方案是把 Windows API
+调用塞进 `os.rs`，那会把 `unsafe` 从 8 行摊到四十个函数里。
+
+#### 修前 / 修后
+
+| 项 | 参考 | 修前 | 修后 |
+|---|---|---|---|
+| `cargo check --target x86_64-pc-windows-gnullvm`（workspace） | — | 40 错（host）+ 1（capi） | ✅ 0 错 0 警告 |
+| CI `host (windows-latest)` | — | `continue-on-error`，每次都红 | ✅ clippy + `cargo test` 真门禁 |
+| `os.platform` | `"win32"` | — | `"win32"` |
+| `os.platform` 在 Linux/macOS | `"linux"`/`"darwin"` | 同 | 同（未变） |
+| Windows 上跑得到的宿主测试 | — | **0 条** | 15 条（`fs_portable.rs`） |
 
 ### 仍然是缺口的
 
