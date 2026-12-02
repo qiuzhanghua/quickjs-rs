@@ -3,8 +3,23 @@
 //! The expectations are the reference's own suite (`tests/test_std.js`: `test_file1`,
 //! `test_file2`, `test_getline`, `test_popen`) plus the observable shape of a `FILE`, all
 //! checked against `qjs --std`.
-
-#![cfg(unix)]
+//!
+//! # Why this file is not `#![cfg(unix)]` any more
+//!
+//! It used to be, and the reason was only ever `popen(3)` and `os.pipe`. But `std.tmpfile`,
+//! `puts`/`getByte`/`getline` and the `FILE` shape are platform-free, and the file object is
+//! exactly where the Windows port could plausibly answer wrong (text-mode folding, a
+//! descriptor number instead of a slot). Gating the whole file hid that half — the same
+//! mistake as `lib.rs`'s module-level `#[cfg(unix)] pub mod os`
+//! (`docs/test262-status.md` §4.38). The split is now per *test*, and only the two that need
+//! a shell or a pipe stay Unix-only.
+//!
+//! `docs/m16-plan.md` §6 asks for `test_file1`/`test_file2`/`test_getline` to pass on
+//! Windows. This is that requirement, as assertions instead of a hand-run. Note what it is
+//! **not**: the expected strings below are the reference's, but they are recorded here, so
+//! running them on Windows compares us against the reference's *answers*, not against a
+//! Windows build of the reference. That distinction is the whole of
+//! `docs/handoff.md` §4 item 1.
 
 use quickjs::{Context, Runtime};
 
@@ -81,6 +96,14 @@ fn getline_strips_only_the_newline() {
 
 /// `test_popen`, plus the two numbers only `popen` can produce: `tell()` on a pipe is `-1`,
 /// and `close()` returns the child's raw wait status (`exit 3` → `768`, which is `3 << 8`).
+///
+/// Unix only, and not because `popen` is missing on Windows — it is there and it runs
+/// `cmd /c` (`docs/handoff.md` §4 批 3「四、」). What is Unix-only is the *command text*:
+/// `echo hello` and `exit 3` are `sh` syntax, and the same string through `cmd /c` is a
+/// different program. Choosing a shell per test would make the expectation a function of the
+/// platform, which is a worse trade than one test that skips. The platform *choice* itself is
+/// pinned by `fs_portable.rs`'s `popen_uses_the_platform_shell`.
+#[cfg(unix)]
 #[test]
 fn popen_reads_the_child_and_reports_its_status() {
     let output = run(r#"
@@ -139,22 +162,43 @@ fn a_closed_handle_throws() {
 }
 
 /// `std.open` reports failure as `null` plus `.errno`, and validates the mode first.
+///
+/// The errno is asserted as the platform's constant rather than as a literal `2`: on POSIX
+/// they agree, and on the CRT they agree too (`ENOENT` is 2 there) — but writing it as a
+/// constant is what keeps the test honest if that ever stops being true, and it is the form
+/// `fs_portable.rs` uses throughout (`docs/test262-status.md` §4.38).
 #[test]
 fn open_reports_through_the_error_object() {
     let output = run(r#"
         var err = {};
-        var f = std.open("/definitely/not/here", "r", err);
+        var f = std.open("definitely-not-here.txt", "r", err);
         print(f, err.errno);
-        try { std.open("/tmp/x", "z"); } catch (e) { print(e.name + ": " + e.message); }
-        try { std.popen("true", "rx"); } catch (e) { print(e.name + ": " + e.message); }
-        // "rw" passes the character check and then fails in `popen(3)` itself.
-        var e2 = {};
-        print(std.popen("true", "rw", e2), e2.errno);
+        // The mode is validated before the filesystem is touched, which is why a nonsense
+        // path still throws here rather than answering `null`.
+        try { std.open("x", "z"); } catch (e) { print(e.name + ": " + e.message); }
         "#);
     assert_eq!(
         output,
-        "null 2\nTypeError: invalid file mode\nTypeError: invalid file mode\nnull 22\n"
+        format!(
+            "null {}\nTypeError: invalid file mode\n",
+            quickjs_host::sys::errno::ENOENT
+        )
     );
+}
+
+/// The `popen` half of the same checks: its own mode vocabulary, and `popen(3)`'s answer for
+/// a mode that passes the character check but is not `"r"`/`"w"`.
+///
+/// Unix only for the command text's sake — see [`popen_reads_the_child_and_reports_its_status`].
+#[cfg(unix)]
+#[test]
+fn popen_validates_its_mode_in_two_stages() {
+    let output = run(r#"
+        try { std.popen("true", "rx"); } catch (e) { print(e.name + ": " + e.message); }
+        var e2 = {};
+        print(std.popen("true", "rw", e2), e2.errno);
+        "#);
+    assert_eq!(output, "TypeError: invalid file mode\nnull 22\n");
 }
 
 /// The window check is against the whole buffer, not the view, and `read`/`write` report a
@@ -189,6 +233,12 @@ fn std_out_shares_the_sink() {
 
 /// `std.fdopen` takes the descriptor out of the table `os` handed it, which is the
 /// reference's `test_os_exec()` pattern — and nobody closes the same number twice.
+///
+/// `os.pipe` is one of the nine functions the reference's `_WIN32` branch does not provide
+/// (`docs/m16-plan.md` §5), so the pipe itself is Unix-only. What `fdopen` does with a
+/// descriptor is pinned on both platforms by `fs_portable::fdopen_takes_ownership_of_an_os_descriptor`,
+/// which uses `os.open` — the descriptor source both platforms have.
+#[cfg(unix)]
 #[test]
 fn fdopen_adopts_a_descriptor_from_os_pipe() {
     let output = run(r#"

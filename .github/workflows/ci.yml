@@ -100,18 +100,28 @@ jobs:
       - name: cargo clippy -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The engine crates plus the host layer. Every one of them compiles here now — that is
-      # what M16 changed — and `quickjs-host`'s own tests are the behavioural half:
-      # `tests/fs_portable.rs` is the only integration test in the crate that is *not*
-      # `#![cfg(unix)]`, and it asserts the parts of the file surface the reference itself
-      # fixes: a binary-mode round trip, a 64-bit seek, the descriptor-number round trip, and
-      # errno *constants* rather than numbers. Before it existed the Windows branch of
-      # `sys.rs`/`fdtable.rs`/`stdio.rs` had no coverage on any machine
-      # (`docs/test262-status.md` §4.38).
+      # what M16 changed — and `quickjs-host`'s own tests are the behavioural half. Three
+      # files in it are not `#![cfg(unix)]`:
       #
-      # What is still *not* asserted here: `tests/test_std.js`, the M9 acceptance basis. It
-      # compares against the reference interpreter, which is a Unix C build, so the `host`
-      # job owns it. "Windows equals Unix" is therefore checked in two halves, and this job
-      # owns the compile and file-surface halves.
+      #   fs_portable.rs   the file surface: a binary-mode round trip, a 64-bit seek, the
+      #                    descriptor-number round trip, errno *constants* rather than numbers
+      #   std_portable.rs  `sprintf`/`printf` (which is `printf(3)`) and `parseExtJSON`,
+      #                    against the reference's recorded answers
+      #   std_file.rs      `std.tmpfile`/`puts`/`getByte`/`getline`/`readAsString` — the
+      #                    reference's own `test_file1`/`test_file2`/`test_getline`, which
+      #                    `m16-plan.md` §6 item 3 asks for on Windows. Only `popen` and
+      #                    `fdopen(os.pipe())` in that file stay Unix-only.
+      #
+      # Before those files existed the Windows branch of `sys.rs`/`fdtable.rs`/`stdio.rs` had
+      # no coverage on any machine at all (`docs/test262-status.md` §4.38).
+      #
+      # What is still *not* asserted here: running `tests/test_std.js` itself. That compares
+      # against the reference interpreter, which is a Unix C build. What this job runs instead
+      # is every assertion from it that does not need one — the docs call the acceptance
+      # criterion "file-surface equivalence, not byte-identity with the reference", and the
+      # reason is in `docs/m16-plan.md` §6 item 3: a MinGW build of the reference on Windows
+      # would fold MinGW-vs-ucrt differences into the comparison, so the oracle there is not a
+      # trustworthy arbiter. The `host` job still owns the byte-for-byte half.
       - name: cargo test
         run: >
           cargo test

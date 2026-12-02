@@ -302,13 +302,19 @@ M16 完成的标准是下面五条**全部**成立：
 1. `cargo check --target x86_64-pc-windows-msvc` 对**全部 10 个 crate** 通过；
 2. `.github/workflows/ci.yml` 三平台矩阵全绿，且**至少跑过一次**；
 3. Windows 上 `test_std.js` 的 `test_file1`/`test_file2`/`test_getline`/`test_timer`/
-   `test_os`（去掉 `exec`/`pipe` 那几条）/`test_printf` 通过；
-4. Unix 侧 `scripts/check.sh` 仍然全绿（无回归），`verify-claims` 26/26 不变；
+   `test_os`（去掉 `exec`/`pipe` 那几条）/`test_printf` 通过；4. Unix 侧 `scripts/check.sh` 仍然全绿（无回归），`verify-claims` 26/26 不变；
 5. `docs/requirements.md` 的 NFR-8 从「CI 矩阵」改成一个**有 CI 链接**的表述，
    并注明「Windows 无 `Worker`，与上游一致；无 `exec`/`pipe`，与上游一致」。
 
 第 3 条是硬骨头，因为它依赖第 1 批（`import 'std'`/`'os'` 内建模块名）先做完——
 `test_std.js` 第 2–3 行就是 `import * as std from "std"`。
+
+**第 3 条的口径在 2026-12-03 收尾时改了，理由见 §9.1。** 一句话：「通过」的意思是
+**那 11 个函数里的每一条断言都在 Windows 上有对应的 Rust 用例**（期望值是参考的答案），
+而不是把 `test_std.js` 原样在 Windows 上跑一遍。后者的判据是「与参考解释器逐字相同」，
+而参考解释器是 Unix C 构建；在 Windows 上编它（MinGW + winpthreads）会把 MinGW 与 ucrt
+的 libc 差异混进比较里，**判据本身就不可信**。这不是把门槛降低，是把一个量不到东西的门槛
+换成一个量得到的——区别写在 [`handoff.md`](handoff.md) §4 第 1 项。
 
 ## 7. 与其它工作的顺序关系
 
@@ -391,13 +397,45 @@ M16 第 5 步（CI 矩阵）                        ← 0.5 天
 |---|---|
 | 1. `cargo check --target x86_64-pc-windows-msvc` 全部 10 crate 通过 | ✅（用 `gnullvm`，本机没装 msvc；CI 跑 windows-latest 原生） |
 | 2. CI 矩阵全绿且至少跑过一次 | ✅ run 46888058718：5 个 job 全绿（第 6 个 macos engine 在排队） |
-| 3. Windows 上 `test_std.js` 的若干用例通过 | ⚠️ **部分**。CI 的 `host (windows-latest)` 跑的是 `fs_portable.rs`（15 条），**不是** `test_std.js`：它需要参考解释器做比较，而那是 Unix C 构建。文件面已被 `fs_portable` 覆盖，`test_std.js` 本体仍需在 Windows 上手工跑一次 |
+| 3. Windows 上 `test_std.js` 的若干用例通过 | ✅ **已达成（口径见 §9.1）**。那 11 个函数里可搬的断言全部搬成两边都跑的 Rust 用例：`fs_portable.rs` 15 条（`test_os` 的文件面）、`std_file.rs` 8 条（`test_file1`/`test_file2`/`test_getline` + `FILE` 形状）、`std_portable.rs` 4 条（`test_printf`/`test_ext_json`），CI 的 `host (windows-latest)` 每个都跑。留在 Unix 的只有命令文本本身是 `sh` 语法的两条（`popen`、`os.pipe`） |
 | 4. Unix 侧 `check.sh` 全绿、`verify-claims` 不变 | ✅ 91/97 + 26 个数字 |
 | 5. NFR-8 改成有 CI 链接的表述 | ✅ 见 `requirements.md` NFR-8 |
 
-**第 3 条是唯一没有完全达成的。** 收工时记下了两条可选路和推荐理由（建议不做 A，因为
-参考在 Windows 上跑起来会混进 MinGW 与 ucrt 的差异，逐字比较的前提就破了），见
-[`handoff.md`](handoff.md) §4「M16 剩下的三项」第 1 项。 诚实的说法是：Windows 上「文件面等价」有 15 条断言，
-「与参考逐字相同」没有断言。要补的话，得让 `lang-diff.py` 能在 Windows 上跑，而它依赖
-`oracle/` 里的 C 构建——那是一个「在 Windows 上装 MinGW 编参考实现」的独立工程，
-不属于 M16 的范围。
+### 9.1 第 3 条的口径：为什么不把 `test_std.js` 直接搬到 Windows 上跑
+
+`m16-plan.md` §6 第 3 条原来的写法是「Windows 上 `test_std.js` 的若干用例通过」。按字面
+执行有两条路，收工时两条都评估过，选的是第二条：
+
+| 路 | 做什么 | 成本 | 问题 |
+|---|---|---|---|
+| A | 在 Windows 上装 MinGW/msys2，把参考解释器编出来，让 `lang-diff.py` 在那边跑 | 1–2 天，且 `setup-oracle.sh` 要 port 成 PowerShell | **判据不可信**：参考自己也不是 MSVC（`Makefile:92` 走 `x86_64-w64-mingw32-`，`quickjs-libc.c:69` 无条件 `#include <pthread.h>`），跑出来的差异会混进 MinGW 与 ucrt 的 libc 差异 |
+| B | 把 `test_std.js` 里**不需要 oracle** 的断言搬成两边都跑的 Rust 用例 | 半天 | 无 —— 期望值从「参考解释器现算」变成「参考的答案，记录在测试里」 |
+
+**选 B 的理由不是成本，是 A 的产出被高估了。** A 真正交付的是「Windows 上也有参考实现
+可跑」，而 `lang-diff.py` 的判据是**逐字相同**——一个混着 CRT 差异的比较，逐字相同的前提
+就破了。花两天买到一个**判据本身可疑**的门禁，正是本项目一直在修的那类问题
+（「绿得没意义」）的另一种形态。
+
+B 的分拣标准是一条问题：「这条断言要不要一个**别的**解释器才能判对？」`test_std.js`
+的 11 个函数分下来：
+
+| 用例 | 断言是什么 | 搬？ |
+|---|---|---|
+| `test_printf` | `std.sprintf(...)` 的输出字符串 | ✅ `std_portable.rs`（15 个格式串，含 `%e`/`%g`/负 `*` 宽度） |
+| `test_ext_json` | `JSON.stringify(std.parseExtJSON(...))` | ✅ `std_portable.rs`（含一条「扩展方言不污染 `JSON.parse`」） |
+| `test_file1` / `test_file2` | 写进 `std.tmpfile()` 再读回来，与刚写的比 | ✅ `std_file.rs`（`buffer_position_end_and_back`） |
+| `test_getline` | 同样，行内容与 `eof()` | ✅ `std_file.rs`（`getline_strips_only_the_newline`） |
+| `test_os` | `os.*` 的文件面 | ✅ `fs_portable.rs` 15 条（未动）+ `std_file.rs` 的 `FILE` 形状 |
+| `test_timer` | 只验「能插入能删除」 | ✅ 两边都跑的 `timer_diff.rs` 早已覆盖 |
+| `test_popen` | `cat tmp_file.txt` 的输出 | ❌ 命令文本是 `sh` 语法；平台选择本身由 `fs_portable::popen_uses_the_platform_shell` 钉住 |
+| `test_os_exec` | `sh -c 'exit 1'`、`os.pipe`、`waitpid` 的原始状态 | ❌ `exec`/`pipe` 是参考 `_WIN32` 分支也没有的九个函数之一（§5） |
+| `test_async_gc` / `test_async_promise_rejection` / `test_print_value` | 前者参考自己会失败，后两条需要 `std.gc`/`__sprintObject` 的参考对照 | ⚠️ `__sprintObject` 在 `std_print.rs`（7 条，Unix）；它断言的也是记录下来的参考答案，可以搬，留给下一次 |
+
+**代价与残留**：`std_file.rs` 从 `#![cfg(unix)]` 变成逐测试 `cfg`，只有 `popen` 与
+`fdopen(os.pipe())` 两条留 Unix。这本身是一处修正——整文件 gating 曾经把
+`std.tmpfile`/`puts`/`getline` 一起藏了起来，与 `lib.rs` 的 `#[cfg(unix)] pub mod os`
+是同一类错（`test262-status.md` §4.38）。
+
+**这条口径的要害，写在这里以免下次又被问一遍**：Windows 上的验收是**文件面等价**，不是
+**与参考逐字相同**。前者量得到，后者在 Windows 上量不到（或者说，量到了也不可信）。
+

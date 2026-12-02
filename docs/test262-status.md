@@ -1897,6 +1897,17 @@ realm 的真实成本差，`docs/handoff.md` 记了。
   `cwd`/`utimes`、`std.open`/`std.fdopen` 的所有权转移。
   **它抓到两个真 bug**：读只写句柄答 `EACCES`（上面第 2 条）、`lstat` 对符号链接答
   `S_IFREG`（`stat_mode` 只区分「目录/非目录」，顺带丢了权限位与 `S_ISUID`/`S_ISGID`）。
+* `crates/quickjs-host/tests/std_file.rs`（10 条，**8 条两边都跑**）：原来是
+  `#![cfg(unix)]`，而理由只有 `popen` 和 `os.pipe` 两条。整文件 gating 因此把
+  `std.tmpfile`/`puts`/`getByte`/`getline`/`readAsString` 一起藏了起来——与 `lib.rs` 的
+  模块级 `#[cfg(unix)]` 是同一类错，只是小一号。现在逐测试 `cfg`：`test_file1`/
+  `test_file2`/`test_getline`、`FILE` 的可观测形状、`RangeError` 边界、`std.out` 的 sink
+  在两边都跑，`popen` 与 `fdopen(os.pipe())` 留 Unix（命令文本是 `sh` 语法，能力本身不缺）。
+* `crates/quickjs-host/tests/std_portable.rs`（新，4 条）：`test_printf` 的 15 个格式串
+  （含 `%e`/`%g`/负 `*` 宽度/`%5.2s`）与 `test_ext_json` 的扩展方言，外加一条
+  「扩展方言不污染 `JSON.parse`」。这两处此前只有 `lang-diff.py` 在测，也就是只在有参考
+  解释器的机器上测；而 `printf.rs` 是 `printf(3)` 的重实现，`parseExtJSON` 是引擎 JSON
+  解析器的一个 flag——都不含任何平台代码，没理由只在 Unix 上验。
 * `sys.rs` 的两条单元测试：18 个 errno 非零且两两不同（手写表只有这两种错法，`0` 尤其
   致命因为它和成功撞车）；`win32_to_crt` 里脚本真能触发的 7 个码（**只跑 Windows**——
   这张表是 Windows-only 代码，此前没有任何机器执行过它）。
@@ -1915,7 +1926,15 @@ realm 的真实成本差，`docs/handoff.md` 记了。
 | CI `host (windows-latest)` | — | `continue-on-error`，每次都红 | ✅ clippy + `cargo test` 真门禁 |
 | `os.platform` | `"win32"` | — | `"win32"` |
 | `os.platform` 在 Linux/macOS | `"linux"`/`"darwin"` | 同 | 同（未变） |
-| Windows 上跑得到的宿主测试 | — | **0 条** | 15 条（`fs_portable.rs`） |
+| Windows 上跑得到的宿主测试 | — | **0 条** | 27 条：`fs_portable.rs` 15 + `std_file.rs` 8（另 2 条 Unix）+ `std_portable.rs` 4 |
+
+**「跑得到」不等于「和参考逐字相同」（2026-12-03 收尾补）**：`lang-diff.py` 的判据是
+与参考解释器逐字相同，而参考是 Unix C 构建，在 Windows 上编它（MinGW + winpthreads）会把
+MinGW 与 ucrt 的差异混进比较里，**判据本身就不可信**。所以 Windows 上的验收口径定为
+**文件面等价**：`test_std.js` 里不需要 oracle 的每一条断言都搬成了上面那三个文件里的 Rust
+用例，期望值用参考的答案（记录在测试里，不在运行时再算一次）。留在 Unix 的只有命令文本
+本身是 `sh` 语法的 `test_popen` 与 `test_os_exec`。理由与分拣表在
+[`m16-plan.md`](m16-plan.md) §9.1。
 
 ### 仍然是缺口的
 

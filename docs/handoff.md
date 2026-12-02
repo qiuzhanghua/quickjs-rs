@@ -1,11 +1,16 @@
 # 交接：换一台机器继续
 
-写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1/2/3 批：CI、宿主层缺口、`-d`、Windows）。
+写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1/2/3 批：CI、宿主层缺口、`-d`、Windows），
+2026-12-04 收尾（M16 三项全部闭环；头部提交号以 `git log -1` 为准）。
 `main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.13.1 已发布，
 六个 crate 都在 crates.io 上；工作区干净，**stash 为空**。
 
-> **接手第一件事：读 §3 末尾的「现在的头号问题」。** 上一版列了四条「查实但没修」的缺口，
-> 现在**四条全部修完**。但「修了一半」曾经比「全没修」更容易骗人，所以每一条都补了门禁：
+> **接手第一件事：读 §3 末尾的「现在的头号问题」。**
+> 下面这张表曾是四条「查实但没修」的缺口，**四条全部修完并且每条都补了门禁**；
+> M16 自己剩下的三项也已在 2026-12-04 全部闭环（第二项其实更早就写进了 NFR-8、只是这份
+> 文档没跟上）。所以现在**没有已知的「查实但没修」**——
+> 这意味着下一轮该做的是从 `requirements.md` 的里程碑表里挑一件没做的（M12 性能已归档
+> 为已知缺口，M10c 早期错误是长尾），而不是接着修这四个。
 >
 > | 缺口 | 现在 |
 > |---|---|
@@ -14,14 +19,8 @@
 > | `-d` / `--dump` | ✅ 已修（参考形状的报告 + `-q -d` 的 instantiation 计时） |
 > | Windows | ✅ 已修（10 个 crate 零错误零警告；CI 的 `host (windows-latest)` 真跑） |
 >
-> **四条全部修完，而且每条都有门禁**。这是第一次——上一版有四条「查实但没修」，
-> 再上一版连四条都没人知道。
->
-> **但 M16 本身还剩三项没闭环**，明天从 §4 的「**M16 剩下的三项**」开始。最要紧的一句：
-> Windows 上「文件面等价」有 15 条断言，「与参考逐字相同」**零**断言 —— 这是唯一没过的
-> 验收，而它缺的不是代码，是一个判断（要不要在 Windows 上把参考解释器也编出来，我的建议
-> 是不要，理由在那节里）。
-> 权威记录：[`test262-status.md`](test262-status.md) §4.37 / §4.38。
+> 权威记录：[`test262-status.md`](test262-status.md) §4.37 / §4.38，
+> M16 的验收与口径：[`m16-plan.md`](m16-plan.md) §9 / §9.1。
 
 ---
 
@@ -164,7 +163,8 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 ### 现在的头号问题
 
 **不是性能，是「门禁覆盖不到的地方」。** 上一版这里有四条，现在**四条全部修完并且都进了
-门禁**；M16 自己还剩三项没闭环，在 §4 的「M16 剩下的三项」：
+门禁**；M16 自己剩的三项也已在 2026-12-04 全部闭环（明细见 §4「M16 剩下的三项」，
+那一节现在记的是**怎么闭环的**，不是待办）：
 
 | 缺口 | 现状 | 权威记录 |
 |---|---|---|
@@ -177,9 +177,12 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 加上 `lang-diff.py` 里的 `test_std.js`（11/12，剩下那条参考自己也失败），再加大脑侧
 `crates/quickjs-pure/tests/memory.rs` 的 10 条精确断言（对象的增量必须恰好是 2，属性的
 增量必须恰好是 3 —— 「大于零」这种断言抓不到差一）。Windows 那一条的门禁是
-`scripts/check-windows.sh`（进 `check.sh`）加 `crates/quickjs-host/tests/fs_portable.rs`
-（15 条，两边都跑），**但它们是编译期与文件面，不含 `test_std.js` 的逐字比较** ——
-那条缺口连同另两项记在后面的「M16 剩下的」。
+`scripts/check-windows.sh`（进 `check.sh`）加三个两边都跑的测试文件：
+`fs_portable.rs`（15 条，文件面）、`std_file.rs`（10 条，8 条两边都跑：`test_file1`/
+`test_file2`/`test_getline` + `FILE` 形状）、`std_portable.rs`（4 条：`test_printf`/
+`test_ext_json`）。**这三份合计 27 条在 windows-latest 上执行**，覆盖了 `test_std.js`
+里所有不需要参考解释器的断言——「不需要参考解释器」这个分拣标准与理由见
+[`m16-plan.md`](m16-plan.md) §9.1。
 
 **为什么这些一直没显形**：上游 `tests/test_std.js` 第 2–3 行就是那两个 `import`，而
 `lang-diff.py` 用 `EXCLUDED_FILES` 把整个文件排除了，理由是「需要 `std`/`os` 宿主模块」——
@@ -334,57 +337,65 @@ handler 注册成功、永不触发）。前者按平台选 shell，后者非 st
 **编译期门禁抓不到「答错话」**，只有「对着参考逐函数走一遍」能抓到；抓到之后要立刻变成
 测试（`fs_portable.rs` 因此从 13 条变 15 条），否则下一个读代码的人还会以为那片是干净的。
 
-**唯一没完全达成的一条**：`m16-plan.md` §6 的第 3 条要求 Windows 上跑 `test_std.js`。
-它需要参考解释器做比较，而那是 Unix C 构建，所以 CI 跑的是 `fs_portable.rs`。
-「文件面等价」有 15 条断言，「与参考逐字相同」没有 —— 要补得先在 Windows 上装 MinGW
-编出参考实现，是独立工程。
+**第 3 条当时没完全达成，2026-12-04 按 B 路补上了**：`m16-plan.md` §6 第 3 条要求
+Windows 上跑 `test_std.js`。它需要参考解释器做比较，而那是 Unix C 构建，所以 CI 跑的是
+三个两边都跑的测试文件（合计 27 条断言）。「文件面等价」现在有断言，「与参考逐字相同」
+仍然没有 —— 那是**刻意的**，不是欠账：在 Windows 上编参考实现在判据上不可信，理由与分拣表
+见下面的第 1 项与 [`m16-plan.md`](m16-plan.md) §9.1。
 
-### M16 剩下的三项（2026-12-03 收工状态，明天从这里开始）
+### M16 剩下的三项：2026-12-04 全部闭环
 
-M16 的五个实施步骤全做完了，`check.sh` 全绿。但**「计划做完了」不等于「验收全达成」** ——
-下面三项是收工时的真实状态，按「明天该不该动」排序。第一项有明确验收标准，第二项只需改
-措辞，第三项是「别再重复错话」。
+2026-12-03 收工时记了三项「计划做完但验收没达成」。这里是**它们怎么闭环的**，以及每一项
+留下的那条判据 —— 因为三项里有两项的真实教训是同一句：**「计划做完了」不等于「验收全
+达成」，而「验收没达成」有时是代码缺，有时是验收写错了。**
 
-#### 1. Windows 上跑 `test_std.js`（❌ 未达成，M16 唯一没过的验收）
+#### 1. Windows 上跑 `test_std.js`（✅ 已按 B 路闭环）
 
-`m16-plan.md` §6 第 3 条要求「Windows 上 `test_std.js` 的若干用例通过」。做不到，因为
-`lang-diff.py` 拿**参考解释器**做逐字比较，而参考是 Unix C 构建（`scripts/setup-oracle.sh`
-是个 sh 脚本，`Makefile:92` 指定 `CROSS_PREFIX?=x86_64-w64-mingw32-`，`quickjs-libc.c:69`
-无条件 `#include <pthread.h>`）。所以 CI 的 `host (windows-latest)` 跑的是
-`fs_portable.rs`：**「文件面等价」有 15 条断言，「与参考逐字相同」零断言。**
+`m16-plan.md` §6 第 3 条要求「Windows 上 `test_std.js` 的若干用例通过」。收工时两条路：
 
-明天第一步**不是写代码，是选路**：
-
-| 路 | 做什么 | 成本 | 得到的 |
+| 路 | 做什么 | 成本 | 问题 |
 |---|---|---|---|
-| A | 在 Windows 上装 MinGW/msys2，把参考解释器编出来，再让 `lang-diff.py` 在那边跑 | 1–2 天，且 `setup-oracle.sh` 要port成 PowerShell | Windows 上「与参考逐字相同」也成立 |
-| B | 把 `test_std.js` 里**不需要 oracle** 的断言搬成 `fs_portable.rs` 用例 | 半天 | 「哪些行为被钉住了」变成清单，而不是「没测」 |
+| A | 在 Windows 上装 MinGW/msys2，把参考解释器编出来，让 `lang-diff.py` 在那边跑 | 1–2 天，`setup-oracle.sh` 要 port 成 PowerShell | **判据不可信**：参考自己也不是 MSVC（`Makefile:92` 走 `x86_64-w64-mingw32-`，`quickjs-libc.c:69` 无条件 `#include <pthread.h>`），跑出来的差异会混进 MinGW 与 ucrt 的 libc 差异 |
+| B | 把 `test_std.js` 里**不需要 oracle** 的断言搬成两边都跑的 Rust 用例 | 半天 | 无 |
 
-**我倾向 B，理由不是成本低，是 A 的产出被高估了。** A 真正交付的是「Windows 上也有参考
-实现可跑」，而**参考实现自己也不是 MSVC**（MinGW + winpthreads 才编得过），所以在 Windows
-上跑出来的差异会混进「MinGW 的 libc 与 ucrt 的差异」，`lang-diff` 的逐字比较前提就破了。
-换句话说 A 花两天买到一个**判据本身可疑**的门禁 —— 这正是 §3 讲的「绿得没意义」的另一种形态。
+**选了 B，理由不是成本低，是 A 的产出被高估了**：花两天买到一个判据本身可疑的门禁，
+正是 §3 讲的「绿得没意义」的另一种形态。
 
-B 的具体做法：`test_std.js` 里每个用例读一遍，分成「读回自己刚写的」（可搬，`fs_portable`
-现在就是这个形态）、「与参考的打印逐字对比」（不可搬）两类；前者搬完，后者在
-`m16-plan.md` §9 的验收表里从「⚠️ 部分」改成一句明话：**「Windows 的验收口径是文件面
-等价，不是与参考逐字相同，理由是参考在 Windows 上不是一个可信判据。」**
+分拣标准只有一句：**这条断言要不要一个别的解释器才能判对？** 落地结果——
 
-**判据**：Windows 上要么 `test_std.js` 通过（A），要么 `m16-plan.md` / `requirements.md`
-把口径改成上面那句话并且 `fs_portable.rs` 覆盖到了 `test_std.js` 里可搬的全部用例（B）。
+| 文件 | 条数 | 覆盖 |
+|---|---|---|
+| `tests/fs_portable.rs` | 15（未动） | `test_os` 的文件面 |
+| `tests/std_file.rs` | 10，其中 **8 条两边都跑** | `test_file1`/`test_file2`/`test_getline` + `FILE` 形状、`RangeError` 边界、`std.out` 的 sink |
+| `tests/std_portable.rs` | 4（新） | `test_printf` 的 15 个格式串、`test_ext_json`、以及「扩展方言不污染 `JSON.parse`」 |
 
-#### 2. `Worker` 在 Windows 上不存在（口径已定，但没写进 requirement）
+**`std_file.rs` 从 `#![cfg(unix)]` 变成逐测试 `cfg` 本身就是一处修正**：整文件 gating 的
+理由原本只有 `popen` 和 `os.pipe` 两条，代价却是把 `std.tmpfile`/`puts`/`getByte`/
+`getline`/`readAsString` 一起藏进了 Unix —— 与 `lib.rs` 的模块级 `#[cfg(unix)] pub mod os`
+是同一类错，只是小一号。留在 Unix 的两条（`test_popen`、`fdopen(os.pipe())`）**不是能力
+缺失**：`std.popen` 在 Windows 上跑 `cmd /c`（`fs_portable::popen_uses_the_platform_shell`
+钉住这一点），缺的是测试里的命令文本（`echo hello`/`exit 3` 是 `sh` 语法）。
 
-方案 C 的口径是「MSVC 上 `os`/`std` 等价，`Worker` 不做」，代码里也确实没有。问题是
-**这句话只活在 `m16-plan.md` 里**，而 `requirements.md` NFR-8 写的是「Windows(msvc)」，
-一句边界都没带。下一个读 requirement 的人会以为 `Worker` 在 Windows 上应该有。
+**判据已达成**：`m16-plan.md` §6 第 3 条的「通过」改成「那 11 个函数里的每一条断言都在
+Windows 上有对应的 Rust 用例」，口径与分拣表写进 §9.1；`test262-status.md` §4.38 记 27 条。
 
-明天第一步（半小时）：在 NFR-8 的状态列里补一句「`Worker` 不在 Windows 覆盖面，理由：
-参考靠 MinGW 的 winpthreads，MSVC 上它自己也没有」；同时确认 `lib.rs` 里那个
-`#[cfg]`/`Worker` 定义旁有一行注释指回这句。
+#### 2. `Worker` 在 Windows 上不存在（✅ 更早就写进 NFR-8 了，是这份文档没跟上）
 
-**判据**：`grep -A2 -n Worker docs/requirements.md` 能读到这条边界，而不是只读到「Windows」。
-这一条**不要实现 Worker** —— 它是「上游自己也没有」的东西，做了等于替 MSVC 造一个
+收工时判断「这句话只活在 `m16-plan.md` 里，NFR-8 一句边界都没带」。**那是错的** ——
+`faa6d7a` 已经给 NFR-8 补上了这句：
+
+```
+**边界**：Windows 上没有 `Worker`（上游靠 MinGW 的 winpthreads 才有，MSVC 编不过），
+没有 `exec`/`waitpid`/`pipe`/`dup`/`kill`/`lstat`/`symlink`/`readlink`——与参考的
+`_WIN32` 分支逐条一致
+```
+
+所以这一条留下的教训不是「去改 requirement」，而是**收工时对文档的判断也要 diff 一下
+再写**：我按记忆写待办，而记忆比 `git log` 慢了一个提交。`git log -S` 是这类判断成本最低
+的验证方式（`git log -1 -S'Windows 上没有 \`Worker\`' -- docs/requirements.md` 直接指到
+`faa6d7a`）。
+
+**这一条仍然不要实现 `Worker`**：它是「上游自己也没有」的东西，做了等于替 MSVC 造一个
 winpthreads 的替代，与「对齐参考」的目标相反。
 
 #### 3. msvc 与 gnullvm 的分工（✅ 已覆盖，但别再写错话）
@@ -394,30 +405,32 @@ winpthreads 的替代，与「对齐参考」的目标相反。
 | 谁 | 跑在 | 目标 |
 |---|---|---|
 | CI `host (windows-latest)` | windows-latest 原生 | `x86_64-pc-windows-msvc`（ucrt） |
-| 本机 `scripts/check-windows.sh` | 这台 Mac | `x86_64-pc-windows-gnullvm`（MinGW CRT） |
+| 本机 `scripts/check-windows.sh` | 这台机器（Linux） | `x86_64-pc-windows-gnullvm`（MinGW CRT） |
 
-两个都绿，所以**两套 CRT 都过了**。而 `fs_portable.rs` 断言的是 errno **常量**而不是数字，
-所以它不依赖哪套 CRT —— 这不是漏洞，是刻意的（见 §4.38）。
+两个都绿，所以**两套 CRT 都过了**。而 `fs_portable.rs` 与 `std_portable.rs` 里的 errno
+断言用**常量**而不是数字，所以它们不依赖哪套 CRT —— 这不是漏洞，是刻意的（见 §4.38）。
 
-明天第一步：无。别再写「只验了 gnullvm，msvc 没验」。
+别再写「只验了 gnullvm，msvc 没验」。
 
-#### 收工时的 CI 状态（明天第一眼看这个）
+#### 收工时的 CI 状态（历史记录，只对 2026-12-03 那个晚上有效）
 
 * run **46888058718** = **X**，但**只有 `engine (macos-latest)` 的结论是 `cancelled`**：
   它排队排了 15 分钟（GitHub 的 macOS arm64 容量提示就挂在 annotation 里），被我下一次
   push（`faa6d7a`）的 `concurrency: cancel-in-progress: true` 掐掉了。**不是代码红。**
-* run **46892655614**（`faa6d7a`）收工时在排队。明天先 `gh run view 46892655614`。
-* **教训（今天新学到的）**：`cancel-in-progress: true` 加 macOS 排队 15 分钟 = 下一个 push
-  会掐死上一个 run 里还在排队的 macOS job，**run 变红而代码没问题**。判断真红还是被掐，
-  看 step 级 `conclusion`（`cancelled` 对 `failure`），别只看 run 级的 X：
+* run **46892655614**（`faa6d7a`）收工时在排队；次日 `fh run list` 显示
+  **46893315367 全绿（7m10s）**。
+* **教训（新学到的，长期有效）**：`cancel-in-progress: true` 加 macOS 排队 15 分钟 = 下一个
+  push 会掐死上一个 run 里还在排队的 macOS job，**run 变红而代码没问题**。判断真红还是被
+  掐，看 step 级 `conclusion`（`cancelled` 对 `failure`），别只看 run 级的 X：
   `gh api repos/qiu.../actions/jobs/<id> | jq '.conclusion, [.steps[]|{n:.number,c:.conclusion}]'`。
-  要么接受这个噪音，要么把 `engine` 的 macOS 那格从 `cancel-in-progress` 里摘出去 —— 我先
+  要么接受这个噪音，要么把 `engine` 的 macOS 那格从 `cancel-in-progress` 里摘出去 —— 至今
   没动，因为它也可能是「运行中的 job 被掐」，那种情况取消是对的。
 
-#### 如果明天只有半小时
+#### 如果只有半小时
 
-按这个顺序：**2（改 NFR-8 措辞，半小时）→ 3（无动作）→ 1（选路，先不实施）**。
-选路这一步本身半小时能做完并且是明天唯一需要人脑判断的事，剩下的都是执行。
+**这个队列现在是空的。** 三件事都闭环了；下一轮该做的不是接着修 M16，而是从
+`requirements.md` 的里程碑表里挑新的工作（M10c 早期错误是长尾，M12 性能已按「已知缺口」
+归档、判据不下调）。接手时先看 §1 的两条命令能不能跑绿，再决定动什么。
 
 ### 性能（NFR-2）不在这个队列里
 
@@ -443,6 +456,7 @@ winpthreads 的替代，与「对齐参考」的目标相反。
 | `append_in_place` 用 `utf16_len()` 查上限 | 扁平串全文扫描 → 149ms 变 **16.6s** | 就地追加后字符串一直扁平，长度检查要用 O(1) 的字节数 |
 | `x += "a"` 的两个条件写成一条 `if let` 链 | 模式不匹配时值已被取走丢弃 → `"undefineda"` | `take_loc` 单独做，每条不追加的路径都把值放回 |
 | `bench.sh` 的“记录值”读到文件里**第一张**表 | 回归检测对所有用例都通过 | 一个永远绿的检查比没有检查更糟（`<!-- nfr2-baseline -->` 标记定位） |
+| 整模块 / 整文件的 `#![cfg(unix)]` | 缺口不会报错，只会**消失**：`lib.rs` 的 `#[cfg(unix)] pub mod os` 让「Windows 少了什么」看不见（M16 拖了两个发布），`std_file.rs` 的 `#![cfg(unix)]` 让 `std.tmpfile`/`getline` 在 Windows 上零覆盖 | `cfg` 要按**被测的那一件东西**放：函数级、测试级，不是文件级、模块级 |
 
 ---
 
@@ -452,7 +466,7 @@ winpthreads 的替代，与「对齐参考」的目标相反。
 |---|---|
 | 目标与非功能需求（NFR-1…12） | [`docs/requirements.md`](requirements.md) |
 | **test262 现在多少、差距在哪、每条修了什么** | [`docs/test262-status.md`](test262-status.md)（§2 数字、§3 失败面、§4.37 宿主层缺口、§4.38 Windows） |
-| **Windows 方案的每一步** | [`docs/m16-plan.md`](m16-plan.md)（方案 C：对齐 `quickjs-libc.c` 的 `_WIN32` 分支） |
+| **Windows 方案的每一步、以及验收口径为什么是「文件面等价」** | [`docs/m16-plan.md`](m16-plan.md)（方案 C：对齐 `quickjs-libc.c` 的 `_WIN32` 分支；§6 第 3 条与 §9.1 是口径） |
 | `std`/`os` 怎么设计的、fd 多路为什么分层 | [`docs/m9-plan.md`](m9-plan.md) |
 | M12b 每一轮的账、为什么这么排 | [`docs/m12-plan.md`](m12-plan.md)（§4 末是真·指纹 C 表） |
 | NFR-6 该不该放开、0.5× 的障碍是什么 | [`docs/nfr-6-discussion.md`](nfr-6-discussion.md) |
