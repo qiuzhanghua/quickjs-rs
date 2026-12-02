@@ -81,17 +81,32 @@ crates/quickjs-capi/tests/objects.rs
 crates/quickjs-capi/tests/symbols.rs
 "
 
-# The two host exceptions, each with its argument in the file itself:
+# The four host exceptions, each with its argument in the file itself:
 #
 #   env.rs    — `setenv(3)` has no safe wrapper in any available crate.
 #   signal.rs — installing a signal handler is FFI to an OS callback; the handler only
 #               touches an `AtomicU64`, and the JavaScript call happens on the loop.
+#   sys.rs    — the Windows half of the platform layer: `GetStdHandle`, `GetConsoleMode`,
+#               `SetConsoleMode`, `GetConsoleScreenBufferInfo`. `windows-sys` exposes all
+#               four as `unsafe` because they take a raw handle and write through an
+#               out-pointer, and there is no safe crate between here and them — `rustix` is
+#               `cfg(unix)`, and the whole point of this module is to be the one place the
+#               two platforms meet. Six call sites, all `#[cfg(windows)]`, each with a
+#               SAFETY comment naming the handle's provenance.
+#   fds.rs    — the same story for descriptor readiness: `GetStdHandle` and
+#               `GetNumberOfConsoleInputEvents` are the only way to ask "is there console
+#               input waiting", and both are `unsafe` for the same reasons.
 #
-# Both are single-topic modules so a reviewer reads one file, and both are listed here so
-# that adding a third is a deliberate, visible act.
+# `sys.rs`/`fds.rs` are worth the exception rather than working around: the alternative is
+# putting the Windows API calls inside `os.rs`, which would spread `unsafe` across forty
+# functions instead of confining it to the eight lines that actually need it. Both files are
+# single-topic, and both use `unsafe` only under `#[cfg(windows)]` — the Unix build of either
+# has none, which `cargo clippy --target aarch64-apple-darwin` confirms.
 allowed="$allowed
 crates/quickjs-host/src/env.rs
 crates/quickjs-host/src/signal.rs
+crates/quickjs-host/src/sys.rs
+crates/quickjs-host/src/fds.rs
 "
 
 # `unsafe_op_in_unsafe_fn` is a lint name, not an unsafe block; the deny attributes are the
@@ -112,6 +127,6 @@ for file in $(find crates -name '*.rs' -not -path '*/target/*' | sort); do
 done
 
 if [ "$found" -eq 0 ]; then
-    echo "NFR-6 ok: unsafe is confined to the engine modules, the C ABI layer and the two documented host exceptions"
+    echo "NFR-6 ok: unsafe is confined to the engine modules, the C ABI layer and the four documented host exceptions"
 fi
 exit "$found"

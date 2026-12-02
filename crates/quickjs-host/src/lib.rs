@@ -32,17 +32,18 @@ pub mod env;
 pub mod eventloop;
 pub mod fds;
 pub mod fdtable;
-// `os` is `cfg(unix)` while it is built on `rustix`: NFR-8 also wants Windows, and the
-// reference's Windows `js_os_*` functions are a different implementation, not a shared
-// one. Rather than half-support Windows with a module that fails at runtime, the module is
-// absent there and the CLI reports `--std` as unsupported on that platform until the
-// `windows-sys` side exists.
-#[cfg(unix)]
+// `std`/`os` on both platforms. This used to be `#[cfg(unix)]`, which made "what Windows
+// lacks" invisible: the whole module disappeared rather than the nine functions that have
+// no Windows equivalent, and `docs/test262-status.md` §4.38 is the record of how long that
+// stayed unnoticed. The split is now per function (`docs/m16-plan.md` §2.2), and the
+// platform layer beneath it is [`sys`].
+#[cfg(any(unix, windows))]
 pub mod os;
 pub mod printf;
 pub mod signal;
 pub mod std;
 pub mod stdio;
+pub mod sys;
 pub mod timers;
 
 pub use eventloop::{RunError, run_repl, run_until_idle, run_until_idle_with};

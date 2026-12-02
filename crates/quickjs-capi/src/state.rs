@@ -450,11 +450,19 @@ pub unsafe extern "C" fn JS_DumpMemoryUsage(
     };
     let report = engine::memory::dump(&memory_usage_of(usage), &census);
     // SAFETY: `fp` is a `FILE *` the caller opened; `fwrite` reads `len` bytes from `report`.
-    unsafe {
-        let write: unsafe extern "C" fn(*const c_void, usize, usize, *mut c_void) -> usize =
-            core::mem::transmute(libc::fwrite as unsafe extern "C" fn(_, _, _, _) -> _);
-        write(report.as_ptr().cast(), 1, report.len(), fp);
-    }
+    unsafe { fwrite(report.as_ptr().cast(), 1, report.len(), fp) };
+}
+
+// `fwrite(3)`, declared here rather than reached through `libc`.
+//
+// `libc` is a `cfg(unix)` dependency of this crate — its only job is `dlopen`, which has no
+// Windows equivalent here (`src/modules.rs` reports native modules as unloadable there).
+// `fwrite` is not in that category: it is C89 and every Windows toolchain this could be
+// built with links it from the CRT, so an `extern "C"` declaration is both portable and one
+// fewer platform-specific dependency.
+unsafe extern "C" {
+    /// The C library's buffered write.
+    fn fwrite(ptr: *const c_void, size: usize, count: usize, stream: *mut c_void) -> usize;
 }
 
 /// The C struct, as the engine's own structure — field for field, so the renderer takes one

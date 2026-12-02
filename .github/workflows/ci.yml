@@ -12,10 +12,10 @@
 #   host        the real gate (`scripts/check.sh`) on Unix. The oracle-dependent
 #               steps skip loudly when `oracle/` is absent, which it always is in CI:
 #               that checkout is a build product, not vendored source.
-#   windows-host  `cargo check` for the three crates that do not build on Windows yet.
-#               `continue-on-error` is the honest encoding of a known gap: it runs and
-#               it prints its 40 errors, but it does not turn every push red. Delete
-#               that line as the last step of M16 (`docs/m16-plan.md` §6, item 2).
+#   windows-host  the Windows half of the host layer, which used to be 40 compile errors
+#               deep (`docs/test262-status.md` §4.38). M16 wrote that branch, so this job
+#               is now a real gate rather than a `continue-on-error` note: it builds and
+#               runs the host crate's tests on windows-latest.
 #
 # What is *not* here, on purpose: `scripts/bench.sh --assert`. It judges wall-clock
 # ratios against a table measured on the author's machine, and a shared CI runner would
@@ -85,12 +85,37 @@ jobs:
         run: ./scripts/check.sh
 
   windows-host:
-    name: host compile (windows-latest) — known gap, see docs/test262-status.md §4.38
+    name: host (windows-latest)
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: cargo check (quickjs-host, quickjs-cli, quickjs-capi)
-        run: cargo check -p quickjs-host -p quickjs-cli -p quickjs-capi
+      # `scripts/check.sh` passes `--offline` to cargo, so the registry cache has to be
+      # filled first — see the `host` job for the failure this prevents.
+      - name: cargo fetch
+        run: cargo fetch
+      - name: cargo clippy -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # The engine crates plus the host layer. Every one of them compiles here now — that is
+      # what M16 changed — and `quickjs-host`'s own tests are the behavioural half:
+      # `tests/fs_portable.rs` is the only integration test in the crate that is *not*
+      # `#![cfg(unix)]`, and it asserts the parts of the file surface the reference itself
+      # fixes: a binary-mode round trip, a 64-bit seek, the descriptor-number round trip, and
+      # errno *constants* rather than numbers. Before it existed the Windows branch of
+      # `sys.rs`/`fdtable.rs`/`stdio.rs` had no coverage on any machine
+      # (`docs/test262-status.md` §4.38).
+      #
+      # What is still *not* asserted here: `tests/test_std.js`, the M9 acceptance basis. It
+      # compares against the reference interpreter, which is a Unix C build, so the `host`
+      # job owns it. "Windows equals Unix" is therefore checked in two halves, and this job
+      # owns the compile and file-surface halves.
+      - name: cargo test
+        run: >
+          cargo test
+          -p quickjs-gc -p quickjs-parse -p quickjs-regexp -p quickjs-compile
+          -p quickjs-pure -p quickjs-aot -p quickjs-host
+      - name: cargo build --release
+        run: cargo build --release -p quickjs-cli

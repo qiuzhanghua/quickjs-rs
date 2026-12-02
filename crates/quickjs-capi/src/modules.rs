@@ -431,7 +431,12 @@ pub unsafe fn exports_of(
 // ---------------------------------------------------------------------------
 
 /// A loaded library, kept open for the life of the process.
-struct Library(*mut c_void);
+///
+/// The field is `never read` on a platform without `dlopen`: [`dlopen`] there always answers
+/// `None`, so no `Library` is ever constructed and [`dlsym`] never sees one. Keeping the type
+/// rather than `cfg`-ing it away means the code above it — [`load_native_module`] — has one
+/// shape on both platforms, which is the point of the split.
+struct Library(#[allow(dead_code)] *mut c_void);
 
 /// `dlopen(path, RTLD_NOW | RTLD_LOCAL)`.
 #[cfg(unix)]

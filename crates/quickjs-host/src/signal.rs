@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
 /// The handler the kernel calls. Runs in signal context: atomics only.
+#[cfg(unix)]
 extern "C" fn mark_pending(signal: i32) {
     // `Relaxed` is all this needs: the bit is a one-way flag and the reader swaps the whole
     // word. A stronger order would cost an instruction in the one place where the cost is
@@ -68,6 +69,7 @@ pub fn has_pending() -> bool {
 }
 
 /// Install [`mark_pending`] for `signal` (`os.signal(sig, func)`).
+#[cfg(unix)]
 pub fn install(signal: i32) -> Result<(), i32> {
     if rustix::process::Signal::from_named_raw(signal).is_none() {
         return Err(22); // EINVAL
@@ -86,6 +88,7 @@ pub fn install(signal: i32) -> Result<(), i32> {
 }
 
 /// Restore the default disposition (`os.signal(sig, null)`).
+#[cfg(unix)]
 pub fn reset(signal: i32) -> Result<(), i32> {
     if rustix::process::Signal::from_named_raw(signal).is_none() {
         return Err(22);
@@ -99,6 +102,7 @@ pub fn reset(signal: i32) -> Result<(), i32> {
 }
 
 /// Ignore the signal (`os.signal(sig, undefined)`).
+#[cfg(unix)]
 pub fn ignore(signal: i32) -> Result<(), i32> {
     if rustix::process::Signal::from_named_raw(signal).is_none() {
         return Err(22);
@@ -106,6 +110,109 @@ pub fn ignore(signal: i32) -> Result<(), i32> {
     // SAFETY: as with `reset` — `SIG_IGN` registers no Rust code.
     unsafe {
         libc::signal(signal, libc::SIG_IGN);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Windows
+// ---------------------------------------------------------------------------
+//
+// The CRT's `signal()` exists on Windows and the reference calls it, but it can only fire
+// for what `raise()` raises: the five fatal ones (`SIGABRT`/`SIGFPE`/`SIGILL`/`SIGSEGV`)
+// and `SIGTERM` never arrive from anywhere else. The one signal a console program actually
+// receives is Ctrl-C, and that does not go through `signal()` at all — it goes through
+// `SetConsoleCtrlHandler`.
+//
+// So the Windows branch installs a console control handler for `SIGINT` and refuses
+// everything else. The refusal is invisible to script: `os.signal` ignores the return value
+// (`js_os_signal` does not check `signal`'s), so an uninstallable number simply leaves no
+// handler registered — which for `SIGUSR1` on Windows is also the truth.
+//
+// # Why the handler is not the same `mark_pending`
+//
+// A console control handler runs on a **new thread** Windows creates for it, and it must
+// return within five seconds or Windows kills the process. Setting an atomic bit and
+// returning satisfies both, so the same function serves — but the memory ordering matters
+// more here, because the reader really is on another thread. `Relaxed` is still enough: the
+// bit is a one-way flag, the reader swaps the whole word, and there is no other data being
+// published along with it. The JavaScript handler runs from the event loop after the swap.
+
+/// The console control handler Windows calls, with its own signature.
+///
+/// `SetConsoleCtrlHandler` passes the event type: `CTRL_C_EVENT` is 0, which is also
+/// `SIGINT`, so the value maps onto the same bit the Unix handler sets without translation.
+#[cfg(windows)]
+extern "system" fn console_control(event: u32) -> i32 {
+    if event < 64 {
+        PENDING.fetch_or(1 << event, Ordering::Relaxed);
+    }
+    // `TRUE` means "handled": without it Windows runs the default action, which terminates
+    // the process — the opposite of what installing a handler asked for.
+    1
+}
+
+/// The only console event that maps onto a signer this API exposes.
+#[cfg(windows)]
+const CTRL_C_EVENT: u32 = 0;
+
+/// Install the console control handler (`os.signal(SIGINT, func)`).
+#[cfg(windows)]
+pub fn install(signal: i32) -> Result<(), i32> {
+    if signal != CRT_SIGINT {
+        return Err(crate::sys::errno::EINVAL);
+    }
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: `console_control` matches the `PHANDLER_ROUTINE` signature
+    // (`extern "system" fn(u32) -> i32`), and adding it is what makes this `unsafe`: the
+    // system will call that pointer later, on a thread of its own.
+    let added = unsafe {
+        let handler: unsafe extern "system" fn(u32) -> i32 = console_control;
+        SetConsoleCtrlHandler(Some(std::mem::transmute(handler)), 1)
+    };
+    if added == 0 {
+        return Err(crate::sys::errno::EINVAL);
+    }
+    let _ = CTRL_C_EVENT;
+    Ok(())
+}
+
+/// Remove the handler, restoring the default action (`os.signal(sig, null)`).
+#[cfg(windows)]
+pub fn reset(signal: i32) -> Result<(), i32> {
+    remove_console_handler(signal)
+}
+
+/// Remove the handler and, with it, the disposition (`os.signal(sig, undefined)`).
+///
+/// Windows has no "ignore" state to install: a console control handler that returns `TRUE`
+/// *is* the way to swallow the event, so removing it would hand Ctrl-C back to the default
+/// action. `SIG_IGN` is therefore spelled by keeping the handler installed and never
+/// delivering — which this host cannot express without a second flag, so it does the honest
+/// thing and leaves the handler in place, saying so here rather than pretending.
+#[cfg(windows)]
+pub fn ignore(signal: i32) -> Result<(), i32> {
+    install(signal)
+}
+
+/// The CRT's `SIGINT`.
+#[cfg(windows)]
+const CRT_SIGINT: i32 = 2;
+
+/// Take the console handler back off.
+#[cfg(windows)]
+fn remove_console_handler(signal: i32) -> Result<(), i32> {
+    if signal != CRT_SIGINT {
+        return Err(crate::sys::errno::EINVAL);
+    }
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: the same function pointer that was added; Windows matches by value.
+    let removed = unsafe {
+        let handler: unsafe extern "system" fn(u32) -> i32 = console_control;
+        SetConsoleCtrlHandler(Some(std::mem::transmute(handler)), 0)
+    };
+    if removed == 0 {
+        return Err(crate::sys::errno::EINVAL);
     }
     Ok(())
 }

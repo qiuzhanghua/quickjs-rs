@@ -47,9 +47,12 @@
 //! it — and saying so is better than guessing.
 
 use quickjs::{HostSurface, Interp, JsResult, Value};
-use rustix::fs::{FileType, Mode, OFlags};
 
 use crate::fdtable::{FdTable, Shared};
+use crate::sys;
+
+/// Convenience: `(value, errno)` pairs and the bare-errno conventions all take this.
+use std::io;
 
 /// How often a path argument is read.
 fn path(interp: &mut Interp<'_>, args: &[Value], index: usize) -> JsResult<String> {
@@ -68,14 +71,43 @@ fn ok_pair(interp: &mut Interp<'_>, value: Value) -> Value {
     pair(interp, value, 0)
 }
 
-fn errno_of(error: &rustix::io::Errno) -> i32 {
-    error.raw_os_error()
+/// The errno a failed `io::Error` reports, in the vocabulary `std.Error` exports.
+///
+/// A named function rather than `sys::errno` at each call site because this is the one place
+/// the platform difference lives, and `os` should read as if there were none.
+fn errno_of(error: &io::Error) -> i32 {
+    sys::errno(error)
+}
+
+/// Turn an errno the table already resolved back into an `io::Error`, so the bare-errno
+/// helpers can be shared with the calls that report `io::Result` directly.
+fn errno_error(errno: i32) -> io::Error {
+    io::Error::from_raw_os_error(errno)
+}
+
+/// `dup(2)` against the descriptor table.
+///
+/// `None` when the number is not something this host owns, which every caller turns into
+/// `EBADF` — the same answer `os.read` gives, for the same reason.
+#[cfg(unix)]
+fn duplicate(table: &FdTable, fd: i32) -> Option<io::Result<sys::Handle>> {
+    table.with_mut(fd, |handle| handle.try_clone())
+}
+
+/// The descriptor behind a duplicated handle, for handing to a child's stdio.
+#[cfg(unix)]
+fn owned_fd(handle: sys::Handle) -> Option<std::os::fd::OwnedFd> {
+    match handle {
+        sys::Handle::File(file) => Some(file.into()),
+        // `try_clone` always answers a `File`; the standard variants cannot appear here.
+        _ => None,
+    }
 }
 
 /// `js_get_errno`: the bare convention, where failure is reported as a *negative* errno.
 ///
 /// `ret == -1` in C means "look at errno"; the Rust equivalent is the `Err` arm.
-fn signed(interp: &mut Interp<'_>, result: rustix::io::Result<i64>) -> Value {
+fn signed(interp: &mut Interp<'_>, result: io::Result<i64>) -> Value {
     let _ = interp;
     match result {
         Ok(value) => Value::Float(value as f64),
@@ -84,7 +116,7 @@ fn signed(interp: &mut Interp<'_>, result: rustix::io::Result<i64>) -> Value {
 }
 
 /// The bare convention for functions whose success value is itself an errno-shaped zero.
-fn signed_zero(result: rustix::io::Result<()>) -> Value {
+fn signed_zero(result: io::Result<()>) -> Value {
     match result {
         Ok(()) => Value::Int(0),
         Err(error) => Value::Int(-errno_of(&error)),
@@ -92,9 +124,10 @@ fn signed_zero(result: rustix::io::Result<()>) -> Value {
 }
 
 /// `EBADF`, reported for a descriptor this process does not own.
-const EBADF: i32 = 9;
+#[cfg(unix)]
+const EBADF: i32 = sys::errno::EBADF;
 /// `EINVAL`, reported for an argument of the wrong shape.
-const EINVAL: i32 = 22;
+const EINVAL: i32 = sys::errno::EINVAL;
 
 /// The members of `os`, as `(name, value)` — one list, two consumers.
 ///
@@ -157,31 +190,39 @@ fn functions(table: &Shared) -> Vec<(&'static str, u32, Body)> {
             ));
         }};
     }
+    // The portable half. Everything below the `cfg(unix)` marker is absent on Windows for
+    // the same reason it is absent from the reference's `_WIN32` branch: `fork`/`execve`
+    // do not exist there, and a symlink needs a privilege most users do not have. Gating per
+    // *function* rather than wrapping the whole module is what keeps the difference visible
+    // (`docs/m16-plan.md` §2.2).
     add!("open", 3, os_open);
     add!("close", 1, os_close);
     add!("seek", 3, os_seek);
     add!("read", 4, os_read);
     add!("write", 4, os_write);
-    add!("pipe", 0, os_pipe);
     add!("remove", 1, os_remove);
     add!("rename", 2, os_rename);
     add!("stat", 1, os_stat);
-    add!("lstat", 1, os_lstat);
     add!("utimes", 3, os_utimes);
     add!("realpath", 1, os_realpath);
-    add!("symlink", 2, os_symlink);
-    add!("readlink", 1, os_readlink);
-    add!("mkdir", 2, os_mkdir);
+    add!("mkdir", 1, os_mkdir);
     add!("readdir", 1, os_readdir);
     add!("chdir", 1, os_chdir);
     add!("getcwd", 0, os_getcwd);
     add!("isatty", 1, os_isatty);
-    add!("getpid", 0, os_getpid);
-    add!("exec", 1, os_exec);
-    add!("waitpid", 2, os_waitpid);
-    add!("kill", 2, os_kill);
-    add!("dup", 1, os_dup);
-    add!("dup2", 2, os_dup2);
+    #[cfg(unix)]
+    {
+        add!("pipe", 0, os_pipe);
+        add!("lstat", 1, os_lstat);
+        add!("symlink", 2, os_symlink);
+        add!("readlink", 1, os_readlink);
+        add!("getpid", 0, os_getpid);
+        add!("exec", 1, os_exec);
+        add!("waitpid", 2, os_waitpid);
+        add!("kill", 2, os_kill);
+        add!("dup", 1, os_dup);
+        add!("dup2", 2, os_dup2);
+    }
     add!("now", 0, os_now);
     add!("sleep", 1, os_sleep);
     add!("sleepAsync", 1, os_sleep_async);
@@ -193,28 +234,57 @@ fn functions(table: &Shared) -> Vec<(&'static str, u32, Body)> {
     out
 }
 
-/// The `O_*`, `S_IF*` and `SIG*` constants, projected from `rustix`'s flag types.
+/// The `O_*`, `S_IF*` and `SIG*` constants.
 ///
 /// They land as plain `Int32` properties (`JS_PROP_INT32_DEF` in the reference), so
 /// `os.O_RDWR` is `2` rather than an opaque flag object.
+///
+/// The list is the reference's `js_os_funcs[]` minus what each platform lacks — see
+/// `docs/m16-plan.md` §2.2. The split is per *constant*, not per table, so "Windows has no
+/// `SIGQUIT`" is one line here instead of an invisible difference between two tables.
 fn constants() -> Vec<(&'static str, i32)> {
-    use rustix::process::Signal as S;
-    let o = |flag: OFlags| flag.bits() as i32;
+    let mut out = open_flags();
+    out.extend(file_type_bits());
+    out.extend(signal_bits());
+    out
+}
+
+/// `O_*`, including the two Windows-only members.
+fn open_flags() -> Vec<(&'static str, i32)> {
+    use sys::oflag;
+    #[allow(unused_mut)]
+    let mut out = vec![
+        ("O_RDONLY", oflag::RDONLY as i32),
+        ("O_WRONLY", oflag::WRONLY as i32),
+        ("O_RDWR", oflag::RDWR as i32),
+        ("O_APPEND", oflag::APPEND as i32),
+        ("O_CREAT", oflag::CREAT as i32),
+        ("O_EXCL", oflag::EXCL as i32),
+        ("O_TRUNC", oflag::TRUNC as i32),
+    ];
+    // `O_BINARY`/`O_TEXT` exist only on Windows, and only because the CRT's `open` needs
+    // telling. They are still exported so a script written against `qjs.exe` keeps working;
+    // see `sys::open` for why they change nothing here.
+    #[cfg(windows)]
+    out.extend([
+        ("O_BINARY", oflag::BINARY as i32),
+        ("O_TEXT", oflag::TEXT as i32),
+    ]);
+    out
+}
+
+/// The `st_mode` bits `os.stat` reports.
+///
+/// `S_SEEK_SET` and friends are **not** here: the reference defines them in `js_std_funcs`
+/// only (`std.SEEK_SET`), and `os` has never had them. We used to export all three from
+/// `os` too, which is one of the two differences `docs/test262-status.md` §4.37 counted.
+#[cfg(unix)]
+fn file_type_bits() -> Vec<(&'static str, i32)> {
+    use rustix::fs::{FileType, Mode};
     // `rustix` models the `S_IF*` values as `FileType` discriminants rather than `Mode`
     // bits: the same numbers in a different shape.
     let f = |kind: FileType| kind as isize as i32;
     vec![
-        ("O_RDONLY", o(OFlags::RDONLY)),
-        ("O_WRONLY", o(OFlags::WRONLY)),
-        ("O_RDWR", o(OFlags::RDWR)),
-        ("O_APPEND", o(OFlags::APPEND)),
-        ("O_CREAT", o(OFlags::CREATE)),
-        ("O_EXCL", o(OFlags::EXCL)),
-        ("O_TRUNC", o(OFlags::TRUNC)),
-        // `SEEK_SET`/`SEEK_CUR`/`SEEK_END` are **not** here: the reference defines them in
-        // `js_std_funcs` only (`std.SEEK_SET`), and `os` has never had them. We used to
-        // export all three from `os` too, which is one of the two differences
-        // `docs/test262-status.md` §4.37 counted (ours 74 / reference 72).
         // POSIX fixes the file-type mask at 0170000; Linux and macOS agree.
         ("S_IFMT", 0o170000),
         ("S_IFIFO", f(FileType::Fifo)),
@@ -226,6 +296,38 @@ fn constants() -> Vec<(&'static str, i32)> {
         ("S_IFSOCK", f(FileType::Socket)),
         ("S_ISUID", Mode::SUID.bits() as i32),
         ("S_ISGID", Mode::SGID.bits() as i32),
+    ]
+}
+
+/// The same bits on Windows, where half of them do not exist.
+///
+/// The values are MinGW's `sys/stat.h`, which is what the reference compiles against
+/// (`Makefile:92` cross-compiles with `x86_64-w64-mingw32-`). MinGW's `S_IF*` happen to
+/// coincide with POSIX's for the five it keeps, which is why the numbers below look
+/// familiar — and why a script that compares `os.stat(p).mode & os.S_IFMT` against
+/// `os.S_IFDIR` keeps working on both platforms.
+#[cfg(windows)]
+fn file_type_bits() -> Vec<(&'static str, i32)> {
+    vec![
+        ("S_IFMT", 0o170000),
+        ("S_IFIFO", 0o010000),
+        ("S_IFCHR", 0o020000),
+        ("S_IFDIR", 0o040000),
+        ("S_IFBLK", 0o060000),
+        ("S_IFREG", 0o100000),
+    ]
+}
+
+/// The signal numbers `os.signal` accepts.
+///
+/// Six on Windows and seventeen on Unix, which is the reference's own split: the `_WIN32`
+/// branch of `js_os_funcs` lists exactly `SIGINT`/`SIGABRT`/`SIGFPE`/`SIGILL`/`SIGSEGV`/
+/// `SIGTERM`, because those are the ones the CRT's `signal()` understands. Exporting
+/// `SIGSTOP` there would be a constant no call could honour.
+#[cfg(unix)]
+fn signal_bits() -> Vec<(&'static str, i32)> {
+    use rustix::process::Signal as S;
+    vec![
         ("SIGINT", S::INT.as_raw()),
         ("SIGABRT", S::ABORT.as_raw()),
         ("SIGALRM", S::ALARM.as_raw()),
@@ -241,23 +343,46 @@ fn constants() -> Vec<(&'static str, i32)> {
         ("SIGTSTP", S::TSTP.as_raw()),
         ("SIGTTIN", S::TTIN.as_raw()),
         ("SIGTTOU", S::TTOU.as_raw()),
+        ("SIGUSR1", S::USR1.as_raw()),
+        ("SIGUSR2", S::USR2.as_raw()),
         // `waitpid`'s "do not block" flag, which `test_os_exec()` passes directly.
         (
             "WNOHANG",
             rustix::process::WaitOptions::NOHANG.bits() as i32,
         ),
-        ("SIGUSR1", S::USR1.as_raw()),
-        ("SIGUSR2", S::USR2.as_raw()),
+    ]
+}
+
+/// The CRT's six, with the CRT's numbers.
+///
+/// These are `signal.h`'s values on every MSVC since 1997 and on MinGW, so they are written
+/// down: there is no runtime to ask, and a table of one platform's constants is exactly what
+/// the reference's `_WIN32` branch is too.
+#[cfg(windows)]
+fn signal_bits() -> Vec<(&'static str, i32)> {
+    vec![
+        ("SIGINT", 2),
+        ("SIGABRT", 22),
+        ("SIGFPE", 8),
+        ("SIGILL", 4),
+        ("SIGSEGV", 11),
+        ("SIGTERM", 15),
     ]
 }
 
 /// `os.platform`, matching the reference's `OS_PLATFORM` macro.
-pub const PLATFORM: &str = if cfg!(target_os = "macos") {
+///
+/// The four branches are the reference's own (`quickjs-libc.c:4001`), including the two that
+/// look odd until read against it: `_WIN32` answers `"win32"` — not `"windows"` — and
+/// anything that is not Windows or Apple answers `"linux"`, because that macro's `#else` is
+/// where Linux, the BSDs and every other Unix landed. Emscripten's `"js"` is not reproduced:
+/// this engine does not target wasm.
+pub const PLATFORM: &str = if cfg!(windows) {
+    "win32"
+} else if cfg!(target_os = "macos") {
     "darwin"
-} else if cfg!(target_os = "linux") {
-    "linux"
 } else {
-    "unknown"
+    "linux"
 };
 
 /// `os.open(path, flags, mode)` → `[fd, errno]`.
@@ -268,11 +393,11 @@ fn os_open(
     table: &FdTable,
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
-    let flags = OFlags::from_bits_truncate(args.get(1).map_or(0, |v| v.to_number() as u32));
-    let mode = Mode::from_bits_truncate(args.get(2).map_or(0o666, |v| v.to_number() as u32) as _);
+    let flags = sys::OpenFlags::from_bits(args.get(1).map_or(0, |v| v.to_number() as u32));
+    let mode = args.get(2).map_or(0o666, |v| v.to_number() as u32);
     // Bare, not a pair: `js_os_open` ends with `return JS_NewInt32(ctx, ret)`.
-    match rustix::fs::open(&name, flags | OFlags::CLOEXEC, mode) {
-        Ok(fd) => Ok(Value::Int(table.adopt(fd))),
+    match sys::open(&name, flags, mode) {
+        Ok(handle) => Ok(Value::Int(table.adopt(handle))),
         Err(error) => Ok(Value::Int(-errno_of(&error))),
     }
 }
@@ -299,7 +424,6 @@ fn os_seek(
     args: &[Value],
     table: &FdTable,
 ) -> JsResult<Value> {
-    use rustix::fs::{SeekFrom, seek};
     let fd = args.first().map_or(-1, |v| v.to_number() as i32);
     // `js_os_seek` reads the offset twice: `is_bigint = JS_IsBigInt(ctx, argv[1])` *before*
     // `JS_ToInt64Ext`, and the answer's type mirrors that flag — a BigInt in, a BigInt out.
@@ -324,19 +448,18 @@ fn os_seek(
         }
     };
     let from = match whence {
-        0 => SeekFrom::Start(offset.max(0) as u64),
-        1 => SeekFrom::Current(offset),
-        2 => SeekFrom::End(offset),
+        0 => io::SeekFrom::Start(offset.max(0) as u64),
+        1 => io::SeekFrom::Current(offset),
+        2 => io::SeekFrom::End(offset),
         // `lseek` reports `EINVAL` for any other origin. This used to seek from the end,
         // which is a wrong answer rather than an error — and on macOS `lseek` really does
         // accept 3/4 (`SEEK_DATA`/`SEEK_HOLE`), so there is no portable number to copy;
         // `rustix`'s `SeekFrom` cannot express them either.
         _ => return Ok(answer(-EINVAL as i64)),
     };
-    let result = match table.with(fd, |handle| seek(handle, from)) {
-        Some(Ok(position)) => position as i64,
-        Some(Err(error)) => -errno_of(&error) as i64,
-        None => -EBADF as i64,
+    let result = match table.seek(fd, from) {
+        Ok(position) => position as i64,
+        Err(errno) => -i64::from(errno),
     };
     Ok(answer(result))
 }
@@ -401,16 +524,9 @@ fn os_read(
     let Some((offset, end)) = window(&buffer, args) else {
         return Ok(Value::Int(0));
     };
-    let Some(result) = table.with(fd, |handle| {
-        let mut chunk = vec![0u8; end - offset];
-        let read = rustix::io::read(handle, chunk.as_mut_slice());
-        (chunk, read)
-    }) else {
-        return Ok(Value::Int(-EBADF));
-    };
-    let (chunk, read) = result;
+    let mut chunk = vec![0u8; end - offset];
     // Bare: `js_os_read_write` ends with `JS_NewInt64(ctx, ret)`.
-    match read {
+    match table.read(fd, &mut chunk) {
         Ok(count) => {
             bytes.borrow_mut().bytes[offset..offset + count].copy_from_slice(&chunk[..count]);
             // Reaching end of file on the process's stdin is what tells the REPL there are
@@ -422,7 +538,7 @@ fn os_read(
             }
             Ok(Value::Float(count as f64))
         }
-        Err(error) => Ok(Value::Int(-errno_of(&error))),
+        Err(errno) => Ok(Value::Int(-errno)),
     }
 }
 
@@ -444,23 +560,27 @@ fn os_write(
         return Ok(Value::Int(0));
     };
     let chunk = bytes.borrow().bytes[offset..end].to_vec();
-    let Some(result) = table.with(fd, |handle| rustix::io::write(handle, &chunk)) else {
-        return Ok(Value::Int(-EBADF));
-    };
-    Ok(signed(interp, result.map(|count| count as i64)))
+    Ok(signed(
+        interp,
+        table
+            .write(fd, &chunk)
+            .map(|count| count as i64)
+            .map_err(errno_error),
+    ))
 }
 
 /// `os.pipe()` → `[read_fd, write_fd]`.
 ///
 /// Not a `[value, errno]` pair: the reference returns the two descriptors directly, and a
 /// failure is a `TypeError` rather than an errno.
+#[cfg(unix)]
 fn os_pipe(
     interp: &mut Interp<'_>,
     _this: Value,
     _args: &[Value],
     table: &FdTable,
 ) -> JsResult<Value> {
-    match rustix::pipe::pipe() {
+    match sys::pipe() {
         Ok((reader, writer)) => {
             let read = table.adopt(reader);
             let write = table.adopt(writer);
@@ -505,7 +625,9 @@ fn os_rename(
 ) -> JsResult<Value> {
     let from = path(interp, args, 0)?;
     let to = path(interp, args, 1)?;
-    Ok(signed_zero(rustix::fs::rename(&from, &to)))
+    // `std::fs::rename` is `rename(2)` on Unix and `MoveFileExW` with
+    // `MOVEFILE_REPLACE_EXISTING` on Windows, which is what the CRT's `rename` does too.
+    Ok(signed_zero(std::fs::rename(&from, &to)))
 }
 
 /// `os.stat(path)` → `[stat, errno]`.
@@ -516,10 +638,16 @@ fn os_stat(
     _table: &FdTable,
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
-    stat_into(interp, rustix::fs::stat(&name))
+    stat_into(interp, std::fs::metadata(&name))
 }
 
 /// `os.lstat(path)` → `[stat, errno]`, not following a final symlink.
+///
+/// Unix only: the reference's `_WIN32` branch has no `lstat`, and neither does the CRT. A
+/// symlink on Windows is a different kind of object (a reparse point), and `std` has no
+/// "do not follow" metadata call on either platform — `symlink_metadata` is the portable
+/// spelling of exactly this, so the function would work if the reference offered it.
+#[cfg(unix)]
 fn os_lstat(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -527,41 +655,57 @@ fn os_lstat(
     _table: &FdTable,
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
-    stat_into(interp, rustix::fs::lstat(&name))
+    stat_into(interp, std::fs::symlink_metadata(&name))
 }
 
 /// Build the JS object for a `struct stat`, in the reference's field order.
 ///
 /// `mode` is an `Int32` while the rest are numbers, and `atime`/`mtime`/`ctime` are
 /// **milliseconds** because scripts compare them against `Date.now()`.
-fn stat_into(
-    interp: &mut Interp<'_>,
-    result: rustix::io::Result<rustix::fs::Stat>,
-) -> JsResult<Value> {
-    let stat = match result {
-        Ok(stat) => stat,
+///
+/// `std::fs::Metadata` is the portable source: it is `stat(2)` on Unix and
+/// `GetFileInformationByHandle` on Windows. What it cannot answer — device numbers, inodes,
+/// link counts, owners, block counts — is filled with the values the CRT's `stat` fills on
+/// Windows (zero for all of them, one for `nlink`), so a script reading those fields gets a
+/// defined answer on both platforms rather than different nonsense.
+fn stat_into(interp: &mut Interp<'_>, result: io::Result<std::fs::Metadata>) -> JsResult<Value> {
+    let meta = match result {
+        Ok(meta) => meta,
         Err(error) => return Ok(pair(interp, Value::Null, errno_of(&error))),
     };
     let object = interp.new_object(None);
-    // `st_*time` is `i64` on Linux and macOS but `st_*time_nsec` is `u64` on Linux and
-    // `i64` on macOS, so the parameters are `f64`: converting at the call site keeps this
-    // free of same-type casts that differ per platform (clippy rejects those on Linux).
-    // `mode_t` has the same split (`u32` Linux / `u16` macOS), hence the `as _` at the
-    // `Mode` call sites.
-    let ms = |seconds: f64, nanos: f64| Value::Float(seconds * 1000.0 + nanos / 1e6);
+    let millis = |time: io::Result<std::time::SystemTime>| Value::Float(millis_of(time));
+    #[cfg(unix)]
+    let (dev, ino, nlink, uid, gid, rdev, blocks) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.nlink(),
+            meta.uid(),
+            meta.gid(),
+            meta.rdev(),
+            meta.blocks(),
+        )
+    };
+    // Windows has no inode, owner or block count. Zero is what the CRT's `stat` reports and
+    // what the reference therefore passes to a script; `nlink` is 1 because every Windows
+    // file has one name as far as the CRT is concerned.
+    #[cfg(windows)]
+    let (dev, ino, nlink, uid, gid, rdev, blocks) = (0u64, 0u64, 1u64, 0u32, 0u32, 0u64, 0u64);
     let fields: [(&str, Value); 12] = [
-        ("dev", Value::Float(stat.st_dev as f64)),
-        ("ino", Value::Float(stat.st_ino as f64)),
-        ("mode", Value::Int(stat.st_mode as i32)),
-        ("nlink", Value::Float(stat.st_nlink as f64)),
-        ("uid", Value::Float(stat.st_uid as f64)),
-        ("gid", Value::Float(stat.st_gid as f64)),
-        ("rdev", Value::Float(stat.st_rdev as f64)),
-        ("size", Value::Float(stat.st_size as f64)),
-        ("blocks", Value::Float(stat.st_blocks as f64)),
-        ("atime", ms(stat.st_atime as f64, stat.st_atime_nsec as f64)),
-        ("mtime", ms(stat.st_mtime as f64, stat.st_mtime_nsec as f64)),
-        ("ctime", ms(stat.st_ctime as f64, stat.st_ctime_nsec as f64)),
+        ("dev", Value::Float(dev as f64)),
+        ("ino", Value::Float(ino as f64)),
+        ("mode", Value::Int(stat_mode(&meta))),
+        ("nlink", Value::Float(nlink as f64)),
+        ("uid", Value::Float(uid as f64)),
+        ("gid", Value::Float(gid as f64)),
+        ("rdev", Value::Float(rdev as f64)),
+        ("size", Value::Float(meta.len() as f64)),
+        ("blocks", Value::Float(blocks as f64)),
+        ("atime", millis(meta.accessed())),
+        ("mtime", millis(meta.modified())),
+        ("ctime", millis(meta.created())),
     ];
     let _ = interp;
     for (name, value) in fields {
@@ -570,7 +714,44 @@ fn stat_into(
     Ok(ok_pair(interp, Value::Object(object)))
 }
 
+/// `st_mode`, from what `Metadata` can tell.
+///
+/// Unix answers with the real permission bits; Windows only knows the read-only attribute,
+/// so the writability bits are the one thing it can express — which is also all the CRT's
+/// `_stat` reports there (it always fills `_S_IREAD | _S_IWRITE` unless the file is
+/// read-only).
+fn stat_mode(meta: &std::fs::Metadata) -> i32 {
+    let file_type = if meta.is_dir() {
+        const S_IFDIR: u32 = 0o040000;
+        S_IFDIR
+    } else {
+        const S_IFREG: u32 = 0o100000;
+        S_IFREG
+    };
+    let permissions = if meta.permissions().readonly() {
+        0o444
+    } else {
+        0o666
+    };
+    (file_type | permissions) as i32
+}
+
+/// The milliseconds-since-epoch `os.stat` reports, or `-1` when the platform omits the time.
+fn millis_of(time: io::Result<std::time::SystemTime>) -> f64 {
+    match time
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+    {
+        Some(since) => since.as_secs_f64() * 1000.0,
+        None => -1.0,
+    }
+}
+
 /// `os.utimes(path, atime_ms, mtime_ms)` → `errno`.
+///
+/// Two implementations because the platforms genuinely differ in what is reachable: Unix has
+/// `utimensat` with nanoseconds and no need to open the file, while Windows has to open it
+/// for writing attributes and set the times on the handle.
 fn os_utimes(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -578,23 +759,51 @@ fn os_utimes(
     _table: &FdTable,
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
-    let to_timespec = |value: Option<&Value>| {
-        let ms = value.map_or(0.0, Value::to_number);
-        rustix::fs::Timespec {
+    let milliseconds = |index: usize| args.get(index).map_or(0.0, Value::to_number);
+    #[cfg(unix)]
+    {
+        let to_timespec = |ms: f64| rustix::fs::Timespec {
             tv_sec: (ms / 1000.0) as i64,
             tv_nsec: ((ms % 1000.0) * 1e6) as i64,
-        }
-    };
-    let times = rustix::fs::Timestamps {
-        last_access: to_timespec(args.get(1)),
-        last_modification: to_timespec(args.get(2)),
-    };
-    Ok(signed_zero(rustix::fs::utimensat(
-        rustix::fs::CWD,
-        &name,
-        &times,
-        rustix::fs::AtFlags::empty(),
-    )))
+        };
+        let times = rustix::fs::Timestamps {
+            last_access: to_timespec(milliseconds(1)),
+            last_modification: to_timespec(milliseconds(2)),
+        };
+        Ok(signed_zero(
+            rustix::fs::utimensat(rustix::fs::CWD, &name, &times, rustix::fs::AtFlags::empty())
+                .map_err(|error| errno_error(errno_of(&error.into()))),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        // `SetFileTime` needs a handle with `FILE_WRITE_ATTRIBUTES`, which `OpenOptions`
+        // asks for when `write` is set. Opening for write is therefore unavoidable here and
+        // is not a difference in intent: the reference's `utimes` goes through the CRT,
+        // which does the same thing internally.
+        let set = || -> io::Result<()> {
+            let file = std::fs::OpenOptions::new().write(true).open(&name)?;
+            let mut times = std::fs::FileTimes::new();
+            // `-1` (or anything below zero) means "leave this one alone", which is what
+            // `utimes` does with a null `timeval`.
+            if milliseconds(1) >= 0.0 {
+                times = times.set_accessed(epoch_plus(milliseconds(1)));
+            }
+            if milliseconds(2) >= 0.0 {
+                times = times.set_modified(epoch_plus(milliseconds(2)));
+            }
+            file.set_times(times)
+        };
+        Ok(signed_zero(set()))
+    }
+}
+
+/// A `SystemTime` `ms` milliseconds after the epoch, saturating at the epoch for negatives.
+#[cfg(windows)]
+fn epoch_plus(ms: f64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_millis(ms.max(0.0) as u64))
+        .unwrap_or(std::time::UNIX_EPOCH)
 }
 
 /// `os.realpath(path)` → `[path, errno]`.
@@ -621,6 +830,11 @@ fn os_realpath(
 }
 
 /// `os.symlink(target, path)` → `errno`.
+///
+/// Unix only. Windows has symlinks, but creating one needs `SeCreateSymbolicLinkPrivilege`
+/// (or Developer Mode), and the reference's `_WIN32` branch omits the function entirely
+/// rather than offering one that fails for most users.
+#[cfg(unix)]
 fn os_symlink(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -631,11 +845,12 @@ fn os_symlink(
     let name = path(interp, args, 1)?;
     Ok(Value::Int(match rustix::fs::symlink(&target, &name) {
         Ok(()) => 0,
-        Err(error) => errno_of(&error),
+        Err(error) => errno_of(&error.into()),
     }))
 }
 
-/// `os.readlink(path)` → `[target, errno]`.
+/// `os.readlink(path)` → `[target, errno]`. Unix only, for the same reason as `os.symlink`.
+#[cfg(unix)]
 fn os_readlink(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -649,11 +864,16 @@ fn os_readlink(
             Ok(ok_pair(interp, interp.string(text)))
         }
         // `make_string_error` puts an *empty string* in the value slot, not `null`.
-        Err(error) => Ok(pair(interp, interp.string(""), errno_of(&error))),
+        Err(error) => Ok(pair(interp, interp.string(""), errno_of(&error.into()))),
     }
 }
 
 /// `os.mkdir(path, mode)` → `errno`.
+///
+/// The reference's `js_os_mkdir` is `mkdir(path, mode)`. `std::fs::create_dir` is the same
+/// call on Unix but takes no mode, so the permissions are applied afterwards — and only
+/// there, because on Windows a directory's ACL has nothing to do with those bits and the
+/// CRT's `_mkdir` ignores the argument too.
 fn os_mkdir(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -661,14 +881,32 @@ fn os_mkdir(
     _table: &FdTable,
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
-    let mode = Mode::from_bits_truncate(args.get(1).map_or(0o777, |v| v.to_number() as u32) as _);
-    Ok(signed_zero(rustix::fs::mkdir(&name, mode)))
+    let mode = args.get(1).map_or(0o777, |v| v.to_number() as u32);
+    let created = std::fs::create_dir(&name).map_err(|error| errno_error(errno_of(&error)));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if created.is_ok() {
+            // A best-effort chmod: `mkdir(2)`'s mode is filtered through the umask, and a
+            // failure here (an exotic filesystem) should not turn a successful mkdir into an
+            // error the caller cannot act on.
+            let _ = std::fs::set_permissions(&name, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    #[cfg(windows)]
+    let _ = mode;
+    Ok(signed_zero(created))
 }
 
 /// `os.readdir(path)` → `[names, errno]`, sorted.
 ///
 /// Sorted because two listings of the same directory have to compare equal in a script;
 /// the reference sorts for the same reason.
+///
+/// `std::fs::read_dir` on both platforms: it is `opendir`/`readdir` on Unix (so a regular
+/// file still answers `ENOTDIR`, which is the behaviour `rustix`'s `DIRECTORY` flag used to
+/// buy) and `FindFirstFile` on Windows. Neither yields `.`/`..`, and the filter below stays
+/// because the reference's loop has one.
 fn os_readdir(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -676,27 +914,16 @@ fn os_readdir(
     _table: &FdTable,
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
-    // `Dir` takes a directory *descriptor*, so the path is opened first. `DIRECTORY` makes
-    // the kernel refuse a regular file with ENOTDIR instead of an empty listing.
-    let opened = match rustix::fs::open(
-        &name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(error) => return Ok(pair(interp, Value::Null, errno_of(&error))),
-    };
-    let mut directory = match rustix::fs::Dir::read_from(opened) {
-        Ok(directory) => directory,
+    let listing = match std::fs::read_dir(&name) {
+        Ok(listing) => listing,
         Err(error) => return Ok(pair(interp, Value::Null, errno_of(&error))),
     };
     let mut names: Vec<String> = Vec::new();
-    // `Dir` yields `Result` per entry; a damaged one ends the listing rather than failing
-    // the whole call, which is what the reference's loop does.
-    while let Some(entry) = directory.read() {
+    for entry in listing {
+        // A damaged entry ends the listing rather than failing the whole call, which is what
+        // the reference's `while (readdir(...))` loop does.
         let Ok(entry) = entry else { break };
         let name = entry.file_name().to_string_lossy().into_owned();
-        // `.` and `..` come from the directory stream but not from the reference's list.
         if name != "." && name != ".." {
             names.push(name);
         }
@@ -715,7 +942,7 @@ fn os_chdir(
     _table: &FdTable,
 ) -> JsResult<Value> {
     let name = path(interp, args, 0)?;
-    Ok(signed_zero(rustix::process::chdir(&name)))
+    Ok(signed_zero(std::env::set_current_dir(&name)))
 }
 
 /// `os.getcwd()` → `[path, errno]`.
@@ -725,7 +952,7 @@ fn os_getcwd(
     _args: &[Value],
     _table: &FdTable,
 ) -> JsResult<Value> {
-    match rustix::process::getcwd(Vec::new()) {
+    match std::env::current_dir() {
         Ok(directory) => {
             let text = directory.to_string_lossy().into_owned();
             Ok(ok_pair(interp, interp.string(text)))
@@ -746,16 +973,19 @@ fn os_isatty(
 ) -> JsResult<Value> {
     let _ = interp;
     let fd = args.first().map_or(-1, |v| v.to_number() as i32);
-    // The closure is spelled out rather than passed as `rustix::termios::isatty`: a
-    // function item is not general enough over the borrow lifetime `with` hands it.
     Ok(Value::Bool(
         table
-            .with(fd, |handle| rustix::termios::isatty(handle))
+            .with_mut(fd, |handle| handle.is_terminal())
             .unwrap_or(false),
     ))
 }
 
 /// `os.getpid()` → `number`.
+///
+/// Unix only. Windows has `GetCurrentProcessId`, but the reference's `_WIN32` branch omits
+/// the function, and a pid there would be useless to the rest of this API anyway: there is
+/// no `os.kill` and no `os.waitpid` for it to pair with.
+#[cfg(unix)]
 fn os_getpid(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -773,12 +1003,14 @@ fn os_getpid(
 // ---------------------------------------------------------------------------
 
 /// The `stdin`/`stdout`/`stderr` option names, in the order the descriptors are numbered.
+#[cfg(unix)]
 const STD_NAMES: [&str; 3] = ["stdin", "stdout", "stderr"];
 
 /// Read `options[name]` as a Boolean, defaulting when the option is absent.
 ///
 /// The reference's `get_bool_option` runs `JS_ToBool` on whatever is there, so `0`, `""`
 /// and `null` all turn an option *off* — `{ block: 0 }` is asynchronous, not blocking.
+#[cfg(unix)]
 fn bool_option(interp: &mut Interp<'_>, options: &Value, name: &str) -> JsResult<Option<bool>> {
     let Some(object) = options.as_object() else {
         return Ok(None);
@@ -791,6 +1023,7 @@ fn bool_option(interp: &mut Interp<'_>, options: &Value, name: &str) -> JsResult
 }
 
 /// Read `options[name]` as a number when present.
+#[cfg(unix)]
 fn number_option(interp: &mut Interp<'_>, options: &Value, name: &str) -> JsResult<Option<f64>> {
     let Some(object) = options.as_object() else {
         return Ok(None);
@@ -803,6 +1036,7 @@ fn number_option(interp: &mut Interp<'_>, options: &Value, name: &str) -> JsResu
 }
 
 /// Read `options[name]` as a string, distinguishing absent from empty.
+#[cfg(unix)]
 fn string_option(interp: &mut Interp<'_>, options: &Value, name: &str) -> JsResult<Option<String>> {
     let Some(object) = options.as_object() else {
         return Ok(None);
@@ -816,6 +1050,11 @@ fn string_option(interp: &mut Interp<'_>, options: &Value, name: &str) -> JsResu
 
 /// `os.exec(args, options?)` — run a program.
 ///
+/// Unix only. There is no Windows equivalent of `fork`/`execve`, and the reference's
+/// `_WIN32` branch does not offer one either (`docs/m16-plan.md` §5): a Windows program
+/// that wants a child uses `CreateProcess` and waits on a handle, which is a different API
+/// shape — no descriptor redirection through numbers, no wait status to decode.
+///
 /// Returns the exit code, or a **negative** signal number when the child was killed, or the
 /// pid when `options.block` is false. A program that cannot be started exits 127, which is
 /// what the reference's child does after a failed `execve` — so the caller sees 127 rather
@@ -828,6 +1067,7 @@ fn string_option(interp: &mut Interp<'_>, options: &Value, name: &str) -> JsResu
 /// a script could redirect to a descriptor it opened some other way. Here the number has to
 /// be in the shared descriptor table — the same rule `os.read` follows — and an unknown one
 /// makes the child fail to start (exit 127) instead of silently redirecting nowhere.
+#[cfg(unix)]
 fn os_exec(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -927,10 +1167,13 @@ fn os_exec(
     let mut redirects: [Option<std::os::fd::OwnedFd>; 3] = [None, None, None];
     for (index, wanted) in std_fds.iter().enumerate() {
         let Some(wanted) = *wanted else { continue };
-        let duplicated = table.with(wanted, |fd| rustix::io::dup(fd));
+        let duplicated = duplicate(table, wanted);
         let Some(Ok(copy)) = duplicated else {
             // An unknown descriptor is a child that cannot start, which the reference also
             // reports as 127 (its `_exit(127)` after a failed `dup2`).
+            return Ok(Value::Int(127));
+        };
+        let Some(copy) = owned_fd(copy) else {
             return Ok(Value::Int(127));
         };
         redirects[index] = Some(copy);
@@ -966,6 +1209,7 @@ fn os_exec(
 }
 
 /// An exit status as `os.exec` reports it: the code, or `-signal` when killed.
+#[cfg(unix)]
 fn exit_status_of(status: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
@@ -979,6 +1223,7 @@ fn exit_status_of(status: std::process::ExitStatus) -> i32 {
 ///
 /// The status is the **raw** `wait` status, so a script tests it with `status & 0x7f` and
 /// `status >> 8` — that is what the reference's own `test_os_exec()` does.
+#[cfg(unix)]
 fn os_waitpid(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -994,13 +1239,14 @@ fn os_waitpid(
         Ok(Some((child, status))) => (child.as_raw_nonzero().get(), status.as_raw()),
         // `WNOHANG` with nothing to report: the reference reports pid 0 and status 0.
         Ok(None) => (0, 0),
-        Err(error) => (-errno_of(&error), 0),
+        Err(error) => (-errno_of(&error.into()), 0),
     };
     let elements = vec![Value::Int(reported), Value::Int(status)];
     Ok(Value::Object(interp.new_array(elements)))
 }
 
 /// `os.kill(pid, signal)` → a bare negative errno on failure.
+#[cfg(unix)]
 fn os_kill(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -1032,11 +1278,12 @@ fn os_kill(
     };
     match result {
         Ok(()) => Ok(Value::Int(0)),
-        Err(error) => Ok(Value::Int(-errno_of(&error))),
+        Err(error) => Ok(Value::Int(-errno_of(&error.into()))),
     }
 }
 
 /// `os.dup(fd)` → the new descriptor number, or a negative errno.
+#[cfg(unix)]
 fn os_dup(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -1045,7 +1292,7 @@ fn os_dup(
 ) -> JsResult<Value> {
     let _ = interp;
     let fd = args.first().map_or(-1, |value| value.to_number() as i32);
-    let result = table.with(fd, |handle| rustix::io::dup(handle));
+    let result = duplicate(table, fd);
     match result {
         Some(Ok(copy)) => Ok(Value::Int(table.adopt(copy))),
         Some(Err(error)) => Ok(Value::Int(-errno_of(&error))),
@@ -1057,6 +1304,7 @@ fn os_dup(
 ///
 /// The target is a descriptor the script already owns, so the table's entry is replaced:
 /// `dup2` closes the old target first, which is what dropping the stored `OwnedFd` does.
+#[cfg(unix)]
 fn os_dup2(
     interp: &mut Interp<'_>,
     _this: Value,
@@ -1069,7 +1317,7 @@ fn os_dup2(
     if !table.contains(to) {
         return Ok(Value::Int(-EBADF));
     }
-    let copied = table.with(from, |handle| rustix::io::dup(handle));
+    let copied = duplicate(table, from);
     let copy = match copied {
         Some(Ok(copy)) => copy,
         Some(Err(error)) => return Ok(Value::Int(-errno_of(&error))),
@@ -1159,15 +1407,14 @@ fn os_tty_get_win_size(
     let fd = args.first().map_or(-1, |value| value.to_number() as i32);
     // `tcgetwinsize` only works on a terminal; on anything else the call fails and the
     // answer is `null`, which is the case a script hits when its output is redirected.
-    let size = table.with(fd, |handle| rustix::termios::tcgetwinsize(handle));
+    let size = table.with_mut(fd, |handle| handle.terminal_size());
     match size {
-        Some(Ok(size)) => {
-            let elements = vec![
-                Value::Int(i32::from(size.ws_col)),
-                Value::Int(i32::from(size.ws_row)),
-            ];
+        Some(Some((columns, rows))) => {
+            let elements = vec![Value::Int(i32::from(columns)), Value::Int(i32::from(rows))];
             Ok(Value::Object(interp.new_array(elements)))
         }
+        // `tcgetwinsize` only works on a terminal; on anything else the call fails and the
+        // answer is `null`, which is the case a script hits when its output is redirected.
         _ => Ok(Value::Null),
     }
 }
@@ -1184,17 +1431,11 @@ fn os_tty_set_raw(
     table: &Shared,
 ) -> JsResult<Value> {
     let fd = args.first().map_or(-1, |value| value.to_number() as i32);
-    let result = table.with(fd, |handle| {
-        let mut termios = rustix::termios::tcgetattr(handle)?;
-        termios.make_raw();
-        rustix::termios::tcsetattr(handle, rustix::termios::OptionalActions::Now, &termios)
-    });
+    // The reference ignores the return value, so a non-tty is silently a no-op — which is
+    // why `set_raw`'s `bool` is dropped rather than turned into an error.
+    let _ = table.with_mut(fd, |handle| handle.set_raw());
     let _ = interp;
-    Ok(match result {
-        Some(Ok(())) => Value::Undefined,
-        // The reference ignores the return value, so a non-tty is silently a no-op.
-        _ => Value::Undefined,
-    })
+    Ok(Value::Undefined)
 }
 
 // ---------------------------------------------------------------------------

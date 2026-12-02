@@ -29,9 +29,9 @@
 //! `std.out.puts("a"); print("b")` could come out as `ba`. `std.err` does go to the real
 //! stderr, which is unbuffered in the reference too.
 
+use crate::sys::Handle;
 use std::cell::RefCell;
 use std::io::Write;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::rc::Rc;
 
 use quickjs::object::PropertyKey;
@@ -95,17 +95,17 @@ pub fn note_stdin_eof() {
 }
 
 enum Kind {
-    /// A descriptor this host owns.
-    Fd(OwnedFd),
+    /// A descriptor this host owns — a `File` on both platforms, see [`crate::sys::Handle`].
+    Fd(Handle),
     /// A child process, with this side's end of its pipe.
     Child {
         child: std::process::Child,
-        pipe: OwnedFd,
+        pipe: Handle,
     },
     /// The host's output sink — what `std.out` is here.
     Sink,
     /// The real stderr.
-    Stderr,
+    Stderr(Handle),
     /// The real stdin, borrowed rather than owned.
     ///
     /// Borrowing is what makes `fileno()` answer **0**: the reference's `std.in` wraps
@@ -114,15 +114,15 @@ enum Kind {
     /// `os.setReadHandler(std.in.fileno(), …)` and would then wait on a descriptor the
     /// terminal never writes to. Owning nothing also keeps the existing promise that a
     /// script closing `std.in` cannot take the process's stdin with it.
-    Stdin,
+    Stdin(Handle),
 }
 
 impl FileState {
-    /// Wrap an owned descriptor. `start` is the position to report before any I/O.
-    pub fn from_fd(fd: OwnedFd, start: i64) -> Self {
+    /// Wrap an owned handle. `start` is the position to report before any I/O.
+    pub fn from_fd(mut fd: Handle, start: i64) -> Self {
         // `SEEK_CUR` with offset zero asks whether the descriptor is seekable without
         // moving it; a pipe answers `ESPIPE`.
-        let seekable = rustix::fs::seek(&fd, rustix::fs::SeekFrom::Current(0)).is_ok();
+        let seekable = fd.is_seekable();
         FileState {
             kind: Kind::Fd(fd),
             read_buf: Vec::new(),
@@ -137,7 +137,7 @@ impl FileState {
     }
 
     /// Wrap a child's pipe. `close` waits for the child and reports its raw wait status.
-    pub fn from_child(child: std::process::Child, pipe: OwnedFd) -> Self {
+    pub fn from_child(child: std::process::Child, pipe: Handle) -> Self {
         FileState {
             kind: Kind::Child { child, pipe },
             read_buf: Vec::new(),
@@ -169,14 +169,14 @@ impl FileState {
     /// `std.in`: descriptor 0, borrowed.
     pub fn stdin() -> Self {
         FileState {
-            kind: Kind::Stdin,
+            kind: Kind::Stdin(Handle::Stdin),
             ..FileState::sink()
         }
     }
 
     pub fn stderr() -> Self {
         FileState {
-            kind: Kind::Stderr,
+            kind: Kind::Stderr(Handle::Stderr),
             ..FileState::sink()
         }
     }
@@ -187,26 +187,33 @@ impl FileState {
         self.closed
     }
 
-    /// The descriptor behind this stream, when it has one.
-    pub fn fd(&self) -> Option<BorrowedFd<'_>> {
-        match &self.kind {
-            Kind::Fd(fd) => Some(fd.as_fd()),
-            Kind::Child { pipe, .. } => Some(pipe.as_fd()),
-            // `rustix::stdio::stdin` is a `BorrowedFd<'static>`, which is what lets
-            // this outlive the temporary `std::io::stdin()` handle returns.
-            Kind::Stdin => Some(rustix::stdio::stdin()),
-            Kind::Sink | Kind::Stderr => None,
+    /// The handle behind this stream, when it has one.
+    ///
+    /// `&mut` because reading or writing a `std::fs::File` needs it. `Sink` has none: it
+    /// writes through [`emit`] rather than to a descriptor, which is what lets the CLI
+    /// capture `print` output.
+    pub fn handle_mut(&mut self) -> Option<&mut Handle> {
+        match &mut self.kind {
+            Kind::Fd(fd) => Some(fd),
+            Kind::Child { pipe, .. } => Some(pipe),
+            Kind::Stdin(handle) => Some(handle),
+            Kind::Stderr(handle) => Some(handle),
+            Kind::Sink => None,
         }
     }
 
     /// The number `fileno()` reports.
+    ///
+    /// On Unix this is the descriptor itself. On Windows a handle has no number, so the
+    /// number is whatever [`crate::fdtable`] assigned — which is why it is remembered here
+    /// (`number`) rather than derived.
     pub fn file_number(&self) -> i32 {
         match &self.kind {
-            Kind::Fd(fd) => fd.as_raw_fd(),
-            Kind::Child { pipe, .. } => pipe.as_raw_fd(),
-            Kind::Stdin => 0,
+            Kind::Fd(fd) => fd.number(),
+            Kind::Child { pipe, .. } => pipe.number(),
+            Kind::Stdin(_) => 0,
             Kind::Sink => 1,
-            Kind::Stderr => 2,
+            Kind::Stderr(_) => 2,
         }
     }
 
@@ -215,16 +222,16 @@ impl FileState {
         self.read_buf.clear();
         self.read_pos = 0;
         let mut chunk = [0u8; CHUNK];
-        let Some(fd) = self.fd() else {
+        let Some(fd) = self.handle_mut() else {
             return false;
         };
-        match rustix::io::read(fd, chunk.as_mut_slice()) {
+        match fd.read(chunk.as_mut_slice()) {
             Ok(0) => {
                 self.eof = true;
                 // Stdin reaching end of file is how a piped REPL says "no more lines".
                 // `repl.js` never unregisters its read handler, so without this the loop
                 // would poll a descriptor that is permanently readable-at-EOF forever.
-                if matches!(self.kind, Kind::Stdin) {
+                if matches!(self.kind, Kind::Stdin(_)) {
                     note_stdin_eof();
                 }
                 false
@@ -233,7 +240,7 @@ impl FileState {
                 self.read_buf.extend_from_slice(&chunk[..count]);
                 true
             }
-            Err(error) if error == rustix::io::Errno::INTR => self.refill(),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => self.refill(),
             Err(_) => {
                 self.error = true;
                 false
@@ -280,34 +287,23 @@ impl FileState {
             return 0;
         }
         let buffered = std::mem::take(&mut self.write_buf);
-        match &self.kind {
-            Kind::Sink => {
-                emit(interp, &buffered);
-                0
-            }
-            Kind::Stdin => {
+        // The sink needs `interp` and therefore cannot go through `handle_mut`, so it is
+        // matched first and the rest — including the two standard streams — take the
+        // ordinary handle path. That is what keeps stderr on the same code as a file
+        // instead of a second copy of `write_all`.
+        if matches!(self.kind, Kind::Sink) {
+            emit(interp, &buffered);
+            return 0;
+        }
+        let Some(fd) = self.handle_mut() else {
+            self.error = true;
+            return EBADF;
+        };
+        match write_all(fd, &buffered) {
+            Ok(()) => 0,
+            Err(errno) => {
                 self.error = true;
-                EBADF
-            }
-            Kind::Stderr => match std::io::stderr().write_all(&buffered) {
-                Ok(()) => 0,
-                Err(_) => {
-                    self.error = true;
-                    EIO
-                }
-            },
-            _ => {
-                let Some(fd) = self.fd() else {
-                    self.error = true;
-                    return EBADF;
-                };
-                match write_all(fd, &buffered) {
-                    Ok(()) => 0,
-                    Err(errno) => {
-                        self.error = true;
-                        errno
-                    }
-                }
+                errno
             }
         }
     }
@@ -316,7 +312,7 @@ impl FileState {
     fn write(&mut self, interp: &mut Interp<'_>, bytes: &[u8]) -> usize {
         // A sink or stderr has no position and no reason to buffer, so it goes straight
         // out — which is also what keeps the sink's ordering honest against `print`.
-        if matches!(self.kind, Kind::Sink | Kind::Stderr | Kind::Stdin) {
+        if matches!(self.kind, Kind::Sink | Kind::Stderr(_) | Kind::Stdin(_)) {
             self.write_buf.extend_from_slice(bytes);
             return match self.flush(interp) {
                 0 => bytes.len(),
@@ -343,8 +339,8 @@ impl FileState {
             0 => offset,
             1 => self.pos.saturating_add(offset),
             _ => match self
-                .fd()
-                .and_then(|fd| rustix::fs::seek(fd, rustix::fs::SeekFrom::End(0)).ok())
+                .handle_mut()
+                .and_then(|fd| fd.seek(std::io::SeekFrom::End(0)).ok())
             {
                 Some(size) => size as i64 + offset,
                 None => return ESPIPE,
@@ -353,10 +349,10 @@ impl FileState {
         if target < 0 {
             return EINVAL;
         }
-        let Some(fd) = self.fd() else {
+        let Some(fd) = self.handle_mut() else {
             return ESPIPE;
         };
-        match rustix::fs::seek(fd, rustix::fs::SeekFrom::Start(target as u64)) {
+        match fd.seek(std::io::SeekFrom::Start(target as u64)) {
             Ok(_) => {
                 // Only on success: `fseek` clears the end-of-file indicator, a failed one
                 // leaves it. Dropping read-ahead is what makes the clearing meaningful —
@@ -369,21 +365,21 @@ impl FileState {
                 self.error = false;
                 0
             }
-            Err(error) => error.raw_os_error(),
+            Err(error) => crate::sys::errno(&error),
         }
     }
 }
 
 /// Write every byte, which is the `fwrite` contract: a short write is one to finish, not
 /// one to report.
-fn write_all(fd: BorrowedFd<'_>, bytes: &[u8]) -> Result<(), i32> {
+fn write_all(fd: &mut Handle, bytes: &[u8]) -> Result<(), i32> {
     let mut rest = bytes;
     while !rest.is_empty() {
-        match rustix::io::write(fd, rest) {
+        match fd.write(rest) {
             Ok(0) => return Err(EIO),
             Ok(count) => rest = &rest[count..],
-            Err(error) if error == rustix::io::Errno::INTR => {}
-            Err(error) => return Err(error.raw_os_error()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(crate::sys::errno(&error)),
         }
     }
     Ok(())
@@ -531,13 +527,28 @@ fn method_close(
 }
 
 /// A `wait` status in the raw form `pclose` returns.
-#[cfg(unix)]
+///
+/// The raw form is `wait(2)`'s: the exit code shifted into the high byte, or the signal
+/// number in the low seven bits. A script decodes it with `status >> 8` and `status & 0x7f`,
+/// which is what the reference's own `test_std.js` does.
+///
+/// Windows has no signals to put in the low bits, and the CRT's `_pclose` reports the exit
+/// code directly rather than waiting for `wait(2)`'s encoding. The shift is kept anyway,
+/// because a script that decodes by hand is what this number exists for and having it mean
+/// two things on two platforms would be worse than a cosmetic difference.
 fn status_to_raw(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-    match status.code() {
-        Some(code) => code << 8,
-        // Killed by a signal: the low seven bits carry the signal number.
-        None => status.signal().unwrap_or(0),
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        match status.code() {
+            Some(code) => code << 8,
+            // Killed by a signal: the low seven bits carry the signal number.
+            None => status.signal().unwrap_or(0),
+        }
+    }
+    #[cfg(windows)]
+    {
+        status.code().unwrap_or(0) << 8
     }
 }
 

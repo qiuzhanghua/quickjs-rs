@@ -15,15 +15,14 @@
 //! project prefers over a stub that silently does nothing.
 
 use std::cell::RefCell;
-use std::os::fd::OwnedFd;
 use std::rc::Rc;
 
 use quickjs::object::PropertyKey;
 use quickjs::value::Wtf8;
 use quickjs::{Gc, HostSurface, Interp, JsObject, JsResult, Value};
-use rustix::fs::{Mode, OFlags};
 
 use crate::stdio::{self, FileState, Slab};
+use crate::sys::{self, Handle, OpenFlags};
 
 /// Where the `FILE` prototype is parked. See [`prototype_of`].
 const PROTO_KEY: &str = "\u{0}std.FILE";
@@ -191,20 +190,21 @@ pub fn install<H: HostSurface>(
 
 /// The errno constants `std.Error` carries, in the reference's order (`js_std_error_props`).
 ///
-/// Taken from `rustix` rather than written as numbers: `ENOSYS` is 78 on macOS and 38 on
-/// Linux, and a table of literals would be right on exactly one of them.
+/// Taken from [`crate::sys::errno`] rather than written as numbers: `ENOSYS` is 78 on macOS
+/// and 38 on Linux, and a table of literals would be right on exactly one of them. Windows
+/// gets the CRT's values, which is what the reference reports there.
 const ERRNO_CONSTANTS: &[(&str, i32)] = &[
-    ("EINVAL", rustix::io::Errno::INVAL.raw_os_error()),
-    ("EIO", rustix::io::Errno::IO.raw_os_error()),
-    ("EACCES", rustix::io::Errno::ACCESS.raw_os_error()),
-    ("EEXIST", rustix::io::Errno::EXIST.raw_os_error()),
-    ("ENOSPC", rustix::io::Errno::NOSPC.raw_os_error()),
-    ("ENOSYS", rustix::io::Errno::NOSYS.raw_os_error()),
-    ("EBUSY", rustix::io::Errno::BUSY.raw_os_error()),
-    ("ENOENT", rustix::io::Errno::NOENT.raw_os_error()),
-    ("EPERM", rustix::io::Errno::PERM.raw_os_error()),
-    ("EPIPE", rustix::io::Errno::PIPE.raw_os_error()),
-    ("EBADF", rustix::io::Errno::BADF.raw_os_error()),
+    ("EINVAL", sys::errno::EINVAL),
+    ("EIO", sys::errno::EIO),
+    ("EACCES", sys::errno::EACCES),
+    ("EEXIST", sys::errno::EEXIST),
+    ("ENOSPC", sys::errno::ENOSPC),
+    ("ENOSYS", sys::errno::ENOSYS),
+    ("EBUSY", sys::errno::EBUSY),
+    ("ENOENT", sys::errno::ENOENT),
+    ("EPERM", sys::errno::EPERM),
+    ("EPIPE", sys::errno::EPIPE),
+    ("EBADF", sys::errno::EBADF),
 ];
 
 type Body = Box<dyn for<'i> FnMut(&mut Interp<'i>, Value, &[Value]) -> JsResult<Value>>;
@@ -304,26 +304,22 @@ fn js_puts(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Va
 /// are fine (`"rr"` passes) and anything outside the allowed set is a `TypeError`:
 /// `"rwa+b"` for `open`, `"rw"` for `popen`, `"rwa+"` for `fdopen`. `b` is accepted and
 /// ignored, since there is no text mode here.
-fn parse_mode(mode: &str, allowed: &str) -> Option<OFlags> {
+fn parse_mode(mode: &str, allowed: &str) -> Option<OpenFlags> {
     if mode.is_empty() || mode.contains(|c: char| !allowed.contains(c)) {
         return None;
     }
     let plus = mode.contains('+');
-    let base = if mode.contains('a') {
-        OFlags::CREATE | OFlags::APPEND
-    } else if mode.contains('w') {
-        OFlags::CREATE | OFlags::TRUNC
-    } else {
-        OFlags::empty()
-    };
-    let access = if plus {
-        OFlags::RDWR
-    } else if mode.contains('w') || mode.contains('a') {
-        OFlags::WRONLY
-    } else {
-        OFlags::RDONLY
-    };
-    Some(base | access | OFlags::CLOEXEC)
+    // `stds` mode strings, not `open(2)` flags: this is the same `fopen` vocabulary the
+    // reference's `js_std_open` parses, so it maps onto [`OpenFlags`] rather than onto a
+    // bit set — which is what makes it platform-free.
+    Some(OpenFlags {
+        read: plus || !(mode.contains('w') || mode.contains('a')),
+        write: plus || mode.contains('w') || mode.contains('a'),
+        create: mode.contains('a') || mode.contains('w'),
+        exclusive: false,
+        truncate: mode.contains('w'),
+        append: mode.contains('a'),
+    })
 }
 
 /// Set `.errno` on the optional error argument, which is how `std.open` reports a failure
@@ -350,13 +346,13 @@ fn js_open(
     let Some(flags) = parse_mode(&mode_text, "rwa+b") else {
         return Err(interp.type_error("invalid file mode"));
     };
-    match rustix::fs::open(&name, flags, Mode::from_bits_truncate(0o666)) {
-        Ok(fd) => {
+    match sys::open(&name, flags, 0o666) {
+        Ok(handle) => {
             set_errno(interp, args, 2, 0);
-            new_file_in(interp, FileState::from_fd(fd, 0), slab)
+            new_file_in(interp, FileState::from_fd(handle, 0), slab)
         }
         Err(error) => {
-            set_errno(interp, args, 2, error.raw_os_error());
+            set_errno(interp, args, 2, sys::errno(&error));
             Ok(Value::Null)
         }
     }
@@ -397,12 +393,38 @@ fn js_popen(
             return Ok(Value::Null);
         }
     };
-    // The two ends are different types, so they cannot meet in one `if`; both become an
-    // `OwnedFd`, which is what the file state wants anyway.
-    let pipe: Option<OwnedFd> = if reading {
-        child.stdout.take().map(OwnedFd::from)
+    // The two ends are different types, so they cannot meet in one `if`; both become a
+    // `Handle::File`, which is what the file state wants anyway. `std::process::ChildStdout`
+    // and `ChildStdin` both convert into `std::fs::File` on every platform.
+    // There is no `From<ChildStdout> for File`; the portable route is through the
+    // platform's owned descriptor, which `File` does convert from.
+    #[cfg(unix)]
+    let pipe: Option<Handle> = if reading {
+        use std::os::fd::OwnedFd;
+        child
+            .stdout
+            .take()
+            .map(|end| Handle::File(OwnedFd::from(end).into()))
     } else {
-        child.stdin.take().map(OwnedFd::from)
+        use std::os::fd::OwnedFd;
+        child
+            .stdin
+            .take()
+            .map(|end| Handle::File(OwnedFd::from(end).into()))
+    };
+    #[cfg(windows)]
+    let pipe: Option<Handle> = if reading {
+        use std::os::windows::io::OwnedHandle;
+        child
+            .stdout
+            .take()
+            .map(|end| Handle::File(OwnedHandle::from(end).into()))
+    } else {
+        use std::os::windows::io::OwnedHandle;
+        child
+            .stdin
+            .take()
+            .map(|end| Handle::File(OwnedHandle::from(end).into()))
     };
     let Some(pipe) = pipe else {
         set_errno(interp, args, 2, 0);
@@ -426,26 +448,37 @@ fn js_tmpfile(
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("qjs-tmpfile-{}-{nonce}", std::process::id()));
-    let opened = rustix::fs::open(
-        &path,
-        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    );
-    let fd = match opened {
-        Ok(fd) => fd,
+    let flags = OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        exclusive: true,
+        truncate: false,
+        append: false,
+    };
+    let handle = match sys::open(&path.to_string_lossy(), flags, 0o600) {
+        Ok(handle) => handle,
         Err(error) => {
-            set_errno(interp, args, 0, error.raw_os_error());
+            set_errno(interp, args, 0, sys::errno(&error));
             return Ok(Value::Null);
         }
     };
-    // From here the file has a descriptor and no name; a failure to unlink leaves it
+    // From here the file has a descriptor and no name; a failure to remove leaves it
     // behind, so it is reported rather than ignored.
-    if let Err(error) = rustix::fs::unlink(&path) {
-        set_errno(interp, args, 0, error.raw_os_error());
+    //
+    // `remove_file` rather than `unlink`: on Windows a file that is still open cannot be
+    // deleted, so `tmpfile` there leaves the name behind and the file disappears when the
+    // handle closes. That is the same trade the CRT's `tmpfile` makes.
+    let unlinked = std::fs::remove_file(&path);
+    #[cfg(unix)]
+    if let Err(error) = unlinked {
+        set_errno(interp, args, 0, sys::errno(&error));
         return Ok(Value::Null);
     }
+    #[cfg(windows)]
+    let _ = unlinked;
     set_errno(interp, args, 0, 0);
-    new_file_in(interp, FileState::from_fd(fd, 0), slab)
+    new_file_in(interp, FileState::from_fd(handle, 0), slab)
 }
 
 /// `std.fdopen(fd, mode, error?)` — wrap a descriptor the script already has.
@@ -469,27 +502,31 @@ fn js_fdopen(
     if mode_text.is_empty() || mode_text.contains(|c: char| !"rwa+".contains(c)) {
         return Err(interp.type_error("invalid file mode"));
     }
-    let duplicated = match number {
-        0 => rustix::io::dup(std::io::stdin()),
-        1 => rustix::io::dup(std::io::stdout()),
-        2 => rustix::io::dup(std::io::stderr()),
+    // A standard stream is answered with its borrowed variant rather than a `dup`. The
+    // reference duplicates because it has no other way to reach an `int` there; here the
+    // variant *is* the descriptor, so `std.fdopen(1, "w")` writes to the real stdout without
+    // owning it — which also keeps `fileno()` answering 1.
+    let taken = match number {
+        0 => Ok(Handle::Stdin),
+        1 => Ok(Handle::Stdout),
+        2 => Ok(Handle::Stderr),
         // Any other number has to be one this host handed out; a number from nowhere is
         // EBADF rather than an assertion about a descriptor the process may not own.
         _ => match fds.take(number) {
-            Some(fd) => Ok(fd),
+            Some(handle) => Ok(handle),
             None => {
-                set_errno(interp, args, 2, 9);
+                set_errno(interp, args, 2, sys::errno::EBADF);
                 return Ok(Value::Null);
             }
         },
     };
-    match duplicated {
-        Ok(fd) => {
+    match taken {
+        Ok(handle) => {
             set_errno(interp, args, 2, 0);
-            new_file_in(interp, FileState::from_fd(fd, 0), slab)
+            new_file_in(interp, FileState::from_fd(handle, 0), slab)
         }
-        Err(error) => {
-            set_errno(interp, args, 2, error.raw_os_error());
+        Err(errno) => {
+            set_errno(interp, args, 2, errno);
             Ok(Value::Null)
         }
     }
