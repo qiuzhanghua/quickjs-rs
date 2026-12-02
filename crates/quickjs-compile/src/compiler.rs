@@ -3535,6 +3535,7 @@ impl Compiler {
 
         self.place_label(next);
         self.bind_loop_variable(left)?;
+
         // The reference marks the body with its own label here. Nothing jumps to it
         // once the loop is laid out, but it is not decoration: a label between the
         // store and the body is why `put_loc v; get_loc v` does *not* fold into
@@ -3563,6 +3564,22 @@ impl Compiler {
             None => self.stmt(body)?,
         }
 
+        // §14.7.5.6 `ForIn/OfBodyEvaluation` step 6: a `let`/`const` head gets a **fresh
+        // binding each iteration**, so a closure the body creates keeps that iteration's
+        // value. `CloseCaptured` is the same instruction the C-style `for` uses: it swaps in
+        // a new reference cell holding the current value.
+        //
+        // The position is the *end* of the body, not the start: closing before the body
+        // would leave the closures pointing at the cell the next `put_loc` overwrites, and
+        // `for (const x of [1,2,3]) fs.push(() => x)` answered `2,3,3` instead of `1,2,3`.
+        for name in Self::loop_binding_names(left) {
+            let pos = self.cur().cur_pos;
+            self.state().insns.push(Insn::CloseCaptured {
+                name,
+                block: loop_key,
+            });
+            self.state().insn_pos.push(pos);
+        }
         self.place_label(test);
         match kind {
             ForLoopKind::In => self.emit(Opcode::ForInNext, &[]),
@@ -3593,6 +3610,24 @@ impl Compiler {
         self.emit_scope_leave(loop_key);
         self.state().current_block = loop_parent;
         Ok(())
+    }
+
+    /// The names a `for (let … of/in …)` head declares, which need a fresh cell per
+    /// iteration. An assignment head (`for (x of …)`) declares nothing, so it is empty.
+    fn loop_binding_names(left: &ForHead) -> Vec<String> {
+        let ForHead::VarDecl(decl) = left else {
+            return Vec::new();
+        };
+        if decl.kind == VarDeclKind::Var {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        for declarator in &decl.declarators {
+            let mut idents = Vec::new();
+            declarator.target.bound_names(&mut idents);
+            names.extend(idents.into_iter().map(|ident| ident.name));
+        }
+        names
     }
 
     /// Store the value `for_xx_next` left on the stack into the loop variable.
