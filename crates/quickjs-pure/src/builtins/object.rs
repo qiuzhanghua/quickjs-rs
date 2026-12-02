@@ -20,7 +20,7 @@ use js_gc::Gc;
 /// Install `Object` and its prototype methods.
 pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     define_method(object_proto, "toString", 0, to_string, interp);
-    define_method(object_proto, "toLocaleString", 0, to_string, interp);
+    define_method(object_proto, "toLocaleString", 0, to_locale_string, interp);
     define_method(object_proto, "valueOf", 0, value_of, interp);
     define_method(object_proto, "hasOwnProperty", 1, has_own_property, interp);
     // The `__defineGetter__` family (Annex B.2.2.2). Deprecated but not removable: plenty of
@@ -213,6 +213,27 @@ fn tag_of(interp: &Interp<'_>, value: &Value) -> String {
             }
         },
         _ => "Object".to_string(),
+    }
+}
+
+/// `Object.prototype.toLocaleString`: whatever `this.toString()` answers (§20.1.3.5).
+///
+/// It used to be installed as a second name for `to_string`, which is wrong in a way that
+/// is easy to miss because the two agree on every plain object: `"".toLocaleString()` has to
+/// be `""` and `({toString(){return "x"}}).toLocaleString()` has to be `"x"`, and both were
+/// answering `[object String]`/`[object Object]`. The difference shows up through
+/// `Array.prototype.toLocaleString`, which is specified in terms of this method.
+fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let method = match &this {
+        Value::Object(object) => interp.get_property(object, "toString")?,
+        primitive => {
+            let boxed = interp.object_from(primitive)?;
+            interp.get_property(&boxed, "toString")?
+        }
+    };
+    match method {
+        Some(method) => interp.call_value(method, this, Vec::new()),
+        None => Err(interp.type_error("toString is not a function")),
     }
 }
 

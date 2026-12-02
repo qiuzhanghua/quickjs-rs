@@ -157,10 +157,21 @@ fn set(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
         return Err(interp.type_error("Reflect.set target is not an object"));
     };
     let key = interp.property_key(&arg(args, 1))?;
-    interp.set_property_with_key(
+    // The fourth argument is the **receiver**, and it is not decoration: `[[Set]]` hands it
+    // to the setter it finds and passes it down to `OrdinarySet`, so a typed array's element
+    // store can tell whether it is writing through itself or through something else. The
+    // argument used to be dropped here, which made
+    // `Reflect.set(ta, 100, v, "not an object")` behave as a direct store.
+    let value = arg(args, 2);
+    let receiver = match args.get(3) {
+        None | Some(Value::Undefined) => Value::Object(object.clone()),
+        Some(receiver) => receiver.clone(),
+    };
+    interp.set_property_with_key_receiver(
         &object,
         &key,
-        arg(args, 2),
+        value,
+        Some(&receiver),
         crate::interp::DeleteFailure::Throw,
     )?;
     Ok(Value::Bool(true))

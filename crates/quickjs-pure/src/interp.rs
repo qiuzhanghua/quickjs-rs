@@ -1539,6 +1539,22 @@ impl<'a> Interp<'a> {
         // symbols — the order every schema that walks an object expects.
         let entries = object.property_entries();
         let mut numeric: Vec<u32> = Vec::new();
+        // An integer-indexed exotic object reports its indices as own keys even though they
+        // live in the buffer rather than in the property table (§10.4.5.9 step 2: the
+        // canonical numeric indices `0..TypedArrayLength-1` come first and in ascending
+        // order). The length is asked per call, so a resizable buffer's view reports the
+        // indices it has *now* — `OwnPropertyKeys/integer-indexes-resizable-array-buffer-*`.
+        if object.typed_array_parts().is_some() {
+            for index in 0..object.typed_array_length().unwrap_or(0) {
+                // `u32::try_from` cannot fail for a real length, but the length is a
+                // `usize` from a `Vec`: a view over 4 GiB of `Int8Array` is representable
+                // as an array index and one element beyond is not.
+                match u32::try_from(index) {
+                    Ok(index) => numeric.push(index),
+                    Err(_) => break,
+                }
+            }
+        }
         let mut strings: Vec<PropertyKey> = Vec::new();
         let mut symbols: Vec<PropertyKey> = Vec::new();
         for (key, _) in entries {
@@ -5221,6 +5237,25 @@ impl<'a> Interp<'a> {
         value: Value,
         on_failure: DeleteFailure,
     ) -> JsResult<()> {
+        self.set_property_with_key_receiver_aware(object, key, value, on_failure, true)
+    }
+
+    /// As [`Interp::set_property_with_key`], with the receiver explicit.
+    ///
+    /// `same_receiver` is `SameValue(O, Receiver)` from §10.4.5.5 step 1.b.i, and the two
+    /// branches it separates are observable in opposite directions: when the receiver *is*
+    /// the view the element store converts `V` first and then asks whether the index is
+    /// valid (`Set/resized-out-of-bounds-to-in-bounds-index`, where a `valueOf` puts the
+    /// index back in bounds), and when it is not, an invalid index returns `true` without
+    /// converting anything (`key-is-out-of-bounds-receiver-is-not-object`).
+    fn set_property_with_key_receiver_aware(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+        value: Value,
+        on_failure: DeleteFailure,
+        same_receiver: bool,
+    ) -> JsResult<()> {
         // A proxy's `set` trap decides, and its `false` means the same thing an
         // ordinary refusal means: a `TypeError` in strict code, nothing in sloppy code.
         if object.proxy_state().is_some() {
@@ -5258,17 +5293,21 @@ impl<'a> Interp<'a> {
             && let Some(index) = array_index(text)
             && let Some(element) = object.typed_array_element_type()
         {
-            // §10.4.5.5: an out-of-bounds index answers `true` *before* `V` is converted,
-            // so a `valueOf` with a side effect must not run. Checking the length first is
-            // what keeps `valueOfCalled` at 0 in `key-is-out-of-bounds-receiver-is-…`.
-            let length = object.typed_array_length().unwrap_or(0);
-            if index as usize >= length {
-                return Ok(());
-            }
             // A BigInt view refuses a Number and a numeric one refuses a Symbol; the spec
             // makes both a `TypeError` rather than a silent skip. The conversion runs here,
             // in `Interp`, because it is script-observable and the storage borrow inside
             // `typed_array_set` must not be held across it.
+            //
+            // It runs even for an index that is out of bounds *now*, because `V` itself can
+            // put it back in bounds: `TypedArraySetElement` converts first and asks
+            // `IsValidIntegerIndex` afterwards, which is what
+            // `Set/resized-out-of-bounds-to-in-bounds-index` asserts (a `valueOf` that
+            // resizes a 0-byte buffer to 1 makes `ta[0] = value` store 100). The write is
+            // still a no-op when the index stays out of bounds, which is why the extra
+            // length check that used to guard this has no job left.
+            if !same_receiver && index as usize >= object.typed_array_length().unwrap_or(0) {
+                return Ok(());
+            }
             let stored = self.element_value(element, value)?;
             if let Some(Err(reason)) = object.typed_array_set(index as usize, stored) {
                 return Err(self.type_error(reason));
@@ -6109,6 +6148,21 @@ impl<'a> Interp<'a> {
         // The object itself first: it may be a proxy, and then the answer is its trap's.
         if let Some(answer) = self.proxy_has(object, key)? {
             return Ok(answer);
+        }
+        // An integer-indexed exotic object answers a canonical numeric index from
+        // `IsValidIntegerIndex` alone (§10.4.5.4 step 1.b.i) — **without** walking the
+        // prototype chain. That is observable: a view the buffer has been resized away from
+        // has no indices, so `2 in view` is `false` even when
+        // `Object.getPrototypeOf(view)[2]` exists. Falling through to the chain answered
+        // `true`, which is what `TypedArray/out-of-bounds-behaves-like-detached` catches.
+        // The `[[HasProperty]]` that `in` compiles to goes through here, which is why the
+        // same rule is repeated in `has_property_key` rather than living only there.
+        if object.typed_array_parts().is_some()
+            && let Some(index) = key.as_str().and_then(array_index)
+        {
+            return Ok(object
+                .typed_array_length()
+                .is_some_and(|length| (index as usize) < length));
         }
         // A host class answers `in` for its own keys, which may live nowhere in a property
         // table — `"x" in point` is true because the class says so, not because a property
@@ -11722,6 +11776,21 @@ impl<'a> Interp<'a> {
     /// what `has_property` takes — and going through that would `ToPropertyKey` a key that is
     /// already one.
     pub fn has_property_key(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool> {
+        // An integer-indexed exotic object answers from `IsValidIntegerIndex` alone
+        // (§10.4.5.4 step 1.b.i) — the prototype chain is *not* consulted for a canonical
+        // numeric index. That is observable: a view that has been resized out of bounds
+        // has no indices, and `2 in view` must then be `false` even when
+        // `Object.getPrototypeOf(view)[2]` exists. Falling through to the chain answered
+        // `true`, which is what `TypedArray/out-of-bounds-behaves-like-detached` catches.
+        // A proxy is excluded because it has no `[[ViewedArrayBuffer]]` slot of its own.
+        if object.typed_array_parts().is_some()
+            && object.proxy_state().is_none()
+            && let Some(index) = key.as_str().and_then(array_index)
+        {
+            return Ok(object
+                .typed_array_length()
+                .is_some_and(|length| (index as usize) < length));
+        }
         let mut current = Some(object.clone());
         // Bounded by the chain, which `object_prototype_of` already guards against cycles in.
         let mut guard = 0;
@@ -11761,14 +11830,27 @@ impl<'a> Interp<'a> {
                 None => Ok(true),
             };
         }
+        // §10.4.5.5 step 1.b: a canonical numeric index on an integer-indexed exotic object
+        // never reaches `OrdinarySet`, so a setter anywhere on the chain — including
+        // `Object.defineProperty(%TypedArray%.prototype, "0", {set})` — must not run.
+        // `Set/indexed-value` asserts exactly that by installing a throwing setter there.
+        if object.typed_array_element_type().is_some()
+            && key.as_str().and_then(array_index).is_some()
+        {
+            let same = matches!(&receiver, Value::Object(other) if other.ptr_eq(object));
+            self.set_property_with_key_receiver_aware(object, key, value, on_failure, same)?;
+            return Ok(true);
+        }
         // An own accessor, or one found up the chain, receives the call with `receiver` as
         // `this` — which is the whole reason this variant exists.
         if let Some(setter) = self.lookup_setter(object, key)? {
             self.call_value(setter, receiver, vec![value])?;
             return Ok(true);
         }
-        // Otherwise it is an ordinary create-or-write, which the plain path already does.
-        self.set_property_with_key(object, key, value, on_failure)?;
+        // Otherwise it is an ordinary create-or-write, which the plain path already does —
+        // carrying the receiver comparison, which a typed array's element store can see.
+        let same = matches!(&receiver, Value::Object(other) if other.ptr_eq(object));
+        self.set_property_with_key_receiver_aware(object, key, value, on_failure, same)?;
         Ok(true)
     }
 

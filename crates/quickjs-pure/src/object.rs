@@ -395,6 +395,33 @@ impl JsObject {
         Some((buffer, element, offset, length, oob))
     }
 
+    /// The view's **stored** geometry: `(buffer, element, offset, length)` as it was built,
+    /// with no collapse for an out-of-bounds buffer.
+    ///
+    /// Apart from [`JsObject::typed_array_geometry`], which reports what a script sees, this
+    /// is what `subarray` needs: §23.2.3.30 computes `beginByteOffset` from
+    /// `O.[[ByteOffset]]`, and that slot keeps its value when the buffer shrinks — so
+    /// `oobView.subarray(1)` still starts at the original offset once the buffer grows back
+    /// (`subarray/result-byteOffset-from-out-of-bounds`).
+    pub fn typed_array_stored(
+        &self,
+    ) -> Option<(
+        Gc<JsObject>,
+        crate::builtins::typedarray::ElementType,
+        usize,
+        ViewLength,
+    )> {
+        match &self.data.borrow().kind {
+            ObjectKind::TypedArray {
+                buffer,
+                element,
+                offset,
+                length,
+            } => Some((buffer.clone(), *element, *offset, *length)),
+            _ => None,
+        }
+    }
+
     /// Whether this view's length follows its buffer rather than being fixed.
     pub fn typed_array_tracks_length(&self) -> bool {
         matches!(

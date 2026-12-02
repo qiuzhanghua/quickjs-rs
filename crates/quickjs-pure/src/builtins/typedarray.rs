@@ -1099,11 +1099,16 @@ fn elements_of(interp: &Interp<'_>, this: &Value) -> JsResult<Elements> {
 
 /// `a.join(separator)`; `toString` shares it, which is what `Array.prototype.toString` does.
 fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // §23.2.3.14: `len` comes from the record at validation, and `ToString(separator)`
+    // runs *after* that — so a separator whose `toString` resizes the buffer still joins
+    // the original count, with the elements that are no longer there reading as empty.
+    // Reading the length afterwards made `join/coerced-separator-grow` answer six zeros
+    // instead of four.
+    let elements = elements_of(interp, &this)?;
     let separator = match arg(args, 0) {
         Value::Undefined => ",".to_string(),
         other => interp.to_js_string(&other)?,
     };
-    let elements = elements_of(interp, &this)?;
     let mut parts = Vec::with_capacity(elements.len());
     for (_, element) in elements.iter() {
         parts.push(match element {
@@ -1140,26 +1145,34 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .ok_or_else(|| interp.type_error("not a typed array"))?
         .clone();
     let (buffer, element, base, length) = validate_view(interp, &object)?;
-    let value = arg(args, 0);
+    // §23.2.3.9 steps 2–4: the *value* is converted first, then `start`, then `end`, and
+    // every one of the three can run script. All three used `Value::to_number`, which
+    // answers `NaN` for an object without calling `valueOf` — so none of them ran, and
+    // `fill/coerced-value-start-end-resize` saw a view that had never been resized.
+    let stored = interp.element_value(element, arg(args, 0))?;
     let length_i = length as i64;
     let start = clamp_index(
         match args.get(1) {
             None => 0.0,
-            Some(value) => value.to_number(),
+            Some(value) => to_integer_or_infinity(interp, value)?,
         },
         length_i,
         0,
     );
     let end = clamp_index(
         match args.get(2) {
-            None => length as f64,
-            Some(value) => value.to_number(),
+            None | Some(Value::Undefined) => length as f64,
+            Some(value) => to_integer_or_infinity(interp, value)?,
         },
         length_i,
         length_i,
     );
+    // …and the view has to still fit afterwards. A length-tracking view does (the write
+    // loop simply runs off the end, which `write_element` drops), but a fixed-length one
+    // that no longer fits is a `TypeError` rather than a no-op.
+    revalidate(interp, &object)?;
     for index in start as usize..end.max(start) as usize {
-        write_element(interp, &buffer, element, base, index, value.clone())?;
+        write_element(interp, &buffer, element, base, index, stored.clone())?;
     }
     Ok(Value::Object(object))
 }
@@ -1235,18 +1248,26 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     } else {
         interp.array_like_to_args(&source)?
     };
-    let mut mapped = Vec::with_capacity(values.len());
+    // The result is created *before* the mapper runs, and each mapped value is written as
+    // soon as it comes back (§23.2.1.2.1 steps 8–10). Both halves are observable: the
+    // target's length is fixed at that point, so a mapper that resizes the buffer the target
+    // is a view of makes the remaining writes land out of bounds and be dropped — not throw
+    // (`from/from-array-mapper-makes-result-out-of-bounds`, which expects the result to keep
+    // the one element that still fit).
+    let (created, buffer, element, base) =
+        typed_array_construct_target(interp, &this, values.len())?;
     for (index, value) in values.into_iter().enumerate() {
-        match &mapper {
-            Some(mapper) => mapped.push(interp.call_value(
+        let mapped = match &mapper {
+            Some(mapper) => interp.call_value(
                 mapper.clone(),
                 this_arg.clone(),
                 vec![value, Value::Int(index as i32)],
-            )?),
-            None => mapped.push(value),
-        }
+            )?,
+            None => value,
+        };
+        write_element(interp, &buffer, element, base, index, mapped)?;
     }
-    typed_array_from_values(interp, &this, &mapped)
+    Ok(created)
 }
 
 /// `%TypedArray%.of(...items)`.
@@ -1260,13 +1281,30 @@ fn typed_array_from_values(
     constructor: &Value,
     values: &[Value],
 ) -> JsResult<Value> {
+    let (created, buffer, element, base) =
+        typed_array_construct_target(interp, constructor, values.len())?;
+    for (index, value) in values.iter().enumerate() {
+        write_element(interp, &buffer, element, base, index, value.clone())?;
+    }
+    Ok(created)
+}
+
+/// `Construct(C, « len »)` plus the bounds check, as `%TypedArray%.from`/`of` need it.
+///
+/// Answers the view along with where to write: the caller interleaves its own per-element
+/// work with the stores, and an out-of-bounds store must be dropped rather than refused.
+fn typed_array_construct_target(
+    interp: &mut Interp<'_>,
+    constructor: &Value,
+    len: usize,
+) -> JsResult<(Value, Gc<JsObject>, ElementType, usize)> {
     if !matches!(constructor, Value::Object(o) if o.is_callable()) {
         return Err(interp.type_error("not a constructor"));
     }
     let created = interp.construct(
         constructor.clone(),
         constructor.clone(),
-        vec![Value::Int(values.len() as i32)],
+        vec![Value::Int(len as i32)],
     )?;
     let Some(object) = created.as_object().cloned() else {
         return Err(interp.type_error("constructor did not answer an object"));
@@ -1277,11 +1315,13 @@ fn typed_array_from_values(
     // The constructor is arbitrary script: it may answer a shorter view than asked for,
     // which the spec refuses rather than writing past the end.
     let available = object.typed_array_length().unwrap_or(0);
-    if values.len() > available {
+    if len > available {
         return Err(interp.type_error("derived typed array has an insufficient length"));
     }
-    write_back(interp, &object, element, values)?;
-    Ok(created)
+    let Some((buffer, _, base, _)) = object.typed_array_parts() else {
+        return Err(interp.type_error("constructor did not answer a typed array"));
+    };
+    Ok((created, buffer, element, base))
 }
 
 /// A new view of `element` type holding `values`, which is what `map`/`filter`/`slice`
@@ -1295,6 +1335,23 @@ fn new_view(
     element: ElementType,
     values: &[Value],
 ) -> JsResult<Gc<JsObject>> {
+    let fresh = blank_view(interp, element, values.len())?;
+    write_back(interp, &fresh, element, values)?;
+    Ok(fresh)
+}
+
+/// A fresh, zero-filled view of `count` elements of `element`, with the intrinsic prototype.
+///
+/// The zero fill is not a shortcut: `TypedArrayCreateFromConstructor` builds the block with
+/// `CreateByteDataBlock`, which is zeroed, and the caller then decides what to store. Going
+/// through `new_view` with a vector of `Value::Int(0)` instead is what broke every BigInt
+/// species test — `0` is not convertible to a BigInt, so the *blank* result view threw
+/// before the callback ever ran.
+fn blank_view(
+    interp: &mut Interp<'_>,
+    element: ElementType,
+    count: usize,
+) -> JsResult<Gc<JsObject>> {
     let proto = interp
         .realm
         .array_buffer_proto
@@ -1303,11 +1360,8 @@ fn new_view(
     let buffer = interp.new_object(Some(proto));
     buffer.set_array_buffer(Rc::new(RefCell::new(BufferStorage::fixed(vec![
         0;
-        values.len() * element.size()
+        count * element.size()
     ]))));
-    for (index, value) in values.iter().enumerate() {
-        write_element(interp, &buffer, element, 0, index, value.clone())?;
-    }
     let proto = interp
         .realm
         .typed_array_protos
@@ -1316,7 +1370,7 @@ fn new_view(
         .or_else(|| interp.realm.typed_array_proto.clone())
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let fresh = interp.new_object(Some(proto));
-    fresh.set_typed_array(buffer, element, 0, ViewLength::Fixed(values.len()));
+    fresh.set_typed_array(buffer, element, 0, ViewLength::Fixed(count));
     Ok(fresh)
 }
 
@@ -1333,6 +1387,74 @@ fn species_create(
     element: ElementType,
     values: &[Value],
 ) -> JsResult<Gc<JsObject>> {
+    let (object, actual_element) = species_create_view(interp, receiver, element, values.len())?;
+    write_back(interp, &object, actual_element, values)?;
+    Ok(object)
+}
+
+/// `TypedArraySpeciesCreate(O, argumentsList)` for a caller that supplies the arguments.
+///
+/// `subarray` is the one that does: the spec passes `(buffer, byteOffset[, length])` straight
+/// to `TypedArrayCreateFromConstructor`, and the constructor is then what rejects a length
+/// that no longer fits.
+fn species_construct(
+    interp: &mut Interp<'_>,
+    receiver: &Gc<JsObject>,
+    arguments: Vec<Value>,
+) -> JsResult<Value> {
+    let constructor = interp.get_property(receiver, "constructor")?;
+    let species = match &constructor {
+        None | Some(Value::Undefined) => None,
+        Some(Value::Object(constructor)) => {
+            let key = interp
+                .realm
+                .well_known_key(crate::interp::WellKnown::Species);
+            interp.get_property_key(constructor, &key)?
+        }
+        Some(_) => return Err(interp.type_error("constructor is not an object")),
+    };
+    let species = match species {
+        // No `constructor`/`Symbol.species` override: `%TypedArray%` is the default, which
+        // for a view means the intrinsic constructor of its own element type.
+        Some(Value::Null) | None | Some(Value::Undefined) => {
+            let Some((_, element, _, _)) = receiver.typed_array_stored() else {
+                return Err(interp.type_error("not a typed array"));
+            };
+            let global = interp.realm.global.clone();
+            match interp.get_property(&global, element.name())? {
+                Some(constructor @ Value::Object(_)) => constructor,
+                _ => return Err(interp.type_error("not a typed array")),
+            }
+        }
+        Some(other) => other,
+    };
+    if !matches!(&species, Value::Object(o) if o.is_callable()) {
+        return Err(interp.type_error("species is not a constructor"));
+    }
+    let created = interp.construct(species.clone(), species, arguments)?;
+    if created
+        .as_object()
+        .and_then(|o| o.typed_array_element_type())
+        .is_none()
+    {
+        return Err(interp.type_error("species constructor did not answer a typed array"));
+    }
+    Ok(created)
+}
+
+/// `TypedArraySpeciesCreate(O, « count »)`, without filling the result in.
+///
+/// Split out because the *creation* is observable and has to happen before the source is
+/// read: a species constructor may resize the buffer the receiver is a view of, and
+/// `slice`/`map` are asserted to see that (`slice/speciesctor-resize`,
+/// `map/speciesctor-resizable-buffer-shrink`). Answering `(view, element type)` rather than
+/// a filled view is what lets the caller interleave its own reads.
+fn species_create_view(
+    interp: &mut Interp<'_>,
+    receiver: &Gc<JsObject>,
+    element: ElementType,
+    count: usize,
+) -> JsResult<(Gc<JsObject>, ElementType)> {
     let constructor = interp.get_property(receiver, "constructor")?;
     let species = match &constructor {
         // `undefined` — or no `constructor` at all — means "use the default".
@@ -1349,18 +1471,14 @@ fn species_create(
     };
     let species = match species {
         Some(Value::Null) | None | Some(Value::Undefined) => {
-            return new_view(interp, element, values);
+            return Ok((blank_view(interp, element, count)?, element));
         }
         Some(other) => other,
     };
     if !matches!(&species, Value::Object(o) if o.is_callable()) {
         return Err(interp.type_error("species is not a constructor"));
     }
-    let created = interp.construct(
-        species.clone(),
-        species,
-        vec![Value::Int(values.len() as i32)],
-    )?;
+    let created = interp.construct(species.clone(), species, vec![Value::Int(count as i32)])?;
     let Some(object) = created.as_object().cloned() else {
         return Err(interp.type_error("species constructor did not answer an object"));
     };
@@ -1370,11 +1488,10 @@ fn species_create(
     // A species is allowed to answer a *longer* view but not a shorter one: the spec
     // checks `srcLength <= targetLength`.
     let available = object.typed_array_length().unwrap_or(0);
-    if values.len() > available {
+    if count > available {
         return Err(interp.type_error("derived typed array has an insufficient length"));
     }
-    write_back(interp, &object, actual_element, values)?;
-    Ok(object)
+    Ok((object, actual_element))
 }
 
 /// The receiver as `(buffer, element, byte offset, element count)` after
@@ -1400,6 +1517,33 @@ fn validate_view(
     Ok((buffer, element, offset, length))
 }
 
+/// As [`validate_view`], but for the two methods that treat an out-of-bounds view as an
+/// *empty* one instead of refusing it.
+///
+/// `subarray` and `copyWithin` re-derive their geometry through
+/// `MakeTypedArrayWithBufferWitnessRecord`, whose `TypedArrayLength` is `0` when the view
+/// does not fit — they only refuse a **detached** buffer. That is why
+/// `fixedLength.subarray(evil, 1)` on a view the buffer has shrunk away answers an empty
+/// view rather than throwing (`subarray/coerced-begin-end-grow`).
+fn witness_view(
+    interp: &Interp<'_>,
+    object: &Gc<JsObject>,
+) -> JsResult<(Gc<JsObject>, ElementType, usize, usize)> {
+    let Some((buffer, element, offset, length, out_of_bounds)) = object.typed_array_geometry()
+    else {
+        return Err(interp.type_error("not a typed array"));
+    };
+    let detached = buffer
+        .array_buffer_storage()
+        .is_some_and(|storage| storage.borrow().detached);
+    if detached {
+        return Err(interp.type_error("the buffer is detached"));
+    }
+    // `out_of_bounds` without detachment already answers `(0, 0)` from `view_geometry`.
+    debug_assert!(!out_of_bounds || (offset == 0 && length == 0));
+    Ok((buffer, element, offset, length))
+}
+
 /// The receiver as `(elements, element type)`, the shape every method here starts from.
 ///
 /// A typed array is never a plain object: unlike `Array.prototype`'s methods, these do not
@@ -1412,14 +1556,23 @@ fn view_parts(interp: &mut Interp<'_>, this: &Value) -> JsResult<(Elements, Elem
     Ok((elements_of(interp, this)?, element))
 }
 
-/// Whether this view's buffer has been detached.
-fn is_detached(object: &Gc<JsObject>) -> bool {
-    let Some((buffer, _, _, _)) = object.typed_array_parts() else {
-        return false;
-    };
-    buffer
-        .array_buffer_storage()
-        .is_some_and(|storage| storage.borrow().detached)
+/// `ValidateTypedArray` again, after a coercion that may have run script.
+///
+/// `fill`, `copyWithin` and `slice` convert their own arguments *between* their first
+/// validation and the copy, and those conversions are observable: a `valueOf` can resize
+/// the buffer until the view no longer fits. The spec has these three run the check again
+/// (it is what makes the answer a `TypeError` rather than a silent read of `undefined`),
+/// and the split is per method, not a general rule — `map`, `join` and `at` do not, which
+/// is why their out-of-bounds elements are `undefined` instead of an exception. Both halves
+/// are pinned by test262, one directory at a time.
+fn revalidate(interp: &Interp<'_>, object: &Gc<JsObject>) -> JsResult<()> {
+    match object.typed_array_geometry() {
+        Some((_, _, _, _, true)) => {
+            Err(interp.type_error("the buffer was detached or resized out of bounds"))
+        }
+        Some(_) => Ok(()),
+        None => Err(interp.type_error("not a typed array")),
+    }
 }
 
 /// The callback a typed-array method requires, or a `TypeError`.
@@ -1454,8 +1607,13 @@ fn call_typed(
 /// `a.at(index)`: negative counts from the end, out of range is `undefined`.
 fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (elements, _) = view_parts(interp, &this)?;
+    // `len` is the one the record gave at validation; the *read* below happens after
+    // `ToIntegerOrInfinity` has run, so a `valueOf` that shrinks the buffer makes this
+    // answer `undefined` even though the index is inside the original length.
+    // `to_number()` could not: it answers `NaN` for an object instead of calling `valueOf`,
+    // which is how `at/coerced-index-resize` used to see the stale element.
     let length = elements.len() as f64;
-    let raw = arg(args, 0).to_number().trunc();
+    let raw = to_integer_or_infinity(interp, &arg(args, 0))?;
     let index = if raw < 0.0 { length + raw } else { raw };
     if index < 0.0 || index >= length {
         return Ok(Value::Undefined);
@@ -1517,23 +1675,21 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
     let (elements, element_type) = view_parts(interp, &this)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
-    let mut out = Vec::with_capacity(elements.len());
+    // §23.2.3.19 creates the result *before* the loop, so a species constructor that
+    // resizes the buffer makes the remaining elements read as `undefined` — which is what
+    // `map/speciesctor-resizable-buffer-shrink` asserts, callback by callback. And unlike
+    // `slice`, `map` does not re-check the source afterwards: it walks elements, so an
+    // out-of-bounds read is `undefined` rather than a `TypeError`.
+    let (target, target_element) =
+        species_create_view(interp, &receiver, element_type, elements.len())?;
+    let Some((buffer, _, base, _)) = target.typed_array_parts() else {
+        return Err(interp.type_error("not a typed array"));
+    };
     for (index, value) in elements.iter() {
-        out.push(call_typed(
-            interp,
-            &callback,
-            value,
-            index,
-            &receiver,
-            this_arg.clone(),
-        )?);
+        let mapped = call_typed(interp, &callback, value, index, &receiver, this_arg.clone())?;
+        write_element(interp, &buffer, target_element, base, index, mapped)?;
     }
-    Ok(Value::Object(species_create(
-        interp,
-        &receiver,
-        element_type,
-        &out,
-    )?))
+    Ok(Value::Object(target))
 }
 
 fn filter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1890,35 +2046,64 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
     let (elements, element_type) = view_parts(interp, &this)?;
+    // The conversions run one at a time and each may resize the buffer, so the length they
+    // are clamped against is the one from *before* each of them — which is what
+    // `copyWithin/coerced-target-start-end-shrink` pins: `copyWithin(0, evil)` on a
+    // 4-element view the coercion shrinks to 3 copies **one** element, not two.
     let length_i = elements.len() as i64;
     let target = clamp_index(to_integer_or_infinity(interp, &arg(args, 0))?, length_i, 0);
     let start = clamp_index(to_integer_or_infinity(interp, &arg(args, 1))?, length_i, 0);
     let end = match args.get(2) {
+        // The default is the length the record gave at validation, not the one the view has
+        // after the conversions — that is what makes `copyWithin(evil, 2)` on a view the
+        // coercion *grows* to 6 copy two elements (4 − 2) rather than four.
         None | Some(Value::Undefined) => length_i,
         Some(value) => clamp_index(to_integer_or_infinity(interp, value)?, length_i, length_i),
     };
-    // The index arguments are arbitrary script through `valueOf`, and one of them may
-    // detach the buffer: `copyWithin(0, {valueOf(){ detach() }})` must throw, not copy from
-    // storage that is gone. `ValidateTypedArray` therefore runs again here.
-    if is_detached(&object) {
-        return Err(interp.type_error("the buffer is detached"));
-    }
-    let count = (end - start).min(length_i - target).max(0) as usize;
+    // `Set taRecord to MakeTypedArrayWithBufferWitnessRecord(O, seq-cst)` (the spec's
+    // step 10). It does two things: a view that no longer fits — or a buffer the last
+    // `valueOf` detached — is a `TypeError` rather than a copy from storage that is gone,
+    // and `count` is then clamped by the length the view has *now*, so the same call on a
+    // view the coercion *shrinks* to 3 copies one element instead of two.
+    revalidate(interp, &object)?;
+    let current_i = object.typed_array_length().unwrap_or(0) as i64;
+    // Both halves of `count = min(final - from, len - to)` come from *different* records,
+    // which the two halves of `copyWithin/coerced-target-start-grow` pin from opposite
+    // directions: the source end is bounded by the length the view has **now** (a shrink
+    // truncates the copy), while the destination end is bounded by the length it had **at
+    // validation** (a grow does not extend a `copyWithin(2, 0)` past the original end).
+    let source_end = end.min(current_i);
+    let count = (source_end - start).min(length_i - target).max(0) as usize;
     // A temporary, because the ranges may overlap: `copyWithin(0, 1)` would otherwise read
     // values it had already overwritten.
     let source: Vec<Value> = (0..count)
         .map(|offset| elements.get(start as usize + offset))
         .collect();
-    let mut updated = elements.to_vec();
+    // Written straight into the buffer rather than through a value vector: the conversions
+    // may have *grown* the buffer, so a destination index can legitimately be past the
+    // length the method started with, and `write_element` is what knows to drop a write
+    // that only became... impossible.
+    let Some((buffer, _, base, _)) = object.typed_array_parts() else {
+        return Err(interp.type_error("not a typed array"));
+    };
     for (offset, value) in source.into_iter().enumerate() {
-        updated[target as usize + offset] = value;
+        write_element(
+            interp,
+            &buffer,
+            element_type,
+            base,
+            target as usize + offset,
+            value,
+        )?;
     }
-    write_back(interp, &object, element_type, &updated)?;
     Ok(Value::Object(object))
 }
 
 /// `a.toLocaleString()`: each element through its own `toLocaleString`, joined by `,`.
 fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    // `len` once, from the record — then each element is read and converted as the walk
+    // reaches it, so an element `toLocaleString` resizes away contributes an empty field
+    // rather than aborting the call or replaying a value that is no longer there.
     let elements = elements_of(interp, &this)?;
     let mut parts = Vec::with_capacity(elements.len());
     for (_, element) in elements.iter() {
@@ -1950,25 +2135,40 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
 
 /// `a.with(index, value)`: a copy with one element replaced.
 fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (elements, element_type) = view_parts(interp, &this)?;
-    let length = elements.len() as f64;
-    let raw = arg(args, 0).to_number().trunc();
-    let index = if raw < 0.0 { length + raw } else { raw };
-    if index < 0.0 || index >= length {
-        return Err(interp.range_error("index is out of range"));
-    }
-    let mut items = elements.to_vec();
-    items[index as usize] = arg(args, 1);
-    let receiver = this
+    let object = this
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    Ok(Value::Object(species_create(
-        interp,
-        &receiver,
-        element_type,
-        &items,
-    )?))
+    let (_, element_type, _, len) = validate_view(interp, &object)?;
+    // §23.2.3.35, in this order (§23.2.3.35 steps 3–9): the length from the record, then
+    // the index conversion, then the value conversion, and only then the validity check —
+    // so a `valueOf` that resizes decides whether `index` is legal *now*, while a negative
+    // index is still counted back from the length it was when the call started.
+    let relative = to_integer_or_infinity(interp, &arg(args, 0))?;
+    let index = if relative >= 0.0 {
+        relative
+    } else {
+        len as f64 + relative
+    };
+    let numeric = interp.element_value(element_type, arg(args, 1))?;
+    if index < 0.0 || index >= object.typed_array_length().unwrap_or(0) as f64 {
+        return Err(interp.range_error("index is out of range"));
+    }
+    let index = index as usize;
+    // The result is a fresh view of the same element type, built without reading
+    // `constructor` or `Symbol.species` — `with` is defined to ignore both
+    // (`with/ignores-species` fails if either is even *read*).
+    // The result has the *record's* length, and the substitution is `If k = actualIndex`
+    // over `k < len` — so an index that only became valid because the buffer grew matches no
+    // `k` at all and changes nothing (`with/index-validated-against-current-length`, where
+    // `ta.with(4, …)` on a 2-element record answers a 2-element copy).
+    let mut items: Vec<Value> = (0..len)
+        .map(|k| object.typed_array_element(k).unwrap_or(Value::Undefined))
+        .collect();
+    if index < len {
+        items[index] = numeric;
+    }
+    Ok(Value::Object(new_view(interp, element_type, &items)?))
 }
 
 fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -2020,80 +2220,123 @@ fn entries(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
 
 /// `a.slice(begin, end)`: a new view with a buffer of its own.
 fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (elements, element_type) = view_parts(interp, &this)?;
     let receiver = this
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let length_i = elements.len() as i64;
-    let begin = clamp_index(arg(args, 0).to_number(), length_i, 0);
+    let (_, element_type, _, src_len) = validate_view(interp, &receiver)?;
+    // §23.2.3.27: `srcLength` comes from the record, so both bounds are clamped against the
+    // length the view had *before* either conversion ran — which is what makes
+    // `lengthTracking.slice(evil)` with a growing buffer answer 4 elements and not 6.
+    let src_len_i = src_len as i64;
+    let begin = clamp_index(to_integer_or_infinity(interp, &arg(args, 0))?, src_len_i, 0);
     let end = clamp_index(
         match args.get(1) {
-            None | Some(Value::Undefined) => length_i as f64,
-            Some(value) => value.to_number(),
+            None | Some(Value::Undefined) => src_len_i as f64,
+            Some(value) => to_integer_or_infinity(interp, value)?,
         },
-        length_i,
-        length_i,
+        src_len_i,
+        src_len_i,
     );
     let count = (end - begin).max(0) as usize;
-    // Copied into a temporary first: `slice` reads the source through `[[Get]]` and builds
-    // the result through `TypedArraySpeciesCreate`, and a species override may resize the
-    // source, so the two must not be interleaved.
-    let taken: Vec<Value> = (0..count)
-        .map(|index| elements.get(begin as usize + index))
-        .collect();
-    Ok(Value::Object(species_create(
-        interp,
-        &receiver,
-        element_type,
-        &taken,
-    )?))
+    // The result view is created *before* the source is read, because the species
+    // constructor is observable and may resize the buffer `receiver` is a view of.
+    let (target, target_element) = species_create_view(interp, &receiver, element_type, count)?;
+    // Then the source is checked again — but only when there is something to copy, which is
+    // the spec's `If count > 0` guard: a zero-count `slice` of an already-detached view has
+    // to return the empty species result rather than throw
+    // (`detached-buffer-zero-count-custom-ctor-*`). `slice` is specified as a byte-range
+    // copy, so a non-empty one that no longer fits *is* a `TypeError`; `map` deliberately
+    // does not do this — its elements just read as `undefined`.
+    if count > 0 {
+        revalidate(interp, &receiver)?;
+    }
+    let Some((target_buffer, _, target_base, _)) = target.typed_array_parts() else {
+        return Err(interp.type_error("not a typed array"));
+    };
+    // Each element is read now — not from a snapshot — and an element the buffer no longer
+    // covers contributes the **target type's zero**, not the `undefined` a `[[Get]]` answers.
+    // That distinction is the whole of `slice/resize-count-bytes-to-zero`: a float view
+    // stores `ToNumber(undefined)` as `NaN`, while the spec leaves the freshly zeroed result
+    // block alone. It is stated as a byte copy ("must preserve the bit-level encoding") in
+    // §23.2.3.27, and this is that behaviour written element-wise so a species that answers
+    // a *different* element type still converts instead of reinterpreting bytes.
+    let present = receiver.typed_array_length().unwrap_or(0);
+    for offset in 0..count {
+        let index = begin as usize + offset;
+        let value = if index < present {
+            receiver
+                .typed_array_element(index)
+                .unwrap_or(Value::Undefined)
+        } else {
+            target
+                .typed_array_element_type()
+                .map_or(Value::Int(0), |kind| match kind {
+                    ElementType::BigInt64 | ElementType::BigUint64 => {
+                        Value::BigInt(js_gc::Gc::new(interp.heap, crate::bigint::BigInt::zero()))
+                    }
+                    _ => Value::Int(0),
+                })
+        };
+        write_element(
+            interp,
+            &target_buffer,
+            target_element,
+            target_base,
+            offset,
+            value,
+        )?;
+    }
+    Ok(Value::Object(target))
 }
 
 /// `a.subarray(begin, end)`: a view over the *same* buffer.
+///
+/// Built by **constructing** the species with `(buffer, byteOffset[, length])` rather than by
+/// assembling a view here, because the constructor is where the bounds are checked: a
+/// subarray whose length was computed from the pre-coercion length *can* be too long for a
+/// buffer that shrank during the conversion, and that has to be a `RangeError`
+/// (`subarray/coerced-begin-end-shrink`).
 fn subarray(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let object = this
         .as_object()
+        .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (buffer, element, base, length) = validate_view(interp, object)?;
-    let length_i = length as i64;
-    let begin = clamp_index(arg(args, 0).to_number(), length_i, 0);
-    let end = clamp_index(
-        match args.get(1) {
-            None => length as f64,
-            Some(value) => value.to_number(),
-        },
-        length_i,
-        length_i,
-    );
-    let count = (end - begin).max(0) as usize;
-    let fresh = interp.new_object(Some(
-        interp
-            .realm
-            .typed_array_proto
-            .clone()
-            .unwrap_or_else(|| interp.realm.object_proto.clone()),
-    ));
-    // A subarray of a length-tracking view tracks too — but only when `end` was left out.
-    // §23.2.3.30: `newLength` becomes `auto` only when the receiver is `auto` *and* `end` is
-    // `undefined`, so `ta.subarray(2, 6)` pins four elements even though `ta` follows its
-    // buffer. Both halves are asserted by the resizable `subarray` tests.
-    let tracks = object.typed_array_tracks_length()
-        && args
-            .get(1)
-            .is_none_or(|end| matches!(end, Value::Undefined));
-    let length = if tracks {
-        ViewLength::Tracking
-    } else {
-        ViewLength::Fixed(count)
+    let Some((buffer, element, stored_offset, _)) = object.typed_array_stored() else {
+        return Err(interp.type_error("not a typed array"));
     };
-    fresh.set_typed_array(
-        buffer,
-        element,
-        base + begin as usize * element.size(),
-        length,
-    );
-    Ok(Value::Object(fresh))
+    // `[[ByteOffset]]` keeps its value even when the view is out of bounds, so the *stored*
+    // offset is the base — a view the buffer shrank away from still starts where it did, and
+    // an `auto`-length subarray of it therefore starts there too once the buffer grows back.
+    let (_, _, _, src_len) = witness_view(interp, &object)?;
+    // §23.2.3.30: `srcLength` from the record clamps both bounds, so a `valueOf` that grows
+    // the buffer cannot widen the window past the length the call started with — but the
+    // byte offset is the clamped start index mapped onto the buffer as it is now, which is
+    // why `tracking.subarray(evil)` after a grow reports `[4, 2]` and not `[4, 0]`.
+    let src_len_i = src_len as i64;
+    let element_size = element.size();
+    let begin = clamp_index(to_integer_or_infinity(interp, &arg(args, 0))?, src_len_i, 0);
+    let begin_byte = stored_offset + begin as usize * element_size;
+    // `IsAutoLength(taRecord)` **and** an `undefined` `end`: an `auto` view with an explicit
+    // end gets a fixed length, and a fixed-length view always does.
+    let end_missing = args
+        .get(1)
+        .is_none_or(|end| matches!(end, Value::Undefined));
+    let auto = object.typed_array_tracks_length() && end_missing;
+    let mut arguments = vec![Value::Object(buffer), Value::Int(begin_byte as i32)];
+    if !auto {
+        let end = clamp_index(
+            match args.get(1) {
+                None | Some(Value::Undefined) => src_len_i as f64,
+                Some(value) => to_integer_or_infinity(interp, value)?,
+            },
+            src_len_i,
+            src_len_i,
+        );
+        let count = (end - begin).max(0);
+        arguments.push(Value::Int(count as i32));
+    }
+    species_construct(interp, &object, arguments)
 }
 
 /// The `buffer` accessor.
@@ -2444,20 +2687,31 @@ fn data_view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -
             ViewLength::Fixed(requested)
         }
     };
-    // The prototype lookup already happened — the engine builds `this` from
-    // `new.target.prototype` — but a getter there may have detached the buffer, so the
-    // check is repeated.
-    if detached(&buffer) {
-        return Err(interp.type_error("the buffer is detached"));
-    }
-    // `OrdinaryCreateFromConstructor` last, so a throwing `new.target.prototype` getter is
-    // never reached for arguments that are already refused.
+    // `OrdinaryCreateFromConstructor` is where `new.target.prototype` is read, and that
+    // getter may resize or detach the buffer — so every check has to be repeated *after*
+    // it, not before it. (`custom-proto-access-resizes-buffer-invalid-by-offset` and
+    // `…-by-length` are the two halves: the resize can break either bound.)
     let proto = interp
         .realm
         .data_view_proto
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let instance = interp.new_ctor_instance(proto)?;
+    if detached(&buffer) {
+        return Err(interp.type_error("the buffer is detached"));
+    }
+    let total_now = buffer
+        .array_buffer_storage()
+        .map(|storage| storage.borrow().bytes.len())
+        .unwrap_or(0);
+    if offset > total_now {
+        return Err(interp.range_error("byte offset is out of range"));
+    }
+    if let ViewLength::Fixed(requested) = length
+        && requested > total_now - offset
+    {
+        return Err(interp.range_error("byte length is out of range"));
+    }
     instance.set_data_view(buffer, offset, length);
     Ok(Value::Object(instance))
 }

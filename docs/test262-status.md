@@ -23,9 +23,10 @@ python3 ./scripts/test262-diff.py /tmp/now.txt     # +N fixed / -M regressed
 这类结论，全部靠这个比较得出；而总数相同的两次运行，完全可能是一次回归加一次修好
 互相抵消。`test262-diff.py` 遇到任何回归就返回非零。
 
-**当前可运行通过率 88.5%（16129/18232），v0.13.1 前重新冻结，逐用例与上一份基线相比
-+411 / -2**（resizable `ArrayBuffer` 的视图语义、非 `u` 正则按 UTF-16 码元匹配、嵌套块里
-函数声明的丢失去——§4.34 逐条列，那 2 条「回归」也逐条解释了）。
+**当前可运行通过率 89.3%（16282/18232），v0.13.1 前重新冻结，逐用例与上一份基线相比
++153 / -0**（`TypedArray` 的参数转换与重校验、`Object.prototype.toLocaleString`、
+`Reflect.set` 的 receiver、整数索引对象的 `in`/`ownKeys`/`[[Set]]`——§4.35 逐条列）。
+分母仍是 18232：这一批没有动跳过表。
 每一节的数字都是逐用例差分得来的。
 
 > 分母从 17823 涨到 18232 不是新加了用例：`resizable-arraybuffer` 不再按 feature 跳过，
@@ -56,8 +57,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18232 |
-| **可运行中通过** | **16129（88.5%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 2103 |
+| **可运行中通过** | **16282（89.3%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1950 |
 | 跳过（引擎完全没这功能） | 5664 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -1401,6 +1402,102 @@ test262 里最典型的形状是 `for (const ctor of ctors) { function f(){} …
 在这条路径上已经不一致了——记在这里，免得下次再花一次时间重查。修它要把快路径的判断
 从「接收者自己能不能写」扩到「链上没人能拦截」，与 `array:push` 的性能判据（0.19×）冲突，
 留给单独一次带测量的改动。
+
+### 4.35 「参数转换会跑脚本」这件事，在 `TypedArray` 的每个方法里都要当真（✅ 已修，+153 例）
+
+这一批没有新特性，全是同一类错误的不同面：**方法自己的参数转换可以执行任意脚本**，
+而那个脚本可以把视图脚下的缓冲区改小、改大或者搬走。§4.34 补上了「视图会跟着缓冲区变」，
+但相当多的方法仍然
+
+- 用 `Value::to_number()` 读参数（对对象答 `NaN`，**根本不调用 `valueOf`**），
+- 或者先按旧长度拍一张元素快照，再让回调去改缓冲区。
+
+前者的后果是「转换从来没跑过」，于是所有「转换时 resize」的用例都在测一个没发生的事件；
+后者让 `every/callbackfn-resize` 看到 `[0,0,0]` 而不是 `[0,0,undefined]`。
+
+#### 一次性换掉 `to_number()`（-26 个失败形态）
+
+`at`/`fill`/`with`/`slice`/`subarray`/`copyWithin` 里共九处读参数的 `to_number()` 全部换成
+`to_integer_or_infinity()`（真正的 `ToIntegerOrInfinity`：`Symbol`/`BigInt` 是 `TypeError`、
+对象走 `valueOf`）。这一条单独就救活了 `fill/coerced-*`、`fill/BigInt/return-abrupt-from-*`、
+`at/index-argument-tointeger` 等一整族用例——它们此前失败的原因与 resizable buffer 无关，
+只是「参数转换没跑」。
+
+#### 方法之间真正不同的是「转换之后还认不认旧长度」
+
+把六个方法放在一起对照，注释里逐条写清了，因为它们互相矛盾且都正确：
+
+| 方法 | 转换后的长度 | 视图越界时 | 元素读取 |
+|---|---|---|---|
+| `at` | 旧（`len` 定下标） | 不抛，答 `undefined` | 转换后按 `[[Get]]` |
+| `with` | 旧（结果长度 = 旧 `len`） | 按下标有效性决定 `RangeError` | 转换后按 `[[Get]]` |
+| `fill` | 旧 | **`TypeError`** | 写入，越界即丢 |
+| `copyWithin` | 目标端用旧、源端用**新** | **`TypeError`** | 写入，越界即丢 |
+| `slice` | 旧 | **`TypeError`**（`count > 0` 时） | **按字节复制** |
+| `subarray` | 旧（`srcLength` 钳位） | 不抛，长度 0 | 由构造函数校验 |
+| `map` | 旧 | 不抛，回调收到 `undefined` | 先建结果再循环 |
+
+`copyWithin` 那一行最反直觉：`count = min(final - from, len - to)` 的两半来自**不同的记录**。
+`copyWithin/coerced-target-start-grow` 的两段用例从相反方向把这件事钉死——
+`copyWithin(evil, 2)` 在缓冲区**变大**时拷 2 个元素（4 − 2，源端按旧长度），
+`copyWithin(2, evil)` 在变大时也只拷 2 个（目标端按旧长度），
+而 `copyWithin(0, evil)` 在**变小**时只拷 1 个（源端按新长度）。
+
+`slice` 那一行的「按字节复制」不是实现细节：`TypedArrayCreateSameType` 的结果块是零填充的，
+复制不到的元素保持 **0**。若改成逐元素 `Get`+`Set`，`undefined` 会经元素类型转换变成
+`NaN`（float 视图）或 `0`（整型视图）——`slice/resize-count-bytes-to-zero` 的期望是
+`[0,0,0,0]`，浮点也一样，所以只能按字节。
+
+`subarray` 则改为**通过构造函数**生成（`species_construct`），因为「按旧长度算出的长度
+对新缓冲区来说过长」必须由构造函数报 `RangeError`（`subarray/coerced-begin-end-shrink`）。
+它的字节偏移取 `[[ByteOffset]]` **槽**而不是生效偏移：越界视图的 `byteOffset` 访问器答 0，
+但槽里还是原值，`subarray/result-byteOffset-from-out-of-bounds` 靠这一条。
+
+#### 「零长度时不检查」是个真实的分支
+
+`slice` 与 `copyWithin` 的重新校验都带 `count > 0` 守卫。这不是省事：一个已经分离的视图
+上做 `slice(1, 1)` 必须答空结果而不是抛（`detached-buffer-zero-count-custom-ctor-*`）。
+把守卫去掉会让那 4 条反过来失败，而它们是**同一批 differential 里**被抓到的。
+
+#### 顺带修掉的四处，都不在 `TypedArray` 里
+
+失败聚类把几个「看着像 RAB、其实是别的」的东西顶了上来：
+
+- **`Object.prototype.toLocaleString` 被装成了 `toString` 的第二个名字。** 规范说它答
+  `this.toString()`，所以 `"".toLocaleString()` 是 `""`、`({toString(){return "x"}})` 是 `"x"`；
+  我们答 `[object String]` / `[object Object]`。它经由 `Array.prototype.toLocaleString`
+  一路影响到 `TypedArray.prototype.toLocaleString` 的期望值（那个用例用
+  `['',''].toLocaleString()` 当分隔符），所以四类用例同时转正。
+- **`Reflect.set` 把第四个参数（receiver）丢了。** 那个参数不是装饰：`[[Set]]` 把它交给找到的
+  setter，也传给 `OrdinarySet`。丢掉它之后 `Reflect.set(ta, 100, v, "not an object")`
+  被当成直接写入。
+- **`in` 与 `[[OwnPropertyKeys]]` 没有走整数索引对象的规则。** §10.4.5.4 说整数索引对象对
+  规范数字索引**只看 `IsValidIntegerIndex`，不走原型链**；§10.4.5.9 说自己的键先是
+  `0..len-1` 再是其余。前者让越界视图的 `2 in view` 答 `true`（原型链上有），后者让
+  `Reflect.ownKeys(ta)` 答空数组。
+- **`TypedArray` 的索引写入不区分 receiver。** §10.4.5.5 step 1.b 分两支：receiver 就是自己时
+  先转换再问有效性（`Set/resized-out-of-bounds-to-in-bounds-index`：`valueOf` 把 0 字节缓冲区
+  撑到 1 之后 `ta[0] = value` 要真的存进去），receiver 是别人时无效索引直接答 `true` 且
+  不转换。而且这条路径**不经过 `OrdinarySet`**，所以原型链上的 setter 不能跑
+  （`Set/indexed-value` 在那里装了个会抛的 setter）。
+
+#### 仍然是缺口的（这一批之后还剩 45 条）
+
+- **`TypedArray` 的迭代器不是迭代器。** `keys`/`values`/`entries` 复用 `Array.prototype` 的
+  共享迭代器，而它只认 `length` 属性和整数索引，不会在每次 `next` 时跑一遍
+  `ValidateTypedArray`。所以视图在迭代中途越界时参考实现抛 `TypeError`、我们照旧往下走
+  （`keys/resizable-buffer-shrink-mid-iteration`、`values/make-in-bounds-after-exhausted`），
+  以及 `Array.prototype.{every,map,filter,reduce,…}` 作用在 typed array 上时看不到中途 resize。
+  这**一个根因**覆盖剩下的 45 条里的约 20 条。
+- **`set` 的 typed-array 源路径缺失。** `set(source)` 现在一律走 array-like 路径（逐元素
+  `Get`+转换），而规范对 typed array 源用 `SetTypedArrayFromTypedArray`：源要过
+  witness record（越界即 `TypeError`），目标长度在读源之前快照。
+  `set/target-shrink-*`、`set/typedarray-arg-*` 三条因此失败。
+- **`sort` 的比较器与 `includes` 的 fromIndex** 在转换后没有重取长度，各 1–2 条。
+- **`immutable ArrayBuffer`**（`sliceToImmutable`、`ArrayBuffer.prototype.immutable`，
+  `resize` 对不可变缓冲区抛错）整个不存在，3 条。这是独立 feature，不是 resizable 的缺口。
+- **`Object.freeze`/`defineProperty` 作用在 resizable 视图上**（4 条）：它们的键列表
+  与索引有效性判定还没有跟着视图走。
 
 ### 仍然是缺口的
 

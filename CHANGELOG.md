@@ -4,11 +4,36 @@
 
 ## 未发布
 
-**test262 可运行通过率 88.5%（16129/18232），逐用例差分 +411 / -2。**
-分母从 17823 涨到 18232 是因为 `resizable-arraybuffer` 不再按 feature 跳过——
-409 条原本「跑不通」的用例进入了可运行集合，所以**通过率不能直接和 88.2% 相减**，
-可比的是逐用例差分。那 2 条「回归」在 HEAD 上同样失败，逐条解释见
-`docs/test262-status.md` §4.34 末。
+**test262 可运行通过率 89.3%（16282/18232），逐用例差分 +153 / -0**
+（在 88.5%／+411 的那一版之上）。分母从 17823 涨到 18232 是因为
+`resizable-arraybuffer` 不再按 feature 跳过——409 条原本「跑不通」的用例进入了可运行集合，
+所以**通过率不能直接和 88.2% 相减**，可比的是逐用例差分。§4.34 里那 2 条「回归」
+在当时的 HEAD 上同样失败，逐条解释见该节末。
+
+### `TypedArray` 的每一次参数转换都会跑脚本
+
+`at`/`fill`/`with`/`slice`/`subarray`/`copyWithin` 里九处读参数的 `to_number()` 全部换成
+真正的 `ToIntegerOrInfinity`。`Value::to_number()` 对对象答 `NaN` 且**不调用 `valueOf`**，
+所以「转换时 resize 缓冲区」这件事在这些方法里从来没发生过，一整族
+`coerced-*`／`return-abrupt-from-*` 用例测的是一个没发生的事件。
+
+转换之后还认不认旧长度，六个方法各不相同且都正确，逐条写在 `docs/test262-status.md` §4.35
+的对照表里。最反直觉的是 `copyWithin`：`count` 的源端用**新**长度、目标端用**旧**长度，
+两条方向相反的用例把它钉死。`slice` 复制的是**字节**而不是元素——结果块零填充，
+复制不到的位置保持 0；改成逐元素 `Get`+`Set` 会让 `undefined` 变成 `NaN`。
+`subarray` 改为经由构造函数生成，好让「按旧长度算出的长度对新缓冲区过长」由构造函数报
+`RangeError`，并保留 `[[ByteOffset]]` 槽（越界视图的访问器答 0，槽里仍是原值）。
+
+### 顺带修掉四处，都不在 `TypedArray` 里
+
+- `Object.prototype.toLocaleString` 曾被装成 `toString` 的第二个名字。规范说它答
+  `this.toString()`，所以 `"".toLocaleString()` 是 `""`、`{toString(){return "x"}}` 是 `"x"`。
+- `Reflect.set` 丢掉了第四个参数 receiver。
+- `in` 与 `Reflect.ownKeys` 没走整数索引对象的规则：`[[HasProperty]]` 对规范数字索引
+  只看 `IsValidIntegerIndex`（不走原型链），`[[OwnPropertyKeys]]` 先给 `0..len-1`。
+- typed array 的索引写入不区分 receiver：receiver 是自己时先转换再问有效性，
+  是别人时无效索引直接答 `true` 且不转换；这条路径不经过 `OrdinarySet`，
+  所以原型链上的 setter 不能跑。
 
 ### resizable `ArrayBuffer` 的视图语义（M8 最后一个挂着的）
 
