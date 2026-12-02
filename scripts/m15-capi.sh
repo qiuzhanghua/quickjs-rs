@@ -46,6 +46,28 @@ DRIVERS="test_fib.js test_point.js test_bjson.js"
 
 die() { echo "m15-capi: $*" >&2; exit 2; }
 
+# This suite is ELF-only, and says so instead of dying with a message that reads like a
+# broken build. Every one of its four checks names an ELF artifact or tool:
+#
+#   libquickjs.so   a `cdylib` is `libquickjs.dylib` on macOS and `quickjs.dll` on Windows
+#   nm -D           GNU/ELF dynamic symbol listing; macOS spells it `nm -gU`
+#   -rdynamic       an ELF linker flag; the Mach-O equivalent is `-Wl,-export_dynamic`
+#   *.so            native modules as built by the reference's own Makefile on Linux
+#
+# Before this guard existed, `./scripts/check.sh` on macOS died at the first of the four
+# with `m15-capi: no libquickjs.so in target/debug` (exit 2) — the gate was red on a
+# supported platform, for a reason that had nothing to do with the commit being gated.
+# Skipping loudly is the same policy the oracle-dependent steps already use: the number
+# of checks that ran drops, and the drop is printed. The CI matrix (`.github/workflows/
+# ci.yml`) runs the gate on ubuntu-latest, which is where this suite actually executes.
+case "$(uname -s)" in
+    Linux) ;;
+    *)
+        echo "m15-capi: SKIPPED (the C ABI acceptance needs ELF: .so, nm -D, -rdynamic; on $(uname -s) run it in the ubuntu CI job)" >&2
+        exit 0
+        ;;
+esac
+
 need_reference() {
     [ -x "$REF_QJS" ] || die "no reference qjs at $REF_QJS (run ./scripts/setup-oracle.sh)"
 }
