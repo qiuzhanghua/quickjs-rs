@@ -165,16 +165,12 @@ impl Test {
             "Intl",
             "tail-call-optimization",
             "decorators",
-            // Grown array buffers. `new ArrayBuffer(n, {maxByteLength})`, `maxByteLength`,
-            // `resizable` and `resize` exist (M15 S5 needed them for `test_bjson.js`), and
-            // un-skipping this was measured, not guessed: +91 pass, 0 regressions, and 370
-            // still failing. The remaining ones need semantics this engine does not have —
-            // a length-tracking view over a buffer that shrinks under it, a detached-on-shrink
-            // that invalidates every existing view, `transferToFixedLength`, and the
-            // `IsFixedLengthArrayBuffer` branches on `TypedArray`/`DataView`. Skipping until
-            // those exist keeps the published number honest; listing the feature without them
-            // would drop it from 85.1% to 83.7%.
-            "resizable-arraybuffer",
+            // `resizable-arraybuffer` is deliberately *not* listed any more. It was skipped
+            // while the views were still byte ranges pinned at construction; they now carry
+            // `ViewLength` and re-ask the buffer on every access, so a length-tracking view
+            // follows the buffer and a fixed one goes out of bounds when it no longer fits.
+            // Un-skipping is measured like everything else, not assumed: see
+            // `docs/test262-status.md` §4.34 for the differential.
             // `regexp-modifiers` is deliberately *not* listed. The engine refuses `(?i:…)`
             // outright, and most of that feature's tests are negative: they expect a
             // `SyntaxError` for a bad modifier group, which a blanket refusal satisfies
