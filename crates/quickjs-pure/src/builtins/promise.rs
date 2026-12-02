@@ -61,15 +61,71 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
 }
 
 /// `Promise.prototype.then(onFulfilled, onRejected)`.
+///
+/// The result comes from `SpeciesConstructor(this)`, so `class Sub extends Promise {}`
+/// answers a `Sub` from `then` — and a `constructor` whose `@@species` is not a constructor
+/// is the `TypeError` that `then/ctor-null` and friends assert.
 fn then(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let promise = this_promise(interp, &this)?;
-    interp.perform_then(&promise, callable(args.first()), callable(args.get(1)))
+    let on_fulfilled = callable(args.first());
+    let on_rejected = callable(args.get(1));
+    let default = interp
+        .realm
+        .promise_constructor
+        .clone()
+        .map(Value::Object)
+        .unwrap_or(Value::Undefined);
+    let species = interp.species_constructor(&promise, default.clone())?;
+    // The intrinsic takes the direct path: `perform_then` builds the derived promise and
+    // the reaction together, which is what every `then` in ordinary code goes through.
+    let same_constructor = match (species.as_object(), default.as_object()) {
+        (Some(species), Some(default)) => species.ptr_eq(default),
+        _ => false,
+    };
+    if same_constructor {
+        return interp.perform_then(&promise, on_fulfilled, on_rejected);
+    }
+    let (result, resolve, reject) = interp.new_promise_capability_for(&species)?;
+    // The user's handlers ride on the shims rather than on `perform_then`, because
+    // `perform_then` settles the engine's own derived promise — which nobody can see here.
+    let fulfilled = interp.builtin_function(
+        "",
+        1,
+        Callable::ThenShim {
+            handler: on_fulfilled,
+            resolve: resolve.clone(),
+            reject: reject.clone(),
+            fulfilled: true,
+        },
+    );
+    let rejected = interp.builtin_function(
+        "",
+        1,
+        Callable::ThenShim {
+            handler: on_rejected,
+            resolve,
+            reject,
+            fulfilled: false,
+        },
+    );
+    interp.perform_then(
+        &promise,
+        Some(Value::Object(fulfilled)),
+        Some(Value::Object(rejected)),
+    )?;
+    Ok(result)
 }
 
 /// `Promise.prototype.catch(onRejected)`.
+///
+/// `Invoke(this, "then", «undefined, onRejected»)`: the property read is observable, and
+/// `catch/invokes-then` replaces it to prove so.
 fn catch(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let promise = this_promise(interp, &this)?;
-    interp.perform_then(&promise, None, callable(args.first()))
+    let then = interp.read_field(&this, "then")?;
+    if !matches!(&then, Value::Object(object) if object.is_callable()) {
+        return Err(interp.type_error("then is not a function"));
+    }
+    interp.call_value(then, this, vec![Value::Undefined, arg(args, 0)])
 }
 
 /// `Promise.prototype.finally(onFinally)`.
@@ -79,50 +135,71 @@ fn catch(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
 /// down the chain. Passing the callback straight to `then` would turn
 /// `p.finally(() => 1)` into a promise of `1`.
 fn finally(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let promise = this_promise(interp, &this)?;
+    // §27.2.5.3 step 2 is only `Type(promise) is Object` — an object that merely inherits
+    // `Promise.prototype` is accepted, and it is `then` that decides whether it can work.
+    let Some(object) = this.as_object().cloned() else {
+        return Err(interp.type_error("not a promise"));
+    };
+    // `C = SpeciesConstructor(promise, %Promise%)`: the shims below re-resolve the
+    // callback's result through `C`, so `mp1.finally(() => mp2)` keeps `mp2`.
+    let default = interp
+        .realm
+        .promise_constructor
+        .clone()
+        .map(Value::Object)
+        .unwrap_or(Value::Undefined);
+    let constructor = interp.species_constructor(&object, default)?;
     let callback = callable(args.first());
-    let on_fulfilled = JsObject::function(
-        interp.heap,
-        Some(interp.realm.function_proto.clone()),
+    let on_fulfilled = interp.builtin_function(
+        "",
+        1,
         Callable::FinallyShim {
             callback: callback.clone(),
             fulfilled: true,
+            constructor: constructor.clone(),
         },
     );
-    let on_rejected = JsObject::function(
-        interp.heap,
-        Some(interp.realm.function_proto.clone()),
+    let on_rejected = interp.builtin_function(
+        "",
+        1,
         Callable::FinallyShim {
             callback,
             fulfilled: false,
+            constructor,
         },
     );
-    interp.perform_then(
-        &promise,
-        Some(Value::Object(on_fulfilled)),
-        Some(Value::Object(on_rejected)),
+    // `Invoke(promise, "then", «thenFinally, catchFinally»)`: the `then` read is observable
+    // — `rejected-observable-then-calls-PromiseResolve` replaces it and counts the calls.
+    let then = interp.read_field(&this, "then")?;
+    if !matches!(&then, Value::Object(object) if object.is_callable()) {
+        return Err(interp.type_error("then is not a function"));
+    }
+    interp.call_value(
+        then,
+        this,
+        vec![Value::Object(on_fulfilled), Value::Object(on_rejected)],
     )
 }
 
 /// `Promise.resolve(value)`.
-fn resolve(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let value = arg(args, 0);
-    // A promise is returned as-is, so `Promise.resolve(p) === p`. Only promises of *this*
-    // realm can be recognised, which is the only kind this runtime can hold.
-    if let Value::Object(object) = &value
-        && interp.promise_state(object).is_some()
-    {
-        return Ok(value);
+///
+/// `this` decides the constructor: `Sub.resolve(1)` answers a `Sub`, and a primitive `this`
+/// is the `TypeError` §27.2.3.1 step 1 asks for.
+fn resolve(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    if this.as_object().is_none() {
+        return Err(interp.type_error("promise constructor is not an object"));
     }
-    interp.promise_resolve_value(value)
+    interp.promise_resolve_for(&this, arg(args, 0))
 }
 
-/// `Promise.reject(reason)`.
-fn reject(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let reason = arg(args, 0);
-    let promise = interp.new_promise();
-    interp.reject_promise(&promise, reason);
-    Ok(Value::Object(promise))
+/// `Promise.reject(reason)`, through `this` for the same reason.
+fn reject(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    if this.as_object().is_none() {
+        return Err(interp.type_error("promise constructor is not an object"));
+    }
+    let (promise, _resolve, reject) = interp.new_promise_capability_for(&this)?;
+    interp.call_value(reject, Value::Undefined, vec![arg(args, 0)])?;
+    Ok(promise)
 }
 
 fn all(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -221,6 +298,10 @@ fn perform_combinator(
         CombinatorKind::Race => 3,
     };
     state.define_data("kind", Value::Int(kind_value));
+    // `alreadyCalled` per element, as a plain array: index `i` is true once element `i` has
+    // settled, and the second settlement of one element is ignored.
+    let done = interp.new_array(Vec::new());
+    state.define_data("done", Value::Object(done));
     let mut index = 0usize;
     loop {
         // `IteratorStepValue`: an abrupt completion here closes nothing (the iterator is
@@ -239,18 +320,20 @@ fn perform_combinator(
             // `Call(resolve, C, «element»)`, then `Invoke(nextPromise, "then", …)`.
             let next_promise =
                 interp.call_value(resolve_method.clone(), constructor.clone(), vec![element])?;
-            let fulfilled = JsObject::function(
-                interp.heap,
-                Some(interp.realm.function_proto.clone()),
+            // §27.2.4.1.1: the two element functions are built-ins with an empty name and
+            // length 1, in `length`-then-`name` order.
+            let fulfilled = interp.builtin_function(
+                "",
+                1,
                 Callable::CombinatorSettle {
                     state: state.clone(),
                     index,
                     fulfilled: true,
                 },
             );
-            let rejected = JsObject::function(
-                interp.heap,
-                Some(interp.realm.function_proto.clone()),
+            let rejected = interp.builtin_function(
+                "",
+                1,
                 Callable::CombinatorSettle {
                     state: state.clone(),
                     index,
@@ -300,7 +383,7 @@ fn settle_combinator_empty(
         }
         CombinatorKind::Any => {
             if let Some(reject) = reject {
-                let error = interp.make_error("AggregateError", "all promises were rejected");
+                let error = interp.aggregate_error(Vec::new(), "all promises were rejected");
                 interp.call_value(reject, Value::Undefined, vec![error])?;
             }
         }
@@ -330,20 +413,22 @@ fn close_iterator(interp: &mut Interp<'_>, iterator: &crate::interp::Iterator) -
 /// Calls the callback and settles with its result, turning a synchronous throw into a
 /// rejection — the point of it is that the caller need not write
 /// `new Promise(resolve => resolve(callback()))`.
-fn try_(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let promise = interp.new_promise();
+fn try_(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // `this` is the constructor, so `Sub.try(f)` answers a `Sub`; a non-constructor
+    // receiver is the `TypeError` that `try/ctx-non-ctor` asserts.
+    let (promise, resolve, reject) = interp.new_promise_capability_for(&this)?;
     let callback = arg(args, 0);
     let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
     match interp.call_value(callback, Value::Undefined, rest) {
         Ok(value) => {
-            if let Err(Signal::Throw(error)) = interp.resolve_promise_with(&promise, value) {
-                interp.reject_promise(&promise, error);
-            }
+            interp.call_value(resolve, Value::Undefined, vec![value])?;
         }
-        Err(Signal::Throw(reason)) => interp.reject_promise(&promise, reason),
+        Err(Signal::Throw(reason)) => {
+            interp.call_value(reject, Value::Undefined, vec![reason])?;
+        }
         Err(other) => return Err(other),
     }
-    Ok(Value::Object(promise))
+    Ok(promise)
 }
 
 /// `Promise.withResolvers()` → `{promise, resolve, reject}`.

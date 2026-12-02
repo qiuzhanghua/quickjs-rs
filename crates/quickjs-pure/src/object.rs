@@ -1010,6 +1010,23 @@ pub enum Callable {
         /// Whether the element fulfilled or rejected.
         fulfilled: bool,
     },
+    /// One leg of a `then` that answers through a *user* capability.
+    ///
+    /// `promise.then(f, g)` builds its result from `SpeciesConstructor(promise)`, so the
+    /// settlement has to go through whatever `resolve`/`reject` that constructor produced.
+    /// The user's handler therefore cannot be attached to `perform_then` directly — that
+    /// would settle the engine's own derived promise — so it rides here and the shim calls
+    /// it, then hands the result (or the throw) to the capability.
+    ThenShim {
+        /// The script's `onFulfilled`/`onRejected`, or `None` for a pass-through.
+        handler: Option<Value>,
+        /// `capability.[[Resolve]]`.
+        resolve: Value,
+        /// `capability.[[Reject]]`.
+        reject: Value,
+        /// Whether this leg delivers the value or the reason.
+        fulfilled: bool,
+    },
     /// Settle a promise with a fixed outcome when called.
     ///
     /// `finally` needs "wait for this promise, then re-deliver that value", and a
@@ -1082,6 +1099,10 @@ pub enum Callable {
         callback: Option<Value>,
         /// Whether this is the fulfil side.
         fulfilled: bool,
+        /// `C` from §27.2.5.3: the constructor whose `PromiseResolve` the callback's
+        /// result goes through, so `mp1.finally(() => mp2)` reuses `mp2` rather than
+        /// wrapping it in another capability.
+        constructor: Value,
     },
 }
 
@@ -1105,6 +1126,18 @@ impl Trace for Callable {
             Callable::Host { .. } => {}
             Callable::Revoker(slots) => slots.borrow().trace(tracer),
             Callable::CapabilityExecutor { state } => tracer.visit(state),
+            Callable::ThenShim {
+                handler,
+                resolve,
+                reject,
+                fulfilled: _,
+            } => {
+                if let Some(handler) = handler {
+                    handler.trace(tracer);
+                }
+                resolve.trace(tracer);
+                reject.trace(tracer);
+            }
             Callable::PromiseResolve(promise) | Callable::PromiseReject(promise) => {
                 tracer.visit(promise)
             }
@@ -1145,10 +1178,15 @@ impl Trace for Callable {
                 tracer.visit(promise);
                 value.trace(tracer);
             }
-            Callable::FinallyShim { callback, .. } => {
+            Callable::FinallyShim {
+                callback,
+                constructor,
+                ..
+            } => {
                 if let Some(callback) = callback {
                     callback.trace(tracer);
                 }
+                constructor.trace(tracer);
             }
         }
     }

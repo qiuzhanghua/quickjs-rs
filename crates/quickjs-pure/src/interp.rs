@@ -1670,16 +1670,11 @@ impl<'a> Interp<'a> {
     /// them and may stash them for later.
     pub fn new_promise_capability(&mut self) -> (Gc<JsObject>, Value, Value) {
         let promise = self.new_promise();
-        let resolve = JsObject::function(
-            self.heap,
-            Some(self.realm.function_proto.clone()),
-            Callable::PromiseResolve(promise.clone()),
-        );
-        let reject = JsObject::function(
-            self.heap,
-            Some(self.realm.function_proto.clone()),
-            Callable::PromiseReject(promise.clone()),
-        );
+        // Both handlers are built-ins with an empty name and length 1, in
+        // `length`-then-`name` order — `reject-function-property-order` reads the order back
+        // off `Object.getOwnPropertyNames`.
+        let resolve = self.builtin_function("", 1, Callable::PromiseResolve(promise.clone()));
+        let reject = self.builtin_function("", 1, Callable::PromiseReject(promise.clone()));
         (promise, Value::Object(resolve), Value::Object(reject))
     }
 
@@ -1713,9 +1708,9 @@ impl<'a> Interp<'a> {
             return Ok((Value::Object(promise), resolve, reject));
         }
         let state = self.new_object(Some(self.realm.object_proto.clone()));
-        let executor = JsObject::function(
-            self.heap,
-            Some(self.realm.function_proto.clone()),
+        let executor = self.builtin_function(
+            "",
+            1,
             Callable::CapabilityExecutor {
                 state: state.clone(),
             },
@@ -1740,6 +1735,34 @@ impl<'a> Interp<'a> {
             }
         }
         Ok((promise, resolve, reject))
+    }
+
+    /// §27.2.3.1 `PromiseResolve(C, x)`.
+    ///
+    /// `C` is a *constructor*, and the whole point is that `Sub.resolve(x)` answers a `Sub`:
+    /// an `x` that is already a promise of exactly this constructor is handed back
+    /// unchanged, and anything else gets a fresh capability from `C`.
+    pub fn promise_resolve_for(&mut self, constructor: &Value, value: Value) -> JsResult<Value> {
+        if let Value::Object(object) = &value
+            && self.promise_state(object).is_some()
+        {
+            // `x.constructor === C` means "already the right kind", so no capability is
+            // built — which is observable through a `resolve` that counts its calls.
+            let x_constructor = self.get_property(object, "constructor")?;
+            let same = match (
+                x_constructor.as_ref().and_then(Value::as_object),
+                constructor.as_object(),
+            ) {
+                (Some(x_constructor), Some(constructor)) => x_constructor.ptr_eq(constructor),
+                _ => false,
+            };
+            if same {
+                return Ok(value);
+            }
+        }
+        let (promise, resolve, _reject) = self.new_promise_capability_for(constructor)?;
+        self.call_value(resolve, Value::Undefined, vec![value])?;
+        Ok(promise)
     }
 
     /// `std.evalScript(source, { async: true })`: the completion value delivered through a
@@ -1887,21 +1910,18 @@ impl<'a> Interp<'a> {
     /// `Invoke(thenable, "then", «onFulfilled, onRejected»)`, for an arbitrary value.
     ///
     /// `C.resolve` is user code and may answer a plain thenable rather than one of this
-    /// realm's promises, so the attach cannot assume an `ObjectKind::Promise`. A real
-    /// promise takes `perform_then`, which skips the property read; the `length` and
-    /// `name` of the resulting capability handlers are then the promise's own.
+    /// realm's promises, so the attach cannot assume an `ObjectKind::Promise`.
+    ///
+    /// The property read is **not** short-circuitable even for a real promise: the spec says
+    /// `Invoke`, and `invoke-then-error-close` plants a throwing own `then` on a promise and
+    /// expects it to run. Skipping the read for promises not only lost the throw, it made
+    /// the combinator's loop infinite — the test's iterator never sets `done`.
     pub fn invoke_then(
         &mut self,
         thenable: Value,
         on_fulfilled: Value,
         on_rejected: Value,
     ) -> JsResult<()> {
-        if let Value::Object(object) = &thenable
-            && self.promise_state(object).is_some()
-        {
-            self.perform_then(object, Some(on_fulfilled), Some(on_rejected))?;
-            return Ok(());
-        }
         let then = match &thenable {
             Value::Object(object) => self.get_property(object, "then")?,
             primitive => {
@@ -2419,10 +2439,24 @@ impl<'a> Interp<'a> {
         value: Value,
     ) -> JsResult<()> {
         let field = |name: &str| state.own_property(name).and_then(|property| property.value);
+        // Each element settles at most once: a thenable may call `onFulfilled` twice
+        // synchronously, and §27.2.4.1.1's `alreadyCalled` record is what makes the second
+        // call a no-op. Without it the second call decremented `remaining` again and settled
+        // `all` with a short values array (`call-resolve-element-items`).
+        let done = field("done");
         let kind = field("kind").map(|value| value.to_int32()).unwrap_or(0);
         let settled = field("settled").is_some_and(|value| value.to_boolean());
         if settled {
             return Ok(());
+        }
+        if let Some(Value::Object(done)) = &done {
+            if done
+                .array_get(index)
+                .is_some_and(|value| value.to_boolean())
+            {
+                return Ok(());
+            }
+            done.array_set(self.heap, index, Value::Bool(true));
         }
         let resolve = field("resolve");
         let reject = field("reject");
@@ -2494,7 +2528,10 @@ impl<'a> Interp<'a> {
         match kind {
             0 | 1 => settle_with(self, resolve, Value::Object(results.clone()))?,
             2 => {
-                let error = self.make_error("AggregateError", "all promises were rejected");
+                // The rejection is an `AggregateError` whose `errors` is the results array
+                // itself — the slots are the reasons, in input order.
+                let errors = results.array_elements().unwrap_or_default();
+                let error = self.aggregate_error(errors, "all promises were rejected");
                 settle_with(self, reject, error)?;
             }
             _ => {}
@@ -3005,6 +3042,26 @@ impl<'a> Interp<'a> {
                 own_instance,
             },
         );
+        function.define(
+            "length",
+            Property::name_or_length(Value::Int(length as i32)),
+        );
+        function.define("name", Property::name_or_length(self.string(name)));
+        function
+    }
+
+    /// A callable object with the `length`/`name` a built-in function has, in that order.
+    ///
+    /// The order is observable: `Object.getOwnPropertyNames(f)` is `["length", "name"]` and
+    /// `Promise/all/resolve-element-function-property-order` asserts exactly that adjacency.
+    /// [`JsObject::function`] defines neither, which is why every capability helper built
+    /// with it reported no own `length` and no own `name` at all.
+    ///
+    /// The attributes are the spec's for a built-in: not writable, not enumerable,
+    /// configurable.
+    pub fn builtin_function(&self, name: &str, length: u32, callable: Callable) -> Gc<JsObject> {
+        let function =
+            JsObject::function(self.heap, Some(self.realm.function_proto.clone()), callable);
         function.define(
             "length",
             Property::name_or_length(Value::Int(length as i32)),
@@ -6236,6 +6293,17 @@ impl<'a> Interp<'a> {
                 Callable::CapabilityExecutor { state } => Some(NativeCall::CapabilityExecutor {
                     state: state.clone(),
                 }),
+                Callable::ThenShim {
+                    handler,
+                    resolve,
+                    reject,
+                    fulfilled,
+                } => Some(NativeCall::ThenShim {
+                    handler: handler.clone(),
+                    resolve: resolve.clone(),
+                    reject: reject.clone(),
+                    fulfilled: *fulfilled,
+                }),
                 Callable::AwaitResume {
                     coroutine,
                     promise,
@@ -6257,9 +6325,11 @@ impl<'a> Interp<'a> {
                 Callable::FinallyShim {
                     callback,
                     fulfilled,
+                    constructor,
                 } => Some(NativeCall::FinallyShim {
                     callback: callback.clone(),
                     fulfilled: *fulfilled,
+                    constructor: constructor.clone(),
                 }),
                 Callable::ModuleBinding { cell } => Some(NativeCall::ModuleBinding(cell.clone())),
                 Callable::CompletedReturn {
@@ -6379,11 +6449,49 @@ impl<'a> Interp<'a> {
                 self.reject_promise(&promise, reason);
                 Ok(Value::Undefined)
             }
+            Some(NativeCall::ThenShim {
+                handler,
+                resolve,
+                reject,
+                fulfilled,
+            }) => {
+                // `PerformPromiseThen` with a capability: run the handler, then settle
+                // through the capability's own pair. A throw from the handler is the
+                // rejection, and a throw from the capability's `resolve` is not caught —
+                // exactly the spec's `?`.
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                match handler {
+                    Some(handler) => {
+                        match self.call_value(handler, Value::Undefined, vec![value]) {
+                            Ok(result) => {
+                                self.call_value(resolve, Value::Undefined, vec![result])?;
+                            }
+                            Err(Signal::Throw(reason)) => {
+                                self.call_value(reject, Value::Undefined, vec![reason])?;
+                            }
+                            Err(signal) => return Err(signal),
+                        }
+                    }
+                    None => {
+                        let handler = if fulfilled { resolve } else { reject };
+                        self.call_value(handler, Value::Undefined, vec![value])?;
+                    }
+                }
+                Ok(Value::Undefined)
+            }
             Some(NativeCall::CapabilityExecutor { state }) => {
-                // §27.2.1.5 step 9: a second call is a `TypeError` — the constructor is
-                // allowed to say "my capability is a function that only settles once", and
-                // calling its executor twice violates that.
-                if state.own_property("resolve").is_some() {
+                // §27.2.1.5 steps 3–4: the executor may be called again as long as neither
+                // slot holds a value yet. The test is on the *values*, not on a call count —
+                // `executor()` followed by `executor(f, g)` is legal (`capability-executor-
+                // called-twice`'s first case does exactly that), while a second call after a
+                // real pair is the `TypeError`.
+                let defined = |name: &str| {
+                    state
+                        .own_property(name)
+                        .and_then(|property| property.value)
+                        .is_some_and(|value| !matches!(value, Value::Undefined))
+                };
+                if defined("resolve") || defined("reject") {
                     return Err(self.type_error("promise capability executor called twice"));
                 }
                 let resolve = args.first().cloned().unwrap_or(Value::Undefined);
@@ -6421,6 +6529,7 @@ impl<'a> Interp<'a> {
             Some(NativeCall::FinallyShim {
                 callback,
                 fulfilled,
+                constructor,
             }) => {
                 // §27.2.5.4.1: run `onFinally` with no arguments, then hand back a promise
                 // that settles with the *original* outcome once the callback's result has
@@ -6433,7 +6542,9 @@ impl<'a> Interp<'a> {
                     }
                     None => Value::Undefined,
                 };
-                let resolved = self.promise_resolve_value(result)?;
+                // `PromiseResolve(C, result)`, not the intrinsic: a `result` that is
+                // already a promise of this constructor is reused rather than rewrapped.
+                let resolved = self.promise_resolve_for(&constructor, result)?;
                 let Value::Object(resolved) = resolved else {
                     return Ok(original);
                 };
@@ -7683,6 +7794,29 @@ impl<'a> Interp<'a> {
     /// receives for a plain call.
     pub fn current_new_target(&self) -> Value {
         self.pending_new_target.clone().unwrap_or(Value::Undefined)
+    }
+
+    /// `new AggregateError(errors, message)`, for `Promise.any`'s rejection.
+    ///
+    /// Not `make_error`: the rejection carries an `errors` **array**, and `errors` is the
+    /// only thing a caller looks at — `Promise/any/*` destructures it in nearly every test.
+    pub fn aggregate_error(&mut self, errors: Vec<Value>, message: &str) -> Value {
+        let constructor = self.realm.errors.get("AggregateError").cloned();
+        let Some(constructor) = constructor else {
+            return self.make_error("AggregateError", message);
+        };
+        let list = self.new_array(errors);
+        match self.construct(
+            Value::Object(constructor.clone()),
+            Value::Object(constructor),
+            vec![Value::Object(list), self.string(message)],
+        ) {
+            Ok(value) => value,
+            // A user could have replaced `AggregateError` with something that throws; the
+            // engine still owes the caller a rejection, so it falls back rather than
+            // turning `Promise.any`'s rejection into a throw.
+            Err(_) => self.make_error("AggregateError", message),
+        }
     }
 
     /// A `TypeError`/`ReferenceError`/`RangeError` object, as the value to throw.
@@ -12705,6 +12839,13 @@ enum NativeCall {
     CapabilityExecutor {
         state: Gc<JsObject>,
     },
+    /// One leg of a `then` that settles through a user capability.
+    ThenShim {
+        handler: Option<Value>,
+        resolve: Value,
+        reject: Value,
+        fulfilled: bool,
+    },
     /// One continuation of an `await`.
     AwaitResume {
         coroutine: Gc<JsObject>,
@@ -12721,6 +12862,7 @@ enum NativeCall {
     FinallyShim {
         callback: Option<Value>,
         fulfilled: bool,
+        constructor: Value,
     },
     /// Settle a promise with a fixed outcome.
     SettlePromise {
