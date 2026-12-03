@@ -36,6 +36,17 @@ echo "== scripts/check-no-engine-deps.sh (NFR-7)"
 echo "== scripts/host-gaps.py (host layer: std/os modules, os.seek, -d)"
 python3 ./scripts/host-gaps.py
 
+# The `@@` dispatch family: what `String.prototype.{match,matchAll,search}` hand to
+# `RegExp.prototype`. test262 covers it in minutes and is deliberately out of `check.sh`;
+# `lang-diff.py` runs upstream files none of which pass a *string* to `match`; and the
+# Rust unit tests only cover what the person who fixed the bug happened to think of.
+# `RegExp.prototype[Symbol.matchAll]` was missing outright — the property did not exist —
+# while `[...s.matchAll(/x/g)]` threw a `TypeError` blaming the caller's regexp. Every
+# expected answer here is the reference's own output, recorded and re-derived on each run
+# (docs/test262-status.md §4.39).
+echo "== scripts/regexp-dispatch.py (@@ dispatch: match/matchAll/search, flags)"
+python3 ./scripts/regexp-dispatch.py
+
 # NFR-8: "macOS / Linux / Windows(msvc)", verified by a CI matrix. The CI half lives in
 # `.github/workflows/ci.yml`; this is the half that can run on any machine with a Windows
 # target installed, and it skips loudly when there is none. It is here because the Windows

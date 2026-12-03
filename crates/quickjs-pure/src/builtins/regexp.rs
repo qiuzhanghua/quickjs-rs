@@ -619,9 +619,12 @@ fn symbol_match(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
             break;
         };
         let matched = interp.get_property(&hit, "0")?.unwrap_or(Value::Undefined);
-        let matched = interp.to_js_string(&matched)?;
+        // `ToString(result[0])`, keeping the code units: a match can *be* half a surrogate
+        // pair (`. ` without `u`), and the lossy `String` path turns that half into U+FFFD —
+        // `"𠮷".match(/./g)` answered two replacement characters instead of the two halves.
+        let matched = interp.checked_to_wtf8(&matched)?;
         let empty = matched.is_empty();
-        results.push(interp.string(matched));
+        results.push(interp.string_wtf8(matched));
         if empty {
             // An empty match leaves `lastIndex` where it was, so it is advanced by one
             // position — a code point rather than a unit under `u`.

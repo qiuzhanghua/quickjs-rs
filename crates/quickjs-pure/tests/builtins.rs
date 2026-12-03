@@ -2944,6 +2944,22 @@ fn the_iterator_rejects_an_object_that_merely_inherits_its_slots() {
 }
 
 #[test]
+fn a_global_match_keeps_the_code_units_it_matched() {
+    // `ToString(result[0])` must not go through the lossy `String` path: without `u`, `.`
+    // matches one *code unit*, so each match can be half a surrogate pair. Flattening
+    // turned both halves into U+FFFD, which no test262 case noticed because they all
+    // compare `length` or `===` against a string built the same way.
+    assert_eq!(
+        value(r#"JSON.stringify("𠮷".match(/./g).map(c => c.charCodeAt(0)))"#),
+        "[55362,57271]"
+    );
+    assert_eq!(
+        value(r#"JSON.stringify("𠮷a".match(/./gu))"#),
+        r#"["𠮷","a"]"#
+    );
+}
+
+#[test]
 fn regexp_flags_change_meaning() {
     assert_eq!(eval("print(/^b/m.test('a\\nb'))"), "true\n");
     assert_eq!(eval("print(/a.c/s.test('a\\nc'))"), "true\n");
