@@ -5,7 +5,7 @@
 //! tracked is the upstream release whose version string is
 //! [`COMPAT_VERSION`].
 //!
-//! # Current state (v0.15.1 — milestones M0–M12a)
+//! # Current state (v0.15.2 — milestones M0–M12a)
 //!
 //! Source is parsed, compiled to bytecode and executed: [`Context::eval`] runs a
 //! script and returns its completion value, and [`Context::output`] holds whatever
@@ -64,11 +64,15 @@
 //! until v0.15.1, and their absence was not a wrong answer but a hang — `push` wrote a
 //! `length` past the exact-integer range and `unshift` fell into a `2^53`-iteration loop.
 //!
-//! One hang remains, and it is a different one: [`Interp::iterable_values`] drains an
-//! iterator with no bound, so `Array.from` over an iterator whose `next` never reports
-//! `done` never returns (`Array/from/iter-map-fn-err`). Every consumer of an iterator
-//! shares the defect, and the fix is not the `MAX_FROM_LENGTH` bound used for array-likes —
-//! that branch is never reached when `Symbol.iterator` is present.
+//! Iteration is bounded where the spec has no bound, and the two cases are different:
+//! [`Interp::collect_iterable`] refuses past `MAX_ITEMS`, and `Array.from` counts as it
+//! walks. `Array.from` had neither until v0.15.2 — it drained the iterator into a `Vec`
+//! and only then ran the mapper, so `Array.from(neverEnding, () => { throw x })` hung
+//! instead of throwing `x`, and an endless iterator with no mapper hung outright.
+//! §23.1.2.1 interleaves the three steps for exactly this reason. `collect_iterable` still
+//! *stops* at its cap rather than reporting one: `new AggregateError(endlessIterator)`
+//! answers whatever it collected instead of failing (`AggregateError/errors-iterabletolist`
+//! expects the walk to be abandoned), so the bound wants to become an error there too.
 //!
 //! See `docs/requirements.md` in the repository for the milestone plan and
 //! `docs/test262-status.md` for the measured language coverage.

@@ -2,6 +2,63 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.15.2 — 2026-12-03
+
+**`Array.from` 的求值顺序是错的：先收集完再映射。遇到不结束的迭代器，它挂死；遇得到，它也漏掉 `IteratorClose`。**
+
+```js
+var it = { [Symbol.iterator]() { return { next() { return { done: false } },
+                                        return() { closed++ } } } };
+Array.from(it, function () { throw new Error("boom") });   // v0.15.1：永不返回
+```
+
+规范 §23.1.2.1 是 `next` / 映射 / `CreateDataProperty` **三步交错**。旧实现把迭代器
+读干成 `Vec`，之后才跑映射函数。三件事因此全错：
+
+* mapper 在**第一个**元素上就抛错也停不下来——无限迭代器上它根本没机会跑，于是挂死
+  （`Array/from/iter-map-fn-err`，本轮之前唯一的 hang）；
+* 放弃遍历时不调迭代器的 `return`，`closeCount` 永远是 0；
+* mapper 的第二个参数（元素下标）不是迭代中的下标而是收集后的。
+
+改成真交错之后，`Array/from` 从 **35/46 走到 46/46**。
+
+顺带修掉的同族错误：
+
+| 缺陷 | 规范 |
+|---|---|
+| mapper 非可调用时不抛（空源上完全静默） | 步骤 4 先于源被触碰就 `TypeError` |
+| `Construct(this, 0)` 传了长度参数 | 步骤 7.a 是 `Construct(C)`，无参 —— `Array.from.call(Object, [])` 因此变成 `new Object(0)`，一个 `constructor` 是 `Number` 的装箱数字 |
+| `CreateDataProperty` 覆盖不可配置属性还报成功 | §10.1.6.3 step 4.a.ii 必须失败 |
+
+**这里也踩了一个坑，和上一轮的形状一样。** 最后一条我先去改
+`object_define_own_property` 的非数组分支，让它对不可配置属性一律拒绝——跑出
+**−8 回归**，全是 `Object/defineProperty`。原因是那个函数收到的是**填满的**
+`Property`，分不清「描述符没写 `writable`」和「写成了 `false`」，于是把
+`{value: 1002}` 改不写属性的合法情形（不可配置但可写的数据属性，`[[Value]]` 可改）
+一并拒了。改成在 `create_data_property_or_throw` 里判——那里属性必定是全默认值，
+判据是确定的——就回到 **+20 / −0**。
+
+同一个教训第二次出现：**校验放在拿不到「什么被省略了」的那一层，就会拒绝合法的部分更新。**
+
+| | 前 | 后 |
+|---|---|---|
+| test262 built-ins | 16561/18232（90.8%） | **16581/18232（90.9%）** |
+| 逐用例差分 | — | **+20 / −0** |
+| `Array/from` | 35/46 | **46/46** |
+
+反向验证：把 `from_iterable` 换回「先收集再映射」，`Array.from(neverEnding, () => { throw x })`
+重新 `exit=124`。
+
+`Interp::iterable_values` 随之没有调用者了——它正是那个无界 drain，留着就是个陷阱，删掉。
+（`collect_iterable` 是同类但不同的函数：它有 `MAX_ITEMS` 上限，不会挂死，但到顶是**静默截断**
+而不是报错，`new AggregateError(不结束的迭代器)` 因此答出一个截断的结果而不是失败。
+已记入 `lib.rs` 缺口清单，不在本轮修。）
+
+`cargo test` 74 套全过，`scripts/check.sh` 全绿，26 个已发布数字全部匹配。
+
+剩余 1 个 hang 是既有的、与 `Array` 无关：`Iterator/prototype/windows` 与
+`AsyncFromSyncIteratorPrototype` 各有一个，基线里就在失败列表里，本轮前后一致。
+
 ## v0.15.1 — 2026-12-03
 
 **`Array` 的整数限制检查整族不存在。`unshift` 让调用永不返回，`push` 静默写坏 `length`。**

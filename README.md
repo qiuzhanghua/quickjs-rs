@@ -10,7 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.15.1**（patch）—— **`Array` 的整数限制（2^53-1）检查整族缺失：3 个方法挂死，2 个静默写坏 length。**
+- 📌 **v0.15.2**（patch）—— **`Array.from` 的求值顺序反了：先收集完再映射，于是遇到不结束的迭代器就挂死。**
+  规范 §23.1.2.1 是 `next`/映射/写属性**三步交错**。旧实现读干迭代器再跑映射，所以
+  `Array.from(永不结束, () => { throw x })` 不会抛 `x`，而是永不返回——这是本轮之前
+  唯一剩下的 hang。同一个顺序错误还让 `IteratorClose` 从不被调用（`closeCount` 恒为 0）、
+  mapper 的下标参数不对。顺带修了「mapper 非可调用时静默通过」和「`Construct` 多传一个长度参数」。
+  `Array/from` 从 35/46 到 **46/46**，**+20 / −0**。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 上一版 **v0.15.1**（patch）—— **`Array` 的整数限制（2^53-1）检查整族缺失：3 个方法挂死，2 个静默写坏 length。**
   `var a = []; a.length = 2**32 - 1; a.unshift(1)` 让调用**永不返回**。`push` 不抛错，
   直接把 `length` 写成 `2^53`——一个不再精确可表示的整数。规范在 §23.1.3.34 等处的
   `len + argCount > 2^53 - 1` 检查一条都没有，`splice` 抛的还是 `RangeError` 而非 `TypeError`。

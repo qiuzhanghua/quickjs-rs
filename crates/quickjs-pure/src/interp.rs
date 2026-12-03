@@ -12456,6 +12456,18 @@ impl<'a> Interp<'a> {
             configurable: true,
             ..Property::default()
         };
+        // `CreateDataProperty` always asks for the default attributes, so it can only ever
+        // replace a property that is already configurable — §10.1.6.3 step 4.a.ii refuses
+        // the rest. Checking here rather than inside `object_define_own_property` is
+        // deliberate: that function receives a fully-populated `Property` and cannot tell
+        // an omitted attribute from an explicit `false`, so the generic check it would need
+        // rejects legal partial redefinitions like `{value: 1002}` on a non-configurable
+        // writable property (that cost eight `Object/defineProperty` tests).
+        if let Some(existing) = self.object_get_own_property(object, &key)?
+            && !existing.configurable
+        {
+            return Err(self.type_error("cannot create the property"));
+        }
         if self.object_define_own_property(object, &key, property)? {
             return Ok(());
         }
@@ -12742,30 +12754,6 @@ impl<'a> Interp<'a> {
             object: iterator,
             next,
         })
-    }
-
-    /// Drain anything with a `Symbol.iterator` method, or answer `None` when the value is
-    /// not iterable.
-    ///
-    /// Shared so that `Array.from`, the `Promise` combinators and `for…of` all agree on
-    /// what "iterable" means. A `Map` and a `Set` have no `length`, so an array-like-only
-    /// reader silently produced an empty array for both — `Array.from(new Set([1,2]))`
-    /// was `[]`.
-    pub fn iterable_values(&mut self, value: &Value) -> JsResult<Option<Vec<Value>>> {
-        let key = self.realm.well_known_key(WellKnown::Iterator);
-        let method = self.read_field_key(value, &key)?;
-        if !matches!(&method, Value::Object(object) if object.is_callable()) {
-            return Ok(None);
-        }
-        let iterator = self.get_iterator(value)?;
-        let mut out = Vec::new();
-        loop {
-            let (element, done) = self.iterator_step(&iterator)?;
-            if done {
-                return Ok(Some(out));
-            }
-            out.push(element);
-        }
     }
 
     /// One step of an internal iterator: the value and whether it is exhausted.

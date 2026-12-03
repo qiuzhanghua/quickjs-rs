@@ -161,18 +161,35 @@ fn is_array(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
 /// including the plain `Array.from.call({}, ...)` case — falls back to a fresh array.
 fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let source = arg(args, 0);
-    let mut out = Vec::new();
+    // §23.1.2.1 step 4: the mapper is validated *before* the source is touched, so
+    // `Array.from([], null)` is a `TypeError` even though nothing would be mapped. The
+    // check used to be implicit — a non-callable was only reached when there was an
+    // element to map — so an empty source made it silently pass.
+    let mapper = match args.get(1) {
+        None | Some(Value::Undefined) => None,
+        Some(value) => {
+            if !matches!(value, Value::Object(object) if object.is_callable()) {
+                return Err(interp.type_error("mapping function is not a function"));
+            }
+            Some(value.clone())
+        }
+    };
+    let this_arg = arg(args, 2);
+
     // An iterable is read through `Symbol.iterator` first: a `Map` and a `Set` have no
     // `length`, so the array-like branch below finds nothing in them.
-    if let Some(values) = interp.iterable_values(&source)? {
-        out = values;
-    } else if let Value::String(text) = &source {
+    if interp.has_iterator(&source)? {
+        return from_iterable(interp, &this, &source, mapper, this_arg);
+    }
+
+    // The array-like branch: `length` is read once, then each index. `ToLength` saturates
+    // and the cap keeps a hostile `{length: 2**53-1}` from being an allocation.
+    let mut out = Vec::new();
+    if let Value::String(text) = &source {
         for point in text.wtf8().code_points() {
             out.push(interp.string_wtf8(point));
         }
     } else if let Some(object) = source.as_object() {
-        // `ToLength(Get(src, "length"))`, so a fractional or negative length behaves and an
-        // absurd one is not an allocation.
         let length = interp
             .get_property(object, "length")?
             .map(|value| value.to_number())
@@ -182,32 +199,144 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
             // A missing index contributes `undefined`; the result is as long as the source
             // said, not as long as the indices that happen to exist. Skipping absent ones
             // made `Array.from({length: 2})` an empty array.
-            out.push(
-                interp
-                    .get_property(object, &index.to_string())?
-                    .unwrap_or(Value::Undefined),
-            );
+            let value = interp
+                .get_property(object, &index.to_string())?
+                .unwrap_or(Value::Undefined);
+            out.push(match &mapper {
+                None => value,
+                Some(mapper) => interp.call_value(
+                    mapper.clone(),
+                    this_arg.clone(),
+                    vec![value, crate::object::index_value(index)],
+                )?,
+            });
         }
-    }
-    // A mapping function turns it into `Array.from(src, fn)`, i.e. `map`.
-    if let Some(mapper) = args
-        .get(1)
-        .cloned()
-        .filter(|v| !matches!(v, Value::Undefined))
-    {
-        // The mapper's `this` is the third argument, which used to be dropped.
-        let this_arg = arg(args, 2);
-        let mut mapped = Vec::with_capacity(out.len());
-        for (index, value) in out.into_iter().enumerate() {
-            mapped.push(interp.call_value(
-                mapper.clone(),
-                this_arg.clone(),
-                vec![value, crate::object::index_value(index)],
-            )?);
-        }
-        out = mapped;
     }
     fill_from_constructor(interp, &this, out)
+}
+
+/// §23.1.2.1's iterator branch: `Construct(this, 0)` first, then `next` / map /
+/// `CreateDataProperty` one element at a time, then `Set(A, "length", k, true)`.
+///
+/// The interleaving is the whole point, and it used to be wrong: the old code drained the
+/// iterator into a `Vec` and only then ran the mapper. Three things follow from the
+/// correct order and none of them from the old one:
+///
+/// * a mapper that throws on the *first* element stops the walk — with an endless iterator
+///   the old order never got to run it at all, so `Array.from(never, () => { throw x })`
+///   hung instead of throwing (`Array/from/iter-map-fn-err`);
+/// * abandoning the walk calls the iterator's `return`, which is what `IteratorClose`
+///   requires and what `closeCount` in those tests counts;
+/// * the mapper sees the *element index* as its second argument as it goes.
+fn from_iterable(
+    interp: &mut Interp<'_>,
+    this: &Value,
+    source: &Value,
+    mapper: Option<Value>,
+    this_arg: Value,
+) -> JsResult<Value> {
+    // §23.1.2.1 step 7.a: `C` is `this` when it is a constructor, else the intrinsic array.
+    let constructor = match this {
+        Value::Object(object) if object.is_constructor() => Some(this.clone()),
+        _ => None,
+    };
+    // `Construct(this)` with **no** arguments — §23.1.2.1 step 7.a. Passing a length here
+    // was wrong twice over: `iter-cstm-ctor` asserts `arguments.length === 0`, and
+    // `Array.from.call(Object, [])` became `new Object(0)`, a boxed Number whose
+    // `constructor` is `Number` (`source-object-constructor`). The length is set at the end.
+    let result = match &constructor {
+        Some(constructor) => {
+            interp.construct(constructor.clone(), constructor.clone(), Vec::new())?
+        }
+        None => Value::Object(interp.new_array(Vec::new())),
+    };
+    let Some(object) = result.as_object().cloned() else {
+        return Err(interp.type_error("constructor did not answer an object"));
+    };
+
+    let iterator = interp.get_iterator(source)?;
+    let mut index = 0usize;
+    loop {
+        let (element, done) = interp.iterator_step(&iterator)?;
+        if done {
+            break;
+        }
+        // The cap that makes a never-ending iterator a `RangeError` rather than a hang.
+        // It is checked before the mapper runs, so a mapper that would have thrown still
+        // gets its chance on the elements up to here.
+        if index >= MAX_FROM_LENGTH {
+            close_iterator(interp, &iterator)?;
+            return Err(interp.range_error("invalid array length"));
+        }
+        let value = match &mapper {
+            None => element,
+            Some(mapper) => {
+                match interp.call_value(
+                    mapper.clone(),
+                    this_arg.clone(),
+                    vec![element, crate::object::index_value(index)],
+                ) {
+                    Ok(value) => value,
+                    Err(signal) => {
+                        // §7.4.6 `IteratorClose` before the error propagates: a mapper that
+                        // throws must not leave the iterator open. The original error is what
+                        // surfaces, not whatever `return` answered.
+                        close_iterator_after_throw(interp, &iterator)?;
+                        return Err(signal);
+                    }
+                }
+            }
+        };
+        if let Err(signal) = interp.create_data_property_or_throw(&object, index, value) {
+            close_iterator_after_throw(interp, &iterator)?;
+            return Err(signal);
+        }
+        index += 1;
+    }
+    // §23.1.2.1 step 8.i: `Set(A, "length", k, true)`.
+    set_result_length(interp, &object, index)?;
+    Ok(Value::Object(object))
+}
+
+/// §7.4.6 `IteratorClose`, for the case where an error is *already* propagating.
+///
+/// §7.4.6 step 5.5 makes a `return` that answers a non-object a `TypeError`, but step 6
+/// says that when the completion is a throw, "return the original completion" — the
+/// original error wins. Getting this backwards turned `iter-map-fn-err` red: its `return`
+/// answers `undefined`, so the mapper's `Test262Error` was replaced by our `TypeError`.
+///
+/// An error *from calling* `return` still propagates, which is the difference between the
+/// two halves of step 6 and what `iter-map-fn-return` checks.
+fn close_iterator_after_throw(
+    interp: &mut Interp<'_>,
+    iterator: &crate::interp::Iterator,
+) -> JsResult<()> {
+    let method = interp.read_field(&iterator.object, "return")?;
+    if matches!(method, Value::Undefined | Value::Null) {
+        return Ok(());
+    }
+    if !matches!(&method, Value::Object(object) if object.is_callable()) {
+        return Err(interp.type_error("iterator return is not a function"));
+    }
+    // The answer is deliberately not checked: it cannot replace the pending error.
+    interp.call_value(method, iterator.object.clone(), Vec::new())?;
+    Ok(())
+}
+
+/// §7.4.6 `IteratorClose` for a completed walk, where the `return` result is observable.
+fn close_iterator(interp: &mut Interp<'_>, iterator: &crate::interp::Iterator) -> JsResult<()> {
+    let method = interp.read_field(&iterator.object, "return")?;
+    if matches!(method, Value::Undefined | Value::Null) {
+        return Ok(());
+    }
+    if !matches!(&method, Value::Object(object) if object.is_callable()) {
+        return Err(interp.type_error("iterator return is not a function"));
+    }
+    let answer = interp.call_value(method, iterator.object.clone(), Vec::new())?;
+    if !matches!(answer, Value::Object(_)) {
+        return Err(interp.type_error("iterator must return an object"));
+    }
+    Ok(())
 }
 
 /// `Array.of(...items)`: the same "build through `this`" rule as `from`, without a source.
