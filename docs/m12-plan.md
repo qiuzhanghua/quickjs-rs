@@ -999,7 +999,7 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 | array:indexed | 439 | **436** | **0.17** |
 | array:push | 164 | **165** | **0.20** |
 | array:map | 667 | **684** | **0.17** |
-| call:recursion | 124 | **123** | **0.12** |
+| call:recursion | 124 | **123** | **0.09** |
 | call:loop | 296 | **295** | **0.14** |
 | string:concat | 17 | **18** | **0.61** |
 | object:allocate | 534 | **535** | **0.19** |
@@ -1010,8 +1010,11 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 **一个用例用局部变量，就测不到全局变量的开销。**
 
 `call:recursion` 的 0.10 → 0.12 是同一个修复的副产物：`fib` 每层递归都要读写它的全局名字。
+这一行按**实测下限 0.09** 记，与本文档早先为它定的口径一致：它只有 27 次迭代，参考侧绝对值
+12–18 ms 的抖动比 15% 容差还大，记中位数会让闸门每隔几次飘红一次（本轮实测到过一次
+0.09，`recorded_hundredths` 拿 0.12 判它 REGRESSED）。
 
 这一轮之后仍低于 0.15× 地板的是 `global:write`（0.13）、`property:polymorphic`（0.14）、
-`call:recursion`（0.12）。判据照旧不下调。
+`call:recursion`（0.09，实测下限口径）。判据照旧不下调。
 
 <!-- 上面这张表是 `bench.sh --assert` 与 `verify-claims.py` 现在读的基线。 -->

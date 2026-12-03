@@ -2,9 +2,9 @@
 
 写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1/2/3 批：CI、宿主层缺口、`-d`、Windows），
 2026-12-03 收尾并发布 v0.14.0（M16 三项全部闭环）；同日发布 v0.14.1
-（`Symbol.matchAll` 整族 + `@@` 派发门禁）与 v0.14.2（`@@replace` 改走 `RegExpExec`；
-头部提交号以 `git log -1` 为准）。
-`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.14.2 已发布，
+（`Symbol.matchAll` 整族 + `@@` 派发门禁）、v0.14.2（`@@replace` 改走 `RegExpExec`）
+与 v0.14.3（写全局的缓存：`global:write` 4.2 倍；头部提交号以 `git log -1` 为准）。
+`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.14.3 已发布，
 六个 crate 都在 crates.io 上；工作区干净，**stash 为空**。
 
 > **接手第一件事：读 §3 末尾的「现在的头号问题」。**
@@ -110,11 +110,22 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 
 ## 3. 现在做到哪
 
-`main` 上的版本线：**v0.14.2**（2026-12-03 发布，六个 crate 都在 crates.io）。这是 **patch**：
-**零 `pub` 变化**，没有破坏性变更，没有能力边界的移动。修的是
-`RegExp.prototype[Symbol.replace]` 从不调用 `exec`——属性在、行为错的那一类安静答案，
-见 [`CHANGELOG.md`](../CHANGELOG.md) 的 v0.14.2 段与
-[`test262-status.md`](test262-status.md) §4.40。
+`main` 上的版本线：**v0.14.3**（2026-12-03 发布，六个 crate 都在 crates.io）。这是 **patch**：
+没有破坏性变更，没有能力边界的移动；唯一新增的 `pub` 面是 `JsObject::write_data_at`
+（纯增量，既有调用方一个都不用改——所以**不是**上一版那种「零 `pub` 变化」）。
+
+修的是**写全局变量每次都线性扫描全局属性表**，详见 [`CHANGELOG.md`](../CHANGELOG.md) 的
+v0.14.3 段。**test262 90.4% 不变（+0 / −0）**——这一轮一个语义也没动。
+
+**这一轮也排除掉了一条走了很久的岔路**：arena 分配器。分配相关开销（`malloc`/`free`/
+`memmove` 等）在 `call:recursion` 上的总上界只有 11%，而到 0.15× 地板需要 +67%，天花板
+不够；第三方 arena crate 还直接违反 NFR-7（`quickjs-pure` 的依赖闭包必须为空）。剩下的
+差距在 `execute` 的 `match` 分派（自耗 39.5%），是 Rust 表达不了 computed goto 的语言级
+限制。
+
+**一条给下一位的教训**：这一轮改动基线表时，列序没和 `bench.sh` 的 `$(NF - 1)` 对齐，
+`verify-claims.py` 的正则也因比值列没加粗而**静默跳过两条检查**（26 条掉到 24 条，输出
+仍是绿的）。改这两个文件的表格之前，先读它们的解析代码。
 
 上一版 **v0.14.1** 同一天：`RegExp.prototype[Symbol.matchAll]` 整个属性不存在（响亮失败），
 一个入口后面藏着五个安静出错的地方；唯一新增的 `pub` 面是 `Property::configurable_only`。

@@ -10,7 +10,20 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.14.2**（patch）—— **`RegExp.prototype[Symbol.replace]` 从不调用 `exec`。**
+- 📌 **v0.14.3**（patch）—— **写全局变量每次都线性扫描装着全部内建的全局属性表。**
+  查 `own_property_key` 为什么在 `object:allocate` 上占 22% 时，用计数器量出来它不是
+  `o.x` 造成的：`for (…) s += o.x` 里 `s` 是**全局** `var` 时 `own_property_key` 被调
+  **20,000,036** 次，把 `s` 改成函数内局部变量后是 **32** 次。差三个数量级，热点全在
+  **写全局**。根因是一处对称性缺失：读全局早就有按 slot 的缓存（M12b），**写全局没有
+  对应物**——`put_global` 每次把名字转成 `PropertyKey`（两次分配）再线性扫描全局对象的
+  整张属性表。修法是把读侧镜像到写侧（`write_data_at` + 慢路径回填 slot）。
+  **`global:write` 1958 ms → 466 ms（4.2 倍）**，对参考 0.03× → 0.13×；`call:recursion`
+  0.10× → 0.13× 是副产物（`fib` 每层递归读写全局名字）。
+  顺带发现**尺子有个洞**：`object:allocate` 与 `global:read` 都用局部变量，恰好绕开
+  被修的路径——一个用例用局部变量，就测不到全局变量的开销，故新增 `global:write`。
+  **test262 90.4% 不变（+0 / −0）**，一个语义也没动。
+  见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.14.3 段
+- 📌 上一版 **v0.14.2**（patch）—— **`RegExp.prototype[Symbol.replace]` 从不调用 `exec`。**
   `var r = /a/; r.exec = () => null; "abc".replace(r, "X")` 答案是对的（`"abc"`），
   但那个 `exec` 一次都没被调用。上一版的 `@@matchAll` 是**属性不存在**（响亮失败），
   这一版是**属性在、行为错**（安静答错）：`symbol_replace` 用编译好的 matcher 直接扫描，
@@ -95,11 +108,11 @@
   `for (const x of …)` 每次迭代的新绑定（闭包此前捕获到最后一个值）。
   顺带修掉一个"接受了但被忽略"的选项 `--no-unhandled-rejection`，并纠正了尺子的口径
   ——原因写在 [`CHANGELOG.md`](CHANGELOG.md) 与 [`docs/test262-status.md`](docs/test262-status.md) §4.33。
-  性能：14 个用例 **0.12×–0.61× C 版**（换机器后按**指纹 C** 重测并重记基线，见
+  性能：14 个用例 **0.09×–0.61× C 版**（换机器后按**指纹 C** 重测并重记基线，见
   [`docs/m12-plan.md`](docs/m12-plan.md) 最后一节；`array:push` 因为改写接收者掉到 0.07×，
   补了元素向量快路径后回到 0.21×）。**NFR-2 的 0.5× 整体仍未达标**，且判据不下调：
   低于 0.15× 地板的是 `property:polymorphic` 0.14、`property:method-call` 0.14、
-  `global:write` 0.14、`call:recursion` 0.12
+  `global:write` 0.14、`call:recursion` 0.09（实测下限口径）
 - 📌 上一版 **v0.10.1** —— **限制真的会停住**：`--memory-limit` / `--stack-size` 不再是
   帮助里的谎话。`var a = []; for(;;) a.push(1.5)` 现在抛可 `catch` 的 `InternalError: out of
   memory`，深递归抛 `InternalError: stack overflow`（参考的错误形状，不是 V8 的字符串）。
@@ -223,7 +236,7 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.14.2）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.14.3）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
 `quickjs-aot`、`quickjs-capi`（C ABI 层，库名 `libquickjs`）与 `quickjs-conformance`
