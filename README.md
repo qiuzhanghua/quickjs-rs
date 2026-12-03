@@ -10,7 +10,21 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.14.1**（patch）—— **`RegExp.prototype[Symbol.matchAll]` 整个属性不存在。**
+- 📌 **v0.14.2**（patch）—— **`RegExp.prototype[Symbol.replace]` 从不调用 `exec`。**
+  `var r = /a/; r.exec = () => null; "abc".replace(r, "X")` 答案是对的（`"abc"`），
+  但那个 `exec` 一次都没被调用。上一版的 `@@matchAll` 是**属性不存在**（响亮失败），
+  这一版是**属性在、行为错**（安静答错）：`symbol_replace` 用编译好的 matcher 直接扫描，
+  于是 `exec` 从不被调用、`lastIndex` 从不写回、`global`/`unicode` 读编译时的 flags 而非
+  属性。重写后按规范的字面步序读属性（`ToString(string)` → 替换值强制 → `flags` →
+  `global` → 仅全局分支读 `unicode`），因为用例就在断言这个顺序。
+  顺带修掉两个同源错答案——**不是想出来的，是全量差分逼出来的**（第一版 −2 回归）：捕获
+  要来自 `LengthOfArrayLike` 而非内部数组长度；未参与的命名组展开成空串而非 `"undefined"`
+  （写错让 `"abcd"` 变成 `"undefinedcd"`）。**test262 90.2% → 90.4%（16453 → 16488），
+  逐用例 +35 / −0。** 门禁 `scripts/regexp-dispatch.py` 28 → 49 条并新增 `GAPS`；
+  `@@split` 同类问题**如实登记为已知缺口**（27/44 失败），不假装没有。
+  见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.14.2 段与
+  [`docs/test262-status.md`](docs/test262-status.md) §4.40
+- 📌 上一版 **v0.14.1**（patch）—— **`RegExp.prototype[Symbol.matchAll]` 整个属性不存在。**
   而 `[...s.matchAll(/x/g)]` 抛出的 `TypeError` 说的是「regexp must have the 'g' flag」，
   把责任指向调用者，尽管那个正则就是 global 的。顺着这一个入口挖出五个安静出错的地方：
   `String.prototype.{match,matchAll,search}` 各有字面匹配快速路径（规范要
@@ -207,7 +221,7 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.14.1）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.14.2）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
 `quickjs-aot`、`quickjs-capi`（C ABI 层，库名 `libquickjs`）与 `quickjs-conformance`

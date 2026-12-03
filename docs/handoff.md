@@ -2,8 +2,9 @@
 
 写于 2026-12-02（提交 `f11bf5d`），2026-12-03 更新（第 0/1/2/3 批：CI、宿主层缺口、`-d`、Windows），
 2026-12-03 收尾并发布 v0.14.0（M16 三项全部闭环）；同日发布 v0.14.1
-（`Symbol.matchAll` 整族 + `@@` 派发门禁；头部提交号以 `git log -1` 为准）。
-`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.14.1 已发布，
+（`Symbol.matchAll` 整族 + `@@` 派发门禁）与 v0.14.2（`@@replace` 改走 `RegExpExec`；
+头部提交号以 `git log -1` 为准）。
+`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.14.2 已发布，
 六个 crate 都在 crates.io 上；工作区干净，**stash 为空**。
 
 > **接手第一件事：读 §3 末尾的「现在的头号问题」。**
@@ -109,11 +110,15 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 
 ## 3. 现在做到哪
 
-`main` 上的版本线：**v0.14.1**（2026-12-03 发布，六个 crate 都在 crates.io）。这是 **patch**：
-没有能力边界的移动，没有破坏性变更，唯一新增的 `pub` 面是 `Property::configurable_only`
-（纯增量）。修的都是「本来该这样、实际不是」的错答案——一个入口
-（`RegExp.prototype[Symbol.matchAll]` 整个属性不存在）后面藏着五个安静出错的地方，见
-[`CHANGELOG.md`](../CHANGELOG.md) 的 v0.14.1 段。同一版补上门禁 `scripts/regexp-dispatch.py`。
+`main` 上的版本线：**v0.14.2**（2026-12-03 发布，六个 crate 都在 crates.io）。这是 **patch**：
+**零 `pub` 变化**，没有破坏性变更，没有能力边界的移动。修的是
+`RegExp.prototype[Symbol.replace]` 从不调用 `exec`——属性在、行为错的那一类安静答案，
+见 [`CHANGELOG.md`](../CHANGELOG.md) 的 v0.14.2 段与
+[`test262-status.md`](test262-status.md) §4.40。
+
+上一版 **v0.14.1** 同一天：`RegExp.prototype[Symbol.matchAll]` 整个属性不存在（响亮失败），
+一个入口后面藏着五个安静出错的地方；唯一新增的 `pub` 面是 `Property::configurable_only`。
+那一版补了门禁 `scripts/regexp-dispatch.py`，这一版把它从 28 条扩到 49 条并新增 `GAPS`。
 
 上一版 **v0.14.0**（minor）：M16 让一整块平台（Windows 宿主层）从「编不过」变成「有门禁」，
 `-d`/`--dump` 从输出零字节变成参考形状的报告，而这两件事都动了已发布 crate 的 `pub` 面

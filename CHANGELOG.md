@@ -2,6 +2,46 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.14.2 — 2026-12-03
+
+**`RegExp.prototype[Symbol.replace]` 从不调用 `exec`。**
+
+```js
+var r = /a/; r.exec = () => null;
+"abc".replace(r, "X")      // 答案对（"abc"），但 exec 一次都没被调用
+```
+
+`@@matchAll` 那一版是**属性不存在**，响亮地失败；这一版是**属性在、行为错**，安静地答对
+了一半的用例。`symbol_replace` 用编译好的 matcher 直接扫描，于是三件事同时错：
+
+| 症状 | 规范要求 |
+|---|---|
+| 用户的 `exec` 从不被调用 | §22.2.6.11 步 11.a 是 `RegExpExec(rx, S)`，它读 `exec` **属性** |
+| `lastIndex` 从不写回 | 步 11.c.iii.2.c 对空匹配写 `Set(rx, "lastIndex", nextIndex)` |
+| `global`/`unicode` 读编译时的 flags | 步 10 / 11.c 是 `Get(rx, "global")` / `Get(rx, "unicode")` |
+
+重写后按规范的**字面步序**读属性，因为用例就在断言这个顺序：`ToString(string)`(3) →
+替换值的 `IsCallable`+`ToString`(5–7，所以坏的替换值在触碰正则任何属性之前就抛) →
+`flags`(9) → `global`(10) → 仅全局分支读 `unicode`(11.c)。最后一条是真语义而非优化：
+非全局正则配一个抛异常的 `unicode` getter **不该抛**。
+
+顺带修掉两个同源错答案，**它们不是想出来的，是全量差分逼出来的**（第一版跑出 −2 回归）：
+
+- **捕获来自 `LengthOfArrayLike`**，不是内部数组长度。手工 `exec` 返回的是普通对象，
+  `array_length()` 答 `None`，于是所有捕获消失、该抛的 `toString` 也不抛了。
+- **未参与的命名组展开成空串**，不是 `"undefined"`。`groups` 上属性**存在**但值是
+  `undefined`，这是值判断不是存在判断；写错让 `"abcd"` 变成 `"undefinedcd"`。
+
+**为什么是 patch**：这一轮**零 `pub` 变化**（`git diff v0.14.1..HEAD -- 'crates/*/src/**'`
+里没有一行新增或删除的 `pub` 项），没有破坏性变更，没有能力边界移动。
+
+**test262：16453 → 16488（90.2% → 90.4%）**，逐用例 **+35 / −0**，基线重新冻结。
+
+门禁 `scripts/regexp-dispatch.py` 从 28 条扩到 **49 条**（+21 条 `@@replace`），并新增
+`GAPS` 机制。**`@@split` 仍是已知缺口**：它同样走编译 matcher 而非
+`SpeciesConstructor`+`RegExpExec`（27/44 失败），需要以 sticky 克隆为中心的另一次重写，
+所以登记在案、一旦转通过就报 `STALE`，而不是留一句「以后再说」。
+
 ## v0.14.1 — 2026-12-03
 
 **`RegExp.prototype[Symbol.matchAll]` 整个属性不存在。而 `[...s.matchAll(/x/g)]` 抛出的
