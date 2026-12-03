@@ -44,6 +44,8 @@ fn install_map(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     );
     for (name, length, func) in [
         ("get", 1, get as crate::object::NativeFn),
+        ("getOrInsert", 2, get_or_insert),
+        ("getOrInsertComputed", 2, get_or_insert_computed),
         ("set", 2, set),
         ("has", 1, has),
         ("delete", 1, delete),
@@ -158,6 +160,21 @@ fn entries_of(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entr
     Ok((object.clone(), entries))
 }
 
+/// [`entries_of`] for the `Map.prototype` methods that must reject a `Set`.
+///
+/// `Set` and `Map` share one representation here, so `RequireInternalSlot(M, [[MapData]])`
+/// has to be checked explicitly — otherwise `Map.prototype.getOrInsert.call(new Set(), …)`
+/// silently works on the Set. The two test262 cases that catch this
+/// (`getOrInsert{,Computed}/does-not-have-mapdata-internal-slot-set.js`) were passing
+/// *vacuously* before the methods existed: `undefined` also throws a `TypeError`.
+fn map_entries_of(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
+    let (object, entries) = entries_of(interp, this)?;
+    if object.collection_is_set() != Some(false) {
+        return Err(interp.type_error("method called on a non-map"));
+    }
+    Ok((object, entries))
+}
+
 fn is_set(interp: &Interp<'_>, this: &Value) -> JsResult<bool> {
     let object = this
         .as_object()
@@ -209,7 +226,23 @@ fn make_collection(
 }
 
 /// Insert or update one key.
+/// `-0` becomes `+0` on the way into a collection (§24.1.1.2 `normalize-I-if-zero`).
+///
+/// Lookup already treated the two as one key (`SameValueZero`), so only *storage* was
+/// wrong: `new Set([-0])` iterated `-0`, and `[...new Map([[-0, 1]]).keys()][0]` was `-0`.
+/// Silent, and observable through `Object.is`. Found while adding `getOrInsert`, whose
+/// test262 cases check exactly this (`returns-value-normalized-zero-key.js`).
+fn normalize_key(value: Value) -> Value {
+    match value {
+        // The float pattern compares with `==`, so this arm catches `-0.0` too — which is
+        // the whole point; `Object.is([...new Set([-0])][0], -0)` must be false.
+        Value::Float(0.0) => Value::Int(0),
+        other => other,
+    }
+}
+
 fn set_entry(interp: &Interp<'_>, object: &Gc<JsObject>, key: Value) -> JsResult<()> {
+    let key = normalize_key(key);
     let mut entries = object.collection_entries().unwrap_or_default();
     let is_set = object.collection_is_set().unwrap_or(false);
     match entries
@@ -295,6 +328,63 @@ fn size(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value
     Ok(Value::Int(entries.len() as i32))
 }
 
+/// `Map.prototype.getOrInsert(key, value)` — the Map upsert proposal.
+///
+/// Present in the reference, absent here, and invisible in the test262 number because the
+/// runner counted the 40 cases as `TypeError` rather than as a missing method.
+fn get_or_insert(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (object, mut entries) = map_entries_of(interp, &this)?;
+    let key = normalize_key(arg(args, 0));
+    if let Some((_, existing)) = entries
+        .iter()
+        .find(|(candidate, _)| candidate.same_value_zero(&key))
+    {
+        return Ok(existing.clone());
+    }
+    let value = arg(args, 1);
+    entries.push((key, value.clone()));
+    object.set_collection(interp.heap, entries, false);
+    Ok(value)
+}
+
+/// `Map.prototype.getOrInsertComputed(key, callbackfn)` — the same, with the default made
+/// on demand.
+///
+/// Three orderings matter and each has a test262 case:
+///
+/// * `IsCallable(callbackfn)` is checked **before** the lookup (step 3 vs step 5), so a
+///   non-callable callback throws even when the key is already present;
+/// * the key is normalized before it is handed to the callback
+///   (`canonical-key-passed-to-callback.js`);
+/// * the map is **re-scanned after the call** (step 7), so a callback that sets the key
+///   itself has its value overwritten in place rather than the key being appended twice
+///   (`overwrites-mutation-from-callbackfn.js`). If the callback throws, nothing was
+///   written and the map is unchanged (`check-state-after-callback-fn-throws.js`).
+fn get_or_insert_computed(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (object, mut entries) = map_entries_of(interp, &this)?;
+    let key = normalize_key(arg(args, 0));
+    let callback = arg(args, 1);
+    if !matches!(&callback, Value::Object(object) if object.is_callable()) {
+        return Err(interp.type_error("not a function"));
+    }
+    if let Some((_, existing)) = entries
+        .iter()
+        .find(|(candidate, _)| candidate.same_value_zero(&key))
+    {
+        return Ok(existing.clone());
+    }
+    let value = interp.call_value(callback.clone(), Value::Undefined, vec![key.clone()])?;
+    match entries
+        .iter_mut()
+        .find(|(candidate, _)| candidate.same_value_zero(&key))
+    {
+        Some((_, slot)) => *slot = value.clone(),
+        None => entries.push((key, value.clone())),
+    }
+    object.set_collection(interp.heap, entries, false);
+    Ok(value)
+}
+
 fn get(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let key = arg(args, 0);
     let (_, entries) = entries_of(interp, &this)?;
@@ -307,7 +397,7 @@ fn get(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
 
 fn set(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (object, mut entries) = entries_of(interp, &this)?;
-    let key = arg(args, 0);
+    let key = normalize_key(arg(args, 0));
     let value = arg(args, 1);
     match entries
         .iter_mut()

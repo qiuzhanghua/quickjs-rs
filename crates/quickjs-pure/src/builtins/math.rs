@@ -65,6 +65,33 @@ pub fn install(interp: &mut Interp<'_>) {
         define_method(&math, name, length, func, interp);
     }
 
+    // The transcendental family. All eight are a straight `ToNumber` + one libm call, and
+    // all eight were missing outright — `Math.acosh(1)` was `TypeError: undefined is not a
+    // function`, which read like a caller bug and cost 42 test262 cases before
+    // `scripts/builtin-surface.py` made it visible.
+    //
+    // Values, not just names: all eight are "implementation-approximated" in the spec
+    // (§21.3.2), so a ULP here or there is conforming. Measured anyway — 200 probes
+    // (8 functions x 25 inputs: ±0, ±1, ±Infinity, NaN, denormals, the overflow knee at
+    // ±710) against the reference — and **one differs by 1 ULP**: `atanh(-0.5)` is
+    // -0.5493061443340548 here and ...49 in the reference, because Rust computes it as
+    // `0.5*ln((1+x)/(1-x))` while the reference calls the platform's `atanh`. Nothing in
+    // test262 pins a transcendental to the last bit, and pinning it would tie this engine
+    // to one libm; the deviation is recorded rather than chased
+    // (`docs/test262-status.md` §4.42).
+    for (name, func) in [
+        ("acosh", acosh as crate::object::NativeFn),
+        ("asinh", asinh),
+        ("atanh", atanh),
+        ("cosh", cosh),
+        ("sinh", sinh),
+        ("tanh", tanh),
+        ("expm1", expm1),
+        ("log1p", log1p),
+    ] {
+        define_method(&math, name, 1, func, interp);
+    }
+
     let global = interp.realm.global.clone();
     global.define(
         "Math",
@@ -164,6 +191,38 @@ fn pow(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
     let base = number_of(interp, arg(args, 0))?;
     let exponent = number_of(interp, arg(args, 1))?;
     Ok(Value::Float(base.powf(exponent)))
+}
+
+fn acosh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    unary(interp, args, f64::acosh)
+}
+
+fn asinh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    unary(interp, args, f64::asinh)
+}
+
+fn atanh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    unary(interp, args, f64::atanh)
+}
+
+fn cosh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    unary(interp, args, f64::cosh)
+}
+
+fn sinh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    unary(interp, args, f64::sinh)
+}
+
+fn tanh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    unary(interp, args, f64::tanh)
+}
+
+fn expm1(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    unary(interp, args, f64::exp_m1)
+}
+
+fn log1p(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    unary(interp, args, f64::ln_1p)
 }
 
 fn exp(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {

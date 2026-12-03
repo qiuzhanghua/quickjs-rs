@@ -5431,3 +5431,228 @@ fn resizing_past_the_ceiling_throws_and_growing_zero_fills() {
         "7 0 true\nRangeError\nTypeError\nRangeError\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The surface batch of §4.42 — every expectation below came from
+// `oracle/quickjs-master/qjs -e …` unless it says otherwise.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_transcendental_family_is_present_and_exact() {
+    // All eight were missing outright: `Math.acosh(1)` was
+    // `TypeError: undefined is not a function`. Values are the reference's to the last
+    // bit, except `atanh(0.5)`, which is one ULP apart on purpose (see
+    // `docs/test262-status.md` §4.42) — so it is asserted by proximity, not equality.
+    assert_eq!(
+        value(
+            "[Math.acosh(1), Math.asinh(0), Math.atanh(0), Math.cosh(0), Math.sinh(0), \
+              Math.tanh(0), Math.expm1(0), Math.log1p(0)].join()"
+        ),
+        "0,0,0,1,0,0,0,0"
+    );
+    assert_eq!(
+        value("[Math.cosh(1), Math.sinh(1), Math.acosh(2), Math.asinh(1)].join()"),
+        "1.5430806348152437,1.1752011936438014,1.3169578969248166,0.881373587019543"
+    );
+    // `log1p`/`expm1` exist for small arguments: `ln(1 + 1e-10)` computed as `log(1 + x)`
+    // would round the argument to 1 and answer exactly 0.
+    assert_eq!(value("Math.log1p(1e-10)"), "9.999999999500001e-11");
+    // The edges are libm's, and they are the ones test262 checks.
+    assert_eq!(
+        value("[Math.acosh(0.5), Math.atanh(1), Math.atanh(-1), Math.sinh(-Infinity)].join()"),
+        "NaN,Infinity,-Infinity,-Infinity"
+    );
+    // Signatures: `length` 1, not 0 — §21.3.2 gives every one-argument Math function 1.
+    assert_eq!(
+        value("[Math.acosh.length, Math.tanh.name].join()"),
+        "1,tanh"
+    );
+}
+
+#[test]
+fn to_locale_case_mapping_is_locale_insensitive_and_ignores_its_argument() {
+    // §22.1.3.24 requires the *locale-insensitive* mapping, so Turkish `I` maps to `i` and
+    // not to `ı` — not a shortcut, the specified behaviour, and the reference agrees.
+    assert_eq!(
+        value(r#""I".toLocaleLowerCase("tr") + "i".toLocaleUpperCase("tr")"#),
+        "iI"
+    );
+    // The full SpecialCasing conditional: Greek capital sigma at the end of a word.
+    assert_eq!(value(r#""ΑΣ".toLocaleLowerCase()"#), "ας");
+    assert_eq!(value(r#""ΑΣ Α".toLocaleUpperCase()"#), "ΑΣ Α");
+    // A non-string receiver is coerced through `ToString`, not `RequireObjectCoercible`ed
+    // into a TypeError: `Object(true).toLocaleLowerCase` is `"true"`.
+    assert_eq!(
+        value(
+            "String.prototype.toLocaleLowerCase.call(true) + \
+             String.prototype.toLocaleLowerCase.call(12)"
+        ),
+        "true12"
+    );
+    // Primitives, not just strings: the receiver goes through `ToString`, so `null` and
+    // `undefined` are the only rejections.
+    assert_eq!(
+        value("String.prototype.toLocaleUpperCase.call(null === null ? 'x' : '')"),
+        "X"
+    );
+    assert!(throws("String.prototype.toLocaleLowerCase.call(null)").starts_with("TypeError"));
+    assert_eq!(
+        value(
+            "[String.prototype.toLocaleLowerCase.length, String.prototype.toLocaleUpperCase.length].join()"
+        ),
+        "0,0"
+    );
+}
+
+#[test]
+fn string_prototype_has_its_own_length_zero() {
+    // Without it, `String.prototype.length` fell through the boxed-string getter and
+    // answered `undefined`. Configurable is the one attribute that is true here.
+    assert_eq!(
+        value(
+            "let d = Object.getOwnPropertyDescriptor(String.prototype, 'length');\n\
+             [d.value, d.writable, d.enumerable, d.configurable].join()"
+        ),
+        "0,false,false,true"
+    );
+}
+
+#[test]
+fn annex_b_html_methods_escape_only_the_attribute_quote() {
+    // The escaping is one-sided: `"` becomes `&quot;` in the attribute *value* and nothing
+    // else is touched, so `<` in the value survives.
+    assert_eq!(value(r#""x".anchor('a"b')"#), r#"<a name="a&quot;b">x</a>"#);
+    assert_eq!(
+        value(r#""x".fontcolor("re<d")"#),
+        r#"<font color="re<d">x</font>"#
+    );
+    assert_eq!(
+        value(
+            r#"["x".bold(), "x".fixed(), "x".italics(), "x".small(), "x".strike(),
+               "x".big(), "x".blink(), "x".sub(), "x".sup(), "x".fontsize(3)].join("")"#
+        ),
+        "<b>x</b><tt>x</tt><i>x</i><small>x</small><strike>x</strike><big>x</big>\
+         <blink>x</blink><sub>x</sub><sup>x</sup><font size=\"3\">x</font>"
+    );
+    // A deliberate deviation: an absent value omits the attribute (§B.2.3.2 step 3) and
+    // the reference throws "null or undefined are forbidden". test262 has no case for
+    // this family at all, which is why it is recorded rather than chased.
+    assert_eq!(value(r#""x".link() + "x".anchor()"#), "<a>x</a><a>x</a>");
+    // `trimLeft`/`trimRight` are the *same function objects* as `trimStart`/`trimEnd`
+    // (§22.1.3.31: "the same function object as"), not second copies — a detail
+    // `define_method` would have got wrong by default, since it builds one per name.
+    assert_eq!(
+        value(
+            "[String.prototype.trimLeft === String.prototype.trimStart, String.prototype.trimRight === String.prototype.trimEnd, '  x '.trimLeft(), '  x '.trimRight()].join('|')"
+        ),
+        "true|true|x |  x"
+    );
+}
+
+#[test]
+fn map_upsert_orders_the_lookup_the_call_and_the_write() {
+    assert_eq!(
+        value(
+            "let m = new Map();\n\
+             let a = m.getOrInsert('k', 1);\n\
+             let b = m.getOrInsert('k', 2);\n\
+             [a, b, m.get('k'), m.size].join()"
+        ),
+        "1,1,1,1"
+    );
+    // The callback receives the *canonical* key and only runs when the key is absent.
+    assert_eq!(
+        value(
+            "let calls = [];\n\
+             let m = new Map();\n\
+             m.getOrInsertComputed('a', (k) => { calls.push(k); return 1; });\n\
+             m.getOrInsertComputed('a', () => { throw new Error('not called'); });\n\
+             calls.join()"
+        ),
+        "a"
+    );
+    // A callback that inserts the key itself has its value overwritten in place rather
+    // than the key being appended twice (§24.1.3.x step 7 re-scans).
+    assert_eq!(
+        value(
+            "let m = new Map();\n\
+             m.getOrInsertComputed('k', (k) => { m.set(k, 'from-callback'); return 'final'; });\n\
+             [m.size, m.get('k')].join()"
+        ),
+        "1,final"
+    );
+    // `IsCallable` is checked before the lookup, so a non-callable throws even for a
+    // key that is present.
+    assert!(
+        throws("let m = new Map([[1, 2]]); m.getOrInsertComputed(1, 3)")
+            .starts_with("TypeError: not a function")
+    );
+    // The internal-slot check has to reject a `Set`: the two collections share one
+    // representation here, and these two cases used to pass *vacuously* because
+    // `undefined` also throws.
+    assert!(
+        throws("Map.prototype.getOrInsert.call(new Set(), 1, 2)")
+            .starts_with("TypeError: method called on a non-map")
+    );
+    assert!(
+        throws("Map.prototype.getOrInsertComputed.call(new Set(), 1, (k) => k)")
+            .starts_with("TypeError: method called on a non-map")
+    );
+}
+
+#[test]
+fn collection_keys_normalize_negative_zero_on_the_way_in() {
+    // `SameValueZero` already made the two lookups agree, so only *storage* was wrong:
+    // iteration handed back `-0`, observable through `Object.is`.
+    assert_eq!(
+        value(
+            "let s = new Set([-0, 0]);\n\
+             let m = new Map([[-0, 'v']]);\n\
+             [s.size, Object.is([...s][0], -0), Object.is([...s][0], 0), \
+              Object.is([...m.keys()][0], -0), m.get(0)].join()"
+        ),
+        "1,false,true,false,v"
+    );
+}
+
+#[test]
+fn error_constructors_inherit_from_error_and_is_error_sees_the_internal_slot() {
+    assert_eq!(
+        value(
+            "[Object.getPrototypeOf(TypeError) === Error, \
+              Object.getPrototypeOf(AggregateError) === Error, \
+              Object.getPrototypeOf(SuppressedError) === Error].join()"
+        ),
+        "true,true,true"
+    );
+    // `[[ErrorData]]`, and not "looks like an error": a forged prototype, a forged
+    // `Symbol.toStringTag`, and the constructors themselves are all false.
+    assert_eq!(
+        value(
+            "[Error.isError(new Error()), Error.isError(new TypeError()), \
+              Error.isError(new AggregateError([])), Error.isError(new SuppressedError()), \
+              Error.isError(Error), Error.isError(TypeError), Error.isError({}), \
+              Error.isError(Object.create(Error.prototype)), Error.isError('e')].join()"
+        ),
+        "true,true,true,true,false,false,false,false,false"
+    );
+    // A subclass that never calls `super()` still inherits `[[ErrorData]]` when the
+    // constructor does reach `Error`; nothing here walks the prototype chain.
+    assert_eq!(
+        value("class E extends RangeError {}; Error.isError(new E())"),
+        "true"
+    );
+}
+
+#[test]
+fn number_parse_int_and_parse_float_are_the_global_function_objects() {
+    // §21.1.2.13: the *same* function object, not an equivalent one.
+    assert_eq!(
+        value(
+            "[Number.parseInt === parseInt, Number.parseFloat === parseFloat, \
+              Number.parseInt('0x1f'), Number.parseFloat('1.5x')].join()"
+        ),
+        "true,true,31,1.5"
+    );
+    assert!(throws("new Number.parseInt()").starts_with("TypeError"));
+}

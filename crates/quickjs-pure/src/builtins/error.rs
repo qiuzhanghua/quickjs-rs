@@ -44,6 +44,11 @@ fn install_aggregate_error(interp: &mut Interp<'_>, error_proto: &Gc<JsObject>) 
     );
     let constructor =
         interp.new_native_constructor("AggregateError", 2, aggregate_error_constructor);
+    // §20.5.7.1 / the explicit-resource-management proposal: same rule as the eight
+    // classes above — the constructor's [[Prototype]] is `Error`.
+    if let Some(base) = interp.realm.errors.get("Error").cloned() {
+        constructor.set_proto(Some(base));
+    }
     constructor.define(
         "prototype",
         Property::with_attributes(Value::Object(proto.clone()), false, false),
@@ -119,6 +124,11 @@ fn aggregate_error_constructor(
     if interp.internal_get(&target, "_class").is_none() {
         interp.internal_set(&target, "_class", interp.string("Error"));
     }
+    // `[[ErrorData]]`. Kept apart from `_class` because the *constructors* carry
+    // `_class` too (it is how one native function serves eight classes), so
+    // `Error.isError(Error)` would answer `true` off that marker alone — and
+    // `isError/non-error-objects.js` asserts it is `false` for every constructor.
+    interp.internal_set(&target, "_error_data", Value::Bool(true));
     interp.add_stack(&target);
     Ok(Value::Object(target))
 }
@@ -203,6 +213,16 @@ pub fn install(interp: &mut Interp<'_>) {
             "constructor",
             Property::with_attributes(Value::Object(constructor.clone()), true, false),
         );
+        // §20.5.2: every native error constructor's [[Prototype]] is `Error`, so
+        // `Object.getPrototypeOf(RangeError) === Error` and `TypeError instanceof Error`'s
+        // constructor half holds. Ours hung them all off `Function.prototype`, which made
+        // every `Error/*/proto.js` test fail (49 cases) and `Error.isError`'s subclass
+        // cases look like they needed special handling.
+        if class != "Error" {
+            if let Some(base) = interp.realm.errors.get("Error").cloned() {
+                constructor.set_proto(Some(base));
+            }
+        }
         interp
             .realm
             .errors
@@ -214,8 +234,32 @@ pub fn install(interp: &mut Interp<'_>) {
         );
     }
 
+    // `Error.isError` (ES2026): the only reliable way for a script to ask "is this an
+    // Error?" without the `Symbol.toStringTag`/prototype forgery the `fake-errors.js` cases
+    // use. `[[ErrorData]]` has no other observable trace here, so `_class == "Error"` is
+    // the test — it is set by every constructor in this file and never by a plain object.
+    if let Some(constructor) = interp.realm.errors.get("Error").cloned() {
+        crate::builtins::define_method(&constructor, "isError", 1, is_error, interp);
+    }
+
     install_aggregate_error(interp, &error_proto);
     install_suppressed_error(interp, &error_proto);
+}
+
+/// `Error.isError(value)` — true only for objects carrying `[[ErrorData]]`.
+///
+/// Primitives, plain objects, and objects that merely *look* like errors (prototype set to
+/// `Error.prototype`, a forged `Symbol.toStringTag`, a copied `stack`) are all false. Our
+/// `_class` marker is set by the constructors and is not a visible property, which is
+/// exactly the shape `[[ErrorData]]` needs.
+fn is_error(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let is_error = match arg(args, 0) {
+        Value::Object(object) => interp
+            .internal_get(&object, "_error_data")
+            .is_some_and(|marker| marker.to_boolean()),
+        _ => false,
+    };
+    Ok(Value::Bool(is_error))
 }
 
 /// `SuppressedError`, the aggregate a failed disposal reports.
@@ -236,6 +280,11 @@ fn install_suppressed_error(interp: &mut Interp<'_>, error_proto: &Gc<JsObject>)
     );
     let constructor =
         interp.new_native_constructor("SuppressedError", 3, suppressed_error_constructor);
+    // §20.5.7.1 / the explicit-resource-management proposal: same rule as the eight
+    // classes above — the constructor's [[Prototype]] is `Error`.
+    if let Some(base) = interp.realm.errors.get("Error").cloned() {
+        constructor.set_proto(Some(base));
+    }
     constructor.define(
         "prototype",
         Property::with_attributes(Value::Object(proto.clone()), false, false),
@@ -291,6 +340,7 @@ fn suppressed_error_constructor(
         );
     }
     interp.internal_set(&object, "_class", interp.string("Error"));
+    interp.internal_set(&object, "_error_data", Value::Bool(true));
     interp.add_stack(&object);
     Ok(Value::Object(object))
 }
@@ -356,6 +406,7 @@ fn error_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
     if interp.internal_get(&target, "_class").is_none() {
         interp.internal_set(&target, "_class", interp.string("Error"));
     }
+    interp.internal_set(&target, "_error_data", Value::Bool(true));
     // The trace is taken here, in the constructor, exactly as the reference does
     // (`JS_NewError` calls `build_backtrace`): an error object carries its stack from
     // the moment it exists, whether or not it is ever thrown.

@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18232 |
-| **可运行中通过** | **16600（91.0%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1632 |
+| **可运行中通过** | **16750（91.9%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1482 |
 | 跳过（引擎完全没这功能） | 5664 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -128,33 +128,36 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | 部件 | 失败数 | 可运行 |
 |---|---|---|
-| RegExp | 255 | 1854 |
-| String | 222 | 1218 |
-| Array | 147 | 3067 |
-| Object | 142 | 3409 |
-| TypedArrayConstructors | 114 | 666 |
-| Iterator | 101 | 683 |
+| RegExp | 132 | 1854 |
+| Object | 129 | 3409 |
+| String | 120 | 1218 |
+| Array | 116 | 3067 |
+| TypedArrayConstructors | 110 | 666 |
 | Function | 91 | 496 |
+| Iterator | 83 | 683 |
 | TypedArray | 74 | 1446 |
-| Map | 67 | 203 |
-| Proxy | 65 | 274 |
-| Math | 58 | 327 |
+| Proxy | 64 | 274 |
 | Set | 54 | 382 |
-| Error | 50 | 88 |
 | Promise | 46 | 642 |
+| Error | 39 | 88 |
 | ArrayBuffer | 36 | 208 |
 | DataView | 35 | 520 |
+| Map | 31 | 203 |
+| JSON | 28 | 143 |
 
-合计 1867 条，对上第 2 节的「可运行中失败」。
+合计 1482 条，对上第 2 节的「可运行中失败」。
 
 **这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
 `TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
 跟着基线一起改。现在表里加了「可运行」一列，乘一下就能和第 2 节的 18232 对账，抄错会立刻
 显形（`scripts/verify-claims.py` 目前只校第 2 节的数字，这一列是给人看的自查把手）。
 
-`Promise` 从 372 降到 46 是 v0.13.0 的 `NewPromiseCapability(C)`；`Array` 从 912 降到 147
-是 4.21/4.23/4.36 三轮之和；`TypedArray` 从 210 降到 74 是 4.34–4.36。
-`RegExp` 现在是最大的一簇（255 条），集中在 `v` 模式的语法边角。
+`Promise` 从 372 降到 46 是 v0.13.0 的 `NewPromiseCapability(C)`；`Array` 从 912 降到 116
+是 4.21/4.23/4.36 三轮之和；`TypedArray` 从 210 降到 74 是 4.34–4.36；`String` 从 222 降到
+120 是 4.42 的 `toLocale*` 一族（52 条）；`Math` 整组出榜（58 → 16，8 个超越函数补上），
+`Map` 从 67 到 31 是 `getOrInsert*`（23 条）加 `-0` 归一化。
+`RegExp` 现在是最大的一簇（132 条），集中在 `v` 模式的语法边角（`unicodeSets` 29 条）与
+`Object` 的 `toString`/`valueOf` 一族（129 条）。
 
 按失败形态（同一缺陷会聚成一类；`TEST262_SIGNATURES=1` 的实测输出）：
 
@@ -2072,6 +2075,60 @@ var r = /a/; r.exec = () => null;
 门禁 `scripts/regexp-dispatch.py` 从 28 条扩到 **49 条**（+21 条 `@@replace`），并新增
 `GAPS` 机制：`@@split` 当时仍是**已知缺口**（27/44 失败）。**2026-12-03 它已修完，`GAPS` 现在是
 空表**——见下一节。
+
+### 4.42 一整批「属性根本不存在」，以及一个让它们显形的门禁（✅ 已修，+150 例）
+
+这一批不是「修 bug」，是**把从来没有过的内建属性补上**，而它们能活到今天的原因值得单独记：
+`scripts/host-gaps.py` 只对账 `std`/`os` 的导出面，**引擎自己的内建面从来没有跟参考比过**。
+于是三个同形的缺口各自活过至少一个发布：
+
+| 缺口 | 形态 | 后果 |
+|---|---|---|
+| `RegExp.prototype[Symbol.matchAll]`（§4.39） | 整个属性不存在 | `TypeError`，看着像调用方写错 |
+| `Promise.allKeyed` / `allSettledKeyed` | 同上 | 89 条 test262 **被 runner 记成 skipped**，不进失败数 |
+| `String.prototype.toLocaleLowerCase` | 同上 | 52 条 test262 变成 `undefined is not a function` |
+
+新门禁 `scripts/builtin-surface.py`（进 `check.sh`）把它变成机械问题：枚举两边每个内建
+对象的每个自有属性 + 描述符形状，diff。三部分：**从参考录的快照**（`--record`，不手抄）、
+**`KNOWN`**（今天确实没有的，带理由，补上了不删就报 `STALE`）、**`EXCLUDED`**（宿主全局
+与 M8.5 决定不做的 `Atomics`/`SharedArrayBuffer`，带理由）。它第一次跑就列出 48 条缺失 +
+2 条描述符形状不同，其中 31 条这一批就补掉了。
+
+**补的东西**（每条都跟参考对拍过，不看代码推断）：
+
+| 补的 | test262 | 细节 |
+|---|---|---|
+| `Math` 的 8 个超越函数 | +42 | 全是 `ToNumber` + 一次 libm。200 条探针里**只有 `atanh(-0.5)` 差 1 ULP**：Rust 算 `0.5*ln((1+x)/(1-x))`，参考调平台 `atanh`。规范说这些是 implementation-approximated，所以记下来而不是去追 |
+| `String.prototype.toLocaleLowerCase/UpperCase` | +52 | 规范要求**locale-insensitive**，参数是被忽略的（`"I".toLocaleLowerCase("tr")` 是 `"i"`，参考也如此）。Final_Sigma 条件映射已经由 `toLowerCase` 处理 |
+| `Map.prototype.getOrInsert/getOrInsertComputed` | +23 | 三个顺序各有一条用例：`IsCallable` 在查表**之前**、键先归一化再交给回调、回调自己 `set` 了同一个键要**重新扫描后原地覆盖**而不是追加 |
+| `Error.isError` | +10 | `[[ErrorData]]` 与 `_class` 必须分开：构造器身上也有 `_class`（一个函数服务八个类靠它），所以 `Error.isError(Error)` 会误答 `true` |
+| `Number.parseInt/parseFloat` | +2 | §21.1.2.13 要求是**同一个函数对象**（`===`），所以从 `Number` 上取来装到全局，而不是定义两遍 |
+| 内建错误构造器的 `[[Prototype]]` | +? | `Object.getPrototypeOf(TypeError) === Error` 原本是 `false`（挂在 `Function.prototype` 上）。顺带 `AggregateError`/`SuppressedError` 也是 |
+| `String.prototype` 自有 `length`、`trimLeft`/`trimRight`、13 个 Annex B HTML 方法 | 0 | 无 test262 覆盖，纯对齐面。`trimLeft` 是 `trimStart` 的**同一个函数对象**（`define_method` 默认会给两个不同对象，`===` 就假） |
+
+两个顺手发现、**属于「答错而不报错」**的：
+
+1. **集合的键不归一化 `-0`。** 查表早就是 `SameValueZero`，所以错的只有*存储*：
+   `new Set([-0])` 迭代出 `-0`，`Object.is` 能看见。`getOrInsert` 的用例
+   （`returns-value-normalized-zero-key.js`）把这条抓了出来。
+2. **`Map.prototype.getOrInsert.call(new Set(), …)` 不抛。** `Set`/`Map` 在这里共用一套表示，
+   所以 `RequireInternalSlot(M, [[MapData]])` 得显式查。这两条用例在方法存在**之前**是
+   *空过*的——`undefined` 也抛 `TypeError`。这是「断言在缺失实现上恰好成立」的又一个实例。
+
+#### 反向验证
+
+门禁的三条通路都故意弄坏过一次：删一个 `KNOWN` 条目 → `FAIL`；声明一个其实存在的成员 →
+`STALE`；删快照一行 → `harness:` 报快照与参考不一致。没被反向验证过的断言只是「跑起来了」
+（`regexp-dispatch.py` 那次留下的判据）。
+
+#### 这一批**没有**做的，以及为什么
+
+`KNOWN` 里还剩 17 条，全是有理由的：`Promise.allKeyed`（89 条跳过）、`Uint8Array` 的
+base64/hex 一族（70 条跳过）、`JSON.rawJSON`（21 条跳过）属于**提案**，要读规范、工作量
+另算；`Error.prototype.stack` 是访问器而我们是实例数据属性，动它要碰打印格式化；
+`ArrayBuffer` 的 immutable 一族与 `Math.f16round` 是没进要求的提案；`Set.groupBy`、
+`RegExp.prototype.compile` 是 Annex B。**「登记」与「不做」的区别是前者有理由并且会变红**，
+这也是 `KNOWN` 存在的意义。
 
 ### 4.41 `@@split` 也是自己扫描，且 `newTarget` 传错了（✅ 已修，+34 例）
 

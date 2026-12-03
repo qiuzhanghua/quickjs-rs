@@ -50,9 +50,51 @@ pub fn install(interp: &mut Interp<'_>, string_proto: &Gc<JsObject>) {
         ("replace", 2, replace),
         ("replaceAll", 2, replace_all),
         ("localeCompare", 1, locale_compare),
+        // Locale-insensitive by specification: §22.1.3.24 says the result "must be derived
+        // according to the locale-insensitive case mappings in the Unicode Character
+        // Database", which is exactly what `toLowerCase`/`toUpperCase` do here. Taking the
+        // locale argument and ignoring it is the required behaviour, not a shortcut — the
+        // reference ignores it too (`"I".toLocaleLowerCase("tr")` is `"i"` there).
+        //
+        // These two were missing outright, which turned 52 test262 cases into
+        // `TypeError: undefined is not a function`. Found by `scripts/builtin-surface.py`.
+        ("toLocaleLowerCase", 0, to_lower_case),
+        ("toLocaleUpperCase", 0, to_upper_case),
+        // Annex B §B.2.3.2 — no test262 coverage at all, so they are here for parity with
+        // the reference's surface rather than to move a number.
+        ("anchor", 1, anchor),
+        ("big", 1, big),
+        ("blink", 1, blink),
+        ("bold", 1, bold),
+        ("fixed", 1, fixed),
+        ("fontcolor", 1, fontcolor),
+        ("fontsize", 1, fontsize),
+        ("italics", 1, italics),
+        ("link", 1, link),
+        ("small", 1, small),
+        ("strike", 1, strike),
+        ("sub", 1, sub),
+        ("sup", 1, sup),
     ] {
         define_method(string_proto, name, length, func, interp);
     }
+
+    // Annex B's `trimLeft`/`trimRight` are the *same function objects* as
+    // `trimStart`/`trimEnd` (§22.1.3.31: "the same function object as"), so they are
+    // aliased from what was just defined rather than defined again — `define_method`
+    // makes a fresh function per name, which would give `===` false.
+    for (alias, original) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        if let Some(property) = string_proto.own_property(original) {
+            string_proto.define(alias, property);
+        }
+    }
+
+    // §22.1.3: `String.prototype` has an own `length` of 0, attributes
+    // { [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }. Without it
+    // `String.prototype.length` fell through to the boxed-string getter and answered
+    // `undefined`. Configurable is the one attribute the spec sets to true here, and the
+    // reference agrees — checked, because "all three false" is the reflex.
+    string_proto.define("length", Property::name_or_length(Value::Int(0)));
 
     // `String.prototype[Symbol.iterator]` walks the UTF-16 code units. `array::values`
     // already does exactly that when handed a string primitive — see `element_at` — so
@@ -913,6 +955,94 @@ fn to_well_formed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
         })
         .collect();
     Ok(interp.string_wtf8(crate::value::Wtf8::from_code_points(&points)))
+}
+
+/// Annex B `CreateHTML(this, tag, attribute, value)` (§B.2.3.2).
+///
+/// The escaping is one-sided on purpose: the *tag* and the *attribute name* are literals
+/// from each method, never escaped, while the attribute *value* has every `"` replaced by
+/// `&quot;` — nothing else, not `<`, not `&`. `"x".anchor('a"b')` is
+/// `<a name="a&quot;b">x</a>` in the reference and here.
+///
+/// One deliberate difference from the reference: `"x".link()` (no argument) yields
+/// `<a>x</a>` here, because step 3 of `CreateHTML` says an `undefined` value means the
+/// attribute is omitted. The reference throws "null or undefined are forbidden" — a
+/// deviation nobody noticed because test262 has zero tests for this family, which is also
+/// why these are recorded as parity work rather than as a fix.
+fn create_html(
+    interp: &mut Interp<'_>,
+    this: &Value,
+    tag: &str,
+    attribute: Option<&str>,
+    value: Option<&Value>,
+) -> JsResult<Value> {
+    let text = text_of(interp, this)?;
+    let mut result = format!("<{tag}");
+    if let (Some(attribute), Some(value)) = (attribute, value) {
+        if !matches!(value, Value::Undefined) {
+            let value = interp.to_js_string(value)?;
+            result.push_str(&format!(
+                " {attribute}=\"{}\"",
+                value.replace('"', "&quot;")
+            ));
+        }
+    }
+    result.push('>');
+    result.push_str(&text);
+    result.push_str(&format!("</{tag}>"));
+    Ok(interp.string(result))
+}
+
+fn anchor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "a", Some("name"), Some(&arg(args, 0)))
+}
+
+fn big(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "big", None, None)
+}
+
+fn blink(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "blink", None, None)
+}
+
+fn bold(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "b", None, None)
+}
+
+fn fixed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "tt", None, None)
+}
+
+fn fontcolor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "font", Some("color"), Some(&arg(args, 0)))
+}
+
+fn fontsize(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "font", Some("size"), Some(&arg(args, 0)))
+}
+
+fn italics(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "i", None, None)
+}
+
+fn link(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "a", Some("href"), Some(&arg(args, 0)))
+}
+
+fn small(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "small", None, None)
+}
+
+fn strike(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "strike", None, None)
+}
+
+fn sub(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "sub", None, None)
+}
+
+fn sup(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    create_html(interp, &this, "sup", None, None)
 }
 
 fn to_upper_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

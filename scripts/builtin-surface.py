@@ -127,28 +127,15 @@ KNOWN = {
     'ArrayBuffer.prototype\tsliceToImmutable': 'immutable ArrayBuffer proposal; outside requirements.md FR-11',
     'ArrayBuffer.prototype\ttransferToImmutable': 'immutable ArrayBuffer proposal; outside requirements.md FR-11',
     # Error
-    'Error\tisError': 'ES2026 Error.isError; 12 test262 cases, this batch',
     # Error.prototype
     'Error.prototype\tstack': 'accessor in the reference; ours has no `stack` property at all',
     # JSON
     'JSON\tisRawJSON': 'json-parse-with-source: 21 test262 cases are skipped for it',
     'JSON\trawJSON': 'json-parse-with-source: 21 test262 cases are skipped for it',
     # Map.prototype
-    'Map.prototype\tgetOrInsert': 'Map upsert proposal: 40 test262 failures, this batch',
-    'Map.prototype\tgetOrInsertComputed': 'Map upsert proposal: 40 test262 failures, this batch',
     # Math
-    'Math\tacosh': 'transcendental functions: 42 test262 failures, this batch',
-    'Math\tasinh': 'transcendental functions: 42 test262 failures, this batch',
-    'Math\tatanh': 'transcendental functions: 42 test262 failures, this batch',
-    'Math\tcosh': 'transcendental functions: 42 test262 failures, this batch',
-    'Math\texpm1': 'transcendental functions: 42 test262 failures, this batch',
     'Math\tf16round': "Float16Array companion; the proposal's typed array is not shipped",
-    'Math\tlog1p': 'transcendental functions: 42 test262 failures, this batch',
-    'Math\tsinh': 'transcendental functions: 42 test262 failures, this batch',
-    'Math\ttanh': 'transcendental functions: 42 test262 failures, this batch',
     # Number
-    'Number\tparseFloat': 'aliases of the global functions, this batch',
-    'Number\tparseInt': 'aliases of the global functions, this batch',
     # Promise
     'Promise\tallKeyed': 'await-dictionary: 89 test262 cases are skipped for it',
     'Promise\tallSettledKeyed': 'await-dictionary: 89 test262 cases are skipped for it',
@@ -157,24 +144,6 @@ KNOWN = {
     # Set
     'Set\tgroupBy': 'Set.groupBy, the Map.groupBy twin',
     # String.prototype
-    'String.prototype\tanchor': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tbig': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tblink': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tbold': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tfixed': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tfontcolor': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tfontsize': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\titalics': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tlength': 'own `length` of 0 on the prototype object; spec §22.1.3',
-    'String.prototype\tlink': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tsmall': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tstrike': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tsub': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\tsup': 'Annex B HTML methods (CreateHTML); no test262 coverage, parity only',
-    'String.prototype\ttoLocaleLowerCase': 'missing outright: 52 test262 failures, this batch',
-    'String.prototype\ttoLocaleUpperCase': 'missing outright: 52 test262 failures, this batch',
-    'String.prototype\ttrimLeft': 'Annex B aliases of trimStart/trimEnd, this batch',
-    'String.prototype\ttrimRight': 'Annex B aliases of trimStart/trimEnd, this batch',
     # Uint8Array
     'Uint8Array\tfromBase64': 'uint8array-base64: 70 test262 cases are skipped for it',
     'Uint8Array\tfromHex': 'uint8array-base64: 70 test262 cases are skipped for it',

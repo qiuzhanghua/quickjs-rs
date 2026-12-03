@@ -16,10 +16,12 @@ pub fn install(interp: &mut Interp<'_>, boolean_proto: &Gc<JsObject>) {
     number::install_boolean(interp, boolean_proto);
     let global = interp.realm.global.clone();
 
+    // §21.1.2.13/§21.1.2.12: the global `parseInt`/`parseFloat` are the *same function
+    // objects* as `Number.parseInt`/`Number.parseFloat`, so they are taken from the Number
+    // constructor rather than defined twice. `Number` is installed before this runs
+    // (`builtins::mod`), and both are fallible only if `Number` were missing.
     for (name, length, func) in [
-        ("parseInt", 2, number::parse_int as NativeFn),
-        ("parseFloat", 1, number::parse_float),
-        ("isNaN", 1, number::global_is_nan),
+        ("isNaN", 1, number::global_is_nan as NativeFn),
         ("isFinite", 1, number::global_is_finite),
         ("eval", 1, eval),
         // The host-facing collector hook. Not a language global: it is installed under a
@@ -37,6 +39,19 @@ pub fn install(interp: &mut Interp<'_>, boolean_proto: &Gc<JsObject>) {
         ("unescape", 1, unescape),
     ] {
         define_method(&global, name, length, func, interp);
+    }
+    for name in ["parseInt", "parseFloat"] {
+        let value = interp
+            .realm
+            .global
+            .own_property("Number")
+            .and_then(|property| property.value)
+            .and_then(|value| value.as_object().cloned())
+            .and_then(|number| number.own_property(name))
+            .and_then(|property| property.value);
+        if let Some(value) = value {
+            global.define(name, Property::with_attributes(value, true, false));
+        }
     }
     // `eval` is special-cased in the reference: a *direct* `eval(...)` compiles to an
     // opcode rather than a call, so it never appears as a frame in a stack trace.

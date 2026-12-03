@@ -49,6 +49,12 @@ pub fn install(interp: &mut Interp<'_>, number_proto: &Gc<JsObject>) {
         ("isFinite", 1, is_finite),
         ("isInteger", 1, is_integer),
         ("isSafeInteger", 1, is_safe_integer),
+        // §21.1.2.13/§21.1.2.12: the *same function objects* as the globals — `Number.parseInt
+        // === parseInt` is required, not merely equivalent behaviour. The bodies live in this
+        // module already, so the globals call them too; only the wiring was missing, which
+        // left `Number.parseInt` `undefined` while `parseInt` worked.
+        ("parseInt", 2, parse_int),
+        ("parseFloat", 1, parse_float),
     ] {
         define_method(&constructor, name, length, func, interp);
     }

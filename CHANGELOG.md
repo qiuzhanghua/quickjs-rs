@@ -2,6 +2,44 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## 未发布
+
+### 内建面：一整批「属性根本不存在」，以及让它们显形的门禁
+
+`scripts/host-gaps.py` 只对账 `std`/`os` 的导出面，**引擎自己的内建面从来没有跟参考逐属性
+比过**。三个同形的缺口因此各自活过至少一个发布——`RegExp.prototype[Symbol.matchAll]`、
+`Promise.allKeyed`、`String.prototype.toLocaleLowerCase`——形态都是「整个属性不存在」，
+于是失败看起来像调用方写错了。第三个一个方法就藏着 52 条 test262。
+
+新门禁 `scripts/builtin-surface.py`（进 `check.sh`）把它变成机械问题：枚举两边每个内建对象
+的每个自有属性**加描述符形状**，diff。快照从参考 `--record` 录（不手抄，有参考就每次重新
+求一遍比对）；`KNOWN` 登记今天确实没有的（带理由，补上了不删就 `STALE`）；`EXCLUDED` 登记
+宿主全局与 M8.5 决定不做的 `Atomics`/`SharedArrayBuffer`。三条通路都故意弄坏验证过。
+
+补上的（每条都与参考对拍，合计 test262 **+150 / −0**）：
+
+* `Math` 的 8 个超越函数（`acosh`/`asinh`/`atanh`/`cosh`/`sinh`/`tanh`/`expm1`/`log1p`），
+  +42。200 条探针里只有 `atanh(-0.5)` 差 1 ULP（Rust 用 `0.5*ln((1+x)/(1-x))`，参考调平台
+  `atanh`）；规范把这一类定为 implementation-approximated，所以记录而不是追。
+* `String.prototype.toLocaleLowerCase/toLocaleUpperCase`，+52。规范要求 locale-insensitive，
+  参数被忽略（`"I".toLocaleLowerCase("tr")` 是 `"i"`，参考同）。
+* `Map.prototype.getOrInsert/getOrInsertComputed`，+23。三个顺序各有用例：`IsCallable` 在
+  查表之前、键先归一化再交给回调、回调自己设了同一个键要重新扫描后原地覆盖。
+* `Error.isError`，+10。`[[ErrorData]]` 不能复用 `_class`——构造器身上也有 `_class`，那样
+  `Error.isError(Error)` 会误答 `true`。
+* `Number.parseInt/parseFloat`：§21.1.2.13 要求是**同一个函数对象**，所以从 `Number` 上取
+  来装到全局。
+* 内建错误构造器的 `[[Prototype]]` 现在指向 `Error`（原本挂在 `Function.prototype` 上）。
+* `String.prototype` 的自有 `length`（0）、`trimLeft`/`trimRight`（与 `trimStart`/`trimEnd`
+  是**同一个函数对象**）、13 个 Annex B HTML 方法（只转义属性值里的 `"`）。这一族有一个
+  故意的偏离：`"x".link()` 这里给 `<a>x</a>`（§B.2.3.2 步骤 3：值为 `undefined` 就省掉
+  属性），参考抛 "null or undefined are forbidden"，而 test262 对整个族零覆盖。
+
+两个顺手发现的**静默错答案**：集合存储时不把 `-0` 归一化成 `+0`（`Object.is` 能看见，
+查表本来就是对的）；`Map.prototype.getOrInsert.call(new Set(), …)` 不抛——`Set`/`Map` 共用
+一套表示，`[[MapData]]` 得显式查。后两条用例在方法存在**之前是空过的**：`undefined` 也抛
+`TypeError`。
+
 ## v0.15.3 — 2026-12-03
 
 **`IteratorComplete` 之后仍去读 `value`：终局那一步的属性 getter 被跑了一次。**
