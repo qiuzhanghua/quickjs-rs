@@ -141,14 +141,6 @@ KNOWN = {
     # Set
     'Set\tgroupBy': 'Set.groupBy, the Map.groupBy twin',
     # String.prototype
-    # Uint8Array
-    'Uint8Array\tfromBase64': 'uint8array-base64: 70 test262 cases are skipped for it',
-    'Uint8Array\tfromHex': 'uint8array-base64: 70 test262 cases are skipped for it',
-    # Uint8Array.prototype
-    'Uint8Array.prototype\tsetFromBase64': 'uint8array-base64: 70 test262 cases are skipped for it',
-    'Uint8Array.prototype\tsetFromHex': 'uint8array-base64: 70 test262 cases are skipped for it',
-    'Uint8Array.prototype\ttoBase64': 'uint8array-base64: 70 test262 cases are skipped for it',
-    'Uint8Array.prototype\ttoHex': 'uint8array-base64: 70 test262 cases are skipped for it',
 }
 
 # `object<TAB>member` -> (ours, reference, why). Same staleness rule as KNOWN.

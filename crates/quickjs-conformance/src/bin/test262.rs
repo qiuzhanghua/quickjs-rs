@@ -187,10 +187,19 @@ impl Test {
             // `JSON.parse`'s reviver third argument (`context` with `source`). The reviver
             // is called with two arguments only.
             "json-parse-with-source",
-            // `Uint8Array.fromBase64`/`toBase64`/`fromHex`/`toHex` are all `undefined`.
-            "uint8array-base64",
+            // `uint8array-base64` is deliberately *not* listed any more: all six methods
+            // exist (`docs/test262-status.md` §4.43). The skip was the same mistake as
+            // `await-dictionary` — a missing method filed under a feature flag reads as a
+            // missing proposal, and 70 cases went uncounted instead of red.
             // A duplicate group name across alternatives is rejected; the proposal allows it.
             "regexp-duplicate-named-groups",
+            // `ArrayBuffer.prototype.immutable`/`sliceToImmutable`/`transferToImmutable` do
+            // not exist, so the two `uint8array-base64` tests whose *target* is an immutable
+            // buffer have no way to build one — test262's own arg factory throws
+            // "no arg factories match include immutable" and the case cannot be judged.
+            // Skipped on the feature we lack rather than on `uint8array-base64`, which we
+            // have; the surface gate records the same three properties as gaps.
+            "immutable-arraybuffer",
             // Two module-syntax proposals that neither engine has — measured, because
             // the answer decides whether to skip them and the answer was "no".
             //

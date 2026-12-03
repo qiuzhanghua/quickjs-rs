@@ -12,6 +12,7 @@
 //!   test suite asserts on `instanceof` and on `e.name`.
 
 pub(crate) mod array;
+mod base64;
 pub mod bigint;
 pub(crate) mod date;
 pub mod disposable;

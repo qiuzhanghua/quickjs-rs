@@ -514,6 +514,11 @@ fn install_views(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         // Remembered so a method that answers with a fresh view can give it the right
         // prototype; `new_view` looks the type up in this vector.
         interp.realm.typed_array_protos.push(proto.clone());
+        // The `uint8array-base64` proposal puts six methods on `Uint8Array` alone, so they
+        // cannot go on the shared `%TypedArray%` — `Uint16Array.fromHex` must not exist.
+        if element == ElementType::Uint8 {
+            crate::builtins::base64::install(interp, &constructor, &proto);
+        }
         global.define(
             name,
             Property::with_attributes(Value::Object(constructor), true, false),

@@ -64,10 +64,10 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | 数量 |
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
-| 可运行（runner 不跳过） | 18232 |
-| **可运行中通过** | **16750（91.9%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1482 |
-| 跳过（引擎完全没这功能） | 5664 |
+| 可运行（runner 不跳过） | 18336 |
+| **可运行中通过** | **16917（92.3%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1419 |
+| 跳过（引擎完全没这功能） | 5560 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
 > 了这次的结果（上一次钉的是 `4db99ac4`，在 macOS 上测）。换机器重测是必要的：4.32 末尾那条
@@ -132,20 +132,20 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 | Object | 129 | 3409 |
 | String | 120 | 1218 |
 | Array | 116 | 3067 |
-| TypedArrayConstructors | 110 | 666 |
+| TypedArrayConstructors | 102 | 658 |
 | Function | 91 | 496 |
 | Iterator | 83 | 683 |
-| TypedArray | 74 | 1446 |
+| TypedArray | 66 | 1438 |
 | Proxy | 64 | 274 |
 | Set | 54 | 382 |
-| Promise | 46 | 642 |
 | Error | 39 | 88 |
-| ArrayBuffer | 36 | 208 |
-| DataView | 35 | 520 |
+| Promise | 35 | 731 |
 | Map | 31 | 203 |
 | JSON | 28 | 143 |
+| Date | 26 | 599 |
+| DataView | 24 | 509 |
 
-合计 1482 条，对上第 2 节的「可运行中失败」。
+合计 1419 条，对上第 2 节的「可运行中失败」。
 
 **这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
 `TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
@@ -2129,6 +2129,76 @@ base64/hex 一族（70 条跳过）、`JSON.rawJSON`（21 条跳过）属于**�
 `ArrayBuffer` 的 immutable 一族与 `Math.f16round` 是没进要求的提案；`Set.groupBy`、
 `RegExp.prototype.compile` 是 Annex B。**「登记」与「不做」的区别是前者有理由并且会变红**，
 这也是 `KNOWN` 存在的意义。
+
+### 4.43 两个「被 skip 认成缺功能」的提案（✅ 已补，+100 例）
+
+`skip` 表里挂着 `await-dictionary` 与 `uint8array-base64` 两条，理由写的是「引擎完全没这
+功能」。实际缺的是**方法**，不是提案：
+
+| 跳过理由 | 真实情况 |
+|---|---|
+| `await-dictionary`：`using`/`await using` 没编译 | **早就编译了**（v0.14 起）；缺的是 `Promise.allKeyed`/`allSettledKeyed` |
+| `uint8array-base64`：四个方法全是 `undefined` | 确实缺，但那是六个方法、70 条用例，而 `skip` 让它们不计入分母 |
+
+**这是 `skip` 表最坏的一种用法**：一条写着「没有这个功能」的跳过，会把它盖住的缺失从
+通过率里彻底删掉。89 + 70 = 159 条用例，报出来的是「跳过」，读起来像「与本题无关」。
+判据也写在这里备用：**跳过的理由必须回答「本引擎缺什么原语」，不能回答「本引擎缺这个
+接口」**——后者就该是红色的失败。
+
+#### `Promise.allKeyed` / `allSettledKeyed`
+
+输入是**对象**而不是 iterable，结果是一个 null 原型的普通对象。四件事各自有用例：
+
+* 只有自有**可枚举**键算数，且 `[[GetOwnProperty]]` 在 `Get` **之前**走一遍
+  （`getownproperty-not-enumerable`、`get-value-not-called-for-non-enumerable`）；
+* 键的顺序是输入顺序，不是 settle 顺序（`key-order-preserved`）；
+* `Promise.allKeyed.call(eval)` 同步 `TypeError`（capability 先建），而参数不是对象是
+  **reject**（`ctx-non-ctor` vs `arg-not-object-reject`）；
+* 结果对象是 `OrdinaryObjectCreate(null)` + `CreateDataPropertyOrThrow`。
+
+#### 被它遮住的三处错答案（比提案本身值钱）
+
+补 `allKeyed` 时这三条才显形，各自都影响**既有**的 `all`/`allSettled`/`any`/`race`：
+
+1. **`remainingElementsCount` 少一个基数。** 参考从 **1** 起（那个 1 是「循环还在跑」的
+   标记，循环末尾才减掉），每个元素 attach 前 +1；本引擎从 0 起、按 `index+1` 赋值。
+   只有「`then` 同步回调」才显形：自定义构造器的 `resolve` 返回的 thenable 可以立刻
+   `onFulfilled`，第一个元素 settle 就把计数压到 0，**用部分结果提前 resolve**。
+   `all/resolve-before-loop-exit.js` 一直是红的，这一批连带 `allSettled`/`any`/`race`
+   各一条同形用例一起转绿。修好之后「元素 i attach 前计数是几」不再能由 i 算出来，
+   所以有了 `bump_remaining`。
+2. **`any` 全部同步拒绝时 `AggregateError.errors` 是空的。** 那条路径原本只被「空迭代」
+   走到，写的是 `Vec::new()`；计数修好后同步路径也到这里，
+   `any/call-reject-element-after-return.js` 当场报 `errorArray` 是 `undefined`。
+3. **`NewPromiseCapability` 的 executor `length` 是 1，规范是 2。** 只有自定义构造器
+   能看见，且只有 `allKeyed/ctx-ctor-constructed.js` 断言了它。
+
+#### `Uint8Array` 的 base64/hex 六件套
+
+手写了一个状态机而不是调库（`quickjs-pure` 的依赖闭包必须为空，NFR-7），因为
+`setFromBase64` 的 `{read, written}` 与「出错前写进去的字节要留下」都是**循环的性质**，
+不是某个库函数的返回值的性质：
+
+| 细节 | 错法 | 后果 |
+|---|---|---|
+| 容量检查在**提交这一位之前**（`remaining==1 && seen==2`、`remaining==2 && seen==3`） | 交给循环末尾判 | 会写半个量子，`target-size` 的 `read` 差 1 |
+| `lastChunkHandling` 三档 | 只做 loose | `stop-before-partial` 与 `strict` 各 5 条用例 |
+| 空目标 `max_len == 0` 时 `read` 是 0 | 用 `src_len` | `trailing-garbage-empty` |
+| hex 的**奇数长度**先报错、一个字节都不写 | 逐字节循环里才发现 | `throws-when-string-length-is-odd` 检查目标没被动过 |
+| options 读完才查 detached | 先查 | `toBase64/detached-buffer` 用 getter 在中间 detach，`getter` 还应恰好跑 1 次 |
+
+`alphabet`/`lastChunkHandling` 都要**原始字符串**：`Object("base64")` 是 `TypeError`，
+且它的 `toString` 一次都不许被调用（`option-coercion` 数了次数）。
+
+#### 一条被正确删掉的「通过」
+
+加 `immutable-arraybuffer` 到跳过表之后，`ArrayBuffer/prototype/sliceToImmutable/
+this-is-not-detached.js` 从 `PASS` 变成 `SKIP`，差分报 **−1**。查过：那条测试在方法
+**不存在**时也是通过的——`detached.sliceToImmutable(...)` 是
+`undefined is not a function`，抛的正是 `TypeError`，而 `assert.compareArray(calls, [])`
+也成立。**它一直是空过的**，`skip` 只是把这个空过收走了。这和 §4.42 里那两个
+`getOrInsert` 用例是同一个形态，值得记成一条通用判据：**「断言某些东西会抛」的用例，
+在被测功能缺失时几乎总是空过**。
 
 ### 4.41 `@@split` 也是自己扫描，且 `newTarget` 传错了（✅ 已修，+34 例）
 

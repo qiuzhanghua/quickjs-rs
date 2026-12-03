@@ -5656,3 +5656,204 @@ fn number_parse_int_and_parse_float_are_the_global_function_objects() {
     );
     assert!(throws("new Number.parseInt()").starts_with("TypeError"));
 }
+
+// ---------------------------------------------------------------------------
+// `uint8array-base64` (§4.43). Every expectation came from
+// `oracle/quickjs-master/qjs -e …`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn base64_round_trips_the_rfc4648_vectors() {
+    // The RFC's own vectors, which is what `fromBase64/results.js` uses.
+    assert_eq!(
+        value(
+            "[Uint8Array.fromBase64('').length, Uint8Array.fromBase64('Zg==').join(), \
+              Uint8Array.fromBase64('Zm8=').join(), Uint8Array.fromBase64('Zm9v').join(), \
+              Uint8Array.fromBase64('Zm9vYmFy').join()].join('|')"
+        ),
+        "0|102|102,111|102,111,111|102,111,111,98,97,114"
+    );
+    // Encoding is the inverse, and `Zm8=`/`Zg==` are what the trailing-quantum rules
+    // produce: two characters plus one `=`, one character plus `==`.
+    assert_eq!(
+        value(
+            "[[102].length, new Uint8Array([102,111,111,98,97,114]).toBase64(), \
+              new Uint8Array([102,111]).toBase64(), new Uint8Array([102]).toBase64()].join('|')"
+        ),
+        "1|Zm9vYmFy|Zm8=|Zg=="
+    );
+    // `omitPadding` strips the `=` and nothing else.
+    assert_eq!(
+        value(
+            "[new Uint8Array([102]).toBase64({omitPadding: true}), \
+              new Uint8Array([102,111]).toBase64({omitPadding: true})].join('|')"
+        ),
+        "Zg|Zm8"
+    );
+    // The result is a plain `Uint8Array` with the intrinsic prototype — not a species
+    // result and not a subclass.
+    assert_eq!(
+        value(
+            "let a = Uint8Array.fromBase64('Zm9v');   \
+             [Object.getPrototypeOf(a) === Uint8Array.prototype, a.length, a.buffer.byteLength].join()"
+        ),
+        "true,3,3"
+    );
+}
+
+#[test]
+fn base64_alphabet_is_strict_in_both_directions() {
+    // `-`/`_` are base64url only, and `+`/`/` are base64 only. Mixing them is a
+    // `SyntaxError`, not a lenient accept.
+    assert_eq!(
+        value("Uint8Array.fromBase64('x-_y', {alphabet: 'base64url'}).join()"),
+        "199,239,242"
+    );
+    assert_eq!(value("Uint8Array.fromBase64('x+/y').join()"), "199,239,242");
+    assert!(
+        throws("Uint8Array.fromBase64('x+/y', {alphabet: 'base64url'})").starts_with("SyntaxError")
+    );
+    assert!(throws("Uint8Array.fromBase64('x-_y')").starts_with("SyntaxError"));
+    // Only ASCII whitespace is skipped, vertical tab is not — and `illegal-characters.js`
+    // has a case for exactly that.
+    assert_eq!(
+        value("Uint8Array.fromBase64(' Z m 9 v ').join()"),
+        "102,111,111"
+    );
+    assert!(throws(r"Uint8Array.fromBase64('Z\vm9v')").starts_with("SyntaxError"));
+}
+
+#[test]
+fn last_chunk_handling_distinguishes_three_modes() {
+    // `loose` (the default) decodes an unpadded quantum; `stop-before-partial` refuses to
+    // decode it and says so; `strict` makes it an error.
+    assert_eq!(
+        value(
+            "[Uint8Array.fromBase64('ZXhhZg').join(), \
+              Uint8Array.fromBase64('ZXhhZg', {lastChunkHandling: 'stop-before-partial'}).join()].join('|')"
+        ),
+        "101,120,97,102|101,120,97"
+    );
+    assert!(
+        throws("Uint8Array.fromBase64('ZXhhZg', {lastChunkHandling: 'strict'})")
+            .starts_with("SyntaxError")
+    );
+    // Non-zero padding *bits*: `Zh==` decodes to the same byte as `Zg==` when lenient, but
+    // `strict` looks at the discarded bits and refuses.
+    assert_eq!(
+        value("Uint8Array.fromBase64('ZXhhZh==').join()"),
+        "101,120,97,102"
+    );
+    assert!(
+        throws("Uint8Array.fromBase64('ZXhhZh==', {lastChunkHandling: 'strict'})")
+            .starts_with("SyntaxError")
+    );
+    // `option-coercion.js`: the option must be a *primitive* string, and a `toString` on a
+    // boxed one is never reached.
+    assert!(
+        throws("Uint8Array.fromBase64('Zg==', {alphabet: Object('base64')})")
+            .starts_with("TypeError")
+    );
+    assert_eq!(
+        value(
+            "let calls = 0;   \
+             try { Uint8Array.fromBase64('Zg==', {alphabet: {toString() { calls += 1; return 'base64'; }}}); } catch (e) {} \
+             calls"
+        ),
+        "0"
+    );
+}
+
+#[test]
+fn hex_round_trips_and_rejects_odd_length_up_front() {
+    assert_eq!(value("Uint8Array.fromHex('666f6f').join()"), "102,111,111");
+    assert_eq!(value("new Uint8Array([255,0]).toHex()"), "ff00");
+    // Odd length is refused *before* anything is written, unlike an illegal character in
+    // the middle (`throws-when-string-length-is-odd.js` checks the target is untouched).
+    assert!(throws("Uint8Array.fromHex('666')").starts_with("SyntaxError"));
+    assert_eq!(
+        value(
+            "let t = new Uint8Array([9,9,9]);   \
+             try { t.setFromHex('66f'); } catch (e) {} t.join()"
+        ),
+        "9,9,9"
+    );
+}
+
+#[test]
+fn set_from_reports_read_and_written_and_leaves_partial_output() {
+    // The target is smaller than the input, so the decoder stops mid-quantum: `read` is 4
+    // (one full quantum) and `written` is 3.
+    assert_eq!(
+        value(
+            "let t = new Uint8Array(5); t.fill(255);   \
+             let r = t.setFromBase64('Zm9vYmFy');     \
+             [r.read, r.written, t.join()].join('|')"
+        ),
+        "4|3|102,111,111,255,255"
+    );
+    assert_eq!(
+        value(
+            "let t = new Uint8Array(2);   \
+             let r = t.setFromHex('666f6f');   \
+             [r.read, r.written, t.join()].join('|')"
+        ),
+        "4|2|102,111"
+    );
+    // An illegal character halfway leaves the chunks decoded before it in place — the
+    // point of `writes-up-to-error.js`.
+    assert_eq!(
+        value(
+            "let t = new Uint8Array(5); t.fill(255);   \
+             try { t.setFromBase64('MjYyZm.9v'); } catch (e) { } \
+             t.join()"
+        ),
+        "50,54,50,255,255"
+    );
+    // A zero-length target consumes nothing rather than erroring.
+    assert_eq!(
+        value(
+            "let t = new Uint8Array(0);   \
+             let r = t.setFromBase64('Zm9v');   \
+             [r.read, r.written].join()"
+        ),
+        "0,0"
+    );
+}
+
+#[test]
+fn base64_methods_are_uint8array_only_and_read_options_before_detaching() {
+    // The proposal puts all six on `Uint8Array` alone — not on the shared `%TypedArray%`.
+    assert_eq!(
+        value(
+            "[typeof Uint16Array.fromHex, typeof Uint16Array.prototype.toBase64, \
+              typeof Uint8Array.fromHex].join()"
+        ),
+        "undefined,undefined,function"
+    );
+    // A receiver of the wrong type is a `TypeError`, and so is a plain array.
+    assert!(throws("Uint8Array.prototype.toHex.call(new Uint16Array(1))").starts_with("TypeError"));
+    assert!(throws("Uint8Array.prototype.toBase64.call([])").starts_with("TypeError"));
+    // The options are read *before* the detached check, so a getter that detaches wins and
+    // the getter still runs once (`toBase64/detached-buffer.js`).
+    assert_eq!(
+        value(
+            "let a = new Uint8Array(2); let calls = 0; let o = {};   \
+             Object.defineProperty(o, 'alphabet', {get() { calls += 1; a.buffer.transfer(); return 'base64'; }}); \
+             let threw = false;   \
+             try { a.toBase64(o); } catch (e) { threw = e instanceof TypeError; }   \
+             [threw, calls].join()"
+        ),
+        "true,1"
+    );
+    // Method descriptors: non-enumerable, writable, configurable (§`descriptor.js`).
+    assert_eq!(
+        value(
+            "let d = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'toBase64');   \
+             let f = Object.getOwnPropertyDescriptor(Uint8Array, 'fromHex');   \
+             [d.enumerable, d.writable, d.configurable, f.enumerable, \
+              d.value.length, f.value.length, d.value.name, f.value.name].join('|')"
+        ),
+        "false|true|true|false|0|1|toBase64|fromHex"
+    );
+}

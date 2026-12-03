@@ -4,6 +4,42 @@
 
 ## 未发布
 
+### 两个「被 skip 认成缺功能」的提案：`Promise.allKeyed` 与 `Uint8Array` 的 base64/hex
+
+test262 的跳过表里挂着 `await-dictionary` 与 `uint8array-base64`，理由写的是「引擎完全没
+这功能」。实际缺的是**方法**：`using`/`await using` 从 v0.14 就编译了，缺的是
+`Promise.allKeyed`/`allSettledKeyed`；`Uint8Array` 那六个 base64/hex 方法确实不存在，但
+一条 `skip` 把 70 条用例从**分母**里删掉了。两批合计 159 条，报出来是「跳过」，读起来像
+「与本题无关」。
+
+判据：**跳过的理由必须回答「本引擎缺什么原语」，不能回答「本引擎缺这个接口」**——后者
+就该是红色的失败。
+
+补 `allKeyed` 时被它遮住的三处**既有**错答案（都影响早已存在的组合子）：
+
+* `remainingElementsCount` 少一个基数（参考从 1 起，那个 1 是「循环还在跑」的标记）。
+  只有「`then` 同步回调」才显形：自定义构造器的 `resolve` 可以立刻 `onFulfilled`，第一个
+  元素 settle 就把计数压到 0，**用部分结果提前 resolve**。`all/resolve-before-loop-exit.js`
+  等四条跟着转绿。
+* `Promise.any` 全部同步拒绝时 `AggregateError.errors` 是空数组——那条路径原本只被「空迭代」
+  走到，写的是 `Vec::new()`。
+* `NewPromiseCapability` 的 executor `length` 是 1，规范是 2。只有自定义构造器能看见。
+
+`Uint8Array.{fromBase64,fromHex}` 与 `prototype.{toBase64,toHex,setFromBase64,setFromHex}`
+是手写的状态机（NFR-7：`quickjs-pure` 无第三方依赖），因为 `setFromBase64` 的
+`{read, written}` 与「出错前写进去的字节要留下」都是**循环的性质**。四件事各有用例：
+容量检查必须在提交这一位之前；`lastChunkHandling` 三档（loose/strict/stop-before-partial）；
+空目标的 `read` 是 0；hex 的奇数长度先报错、一个字节都不写。`alphabet` 与
+`lastChunkHandling` 只接受**原始字符串**，`Object("base64")` 是 `TypeError` 且它的
+`toString` 一次都不许调用。
+
+顺带一条被正确删掉的「通过」：加 `immutable-arraybuffer` 到跳过表后
+`ArrayBuffer/prototype/sliceToImmutable/this-is-not-detached.js` 从 PASS 变 SKIP，差分报
+−1。它在方法不存在时也一直通过——`undefined is not a function` 抛的正是那一条测试要的
+`TypeError`。**「断言某些东西会抛」的用例在被测功能缺失时几乎总是空过。**
+
+test262 **+168 / −1**（那 −1 是上一条），可运行分母 18232 → 18336。
+
 ### 内建面：一整批「属性根本不存在」，以及让它们显形的门禁
 
 `scripts/host-gaps.py` 只对账 `std`/`os` 的导出面，**引擎自己的内建面从来没有跟参考逐属性
