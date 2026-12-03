@@ -395,6 +395,44 @@ PROBES = [
         'print(JSON.stringify(r[Symbol.split]("abc")) + "|" + log.join(","));',
     ),
     (
+        "split:limit-is-touint32-not-a-clamp",
+        # `limit` is `ToUint32` (§22.2.6.14 step 12), so -1 means 4294967295 and 2**32 means
+        # zero. A clamp that maps negatives to zero gets both of these backwards.
+        'print(JSON.stringify("a1b2c".split(/(\\d)/, -1)) + "|" +'
+        ' JSON.stringify("a1b2c".split(/(\\d)/, 4294967296)) + "|" +'
+        ' JSON.stringify("a1b2c".split(/(\\d)/, NaN)) + "|" +'
+        ' JSON.stringify("a1b2c".split(/(\\d)/, 1.9)));',
+    ),
+    (
+        "split:exec-is-taken-from-the-clone-not-the-receiver",
+        # `exec` is *not* copied from the receiver: step 9 builds a clone through
+        # SpeciesConstructor and every match comes from `RegExpExec` on that clone. So an
+        # own `exec` on the receiver is invisible to `@@split`, while one on a subclass's
+        # prototype is not — the two halves of this probe pin both directions down.
+        'var seen = 0; var r = /(?:)/; r.exec = function () { seen++; return null; };'
+        ' class R extends RegExp { exec(s) { R.calls++; return super.exec(s); } } R.calls = 0;'
+        ' print(JSON.stringify("".split(r)) + "|" + seen + "|" +'
+        ' JSON.stringify("".split(new R("x"))) + "|" + R.calls);',
+    ),
+    (
+        "split:lastindex-is-written-through-the-clone",
+        # Step 14.a writes `lastIndex` on the *clone* before every `exec`, and step 14.c.vii
+        # resumes the scan at `p` (the end of the previous match), not at the match's end.
+        # A subclass's prototype-level `exec` is the only way to observe those writes.
+        'var seen = []; class R extends RegExp {'
+        ' exec(s) { seen.push(this.lastIndex); return super.exec(s); } }'
+        ' print(JSON.stringify("abc".split(new R("b"))) + "|" + seen.join(","));',
+    ),
+    (
+        "split:flags-are-read-and-y-appended",
+        # Step 8 appends `y` when absent, and `unicodeMatching` comes from the flags
+        # *string*. `u` decides whether AdvanceStringIndex steps one or two units.
+        'var n = 0; var r = /a/;'
+        ' Object.defineProperty(r, "flags", { get: function () { n++; return "g"; } });'
+        ' print(JSON.stringify("abc".split(r)) + "|" + n + "|" +'
+        ' JSON.stringify("\\u{1F600}a\\u{1F600}".split(/\\u{1F600}/u)));',
+    ),
+    (
         "dispatch:subclass-override-is-reached",
         # The point of `RegExpCreate` + `Invoke` is that a subclass's own `@@match` wins.
         # A builtin that calls `exec` directly never reaches it.
@@ -506,6 +544,16 @@ EXPECTED = {
         'flags boom',
     'replace:non-object-this-is-a-typeerror':
         'TypeError',
+    'split:limit-is-touint32-not-a-clamp':
+        '["a","1","b","2","c"]|[]|[]|["a"]',
+    'split:exec-is-taken-from-the-clone-not-the-receiver':
+        '[]|0|[""]|1',
+    'split:empty-subject-probes-exec-once':
+        '[]|1|[""]',
+    'split:lastindex-is-written-through-the-clone':
+        '["a","c"]|0,1,2',
+    'split:flags-are-read-and-y-appended':
+        '["","bc"]|1|["","a",""]',
     'split:routes-through-species-and-exec':
         '["a","c"]|ctor',
     'dispatch:subclass-override-is-reached':
@@ -521,17 +569,12 @@ EXPECTED = {
 # passing is an error ("STALE"), because a gap list nobody prunes stops describing the tree
 # — the same discipline as `host-gaps.py`'s `GAPS` and `lang-diff.py`'s `skip` entries.
 #
-# This list is deliberately short. `RegExp.prototype[@@replace]` used to be 40 failing
-# test262 cases and is fixed; these are what is left in the family.
-GAPS = {
-    "split:routes-through-species-and-exec": (
-        "`RegExp.prototype[@@split]` scans with the compiled matcher instead of cloning "
-        "through SpeciesConstructor and calling `RegExpExec` on the clone (\u00a722.2.6.14). "
-        "27 of the 44 `Symbol.split` test262 cases fail on it. Not fixed in this change: it "
-        "needs the sticky-`y` clone the splitter is built around, which is a separate "
-        "rewrite from the `@@replace` one."
-    ),
-}
+# **It is empty, and that is the point.** `@@split` was the last declared gap in the
+# `Symbol.*` family: it scanned with the compiled matcher instead of cloning through
+# SpeciesConstructor and calling `RegExpExec` on the clone (§22.2.6.14). `@@replace` had
+# the same shape of bug (40 failing test262 cases) and was fixed first. If a new gap is
+# added here, it needs a reason and a count, the way those two had.
+GAPS = {}
 
 def run(binary, source):
     """Run one probe, returning (ok, last-line-of-stdout, detail)."""

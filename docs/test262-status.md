@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18232 |
-| **可运行中通过** | **16488（90.4%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1744 |
+| **可运行中通过** | **16522（90.6%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1710 |
 | 跳过（引擎完全没这功能） | 5664 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -1512,7 +1512,7 @@ test262 里最典型的形状是 `for (const ctor of ctors) { function f(){} …
   不转换。而且这条路径**不经过 `OrdinarySet`**，所以原型链上的 setter 不能跑
   （`Set/indexed-value` 在那里装了个会抛的 setter）。
 
-#### 仍然是缺口的（这一批之后还剩 45 条）
+### 仍然是缺口的（这一批之后还剩 45 条）
 
 > 这一节写于 4.35，其中前两条（typed array 的迭代器、`Array.prototype` 迭代看不到
 > 中途 resize）已在 §4.36 修掉。保留原文是为了让每一条缺口都有出处；当前仍然成立的是
@@ -2070,8 +2070,57 @@ var r = /a/; r.exec = () => null;
   这两条是我在修完后跑全量差分才发现的（**-2 回归**），不是想出来的。
 
 门禁 `scripts/regexp-dispatch.py` 从 28 条扩到 **49 条**（+21 条 `@@replace`），并新增
-`GAPS` 机制：`@@split` 走编译 matcher 而非 `SpeciesConstructor`+`RegExpExec` 是**已知缺口**
-（27/44 失败），需要以 sticky 克隆为中心的另一次重写，登记在案、一旦转通过就报 `STALE`。
+`GAPS` 机制：`@@split` 当时仍是**已知缺口**（27/44 失败）。**2026-12-03 它已修完，`GAPS` 现在是
+空表**——见下一节。
+
+### 4.41 `@@split` 也是自己扫描，且 `newTarget` 传错了（✅ 已修，+34 例）
+
+上一节登记的最后一个 `Symbol.*` 缺口。根因与 `@@replace` 同源：`symbol_split` 直接用编译好的
+matcher 扫描，从不克隆、也从不调用 `RegExpExec`。规范 §22.2.6.14 要求先用
+`SpeciesConstructor` 造一个 sticky 克隆，再对这个克隆逐次 `RegExpExec`：
+
+```js
+var r = /a/; r.exec = () => null;
+"abc".split(r)             // ["abc"]，且 exec 至少被调用一次
+```
+
+按参考 `js_regexp_Symbol_split` 的字面步序重写。三处容易写错、且各自都有用例：
+
+| 细节 | 错法 | 后果 |
+|---|---|---|
+| `limit` 是 `ToUint32` | 当成「负数归零」 | `split(re, -1)` 应保留全部（`ToUint32(-1)` = 4294967295），`split(re, 2**32)` 才是空数组——两个方向都反 |
+| 克隆的 `flags` 要补 `y` | 直接用 `flags` | 克隆不 sticky，非 `g` 模式从任意位置匹配，切片边界全错 |
+| 扫描位置回到 `p`（上一个匹配的末尾），不是 `e` | `q = e` | 空匹配情况下死循环或漏片 |
+
+**还有一个只有在探针被设计成能看见时才暴露的 bug**：`Construct(C, ...)` 的 `newTarget` 我一开始
+传的是 `%RegExp%`（照抄了 `@@matchAll` 的写法），于是克隆永远是一个普通 `RegExp`——子类原型上的
+`exec` 根本走不到。讽刺的是**结果看起来是对的**：内置 matcher 照样把 `"abc"` 切成 `["a","c"]`。
+两个探针因此先写成「观察 receiver 上的 `exec`」（那个本来就不会被复制，观测不到任何东西），
+改成观察**子类原型上**的 `exec` 后它立刻变红：
+
+```
+split:lastindex-is-written-through-the-clone: want '["a","c"]|0,1,2', got '["a","c"]|'
+```
+
+拿它做反向验证（把 `newTarget` 改回 `%RegExp%`）确认探针确实会红——没被反向验证过的断言只是
+「跑起来了」，这条经验是 v0.14.1 记下的，这次又救了一次。
+
+顺带挖出**同族第二个 bug**：`flags` 是 Symbol 时应当抛 `TypeError`（`ToString(Symbol)`），
+但 `Interp::to_js_string` 对 Symbol 走的是「描述性字符串」而不是抛错，于是答案取决于是谁在读：
+
+| 方法 | 修前 | 参考 |
+|---|---|---|
+| `@@split` / `@@matchAll` | `SyntaxError`（把 `"Symbol(split)"` 当 flags 去编译） | `TypeError` |
+| `@@match` / `@@replace` | **不抛**（`"Symbol(split)"` 里含 `g`？不含，于是安静走错分支） | `TypeError` |
+
+7 处 `ToString(Get(rx, "flags"))` 全部换成 `Interp::checked_to_string`（它本来就是为这件事写的）。
+
+**结果**：`Symbol.split` 一族 **44/44 通过**（剩 2 条 SKIP 是 runner 缺 `$262.createRealm`，
+与实现无关）；全量 test262 **+34 / -0**，90.4% → 90.6%。门禁探针 49 → **53**，`GAPS` 清空。
+探针数不只是加，是**换掉了两条看不见东西的**——一条坏的探针和一个没有探针的角落一样安静。
+
+**同族还剩一个**：`@@search` 也是用 `exec_on` 而非 `RegExpExec`，普通对象当接收者会抛
+`method called on a non-RegExp`（参考返回 `-1`），该族 11/25 失败。它不在本轮范围内，登记在此。
 
 ### 仍然是缺口的
 

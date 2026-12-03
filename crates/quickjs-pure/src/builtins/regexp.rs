@@ -249,9 +249,9 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
             let flags = interp
                 .get_property(object, "flags")?
                 .unwrap_or(Value::Undefined);
-            interp.to_js_string(&flags)?
+            interp.checked_to_string(&flags)?
         } else {
-            interp.to_js_string(&flags)?
+            interp.checked_to_string(&flags)?
         };
         (source, flags)
     } else {
@@ -266,7 +266,7 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         let flags = if matches!(flags, Value::Undefined) {
             String::new()
         } else {
-            interp.to_js_string(&flags)?
+            interp.checked_to_string(&flags)?
         };
         (source, flags)
     };
@@ -603,7 +603,7 @@ fn symbol_match(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     let flags = interp
         .get_property(&object, "flags")?
         .unwrap_or(Value::Undefined);
-    let flags = interp.to_js_string(&flags)?;
+    let flags = interp.checked_to_string(&flags)?;
     let is_global = flags.contains('g');
     let full_unicode = flags.contains('u') || flags.contains('v');
     if !is_global {
@@ -674,7 +674,7 @@ fn symbol_match_all(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
     let flags = interp
         .get_property(&object, "flags")?
         .unwrap_or(Value::Undefined);
-    let flags = interp.to_js_string(&flags)?;
+    let flags = interp.checked_to_string(&flags)?;
     let matcher = interp.construct(
         constructor,
         default_constructor,
@@ -932,56 +932,146 @@ fn symbol_search(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
 }
 
 /// `String.prototype.split`'s hook.
+///
+/// §22.2.6.14. This is the last of the `Symbol.*` family to stop scanning with the compiled
+/// matcher directly, and it matters for the same reason `@@replace` did: a subclass or a
+/// duck-typed object has to be able to answer for itself.
+///
+/// ```js
+/// var r = /a/; r.exec = () => null; "abc".split(r)   // ["abc"], and exec ran
+/// ```
+///
+/// Three details are easy to get wrong and each one has cases behind it:
+///
+/// * **`flags` gets a `y` appended** unless it already has one (step 8). The clone is
+///   sticky so that `exec` anchors at `lastIndex`; without it a pattern without `g` would
+///   match from anywhere and the bookkeeping below silently produces the wrong pieces.
+/// * **`limit` is `ToUint32`, not a clamp.** `split(re, -1)` keeps everything because
+///   `ToUint32(-1)` is 4294967295, while `split(re, 2**32)` is the empty array. The
+///   previous code treated negatives as zero, which was wrong for exactly those inputs.
+/// * **the scan resumes at `p`, not at the end of the match.** Only `p` moves; getting past
+///   a zero-width match has to go through `AdvanceStringIndex`, which is the `e == p` branch.
 fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(object) = this.as_object() else {
+    let Some(object) = this.as_object().cloned() else {
         return Err(interp.type_error("Symbol.split called on a non-object"));
     };
+    // 4. `ToString(string)` comes before anything else is read off the regexp.
     let text = interp.checked_to_wtf8(&arg(args, 0))?;
+    let units = text.to_units();
+    // 5. `SpeciesConstructor(rx, %RegExp%)`.
+    let default_constructor = match interp.realm.regexp_ctor.clone() {
+        Some(constructor) => Value::Object(constructor),
+        None => return Err(interp.type_error("the realm has no RegExp constructor")),
+    };
+    let constructor = interp.species_constructor(&object, default_constructor.clone())?;
+    // 6-7. `flags` is `ToString(Get(rx, "flags"))` — the property, not the pattern's slots.
+    let flags = interp
+        .get_property(&object, "flags")?
+        .unwrap_or(Value::Undefined);
+    let flags = interp.checked_to_string(&flags)?;
+    // 8. `unicodeMatching` is decided from the `flags` *string*, and `y` is appended when
+    // absent so that `exec` anchors at `lastIndex`.
+    let unicode_matching = flags.contains('u') || flags.contains('v');
+    let sticky_flags = if flags.contains('y') {
+        flags.clone()
+    } else {
+        format!("{flags}y")
+    };
+    // 9. `Construct(C, «rx, flags»)`. **`newTarget` is `C`, not `%RegExp%`**: passing the
+    // default here made the clone a plain `RegExp` even when `C` was a subclass, so a
+    // subclass's `exec` on its prototype was never reached — `@@split` then scanned with the
+    // builtin matcher and quietly produced the right pieces for the wrong reason. Every
+    // clone-routing probe (`split:exec-is-taken-from-...`) was blind to it until `exec` was
+    // observed at the prototype rather than on the receiver.
+    let splitter = interp.construct(
+        constructor.clone(),
+        constructor,
+        vec![Value::Object(object), interp.string(sticky_flags)],
+    )?;
+    // `SpeciesCreate` answering a primitive would be a `TypeError` further down (the clone
+    // has to carry a `lastIndex`); failing here names the real cause.
+    let Some(splitter_object) = splitter.as_object().cloned() else {
+        return Err(interp.type_error("species constructor did not answer an object"));
+    };
+    // 11-12. `lim` is `ToUint32(limit)`; a zero limit is the empty array *before* any match.
     let limit = match arg(args, 1) {
         Value::Undefined => u32::MAX,
-        other => {
-            let number = interp.to_js_number(&other)?;
-            if number.is_nan() || number < 0.0 {
-                0
-            } else {
-                number as u32
-            }
-        }
+        other => Value::Float(interp.to_js_number(&other)?).to_uint32(),
     };
-    if limit == 0 {
-        return Ok(Value::Object(interp.new_array(Vec::new())));
-    }
-    let data = data_of(interp, &Value::Object(object.clone()))?;
-    let input = MatchInput::new(&data.regex, &text);
     let mut parts: Vec<Value> = Vec::new();
+    if limit == 0 {
+        return Ok(Value::Object(interp.new_array(parts)));
+    }
+    let size = units.len();
+    // 13. An empty subject still asks `exec` once — `"".split(/x/)` is `[""]`, but
+    // `"".split(/(?:)/)` is `[]` because that match *succeeds*, so the algorithm returns
+    // the (still empty) array instead of falling through to the tail.
+    if size == 0 {
+        let subject = interp.string_wtf8(text.clone());
+        let result = regexp_exec(interp, &splitter, &subject)?;
+        if matches!(result, Value::Null) {
+            parts.push(interp.string_wtf8(text));
+        }
+        return Ok(Value::Object(interp.new_array(parts)));
+    }
     let mut last = 0usize;
     let mut scan = 0usize;
-    while scan <= input.units.len() {
-        let Some(found) = data.regex.exec_at(&input.units, scan) else {
-            break;
+    // 14. `scan` is `q`, the search position; `last` is `p`, the end of the previous match.
+    while scan < size {
+        // 14.a. `lastIndex` is written before every `exec`, through the property system so
+        // that a clone with a setter (or a subclass) observes the write.
+        interp.set_property(&splitter_object, "lastIndex", Value::Int(scan as i32))?;
+        let subject = interp.string_wtf8(text.clone());
+        let result = regexp_exec(interp, &splitter, &subject)?;
+        let Value::Object(hit) = &result else {
+            // 14.b. No match here: step the search position and try again.
+            scan = advance_string_index(&units, scan as f64, unicode_matching) as usize;
+            continue;
         };
-        // A zero-length match cannot split anything, and taking it would loop forever.
-        if found.end == found.start {
-            scan = found.start + 1;
+        // 14.c. `e` is `ToLength(Get(splitter, "lastIndex"))`, clamped to the subject.
+        let end = interp
+            .get_property(&splitter_object, "lastIndex")?
+            .unwrap_or(Value::Undefined);
+        let end = to_length(interp.to_js_number(&end)?);
+        let end = if end > size as f64 {
+            size
+        } else {
+            end as usize
+        };
+        if end == last {
+            // 14.c.iii. A zero-width match at `p` cannot split anything; stepping is what
+            // keeps the loop finite.
+            scan = advance_string_index(&units, scan as f64, unicode_matching) as usize;
             continue;
         }
-        parts.push(interp.string_wtf8(input.slice(last, found.start)));
-        if parts.len() as u32 >= limit {
+        // 14.c.iv-v. Accept the piece before the match, then every capture group as-is (a
+        // group that did not participate stays `undefined`).
+        parts.push(interp.string_wtf8(crate::value::Wtf8::from_units(&units[last..scan])));
+        if parts.len() as u32 == limit {
             return Ok(Value::Object(interp.new_array(parts)));
         }
-        for group in found.captures.iter().skip(1) {
-            parts.push(match group {
-                Some((start, end)) => interp.string_wtf8(input.slice(*start, *end)),
-                None => Value::Undefined,
-            });
-            if parts.len() as u32 >= limit {
+        last = end;
+        // 14.c.vi is `LengthOfArrayLike(z)` — the `length` *property*, so a hand-made `exec`
+        // result is honoured exactly like the builtin array.
+        let length = interp
+            .get_property(hit, "length")?
+            .unwrap_or(Value::Undefined);
+        let length = to_length(interp.to_js_number(&length)?) as usize;
+        for i in 1..length {
+            let capture = interp
+                .get_property(hit, &i.to_string())?
+                .unwrap_or(Value::Undefined);
+            parts.push(capture);
+            if parts.len() as u32 == limit {
                 return Ok(Value::Object(interp.new_array(parts)));
             }
         }
-        last = found.end;
-        scan = found.end;
+        // 14.c.vii. The search resumes at `p`, **not** at the end of the match.
+        scan = last;
     }
-    parts.push(interp.string_wtf8(input.slice(last, input.units.len())));
+    // 15. The tail, clamped in case `lastIndex` ran past the end of the subject.
+    let last = last.min(size);
+    parts.push(interp.string_wtf8(crate::value::Wtf8::from_units(&units[last..])));
     Ok(Value::Object(interp.new_array(parts)))
 }
 
@@ -1028,7 +1118,7 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     let flags = interp
         .get_property(&object, "flags")?
         .unwrap_or(Value::Undefined);
-    let flags = interp.to_js_string(&flags)?;
+    let flags = interp.checked_to_string(&flags)?;
     // 10. `global` comes from the property, not `flags`. A regexp whose `global` was
     // redefined must follow the property — `coerce-global.js` walks `undefined`, `null`, `0`,
     // `""` and `NaN`, all of which are falsy but are not the same as "no `g` flag".

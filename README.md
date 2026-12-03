@@ -10,19 +10,24 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.14.3**（patch）—— **写全局变量每次都线性扫描装着全部内建的全局属性表。**
-  查 `own_property_key` 为什么在 `object:allocate` 上占 22% 时，用计数器量出来它不是
-  `o.x` 造成的：`for (…) s += o.x` 里 `s` 是**全局** `var` 时 `own_property_key` 被调
-  **20,000,036** 次，把 `s` 改成函数内局部变量后是 **32** 次。差三个数量级，热点全在
-  **写全局**。根因是一处对称性缺失：读全局早就有按 slot 的缓存（M12b），**写全局没有
-  对应物**——`put_global` 每次把名字转成 `PropertyKey`（两次分配）再线性扫描全局对象的
-  整张属性表。修法是把读侧镜像到写侧（`write_data_at` + 慢路径回填 slot）。
-  **`global:write` 1958 ms → 466 ms（4.2 倍）**，对参考 0.03× → 0.13×；`call:recursion`
-  0.10× → 0.13× 是副产物（`fib` 每层递归读写全局名字）。
-  顺带发现**尺子有个洞**：`object:allocate` 与 `global:read` 都用局部变量，恰好绕开
-  被修的路径——一个用例用局部变量，就测不到全局变量的开销，故新增 `global:write`。
-  **test262 90.4% 不变（+0 / −0）**，一个语义也没动。
-  见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.14.3 段
+- 📌 **v0.14.4**（patch）—— **`RegExp.prototype[Symbol.split]` 从不克隆、从不调 `RegExpExec`；顺带查出 `ToString(Symbol)` 在七个地方没抛 `TypeError`。**
+  `var r = /a/; r.exec = () => null; "abc".split(r)` 答案是对的（`["abc"]`），但 `exec`
+  一次都没被调用。按 §22.2.6.14 重写：`SpeciesConstructor` 造 sticky 克隆，对克隆逐次
+  `RegExpExec`。三处细节写错就是错答案：`limit` 是 `ToUint32`（`-1` 保留全部、`2**32` 才是空）、
+  克隆的 `flags` 要补 `y`、扫描位置回到 `p` 而不是 `e`。
+  **一个只有探针设计对才看得见的 bug**：`Construct(C, …)` 的 `newTarget` 最初传了
+  `%RegExp%`，克隆便永远是普通 `RegExp`，子类原型上的 `exec` 走不到——而**结果看起来是对的**。
+  第一版探针观察 receiver 上的 `exec`（那个本来就不会被复制，什么也看不见），改成观察子类
+  原型上的 `exec` 后立刻变红，并用反向验证确认它真会红。
+  同族第二个 bug：`flags` 为 Symbol 时应抛 `TypeError`，我们有的抛 `SyntaxError`、有的**不抛**；
+  7 处 `ToString(Get(rx, "flags"))` 统一换成 `checked_to_string`。
+  **`Symbol.split` 一族 44/44 通过**（剩 2 条 SKIP 是 runner 缺 `$262.createRealm`），
+  **test262 90.4% → 90.6%，逐用例 +34 / −0**，`regexp-dispatch.py` 53 must + **0 gaps**。
+  见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.14.4 段
+- 📌 上一版 **v0.14.3**（patch）—— **写全局变量每次都线性扫描装着全部内建的全局属性表。**
+  用计数器量出来热点不是 `o.x` 读：`s` 是**全局** `var` 时 `own_property_key` 被调
+  **20,000,036** 次，改成局部变量后是 **32** 次——读全局早有按 slot 的缓存（M12b），
+  **写全局没有对应物**。修法是把读侧镜像到写侧：**`global:write` 1958 ms → 466 ms（4.2 倍）**。
 - 📌 上一版 **v0.14.2**（patch）—— **`RegExp.prototype[Symbol.replace]` 从不调用 `exec`。**
   `var r = /a/; r.exec = () => null; "abc".replace(r, "X")` 答案是对的（`"abc"`），
   但那个 `exec` 一次都没被调用。上一版的 `@@matchAll` 是**属性不存在**（响亮失败），
@@ -236,7 +241,7 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.14.3）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.14.4）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
 `quickjs-aot`、`quickjs-capi`（C ABI 层，库名 `libquickjs`）与 `quickjs-conformance`

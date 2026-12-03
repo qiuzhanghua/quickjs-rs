@@ -2,6 +2,71 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.14.4 — 2026-12-03
+
+**`RegExp.prototype[Symbol.split]` 从来不克隆、也从来不调 `RegExpExec`；顺带查出
+`ToString(Symbol)` 在七个地方没抛 `TypeError`。**
+
+`@@replace` 修完之后，同一张表里最后一个登记在案的缺口就是这个。它是**安静答错**那一类：
+
+```js
+var r = /a/; r.exec = () => null;
+"abc".split(r)      // 答案对（["abc"]），但 exec 一次都没被调用
+```
+
+按规范 §22.2.6.14 重写：`SpeciesConstructor` 造 sticky 克隆 → 对克隆逐次 `RegExpExec`。
+三处细节各自都有用例，写错就是错答案而不是报错：
+
+| 细节 | 错法 | 后果 |
+|---|---|---|
+| `limit` 是 `ToUint32` | 当成「负数归零」 | `split(re, -1)` 与 `split(re, 2**32)` 两个方向都反 |
+| 克隆的 `flags` 补 `y` | 直接用 `flags` | 克隆不 sticky，非 `g` 模式从任意位置匹配 |
+| 扫描回到 `p` 而非 `e` | `q = e` | 空匹配处漏片或死循环 |
+
+**一个只有探针被设计对才看得见的 bug。** `Construct(C, ...)` 的 `newTarget` 我最初传的是
+`%RegExp%`（照抄 `@@matchAll`），于是克隆永远是普通 `RegExp`，子类原型上的 `exec` 走不到。
+**结果看起来却是对的**——内置 matcher 照样把 `"abc"` 切成 `["a","c"]`。第一版探针观察
+receiver 上的 `exec`，而那个本来就不会被复制，观测不到任何东西；改成观察子类原型上的 `exec`
+后立刻变红。反向验证（把 `newTarget` 改回去）确认探针确实会红。
+
+**同族的第二个 bug**：`flags` 是 Symbol 时应抛 `TypeError`，但 `Interp::to_js_string` 对 Symbol
+返回描述性字符串而非抛错：
+
+| 方法 | 修前 | 参考 |
+|---|---|---|
+| `@@split` / `@@matchAll` | `SyntaxError`（拿 `"Symbol(split)"` 去编译 flags） | `TypeError` |
+| `@@match` / `@@replace` | **不抛**，安静走错分支 | `TypeError` |
+
+7 处 `ToString(Get(rx, "flags"))` 统一换成本来就为这件事写的 `Interp::checked_to_string`。
+
+| | 前 | 后 |
+|---|---|---|
+| `Symbol.split` 一族 | 27/44 失败 | **44/44 通过**（剩 2 条 SKIP 是 runner 缺 `$262.createRealm`） |
+| 全量 test262 | 16488/18232（90.4%） | **16522/18232（90.6%）** |
+| 逐用例差分 | — | **+34 / -0** |
+| `regexp-dispatch.py` | 49 must + 1 gap | **53 must + 0 gaps** |
+
+**同族还剩一个，已登记**：`@@search` 也用 `exec_on` 而非 `RegExpExec`，普通对象当接收者会抛
+`method called on a non-RegExp`（参考返回 `-1`），该族 11/25 失败。不在本轮范围。
+
+**为什么是 patch**：没有新增能力边界，没有破坏性变更，`pub` 面只多了一个本该存在的行为。
+
+### 文档里四条已经不成立的缺口条目（同一次提交的第一个 commit）
+
+缺口表自己写着「只列当前还缺的东西；已经做完的不再留在这里假装还缺」，而 8 行里有 4 行已过期。
+逐条跑了一遍而不是读代码推断：`std`/`os` 宿主模块（标着「M9 下一项」，实际早已可用）、
+私有类字段 `#x`（说「编译器报 not supported」，实际实例字段/私有方法/静态/`#x in o`/
+品牌 `TypeError` 全对）、语法错误位置（说仍缺 `at file:line:col`，实际会输出）、
+字符串拼接（说 `O(n²)`，实际 rope 已在；但**慢 33 倍是真的**，所以改成准确描述留在表里，
+不是整行删掉）。
+
+`test262-status.md` 同样的问题：§4.15 私有字段整节没有 ✅ 且正文说「未实施」，
+而 `requirements.md` 另外两处说能做——同一份仓库对同一特性给出相反答案；§4.5 正则文法四条
+全已实现也没标 ✅。§4.9 举了两个例子，其中 `push.call(1,2)` 已修好但 `splice.call` 仍然错，
+所以标「部分已修」而不是 ✅。
+
+---
+
 ## v0.14.3 — 2026-12-03
 
 **写全局变量每次都线性扫描装着全部内建的全局属性表。**
