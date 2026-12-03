@@ -2,6 +2,61 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.15.1 — 2026-12-03
+
+**`Array` 的整数限制检查整族不存在。`unshift` 让调用永不返回，`push` 静默写坏 `length`。**
+
+三行脚本就能让引擎挂死：
+
+```js
+var a = []; a.length = 2**32 - 1; a.unshift(1);   // 永不返回
+```
+
+不是崩溃，是**不返回**——进程活着、CPU 在烧，嵌入方拿不到任何信号。这比 v0.15.0 修的
+`JSON.stringify` abort 更难处理：abort 至少留下了栈回溯。
+
+根因是单一的一类：规范里 `push`/`unshift`/`splice`/`concat` 各自写着
+`if len + argCount > 2^53 - 1, throw a TypeError`（§23.1.3.34 步骤 4.a 等），
+而**一条都没有实现**。于是：
+
+| 方法 | 修前 | 规范 |
+|---|---|---|
+| `push` | **不抛**，`length` 写成 `2^53`（不再精确可表示） | `TypeError` |
+| `unshift` | **挂死**（`for index in (0..length).rev()`） | `TypeError` |
+| `splice` | `RangeError` | `TypeError` |
+| `concat` | **不抛**，结果长度越过上界 | `TypeError` |
+
+**test262 的 3 个 hang 全部出自这里**，修后清零。
+
+`push` 还漏了规范步骤 7 的 `Set(O, "length", len, true)`——无参调用时它一次都没执行，
+所以 `push.call({length: 2**53})` 既不 clamp 也不写，返回一个它从未写过的新长度。
+
+**另外 4 个方法挂死，但性质不同。** `fill`/`indexOf`/`lastIndexOf`/`copyWithin` 的循环上界
+直接取 `length`，规范对它们**没有**整数限制检查（`while k < final` 就是真有 2^53-1 次迭代，
+任何实现都做不完），内存限制也救不了——每次写入都是一个很小的整数键属性，循环是饿死的
+而不是撑爆的。按仓库既有的 `MAX_ARRAY_LIKE`（`receiver_copy` 早就这么做）加界，报 `RangeError`。
+
+**这里踩了个坑，值得记下来。** 第一版按**区间大小**判断：`end - start > MAX_ARRAY_LIKE`
+就拒绝。跑 test262 是 **+10 / −9**——`{0: 0, length: Infinity}` 这类接收者在索引 0 就命中，
+合法答案是 `0`，却被提前拒绝成了 `RangeError`。改成按**迭代次数**计界（循环体内累计），
+早期退出保住了，真挂死照样拦住：**+10 / −0**。同一个"防挂死"意图，两种写法差 19 个用例。
+
+| | 前 | 后 |
+|---|---|---|
+| test262 built-ins | 16551/18232（90.8%） | **16561/18232（90.8%）** |
+| 逐用例差分 | — | **+10 / −0** |
+| 挂死用例 | 3 | **0**（`Array` 全族） |
+
+反向验证：把 `check_integer_limit` 的两处调用删掉重编译，`unshift` 重新 `exit=124`（挂死）、
+`push` 重新答 `2^53`，探针确实测的是这两个缺陷而不是别的东西。
+
+`cargo test` 74 套全过，`scripts/check.sh` 全绿，26 个已发布数字全部匹配。
+
+**还剩一个 hang，不在本轮范围**：`Array.from/iter-map-fn-err.js`。它用的是**永不结束的迭代器**
+（`next()` 恒返回 `done: false`），`Interp::iterable_values` 无界循环读完才返回。这是独立的
+缺陷，影响所有迭代器消费者，和整数限制无关——`symbol.iterator` 路径根本走不到
+`MAX_FROM_LENGTH`。已在 `lib.rs` 的缺口清单里登记。
+
 ## v0.15.0 — 2026-12-03
 
 **一个 JS 表达式可以让宿主进程 abort。`JSON.stringify` 的循环引用检查从根上不存在。**

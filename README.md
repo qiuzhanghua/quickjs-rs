@@ -10,7 +10,16 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.15.0**（minor）—— **一个会让宿主进程 abort 的缺陷：`JSON.stringify` 遇到循环引用时栈溢出。**
+- 📌 **v0.15.1**（patch）—— **`Array` 的整数限制（2^53-1）检查整族缺失：3 个方法挂死，2 个静默写坏 length。**
+  `var a = []; a.length = 2**32 - 1; a.unshift(1)` 让调用**永不返回**。`push` 不抛错，
+  直接把 `length` 写成 `2^53`——一个不再精确可表示的整数。规范在 §23.1.3.34 等处的
+  `len + argCount > 2^53 - 1` 检查一条都没有，`splice` 抛的还是 `RangeError` 而非 `TypeError`。
+  **test262 的 3 个 hang 全在这里**，修后清零；另 4 个方法（`fill`/`indexOf`/`lastIndexOf`/
+  `copyWithin`）的循环上界是 `length`，同样挂死，按既有 `MAX_ARRAY_LIKE` 惯例加界。
+  这里踩过一个坑值得记：第一版按**区间大小**拒绝，把 `{0:0, length:Infinity}` 这种
+  「索引 0 就命中」的合法用例也拦了，**−9 回归**；改成按**迭代次数**计界才既保住早期退出、
+  又拦住真挂死。**+10 / −0**，见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.15.1 段
+- 📌 上一版 **v0.15.0**（minor）—— **一个会让宿主进程 abort 的缺陷：`JSON.stringify` 遇到循环引用时栈溢出。**
   `var a = {}; a.self = a; JSON.stringify(a)` 让**宿主进程** `fatal runtime error: stack
   overflow, aborting`。沙箱的三道配额（CPU、64 MB 内存、JS 栈）一道也拦不住——递归发生在
   Rust 侧，根本还没轮到 JS 栈。现在按 §25.5.2 抛 `TypeError: circular reference`，用对象身份

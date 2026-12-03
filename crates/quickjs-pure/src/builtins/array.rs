@@ -412,7 +412,6 @@ fn receiver_copy(interp: &mut Interp<'_>, this: &Value) -> JsResult<Gc<JsObject>
     // These methods copy the receiver, so an absurd `length` would be a hang rather
     // than a slow call. The iterators are lazy and do not have this limit; a genuine
     // array of this size would already be out of memory.
-    const MAX_ARRAY_LIKE: usize = 1 << 26;
     if length > MAX_ARRAY_LIKE {
         return Err(interp.range_error("array-like length is too large to copy"));
     }
@@ -500,6 +499,10 @@ fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // `TypeError` from the failed `Set`.
     let array = receiver(interp, &this)?;
     let mut length = receiver_length(interp, &array)?;
+    // §23.1.3.24 step 6, before a single element is written: `len + argCount` past
+    // `2^53 - 1` is a `TypeError`. It used to be missing, so `push.call({length: 2**53-1}, 1)`
+    // answered `2^53` — a `length` no longer exactly representable — instead of throwing.
+    check_integer_limit(interp, length, args.len())?;
     // The hot path, and the reason it exists: `push` is the single most common write in
     // real code, and going through `[[Set]]` for the index *and* for `length` on every
     // element costs ~10x (`array:push` measured 0.19x of the reference before this).
@@ -523,6 +526,11 @@ fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         length += 1;
         interp.set_property(&array, "length", crate::object::length_value(length))?;
     }
+    // §23.1.3.24 step 7: `Set(O, "length", len, true)` runs even with no arguments, and
+    // it is observable. `push.call({length: 2**53})` must *clamp* the stored `length` to
+    // `2^53 - 1` — without this step the property kept its old value and the method
+    // answered a length it never wrote (`Array/prototype/push/clamps-to-integer-limit`).
+    interp.set_property(&array, "length", crate::object::length_value(length))?;
     Ok(crate::object::length_value(length))
 }
 
@@ -577,24 +585,38 @@ fn unshift(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
     let array = receiver(interp, &this)?;
     let length = receiver_length(interp, &array)?;
     let count = args.len();
+    // §23.1.3.34 step 4.a: with `argCount > 0`, `len + argCount > 2^53 - 1` throws a
+    // `TypeError` *before* the shifting loop. This is the hang the missing check caused:
+    // `var a = []; a.length = 2**32-1; a.unshift(1)` fell into `for index in (0..length).rev()`
+    // and never returned, which no CPU quota can distinguish from work.
+    if count > 0 {
+        check_integer_limit(interp, length, count)?;
+    }
     // Backwards, so an element is never overwritten before it has been read
-    // (§23.1.3.35 step 5.c).
-    for index in (0..length).rev() {
-        let from = index;
-        let to = index + count;
-        if receiver_has(interp, &array, from)? {
-            let value = receiver_element(interp, &array, from)?.unwrap_or(Value::Undefined);
-            write_element(interp, &array, to, value)?;
-        } else if !interp.delete_property(&array, &to.to_string())? {
-            return Err(interp.type_error("cannot delete property"));
+    // (§23.1.3.34 step 5.c).
+    if count > 0 {
+        for index in (0..length).rev() {
+            let from = index;
+            let to = index + count;
+            if receiver_has(interp, &array, from)? {
+                let value = receiver_element(interp, &array, from)?.unwrap_or(Value::Undefined);
+                write_element(interp, &array, to, value)?;
+            } else if !interp.delete_property(&array, &to.to_string())? {
+                return Err(interp.type_error("cannot delete property"));
+            }
         }
+        for (offset, value) in args.iter().enumerate() {
+            write_element(interp, &array, offset, value.clone())?;
+        }
+        let new_length = length + count;
+        interp.set_property(&array, "length", crate::object::length_value(new_length))?;
+        return Ok(crate::object::length_value(new_length));
     }
-    for (offset, value) in args.iter().enumerate() {
-        write_element(interp, &array, offset, value.clone())?;
-    }
-    let new_length = length + count;
-    interp.set_property(&array, "length", crate::object::length_value(new_length))?;
-    Ok(crate::object::length_value(new_length))
+    // `unshift()` with no arguments still performs the `Set(O, "length", len, true)` step
+    // (§23.1.3.34 step 6), which is observable through a `set` trap or a read-only
+    // `length`. The loop is skipped entirely, so nothing is shifted.
+    interp.set_property(&array, "length", crate::object::length_value(length))?;
+    Ok(crate::object::length_value(length))
 }
 
 // ---------------------------------------------------------------------------
@@ -661,7 +683,7 @@ fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     // `concat.call(1)` is `[1]`, not the (empty) list of the box's indexed properties.
     let receiver_value = Value::Object(array.clone());
     if is_concat_spreadable(interp, &receiver_value)? {
-        out.extend(receiver_items(interp, &array)?);
+        out.extend(spread_into_concat(interp, &array, out.len())?);
     } else {
         out.push(receiver_value);
     }
@@ -671,12 +693,38 @@ fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
                 continue;
             };
             // A string is spread by code unit, not by code point.
-            out.extend(receiver_items(interp, object)?);
+            out.extend(spread_into_concat(interp, object, out.len())?);
         } else {
             out.push(value.clone());
         }
     }
     species_result(interp, &this, out)
+}
+
+/// Read a spreadable's elements for `concat`, refusing before the read when the result
+/// would pass `2^53 - 1` (§23.1.3.2 step 5.b.iv).
+///
+/// The check has to run *before* the elements are read, not after: that is what made the
+/// missing check a hang rather than a wrong answer. `[1].concat({length: 2**53-1,
+/// [Symbol.isConcatSpreadable]: true})` looped to `2^53 - 1` reading absent indices and
+/// never came back.
+fn spread_into_concat(
+    interp: &mut Interp<'_>,
+    object: &Gc<JsObject>,
+    so_far: usize,
+) -> JsResult<Vec<Value>> {
+    // The length is read once, here, and the elements are gathered from that same value —
+    // reading it again would run a `length` getter twice.
+    let length = receiver_length(interp, object)?;
+    match so_far.checked_add(length) {
+        Some(total) if total <= MAX_INTEGER => {}
+        _ => return Err(interp.type_error("invalid array length")),
+    }
+    let mut out = Vec::with_capacity(length.min(1024));
+    for index in 0..length {
+        out.push(receiver_element(interp, object, index)?.unwrap_or(Value::Hole));
+    }
+    Ok(out)
 }
 
 fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -715,7 +763,16 @@ fn index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     let needle = arg(args, 0);
     let start = relative_index(interp, args.get(1), length)?;
     // A hole is skipped, which is why `[1,,3].indexOf(undefined)` is -1.
+    //
+    // The scan is bounded by *iterations performed*, not by the range's size. §23.1.3.15
+    // walks `start..len`, which for `{0: 0, length: Infinity}` is unbounded — but that
+    // receiver is found at index 0, so the honest answer is 0, not a `RangeError`. A
+    // bound on the range refused it and turned four conformance tests red. Counting the
+    // iterations keeps the early exit and still stops the scan that would never end.
     for index in start..length {
+        if index.saturating_sub(start) > MAX_ARRAY_LIKE {
+            return Err(interp.range_error("array-like length is too large to search"));
+        }
         if let Some(value) = receiver_element(interp, &array, index)?
             && value.strict_equals(&needle)
         {
@@ -752,7 +809,13 @@ fn last_index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
         }
         behind as usize
     };
+    // Bound on iterations, not on `start`: `{length: 2^53-1}` with the element right at
+    // `fromIndex` must still answer immediately (that is `length-near-integer-limit`).
+    // Refusing the range up front turned it red.
     for index in (0..=start).rev() {
+        if start.saturating_sub(index) > MAX_ARRAY_LIKE {
+            return Err(interp.range_error("array-like length is too large to search"));
+        }
         if let Some(value) = receiver_element(interp, &array, index)?
             && value.strict_equals(&needle)
         {
@@ -1004,11 +1067,43 @@ fn to_length(value: f64) -> usize {
 /// conformance tests hung instead of throwing, and a hang costs a whole run's wall clock.
 const MAX_ARRAY_LENGTH: usize = (1 << 32) - 1;
 
+/// How many elements this engine will actually write one at a time.
+///
+/// Not a spec bound — the spec lets `length` be `2^53-1`, and no implementation can loop
+/// that far. This is where a hostile or merely silly `length` becomes a catchable
+/// `RangeError` instead of a call that never returns: the methods that copy the receiver
+/// refuse it up front, and so do the ones that write element by element.
+const MAX_ARRAY_LIKE: usize = 1 << 26;
+
 fn array_create_length(interp: &mut Interp<'_>, length: usize) -> JsResult<usize> {
     if length > MAX_ARRAY_LENGTH {
         return Err(interp.range_error("invalid array length"));
     }
     Ok(length)
+}
+
+/// `2^53 - 1`, the largest integer a `Number` represents exactly — the *array index*
+/// bound the spec's `len + argCount > 2^53 - 1` checks are written against.
+///
+/// Distinct from [`MAX_ARRAY_LENGTH`]: that is `ArrayCreate`'s own limit and its overflow
+/// is a `RangeError`, whereas exceeding this one in a method like `push` is a `TypeError`
+/// (§23.1.3.24 step 6). Keeping them apart matters — the wrong class fails the test even
+/// when the condition is right.
+const MAX_INTEGER: usize = (1 << 53) - 1;
+
+/// `if len + argCount > 2^53 - 1, throw a TypeError` — the check `push`, `unshift` and
+/// `splice` each write out in their own words, and which none of them had.
+///
+/// Without it the methods did not merely mis-report: `push` wrote a `length` of `2^53`
+/// (past the bound, so the value stops being exact) and `unshift` fell through to a loop
+/// from `0` to `length`, which at `length = 2^53 - 1` is a hang rather than a wrong
+/// answer. Both are reachable from three lines of script, so this is a robustness fix
+/// before it is a conformance one.
+fn check_integer_limit(interp: &mut Interp<'_>, length: usize, count: usize) -> JsResult<()> {
+    match length.checked_add(count) {
+        Some(total) if total <= MAX_INTEGER => Ok(()),
+        _ => Err(interp.type_error("invalid array length")),
+    }
 }
 
 /// One element of an array-like, read lazily.
@@ -1369,6 +1464,18 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         None | Some(Value::Undefined) => current_len,
         Some(_) => relative_index(interp, args.get(2), current_len)?,
     };
+    // A resource bound, not a spec step: §23.1.3.6 has no integer-limit check, and
+    // `fill.call({length: 2**53-1}, 1)` is a genuinely 2^53-1-iteration `while` loop that no
+    // implementation can finish. Every write here is a fresh integer-keyed property, so the
+    // memory limit does not save it either — each one is tiny, and the loop starves rather
+    // than failing. test262 never asks for this (its `length-near-integer-limit` passes a
+    // `start`, so only three elements are written); the probe that found it did not.
+    //
+    // Same shape and same class as `receiver_copy`'s `MAX_ARRAY_LIKE`: a bound on work this
+    // engine will do, reported as a `RangeError` so the script can catch it.
+    if end.saturating_sub(start) > MAX_ARRAY_LIKE {
+        return Err(interp.range_error("array-like length is too large to fill"));
+    }
     for index in start..end {
         write_element(interp, &array, index, value.clone())?;
     }
@@ -1380,22 +1487,34 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 // ---------------------------------------------------------------------------
 
 fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // §23.1.3.29 steps 3–8 run before any element is touched, and step 8's limit check is
+    // a `TypeError`. It has to come before `receiver_copy`, because that copy refuses an
+    // absurd `length` with a `RangeError` of its own — the wrong class, from the wrong step.
+    let receiver_object = this_object(interp, &this)?;
+    let length = receiver_length(interp, &receiver_object)?;
+    let start = normalise(arg_int_or(args, 0, 0) as f64, length);
+    // `splice(start)` with no deleteCount removes everything from `start` on.
+    let remove = match args.len() {
+        0 => 0,
+        1 => length - start,
+        _ => (arg_int_or(args, 1, 0).max(0) as usize).min(length - start),
+    };
+    let insert = args.len().saturating_sub(2);
+    // `len - actualDeleteCount + insertCount > 2^53-1` (§23.1.3.29 step 8).
+    if (length - remove)
+        .checked_add(insert)
+        .is_none_or(|total| total > MAX_INTEGER)
+    {
+        return Err(interp.type_error("invalid array length"));
+    }
     let source = receiver_copy(interp, &this)?;
     // Written back to the receiver, for the reason `reverse` gives.
     let array = this_object(interp, &this)?;
     // Padded: `new Array(3).splice(0, 1)` removes one of the three holes and leaves two,
     // so the logical length has to be what the range arithmetic sees.
     let mut current = padded_elements(interp, &source)?;
-    let length = receiver_length(interp, &source)?.max(current.len());
-    let start = normalise(arg_int_or(args, 0, 0) as f64, length);
-    let remove = if args.len() > 1 {
-        (arg_int_or(args, 1, 0).max(0) as usize).min(length - start)
-    } else if args.is_empty() {
-        0
-    } else {
-        // `splice(start)` removes everything from `start` on.
-        length - start
-    };
+    let start = start.min(current.len().max(length));
+    let remove = remove.min(current.len().saturating_sub(start));
     let removed: Vec<Value> = current
         .splice(start..start + remove, args.iter().skip(2).cloned())
         .collect();
@@ -1792,6 +1911,12 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
         Some(value) => relative_index(interp, Some(value), length)?,
     };
     let count = end.saturating_sub(start).min(length.saturating_sub(target));
+    // Resource bound on the copy, same reasoning as `fill` and `indexOf`: `count` here is
+    // only what the *arguments* select, so `copyWithin(0, 0)` on `{length: 2**53-1}` asked
+    // for a `2^53-1`-element copy. The bounds-with-arguments tests keep their three.
+    if count > MAX_ARRAY_LIKE {
+        return Err(interp.range_error("array-like length is too large to copy within"));
+    }
     // Direction matters when the ranges overlap: copying forwards would overwrite
     // elements it has not read yet, so a target inside the source goes backwards.
     let backwards = start < target && target < start + count;

@@ -5,7 +5,7 @@
 //! tracked is the upstream release whose version string is
 //! [`COMPAT_VERSION`].
 //!
-//! # Current state (v0.10.1 — milestones M0–M12a)
+//! # Current state (v0.15.1 — milestones M0–M12a)
 //!
 //! Source is parsed, compiled to bytecode and executed: [`Context::eval`] runs a
 //! script and returns its completion value, and [`Context::output`] holds whatever
@@ -51,7 +51,24 @@
 //!   reference does not have either;
 //! * performance is **0.04×–0.18×** the C reference on the twelve measured cases
 //!   (`scripts/bench.sh` in the repository); there is no NaN boxing and no
-//!   superinstruction dispatch yet.
+//!   superinstruction dispatch yet;
+//! * a handful of `Array` methods bound how many elements they will walk one at a time
+//!   (`MAX_ARRAY_LIKE`, `2^26`). The spec sets no such bound, but `{length: 2**53-1}` is
+//!   legal and a `fill`/`indexOf`/`copyWithin` over it would never return, so the range is
+//!   refused with a `RangeError` instead. Narrowing the range with `start`/`end` — which
+//!   is what test262's own near-integer-limit cases do — stays unaffected.
+//!
+//! Where the spec *does* set a bound, it is enforced and the error class matters:
+//! `push`, `unshift`, `splice` and `concat` throw a `TypeError` when the result length
+//! would pass `2^53 - 1` (§23.1.3.24 step 6 and siblings). Those checks were missing
+//! until v0.15.1, and their absence was not a wrong answer but a hang — `push` wrote a
+//! `length` past the exact-integer range and `unshift` fell into a `2^53`-iteration loop.
+//!
+//! One hang remains, and it is a different one: [`Interp::iterable_values`] drains an
+//! iterator with no bound, so `Array.from` over an iterator whose `next` never reports
+//! `done` never returns (`Array/from/iter-map-fn-err`). Every consumer of an iterator
+//! shares the defect, and the fix is not the `MAX_FROM_LENGTH` bound used for array-likes —
+//! that branch is never reached when `Symbol.iterator` is present.
 //!
 //! See `docs/requirements.md` in the repository for the milestone plan and
 //! `docs/test262-status.md` for the measured language coverage.
