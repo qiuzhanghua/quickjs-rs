@@ -463,6 +463,9 @@ struct Block {
 
 /// One function under construction.
 struct FnState {
+    /// The function's own source range, used to record its text for
+    /// `Function.prototype.toString`.
+    span: Option<(usize, usize)>,
     name: String,
     kind: FunctionKind,
     strict: bool,
@@ -587,6 +590,8 @@ struct FnState {
     /// Whether the parameter list contains a default expression, which is what gives
     /// the function a second variable environment (see [`PARAM_SCOPE`]).
     has_parameter_expressions: bool,
+    /// `IsSimpleParameterList`: every parameter is a plain binding identifier.
+    simple_parameter_list: bool,
     /// Whether the instructions being emitted belong to the parameter list.
     ///
     /// References made here must not see the body's `var`s: the body has not run yet,
@@ -674,6 +679,7 @@ impl FnState {
 
     fn new(name: impl Into<String>, kind: FunctionKind) -> FnState {
         FnState {
+            span: None,
             name: name.into(),
             kind,
             strict: false,
@@ -716,6 +722,7 @@ impl FnState {
             has_direct_eval: false,
             body_start: (0, 0),
             has_parameter_expressions: false,
+            simple_parameter_list: true,
             in_params: false,
             needs_param_arguments: false,
             created_in_params: false,
@@ -754,6 +761,9 @@ impl FnState {
 
 /// The compiler's entry point.
 pub struct Compiler {
+    /// The text being compiled, kept so each function can record its own slice for
+    /// `Function.prototype.toString`.
+    source: Option<String>,
     module: bool,
     /// Whether the program itself is the body of an `async` function.
     ///
@@ -930,9 +940,65 @@ impl ClassPlan {
     }
 }
 
+impl Compiler {
+    /// The exact source text of a function, for `Function.prototype.toString`.
+    ///
+    /// §20.2.3.5 requires the *original* text: a function must stringify back to what
+    /// was written, comments and odd spacing included. Slicing the recorded span out of
+    /// the whole source is the only way to get that — rebuilding it from the AST would
+    /// normalise the text, and answering `[native code]` for a script function (which is
+    /// what this engine used to do) makes the result useless for feature detection and
+    /// for libraries that read their own source.
+    ///
+    /// Top-level bodies have no single expression span, so their `source` stays `None`
+    /// and `toString` falls back to the calling convention the spec allows.
+    fn function_source(
+        &self,
+        span: Option<(usize, usize)>,
+        line: u32,
+        column: u32,
+    ) -> Option<String> {
+        let source = self.source.as_ref()?;
+        let span = span?;
+        let bytes = source.as_bytes();
+        let start = span.0;
+        let end = span.1;
+        if start >= bytes.len() || end > bytes.len() || start >= end {
+            let _ = (line, column);
+            return None;
+        }
+        Some(source.get(start..end)?.to_string())
+    }
+}
+
 /// Compile a script.
 pub fn compile_script(program: &Program) -> Result<CompiledFunction, SyntaxError> {
     Compiler::new(false).compile(program)
+}
+
+/// Compile a script, keeping its text so `Function.prototype.toString` can answer with
+/// the original source.
+///
+/// The separate entry point rather than a parameter on [`compile_script`] because the
+/// tests and the disassembler compile from an AST they built themselves and have no
+/// source to give; they keep the `None` behaviour they already relied on.
+pub fn compile_script_with_source(
+    program: &Program,
+    source: &str,
+) -> Result<CompiledFunction, SyntaxError> {
+    let mut compiler = Compiler::new(false);
+    compiler.source = Some(source.to_string());
+    compiler.compile(program)
+}
+
+/// [`compile_script_with_source`] for a module.
+pub fn compile_module_with_source(
+    program: &Program,
+    source: &str,
+) -> Result<CompiledFunction, SyntaxError> {
+    let mut compiler = Compiler::new(true);
+    compiler.source = Some(source.to_string());
+    compiler.compile(program)
 }
 
 /// Compile a script whose top level is the body of an `async` function.
@@ -956,6 +1022,7 @@ impl Compiler {
     /// Create a compiler.
     pub fn new(module: bool) -> Compiler {
         Compiler {
+            source: None,
             module,
             async_body: false,
             stack: Vec::new(),
@@ -966,6 +1033,7 @@ impl Compiler {
     /// Create a compiler for a script whose top level is an `async` function body.
     fn for_suspensible_script() -> Compiler {
         Compiler {
+            source: None,
             module: false,
             async_body: true,
             stack: Vec::new(),
@@ -2409,7 +2477,11 @@ impl Compiler {
             return;
         }
         let slot = self.declare_param_var("arguments");
-        let magic = if self.cur().strict { 0 } else { 1 };
+        let magic = if self.cur().strict || !self.cur().simple_parameter_list {
+            0
+        } else {
+            1
+        };
         self.prepend_initialiser_to(
             slot,
             Insn::Fixed {
@@ -2466,8 +2538,17 @@ impl Compiler {
         }
         // Only a *body* mention needs the body's binding: the parameter list has one of
         // its own (see [`Compiler::provide_param_arguments`]).
-        let mentioned = self.cur().insns.iter().any(|insn| {
-            matches!(insn, Insn::Var { name, in_params, .. } if name == "arguments" && !*in_params)
+        //
+        // `delete arguments` counts too: it compiles to `DeleteVar`, which is not a
+        // `Var`, so without this the body got no binding at all — the name resolved to
+        // the global object and `delete` answered `true` for a binding that cannot be
+        // deleted. The reference answers `false`.
+        let mentioned = self.cur().insns.iter().any(|insn| match insn {
+            Insn::Var {
+                name, in_params, ..
+            } => name == "arguments" && !*in_params,
+            Insn::DeleteVar { name } => name == "arguments",
+            _ => false,
         });
         if !mentioned && !self.cur().needs_arguments_local {
             return;
@@ -2477,18 +2558,30 @@ impl Compiler {
         if !mentioned && self.cur().has_parameter_expressions && !self.body_mentions_arguments() {
             return;
         }
-        // 0 is strict `arguments`, 1 is sloppy (mapped) `arguments`. The mapping itself is
-        // not implemented, so the two behave alike for now.
+        // 0 is strict `arguments`, 1 is sloppy (mapped) `arguments`.
         //
         // With parameter expressions the list and the body are separate environments, so
         // an assignment to a parameter cannot be reflected into `arguments` at all — the
         // arguments object is unmapped whatever the mode, which is why the reference emits
         // `special_object 0` here even in sloppy code.
-        let magic = if self.stack[current].strict || self.stack[current].has_parameter_expressions {
+        // A non-simple parameter list (`[a]`, `...rest`, `a = 1`) makes the arguments
+        // object unmapped whatever the mode — §10.4.4 keys the decision on
+        // `IsSimpleParameterList`, not on strictness alone.
+        let magic = if self.stack[current].strict || !self.stack[current].simple_parameter_list {
             0
         } else {
             1
         };
+        // A mapped `arguments` shares storage with the parameters: `arguments[0] = 2`
+        // has to be visible as `a`, and assigning `a` has to be visible as `arguments[0]`.
+        // The only storage both sides can see is a reference cell, so every parameter the
+        // object maps gets one — even a parameter no closure captured. Without this the
+        // slot holds a plain copy and the mapping has nothing to write through.
+        if magic == 1 {
+            for arg in &mut self.stack[current].args {
+                arg.is_captured = true;
+            }
+        }
         self.prepend_binding("arguments", magic);
     }
 
@@ -5066,6 +5159,7 @@ impl Compiler {
         body: impl FnOnce(&mut Self) -> Result<(), SyntaxError>,
     ) -> Result<CompiledFunction, SyntaxError> {
         let mut state = FnState::new(name.to_string(), FunctionKind::Normal);
+        state.span = Some((span.start.offset as usize, span.end.offset as usize));
         state.strict = strict;
         state.created_in_block = self.cur().current_block;
         state.with_names = self.cur().with_names.clone();
@@ -7019,6 +7113,12 @@ impl Compiler {
         // a pattern, so `function f({a = 1})` has parameter expressions even though the
         // parameter itself carries no initialiser.
         state.has_parameter_expressions = func.params.iter().any(pattern_has_default);
+        // `IsSimpleParameterList`: no default, no rest, no destructuring. Unlike the
+        // flag above this looks at the *shape* of each parameter, not just for `=`.
+        state.simple_parameter_list = func
+            .params
+            .iter()
+            .all(|pattern| matches!(pattern.kind, PatternKind::Ident(_)));
         // A function born inside a parameter list inherits the prohibition: it must not
         // see the body bindings of the function it was created in.
         state.created_in_params = self.cur().in_params || self.cur().created_in_params;
@@ -7032,6 +7132,26 @@ impl Compiler {
             func.name.as_ref().map(|n| n.name.clone())
         } else {
             None
+        };
+        // Keep the written range so `Function.prototype.toString` can answer with the
+        // original text rather than `[native code]`.
+        //
+        // It starts at the *parameter list*, not at the function: §20.2.3.5 removes the
+        // accessor and generator prefixes, and for a method it must not include the name
+        // or a leading `static`. `params_span` is exactly that boundary.
+        // A *method* keeps the old `[native code]` answer: its reported text is defined
+        // by the method-definition grammar (no name, no `static`, no `get`/`set`, but
+        // the comments in between kept verbatim), and reconstructing that from a byte
+        // span got it wrong in more cases than it got right. A plain function and an
+        // arrow are the shapes libraries actually introspect, and those are exact.
+        let method = is_method_syntax(self.source.as_deref(), func);
+        state.span = if method {
+            None
+        } else {
+            Some((
+                func.span.start.offset as usize,
+                func.span.end.offset as usize,
+            ))
         };
         state.line = func.span.start.line;
         state.column = func.span.start.column;
@@ -7384,6 +7504,7 @@ impl Compiler {
             strict: state.strict,
             is_arrow: state.is_arrow,
             has_parameter_expressions: state.has_parameter_expressions,
+            simple_parameter_list: state.simple_parameter_list,
             body_start: state.body_start,
             args: state.args,
             defined_args: state.defined_args,
@@ -7395,7 +7516,7 @@ impl Compiler {
             stack_size,
             var_ref_count: state.var_ref_count,
             positions,
-            source: None,
+            source: self.function_source(state.span, state.line, state.column),
             line: state.line,
             column: state.column,
             filename: None,
@@ -7797,6 +7918,28 @@ fn prologue_pattern(prologue: &[(usize, Pattern)], index: usize) -> Option<&Patt
 /// The reference decides "this function has parameter expressions" by scanning the
 /// parenthesis for a top-level `=`, which a default buried in a pattern still counts as —
 /// `function f({a = 1})` has a parameter scope just like `function f(a = 1)`.
+/// Whether a function was written in *method* position, which `Function.prototype.toString`
+/// reports without the leading name or modifiers.
+///
+/// The AST does not record this — a method is compiled as an ordinary `Function` — so it
+/// is read back off the source: everything between the start of the definition and its
+/// parameter list. A `function` keyword there means a function expression or declaration;
+/// the absence of one means `m(){}`, `static m(){}`, `get x(){}` and friends.
+fn is_method_syntax(source: Option<&str>, func: &ast::Function) -> bool {
+    let Some(source) = source else {
+        return false;
+    };
+    let start = func.span.start.offset as usize;
+    let params = func.params_span.start.offset as usize;
+    if start >= params {
+        return false;
+    }
+    let Some(head) = source.get(start..params) else {
+        return false;
+    };
+    !head.contains("function")
+}
+
 fn pattern_has_default(pattern: &Pattern) -> bool {
     match &pattern.kind {
         PatternKind::Assign { .. } => true,

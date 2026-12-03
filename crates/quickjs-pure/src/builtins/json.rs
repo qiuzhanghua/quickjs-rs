@@ -50,6 +50,7 @@ fn stringify(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
         _ => String::new(),
     };
     let mut out = String::new();
+    let mut stack: Vec<Gc<JsObject>> = Vec::new();
     let root = make_root_holder(interp, &value)?;
     match write_value(
         interp,
@@ -57,6 +58,7 @@ fn stringify(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
             out: &mut out,
             indent: &indent,
             depth: 0,
+            stack: &mut stack,
         },
         &root,
         &value,
@@ -184,6 +186,13 @@ struct Writer<'a> {
     out: &'a mut String,
     indent: &'a str,
     depth: usize,
+    /// `SerializeJSONProperty`'s `stack`: the objects currently being serialised, root
+    /// first. Meeting one twice means the value graph has a cycle, and the spec makes that
+    /// a `TypeError` rather than an attempt to describe the loop.
+    ///
+    /// Without this the recursion below ran off the *Rust* stack and aborted the whole
+    /// process — no JS-level limit could stop it, because the recursion was in the host.
+    stack: &'a mut Vec<Gc<JsObject>>,
 }
 
 fn write_value(
@@ -194,8 +203,14 @@ fn write_value(
     key: &str,
     replacer: &Replacer,
 ) -> JsResult<bool> {
-    let Writer { out, indent, depth } = writer;
-    let (out, indent, depth) = (out, *indent, *depth);
+    // `out` and `stack` are separate fields, so borrowing both at once is fine.
+    let Writer {
+        out,
+        indent,
+        depth,
+        stack,
+    } = writer;
+    let (indent, depth) = (*indent, *depth);
     // The array form filters by key before anything else looks at the value.
     if !replacer.keeps(key) {
         return Ok(false);
@@ -252,11 +267,44 @@ fn write_value(
             if object.is_callable() {
                 return Ok(false);
             }
-            if object.is_array() {
-                write_array(interp, &mut Writer { out, indent, depth }, object, replacer)?;
-            } else {
-                write_object(interp, &mut Writer { out, indent, depth }, object, replacer)?;
+            // `SerializeJSONProperty`: an object already on the stack is a cycle, and the
+            // spec turns that into a `TypeError`. The comparison is by identity, so two
+            // separate but equal objects are fine — only a genuine loop is rejected.
+            //
+            // Checked here rather than in `write_array`/`write_object` so both share one
+            // rule, and *before* descending so a self-referential root is caught at depth 1
+            // instead of after the first level of recursion.
+            if stack.iter().any(|seen| seen.ptr_eq(object)) {
+                return Err(interp.type_error("circular reference"));
             }
+            stack.push(object.clone());
+            let result = if object.is_array() {
+                write_array(
+                    interp,
+                    &mut Writer {
+                        out,
+                        indent,
+                        depth,
+                        stack,
+                    },
+                    object,
+                    replacer,
+                )
+            } else {
+                write_object(
+                    interp,
+                    &mut Writer {
+                        out,
+                        indent,
+                        depth,
+                        stack,
+                    },
+                    object,
+                    replacer,
+                )
+            };
+            stack.pop();
+            result?;
             Ok(true)
         }
     }
@@ -282,8 +330,13 @@ fn write_array(
     array: &Gc<JsObject>,
     replacer: &Replacer,
 ) -> JsResult<()> {
-    let Writer { out, indent, depth } = writer;
-    let (out, indent, depth) = (out, *indent, *depth);
+    let Writer {
+        out,
+        indent,
+        depth,
+        stack,
+    } = writer;
+    let (indent, depth) = (*indent, *depth);
     let length = array.array_length().unwrap_or(0);
     if length == 0 {
         out.push_str("[]");
@@ -312,6 +365,7 @@ fn write_array(
                 out,
                 indent,
                 depth: depth + 1,
+                stack,
             },
             &Value::Object(array.clone()),
             &element,
@@ -332,8 +386,13 @@ fn write_object(
     object: &Gc<JsObject>,
     replacer: &Replacer,
 ) -> JsResult<()> {
-    let Writer { out, indent, depth } = writer;
-    let (out, indent, depth) = (out, *indent, *depth);
+    let Writer {
+        out,
+        indent,
+        depth,
+        stack,
+    } = writer;
+    let (indent, depth) = (*indent, *depth);
     // Enumerable own keys in the spec's order, skipping keys whose values do not
     // serialise (a function-valued property is omitted, not `null`).
     //
@@ -373,6 +432,7 @@ fn write_object(
                 out: &mut piece,
                 indent,
                 depth: depth + 1,
+                stack,
             },
             &Value::Object(object.clone()),
             &value,

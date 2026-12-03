@@ -2808,6 +2808,34 @@ impl<'a> Interp<'a> {
         {
             return Ok(answer);
         }
+        // A mapped `arguments` index is a data property as far as script can see: the
+        // accessor pair that aliases the parameter is plumbing, and exposing it would
+        // make `Object.getOwnPropertyDescriptor(arguments, "0").value` undefined and
+        // report a `get` where the spec has a `[[Value]]`.
+        if let Some(index) = key.as_str().and_then(crate::object::array_index)
+            && let Some(cell) = object.mapped_argument_cell(index as usize)
+        {
+            // Non-configurable is *not* the default: an ordinary mapped index is
+            // configurable, and only becomes non-configurable once something
+            // redefines it. Preserve whatever the property table currently says.
+            // The attributes come from whatever the property table holds, because they
+            // can be changed independently of the mapping; only the *value* and the
+            // data-property *kind* are the accessor's secret.
+            let flags = Self::ordinary_own_property(object, key);
+            if let Some(existing) = &flags
+                && !existing.is_accessor()
+            {
+                // Already demapped: the table entry is the answer, not the cell.
+                return Ok(flags);
+            }
+            return Ok(Some(Property {
+                value: Some(cell.get()),
+                writable: true,
+                enumerable: flags.as_ref().is_none_or(|p| p.enumerable),
+                configurable: flags.as_ref().is_some_and(|p| p.configurable),
+                ..Property::default()
+            }));
+        }
         Ok(Self::ordinary_own_property(object, key))
     }
 
@@ -3168,7 +3196,7 @@ impl<'a> Interp<'a> {
                 return Err(Signal::Throw(self.make_error("InternalError", &message)));
             }
         };
-        let mut code = match js_compile::compile_script(&program) {
+        let mut code = match js_compile::compile_script_with_source(&program, source) {
             Ok(code) => code,
             Err(error) => {
                 let message = format!("builtin source does not compile: {}", error.message);
@@ -3640,7 +3668,9 @@ impl<'a> Interp<'a> {
         let value = self.make_error("SyntaxError", message);
         if let Value::Object(object) = &value {
             let text = self.string(blamed);
-            object.define("stack", Property::with_attributes(text, true, true));
+            // `stack` is an own data property, and the reference keeps it
+            // non-enumerable so it does not leak into `Object.keys`/`JSON.stringify`.
+            object.define("stack", Property::with_attributes(text, true, false));
             let name = self.string(file);
             object.define("fileName", Property::with_attributes(name, true, true));
             object.define(
@@ -5601,7 +5631,8 @@ impl<'a> Interp<'a> {
         {
             return Ok(answer);
         }
-        if let Some(index) = key.as_str().and_then(array_index)
+        let mapped_index = key.as_str().and_then(array_index);
+        if let Some(index) = mapped_index
             && let Some(length) = object.array_length()
             && (index as usize) < length
         {
@@ -5614,10 +5645,21 @@ impl<'a> Interp<'a> {
             if object.element_is_undeletable(index) {
                 return Ok(false);
             }
+            // §10.4.4.2 step 3: a *successful* delete of a mapped index ends the alias,
+            // so a later `defineProperty(arguments, "0", {value})` writes to the object
+            // and no longer through to the parameter. A refused delete leaves the
+            // mapping alone.
+            object.drop_mapped_argument(index as usize);
             object.array_set(self.heap, index as usize, Value::Hole);
             return Ok(true);
         }
-        Ok(object.delete_key(key))
+        // The same for an object that is not an array: only a delete that actually
+        // removed the property ends the alias.
+        let deleted = object.delete_key(key);
+        if deleted && let Some(index) = mapped_index {
+            object.drop_mapped_argument(index as usize);
+        }
+        Ok(deleted)
     }
 
     // -- proxy traps --------------------------------------------------------
@@ -6772,6 +6814,31 @@ impl<'a> Interp<'a> {
         function.define("prototype", Property::prototype_of(value, true));
     }
 
+    /// A getter or setter that reads or writes the reference cell behind a mapped
+    /// `arguments` index.
+    ///
+    /// The cell is cloned into the closure, and `Gc::clone` bumps the box's strong
+    /// count — which is what the collector treats as "a reference from outside the
+    /// heap". The closure therefore keeps the cell alive for exactly as long as the
+    /// accessor is reachable, which is the same lifetime the arguments object has.
+    ///
+    /// The `Gc` is not *traced* from the closure, so a cycle closed only through this
+    /// borrow would not be reclaimed; that is acceptable here because the cell holds a
+    /// parameter value and the arguments object reaches the closure, never the other
+    /// way round. Nothing the collector has to see is hidden.
+    fn new_mapped_arguments_accessor(&self, cell: Gc<Cell>, is_setter: bool) -> Gc<JsObject> {
+        let name = if is_setter { "set" } else { "get" };
+        let func = move |_interp: &mut Interp<'_>, _this: Value, args: &[Value]| {
+            if is_setter {
+                cell.set(args.first().cloned().unwrap_or(Value::Undefined));
+                Ok(Value::Undefined)
+            } else {
+                Ok(cell.get())
+            }
+        };
+        self.new_host_function(name, 1, Box::new(func))
+    }
+
     /// The object `special_object` builds.
     ///
     /// Only `arguments` is implemented. It is an ordinary object with a `length` and
@@ -6797,8 +6864,74 @@ impl<'a> Interp<'a> {
                     "length",
                     Property::with_attributes(Value::Int(args.len() as i32), true, false),
                 );
+                // `magic == 1` is sloppy mode, where each index is *mapped* to the
+                // parameter it came from (ES §10.4.4): writing `arguments[0]` has to
+                // change `a`, and assigning `a` has to change `arguments[0]`.
+                //
+                // The shared storage is the parameter's reference cell. The compiler
+                // gives every parameter of such a function one (see
+                // `provide_body_arguments`), and the cell outlives the frame, so this
+                // keeps working after the arguments object escapes.
+                //
+                // The index becomes an accessor rather than a data property. A mapped
+                // index reports as a plain writable/enumerable data property through
+                // `Object.getOwnPropertyDescriptor`, which `own_property_key` arranges;
+                // the getter/setter pair is only the plumbing underneath.
+                let mapped_cells: Vec<Option<Gc<Cell>>> = if magic == 1 {
+                    let frame = self.frame();
+                    frame
+                        .code
+                        .arg_cell
+                        .iter()
+                        .map(|cell| {
+                            (*cell >= 0)
+                                .then(|| frame.cells.get(*cell as usize).cloned())
+                                .flatten()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // Tell the object which indices are mapped, so
+                // `Object.getOwnPropertyDescriptor` can report them as the data
+                // properties the spec describes instead of the accessors that
+                // implement the aliasing.
+                if magic == 1 {
+                    let mut table: Vec<Option<Gc<Cell>>> = Vec::with_capacity(mapped_cells.len());
+                    for cell in &mapped_cells {
+                        table.push(cell.clone());
+                    }
+                    object.set_mapped_arguments(table);
+                }
                 for (index, value) in args.into_iter().enumerate() {
-                    object.define_data(&index.to_string(), value);
+                    match mapped_cells.get(index).cloned().flatten() {
+                        Some(cell) => {
+                            let getter = self.new_mapped_arguments_accessor(cell.clone(), false);
+                            let setter = self.new_mapped_arguments_accessor(cell, true);
+                            object.define(
+                                &index.to_string(),
+                                Property::accessor_with(
+                                    Some(Value::Object(getter)),
+                                    Some(Value::Object(setter)),
+                                    true,
+                                ),
+                            );
+                        }
+                        None => object.define_data(&index.to_string(), value),
+                    }
+                }
+                // §10.4.4: a *mapped* arguments object carries `callee` as a writable,
+                // non-enumerable, configurable data property holding the function being
+                // called. A strict (unmapped) one gets no such property at all; the
+                // spec's poison-pill accessor for it is unreachable in this engine
+                // because a strict `arguments.callee` is already a compile-time error.
+                //
+                // The legacy `S10.6_*` tests predate that restriction and ask only that
+                // `arguments.hasOwnProperty("callee")` be true in sloppy mode.
+                if magic == 1 {
+                    let callee = self.frame().callee.clone();
+                    // `{ DontEnum }`: `for (var x in arguments)` must not list it.
+                    object.define("callee", Property::with_attributes(callee, true, false));
                 }
                 // An arguments object is iterable: `[...arguments]` and
                 // `for (const a of arguments)` both work, through the *array* iterator
@@ -7981,7 +8114,7 @@ impl<'a> Interp<'a> {
         }
         let trace = self.stack_trace_skipping(skip);
         let text = self.string(trace);
-        object.define("stack", Property::with_attributes(text, true, true));
+        object.define("stack", Property::with_attributes(text, true, false));
     }
 
     /// The function object currently being called, if any.
@@ -10241,6 +10374,14 @@ impl<'a> Interp<'a> {
                     // succeeds.
                     _ => true,
                 };
+                // §13.5.1.2: in strict mode a `delete` that answers `false` is a
+                // `TypeError` rather than a `false` result. Sloppy mode silently reports
+                // the refusal, which is why the same statement throws here but not there.
+                if !deleted && self.current_strict() {
+                    return Err(Signal::Throw(
+                        self.make_error("TypeError", "cannot delete property"),
+                    ));
+                }
                 self.push(Value::Bool(deleted));
             }
 

@@ -58,6 +58,9 @@ fn install_map(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     install_size(&proto, interp);
     install_iterable(&proto, interp, true);
     install_species_accessor(&constructor, interp);
+    // ES2024 `Map.groupBy`. The `Object` counterpart lives in `object.rs`; this one
+    // answers a real `Map` so keys keep their type and `SameValueZero` identity.
+    define_method(&constructor, "groupBy", 2, group_by, interp);
     interp.realm.map_proto = Some(proto);
     let global = interp.realm.global.clone();
     global.define(
@@ -223,6 +226,58 @@ fn set_entry(interp: &Interp<'_>, object: &Gc<JsObject>, key: Value) -> JsResult
     let _ = (interp, is_set);
     object.set_collection(interp.heap, entries, is_set);
     Ok(())
+}
+
+/// `Map.groupBy(items, callback)` — ES2024 §24.1.2.4.
+///
+/// Buckets go into a real `Map`, so unlike `Object.groupBy` the keys are *not* coerced
+/// to property keys: `1` and `"1"` are different buckets, and an object key stays the
+/// object. Grouping order follows first appearance, as does the order inside a bucket.
+fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let items = arg(args, 0);
+    let callback = arg(args, 1);
+    if !matches!(&callback, Value::Object(object) if object.is_callable()) {
+        return Err(interp.type_error("not a function"));
+    }
+    let proto = interp.realm.map_proto.clone();
+    let result = interp.new_object(proto.or(Some(interp.realm.object_proto.clone())));
+    result.set_collection(interp.heap, Vec::new(), false);
+
+    let iterator = interp.get_iterator(&items)?;
+    let mut index = 0i32;
+    loop {
+        let (value, done) = interp.iterator_step(&iterator)?;
+        if done {
+            break;
+        }
+        let key = interp.call_value(
+            callback.clone(),
+            Value::Undefined,
+            vec![value.clone(), Value::Int(index)],
+        )?;
+        // One mutable pass over the entries: find the bucket by `SameValueZero`, else
+        // start a new one at the end.
+        let mut entries = result.collection_entries().unwrap_or_default();
+        let slot = entries
+            .iter()
+            .position(|(existing, _)| existing.same_value_zero(&key));
+        let position = match slot {
+            Some(position) => position,
+            None => {
+                let bucket = Value::Object(interp.new_array(Vec::new()));
+                entries.push((key, bucket));
+                entries.len() - 1
+            }
+        };
+        if let Value::Object(array) = &entries[position].1 {
+            let length = array.array_length().unwrap_or(0);
+            array.array_set(interp.heap, length, value);
+            array.array_set_length(interp.heap, length + 1);
+        }
+        result.set_collection(interp.heap, entries, false);
+        index += 1;
+    }
+    Ok(Value::Object(result))
 }
 
 /// `new Map(iterable)`.

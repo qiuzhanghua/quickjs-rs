@@ -326,6 +326,17 @@ fn error_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
             interp.new_object(Some(proto))
         }
     };
+    // `InstallErrorCause` (ES2022): when the second argument is an object *with* a
+    // `cause` property, that property becomes the error's own non-enumerable `cause`.
+    //
+    // The `has` test matters: `new Error("m", {})` must not define `cause` at all
+    // (`"cause" in e` is false), while `new Error("m", {cause: undefined})` must.
+    // It runs before `message` because the spec installs it first.
+    if let Some(Value::Object(options)) = args.get(1) {
+        if let Some(cause) = interp.get_property(options, "cause")? {
+            target.define("cause", Property::with_attributes(cause, true, false));
+        }
+    }
     if let Some(Value::String(_)) = args.first() {
         target.define(
             "message",

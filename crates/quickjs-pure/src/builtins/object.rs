@@ -1018,6 +1018,105 @@ pub fn define_property_on(
         }
         return Ok(true);
     }
+    // §10.4.4.2 `[[DefineOwnProperty]]` for a mapped `arguments` index: the alias to the
+    // parameter survives every descriptor *except* one that makes the property
+    // non-writable. `Object.defineProperty(arguments, "0", {configurable: false})` keeps
+    // the mapping, while `{writable: false}` drops it and the index freezes at whatever
+    // the parameter last had.
+    //
+    // Handled here rather than in `object_define_own_property` because only this function
+    // still knows whether `writable` was *present* in the descriptor: it receives
+    // `Some(false)` for both `{writable: false}` and an omitted `writable` that inherited
+    // `false` from the existing property.
+    if let Some(index) = key.as_str().and_then(crate::object::array_index)
+        && object.mapped_argument_cell(index as usize).is_some()
+    {
+        // §10.4.4.2 step 8.a: an *accessor* descriptor, or one that makes the index
+        // non-writable, both end the alias. Anything else keeps it.
+        let becomes_accessor = has_get || has_set;
+        if becomes_accessor || descriptor_bool(interp, &descriptor, "writable")? == Some(false) {
+            if becomes_accessor {
+                // The user's accessor replaces ours outright; there is no value to freeze.
+                //
+                // Built from the descriptor alone: `property` inherited the missing half
+                // from the *existing* property, which here is the cell accessor, so a
+                // `{set}` descriptor would have kept our getter and `arguments[0]` would
+                // still have answered the parameter.
+                object.drop_mapped_argument(index as usize);
+                object.define_key(
+                    &key,
+                    Property {
+                        getter: interp
+                            .get_property(&descriptor, "get")?
+                            .filter(|v| !matches!(v, Value::Undefined)),
+                        setter: interp
+                            .get_property(&descriptor, "set")?
+                            .filter(|v| !matches!(v, Value::Undefined)),
+                        value: None,
+                        writable: false,
+                        enumerable: property.enumerable,
+                        configurable: property.configurable,
+                    },
+                );
+                return Ok(true);
+            }
+            // `{writable: false}` ends the alias; the index freezes at the parameter's
+            // current value.
+            // A descriptor that names a value wins; otherwise the frozen value is the
+            // cell's, because the alias is an accessor and the descriptor path built an
+            // accessor `Property` with no value at all.
+            let value = match interp.get_property(&descriptor, "value")? {
+                Some(value) => value,
+                None => object
+                    .mapped_argument_cell(index as usize)
+                    .map(|cell| cell.get())
+                    .unwrap_or(Value::Undefined),
+            };
+            object.drop_mapped_argument(index as usize);
+            object.define_key(
+                &key,
+                Property {
+                    value: Some(value),
+                    writable: false,
+                    enumerable: property.enumerable,
+                    configurable: property.configurable,
+                    ..Property::default()
+                },
+            );
+            return Ok(true);
+        }
+        // A non-configurable index may only be redefined compatibly, and the alias must
+        // not be a way around that: `{configurable: true}` on a locked index is a
+        // `TypeError` exactly as it would be on an ordinary object.
+        // Only `configurable` and `enumerable` may not be relaxed once set. A value is
+        // still assignable while the index is writable, and a mapped index always is —
+        // `existing` describes the *accessor* that implements the alias, whose
+        // `writable` is `false` and says nothing about the parameter.
+        if let Some(existing) = &previous
+            && !existing.configurable
+            && (property.configurable || property.enumerable != existing.enumerable)
+        {
+            return Err(interp.type_error("cannot redefine property"));
+        }
+        // §10.4.4.2 step 8.b: a descriptor that names a value writes it *through* to
+        // the parameter, and the alias stays.
+        if let Some(value) = interp.get_property(&descriptor, "value")?
+            && let Some(cell) = object.mapped_argument_cell(index as usize)
+        {
+            cell.set(value);
+        }
+        // Any other descriptor keeps the alias. The accessor that implements it must
+        // stay in the table, so the generic attributes are applied to it directly rather
+        // than letting the ordinary path replace it with a data property — which would
+        // have reported `writable: false` and silently stopped tracking the parameter.
+        let mut accessor = object
+            .own_property_key(&key)
+            .unwrap_or_else(|| Property::accessor(None, None));
+        accessor.enumerable = property.enumerable;
+        accessor.configurable = property.configurable;
+        object.define_key(&key, accessor);
+        return Ok(true);
+    }
     // A new property may not appear on a non-extensible object.
     if previous.is_none() && !object.is_extensible() {
         return Ok(false);

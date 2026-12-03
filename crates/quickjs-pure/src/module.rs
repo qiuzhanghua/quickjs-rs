@@ -473,7 +473,7 @@ impl<'a> Interp<'a> {
                 return Err(Signal::Throw(self.syntax_error_plain(&error, &loaded.name)));
             }
         };
-        let mut code = match js_compile::compile_module(&program) {
+        let mut code = match js_compile::compile_module_with_source(&program, source) {
             Ok(code) => code,
             Err(error) => {
                 return Err(Signal::Throw(self.syntax_error_plain(&error, &loaded.name)));

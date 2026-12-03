@@ -176,7 +176,35 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
         .and_then(|property| property.value)
         .map(|value| value.to_js_string())
         .unwrap_or_default();
+    // §20.2.3.5: a function compiled from script answers with its *original* text. Only
+    // a native, bound or host function has no source behind it, and those are exactly
+    // the ones the spec lets answer the `[native code]` form.
+    if let Some(text) = source_text(&this) {
+        return Ok(interp.string(text));
+    }
     Ok(interp.string(format!("function {name}() {{\n    [native code]\n}}")))
+}
+
+/// The original source text of a script function, if it was compiled from source.
+fn source_text(this: &Value) -> Option<String> {
+    this.as_object().and_then(|object| {
+        object.with(|data| match &data.kind {
+            crate::object::ObjectKind::Function(crate::object::Callable::Bytecode {
+                code, ..
+            }) => {
+                // A builtin written in JavaScript (`Array.fromAsync`, the async
+                // iterator helpers) is still a *builtin*: §20.2.3.5 gives those the
+                // `[native code]` form whatever language the algorithm happens to be
+                // written in, and `built-in-function-object.js` checks every intrinsic.
+                if code.code.filename.as_deref() == Some("<builtin>") {
+                    None
+                } else {
+                    code.code.source.clone()
+                }
+            }
+            _ => None,
+        })
+    })
 }
 
 /// The declaration position of a function object: file, line and column.

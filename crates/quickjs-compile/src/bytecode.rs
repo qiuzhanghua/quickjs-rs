@@ -556,6 +556,15 @@ pub struct Function {
     /// it declares belongs (the parameter environment, while the defaults are still being
     /// evaluated), and which bindings a closure created there may see.
     pub has_parameter_expressions: bool,
+    /// Whether the parameter list is *simple* in the spec's sense
+    /// (`IsSimpleParameterList`): every parameter is a plain binding identifier, with no
+    /// default, no rest and no destructuring.
+    ///
+    /// This is what decides whether a sloppy-mode `arguments` is *mapped*. It is not the
+    /// same question as `has_parameter_expressions`, which is about the separate
+    /// parameter environment: `function f([a])` has no default expression yet is still a
+    /// non-simple list, and its `arguments` must not alias the parameter.
+    pub simple_parameter_list: bool,
     /// Where the body begins in source order, as `(line, column)`.
     ///
     /// A closure whose creation site is before this was created by a default expression,

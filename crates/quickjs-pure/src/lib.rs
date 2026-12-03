@@ -39,20 +39,19 @@
 //!
 //! # Not there yet
 //!
-//! Every gap below is a loud failure unless it says otherwise:
+//! Every gap below is a loud failure rather than a wrong answer:
 //!
-//! * `RegExp.escape` is missing, and lookbehind and named groups do not parse — a
-//!   `SyntaxError` from the compiler, not a wrong match;
 //! * `std`/`os` and the event loop live in `quickjs-host`, not here, so `setTimeout`
-//!   is undefined in a bare [`Context`];
+//!   is undefined in a bare [`Context`]. The same goes for the other host-provided
+//!   globals — `queueMicrotask`, `structuredClone`, `performance` — and for `Intl`,
+//!   which is ECMA-402 rather than ECMA-262;
+//! * `Function.prototype.toString` answers with the original source for a function
+//!   written in source, but a *method* (`m(){}`, `get x(){}`) still reports the
+//!   `[native code]` form, and so does `TypedArray.prototype.toSpliced`, which the C
+//!   reference does not have either;
 //! * performance is **0.04×–0.18×** the C reference on the twelve measured cases
 //!   (`scripts/bench.sh` in the repository); there is no NaN boxing and no
 //!   superinstruction dispatch yet.
-//!
-//! One known **wrong answer** rather than a failure, listed because nothing else in
-//! this list is one: `arguments` is not mapped to the parameters, so
-//! `function f(a){ arguments[0] = 2; return a }` answers `1` where the reference
-//! answers `2`.
 //!
 //! See `docs/requirements.md` in the repository for the milestone plan and
 //! `docs/test262-status.md` for the measured language coverage.
@@ -550,7 +549,7 @@ impl<'rt> Context<'rt> {
     ) -> std::result::Result<Value, EvalError> {
         let program = js_parse::parse_script(source)
             .map_err(|error| EvalError::Syntax(Error::syntax(&error, name).to_string()))?;
-        let mut code = js_compile::compile_script(&program)
+        let mut code = js_compile::compile_script_with_source(&program, source)
             .map_err(|error| EvalError::Syntax(Error::syntax(&error, name).to_string()))?;
         code.set_filename(name);
         let interp = self.interp();
@@ -571,9 +570,10 @@ impl<'rt> Context<'rt> {
             js_parse::parse_script(source)
         }
         .map_err(|error| Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>")))?;
-        let mut code = js_compile::compile_script(&program).map_err(|error| {
-            Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>"))
-        })?;
+        let mut code =
+            js_compile::compile_script_with_source(&program, source).map_err(|error| {
+                Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>"))
+            })?;
         // Position information travels with the code, but the file name is the host's
         // to supply — the parser never sees it.
         code.set_filename(self.script_name.as_deref().unwrap_or("<input>"));

@@ -2224,6 +2224,15 @@ pub struct ObjectData {
     /// Whether this function is a class constructor, which may not be called without
     /// `new`.
     pub class_constructor: bool,
+    /// For a sloppy-mode `arguments` object, the reference cell behind each mapped
+    /// index, or `None` where the index is an ordinary data property.
+    ///
+    /// ES §10.4.4 makes a mapped index behave as a data property that happens to
+    /// alias the parameter. The aliasing is implemented with an accessor, because
+    /// that is the only way to write through to the cell; this table is what lets the
+    /// object report the index back as the *data* property the spec describes, so
+    /// `Object.getOwnPropertyDescriptor` does not expose the plumbing.
+    pub mapped_arguments: Option<Vec<Option<Gc<crate::value::Cell>>>>,
     /// Whether this function has a `[[Construct]]`, i.e. may appear as the target of
     /// `new` or `Reflect.construct`.
     ///
@@ -2253,6 +2262,13 @@ impl Trace for ObjectData {
             key.trace(tracer);
             property.trace(tracer);
         }
+        // A mapped `arguments` index writes through to its cell, so the cell is
+        // reachable from here and has to be kept alive with the object.
+        if let Some(mapped) = &self.mapped_arguments {
+            for cell in mapped.iter().flatten() {
+                tracer.visit(cell);
+            }
+        }
         self.kind.trace(tracer);
     }
 }
@@ -2281,6 +2297,7 @@ impl JsObject {
                 brands: Vec::new(),
                 class_constructor: false,
                 constructible: false,
+                mapped_arguments: None,
             }),
         }
     }
@@ -2834,6 +2851,35 @@ impl JsObject {
             .iter()
             .find(|(existing, _)| existing == key)
             .map(|(_, property)| property.clone())
+    }
+
+    /// The reference cell behind a mapped `arguments` index, if there is one.
+    ///
+    /// `None` for every other object, and for an index that is not mapped (a strict
+    /// `arguments`, or an index past the parameter list).
+    pub fn mapped_argument_cell(&self, index: usize) -> Option<Gc<crate::value::Cell>> {
+        self.data
+            .borrow()
+            .mapped_arguments
+            .as_ref()
+            .and_then(|mapped| mapped.get(index).cloned().flatten())
+    }
+
+    /// Stop treating `index` as a mapped `arguments` index, leaving the value it had.
+    ///
+    /// §10.4.4.2 drops the parameter alias once the property stops being a writable
+    /// data property; the index then holds whatever was last mapped into it.
+    pub fn drop_mapped_argument(&self, index: usize) {
+        if let Some(mapped) = self.data.borrow_mut().mapped_arguments.as_mut()
+            && let Some(slot) = mapped.get_mut(index)
+        {
+            *slot = None;
+        }
+    }
+
+    /// Record the mapped cells of a sloppy-mode `arguments` object.
+    pub fn set_mapped_arguments(&self, mapped: Vec<Option<Gc<crate::value::Cell>>>) {
+        self.data.borrow_mut().mapped_arguments = Some(mapped);
     }
 
     /// The address of this object, for an inline cache's hash.
