@@ -2098,7 +2098,7 @@ var r = /a/; r.exec = () => null;
 
 | 补的 | test262 | 细节 |
 |---|---|---|
-| `Math` 的 8 个超越函数 | +42 | 全是 `ToNumber` + 一次 libm。200 条探针里**只有 `atanh(-0.5)` 差 1 ULP**：Rust 算 `0.5*ln((1+x)/(1-x))`，参考调平台 `atanh`。规范说这些是 implementation-approximated，所以记下来而不是去追 |
+| `Math` 的 8 个超越函数 | +42 | 全是 `ToNumber` + 一次 libm。200 条探针里**只有 `atanh(-0.5)` 差 1 ULP**（Rust 算 `0.5*ln((1+x)/(1-x))`，参考调平台 `atanh`）。规范说这些是 implementation-approximated —— **这句话后来在 CI 上被自己打了一次脸**，见本节末尾 |
 | `String.prototype.toLocaleLowerCase/UpperCase` | +52 | 规范要求**locale-insensitive**，参数是被忽略的（`"I".toLocaleLowerCase("tr")` 是 `"i"`，参考也如此）。Final_Sigma 条件映射已经由 `toLowerCase` 处理 |
 | `Map.prototype.getOrInsert/getOrInsertComputed` | +23 | 三个顺序各有一条用例：`IsCallable` 在查表**之前**、键先归一化再交给回调、回调自己 `set` 了同一个键要**重新扫描后原地覆盖**而不是追加 |
 | `Error.isError` | +10 | `[[ErrorData]]` 与 `_class` 必须分开：构造器身上也有 `_class`（一个函数服务八个类靠它），所以 `Error.isError(Error)` 会误答 `true` |
@@ -2120,6 +2120,21 @@ var r = /a/; r.exec = () => null;
 门禁的三条通路都故意弄坏过一次：删一个 `KNOWN` 条目 → `FAIL`；声明一个其实存在的成员 →
 `STALE`；删快照一行 → `harness:` 报快照与参考不一致。没被反向验证过的断言只是「跑起来了」
 （`regexp-dispatch.py` 那次留下的判据）。
+
+#### 一条被 CI 打回来的教训：不要给超越函数钉最后一位
+
+这一批的 Rust 断言第一次写成了「与参考逐位相等」，而在 macOS 上测的参考输出拿去当期望值。
+CI 的 `engine (ubuntu-latest)` 当场报 `Math.acosh(2)`：glibc 给 `1.3169578969248168`，
+macOS 给 `…66`。**规范 §21.3.2 把这一族定为 implementation-approximated，一位之差完全
+合规**，把它们钉死等于把测试绑在某一个 libm 上——正是同一节前面刚写过的那句话。
+
+改法是分层：**在每个 libm 上都精确的值照旧精确断言**（`acosh(1)` 是 `0`、`cosh(0)` 是 `1`、
+`atanh(±1)` 是 `±Infinity`），其余按**相对误差 1e-15**（这几个量级上约 4 ULP）。这个容差
+是反向验证过的：把 `tanh` 换成 `tan` 会红，差 1 ULP 仍绿，差 1e-13 会红——**既能抓住写错
+的公式，又不会因为平台换了个 libm 就红。**
+
+`log1p`/`expm1` 同理：断言的不再是具体数字，而是「`log1p(1e-10)` 明显大于 0 且与 `1e-10`
+相差不到 1e-20」——`log(1+x)` 那条错路会把参数先舍入成 1、答出精确的 0，这个断言抓得住。
 
 #### 这一批**没有**做的，以及为什么
 

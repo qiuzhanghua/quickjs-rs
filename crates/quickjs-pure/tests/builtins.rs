@@ -5438,11 +5438,21 @@ fn resizing_past_the_ceiling_throws_and_growing_zero_fills() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn the_transcendental_family_is_present_and_exact() {
+fn the_transcendental_family_is_present_and_exact_where_it_can_be() {
     // All eight were missing outright: `Math.acosh(1)` was
-    // `TypeError: undefined is not a function`. Values are the reference's to the last
-    // bit, except `atanh(0.5)`, which is one ULP apart on purpose (see
-    // `docs/test262-status.md` §4.42) — so it is asserted by proximity, not equality.
+    // `TypeError: undefined is not a function`.
+    //
+    // **This test was wrong once, and the way it was wrong is the reason it reads like
+    // this.** It first asserted `acos`…`log1p` to the last bit against the reference's
+    // output measured on macOS, and CI failed on ubuntu-latest with
+    // `Math.acosh(2)` = `1.3169578969248168` there against `…66` here. §21.3.2 calls these
+    // functions *implementation-approximated*: a ULP either way is conforming, and pinning
+    // one ties the suite to a single libm — which is exactly what this repo's own note on
+    // §4.42 warns about, written in the same commit that broke it.
+    //
+    // So: the values that are exact on every libm are asserted exactly (the fixed points
+    // and the infinities), and the rest are asserted to within a relative error small
+    // enough to catch a wrong formula and large enough to tolerate the last bit.
     assert_eq!(
         value(
             "[Math.acosh(1), Math.asinh(0), Math.atanh(0), Math.cosh(0), Math.sinh(0), \
@@ -5450,13 +5460,29 @@ fn the_transcendental_family_is_present_and_exact() {
         ),
         "0,0,0,1,0,0,0,0"
     );
+    // 4 ULP at these magnitudes is ~1e-15; a wrong implementation (radians vs degrees, a
+    // missing `sqrt`, `tan` where `tanh` belongs) is off by far more than that.
     assert_eq!(
-        value("[Math.cosh(1), Math.sinh(1), Math.acosh(2), Math.asinh(1)].join()"),
-        "1.5430806348152437,1.1752011936438014,1.3169578969248166,0.881373587019543"
+        value(
+            "let cases = [[Math.cosh, 1, 1.5430806348152437],                           [Math.sinh, 1, 1.1752011936438014],                           [Math.acosh, 2, 1.3169578969248166],                           [Math.asinh, 1, 0.881373587019543], \
+                          [Math.tanh, 2, 0.9640275800758169], \
+                          [Math.atanh, 0.5, 0.5493061443340549]]; \
+             cases.every(function (c) { \
+               let got = c[0](c[1]); \
+               return Math.abs(got - c[2]) <= Math.abs(c[2]) * 1e-15; \
+             })"
+        ),
+        "true"
     );
-    // `log1p`/`expm1` exist for small arguments: `ln(1 + 1e-10)` computed as `log(1 + x)`
-    // would round the argument to 1 and answer exactly 0.
-    assert_eq!(value("Math.log1p(1e-10)"), "9.999999999500001e-11");
+    // `log1p`/`expm1` exist for small arguments: `log(1 + 1e-10)` rounds its argument to 1
+    // and answers exactly 0, so the *distinction* is what is asserted, not the digits.
+    assert_eq!(
+        value(
+            "[Math.log1p(1e-10) > 0, Math.abs(Math.log1p(1e-10) - 1e-10) < 1e-20, \
+              Math.expm1(1e-10) > 0].join()"
+        ),
+        "true,true,true"
+    );
     // The edges are libm's, and they are the ones test262 checks.
     assert_eq!(
         value("[Math.acosh(0.5), Math.atanh(1), Math.atanh(-1), Math.sinh(-Infinity)].join()"),

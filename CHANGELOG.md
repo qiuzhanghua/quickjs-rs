@@ -57,6 +57,10 @@ test262 **+168 / −1**（那 −1 是上一条），可运行分母 18232 → 1
 * `Math` 的 8 个超越函数（`acosh`/`asinh`/`atanh`/`cosh`/`sinh`/`tanh`/`expm1`/`log1p`），
   +42。200 条探针里只有 `atanh(-0.5)` 差 1 ULP（Rust 用 `0.5*ln((1+x)/(1-x))`，参考调平台
   `atanh`）；规范把这一类定为 implementation-approximated，所以记录而不是追。
+  **同一句话没能阻止最初那条断言把参考在 macOS 上的输出当期望值钉死**，CI 的
+  ubuntu-latest 报 `Math.acosh(2)` 差 1 ULP（glibc 与 macOS 的 libm 不同）。现在分层：
+  每个 libm 上都精确的值（`acosh(1)`=0、`cosh(0)`=1、`atanh(±1)`=±Infinity）照旧精确断言，
+  其余按相对误差 1e-15（约 4 ULP），并反向验证过容差能抓住写错的公式（`tanh`→`tan` 会红）。
 * `String.prototype.toLocaleLowerCase/toLocaleUpperCase`，+52。规范要求 locale-insensitive，
   参数被忽略（`"I".toLocaleLowerCase("tr")` 是 `"i"`，参考同）。
 * `Map.prototype.getOrInsert/getOrInsertComputed`，+23。三个顺序各有用例：`IsCallable` 在
