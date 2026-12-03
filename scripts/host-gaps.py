@@ -24,7 +24,8 @@ Every probe below is a **question with a recorded answer**, and there are two ki
 The expected export sets are transcribed from the reference's own definition
 (`quickjs-libc.c`'s `js_std_funcs` / `js_os_funcs`), and cross-checked against the
 reference binary whenever one is built. A harness that gets its own data wrong makes a
-broken engine look clean — that is the lesson `docs/handoff.md` §5.8 records, and it is
+broken engine look clean — that is the lesson `docs/handoff.md` §5 records (`bench.sh`
+reading the first table in the file, so every case "passed"), and it is
 cheap to honour: one extra subprocess, and a mismatch is reported as a harness bug.
 
     ./scripts/host-gaps.py            # the gate

@@ -18,7 +18,8 @@ only thing that turns "someone should look at this" into "it cannot pass unnotic
 reference's own output, recorded with `--record`, and when a reference build is present
 it is re-derived and compared. A hand-written expectation is a second place for a bug to
 live: this repository has already shipped a harness whose own data was wrong
-(`docs/handoff.md` §5.8), and the fix there was the same — ask the reference.
+(`docs/handoff.md` §5: `bench.sh` read the first table in the file, so every case
+passed), and the fix there was the same — ask the reference.
 
     ./scripts/regexp-dispatch.py             # the gate
     ./scripts/regexp-dispatch.py -v          # print every probe, passing or not

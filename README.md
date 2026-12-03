@@ -10,7 +10,25 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.14.0**（minor）—— **M16 完成：宿主层在 Windows 上有门禁了。** 上一版
+- 📌 **v0.14.1**（patch）—— **`RegExp.prototype[Symbol.matchAll]` 整个属性不存在。**
+  而 `[...s.matchAll(/x/g)]` 抛出的 `TypeError` 说的是「regexp must have the 'g' flag」，
+  把责任指向调用者，尽管那个正则就是 global 的。顺着这一个入口挖出五个安静出错的地方：
+  `String.prototype.{match,matchAll,search}` 各有字面匹配快速路径（规范要
+  `RegExpCreate(P, flags)` 后 `Invoke(@@which)`），于是 `"a.b".match(".")` 把 `.` 当字面量、
+  `"ab".match("[")` 返回 `null` 而不是 `SyntaxError`、`"abc".match()` 返回 `null` 而不是
+  `[""]`；全局分支 push 整个 exec 数组（规范要 `ToString(result[0])`），于是
+  `"aa".match(/a/g)` 成了 `[["a"],["a"]]`；`flags` 读内部槽而非逐个 `Get(R, name)`，
+  绕过用户定义的 `global` getter；`new RegExp` 用内部槽判 `IsRegExp`，不跑 `@@match` getter。
+  **test262 89.6% → 90.2%（16330 → 16453），逐用例 +123 / -0。**
+  同一版补上门禁 `scripts/regexp-dispatch.py`（28 条探针，进 `check.sh`）——这一族能活这么
+  久不是偶然，三个 runner 都恰好绕开它。**期望值不是手抄的**：每条探针的答案是参考实现自己
+  的输出，有参考构建时每次运行都重新求一遍并比对。它当场抓到 test262 **没抓到**的一个 bug：
+  `"𠮷".match(/./g)` 的两个半代理对被压成 U+FFFD（`charCodeAt` 是 `65533,65533` 而不是
+  `55362,57271`），因为 `ToString(result[0])` 走了 lossy 的 `String` 路径——test262 那几条
+  只比 `length` 和 `===`，看不出码元被换了内容。
+  见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.14.1 段与
+  [`docs/test262-status.md`](docs/test262-status.md) §4.39
+- 📌 上一版 **v0.14.0**（minor）—— **M16 完成：宿主层在 Windows 上有门禁了。** 更早的
   `quickjs-host` 在 Windows 上是 **40 个编译错误**，`os` 模块整个不存在；这一版它在 MSVC 上
   编得过、跑得过，CI 的 `host (windows-latest)` 从 `continue-on-error` 变成真门禁。做法不是
   「把 `rustix` 换成 Windows API」，是**把平台差异收到三个点**（`sys.rs`：`errno`、`Handle`、
@@ -24,10 +42,9 @@
   `&dyn Any` 交出来（参考的 `JS_ComputeMemoryUsage` 同样是遍历 `gc_obj_list` 再按类型分派），
   `JS_ComputeMemoryUsage` 因此从「填两个字段、其余为 0」变成填全部——**这是新增 `pub` 面加一处
   行为变更（`malloc_limit` 的「没设」从 `0` 改成参考的 `-1`），所以是 minor 不是 patch**。
-  **test262 这一版之后另有 +123 例**：v0.14.0 发布时是 **89.6%（16330/18232）**，之后
-  修掉 `Symbol.matchAll` 整族（§4.39）变成 **90.2%（16453/18232）**，逐用例 **+123 / -0**，
-  基线文件已随之重新冻结。v0.14.0 那一版自身没有重测 test262——
-  那一版的价值在「让缺口显形」，不在「多通过了几条用例」。
+  **test262 这一版自身没有重测**：它发布时仍是 **89.6%（16330/18232）**，基线文件与
+  v0.13.1 是同一份——那一版的价值在「让缺口显形」，不在「多通过了几条用例」。+123 例是
+  紧随其后的 v0.14.1 带来的。
   原因与取舍写在 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.14.0 段，缺口诊断在
   [`docs/test262-status.md`](docs/test262-status.md) §4.37/§4.38 与
   [`docs/m16-plan.md`](docs/m16-plan.md)
@@ -190,7 +207,7 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.14.0）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.14.1）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
 `quickjs-aot`、`quickjs-capi`（C ABI 层，库名 `libquickjs`）与 `quickjs-conformance`

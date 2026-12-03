@@ -2,6 +2,51 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.14.1 — 2026-12-03
+
+**`RegExp.prototype[Symbol.matchAll]` 整个属性不存在。而 `[...s.matchAll(/x/g)]` 抛出的
+`TypeError` 说的是「regexp must have the 'g' flag」——把责任指向了调用者，尽管那个正则
+是 global 的。**
+
+**为什么是 patch**：没有能力边界的移动，没有破坏性变更。唯一新增的 `pub` 面是
+`Property::configurable_only`（`quickjs-pure`），纯增量。改的全是「本来该这样、实际不是」
+的错答案。
+
+一个入口后面藏着五个错答案，都不是「少了个功能」，是**安静地给出错误的答案**：
+
+| 症状 | 根因 |
+|---|---|
+| `[...s.matchAll(/\d/g)]` 抛错，怪调用者 | 属性不存在；`String.prototype.matchAll` 派发失败后硬编码抛 `TypeError` |
+| `"a.b".match(".")` 把 `.` 当字面量 | 三个字符串方法各有字面匹配快速路径，规范要 `RegExpCreate(P, flags)` 后 `Invoke(@@which)` |
+| `"ab".match("[")` 返回 `null` 而不是 `SyntaxError` | 同上 |
+| `"abc".match()` 返回 `null` 而不是 `[""]` | 同上（`undefined` 是空模式，不是字符串 `"undefined"`） |
+| `"aa".match(/a/g)` 成了 `[["a"],["a"]]` | 全局分支 push 整个 exec 数组，规范要 `ToString(result[0])` |
+| 用户定义的 `global` getter 被绕过 | `flags` 读内部槽，规范要逐个 `Get(R, name)` |
+| `new RegExp(x)` 不跑 `@@match` getter | 用内部槽判 `IsRegExp` |
+
+新实现照 §22.2.7.3 + §22.2.9，含 `lastIndex` 创建时读一次、`g`/`u`/`v` 从强制转换后的
+flags 字符串解析、空匹配按 `AdvanceStringIndex` 前进、`%RegExpStringIteratorPrototype%`
+（`@@toStringTag` 是 `{writable:false, configurable:true}`，为此才有 `configurable_only`）。
+`unicodeSets` getter 之前缺失，是 flags 改属性读取后暴露的连带修复。
+
+**test262：89.6% → 90.2%（16330 → 16453）**，逐用例 **+123 / -0**，基线重新冻结。
+
+**这一版还补了门禁，因为它能活这么久不是偶然。** 三个 runner 都恰好绕开这一族：test262
+覆盖得到但要几分钟且刻意不在 `check.sh` 里；`lang-diff.py` 跑上游 `tests/` 的文件，没有
+一个把**字符串**传给 `match`；Rust 单测只覆盖「修 bug 那个人当时想到的」。新增
+`scripts/regexp-dispatch.py`：28 条探针，进 `check.sh`，几秒。两条设计取舍：
+
+- **期望值不手抄。** 每条探针的答案是参考实现自己的输出，`--record` 录进脚本；有参考构建
+  时每次运行都重新求一遍并比对，对不上报 `harness:` 错。手写期望值是给 bug 准备的第二个
+  住处——`bench.sh` 的记录值读到文件里第一张表、于是对所有用例都通过，就是同一类事故
+  （`handoff.md` §5 的教训：「一个永远绿的检查比没有检查更糟」）。
+- **门禁被反向验证过。** 故意把一条记录改错，结果变红（`exit=1`）；恢复后绿。
+
+它当场抓到本轮唯一一个 test262 没抓到的 bug：`ToString(result[0])` 走了 lossy 的 `String`
+路径，`"𠮷".match(/./g)` 的两个半代理对都变成 U+FFFD（`charCodeAt` 是 `65533,65533`
+而不是 `55362,57271`）。test262 那几条只比 `length` 和 `===` 到同样构造的字符串，看不出
+码元被换了内容。
+
 ## v0.14.0 — 2026-12-03
 
 **M16 完成：宿主层在 Windows 上从「编不过」变成「有门禁」，`-d`/`--dump` 从「选项被解析
@@ -30,9 +75,7 @@
 失效，它在这台机器上本来就 PASS（见 `handoff.md` §「测试环境」），**不是修复**。
 换句话说：这一版的价值全在「让缺口显形」，不在「多通过了几条用例」。
 
-> **发布之后追加（未发布）**：修掉 `RegExp.prototype[Symbol.matchAll]` 整族之后
-> **90.2%（16453/18232）**，逐用例 **+123 / -0**，基线已重新冻结。见
-> [`docs/test262-status.md`](docs/test262-status.md) §4.39。
+> **发布之后追加**：`Symbol.matchAll` 整族与 `@@` 派发门禁在 **v0.14.1**，见 [CHANGELOG](CHANGELOG.md)。
 
 八个小节，按它们解决的缺口归在一起：
 
