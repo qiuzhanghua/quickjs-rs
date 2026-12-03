@@ -36,6 +36,16 @@ echo "== scripts/check-no-engine-deps.sh (NFR-7)"
 echo "== scripts/host-gaps.py (host layer: std/os modules, os.seek, -d)"
 python3 ./scripts/host-gaps.py
 
+# The engine's *own* builtin surface, diffed against the reference property by property.
+# `host-gaps.py` covers the host modules' exports and nothing covered the intrinsics, which
+# is how three separate "the whole property does not exist" gaps survived a release each:
+# `RegExp.prototype[Symbol.matchAll]` (§4.39), `Promise.allKeyed` and
+# `String.prototype.toLocaleLowerCase` (52 test262 cases behind one `TypeError`). The
+# snapshot is recorded from the reference (`--record`) rather than transcribed, and the gap
+# table is pruned by a staleness check.
+echo "== scripts/builtin-surface.py (intrinsic surface vs the reference)"
+python3 ./scripts/builtin-surface.py
+
 # The `@@` dispatch family: what `String.prototype.{match,matchAll,search}` hand to
 # `RegExp.prototype`. test262 covers it in minutes and is deliberately out of `check.sh`;
 # `lang-diff.py` runs upstream files none of which pass a *string* to `match`; and the
