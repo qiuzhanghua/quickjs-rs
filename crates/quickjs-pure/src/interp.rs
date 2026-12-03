@@ -1516,7 +1516,10 @@ impl<'a> Interp<'a> {
         );
         let tag_key = self.realm.well_known_key(WellKnown::ToStringTag);
         let tag_value = self.string(tag);
-        proto.define_key(&tag_key, Property::with_attributes(tag_value, false, false));
+        // `{ writable: false, enumerable: false, configurable: true }` — `with_attributes`
+        // cannot express that pair, and `RegExpStringIteratorPrototype/Symbol.toStringTag`
+        // checks it.
+        proto.define_key(&tag_key, Property::configurable_only(tag_value));
         self.realm
             .iterator_protos
             .insert(tag.to_string(), proto.clone());

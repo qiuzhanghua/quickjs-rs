@@ -702,13 +702,13 @@ fn find_units(text: &[u16], pattern: &[u16], from: usize) -> Option<usize> {
         .map(|offset| from + offset)
 }
 
-/// `IsRegExp` — §7.2.8, which is *not* the internal-slot test.
+/// `IsRegExp` — §7.2.6, which is *not* the internal-slot test.
 ///
 /// `@@match` overrides the answer: an object with `[Symbol.match]: false` is not a regexp
 /// for `replaceAll`'s purposes even when it is one, and a plain object with
 /// `[Symbol.match]: true` is. Reading the slot first would make
 /// `searchValue-get-flags-abrupt.js`'s plain-object cases unreachable.
-fn is_regexp(interp: &mut Interp<'_>, value: &Value) -> JsResult<bool> {
+pub(crate) fn is_regexp(interp: &mut Interp<'_>, value: &Value) -> JsResult<bool> {
     let Some(object) = value.as_object() else {
         return Ok(false);
     };
@@ -760,41 +760,93 @@ fn symbol_dispatch(
 }
 
 /// `String.prototype.match(pattern)`.
+///
+/// §22.2.6.8, followed step for step, because the order decides which user code runs:
+/// `@@match` is consulted *before* `ToString(this)`, the regexp is created from
+/// `undefined` (so `"abc".match()` is `[""]`), and the dispatch then runs again on it (so a
+/// subclass's override is reached).
 fn match_method(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    if let Some(result) = symbol_dispatch(interp, &this, WellKnown::Match, args)? {
+    require_object_coercible(interp, &this)?;
+    let pattern = arg(args, 0);
+    if !matches!(pattern, Value::Undefined | Value::Null)
+        && let Some(result) = symbol_dispatch(interp, &this, WellKnown::Match, args)?
+    {
         return Ok(result);
     }
-    // A plain string pattern matches itself once, and reports the index.
     let text = text_of(interp, &this)?;
-    let pattern = arg(args, 0).to_js_string();
-    let Some(offset) = text.find(&pattern) else {
-        return Ok(Value::Null);
-    };
-    let array = interp.new_array(vec![interp.string(&pattern)]);
-    interp.set_property(&array, "index", Value::Int(offset as i32))?;
-    interp.set_property(&array, "input", interp.string(&text))?;
-    Ok(Value::Object(array))
+    let text = interp.string(text);
+    invoke_builtin_dispatch(interp, WellKnown::Match, pattern, text, false)
 }
 
 /// `String.prototype.matchAll(pattern)`.
+///
+/// §22.2.6.9. The `g` check is the part that used to be missing, and it is why
+/// `"a1".matchAll(/\d/)` must be a `TypeError` even though `RegExp.prototype[@@matchAll]`
+/// itself accepts a non-global pattern: the *string* method requires the flag, and it
+/// requires it **before** looking up `@@matchAll`.
 fn match_all(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    if let Some(result) = symbol_dispatch(interp, &this, WellKnown::MatchAll, args)? {
-        return Ok(result);
+    require_object_coercible(interp, &this)?;
+    let pattern = arg(args, 0);
+    if !matches!(pattern, Value::Undefined | Value::Null) {
+        if crate::builtins::string::is_regexp(interp, &pattern)? {
+            let Value::Object(object) = &pattern else {
+                return Err(interp.type_error("a regexp is not an object"));
+            };
+            let flags = interp
+                .get_property(object, "flags")?
+                .unwrap_or(Value::Undefined);
+            require_object_coercible(interp, &flags)?;
+            let flags = interp.to_js_string(&flags)?;
+            if !flags.contains('g') {
+                return Err(interp.type_error("regexp must have the 'g' flag"));
+            }
+        }
+        if let Some(result) = symbol_dispatch(interp, &this, WellKnown::MatchAll, args)? {
+            return Ok(result);
+        }
     }
-    Err(interp.type_error("matchAll needs a global RegExp"))
+    let text = text_of(interp, &this)?;
+    let text = interp.string(text);
+    invoke_builtin_dispatch(interp, WellKnown::MatchAll, pattern, text, true)
 }
 
 /// `String.prototype.search(pattern)`.
 fn search(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    if let Some(result) = symbol_dispatch(interp, &this, WellKnown::Search, args)? {
+    require_object_coercible(interp, &this)?;
+    let pattern = arg(args, 0);
+    if !matches!(pattern, Value::Undefined | Value::Null)
+        && let Some(result) = symbol_dispatch(interp, &this, WellKnown::Search, args)?
+    {
         return Ok(result);
     }
     let text = text_of(interp, &this)?;
-    let pattern = arg(args, 0).to_js_string();
-    Ok(match text.find(&pattern) {
-        Some(offset) => Value::Int(offset as i32),
-        None => Value::Int(-1),
-    })
+    let text = interp.string(text);
+    invoke_builtin_dispatch(interp, WellKnown::Search, pattern, text, false)
+}
+
+/// The last step of `match`/`matchAll`/`search`: `Invoke(RegExpCreate(P, flags), @@which, «S»)`.
+///
+/// `flags` is `""` except for `matchAll`, which forces `"g"` — that is what makes
+/// `"a1b2".matchAll("\\d")` yield two matches from a *string* pattern.
+fn invoke_builtin_dispatch(
+    interp: &mut Interp<'_>,
+    which: WellKnown,
+    pattern: Value,
+    text: Value,
+    force_global: bool,
+) -> JsResult<Value> {
+    let source = match pattern {
+        Value::Undefined => String::new(),
+        other => interp.to_js_string(&other)?,
+    };
+    let flags = if force_global { "g" } else { "" };
+    let regexp = crate::builtins::regexp::new_regexp(interp, &source, flags)?;
+    let key = interp.realm.well_known_key(which);
+    let method = interp.get_property_key(&regexp, &key)?;
+    let Some(Value::Object(method)) = method else {
+        return Err(interp.type_error("RegExp.prototype has no such symbol method"));
+    };
+    interp.call_value(Value::Object(method), Value::Object(regexp), vec![text])
 }
 
 // ---------------------------------------------------------------------------

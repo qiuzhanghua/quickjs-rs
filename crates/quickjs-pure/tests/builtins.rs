@@ -2774,6 +2774,176 @@ fn unpaired_surrogates_reach_the_places_a_string_reaches() {
 }
 
 #[test]
+fn string_match_search_and_matchall_go_through_the_regexp() {
+    // These three used to have string fast paths that searched for the pattern *literally*,
+    // so `"."`, `"["` and `"\\d"` silently matched the wrong thing instead of being a
+    // pattern. §22.2.6.8–10 says the string methods create a `RegExp` and dispatch to it,
+    // and every expectation below was read off the reference implementation.
+    assert_eq!(value(r#""a.b".match(".").index"#), "0");
+    assert_eq!(value(r#"JSON.stringify("a.b".match("."))"#), r#"["a"]"#);
+    assert_eq!(value(r#"JSON.stringify("ab".match("z"))"#), "null");
+    assert_eq!(value(r#""a.b".search(".")"#), "0");
+    assert_eq!(value(r#""abc".search("z")"#), "-1");
+    // `RegExpCreate(undefined, "")` is the *empty* pattern, not "the string undefined".
+    assert_eq!(value(r#"JSON.stringify("abc".match())"#), r#"[""]"#);
+    assert_eq!(value(r#""abc".search()"#), "0");
+    assert_eq!(value(r#"JSON.stringify([..."ab".matchAll()].length)"#), "3");
+    // A string pattern is a pattern here too, and `matchAll` forces the `g` flag on it.
+    assert_eq!(
+        value(r#"JSON.stringify([..."a1b2".matchAll("\\d")].map(m => m[0]))"#),
+        r#"["1","2"]"#
+    );
+    // An unclosed class is reported by the *regexp compiler* now rather than matching `"["`.
+    assert_eq!(
+        throws(r#" "ab".match("[") "#).split(':').next().unwrap(),
+        "SyntaxError"
+    );
+    // …but by the regexp compiler, not by the regexp *checker*: `String.prototype.matchAll`
+    // insists on `g` before it ever looks at `@@matchAll`.
+    assert_eq!(
+        throws(r#"[..."a1".matchAll(/\d/)]"#)
+            .lines()
+            .next()
+            .unwrap(),
+        "TypeError: regexp must have the 'g' flag"
+    );
+}
+
+#[test]
+fn symbol_match_all_builds_a_lazy_iterator() {
+    // The property itself: `{ value, writable: true, enumerable: false, configurable: true }`
+    // — the enumerable bit is why `for (const f in /x/)` does not list it.
+    assert_eq!(value("RegExp.prototype[Symbol.matchAll].length"), "1");
+    assert_eq!(
+        value("RegExp.prototype[Symbol.matchAll].name"),
+        "[Symbol.matchAll]"
+    );
+    assert_eq!(
+        value(
+            "var d = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.matchAll); \
+             [typeof d.value, d.writable, d.enumerable, d.configurable].join()"
+        ),
+        "function,true,false,true"
+    );
+    assert_eq!(
+        value(r#"Object.prototype.toString.call(/\d/g[Symbol.matchAll]("a"))"#),
+        "[object RegExp String Iterator]"
+    );
+    // `[@@matchAll]` accepts a non-global pattern and yields exactly one match; it is
+    // `String.prototype.matchAll` that requires `g`, not the symbol method.
+    assert_eq!(
+        value(r#"JSON.stringify([.../\d/[Symbol.matchAll]("a1b2")].map(m => m[0]))"#),
+        r#"["1"]"#
+    );
+    // Once done, an iterator stays done rather than restarting.
+    assert_eq!(
+        value("var it = /\\d/g[Symbol.matchAll]('a1'); it.next(); it.next(); it.next().done"),
+        "true"
+    );
+    // `lastIndex` is read once at creation and copied onto the clone, so resetting the
+    // original afterwards changes nothing. This is `this-lastindex-cached.js`.
+    assert_eq!(
+        value(
+            "var r = /./g; r.lastIndex = { valueOf() { return 2; } }; \
+             var it = r[Symbol.matchAll]('abcd'); r.lastIndex = 0; \
+             JSON.stringify([...it].map(m => m.index))"
+        ),
+        "[2,3]"
+    );
+}
+
+#[test]
+fn an_empty_match_advances_by_a_code_point_under_u() {
+    // The stride is one *code unit* by default and one *code point* under `u`, which is the
+    // difference between stepping through an astral pair and stopping inside it. Both were
+    // read off the reference; getting this wrong makes `[...str.matchAll(/(?:)/gu)]` loop or
+    // report an index in the middle of a surrogate pair.
+    assert_eq!(
+        value(
+            "var it = /(?:)/gu[Symbol.matchAll]('\\u{1F431}\\u{1F431}'); \
+             JSON.stringify([...it].map(m => m.index))"
+        ),
+        "[0,2,4]"
+    );
+    assert_eq!(
+        value(
+            "var it = /(?:)/g[Symbol.matchAll]('ab'); \
+             JSON.stringify([...it].map(m => m.index))"
+        ),
+        "[0,1,2]"
+    );
+}
+
+#[test]
+fn regexp_flags_are_read_through_the_property_not_the_slot() {
+    // §22.2.4.8 builds the flag string from `Get(R, name)`, one observable read per flag.
+    // Reading the internal slots instead looks equivalent and is not: `@@match` derives
+    // `global` from this string, so a regexp whose `global` property was redefined must
+    // follow the property. These expectations were read off the reference.
+    assert_eq!(value("/a/dgimsuy.flags"), "dgimsuy");
+    assert_eq!(value("/a/v.flags"), "v");
+    assert_eq!(
+        value("[/a/v.unicodeSets, /a/u.unicodeSets].join()"),
+        "true,false"
+    );
+    // A redefined `global` wins over the slot: the regexp matches once, not globally.
+    assert_eq!(
+        value(
+            "var r = /b/g; Object.defineProperty(r, 'global', { value: false }); \
+             r[Symbol.match]('abc') + '|' + r.lastIndex"
+        ),
+        "b|2"
+    );
+    // …and a throwing getter is reached rather than bypassed.
+    assert_eq!(
+        value(
+            "var r = /./; \
+             Object.defineProperty(r, 'global', { get() { throw new Error('x'); } }); \
+             try { RegExp.prototype[Symbol.match].call(r); 'no throw' } \
+             catch (e) { e.message }"
+        ),
+        "x"
+    );
+}
+
+#[test]
+fn the_regexp_constructor_asks_is_regexp_before_reading_source() {
+    // §22.2.3.1 step 2 is `IsRegExp(pattern)`, which runs the `@@match` getter. Probing the
+    // internal slot instead made a plain object with a throwing `@@match` be treated as a
+    // string pattern — the reason `@@matchAll`'s species-constructor path never threw.
+    assert_eq!(
+        value(
+            "var o = { get [Symbol.match]() { throw new Error('boom'); } }; \
+             try { new RegExp(o, ''); 'no throw' } catch (e) { e.message }"
+        ),
+        "boom"
+    );
+    // A genuine regexp still copies, and `flags` is taken from the property.
+    assert_eq!(value("new RegExp(/ab/gi).flags"), "gi");
+    assert_eq!(value("new RegExp(/ab/gi).source"), "ab");
+    assert_eq!(value("new RegExp(/ab/g, 'i').flags"), "i");
+}
+
+#[test]
+fn the_iterator_rejects_an_object_that_merely_inherits_its_slots() {
+    // §22.2.9.2.1 step 3 wants the slots to be *own*. `Object.create(iterator)` inherits
+    // every one of them, so without the own-property check it would happily walk the
+    // original's state and answer `{done: false}`.
+    assert_eq!(
+        value(
+            "var it = /./[Symbol.matchAll](''); \
+             try { Object.create(it).next(); 'no throw' } catch (e) { e.name }"
+        ),
+        "TypeError"
+    );
+    // The iteration itself does not leak its state as enumerable properties.
+    assert_eq!(
+        value("JSON.stringify(Object.keys(/./[Symbol.matchAll]('')))"),
+        "[]"
+    );
+}
+
+#[test]
 fn regexp_flags_change_meaning() {
     assert_eq!(eval("print(/^b/m.test('a\\nb'))"), "true\n");
     assert_eq!(eval("print(/a.c/s.test('a\\nc'))"), "true\n");

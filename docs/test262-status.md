@@ -24,10 +24,11 @@ python3 ./scripts/test262-diff.py /tmp/now.txt     # +N fixed / -M regressed
 这类结论，全部靠这个比较得出；而总数相同的两次运行，完全可能是一次回归加一次修好
 互相抵消。`test262-diff.py` 遇到任何回归就返回非零。
 
-**当前可运行通过率 89.6%（16330/18232），逐用例与 v0.13.0 的基线相比 +612 / -2**
+**当前可运行通过率 90.2%（16452/18232），逐用例与 v0.13.0 的基线相比 +734 / -2**
 （RAB 视图语义 §4.34 +411、`TypedArray` 的参数转换 §4.35 +153、`Array.prototype`
-的写回与迭代 §4.36 +48；那 2 条「回归」是 `push` 的稠密快路径不查原型链 setter，
-**在 v0.13.0 的 HEAD 上同样失败**，见 §4.34 末）。
+的写回与迭代 §4.36 +48、`@@matchAll` 与三个被它遮住的错答案 §4.39 +122；那 2 条
+「回归」是 `push` 的稠密快路径不查原型链 setter，**在 v0.13.0 的 HEAD 上同样失败**，
+见 §4.34 末）。
 分母仍是 18232：这一批没有动跳过表。
 
 **v0.14.0 没动这个数字**：那一版全是宿主层与门禁（Windows 分支、`-d` 内存报告、
@@ -63,8 +64,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18232 |
-| **可运行中通过** | **16330（89.6%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1902 |
+| **可运行中通过** | **16452（90.2%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1780 |
 | 跳过（引擎完全没这功能） | 5664 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -1941,6 +1942,68 @@ MinGW 与 ucrt 的差异混进比较里，**判据本身就不可信**。所以 
 用例，期望值用参考的答案（记录在测试里，不在运行时再算一次）。留在 Unix 的只有命令文本
 本身是 `sh` 语法的 `test_popen` 与 `test_os_exec`。理由与分拣表在
 [`m16-plan.md`](m16-plan.md) §9.1。
+
+### 4.39 `Symbol.matchAll` 根本不存在，以及三个被它遮住的错答案（✅ 已修，+122 例）
+
+这一批的入口是一条**能复现的用户可见 bug**：
+
+```sh
+$ qjs -e 'print([..."a1b2".matchAll(/\d/g)].map(m=>m[0]))'
+TypeError: matchAll needs a global RegExp     # 正则明明是 global
+```
+
+`RegExp.prototype[Symbol.matchAll]` **整个属性都不存在**（`typeof` 是 `undefined`），
+而 `String.prototype.matchAll` 的实现在派发失败后硬编码抛了这句话——错误信息把责任
+指向调用者的正则，真正的缺口在后面。参考实现的报错是 `regexp must have the 'g' flag`，
+说的是真判据。
+
+修这一条时挖出四个同源的静默错答案，都不在这次任务的名字里：
+
+| 症状 | 实际行为 | 用例数 |
+|---|---|---|
+| `"a.b".match(".")` | 字符串**字面**匹配 → `["."]`、`index 1` | 23 |
+| `"ab".match("[")` | 返回 `null` 而不是 `SyntaxError` | ↑ |
+| `"abc".match()` | `null` 而不是 `[""]`（空模式） | ↑ |
+| `"aa".match(/a/g)` | `[["a"],["a"]]`——**把 exec 数组整个塞进结果** | 20 |
+| `RegExp.prototype.flags` | 读内部槽，绕过用户定义的 `global` getter | 4 |
+| `new RegExp(obj, "")` | 读内部槽判断是不是正则，不跑 `IsRegExp` | 5 |
+
+**共同根因**：`String.prototype.{match,matchAll,search}` 有各自的字符串快速路径，而规范里
+它们是 `RegExpCreate(P, flags)` 之后 `Invoke(@@which)`——**先把字符串编译成正则**。
+字面匹配把 `.`、`[`、`\d` 全当普通字符，于是「看起来对、比较起来全错」。
+
+`match` 的全局分支还有第二个错：`Symbol.match` push 的是 `exec` 返回的**整个数组**，
+规范要求 `ToString(result[0])`。`"aa".match(/a/g)` 等于 `[["a"],["a"]]`，任何 `===` 比
+字符串的断言都会挂——`S15.5.4.10_A2_*` 那一族全中。
+
+`flags` 和构造函数两处是同一个洞的两面：都在读内部槽而不是走属性查找。§22.2.4.8 的
+`flags` 是逐个 `Get(R, name)`，所以 `Object.defineProperty(re, "global", {value:false})`
+必须让 `re[Symbol.match]` 变成非全局；`new RegExp` 的 step 2 是 `IsRegExp(pattern)`，所以
+`@@match` getter 必须被调用（`isregexp-this-throws` 就靠这一点）。
+
+**新实现的 `@@matchAll`** 照 §22.2.7.3 + §22.2.9 写，三处细节有对应用例：
+
+- `lastIndex` 在**创建时读一次**，`ToLength` 后写到克隆体上——之后改原 regexp 的
+  `lastIndex` 不影响迭代（`this-lastindex-cached`）。
+- `g`/`u`/`v` 从**强制转换后的 flags 字符串**解析，不去读克隆体的 `global`/`unicode`
+  属性（`species-regexp-get-global-throws` 断言那个 getter 不许跑）。
+- 空匹配按 `AdvanceStringIndex` 前进：默认一个**码元**，`u` 下一个**码点**。这条错了会让
+  `[...str.matchAll(/(?:)/gu)]` 停在代理对中间（`u-advance-after-empty`）。
+
+`%RegExpStringIteratorPrototype%` 一并补上：`next`、`@@iterator`、`@@toStringTag`
+（后者是 `{writable:false, enumerable:false, configurable:true}`——`with_attributes`
+把 `configurable` 绑在 `writable` 上，表达不了这个组合，新增了 `Property::configurable_only`）。
+迭代器状态放在非枚举的 `_`-前缀属性里，`next` 校验的是**自有**属性，所以
+`Object.create(iterator).next()` 是 `TypeError` 而不是偷偷用父对象的槽。
+`unicodeSets` 的 getter 之前也缺，`flags` 改成逐个读属性之后必须补上，否则 `v` 会从
+`flags` 里消失。
+
+**实测**：全量 16330 → 16452（89.6% → 90.2%），**+122 修复 / 0 回归**。逐用例差分
+（`test262-diff.py`）报的是集合差，不是总数差。
+
+**这一族至今没有门禁守着**，是它活了这么久的原因：`lang-diff.py` 的 91/97 测的是另一批
+文件，`check.sh` 覆盖不到 `built-ins` 的 `@@` 派发路径。新增的 6 条 Rust 单测
+（`builtins.rs`）是补这个洞的第一步，期望值全部先用参考实现逐条打印、再抄进断言。
 
 ### 仍然是缺口的
 

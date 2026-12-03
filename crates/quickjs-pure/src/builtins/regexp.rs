@@ -56,6 +56,7 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsObj
         ("multiline", multiline),
         ("sticky", sticky),
         ("unicode", unicode),
+        ("unicodeSets", unicode_sets),
         ("dotAll", dot_all),
         ("hasIndices", has_indices),
     ] {
@@ -97,6 +98,12 @@ fn install_symbol_methods(
             1,
         ),
         (WellKnown::Replace, "[Symbol.replace]", symbol_replace, 2),
+        (
+            WellKnown::MatchAll,
+            "[Symbol.matchAll]",
+            symbol_match_all,
+            1,
+        ),
         (WellKnown::Search, "[Symbol.search]", symbol_search, 1),
         (WellKnown::Split, "[Symbol.split]", symbol_split, 2),
     ] {
@@ -220,41 +227,48 @@ fn hex_digit(nibble: u32) -> u8 {
 }
 
 /// `new RegExp(pattern, flags)`.
+///
+/// §22.2.3.1 steps 2–3 are `IsRegExp(pattern)` and, when it answers true, `Get(pattern,
+/// "source")` — **not** a read of the internal slot. That difference is observable: a plain
+/// object whose `@@match` getter throws makes `new RegExp(obj, "")` throw, which is what
+/// test262 `Symbol.matchAll/isregexp-this-throws` runs into on its way through the species
+/// constructor. Reading `object.regexp()` made the constructor silently treat such an object
+/// as a string pattern.
 fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let pattern = arg(args, 0);
     let flags = arg(args, 1);
-    // `new RegExp(existingRegExp)` copies the pattern and flags.
-    let (source, flags) = match &pattern {
-        Value::Object(object) if object.regexp().is_some() => {
-            let data = object.regexp().expect("checked");
-            let flags = if matches!(flags, Value::Undefined) {
-                data.flags.clone()
-            } else {
-                interp.to_js_string(&flags)?
-            };
-            (data.source.clone(), flags)
-        }
+    let (source, flags) = if crate::builtins::string::is_regexp(interp, &pattern)? {
+        let Value::Object(object) = &pattern else {
+            return Err(interp.type_error("a regexp is not an object"));
+        };
+        let source = interp
+            .get_property(object, "source")?
+            .unwrap_or(Value::Undefined);
+        let source = interp.to_js_string(&source)?;
+        let flags = if matches!(flags, Value::Undefined) {
+            let flags = interp
+                .get_property(object, "flags")?
+                .unwrap_or(Value::Undefined);
+            interp.to_js_string(&flags)?
+        } else {
+            interp.to_js_string(&flags)?
+        };
+        (source, flags)
+    } else {
         // `RegExpCreate(undefined, flags)`: the *pattern* is empty, the flags are not.
         // Dropping them made `new RegExp(x, "g")` a non-global regexp, so
         // `"asdf".replace(new RegExp(undefined, "g"), "1")` replaced once rather than five
-        // times — test262's `replace/S15.5.4.11_A1_T17`. `ToString(flags)` happens whether
-        // or not the pattern is undefined, so it is spelled the same as the arm below.
-        Value::Undefined => (
-            String::new(),
-            if matches!(flags, Value::Undefined) {
-                String::new()
-            } else {
-                interp.to_js_string(&flags)?
-            },
-        ),
-        other => (
-            interp.to_js_string(other)?,
-            if matches!(flags, Value::Undefined) {
-                String::new()
-            } else {
-                interp.to_js_string(&flags)?
-            },
-        ),
+        // times — test262's `replace/S15.5.4.11_A1_T17`.
+        let source = match &pattern {
+            Value::Undefined => String::new(),
+            other => interp.to_js_string(other)?,
+        };
+        let flags = if matches!(flags, Value::Undefined) {
+            String::new()
+        } else {
+            interp.to_js_string(&flags)?
+        };
+        (source, flags)
     };
     let object = allocate(interp)?;
     Ok(Value::Object(initialise(interp, object, &source, &flags)?))
@@ -489,9 +503,39 @@ fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
     Ok(interp.string(&text))
 }
 
+/// `RegExp.prototype.flags` — §22.2.4.8.
+///
+/// Every flag is `Get(R, name)`, one observable property read each, **not** a peek at the
+/// internal slots. That is what makes `get-global-err` throw (the `global` getter is user
+/// code) and what makes `builtin-success-g-set-lastindex` see `global: false` on a regexp
+/// that *is* global — and, because `@@match` derives `global` from this string, what makes
+/// it behave like the reference instead of like the slot.
+///
+/// The order below is the spec's canonical order (`dgimsuvy`), so the answer reads the same
+/// as `RegExp.prototype.toString` builds it.
 fn flags(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let data = data_of(interp, &this)?;
-    Ok(interp.string(&data.flags))
+    let Some(object) = this.as_object().cloned() else {
+        return Err(interp.type_error("flags called on a non-object"));
+    };
+    let mut out = String::with_capacity(8);
+    for (name, letter) in [
+        ("hasIndices", 'd'),
+        ("global", 'g'),
+        ("ignoreCase", 'i'),
+        ("multiline", 'm'),
+        ("dotAll", 's'),
+        ("unicode", 'u'),
+        ("unicodeSets", 'v'),
+        ("sticky", 'y'),
+    ] {
+        let value = interp
+            .get_property(&object, name)?
+            .unwrap_or(Value::Undefined);
+        if value.to_boolean() {
+            out.push(letter);
+        }
+    }
+    Ok(interp.string(out))
 }
 
 fn data_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<RegExpData> {
@@ -522,6 +566,9 @@ fn sticky(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
 fn unicode(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     flag_getter(interp, this, |flags| flags.unicode)
 }
+fn unicode_sets(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    flag_getter(interp, this, |flags| flags.unicode_sets)
+}
 fn dot_all(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     flag_getter(interp, this, |flags| flags.dot_all)
 }
@@ -535,51 +582,331 @@ fn has_indices(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
 // pattern's flags through the object's own properties, as the spec does, so a subclass
 // that overrides `lastIndex` keeps working.
 
-/// `String.prototype.match`'s hook.
+/// `String.prototype.match`'s hook — §22.2.7.2.
+///
+/// The global branch collects `ToString(result[0])`, **not** the result objects: `"aa".match(/a/g)`
+/// is `["a","a"]`, an array of strings. It used to push the whole `exec` array, so every
+/// global match came back as a nested array — visible to any `===` comparison against a
+/// string, which is most of `S15.5.4.10_A2_*`.
 fn symbol_match(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(object) = this.as_object() else {
+    let Some(object) = this.as_object().cloned() else {
         return Err(interp.type_error("Symbol.match called on a non-object"));
     };
     let text = interp.checked_to_wtf8(&arg(args, 0))?;
-    let is_global = interp
-        .get_property(object, "global")?
-        .unwrap_or(Value::Undefined)
-        .to_boolean();
+    let text_value = interp.string_wtf8(text.clone());
+    // §22.2.7.2 step 3 reads `flags` **before** it decides anything, and reads it once:
+    // `global` and `unicode` are parsed out of that string rather than read as their own
+    // properties. Reading `global`/`unicode` directly made `flags-tostring-error` and
+    // `get-flags-err` unreachable — a regexp whose `flags` getter throws was silently
+    // treated as non-global instead of throwing, and a subclass that overrides `flags`
+    // was ignored entirely.
+    let flags = interp
+        .get_property(&object, "flags")?
+        .unwrap_or(Value::Undefined);
+    let flags = interp.to_js_string(&flags)?;
+    let is_global = flags.contains('g');
+    let full_unicode = flags.contains('u') || flags.contains('v');
     if !is_global {
-        return exec_on(interp, object, &text);
+        return regexp_exec(interp, &Value::Object(object), &text_value);
     }
-    interp.set_property(object, "lastIndex", Value::Int(0))?;
+    interp.set_property(&object, "lastIndex", Value::Int(0))?;
+    let units = text.to_units();
     let mut results = Vec::new();
-    let input = MatchInput::new(
-        &data_of(interp, &Value::Object(object.clone()))?.regex,
-        &text,
-    );
     loop {
-        let result = exec_on(interp, object, &text)?;
-        if matches!(result, Value::Null) {
-            break;
-        }
-        let Value::Object(array) = &result else {
+        let result = regexp_exec(interp, &Value::Object(object.clone()), &text_value)?;
+        let Value::Object(hit) = result else {
+            // `null` ends the walk; an empty `A` means the whole match failed.
             break;
         };
-        let matched = interp.get_property(array, "0")?.unwrap_or(Value::Undefined);
-        let empty = interp.to_js_string(&matched)?.is_empty();
-        results.push(result);
+        let matched = interp.get_property(&hit, "0")?.unwrap_or(Value::Undefined);
+        let matched = interp.to_js_string(&matched)?;
+        let empty = matched.is_empty();
+        results.push(interp.string(matched));
         if empty {
+            // An empty match leaves `lastIndex` where it was, so it is advanced by one
+            // position — a code point rather than a unit under `u`.
             let next = interp
-                .get_property(object, "lastIndex")?
+                .get_property(&object, "lastIndex")?
                 .unwrap_or(Value::Int(0));
-            let next = interp.to_js_number(&next)? as usize + 1;
-            interp.set_property(object, "lastIndex", Value::Int(next as i32))?;
-            if next > input.units_len() {
-                break;
-            }
+            let next = interp.to_js_number(&next)?;
+            let next = advance_string_index(&units, next, full_unicode);
+            interp.set_property(&object, "lastIndex", Value::Float(next))?;
         }
     }
     if results.is_empty() {
         return Ok(Value::Null);
     }
     Ok(Value::Object(interp.new_array(results)))
+}
+
+/// §22.2.7.3 `RegExp.prototype [ @@matchAll ] ( string )`.
+///
+/// Two things here are easy to get wrong and are both tested by test262:
+///
+/// * **`lastIndex` is read once, at creation, and shows up as a property *copy*.** The
+///   species constructor is handed `(R, flags)` and would therefore carry `R`'s
+///   `lastIndex` over, so the value is read here first, coerced with `ToLength`, and set on
+///   the *clone* — `this-lastindex-cached.js` asserts that reassigning `R.lastIndex`
+///   afterwards changes nothing.
+/// * **`Symbol.match` is consulted through `IsRegExp`, not through the internal slot.**
+///   `isregexp-called-once.js` installs a counting getter on `RegExp.prototype[@@match]`,
+///   so the pattern's regexp-ness has to be probed exactly once.
+///
+/// Returning `string.matchAll(re)` for a string pattern works because this method exists:
+/// the string method is specified to build a `RegExp` and then call *this*. The previous
+/// error message ("matchAll needs a global RegExp") pointed the blame at the caller's
+/// regexp, which was never the problem.
+fn symbol_match_all(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(object) = this.as_object().cloned() else {
+        return Err(interp.type_error("Symbol.matchAll called on a non-object"));
+    };
+    let text = interp.checked_to_wtf8(&arg(args, 0))?;
+    // A missing `%RegExp%` means the realm is half-built; `undefined` here would turn that
+    // into a confusing "not a constructor" instead of the real problem.
+    let default_constructor = match interp.realm.regexp_ctor.clone() {
+        Some(constructor) => Value::Object(constructor),
+        None => return Err(interp.type_error("the realm has no RegExp constructor")),
+    };
+    let constructor = interp.species_constructor(&object, default_constructor.clone())?;
+    let flags = interp
+        .get_property(&object, "flags")?
+        .unwrap_or(Value::Undefined);
+    let flags = interp.to_js_string(&flags)?;
+    let matcher = interp.construct(
+        constructor,
+        default_constructor,
+        vec![Value::Object(object.clone()), interp.string(flags.clone())],
+    )?;
+    let Some(matcher) = matcher.as_object().cloned() else {
+        return Err(interp.type_error("species constructor did not answer an object"));
+    };
+    // `IsRegExp` is **not** re-read here. `Construct(C, «R, flags»)` above already ran it
+    // (the `RegExp` constructor's step 2) and that is the read `isregexp-called-once` counts;
+    // doing it again here made the `@@match` getter fire twice. For the same reason a plain
+    // object whose getter throws throws from the constructor — `isregexp-this-throws` passes
+    // without a second probe. What is needed locally is only the internal-slot test, to
+    // decide whether `lastIndex` belongs on the clone.
+    let is_regexp = object.regexp().is_some();
+    if is_regexp {
+        // §22.2.7.3 MatchAllIterator steps 2.e–2.g. `ToLength` of a `lastIndex` that is an
+        // object runs its `valueOf`, which is what `this-lastindex-cached.js` relies on.
+        let cached = interp
+            .get_property(&object, "lastIndex")?
+            .unwrap_or(Value::Undefined);
+        let cached = interp.to_js_number(&cached)?;
+        let cached = to_length(cached);
+        interp.set_property(&matcher, "lastIndex", Value::Float(cached))?;
+    }
+    // The two flags are read off the **coerced flag string**, not off the clone. A species
+    // constructor that returns a regexp with a throwing `global` getter therefore never
+    // runs it — `species-regexp-get-global-throws.js` asserts exactly that.
+    let global = flags.contains('g');
+    let full_unicode = flags.contains('u') || flags.contains('v');
+    Ok(new_regexp_string_iterator(
+        interp,
+        matcher,
+        text,
+        global,
+        full_unicode,
+    ))
+}
+
+/// `%RegExpStringIteratorPrototype%`, created on first use.
+///
+/// It is installed lazily rather than at bootstrap because `RegExp` is installed before
+/// `Iterator.prototype` exists in some embedders, and because the prototype needs the
+/// realm's `%Object.prototype%` only.
+fn regexp_string_iterator_proto(interp: &mut Interp<'_>) -> Gc<JsObject> {
+    if let Some(proto) = interp.realm.iterator_protos.get(REGEXP_STRING_ITERATOR_TAG) {
+        return proto.clone();
+    }
+    interp.new_iterator_prototype(REGEXP_STRING_ITERATOR_TAG, regexp_string_iterator_next)
+}
+
+const REGEXP_STRING_ITERATOR_TAG: &str = "RegExp String Iterator";
+
+/// §22.2.9.1 CreateRegExpStringIterator — the object behind `[@@matchAll]`.
+///
+/// The state lives under non-enumerable "_"-prefixed properties, the same shape the array
+/// iterators use. Two of the four are internal slots and two are the flags that decide how
+/// `next` advances, so `Object.keys` on the iterator stays empty either way.
+fn new_regexp_string_iterator(
+    interp: &mut Interp<'_>,
+    matcher: Gc<JsObject>,
+    text: crate::value::Wtf8,
+    global: bool,
+    full_unicode: bool,
+) -> Value {
+    let proto = regexp_string_iterator_proto(interp);
+    let object = interp.new_object(Some(proto));
+    // Non-enumerable, so `Object.keys` on the iterator stays `[]` as the reference's does.
+    // They are ordinary properties rather than true internal slots, which is the same trade
+    // the array iterators make; `next` re-checks `_iterating` is *own*, so an object that
+    // merely inherits from an iterator (`Object.create(iterator)`) is still a `TypeError`.
+    let hidden = |value: Value| Property {
+        value: Some(value),
+        writable: true,
+        enumerable: false,
+        configurable: true,
+        ..Property::default()
+    };
+    object.define("_iterating", hidden(Value::Bool(true)));
+    object.define("_matcher", hidden(Value::Object(matcher)));
+    object.define("_string", hidden(interp.string_wtf8(text)));
+    object.define("_global", hidden(Value::Bool(global)));
+    object.define("_fullUnicode", hidden(Value::Bool(full_unicode)));
+    Value::Object(object)
+}
+
+/// §22.2.9.2.1 `%RegExpStringIteratorPrototype%.next()`.
+///
+/// Step order matters: the *matcher's* `exec` is looked up **each time** rather than once at
+/// creation, so replacing `RegExp.prototype.exec` between two `next` calls is observed.
+fn regexp_string_iterator_next(
+    interp: &mut Interp<'_>,
+    this: Value,
+    _args: &[Value],
+) -> JsResult<Value> {
+    let Some(iterator) = this.as_object().cloned() else {
+        return Err(interp.type_error("next called on a non-object"));
+    };
+    // §22.2.9.2.1 step 3: the slots have to be the object's *own*. A prototype-inherited
+    // `_iterating` would let `Object.create(iterator).next()` walk the original's state,
+    // which is exactly what `next-missing-internal-slots.js` forbids.
+    let iterating = match iterator.own_property("_iterating") {
+        Some(property) => property.value.unwrap_or(Value::Undefined),
+        None => {
+            return Err(
+                interp.type_error("next called on an object that is not a RegExp String Iterator")
+            );
+        }
+    };
+    if !iterating.to_boolean() {
+        return Ok(iterator_result(interp, Value::Undefined, true));
+    }
+    let matcher = interp
+        .get_property(&iterator, "_matcher")?
+        .unwrap_or(Value::Undefined);
+    let text = interp
+        .get_property(&iterator, "_string")?
+        .unwrap_or(Value::Undefined);
+    let global = interp
+        .get_property(&iterator, "_global")?
+        .unwrap_or(Value::Undefined)
+        .to_boolean();
+    let full_unicode = interp
+        .get_property(&iterator, "_fullUnicode")?
+        .unwrap_or(Value::Undefined)
+        .to_boolean();
+    let match_value = regexp_exec(interp, &matcher, &text)?;
+    if matches!(match_value, Value::Null) {
+        iterator.define_data("_iterating", Value::Bool(false));
+        return Ok(iterator_result(interp, Value::Undefined, true));
+    }
+    if !global {
+        iterator.define_data("_iterating", Value::Bool(false));
+        return Ok(iterator_result(interp, match_value, false));
+    }
+    // "Global" means: match again from the advanced `lastIndex`. An empty match would leave
+    // it where it is, so it is pushed forward by one — and the units it moves are code
+    // points under `u`, which is what `u-advance-after-empty.js` checks on an astral pair.
+    let empty = {
+        let Value::Object(ref hit) = match_value else {
+            return Err(interp.type_error("exec did not answer an array"));
+        };
+        let first = interp.get_property(hit, "0")?.unwrap_or(Value::Undefined);
+        interp.to_js_string(&first)?.is_empty()
+    };
+    if empty {
+        let matcher_object = match matcher.as_object() {
+            Some(object) => object.clone(),
+            None => return Err(interp.type_error("exec did not answer an array")),
+        };
+        let index = interp
+            .get_property(&matcher_object, "lastIndex")?
+            .unwrap_or(Value::Int(0));
+        let index = interp.to_js_number(&index)?;
+        let units = text
+            .as_wtf8()
+            .map(|text| text.to_units())
+            .unwrap_or_default();
+        let next = advance_string_index(&units, index, full_unicode);
+        interp.set_property(&matcher_object, "lastIndex", Value::Float(next))?;
+    }
+    Ok(iterator_result(interp, match_value, false))
+}
+
+/// §7.1.20 `ToLength`, as a number rather than a `usize`.
+///
+/// Kept local rather than reusing `array`'s, which clamps to `MAX_SAFE_INTEGER` as an index
+/// type: `lastIndex` is stored back into the regexp, so the exact double has to survive.
+fn to_length(value: f64) -> f64 {
+    if value.is_nan() || value <= 0.0 {
+        return 0.0;
+    }
+    value.trunc().min(9_007_199_254_740_991.0)
+}
+
+/// §22.2.9.2.1 `AdvanceStringIndex(S, index, unicode)`.
+///
+/// The stride is one *unit* unless `fullUnicode`, in which case an index that lands on the
+/// lead half of a surrogate pair skips both halves. `index + 1` is returned unchanged past
+/// the end, so the caller's next `exec` fails and the iteration stops.
+fn advance_string_index(units: &[u16], index: f64, unicode: bool) -> f64 {
+    if !unicode || !index.is_finite() || index < 0.0 {
+        return index + 1.0;
+    }
+    let start = index as usize;
+    let Some(&lead) = units.get(start) else {
+        return index + 1.0;
+    };
+    if !(0xD800..=0xDBFF).contains(&lead) {
+        return index + 1.0;
+    }
+    match units.get(start + 1) {
+        Some(&trail) if (0xDC00..=0xDFFF).contains(&trail) => index + 2.0,
+        _ => index + 1.0,
+    }
+}
+
+/// §7.4.14 `RegExpExec(R, S)` — the *generic* one, which is what every `@@` method uses.
+///
+/// A pattern whose `exec` is callable gets to answer for itself (that is how a subclass or a
+/// duck-typed matcher participates), and only an `undefined` answer falls back to the
+/// builtin. Requiring the result to be an object or `null` is a real check, not a formality:
+/// `exec-return-type-invalid.js` asserts the `TypeError`.
+pub(crate) fn regexp_exec(
+    interp: &mut Interp<'_>,
+    matcher: &Value,
+    text: &Value,
+) -> JsResult<Value> {
+    let exec_fn = match matcher.as_object() {
+        Some(object) => interp.get_property(object, "exec")?,
+        None => None,
+    };
+    if let Some(exec_fn) = exec_fn
+        && matches!(&exec_fn, Value::Object(function) if function.is_callable())
+    {
+        let result = interp.call_value(exec_fn, matcher.clone(), vec![text.clone()])?;
+        return match result {
+            Value::Object(_) | Value::Null => Ok(result),
+            _ => Err(interp.type_error("exec must answer an object or null")),
+        };
+    }
+    let Some(object) = matcher.as_object().cloned() else {
+        return Err(interp.type_error("method called on a non-RegExp"));
+    };
+    let text = interp.checked_to_wtf8(text)?;
+    exec_on(interp, &object, &text)
+}
+
+/// An `{value, done}` iterator result, created with the realm's `%Object.prototype%`.
+fn iterator_result(interp: &mut Interp<'_>, value: Value, done: bool) -> Value {
+    let proto = interp.realm.object_proto.clone();
+    let result = interp.new_object(Some(proto));
+    result.define_data("value", value);
+    result.define_data("done", Value::Bool(done));
+    Value::Object(result)
 }
 
 /// `String.prototype.search`'s hook: the index of the first match, or -1.

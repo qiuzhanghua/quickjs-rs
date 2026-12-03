@@ -642,6 +642,22 @@ impl Property {
         }
     }
 
+    /// `{ value, writable: false, enumerable: false, configurable: true }`.
+    ///
+    /// [`Self::with_attributes`] ties `configurable` to `writable`, which is right for the
+    /// `@@` methods (writable *and* configurable) but wrong for `@@toStringTag`, which is
+    /// configurable and **not** writable — `RegExpStringIteratorPrototype/Symbol.toStringTag`
+    /// checks exactly that pair.
+    pub fn configurable_only(value: Value) -> Property {
+        Property {
+            value: Some(value),
+            writable: false,
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        }
+    }
+
     /// A `name` or `length` property: writable and enumerable are false, configurable true.
     ///
     /// Every function has both, and the spec makes them configurable so that a definition
