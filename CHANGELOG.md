@@ -2,6 +2,63 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.15.0 — 2026-12-03
+
+**一个 JS 表达式可以让宿主进程 abort。`JSON.stringify` 的循环引用检查从根上不存在。**
+
+`var a = {}; a.self = a; JSON.stringify(a)` 在参考实现里抛 `TypeError`，在我们这里让**整个宿主
+进程**死掉：
+
+```
+fatal runtime error: stack overflow, aborting
+```
+
+它比抛错难查得多，因为**沙箱的三道配额一道也拦不住**：CPU 配额、64 MB 内存上限、`--stack-size`
+的 JS 栈限制，全部形同虚设——递归发生在 Rust 侧的 `stringify_value` 里，还没轮到 JS 栈。
+一个不可信的脚本用三行就能击杀嵌入它的宿主。
+
+按 §25.5.2 的 `stack` 语义修：进入对象时压栈，**用 `Object.is` 级别的身份比对**（不是结构相等，
+所以 `var s={x:1}; JSON.stringify([s,s])` 照旧输出两遍），离开时弹出，撞栈抛
+`TypeError: circular reference`。test262 对应 5 例由「进程崩掉」转为通过。
+
+**同批四个规范缺口，都是「安静答错」那一类：**
+
+| 缺口 | 修前行为 | 为什么难发现 |
+|---|---|---|
+| `Error.cause`（ES2022 §20.5.1.1） | 构造参数被**静默丢弃** | 不抛错，错误链无声断开 |
+| `Map.groupBy`（ES2024 §24.1.2.4） | 属性不存在 | 有 `Object.groupBy` 而独缺它，像是漏抄 |
+| `arguments` 映射形参（§10.4.4） | `(function(a){arguments[0]=2;return a})(1)` 答 **1** | 文档自己登记的唯一一条「错答案」 |
+| `Function.prototype.toString`（§20.2.3.5） | 脚本函数一律答 `[native code]` | 依赖源码自省的工具全废 |
+
+`arguments` 映射是四层改动：编译期给形参分配引用单元（新增 `simple_parameter_list` 贯穿
+serialize）、运行期映射索引做成访问器读写穿透、`getOwnPropertyDescriptor` 报回规范要求的数据
+属性（不暴露管道）、`[[DefineOwnProperty]]` 按 §10.4.4.2 决定是否解除映射。顺带补 sloppy 的
+`callee`，`delete arguments` 由 `true` 改正为 `false`。
+
+`Error.cause` 一并修正 `cause`/`stack` 的可枚举性——两者都该不可枚举，此前 `stack` 会漏进
+`Object.keys` 和 `JSON.stringify`（这个 bug 对普通对象同样成立）。
+
+顺带修一个独立缺口：严格模式下删除不可配置属性应抛 `TypeError`，此前静默回 `false`。
+
+| | 前 | 后 |
+|---|---|---|
+| test262 built-ins | 16522/18232（90.6%） | **16551/18232（90.8%）** |
+| 逐用例差分 | — | **+29 / −0** |
+| `arguments-object` | 226/263 | **256/263** |
+| `Function/prototype/toString` | 70/80 | 70/80（无回归） |
+
+`cargo test` 74 套全过，`scripts/check.sh` 全绿（lang-diff 91/97、realworld 2/2）。
+沙箱复测：循环引用从「进程 abort」变为正常捕获 `TypeError`，进程存活。
+
+**未修好，如实记录**：方法的 `toString` 仍答 `[native code]`。规范要求从名字起、剥
+`static`/`get`/`set` 但保留中间注释；试过从字节区间重建文本，改对了少数、弄错了多数
+（`get x(){}` 输出成 `x(){...}`），并崩掉 13 个原本通过的用例，已回退。普通函数与箭头函数的
+还原是准确的。已在 `quickjs-pure/src/lib.rs` 的缺口清单里标注。
+
+**文档修正**：`lib.rs` 开头的缺口清单此前登记了 `RegExp.escape`、lookbehind、命名组、
+`\p{...}`、`arguments` 映射五条，实测前四条**早已能工作**（探针全部通过），只有 `arguments`
+是真缺口。清单已按实测重写。
+
 ## v0.14.4 — 2026-12-03
 
 **`RegExp.prototype[Symbol.split]` 从来不克隆、也从来不调 `RegExpExec`；顺带查出

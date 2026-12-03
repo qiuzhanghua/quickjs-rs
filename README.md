@@ -10,7 +10,18 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.14.4**（patch）—— **`RegExp.prototype[Symbol.split]` 从不克隆、从不调 `RegExpExec`；顺带查出 `ToString(Symbol)` 在七个地方没抛 `TypeError`。**
+- 📌 **v0.15.0**（minor）—— **一个会让宿主进程 abort 的缺陷：`JSON.stringify` 遇到循环引用时栈溢出。**
+  `var a = {}; a.self = a; JSON.stringify(a)` 让**宿主进程** `fatal runtime error: stack
+  overflow, aborting`。沙箱的三道配额（CPU、64 MB 内存、JS 栈）一道也拦不住——递归发生在
+  Rust 侧，根本还没轮到 JS 栈。现在按 §25.5.2 抛 `TypeError: circular reference`，用对象身份
+  比对，共享引用与同形对象不受影响。
+  同批修掉四个规范缺口：**`Error.cause`**（ES2022 §20.5.1.1，此前静默丢弃，错误链无声断开）、
+  **`Map.groupBy`**（ES2024，有 `Object.groupBy` 而独缺它）、**`arguments` 映射形参**
+  （§10.4.4，文档自认的唯一一条「错答案」：`(function(a){arguments[0]=2;return a})(1)` 答 1）、
+  **`Function.prototype.toString`**（§20.2.3.5，脚本函数此前一律答 `[native code]`）。
+  **test262 90.6% → 90.8%，逐用例 +29 / −0**，`arguments-object` 226/263 → **256/263**。
+  见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.15.0 段
+- 📌 上一版 **v0.14.4**（patch）—— **`RegExp.prototype[Symbol.split]` 从不克隆、从不调 `RegExpExec`；顺带查出 `ToString(Symbol)` 在七个地方没抛 `TypeError`。**
   `var r = /a/; r.exec = () => null; "abc".split(r)` 答案是对的（`["abc"]`），但 `exec`
   一次都没被调用。按 §22.2.6.14 重写：`SpeciesConstructor` 造 sticky 克隆，对克隆逐次
   `RegExpExec`。三处细节写错就是错答案：`limit` 是 `ToUint32`（`-1` 保留全部、`2**32` 才是空）、
