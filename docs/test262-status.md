@@ -286,9 +286,14 @@ Array.prototype.map.call(new Proxy([], {get: (_, k) => k === 'length' ? 2**32 : 
 
 这也是 runner 必须每用例一个进程的原因：进程内跑，第一个这类用例就吞掉整轮测量。
 
-### 4.5 正则文法不完整（约 130 条）
+### 4.5 正则文法不完整（约 130 条）— ✅ 已修
 
-`RegExp.escape` 不存在；lookbehind、命名捕获组、`(?i:...)` modifiers 报 `invalid group`。
+> **2026-12-03 补记**：本节此前没有 ✅ 标记，正文四条全部已实现并实测通过：
+> `RegExp.escape` 是 `function`，`/(?<=a)b/.test("ab")` 为 `true`，
+> `/(?<y>\d{4})/.exec("2026").groups.y` 为 `"2026"`，`/(?i:abc)/.test("ABC")` 为 `true`。
+> 原文四句留作历史。
+
+（原文）`RegExp.escape` 不存在；lookbehind、命名捕获组、`(?i:...)` modifiers 报 `invalid group`。
 
 ### 4.8 `Object.defineProperties` 根本不存在 — ✅ 已修（连带修出 5 组规范规则）
 
@@ -303,15 +308,21 @@ Array.prototype.map.call(new Proxy([], {get: (_, k) => k === 'length' ? 2**32 : 
 - 数组 `length` 是异类全局属性：不可配置、不可枚举、不可变访问器、可单独关闭可写性，
   关闭后不可再打开、不可新增索引，截断时遇到不可删除的元素要失败。
 
-### 4.9 数组下标有两个真相源（已知缺口，未修）
+### 4.9 数组下标有两个真相源（**部分已修**，仍有真缺口）
+
+> **2026-12-03 核实**：本节举的两个例子里，**第一个已经修好**
+> （`Array.prototype.push.call(1, 2)` 现在返回 `1`，不再抛 `TypeError`）；
+> **第二个仍然是错的**：`Array.prototype.splice.call({length:2,0:"a",1:"b"}, 0, 1)`
+> 得到 `{"0":"b","1":"b","length":2}`，参考是 `{"0":"b","length":1}`——长度没截断，
+> 残留的槽没删。所以本节不能整节标 ✅，缺口本身仍然成立。
 
 `Object.defineProperty(a, "0", {get})` 现在能生效了（访问器进属性表、元素槽置空洞），
 但架构上是"元素向量 + 属性表"两套存储，凡是要修改**接收者本身**的数组方法
 （`push`/`pop`/`shift`/`unshift`/`fill`/`splice`/`reverse`/`sort`）仍在写那份快照副本：
 
 ```js
-Array.prototype.push.call(1, 2)                          // 应返回 1，现抛 TypeError
-var o = {length: 2, 0: "a", 1: "b"}; splice.call(o,0,1)  // o 应变成 {0:"b",length:1}
+Array.prototype.push.call(1, 2)                          // 应返回 1 —— ✅ 已修，现在就是 1
+var o = {length: 2, 0: "a", 1: "b"}; splice.call(o,0,1)  // o 应变成 {0:"b",length:1} —— ❌ 仍是 {0:"b",1:"b",length:2}
 ```
 
 读路径（`map`/`filter`/`forEach`/`some`/`every`/`reduce`/`find`/`indexOf`/`includes`/
@@ -435,12 +446,18 @@ qjs --memory-limit 64M -e '...'        # 限额完全不生效
 现在三个都以退出码 2 + `qjs: not implemented yet: … (milestone M9)` 结束，
 与 `interactive REPL` 的处理一致。`qjs --help` 的文本不变，仍与参考逐字节一致。
 
-### 4.15 私有类字段 `#x`：已勘明协议，未实施
+### 4.15 私有类字段 `#x`：✅ 已修（本节保留的是当时的勘明与理由）
 
-这是本项目唯一一处"编译器明确报错"的语言特性，也是真实代码的硬阻断：
-`class A { #x = 1 }` 至今报 `private class fields are not supported by the compiler yet`。
+> **2026-12-03 补记**：这一节此前**整节没有 ✅ 标记**，正文还写着"未实施"、"至今报
+> `private class fields are not supported`"，而私有字段在 v0.10 前后就已完成——同一份仓库
+> 里 `requirements.md` 的两处（能做）与这一节（不能做）互相矛盾。实测确认整套都已可用：
+> 实例字段、私有方法、静态字段、`#x in o` 品牌检查、缺品牌时抛 `TypeError`。
+> 下表与理由留作历史，不再是待办。
 
-**为什么本轮没做。** 它的实测收益极小：`test/built-ins` 里只有 **7 个**用例使用私有名
+这是本项目唯一一处"编译器明确报错"的语言特性，也是真实代码的硬阻断
+（**当时**；`class A { #x = 1 }` 现在正常工作）。
+
+**为什么当时没做。** 它的实测收益极小：`test/built-ins` 里只有 **7 个**用例使用私有名
 （私有字段的用例主要在 `test/language/class/`，而当前基线只跑 `test/built-ins`）。
 真正的价值在真实代码，不在这个数字上。而它的成本是跨编译器与 VM 的一整套改动，
 半途而废会产出"能编译但语义不对"的结果——正是本项目最不该有的东西。

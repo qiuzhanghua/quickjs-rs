@@ -417,15 +417,12 @@ M4 交付后，标准库第一波可用：`Object.keys`、`[1,2,3].map(x=>x*2)`�
 
 | 缺口 | 影响 | 计划 |
 |---|---|---|
-| `std` / `os` 宿主模块、事件循环 | 模块不存在，`setTimeout` 未定义——写不了读写文件的脚本 | **M9（下一项）** |
 | `Worker` | 不存在；与 `Atomics` 一起不做（没有并发模型） | ❌ 不做 |
-| 私有类字段/方法 `#x` | 编译器报 `private class fields are not supported`；19 个 `private_*` opcode 已定义、VM 未实现 | M5 残留 |
 | `Atomics` / `SharedArrayBuffer` | `undefined`；487 条按 feature 跳过 | ❌ 不做（单线程，语义无法真实执行） |
 | ~~resizable `ArrayBuffer` 的视图语义~~ | **已完成**（`docs/test262-status.md` §4.34）：视图带 `ViewLength::{Fixed, Tracking}`，越界由 `view_geometry` 一处判定，`transfer`/`transferToFixedLength`/`detached` 齐备，`resizable-arraybuffer` 不再跳过 | M8 ✅ |
 | TypedArray 的 `toSpliced` 等个别方法 | 29 个数组方法里已有 28 个，缺 `toSpliced` | M8 收尾 |
-| 通用语法错误的输出格式 | 已带 `SyntaxError:` 前缀，但仍缺参考的 `at file:line:col` 位置行 | 未排期 |
 | `Function.prototype.toString` | 用户函数返回 `[native code]` 而非源码文本 | 未排期 |
-| 字符串拼接 | O(n²)，大循环慢 | M12 |
+| 字符串拼接 | 已不是 O(n²)（rope + 记忆化，20k→320k 是 4 倍数据 2.8 倍时长），但仍慢 33 倍：320k 次 504 ms 对参考 15 ms | M12 |
 
 `Iterator` helpers、`Array.fromAsync`、`DataView`、TypedArray 的数组方法/迭代、`Set` 的七个
 集合方法、`decodeURI`/`encodeURI`/`escape`/`unescape`、`AggregateError` 以及弱引用一族
