@@ -987,22 +987,22 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 首次走慢路径时把 slot 回填进 `global_cache`——不回填的话，一个**只写**的循环永远学不会，
 它的缓存条目本来只能由同一 slot 的读来建立，而只写的循环没有读。
 
-| 用例 | 指纹 C 记录 | 本轮后 | 参考 | 现在/参考 |
-|---|---|---|---|---|
-| dispatch:empty-loop | 440 | 460 | 175 | **0.38** |
-| dispatch:arith | 784 | 788 | 129 | **0.16** |
-| property:monomorphic | 506 | 505 | 78 | **0.15** |
-| property:polymorphic | 775 | 796 | 119 | **0.14** |
-| property:method-call | 515 | 515 | 74 | **0.14** |
-| global:read | 348 | 349 | 65 | **0.18** |
-| global:write | 1958 | 466 | 61 | **0.13** |
-| array:indexed | 439 | 437 | 72 | **0.16** |
-| array:push | 164 | 164 | 36 | **0.21** |
-| array:map | 667 | 693 | 124 | **0.17** |
-| call:recursion | 124 | 122 | 17 | **0.13** |
-| call:loop | 296 | 298 | 54 | **0.18** |
-| string:concat | 17 | 20 | 17 | **0.85** |
-| object:allocate | 534 | 535 | 104 | **0.19** |
+| 用例 | 指纹 C 记录 | 现在 | 现在/参考 |
+|---|---|---|---|
+| dispatch:empty-loop | 440 | **471** | **0.35** |
+| dispatch:arith | 784 | **795** | **0.16** |
+| property:monomorphic | 506 | **505** | **0.15** |
+| property:polymorphic | 775 | **798** | **0.14** |
+| property:method-call | 515 | **517** | **0.14** |
+| global:read | 348 | **414** | **0.16** |
+| global:write | 1958 | **473** | **0.14** |
+| array:indexed | 439 | **436** | **0.17** |
+| array:push | 164 | **165** | **0.20** |
+| array:map | 667 | **684** | **0.17** |
+| call:recursion | 124 | **123** | **0.12** |
+| call:loop | 296 | **295** | **0.14** |
+| string:concat | 17 | **18** | **0.61** |
+| object:allocate | 534 | **535** | **0.19** |
 
 `global:write` 是这一轮**新加的用例**，因为它此前没有覆盖：`object:allocate` 与
 `global:read` 都用函数内局部变量，恰好绕开了被修的这条路径——这也是为什么第一次测
