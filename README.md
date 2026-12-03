@@ -10,7 +10,26 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.13.1**（patch）—— 无 API 变化，只修一致性。test262 可运行通过率
+- 📌 **v0.14.0**（minor）—— **M16 完成：宿主层在 Windows 上有门禁了。** 上一版
+  `quickjs-host` 在 Windows 上是 **40 个编译错误**，`os` 模块整个不存在；这一版它在 MSVC 上
+  编得过、跑得过，CI 的 `host (windows-latest)` 从 `continue-on-error` 变成真门禁。做法不是
+  「把 `rustix` 换成 Windows API」，是**把平台差异收到三个点**（`sys.rs`：`errno`、`Handle`、
+  `oflag`），上面全部只写一次；`os`/`std` 的导出面按参考的 `_WIN32` 分支**逐函数** `cfg`，
+  不再让整模块消失——模块级 `cfg` 让「缺什么」不可见，而它已经不可见了两轮。
+  同一版修掉两处「编译得挺好、行为是错的」：`std.popen` 硬写 `sh -c`（出厂 Windows 的 `PATH`
+  里没有 `sh`，每次调用 `ENOENT` 却返回 `null`、把错推给脚本）、以及 `os.setReadHandler` 在
+  Windows 上接受非 stdin 的 fd（handler 永不触发，而事件循环只等 stdin）。
+  另外 `-d`/`--dump` 从「被解析、存进 `Options`、没有任何一处读它」（输出零字节）变成输出参考
+  形状的内存报告：`quickjs-gc` 多一个 `visit_fn`、`Heap::for_each_live` 把每个活动盒子以
+  `&dyn Any` 交出来（参考的 `JS_ComputeMemoryUsage` 同样是遍历 `gc_obj_list` 再按类型分派），
+  `JS_ComputeMemoryUsage` 因此从「填两个字段、其余为 0」变成填全部——**这是新增 `pub` 面加一处
+  行为变更（`malloc_limit` 的「没设」从 `0` 改成参考的 `-1`），所以是 minor 不是 patch**。
+  **test262 数字这一版没有动**：仍是 **89.6%（16330/18232）**，基线没有重新冻结——
+  这一版的价值在「让缺口显形」，不在「多通过了几条用例」。
+  原因与取舍写在 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.14.0 段，缺口诊断在
+  [`docs/test262-status.md`](docs/test262-status.md) §4.37/§4.38 与
+  [`docs/m16-plan.md`](docs/m16-plan.md)
+- 📌 上一版 **v0.13.1**（patch）—— 无 API 变化，只修一致性。test262 可运行通过率
   **88.2% → 89.6%（15720 → 16330 / 18232）**，逐用例 **+612 / -2**（那 2 条在
   v0.13.0 的 HEAD 上同样失败，见下）。**通过率不能与 88.2% 直接相减**：分母从 17823
   涨到 18232，因为 `resizable-arraybuffer` 不再按 feature 跳过，409 条原本「跑不通」的用例
@@ -100,7 +119,7 @@
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
 | M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.10×–0.58×**（指纹 C；换机器前的指纹 B 记的是 0.12×–0.47×）（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.10× 是唯一破 0.15× 地板的用例（指纹 C 上 `property:method-call` 0.14 也压线失效），它的自耗 39.5% 是 `match` 分派本身——Rust 表达不了 computed goto。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
 | M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——194 个行为一致、17 个部分实现、12 个在位但拒绝（`Intl`/`Temporal`/SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
-| **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-04 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
+| **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-03 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
 | ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
 | ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
 
@@ -121,8 +140,11 @@
   就不构成与默认 `qjs` 的差距。
 
 **fd 多路复用（`os.setReadHandler`/`setWriteHandler`）改为要做**，但依赖分层：引擎
-（`quickjs-pure` 及其闭包）仍然零第三方依赖，`tokio` + `libc` 只进宿主层
+（`quickjs-pure` 及其闭包）仍然零第三方依赖，`rustix` + `libc` 只进宿主层
 （`quickjs-host`/`quickjs-cli`），相当于参考实现的 `quickjs-libc.c` 之于 `quickjs.c`。
+（这里原先写的是 `tokio`：它从 M9 起就声明在 `quickjs-host` 里，**一次都没被调用过**——
+就绪等待最终是 `rustix::event::poll`，即 `poll(2)` 本身。v0.14.0 把它连同
+`bytes`/`mio`/`socket2`/`pin-project-lite` 一起删了。）
 NFR-7 已据此改写，`scripts/check.sh` 有断言守着引擎那一侧。详见
 [`docs/m9-plan.md`](docs/m9-plan.md) 第 2.2 节。
 
@@ -166,17 +188,17 @@ blob 并在启动时按名字注册，`-D <file>` 追加没有静态 import、�
 **没有**的：`std`/`os` 与事件循环；动态 `import()` 里非字面量的 specifier（要程序先跑才知道）。
 开发期若本树的引擎比已发布版本新，产物要加 `--lib-path crates/quickjs-pure` 才能解析到它。
 
-**已发布到 crates.io（v0.13.1）**：`quickjs-pure` 是门面
+**已发布到 crates.io（v0.14.0）**：`quickjs-pure` 是门面
 crate（lib 名仍是 `quickjs`），`quickjs-gc`/`quickjs-parse`/`quickjs-regexp`/
 `quickjs-compile` 是其依赖。`quickjs-host`（`std`/`os`/事件循环）、`quickjs-cli`、
 `quickjs-aot`、`quickjs-capi`（C ABI 层，库名 `libquickjs`）与 `quickjs-conformance`
-标了 `publish = false`：宿主层依赖 `tokio`/`rustix`，
+标了 `publish = false`：宿主层依赖 `rustix`/`libc`（Windows 上是 `windows-sys`），
 不该被"零依赖引擎"的使用者连带拉进来；另外三个分别因为会跟 C 版 `qjs`/`qjsc` 抢命令名、以及
 只是 dev-dependency。用法：
 
 ```toml
 [dependencies]
-quickjs = { package = "quickjs-pure", version = "0.9" }
+quickjs = { package = "quickjs-pure", version = "0.14" }
 ```
 
 语言与标准库：`Object`、`Function`、`Array`、`String`、`Number`、`Boolean`、`Math`、

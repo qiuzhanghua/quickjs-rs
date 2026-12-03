@@ -28,7 +28,8 @@
 //!
 //! `std`/`os`, the host modules, and the event loop. The reference gets those by linking
 //! `quickjs-libc` into the product (`-M`) and always calling `js_std_loop`; our host layer
-//! is a separate, deliberately non-publishable crate (`tokio`/`rustix`), so a product that
+//! is a separate, deliberately non-publishable crate (`rustix`/`libc`, and `windows-sys` on
+//! Windows), so a product that
 //! needs them cannot be built from a published engine today. A script that reaches for
 //! `os.setTimeout` fails loudly rather than silently losing its timer — see
 //! `docs/m11-plan.md`.

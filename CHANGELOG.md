@@ -2,7 +2,48 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
-## 未发布
+## v0.14.0 — 2026-12-03
+
+**M16 完成：宿主层在 Windows 上从「编不过」变成「有门禁」，`-d`/`--dump` 从「选项被解析
+然后没人读」变成输出参考形状的内存报告。**
+
+**为什么是 minor 而不是 patch**，两条，任一条都够：
+
+1. **能力边界变了。** 上一版 `quickjs-host` 在 Windows 上是 40 个编译错误，`os` 模块整个
+   不存在（`lib.rs` 的 `#[cfg(unix)] pub mod os`），而 NFR-8 的 CI 矩阵为此挂了两轮、没有
+   任何东西会变红。这一版它在 MSVC 上编得过、跑得过，`host (windows-latest)` 是**真门禁**
+   （`continue-on-error` 已删）。这不是「修了个 bug」，是「一整块平台从没有变成有」。
+   同一把尺子也适用于 `-d`：它此前输出零字节，而 NFR-3 的「`-d` 统计对比」与 NFR-9 的
+   「`--dump`」两条验收就挂在这个选项上，所以那两条验收一直无法执行。
+2. **已发布的 crate 增加了 `pub` 面，且带一处行为变更。** 新增（无删除，全是增量）：
+   `quickjs-gc` 的 `Heap::for_each_live` + `LiveVisitor`；`quickjs-pure` 的 `memory` 模块
+   （`MemoryUsage`/`ClassCensus`/`compute`/`dump`）、`Context::memory_usage`/
+   `dump_memory_usage`、`HostSurface` trait、`ObjectKind::variant_name` 与
+   `JsObject::props_capacity`/`with_kind`。行为变更在 C ABI 那一侧：
+   `JS_ComputeMemoryUsage` 的 `malloc_limit` 在「宿主没设限额」时从 `0` 改成 `-1`
+   （参考的 `(size_t)-1`），因为 `0` 是「一个字节都不许分配」——两个意思印成同一个数，
+   正是这个项目一直在修的那类问题。0.x 的破坏性变更按 semver 抬 minor。
+
+**test262 数字这一版没有动**：可运行通过率仍是 **89.6%（16330/18232）**，基线文件没有重新
+冻结（`docs/test262-baseline.txt.gz` 与 v0.13.1 是同一份）。本轮在 macOS/M1 Max 上实测
+**16331/18232**，那 +1 是 `Array/S15.4_A1.1_T10` —— macOS 不支持 `ulimit -v`，限制静默
+失效，它在这台机器上本来就 PASS（见 `handoff.md` §「测试环境」），**不是修复**。
+换句话说：这一版的价值全在「让缺口显形」，不在「多通过了几条用例」。
+
+八个小节，按它们解决的缺口归在一起：
+
+| 小节 | 缺口 |
+|---|---|
+| Windows：宿主层这一支写完了（NFR-8） | `quickjs-host` 40 个编译错误；两处「编译得挺好、行为是错的」 |
+| 构建/门禁：三处「测不了」被当成「测坏了」 | CI 首次运行红了三个 job，三个原因都是门禁在测**环境**而不是提交 |
+| 测试卫生：`cargo test` 不再往源码树里写文件 | `test_std.js` 的相对路径 + 每个用例一个临时 cwd |
+| `-d` / `--dump`：内存报告 | `-d` 被解析、存进 `Options`、没有任何一处读它 |
+| `quickjs-host` 少五个依赖 | `tokio` 声明了六轮、一次都没被调用过 |
+| `--memory-limit` 的两处 CLI 分歧 | 限额太小会 panic（退出码 101）、`--memory-limit 0` 的意思搞反 |
+| 宿主层：`import "std"`/`"os"`、`std` 的导出面、`os.seek` 的 BigInt | `m9-plan.md` 立的验收基准被 `lang-diff.py` 排除掉了 |
+| 门禁与 CI | NFR-8 的「CI 矩阵」此前没有 `.github/` 目录 |
+
+下面八节是这一版的正文。
 
 ### Windows：宿主层这一支写完了（NFR-8）
 
@@ -68,7 +109,7 @@ Windows 是 `ERROR_INVALID_HANDLE`，落到 `_ => EIO`；现在 `Handle::read` �
 CI 的 `host (windows-latest)` 去掉 `continue-on-error`，改成真跑
 `clippy --workspace --all-targets -D warnings` + `cargo test`。
 
-**第 3 条的验收口径（2026-12-04 改）**：`m16-plan.md` §6 要求 Windows 上跑 `test_std.js`。
+**第 3 条的验收口径（2026-12-03 改）**：`m16-plan.md` §6 要求 Windows 上跑 `test_std.js`。
 按字面执行需要参考解释器，而那是 Unix C 构建；在 Windows 上编它（MinGW + winpthreads）
 会把 MinGW 与 ucrt 的 libc 差异混进「逐字相同」的比较里，**判据本身就不可信**。所以改成
 **文件面等价**：`test_std.js` 里不需要 oracle 的每一条断言都搬成两边都跑的 Rust 用例，
@@ -191,8 +232,10 @@ CI 首次运行红了三个 job，三个原因不同，共同点是**门禁在�
 ### 门禁与 CI
 
 * `.github/workflows/ci.yml`：`engine` 三平台跑引擎 crate 测试、`host` 两平台跑完整
-  `check.sh`、`windows-host` 跑 Windows 编译（`continue-on-error`，因为已知必红）。
-  NFR-8 的「CI 矩阵」到这里才有第一个实现。
+  `check.sh`、`windows-host` 跑 Windows 编译。NFR-8 的「CI 矩阵」到这里才有第一个实现。
+  **这一节记的是它刚建起来的样子**：那时 `windows-host` 带 `continue-on-error`（已知必红），
+  同一版后段它被去掉、改名成 `host (windows-latest)` 并成了真门禁——见上面「Windows：宿主层
+  这一支写完了」的末尾。
 * `scripts/host-gaps.py`：宿主层的探针（`-d` 修完后是 10 个 `must`、0 个 gap），
   一条登记过的缺口开始通过就算失败，逼人回来改表。
 * `scripts/m15-capi.sh` 在非 ELF 平台上响亮跳过。此前它在 macOS 上 `exit 2`
