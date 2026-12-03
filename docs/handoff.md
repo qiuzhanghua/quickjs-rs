@@ -5,8 +5,9 @@
 （`Symbol.matchAll` 整族 + `@@` 派发门禁）、v0.14.2（`@@replace` 改走 `RegExpExec`）
 与 v0.14.4（`@@split` 按 SpeciesConstructor + RegExpExec 重写，`Symbol.split` 一族 44/44；
 头部提交号以 `git log -1` 为准）。
-`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`，v0.14.3 已发布（v0.14.4 待发），
-六个 crate 都在 crates.io 上；工作区干净，**stash 为空**。
+`main` 已推送到 `gh` = `github.com:qiuzhanghua/quickjs-rs`。**v0.14.3 与 v0.14.4 均已发布**，
+六个 crate 都在 crates.io 上（`cargo package` 顺序：gc → parse → regexp → compile → pure → capi）；
+工作区干净，**stash 为空**。
 
 > **接手第一件事：读 §3 末尾的「现在的头号问题」。**
 > 下面这张表曾是四条「查实但没修」的缺口，**四条全部修完并且每条都补了门禁**；
