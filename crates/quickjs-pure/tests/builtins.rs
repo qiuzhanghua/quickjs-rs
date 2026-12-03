@@ -5883,3 +5883,154 @@ fn base64_methods_are_uint8array_only_and_read_options_before_detaching() {
         "false|true|true|false|0|1|toBase64|fromHex"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `json-parse-with-source` (§4.44). Expectations from the reference unless noted.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn raw_json_emits_its_text_verbatim() {
+    // The point of the proposal: a number a double cannot hold survives a round trip.
+    assert_eq!(
+        value("JSON.stringify(JSON.rawJSON(9007199254740993n))"),
+        "9007199254740993"
+    );
+    assert_eq!(
+        value("JSON.stringify({a: JSON.rawJSON(1), b: [JSON.rawJSON('2')]})"),
+        r#"{"a":1,"b":[2]}"#
+    );
+    // `toJSON` wins over `[[IsRawJSON]]`, and so does the replacer: both run first.
+    assert_eq!(
+        value("JSON.stringify({toJSON() { return JSON.rawJSON(3); }})"),
+        "3"
+    );
+    assert_eq!(
+        value("JSON.stringify({a: 1}, (k, v) => (k === 'a' ? JSON.rawJSON(9) : v))"),
+        r#"{"a":9}"#
+    );
+    // The object is a null-prototype box whose only own property is `rawJSON`.
+    assert_eq!(
+        value(
+            "let r = JSON.rawJSON(1);   \
+             [Object.getPrototypeOf(r) === null, Object.getOwnPropertyNames(r).join(), \
+              Object.getOwnPropertySymbols(r).length, JSON.isRawJSON(r)].join('|')"
+        ),
+        "true|rawJSON|0|true"
+    );
+    // Forging it is impossible: `[[IsRawJSON]]` is a slot, not a property.
+    assert_eq!(
+        value(
+            "[JSON.isRawJSON({rawJSON: '123'}), JSON.isRawJSON({}), JSON.isRawJSON(1), \
+              JSON.isRawJSON(undefined)].join()"
+        ),
+        "false,false,false,false"
+    );
+}
+
+#[test]
+fn raw_json_accepts_one_primitive_and_nothing_else() {
+    // A symbol fails in `ToString` (a `TypeError`), everything else unparsable fails as a
+    // `SyntaxError`. The two are distinguished by the suite, so the order matters.
+    assert!(throws("JSON.rawJSON(Symbol('1'))").starts_with("TypeError"));
+    for source in [
+        r#"JSON.rawJSON(undefined)"#,
+        r#"JSON.rawJSON({})"#,
+        r#"JSON.rawJSON([])"#,
+        r#"JSON.rawJSON('')"#,
+        // Exactly one *primitive* node: a container is rejected even though it is valid JSON.
+        r#"JSON.rawJSON('[1]')"#,
+        r#"JSON.rawJSON('{}')"#,
+        // Two nodes, and surrounding whitespace, are both rejected.
+        r#"JSON.rawJSON('1 2')"#,
+        r#"JSON.rawJSON(' 1')"#,
+        r#"JSON.rawJSON('1 ')"#,
+        // The extension dialect does not apply here.
+        r#"JSON.rawJSON(NaN)"#,
+        r#"JSON.rawJSON(Infinity)"#,
+        // Malformed in ways only a parser notices.
+        r#"JSON.rawJSON('1e')"#,
+        r#"JSON.rawJSON('01')"#,
+        r#"JSON.rawJSON('"\\u12"')"#,
+        r#"JSON.rawJSON('tru')"#,
+    ] {
+        assert!(throws(source).starts_with("SyntaxError"), "{source}");
+    }
+    // The accepted ones, including a string literal that is itself JSON.
+    assert_eq!(
+        value(
+            "[JSON.rawJSON('true').rawJSON, JSON.rawJSON('null').rawJSON, \
+              JSON.rawJSON('\"x\"').rawJSON, JSON.rawJSON(-1.1e-1).rawJSON].join('|')"
+        ),
+        "true|null|\"x\"|-0.11"
+    );
+}
+
+#[test]
+fn the_reviver_sees_the_source_text_of_primitive_values_only() {
+    // `1.0` parses to `1` but its source is `"1.0"` — that difference is the whole feature.
+    assert_eq!(
+        value(
+            "let seen = [];   \
+             JSON.parse('{\"a\": 1.0, \"b\": [2, {}], \"c\": {}}', function (k, v, ctx) {   \
+               seen.push(k + '=' + (Object.prototype.hasOwnProperty.call(ctx, 'source') \
+                 ? JSON.stringify(ctx.source) : '<none>'));   \
+               return v;   \
+             });   \
+             seen.join('|')"
+        ),
+        "a=\"1.0\"|0=\"2\"|1=<none>|b=<none>|c=<none>|=<none>"
+    );
+    // A primitive root gets its source too, through the spec's `{\"\": value}` holder.
+    assert_eq!(
+        value(
+            "let source;   \
+             JSON.parse('1.0', function (k, v, ctx) { if (k === '') source = ctx.source; return v; });   \
+             source"
+        ),
+        "1.0"
+    );
+    // The context is a fresh plain object per call, and its `source` is an ordinary data
+    // property with all three attributes true.
+    assert_eq!(
+        value(
+            "let contexts = [];   \
+             JSON.parse('[1]', function (k, v, ctx) { contexts.push(ctx); return v; });   \
+             let d = Object.getOwnPropertyDescriptor(contexts[0], 'source');   \
+             [Object.getPrototypeOf(contexts[0]) === Object.prototype, \
+              Object.getOwnPropertyNames(contexts[0]).join(), \
+              d.writable, d.enumerable, d.configurable].join('|')"
+        ),
+        "true|source|true|true|true"
+    );
+}
+
+#[test]
+fn a_reviver_does_not_change_what_parse_returns_and_json_parse_coerces_its_text() {
+    // Recording source text must not add anything observable to the parsed tree: the two
+    // original tests that caught it compared own string *and symbol* keys.
+    assert_eq!(
+        value(
+            "let o = JSON.parse('{\"a\": 1}', function (k, v) { return v; });   \
+             [Object.getOwnPropertyNames(o).join(), Object.getOwnPropertySymbols(o).length].join('|')"
+        ),
+        "a|0"
+    );
+    // `ToString(text)` goes through `ToPrimitive`, so an object is parsed from what its
+    // `toString` answers; the total convertor answered `[object Object]` and made every
+    // such call a `SyntaxError`.
+    assert_eq!(
+        value(r#"JSON.parse({ toString() { return '"s"'; } })"#),
+        "s"
+    );
+    assert!(throws(r#"JSON.parse(Symbol('x'))"#).starts_with("TypeError"));
+    // `[null, 3.14].join()` is `",3.14"`, so the coercion assertions are spelled out.
+    assert_eq!(
+        value("[String(JSON.parse(null)), JSON.parse(3.14)].join('|')"),
+        "null|3.14"
+    );
+    // The strict grammar rejects numbers `f64::from_str` would happily take. This was a
+    // live hole: the scan is a character-class run, so `01` and `1.` both parsed to `1`.
+    for source in ["JSON.parse('01')", "JSON.parse('1.')", "JSON.parse('-01')"] {
+        assert!(throws(source).starts_with("SyntaxError"), "{source}");
+    }
+}

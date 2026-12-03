@@ -23,6 +23,12 @@ pub fn install(interp: &mut Interp<'_>) {
     install_tag(&json, "JSON", interp);
     define_method(&json, "stringify", 3, stringify, interp);
     define_method(&json, "parse", 2, parse, interp);
+    // The `json-parse-with-source` proposal's other half. Both were absent, and the pair was
+    // filed in the test262 skip list under "engine does not have the feature" — which was
+    // true of these two *methods* and false of the `context.source` argument to a reviver,
+    // so the skip hid 21 cases that had two different causes (`docs/test262-status.md` §4.44).
+    define_method(&json, "rawJSON", 1, raw_json, interp);
+    define_method(&json, "isRawJSON", 1, is_raw_json, interp);
     let global = interp.realm.global.clone();
     global.define(
         "JSON",
@@ -180,6 +186,16 @@ fn unwrap_primitive_wrapper(interp: &Interp<'_>, value: &Value) -> Value {
     }
 }
 
+/// The verbatim JSON text of a `[[IsRawJSON]]` object, if that is what `object` is.
+fn raw_json_text(interp: &Interp<'_>, object: &Gc<JsObject>) -> Option<String> {
+    let marker = interp.internal_get(object, "_is_raw_json")?;
+    if !marker.to_boolean() {
+        return None;
+    }
+    let text = object.own_property("rawJSON")?.value?;
+    Some(text.to_js_string())
+}
+
 /// Where the text is being written: the buffer, the indent unit and how deep the current
 /// value sits. Grouped so `write_value` keeps a readable argument list.
 struct Writer<'a> {
@@ -229,6 +245,15 @@ fn write_value(
     // object's enumerable keys, and a wrapper has none of its own — which is why skipping
     // the step printed an empty object.
     let value = &unwrap_primitive_wrapper(interp, value);
+    // A value carrying `[[IsRawJSON]]` is emitted verbatim, after `toJSON` and the replacer
+    // have had their say — `JSON.stringify({toJSON: () => JSON.rawJSON(3)})` is `"3"`, and
+    // a replacer that returns a rawJSON object gets the same treatment.
+    if let Value::Object(object) = value
+        && let Some(text) = raw_json_text(interp, object)
+    {
+        out.push_str(&text);
+        return Ok(true);
+    }
     match value {
         // A symbol serialises to nothing, exactly like `undefined`: `JSON.stringify`
         // drops it from an object and answers `undefined` for it at the top level.
@@ -529,6 +554,133 @@ fn write_char(character: char, out: &mut String) {
     }
 }
 
+/// `JSON.rawJSON(value)` — a value whose JSON spelling is given verbatim.
+///
+/// The point is round-tripping what a JS number cannot hold: `JSON.stringify` of
+/// `JSON.rawJSON("9007199254740993")` emits exactly those digits instead of the
+/// `9007199254740992` the double rounds to.
+///
+/// The argument must stringify to a single JSON **primitive**. `"[1]"`, `"{}"` and `"1 2"`
+/// are all `SyntaxError`s — "a parser accepted this text" is weaker than the spec, which
+/// asks for exactly one primitive parse node.
+fn raw_json(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // `ToString` first, so a symbol is a `TypeError` (from the conversion) rather than a
+    // `SyntaxError` about the text it never produced.
+    let text = interp.checked_to_string(&arg(args, 0))?;
+    if text.is_empty() || !is_json_primitive_text(&text) {
+        return Err(crate::interp::Signal::Throw(
+            interp.make_error("SyntaxError", "invalid JSON primitive"),
+        ));
+    }
+    // `OrdinaryObjectCreate(null)`: a data key called `toString` must not collide with a
+    // method, and the suite asserts the prototype is `null` and that `rawJSON` is the only
+    // own property.
+    let object = interp.new_object(None);
+    object.define(
+        "rawJSON",
+        Property::with_attributes(interp.string(text), true, true),
+    );
+    // Not a visible property: `[[IsRawJSON]]` has to be unforgeable, or
+    // `JSON.isRawJSON({rawJSON: "123"})` would answer `true`.
+    interp.internal_set(&object, "_is_raw_json", Value::Bool(true));
+    Ok(Value::Object(object))
+}
+
+/// Whether `text` is exactly one JSON primitive: a number, a string, `true`, `false` or
+/// `null`, with no surrounding whitespace.
+///
+/// Reuses the real parser rather than a hand-rolled accept/reject, so `"1e"`, `"01"` and
+/// `"\u12"` are rejected for the same reasons `JSON.parse` rejects them. The extension flag
+/// is off: `rawJSON(Infinity)` must be a `SyntaxError`.
+fn is_json_primitive_text(text: &str) -> bool {
+    let mut parser = Parser {
+        bytes: text.as_bytes(),
+        text,
+        position: 0,
+        ext: false,
+        // No reviver can ever see this tree, so there is nothing to record.
+        track: false,
+        last_span: (0, 0),
+    };
+    json_primitive_text(&mut parser)
+}
+
+/// The parser half of [`is_json_primitive_text`], split out so it can run without an
+/// `Interp`.
+///
+/// `Parser::value_inner` needs an `Interp` for the string and container cases. A scan that
+/// answers the same question without allocating is 30 lines and avoids the interpreter
+/// entirely, so it cannot run a getter or grow the heap.
+fn json_primitive_text(parser: &mut Parser<'_>) -> bool {
+    let text = parser.text;
+    if text.is_empty() || text.trim() != text {
+        return false;
+    }
+    // A string literal: quoted, and the closing quote is the last byte.
+    if text.starts_with('"') {
+        if !text.ends_with('"') || text.len() < 2 {
+            return false;
+        }
+        return valid_json_string(&text[1..text.len() - 1]);
+    }
+    if text == "true" || text == "false" || text == "null" {
+        return true;
+    }
+    parser.position = 0;
+    parser.number().is_ok() && parser.position == text.len()
+}
+
+/// Whether `body` is a run of JSON string content: no raw control characters, no lone
+/// backslash, and every `\u` escape followed by four hex digits.
+fn valid_json_string(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return false,
+            b'\\' => {
+                index += 1;
+                match bytes.get(index) {
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => index += 1,
+                    Some(b'u') => {
+                        index += 1;
+                        for _ in 0..4 {
+                            match bytes.get(index) {
+                                Some(byte) if byte.is_ascii_hexdigit() => index += 1,
+                                _ => return false,
+                            }
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            byte if byte < 0x20 => return false,
+            byte => index += utf8_len(byte),
+        }
+    }
+    true
+}
+
+fn utf8_len(first: u8) -> usize {
+    match first {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
+/// `JSON.isRawJSON(value)` — true only for an object carrying `[[IsRawJSON]]`.
+fn is_raw_json(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let is_raw = match arg(args, 0) {
+        Value::Object(object) => interp
+            .internal_get(&object, "_is_raw_json")
+            .is_some_and(|marker| marker.to_boolean()),
+        _ => false,
+    };
+    Ok(Value::Bool(is_raw))
+}
+
 // ---------------------------------------------------------------------------
 // parse
 // ---------------------------------------------------------------------------
@@ -539,11 +691,26 @@ fn write_char(character: char, out: &mut String) {
 /// with a flag, not a separate parser and not a pre-processing pass. It is exposed to
 /// scripts only through `std.parseExtJSON`, so `JSON.parse` stays strict.
 pub fn parse_text(interp: &mut Interp<'_>, text: &str, ext: bool) -> JsResult<Value> {
+    parse_text_tracking(interp, text, ext, false)
+}
+
+/// [`parse_text`], optionally recording each primitive's source text.
+///
+/// The public `parse_text` never tracks: `std.parseExtJSON` has no reviver, so the source
+/// table would always be dead weight.
+fn parse_text_tracking(
+    interp: &mut Interp<'_>,
+    text: &str,
+    ext: bool,
+    track: bool,
+) -> JsResult<Value> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         text,
         position: 0,
         ext,
+        track,
+        last_span: (0, 0),
     };
     parser.skip_whitespace();
     let value = match parser.value(interp) {
@@ -569,12 +736,21 @@ pub fn parse_text(interp: &mut Interp<'_>, text: &str, ext: bool) -> JsResult<Va
 }
 
 fn parse(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
-    let value = parse_text(interp, &text, false)?;
+    // `ToString(text)` — through `ToPrimitive`, so an object with a `toString` is parsed
+    // from what that returns (and a symbol is a `TypeError`, not a `SyntaxError`).
+    //
+    // `Value::to_js_string` is the total convertor, and using it here made
+    // `JSON.parse({toString: () => '"s"'})` a `SyntaxError`: the object's own spelling is
+    // `[object Object]`, which no parser accepts.
+    let text = interp.checked_to_string(&arg(args, 0))?;
     // The second argument rewrites the parsed tree bottom-up. Ignoring it made
     // `JSON.parse('{"a":1}', (k, v) => v * 2).a` answer `1`.
     let reviver = arg(args, 1);
     let is_reviver = matches!(&reviver, Value::Object(function) if function.is_callable());
+    // Source text is only recorded when a reviver can observe it: `context.source` is the
+    // one place the original spelling of a number survives (`1.0` parses to `1` but its
+    // source is `"1.0"`), and without a reviver there is nobody to ask.
+    let value = parse_text_tracking(interp, &text, false, is_reviver)?;
     if !is_reviver {
         return Ok(value);
     }
@@ -584,6 +760,13 @@ fn parse(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Valu
     let Value::Object(root) = &root else {
         return Ok(value);
     };
+    // A primitive root has no container to carry its source, so it goes on the holder
+    // under the empty key — which is the key the reviver sees for the root.
+    if value.as_object().is_none() {
+        let table = interp.new_object(None);
+        table.define_data("", interp.string(text.trim()));
+        interp.internal_set(root, "_json_source", Value::Object(table));
+    }
     internalize_json_property(interp, root, "", &reviver)
 }
 
@@ -662,11 +845,28 @@ fn internalize_json_property(
             }
         }
     }
+    // `context`: a plain object, with `source` **only** when the value is a primitive
+    // (§`InternalizeJSONProperty`). The property is created with
+    // `CreateDataProperty`-attributes — writable, enumerable, configurable — which the
+    // suite checks one by one.
+    let context = interp.new_object(Some(interp.realm.object_proto.clone()));
+    if value.as_object().is_none()
+        && let Some(source) = json_source_of(interp, holder, key)
+    {
+        context.define("source", Property::with_attributes(source, true, true));
+    }
     interp.call_value(
         reviver.clone(),
         Value::Object(holder.clone()),
-        vec![interp.string(key), value],
+        vec![interp.string(key), value, Value::Object(context)],
     )
+}
+
+/// The source text recorded for `holder[key]`, if any.
+fn json_source_of(interp: &Interp<'_>, holder: &Gc<JsObject>, key: &str) -> Option<Value> {
+    let table = interp.internal_get(holder, "_json_source")?;
+    let table = table.as_object()?;
+    table.own_property(key).and_then(|property| property.value)
 }
 
 /// A `SyntaxError` that reports where in the JSON text parsing failed.
@@ -718,6 +918,64 @@ struct Parser<'a> {
     /// Whether the extended dialect is in force. Every relaxation below is gated on it, so
     /// `JSON.parse` keeps rejecting what RFC 8259 rejects.
     ext: bool,
+    /// Whether to record the source text of primitive values.
+    ///
+    /// Only needed when a reviver is present, because `reviver(key, value, {source})` is the
+    /// one place the text is observable. Recording is on the *parser* rather than a second
+    /// pass so the slice is exact: a re-parse would have to guess, and `1.0` versus `1`
+    /// would be a coin flip.
+    track: bool,
+    /// The byte span of the value [`Parser::value`] returned most recently.
+    last_span: (usize, usize),
+}
+
+/// Whether `text` matches RFC 8259's `number` production exactly.
+///
+/// (RFC 8259 §6: `int` is `0` or a nonzero digit followed by digits, `frac` needs a digit
+/// after the point, and `exp` needs one after the `e`.)
+fn is_rfc_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    if bytes.first() == Some(&b'-') {
+        index += 1;
+    }
+    // `int`: a lone `0`, or a nonzero digit and then any digits.
+    match bytes.get(index) {
+        Some(b'0') => index += 1,
+        Some(b'1'..=b'9') => {
+            index += 1;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+        }
+        _ => return false,
+    }
+    // `frac`: the point needs at least one digit after it.
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let digits = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == digits {
+            return false;
+        }
+    }
+    // `exp`: likewise.
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let digits = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == digits {
+            return false;
+        }
+    }
+    index == bytes.len()
 }
 
 /// Whether `byte` may start a bare identifier key: the reference's `TOK_IDENT` start set.
@@ -794,6 +1052,21 @@ impl Parser<'_> {
 
     fn value(&mut self, interp: &mut Interp<'_>) -> Result<Value, JsonError> {
         self.skip_whitespace();
+        let start = self.position;
+        let value = self.value_inner(interp)?;
+        self.last_span = (start, self.position);
+        Ok(value)
+    }
+
+    /// The source text of the value at `span`, when tracking is on.
+    fn source_of(&self, span: (usize, usize)) -> Option<String> {
+        if !self.track {
+            return None;
+        }
+        self.text.get(span.0..span.1).map(str::to_string)
+    }
+
+    fn value_inner(&mut self, interp: &mut Interp<'_>) -> Result<Value, JsonError> {
         match self.peek() {
             None => self.error("unexpected end of JSON input"),
             Some(b'{') => self.object(interp),
@@ -891,6 +1164,16 @@ impl Parser<'_> {
             }
         }
         let text = &self.text[start..self.position];
+        // The scan above is a *character-class* run, and `f64::from_str` is more permissive
+        // than RFC 8259: it takes `01`, `1.` and `-01`, all of which the grammar rejects
+        // (`int` is `0` or a nonzero digit followed by digits; `frac` needs a digit after the
+        // point). Left unguarded, `JSON.parse("01")` answered `1` where the reference throws.
+        //
+        // Only in the strict dialect: the extended one is deliberately loose, and its own
+        // callers (`std.parseExtJSON`) want `+1` and `.5`.
+        if !self.ext && !is_rfc_number(text) {
+            return self.error("invalid number");
+        }
         text.parse::<f64>()
             .map(Value::Float)
             .map_err(|_| JsonError {
@@ -1048,39 +1331,89 @@ impl Parser<'_> {
     fn array(&mut self, interp: &mut Interp<'_>) -> Result<Value, JsonError> {
         self.position += 1;
         let mut elements = Vec::new();
+        // `key -> source` for the primitive children only. An array or object child gets no
+        // `source` at all, per `CreateJSONParseRecord`'s "if value is not an Object".
+        let mut sources: Vec<String> = Vec::new();
         self.skip_whitespace();
         if matches!(self.peek(), Some(b']')) {
             self.position += 1;
             return Ok(Value::Object(interp.new_array(elements)));
         }
         loop {
-            elements.push(self.value(interp)?);
+            let value = self.value(interp)?;
+            let source = if value.as_object().is_none() {
+                self.source_of(self.last_span)
+            } else {
+                None
+            };
+            sources.push(source.unwrap_or_default());
+            elements.push(value);
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => {
                     self.position += 1;
                     // A trailing comma closes the array in the extended dialect.
-                    if self.ext {
-                        self.skip_whitespace();
-                        if matches!(self.peek(), Some(b']')) {
-                            self.position += 1;
-                            return Ok(Value::Object(interp.new_array(elements)));
-                        }
+                    self.skip_whitespace();
+                    if self.ext && matches!(self.peek(), Some(b']')) {
+                        self.position += 1;
+                        return Ok(self.finish_array(interp, elements, sources));
                     }
                 }
                 Some(b']') => {
                     self.position += 1;
-                    return Ok(Value::Object(interp.new_array(elements)));
+                    return Ok(self.finish_array(interp, elements, sources));
                 }
                 _ => return self.error("expected ',' or ']'"),
             }
         }
     }
 
+    /// Attach the `key -> source` table to a parsed array, under a hidden slot.
+    ///
+    /// A slot rather than a visible property: `Object.keys`/`JSON.stringify`/`for...in` must
+    /// not see it, and `assertOnlyOwnProperties` in the test suite checks exactly that the
+    /// parsed objects have no extra own properties.
+    fn finish_array(
+        &self,
+        interp: &mut Interp<'_>,
+        elements: Vec<Value>,
+        sources: Vec<String>,
+    ) -> Value {
+        let array = interp.new_array(elements);
+        if sources.iter().any(|source| !source.is_empty()) {
+            let table = interp.new_object(None);
+            for (index, source) in sources.into_iter().enumerate() {
+                if !source.is_empty() {
+                    table.define_data(&index.to_string(), interp.string(source));
+                }
+            }
+            interp.internal_set(&array, "_json_source", Value::Object(table));
+        }
+        Value::Object(array)
+    }
+
+    /// [`Parser::finish_array`] for objects, whose keys may be arbitrary strings.
+    fn attach_sources(
+        &self,
+        interp: &mut Interp<'_>,
+        object: &Gc<JsObject>,
+        sources: Vec<(String, String)>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let table = interp.new_object(None);
+        for (key, source) in sources {
+            table.define_data(&key, interp.string(source));
+        }
+        interp.internal_set(object, "_json_source", Value::Object(table));
+    }
+
     fn object(&mut self, interp: &mut Interp<'_>) -> Result<Value, JsonError> {
         self.position += 1;
         let proto = interp.realm.object_proto.clone();
         let object = interp.new_object(Some(proto));
+        let mut sources: Vec<(String, String)> = Vec::new();
         self.skip_whitespace();
         if matches!(self.peek(), Some(b'}')) {
             self.position += 1;
@@ -1101,22 +1434,27 @@ impl Parser<'_> {
             }
             self.position += 1;
             let value = self.value(interp)?;
+            if value.as_object().is_none()
+                && let Some(source) = self.source_of(self.last_span)
+            {
+                sources.push((key.clone(), source));
+            }
             object.define_data(&key, value);
             self.skip_whitespace();
             match self.peek() {
                 Some(b',') => {
                     self.position += 1;
                     // A trailing comma closes the object in the extended dialect.
-                    if self.ext {
-                        self.skip_whitespace();
-                        if matches!(self.peek(), Some(b'}')) {
-                            self.position += 1;
-                            return Ok(Value::Object(object));
-                        }
+                    self.skip_whitespace();
+                    if self.ext && matches!(self.peek(), Some(b'}')) {
+                        self.position += 1;
+                        self.attach_sources(interp, &object, sources);
+                        return Ok(Value::Object(object));
                     }
                 }
                 Some(b'}') => {
                     self.position += 1;
+                    self.attach_sources(interp, &object, sources);
                     return Ok(Value::Object(object));
                 }
                 _ => return self.error("expected ',' or '}'"),

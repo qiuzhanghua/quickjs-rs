@@ -185,8 +185,13 @@ impl Test {
             // realm and no `ShadowRealm` global.
             "ShadowRealm",
             // `JSON.parse`'s reviver third argument (`context` with `source`). The reviver
-            // is called with two arguments only.
-            "json-parse-with-source",
+            // `json-parse-with-source` is deliberately *not* listed any more: `JSON.rawJSON`,
+            // `JSON.isRawJSON` and the reviver's `context.source` all exist
+            // (`docs/test262-status.md` §4.44). The skip had been standing in for two
+            // unrelated gaps — the two methods (missing) and the third reviver argument
+            // (missing) — and the second one is why the entry said "the reviver is called
+            // with two arguments only", which was a description of a *bug* filed as a
+            // missing feature.
             // `uint8array-base64` is deliberately *not* listed any more: all six methods
             // exist (`docs/test262-status.md` §4.43). The skip was the same mistake as
             // `await-dictionary` — a missing method filed under a feature flag reads as a

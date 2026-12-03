@@ -410,6 +410,21 @@ impl JsSymbol {
         }
     }
 
+    /// A symbol for an *engine* internal slot, hidden exactly like a class-private name.
+    ///
+    /// `internal_set`/`internal_get` need a property key that a script cannot see, and a
+    /// plain symbol is not it: `Object.getOwnPropertySymbols(new Error("x"))` listed the
+    /// engine's two bookkeeping symbols where the reference lists none. `private` is what
+    /// `[[OwnPropertyKeys]]` filters on, so reusing it is the whole fix — the description is
+    /// kept readable because it appears in the `-d` dump and in error messages.
+    pub fn hidden(description: &str) -> JsSymbol {
+        JsSymbol {
+            description: Some(description.to_string()),
+            registry_key: None,
+            private: true,
+        }
+    }
+
     /// Whether this symbol is a class-private name.
     pub fn is_private(&self) -> bool {
         self.private

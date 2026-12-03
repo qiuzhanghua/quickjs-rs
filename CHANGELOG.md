@@ -4,6 +4,36 @@
 
 ## 未发布
 
+### `json-parse-with-source`，以及它顺手照出来的三个既有缺陷
+
+跳过表里那一条的理由写的是「reviver 只被传两个参数」——**那不是「引擎没有这个功能」，
+那是一个 bug 的描述被登记成了功能缺口**。同一条 skip 同时盖住了两件不相干的事：
+`JSON.rawJSON`/`JSON.isRawJSON` 两个属性都不存在（接口级），reviver 的第三个参数
+`context.source` 根本没传（行为级）。21 条用例因此从分母里消失。
+
+补的东西：`rawJSON` 把文本原样交给 `stringify`（`9007199254740993` 这种 double 存不下的
+数字才走得通），参数必须是**恰好一个** JSON 原始值（`"[1]"`/`"{}"`/`"1 2"` 都是
+`SyntaxError`），`Symbol` 走 `ToString` 抛 `TypeError`，`[[IsRawJSON]]` 是槽不是属性；
+reviver 的 `context.source` 只在**原始值**上出现，内容是原文（`1.0` 解析成 `1`，source
+是 `"1.0"`），span 在解析时截取而不是事后重扫。
+
+补的过程中撞出三个**既有**缺陷，都不是 JSON 特有的：
+
+* **内部槽泄漏到 `Object.getOwnPropertySymbols`。** source 表要放进隐藏槽，而隐藏槽用的是
+  普通 symbol，于是 `Object.getOwnPropertySymbols(new Error("x"))` 列出两个引擎自己的记账
+  符号，参考是 0 个。改成 `JsSymbol::hidden`（`private` 标记，`[[OwnPropertyKeys]]` 按它
+  过滤）。这是全引擎的可见泄漏，不只是 JSON。
+* **`JSON.parse` 不对参数跑 `ToString`。** 用了不会失败的 `Value::to_js_string`，于是
+  `JSON.parse({toString: () => '"s"'})` 是 `SyntaxError`，`JSON.parse(Symbol())` 也不抛
+  `TypeError`。
+* **`JSON.parse` 比 RFC 8259 宽松。** 扫描是字符类连续串加 `f64::from_str`，后者接受
+  `01`、`1.`、`-01`：`JSON.parse("01")` 一直答 `1`。现在严格方言按 RFC 的 `number` 产生式
+  校验，扩展方言（`std.parseExtJSON`）保持宽松。
+
+后两条 test262 没有用例覆盖，是自己的探针抓到的。
+
+test262 **+25 / −0**。
+
 ### 两个「被 skip 认成缺功能」的提案：`Promise.allKeyed` 与 `Uint8Array` 的 base64/hex
 
 test262 的跳过表里挂着 `await-dictionary` 与 `uint8array-base64`，理由写的是「引擎完全没

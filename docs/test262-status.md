@@ -64,10 +64,10 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | 数量 |
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
-| 可运行（runner 不跳过） | 18336 |
-| **可运行中通过** | **16917（92.3%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1419 |
-| 跳过（引擎完全没这功能） | 5560 |
+| 可运行（runner 不跳过） | 18357 |
+| **可运行中通过** | **16942（92.3%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1415 |
+| 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
 > 了这次的结果（上一次钉的是 `4db99ac4`，在 macOS 上测）。换机器重测是必要的：4.32 末尾那条
@@ -136,16 +136,16 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 | Function | 91 | 496 |
 | Iterator | 83 | 683 |
 | TypedArray | 66 | 1438 |
-| Proxy | 64 | 274 |
+| Proxy | 63 | 274 |
 | Set | 54 | 382 |
 | Error | 39 | 88 |
 | Promise | 35 | 731 |
 | Map | 31 | 203 |
-| JSON | 28 | 143 |
 | Date | 26 | 599 |
+| JSON | 26 | 164 |
 | DataView | 24 | 509 |
 
-合计 1419 条，对上第 2 节的「可运行中失败」。
+合计 1415 条，对上第 2 节的「可运行中失败」。
 
 **这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
 `TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
@@ -2144,6 +2144,65 @@ base64/hex 一族（70 条跳过）、`JSON.rawJSON`（21 条跳过）属于**�
 `ArrayBuffer` 的 immutable 一族与 `Math.f16round` 是没进要求的提案；`Set.groupBy`、
 `RegExp.prototype.compile` 是 Annex B。**「登记」与「不做」的区别是前者有理由并且会变红**，
 这也是 `KNOWN` 存在的意义。
+
+### 4.44 `json-parse-with-source`：一条 skip 里装着两个不同的缺口（✅ 已补，+25 例）
+
+跳过表里那一条的理由写的是「**reviver 只被传两个参数**」——那不是「引擎没有这个功能」，
+那是**一个 bug 的描述被登记成了功能缺口**。同一条 skip 同时盖住了两件不相干的事：
+
+| 缺的 | 形态 |
+|---|---|
+| `JSON.rawJSON` / `JSON.isRawJSON` | 两个属性都不存在（接口级） |
+| reviver 的第三个参数 `context.source` | 参数根本没传（**行为级**） |
+
+前者是「没有」，后者是「答错」，而 skip 让两者都从分母里消失了 21 条。
+
+#### `rawJSON`
+
+`JSON.stringify(JSON.rawJSON("9007199254740993"))` 原样吐那串数字——这才是提案的用处：
+JS 的 number 存不住它，字符串化会得到 `…992`。
+
+三处容易做错：
+
+* 参数必须是**恰好一个 JSON 原始值**。`"[1]"`、`"{}"`、`"1 2"` 都是 `SyntaxError`——
+  「解析器认了」比规范弱，规范要的是**一个** primitive 节点。实现里复用真正的解析器，
+  所以 `"1e"`、`"01"`、`"\u12"` 被拒绝的理由与 `JSON.parse` 一致。
+* `Symbol` 走 `ToString` 抛 `TypeError`（不是 `SyntaxError`），顺序不能反。
+* `[[IsRawJSON]]` 必须是**槽**而不是属性，否则 `JSON.isRawJSON({rawJSON: "1"})` 会说 true。
+
+`stringify` 一侧：`toJSON` 与 replacer 都要**先**跑，rawJSON 只是最后的输出格式
+（`JSON.stringify({toJSON: () => JSON.rawJSON(3)})` 是 `"3"`）。
+
+#### `context.source`
+
+只有**原始值**带 `source`，对象/数组的 context 没有这个属性；属性本身是
+`CreateDataProperty` 的三真描述符；`source` 是**原文**——`1.0` 解析成 `1`，但 source 是 `"1.0"`。
+
+记录只在有 reviver 时开启：没有 reviver 就没人能看见，而 `std.parseExtJSON` 也没有 reviver。
+span 由解析器在**解析时**截取，不是事后重扫——重扫就得猜 `1.0` 和 `1` 哪个是原文。
+
+#### 被这一批暴露出来的三个既有缺陷
+
+1. **内部槽泄漏到 `Object.getOwnPropertySymbols`。** 为了让 source 表对脚本不可见，它被放进
+   一个隐藏槽——而隐藏槽当时用的是**普通 symbol**，于是
+   `Object.getOwnPropertySymbols(new Error("x"))` 列出两个引擎自己的记账符号，参考是 0 个。
+   这不是 JSON 的问题，是 `internal_set` 的问题：现在用 `JsSymbol::hidden`
+   （`private` 标记，`[[OwnPropertyKeys]]` 就按它过滤）。**顺手修掉了一个全引擎的可见泄漏。**
+2. **`JSON.parse` 不对参数跑 `ToString`。** 用了不会失败的 `Value::to_js_string`，于是
+   `JSON.parse({toString: () => '"s"'})` 是 `SyntaxError`（对象自己的拼法是
+   `[object Object]`，没有解析器接受），`JSON.parse(Symbol())` 也不抛 `TypeError`。
+3. **`JSON.parse` 比 RFC 8259 宽松。** 扫描是「字符类连续串」+ `f64::from_str`，而后者接受
+   `01`、`1.`、`-01`。`JSON.parse("01")` 一直答 `1`。现在严格方言按 RFC 的 `number`
+   产生式校验，扩展方言（`std.parseExtJSON`）保持宽松——它本来就要 `+1` 和 `.5`。
+
+第 2、3 条是**自己的探针抓到的**，test262 没有用例覆盖它们；第 1 条是新代码撞出来的。
+这三条正是「补一个提案顺手量了旁边」的典型收益。
+
+#### 剩下的 26 条 JSON 失败不是这一批的
+
+`reviver-array-{define-prop,delete,length-*}-err` 四条依赖 reviver 内部的
+`Array.prototype` 覆写时序，`stringify/replacer-array-*` 四条依赖 replacer 数组的元素读取
+顺序，都还在。
 
 ### 4.43 两个「被 skip 认成缺功能」的提案（✅ 已补，+100 例）
 

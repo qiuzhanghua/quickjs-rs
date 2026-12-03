@@ -12702,10 +12702,7 @@ impl<'a> Interp<'a> {
         if let Some(Value::Symbol(symbol)) = self.realm.internal_slots.borrow().get(name) {
             return PropertyKey::Symbol(symbol.clone());
         }
-        let symbol = Gc::new(
-            self.heap,
-            crate::value::JsSymbol::new(Some(name.to_string())),
-        );
+        let symbol = Gc::new(self.heap, crate::value::JsSymbol::hidden(name));
         self.realm
             .internal_slots
             .borrow_mut()

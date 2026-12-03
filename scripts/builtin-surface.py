@@ -129,9 +129,6 @@ KNOWN = {
     # Error
     # Error.prototype
     'Error.prototype\tstack': 'accessor in the reference; ours has no `stack` property at all',
-    # JSON
-    'JSON\tisRawJSON': 'json-parse-with-source: 21 test262 cases are skipped for it',
-    'JSON\trawJSON': 'json-parse-with-source: 21 test262 cases are skipped for it',
     # Map.prototype
     # Math
     'Math\tf16round': "Float16Array companion; the proposal's typed array is not shipped",
