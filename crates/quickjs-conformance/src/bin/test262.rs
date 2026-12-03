@@ -154,8 +154,7 @@ impl Test {
         //
         // Each entry here was checked against the engine, not guessed: `resizable-arraybuffer`
         // is absent because `ArrayBuffer.prototype.resize` is `undefined`,
-        // `regexp-modifiers` because `new RegExp("(?i:a)")` throws, and `await-dictionary`
-        // because `using`/`await using` is not compiled. A feature the engine *does* support
+        // `regexp-modifiers` because `new RegExp("(?i:a)")` throws. A feature the engine *does* support
         // must not appear here — listing it would hide real failures behind a skip.
         const MISSING_FEATURES: &[&str] = &[
             "Atomics",
@@ -175,8 +174,13 @@ impl Test {
             // outright, and most of that feature's tests are negative: they expect a
             // `SyntaxError` for a bad modifier group, which a blanket refusal satisfies
             // honestly. Skipping them discarded 77 tests that were really passing.
-            // `using` declarations, which the compiler has no case for.
-            "await-dictionary",
+            // `await-dictionary` is deliberately *not* listed any more. It was skipped
+            // because the proposal's `Promise.allKeyed`/`allSettledKeyed` did not exist, and
+            // that skip is why 89 cases read as "unsupported" instead of "failing" — a
+            // missing method hidden behind a feature flag looks like a missing feature. Both
+            // are implemented now (`docs/test262-status.md` §4.43), and `using`/`await using`
+            // (the same proposal's syntax half) has compiled since v0.14: the skip was stale
+            // as well as wrong.
             // `ShadowRealm` is a separate realm with its own intrinsics; the engine has one
             // realm and no `ShadowRealm` global.
             "ShadowRealm",

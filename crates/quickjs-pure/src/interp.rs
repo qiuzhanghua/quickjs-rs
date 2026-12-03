@@ -1727,9 +1727,13 @@ impl<'a> Interp<'a> {
             return Ok((Value::Object(promise), resolve, reject));
         }
         let state = self.new_object(Some(self.realm.object_proto.clone()));
+        // §27.2.1.5 `NewPromiseCapability`: `CreateBuiltinFunction(executor, 2, "", …)` —
+        // the executor takes `(resolve, reject)`, so its `length` is 2. It was 1 here,
+        // which only a *custom* constructor can observe, and none of the combinator tests
+        // looked until `allKeyed/ctx-ctor-constructed.js` asserted it.
         let executor = self.builtin_function(
             "",
-            1,
+            2,
             Callable::CapabilityExecutor {
                 state: state.clone(),
             },
@@ -2479,6 +2483,7 @@ impl<'a> Interp<'a> {
         }
         let resolve = field("resolve");
         let reject = field("reject");
+        let keys = field("keys");
         let results = field("results").and_then(|value| value.as_object().cloned());
         // `Call(capability.[[Resolve]], undefined, «v»)` — `this` is `undefined`, not the
         // promise: the handler is a plain function the constructor chose.
@@ -2496,8 +2501,9 @@ impl<'a> Interp<'a> {
                 settle_with(self, handler, value)?;
                 return Ok(());
             }
-            // `all`: the first rejection wins outright.
-            0 if !fulfilled => {
+            // `all`, and `allKeyed` whose rejection handler *is* the capability's reject:
+            // the first rejection wins outright.
+            0 | 4 if !fulfilled => {
                 state.define_data("settled", Value::Bool(true));
                 settle_with(self, reject, value)?;
                 return Ok(());
@@ -2514,11 +2520,15 @@ impl<'a> Interp<'a> {
             return Ok(());
         };
         match kind {
+            4 => {
+                results.array_set(self.heap, index, value);
+            }
             0 => {
                 results.array_set(self.heap, index, value);
             }
-            // `allSettled` never rejects; each slot records what happened.
-            1 => {
+            // `allSettled` (and its keyed twin) never rejects; each slot records what
+            // happened.
+            1 | 5 => {
                 let record = self.new_object(Some(self.realm.object_proto.clone()));
                 if fulfilled {
                     record.define_data("status", self.string("fulfilled"));
@@ -2546,6 +2556,12 @@ impl<'a> Interp<'a> {
         state.define_data("settled", Value::Bool(true));
         match kind {
             0 | 1 => settle_with(self, resolve, Value::Object(results.clone()))?,
+            // The keyed result: an ordinary object with a **null** prototype, holding the
+            // collected entries in input order (`CreateKeyedPromiseCombinatorResultObject`).
+            4 | 5 => {
+                let keyed = self.keyed_result_object(keys.as_ref(), results)?;
+                settle_with(self, resolve, keyed)?;
+            }
             2 => {
                 // The rejection is an `AggregateError` whose `errors` is the results array
                 // itself — the slots are the reasons, in input order.
@@ -2556,6 +2572,44 @@ impl<'a> Interp<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// `CreateKeyedPromiseCombinatorResultObject(keys, values)`.
+    ///
+    /// A `null` prototype, and every entry created with `CreateDataPropertyOrThrow`
+    /// (`{ [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true }`). The null
+    /// prototype is load-bearing in both directions: a key called `toString` must not
+    /// collide with a method, and `result.hasOwnProperty` must be `undefined`
+    /// (`resolves-empty-object.js`).
+    pub(crate) fn keyed_result_object(
+        &mut self,
+        keys: Option<&Value>,
+        values: &Gc<JsObject>,
+    ) -> JsResult<Value> {
+        let Some(keys) = keys.and_then(|value| value.as_object().cloned()) else {
+            return Ok(Value::Object(self.new_object(None)));
+        };
+        let result = self.new_object(None);
+        let count = values.array_length().unwrap_or(0);
+        for index in 0..count {
+            let Some(key) = keys.array_get(index) else {
+                continue;
+            };
+            let Some(value) = values.array_get(index) else {
+                continue;
+            };
+            let property = Property::with_attributes(value, true, true);
+            match &key {
+                Value::Symbol(symbol) => {
+                    result.define_key(&PropertyKey::Symbol(symbol.clone()), property);
+                }
+                other => {
+                    let text = self.to_js_string(other)?;
+                    result.define_key(&PropertyKey::from(text.as_str()), property);
+                }
+            }
+        }
+        Ok(Value::Object(result))
     }
 
     /// Build an async function's result: a promise whose body runs as a coroutine.

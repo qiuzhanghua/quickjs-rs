@@ -218,6 +218,21 @@ fn race(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     combinator(interp, this, args, CombinatorKind::Race)
 }
 
+/// `Promise.allKeyed(promises)` — the "await dictionary" proposal.
+///
+/// The input is an *object*, not an iterable: its own **enumerable** keys name the output
+/// slots, and the result is an ordinary null-prototype object with those keys in input
+/// order. Absent from this engine until §4.43, which cost 89 test262 cases — they were
+/// counted as *skipped* rather than failed, so the number never moved.
+fn all_keyed(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    combinator_keyed(interp, this, args, CombinatorKind::AllKeyed)
+}
+
+/// `Promise.allSettledKeyed(promises)` — the same, recording each outcome.
+fn all_settled_keyed(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    combinator_keyed(interp, this, args, CombinatorKind::AllSettledKeyed)
+}
+
 /// The shared body of `all`/`allSettled`/`any`/`race`.
 ///
 /// Three things about the order are load-bearing and each one is a test:
@@ -286,7 +301,12 @@ fn perform_combinator(
     // spec builds it with the intrinsic, so a species override cannot change it.
     let results = interp.new_array(Vec::new());
     let state = interp.new_object(Some(interp.realm.object_proto.clone()));
-    state.define_data("remaining", Value::Int(0));
+    // `remainingElementsCount`, and it starts at **1**, not 0: the reference's initial 1 is
+    // its own "the loop is still running" marker and is removed after the loop. Starting at
+    // 0 made a synchronous settle during the first attach reach 0 and resolve early —
+    // `all/resolve-before-loop-exit.js` (which this batch also fixed) has a custom
+    // constructor whose `then` calls both element functions inline.
+    state.define_data("remaining", Value::Int(1));
     state.define_data("results", Value::Object(results.clone()));
     state.define_data("resolve", resolve.clone());
     state.define_data("reject", reject.clone());
@@ -296,6 +316,10 @@ fn perform_combinator(
         CombinatorKind::AllSettled => 1,
         CombinatorKind::Any => 2,
         CombinatorKind::Race => 3,
+        // The keyed pair settle exactly like `all`/`allSettled`; only the object the
+        // result is built into differs, so they are separate numbers rather than a flag.
+        CombinatorKind::AllKeyed => 4,
+        CombinatorKind::AllSettledKeyed => 5,
     };
     state.define_data("kind", Value::Int(kind_value));
     // `alreadyCalled` per element, as a plain array: index `i` is true once element `i` has
@@ -313,9 +337,9 @@ fn perform_combinator(
         // Everything from here to the `then` call is inside the spec's try/catch, so a
         // throw has to close the iterator first. Doing it in one place keeps `?` usable.
         // `remaining` grows *before* the attach: a thenable whose `then` runs inline can
-        // settle during this call, and a callback that saw `remaining === 0` would settle
-        // the outer promise too early.
-        state.define_data("remaining", Value::Int(index as i32 + 1));
+        // settle during this call, and a count that reached 0 there would settle the outer
+        // promise with a partial result.
+        bump_remaining(&state, 1);
         let step = (|interp: &mut Interp<'_>| -> JsResult<()> {
             // `Call(resolve, C, «element»)`, then `Invoke(nextPromise, "then", …)`.
             let next_promise =
@@ -353,12 +377,159 @@ fn perform_combinator(
         }
         index += 1;
     }
-    state.define_data("remaining", Value::Int(index as i32));
-    if index == 0 {
-        // Inside the loop this is step "if remaining is 0"; with an empty iteration the
-        // spec settles from the same place, and `race([])` stays pending forever.
+    // The loop's own marker comes off; if nothing is left, everything settled inline.
+    if bump_remaining(&state, -1) == 0 {
+        // `race` settles nothing here — an empty race stays pending forever, which is why
+        // this is shared rather than a plain `resolve`.
         settle_combinator_empty(interp, &state, &results, kind)?;
     }
+    let _ = index;
+    Ok(())
+}
+
+/// `remainingElementsCount + delta`, answering the new count.
+///
+/// The exact arithmetic matters and is the reason this is a function rather than an
+/// assignment at each site: the count is decremented by every element that settles *during*
+/// the loop, so "the value before element `i` attaches" is not a function of `i`.
+fn bump_remaining(state: &Gc<JsObject>, delta: i32) -> i32 {
+    let current = state
+        .own_property("remaining")
+        .and_then(|property| property.value)
+        .map(|value| value.to_int32())
+        .unwrap_or(0);
+    let next = current + delta;
+    state.define_data("remaining", Value::Int(next));
+    next
+}
+
+/// `Promise.allKeyed` / `Promise.allSettledKeyed`: the same capability-then-iterate shape
+/// as [`combinator`], over an object's own enumerable keys instead of an iterator.
+fn combinator_keyed(
+    interp: &mut Interp<'_>,
+    this: Value,
+    args: &[Value],
+    kind: CombinatorKind,
+) -> JsResult<Value> {
+    // The capability is built from `this` **before** anything else, so a non-constructor
+    // receiver throws synchronously — `ctx-non-ctor.js` does `Promise.allKeyed.call(eval)`
+    // inside `assert.throws`. Everything after it rejects instead (`arg-not-object-reject`).
+    let (promise, resolve, reject) = interp.new_promise_capability_for(&this)?;
+    match perform_keyed(interp, &this, &arg(args, 0), kind, &resolve, &reject) {
+        Ok(()) => Ok(promise),
+        Err(Signal::Throw(reason)) => {
+            interp.call_value(reject, Value::Undefined, vec![reason])?;
+            Ok(promise)
+        }
+        Err(signal) => Err(signal),
+    }
+}
+
+/// `PerformPromiseAllKeyed`. The differences from the iterator form are all in the first
+/// few steps, and each has a test:
+///
+/// * the argument is an object, checked *after* `GetPromiseResolve` (`arg-not-object-reject`
+///   expects a rejection, and the `resolve` read must be observable);
+/// * only own **enumerable** keys count, so a non-enumerable key is fetched by
+///   `[[GetOwnProperty]]` and then dropped (`getownproperty-not-enumerable`);
+/// * the `[[GetOwnProperty]]` lookup happens **before** `Get`, which is what
+///   `get-value-not-called-for-non-enumerable` counts.
+#[allow(clippy::too_many_arguments)]
+fn perform_keyed(
+    interp: &mut Interp<'_>,
+    constructor: &Value,
+    promises: &Value,
+    kind: CombinatorKind,
+    resolve: &Value,
+    reject: &Value,
+) -> JsResult<()> {
+    let resolve_method = match constructor.as_object() {
+        Some(object) => interp.get_property(object, "resolve")?,
+        None => None,
+    };
+    let resolve_method = match resolve_method {
+        Some(Value::Object(object)) if object.is_callable() => Value::Object(object),
+        _ => return Err(interp.type_error("constructor has no resolve method")),
+    };
+    let Some(promises) = promises.as_object().cloned() else {
+        return Err(interp.type_error("not an object"));
+    };
+    // `keys` and `values` are parallel arrays, exactly as the reference builds them: the
+    // keys are collected once so the result object's order is the input's order, not the
+    // order the elements happen to settle in (`key-order-preserved.js`).
+    let keys = interp.new_array(Vec::new());
+    let values = interp.new_array(Vec::new());
+    let state = interp.new_object(Some(interp.realm.object_proto.clone()));
+    state.define_data("remaining", Value::Int(1));
+    state.define_data("keys", Value::Object(keys.clone()));
+    state.define_data("results", Value::Object(values.clone()));
+    state.define_data("resolve", resolve.clone());
+    state.define_data("reject", reject.clone());
+    state.define_data("settled", Value::Bool(false));
+    state.define_data(
+        "kind",
+        Value::Int(match kind {
+            CombinatorKind::AllSettledKeyed => 5,
+            _ => 4,
+        }),
+    );
+    let done = interp.new_array(Vec::new());
+    state.define_data("done", Value::Object(done));
+
+    let mut index = 0usize;
+    for key in interp.object_own_property_keys(&promises)? {
+        let Some(descriptor) = interp.object_get_own_property(&promises, &key)? else {
+            continue;
+        };
+        if !descriptor.enumerable {
+            continue;
+        }
+        bump_remaining(&state, 1);
+        let step = (|interp: &mut Interp<'_>| -> JsResult<()> {
+            let element = interp
+                .get_property_key(&promises, &key)?
+                .unwrap_or(Value::Undefined);
+            let key_value = match &key {
+                crate::object::PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
+                other => interp.string(other.as_str().unwrap_or_default()),
+            };
+            keys.array_set(interp.heap, index, key_value);
+            values.array_set(interp.heap, index, Value::Undefined);
+            let next_promise =
+                interp.call_value(resolve_method.clone(), constructor.clone(), vec![element])?;
+            let fulfilled = interp.builtin_function(
+                "",
+                1,
+                Callable::CombinatorSettle {
+                    state: state.clone(),
+                    index,
+                    fulfilled: true,
+                },
+            );
+            let rejected = if kind == CombinatorKind::AllSettledKeyed {
+                Value::Object(interp.builtin_function(
+                    "",
+                    1,
+                    Callable::CombinatorSettle {
+                        state: state.clone(),
+                        index,
+                        fulfilled: false,
+                    },
+                ))
+            } else {
+                // `Promise.allKeyed` rejects the result outright, so the rejection handler
+                // *is* the capability's reject — there is no per-element wrapper to build.
+                reject.clone()
+            };
+            interp.invoke_then(next_promise, Value::Object(fulfilled), rejected)
+        })(interp);
+        step?;
+        index += 1;
+    }
+    if bump_remaining(&state, -1) == 0 {
+        settle_combinator_empty(interp, &state, &values, kind)?;
+    }
+    let _ = index;
     Ok(())
 }
 
@@ -381,9 +552,27 @@ fn settle_combinator_empty(
                 )?;
             }
         }
+        // The keyed result object, from whatever has been collected. Usually every element
+        // already settled *during* the loop (a custom constructor's `then` may run inline),
+        // so this is the normal completion path rather than an edge case — building an
+        // empty object here is exactly the bug `resolve-before-loop-exit.js` reports as
+        // "result has 0 keys".
+        CombinatorKind::AllKeyed | CombinatorKind::AllSettledKeyed => {
+            if let Some(resolve) = resolve {
+                let keys = state.own_property("keys").and_then(|p| p.value);
+                let result = interp.keyed_result_object(keys.as_ref(), results)?;
+                interp.call_value(resolve, Value::Undefined, vec![result])?;
+            }
+        }
         CombinatorKind::Any => {
             if let Some(reject) = reject {
-                let error = interp.aggregate_error(Vec::new(), "all promises were rejected");
+                // `errors` is the results array — every element rejected, so its slots are
+                // the reasons in input order. This used to be `Vec::new()` because the only
+                // way to get here was an *empty* iteration; once the counts were fixed a
+                // synchronous rejection also arrives at this path, and
+                // `any/call-reject-element-after-return.js` caught the empty list.
+                let errors = results.array_elements().unwrap_or_default();
+                let error = interp.aggregate_error(errors, "all promises were rejected");
                 interp.call_value(reject, Value::Undefined, vec![error])?;
             }
         }
@@ -471,6 +660,8 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         ("reject", 1, reject),
         ("all", 1, all),
         ("allSettled", 1, all_settled),
+        ("allKeyed", 1, all_keyed),
+        ("allSettledKeyed", 1, all_settled_keyed),
         ("any", 1, any),
         ("race", 1, race),
         ("try", 1, try_),

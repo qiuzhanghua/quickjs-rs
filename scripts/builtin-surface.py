@@ -136,9 +136,6 @@ KNOWN = {
     # Math
     'Math\tf16round': "Float16Array companion; the proposal's typed array is not shipped",
     # Number
-    # Promise
-    'Promise\tallKeyed': 'await-dictionary: 89 test262 cases are skipped for it',
-    'Promise\tallSettledKeyed': 'await-dictionary: 89 test262 cases are skipped for it',
     # RegExp.prototype
     'RegExp.prototype\tcompile': 'Annex B `compile`',
     # Set

@@ -1930,6 +1930,12 @@ pub enum CombinatorKind {
     Any,
     /// Whichever element settles first.
     Race,
+    /// `Promise.allKeyed`: the first rejection wins, otherwise a null-prototype object
+    /// keyed like the input. Identical to [`Self::All`] except for the result's shape.
+    AllKeyed,
+    /// `Promise.allSettledKeyed`: never rejects, and each entry records what happened —
+    /// [`Self::AllSettled`] with the keyed result object.
+    AllSettledKeyed,
 }
 
 /// Which of §27.2.1.2's three states a promise is in.
