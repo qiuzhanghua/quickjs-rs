@@ -32,18 +32,28 @@ pub(crate) struct Substitution<'a> {
     /// length; for a regexp it is `end - start`, which is *not* `matched.len()` when the
     /// pattern matched half of a surrogate pair.
     pub match_len: usize,
-    /// Group `n` at `captures[n]`, in code units, with **capture 0 being the whole match**.
+    /// Group `n` at `captures[n]`, **capture 0 being the whole match**, with each capture
+    /// already reduced to its code units.
+    ///
+    /// Code units rather than offsets because the two callers get their captures from
+    /// different places: the string methods slice their own input, while
+    /// `RegExp.prototype[@@replace]` gets an arbitrary value per group from a user `exec` and
+    /// must `ToString` each of them. Passing the units lets both use one expansion.
     ///
     /// The valid range is `1 ..= captures.len() - 1`; a pattern with no groups passes an
     /// empty slice, which is the same rule with nothing valid in it.
-    pub captures: &'a [Option<(usize, usize)>],
-    /// Group names, indexed by capture number like `captures`.
+    pub captures: &'a [Option<Vec<u16>>],
+    /// Named groups, already resolved to their values in code units.
     ///
     /// **`None` is not the same as empty.** `$<name>` is syntax only when the pattern has
     /// named groups at all: with `namedCaptures` undefined the reference emits a literal
     /// `$<` and keeps scanning, whereas an empty list would make `"$<y>"` expand to an
     /// empty string. `/x/` and `"$<y>"` need the literal.
-    pub names: Option<&'a [(String, usize)]>,
+    ///
+    /// Resolved rather than indexed because `RegExp.prototype[@@replace]` takes its
+    /// `namedCaptures` from the `groups` property of an arbitrary `exec` result, so a name
+    /// has no capture number to point at.
+    pub names: Option<&'a [(String, Vec<u16>)]>,
 }
 
 /// Append `template` to `out`, expanding every `$` sequence.
@@ -109,8 +119,8 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
                     _ => (first, 1),
                 };
                 if group >= 1 && group <= group_count {
-                    if let Some(Some((start, end))) = sub.captures.get(group) {
-                        out.extend_from_slice(sub.input.get(*start..*end).unwrap_or_default());
+                    if let Some(Some(units)) = sub.captures.get(group) {
+                        out.extend_from_slice(units);
                     }
                     // A group that did not participate is the empty string, not the text.
                     at += 1 + digits;
@@ -140,13 +150,15 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
                 let name: Option<String> = Wtf8::from_units(&points[at + 2..close])
                     .as_str()
                     .map(str::to_string);
-                let index = name.and_then(|name| {
+                let value = name.and_then(|name| {
                     sub.names
                         .and_then(|names| names.iter().find(|(n, _)| *n == name))
-                        .map(|(_, index)| *index)
+                        .map(|(_, units)| units)
                 });
-                if let Some(Some((start, end))) = index.and_then(|i| sub.captures.get(i).copied()) {
-                    out.extend_from_slice(sub.input.get(start..end).unwrap_or_default());
+                // A name the groups object does not have is `undefined`, whose `ToString` is
+                // the empty string — *not* literal text. That is the opposite rule from `$n`.
+                if let Some(units) = value {
+                    out.extend_from_slice(units);
                 }
                 at = close + 1;
             }

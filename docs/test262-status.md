@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18232 |
-| **可运行中通过** | **16453（90.2%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1779 |
+| **可运行中通过** | **16488（90.4%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1744 |
 | 跳过（引擎完全没这功能） | 5664 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -145,7 +145,7 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 | ArrayBuffer | 36 | 208 |
 | DataView | 35 | 520 |
 
-合计 1902 条，对上第 2 节的「可运行中失败」。
+合计 1867 条，对上第 2 节的「可运行中失败」。
 
 **这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
 `TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
@@ -2019,6 +2019,42 @@ TypeError: matchAll needs a global RegExp     # 正则明明是 global
 走了 lossy 的 `String` 路径，于是 `"𠮷".match(/./g)` 的两个半代理对子都变成了 U+FFFD
 （`charCodeAt` 是 `65533,65533` 而不是 `55362,57271`）。test262 里那几条只比 `length` 和
 `===` 到字符串，看不出码元被换了内容。改走 `checked_to_wtf8` 之后全量 **+1 / -0**。
+
+### 4.40 `@@replace` 自己扫描，`RegExpExec` 从未被调用（✅ 已修，+35 例）
+
+上一节的 `@@matchAll` 修完，同一张表里的 `@@replace` 仍是全表最大的一块：
+**70 条用例里 40 条失败**。根因和 `@@matchAll` 是同一个家族，但表现方式相反——
+`@@matchAll` 是**属性不存在**（响亮失败），`@@replace` 是**属性在、行为错**（安静答错）：
+
+```js
+var r = /a/; r.exec = () => null;
+"abc".replace(r, "X")      // 答案对（"abc"），但 exec 一次都没被调用
+```
+
+`symbol_replace` 用编译好的 matcher 直接扫描，于是三件事同时错：
+
+| 症状 | 规范要求 |
+|---|---|
+| 用户的 `exec` 从不被调用 | §22.2.6.11 步 11.a 是 `RegExpExec(rx, S)`，它读 `exec` **属性** |
+| `lastIndex` 从不写回 | 步 11.c.iii.2.c 对空匹配写 `Set(rx, "lastIndex", nextIndex)` |
+| `global`/`unicode` 读编译时的 flags | 步 10 / 11.c 是 `Get(rx, "global")` / `Get(rx, "unicode")` |
+
+重写后按规范的**字面步序**读属性，因为用例就在断言这个顺序：
+`ToString(string)`(3) → 替换值的 `IsCallable`+`ToString`(5–7，所以坏的替换值在触碰正则任何
+属性之前就抛) → `flags`(9) → `global`(10) → 仅全局分支读 `unicode`(11.c)。
+最后一条是真语义而非优化：非全局正则配一个抛异常的 `unicode` getter **不该抛**。
+
+顺带修掉两个同源错答案：
+
+- **捕获来自 `LengthOfArrayLike`**，不是内部数组长度。手工 `exec` 返回的是普通对象，
+  `array_length()` 答 `None`，于是所有捕获消失、该抛的 `toString` 也不抛了。
+- **未参与的命名组展开成空串**，不是 `"undefined"`。`groups` 上属性**存在**但值是
+  `undefined`，这是值判断不是存在判断；写错让 `"abcd"` 变成 `"undefinedcd"`。
+  这两条是我在修完后跑全量差分才发现的（**-2 回归**），不是想出来的。
+
+门禁 `scripts/regexp-dispatch.py` 从 28 条扩到 **49 条**（+21 条 `@@replace`），并新增
+`GAPS` 机制：`@@split` 走编译 matcher 而非 `SpeciesConstructor`+`RegExpExec` 是**已知缺口**
+（27/44 失败），需要以 sticky 克隆为中心的另一次重写，登记在案、一旦转通过就报 `STALE`。
 
 ### 仍然是缺口的
 

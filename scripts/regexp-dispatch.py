@@ -218,6 +218,182 @@ PROBES = [
         'var r = new RegExp(/ab/gi);\n'
         'print([r.source, r.flags, new RegExp(/ab/g, "i").flags].join("|"));',
     ),
+    # -- @@replace: the family the gate was extended for ------------------------
+    (
+        "replace:routes-through-exec",
+        # §22.2.6.11 step 11.a-11.c calls `RegExpExec`, which reads the `exec` *property*.
+        # Scanning with the compiled matcher instead ignores a user `exec` entirely — this is
+        # the bug that made 40 of the 70 `Symbol.replace` cases fail.
+        'var log = [];\n'
+        'var r = /a/; r.exec = function () { log.push("exec"); return null; };\n'
+        'print([r[Symbol.replace]("abc", "X"), log.length].join("|"));',
+    ),
+    (
+        "replace:exec-result-is-honoured",
+        # A hand-made `exec` result is the answer: `[0]` is the match and `index` its place.
+        # Ignoring them would still produce "Xbc" here, so the probe uses a shifted index.
+        'var r = /a/;\n'
+        'r.exec = function (s) { return { 0: "bc", index: 1, length: 1 }; };\n'
+        'print(r[Symbol.replace]("abcd", "X"));',
+    ),
+    (
+        "replace:exec-null-means-no-match",
+        # `null` from `exec` ends the loop and the receiver comes back unchanged.
+        'var r = /./; r.exec = function () { return null; };\n'
+        'print(r[Symbol.replace]("abc", "X"));',
+    ),
+    (
+        "replace:exec-return-type-is-checked",
+        # §7.4.14 step 5: anything but an object or `null` is a `TypeError`.
+        'var r = /./; r.exec = function () { return 1; };\n'
+        'try { r[Symbol.replace]("abc", "X"); print("no throw"); }\n'
+        'catch (e) { print(e.name); }',
+    ),
+    (
+        "replace:replacement-coerced-before-flags",
+        # Steps 5-7 run before step 9: a throwing `toString` on the replacement must throw
+        # without the regexp's `flags` getter ever running. The order is observable.
+        'var order = [];\n'
+        'var o = { toString() { order.push("repl"); return "X"; } };\n'
+        'var r = /a/; Object.defineProperty(r, "flags", { get() { order.push("flags"); return ""; } });\n'
+        'RegExp.prototype[Symbol.replace].call(r, "abc", o);\n'
+        'print(JSON.stringify(order));',
+    ),
+    (
+        "replace:global-comes-from-the-property",
+        # Step 10 is `ToBoolean(Get(rx, "global"))`, not "the pattern has the g flag". All the
+        # falsy values below must take the non-global branch.
+        'var r = /a/g; Object.defineProperty(r, "global", { writable: true });\n'
+        'var out = [];\n'
+        'for (var v of [undefined, null, 0, "", NaN]) {\n'
+        '  r.global = v; r.lastIndex = 0; out.push(r[Symbol.replace]("aaa", "b"));\n'
+        '}\n'
+        'print(JSON.stringify(out));',
+    ),
+    (
+        "replace:global-resets-lastindex",
+        # Step 11.d writes `lastIndex = 0` before the loop, and each `exec` leaves it past the
+        # match, so a global replace ends with `lastIndex` at 0 again after the reset.
+        'var r = /a/g; r.lastIndex = 99;\n'
+        'var s = r[Symbol.replace]("aa", "b");\n'
+        'print(s + "|" + r.lastIndex);',
+    ),
+    (
+        "replace:non-global-keeps-lastindex",
+        # A sticky regexp is not global: `lastIndex` is the caller\'s and must not be reset.
+        'var r = /a/y; r.lastIndex = 1;\n'
+        'print(r[Symbol.replace]("aa", "b") + "|" + r.lastIndex);',
+    ),
+    (
+        "replace:unicode-not-read-when-not-global",
+        # Step 11.c reads `unicode` **inside** the global branch. A non-global regexp whose
+        # `unicode` getter throws must therefore answer normally — reading the property
+        # unconditionally would throw, which is a hole `coerce-unicode.js` cannot see
+        # because it only varies the value, never makes the read itself throw.
+        'var r = /a/;\n'
+        'Object.defineProperty(r, "flags", { value: "" });\n'
+        'Object.defineProperty(r, "unicode", { get() { throw new Error("boom"); } });\n'
+        'try { print("ok:" + r[Symbol.replace]("a", "X")); } catch (e) { print("threw:" + e.message); }',
+    ),
+    (
+        "replace:unicode-read-when-global",
+        # …and on the global path the read does happen, so the same getter throws.
+        'var r = /a/g;\n'
+        'Object.defineProperty(r, "unicode", { get() { throw new Error("boom"); } });\n'
+        'try { print("ok:" + r[Symbol.replace]("a", "X")); } catch (e) { print("threw:" + e.message); }',
+    ),
+    (
+        "replace:empty-match-advances-by-code-point",
+        # `AdvanceStringIndex` strides a code point under `u`, so the empty matches land at
+        # 0 and 2 rather than 0,1,2,3 for the two halves of one character.
+'print(JSON.stringify("\\ud834\\udf06".replace(/(?:)/gu,"-")));',
+    ),
+    (
+        "replace:function-arguments",
+        # The callable gets match, groups, position and the whole string, in that order.
+        'var got;\n'
+        '"a1b".replace(/(\\d)/, function () { got = [].slice.call(arguments); return "X"; });\n'
+        'print(JSON.stringify(got));',
+    ),
+    (
+        "replace:function-that-matches-nothing-still-called",
+        # A functional replacement runs even when `result` has only element 0, and its own
+        # return value is `ToString`-ed.
+        'var calls = 0;\n'
+        'var s = "ab".replace(/a/, function () { calls += 1; return { toString() { return "Z"; } }; });\n'
+        'print(s + "|" + calls);',
+    ),
+    (
+        "replace:dollar-substitutions",
+        # The shared `$` expansion: `$&` is the match, `$n` a group, `$<name>` a named group,
+        # `$`` and `$\'` the text around it, `$$` a literal dollar.
+        'print(JSON.stringify(["abc".replace(/b/, "[$&]"),\n'
+        '  "abc".replace(/(b)/, "[$1]"),\n'
+        '  "abc".replace(/b/, "$`"),\n'
+        '  "abc".replace(/b/, "$\'"),\n'
+        '  "abc".replace(/b/, "$$"),\n'
+        '  "ab".replace(/(?<x>a)/, "$<x>")]));',
+    ),
+    (
+        "replace:unnamed-dollar-is-literal",
+        # `$<y>` with no named groups at all is literal text, not an empty expansion — a
+        # different rule from `$n` naming a group that did not participate.
+        'print(JSON.stringify(["ab".replace(/a/, "$<y>"), "ab".replace(/(?:a)/, "$<y>")]));',
+    ),
+    (
+        "replace:capture-coercion-throws",
+        # Group values are `ToString`-ed lazily, so a throwing group `toString` throws — even
+        # though a non-callable replacement already coerced the template.
+        'var seen = [];\n'
+        'var r = /a/;\n'
+        'r.exec = function () { return { 0: "a", 1: { toString() { seen.push("g"); throw new Error("group boom"); } }, index: 0, length: 2 }; };\n'
+        'try { r[Symbol.replace]("a", "[$1]"); seen.push("no throw"); } catch (e) { seen.push(e.message); }\n'
+        'print(JSON.stringify(seen));',
+    ),
+    (
+        "replace:unmatched-named-group-is-empty",
+        # §22.1.3.19.1 step 2.c.d: a group that did not participate is `undefined`, and an
+        # undefined named capture expands to the **empty string**, not `"undefined"`. The
+        # property does exist on `groups`, so this is a value test rather than a presence
+        # test — getting it wrong turned `"abcd"` into `"undefinedcd"` and cost two test262
+        # cases (`string-replace-undefined.js`, `groups-object-unmatched.js`).
+        'var source = "(?<fst>.)(?<snd>.)|(?<thd>x)";\n'
+        'var out = [];\n'
+        'for (var f of ["g", "", "u"]) {\n'
+        '  out.push("abcd".replace(new RegExp(source, f), "$<thd>"));\n'
+        '}\n'
+        'print(JSON.stringify(out));',
+    ),
+    (
+        "replace:groups-from-the-result",
+        # `namedCaptures` is `Get(result, "groups")`, so an `exec` can invent names that the
+        # compiled pattern never had.
+        'var r = /a/;\n'
+        'r.exec = function () { return { 0: "a", index: 0, length: 1, groups: { x: "INVENTED" } }; };\n'
+        'print(r[Symbol.replace]("a", "<$<x>>"));',
+    ),
+    (
+        "replace:get-flags-err-still-throws-when-unused",
+        # Step 9 reads `flags` even when the value is only used for `v`/`u`, so a throwing
+        # getter throws. Skipping the read because "we do not need it" is a silent hole.
+        'var r = /a/; Object.defineProperty(r, "flags", { get() { throw new Error("flags boom"); } });\n'
+        'try { r[Symbol.replace]("a", "X"); print("no throw"); } catch (e) { print(e.message); }',
+    ),
+    (
+        "replace:non-object-this-is-a-typeerror",
+        # Step 2: `Type(_rx_) is not Object`.
+        'try { RegExp.prototype[Symbol.replace].call("abc", "a", "X"); print("no throw"); }\n'
+        'catch (e) { print(e.name); }',
+    ),
+    (
+        "split:routes-through-species-and-exec",
+        # Neighbour of `@@replace` in the same table. `@@split` clones via SpeciesConstructor
+        # and then calls `RegExpExec` on the clone, not on the receiver.
+        'var log = [];\n'
+        'class R extends RegExp { constructor(p, f) { super(p, f); log.push("ctor"); } }\n'
+        'var r = new R("b", ""); log.length = 0; r.exec = function () { log.push("outer-exec"); return null; };\n'
+        'print(JSON.stringify(r[Symbol.split]("abc")) + "|" + log.join(","));',
+    ),
     (
         "dispatch:subclass-override-is-reached",
         # The point of `RegExpCreate` + `Invoke` is that a subclass's own `@@match` wins.
@@ -290,6 +466,48 @@ EXPECTED = {
         'boom',
     'ctor:copies-source-and-flags':
         'ab|gi|i',
+    'replace:routes-through-exec':
+        'abc|1',
+    'replace:exec-result-is-honoured':
+        'aXd',
+    'replace:exec-null-means-no-match':
+        'abc',
+    'replace:exec-return-type-is-checked':
+        'TypeError',
+    'replace:replacement-coerced-before-flags':
+        '["repl","flags"]',
+    'replace:global-comes-from-the-property':
+        '["baa","baa","baa","baa","baa"]',
+    'replace:global-resets-lastindex':
+        'bb|0',
+    'replace:non-global-keeps-lastindex':
+        'ab|2',
+    'replace:unicode-not-read-when-not-global':
+        'ok:X',
+    'replace:unicode-read-when-global':
+        'threw:boom',
+    'replace:empty-match-advances-by-code-point':
+        '"-𝌆-"',
+    'replace:function-arguments':
+        '["1","1",1,"a1b"]',
+    'replace:function-that-matches-nothing-still-called':
+        'Zb|1',
+    'replace:dollar-substitutions':
+        '["a[b]c","a[b]c","aac","acc","a$c","ab"]',
+    'replace:unnamed-dollar-is-literal':
+        '["$<y>b","$<y>b"]',
+    'replace:capture-coercion-throws':
+        '["g","group boom"]',
+    'replace:unmatched-named-group-is-empty':
+        '["","cd","cd"]',
+    'replace:groups-from-the-result':
+        '<INVENTED>',
+    'replace:get-flags-err-still-throws-when-unused':
+        'flags boom',
+    'replace:non-object-this-is-a-typeerror':
+        'TypeError',
+    'split:routes-through-species-and-exec':
+        '["a","c"]|ctor',
     'dispatch:subclass-override-is-reached':
         'override:abc',
     'dispatch:replace-and-split-still-route':
@@ -297,6 +515,23 @@ EXPECTED = {
 }
 
 
+
+
+# Probes that are known to fail today, with the reason. A declared gap that *starts*
+# passing is an error ("STALE"), because a gap list nobody prunes stops describing the tree
+# — the same discipline as `host-gaps.py`'s `GAPS` and `lang-diff.py`'s `skip` entries.
+#
+# This list is deliberately short. `RegExp.prototype[@@replace]` used to be 40 failing
+# test262 cases and is fixed; these are what is left in the family.
+GAPS = {
+    "split:routes-through-species-and-exec": (
+        "`RegExp.prototype[@@split]` scans with the compiled matcher instead of cloning "
+        "through SpeciesConstructor and calling `RegExpExec` on the clone (\u00a722.2.6.14). "
+        "27 of the 44 `Symbol.split` test262 cases fail on it. Not fixed in this change: it "
+        "needs the sticky-`y` clone the splitter is built around, which is a separate "
+        "rewrite from the `@@replace` one."
+    ),
+}
 
 def run(binary, source):
     """Run one probe, returning (ok, last-line-of-stdout, detail)."""
@@ -339,6 +574,7 @@ def main():
         return 0
 
     problems = []
+    stale = []
     checked = 0
 
     # The self-check that stops the recorded table from rotting: when a reference build is
@@ -365,6 +601,13 @@ def main():
         checked += 1
         ok, answer, detail = run(OURS, source)
         want = EXPECTED[name]
+        if name in GAPS:
+            if ok and answer == want:
+                stale.append(f"{name}: now passes — drop it from GAPS")
+                print(f"  STALE {name}: {GAPS[name]}")
+            elif VERBOSE:
+                print(f"  gap  {name}: {GAPS[name]}")
+            continue
         if ok and answer == want:
             if VERBOSE:
                 print(f"  ok   {name}: {want}")
@@ -374,13 +617,16 @@ def main():
         )
         print(f"  FAIL {name}: want {want!r}, got {answer!r}")
 
+    known = len(GAPS)
     print(
-        f"\nregexp-dispatch: {checked} probes; "
-        f"{'green' if not problems else 'RED'}"
+        f"\nregexp-dispatch: {checked - known} must + {known} known gaps; "
+        f"{'green' if not problems and not stale else 'RED'}"
     )
+    for line in stale:
+        print(f"STALE  {line}")
     for line in problems:
         print(f"FAIL   {line}")
-    return 0 if not problems else 1
+    return 0 if not problems and not stale else 1
 
 
 if __name__ == "__main__":

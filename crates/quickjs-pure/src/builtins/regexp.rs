@@ -987,109 +987,255 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
 
 /// `RegExp.prototype[Symbol.replace]` — §22.2.6.11, the half `String.prototype.replace` and
 /// `replaceAll` delegate to.
+///
+/// **Every match comes from `RegExpExec(R, S)`**, never from the internal matcher. That is
+/// what lets a subclass or a duck-typed object answer for itself:
+///
+/// ```js
+/// var r = /a/; r.exec = () => null; "abc".replace(r, "X")   // "abc", and exec ran once
+/// ```
+///
+/// This function used to scan with the compiled matcher directly, so the observable
+/// contract was wrong in three ways at once — `exec` was never called, `lastIndex` was
+/// never written back, and `unicode`/`global` were read off the pattern's flags instead of
+/// off the properties. Forty of the seventy `Symbol.replace` test262 cases failed on
+/// exactly those three.
+///
+/// The step order is load-bearing and matches the spec literally, because the cases assert
+/// it: `ToString(string)` (3), `IsCallable`+`ToString` of the replacement (5–7, so a bad
+/// replacement throws *before* any property of the regexp is touched), `flags` (9),
+/// `global` (10), and only then `unicode` (11.c) — which is read **only** in the global
+/// branch, so a non-global regexp with a throwing `unicode` getter does not throw.
 fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(object) = this.as_object() else {
+    let Some(object) = this.as_object().cloned() else {
         return Err(interp.type_error("Symbol.replace called on a non-object"));
     };
+    let matcher = Value::Object(object.clone());
+    // 3. `ToString(string)`.
     let text = interp.checked_to_wtf8(&arg(args, 0))?;
+    let units = text.to_units();
+    // 5–7. A functional replacement is used as-is; anything else is coerced *now*, before the
+    // regexp's own properties are read.
     let replacement = arg(args, 1);
-    let is_global = interp
-        .get_property(object, "global")?
+    let functional = matches!(&replacement, Value::Object(o) if o.is_callable());
+    let template = if functional {
+        None
+    } else {
+        Some(interp.checked_to_wtf8(&replacement)?)
+    };
+    // 9. `ToString(Get(rx, "flags"))`. Read even when the value is later unused, because the
+    // getter's side effects (and its throw) are observable.
+    let flags = interp
+        .get_property(&object, "flags")?
+        .unwrap_or(Value::Undefined);
+    let flags = interp.to_js_string(&flags)?;
+    // 10. `global` comes from the property, not `flags`. A regexp whose `global` was
+    // redefined must follow the property — `coerce-global.js` walks `undefined`, `null`, `0`,
+    // `""` and `NaN`, all of which are falsy but are not the same as "no `g` flag".
+    let global = interp
+        .get_property(&object, "global")?
         .unwrap_or(Value::Undefined)
         .to_boolean();
-    let data = data_of(interp, &Value::Object(object.clone()))?;
-    let input = MatchInput::new(&data.regex, &text);
-    // The string's own code units, which is what the output is assembled in.
-    let units = text.to_units();
-    let mut out: Vec<u16> = Vec::new();
-    let mut last = 0usize;
-    let mut scan = 0usize;
-    let mut replaced = false;
-    while scan <= input.units.len() {
-        let Some(found) = data.regex.exec_at(&input.units, scan) else {
+    // 11.a–11.d. `lastIndex` is zeroed before the loop, and `fullUnicode` is read from
+    // `unicode` — only on this path. `v` counts as unicode for `AdvanceStringIndex`.
+    let mut full_unicode = false;
+    if global {
+        let unicode = interp
+            .get_property(&object, "unicode")?
+            .unwrap_or(Value::Undefined)
+            .to_boolean();
+        let unicode_sets = if unicode {
+            false
+        } else {
+            // §22.2.6.11 step 11.c reads `unicodeSets` only when `unicode` is false, and only
+            // when the pattern has the `v` flag; `flags` already tells us that.
+            flags.contains('v')
+        };
+        full_unicode = unicode || unicode_sets;
+        interp.set_property(&object, "lastIndex", Value::Int(0))?;
+    }
+    // 12–13. Collect the matches.
+    //
+    // Each entry is the `RegExpExec` result as a *value* plus the pieces taken out of it, so
+    // an `exec` that answers a plain object with a hand-made `index` is honoured exactly like
+    // the builtin's array.
+    struct Hit {
+        result: Value,
+        /// `ToString(result[0])`, in code units.
+        matched: Vec<u16>,
+        /// `ToIntegerOrInfinity(result.index)`, clamped into the string.
+        position: usize,
+        /// The capture values as `RegExpExec` reported them, still uncoerced.
+        captures: Vec<Value>,
+    }
+    let mut hits: Vec<Hit> = Vec::new();
+    loop {
+        let subject = interp.string_wtf8(text.clone());
+        let result = regexp_exec(interp, &matcher, &subject)?;
+        let Value::Object(hit) = &result else {
             break;
         };
-        out.extend_from_slice(&units[input.offset(last)..input.offset(found.start)]);
-        let substituted = substitute(
+        let zero = interp.get_property(hit, "0")?.unwrap_or(Value::Undefined);
+        let matched = interp.checked_to_wtf8(&zero)?.to_units();
+        let index = interp
+            .get_property(hit, "index")?
+            .unwrap_or(Value::Undefined);
+        let index = interp.to_js_number(&index)?;
+        // A `lastIndex`/`index` past the end has no characters before it, but the text still
+        // appends to the end rather than panicking — the spec's `ToLength` clamps it.
+        let position = to_length(index) as usize;
+        // §22.2.6.11 step 14.b.i is `LengthOfArrayLike(result)`, which reads the `length`
+        // **property** — not the internal array length. A hand-made `exec` result is a plain
+        // object, so `array_length()` answered `None` and every group vanished; a group whose
+        // `toString` throws then never threw.
+        let length = interp
+            .get_property(hit, "length")?
+            .unwrap_or(Value::Undefined);
+        let length = to_length(interp.to_js_number(&length)?) as usize;
+        let mut captures = Vec::with_capacity(length.saturating_sub(1));
+        for i in 1..length {
+            captures.push(
+                interp
+                    .get_property(hit, &i.to_string())?
+                    .unwrap_or(Value::Undefined),
+            );
+        }
+        hits.push(Hit {
+            result,
+            matched,
+            position: position.min(units.len()),
+            captures,
+        });
+        if !global {
+            break;
+        }
+        // `matched` is empty exactly when `result[0]` is the empty string; then `lastIndex`
+        // has to advance or the loop cannot end.
+        if !hits.last().is_some_and(|h| h.matched.is_empty()) {
+            continue;
+        }
+        let this_index = interp
+            .get_property(&object, "lastIndex")?
+            .unwrap_or(Value::Int(0));
+        let this_index = interp.to_js_number(&this_index)?;
+        let next = advance_string_index(&units, to_length(this_index), full_unicode);
+        interp.set_property(&object, "lastIndex", Value::Float(next))?;
+    }
+    if hits.is_empty() {
+        return Ok(interp.string_wtf8(text));
+    }
+    // 14. Assemble.
+    let mut out: Vec<u16> = Vec::new();
+    let mut next_source_position = 0usize;
+    for hit in &hits {
+        let start = next_source_position.max(hit.position);
+        if start > units.len() {
+            break;
+        }
+        out.extend_from_slice(&units[next_source_position..start]);
+        let substituted = substitute_generic(
             interp,
             &replacement,
-            &input,
+            template.as_ref(),
+            &hit.result,
+            &hit.matched,
+            &hit.captures,
             &units,
-            &found,
-            &data.regex.names,
+            start,
         )?;
         out.extend_from_slice(&substituted);
-        last = found.end;
-        let empty = found.start == found.end;
-        scan = if empty { found.end + 1 } else { found.end };
-        replaced = true;
-        if !is_global {
-            break;
-        }
-        if empty && found.end >= input.units.len() {
-            break;
-        }
+        next_source_position = start + hit.matched.len();
     }
-    if !replaced {
-        return Ok(interp.string_wtf8(text.clone()));
+    if next_source_position < units.len() {
+        out.extend_from_slice(&units[next_source_position..]);
     }
-    out.extend_from_slice(&units[input.offset(last)..]);
     Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&out)))
 }
 
-/// Apply a replacement: a function receives the match and its groups, a string has its
-/// `$&`, `$n`, `$<name>`, `` $` ``, `$'` and `$$` expanded by the shared
-/// [`get_substitution`], which is also what `String.prototype.replace{,All}` use — one
-/// implementation so the two cannot disagree about `$`.
+/// Expand one match of `RegExp.prototype[@@replace]`.
+///
+/// Every capture is a **value** out of the `RegExpExec` result, `ToString`-ed here, rather
+/// than a slice this function takes itself — an `exec` that returns `{ 0: ..., 1: { toString
+/// throws } }` is observable, and `result-coerce-capture-err.js` asserts the throw.
 #[allow(clippy::too_many_arguments)]
-fn substitute(
+fn substitute_generic(
     interp: &mut Interp<'_>,
     replacement: &Value,
-    input: &MatchInput,
+    template: Option<&crate::value::Wtf8>,
+    result: &Value,
+    matched: &[u16],
+    captures: &[Value],
     units: &[u16],
-    found: &crate::regexp::Match,
-    names: &[(String, usize)],
+    position: usize,
 ) -> JsResult<Vec<u16>> {
-    let start = input.offset(found.start);
-    let end = input.offset(found.end);
+    // 14.c. A callable replacement gets the match, every group, the position and the string.
     if let Value::Object(function) = replacement
         && function.is_callable()
     {
-        let mut args: Vec<Value> = vec![interp.string_wtf8(input.slice(found.start, found.end))];
-        for group in found.captures.iter().skip(1) {
-            args.push(match group {
-                Some((start, end)) => interp.string_wtf8(input.slice(*start, *end)),
-                None => Value::Undefined,
-            });
-        }
-        // `position` is a code unit offset; the matched text is the match itself rather than
-        // a re-slice, so a match that split a surrogate pair keeps both halves.
-        args.push(Value::Int(start as i32));
+        let mut args: Vec<Value> =
+            vec![interp.string_wtf8(crate::value::Wtf8::from_units(matched))];
+        args.extend(captures.iter().cloned());
+        args.push(Value::Int(position as i32));
         args.push(interp.string_wtf8(crate::value::Wtf8::from_units(units)));
-        let result = interp.call_value(Value::Object(function.clone()), Value::Undefined, args)?;
-        // The function's result keeps any unpaired surrogate it produced.
-        return Ok(interp.checked_to_wtf8(&result)?.to_units());
+        // 14.c.ix: the *result* of the call is `ToString`-ed, keeping any unpaired surrogate
+        // it produced.
+        let outcome = interp.call_value(Value::Object(function.clone()), Value::Undefined, args)?;
+        return Ok(interp.checked_to_wtf8(&outcome)?.to_units());
     }
-    let template = interp.checked_to_wtf8(replacement)?;
-    // The captures in code units, capture 0 being the whole match: the shared expansion
-    // indexes `input` with them.
-    let captures: Vec<Option<(usize, usize)>> = found
-        .captures
-        .iter()
-        .map(|group| group.map(|(start, end)| (input.offset(start), input.offset(end))))
-        .collect();
+    let Some(template) = template else {
+        // A non-callable replacement was coerced by the caller; reaching here would mean the
+        // two decisions disagreed.
+        return Err(interp.type_error("replacement was neither callable nor coerced"));
+    };
+    // 14.d.ii: `namedCaptures` is `Get(result, "groups")`, and `undefined` means "no named
+    // groups at all", which is what makes `$<y>` literal rather than empty.
+    let named_captures = match result.as_object() {
+        Some(hit) => interp
+            .get_property(hit, "groups")?
+            .unwrap_or(Value::Undefined),
+        None => Value::Undefined,
+    };
+    let mut named: Vec<(String, Vec<u16>)> = Vec::new();
+    let mut has_names = false;
+    if let Value::Object(groups) = &named_captures {
+        has_names = true;
+        // The property *names* of the groups object, in insertion order, are the group names.
+        for key in groups.own_property_keys() {
+            let Some(name) = key.as_str().map(str::to_string) else {
+                continue;
+            };
+            let value = interp
+                .get_property(groups, &name)?
+                .unwrap_or(Value::Undefined);
+            // §22.1.3.19.1 step 2.c.d: an **undefined** capture is the *empty* string, not
+            // `"undefined"`. The property exists on the groups object either way, so this is
+            // a value test, not a presence test — `string-replace-undefined.js` walks a
+            // pattern whose `thd` group never participates.
+            let units = match value {
+                Value::Undefined => Vec::new(),
+                other => interp.checked_to_wtf8(&other)?.to_units(),
+            };
+            named.push((name, units));
+        }
+    }
+    let mut owned: Vec<Option<Vec<u16>>> = Vec::with_capacity(captures.len() + 1);
+    owned.push(Some(matched.to_vec()));
+    for capture in captures {
+        owned.push(match capture {
+            Value::Undefined => None,
+            other => Some(interp.checked_to_wtf8(other)?.to_units()),
+        });
+    }
     let mut out: Vec<u16> = Vec::new();
     get_substitution(
         &mut out,
-        &template,
+        template,
         &Substitution {
             input: units,
-            position: start,
-            match_len: end - start,
-            captures: &captures,
-            // `None` when the pattern has no named groups at all, which is a different rule
-            // from "no group by that name" — see `Substitution::names`.
-            names: (!names.is_empty()).then_some(names),
+            position,
+            match_len: matched.len(),
+            captures: &owned,
+            names: has_names.then_some(named.as_slice()),
         },
     );
     Ok(out)
