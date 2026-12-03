@@ -5,7 +5,7 @@
 //! tracked is the upstream release whose version string is
 //! [`COMPAT_VERSION`].
 //!
-//! # Current state (v0.15.2 — milestones M0–M12a)
+//! # Current state (v0.15.3 — milestones M0–M12a)
 //!
 //! Source is parsed, compiled to bytecode and executed: [`Context::eval`] runs a
 //! script and returns its completion value, and [`Context::output`] holds whatever
@@ -69,10 +69,13 @@
 //! walks. `Array.from` had neither until v0.15.2 — it drained the iterator into a `Vec`
 //! and only then ran the mapper, so `Array.from(neverEnding, () => { throw x })` hung
 //! instead of throwing `x`, and an endless iterator with no mapper hung outright.
-//! §23.1.2.1 interleaves the three steps for exactly this reason. `collect_iterable` still
-//! *stops* at its cap rather than reporting one: `new AggregateError(endlessIterator)`
-//! answers whatever it collected instead of failing (`AggregateError/errors-iterabletolist`
-//! expects the walk to be abandoned), so the bound wants to become an error there too.
+//! §23.1.2.1 interleaves the three steps for exactly this reason.
+//!
+//! One detail of the iterator protocol is easy to get wrong and worth naming: §7.4.3 reads
+//! `value` **only** when `done` is false. Reading it unconditionally ran a `value` getter on
+//! the terminal step, which made `AggregateError/errors-iterabletolist` collect three values
+//! where two exist and made every `Iterator.prototype` helper fail
+//! `next-method-returns-throwing-value-done`; fixing it cleared nineteen tests at once.
 //!
 //! See `docs/requirements.md` in the repository for the milestone plan and
 //! `docs/test262-status.md` for the measured language coverage.

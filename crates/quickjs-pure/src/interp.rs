@@ -12346,10 +12346,12 @@ impl<'a> Interp<'a> {
         Ok(true)
     }
 
-    /// Collect everything an iterable yields, closing it if the walk is abandoned.
+    /// Collect everything an iterable yields.
     ///
     /// The cap is a guard against a generator that never ends: an unbounded collect would
-    /// be an out-of-memory abort rather than a catchable error.
+    /// be an out-of-memory abort rather than a catchable error. The spec has no such bound,
+    /// so exceeding it is a `RangeError` — a deliberate resource limit, the same shape as
+    /// `MAX_ARRAY_LIKE` in the `Array` builtins.
     pub fn collect_iterable(&mut self, value: &Value) -> JsResult<Vec<Value>> {
         const MAX_ITEMS: usize = 1 << 24;
         let iterator = self.get_iterator(value)?;
@@ -12361,6 +12363,10 @@ impl<'a> Interp<'a> {
             }
             out.push(element);
             if out.len() > MAX_ITEMS {
+                // Close before refusing: the walk is being abandoned, so the iterator's
+                // `return` has to run (§7.4.6). Leaving it open left a `finally` block
+                // unrun and a locked resource unreleased.
+                self.close_iterator_after_throw(&iterator)?;
                 return Err(self.range_error("iterable is too long to collect"));
             }
         }
@@ -12756,6 +12762,20 @@ impl<'a> Interp<'a> {
         })
     }
 
+    /// §7.4.6 `IteratorClose` where an error is already propagating, so the `return` result
+    /// cannot replace it.
+    fn close_iterator_after_throw(&mut self, iterator: &Iterator) -> JsResult<()> {
+        let method = self.read_field(&iterator.object, "return")?;
+        if matches!(method, Value::Undefined | Value::Null) {
+            return Ok(());
+        }
+        if !matches!(&method, Value::Object(object) if object.is_callable()) {
+            return Err(self.type_error("iterator return is not a function"));
+        }
+        self.call_value(method, iterator.object.clone(), Vec::new())?;
+        Ok(())
+    }
+
     /// One step of an internal iterator: the value and whether it is exhausted.
     pub(crate) fn iterator_step(&mut self, iterator: &Iterator) -> JsResult<(Value, bool)> {
         // A real iterator (`next` is a function) answers with a result object.
@@ -12768,10 +12788,18 @@ impl<'a> Interp<'a> {
             let done = self
                 .get_property(&result, "done")?
                 .is_some_and(|value| value.to_boolean());
+            // §7.4.3 `IteratorComplete`/`IteratorValue`: `value` is read **only** when
+            // `done` is false. Reading it unconditionally ran a throwing `value` getter on
+            // the terminal step — `AggregateError/errors-iterabletolist` counts the reads
+            // and expects `[1, 2]` from a three-step iterator, not `[1, 2, 3]`. It also
+            // made an unrelated `value` getter observable after the loop was over.
+            if done {
+                return Ok((Value::Undefined, true));
+            }
             let value = self
                 .get_property(&result, "value")?
                 .unwrap_or(Value::Undefined);
-            return Ok((value, done));
+            return Ok((value, false));
         }
         // An iterator whose `next` is not callable is treated as exhausted, which is
         // what `for (x of {})` relies on: `for_of_start` has already refused the ones

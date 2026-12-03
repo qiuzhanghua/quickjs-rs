@@ -2,6 +2,48 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.15.3 — 2026-12-03
+
+**`IteratorComplete` 之后仍去读 `value`：终局那一步的属性 getter 被跑了一次。**
+
+§7.4.3 的写法是：先 `Get(result, "done")`，**`done` 为假时**才 `Get(result, "value")`。
+我们两句话都读了，无条件：
+
+```js
+var values = [];
+var it = { [Symbol.iterator]() { var n = 0; return { next() {
+  n += 1; return { done: n === 3, get value() { values.push(n) } } } } } };
+new AggregateError(it);        // v0.15.2：values 是 [1, 2, 3]
+```
+
+一个三步的迭代器只有两个元素，第三个结果对象的 `value` 属于「不会到达」的分支。
+多读一次不只是多一个副作用——`next-method-returns-throwing-value-done` 那一族
+用例的 `value` getter 会**抛错**，于是本来正常的遍历在收尾时炸掉。
+
+影响面比预想大得多。除 `AggregateError/errors-iterabletolist` 外，整个
+`Iterator.prototype` 家族（`map`/`filter`/`take`/`drop`/`flatMap`/`reduce`/`toArray`/
+`forEach`/`every`/`some`/`find`/`includes`/`chunks`/`windows`）以及 `Iterator.concat`、
+`Iterator.zip`、`Iterator.zipKeyed` 共用这条路径，**一处修完同时清掉 19 个用例**。
+这是那种「一个底层函数写错、上层十几个方法集体失守」的典型。
+
+顺带把 `collect_iterable` 到达上限时的行为补全：它原来直接 `RangeError`，不调迭代器的
+`return`，也就是放弃遍历时没有 `IteratorClose`（§7.4.6）——一个 `finally` 块不会跑、
+一个被锁住的资源不会释放。现在先关再报。
+
+| | 前 | 后 |
+|---|---|---|
+| test262 built-ins | 16581/18232（90.9%） | **16600/18232（91.0%）** |
+| 逐用例差分 | — | **+19 / −0** |
+| `AggregateError` | 19/24 | **20/24** |
+
+反向验证：把 `iterator_step` 改回无条件读 `value`，`values` 重新变成 `[1, 2, 3]`。
+
+`cargo test` 74 套全过，`scripts/check.sh` 全绿，26 个已发布数字全部匹配。
+
+剩余 1 个 hang 是既有的、与迭代器取值无关：`Iterator/prototype/windows/
+throws-typeerror-when-generator-is-running` 与 `AsyncFromSyncIteratorPrototype/next/
+for-await-next-rejected-promise-close`，基线里就在失败列表，本轮前后一致。
+
 ## v0.15.2 — 2026-12-03
 
 **`Array.from` 的求值顺序是错的：先收集完再映射。遇到不结束的迭代器，它挂死；遇得到，它也漏掉 `IteratorClose`。**
