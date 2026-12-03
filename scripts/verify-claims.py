@@ -390,7 +390,7 @@ def main():
         ]
     else:
         ratios = []
-    match = re.search(r"性能：13 个用例 \*\*([0-9]\.[0-9][0-9])×–([0-9]\.[0-9][0-9])×", read(README))
+    match = re.search(r"性能：14 个用例 \*\*([0-9]\.[0-9][0-9])×–([0-9]\.[0-9][0-9])×", read(README))
     if ratios and match:
         check("性能范围 下界", match.group(1), f"{min(ratios):.2f}")
         check("性能范围 上界", match.group(2), f"{max(ratios):.2f}")

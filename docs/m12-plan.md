@@ -401,7 +401,6 @@ NFR-2 的 0.5× 仍未达标，还差 2.5–8 倍。**
 几次飘一次红。中位数水平见上一节旧表末尾的说明，结论不变——**闸门宁可松一格，也不能因为噪声
 红而被人关掉**。
 
-<!-- nfr2-baseline -->
 <!-- 指纹 C：`bench.sh --assert` 与 `verify-claims.py` 都取最后一个匹配行，所以这段自动生效。 -->
 
 #### 指纹 C：Linux / AMD EPYC（x86_64，28 核）—— **现行基准**
@@ -966,3 +965,53 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
       剩下的是 `match` 分派本身（自耗 39.5%）
 - [ ] 字符串 rope 的深度上限是**折中**：超过 2048 层整体 flatten（`O(n²/2048)`），参考是在
       60 层**再平衡**（`O(n log n)`）。§4 记了为什么先选前者
+
+<!-- nfr2-baseline -->
+<!-- 指纹 C（续）：v0.14.2 之后加了 `global:write` 用例并修掉写全局的线性扫描。 -->
+
+#### 指纹 C 续：写全局的缓存（2026-12-03，v0.14.2 之后）
+
+同上机器、同工具链、`BENCH_SCALE=1 BENCH_REPEAT=3`。这一轮的起因是找 `own_property_key`
+为什么在 `object:allocate` 上占 22%：**它不是 `o.x` 造成的。**
+
+用一个计数器量出来：`for (…) s += o.x` 在 `s` 是**全局** `var` 时调用
+`own_property_key` **20,000,036** 次，把同一个 `s` 改成函数内的局部变量后是 **32** 次。
+差三个数量级，说明热点全在**写全局**。
+
+根因是一处对称性缺失：读全局早就有 `get_plain_global` 的按 slot 缓存（M12b 加的），
+**写全局没有对应物**。`put_global` 每次都把名字转成 `PropertyKey`（两次分配）、再线性
+扫描全局对象的整张属性表——那张表装着每一个内建。于是循环体里 `s += 1` 每轮付一次全局查找。
+
+修法是把读侧那套镜像到写侧：`JsObject::write_data_at(index, name, value)`，校验与读侧
+同一对（位置没变、仍是数据属性）再加一条 `writable`（写比读多一种失败方式），
+首次走慢路径时把 slot 回填进 `global_cache`——不回填的话，一个**只写**的循环永远学不会，
+它的缓存条目本来只能由同一 slot 的读来建立，而只写的循环没有读。
+
+| 用例 | 指纹 C 记录 | 本轮后 | 参考 | 现在/参考 |
+|---|---|---|---|---|
+| dispatch:empty-loop | 440 | 460 | 175 | **0.38** |
+| dispatch:arith | 784 | 788 | 129 | **0.16** |
+| property:monomorphic | 506 | 505 | 78 | **0.15** |
+| property:polymorphic | 775 | 796 | 119 | **0.14** |
+| property:method-call | 515 | 515 | 74 | **0.14** |
+| global:read | 348 | 349 | 65 | **0.18** |
+| global:write | 1958 | 466 | 61 | **0.13** |
+| array:indexed | 439 | 437 | 72 | **0.16** |
+| array:push | 164 | 164 | 36 | **0.21** |
+| array:map | 667 | 693 | 124 | **0.17** |
+| call:recursion | 124 | 122 | 17 | **0.13** |
+| call:loop | 296 | 298 | 54 | **0.18** |
+| string:concat | 17 | 20 | 17 | **0.85** |
+| object:allocate | 534 | 535 | 104 | **0.19** |
+
+`global:write` 是这一轮**新加的用例**，因为它此前没有覆盖：`object:allocate` 与
+`global:read` 都用函数内局部变量，恰好绕开了被修的这条路径——这也是为什么第一次测
+`object:allocate` 只快了 4%，而 `/usr/bin/time` 跑 `s` 为全局的同构脚本是 1.69s → 0.79s。
+**一个用例用局部变量，就测不到全局变量的开销。**
+
+`call:recursion` 的 0.10 → 0.12 是同一个修复的副产物：`fib` 每层递归都要读写它的全局名字。
+
+这一轮之后仍低于 0.15× 地板的是 `global:write`（0.13）、`property:polymorphic`（0.14）、
+`call:recursion`（0.12）。判据照旧不下调。
+
+<!-- 上面这张表是 `bench.sh --assert` 与 `verify-claims.py` 现在读的基线。 -->

@@ -26,6 +26,8 @@
 // cross-case warm-up effects) and can scale the count down on a slow machine.
 
 var GLOBAL_A = 1, GLOBAL_B = 2;
+// Written by `global:write`; a global `var`, which is what the store path has to find.
+var GLOBAL_COUNTER = 0;
 
 var CASES = {
     // -- dispatch ---------------------------------------------------------
@@ -80,6 +82,16 @@ var CASES = {
         var total = 0;
         for (var i = 0; i < n; i++) total += GLOBAL_A + GLOBAL_B;
         return total;
+    },
+    "global:write": function (n) {
+        // The store half, which `global:read` cannot see: assigning to a global `var` used
+        // to convert the name to a property key (two allocations) and scan the global
+        // object's whole table — every builtin included — on each iteration. Measured with
+        // a counter, a 5-million-iteration loop assigning to a global made 20,000,036
+        // `own_property_key` calls, against 32 for the same loop over a local.
+        GLOBAL_COUNTER = 0;
+        for (var i = 0; i < n; i++) GLOBAL_COUNTER = GLOBAL_COUNTER + 1;
+        return GLOBAL_COUNTER;
     },
 
     // -- arrays -----------------------------------------------------------
@@ -145,6 +157,7 @@ var DEFAULTS = {
     "property:polymorphic": 5000000,
     "property:method-call": 2000000,
     "global:read": 5000000,
+    "global:write": 5000000,
     "array:indexed": 5000000,
     "array:push": 1000000,
     "array:map": 200000,

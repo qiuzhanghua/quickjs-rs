@@ -95,9 +95,11 @@
   `for (const x of …)` 每次迭代的新绑定（闭包此前捕获到最后一个值）。
   顺带修掉一个"接受了但被忽略"的选项 `--no-unhandled-rejection`，并纠正了尺子的口径
   ——原因写在 [`CHANGELOG.md`](CHANGELOG.md) 与 [`docs/test262-status.md`](docs/test262-status.md) §4.33。
-  性能：13 个用例 **0.10×–0.58× C 版**（换机器后按**指纹 C** 重测并重记基线，见
+  性能：14 个用例 **0.13×–0.85× C 版**（换机器后按**指纹 C** 重测并重记基线，见
   [`docs/m12-plan.md`](docs/m12-plan.md) 最后一节；`array:push` 因为改写接收者掉到 0.07×，
-  补了元素向量快路径后回到 0.19×）
+  补了元素向量快路径后回到 0.21×）。**NFR-2 的 0.5× 整体仍未达标**，且判据不下调：
+  低于 0.15× 地板的是 `property:polymorphic` 0.14、`property:method-call` 0.14、
+  `global:write` 0.13、`call:recursion` 0.13
 - 📌 上一版 **v0.10.1** —— **限制真的会停住**：`--memory-limit` / `--stack-size` 不再是
   帮助里的谎话。`var a = []; for(;;) a.push(1.5)` 现在抛可 `catch` 的 `InternalError: out of
   memory`，深递归抛 `InternalError: stack overflow`（参考的错误形状，不是 V8 的字符串）。

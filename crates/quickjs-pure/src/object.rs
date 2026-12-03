@@ -2891,12 +2891,6 @@ impl JsObject {
 
     /// The own data property at `index`, if the key there is still `name`.
     ///
-    /// The global-variable cache's validation. It takes a `&str` rather than a
-    /// `PropertyKey` on purpose: building a key allocates, and a cache that allocates on
-    /// every hit is not a cache. The index and the name together are enough — the caller
-    /// has already compared the name to the one it recorded.
-    /// The own data property at `index`, if the key there is still `name`.
-    ///
     /// The global-variable cache's validation. The caller passes the name it is looking
     /// for and this compares it against *the table's* entry — catching both the property
     /// being replaced by an accessor and the entry moving when a delete shifted the `Vec`.
@@ -2910,6 +2904,32 @@ impl JsObject {
             return None;
         }
         property.value.clone()
+    }
+
+    /// Store `value` at the own data property `index`, if the table still has `name`
+    /// there as a writable data property.
+    ///
+    /// The write half of [`Self::data_property_at`], and it exists for the same reason the
+    /// read half does: assigning to a global `var` went through `set_property_with`, which
+    /// converts the name to a `PropertyKey` (two allocations) and then linearly scans the
+    /// global object's table — which holds every builtin. A loop body like `s += 1` paid
+    /// that on every iteration: measured with a counter, a 5-million-iteration loop
+    /// assigning to a global made 20,000,036 `own_property_key` calls where the same loop
+    /// over a local made 32.
+    ///
+    /// Re-validation is the same pair the read half checks — the entry has not moved and
+    /// is still a data property — plus `writable`, because a store has one more way to
+    /// fail than a load.
+    pub fn write_data_at(&self, index: usize, name: &str, value: Value) -> bool {
+        let mut data = self.data.borrow_mut();
+        let Some((existing, property)) = data.props.get_mut(index) else {
+            return false;
+        };
+        if existing.as_str() != Some(name) || property.is_accessor() || !property.writable {
+            return false;
+        }
+        property.value = Some(value);
+        true
     }
 
     /// The number of own properties, for an inline cache's invalidation guard.

@@ -4657,7 +4657,26 @@ impl<'a> Interp<'a> {
             cell.set(value);
             return Ok(());
         }
+        // The write half of [`Self::get_plain_global`]'s cache. `get_plain_global` has
+        // remembered a global's slot index since M12b, but the *store* side never did: it
+        // converted the name to a `PropertyKey` (two allocations) and then scanned the
+        // global object's whole table — which holds every builtin — on every assignment to
+        // a global `var`. A loop like `for (…) s += o.x` over a global `s` therefore paid a
+        // full global lookup per iteration; measured with a counter, `s` as a global made
+        // 20,000,036 `own_property_key` calls where the same loop with `s` local made 32.
+        //
+        // Re-validated exactly like the read: same object, same index, still the name, and
+        // — the one extra check a store needs — still writable. A global that is an
+        // accessor, non-writable, or inherited fails here and falls through to the full
+        // path below, which reports the failure the way it always did.
+        let site = slot & (GLOBAL_CACHE_SLOTS - 1);
         let global = self.realm.global.clone();
+        if let Some(cached) = &self.global_cache[site]
+            && global.upgrades_to(&cached.object)
+            && global.write_data_at(cached.index, &name, value.clone())
+        {
+            return Ok(());
+        }
         match global.own_property(&name) {
             // A `var` global is writable, so the store goes straight through — but
             // through the property, so `globalThis.v = 3` and `v = 3` agree. A failed
@@ -4670,7 +4689,20 @@ impl<'a> Interp<'a> {
                 } else {
                     DeleteFailure::Ignore
                 };
-                self.set_property_with(&global, &name, value, on_failure)
+                let result = self.set_property_with(&global, &name, value, on_failure);
+                // Teach the cache the slot for a plain writable own data property, which is
+                // what a declared `var` is. Without this the fast path above could never
+                // fire for a global that is only ever *written* — its entry would have to
+                // be put there by a read of the same slot, and a write-only loop has none.
+                if result.is_ok()
+                    && let Some(index) = global.own_data_index(&name)
+                {
+                    self.global_cache[site] = Some(GlobalCache {
+                        object: global.downgrade(),
+                        index,
+                    });
+                }
+                result
             }
             // Only an implicit global reaches here. In sloppy mode `x = 1` with no
             // declaration creates a *configurable* property, which is what makes it
