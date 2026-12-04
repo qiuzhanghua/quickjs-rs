@@ -13415,6 +13415,25 @@ impl<'a> Interp<'a> {
         })
     }
 
+    /// §7.4.2 `GetIteratorFromMethod`: `value` is already the iterator, so only `next` is
+    /// read — `@@iterator` is **not** consulted.
+    ///
+    /// The distinction is observable and test262 exercises it: a set-like object's `keys`
+    /// may return a bare `{ next() {...} }` with no `Symbol.iterator` at all, and
+    /// `Set/prototype/*/set-like-class-order` hands back exactly that (an object whose
+    /// `next` is a getter recording the read). Routing through [`Interp::get_iterator`]
+    /// refused it with "[object Object] is not iterable".
+    pub(crate) fn iterator_from_method(&mut self, value: Value) -> JsResult<Iterator> {
+        if !matches!(value, Value::Object(_)) {
+            return Err(self.type_error("iterator is not an object"));
+        }
+        let next = self.read_field(&value, "next")?;
+        Ok(Iterator {
+            object: value,
+            next,
+        })
+    }
+
     pub(crate) fn get_iterator(&mut self, value: &Value) -> JsResult<Iterator> {
         let key = self.realm.well_known_key(WellKnown::Iterator);
         let method = self.read_field_key(value, &key)?;
@@ -13443,6 +13462,23 @@ impl<'a> Interp<'a> {
             object: iterator,
             next,
         })
+    }
+
+    /// §7.4.6 `IteratorClose` after a **normal** completion: the iterator is being left
+    /// early by design (a `break` out of a `for-of`, a search that found its answer), so an
+    /// exception from `return` propagates normally instead of being swallowed. That is the
+    /// opposite of [`Interp::close_iterator_after_throw`], and the two are separate methods
+    /// because confusing them is exactly the bug both exist to avoid.
+    pub(crate) fn close_iterator(&mut self, iterator: &Iterator) -> JsResult<()> {
+        let method = self.read_field(&iterator.object, "return")?;
+        if matches!(method, Value::Undefined | Value::Null) {
+            return Ok(());
+        }
+        if !matches!(&method, Value::Object(object) if object.is_callable()) {
+            return Err(self.type_error("iterator return is not a function"));
+        }
+        self.call_value(method, iterator.object.clone(), Vec::new())?;
+        Ok(())
     }
 
     /// §7.4.6 `IteratorClose` where an error is already propagating, so the `return` result

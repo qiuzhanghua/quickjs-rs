@@ -10,7 +10,15 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.16.3**（minor）—— **`Object.freeze` 手写版三处都不是规范的动作，`%ThrowTypeError%` 只有一个入口而我们没有。**
+- 📌 **v0.16.4**（minor）—— **`Set` 七个 set-like 方法的两条路都是可观察的，`Iterator` helper 的两条关闭规则方向相反。**
+  `intersection`/`difference`/`isDisjointFrom` 的 `size` 比较不是优化：一条路从不调 `other.keys()`，
+  另一条从不调 `other.has`，走错就报错。而 `GetSetRecord` 之后必须**重读** `this`——这些方法都在和
+  用户代码交错。`symmetricDifference` 的形状也和直觉相反（不是"两个差集的并集"）。`Iterator` 那边：
+  回调抛错**要**转发源的 `return`，源的 `next` 抛错**不要**（helper 是 generator，完成态的
+  `return()` 是 no-op）——一个标志表达不了两件事。计数参数也不是 `ToIntegerOrInfinity`：
+  `NaN`/`undefined` 要 `RangeError`，`Infinity` 要接受。test262
+  **17284 → 17343（94.2% → 94.5%）**，逐用例 **+59 / −0**。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 上一版 **v0.16.3**（minor）—— **`Object.freeze` 手写版三处都不是规范的动作，`%ThrowTypeError%` 只有一个入口而我们没有。**
   13 条用例靠 `Object.getOwnPropertyDescriptor(function(){"use strict";return arguments;}(),
   "callee").get` 找 `%ThrowTypeError%`——严格模式 arguments 根本没有 `callee` 访问器。补上后
   发现那个函数也不冻结（`length`/`name` 必须全 false）。而 `freeze`/`seal`/`isFrozen`/`isSealed`

@@ -29,12 +29,12 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 #
 # 这里写 path + version 而不是 `workspace = true`：workspace 继承会把依赖名固定
 # 成包名，改不了名。version 与 workspace 同步的规则见根 Cargo.toml 的注释。
-engine = { package = "quickjs-pure", path = "../quickjs-pure", version = "0.16.3" }
+engine = { package = "quickjs-pure", path = "../quickjs-pure", version = "0.16.4" }
 
 # `js-gc` is named directly because a `Gc<T>` handle appears in the signatures this layer
 # bridges (`new_array_buffer` returns one). Re-exporting it from the engine would work but
 # would make the engine's public API grow for this layer's convenience.
-js-gc = { package = "quickjs-gc", path = "../quickjs-gc", version = "0.16.3" }
+js-gc = { package = "quickjs-gc", path = "../quickjs-gc", version = "0.16.4" }
 
 # `libc` 只为一件事而来：`dlopen`/`dlsym` 和 `RTLD_NOW`/`RTLD_LOCAL`。原生模块加载
 # 没有安全封装可用——`libloading` 是一个第三方 crate，而这一层的依赖面已经写进

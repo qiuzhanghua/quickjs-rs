@@ -2,6 +2,76 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.4 — 2026-12-05
+
+**`Set` 的七个 set-like 方法：两条路都是可观察的；`Iterator` helper：两条关闭规则方向相反。**
+
+继续按失败签名聚类。`Set/prototype` 有 31 条失败，签名看着毫不相干（"should not call
+`keys`"、结果顺序、`has` 不该被调用），其实是同一个结构的两个侧面。`Iterator/prototype`
+的 28 条同理。
+
+### `Set`：`size` 比较决定**可观察**的分支
+
+| 方法 | `this.size ≤ other.size` | `this.size > other.size` |
+|---|---|---|
+| `intersection` | 遍历接收者，问 `other.has` | 迭代 `other.keys()`，留下接收者持有的 |
+| `difference` | 遍历接收者，问 `other.has` | 迭代 `other.keys()`，从副本里**删**命中的 |
+| `isDisjointFrom` | 遍历接收者，问 `other.has` | 迭代 `other.keys()`，查接收者 |
+
+两条路不只是快慢：一条**从不调用** `other.keys()`，另一条**从不调用** `other.has`。
+原实现一律走 `has` 循环，于是 `set-like-array`（让 `keys` 抛）和
+`difference/set-like-class-mutation`（让 `has` 抛）双双失败。
+
+### `Set`：接收者必须**实时**重读
+
+`GetSetRecord(other)` 读 `size`/`has`/`keys`，而这些可以是 getter、可以改 `this`。
+顺序是先读 record 再重读 `this`，之后每步再查一次。三种写法都能被观察到：
+先读 `this` → `union` 从过期快照作答；快照后循环 → `symmetricDifference` 丢掉
+`next` 里才出现的键；只查一次 → `isDisjointFrom` 会把 `has` 刚删掉的键再问一遍，
+`isSubsetOf` 则会漏掉"`has` 删了它所以不该再问"。
+
+### `Set`：`symmetricDifference` 的形状和直觉相反
+
+不是"两个差集的并集"，而是「用接收者条目做初始结果，然后对 `other.keys()` 的每一项：
+接收者此刻持有就删掉，否则追加」。`add-not-called`/`delete-not-called` 还要求不能用
+`Set.prototype.add`/`delete` 实现。
+
+顺带：`Set.add(-0)` 存的是 `-0`（构造器走 `normalize_key` 归一成 `+0`，`add` 忘了调）；
+`GetSetRecord` 不校验 `size` 是 `NaN`/负数。
+
+### `Iterator` helper：两条关闭规则方向相反
+
+helper 的实体是 generator，所以：
+
+* **回调抛错** → `IteratorClose` 跑，源的 `return` 调用一次（`mapper-throws`）；
+* **源的 `next` 抛错** → 异常穿过 generator 完成流程，helper 就此完成，之后 `return()`
+  是完成态 generator 的 no-op，**不再转发**（`completed-after-abrupt-completion`）。
+
+一个 `DONE` 标志表达不了两件事：第一版都当"已完成"→ `mapper-throws` 系列 6 条回归；
+第二版都转发 → `completed-after-abrupt-completion` 系列失败。最终由 `step_source`
+（源抛错时置 `DONE`）与 `helper_next`（回调抛错时调 `close_helper`）分工，两者互斥。
+
+### `Iterator`：计数参数不是 `ToIntegerOrInfinity`
+
+规范是 `ToNumber` → 截断 → `>= 0` 且 `≤ 2^53-1`。差别在三个值：
+
+| 输入 | `ToIntegerOrInfinity` | 规范要求 |
+|---|---|---|
+| `NaN` | `0`（接受） | **`RangeError`** |
+| `undefined` | `NaN`→`0`（接受） | **`RangeError`** |
+| `Infinity` | `+∞` | **接受**（无上限） |
+
+所以 `is_nan()` 要单独判，上界只对**有限**值生效。
+
+另加 `RUNNING` 标志：helper 是 generator，源 `next` 里再调 helper 自己的 `next` 是
+`TypeError`（`throws-typeerror-when-generator-is-running`，每个 helper 一份）。
+
+### 实测
+
+test262 **17284 → 17343/18357（94.2% → 94.5%）**，逐用例 **+59 / −0**。
+`Set/prototype` 七个方法 186 条全部 100%；`drop` 36/36、`chunks` 38/40、
+`take` 33/35、`windows` 37/42。
+
 ## v0.16.3 — 2026-12-05
 
 **`Object.freeze` 手写的三处都不是规范的动作，`%ThrowTypeError%` 只有一个入口而引擎里没有。**

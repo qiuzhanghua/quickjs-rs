@@ -425,7 +425,10 @@ fn set(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
 /// `set.add(value)`, which answers the set itself.
 fn add(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (object, mut entries) = entries_of(interp, &this)?;
-    let value = arg(args, 0);
+    // §24.2.3.1 step 5 stores `-0` as `+0`. `normalize_key` is the one place that knows
+    // this, and `add` was the caller that forgot it: `new Set().add(-0)` answered `-0` under
+    // `Object.is` while the constructor's own path (through `set_entry`) answered `+0`.
+    let value = normalize_key(arg(args, 0));
     if !entries
         .iter()
         .any(|(existing, _)| existing.same_value_zero(&value))
@@ -467,7 +470,20 @@ fn set_record(interp: &mut Interp<'_>, value: &Value) -> JsResult<SetRecord> {
         None | Some(Value::Undefined) => {
             return Err(interp.type_error("the argument has no size property"));
         }
-        Some(value) => interp.to_js_number(&value)?,
+        // §24.2.1.2 step 4: `ToNumber` first, *then* the two refusals. `NaN` is not "0" and
+        // a negative `size` is not an empty set — a set-like object whose `size` is either is
+        // malformed, and every method must say `TypeError` before reading `has` or `keys`.
+        // Both were accepted, which is `size-is-a-number` in all seven methods.
+        Some(value) => {
+            let number = interp.to_js_number(&value)?;
+            if number.is_nan() {
+                return Err(interp.type_error("the argument's size is NaN"));
+            }
+            if number < 0.0 {
+                return Err(interp.type_error("the argument's size is negative"));
+            }
+            number
+        }
     };
     let key = interp.property_key(&interp.string("has"))?;
     let has = interp.get_property_key(&object, &key)?;
@@ -498,13 +514,54 @@ impl SetRecord {
     }
 }
 
-/// The keys a set-like object yields: `record.keys()` then iterate it.
+/// The keys a set-like object yields: `record.keys()` then iterate it to exhaustion.
+///
+/// Only for the methods that have to see *every* key (`union`, `symmetricDifference`). The
+/// ones that may stop early (`intersection`, `isSupersetOf`, `isDisjointFrom`) walk
+/// incrementally instead — see [`set_record_keys_until`] — because stopping is observable:
+/// the iterator's `return` runs, and `isDisjointFrom/set-like-iter-return` counts both
+/// `next` and `return` calls.
 fn set_record_keys(interp: &mut Interp<'_>, record: &SetRecord) -> JsResult<Vec<Value>> {
     // The receiver, not `undefined`: `keys` is a method on the *argument*, so it needs the
     // argument as `this` — passing `undefined` made `Set.prototype.keys` report "method
     // called on a non-collection" for a perfectly good Set.
     let iterator = interp.call_value(record.keys.clone(), record.receiver.clone(), Vec::new())?;
-    interp.collect_iterable(&iterator)
+    // `GetIteratorFromMethod` (§7.4.2), not an `@@iterator` lookup: `keys()` has already
+    // answered with the iterator itself.
+    let iterator = interp.iterator_from_method(iterator)?;
+    let mut out = Vec::new();
+    loop {
+        let (key, done) = interp.iterator_step(&iterator)?;
+        if done {
+            return Ok(out);
+        }
+        out.push(key);
+    }
+}
+
+/// Walk `record.keys()` one key at a time, letting the caller stop early.
+///
+/// `visit` returning `false` stops the walk and closes the iterator (§7.4.6), which is the
+/// spec's `If …, return …` inside a `ForIn/OfBodyEvaluation`: the abrupt exit runs
+/// `IteratorClose`, so the underlying iterator's `return` must be called exactly once.
+fn set_record_keys_until(
+    interp: &mut Interp<'_>,
+    record: &SetRecord,
+    mut visit: impl FnMut(&mut Interp<'_>, &Value) -> JsResult<bool>,
+) -> JsResult<()> {
+    let iterator = interp.call_value(record.keys.clone(), record.receiver.clone(), Vec::new())?;
+    let iterator = interp.iterator_from_method(iterator)?;
+    loop {
+        let (key, done) = interp.iterator_step(&iterator)?;
+        if done {
+            return Ok(());
+        }
+        if !visit(interp, &key)? {
+            // `IteratorClose` with a normal completion, so an error from `return` *does*
+            // propagate — unlike the throwing path, which keeps the original error.
+            return interp.close_iterator(&iterator);
+        }
+    }
 }
 
 /// A fresh `Set` holding `keys`, which every "answer with a new set" method needs.
@@ -513,6 +570,9 @@ fn set_of(interp: &mut Interp<'_>, keys: Vec<Value>) -> JsResult<Value> {
     let object = interp.new_object(proto.or(Some(interp.realm.object_proto.clone())));
     let mut entries: Entries = Vec::with_capacity(keys.len());
     for key in keys {
+        // A key that arrived through `keys()` was never normalised — a `Set` built here has
+        // to apply the same `-0` → `+0` rule `add` does, or `union` of `[-0]` answers `-0`.
+        let key = normalize_key(key);
         if !entries
             .iter()
             .any(|(existing, _)| existing.same_value_zero(&key))
@@ -547,11 +607,97 @@ fn has_entry(entries: &Entries, key: &Value) -> bool {
         .any(|(existing, _)| existing.same_value_zero(key))
 }
 
-/// `Set.prototype.union(other)`: every key of both, receiver's order first.
-fn union(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+/// Whether the receiver holds `key` **right now**, by `SameValueZero`.
+///
+/// The seven set methods all interleave with user code, and that code may mutate the
+/// receiver. The spec's `SetDataHas(O.[[SetData]], e)` reads the internal slot at the
+/// moment it is reached, so a cached snapshot of the receiver's entries is wrong for every
+/// method that has already called into `other`: `symmetricDifference`, `difference` and
+/// `intersection` each answer differently when the entries are re-read
+/// (`set-like-class-mutation`).
+fn receiver_has(interp: &Interp<'_>, this: &Value, key: &Value) -> JsResult<bool> {
+    let (_, entries) = entries_of(interp, this)?;
+    Ok(has_entry(&entries, key))
+}
+
+/// `Set.prototype.intersection(other)` — §24.2.3.10.
+///
+/// The `size` comparison decides **everything observable**, which is why it cannot be
+/// folded away as an optimisation:
+///
+/// * `this.size ≤ other.size` — walk the *receiver* and ask `other.has`. `keys()` is
+///   never called, so a set-like object may omit it entirely; the result keeps the
+///   receiver's order.
+/// * `this.size > other.size` — iterate `other.keys()` and keep what the receiver holds.
+///   Now the result keeps *`other`*'s order, and `has` is not called at all.
+///
+/// `result-order.js` pins both halves, and `set-like-array` makes `keys` throw to prove the
+/// first half never touches it.
+fn intersection(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (_, _) = this_set(interp, &this)?;
+    // §24.2.3.x runs `GetSetRecord(other)` **first**, then re-reads `this`: a set-like
+    // object's `size` getter may mutate the receiver, and the algorithm must see that.
+    let record = set_record(interp, &arg(args, 0))?;
     let (_, entries) = this_set(interp, &this)?;
-    let other = arg(args, 0);
-    let record = set_record(interp, &other)?;
+    let mut kept = Vec::new();
+    if (entries.len() as f64) <= record.size {
+        for (key, _) in &entries {
+            if record.has(interp, key)? {
+                // `SetDataHas` again after the user call: `has` may have deleted `key`.
+                if receiver_has(interp, &this, key)? {
+                    kept.push(key.clone());
+                }
+            }
+        }
+    } else {
+        // `keys` order, but each key checked against the *current* receiver.
+        set_record_keys_until(interp, &record, |interp, key| {
+            if receiver_has(interp, &this, key)? && !contains_key(&kept, key) {
+                kept.push(key.clone());
+            }
+            Ok(true)
+        })?;
+    }
+    set_of(interp, kept)
+}
+
+/// `Set.prototype.difference(other)` — §24.2.3.8: receiver keys `other` lacks.
+///
+/// Also `size`-driven, and *not* the one-sided loop it looks like:
+///
+/// * `this.size ≤ other.size` — ask `other.has` once per receiver key.
+/// * `this.size > other.size` — iterate `other.keys()` and **delete** the hits from a copy
+///   of the receiver, so `has` is never called (`difference/set-like-class-mutation` throws
+///   from `has` to prove it).
+///
+/// `keys` is read up front either way (§24.2.1.2 does that), which is why a non-callable
+/// `keys` is a `TypeError` even on the first branch.
+fn difference(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (_, _) = this_set(interp, &this)?;
+    let record = set_record(interp, &arg(args, 0))?;
+    let (_, entries) = this_set(interp, &this)?;
+    if (entries.len() as f64) <= record.size {
+        let mut kept = Vec::new();
+        for (key, _) in entries {
+            if !record.has(interp, &key)? {
+                kept.push(key);
+            }
+        }
+        return set_of(interp, kept);
+    }
+    let mut kept: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
+    set_record_keys_until(interp, &record, |_, key| {
+        kept.retain(|existing| !existing.same_value_zero(key));
+        Ok(true)
+    })?;
+    set_of(interp, kept)
+}
+
+/// `Set.prototype.union(other)` — §24.2.3.17: every key of both, receiver's order first.
+fn union(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (_, _) = this_set(interp, &this)?;
+    let record = set_record(interp, &arg(args, 0))?;
+    let (_, entries) = this_set(interp, &this)?;
     let mut keys: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
     for key in set_record_keys(interp, &record)? {
         if !contains_key(&keys, &key) {
@@ -561,68 +707,52 @@ fn union(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     set_of(interp, keys)
 }
 
-/// `Set.prototype.intersection(other)`: keys present in both, in receiver order.
-fn intersection(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (_, entries) = this_set(interp, &this)?;
-    let other = arg(args, 0);
-    let record = set_record(interp, &other)?;
-    let other_keys = set_record_keys(interp, &record)?;
-    let mut kept = Vec::new();
-    for (key, _) in entries {
-        // `size` bounds the work only when it is smaller; correctness needs the key list.
-        let _ = record.size;
-        if contains_key(&other_keys, &key) {
-            kept.push(key);
-        }
-    }
-    set_of(interp, kept)
-}
-
-/// `Set.prototype.difference(other)`: receiver keys that `other` lacks.
-fn difference(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (_, entries) = this_set(interp, &this)?;
-    let other = arg(args, 0);
-    let record = set_record(interp, &other)?;
-    let mut kept = Vec::new();
-    for (key, _) in entries {
-        // `has` is called per key, not derived from `keys()`: that is what the record is
-        // for, and the call count is what test262 asserts.
-        if !record.has(interp, &key)? {
-            kept.push(key);
-        }
-    }
-    set_of(interp, kept)
-}
-
-/// `Set.prototype.symmetricDifference(other)`: keys in exactly one side.
+/// `Set.prototype.symmetricDifference(other)` — §24.2.3.16.
+///
+/// The shape is "start from the receiver, then toggle each key `other` yields":
+///
+/// 1. seed the result with the receiver's entries, in the receiver's order;
+/// 2. for each key of `other.keys()`: if the receiver holds it *right now*, remove it from
+///    the result; otherwise append it.
+///
+/// Neither `other.has` nor `Set.prototype.add`/`delete` is used — `add-not-called` and
+/// `delete-not-called` assert that. And the membership test is against the **live**
+/// receiver, not a snapshot: a `next` that deletes `b` and re-adds it makes `b` present, so
+/// `b` is *removed* from the result rather than appended
+/// (`symmetricDifference/set-like-class-mutation` answers `["a","c","d","e","x"]`).
 fn symmetric_difference(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (_, _) = this_set(interp, &this)?;
+    let record = set_record(interp, &arg(args, 0))?;
     let (_, entries) = this_set(interp, &this)?;
-    let other = arg(args, 0);
-    let record = set_record(interp, &other)?;
-    let other_keys = set_record_keys(interp, &record)?;
-    let mut kept = Vec::new();
-    for (key, _) in &entries {
-        if !contains_key(&other_keys, key) {
+    let mut kept: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
+    set_record_keys_until(interp, &record, |interp, key| {
+        if receiver_has(interp, &this, key)? {
+            kept.retain(|existing| !existing.same_value_zero(key));
+        } else if !contains_key(&kept, key) {
             kept.push(key.clone());
         }
-    }
-    for key in other_keys {
-        if !has_entry(&entries, &key) {
-            kept.push(key);
-        }
-    }
-    let _ = record;
+        Ok(true)
+    })?;
     set_of(interp, kept)
 }
 
-/// `Set.prototype.isSubsetOf(other)`: every receiver key is in `other`.
+/// `Set.prototype.isSubsetOf(other)` — §24.2.3.12: every receiver key is in `other`.
 fn is_subset_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (_, entries) = this_set(interp, &this)?;
+    let (_, _) = this_set(interp, &this)?;
     let record = set_record(interp, &arg(args, 0))?;
+    let (_, entries) = this_set(interp, &this)?;
     if (entries.len() as f64) > record.size {
         return Ok(Value::Bool(false));
     }
     for (key, _) in entries {
+        // Re-read before each probe and again after it. The order is
+        // `Has(O, key)` *after* `has` — so a key `has` deleted is skipped, not asked
+        // about, and the answer is still `true`
+        // (`isSubsetOf/set-like-class-mutation`: `has("a")` deletes `c`, and `c` must never
+        // be passed to `has`).
+        if !receiver_has(interp, &this, &key)? {
+            continue;
+        }
         if !record.has(interp, &key)? {
             return Ok(Value::Bool(false));
         }
@@ -630,45 +760,59 @@ fn is_subset_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     Ok(Value::Bool(true))
 }
 
-/// `Set.prototype.isSupersetOf(other)`: every key of `other` is in the receiver.
+/// `Set.prototype.isSupersetOf(other)` — §24.2.3.14.
+///
+/// The size check comes first *and* `keys` is only iterated when it passes, so a set-like
+/// object whose `keys` throws still answers `false` for an oversized receiver.
 fn is_superset_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (_, _) = this_set(interp, &this)?;
+    let record = set_record(interp, &arg(args, 0))?;
     let (_, entries) = this_set(interp, &this)?;
-    let other = arg(args, 0);
-    let record = set_record(interp, &other)?;
     if (entries.len() as f64) < record.size {
         return Ok(Value::Bool(false));
     }
-    for key in set_record_keys(interp, &record)? {
-        if !has_entry(&entries, &key) {
-            return Ok(Value::Bool(false));
+    let mut answer = true;
+    set_record_keys_until(interp, &record, |interp, key| {
+        if !receiver_has(interp, &this, key)? {
+            answer = false;
+            return Ok(false);
         }
-    }
-    Ok(Value::Bool(true))
+        Ok(true)
+    })?;
+    Ok(Value::Bool(answer))
 }
 
-/// `Set.prototype.isDisjointFrom(other)`: the two share no key.
+/// `Set.prototype.isDisjointFrom(other)` — §24.2.3.15.
+///
+/// Like `intersection`, the smaller side drives the probe, and the two directions are not
+/// interchangeable: one calls `other.has`, the other iterates `other.keys()`. The
+/// receiver is re-read for every probe, so a key `has` just deleted is not asked about
+/// again (`isDisjointFrom/set-like-class-mutation`).
 fn is_disjoint_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let (_, _) = this_set(interp, &this)?;
+    let record = set_record(interp, &arg(args, 0))?;
     let (_, entries) = this_set(interp, &this)?;
-    let other = arg(args, 0);
-    let record = set_record(interp, &other)?;
-    let other_keys = set_record_keys(interp, &record)?;
-    // The smaller side drives the probe: `has` is a user call, so which direction is taken
-    // is observable as a different number of calls — and the spec asks for the smaller one.
-    if entries.len() <= other_keys.len() {
-        for (key, _) in entries {
-            if contains_key(&other_keys, &key) {
+    if entries.len() as f64 <= record.size {
+        for (key, _) in &entries {
+            // Re-read: the previous `has` call may have removed this key.
+            if !receiver_has(interp, &this, key)? {
+                continue;
+            }
+            if record.has(interp, key)? {
                 return Ok(Value::Bool(false));
             }
         }
-    } else {
-        for key in other_keys {
-            if has_entry(&entries, &key) {
-                return Ok(Value::Bool(false));
-            }
-        }
+        return Ok(Value::Bool(true));
     }
-    let _ = record;
-    Ok(Value::Bool(true))
+    let mut answer = true;
+    set_record_keys_until(interp, &record, |interp, key| {
+        if receiver_has(interp, &this, key)? {
+            answer = false;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    Ok(Value::Bool(answer))
 }
 
 fn has(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {

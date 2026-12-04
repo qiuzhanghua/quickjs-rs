@@ -56,6 +56,13 @@ const COUNTER: &str = "_counter";
 const PADDING: &str = "_padding";
 const DONE: &str = "_done";
 
+/// Set while a helper's `next` is executing, so a re-entrant call is a `TypeError`.
+const RUNNING: &str = "_running";
+
+/// `2^53 - 1`, the upper bound `ToIntegerOrInfinity`'s callers impose on a count
+/// (§7.1.5 gives the range, and `Iterator.prototype.take` refuses past it).
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
 /// Install `Iterator`.
 pub fn install(interp: &mut Interp<'_>, object_proto: &js_gc::Gc<JsObject>) {
     let iterator_proto = interp.new_object(Some(object_proto.clone()));
@@ -287,6 +294,31 @@ fn step(interp: &mut Interp<'_>, record: &crate::interp::Iterator) -> JsResult<O
     Ok(if done { None } else { Some(value) })
 }
 
+/// [`step`], on a helper whose source this is: a throw out of the source's own `next`
+/// **completes the helper** without forwarding `return` to the source.
+///
+/// The distinction is `§`27.1.4.4's: an iterator helper's body is a generator, so an
+/// abrupt completion from `next` runs the generator's own completion — which for these
+/// helpers includes `IteratorClose` only for the *steps inside the body*, not for the step
+/// that failed. `take/completed-after-abrupt-completion` asserts `retCalls === 0` after a
+/// throwing source `next`, while `map/mapper-throws` asserts `returnCalls === 1` for a
+/// throwing *callback*. Both are correct; the difference is where the throw came from.
+fn step_source(
+    interp: &mut Interp<'_>,
+    helper: &JsObject,
+    record: &crate::interp::Iterator,
+) -> JsResult<Option<Value>> {
+    match step(interp, record) {
+        Err(signal) => {
+            // Mark done so a later `next()` answers `{done: true}` and a later `return()`
+            // is not forwarded (`helper_return` reads this flag).
+            write_hidden(helper, DONE, Value::Bool(true));
+            Err(signal)
+        }
+        ok => ok,
+    }
+}
+
 /// `IteratorClose`: tell the iterator it will not be read again.
 ///
 /// Used when a consumer stops early. Errors from the iterator's own `return` are swallowed
@@ -349,8 +381,17 @@ fn count_argument(
             return Err(signal);
         }
     };
+    // The count is `ToNumber` → truncate, and then **`≥ 0` and `≤ 2^53 - 1`**. Note what
+    // is *not* `ToIntegerOrInfinity`: `NaN` must stay a `RangeError` rather than becoming
+    // `0`, and `undefined` (which `ToNumber`s to `NaN`) is refused for the same reason.
+    // `take/limit-rangeerror` lists all of it, including `Infinity` being *accepted*.
     let integer = number.trunc();
-    if integer.is_nan() || integer < 0.0 {
+    // `Infinity` is accepted (it means "no limit"); only a *finite* value past the bound is
+    // refused, which is what `take/limit-rangeerror` distinguishes by listing both
+    // `Infinity` (ok) and `MAX_SAFE_INTEGER + 1` (`RangeError`).
+    let out_of_range =
+        integer.is_nan() || integer < 0.0 || (integer.is_finite() && integer > MAX_SAFE_INTEGER);
+    if out_of_range {
         close_receiver(interp, this)?;
         return Err(interp.range_error(message));
     }
@@ -452,20 +493,34 @@ fn require_callback(interp: &mut Interp<'_>, this: &Value, value: &Value) -> JsR
 // ---------------------------------------------------------------------------
 
 fn helper_next(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    // Every abrupt completion inside a helper closes the iterator underneath it
-    // (§7.4.11): a mapper that throws, a source `next` that throws, a value getter that
-    // throws. Doing it once here rather than at each `?` is what keeps that true as the
-    // helpers grow — `mapper-throws.js` counts exactly one `return` call on the source.
-    let outcome = helper_step(interp, &this, args);
-    if outcome.is_err()
-        && let Some(object) = this.as_object().cloned()
-    {
-        // The close is best effort: when it also throws, the original error is the one
-        // the caller sees, which is what `mapper-throws-then-closing-iterator-also-throws`
-        // asserts.
-        let _ = close_helper(interp, &object);
+    // §27.1.4.4 step 1: a helper is a generator, and stepping a generator that is already
+    // running is a `TypeError`. The case that notices is a source `next` which calls back
+    // into the helper: `TestIterator.next` does `iter.next()` on the helper it is feeding
+    // (`throws-typeerror-when-generator-is-running`, every helper).
+    //
+    // Tracked with a plain flag on the helper object rather than by reusing the generator
+    // machinery, because these helpers are native functions with hidden slots, not real
+    // generator frames.
+    if let Some(object) = this.as_object().cloned() {
+        if read_hidden(interp, &object, RUNNING)?.to_boolean() {
+            return Err(interp.type_error("iterator helper is already running"));
+        }
+        write_hidden(&object, RUNNING, Value::Bool(true));
+        let outcome = helper_step(interp, &this, args);
+        write_hidden(&object, RUNNING, Value::Bool(false));
+        // A throw from a *callback* closes the source (§7.4.11): `map/mapper-throws`
+        // counts exactly one `return` call. A throw from the source's own `next` does not
+        // — `step_source` has already marked the helper done in that case, which is what
+        // `completed-after-abrupt-completion` relies on (`retCalls === 0`).
+        if outcome.is_err() && !read_hidden(interp, &object, DONE)?.to_boolean() {
+            // `close_helper` sets `DONE` itself; setting it here first made the helper look
+            // already-closed and the source was never told (`mapper-throws` counts zero
+            // `return` calls instead of one).
+            let _ = close_helper(interp, &object);
+        }
+        return outcome;
     }
-    outcome
+    helper_step(interp, &this, args)
 }
 
 fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResult<Value> {
@@ -480,7 +535,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
     match kind {
         KIND_MAP => {
             let source = stored_source(&object, interp)?;
-            let Some(value) = step(interp, &source)? else {
+            let Some(value) = step_source(interp, &object, &source)? else {
                 write_hidden(&object, DONE, Value::Bool(true));
                 return Ok(done_result(interp));
             };
@@ -502,7 +557,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
             // Keep pulling until the predicate says yes; an exhausted source is the only
             // other way out, so an always-false predicate terminates instead of spinning.
             loop {
-                let Some(value) = step(interp, &source)? else {
+                let Some(value) = step_source(interp, &object, &source)? else {
                     write_hidden(&object, DONE, Value::Bool(true));
                     return Ok(done_result(interp));
                 };
@@ -528,7 +583,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 return Ok(done_result(interp));
             }
             let source = stored_source(&object, interp)?;
-            let Some(value) = step(interp, &source)? else {
+            let Some(value) = step_source(interp, &object, &source)? else {
                 write_hidden(&object, DONE, Value::Bool(true));
                 return Ok(done_result(interp));
             };
@@ -544,14 +599,14 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
             let source = stored_source(&object, interp)?;
             let mut left = read_hidden(interp, &object, REMAINING)?.to_number();
             while left > 0.0 {
-                if step(interp, &source)?.is_none() {
+                if step_source(interp, &object, &source)?.is_none() {
                     write_hidden(&object, DONE, Value::Bool(true));
                     return Ok(done_result(interp));
                 }
                 left -= 1.0;
             }
             write_hidden(&object, REMAINING, Value::Float(0.0));
-            match step(interp, &source)? {
+            match step_source(interp, &object, &source)? {
                 Some(value) => Ok(value_result(interp, value)),
                 None => {
                     write_hidden(&object, DONE, Value::Bool(true));
@@ -573,7 +628,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                     write_hidden(&object, INNER, Value::Undefined);
                 }
                 let source = stored_source(&object, interp)?;
-                let Some(value) = step(interp, &source)? else {
+                let Some(value) = step_source(interp, &object, &source)? else {
                     write_hidden(&object, DONE, Value::Bool(true));
                     return Ok(done_result(interp));
                 };
@@ -596,7 +651,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
             let source = stored_source(&object, interp)?;
             let mut items = Vec::new();
             while (items.len() as f64) < size {
-                match step(interp, &source)? {
+                match step_source(interp, &object, &source)? {
                     Some(value) => items.push(value),
                     None => break,
                 }
@@ -619,7 +674,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
             if items.is_empty() {
                 // Prime the window, then yield the first one.
                 while items.len() < size {
-                    match step(interp, &source)? {
+                    match step_source(interp, &object, &source)? {
                         Some(value) => items.push(value),
                         None => {
                             write_hidden(&object, DONE, Value::Bool(true));
@@ -631,7 +686,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 // Slide: drop the oldest, take the next. A short read means no full
                 // window is possible any more, and `windows` yields nothing partial.
                 items.remove(0);
-                match step(interp, &source)? {
+                match step_source(interp, &object, &source)? {
                     Some(value) => items.push(value),
                     None => {
                         write_hidden(&object, DONE, Value::Bool(true));
@@ -826,7 +881,21 @@ fn stored_source(object: &JsObject, interp: &mut Interp<'_>) -> JsResult<crate::
 fn helper_return(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     // Closing a helper closes what is underneath it, once. Without the propagation a
     // `for…of` over `xs.map(f)` that breaks early would leave `xs` open.
+    //
+    // A helper that is *already* completed does **not** forward: an iterator helper's body
+    // is a generator, so an abrupt completion from it completes the generator, and a later
+    // `return()` on a completed generator answers `{done: true}` without running the body's
+    // `finally`-equivalent — here, the `IteratorClose` of the source.
+    //
+    // `completed-after-abrupt-completion` counts exactly that: after a `next()` whose
+    // source throws, `return()` must not call the source's `return` (`retCalls` stays 0,
+    // while the source is still closed by the abrupt path itself). `close_helper` already
+    // short-circuits on `DONE`; the read here is what makes the *intent* explicit and keeps
+    // the two paths from sharing one flag by accident.
     if let Some(object) = this.as_object().cloned() {
+        if read_hidden(interp, &object, DONE)?.to_boolean() {
+            return Ok(done_result(interp));
+        }
         close_helper(interp, &object)?;
     }
     Ok(done_result(interp))

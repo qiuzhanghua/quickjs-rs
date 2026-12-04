@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17284（94.2%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1073 |
+| **可运行中通过** | **17343（94.5%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1014 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -2515,6 +2515,99 @@ if !object.is_extensible() && !object.has_own(&arg(args, 1).to_js_string())
   直接答 `NaN`，`ToPrimitive` 从没跑。`receiver_copy` 读 `{length: new Number(9)}` 是同一个错。
 - `splice` 对非数组 receiver 用 `array_set_length`，改不动普通对象的 `length`
   （`{0:0,1:1,length:2}.splice(-2,-1,2,3)` 停在 `length === 2`）。
+
+### 4.47 `Set` 的七个 set-like 方法：「大小决定分支」和「实时重读接收者」（✅ 已修，+31 例）
+
+`Set/prototype` 的七个方法（`intersection`/`union`/`difference`/
+`symmetricDifference`/`isSubsetOf`/`isSupersetOf`/`isDisjointFrom`）此前是 31 条失败，
+而且失败签名看起来毫不相干（"should not call `keys`"、"结果顺序不对"、
+"`has` 不该被调用"）。它们其实是同一个结构的两个侧面。
+
+#### 一、`size` 比较决定**可观察**的分支
+
+这些方法的规范不是"写一个循环"，而是 `this.size` 与 `other.size` 的大小关系决定走哪条路：
+
+| 方法 | `this.size ≤ other.size` | `this.size > other.size` |
+|---|---|---|
+| `intersection` | 遍历接收者，问 `other.has` | 迭代 `other.keys()`，留下接收者持有的 |
+| `difference` | 遍历接收者，问 `other.has` | 迭代 `other.keys()`，从副本里**删**命中的 |
+| `isDisjointFrom` | 遍历接收者，问 `other.has` | 迭代 `other.keys()`，查接收者 |
+
+两条路不只是快慢差别：一条**从不调用** `other.keys()`，另一条**从不调用**
+`other.has`。所以 `set-like-array` 让 `keys` 抛异常、`difference/set-like-class-mutation`
+让 `has` 抛异常，都是在断言"你走错了分支"。原来的实现一律走 `has` 循环，六条用例因此全红。
+
+#### 二、接收者必须**实时**重读
+
+`GetSetRecord(other)` 读 `size`/`has`/`keys`，而这些可以是 getter，可以改 `this`。
+规范先读 record、**再**重读 `this` 的条目，之后每一步再查一次：
+
+* 顺序反过来（先读 `this`）→ `union` 从过期快照作答；
+* 快照 `this` 的条目再循环 → `symmetricDifference` 丢掉 `next` 里才出现的键；
+* 查一次不复查 → `isDisjointFrom` 会把 `has` 刚删掉的键再问一次，
+  `isSubsetOf` 则会漏掉"`has` 删了它，所以不该再问"这条规则。
+
+`set-like-class-mutation` 七个方法各一份，全都在验证这一点。
+
+#### 三、`symmetricDifference` 的形状和直觉相反
+
+不是"两个差集的并集"，而是：
+
+```text
+1. 用接收者的条目做初始结果（保持接收者顺序）
+2. 对 other.keys() 的每个 key：
+     接收者此刻持有它 → 从结果里删掉
+     否则             → 追加
+```
+
+`add-not-called`/`delete-not-called` 还额外要求不能用 `Set.prototype.add`/`delete` 做这件事。
+
+**另外两处**：`Set.add(-0)` 存的是 `-0`（构造器走 `set_entry`→`normalize_key` 归一成 `+0`，
+`add` 忘了调用它）；`GetSetRecord` 不校验 `size` 是 `NaN` 或负数。
+
+**实测**：七个方法 186 条用例现在全部 100%，逐用例 **+31 / −0**。
+
+### 4.48 `Iterator` helper：两条"关闭"规则方向相反（✅ 已修，+28 例）
+
+`Iterator/prototype/{take,drop,chunks,windows}` 的失败签名有三个，全都是规范里
+**方向相反**的两条关闭规则。
+
+#### 一、`next` 里的异常：来自回调要转发 `return`，来自源不转发
+
+迭代器 helper 的实体是 generator。所以：
+
+* **回调抛错**（mapper/predicate）→ `IteratorClose` 跑，源的 `return` 调用一次
+  （`map/mapper-throws` 断言 `returnCalls === 1`）；
+* **源的 `next` 抛错** → 异常穿过 generator 的完成流程，helper 就此完成，
+  之后 `return()` 是**完成态 generator 的 no-op**，不再转发
+  （`take/completed-after-abrupt-completion` 断言 `retCalls === 0`）。
+
+一个 `DONE` 标志没法同时表达这两件事——第一版把两者都当"已完成"，`return` 不转发，
+于是 `mapper-throws` 系列 6 条回归；第二版都转发，`completed-after-abrupt-completion`
+系列失败。最终由 `step_source`（源抛错时置 `DONE`）和 `helper_next`（回调抛错时调
+`close_helper`）分工，两者互斥。
+
+#### 二、`ToIntegerOrInfinity` 在这里不是 `ToIntegerOrInfinity`
+
+`take`/`drop`/`chunks`/`windows` 的计数参数，规范要求的检查是
+**`ToNumber` → 截断 → `>= 0` 且 `≤ 2^53 - 1`**，而不是 `ToIntegerOrInfinity` 之后的范围检查。
+差别在三个值上，`limit-rangeerror` 逐一列出：
+
+| 输入 | `ToIntegerOrInfinity` | 规范要求 |
+|---|---|---|
+| `NaN` | `0`（于是接受） | **`RangeError`** |
+| `undefined` | `NaN` → `0`（接受） | **`RangeError`** |
+| `Infinity` | `+∞` | **接受**（表示无上限） |
+
+所以 `is_nan()` 必须单独判，而且上界只对**有限**值生效。
+
+#### 三、helper 是 generator，所以重入是 `TypeError`
+
+源 `next` 里再调 helper 自己的 `next`——`throws-typeerror-when-generator-is-running`
+对每个 helper 都测一遍。加了 `RUNNING` 标志。
+
+**实测**：`take` 27/35 → **33/35**，`drop` 30/36 → **36/36**，`chunks` 35/40 → **38/40**，
+`windows` 34/42 → **37/42**，`flatMap`/`map`/`filter` 各 +1～2，逐用例 **+28 / −0**。
 
 **实测**：17233 → **17284/18357（93.9% → 94.2%）**，逐用例 **+51 / −0**。
 `ThrowTypeError` 13/13、`Object/seal` 93/93、`Object/isFrozen` 59/59、
