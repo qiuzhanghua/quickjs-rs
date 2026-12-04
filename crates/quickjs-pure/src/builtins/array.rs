@@ -534,10 +534,22 @@ fn receiver_copy(interp: &mut Interp<'_>, this: &Value) -> JsResult<Gc<JsObject>
     if object.is_array() {
         return Ok(object);
     }
-    let length = interp
-        .get_property(&object, "length")?
-        .map(|value| value.to_number().max(0.0) as usize)
-        .unwrap_or(0);
+    // `ToLength(Get(O, "length"))`, so the value goes through `ToNumber` — which runs
+    // `ToPrimitive` on an object. `Value::to_number` skips that and answers `NaN`, so
+    // `{length: new Number(9)}` copied as an empty array and `reverse` had nothing to
+    // reverse (`S15.4.4.8_A2_T2`).
+    let length = match interp.get_property(&object, "length")? {
+        Some(value) => {
+            let number = interp.to_js_number(&value)?;
+            // `ToLength` clamps to `[0, 2^53-1]` and maps `NaN` to 0.
+            if number.is_nan() {
+                0
+            } else {
+                number.max(0.0) as usize
+            }
+        }
+        None => 0,
+    };
     // These methods copy the receiver, so an absurd `length` would be a hang rather
     // than a slow call. The iterators are lazy and do not have this limit; a genuine
     // array of this size would already be out of memory.
@@ -760,7 +772,16 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     let end = normalise(
         match args.get(1) {
             None | Some(Value::Undefined) => length as f64,
-            Some(value) => value.to_number(),
+            // `ToIntegerOrInfinity`, not `to_number`: the argument may be an object, and
+            // `Value::to_number` on one answers `NaN` without ever running its `valueOf`.
+            // `slice(0, {valueOf: () => 3})` therefore returned an empty array where the
+            // spec (and the reference) answer three elements (`S15.4.4.10_A2.2_T5`).
+            // `arg_integer_or` *is* `ToIntegerOrInfinity`, so it is reused rather than
+            // re-spelled.
+            Some(value) => {
+                let number = interp.to_js_number(value)?;
+                if number.is_nan() { 0.0 } else { number.trunc() }
+            }
         },
         length,
     );
@@ -804,17 +825,33 @@ fn is_concat_spreadable(interp: &mut Interp<'_>, value: &Value) -> JsResult<bool
 
 fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let array = receiver(interp, &this)?;
-    // `concat` reads every item to learn the result length before creating the array, so
-    // unlike `map` the elements are gathered first and the species is asked at the end —
-    // that ordering is the spec's, not an oversight.
-    let mut out = Vec::new();
-    // The receiver is spread when it is spreadable, and otherwise appended whole:
-    // `concat.call(1)` is `[1]`, not the (empty) list of the box's indexed properties.
+    // §23.1.3.2's order is: `ArraySpeciesCreate` first, then the per-item
+    // `@@isConcatSpreadable` reads, with each item's elements written into the result as it
+    // is reached. Note that *every* item goes through `IsConcatSpreadable`, the receiver
+    // included — there is no "it is an array, skip the read" shortcut, and
+    // `is-concat-spreadable-get-order` installs a getter on an array to prove it.
+    //
+    // Gathering the elements first and asking species at the end is what the old code did,
+    // and it is observably different: `is-concat-spreadable-get-order` installs a
+    // `constructor` getter and a `@@isConcatSpreadable` getter on the same object and
+    // asserts the order is `["constructor", "isConcatSpreadable"]`.
+    //
+    // Building the result incrementally also means the species constructor may see a
+    // partly-filled array, which is why the writes go through
+    // `CreateDataPropertyOrThrow` rather than a vector then a bulk fill.
+    let result = interp.array_species_create(&this, 0)?;
+    let mut next = 0usize;
+    // The receiver is spread when it is *not* an array and says so, and appended whole
+    // otherwise: `concat.call(1)` is `[1]`, not the (empty) list of the box's indexed
+    // properties.
     let receiver_value = Value::Object(array.clone());
     if is_concat_spreadable(interp, &receiver_value)? {
-        out.extend(spread_into_concat(interp, &array, out.len())?);
+        let elements = spread_into_concat(interp, &array, next)?;
+        for value in elements {
+            concat_append(interp, &result, &mut next, value)?;
+        }
     } else {
-        out.push(receiver_value);
+        concat_append(interp, &result, &mut next, receiver_value)?;
     }
     for value in args {
         if is_concat_spreadable(interp, value)? {
@@ -822,12 +859,37 @@ fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
                 continue;
             };
             // A string is spread by code unit, not by code point.
-            out.extend(spread_into_concat(interp, object, out.len())?);
+            let elements = spread_into_concat(interp, object, next)?;
+            for element in elements {
+                concat_append(interp, &result, &mut next, element)?;
+            }
         } else {
-            out.push(value.clone());
+            concat_append(interp, &result, &mut next, value.clone())?;
         }
     }
-    species_result(interp, &this, out)
+    Ok(Value::Object(result))
+}
+
+/// Write one `concat` element into the result at `next`, and advance it.
+///
+/// `§23.1.3.2` step 5.e.iii is `CreateDataPropertyOrThrow(n, P, …)`: the write is a
+/// *definition*, so a species result with a read-only index refuses it instead of the value
+/// being dropped.
+fn concat_append(
+    interp: &mut Interp<'_>,
+    result: &Gc<JsObject>,
+    next: &mut usize,
+    value: Value,
+) -> JsResult<()> {
+    let index = *next;
+    *next += 1;
+    // A `2^53 - 1` result length cannot be reached through `concat` in finite time, but the
+    // spec checks it and the check is what turns an absurd `length` into a `RangeError`
+    // rather than a loop that never ends.
+    if index > MAX_INTEGER {
+        return Err(interp.type_error("invalid array length"));
+    }
+    interp.create_data_property_or_throw(result, index, value)
 }
 
 /// Read a spreadable's elements for `concat`, refusing before the read when the result
@@ -1654,7 +1716,24 @@ fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     let removed: Vec<Value> = current
         .splice(start..start + remove, args.iter().skip(2).cloned())
         .collect();
-    array.array_set_length(interp.heap, current.len());
+    // The new length goes through `[[Set]]`, not the array fast path: `splice` is generic
+    // over array-likes, and a plain object's `length` is an ordinary own property that
+    // `array_set_length` cannot reach. Writing the vector directly left
+    // `{0:0,1:1,length:2}.splice(-2,-1,2,3)` at `length === 2` with four elements stored
+    // (`S15.4.4.12_A2_T2` and its three siblings).
+    //
+    // An actual array takes the fast path, which also skips the `[[Set]]` overhead that
+    // `sort`/`reverse` cannot avoid.
+    if array.is_array() {
+        array.array_set_length(interp.heap, current.len());
+    } else {
+        interp.set_property_with_key(
+            &array,
+            &PropertyKey::from("length"),
+            Value::Int(current.len() as i32),
+            crate::interp::DeleteFailure::Throw,
+        )?;
+    }
     for (index, value) in current.into_iter().enumerate() {
         store_or_throw(interp, &array, index, value)?;
     }
@@ -1952,12 +2031,48 @@ fn flat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         None | Some(Value::Undefined) => 1,
         Some(value) => value.to_number() as i64,
     };
-    let mut out = Vec::new();
+    // The species array is created **before** any element is read (§23.1.3.14 step 4),
+    // and each flattened element is written as it is reached. Gathering everything first
+    // and asking for the species at the end is observably different:
+    // `flat/proxy-access-count` records the order of the `length`/`constructor`/index
+    // reads, and it expects `constructor` right after the receiver's `length`.
+    let result = interp.array_species_create(&this, 0)?;
     let items = receiver_items(interp, &array)?;
-    flatten(interp, &items, depth, &mut out)?;
-    // `flat` reads everything before it can know the length, so the species array is
-    // created at the end.
-    species_result(interp, &this, out)
+    let mut next = 0usize;
+    flatten_into(interp, &items, depth, &result, &mut next)?;
+    set_result_length(interp, &result, next)?;
+    Ok(Value::Object(result))
+}
+
+/// [`flatten`], writing straight into an already-created result.
+///
+/// The `CreateDataPropertyOrThrow` per element is §23.1.3.14 step 4.e's, and it is not the
+/// same as filling a vector: a species array with a read-only index refuses the write
+/// instead of silently collecting it.
+fn flatten_into(
+    interp: &mut Interp<'_>,
+    source: &[Value],
+    depth: i64,
+    result: &Gc<JsObject>,
+    next: &mut usize,
+) -> JsResult<()> {
+    for value in source {
+        // A hole stays out of the result: `[1,,3].flat()` is `[1, 3]`.
+        if matches!(value, Value::Hole) {
+            continue;
+        }
+        match value.as_object() {
+            Some(object) if depth > 0 && object.is_array() => {
+                let nested = elements(interp, object)?;
+                flatten_into(interp, &nested, depth - 1, result, next)?;
+            }
+            _ => {
+                interp.create_data_property_or_throw(result, *next, value.clone())?;
+                *next += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every element of the receiver, holes included, read through the generic path.

@@ -463,6 +463,7 @@ fn define_accessor(
         writable: false,
         enumerable: existing.as_ref().is_none_or(|p| p.enumerable),
         configurable: existing.as_ref().is_none_or(|p| p.configurable),
+        descriptor_fields: None,
     };
     if let Some(existing) = &existing
         && existing.is_accessor()
@@ -944,6 +945,7 @@ pub fn define_property_on(
             configurable,
             writable: false,
             value: None,
+            descriptor_fields: None,
         }
     } else {
         let value = match interp.get_property(&descriptor, "value")? {
@@ -960,6 +962,7 @@ pub fn define_property_on(
             configurable,
             getter: None,
             setter: None,
+            descriptor_fields: None,
         }
     };
     // An array's `length` is exotic: it is not in the property table, and it has its own
@@ -1056,6 +1059,7 @@ pub fn define_property_on(
                         writable: false,
                         enumerable: property.enumerable,
                         configurable: property.configurable,
+                        descriptor_fields: None,
                     },
                 );
                 return Ok(true);
@@ -1281,77 +1285,168 @@ fn get_own_property_descriptor(
 /// The distinctions the spec draws are observable through `isFrozen`/`isSealed`, so
 /// they are kept apart: frozen clears `writable` and `configurable`, sealed clears
 /// `configurable` only, and both imply non-extensible.
-fn freeze(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let target = arg(args, 0);
-    if let Some(object) = target.as_object() {
-        object.set_extensible(false);
-        // Array elements and `length` are not in the property table, so they carry their
-        // own flags; freezing sets both.
+/// §7.3.3 `SetIntegrityLevel(O, level)`.
+///
+/// The spec's shape matters here and the hand-rolled version had all three parts wrong:
+///
+/// 1. `[[PreventExtensions]]` first — through the proxy trap when there is one, which is
+///    what makes `Object.freeze(new Proxy({}, {preventExtensions(){throw 1}}))` throw
+///    (`abrupt-completion`).
+/// 2. `[[OwnPropertyKeys]]` next — again through the proxy's `ownKeys` trap, so freezing a
+///    proxy describes what the *trap* returned and not what a table holds
+///    (`proxy-no-ownkeys-returned-keys-order`).
+/// 3. `[[DefineOwnProperty]]` per key — not a direct table rewrite. That is what routes
+///    the descriptor through a proxy's `defineProperty` trap and what makes an array's
+///    elements come back frozen: an element lives in a vector and its descriptor is
+///    synthesised, so writing the table left `Object.getOwnPropertyDescriptor(a, "0")`
+///    still reporting `writable: true` (`15.2.3.9-2-a-14`).
+///
+/// `level` is `Frozen` for `Object.freeze` and `Sealed` for `Object.seal`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntegrityLevel {
+    Sealed,
+    Frozen,
+}
+
+fn set_integrity_level(
+    interp: &mut Interp<'_>,
+    object: &Gc<JsObject>,
+    level: IntegrityLevel,
+) -> JsResult<()> {
+    if !interp.object_prevent_extensions(object)? {
+        return Err(interp.type_error("proxy refused to become non-extensible"));
+    }
+    for key in interp.object_own_property_keys(object)? {
+        let Some(property) = interp.object_get_own_property(object, &key)? else {
+            continue;
+        };
+        // §7.3.3 step 3.a builds a *partial* descriptor: `{ [[Configurable]]: false }`, plus
+        // `{ [[Writable]]: false }` at `Frozen`. Only a data property gets the `writable`
+        // half — an accessor has no such field and naming it on one makes the definition
+        // refuse the property outright, which is how an object with a getter came back
+        // `Object.freeze` failing.
+        //
+        // The partial shape is also what a proxy's `defineProperty` trap must be shown:
+        // `proxy-with-defineProperty-handler` asserts `descriptor.value === undefined` and
+        // `descriptor.enumerable === undefined`, i.e. the trap sees exactly the two fields
+        // the spec named and nothing inherited from the current descriptor.
+        // The descriptor is *partial*: only `configurable`, plus `writable` at §Frozen and
+        // only for a data property (an accessor has no `[[Writable]]`, and naming it makes
+        // the definition refuse). Everything else is left to the merge in
+        // `object_define_own_property`, which is what keeps `value` and `enumerable` — a
+        // whole-property descriptor here reset both to `false`/`undefined`, so
+        // `Object.freeze({a: 1}).a` read back as `undefined`.
+        let mut descriptor = Property {
+            configurable: false,
+            descriptor_fields: Some(crate::object::DescriptorFields {
+                value: false,
+                writable: level == IntegrityLevel::Frozen && !property.is_accessor(),
+                enumerable: false,
+                configurable: true,
+            }),
+            ..Property::default()
+        };
+        descriptor.writable = false;
+        if !interp.object_define_own_property(object, &key, descriptor)? {
+            return Err(
+                interp.type_error(format!("cannot make the property '{key}' non-configurable"))
+            );
+        }
+    }
+    // Array elements and `length` are *not* own keys — the vector and the derived length
+    // have no property to describe — so the per-key loop above never reaches them. These
+    // two flags are what `[[Set]]` consults for a store into an element slot, and freezing
+    // an array is exactly when they must flip.
+    if object.is_array() {
         object.set_elements_writable(false);
-        object.set_length_writable(false);
-        let names = object.own_keys();
-        for name in names {
-            let key = PropertyKey::from(name);
-            if let Some(mut property) = object.own_property_key(&key) {
-                property.writable = false;
-                property.configurable = false;
-                object.define_key(&key, property);
-            }
+        if level == IntegrityLevel::Frozen {
+            object.set_length_writable(false);
         }
     }
-    Ok(target)
+    Ok(())
 }
 
-fn seal(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+fn freeze(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let target = arg(args, 0);
     if let Some(object) = target.as_object() {
-        object.set_extensible(false);
-        let names = object.own_keys();
-        for name in names {
-            let key = PropertyKey::from(name);
-            if let Some(mut property) = object.own_property_key(&key) {
-                property.configurable = false;
-                object.define_key(&key, property);
-            }
-        }
+        set_integrity_level(interp, object, IntegrityLevel::Frozen)?;
     }
     Ok(target)
 }
 
-fn is_frozen(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+fn seal(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let target = arg(args, 0);
+    if let Some(object) = target.as_object() {
+        set_integrity_level(interp, object, IntegrityLevel::Sealed)?;
+    }
+    Ok(target)
+}
+
+/// Whether any own property of `object` is still `configurable` and/or `writable`.
+///
+/// §7.3.13/§7.3.14 share this walk, and it has to go through `[[OwnPropertyKeys]]` and
+/// `[[GetOwnProperty]]` rather than the raw table: a proxy answers from its traps, and an
+/// array's elements and `length` are not in the table at all.
+fn own_keys_unlocked(
+    interp: &mut Interp<'_>,
+    object: &Gc<JsObject>,
+    check_configurable: bool,
+    check_writable: bool,
+) -> JsResult<bool> {
+    for key in interp.object_own_property_keys(object)? {
+        let Some(property) = interp.object_get_own_property(object, &key)? else {
+            continue;
+        };
+        if (check_configurable && property.configurable) || (check_writable && property.writable) {
+            return Ok(true);
+        }
+    }
+    // The element vector and the derived `length` carry their own flags; no key describes
+    // them, so an array frozen through `set_elements_writable` would otherwise read as
+    // frozen while a store into it still succeeded.
+    if object.is_array() {
+        if (check_configurable || check_writable) && object.elements_writable() {
+            return Ok(true);
+        }
+        // `length` is writable or not, but never configurable, so only `isFrozen` cares.
+        if check_writable && object.length_writable() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_frozen(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let target = arg(args, 0);
     let Some(object) = target.as_object() else {
-        // A primitive is frozen by definition.
-        return Ok(Value::Bool(!matches!(
-            target,
-            Value::Undefined | Value::Null
-        )));
+        // §7.3.14 step 1: a non-object is frozen by definition, `null` included. The
+        // `null`-exclusion here was wrong — `Object.isFrozen(null)` is `true`, and
+        // `15.2.3.12-1-2` asserts exactly that.
+        return Ok(Value::Bool(true));
     };
-    let anything_writable = object
-        .own_keys()
-        .into_iter()
-        .filter_map(|name| object.own_property_key(&PropertyKey::from(name)))
-        .any(|property| property.configurable || property.writable);
+    // §7.3.14 step 2.b asks `[[GetOwnProperty]]` for **every own key**, not for every
+    // key in the property table. The two differ for an array (elements and `length`) and
+    // for a *native* function's derived `length`/`name`, which is why
+    // `own_property_including_array` is the reader here rather than `own_property_key`.
+    // `[[IsExtensible]]` and `[[OwnPropertyKeys]]` both go through the interpreter, so a
+    // proxy's `isExtensible` and `ownKeys` traps run — `proxy-no-ownkeys-returned-keys-order`
+    // counts the latter's calls.
+    // Both attributes: §7.3.14 asks for `configurable` **or** `writable`.
+    let anything_writable = own_keys_unlocked(interp, object, true, true)?;
     Ok(Value::Bool(
-        !object.is_extensible() && !anything_writable && !object.elements_writable(),
+        !interp.object_is_extensible(object)? && !anything_writable,
     ))
 }
 
-fn is_sealed(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+fn is_sealed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let target = arg(args, 0);
     let Some(object) = target.as_object() else {
-        return Ok(Value::Bool(!matches!(
-            target,
-            Value::Undefined | Value::Null
-        )));
+        // §7.3.13 step 1: a non-object is sealed, `null` included.
+        return Ok(Value::Bool(true));
     };
-    let anything_configurable = object
-        .own_keys()
-        .into_iter()
-        .filter_map(|name| object.own_property_key(&PropertyKey::from(name)))
-        .any(|property| property.configurable);
+    let anything_configurable = own_keys_unlocked(interp, object, true, false)?;
     Ok(Value::Bool(
-        !object.is_extensible() && !anything_configurable,
+        !interp.object_is_extensible(object)? && !anything_configurable,
     ))
 }
 

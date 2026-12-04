@@ -2,6 +2,103 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.3 — 2026-12-05
+
+**`Object.freeze` 手写的三处都不是规范的动作，`%ThrowTypeError%` 只有一个入口而引擎里没有。**
+
+上一版修完 typed array，继续按失败签名聚类，第一条是
+`TypeError: cannot read property 'get' of undefined` × 13，全部来自 `test/built-ins/ThrowTypeError/`。
+这一版就从那一行代码展开。
+
+### 一个「读不到」背后是两个缺失的内建
+
+那 13 条用例都用同一行找到被测对象：
+
+```js
+var ThrowTypeError = Object.getOwnPropertyDescriptor(function() {
+  "use strict";
+  return arguments;
+}(), "callee").get;
+```
+
+这是规范里**唯一**的入口（§10.4.4.6：严格模式的 arguments 对象有一个 `callee` 访问器，
+getter/setter 都是 `%ThrowTypeError%`）。引擎里严格模式的 arguments 干脆没有 `callee`，
+注释还写着「这个毒丸在本引擎里不可达，因为 `arguments.callee` 是编译期错误」——那句话对
+**语法**成立，对**反射**不成立，而 test262 走的正是反射。
+
+补上之后暴露第二层：`%ThrowTypeError%` 必须是**冻结**函数，`length` 和 `name` 都是
+`{writable:false, enumerable:false, configurable:false}`，而 `new_native` 装的是可配置的
+`name_or_length`。§10.2.4 还要求每 realm 一个，`Function.prototype.caller` 与
+`arguments.callee` 拿到的是**同一个**对象，所以它进了 `Realm`。
+
+### `Object.freeze` 三处都不是规范的动作
+
+`17/53` 之后查出来它根本没用 `SetIntegrityLevel`，手写版本三条都错：
+
+| 规范 | 手写版 | 后果 |
+|---|---|---|
+| 先 `[[PreventExtensions]]` | 直接 `set_extensible(false)` | 代理的 `preventExtensions` 陷阱不跑 |
+| 再 `[[OwnPropertyKeys]]` | `own_keys()` 读属性表 | 代理的 `ownKeys` 陷阱不跑，symbol 键也漏 |
+| 逐键 `[[DefineOwnProperty]]` | `define_key` 直接改表 | `defineProperty` 陷阱不跑；数组元素描述符不变 |
+
+`own_keys()` 只返回**字符串**键这一点尤其贵：`Object.freeze(o); o[sym] = 2` 存进去了 2。
+`freeze`/`seal`/`isFrozen`/`isSealed` 四个函数全用它，于是一个 bug 是四个。
+
+`SetIntegrityLevel` 还要求描述符是**部分**的：`{ [[Configurable]]: false }`，`Frozen` 时加
+`{ [[Writable]]: false }` 且只对数据属性加。`proxy-with-defineProperty-handler` 断言陷阱收到的
+`descriptor.value === undefined`。`Property` 表达不了「字段缺席」，加了
+`descriptor_fields: Option<DescriptorFields>`——`None` 是「全都在」，只有这一个调用者用 `Some`。
+
+### 两条独立的 `isFrozen` 错误
+
+- `isFrozen(null)` 答 `false`。非对象一律冻结（`null` 在内），代码把它排除了。
+- `Object.isFrozen(frozenFunction)` 永远 `false`：`§7.3.14 step 2.b` 对每个自有键查
+  `[[GetOwnProperty]]`，而函数有一份不可写的 `prototype` 不在属性表里。
+
+### `Reflect.defineProperty` 把 symbol 键折成了字符串
+
+```rust
+if !object.is_extensible() && !object.has_own(&arg(args, 1).to_js_string())
+```
+
+`to_js_string()` 对 symbol 得到 `"Symbol()"`，于是 symbol 键属性读成「不存在」，每个不可扩展
+对象上的定义都答 `false`——正好是 `SetIntegrityLevel` 的第二步。
+
+### 顺手：`Array` 的物种创建时机与参数转换
+
+| 方法 | 错法 | 对法 |
+|---|---|---|
+| `concat` | 先收集元素、最后才 `ArraySpeciesCreate` | 先建结果，逐项 `@@isConcatSpreadable` + `CreateDataPropertyOrThrow` |
+| `concat` | 数组 receiver 跳过 `@@isConcatSpreadable` | **每个** item 都要读，没有短路 |
+| `flat` | 同上（收集完才建） | 先建，逐元素写 |
+| `ArraySpeciesCreate` | 非对象 `constructor` 当默认 | `TypeError`（§23.1.3.1.1 step 5） |
+| `slice` end | `Value::to_number` | `ToIntegerOrInfinity`（要走 `ToPrimitive`） |
+| `receiver_copy` length | `Value::to_number` | `ToNumber` + `ToLength` 钳位 |
+| `splice` length 写回 | `array_set_length` | 非数组走 `[[Set]]` |
+
+### 发布时撞上的：一个已经写过警告、却没人检查的坑
+
+`crates/quickjs-capi/Cargo.toml` 里 `engine` 和 `js-gc` 的版本一直停在 `0.16.1`，
+`0.16.2` 那一版发布时没跟着改。`^0.16.1` 能被**已经发布**的 0.16.2 满足，所以：
+
+- 预检里那条「依赖尚未发布」的豁免不触发（它确实已发布，只是旧的那个）；
+- cargo 拿 registry 上的 0.16.2 去编译本版 tarball，而 0.16.2 没有本版新加的
+  `descriptor_fields` 字段；
+- 报错是 `struct Property has no field named descriptor_fields`，落在
+  `quickjs-capi` 里——一个源码完全正确的 crate 里。
+
+`Cargo.toml` 的注释早就把这个陷阱写下来了（0.7.0 因为同样的原因失败过一次），但
+**注释不是检查**。新增 `scripts/check-versions.py` 进 `check.sh`：每个非
+`publish = false` 的 crate，其 `path` 依赖必须同时写 `version = "<workspace 版本>"`。
+反向验证过——把 capi 的 pin 改回 `0.16.1`，门禁红；改回来，绿。
+
+### 实测
+
+test262 **17233 → 17284/18357（93.9% → 94.2%）**，逐用例 **+51 / −0**。
+`ThrowTypeError` **13/13**、`Object/seal` **93/93**、`Object/isFrozen` **59/59**、
+`Object/isSealed` **33/33**、`Object/preventExtensions` **40/40**、`Array/prototype/slice`
+63/69 → **67/69**、`splice` 19 失败 → 15。
+
 ## v0.16.2 — 2026-12-05
 
 **TypedArray 的整数索引不是属性，而引擎把它们当成了属性——§10.4.5 的六个内部方法一条都没有。**

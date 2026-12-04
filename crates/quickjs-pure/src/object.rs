@@ -603,6 +603,33 @@ pub struct Property {
     pub enumerable: bool,
     /// Whether the property can be deleted or redefined.
     pub configurable: bool,
+    /// Which of the four fields a *descriptor* names, when it is not all of them.
+    ///
+    /// `None` means "all of them", which is what a whole property looks like and what
+    /// every existing caller hands over. The one producer of the partial shape is
+    /// `SetIntegrityLevel`: §7.3.3 step 3.a builds `{ [[Configurable]]: false }`, plus
+    /// `{ [[Writable]]: false }` at `Frozen`, and a proxy's `defineProperty` trap has to
+    /// see *exactly* those fields — `proxy-with-defineProperty-handler` asserts
+    /// `descriptor.value === undefined` and `descriptor.enumerable === undefined`.
+    ///
+    /// It rides on `Property` rather than becoming a second descriptor type because
+    /// `[[DefineOwnProperty]]` already takes a `Property` and threads it through six
+    /// internal methods; splitting the type would touch every one of them for a single
+    /// caller. `None` is the default, so nothing else changes.
+    pub descriptor_fields: Option<DescriptorFields>,
+}
+
+/// Which fields of a [`Property`] a descriptor names.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct DescriptorFields {
+    /// `[[Value]]` is named.
+    pub value: bool,
+    /// `[[Writable]]` is named.
+    pub writable: bool,
+    /// `[[Enumerable]]` is named.
+    pub enumerable: bool,
+    /// `[[Configurable]]` is named.
+    pub configurable: bool,
 }
 
 impl Property {
@@ -654,6 +681,21 @@ impl Property {
             writable: false,
             enumerable: false,
             configurable: true,
+            ..Property::default()
+        }
+    }
+
+    /// `{ value, writable: false, enumerable: false, configurable: false }`.
+    ///
+    /// The fully locked-down data property. `%ThrowTypeError%`'s `length` and `name` are
+    /// the reason it exists: every other shape the spec uses leaves at least one attribute
+    /// `true`, and `Object.isFrozen` on that function is what notices.
+    pub fn frozen(value: Value) -> Property {
+        Property {
+            value: Some(value),
+            writable: false,
+            enumerable: false,
+            configurable: false,
             ..Property::default()
         }
     }
@@ -2630,6 +2672,7 @@ impl JsObject {
                         configurable: false,
                         getter: None,
                         setter: None,
+                        descriptor_fields: None,
                     },
                 ));
             }
@@ -3403,6 +3446,7 @@ pub fn own_property_including_array(object: &Gc<JsObject>, key: &PropertyKey) ->
             configurable: false,
             getter: None,
             setter: None,
+            descriptor_fields: None,
         });
     }
     // An element is a plain writable/enumerable/configurable data property, and a hole is

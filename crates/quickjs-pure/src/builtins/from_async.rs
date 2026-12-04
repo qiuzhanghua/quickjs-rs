@@ -426,6 +426,7 @@ pub fn install(interp: &mut Interp<'_>) {
             configurable: true,
             getter: None,
             setter: None,
+            descriptor_fields: None,
         },
     );
     constructor.define(

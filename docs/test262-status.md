@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17233（93.9%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1124 |
+| **可运行中通过** | **17284（94.2%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1073 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -2429,6 +2429,96 @@ numeric.is_finite()
 分母仍是 18357：这一批没有动跳过表。88 条来自 `internals/`，其余 145 条是同一批根因在
 别处的投影（`String/prototype` 52、`Array/prototype` 34、`Function/prototype` 27、
 `Proxy/set` 9、`Array/length` 6、`Reflect/set` 5、`Object/defineProperty` 3 …）。
+
+### 4.46 `Object.freeze` 不是 `SetIntegrityLevel`，`%ThrowTypeError%` 只有一个入口（✅ 已修，+51 例）
+
+上一节修完 typed array，按失败签名继续往下走，第一条是
+`TypeError: cannot read property 'get' of undefined` × 13 —— 全部来自
+`test/built-ins/ThrowTypeError/`。
+
+#### 一个"读不到"背后是两个缺失的内建
+
+那 13 条用例都用同一行找到被测对象：
+
+```js
+var ThrowTypeError = Object.getOwnPropertyDescriptor(function() {
+  "use strict";
+  return arguments;
+}(), "callee").get;
+```
+
+这是规范里**唯一**的入口（§10.4.4.6：严格模式的 arguments 对象有一个 `callee`
+访问器，getter/setter 都是 `%ThrowTypeError%`）。引擎里严格模式的 arguments 干脆没有
+`callee`——注释还写着"这个毒丸在本引擎里不可达，因为 `arguments.callee` 是编译期错误"。
+那句话对**语法**成立，对**反射**不成立。
+
+补上之后暴露出第二层：`%ThrowTypeError%` 本身必须是一个**冻结**函数，`length` 和
+`name` 都是 `{writable:false, enumerable:false, configurable:false}`，而 `new_native`
+装的是可配置的 `name_or_length`。`ThrowTypeError/{length,name,frozen,extensible}` 四条测的
+正是这个。加了 `Property::frozen`，并把那个对象存进 `Realm`（§10.2.4 要求每 realm 一个，
+`Function.prototype.caller` 和 `arguments.callee` 必须拿到**同一个**）。
+
+#### `Object.freeze` 三处都不是规范的动作
+
+`17/53` 之后查出来它根本没用 `SetIntegrityLevel`，手写的版本三条都错：
+
+| 规范 | 手写版 | 后果 |
+|---|---|---|
+| 先 `[[PreventExtensions]]` | 直接 `set_extensible(false)` | 代理的 `preventExtensions` 陷阱不跑（`abrupt-completion`） |
+| 再 `[[OwnPropertyKeys]]` | `own_keys()` 读属性表 | 代理的 `ownKeys` 陷阱不跑，symbol 键也漏（`proxy-no-ownkeys-returned-keys-order`） |
+| 逐键 `[[DefineOwnProperty]]` | `define_key` 直接改表 | 代理的 `defineProperty` 陷阱不跑；数组元素描述符不变（`15.2.3.9-2-a-14`） |
+
+`own_keys()` 只返回**字符串**键这一点尤其贵：`Object.freeze(o); o[sym] = 2` 存进去了 2，
+因为 symbol 键换完还是 writable + configurable。`freeze`/`seal`/`isFrozen`/`isSealed`
+四个函数全都用了它，于是一个 bug 是四个。
+
+`SetIntegrityLevel` 还要求描述符是**部分**的：`{ [[Configurable]]: false }`，`Frozen` 时加
+`{ [[Writable]]: false }` 且只对数据属性加。`proxy-with-defineProperty-handler` 断言陷阱收到的
+`descriptor.value === undefined`，所以传整份属性（含继承来的 `value`/`enumerable`）是错的。
+`Property` 表达不了"字段缺席"，加了 `descriptor_fields: Option<DescriptorFields>`——
+`None` 是"全都在"，只有这一个调用者用 `Some`。
+
+#### `isFrozen(null)` 是 `true`
+
+两条独立的小错，都在这一个函数里：
+
+- 非对象一律冻结（含 `null`），代码把 `null` 排除了（`15.2.3.12-1-2`）。
+- `§7.3.14 step 2.b` 对每个自有键查 `[[GetOwnProperty]]`，而 `own_keys()` 读的是属性表——
+  数组的 `length` 和元素不在表里，所以 `Object.isFrozen(frozenFunction)` 永远 `false`
+  （函数有一份不可写的 `prototype`，同样不在表里）。`ThrowTypeError/frozen` 才让人发现。
+
+#### `Reflect.defineProperty` 把 symbol 键折成了字符串
+
+`Object.freeze` 修好之后仍有一条 symbol 用例失败，追下去是：
+
+```rust
+if !object.is_extensible() && !object.has_own(&arg(args, 1).to_js_string())
+```
+
+`to_js_string()` 对 symbol 得到 `"Symbol()"`，于是 symbol 键属性读成"不存在"，每个
+不可扩展对象上的定义都答 `false`——这正好是 `SetIntegrityLevel` 的第二步。改成先
+`property_key()`，`Reflect/defineProperty` 与 `Object/freeze` 一起好。
+
+#### 顺手：`Array` 的四个方法把物种创建挪后了
+
+`concat`/`flat`/`flatMap`/`slice` 的失败签名是"调用顺序不对"：
+
+- `concat` 先收集元素、最后才 `ArraySpeciesCreate`。规范是**先**建结果、再逐项
+  `@@isConcatSpreadable`、再 `CreateDataPropertyOrThrow` 落盘——`is-concat-spreadable-get-order`
+  装了两个 getter 断言顺序是 `["constructor", "isConcatSpreadable"]`。重写成增量写入，
+  顺带发现 `concat` 对数组 receiver 也**必须**读 `@@isConcatSpreadable`（原本短路了）。
+- `flat` 同理（`proxy-access-count`）。
+- `ArraySpeciesCreate` 把非对象、非 `undefined` 的 `constructor` 当"默认"：`[].constructor =
+  null; [].flat()` 答 `[]`，规范是 `TypeError`（§23.1.3.1.1 step 5）。一条改好，`concat`/
+  `flat`/`flatMap`/`filter` 各修一条。
+- `slice(0, {valueOf(){return 3}})` 返回空数组：`end` 走的是 `Value::to_number`，对对象
+  直接答 `NaN`，`ToPrimitive` 从没跑。`receiver_copy` 读 `{length: new Number(9)}` 是同一个错。
+- `splice` 对非数组 receiver 用 `array_set_length`，改不动普通对象的 `length`
+  （`{0:0,1:1,length:2}.splice(-2,-1,2,3)` 停在 `length === 2`）。
+
+**实测**：17233 → **17284/18357（93.9% → 94.2%）**，逐用例 **+51 / −0**。
+`ThrowTypeError` 13/13、`Object/seal` 93/93、`Object/isFrozen` 59/59、
+`Object/isSealed` 33/33、`Object/preventExtensions` 40/40。
 
 ### 4.11 代理的可调用性在撤销后被丢掉（+9 例）
 

@@ -930,6 +930,7 @@ impl<'a> Interp<'a> {
                     writable: false,
                     enumerable: true,
                     configurable: false,
+                    descriptor_fields: None,
                 },
             );
         }

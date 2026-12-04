@@ -10,7 +10,17 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.16.2**（minor）—— **TypedArray 的整数索引不是属性，我们却按属性处理了六个内部方法全缺。**
+- 📌 **v0.16.3**（minor）—— **`Object.freeze` 手写版三处都不是规范的动作，`%ThrowTypeError%` 只有一个入口而我们没有。**
+  13 条用例靠 `Object.getOwnPropertyDescriptor(function(){"use strict";return arguments;}(),
+  "callee").get` 找 `%ThrowTypeError%`——严格模式 arguments 根本没有 `callee` 访问器。补上后
+  发现那个函数也不冻结（`length`/`name` 必须全 false）。而 `freeze`/`seal`/`isFrozen`/`isSealed`
+  全都用 `own_keys()`（只返回字符串键），所以 `Object.freeze(o); o[sym] = 2` 存进去了；
+  手写版还绕开了代理的三个陷阱、数组元素的描述符、以及"非对象一律冻结"（`isFrozen(null)`
+  是 `true`）。顺带修 `ArraySpeciesCreate` 把非对象 `constructor` 当默认、`concat`/`flat`
+  在物种创建**之后**才读 `@@isConcatSpreadable`、`slice`/`receiver_copy` 的 `ToIntegerOrInfinity`
+  跳过 `ToPrimitive`、`splice` 对非数组 receiver 改不动 `length`。test262
+  **17233 → 17284（93.9% → 94.2%）**，逐用例 **+51 / −0**。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 上一版 **v0.16.2**（minor）—— **TypedArray 的整数索引不是属性，我们却按属性处理了六个内部方法全缺。**
   §10.4.5 的 `integer-indexed exotic object` 在引擎里一条都没实现：索引掉进普通路径，于是
   `Reflect.defineProperty(ta, "0", {get})` 装上了访问器、`ta["-0"] = 1` 造出一个叫 `"-0"` 的
   属性、`delete ta[0]` 真去删、`"1.5" in ta` 走原型链、`getOwnPropertyDescriptor(ta, "0")`

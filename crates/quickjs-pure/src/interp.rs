@@ -125,6 +125,16 @@ pub struct Realm {
     /// `Date.prototype`, so the constructor can build an instance in the
     /// function-call form (`Date()` returns a string) without going through `new`.
     pub date_proto: Gc<JsObject>,
+    /// `%ThrowTypeError%`, the single frozen thrower behind every restricted property.
+    ///
+    /// §10.2.4 makes it *one* object per realm, and the identity is observable: test262's
+    /// whole `ThrowTypeError/` directory finds it through
+    /// `Object.getOwnPropertyDescriptor(function(){"use strict"; return arguments;}(),
+    /// "callee").get` and then asserts on its `length`, `name`, prototype and frozenness.
+    /// Creating a fresh one per property would make
+    /// `getOwnPropertyDescriptor(Function.prototype, "caller").get ===
+    /// getOwnPropertyDescriptor(Function.prototype, "arguments").get` false.
+    pub throw_type_error: Option<Gc<JsObject>>,
     /// `%GeneratorPrototype%`, the prototype of every generator object.
     pub generator_proto: Gc<JsObject>,
     /// `Promise.prototype`, the prototype of every promise.
@@ -1316,6 +1326,7 @@ impl<'a> Interp<'a> {
                 bigint_proto: None,
                 error_proto: JsObject::ordinary(heap, None),
                 date_proto: JsObject::ordinary(heap, None),
+                throw_type_error: None,
                 generator_proto: JsObject::ordinary(heap, None),
                 promise_proto: None,
                 async_generator_proto: None,
@@ -2870,6 +2881,7 @@ impl<'a> Interp<'a> {
                 configurable: false,
                 getter: None,
                 setter: None,
+                descriptor_fields: None,
             });
         }
         None
@@ -3092,9 +3104,42 @@ impl<'a> Interp<'a> {
         // `Array.prototype.filter` uses to store its result, and a species object made
         // non-extensible by its own constructor must make that a `TypeError`
         // (`target-array-non-extensible`).
+        // Note the `is_none()`: an already-present property may still be **redefined** on a
+        // non-extensible object, and only *adding* one is refused (as Distinct from
+        // `SetIntegrityLevel`, which prevents extensions and then redefines the existing
+        // properties — testing extensibility before looking for the property made every
+        // `Object.freeze` of an ordinary object refuse its own second step).
         if !object.is_extensible() && self.object_get_own_property(object, key)?.is_none() {
             return Ok(false);
         }
+        // A *partial* descriptor names only some fields, so the ones it omits keep whatever
+        // the property already has (§10.1.6.3 `ValidateAndApplyPropertyDescriptor` step 9:
+        // an omitted field is left alone). Merging here rather than at each call site is
+        // what lets `SetIntegrityLevel` pass `{ [[Configurable]]: false }` and still leave
+        // the value and `enumerable` in place.
+        //
+        // The merge is a no-op when the property is absent: there is nothing to keep.
+        let property = match property.descriptor_fields {
+            None => property,
+            Some(fields) => {
+                let base = self.object_get_own_property(object, key)?;
+                let mut merged = base.clone().unwrap_or_default();
+                if fields.value {
+                    merged.value = property.value.clone();
+                }
+                if fields.writable {
+                    merged.writable = property.writable;
+                }
+                if fields.enumerable {
+                    merged.enumerable = property.enumerable;
+                }
+                if fields.configurable {
+                    merged.configurable = property.configurable;
+                }
+                merged.descriptor_fields = None;
+                merged
+            }
+        };
         // A host class that intercepts definitions owns the attributes of the properties it
         // defines: `_class`-style storage on the native side is the usual reason.
         if let Some(exotic) = object.exotic()
@@ -6474,6 +6519,50 @@ impl<'a> Interp<'a> {
         Ok(Some(answer))
     }
 
+    /// One `[[DefineOwnProperty]]` step of `SetIntegrityLevel` on a proxy (§7.3.3 step 3.a).
+    ///
+    /// Separate from [`Interp::object_define_own_property`] for one reason: the descriptor
+    /// a proxy's `defineProperty` trap receives must be the *partial* one the spec built —
+    /// `{ [[Configurable]]: false }`, plus `{ [[Writable]]: false }` at `Frozen` and only
+    /// for a data property. `Property` cannot express "this field is absent", so the whole
+    /// property path is skipped and the descriptor is assembled here field by field.
+    ///
+    /// `current` is the property the trap reported, used only to tell a data property from
+    /// an accessor.
+    pub fn proxy_seal_property(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+        frozen: bool,
+        current: &Property,
+    ) -> JsResult<bool> {
+        let Some((_target, handler)) = self.proxy_parts(object)? else {
+            return Err(self.type_error("not a proxy"));
+        };
+        let descriptor = self.new_object(None);
+        descriptor.define_data("configurable", Value::Bool(false));
+        if frozen && !current.is_accessor() {
+            descriptor.define_data("writable", Value::Bool(false));
+        }
+        let key_value = self.key_value(key);
+        let target = object
+            .proxy_state()
+            .and_then(|state| state.borrow().target.clone());
+        let Some(target) = target else {
+            return Err(self.type_error("cannot use a proxy that has been revoked"));
+        };
+        let Some(result) = self.proxy_trap(
+            &handler,
+            "defineProperty",
+            vec![Value::Object(target), key_value, Value::Object(descriptor)],
+        )?
+        else {
+            // No trap means the definition belongs to the target; `false` is its answer.
+            return Ok(false);
+        };
+        Ok(result.to_boolean())
+    }
+
     /// `[[DefineOwnProperty]]` on a proxy.
     fn proxy_define_property(
         &mut self,
@@ -6827,6 +6916,7 @@ impl<'a> Interp<'a> {
                 configurable,
                 writable: false,
                 value: None,
+                descriptor_fields: None,
             })
         } else {
             Ok(Property {
@@ -6836,6 +6926,7 @@ impl<'a> Interp<'a> {
                 configurable,
                 getter: None,
                 setter: None,
+                descriptor_fields: None,
             })
         }
     }
@@ -6843,18 +6934,34 @@ impl<'a> Interp<'a> {
     /// The descriptor object for a `Property`, which the `defineProperty` trap receives.
     fn descriptor_from_property(&mut self, property: &Property) -> Value {
         let object = self.new_object(None);
+        // A partial descriptor names only some fields, and the trap must see exactly those:
+        // `proxy-with-defineProperty-handler` asserts `descriptor.value === undefined` on
+        // the descriptor `Object.freeze` hands over. `None` is the ordinary whole-property
+        // case, where every field is present.
+        let fields = property.descriptor_fields;
+        let names = |field: fn(&crate::object::DescriptorFields) -> bool| {
+            fields.is_none_or(|fields| field(&fields))
+        };
         if property.is_accessor() {
             let getter = property.getter.clone().unwrap_or(Value::Undefined);
             let setter = property.setter.clone().unwrap_or(Value::Undefined);
             object.define_data("get", getter);
             object.define_data("set", setter);
         } else {
-            let value = property.value.clone().unwrap_or(Value::Undefined);
-            object.define_data("value", value);
-            object.define_data("writable", Value::Bool(property.writable));
+            if names(|fields| fields.value) {
+                let value = property.value.clone().unwrap_or(Value::Undefined);
+                object.define_data("value", value);
+            }
+            if names(|fields| fields.writable) {
+                object.define_data("writable", Value::Bool(property.writable));
+            }
         }
-        object.define_data("enumerable", Value::Bool(property.enumerable));
-        object.define_data("configurable", Value::Bool(property.configurable));
+        if names(|fields| fields.enumerable) {
+            object.define_data("enumerable", Value::Bool(property.enumerable));
+        }
+        if names(|fields| fields.configurable) {
+            object.define_data("configurable", Value::Bool(property.configurable));
+        }
         Value::Object(object)
     }
 
@@ -7395,18 +7502,40 @@ impl<'a> Interp<'a> {
                         None => object.define_data(&index.to_string(), value),
                     }
                 }
-                // §10.4.4: a *mapped* arguments object carries `callee` as a writable,
-                // non-enumerable, configurable data property holding the function being
-                // called. A strict (unmapped) one gets no such property at all; the
-                // spec's poison-pill accessor for it is unreachable in this engine
-                // because a strict `arguments.callee` is already a compile-time error.
+                // §10.4.4.6: an *unmapped* (strict) arguments object gets a
+                // `callee` **accessor** whose getter and setter are `%ThrowTypeError%`,
+                // non-enumerable and non-configurable. It is not a nicety — it is the only
+                // documented way to reach `%ThrowTypeError%`:
                 //
-                // The legacy `S10.6_*` tests predate that restriction and ask only that
-                // `arguments.hasOwnProperty("callee")` be true in sloppy mode.
+                //     Object.getOwnPropertyDescriptor(function(){"use strict";
+                //         return arguments;}(), "callee").get
+                //
+                // and the whole `ThrowTypeError/` directory is written against that
+                // expression. Without it 13 cases failed with `cannot read property 'get'
+                // of undefined`, which reads like a test harness bug rather than a missing
+                // accessor.
+                //
+                // §10.4.4.7: a *mapped* (sloppy) one instead carries `callee` as a
+                // writable data property holding the function being called, and
+                // `arguments.callee` works. The legacy `S10.6_*` tests ask only that
+                // `hasOwnProperty("callee")` hold there.
                 if magic == 1 {
                     let callee = self.frame().callee.clone();
                     // `{ DontEnum }`: `for (var x in arguments)` must not list it.
                     object.define("callee", Property::with_attributes(callee, true, false));
+                } else if let Some(thrower) = self.realm.throw_type_error.clone()
+                    && object.own_property("callee").is_none()
+                {
+                    object.define(
+                        "callee",
+                        Property {
+                            getter: Some(Value::Object(thrower.clone())),
+                            setter: Some(Value::Object(thrower)),
+                            enumerable: false,
+                            configurable: false,
+                            ..Property::default()
+                        },
+                    );
                 }
                 // An arguments object is iterable: `[...arguments]` and
                 // `for (const a of arguments)` both work, through the *array* iterator
@@ -13097,7 +13226,12 @@ impl<'a> Interp<'a> {
                     Some(species) => species,
                 }
             }
-            _ => return Ok(self.new_array_of_length(length)),
+            // §23.1.3.1.1 step 5: a `constructor` that is neither `undefined` nor an object
+            // is a `TypeError`, not "the default". Treating it as the default made
+            // `[].constructor = null; [].flat()` answer `[]` where the spec raises —
+            // `flat/non-object-ctor-throws`, `flatMap/this-value-ctor-non-object` and
+            // `concat/create-ctor-non-object` are the same rule three times.
+            _ => return Err(self.type_error("constructor is not an object")),
         };
         // `IsConstructor(species)` decides whether step 7 may construct at all; a species
         // that is merely callable is the `create-species-non-ctor` case.

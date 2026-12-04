@@ -140,3 +140,10 @@ BENCH_MODE=check ./scripts/bench.sh >/dev/null
 # so it gets a test.
 echo "== scripts/verify-claims.py (numbers README.md publishes)"
 python3 ./scripts/verify-claims.py
+
+# Every internal dependency names the version this tree publishes. A stale `^0.16.1` pin
+# is satisfied by the already-published 0.16.2, so `cargo publish` verifies the tarball
+# against the registry copy instead of this tree — and the failure lands in a crate whose
+# own source is fine. That happened twice (0.7.0 and 0.16.2) before this check existed.
+echo "== scripts/check-versions.py (internal dependency pins)"
+python3 ./scripts/check-versions.py

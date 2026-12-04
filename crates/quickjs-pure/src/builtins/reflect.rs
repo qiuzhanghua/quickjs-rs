@@ -118,7 +118,12 @@ fn define_property(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsR
     let Some(object) = target.as_object().cloned() else {
         return Err(interp.type_error("Reflect.defineProperty target is not an object"));
     };
-    if !object.is_extensible() && !object.has_own(&arg(args, 1).to_js_string()) {
+    // The key has to be a real `PropertyKey`, not its string form: `to_js_string()` on a
+    // symbol yields `"Symbol()"`, so a symbol-keyed property read as absent and every
+    // definition on a non-extensible object answered `false` — which is what made
+    // `Object.freeze` of a symbol-keyed object fail at its own second step.
+    let key = interp.property_key(&arg(args, 1))?;
+    if !object.is_extensible() && !crate::object::has_own(&object, &key) {
         return Ok(Value::Bool(false));
     }
     // The definition itself is shared with `Object.defineProperty`; only the failure

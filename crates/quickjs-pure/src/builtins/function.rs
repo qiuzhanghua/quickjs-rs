@@ -37,7 +37,23 @@ pub fn install(interp: &mut Interp<'_>, function_proto: &Gc<JsObject>) {
     // assertions and fails that one. Ordinary functions do not reach this pair at all —
     // their own `[[Get]]` answers `undefined` for these names — so `function f(){}; f.caller`
     // stays `undefined` while `f.bind(null).caller` throws.
+    // §10.2.4: one `%ThrowTypeError%` per realm, with `length`/`name`/`prototype` all
+    // frozen and no extensibility. `Object.isFrozen` is the observable half — a plain
+    // `new_native` leaves `length` and `name` *configurable* and the object extensible,
+    // and `ThrowTypeError/{length,name,frozen,extensible}.js` check exactly that.
+    //
+    // Stored on the realm because a strict `arguments` object's `callee` accessor is the
+    // documented way to reach it, and it has to be the *same* object.
     let thrower = interp.new_native("", 0, throw_type_error);
+    for name in ["length", "name"] {
+        let value = thrower
+            .own_property(name)
+            .and_then(|property| property.value)
+            .unwrap_or(Value::Undefined);
+        thrower.define(name, Property::frozen(value));
+    }
+    thrower.set_extensible(false);
+    interp.realm.throw_type_error = Some(thrower.clone());
     for name in ["caller", "arguments"] {
         function_proto.define(
             name,

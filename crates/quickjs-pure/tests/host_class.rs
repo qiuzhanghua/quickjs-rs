@@ -375,6 +375,7 @@ impl Exotic for Answer {
             configurable: true,
             getter: None,
             setter: None,
+            descriptor_fields: None,
         })))
     }
 
@@ -530,6 +531,7 @@ impl Exotic for ReadOnly {
             configurable: true,
             getter: None,
             setter: None,
+            descriptor_fields: None,
         })))
     }
 }

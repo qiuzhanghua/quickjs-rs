@@ -561,6 +561,7 @@ fn property_from_flags(
             writable: false,
             enumerable,
             configurable,
+            descriptor_fields: None,
         }
     } else {
         engine::object::Property {
@@ -570,6 +571,7 @@ fn property_from_flags(
             writable,
             enumerable,
             configurable,
+            descriptor_fields: None,
         }
     })
 }
