@@ -20,6 +20,14 @@ use js_gc::Gc;
 /// Install `Object` and its prototype methods.
 pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     define_method(object_proto, "toString", 0, to_string, interp);
+    // Remembered as the *intrinsic*, for `Array.prototype.toString`'s fallback: §23.1.3.33
+    // step 3 names `%Object.prototype.toString%`, not the property, so a script that
+    // deletes or replaces it must not change the fallback
+    // (`Array/prototype/toString/non-callable-join-string-tag`).
+    interp.realm.object_proto_to_string = object_proto
+        .own_property("toString")
+        .and_then(|property| property.value)
+        .and_then(|value| value.as_object().cloned());
     define_method(object_proto, "toLocaleString", 0, to_locale_string, interp);
     define_method(object_proto, "valueOf", 0, value_of, interp);
     define_method(object_proto, "hasOwnProperty", 1, has_own_property, interp);

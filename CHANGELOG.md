@@ -2,6 +2,48 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.1 — 2026-12-05
+
+**数组方法的「不物化」：`length` 是索引空间，不是缓冲区。**
+
+全量 test262 **17844 → 17872（97.4%）**，逐用例 **+28 / −0**。
+
+`LengthOfArrayLike` 把 `length` 钳到 `2^53 - 1`，而从这一头到那一头什么都没有——合法的
+数组型对象可以是「长度九千万亿、只放了三个元素」。旧实现把 `length` 当成要分配的元素个数
+（`receiver_copy`/`padded_elements`），这些用例统一死在 `RangeError: array-like length is
+too large to copy`。规范里没有「先物化」这一步：`slice` 只碰 `start..end`，`splice` 的移位
+循环只跑 `|actualDeleteCount − itemCount|` 次，`reverse` 从两端各走一步。
+
+| 位置 | 错在哪 | 用例 |
+|---|---|---|
+| `slice` | 校验了**接收者**的 `length`，而 §23.1.3.28 只造 `end − start` 长的数组 | `length-exceeding-integer-limit` |
+| `reverse` | `middle = ⌊len/2⌋`；长度为 1 时循环一次都不该跑 | `array-has-one-entry` |
+| `splice` | 尾部删除区间少了 `+itemCount` | `S15.4.4.12_A1.1_T2` |
+| `splice` | `length` 用 `as i32` 写回，`2^53−1` 变成 `-1` | `clamps-length-to-integer-limit` |
+
+### `HasProperty` 曾有第二份实现
+
+`Interp::has_property_key` 是 `has_own_or_inherited` 的手抄副本，用 `[[GetOwnProperty]]`
+走链——对代理来说那跑的是 `getOwnPropertyDescriptor` 陷阱而不是 `has` 陷阱。删掉副本后
+数组方法看到的代理行为与 `in` 一致。
+
+### 元素快路径必须问一句「原型上有没有下标」
+
+`Set` 在洞上的第一步是查原型链，所以 `Array.prototype[0]` 的 setter 必须被调用。新增
+`prototype_chain_has_indexed_property`，`push`/`reverse` 每次调用扫一遍。
+
+### `Array.prototype.toString` 不是 `join`
+
+不可调用的 `join` 要退回**内在的** `%Object.prototype.toString%`（不是那个属性，有测试
+先 `delete` 它）。
+
+### 其余
+
+`join` 的 `len` 在 `ToString(separator)` 之前读；`@@iterator` 的描述符不可枚举；`reduce`
+的「有初始值」是 `argCount > 1`；`toSpliced` 无参数时不删、两级上界（`2^53−1` 是
+`TypeError`，`2^32−1` 是 `RangeError`）、拷贝用 `Get`；`create_data_property_or_throw`
+对代理不预查 `gOPD`。
+
 ## v0.17.0 — 2026-12-05
 
 **「活」的集合与迭代器，以及「槽」不是「属性」。**

@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17844（97.2%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 513 |
+| **可运行中通过** | **17872（97.4%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 485 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,65 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.55 数组方法的「不物化」：`length` 是索引空间，不是缓冲区（✅ 已修，+28 例）
+
+全量 **17844 → 17872（97.4%）**，逐用例 **+28 / −0**。
+
+`LengthOfArrayLike` 把 `length` 钳到 `2^53 - 1`，而从这一头到那一头**没有任何东西**——
+合法的数组型对象可以是「长度九千万亿、只放了三个元素」。旧实现把 `length` 当成要分配的
+元素个数（`receiver_copy` / `padded_elements`），于是这些用例统一死在
+`RangeError: array-like length is too large to copy`。
+
+规范里从来没有「先物化」这一步：`slice` 只碰 `start..end`，`splice` 的移位循环只跑
+`|actualDeleteCount − itemCount|` 次，`reverse` 从两端各走一步。改成索引循环之后这些
+数字全部成立，而且**没有任何一条用例需要真的遍历 `2^53` 个下标**。
+
+#### 四处「差一格」
+
+| 位置 | 错在哪 | 用例 |
+|---|---|---|
+| `slice` | 校验了**接收者**的 `length`，而 §23.1.3.28 只造 `end − start` 长的数组 | `length-exceeding-integer-limit` |
+| `reverse` | `middle = ⌊len/2⌋`；长度为 1 时循环一次都不该跑，旧代码无条件回写全部元素 | `array-has-one-entry`（冻结的 `[1]`） |
+| `splice` | 尾部删除区间取 `len−actualDeleteCount`，应为 `len−actualDeleteCount+itemCount` | `S15.4.4.12_A1.1_T2` 丢了刚移过去的元素 |
+| `splice` | `length` 用 `Value::Int(new_length as i32)` 写回，`2^53−1` 变成 `-1` | `clamps-length-to-integer-limit` |
+
+`ArraySpeciesCreate` 的 `ArrayCreate(length)` 上界（`2^32−1`）也是这一批补的：它必须校验，
+但**只在「我们自己造数组」时**校验——物种可以是一个完全忽略长度参数的函数
+（`splice/create-species-length-exceeding-integer-limit` 的物种返回一个短代理，期望拷贝
+循环照跑）。
+
+#### `HasProperty` 有第二份实现
+
+`Interp::has_property_key` 曾是 `has_own_or_inherited` 的手抄副本，用
+`[[GetOwnProperty]]` 走链——对**代理**来说那跑的是 `getOwnPropertyDescriptor` 陷阱，
+不是 `has` 陷阱。`length-exceeding-integer-limit-with-proxy` 直接把陷阱日志读回来对账，
+于是 `Has:0` 的位置上是 `GetOwnPropertyDescriptor:0`。删掉副本、转发给
+`has_own_or_inherited` 之后，数组方法看到的代理行为和 `in` 完全一致。
+
+#### 元素快路径必须问一句「原型上有没有下标」
+
+`push`/`reverse` 直接写元素向量，而 `Set` 在**洞**上的第一步是查原型链。所以
+`Object.defineProperty(Array.prototype, "0", {set})` 之后 `array.push(1)` 必须调用那个
+setter——旧代码写进了向量。判据是 `prototype_chain_has_indexed_property`：沿链找任何
+自有下标键（原型上几乎不存在，所以每次调用扫一遍就够）。
+
+#### `Array.prototype.toString` 不是 `join`
+
+§23.1.3.33 是 `Get(O,"join")`，不可调用就退回 **内在的**
+`%Object.prototype.toString%`（不是 `Object.prototype.toString` 这个属性——有测试先
+`delete` 掉它）。直接调 `join` 让 `toString.call(true)` 答 `""` 而不是
+`[object Boolean]`。
+
+#### 剩下几处
+
+* `join`：`len` 在 `ToString(separator)` **之前**读（可调整 `ArrayBuffer` 的副作用）。
+* `@@iterator` 的描述符：`Property::data` 让所有属性可枚举，`verifyProperty` 会读回来。
+* `reduce`：「有初始值」是 `argCount > 1`，不是「值不是 `undefined`」。
+* `toSpliced`：无参数时 `itemCount = 0` ⇒ 一个都不删；两级上界（`2^53−1` 是
+  `TypeError`，`2^32−1` 是 `RangeError`）；拷贝用 `Get` 而非 `HasProperty`（洞会变成自有的
+  `undefined`）。
+* `create_data_property_or_throw` 对代理既不走元素快路也不预查 `gOPD`——两者都会多跑陷阱。
 
 ### 4.54 「活」的集合与迭代器，以及「槽」不是「属性」（✅ 已修，+83 例）
 

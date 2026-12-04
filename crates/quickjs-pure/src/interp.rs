@@ -89,6 +89,13 @@ pub struct Realm {
     pub function_proto: Gc<JsObject>,
     /// `Array.prototype`.
     pub array_proto: Gc<JsObject>,
+    /// The **intrinsic** `%Object.prototype.toString%`.
+    ///
+    /// Not a lookup on `Object.prototype`: `Array.prototype.toString` names the intrinsic
+    /// directly, so `delete Object.prototype.toString` does not change its fallback
+    /// (`Array/prototype/toString/non-callable-join-string-tag` deletes it and then calls
+    /// `Array.prototype.toString` on a dozen receivers).
+    pub object_proto_to_string: Option<Gc<JsObject>>,
     /// The `%Array%` constructor, so `ArraySpeciesCreate` can recognise "the default".
     pub array_constructor: Option<Gc<JsObject>>,
     /// The `%Promise%` constructor, for the same reason in `NewPromiseCapability`.
@@ -1338,6 +1345,7 @@ impl<'a> Interp<'a> {
                 array_proto,
                 array_constructor: None,
                 promise_constructor: None,
+                object_proto_to_string: None,
                 globals: BTreeMap::new(),
                 declared: Vec::new(),
                 lexical_consts: BTreeSet::new(),
@@ -13251,36 +13259,16 @@ impl<'a> Interp<'a> {
     /// The C API's `JS_HasProperty` needs this without going through a `Value` key, which is
     /// what `has_property` takes — and going through that would `ToPropertyKey` a key that is
     /// already one.
+    /// `HasProperty(O, P)`.
+    ///
+    /// One implementation, shared with the `in` operator. It used to be a second copy that
+    /// walked the chain with `[[GetOwnProperty]]` — which answers a **proxy** through its
+    /// `getOwnPropertyDescriptor` trap instead of its `has` trap, so `HasProperty` on a
+    /// proxy ran the wrong hook and could even disagree with `in`. The
+    /// `length-exceeding-integer-limit-with-proxy` cases read the trap log back and saw
+    /// `GetOwnPropertyDescriptor:0` where the spec asks for `Has:0`.
     pub fn has_property_key(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool> {
-        // An integer-indexed exotic object answers from `IsValidIntegerIndex` alone
-        // (§10.4.5.2 step 1.b) — the prototype chain is *not* consulted for a canonical
-        // numeric index. That is observable twice over: a view that has been resized out
-        // of bounds has no indices, so `2 in view` must then be `false` even when
-        // `Object.getPrototypeOf(view)[2]` exists, and a key like `"-1"` or `"1.5"` is
-        // canonical-numeric-but-invalid, so `in` answers `false` where an ordinary
-        // lookup would have found `TypedArray.prototype["1.5"]`. A proxy is excluded
-        // because it has no `[[ViewedArrayBuffer]]` slot of its own.
-        if object.typed_array_parts().is_some()
-            && object.proxy_state().is_none()
-            && let Some(numeric) = canonical_numeric_index(key)
-        {
-            return Ok(typed_array_index_is_valid(object, numeric));
-        }
-        let mut current = Some(object.clone());
-        // Bounded by the chain, which `object_prototype_of` already guards against cycles in.
-        let mut guard = 0;
-        while let Some(node) = current {
-            guard += 1;
-            if guard > 1000 {
-                return Ok(false);
-            }
-            let own = self.object_get_own_property(&node, key)?;
-            if own.is_some() {
-                return Ok(true);
-            }
-            current = self.object_prototype_of(&node)?;
-        }
-        Ok(false)
+        self.has_own_or_inherited(object, key)
     }
 
     /// `[[Set]]` with an explicit receiver, which is what a C caller's `this_obj` is.
@@ -13781,7 +13769,14 @@ impl<'a> Interp<'a> {
         index: usize,
         value: Value,
     ) -> JsResult<()> {
-        if object.is_array()
+        // A proxy is excluded on both counts below. `is_array` answers `true` for a proxy of
+        // an array (that is what `Array.isArray` must say), so the element fast path would
+        // write into the *proxy's* empty vector and skip its `defineProperty` trap; and the
+        // `[[GetOwnProperty]]` guard below would run a `getOwnPropertyDescriptor` trap that
+        // `CreateDataProperty` never asks for. `splice/property-traps-order-with-species`
+        // records the exact trap sequence.
+        if object.proxy_state().is_none()
+            && object.is_array()
             && object.elements_writable()
             && !object.has_element_descriptors()
             && object.is_extensible()
@@ -13804,7 +13799,8 @@ impl<'a> Interp<'a> {
         // an omitted attribute from an explicit `false`, so the generic check it would need
         // rejects legal partial redefinitions like `{value: 1002}` on a non-configurable
         // writable property (that cost eight `Object/defineProperty` tests).
-        if let Some(existing) = self.object_get_own_property(object, &key)?
+        if object.proxy_state().is_none()
+            && let Some(existing) = self.object_get_own_property(object, &key)?
             && !existing.configurable
         {
             return Err(self.type_error("cannot create the property"));
@@ -13855,27 +13851,43 @@ impl<'a> Interp<'a> {
         original: &Value,
         length: usize,
     ) -> JsResult<Gc<JsObject>> {
+        // §23.1.3.1.1 step 3 is `ArrayCreate(length)`, and §10.4.2.2 refuses a length past
+        // `2**32 - 1` with a `RangeError` — whatever `original` turns out to be. Checking it
+        // on the *default* paths only is not enough: `Array.prototype.slice.call({length:
+        // 2**32}, 0)` takes the `!object.is_array()` shortcut straight to
+        // `new_array_of_length` (`slice/create-non-array-invalid-len`).
+        // `ArrayCreate(length)` is only reached when the result is a **plain array of this
+        // realm** — the species may be a user function that ignores the length entirely, and
+        // then `2**53 - 1` is not its problem
+        // (`splice/create-species-length-exceeding-integer-limit` has a species that answers
+        // a short proxy and expects the copy loop to run).
+        let default = |interp: &Interp<'_>| -> JsResult<Gc<JsObject>> {
+            if length > ARRAY_CREATE_LIMIT {
+                return Err(interp.range_error("invalid array length"));
+            }
+            Ok(interp.new_array_of_length(length))
+        };
         let Some(object) = original.as_object().cloned() else {
-            return Ok(self.new_array_of_length(length));
+            return default(self);
         };
         if !object.is_array() {
-            return Ok(self.new_array_of_length(length));
+            return default(self);
         }
         // A `constructor` that *is* this realm's `Array` means "the default", and skipping
         // it here is what keeps `Array.prototype.map` from calling `Array` at all.
         let Some(constructor) = self.get_property(&object, "constructor")? else {
-            return Ok(self.new_array_of_length(length));
+            return default(self);
         };
         let species = match constructor {
             Value::Undefined => return Ok(self.new_array_of_length(length)),
             Value::Object(constructor) if self.is_intrinsic_array(&constructor) => {
-                return Ok(self.new_array_of_length(length));
+                return default(self);
             }
             Value::Object(constructor) => {
                 let key = self.realm.well_known_key(WellKnown::Species);
                 match self.get_property_key(&constructor, &key)? {
                     None | Some(Value::Undefined) | Some(Value::Null) => {
-                        return Ok(self.new_array_of_length(length));
+                        return default(self);
                     }
                     Some(species) => species,
                 }
@@ -13892,7 +13904,14 @@ impl<'a> Interp<'a> {
         if !matches!(&species, Value::Object(object) if object.is_constructor()) {
             return Err(self.type_error("species is not a constructor"));
         }
-        let created = self.construct(species.clone(), species, vec![Value::Int(length as i32)])?;
+        // The length goes in as a **Number**: `Value::Int(length as i32)` wrapped at
+        // `2**32` and turned `2**53 - 1` into `-1`, which a species reading its argument
+        // sees (`splice/create-species-length-exceeding-integer-limit` checks it).
+        let created = self.construct(
+            species.clone(),
+            species,
+            vec![crate::object::length_value(length)],
+        )?;
         let Some(created) = created.as_object().cloned() else {
             return Err(self.type_error("species constructor did not answer an object"));
         };
@@ -13987,6 +14006,32 @@ impl<'a> Interp<'a> {
     ///
     /// Cached on the realm, so every object of a kind shares one key and a slot can be
     /// read back by name.
+    /// Whether any object on `object`'s **prototype chain** owns an array index.
+    ///
+    /// The one question the array methods' dense fast paths have to ask before touching the
+    /// element vector: `[[Set]]` and `HasProperty` both consult the chain first, so an
+    /// `Array.prototype[0]` accessor, or a prototype that supplies an element, makes the
+    /// vector an unreliable answer. Walking the chain once per call is cheap because a
+    /// prototype almost never holds an index.
+    pub fn prototype_chain_has_indexed_property(&self, object: &Gc<JsObject>) -> bool {
+        let mut current = object.proto();
+        // Bounded, like every other prototype walk here: a proxy can answer a cycle.
+        for _ in 0..10_000 {
+            let Some(proto) = current else {
+                return false;
+            };
+            if proto.has_indexed_own_property() {
+                return true;
+            }
+            current = proto.proto();
+        }
+        false
+    }
+
+    /// The hidden symbol a named internal slot is keyed by, created on first use.
+    ///
+    /// One symbol per name per realm, so `internal_set` and `internal_get` agree without
+    /// either keeping a table of its own.
     pub fn internal_slot(&self, name: &'static str) -> PropertyKey {
         if let Some(Value::Symbol(symbol)) = self.realm.internal_slots.borrow().get(name) {
             return PropertyKey::Symbol(symbol.clone());
@@ -15224,3 +15269,10 @@ fn typed_array_index_is_valid(object: &Gc<JsObject>, numeric: f64) -> bool {
             .typed_array_length()
             .is_some_and(|length| (numeric as usize) < length)
 }
+
+/// `ArrayCreate`'s length bound, `2**32 - 1`.
+///
+/// `[`crate::builtins::array`] spells the same number for its own checks; this copy exists
+/// so [`Interp::array_species_create`] — the one place every `ArraySpeciesCreate` goes
+/// through — can enforce it without depending on a builtin module.
+const ARRAY_CREATE_LIMIT: usize = (1 << 32) - 1;

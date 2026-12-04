@@ -230,6 +230,26 @@ impl JsObject {
         }
     }
 
+    /// Whether this object owns a property whose key is an **array index**.
+    ///
+    /// The array methods' element fast paths write straight into the element vector, which
+    /// skips the prototype walk `[[Set]]` and `HasProperty` would do. That is equivalent
+    /// only while no prototype can intercept an index — `Array.prototype[0]` with a setter
+    /// must run (`Array/prototype/push/set-length-array-is-frozen`), and a
+    /// prototype-supplied index is a present element to `reverse`
+    /// (`S15.4.4.8_A4_T1`).
+    pub fn has_indexed_own_property(&self) -> bool {
+        let data = self.data.borrow();
+        let in_table = data.props.iter().any(|(key, _)| match key {
+            PropertyKey::String(text) => text
+                .as_str()
+                .is_some_and(|text| array_index(text).is_some()),
+            PropertyKey::Symbol(_) => false,
+        });
+        // An array prototype keeps its indices in the dense vector instead.
+        in_table || matches!(&data.kind, ObjectKind::Array { length, .. } if *length > 0)
+    }
+
     /// Whether this object is a `Set` rather than a `Map`.
     pub fn collection_is_set(&self) -> Option<bool> {
         match &self.data.borrow().kind {

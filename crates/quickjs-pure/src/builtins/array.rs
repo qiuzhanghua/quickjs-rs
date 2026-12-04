@@ -73,7 +73,10 @@ pub fn install(interp: &mut Interp<'_>, array_proto: &Gc<JsObject>) {
         let key = interp
             .realm
             .well_known_key(crate::interp::WellKnown::Iterator);
-        array_proto.define_key(&key, Property::data(values_fn));
+        // `{ writable: true, enumerable: false, configurable: true }` — `Property::data`
+        // makes every property enumerable, which `verifyProperty` reads back
+        // (`Array/prototype/Symbol.iterator.js`).
+        array_proto.define_key(&key, Property::with_attributes(values_fn, true, false));
     }
 
     // `Array.prototype[@@unscopables]` lists the methods that must not shadow a `with`
@@ -391,27 +394,6 @@ fn set_result_length(interp: &mut Interp<'_>, object: &Gc<JsObject>, len: usize)
     interp.set_property(object, "length", Value::Int(len as i32))
 }
 
-/// `ArraySpeciesCreate(original, values.len())`, filled with `values`.
-///
-/// Every Array method that answers a new array goes through here, which is what makes
-/// `class A extends Array {}` hand back an `A` from `map`/`slice`/`filter` and what makes a
-/// `constructor[Symbol.species]` override observable. A [`Value::Hole`] is skipped rather
-/// than written as `undefined`, so `[1,,3].slice(0)` keeps its gap.
-fn species_result(
-    interp: &mut Interp<'_>,
-    original: &Value,
-    values: Vec<Value>,
-) -> JsResult<Value> {
-    let array = interp.array_species_create(original, values.len())?;
-    for (index, value) in values.into_iter().enumerate() {
-        if matches!(value, Value::Hole) {
-            continue;
-        }
-        interp.create_data_property_or_throw(&array, index, value)?;
-    }
-    Ok(Value::Object(array))
-}
-
 /// The receiver as an array, or as an array-like copied into one.
 /// Array methods are generic in the spec: `Array.prototype.join.call({length:2,0:'a',1:'b'})`
 /// has to work. Rather than thread "maybe not an array" through every method, a
@@ -507,71 +489,6 @@ fn receiver_has(interp: &mut Interp<'_>, object: &Gc<JsObject>, index: usize) ->
     interp.has_property_key(object, &PropertyKey::from(index.to_string()))
 }
 
-/// The copying receiver, still used by the methods that *write* to the receiver.
-///
-/// Those have a second, larger problem: `push.call({length: 0}, 1)` must define `"0"` on
-/// the argument object and return 1, and today it writes into a throwaway array and
-/// leaves the receiver untouched. Fixing that means rewriting the write path against
-/// `set_property` rather than the element vector; it is kept separate so that the read
-/// path could be measured on its own, and it is listed as a known gap in
-/// `docs/test262-status.md`.
-fn receiver_copy(interp: &mut Interp<'_>, this: &Value) -> JsResult<Gc<JsObject>> {
-    // A string receiver is the common generic case — `Array.prototype.join.call("abc")`
-    // — and its elements are its characters, not properties on the box.
-    if let Value::String(text) = this {
-        let elements: Vec<Value> = text
-            .wtf8()
-            .code_points()
-            .into_iter()
-            .map(|point| interp.string_wtf8(point))
-            .collect();
-        let copy = interp.new_array(elements);
-        // A box's indices are read-only, which is why `sort.call("aa")` throws.
-        copy.set_elements_writable(false);
-        return Ok(copy);
-    }
-    let object = this_object(interp, this)?;
-    if object.is_array() {
-        return Ok(object);
-    }
-    // `ToLength(Get(O, "length"))`, so the value goes through `ToNumber` — which runs
-    // `ToPrimitive` on an object. `Value::to_number` skips that and answers `NaN`, so
-    // `{length: new Number(9)}` copied as an empty array and `reverse` had nothing to
-    // reverse (`S15.4.4.8_A2_T2`).
-    let length = match interp.get_property(&object, "length")? {
-        Some(value) => {
-            let number = interp.to_js_number(&value)?;
-            // `ToLength` clamps to `[0, 2^53-1]` and maps `NaN` to 0.
-            if number.is_nan() {
-                0
-            } else {
-                number.max(0.0) as usize
-            }
-        }
-        None => 0,
-    };
-    // These methods copy the receiver, so an absurd `length` would be a hang rather
-    // than a slow call. The iterators are lazy and do not have this limit; a genuine
-    // array of this size would already be out of memory.
-    if length > MAX_ARRAY_LIKE {
-        return Err(interp.range_error("array-like length is too large to copy"));
-    }
-    let mut elements = Vec::with_capacity(length);
-    for index in 0..length {
-        elements.push(
-            interp
-                .get_property(&object, &index.to_string())?
-                .unwrap_or(Value::Undefined),
-        );
-    }
-    let copy = interp.new_array(elements);
-    // Any other primitive receiver is boxed, and a box's indices are read-only too.
-    if !matches!(this, Value::Object(_)) {
-        copy.set_elements_writable(false);
-    }
-    Ok(copy)
-}
-
 /// The elements of an array, reading through a proxy's `get` trap when it is one.
 ///
 /// This is the single entry point every array method uses, which is why the proxy case
@@ -652,10 +569,16 @@ fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // index and `length`: a plain array, extensible, writable elements, no recorded element
     // descriptor. `array_set` extends `length` itself, so the `Set(O, "length", …)` step the
     // spec spells out per iteration has nothing left to do.
+    // `Set(O, ToString(len), E, true)` consults the **prototype chain** first — a hole is
+    // not an own property — so the fast path is only equivalent while no prototype holds an
+    // index. `Array.prototype[0]` with a setter must run, and the setter may freeze the
+    // array or make `length` read-only, which the final step then reports
+    // (`push/set-length-array-is-frozen`, `push/set-length-array-length-is-non-writable`).
     let dense = array.is_array()
         && array.elements_writable()
         && !array.has_element_descriptors()
-        && array.is_extensible();
+        && array.is_extensible()
+        && !interp.prototype_chain_has_indexed_property(&array);
     for value in args {
         if dense && array.array_set(interp.heap, length, value.clone()) {
             length += 1;
@@ -766,8 +689,13 @@ fn unshift(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
 
 fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let array = receiver(interp, &this)?;
-    let count = receiver_length(interp, &array)?;
-    let length = array_create_length(interp, count)?;
+    // The receiver's `length` is **not** validated. §23.1.3.28 only ever builds an array as
+    // long as `end - start`, so a `{length: 2**53 + 2}` array-like sliced down to two
+    // elements is legal — the old `array_create_length(receiver_length)` refused it with a
+    // `RangeError` about an array it never needed to build
+    // (`slice/length-exceeding-integer-limit`). Only the species' `count` is checked, and
+    // `array_species_create` does that.
+    let length = receiver_length(interp, &array)?;
     let start = normalise(arg_integer_or(interp, args, 0, 0.0)? as i64 as f64, length);
     let end = normalise(
         match args.get(1) {
@@ -920,6 +848,11 @@ fn spread_into_concat(
 
 fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let array = receiver(interp, &this)?;
+    // §23.1.3.13 steps 2–4: `len` is read **before** the separator is converted. The order
+    // is observable — a separator whose `toString` resizes a resizable `ArrayBuffer` under
+    // a typed-array receiver changes what a later read would answer, and `join` must use the
+    // length it saw first (`join/coerced-separator-grow`, `…-shrink`).
+    let length = receiver_length(interp, &array)?;
     let separator = match args.first() {
         None | Some(Value::Undefined) => ",".to_string(),
         Some(value) => interp.to_js_string(value)?,
@@ -927,7 +860,6 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // A hole joins as an empty field, exactly as `undefined` does; the difference is
     // only visible to `forEach` and the debug printer. An element that is an object
     // goes through `ToString`, so a boxed number joins as `"1"`.
-    let length = receiver_length(interp, &array)?;
     let mut parts = Vec::with_capacity(length);
     for index in 0..length {
         let part = match receiver_element(interp, &array, index)? {
@@ -939,8 +871,32 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     Ok(interp.string(parts.join(&separator)))
 }
 
+/// §23.1.3.33 `Array.prototype.toString ( )`.
+///
+/// **Not** `join` spelled differently: the spec goes through `Get(O, "join")` and falls
+/// back to `%Object.prototype.toString%` when that is not callable. Two test262 cases turn
+/// on the fallback, and both got an empty string from calling `join` directly:
+///
+/// * `Array.prototype.toString.call(true)` — `ToObject(true)` is a `Boolean` wrapper, whose
+///   `join` is `undefined`, so the answer is `[object Boolean]`;
+/// * `Array.prototype.toString.call({join: null})` — likewise `[object Object]`.
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    join(interp, this, &[])
+    let object = receiver(interp, &this)?;
+    let join = interp.get_property(&object, "join")?;
+    if let Some(Value::Object(function)) = &join
+        && function.is_callable()
+    {
+        return interp.call_value(join.unwrap_or(Value::Undefined), this, Vec::new());
+    }
+    // The **intrinsic** `%Object.prototype.toString%`, which is why it is remembered in the
+    // realm rather than read off `Object.prototype`: `non-callable-join-string-tag` deletes
+    // the property and still expects `[object Object]` for every receiver below.
+    match interp.realm.object_proto_to_string.clone() {
+        Some(fallback) => {
+            interp.call_value(Value::Object(fallback), Value::Object(object), Vec::new())
+        }
+        None => Err(interp.type_error("Object.prototype.toString is missing")),
+    }
 }
 
 fn index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1626,14 +1582,18 @@ fn reduce_with(
         }
         Ok(None)
     };
-    let mut accumulator = match args.get(1) {
-        Some(value) if !matches!(value, Value::Undefined) => value.clone(),
-        _ => match next_present(interp)? {
+    // "`initialValue` **is present**" is `args.len() > 1`, not "the value is not
+    // `undefined`": `reduce.call({0: 11, length: 1}, f, undefined)` passes `undefined` as the
+    // accumulator and never looks at `obj[0]` (`15.4.4.21-9-c-ii-20`).
+    let mut accumulator = if args.len() > 1 {
+        args[1].clone()
+    } else {
+        match next_present(interp)? {
             Some((_, value)) => value,
             None => {
                 return Err(interp.type_error("Reduce of empty array with no initial value"));
             }
-        },
+        }
     };
     while let Some((index, value)) = next_present(interp)? {
         accumulator = interp.call_value(
@@ -1815,94 +1775,218 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 // splice / sort / flat
 // ---------------------------------------------------------------------------
 
+/// §23.1.3.29 `Array.prototype.splice ( start, deleteCount, ...items )`.
+///
+/// Walked **by index**, and every loop is bounded by the *difference* between what is
+/// removed and what is inserted rather than by `length`. That is what makes a legal
+/// `length` of `2**53 - 1` work at all: `splice(9007199254740987, 1)` on such a receiver
+/// moves one element and stops, while the old code materialised the whole range and died
+/// with a `RangeError` (`length-exceeding-integer-limit-shrink-array`, `…-grow-array`,
+/// `length-and-deleteCount-exceeding-integer-limit`).
+///
+/// Four ordering details are pinned by their own cases:
+///
+/// * `length` is read **once** (`set_length_no_args` counts the `Get`);
+/// * the removed elements are collected through `CreateDataProperty` on a
+///   `ArraySpeciesCreate` result, then `length` is written on it with `Set` — the species
+///   may be a proxy, and `property-traps-order-with-species` records the five traps in
+///   order;
+/// * a shift step whose source is a hole **deletes** the destination instead of writing
+///   `undefined` (`S15.4.4.12_A2_T1`);
+/// * the final `Set(O, "length", …)` is `Throw`, so a non-writable `length` is a
+///   `TypeError` (`S15.4.4.12_A6.1_T2`).
 fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    // §23.1.3.29 steps 3–8 run before any element is touched, and step 8's limit check is
-    // a `TypeError`. It has to come before `receiver_copy`, because that copy refuses an
-    // absurd `length` with a `RangeError` of its own — the wrong class, from the wrong step.
-    let receiver_object = this_object(interp, &this)?;
-    let length = receiver_length(interp, &receiver_object)?;
-    let start = normalise(arg_integer_or(interp, args, 0, 0.0)? as i64 as f64, length);
-    // `splice(start)` with no deleteCount removes everything from `start` on.
-    let remove = match args.len() {
-        0 => 0,
-        1 => length - start,
-        _ => ((arg_integer_or(interp, args, 1, 0.0)? as i64).max(0) as usize).min(length - start),
+    let array = this_object(interp, &this)?;
+    let length = receiver_length(interp, &array)?;
+    // Steps 3–6: `actualStart`, then `actualDeleteCount`. A missing `start` is `0`; a
+    // missing `deleteCount` with `start` present removes everything from `start` on.
+    let actual_start = match args.first() {
+        None => 0,
+        Some(_) => normalise(arg_integer_or(interp, args, 0, 0.0)?, length),
     };
-    let insert = args.len().saturating_sub(2);
-    // `len - actualDeleteCount + insertCount > 2^53-1` (§23.1.3.29 step 8).
-    if (length - remove)
-        .checked_add(insert)
+    let item_count = args.len().saturating_sub(2);
+    let actual_delete_count = match args.len() {
+        0 => 0,
+        1 => length - actual_start,
+        _ => {
+            let count = arg_integer_or(interp, args, 1, 0.0)?;
+            let available = (length - actual_start) as f64;
+            if count <= 0.0 {
+                0
+            } else if count >= available {
+                length - actual_start
+            } else {
+                count as usize
+            }
+        }
+    };
+    // Step 8: `len - actualDeleteCount + itemCount > 2**53 - 1` is a `TypeError`, and it
+    // runs before anything is read or written.
+    let remaining = length - actual_delete_count;
+    if remaining
+        .checked_add(item_count)
         .is_none_or(|total| total > MAX_INTEGER)
     {
         return Err(interp.type_error("invalid array length"));
     }
-    // Written back to the receiver, for the reason `reverse` gives.
-    let array = this_object(interp, &this)?;
-    let source = receiver_copy(interp, &this)?;
-    // Padded: `new Array(3).splice(0, 1)` removes one of the three holes and leaves two,
-    // so the logical length has to be what the range arithmetic sees.
-    let mut current = padded_elements(interp, &source)?;
-    let start = start.min(current.len().max(length));
-    let remove = remove.min(current.len().saturating_sub(start));
-    let removed: Vec<Value> = current
-        .splice(start..start + remove, args.iter().skip(2).cloned())
-        .collect();
-    // §23.1.3.29 runs three phases in this order, and the order is observable:
-    //
-    // 1. `Set(O, k, …)` for every surviving element (steps 13–15);
-    // 2. `DeletePropertyOrThrow(O, k)` for the indices the new shorter length leaves behind
-    //    (step 16) — without this a shrinking `splice` left the old tail in place, so
-    //    `{0:0,1:1,2:2,3:3}.splice(0,3,4,5)` still had `obj[3] === 3`
-    //    (`S15.4.4.12_A2_T1`);
-    // 3. `Set(O, "length", len - actualDeleteCount + insertCount, true)` **last** (step 17).
-    //
-    // Setting the length first is what the old code did, and it made step 2 impossible to
-    // see. An actual array takes the fast path for the length and for the tail, which is
-    // also what keeps `array_set_length` from having to re-scan.
-    let new_length = current.len();
-    for (index, value) in current.iter().enumerate() {
-        store_or_throw(interp, &array, index, value.clone())?;
-    }
-    // Delete the tail the shortened length exposes. `length` was `length` before, so every
-    // index from `new_length` up to (but not including) it has to go.
-    for index in new_length..length {
-        let key = PropertyKey::from(index.to_string());
-        if interp.has_property_key(&array, &key)? {
-            interp.delete_property_key(&array, &key)?;
+    let new_length = remaining + item_count;
+    // Step 9: `ArraySpeciesCreate(O, actualDeleteCount)` — and its `ArrayCreate` bound is
+    // a `RangeError` *before* any property is touched (`create-species-undef-invalid-len`
+    // counts the `set` traps and expects zero).
+    let removed = interp.array_species_create(&this, actual_delete_count)?;
+    // Steps 10–11.
+    for offset in 0..actual_delete_count {
+        let from = actual_start + offset;
+        if receiver_has(interp, &array, from)? {
+            let value = receiver_element(interp, &array, from)?.unwrap_or(Value::Undefined);
+            interp.create_data_property_or_throw(&removed, offset, value)?;
         }
     }
-    if array.is_array() {
+    // Step 12: `Set(A, "length", actualDeleteCount, true)` on the species result. Through
+    // the ordinary `Set`, not `array_set_length`: the result may be a proxy of an array, and
+    // its `length` write has to run the traps.
+    interp.set_property(
+        &removed,
+        "length",
+        crate::object::length_value(actual_delete_count),
+    )?;
+    // Steps 13–16: shift. Bounded by the *difference*, which is why a huge `length` costs
+    // nothing as long as the splice is small.
+    if item_count < actual_delete_count {
+        for k in actual_start..remaining {
+            shift_one(interp, &array, k + actual_delete_count, k + item_count)?;
+        }
+        // Step 16: the tail the shorter length exposes — from `len - 1` down to
+        // `len - actualDeleteCount + itemCount`, which is `new_length`. Using
+        // `len - actualDeleteCount` here deleted one element the shift had just moved
+        // (`S15.4.4.12_A1.1_T2`: `[0,1,2,3].splice(0,3,4,5)` lost the `3`).
+        for k in (new_length..length).rev() {
+            delete_or_throw(interp, &array, k)?;
+        }
+    } else if item_count > actual_delete_count {
+        for k in (actual_start..remaining).rev() {
+            shift_one(interp, &array, k + actual_delete_count, k + item_count)?;
+        }
+    }
+    // Step 17.
+    for (offset, item) in args.iter().skip(2).enumerate() {
+        store_or_throw(interp, &array, actual_start + offset, item.clone())?;
+    }
+    // Step 18: last, and `Throw`.
+    if array.is_array()
+        && array.proxy_state().is_none()
+        && array.elements_writable()
+        && array.length_writable()
+    {
         array.array_set_length(interp.heap, new_length);
     } else {
         interp.set_property_with_key(
             &array,
             &PropertyKey::from("length"),
-            Value::Int(new_length as i32),
+            crate::object::length_value(new_length),
             crate::interp::DeleteFailure::Throw,
         )?;
     }
-    // `removed` keeps its holes: `new Array(3).splice(0,1)` is one hole, not `undefined`.
-    // The species array is created after the removal, because its length is only known
-    // once the range arithmetic above has run.
-    species_result(interp, &this, removed)
+    Ok(Value::Object(removed))
 }
 
+/// One `Set(O, to, Get(O, from))` step of a splice shift, or `Delete(O, to)` for a hole.
+fn shift_one(
+    interp: &mut Interp<'_>,
+    object: &Gc<JsObject>,
+    from: usize,
+    to: usize,
+) -> JsResult<()> {
+    if receiver_has(interp, object, from)? {
+        let value = receiver_element(interp, object, from)?.unwrap_or(Value::Undefined);
+        store_or_throw(interp, object, to, value)
+    } else {
+        delete_or_throw(interp, object, to)
+    }
+}
+
+/// §23.1.3.27 `Array.prototype.reverse ( )`.
+///
+/// Walked **by index**, from both ends, without materialising the range. Two test262 groups
+/// depend on that and both used to fail on the same line:
+///
+/// * a `length` of `2**53 - 1` is legal while the *number of pairs* is irrelevant, because
+///   the specification's loop stops at the first element the receiver actually holds — the
+///   `length-exceeding-integer-limit` cases have a getter at index `2**53 - 2` that throws,
+///   and expect that throw rather than a `RangeError` from copying;
+/// * `middle = floor(len / 2)` is `0` for a one-element array, so a **frozen** `[1]`
+///   reverses without a single write (`reverse/array-has-one-entry`). Writing every element
+///   back unconditionally made that a `TypeError`.
+///
+/// A dense array with no element descriptors, no indexed prototype and a writable element
+/// vector takes the vector path, which is the same loop without the property machinery.
 fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    // Read from a copy — which caps an absurd array-like `length`, and turns a string
-    // receiver into the read-only array that makes `sort.call("aa")` throw — but write to
-    // the **receiver itself**. Writing into the copy is a silent no-op for anything that is
-    // not a plain array, and a typed array is exactly that: `Array.prototype.reverse.call(ta)`
-    // has to reverse `ta` in place (`Array/prototype/reverse/resizable-buffer`).
-    let source = receiver_copy(interp, &this)?;
     let array = this_object(interp, &this)?;
-    // The *logical* length, padded with holes: `new Array(3).reverse()` is still
-    // `[<3 empty items>]`, and reading only the dense vector made it a zero-length array.
-    let mut current = padded_elements(interp, &source)?;
-    current.reverse();
-    for (index, value) in current.into_iter().enumerate() {
-        store_or_throw(interp, &array, index, value)?;
+    let length = receiver_length(interp, &array)?;
+    let middle = length / 2;
+    if array.is_array()
+        && array.elements_writable()
+        && !array.has_element_descriptors()
+        && !interp.prototype_chain_has_indexed_property(&array)
+        && let Some(elements) = array.array_elements()
+        && elements.len() == length
+    {
+        let mut elements = elements;
+        elements.reverse();
+        // Every slot is written, holes included: a hole means the *old* element at that
+        // index has to go, and skipping it left `x[2]` holding the value that should have
+        // moved away (`S15.4.4.8_A1_T2`: two ends both empty is a no-op, one end empty is a
+        // delete).
+        for (index, value) in elements.into_iter().enumerate() {
+            if matches!(value, Value::Hole) && index >= array.array_length().unwrap_or(0) {
+                continue;
+            }
+            array.array_set(interp.heap, index, value);
+        }
+        return Ok(Value::Object(array));
+    }
+    let mut lower = 0;
+    while lower < middle {
+        let upper = length - lower - 1;
+        let lower_has = receiver_has(interp, &array, lower)?;
+        let lower_value = if lower_has {
+            Some(receiver_element(interp, &array, lower)?.unwrap_or(Value::Undefined))
+        } else {
+            None
+        };
+        let upper_has = receiver_has(interp, &array, upper)?;
+        let upper_value = if upper_has {
+            Some(receiver_element(interp, &array, upper)?.unwrap_or(Value::Undefined))
+        } else {
+            None
+        };
+        match (lower_value, upper_value) {
+            (Some(low), Some(up)) => {
+                store_or_throw(interp, &array, lower, up)?;
+                store_or_throw(interp, &array, upper, low)?;
+            }
+            (None, Some(up)) => {
+                store_or_throw(interp, &array, lower, up)?;
+                delete_or_throw(interp, &array, upper)?;
+            }
+            (Some(low), None) => {
+                delete_or_throw(interp, &array, lower)?;
+                store_or_throw(interp, &array, upper, low)?;
+            }
+            // Neither end holds anything: two holes stay two holes, and nothing is written.
+            (None, None) => {}
+        }
+        lower += 1;
     }
     Ok(Value::Object(array))
+}
+
+/// `DeletePropertyOrThrow(O, ToString(index))`.
+fn delete_or_throw(interp: &mut Interp<'_>, object: &Gc<JsObject>, index: usize) -> JsResult<()> {
+    if !interp.delete_property(object, &index.to_string())? {
+        return Err(interp.type_error(format!("cannot delete property '{index}'")));
+    }
+    Ok(())
 }
 
 /// `sort`, with the default order being the *string* order of the elements.
@@ -1997,39 +2081,6 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         store_or_throw(interp, &array, index, Value::Hole)?;
     }
     Ok(Value::Object(array))
-}
-
-/// The receiver's elements with the holes between the dense vector and the logical length
-/// materialised.
-///
-/// An array's storage is only the prefix before its first trailing hole, so
-/// `new Array(3)` has an empty vector and `length: 3`. A method that reorders *in place*
-/// (`reverse`, `sort`) still has to see all three positions, and it may allocate them: it
-/// is about to write them back anyway.
-fn padded_elements(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Vec<Value>> {
-    // Read through `HasProperty` + `Get`, not the element vector. `reverse`/`splice`/`sort`
-    // are generic and the spec walks them with `Get`, so an index the *prototype* supplies
-    // is present:
-    //
-    //     Array.prototype[1] = 1; var x = [0]; x.length = 2; x.reverse(); // x[0] === 1
-    //
-    // Reading the vector instead answered `undefined` and left a hole
-    // (`S15.4.4.8_A4_T1`). A hole stays a `Hole` so the caller can turn it into a delete.
-    let length = receiver_length(interp, object)?;
-    let mut items: Vec<Value> = Vec::with_capacity(length);
-    for index in 0..length {
-        let key = PropertyKey::from(index.to_string());
-        if interp.has_property_key(object, &key)? {
-            items.push(
-                interp
-                    .get_property_key(object, &key)?
-                    .unwrap_or(Value::Undefined),
-            );
-        } else {
-            items.push(Value::Hole);
-        }
-    }
-    Ok(items)
 }
 
 /// Store one element of a write-back, raising when the array refuses.
@@ -2597,6 +2648,17 @@ fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
 }
 
 /// `a.toSpliced(start, deleteCount, ...items)`: a spliced copy, receiver untouched.
+/// §23.1.3.34 `Array.prototype.toSpliced ( start, skipCount, ...items )`.
+///
+/// Three argument cases, and getting the *first* one wrong made the plain call answer `[]`:
+/// with no arguments at all, `itemCount` is `0` so the spec's "`start` absent ⇒ delete
+/// nothing" branch applies, where `args.get(1)` being `None` meant "delete to the end"
+/// (`toSpliced/start-and-deleteCount-missing`).
+///
+/// Two bounds, in this order: `len - actualDeleteCount + itemCount > 2**53 - 1` is a
+/// **`TypeError`** (the integer limit), and only then does `ArrayCreate` refuse a length past
+/// `2**32 - 1` with a **`RangeError`**
+/// (`toSpliced/length-exceeding-array-length-limit` asserts both, at both boundaries).
 fn to_spliced(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let object = receiver(interp, &this)?;
     let length = receiver_length(interp, &object)?;
@@ -2604,30 +2666,51 @@ fn to_spliced(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
         None => 0,
         Some(value) => relative_index(interp, Some(value), length)?,
     };
-    let delete_count = match args.get(1) {
-        // `toSpliced(start)` removes everything from `start` on.
-        None => length - actual_start,
-        Some(value) => {
-            let count = to_integer_or_infinity(interp, value)?;
-            (count.max(0.0) as usize).min(length - actual_start)
+    let actual_delete_count = match args.len() {
+        0 => 0,
+        1 => length - actual_start,
+        _ => {
+            let count = to_integer_or_infinity(interp, &args[1])?;
+            if count <= 0.0 {
+                0
+            } else if count >= (length - actual_start) as f64 {
+                length - actual_start
+            } else {
+                count as usize
+            }
         }
     };
     let items: Vec<Value> = args.iter().skip(2).cloned().collect();
-    let new_length = length + items.len() - delete_count;
-    array_create_length(interp, new_length)?;
-    let mut out = Vec::with_capacity(new_length.min(1024));
-    for index in 0..actual_start {
-        out.push(receiver_element(interp, &object, index)?.unwrap_or(Value::Undefined));
+    let remaining = length - actual_delete_count;
+    if remaining
+        .checked_add(items.len())
+        .is_none_or(|total| total > MAX_INTEGER)
+    {
+        return Err(interp.type_error("invalid array length"));
     }
-    out.extend(items);
+    let new_length = remaining + items.len();
+    // `ArrayCreate`'s own bound, which is the smaller of the two.
+    array_create_length(interp, new_length)?;
+    let result = interp.new_array_of_length(new_length);
     // The discarded range is never read, which is the point of
     // `discarded-element-not-read`: a getter on a deleted index must not run.
-    for index in (actual_start + delete_count)..length {
-        out.push(receiver_element(interp, &object, index)?.unwrap_or(Value::Undefined));
+    // Plain `Get` per index, **not** `HasProperty`: a hole becomes an own `undefined`, and an
+    // index the prototype supplies becomes an own value (`toSpliced/holes-not-preserved`
+    // asserts `hasOwnProperty` at both).
+    let mut target = 0usize;
+    for index in 0..actual_start {
+        let value = receiver_element(interp, &object, index)?.unwrap_or(Value::Undefined);
+        interp.create_data_property_or_throw(&result, target, value)?;
+        target += 1;
     }
-    let result = interp.new_array_of_length(out.len());
-    for (index, value) in out.into_iter().enumerate() {
-        interp.create_data_property_or_throw(&result, index, value)?;
+    for item in items {
+        interp.create_data_property_or_throw(&result, target, item)?;
+        target += 1;
+    }
+    for index in (actual_start + actual_delete_count)..length {
+        let value = receiver_element(interp, &object, index)?.unwrap_or(Value::Undefined);
+        interp.create_data_property_or_throw(&result, target, value)?;
+        target += 1;
     }
     Ok(Value::Object(result))
 }
