@@ -2829,6 +2829,26 @@ impl<'a> Interp<'a> {
         if let Some(property) = object.own_property_key(key) {
             return Some(property);
         }
+        // A typed array's indices are bytes in its buffer, so a descriptor for one has to
+        // be synthesized too — and every one of them is a plain writable, enumerable,
+        // configurable data property. `Object.getOwnPropertyDescriptor(ta, "0")` answered
+        // `undefined` before this, which made `key-is-numericindex` fail on its own
+        // side effect check.
+        //
+        // The key has to be a *canonical* numeric index: `ta["1.0"]` is an ordinary
+        // property that happens not to exist, while `ta["-0"]` and `ta["1.5"]` are
+        // likewise not elements however numeric they look.
+        if object.typed_array_element_type().is_some()
+            && let Some(numeric) = canonical_numeric_index(key)
+            && numeric.is_finite()
+            && numeric.fract() == 0.0
+            && !(numeric == 0.0 && numeric.is_sign_negative())
+            && numeric >= 0.0
+            && (numeric as usize) < object.typed_array_length().unwrap_or(0)
+        {
+            let value = object.typed_array_element(numeric as usize)?;
+            return Some(Property::data(value));
+        }
         // An array's elements live in their own vector rather than the property table, so
         // a descriptor for one has to be synthesized — with the attributes an element has.
         if let Some(index) = key.as_str().and_then(array_index)
@@ -2900,7 +2920,6 @@ impl<'a> Interp<'a> {
         Ok(Self::ordinary_own_property(object, key))
     }
 
-    /// `[[DefineOwnProperty]]`, with the `defineProperty` trap when there is one.
     /// §7.3.40 `SetterThatIgnoresPrototypeProperties(thisValue, home, propertyKey, value)`.
     ///
     /// Written for `Error.prototype.stack`'s setter and the exact mechanism
@@ -2976,6 +2995,65 @@ impl<'a> Interp<'a> {
         Ok(Value::Undefined)
     }
 
+    /// §10.4.5.1 `IntegerIndexedDefineOwnProperty(O, index, Desc)`.
+    ///
+    /// The indices of a typed array are not properties at all — they are bytes in the
+    /// view's buffer, and `[[GetOwnProperty]]` synthesizes a descriptor for them on the
+    /// fly. That makes their descriptor shape fixed: every valid index is writable,
+    /// enumerable and configurable, so a definition can only ever change the *value*, and
+    /// every other descriptor is refused rather than applied.
+    ///
+    /// The order of the checks is the spec's, and two of them are load-bearing:
+    ///
+    /// * the index is validated **before** the value is converted, because the conversion
+    ///   itself can resize the buffer out from under the view — `tonumber-value-detached-buffer`
+    ///   detaches from a `valueOf` and still expects `true` with no store, which only
+    ///   happens when the index was valid on the way in;
+    /// * the store is attempted even when the index has gone out of bounds by the time the
+    ///   conversion finishes, because the store is a silent no-op rather than a failure —
+    ///   the same rule `[[Set]]` follows, and for the same reason: `V` may itself resize
+    ///   the buffer back into range (`resized-out-of-bounds-to-in-bounds-index`).
+    ///
+    /// The descriptor arrives from `define_property_on` *merged* with the attributes of
+    /// the existing element, which is harmless here: every valid index is already
+    /// writable, enumerable and configurable, so a `false` in the merged property can only
+    /// have come from the descriptor having named `false`.
+    fn integer_indexed_define_own_property(
+        &mut self,
+        object: &Gc<JsObject>,
+        numeric: f64,
+        property: &Property,
+    ) -> JsResult<bool> {
+        // Step 2: `IsInteger(numericIndex)` must hold. `-0` *is* an integer and *is*
+        // canonical, and the spec rejects it by name anyway, so it is tested for sign.
+        if !typed_array_index_is_valid(object, numeric) {
+            return Ok(false);
+        }
+        // Step 6: the indices are data properties, so an accessor descriptor is refused
+        // rather than converted. `Object.defineProperty` turns the `false` into a
+        // `TypeError`; `Reflect.defineProperty` reports it.
+        if property.is_accessor() {
+            return Ok(false);
+        }
+        // Steps 7–9: a typed-array index is writable, enumerable and configurable, so a
+        // definition that asks for anything else cannot be honoured.
+        if !property.writable || !property.enumerable || !property.configurable {
+            return Ok(false);
+        }
+        // Step 10: only a descriptor that names a value stores anything.
+        let Some(value) = property.value.clone() else {
+            return Ok(true);
+        };
+        let Some(element) = object.typed_array_element_type() else {
+            return Ok(false);
+        };
+        let stored = self.element_value(element, value)?;
+        if let Some(Err(reason)) = object.typed_array_set(numeric as usize, stored) {
+            return Err(self.type_error(reason));
+        }
+        Ok(true)
+    }
+
     /// `[[DefineOwnProperty]]`, with the `defineProperty` trap when there is one.
     pub fn object_define_own_property(
         &mut self,
@@ -2985,6 +3063,28 @@ impl<'a> Interp<'a> {
     ) -> JsResult<bool> {
         if let Some(accepted) = self.proxy_define_property(object, key, property.clone())? {
             return Ok(accepted);
+        }
+        // A proxy always answers above — with `Some` from its trap, or with `None` when
+        // the trap is absent, and then the definition belongs to the **target**
+        // (§10.5.4: `[[DefineOwnProperty]]` forwards to `target.[[DefineOwnProperty]]`
+        // when there is no trap). Falling through to the ordinary path here defined the
+        // property on the proxy object itself, so `new Proxy({}, {}).x = 1` invented a
+        // property the target never saw.
+        if object.proxy_state().is_some() {
+            let Some((target, _handler)) = self.proxy_parts(object)? else {
+                return Err(self.type_error("cannot use a proxy that has been revoked"));
+            };
+            return self.object_define_own_property(&target, key, property);
+        }
+        // §10.4.5.1 `IntegerIndexedDefineOwnProperty`: a typed array owns its indices, and
+        // they accept exactly one descriptor shape. This has to happen before the
+        // ordinary path, which would happily store a data property next to the buffer —
+        // 99 cases across `TypedArrayConstructors/internals/{DefineOwnProperty,Set,Delete}`
+        // and `TypedArray/prototype/set` are about this section.
+        if object.typed_array_element_type().is_some()
+            && let Some(index) = canonical_numeric_index(key)
+        {
+            return self.integer_indexed_define_own_property(object, index, &property);
         }
         // §10.1.6.3 step 2.a: `OrdinaryDefineOwnProperty` refuses to *add* a property to a
         // non-extensible object. The check lives here rather than in the callers because
@@ -5187,6 +5287,23 @@ impl<'a> Interp<'a> {
                 };
             }
         }
+        // `caller`/`arguments` on a **constructible** function are `undefined`, and on every
+        // other callable they throw through `%ThrowTypeError%` on `Function.prototype`.
+        // The `[[Get]]` short-circuit therefore belongs to this one arm.
+        //
+        // Constructibility is exactly the split the reference makes: `function f(){}` and
+        // `function f(){"use strict"}` both answer `undefined`, while a method, an arrow, a
+        // generator and a `bind`-ed function all throw. It is not a proxy for "is a normal
+        // function" — it *is* the predicate, which is why no extra marker is needed.
+        if let Some(text) = key.as_str()
+            && (text == "caller" || text == "arguments")
+            && object.is_constructor()
+            && object.is_callable()
+            && !object.is_bound_function()
+            && object.own_property(text).is_none()
+        {
+            return Ok(Some(Value::Undefined));
+        }
         // The element-vector and `length` shortcuts are string-only: an array index
         // has no symbol spelling.
         if let Some(text) = key.as_str() {
@@ -5394,13 +5511,26 @@ impl<'a> Interp<'a> {
 
     /// The own array element `key` names, if this object has one.
     fn own_element(&self, object: &Gc<JsObject>, key: &str) -> Option<Value> {
-        let index = array_index(key)?;
         // A typed array's elements live in its buffer, not in a property list: reading one
         // goes through the view's element type so a bounds check and a detached buffer are
         // both handled there.
+        //
+        // The key test is `CanonicalNumericIndexString`, not `array_index`, and the
+        // difference is the whole of `Get/key-is-out-of-bounds`: `"-1"`, `"1.5"` and
+        // `"-0"` are canonical numeric indices of a typed array, so §10.4.5.4 answers them
+        // from `IntegerIndexedElementGet` — `undefined` — and the prototype chain is never
+        // consulted. Testing with `array_index` rejected all three, which let a throwing
+        // getter installed on `TypedArray.prototype["-1"]` run.
         if object.typed_array_parts().is_some() {
-            return object.typed_array_element(index as usize);
+            let property_key = PropertyKey::from(key);
+            let numeric = canonical_numeric_index(&property_key)?;
+            if typed_array_index_is_valid(object, numeric) {
+                return object.typed_array_element(numeric as usize);
+            }
+            // Canonical, but not a valid index: `undefined`, and *final*.
+            return Some(Value::Undefined);
         }
+        let index = array_index(key)?;
         // A hole answers `None`, not `undefined`: it is *not* an own property, so the read
         // has to continue up the prototype chain. Mapping it to `undefined` here ended the
         // search early, which is why `Array.prototype[1] = 9` could not be seen through
@@ -5439,24 +5569,24 @@ impl<'a> Interp<'a> {
         value: Value,
         on_failure: DeleteFailure,
     ) -> JsResult<()> {
-        self.set_property_with_key_receiver_aware(object, key, value, on_failure, true)
+        self.set_property_with_key_receiver_aware(object, key, value, on_failure)
     }
 
-    /// As [`Interp::set_property_with_key`], with the receiver explicit.
+    /// [`Interp::set_property_with_key`], for a receiver that *is* the object.
     ///
-    /// `same_receiver` is `SameValue(O, Receiver)` from §10.4.5.5 step 1.b.i, and the two
-    /// branches it separates are observable in opposite directions: when the receiver *is*
-    /// the view the element store converts `V` first and then asks whether the index is
-    /// valid (`Set/resized-out-of-bounds-to-in-bounds-index`, where a `valueOf` puts the
-    /// index back in bounds), and when it is not, an invalid index returns `true` without
-    /// converting anything (`key-is-out-of-bounds-receiver-is-not-object`).
+    /// The receiver split lives one level up, in
+    /// [`Interp::set_property_with_key_receiver`]: a typed array's canonical index with a
+    /// different receiver goes to `OrdinarySetWithOwnDescriptor` on that receiver instead
+    /// of ever reaching this function (§10.4.5.5 step 1.b). Everything here therefore
+    /// stores into `object` itself, which is why the element branch below converts `V`
+    /// before asking whether the index is valid: `V` may put it back in bounds
+    /// (`Set/resized-out-of-bounds-to-in-bounds-index`).
     fn set_property_with_key_receiver_aware(
         &mut self,
         object: &Gc<JsObject>,
         key: &PropertyKey,
         value: Value,
         on_failure: DeleteFailure,
-        same_receiver: bool,
     ) -> JsResult<()> {
         // A proxy's `set` trap decides, and its `false` means the same thing an
         // ordinary refusal means: a `TypeError` in strict code, nothing in sloppy code.
@@ -5491,27 +5621,38 @@ impl<'a> Interp<'a> {
         // A typed array's elements are a window onto its buffer: the store has to go
         // through the view's element type so the value is wrapped (or clamped) and so an
         // out-of-range or detached write is a silent no-op, as the spec says.
-        if let Some(text) = text
-            && let Some(index) = array_index(text)
-            && let Some(element) = object.typed_array_element_type()
+        //
+        // The key test is `CanonicalNumericIndexString`, like every other index operation
+        // on a view: `ta["-0"] = 1` and `ta["1.5"] = 1` are stores to an *element* that
+        // does not exist, so they do nothing and leave no own property behind
+        // (`Set/key-is-minus-zero`). Testing with `array_index` sent both to the ordinary
+        // path, which created a property named `"-0"`.
+        //
+        // The conversion comes **first**, before the index is checked at all, and that
+        // order is observable twice over:
+        //
+        // * `V` can put the index back in bounds — `resized-out-of-bounds-to-in-bounds-index`
+        //   has a `valueOf` that resizes a 0-byte buffer to 1, and `ta[0] = value` must
+        //   then store the converted value;
+        // * `Set/tonumber-value-throws` assigns to `ta["1.1"]`, `ta["-0"]`, `ta["-1"]` and
+        //   `ta["2"]` — every one of them an invalid index — and expects the `valueOf` to
+        //   run and its exception to escape.
+        //
+        // So this is `IntegerIndexedElementSet`, which is `ToNumber`/`ToBigInt` and then a
+        // validity check, not a validity check that skips the conversion. The store itself
+        // is a no-op when the index is invalid by then, which is why no extra guard is
+        // needed around `typed_array_set`.
+        if let Some(element) = object.typed_array_element_type()
+            && let Some(numeric) = canonical_numeric_index(key)
         {
             // A BigInt view refuses a Number and a numeric one refuses a Symbol; the spec
             // makes both a `TypeError` rather than a silent skip. The conversion runs here,
             // in `Interp`, because it is script-observable and the storage borrow inside
             // `typed_array_set` must not be held across it.
-            //
-            // It runs even for an index that is out of bounds *now*, because `V` itself can
-            // put it back in bounds: `TypedArraySetElement` converts first and asks
-            // `IsValidIntegerIndex` afterwards, which is what
-            // `Set/resized-out-of-bounds-to-in-bounds-index` asserts (a `valueOf` that
-            // resizes a 0-byte buffer to 1 makes `ta[0] = value` store 100). The write is
-            // still a no-op when the index stays out of bounds, which is why the extra
-            // length check that used to guard this has no job left.
-            if !same_receiver && index as usize >= object.typed_array_length().unwrap_or(0) {
-                return Ok(());
-            }
             let stored = self.element_value(element, value)?;
-            if let Some(Err(reason)) = object.typed_array_set(index as usize, stored) {
+            if typed_array_index_is_valid(object, numeric)
+                && let Some(Err(reason)) = object.typed_array_set(numeric as usize, stored)
+            {
                 return Err(self.type_error(reason));
             }
             return Ok(());
@@ -5581,6 +5722,31 @@ impl<'a> Interp<'a> {
                 // an `Object.defineProperty(Array.prototype, '0', {set})` never ran —
                 // `arr[0] = 7` stored 7 in the array and left the setter untouched, where
                 // the reference calls the setter and the array keeps no own index.
+                //
+                // An *exotic* prototype has no entry to find, because its indices live
+                // outside the property table — `Object.setPrototypeOf([], typedArray)`
+                // then looked like "nothing on the chain" and the store created the
+                // element, where the view's `[[Set]]` answers `true` and does nothing for
+                // an invalid index (`key-is-canonical-invalid-index-prototype-chain-set`
+                // checks the array's `length` stays 0). So the dispatch comes first.
+                if !object.has_own_key(key)
+                    && let Some(proto) = object.proto()
+                    && (proto.typed_array_element_type().is_some() || proto.proxy_state().is_some())
+                {
+                    let receiver = Value::Object(object.clone());
+                    let accepted =
+                        self.ordinary_set_with_receiver(&proto, &receiver, key, value, on_failure)?;
+                    return if accepted {
+                        Ok(())
+                    } else {
+                        match on_failure {
+                            DeleteFailure::Throw => {
+                                Err(self.type_error(format!("'{key}' is read-only")))
+                            }
+                            DeleteFailure::Ignore => Ok(()),
+                        }
+                    };
+                }
                 if let Some((owner, property)) = lookup_key(object, key)
                     && !owner.ptr_eq(object)
                 {
@@ -5638,8 +5804,24 @@ impl<'a> Interp<'a> {
                     DeleteFailure::Ignore => Ok(()),
                 };
             }
-            let length = value.to_number();
-            if length.is_finite() && length >= 0.0 {
+            // `ArraySetLength` converts with `ToNumber`, so a `new Number(6)` gives 6 and
+            // not `NaN` — `to_number` on the object itself skips `ToPrimitive` and
+            // answered `NaN`, which left the assignment silently ignored
+            // (`S15.4.5.2_A3_T2`).
+            let length = self.to_js_number(&value)?;
+            // Step 3: `ToUint32(value)` must round-trip, or the length is not an array
+            // length at all. `a.length = 4294967297` and `a.length = 4.5` are both
+            // `RangeError`s; the old code only tested "finite and non-negative" and then
+            // truncated, so `[].length = 4294967297` quietly produced a length no array can
+            // hold (`Array/length/S15.4.5.1_A1.1_T1`).
+            let valid = length.is_finite()
+                && length >= 0.0
+                && length.fract() == 0.0
+                && length <= u32::MAX as f64;
+            if !valid {
+                return Err(self.range_error("invalid array length"));
+            }
+            {
                 let length = length as usize;
                 // `a.length = n` with `n` below a non-configurable element cannot
                 // drop that element, so the whole assignment fails. The spec makes
@@ -5662,22 +5844,34 @@ impl<'a> Interp<'a> {
                 return Ok(());
             }
         }
-        if !object.is_extensible() && !object.has_own_key(key) && lookup_key(object, key).is_none()
-        {
-            return match on_failure {
-                DeleteFailure::Throw => Err(self.type_error(format!(
-                    "cannot add property {}, object is not extensible",
-                    key
-                ))),
-                DeleteFailure::Ignore => Ok(()),
-            };
-        }
-        if let Some((owner, property)) = self.lookup_for_write(object, key)? {
+        // §10.1.9 `OrdinarySet`, and the *order* of these three steps is the whole
+        // point. Step 1 reads the **own** descriptor and acts on it; step 2 **dispatches**
+        // to the prototype's `[[Set]]`; and only step 3 creates a property on `object`.
+        //
+        // The prototype step is a dispatch, not a lookup. Walking the chain here and
+        // applying whatever came back is the same thing for an ordinary prototype and
+        // completely different for an exotic one: `var p = new Uint8Array(1); var o =
+        // Object.create(p); o[0] = v` must ask *the view* to store index 0, and the view
+        // answers "not mine, the receiver is not me" without touching the buffer. This
+        // code used to find nothing owned by `o`, find no property on the view either,
+        // and then create `o[0]` as an ordinary data property — so `o[0]` was the raw
+        // object and never converted (`key-is-valid-index-prototype-chain-set`,
+        // `key-is-canonical-invalid-index-prototype-chain-set`).
+        //
+        // The read-only and accessor rules of step 1 are what make
+        // `Object.create(Object.freeze({x: 1})).x = 9` a no-op: the *prototype's* own
+        // `[[Set]]` is asked, and it refuses on its own non-writable `x`.
+        let own = match self.lookup_for_write(object, key)? {
+            Some((owner, property)) if owner.ptr_eq(object) => Some(property),
+            _ => None,
+        };
+        if let Some(property) = own {
             if property.is_accessor() {
-                match &property.setter {
-                    Some(setter) if !matches!(setter, Value::Undefined) => {
+                return match property.setter.filter(|v| !matches!(v, Value::Undefined)) {
+                    Some(setter) => {
                         let receiver = Value::Object(object.clone());
-                        self.call_value(setter.clone(), receiver, vec![value])?;
+                        self.call_value(setter, receiver, vec![value])?;
+                        Ok(())
                     }
                     // §10.1.9.2 step 3: an accessor with no setter refuses the write.
                     // Sloppy code swallows that refusal, strict code raises — the same
@@ -5685,26 +5879,15 @@ impl<'a> Interp<'a> {
                     // made `(function(){"use strict"; o.x = 9})()` on a getter-only `x`
                     // return silently. The reference answers `TypeError: 'x' is
                     // read-only`.
-                    _ => {
-                        return match on_failure {
-                            DeleteFailure::Throw => {
-                                Err(self.type_error(format!("'{key}' is read-only")))
-                            }
-                            DeleteFailure::Ignore => Ok(()),
-                        };
-                    }
-                }
-                return Ok(());
+                    None => match on_failure {
+                        DeleteFailure::Throw => {
+                            Err(self.type_error(format!("'{key}' is read-only")))
+                        }
+                        DeleteFailure::Ignore => Ok(()),
+                    },
+                };
             }
-            // A non-writable data property refuses the write, own **or inherited**: an
-            // own one stops here because nothing may change it, and an inherited one
-            // because §10.1.9.2 step 4 refuses to create the shadowing own property.
-            //
-            // The `ptr_eq` this used to carry meant an inherited read-only property fell
-            // through to `define_data_key` and *did* create the shadow — `var o =
-            // Object.create(Object.freeze({x: 1})); o.x = 9` answered `9` and
-            // `o.hasOwnProperty('x')` answered `true`, where the reference answers `1`
-            // and `false`.
+            // An own non-writable data property stops here: nothing may change it.
             if !property.writable {
                 return match on_failure {
                     DeleteFailure::Throw => Err(self.type_error(format!("'{key}' is read-only"))),
@@ -5714,13 +5897,144 @@ impl<'a> Interp<'a> {
             // An existing writable own property keeps its attributes: only the value
             // moves. Redefining instead would reset them, which is how a
             // non-configurable global `var` used to become deletable.
-            if owner.ptr_eq(object) && object.write_value_key(key, value.clone()) {
+            if object.write_value_key(key, value.clone()) {
                 return Ok(());
             }
         }
-        // No own data property: create one, shadowing whatever the prototype holds.
+        // Step 2: hand the store to the prototype, with `object` as the receiver.
+        if let Some(proto) = object.proto() {
+            let receiver = Value::Object(object.clone());
+            let accepted =
+                self.ordinary_set_with_receiver(&proto, &receiver, key, value, on_failure)?;
+            return if accepted {
+                Ok(())
+            } else {
+                match on_failure {
+                    DeleteFailure::Throw => Err(self.type_error(format!("'{key}' is read-only"))),
+                    DeleteFailure::Ignore => Ok(()),
+                }
+            };
+        }
+        // Step 3: create one, and a non-extensible object cannot.
+        if !object.is_extensible() {
+            return match on_failure {
+                DeleteFailure::Throw => Err(self.type_error(format!(
+                    "cannot add property {key}, object is not extensible"
+                ))),
+                DeleteFailure::Ignore => Ok(()),
+            };
+        }
         object.define_data_key(key, value);
         Ok(())
+    }
+
+    /// §10.1.9 `OrdinarySet(O, P, V, Receiver)` when `Receiver` may not be `O`.
+    ///
+    /// The distinction the fast path above does not need: it is called with the store's
+    /// receiver already being the object it writes to. Here `object` is the one whose
+    /// **own descriptor** decides what happens, and `receiver` is the one that ends up
+    /// holding the value — which is why step 3 is `CreateDataProperty(Receiver, …)`
+    /// and not a write to `object`.
+    ///
+    /// This is what makes a typed array a usable prototype. `var p = new Uint8Array(1);
+    /// var o = Object.create(p); o[0] = v` walks to `p`, finds a writable data descriptor
+    /// for `0`, and *creates* `o[0]` — the view's buffer is untouched, and that is what
+    /// `Set/key-is-valid-index-prototype-chain-set` asserts. A non-writable or accessor
+    /// descriptor on the prototype refuses instead, which is the same rule that keeps
+    /// `Object.create(Object.freeze({x: 1})).x = 9` a no-op.
+    ///
+    /// Answers `false` where the spec says `false`; the caller turns that into the
+    /// strict-mode `TypeError` or the sloppy-mode silence.
+    fn ordinary_set_with_receiver(
+        &mut self,
+        object: &Gc<JsObject>,
+        receiver: &Value,
+        key: &PropertyKey,
+        value: Value,
+        on_failure: DeleteFailure,
+    ) -> JsResult<bool> {
+        // A proxy's own `[[Set]]` is its `set` trap, and the trap receives the receiver.
+        if object.proxy_state().is_some() {
+            return Ok(self
+                .proxy_set(object, key, value, receiver)?
+                .unwrap_or(true));
+        }
+        // A host class decides for itself, with the receiver the caller named.
+        if let Some(exotic) = object.exotic()
+            && let Some(accepted) = exotic.set_property(self, object, key, &value, receiver)?
+        {
+            return Ok(accepted);
+        }
+        // §10.4.5.5 step 1.b, both halves. This is reached when a view is an ancestor
+        // rather than the receiver, but the receiver may still *be* the view:
+        // `Reflect.set(Object.create(view), 100, v, view)` delegates down to the view with
+        // itself as receiver, and then the first half applies — convert `V` once, store
+        // if the index is valid, answer `true` either way. The conversion is the observable
+        // part (`key-is-out-of-bounds-receiver-is-proto` counts the `valueOf` calls).
+        //
+        // Only the second half, a view that is *not* the receiver, skips the conversion
+        // (`key-is-canonical-invalid-index-prototype-chain-set` expects `valueOfCalls` to
+        // stay 0), and a *valid* index there falls through to `OrdinarySetWithOwnDescriptor`
+        // below with the value still unconverted.
+        if object.typed_array_element_type().is_some()
+            && let Some(numeric) = canonical_numeric_index(key)
+        {
+            if matches!(receiver, Value::Object(other) if other.ptr_eq(object)) {
+                self.set_property_with_key_receiver_aware(object, key, value, on_failure)?;
+                return Ok(true);
+            }
+            if !typed_array_index_is_valid(object, numeric) {
+                return Ok(true);
+            }
+        }
+        let own = self.object_get_own_property(object, key)?;
+        if let Some(own) = own {
+            if own.is_accessor() {
+                return match own.setter.filter(|v| !matches!(v, Value::Undefined)) {
+                    Some(setter) => {
+                        self.call_value(setter, receiver.clone(), vec![value])?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                };
+            }
+            // A non-writable data descriptor refuses, own or inherited. Either way the
+            // receiver must not gain a shadowing property.
+            if !own.writable {
+                return Ok(false);
+            }
+            // Step 1.d: the *receiver's* own descriptor decides whether it can be
+            // created or written, and it is created as an ordinary data property.
+            let Some(receiver_object) = receiver.as_object().cloned() else {
+                return Ok(false);
+            };
+            return match self.object_get_own_property(&receiver_object, key)? {
+                Some(existing) if existing.is_accessor() || !existing.writable => Ok(false),
+                Some(existing) => self.object_define_own_property(
+                    &receiver_object,
+                    key,
+                    Property {
+                        value: Some(value),
+                        ..existing
+                    },
+                ),
+                None => {
+                    self.object_define_own_property(&receiver_object, key, Property::data(value))
+                }
+            };
+        }
+        // Step 2: the proto's own `[[Set]]` answers next, with the same receiver.
+        if let Some(proto) = object.proto() {
+            return self.ordinary_set_with_receiver(&proto, receiver, key, value, on_failure);
+        }
+        // Step 3: nowhere to inherit from, so create on the receiver — if it will take it.
+        let Some(receiver_object) = receiver.as_object().cloned() else {
+            return Ok(false);
+        };
+        if !self.object_is_extensible(&receiver_object)? {
+            return Ok(false);
+        }
+        self.object_define_own_property(&receiver_object, key, Property::data(value))
     }
 
     /// [`lookup_key`] for a store, with a host class's `get_own_property` trap first.
@@ -5767,6 +6081,18 @@ impl<'a> Interp<'a> {
             && let Some(answer) = exotic.delete_property(self, object, key)?
         {
             return Ok(answer);
+        }
+        // §10.4.5.5 `IntegerIndexedDelete`: a canonical numeric index never reaches the
+        // property table. Every *invalid* index — out of range, `"-0"`, `"1.5"`, a
+        // detached buffer — answers `true` (there is nothing to delete), and a *valid*
+        // one answers `false` because the elements are non-configurable. The prototype
+        // chain is not consulted either, which is what makes a throwing getter on
+        // `TypedArray.prototype["-1"]` stay unrun.
+        if object.typed_array_parts().is_some()
+            && object.proxy_state().is_none()
+            && let Some(numeric) = canonical_numeric_index(key)
+        {
+            return Ok(!typed_array_index_is_valid(object, numeric));
         }
         let mapped_index = key.as_str().and_then(array_index);
         if let Some(index) = mapped_index
@@ -5932,9 +6258,21 @@ impl<'a> Interp<'a> {
             ],
         )?
         else {
-            // No trap: store on the target, which is where an ordinary proxy write lands.
-            self.set_property_with_key(&target, key, value, DeleteFailure::Ignore)?;
-            return Ok(Some(true));
+            // No trap: `[[Set]]` on the target, but with the *receiver* the proxy was
+            // given — not the target. `OrdinarySet` step 3 is
+            // `CreateDataProperty(Receiver, …)`, so a proxy standing in front of an
+            // object whose prototype is a typed array has to reach the proxy's own
+            // `defineProperty` trap: `key-is-valid-index-prototype-chain-set` counts the
+            // calls and expects exactly one. Storing on the target instead put the value
+            // in the target and never consulted the trap.
+            let accepted = self.ordinary_set_with_receiver(
+                &target,
+                receiver,
+                key,
+                value,
+                DeleteFailure::Ignore,
+            )?;
+            return Ok(Some(accepted));
         };
         if !result.to_boolean() {
             return Ok(Some(false));
@@ -6364,19 +6702,19 @@ impl<'a> Interp<'a> {
             return Ok(answer);
         }
         // An integer-indexed exotic object answers a canonical numeric index from
-        // `IsValidIntegerIndex` alone (§10.4.5.4 step 1.b.i) — **without** walking the
-        // prototype chain. That is observable: a view the buffer has been resized away from
-        // has no indices, so `2 in view` is `false` even when
-        // `Object.getPrototypeOf(view)[2]` exists. Falling through to the chain answered
-        // `true`, which is what `TypedArray/out-of-bounds-behaves-like-detached` catches.
-        // The `[[HasProperty]]` that `in` compiles to goes through here, which is why the
-        // same rule is repeated in `has_property_key` rather than living only there.
+        // `IsValidIntegerIndex` alone (§10.4.5.2 step 1.b) — **without** walking the
+        // prototype chain. That is observable twice: a view the buffer has been resized
+        // away from has no indices, so `2 in view` is `false` even when
+        // `Object.getPrototypeOf(view)[2]` exists (what
+        // `TypedArray/out-of-bounds-behaves-like-detached` catches), and a
+        // canonical-but-invalid key such as `"-0"` or `"1.5"` answers `false` where the
+        // chain would have answered `true`. The `[[HasProperty]]` that `in` compiles to
+        // goes through here, which is why the same rule is repeated in `has_property_key`
+        // rather than living only there.
         if object.typed_array_parts().is_some()
-            && let Some(index) = key.as_str().and_then(array_index)
+            && let Some(numeric) = canonical_numeric_index(key)
         {
-            return Ok(object
-                .typed_array_length()
-                .is_some_and(|length| (index as usize) < length));
+            return Ok(typed_array_index_is_valid(object, numeric));
         }
         // A host class answers `in` for its own keys, which may live nowhere in a property
         // table — `"x" in point` is true because the class says so, not because a property
@@ -11149,25 +11487,33 @@ impl<'a> Interp<'a> {
         // handed the hint as a string. This is the hook a Date uses for its default hint
         // and a script uses to take over conversion entirely.
         let key = self.realm.well_known_key(WellKnown::ToPrimitive);
-        if let Some(Value::Object(function)) = self.get_property_key(object, &key)? {
-            if !function.is_callable() {
-                return Err(self.type_error("Symbol.toPrimitive is not a function"));
+        // `GetMethod`, not "is it a callable object": the property has to be read and then
+        // checked, in that order. Matching `Some(Value::Object(function))` instead skipped
+        // every non-object `@@toPrimitive` outright, so `{ [Symbol.toPrimitive]: 1 }`
+        // converted as if it had no hook at all — `"" + o` gave `"[object Object]"` where
+        // the spec (and the reference) raise a `TypeError`. `undefined` and `null` mean
+        // "no hook" and fall through to `OrdinaryToPrimitive`; anything else must be
+        // callable.
+        match self.get_property_key(object, &key)? {
+            None | Some(Value::Undefined) | Some(Value::Null) => {}
+            Some(Value::Object(function)) if function.is_callable() => {
+                let hint = match hint {
+                    Hint::String => "string",
+                    Hint::Number => "number",
+                    Hint::Default => "default",
+                };
+                let hint = self.string(hint);
+                let result = self.call_value(
+                    Value::Object(function),
+                    Value::Object(object.clone()),
+                    vec![hint],
+                )?;
+                if !matches!(result, Value::Object(_)) {
+                    return Ok(result);
+                }
+                return Err(self.type_error("Symbol.toPrimitive must return a primitive"));
             }
-            let hint = match hint {
-                Hint::String => "string",
-                Hint::Number => "number",
-                Hint::Default => "default",
-            };
-            let hint = self.string(hint);
-            let result = self.call_value(
-                Value::Object(function),
-                Value::Object(object.clone()),
-                vec![hint],
-            )?;
-            if matches!(result, Value::Object(_)) {
-                return Err(self.type_error("cannot convert object to primitive value"));
-            }
-            return Ok(result);
+            Some(_) => return Err(self.type_error("Symbol.toPrimitive is not a function")),
         }
         let order: [&str; 2] = match hint {
             Hint::String => ["toString", "valueOf"],
@@ -11192,6 +11538,29 @@ impl<'a> Interp<'a> {
     pub fn to_js_string(&mut self, value: &Value) -> JsResult<String> {
         if matches!(value, Value::Object(_)) {
             let primitive = self.to_primitive(value.clone(), Hint::String)?;
+            return Ok(primitive.to_js_string());
+        }
+        // `Value::to_js_string` renders a symbol as `"Symbol(desc)"`, which is what
+        // `String(sym)` and `sym.toString()` need. The spec's `ToString` raises instead, so
+        // callers that want that strictness call [`Interp::to_string_strict`] — putting the
+        // check here broke `String(Symbol())` and 45 cases that print a symbol.
+        Ok(value.to_js_string())
+    }
+
+    /// `ToString(value)`, with §7.1.19's symbol refusal.
+    ///
+    /// Every `ToString` in a function signature means this one: `"a".includes(Symbol())` is
+    /// a `TypeError` even though `String(Symbol())` is not. The two are genuinely different
+    /// operations and conflating them cost 45 cases in one direction and 6 in the other.
+    pub fn to_string_strict(&mut self, value: &Value) -> JsResult<String> {
+        if matches!(value, Value::Symbol(_)) {
+            return Err(self.type_error("cannot convert a Symbol to a string"));
+        }
+        if matches!(value, Value::Object(_)) {
+            let primitive = self.to_primitive(value.clone(), Hint::String)?;
+            if matches!(primitive, Value::Symbol(_)) {
+                return Err(self.type_error("cannot convert a Symbol to a string"));
+            }
             return Ok(primitive.to_js_string());
         }
         Ok(value.to_js_string())
@@ -12105,19 +12474,18 @@ impl<'a> Interp<'a> {
     /// already one.
     pub fn has_property_key(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool> {
         // An integer-indexed exotic object answers from `IsValidIntegerIndex` alone
-        // (§10.4.5.4 step 1.b.i) — the prototype chain is *not* consulted for a canonical
-        // numeric index. That is observable: a view that has been resized out of bounds
-        // has no indices, and `2 in view` must then be `false` even when
-        // `Object.getPrototypeOf(view)[2]` exists. Falling through to the chain answered
-        // `true`, which is what `TypedArray/out-of-bounds-behaves-like-detached` catches.
-        // A proxy is excluded because it has no `[[ViewedArrayBuffer]]` slot of its own.
+        // (§10.4.5.2 step 1.b) — the prototype chain is *not* consulted for a canonical
+        // numeric index. That is observable twice over: a view that has been resized out
+        // of bounds has no indices, so `2 in view` must then be `false` even when
+        // `Object.getPrototypeOf(view)[2]` exists, and a key like `"-1"` or `"1.5"` is
+        // canonical-numeric-but-invalid, so `in` answers `false` where an ordinary
+        // lookup would have found `TypedArray.prototype["1.5"]`. A proxy is excluded
+        // because it has no `[[ViewedArrayBuffer]]` slot of its own.
         if object.typed_array_parts().is_some()
             && object.proxy_state().is_none()
-            && let Some(index) = key.as_str().and_then(array_index)
+            && let Some(numeric) = canonical_numeric_index(key)
         {
-            return Ok(object
-                .typed_array_length()
-                .is_some_and(|length| (index as usize) < length));
+            return Ok(typed_array_index_is_valid(object, numeric));
         }
         let mut current = Some(object.clone());
         // Bounded by the chain, which `object_prototype_of` already guards against cycles in.
@@ -12162,49 +12530,81 @@ impl<'a> Interp<'a> {
         // never reaches `OrdinarySet`, so a setter anywhere on the chain — including
         // `Object.defineProperty(%TypedArray%.prototype, "0", {set})` — must not run.
         // `Set/indexed-value` asserts exactly that by installing a throwing setter there.
+        //
+        // The three sub-cases are the whole of `key-is-valid-index-*` and friends:
+        //
+        // * `SameValue(O, Receiver)` stores into the buffer, converting first;
+        // * an *invalid* index with a different receiver answers `true` and does nothing,
+        //   not even converting `V` (`valueOfCalls` stays 0);
+        // * a valid index with a different receiver falls through to
+        //   `OrdinarySetWithOwnDescriptor` with the element's own descriptor — so the
+        //   value lands on the **receiver**, unconverted, and can be refused by a
+        //   non-extensible receiver, an accessor, or a read-only index there.
+        //
+        // The last one used to write into the view itself, which left `target[0]` changed
+        // and `receiver[0]` untouched — backwards.
         if object.typed_array_element_type().is_some()
-            && key.as_str().and_then(array_index).is_some()
+            && let Some(numeric) = canonical_numeric_index(key)
         {
             let same = matches!(&receiver, Value::Object(other) if other.ptr_eq(object));
-            self.set_property_with_key_receiver_aware(object, key, value, on_failure, same)?;
-            return Ok(true);
-        }
-        // An own accessor, or one found up the chain, receives the call with `receiver` as
-        // `this` — which is the whole reason this variant exists.
-        if let Some(setter) = self.lookup_setter(object, key)? {
-            self.call_value(setter, receiver, vec![value])?;
-            return Ok(true);
-        }
-        // Otherwise it is an ordinary create-or-write, which the plain path already does —
-        // carrying the receiver comparison, which a typed array's element store can see.
-        let same = matches!(&receiver, Value::Object(other) if other.ptr_eq(object));
-        self.set_property_with_key_receiver_aware(object, key, value, on_failure, same)?;
-        Ok(true)
-    }
-
-    /// The setter `key` resolves to, if it resolves to an accessor.
-    fn lookup_setter(
-        &mut self,
-        object: &Gc<JsObject>,
-        key: &PropertyKey,
-    ) -> JsResult<Option<Value>> {
-        let mut current = Some(object.clone());
-        let mut guard = 0;
-        while let Some(node) = current {
-            guard += 1;
-            if guard > 1000 {
-                return Ok(None);
+            if same {
+                self.set_property_with_key_receiver_aware(object, key, value, on_failure)?;
+                return Ok(true);
             }
-            if let Some(property) = self.object_get_own_property(&node, key)? {
-                if property.is_accessor() {
-                    return Ok(property.setter);
+            if !typed_array_index_is_valid(object, numeric) {
+                return Ok(true);
+            }
+            let Some(receiver) = receiver.as_object().cloned() else {
+                return Ok(false);
+            };
+            if let Some(existing) = self.object_get_own_property(&receiver, key)? {
+                if existing.is_accessor() || !existing.writable {
+                    return Ok(false);
                 }
-                // A data property stops the walk: the store writes here, not further up.
-                return Ok(None);
+                let property = Property {
+                    value: Some(value),
+                    ..existing
+                };
+                return self.object_define_own_property(&receiver, key, property);
             }
-            current = self.object_prototype_of(&node)?;
+            return self.object_define_own_property(&receiver, key, Property::data(value));
         }
-        Ok(None)
+        // `OrdinarySet` answers `false` where a plain assignment is a silent no-op or a
+        // `TypeError`, and `Reflect.set` is the one caller that needs that answer:
+        // `Set/key-is-not-numeric-index` redefines `sample.foo` as read-only and expects
+        // `Reflect.set` to *report* the refusal instead of raising.
+        //
+        // A receiver that is not the object turns the whole operation into
+        // `OrdinarySet(O, P, V, Receiver)`, whose step 2 is a *dispatch* to the prototype's
+        // `[[Set]]` rather than a lookup — that is what makes
+        // `Reflect.set(Object.create(view), 100, v, view)` reach the view again and convert
+        // `V` there (`key-is-out-of-bounds-receiver-is-proto`). The plain path below always
+        // writes to `object`, so it cannot express that and is only used when the two are
+        // the same.
+        let same = matches!(&receiver, Value::Object(other) if other.ptr_eq(object));
+        if !same {
+            return self.ordinary_set_with_receiver(object, &receiver, key, value, on_failure);
+        }
+        // Same receiver: the plain path below writes into `object`, which is right, but it
+        // reports a refusal only by throwing or ignoring. `Reflect.set` asked for the
+        // boolean, so the two step-1 refusals have to be read off the own descriptor here.
+        if let Some(existing) = self.object_get_own_property(object, key)? {
+            if existing.is_accessor() {
+                return match existing.setter.filter(|v| !matches!(v, Value::Undefined)) {
+                    Some(setter) => {
+                        self.call_value(setter, receiver, vec![value])?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                };
+            }
+            if !existing.writable {
+                return Ok(false);
+            }
+        }
+        // Otherwise it is an ordinary create-or-write into `object` itself.
+        self.set_property_with_key_receiver_aware(object, key, value, on_failure)?;
+        Ok(true)
     }
 
     /// `[[IsExtensible]]`, with the proxy trap when there is one.
@@ -13947,4 +14347,49 @@ fn compare_bigint_and_f64(big: &crate::bigint::BigInt, number: f64) -> Option<st
         }
         other => Some(other),
     }
+}
+
+/// `CanonicalNumericIndexString(argument)` (§7.1.21).
+///
+/// Returns `Some(numeric)` when the string is the canonical spelling of a number — the
+/// property key `"10"` for the number `10`, but not `"010"` (whose `ToString(ToNumber(...))`
+/// is `"10"`) and not `"1e2"` either. `"-0"` is the one special case: it canonicalises to
+/// `-0`, which is *not* a valid typed-array index, so callers have to reject it explicitly
+/// rather than treating it as `0`.
+fn canonical_numeric_index(key: &PropertyKey) -> Option<f64> {
+    let PropertyKey::String(text) = key else {
+        // A symbol is never an index.
+        return None;
+    };
+    let text = text.to_string_lossy();
+    if text == "-0" {
+        return Some(-0.0);
+    }
+    let number: f64 = text.parse().ok()?;
+    // The round-trip test *is* the definition: only the canonical spelling qualifies.
+    // `to_js_string` matches what `ToString` would print, so `"0.1"` round-trips and
+    // `"0.10"` does not.
+    let rendered = Value::Float(number).to_js_string();
+    (rendered == text).then_some(number)
+}
+
+/// §10.4.5 `IsValidIntegerIndex(O, index)` for a typed-array view.
+///
+/// One predicate, four call sites: `[[Get]]`, `[[HasProperty]]`, `[[DefineOwnProperty]]`
+/// and `[[Delete]]` all turn on exactly this question, and the spec asks it of the
+/// *canonical numeric index* — `"-0"`, `"1.5"` and `"-1"` are not "not numeric", they are
+/// numeric and invalid, which is why they stop the prototype chain instead of falling
+/// through it.
+///
+/// `-0` needs its sign test because `-0.0 == 0.0` and `fract() == 0.0`: without it the
+/// key `"-0"` would read and write element zero, and test262 checks the read, the write,
+/// `in`, `delete` and `defineProperty` separately to make sure it does not.
+fn typed_array_index_is_valid(object: &Gc<JsObject>, numeric: f64) -> bool {
+    numeric.is_finite()
+        && numeric.fract() == 0.0
+        && !(numeric == 0.0 && numeric.is_sign_negative())
+        && numeric >= 0.0
+        && object
+            .typed_array_length()
+            .is_some_and(|length| (numeric as usize) < length)
 }

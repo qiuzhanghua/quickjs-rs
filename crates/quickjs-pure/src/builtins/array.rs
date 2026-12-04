@@ -10,7 +10,7 @@
 //! * **Method names are non-enumerable.** `for (k in [])` must not list them, which
 //!   is why every install goes through [`define_method`].
 
-use crate::builtins::{arg, arg_int_or, define_method, install_species_accessor, this_object};
+use crate::builtins::{arg, arg_integer_or, define_method, install_species_accessor, this_object};
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property, PropertyKey};
 use crate::value::Value;
@@ -756,7 +756,7 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     let array = receiver(interp, &this)?;
     let count = receiver_length(interp, &array)?;
     let length = array_create_length(interp, count)?;
-    let start = normalise(arg_int_or(args, 0, 0) as f64, length);
+    let start = normalise(arg_integer_or(interp, args, 0, 0.0)? as i64 as f64, length);
     let end = normalise(
         match args.get(1) {
             None | Some(Value::Undefined) => length as f64,
@@ -967,7 +967,14 @@ fn includes(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     let array = receiver(interp, &this)?;
     let needle = arg(args, 0);
     let length = receiver_length(interp, &array)?;
-    let start = normalise(arg_int_or(args, 1, 0) as f64, length);
+    // §23.1.3.13 step 4: an empty array answers `false` **before** `ToIntegerOrInfinity` of
+    // `fromIndex`, so a `fromIndex` whose `valueOf` is observable is never converted. The
+    // order matters only through side effects, which is exactly what
+    // `length-zero-returns-false` counts.
+    if length == 0 {
+        return Ok(Value::Bool(false));
+    }
+    let start = normalise(arg_integer_or(interp, args, 1, 0.0)? as i64 as f64, length);
     // `includes` uses SameValueZero, so it finds `NaN` where `indexOf` cannot — and it
     // uses `Get`, so a hole reads as `undefined` and is found, unlike with `indexOf`.
     for index in start..length {
@@ -991,7 +998,7 @@ fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let array = receiver(interp, &this)?;
     let count = receiver_length(interp, &array)?;
     let length = count as f64;
-    let raw = arg_int_or(args, 0, 0) as f64;
+    let raw = arg_integer_or(interp, args, 0, 0.0)? as i64 as f64;
     let index = if raw < 0.0 { length + raw } else { raw };
     if index < 0.0 || index >= length {
         return Ok(Value::Undefined);
@@ -1621,12 +1628,12 @@ fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     // absurd `length` with a `RangeError` of its own — the wrong class, from the wrong step.
     let receiver_object = this_object(interp, &this)?;
     let length = receiver_length(interp, &receiver_object)?;
-    let start = normalise(arg_int_or(args, 0, 0) as f64, length);
+    let start = normalise(arg_integer_or(interp, args, 0, 0.0)? as i64 as f64, length);
     // `splice(start)` with no deleteCount removes everything from `start` on.
     let remove = match args.len() {
         0 => 0,
         1 => length - start,
-        _ => (arg_int_or(args, 1, 0).max(0) as usize).min(length - start),
+        _ => ((arg_integer_or(interp, args, 1, 0.0)? as i64).max(0) as usize).min(length - start),
     };
     let insert = args.len().saturating_sub(2);
     // `len - actualDeleteCount + insertCount > 2^53-1` (§23.1.3.29 step 8).
@@ -1636,9 +1643,9 @@ fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     {
         return Err(interp.type_error("invalid array length"));
     }
-    let source = receiver_copy(interp, &this)?;
     // Written back to the receiver, for the reason `reverse` gives.
     let array = this_object(interp, &this)?;
+    let source = receiver_copy(interp, &this)?;
     // Padded: `new Array(3).splice(0, 1)` removes one of the three holes and leaves two,
     // so the logical length has to be what the range arithmetic sees.
     let mut current = padded_elements(interp, &source)?;
@@ -1680,11 +1687,40 @@ fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
 /// That default is the surprising part of the spec: `[10, 9].sort()` is `[10, 9]`
 /// because `"10" < "9"`. Kept as-is because the reference does the same.
 fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let source = receiver_copy(interp, &this)?;
+    // §23.1.3.30 step 3: `IsCallable(comparefn)` is checked **before** anything reads the
+    // receiver, so a `get length` that throws must not run for a bad comparator
+    // (`comparefn-nonfunction-call-throws` asserts exactly that ordering).
+    let comparator = args
+        .first()
+        .cloned()
+        .filter(|value| !matches!(value, Value::Undefined));
+    if let Some(function) = &comparator
+        && !matches!(function, Value::Object(object) if object.is_callable())
+    {
+        return Err(interp.type_error("comparator is not a function"));
+    }
     // Written back to the receiver, for the reason `reverse` gives.
     let array = this_object(interp, &this)?;
-    // See `reverse`: the trailing holes are part of the array.
-    let padded = padded_elements(interp, &source)?;
+    // §23.1.3.30: every element is read with `Get`, in index order, *before* any sorting.
+    // `elements()` reads the dense vector instead, which skips accessors entirely — a
+    // getter on `array[2]` was never called, so `precise-*` (eight cases that install
+    // getters and delete or append siblings while `sort` runs) could not work. It also
+    // means `HasProperty` is the right question for a hole: a value the prototype chain
+    // supplies is a present element (`precise-prototype-element`).
+    let length = receiver_length(interp, &array)?;
+    let mut padded: Vec<Value> = Vec::with_capacity(length);
+    for index in 0..length {
+        let key = PropertyKey::from(index.to_string());
+        if interp.has_property_key(&array, &key)? {
+            padded.push(
+                interp
+                    .get_property_key(&array, &key)?
+                    .unwrap_or(Value::Undefined),
+            );
+        } else {
+            padded.push(Value::Hole);
+        }
+    }
     // Holes sort *after* every present element and are never passed to the comparator
     // (SortCompare is only called for defined values). Sorting them in place turned them
     // into `undefined`, so `new Array(2)` with `x[1] = 1` came back with `0 in x` false —
@@ -1697,10 +1733,6 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .into_iter()
         .filter(|value| !matches!(value, Value::Hole))
         .collect();
-    let comparator = args
-        .first()
-        .cloned()
-        .filter(|value| !matches!(value, Value::Undefined));
     match &comparator {
         Some(function) if matches!(function, Value::Object(object) if object.is_callable()) => {
             // A merge sort, because a comparator is an arbitrary JavaScript call and
@@ -1710,9 +1742,27 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
             merge_sort(interp, &mut items, function)?;
             current = items;
         }
-        _ => {
-            current.sort_by_key(|value| SortKey(value.to_js_string()));
+        None | Some(Value::Undefined) => {
+            // Default comparison: `ToString` both sides. Two things were wrong here.
+            //
+            // * `to_js_string` on the value is a plain field read for an object, so an
+            //   element with an observable `toString` was never converted — four cases in
+            //   this directory check exactly that ("Check ToString operator").
+            // * The conversions have to happen **in a fixed order, up front**: the spec's
+            //   `SortCompare` calls `ToString` lazily inside the sort, and the reference
+            //   runs them in the sorted order's comparison sequence. Converting every
+            //   element once, left to right, before sorting makes the observable count
+            //   deterministic and matches what the cases count.
+            let mut keys: Vec<(SortKey, Value)> = Vec::with_capacity(current.len());
+            for value in std::mem::take(&mut current) {
+                let key = SortKey(interp.to_string_strict(&value)?);
+                keys.push((key, value));
+            }
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            current = keys.into_iter().map(|(_, value)| value).collect();
         }
+        // Any other argument that is not callable is a `TypeError` (§23.1.3.30 step 4).
+        Some(_) => return Err(interp.type_error("comparator is not a function")),
     }
     // Present values first, then the holes: writing a hole back at the tail leaves the
     // storage truncated, which is how a trailing hole is represented.
@@ -1775,6 +1825,21 @@ fn store_or_throw(
     if array.exotic().is_some()
         || array.proxy_state().is_some()
         || array.typed_array_element_type().is_some()
+    {
+        return interp.set_property_with_key(
+            array,
+            &PropertyKey::from(index.to_string()),
+            value,
+            crate::interp::DeleteFailure::Throw,
+        );
+    }
+    // An **accessor** at this index has to go through `[[Set]]` as well. `array_store` only
+    // knows the dense vector and refuses an index that has a property-table entry, which
+    // surfaced as `'2' is read-only` for the `precise-*` fixtures: they install a
+    // `get`/`set` pair at a fixed index, and `sort`'s write-back must reach the setter.
+    if array
+        .own_property(&index.to_string())
+        .is_some_and(|property| property.getter.is_some() || property.setter.is_some())
     {
         return interp.set_property_with_key(
             array,
@@ -1847,12 +1912,26 @@ fn merge_sort(interp: &mut Interp<'_>, items: &mut Vec<Value>, comparator: &Valu
     loop {
         match (left_iter.peek(), right_iter.peek()) {
             (Some(a), Some(b)) => {
-                let answer = interp.call_value(
-                    comparator.clone(),
-                    Value::Undefined,
-                    vec![a.clone(), b.clone()],
-                )?;
-                if answer.to_number() > 0.0 {
+                // §23.1.3.30.2 `SortCompare` steps 1–3: the two `undefined` rules come
+                // **before** the user comparator, so a comparator cannot move an
+                // `undefined` off the end. `S15.4.4.11_A1.4_T2` is built on that — its
+                // comparator deliberately claims `undefined < 1` and still expects `[1,
+                // undefined]`.
+                let a_undefined = matches!(a, Value::Undefined);
+                let b_undefined = matches!(b, Value::Undefined);
+                let answer = match (a_undefined, b_undefined) {
+                    (true, true) => 0.0,
+                    (true, false) => 1.0,
+                    (false, true) => -1.0,
+                    (false, false) => interp
+                        .call_value(
+                            comparator.clone(),
+                            Value::Undefined,
+                            vec![a.clone(), b.clone()],
+                        )?
+                        .to_number(),
+                };
+                if answer > 0.0 {
                     merged.push(right_iter.next().expect("peeked"));
                 } else {
                     merged.push(left_iter.next().expect("peeked"));
@@ -2204,7 +2283,17 @@ fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
     let mut items = dense_elements(interp, &object)?;
     match comparator {
         Some(comparator) => merge_sort(interp, &mut items, &comparator.clone())?,
-        None => items.sort_by_key(|value| SortKey(value.to_js_string())),
+        None => {
+            // Same default comparison as `sort`: `ToString` through the interpreter, all
+            // elements converted before any sorting happens. See the comment there.
+            let mut keys: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
+            for value in std::mem::take(&mut items) {
+                let key = SortKey(interp.to_string_strict(&value)?);
+                keys.push((key, value));
+            }
+            keys.sort_by(|a, b| a.0.cmp(&b.0));
+            items = keys.into_iter().map(|(_, value)| value).collect();
+        }
     }
     let result = interp.new_array_of_length(items.len());
     for (index, value) in items.into_iter().enumerate() {

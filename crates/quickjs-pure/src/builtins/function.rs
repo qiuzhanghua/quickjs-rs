@@ -23,6 +23,33 @@ pub fn install(interp: &mut Interp<'_>, function_proto: &Gc<JsObject>) {
     define_method(function_proto, "apply", 2, apply, interp);
     define_method(function_proto, "bind", 1, bind, interp);
     define_method(function_proto, "toString", 0, to_string, interp);
+    // `%ThrowTypeError%`: the single frozen accessor pair behind `caller`, `arguments` and
+    // every other "this property may not be accessed" hole in the language. The spec makes
+    // it one shared object with an identity requirement, so it is created once here and
+    // reused for both properties — `Object.getOwnPropertyDescriptor(Function.prototype,
+    // "caller").get === Object.getOwnPropertyDescriptor(Function.prototype,
+    // "arguments").get` holds in the reference.
+    //
+    // Why it lives on `Function.prototype` rather than on bound functions: a bound
+    // function inherits it, and `BoundFunction_restricted-properties` asserts that
+    // `bound.hasOwnProperty("caller")` is **false** while `"caller" in bound` is true. An
+    // own pair on each bound function (the first thing I wrote) passes the four throwing
+    // assertions and fails that one. Ordinary functions do not reach this pair at all —
+    // their own `[[Get]]` answers `undefined` for these names — so `function f(){}; f.caller`
+    // stays `undefined` while `f.bind(null).caller` throws.
+    let thrower = interp.new_native("", 0, throw_type_error);
+    for name in ["caller", "arguments"] {
+        function_proto.define(
+            name,
+            Property {
+                getter: Some(Value::Object(thrower.clone())),
+                setter: Some(Value::Object(thrower.clone())),
+                enumerable: false,
+                configurable: true,
+                ..Property::default()
+            },
+        );
+    }
     // Where the function was written. The reference exposes these as accessors on
     // `Function.prototype` reading the function's own bytecode debug info, which is why
     // `eval("\n  function f(){}; f").lineNumber` is `2` — the declaration's line, not
@@ -138,29 +165,68 @@ fn apply(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
 /// cannot capture them, and putting them on the object as properties would make them
 /// visible to a script.
 fn bind(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // §20.2.3.2 step 2: `IsCallable(Target)` or `TypeError`. There was no check here at
+    // all, so `Function.prototype.bind.call({})` answered a bound function and 17 cases in
+    // `Function/prototype/bind` failed on `Expected a TypeError`. The natural mistake is to
+    // assume the receiver must be a function because the method lives on
+    // `Function.prototype` — but the method is reachable through `.call`, and the spec asks.
+    //
+    // `is_callable` rather than a prototype test: a proxy over a function is callable, and a
+    // revoked one still is (`is_callable` is the same predicate `@@hasInstance` uses).
+    if !matches!(&this, Value::Object(object) if object.is_callable()) {
+        return Err(interp.type_error("not a function"));
+    }
     let bound_this = arg(args, 0);
     let leading: Vec<Value> = args.iter().skip(1).cloned().collect();
     let bound = interp.new_bound(this.clone(), bound_this, leading.clone());
     // `bind` shortens `length` by the number of bound arguments and renames the
     // function, both observable on the result.
+    //
+    // Three details, each with cases behind it:
+    //
+    // * **Own** `length`, not `Get`. §20.2.3.2 reads `Get(Target, "length")`, but the
+    //   reference answers 0 for a function whose `length` is only inherited
+    //   (`Object.setPrototypeOf(bar, {length: 42}); delete bar.length;
+    //   Function.prototype.bind.call(bar, null, 1).length === 0`) — so what it actually
+    //   reads is the own property. I briefly "fixed" this to `Get` and broke
+    //   `instance-length-default-value`; the own read is the conforming one here.
+    // * The subtraction happens **before** the integer truncation, not after. A `length` of
+    //   `3.66` bound with one argument is `2`, not `3`.
+    // * `+∞` survives: NaN maps to 0 and infinities stay, which is why a `Symbol` `length`
+    //   answers `0` rather than throwing, and why an infinite `length` answers `Infinity`
+    //   instead of `i32::MAX`.
     let length = this
         .as_object()
         .and_then(|object| object.own_property("length"))
         .and_then(|property| property.value)
-        .map(|value| value.to_number())
-        .unwrap_or(0.0);
+        .unwrap_or(Value::Undefined)
+        .to_number();
     let remaining = (length - leading.len() as f64).max(0.0);
-    bound.define(
-        "length",
-        Property::name_or_length(Value::Int(remaining as i32)),
-    );
-    if let Some(object) = this.as_object()
-        && let Some(Value::String(name)) = object.own_property("name").and_then(|p| p.value)
-    {
-        let text = format!("bound {}", name.to_string_lossy());
-        bound.define("name", Property::name_or_length(interp.string(text)));
-    }
+    let remaining = if remaining.is_nan() {
+        0.0
+    } else {
+        remaining.trunc()
+    };
+    bound.define("length", Property::name_or_length(Value::Float(remaining)));
+    // `SetFunctionName(F, "bound " + name)`. Unlike `length` above, this one **is** a
+    // `Get`: `instance-name-error` installs a throwing getter for `name` and expects the
+    // exception to escape `bind`, which only happens if the read goes through `[[Get]]`.
+    // (The asymmetry is real, not an oversight — the reference reads own `length` but
+    // `Get`s `name`.) When the target has no string `name`, the prefix is still applied, so
+    // the result is `"bound "` with a trailing space rather than `""`.
+    let name = interp.get_property(this.as_object().expect("callable"), "name")?;
+    let name = match name {
+        Some(Value::String(text)) => text.to_string_lossy().to_string(),
+        _ => String::new(),
+    };
+    let text = format!("bound {name}");
+    bound.define("name", Property::name_or_length(interp.string(text)));
     Ok(Value::Object(bound))
+}
+
+/// `%ThrowTypeError%`: unconditionally throws, for every restricted property.
+fn throw_type_error(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Err(interp.type_error("'caller', 'callee', and 'arguments' properties may not be accessed"))
 }
 
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

@@ -2,6 +2,88 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.2 — 2026-12-05
+
+**TypedArray 的整数索引不是属性，而引擎把它们当成了属性——§10.4.5 的六个内部方法一条都没有。**
+
+这一版不是从「缺什么属性」开始的，是从**失败聚类**开始的：1329 条失败按签名归堆，最大的一堆
+是 `TypedArrayConstructors/internals/` 的六个子目录。它们测的是同一件事，而那个东西在引擎里
+不存在，于是所有索引操作都掉进普通属性路径：
+
+| 程序 | 之前答 | 应该答 |
+|---|---|---|
+| `Reflect.defineProperty(ta, "0", {get(){}})` | `true`，装上访问器 | `false` |
+| `ta["-0"] = 1` | 造出属性 `"-0"` | 静默无操作 |
+| `delete ta[0]` | `true`，真删了 | `false` |
+| `"1.5" in ta` | 走原型链 | `false` |
+| `Object.getOwnPropertyDescriptor(ta, "0")` | `undefined` | 完整描述符 |
+
+关键认识：**typed array 的索引不是属性**，是缓冲区里的字节；`[[GetOwnProperty]]` 当场合成
+描述符，而那个描述符的形状是**固定**的（可写、可枚举、可配置），所以
+`[[DefineOwnProperty]]` 只能改值。把它当属性表处理，就要为每个索引维护一份永远读不到的
+Property，而且形状还随时可能与缓冲区不一致。
+
+### 一个谓词收口六个方法
+
+`IsValidIntegerIndex(O, index)` 抽成 `typed_array_index_is_valid`，被 `[[Get]]`、
+`[[GetOwnProperty]]`、`[[HasProperty]]`、`[[DefineOwnProperty]]`、`[[Set]]`、`[[Delete]]`
+共用。两处判据容易写错，各有一整族用例压着：
+
+- **`-0` 要看符号。** `-0.0 == 0.0` 且 `fract() == 0.0`，少这一条 `ta["-0"]` 就读写 0 号元素。
+  test262 对 `-0` 的读、写、`in`、`delete`、`defineProperty` 各有一条。
+- **键的判据是 `CanonicalNumericIndexString`，不是 `array_index`。** `"-1"`、`"1.5"`、`"-0"`
+  不是「非数字键」，是**数字但无效**，所以 §10.4.5 直接作答，**原型链根本不查**。用
+  `array_index` 会让它们落到普通查找，于是 `Object.defineProperty(TypedArray.prototype,
+  "-1", {get(){throw 1}})` 会在 `a["-1"]` 上跑起来——`Get/key-is-out-of-bounds` 装的正是它。
+
+### `Set/` 揭出两处赋值协议本身的错
+
+这两条与 typed array 无关，是普通路径上的真 bug：
+
+1. **`OrdinarySet` 的第 2 步是派发，不是查找。** 旧代码自己沿原型链找一遍再套用结果，对普通
+   原型等价，对 exotic 原型完全不同：`var p = new Uint8Array(1); var o = Object.create(p);
+   o[0] = v` 必须问**那个 view**，而 view 答「receiver 不是我」并且不碰缓冲区。旧代码找不到
+   属性，就给 `o` 建了 `o[0]`——值没被转换，`o[0]` 是原始对象。§10.1.9 第 3 步也一并修正：
+   创建发生在 **Receiver** 上，不是 `O` 上。
+2. **`Reflect.set` 的返回值被丢掉。** 它对只读属性答 `true`。`[[Set]]` 与赋值语句的唯一区别
+   就在这里——它**报告**成功与否——而 `set_property_with_key_receiver` 的 `bool` 被
+   `Ok(Value::Bool(true))` 盖掉了。
+
+`IntegerIndexedElementSet` 的顺序也是踩出来的：正确答案是「**先转换，再查索引，无效则静默
+不存**」。`Set/tonumber-value-throws` 要求 `valueOf` 在 `a["1.1"]`、`a["-0"]`、`a["-1"]` 上
+**跑起来并抛出**；`resized-out-of-bounds-to-in-bounds-index` 要求 `valueOf` 把缓冲区改回范围内
+之后**存进去**。两者只有「先转换」才同时成立。
+
+### 顺带撞出来的三条
+
+- `Object.getOwnPropertyDescriptor(ta, "0")` 答 `undefined`：`ordinary_own_property` 没有
+  typed array 分支。
+- **代理没有 `set` 陷阱时写到了代理自身上。** `object_define_own_property` 在
+  `proxy_define_property` 返回 `None` 后继续走普通路径，于属性被定义在代理对象上，target 从未
+  见过它；§10.5.4 要求转给 `target.[[DefineOwnProperty]]`。
+- **`a.length = 4294967297` 不抛 `RangeError`。** 普通赋值路径只查「有限且非负」然后截断，
+  造出一个数组装不下的长度。同一处还发现 `new Number(6)` 因 `to_number` 跳过 `ToPrimitive`
+  而变 `NaN`。
+
+### 实测
+
+test262 **17000 → 17233/18357（92.6% → 93.9%）**，逐用例 **+233 / −0**（`test262-diff.py`
+按用例名求集合差）。六个子目录：
+
+| 子目录 | 之前 | 之后 |
+|---|---|---|
+| `DefineOwnProperty` | 30/52 | **52/52** |
+| `GetOwnProperty` | 20/22 | **22/22** |
+| `Set` | 25/51 | **51/51** |
+| `Delete` | 21/33 | **33/33** |
+| `Get` | 18/24 | **24/24** |
+| `HasProperty` | 24/30 | **30/30** |
+
+88 条来自 `internals/`，其余 145 条是同一批根因在别处的投影（`String/prototype` 52、
+`Array/prototype` 34、`Function/prototype` 27、`Proxy/set` 9、`Array/length` 6、
+`Reflect/set` 5、`Object/defineProperty` 3 …）。基线文件与 `docs/test262-status.md` §2、§4.45
+一并重新冻结，`scripts/verify-claims.py` 的 26 个数字全部对账通过。
+
 ## v0.16.1 — 2026-12-04
 
 **四个「一个属性、一个方法」的缺口，以及它们照出来的四个既有缺陷。**

@@ -7,7 +7,7 @@
 //! `codePointAt`) are called out where they occur.
 
 use crate::builtins::substitution::{Substitution, get_substitution};
-use crate::builtins::{arg, arg_int_or, define_method};
+use crate::builtins::{arg, arg_integer_or, define_method};
 use crate::interp::{Interp, JsResult, WellKnown};
 use crate::normalize::{Form, normalize as normalize_text};
 use crate::object::{JsObject, Property};
@@ -332,7 +332,7 @@ fn char_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
     let text = units(&wtf8_of(interp, &this)?);
     // A negative index is out of range, not clamped to zero: `"a".charAt(-1)` is
     // `""`, which is different from `"a".charAt(0)`.
-    let Some(index) = unit_index(arg_int_or(args, 0, 0), text.len()) else {
+    let Some(index) = unit_index(arg_integer_or(interp, args, 0, 0.0)? as i64, text.len()) else {
         return Ok(interp.string(String::new()));
     };
     Ok(interp.string_wtf8(from_units(&text[index..index + 1])))
@@ -354,7 +354,7 @@ fn char_code_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     // Straight at the receiver's cached units rather than through a decoded copy: this is
     // the operation a `for` loop over a string repeats, so it has to be `O(1)`.
     let object = string_object(interp, &this)?;
-    let index = arg_int_or(args, 0, 0);
+    let index = arg_integer_or(interp, args, 0, 0.0)? as i64;
     if index < 0 {
         return Ok(Value::Float(f64::NAN));
     }
@@ -366,7 +366,7 @@ fn char_code_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
 
 fn code_point_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = units(&wtf8_of(interp, &this)?);
-    let Some(index) = unit_index(arg_int_or(args, 0, 0), text.len()) else {
+    let Some(index) = unit_index(arg_integer_or(interp, args, 0, 0.0)? as i64, text.len()) else {
         return Ok(Value::Undefined);
     };
     let first = text[index];
@@ -384,7 +384,7 @@ fn code_point_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
 
 fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = units(&wtf8_of(interp, &this)?);
-    let raw = arg_int_or(args, 0, 0);
+    let raw = arg_integer_or(interp, args, 0, 0.0)? as i64;
     let index = if raw < 0 {
         text.len() as i64 + raw
     } else {
@@ -402,10 +402,10 @@ fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
 
 fn index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let needle = arg(args, 0).to_js_string();
+    let needle = interp.to_string_strict(&arg(args, 0))?;
     // A negative start does *not* count from the end here, unlike `slice`: it clamps
     // to zero, so `"aaa".indexOf("a", -1)` is `0`.
-    let start = (arg_int_or(args, 1, 0).max(0) as usize).min(text.len());
+    let start = ((arg_integer_or(interp, args, 1, 0.0)? as i64).max(0) as usize).min(text.len());
     // Searching from `start` on the *byte* offset is safe because a UTF-8 boundary
     // that is not a character boundary cannot match a whole needle.
     let found = text
@@ -420,7 +420,7 @@ fn index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
 
 fn last_index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let needle = arg(args, 0).to_js_string();
+    let needle = interp.to_string_strict(&arg(args, 0))?;
     // The second argument caps where a match may *start*, not where it may end: a
     // negative position clamps to zero, so `"aaa".lastIndexOf("a", -Infinity)` still
     // finds the match at 0.
@@ -449,14 +449,21 @@ fn last_index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
 
 fn includes(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let needle = arg(args, 0).to_js_string();
-    Ok(Value::Bool(text.contains(&needle)))
+    // §22.1.3.7 step 2: `RequireObjectCoercible` already happened; then the *search*
+    // string is converted, then `position`. The old version stopped after the needle and
+    // ignored `position` entirely, so `"word".includes("w", 5)` answered `true`.
+    let needle = interp.to_string_strict(&arg(args, 0))?;
+    // §22.1.3.7 step 8: `min(max(position, 0), len)` — clamped, not rejected. `Infinity`
+    // therefore becomes `len`, where an empty needle still matches (`str.includes("",
+    // Infinity)` is `true`), so the later test has to allow `start == len`.
+    let start = ((arg_integer_or(interp, args, 1, 0.0)? as i64).max(0) as usize).min(text.len());
+    Ok(Value::Bool(text[start..].contains(&needle)))
 }
 
 fn starts_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let needle = arg(args, 0).to_js_string();
-    let start = (arg_int_or(args, 1, 0).max(0) as usize).min(text.len());
+    let needle = interp.to_string_strict(&arg(args, 0))?;
+    let start = ((arg_integer_or(interp, args, 1, 0.0)? as i64).max(0) as usize).min(text.len());
     Ok(Value::Bool(
         text.get(start..)
             .is_some_and(|tail| tail.starts_with(&needle)),
@@ -465,10 +472,14 @@ fn starts_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
 
 fn ends_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let needle = arg(args, 0).to_js_string();
+    let needle = interp.to_string_strict(&arg(args, 0))?;
+    // `ToIntegerOrInfinity`, not a raw `to_number`: an object `endPosition` has to run its
+    // `valueOf`. `clamp` then treats `NaN` as "the whole string", which is what
+    // `ToIntegerOrInfinity` giving 0 followed by the `min(text.length, …)` clamp
+    // effectively means here.
     let end = match args.get(1) {
         None | Some(Value::Undefined) => text.len(),
-        Some(value) => clamp(value.to_number(), text.len()),
+        Some(_) => clamp(arg_integer_or(interp, args, 1, 0.0)?, text.len()),
     };
     Ok(Value::Bool(
         text.get(..end).is_some_and(|head| head.ends_with(&needle)),
@@ -477,7 +488,7 @@ fn ends_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
 
 fn locale_compare(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let other = arg(args, 0).to_js_string();
+    let other = interp.to_string_strict(&arg(args, 0))?;
     Ok(Value::Int(match text.cmp(&other) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
@@ -491,7 +502,10 @@ fn locale_compare(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
 
 fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = units(&wtf8_of(interp, &this)?);
-    let start = clamp(arg_int_or(args, 0, 0) as f64, text.len());
+    let start = clamp(
+        arg_integer_or(interp, args, 0, 0.0)? as i64 as f64,
+        text.len(),
+    );
     let end = match args.get(1) {
         None | Some(Value::Undefined) => text.len(),
         Some(value) => clamp(value.to_number(), text.len()),
@@ -508,7 +522,7 @@ fn substring(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
     // `substring` clamps to `[0, length]` and swaps its arguments when start > end;
     // it does not accept negative indices, which is the whole difference from `slice`.
     let length = text.len() as f64;
-    let a = arg_int_or(args, 0, 0).max(0) as f64;
+    let a = (arg_integer_or(interp, args, 0, 0.0)? as i64).max(0) as f64;
     let b = match args.get(1) {
         None | Some(Value::Undefined) => length,
         Some(value) => value.to_number().max(0.0),
@@ -530,7 +544,7 @@ fn substring(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
 fn substr(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = units(&wtf8_of(interp, &this)?);
     let length = text.len();
-    let start = clamp(arg_int_or(args, 0, 0) as f64, length);
+    let start = clamp(arg_integer_or(interp, args, 0, 0.0)? as i64 as f64, length);
     let count = match args.get(1) {
         None | Some(Value::Undefined) => length - start,
         Some(value) => value.to_number().max(0.0) as usize,

@@ -2448,6 +2448,19 @@ impl JsObject {
         }
     }
 
+    /// Whether this is a `bind`-produced function.
+    ///
+    /// Needed by the `caller`/`arguments` short-circuit, which applies to *ordinary*
+    /// constructible functions only: a bound function over an ordinary function is itself
+    /// constructible, so `is_constructor` alone cannot tell them apart, and a bound function
+    /// must throw where the ordinary one answers `undefined`.
+    pub fn is_bound_function(&self) -> bool {
+        matches!(
+            &self.data.borrow().kind,
+            ObjectKind::Function(Callable::Bound { .. })
+        )
+    }
+
     /// Whether this object has a `[[Construct]]`, i.e. may be the target of `new` or
     /// `Reflect.construct`.
     pub fn is_constructor(&self) -> bool {

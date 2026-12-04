@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17000（92.6%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1357 |
+| **可运行中通过** | **17233（93.9%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1124 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -2334,6 +2334,101 @@ split:lastindex-is-written-through-the-clone: want '["a","c"]|0,1,2', got '["a",
   `ARRAY_ELEMENT_LIMIT`（`2^26`）的 `array_set` 返回 `false`，由调用方转成 `RangeError`。
   少数「在 `2^32` 附近存一个元素」的用例仍会失败，这是已登记的表示层缺口，
   不是静默错答案。
+
+### 4.45 TypedArray 的整数索引根本不是属性，而我们把它们当成了属性（✅ 已修，+233 例）
+
+这一节是「按失败信息聚类」的产物。1329 条失败按签名归堆，最大的一堆是
+**`TypedArrayConstructors/internals/` 六个子目录**：`DefineOwnProperty`、`GetOwnProperty`、
+`Set`、`Delete`、`Get`、`HasProperty`。它们测的是同一件事——§10.4.5 的
+**integer-indexed exotic object** 六个内部方法——而这六个方法在引擎里**一条都没有**。
+
+具体表现是**所有索引操作都掉进了普通路径**：索引被当作属性表里的键，于是
+
+```js
+var a = new Float64Array([42, 42]);
+Reflect.defineProperty(a, "0", {get(){ return 1; }});  // 装上了访问器（应为 false）
+a["-0"] = 1;                                           // 造出一个叫 "-0" 的属性
+delete a[0];                                           // 真去删了属性表（应为 false）
+"1.5" in a;                                            // 走原型链（应为 false）
+Object.getOwnPropertyDescriptor(a, "0");               // undefined
+```
+
+关键认识：**一个 typed array 的索引不是属性**，它是缓冲区里的字节。`[[GetOwnProperty]]`
+当场合成描述符，而合成的那个描述符的形状是**固定**的——可写、可枚举、可配置——所以
+`[[DefineOwnProperty]]` 只能改值，任何别的描述符都得拒绝。把它当属性表处理，就要为每个索引
+维护一份永远不会被读到的 Property，而且形状还随时可能和缓冲区不一致。
+
+#### 一个谓词，四个调用点
+
+`IsValidIntegerIndex(O, index)` 是这六个方法的公共判据，抽成
+`typed_array_index_is_valid`：
+
+```rust
+numeric.is_finite()
+    && numeric.fract() == 0.0
+    && !(numeric == 0.0 && numeric.is_sign_negative())
+    && numeric >= 0.0
+    && length > numeric as usize
+```
+
+`-0` 的**符号**判断不是洁癖：`-0.0 == 0.0` 且 `-0.0.fract() == 0.0`，少这一条，
+`a["-0"]` 就会读写 0 号元素。test262 对 `-0` 的读、写、`in`、`delete`、`defineProperty`
+**各有一条用例**，就是防这个。
+
+而键的判据是 `CanonicalNumericIndexString` 而不是 `array_index`。区别是**整族用例的分界**：
+`"-1"`、`"1.5"`、`"-0"` 都不是「非数字键」，它们是**数字键但无效**，所以 §10.4.5 直接作答，
+**原型链根本不查**。用 `array_index`（只认十进制无符号整数）判断会让它们落到普通查找，
+于是 `Object.defineProperty(TypedArray.prototype, "-1", {get(){throw 1}})` 会在
+`a["-1"]` 上跑起来——`Get/key-is-out-of-bounds` 装的正是这个陷阱。
+
+#### `[[Set]]` 揭示的两个真 bug
+
+`Set/` 那一半的失败不是「索引语义不对」，而是**赋值协议本身错了**，而且两处都在普通路径上：
+
+1. **`OrdinarySet` 的第 2 步是派发，不是查找。** 旧代码自己沿原型链找一遍再套用结果，
+   对普通原型等价，对 exotic 原型完全不是一回事。`var p = new Uint8Array(1); var o =
+   Object.create(p); o[0] = v` 必须问**那个 view** 要存 0 号，而 view 答「receiver 不是我，
+   不是我的事」并且不碰缓冲区。旧代码找不到属性，于是给 `o` 建了 `o[0]`——值没被转换，
+   `o[0]` 是原始对象。这正是 `key-is-valid-index-prototype-chain-set` 和
+   `key-is-canonical-invalid-index-prototype-chain-set` 断言的东西。
+   连带修的是 §10.1.9 第 3 步：创建发生在 **Receiver** 上，不是 `O` 上。
+2. **`Reflect.set` 的返回值被丢掉。** `Reflect.set(sample, "foo", 42)` 对只读属性答 `true`。
+   `[[Set]]` 与赋值语句的唯一区别就在这里——它**报告**成功与否——而实现里
+   `set_property_with_key_receiver` 的 `bool` 被 `Ok(Value::Bool(true))` 覆盖掉了。
+
+`IntegerIndexedElementSet` 的顺序也踩过一次：先查索引再转换 **和** 先转换再查索引都错，
+正确答案是「转换，然后查，无效则静默不存」。`Set/tonumber-value-throws` 往 `a["1.1"]`、
+`a["-0"]`、`a["-1"]` 写对象，要求 `valueOf` **跑起来并抛出**；而
+`resized-out-of-bounds-to-in-bounds-index` 要求 `valueOf` 把缓冲区改回范围内之后**存进去**。
+两者都只有「先转换」才同时成立。
+
+#### 顺带撞出来的三条
+
+- **`Object.getOwnPropertyDescriptor(ta, "0")` 答 `undefined`**（`ordinary_own_property`
+  没有 typed array 分支）。`key-is-numericindex` 的副作用检查就卡在这。
+- **代理没有 `set` 陷阱时写到了代理自己身上。** `object_define_own_property` 在
+  `proxy_define_property` 返回 `None` 时继续走普通路径，于属性被定义在代理对象上，
+  target 从未见过它。§10.5.4 说没有陷阱就转给 `target.[[DefineOwnProperty]]`。
+- **`a.length = 4294967297` 不抛 `RangeError`。** 普通赋值路径只查了「有限且非负」，
+  然后截断，于是造出一个数组装不下的长度。`Array/length/S15.4.5.1_A1.1_T1` 六条一起挂。
+  同一处还发现 `new Number(6)` 因为 `to_number` 跳过 `ToPrimitive` 而变 `NaN`
+  （`S15.4.5.2_A3_T2`）。
+
+**实测**：17000 → **17233/18357（92.6% → 93.9%）**，逐用例 **+233 / −0**。六个子目录
+现在全部 100%：
+
+| 子目录 | 之前 | 之后 |
+|---|---|---|
+| `DefineOwnProperty` | 30/52 | **52/52** |
+| `GetOwnProperty` | 20/22 | **22/22** |
+| `Set` | 25/51 | **51/51** |
+| `Delete` | 21/33 | **33/33** |
+| `Get` | 18/24 | **24/24** |
+| `HasProperty` | 24/30 | **30/30** |
+
+分母仍是 18357：这一批没有动跳过表。88 条来自 `internals/`，其余 145 条是同一批根因在
+别处的投影（`String/prototype` 52、`Array/prototype` 34、`Function/prototype` 27、
+`Proxy/set` 9、`Array/length` 6、`Reflect/set` 5、`Object/defineProperty` 3 …）。
 
 ### 4.11 代理的可调用性在撤销后被丢掉（+9 例）
 

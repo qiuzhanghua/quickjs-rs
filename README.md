@@ -10,7 +10,17 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.16.1**（minor）—— **四个「一个属性、一个方法」的缺口，以及它们照出来的四个既有缺陷。**
+- 📌 **v0.16.2**（minor）—— **TypedArray 的整数索引不是属性，我们却按属性处理了六个内部方法全缺。**
+  §10.4.5 的 `integer-indexed exotic object` 在引擎里一条都没实现：索引掉进普通路径，于是
+  `Reflect.defineProperty(ta, "0", {get})` 装上了访问器、`ta["-0"] = 1` 造出一个叫 `"-0"` 的
+  属性、`delete ta[0]` 真去删、`"1.5" in ta` 走原型链、`getOwnPropertyDescriptor(ta, "0")`
+  答 `undefined`。抽出 `IsValidIntegerIndex` 一个谓词收口六个方法（键的判据必须是
+  `CanonicalNumericIndexString`——`"-1"`/`"1.5"`/`"-0"` 是**数字但无效**，所以原型链不查）。
+  顺带撞出两处真实协议错误：`OrdinarySet` 的第 2 步是**派发**到原型 `[[Set]]` 而不是自己查找，
+  以及 `Reflect.set` 的返回值被丢掉（只读属性答 `true`）。test262 **17000 → 17233
+  （92.6% → 93.9%）**，逐用例 **+233 / −0**；六个 internals 子目录全部 100%。
+  见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 上一版 **v0.16.1**（minor）—— **四个「一个属性、一个方法」的缺口，以及它们照出来的四个既有缺陷。**
   `Math.f16round` 缺失而它要舍入的 `Float16Array` 早就有了；`Set.groupBy` 是 `Map.groupBy`
   的孪生；`RegExp.prototype[@@search]` 是 `@@replace`/`@@split` 之后同一族里最后一个还在直接
   扫编译好的匹配器的;`Error.prototype.stack` 在参考里是**访问器**而我们是构造时就装好的数据

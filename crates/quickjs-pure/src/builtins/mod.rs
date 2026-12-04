@@ -37,7 +37,7 @@ pub mod symbol;
 pub mod typedarray;
 pub mod weak;
 
-use crate::interp::Interp;
+use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, NativeFn, Property};
 use crate::value::Value;
 use js_gc::Gc;
@@ -168,6 +168,29 @@ pub fn arg_int_or(args: &[Value], index: usize, fallback: i64) -> i64 {
     match args.get(index) {
         None | Some(Value::Undefined) => fallback,
         Some(value) => value.to_number() as i64,
+    }
+}
+
+/// [`arg_int_or`] through `ToIntegerOrInfinity`, so an object argument is converted
+/// properly.
+///
+/// `arg_int_or` uses `Value::to_number`, which is a plain field read for an object — it
+/// answers `NaN` instead of running `valueOf`. That is fine for code that already has a
+/// number and wrong for everything the spec says `ToIntegerOrInfinity` about:
+/// `"ABBABABAB".indexOf("AB", {valueOf: () => true})` was `-1` because the object never
+/// became `1`. This version goes through the interpreter, so `valueOf` and `toString` run.
+pub fn arg_integer_or(
+    interp: &mut Interp<'_>,
+    args: &[Value],
+    index: usize,
+    fallback: f64,
+) -> JsResult<f64> {
+    match args.get(index) {
+        None | Some(Value::Undefined) => Ok(fallback),
+        Some(value) => {
+            let number = interp.to_js_number(value)?;
+            Ok(if number.is_nan() { 0.0 } else { number.trunc() })
+        }
     }
 }
 

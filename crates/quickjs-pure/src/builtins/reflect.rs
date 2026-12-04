@@ -181,14 +181,18 @@ fn set(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
         None | Some(Value::Undefined) => Value::Object(object.clone()),
         Some(receiver) => receiver.clone(),
     };
-    interp.set_property_with_key_receiver(
+    // The `bool` is the answer, not decoration: `[[Set]]` reports a refusal instead of
+    // raising, which is the whole reason `Reflect.set` exists. Returning `true`
+    // unconditionally made `Reflect.set(sample, "foo", 42)` claim success on a read-only
+    // property — `Set/key-is-not-numeric-index` and four sibling cases check it.
+    let accepted = interp.set_property_with_key_receiver(
         &object,
         &key,
         value,
         Some(&receiver),
-        crate::interp::DeleteFailure::Throw,
+        crate::interp::DeleteFailure::Ignore,
     )?;
-    Ok(Value::Bool(true))
+    Ok(Value::Bool(accepted))
 }
 
 fn has(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
