@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17530（95.5%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 827 |
+| **可运行中通过** | **17591（95.8%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 766 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,120 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.52 生成器的原型链少一层，`%AsyncIteratorPrototype%` 根本不存在（✅ 已修，+61 例）
+
+`GeneratorPrototype` 14→**0**、`GeneratorFunction` 5→**0**、`AsyncGeneratorPrototype` 23→**0**、
+`AsyncGeneratorFunction` 6→**0**、`AsyncIteratorPrototype` 13→**0**，
+逐用例 **+61 / −0**（全量 17530 → 17591）。
+
+这批失败在排期里被标成「回归风险最高」，理由是改原型链会让一批「因为链一样错而恰好通过」的
+用例翻红。**实际 −0**，原因见最后一节。
+
+#### 正确的链是四层，不是两层
+
+test262 取 `%AsyncIteratorPrototype%` 的标准写法是
+
+```js
+const AsyncIteratorPrototype =
+  Object.getPrototypeOf(Object.getPrototypeOf(generator.prototype));
+```
+
+两个 `getPrototypeOf` 就说明同一件事：**每个生成器函数有自己的 `prototype` 对象**，生成器
+实例的 `[[Prototype]]` 是它（`OrdinaryCreateFromConstructor`），而 `%GeneratorPrototype%`
+是它的原型。
+
+| 层 | 同步 | 异步 |
+|---|---|---|
+| 实例 | `g()` | `ag()` |
+| ↓ | **`g.prototype`**（每个函数一个，空对象） | **`ag.prototype`** |
+| ↓ | `%GeneratorPrototype%`（next/return/throw/constructor/@@toStringTag） | `%AsyncGeneratorPrototype%`（同左） |
+| ↓ | `%IteratorPrototype%`（helper 方法） | **`%AsyncIteratorPrototype%`**（只有 `@@asyncIterator` 和 `@@asyncDispose`） |
+| ↓ | `Object.prototype` | `Object.prototype` |
+
+我们缺的正是**加粗的那两层**：实例直接挂 `%GeneratorPrototype%`，异步那侧连
+`%AsyncIteratorPrototype%` 都没有（`@@asyncIterator` 被塞进了 `%AsyncGeneratorPrototype%`）。
+另一个方向也错了一次：`%AsyncGeneratorFunction.prototype%` 的 `[[Prototype]]` 是
+`%Function.prototype%`（§27.4.3.1），我们插了一层 `%AsyncFunction.prototype%` ——
+一个 `async function*` **不是** async function。
+
+#### 三个「我以为」和一个「spec 说没有」
+
+1. **`%GeneratorFunction.prototype%.prototype` 是 `%GeneratorPrototype%`**，不是
+   「每个函数一个的那个对象」。`GeneratorFunction/prototype/prototype.js` 的断言
+   `GeneratorFunctionPrototype.prototype === Object.getPrototypeOf(g.prototype)` 只有在这一
+   读法下成立 —— 我第一版把它接成了 per-function 对象，两个都错位。
+2. **per-function `prototype` 没有 `constructor`**。§27.3.3.1 是
+   `OrdinaryObjectCreate` + `DefinePropertyOrThrow("prototype")` 两步，**没有** `MakeConstructor`，
+   所以对象是空的。参考实现也一样（`Object.getOwnPropertyNames(g.prototype)` 是 `[]`）。
+   沿用普通函数的 `install_function_prototype` 会顺手加一个 `constructor`。
+3. **`%GeneratorPrototype%.constructor` 是 `%GeneratorFunction.prototype%`**，不是
+   `%GeneratorFunction%`，且属性是 `{w:false, e:false, c:true}`。
+4. `%GeneratorPrototype%` **没有**自有 `@@iterator`：它从 `%IteratorPrototype%` 继承，
+   那个 `@@iterator` 答 `this`，已经够生成器当自己的迭代器。我们多装了一个（只在
+   `getOwnPropertySymbols` 里看得见）。
+
+#### `with_attributes` 第三次咬人
+
+`Property::with_attributes(v, writable, enumerable)` 把 `configurable` 绑在 `writable` 上。
+同一个 helper 这一批又错了两次：`%GeneratorFunction%.prototype.constructor` 与
+`%AsyncGeneratorFunction%.prototype.constructor`（要求 `{w:false,c:true}`，得到 `{w:false,c:false}`），
+以及动态构造函数的 `name`（`GeneratorFunction().name`，要求可配置）。都换成
+`Property::name_or_length`。
+
+#### 异步生成器的三个方法：`reject`，不是 `throw`
+
+`%AsyncGeneratorPrototype%.next/return/throw` 的 `this` 校验失败时，规范走
+`IfAbruptRejectPromise`：**返回一个已 reject 的 promise**，而不是同步抛。
+`this-val-not-object.js`/`this-val-not-async-generator.js` 各三条（三个方法各一份）计的就是这个。
+
+顺带发现**同步与异步生成器共用 `ObjectKind::Generator`**，判别不出彼此：
+`%AsyncGeneratorPrototype%.next.call(syncGenerator)` 会去跑同步生成器的函数体。加 `is_async`
+字段解决。
+
+#### 拆开的状态机把请求队列弄丢了
+
+为了「把栈帧从对象里取出来」，`resume_generator_detailed` 用 `mem::replace` 把整个
+`GeneratorState` 换成一个占位符。于是**函数体执行期间**，对象上的状态是占位符：
+
+* `async_busy` 是 `false`、`phase` 是 `Executing` → 体里再调 `next()` 会当场被当成新请求
+  去跑（而帧已经被取走，报错）；
+* 即使只排队，请求也进的是占位符的 deque，函数体返回时被
+  `data.kind = ObjectKind::Generator(Box::new(state))` 整块覆盖 —— promise 永不 settle。
+
+修法两件：占位符带上 `async_busy: is_async`（于是重入的调用只是排队），以及函数体返回后
+把占位符上的 `requests` 折回真实状态。规范的模型里状态始终在对象上，这正是「为了性能拆状态」
+丢掉的语义。
+
+#### `PromiseResolve(%Promise%, v)` 会读 `constructor`
+
+`AsyncGeneratorAwaitReturn` 步骤 6 是 `PromiseResolve(%Promise%, completion.[[Value]])`，
+而 `PromiseResolve` 在 `IsPromise(v)` 时要先 `Get(v, "constructor")` 并与 `%Promise%` 比较。
+我们用的是「已经是 promise 就直接返回」的捷径，于是三个用例把 `constructor` 换成抛异常的
+getter 之后什么都没发生：
+
+* `return-state-completed-broken-promise` → 应以该错误 reject；
+* `return-suspendedStart-broken-promise` → 同上（且断言函数体**没有**被恢复）；
+* `return-suspendedYield-broken-promise-try-catch` → 错误应**抛进函数体**，被 `try { yield } catch`
+  接住 —— 这条最刁：`AsyncGeneratorAwaitReturn` 在恢复函数体**之前**求值，所以 abrupt
+  的 completion 是被当作 `throw` 传进去的。
+
+修法是窄口子：只在 `return` 且值本身已是 promise 时读一次 `constructor`，abrupt 就用
+`throw` completion 去恢复。
+
+#### 最后：`yield`/`await` 不许出现在形参表里
+
+`new GeneratorFunction("x = yield", "")`、`(function*(x = yield){})` 都必须 SyntaxError
+（§15.5.1 / §15.8.1：`FormalParameters Contains YieldExpression/AwaitExpression`）。
+解析器在解析形参时 `in_generator`/`in_async` 已经置位 —— 这正是 `yield` 在那里是保留字的原因 ——
+所以表达式**解析成功**，早期错误一次都没报。加一个 `in_formal_parameters` 标志，
+在 `parse_formal_parameters` 里保存/恢复（嵌套函数的函数体因此不受影响）。
+
+#### 为什么这次 −0 而排期说「风险最高」
+
+排期的担心是对的，但判断错了对象：会翻红的只有「依赖链形状错误」的用例，而这类用例本批次
+里一条都没有 —— 原来通过的那些生成器用例断言的是**行为**（`next()` 的返回值、`yield` 的顺序、
+`finally` 的执行），不是链的形状。链形状的那 61 条本来就全红。
 
 ### 4.11 代理的可调用性在撤销后被丢掉（+9 例）
 

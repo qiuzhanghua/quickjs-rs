@@ -369,6 +369,16 @@ pub struct Parser<'a> {
     /// `export {name}` clauses whose local binding still has to be checked
     /// against the module's declared names (forward references are legal).
     pending_exports: Vec<(String, Span)>,
+    /// Whether the tokens being consumed are a function's *formal parameters*.
+    ///
+    /// Two early errors hang off it, and both are invisible until a generator or async
+    /// function puts a `yield`/`await` there: `FormalParameters Contains YieldExpression`
+    /// is a `SyntaxError` for a generator (§15.5.1) and the same for `AwaitExpression` in
+    /// an async function (§15.8.1). The context flags `in_generator`/`in_async` are already
+    /// set by the time the parameter list is parsed — that is what makes `yield` a
+    /// reserved word there — so without this flag the expressions parse *successfully*
+    /// and `new GeneratorFunction("x = yield", "")` quietly built a function.
+    in_formal_parameters: bool,
     /// Open lexical scopes, innermost last.
     scopes: Vec<Scope>,
 }
@@ -525,6 +535,7 @@ impl<'a> Parser<'a> {
 
             cover_inits: Vec::new(),
             pending_exports: Vec::new(),
+            in_formal_parameters: false,
             scopes: vec![Scope::function(Vec::new())],
         })
     }
@@ -2504,6 +2515,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_formal_parameters(&mut self) -> Result<Vec<Pattern>> {
+        // Every parameter list, from every entry point (function declaration/expression,
+        // method, arrow, dynamic `new Function`): the flag makes `yield`/`await` an early
+        // error there, and is restored on the way out so a *nested* function's body — which
+        // is also reached from inside a default expression — is unaffected.
+        let saved = self.in_formal_parameters;
+        self.in_formal_parameters = true;
+        let result = self.parse_formal_parameters_inner();
+        self.in_formal_parameters = saved;
+        result
+    }
+
+    fn parse_formal_parameters_inner(&mut self) -> Result<Vec<Pattern>> {
         self.expect_punct(Punct::LParen)?;
         let mut params = Vec::new();
         loop {
@@ -3541,8 +3564,12 @@ impl<'a> Parser<'a> {
     fn parse_assignment(&mut self, allow_in: bool) -> Result<Expr> {
         let start = self.current.span.start;
 
-        // `yield` in a generator.
+        // `yield` in a generator — but never in its own formal parameters
+        // (§15.5.1: `FormalParameters Contains YieldExpression` is a `SyntaxError`).
         if self.ctx.in_generator && self.at_ident("yield") {
+            if self.in_formal_parameters {
+                return Err(self.error_at("yield in default expression", self.current.span));
+            }
             return self.parse_yield(allow_in);
         }
 
@@ -3939,6 +3966,11 @@ impl<'a> Parser<'a> {
         // the *operand* as unexpected rather than treating `await` as an identifier. That
         // is why this asks nothing about what follows.
         if self.at_ident("await") && self.ctx.in_async {
+            // §15.8.1: `async` functions may not have an `AwaitExpression` in their own
+            // formal parameters, so `new AsyncFunction("x = await 1", "")` is an error.
+            if self.in_formal_parameters {
+                return Err(self.error_at("await in default expression", self.current.span));
+            }
             self.bump()?;
             let argument = self.parse_unary()?;
             return Ok(Expr::new(

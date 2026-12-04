@@ -9,8 +9,28 @@
 |---|---|---|
 | A 五个局部根因 | ✅ 完成（`a4ab910`） | **+66 / −0**，test262 17407 → 17472（95.2%） |
 | B Proxy 穿透 | ✅ 完成（v0.16.7） | **+58 / −0**，`Proxy` 目录 230/274 → **274/274**，全量 17530（95.5%） |
-| C Generator 原型链 | 待做 | 三族合计 50 条 |
+| C Generator 原型链 | ✅ 完成（v0.16.8） | **+61 / −0**，生成器五族 61 → **0**，全量 17591（95.8%） |
 | D TypedArray.set / split / Date | 待做 | 25 + 15 + 22 条（现在是最大的三簇） |
+
+批次 C 的排期判的是「回归风险最高」，**实际 −0**：会翻红的只有「依赖链形状」的用例，而这类
+用例本批全红。计划里的两条判断被事实推翻，都写进
+[`test262-status.md`](test262-status.md) §4.52 了：`%GeneratorFunction.prototype%.prototype`
+接的是 `%GeneratorPrototype%`（不是 per-function 对象），per-function `prototype` 没有
+`constructor`（§27.3.3.1 不调 `MakeConstructor`）。
+
+剩下最值得做的四簇（都是「一处代码 + 一族用例」，不是四处独立 bug）：
+
+```
+  25  TypedArray/prototype/set            参数转换顺序（先 ToLength 再比较）
+  15  String/prototype/split              待定性
+  14  Date/prototype/Symbol.toPrimitive   hint 分支
+  10  Object/prototype/toString           `Get(O, @@toStringTag)` 要在 ToObject 之后
+  10  Function/prototype/toString         源码格式
+```
+
+`Object/prototype/toString` 那 10 条读起来像一堆独立断言，其实是**一个函数的结构**：
+规范先 `ToObject(this)` 再 `Get(O, @@toStringTag)`，我们只在 `this` 已是对象时读 tag，
+而 boxed 分支在读到 tag 之前就 return 了。
 
 批次 B 的教训值得记一笔：那 44 条失败**不是一个功能缺失，而是九个内部方法里同一条规则的
 九次违反**（"`target.[[X]]` 是内部方法，不是属性表"）。同一条规则还在三处 schema 之外的地方
@@ -24,7 +44,7 @@
 ## 1. 实测现状（本机重跑，不是抄来的）
 
 ```
-test262  17530/18357 runnable pass (95.5%), 827 fail, 5539 unsupported of 23896 total
+test262  17591/18357 runnable pass (95.8%), 766 fail, 5539 unsupported of 23896 total
 ```
 
 （批次 A 之前是 `17407/18357 (94.8%)`。）

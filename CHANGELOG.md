@@ -2,6 +2,64 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.8 — 2026-12-05
+
+**生成器的原型链少一层，`%AsyncIteratorPrototype%` 根本不存在。**
+
+`GeneratorPrototype` 14→0、`GeneratorFunction` 5→0、`AsyncGeneratorPrototype` 23→0、
+`AsyncGeneratorFunction` 6→0、`AsyncIteratorPrototype` 13→0。全量 test262
+**17530 → 17591（95.8%）**，逐用例 **+61 / −0**。
+
+### 正确的链是四层
+
+test262 取 `%AsyncIteratorPrototype%` 的标准写法是
+`Object.getPrototypeOf(Object.getPrototypeOf(generator.prototype))` —— 两个
+`getPrototypeOf` 就说明**每个生成器函数有自己的 `prototype` 对象**，实例的 `[[Prototype]]`
+是它（`OrdinaryCreateFromConstructor`），`%GeneratorPrototype%` 是它的原型。我们缺的正是
+这一层，异步那侧还缺整个 `%AsyncIteratorPrototype%`（`@@asyncIterator` 被塞进了
+`%AsyncGeneratorPrototype%`）。反方向也错了一次：`%AsyncGeneratorFunction.prototype%` 的
+`[[Prototype]]` 是 `%Function.prototype%`，我们插了一层 `%AsyncFunction.prototype%` ——
+一个 `async function*` **不是** async function。
+
+### 三个「我以为」和一个「spec 说没有」
+
+* `%GeneratorFunction.prototype%.prototype` 是 `%GeneratorPrototype%`，不是「每个函数一个的
+  那个对象」；
+* per-function `prototype` **没有** `constructor` —— §27.3.3.1 是 `OrdinaryObjectCreate` +
+  `DefinePropertyOrThrow`，**没有** `MakeConstructor`；
+* `%GeneratorPrototype%.constructor` 是 `%GeneratorFunction.prototype%` 而不是
+  `%GeneratorFunction%`；
+* `%GeneratorPrototype%` 没有自有 `@@iterator`，它从 `%IteratorPrototype%` 继承。
+
+`with_attributes`（把 `configurable` 绑在 `writable` 上）这一批又错了两次：
+`…Function.prototype.constructor` 和动态构造函数的 `name`。
+
+### 异步生成器的方法 `reject` 而不是 `throw`
+
+`this` 校验失败时规范走 `IfAbruptRejectPromise`。顺带发现同步与异步生成器共用
+`ObjectKind::Generator` 而判别不出彼此 —— `%AsyncGeneratorPrototype%.next.call(syncGen)`
+会去跑同步生成器的函数体。加 `is_async` 字段。
+
+### 拆开的状态机把请求队列弄丢了
+
+`resume_generator_detailed` 在函数体执行期间把整个 `GeneratorState` 换成一个占位符，
+于是体里再调 `next()` 既不排队（`async_busy` 是 `false`）、排了也会在函数体返回时被整块
+覆盖 —— promise 永不 settle。修法：占位符带上 `async_busy`，返回后把占位符上的 `requests`
+折回真实状态。
+
+### `PromiseResolve(%Promise%, v)` 会读 `constructor`
+
+`AsyncGeneratorAwaitReturn` 用的是 `PromiseResolve`，它在 `IsPromise(v)` 时先
+`Get(v, "constructor")`。三条 `return-*-broken-promise` 用例把 `constructor` 换成抛异常的
+getter 来验证这一点；其中 `return-suspendedYield-broken-promise-try-catch` 还要求那个错误
+**抛进函数体**（被 `try { yield } catch` 接住），因为求值发生在恢复函数体之前。
+
+### `yield`/`await` 不许出现在形参表里
+
+`new GeneratorFunction("x = yield", "")` 与 `(function*(x = yield){})` 都必须 SyntaxError
+（§15.5.1 / §15.8.1）。解析形参时 `in_generator`/`in_async` 已置位，所以表达式**解析成功**，
+早期错误一次都没报。加 `in_formal_parameters` 标志，在 `parse_formal_parameters` 里保存/恢复。
+
 ## v0.16.7 — 2026-12-05
 
 **代理的「穿透」：`target.[[X]]` 是内部方法，不是属性表。**

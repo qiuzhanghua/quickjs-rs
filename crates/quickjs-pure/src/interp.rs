@@ -141,6 +141,12 @@ pub struct Realm {
     pub promise_proto: Option<Gc<JsObject>>,
     /// `%AsyncGeneratorPrototype%`, the prototype of every `async function*` result.
     pub async_generator_proto: Option<Gc<JsObject>>,
+    /// `%AsyncIteratorPrototype%`, the prototype of `%AsyncGeneratorPrototype%`.
+    ///
+    /// It carries exactly two methods — `@@asyncIterator` and `@@asyncDispose` — and is the
+    /// object test262 reaches through
+    /// `Object.getPrototypeOf(Object.getPrototypeOf(generator.prototype))`.
+    pub async_iterator_proto: Option<Gc<JsObject>>,
     /// `Symbol.prototype`.
     pub symbol_proto: Option<Gc<JsObject>>,
     /// The symbols behind the engine's own hidden slots: `_value`, `_class`,
@@ -901,6 +907,13 @@ pub struct GeneratorState {
     requests: std::collections::VecDeque<AsyncRequest>,
     /// Whether the front request is in flight.
     async_busy: bool,
+    /// Whether this came from an `async function*`.
+    ///
+    /// A sync generator and an async one share `ObjectKind::Generator`, so without this
+    /// flag `%AsyncGeneratorPrototype%.next` happily ran a sync generator's body:
+    /// `AsyncGeneratorValidate` has to tell them apart
+    /// (`AsyncGeneratorPrototype/next/this-val-not-async-generator.js`).
+    pub is_async: bool,
 }
 
 /// How one async-generator request ended.
@@ -1330,6 +1343,7 @@ impl<'a> Interp<'a> {
                 generator_proto: JsObject::ordinary(heap, None),
                 promise_proto: None,
                 async_generator_proto: None,
+                async_iterator_proto: None,
                 symbol_proto: None,
                 symbol_registry: BTreeMap::new(),
                 internal_slots: std::cell::RefCell::new(BTreeMap::new()),
@@ -1907,6 +1921,33 @@ impl<'a> Interp<'a> {
             && self.promise_state(object).is_some()
         {
             return Ok(value);
+        }
+        let promise = self.new_promise();
+        self.resolve_promise_with(&promise, value)?;
+        Ok(Value::Object(promise))
+    }
+
+    /// §27.2.4.7 `PromiseResolve(%Promise%, value)`.
+    ///
+    /// The difference from [`Interp::promise_resolve_value`] is step 1.a: when `value` is
+    /// already a promise, its **`constructor` is read**, and only if that is the intrinsic
+    /// `%Promise%` is `value` returned unchanged. A getter placed on `constructor` is
+    /// therefore observable — which is exactly what
+    /// `AsyncGeneratorPrototype/return/return-*-broken-promise*.js` use to check that the
+    /// `AsyncGeneratorAwaitReturn` path goes through `PromiseResolve` rather than a private
+    /// shortcut.
+    pub fn promise_resolve_intrinsic(&mut self, value: Value) -> JsResult<Value> {
+        if let Value::Object(object) = &value
+            && self.promise_state(object).is_some()
+        {
+            let constructor = self.get_property(object, "constructor")?;
+            let same = match (&constructor, &self.realm.promise_constructor) {
+                (Some(Value::Object(found)), Some(intrinsic)) => found.ptr_eq(intrinsic),
+                _ => false,
+            };
+            if same {
+                return Ok(value);
+            }
         }
         let promise = self.new_promise();
         self.resolve_promise_with(&promise, value)?;
@@ -2707,6 +2748,9 @@ impl<'a> Interp<'a> {
             parked_on_yield_star: false,
             requests: std::collections::VecDeque::new(),
             async_busy: false,
+            // An `async function` body is driven by `drive_async`, never by the generator
+            // protocol, and the object is not reachable from script.
+            is_async: false,
         };
         let coroutine = self.new_object(Some(self.realm.generator_proto.clone()));
         coroutine.with_mut(|data| {
@@ -2724,17 +2768,21 @@ impl<'a> Interp<'a> {
         value: Value,
     ) -> JsResult<(Value, bool)> {
         let Some(mut state) = coroutine.with_mut(|data| match &mut data.kind {
-            ObjectKind::Generator(state) => Some(std::mem::replace(
-                state.as_mut(),
-                GeneratorState {
-                    frame: None,
-                    phase: GeneratorPhase::Executing,
-                    parked_on_await: false,
-                    parked_on_yield_star: false,
-                    requests: std::collections::VecDeque::new(),
-                    async_busy: false,
-                },
-            )),
+            ObjectKind::Generator(state) => {
+                let is_async = state.is_async;
+                Some(std::mem::replace(
+                    state.as_mut(),
+                    GeneratorState {
+                        frame: None,
+                        phase: GeneratorPhase::Executing,
+                        parked_on_await: false,
+                        parked_on_yield_star: false,
+                        requests: std::collections::VecDeque::new(),
+                        async_busy: false,
+                        is_async,
+                    },
+                ))
+            }
             _ => None,
         }) else {
             return Err(self.type_error("not a coroutine"));
@@ -7776,7 +7824,23 @@ impl<'a> Interp<'a> {
     /// `constructor` points back at the function — a reference cycle, which is
     /// exactly what the collector's cycle pass exists to reclaim.
     fn install_function_prototype(&mut self, function: &Gc<JsObject>) {
-        let prototype = self.new_object(Some(self.realm.object_proto.clone()));
+        self.install_function_prototype_with(function, None);
+    }
+
+    /// [`Interp::install_function_prototype`] with an explicit parent for the new
+    /// `prototype` object.
+    ///
+    /// A generator function's per-function `prototype` inherits from `%GeneratorPrototype%`
+    /// rather than from `Object.prototype` (§27.3.3.1), which is what makes
+    /// `Object.getPrototypeOf(Object.getPrototypeOf(g()))` reach `next`/`return`/`throw`.
+    /// `None` means `%Object.prototype%`.
+    fn install_function_prototype_with(
+        &mut self,
+        function: &Gc<JsObject>,
+        parent: Option<Gc<JsObject>>,
+    ) {
+        let parent = parent.unwrap_or_else(|| self.realm.object_proto.clone());
+        let prototype = self.new_object(Some(parent));
         let constructor = Value::Object(function.clone());
         prototype.define(
             "constructor",
@@ -7784,6 +7848,37 @@ impl<'a> Interp<'a> {
         );
         let value = Value::Object(prototype);
         function.define("prototype", Property::prototype_of(value, true));
+    }
+
+    /// The `prototype` object of a **generator** function: `OrdinaryObjectCreate` with
+    /// `%GeneratorPrototype%` (or the async one) as parent, and — unlike
+    /// [`Interp::install_function_prototype`] — **no `constructor` property**.
+    ///
+    /// §27.3.3.1 builds it in two steps (`OrdinaryObjectCreate` then
+    /// `DefinePropertyOrThrow(F, "prototype", …)`) and never calls `MakeConstructor`, so
+    /// the object is bare. The reference agrees: `Object.getOwnPropertyNames(g.prototype)`
+    /// is `[]` there.
+    fn install_generator_prototype(&mut self, function: &Gc<JsObject>, parent: Gc<JsObject>) {
+        let prototype = self.new_object(Some(parent));
+        let value = Value::Object(prototype);
+        function.define("prototype", Property::prototype_of(value, true));
+    }
+
+    /// The `[[Prototype]]` a newly created generator object gets:
+    /// `OrdinaryCreateFromConstructor(genFun, defaultProto)`.
+    ///
+    /// `genFun.prototype` when that is an object, and the intrinsic otherwise — a generator
+    /// function's `prototype` is writable, so a script can replace it with anything, and
+    /// only an *object* is consulted.
+    fn generator_instance_proto(
+        &mut self,
+        function: &Gc<JsObject>,
+        default: Gc<JsObject>,
+    ) -> JsResult<Gc<JsObject>> {
+        match self.get_property(function, "prototype")? {
+            Some(Value::Object(prototype)) => Ok(prototype),
+            _ => Ok(default),
+        }
     }
 
     /// A getter or setter that reads or writes the reference cell behind a mapped
@@ -8170,12 +8265,13 @@ impl<'a> Interp<'a> {
             parked_on_yield_star: false,
             requests: std::collections::VecDeque::new(),
             async_busy: false,
+            is_async,
         };
         // Run to the first suspension. For a generator that is `initial_yield`, so no
         // body code runs; for a malformed body it would be the first `yield`.
         // An `async function*` answers an async generator: same coroutine, but its
         // methods return promises and `for await` reaches it through `Symbol.asyncIterator`.
-        let proto = if is_async {
+        let default_proto = if is_async {
             self.realm
                 .async_generator_proto
                 .clone()
@@ -8183,6 +8279,11 @@ impl<'a> Interp<'a> {
         } else {
             self.realm.generator_proto.clone()
         };
+        // `OrdinaryCreateFromConstructor(genFun, "%GeneratorPrototype%")`: the per-function
+        // `prototype` object when it is one, the intrinsic otherwise. Every generator having
+        // `%GeneratorPrototype%` as its *direct* prototype put `next` one level too high in
+        // the chain and made `Object.getPrototypeOf(g()) === g.prototype` false.
+        let proto = self.generator_instance_proto(&object, default_proto)?;
         let generator = self.new_object(Some(proto));
         match self.step_generator(&mut state, ResumeKind::Start, Value::Undefined) {
             Ok(_) => {}
@@ -8211,22 +8312,40 @@ impl<'a> Interp<'a> {
         value: Value,
     ) -> JsResult<(Value, bool, bool, Option<SuspendKind>)> {
         let Some(mut state) = generator.with_mut(|data| match &mut data.kind {
-            ObjectKind::Generator(state) => Some(std::mem::replace(
-                state.as_mut(),
-                GeneratorState {
-                    frame: None,
-                    phase: GeneratorPhase::Executing,
-                    parked_on_await: false,
-                    parked_on_yield_star: false,
-                    requests: std::collections::VecDeque::new(),
-                    async_busy: false,
-                },
-            )),
+            ObjectKind::Generator(state) => {
+                let is_async = state.is_async;
+                Some(std::mem::replace(
+                    state.as_mut(),
+                    GeneratorState {
+                        frame: None,
+                        phase: GeneratorPhase::Executing,
+                        parked_on_await: false,
+                        parked_on_yield_star: false,
+                        requests: std::collections::VecDeque::new(),
+                        // **Busy while the body runs**, so a `next()` called *from inside*
+                        // the body queues instead of being served. §27.6.3.7
+                        // `AsyncGeneratorResumeNext` returns immediately for the state
+                        // "executing", and the request is served once the body suspends;
+                        // with `false` here the re-entrant call found an empty frame and
+                        // rejected (`request-queue-order-state-executing`).
+                        async_busy: is_async,
+                        is_async,
+                    },
+                ))
+            }
             _ => None,
         }) else {
             return Err(self.type_error("not a generator"));
         };
         let result = self.step_generator(&mut state, kind, value);
+        // Requests queued *while* the body ran live on the placeholder, because the real
+        // state is out of the object for the duration. They have to be folded back in
+        // before the placeholder is overwritten, or the promise they carry never settles.
+        let queued = generator.with_mut(|data| match &mut data.kind {
+            ObjectKind::Generator(placeholder) => std::mem::take(&mut placeholder.requests),
+            _ => std::collections::VecDeque::new(),
+        });
+        state.requests.extend(queued);
         generator.with_mut(|data| {
             data.kind = ObjectKind::Generator(Box::new(state));
         });
@@ -8333,7 +8452,7 @@ impl<'a> Interp<'a> {
                     // `js_async_generator_completed_return`: the value is awaited before it
                     // becomes `{value, done: true}`, so `it.return(Promise.resolve(1))` on a
                     // finished generator answers `1`, not a promise.
-                    let resolved = match self.promise_resolve_value(value) {
+                    let resolved = match self.promise_resolve_intrinsic(value) {
                         Ok(resolved) => resolved,
                         Err(Signal::Throw(reason)) => {
                             return self.settle_async_request(
@@ -8538,6 +8657,24 @@ impl<'a> Interp<'a> {
         kind: ResumeKind,
         value: Value,
     ) -> JsResult<()> {
+        // §27.6.3.4 step 9 → `AsyncGeneratorAwaitReturn` step 6 evaluates
+        // `PromiseResolve(%Promise%, value)` **before** the body is resumed. When that read
+        // is abrupt — a `constructor` getter that throws — the generator is resumed with a
+        // *throw* completion instead, so the body's own `try { yield } catch` sees it:
+        // `return-suspendedYield-broken-promise-try-catch.js` asserts exactly that, and the
+        // two sibling cases (`…suspendedStart…`, `…state-completed…`) get the same error
+        // out of the same read, one as a rejection and one as a rethrow.
+        //
+        // Narrow on purpose: only a value that is *already a promise* is inspected, so
+        // nothing changes for `return 1` and the extra read is a plain data-property
+        // lookup on the intrinsic case.
+        if kind == ResumeKind::Return
+            && let Value::Object(object) = &value
+            && self.promise_state(object).is_some()
+            && let Err(Signal::Throw(reason)) = self.get_property(object, "constructor")
+        {
+            return self.step_async_generator(generator, promise, ResumeKind::Throw, reason);
+        }
         let stepped = self.resume_generator_detailed(generator, kind, value);
         let (value, done, ready, reason) = match stepped {
             Ok(stepped) => stepped,
@@ -8593,7 +8730,15 @@ impl<'a> Interp<'a> {
         // from costing an extra tick.
         let awaits_value = self.is_thenable(&value)?;
         if awaits_value {
-            let awaited = match self.promise_resolve_value(value) {
+            // A **completed** generator's value is `AsyncGeneratorAwaitReturn`'s, which
+            // says `PromiseResolve(%Promise%, value)` — the `constructor`-reading one. A
+            // value that merely gets `yield`ed is awaited by the body's own `Await`, where
+            // no `PromiseResolve` appears, so that path keeps the shortcut.
+            let awaited = match if done {
+                self.promise_resolve_intrinsic(value)
+            } else {
+                self.promise_resolve_value(value)
+            } {
                 Ok(awaited) => awaited,
                 Err(Signal::Throw(reason)) => {
                     return self.settle_async_request(
@@ -11738,12 +11883,31 @@ impl<'a> Interp<'a> {
         // that checks the own-property descriptor fails if the property is missing.
         object.define("name", Property::name_or_length(self.string(name)));
         // Only a function that can be constructed has a `prototype`: §10.2.5 makes it
-        // when `[[Construct]]` is created, so a generator, an async function and an arrow
-        // function have none of their own. Installing it unconditionally gave
-        // `Array.fromAsync` (an async function) an own `prototype` property, which
-        // `builtin.js` checks for absence.
+        // when `[[Construct]]` is created, so an async function and an arrow function have
+        // none of their own. Installing it unconditionally gave `Array.fromAsync` (an async
+        // function) an own `prototype` property, which `builtin.js` checks for absence.
+        //
+        // A **generator** function is the exception that is not constructible: it still
+        // gets a `prototype` field, because that object is what a generator *instance*
+        // inherits from (§27.3.3.1 via `OrdinaryCreateFromConstructor`). Leaving it off
+        // made `function* g(){}; g.prototype` `undefined` and every generator share
+        // `%GeneratorPrototype%` as its direct prototype.
         if constructible {
             self.install_function_prototype(&object);
+        } else if matches!(
+            function_kind,
+            js_compile::bytecode::FunctionKind::Generator
+                | js_compile::bytecode::FunctionKind::AsyncGenerator
+        ) {
+            let parent = if function_kind == js_compile::bytecode::FunctionKind::Generator {
+                self.realm.generator_proto.clone()
+            } else {
+                self.realm
+                    .async_generator_proto
+                    .clone()
+                    .unwrap_or_else(|| self.realm.generator_proto.clone())
+            };
+            self.install_generator_prototype(&object, parent);
         }
         Ok(Value::Object(object))
     }
