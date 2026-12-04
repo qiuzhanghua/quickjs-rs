@@ -933,11 +933,27 @@ fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     Ok(Value::Undefined)
 }
 
+/// `%MapIteratorPrototype%` and `%SetIteratorPrototype%` are two different objects, so the
+/// tag is decided per receiver rather than per method.
+fn collection_iterator_tag<'a>(interp: &Interp<'_>, this: &Value) -> JsResult<&'a str> {
+    Ok(if is_set(interp, this)? {
+        "Set Iterator"
+    } else {
+        "Map Iterator"
+    })
+}
+
 fn keys(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (_, entries) = entries_of_method(interp, &this)?;
     let values: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
     let array = interp.new_array(values);
-    iterator(interp, Value::Object(array.clone()), IteratorKind::Value)
+    let tag = collection_iterator_tag(interp, &this)?;
+    iterator(
+        interp,
+        Value::Object(array.clone()),
+        IteratorKind::Value,
+        tag,
+    )
 }
 
 fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -948,7 +964,13 @@ fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
         .map(|(key, value)| if is_set_form { key } else { value })
         .collect();
     let array = interp.new_array(values);
-    iterator(interp, Value::Object(array.clone()), IteratorKind::Value)
+    let tag = collection_iterator_tag(interp, &this)?;
+    iterator(
+        interp,
+        Value::Object(array.clone()),
+        IteratorKind::Value,
+        tag,
+    )
 }
 
 fn entries(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -968,5 +990,11 @@ fn entries(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
         })
         .collect();
     let array = interp.new_array(values);
-    iterator(interp, Value::Object(array.clone()), IteratorKind::Value)
+    let tag = collection_iterator_tag(interp, &this)?;
+    iterator(
+        interp,
+        Value::Object(array.clone()),
+        IteratorKind::Value,
+        tag,
+    )
 }

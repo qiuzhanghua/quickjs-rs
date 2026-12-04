@@ -1129,7 +1129,16 @@ pub struct Interp<'a> {
     ///
     /// `construct` parks the constructor here and `push_frame` takes it, which is how the
     /// value reaches the frame without threading a parameter through every call site.
+    ///
+    /// A **native** has no frame, so `call_value` takes it the same way and moves it to
+    /// [`Interp::active_new_target`] for the duration of the call. Without that, a plain
+    /// `native()` made from inside a constructor body saw the enclosing `new.target` — the
+    /// value was parked for the outer call and never consumed.
     pending_new_target: Option<Value>,
+    /// `new.target` of the call currently running, for [`Interp::current_new_target`].
+    ///
+    /// `undefined` outside a `new` call.
+    active_new_target: Value,
     /// Names of the native functions currently executing, outermost first.
     ///
     /// A native has no [`Frame`] — it runs on the Rust stack — but the reference's
@@ -1385,6 +1394,7 @@ impl<'a> Interp<'a> {
             active_eval_scope: None,
             eval_caller: None,
             pending_new_target: None,
+            active_new_target: Value::Undefined,
             eval_new_target: None,
             native_frames: Vec::new(),
             current_native: None,
@@ -7557,9 +7567,23 @@ impl<'a> Interp<'a> {
                         .push((function.clone(), self.frames.len()));
                     Some(self.current_native.replace(function.clone()))
                 };
+                // Same frame bookkeeping as a `Native`, plus `new.target`: a host
+                // constructor reads it through `current_new_target` because it is handed
+                // `undefined` for `this`. Taking the parked value here is what stops a
+                // *plain* call made from inside a constructor body from seeing the
+                // enclosing `new.target`.
+                let parked = self.pending_new_target.take();
                 let result = {
-                    let mut body = func.borrow_mut();
-                    body(self, this, &args)
+                    let outer_new_target = std::mem::replace(
+                        &mut self.active_new_target,
+                        parked.unwrap_or(Value::Undefined),
+                    );
+                    let result = {
+                        let mut body = func.borrow_mut();
+                        body(self, this, &args)
+                    };
+                    self.active_new_target = outer_new_target;
+                    result
                 };
                 if !frame_less {
                     self.native_frames.pop();
@@ -7581,7 +7605,13 @@ impl<'a> Interp<'a> {
                         .push((function.clone(), self.frames.len()));
                     Some(self.current_native.replace(function.clone()))
                 };
+                let parked = self.pending_new_target.take();
+                let outer_new_target = std::mem::replace(
+                    &mut self.active_new_target,
+                    parked.unwrap_or(Value::Undefined),
+                );
                 let result = func(self, this, &args);
+                self.active_new_target = outer_new_target;
                 if !frame_less {
                     self.native_frames.pop();
                     self.current_native = outer.flatten();
@@ -9163,7 +9193,7 @@ impl<'a> Interp<'a> {
     /// Answers `undefined` outside a `new` call, matching the `this_val` a C function
     /// receives for a plain call.
     pub fn current_new_target(&self) -> Value {
-        self.pending_new_target.clone().unwrap_or(Value::Undefined)
+        self.active_new_target.clone()
     }
 
     /// `new AggregateError(errors, message)`, for `Promise.any`'s rejection.
@@ -13685,7 +13715,14 @@ impl<'a> Interp<'a> {
         &mut self,
         default_proto: Option<Gc<JsObject>>,
     ) -> JsResult<Option<Gc<JsObject>>> {
-        let Some(target) = self.pending_new_target.clone() else {
+        // `active_new_target`: by the time a native constructor runs, `call_value` has
+        // already consumed the parked value.
+        let Some(target) = self
+            .active_new_target
+            .as_object()
+            .cloned()
+            .map(Value::Object)
+        else {
             return Ok(default_proto);
         };
         let Some(target) = target.as_object().cloned() else {
@@ -13699,10 +13736,7 @@ impl<'a> Interp<'a> {
 
     /// `new.target.prototype`, or `default_proto` when this is a plain call.
     fn ctor_prototype(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>> {
-        let Some(target) = self.pending_new_target.clone() else {
-            return Ok(default_proto);
-        };
-        let Some(target) = target.as_object().cloned() else {
+        let Some(target) = self.active_new_target.as_object().cloned() else {
             return Ok(default_proto);
         };
         match self.get_property(&target, "prototype")? {
@@ -13880,7 +13914,10 @@ impl<'a> Interp<'a> {
 
     /// Whether this call is a construction, i.e. `new.target` is defined.
     pub fn is_constructing(&self) -> bool {
-        self.pending_new_target.is_some()
+        // `active_new_target`, not `pending_new_target`: the parked value is consumed by
+        // `call_value` before a native runs, so by the time a constructor body asks, the
+        // answer is only in the active slot.
+        matches!(self.active_new_target, Value::Object(_))
     }
 
     /// The `TypeError` a constructor too primitive to have a wrapper raises.
@@ -13897,7 +13934,7 @@ impl<'a> Interp<'a> {
     /// function, or a throwing `name` getter — where the reference falls back to the bare
     /// `not a constructor`.
     pub fn not_a_constructor_error(&mut self) -> Signal {
-        let target = self.pending_new_target.clone().unwrap_or(Value::Undefined);
+        let target = self.active_new_target.clone();
         self.not_a_constructor_error_for(target)
     }
 
@@ -13920,10 +13957,10 @@ impl<'a> Interp<'a> {
     /// True whenever `new.target` is not the callee itself, or when it has no usable
     /// `prototype` — the cases where reading the property is observable at all.
     pub fn new_target_is_custom(&mut self, callee: &Gc<JsObject>) -> bool {
-        match &self.pending_new_target {
-            Some(Value::Object(target)) => !target.ptr_eq(callee),
-            Some(_) => true,
-            None => false,
+        match &self.active_new_target {
+            Value::Object(target) => !target.ptr_eq(callee),
+            Value::Undefined => false,
+            _ => true,
         }
     }
 

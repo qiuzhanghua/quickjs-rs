@@ -324,31 +324,6 @@ fn new_date(interp: &mut Interp<'_>, proto: Gc<JsObject>, value: f64) -> JsResul
     Ok(Value::Object(object))
 }
 
-/// Whether `this` is an object `new Date` built: one whose prototype chain runs
-/// through `Date.prototype` (or is a Date already). A subclass instance qualifies,
-/// which is what `class D extends Date` will need.
-fn is_linked_to_date_proto(interp: &Interp<'_>, this: &Value) -> bool {
-    let Value::Object(object) = this else {
-        return false;
-    };
-    if is_date(interp, object) {
-        return true;
-    }
-    let date_proto = interp.realm.date_proto.clone();
-    let mut current = Some(object.clone());
-    // A bounded walk: a prototype cycle would otherwise loop forever.
-    for _ in 0..100 {
-        let Some(node) = current else {
-            return false;
-        };
-        if node.ptr_eq(&date_proto) {
-            return true;
-        }
-        current = node.with(|data| data.proto.clone());
-    }
-    false
-}
-
 /// The prototype of the Date being constructed, for `new Date`.
 ///
 /// `construct` already made a `this` with `Date.prototype` as its prototype, so the
@@ -959,14 +934,20 @@ fn format_date(interp: &mut Interp<'_>, this: &Value, spec: &Fmt) -> JsResult<Va
         match spec.format {
             0 => {
                 out.push_str(&format!(
-                    "{}, {:02} {} {:04} ",
-                    DAY_NAMES[wd as usize], d, MONTH_NAMES[mon as usize], y
+                    "{}, {:02} {} {} ",
+                    DAY_NAMES[wd as usize],
+                    d,
+                    MONTH_NAMES[mon as usize],
+                    year_string(y)
                 ));
             }
             1 => {
                 out.push_str(&format!(
-                    "{} {} {:02} {:04}",
-                    DAY_NAMES[wd as usize], MONTH_NAMES[mon as usize], d, y
+                    "{} {} {:02} {}",
+                    DAY_NAMES[wd as usize],
+                    MONTH_NAMES[mon as usize],
+                    d,
+                    year_string(y)
                 ));
                 if spec.part == 3 {
                     out.push(' ');
@@ -981,7 +962,7 @@ fn format_date(interp: &mut Interp<'_>, this: &Value, spec: &Fmt) -> JsResult<Va
                 out.push_str(&format!("-{:02}-{:02}T", mon + 1, d));
             }
             _ => {
-                out.push_str(&format!("{:02}/{:02}/{:04}", mon + 1, d, y));
+                out.push_str(&format!("{:02}/{:02}/{}", mon + 1, d, year_string(y)));
                 if spec.part == 3 {
                     out.push_str(", ");
                 }
@@ -1017,12 +998,16 @@ fn format_date(interp: &mut Interp<'_>, this: &Value, spec: &Fmt) -> JsResult<Va
 // ---------------------------------------------------------------------------
 
 fn constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    // `Date()` called as a function ignores its arguments and returns a string; only
-    // the `new` form builds an object. `construct` supplies a fresh `this` whose
-    // prototype is `Date.prototype` (or a subclass's), while a plain call gets
-    // `undefined` — or, for `Date.call(obj)`, an object that is not linked to
-    // `Date.prototype`. Testing the link is what separates the two forms.
-    let called_as_function = !is_linked_to_date_proto(interp, &this);
+    // `Date()` called as a function ignores its arguments and returns a string; only the
+    // `new` form builds an object, and §21.4.2 decides which by asking whether
+    // `NewTarget` is `undefined`.
+    //
+    // Testing "is `this` linked to `Date.prototype`" instead — the previous rule — cannot
+    // work, because `OrdinaryCreateFromConstructor` puts **`NewTarget.prototype`** in the
+    // chain: `Reflect.construct(Date, [64], Ctor)` with a `Ctor.prototype` that is an
+    // ordinary object has no Date link at all and was answered with `Date()`'s string
+    // instead of an instance (`Date/subclassing.js`).
+    let called_as_function = !matches!(interp.current_new_target(), Value::Object(_));
 
     let argc = if called_as_function { 0 } else { args.len() };
     let value = if argc == 0 {
@@ -1251,16 +1236,45 @@ date_formatter!(to_locale_date_string, 3, 1);
 date_formatter!(to_locale_time_string, 3, 2);
 
 /// `toJSON`: `null` for a non-finite time value, otherwise `toISOString()`.
+/// A year with **four** digits, the sign not counted towards the width.
+///
+/// `{:04}` counts the sign, so `-1` came out as `-001` and every negative year in
+/// `toString`/`toDateString`/`toUTCString` was one digit short
+/// (`Date/prototype/toString/negative-year.js`).
+fn year_string(year: i64) -> String {
+    if year < 0 {
+        format!("-{:04}", -year)
+    } else {
+        format!("{year:04}")
+    }
+}
+
+/// §21.4.4.37 `Date.prototype.toJSON ( key )`.
+///
+/// Generic on purpose: it works on **any** object, not just a Date. `ToObject` boxes a
+/// primitive, `ToPrimitive(O, number)` runs `valueOf` first, and only a non-finite *number*
+/// short-circuits to `null`; `toISOString` is then read and called. Requiring the `Date`
+/// internal slot made every case where `toISOString` comes from somewhere else — a plain
+/// object, `Number.prototype`, `Symbol.prototype` — throw instead.
 fn to_json(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let value = this_date_value(interp, &this)?;
-    if !value.is_finite() {
+    // Step 1.
+    let object = interp.object_from(&this)?;
+    // Step 2: the *number* hint, so `valueOf` is tried first — a Date answers its time
+    // value here, which is what makes step 3 meaningful.
+    let primitive =
+        interp.to_primitive(Value::Object(object.clone()), crate::interp::Hint::Number)?;
+    // Step 3.
+    if matches!(primitive, Value::Int(_) | Value::Float(_)) && !primitive.to_number().is_finite() {
         return Ok(Value::Null);
     }
-    let iso = method_of(interp, &this, "toISOString")?;
-    let Some(iso) = iso else {
-        return Err(interp.type_error("object needs toISOString method"));
-    };
-    interp.call_value(iso, this, Vec::new())
+    // Steps 4–6.
+    let iso = interp.get_property(&object, "toISOString")?;
+    match iso {
+        Some(Value::Object(function)) if function.is_callable() => {
+            interp.call_value(Value::Object(function), Value::Object(object), Vec::new())
+        }
+        _ => Err(interp.type_error("toISOString is not a function")),
+    }
 }
 
 /// Read a method off a receiver that may be a primitive, boxing it first the way
@@ -1272,13 +1286,27 @@ fn method_of(interp: &mut Interp<'_>, this: &Value, name: &str) -> JsResult<Opti
     }
 }
 
-/// `Symbol.toPrimitive`, spelled as an ordinary method for now: a Date with the
-/// default hint converts to a *string*, not a number.
+/// §21.4.4.2 `Date.prototype [ @@toPrimitive ] ( hint )`.
+///
+/// A Date with the *default* hint converts to a **string**, not a number — that is the
+/// whole reason this method exists, and it is why `"" + new Date()` prints a date rather
+/// than a timestamp.
+///
+/// Two details are easy to get wrong and both are observable:
+///
+/// * the hint is compared **as given**, with no `ToString` first. `new String("number")` is
+///   a `TypeError`, not a hint (`hint-invalid` checks it);
+/// * a non-object `this` throws **before** the hint is looked at (§21.4.4.2 step 1).
 fn to_primitive(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let hint = arg(args, 0).to_js_string();
-    let hint = match hint.as_str() {
-        "number" => crate::interp::Hint::Number,
-        "string" | "default" => crate::interp::Hint::String,
+    if !matches!(this, Value::Object(_)) {
+        return Err(interp.type_error("Date.prototype[Symbol.toPrimitive] called on a non-object"));
+    }
+    let hint = match args.first() {
+        Some(Value::String(hint)) => match hint.as_str() {
+            Some("string") | Some("default") => crate::interp::Hint::String,
+            Some("number") => crate::interp::Hint::Number,
+            _ => return Err(interp.type_error("invalid hint")),
+        },
         _ => return Err(interp.type_error("invalid hint")),
     };
     let order: [&str; 2] = match hint {
@@ -1354,10 +1382,23 @@ pub fn install(interp: &mut Interp<'_>) {
         ("toLocaleDateString", 0, to_locale_date_string),
         ("toLocaleTimeString", 0, to_locale_time_string),
         ("toJSON", 1, to_json),
-        ("[Symbol.toPrimitive]", 1, to_primitive),
     ] {
         define_method(&date_proto, name, length, func, interp);
     }
+    // `Date.prototype[@@toPrimitive]` is **symbol-keyed**. Passing the bracketed spelling
+    // through `define_method` above defined a *string* property literally named
+    // `"[Symbol.toPrimitive]"`, so `typeof d[Symbol.toPrimitive]` was `undefined` and the
+    // whole `Date/prototype/Symbol.toPrimitive/` directory failed on its first assertion.
+    let to_primitive_fn = interp.new_native("[Symbol.toPrimitive]", 1, to_primitive);
+    let to_primitive_key = interp
+        .realm
+        .well_known_key(crate::interp::WellKnown::ToPrimitive);
+    // `{ [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }` —
+    // `with_attributes` ties `configurable` to `writable`, so it cannot express this pair.
+    date_proto.define_key(
+        &to_primitive_key,
+        Property::configurable_only(Value::Object(to_primitive_fn)),
+    );
     // `toGMTString` is the legacy alias, the same function object.
     if let Some(utc) = date_proto.own_property("toUTCString") {
         if let Some(value) = utc.value {

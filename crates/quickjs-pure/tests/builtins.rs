@@ -1973,12 +1973,15 @@ fn object_prototype_has_a_proto_accessor() {
     );
     // A primitive receiver is boxed, so it reports its wrapper's prototype.
     assert_eq!(eval("print((1).__proto__ === Number.prototype)"), "true\n");
-    // A cycle is refused rather than creating an infinite chain.
+    // A cycle is refused rather than creating an infinite chain — and the setter *throws*,
+    // because `set __proto__` step 4 propagates `[[SetPrototypeOf]]`'s refusal rather than
+    // returning quietly (the sloppy-mode swallow happens in `Set`, one level up).
+    assert!(
+        throws("var a = {}, b = {}; a.__proto__ = b; b.__proto__ = a;").starts_with("TypeError")
+    );
     assert_eq!(
-        eval(
-            "var a = {}, b = {}; a.__proto__ = b; b.__proto__ = a; print(Object.getPrototypeOf(b) === a)"
-        ),
-        "false\n"
+        eval("var a = {}, b = {}; a.__proto__ = b; print(Object.getPrototypeOf(a) === b)"),
+        "true\n"
     );
 }
 
@@ -3739,10 +3742,11 @@ fn string_split_converts_its_separator() {
     assert!(
         throws("'1'.split({ toString: function () { return /x/; } })").starts_with("TypeError")
     );
-    // The default separator, and an empty one, keep their old shapes.
+    // `"".split()` is `[""]`, not `[]`: §22.1.3.23 step 7 wraps the receiver whatever it
+    // is. An empty *separator* still splits into code points.
     assert_eq!(
         eval("print('abc'.split().length, ''.split().length, 'abc'.split('').join('|'))"),
-        "1 0 a|b|c\n"
+        "1 1 a|b|c\n"
     );
 }
 

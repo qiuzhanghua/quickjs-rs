@@ -15,6 +15,11 @@ use crate::value::Value;
 use js_gc::Gc;
 
 /// Install `String` and its prototype methods.
+/// `%String.prototype%[@@iterator]`.
+fn string_iterator(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    crate::builtins::array::string_iterator(interp, this)
+}
+
 pub fn install(interp: &mut Interp<'_>, string_proto: &Gc<JsObject>) {
     for (name, length, func) in [
         ("charAt", 1, char_at as crate::object::NativeFn),
@@ -96,20 +101,22 @@ pub fn install(interp: &mut Interp<'_>, string_proto: &Gc<JsObject>) {
     // reference agrees — checked, because "all three false" is the reflex.
     string_proto.define("length", Property::name_or_length(Value::Int(0)));
 
-    // `String.prototype[Symbol.iterator]` walks the UTF-16 code units. `array::values`
-    // already does exactly that when handed a string primitive — see `element_at` — so
-    // the function is shared rather than reimplemented.
-    if let Some(values_fn) = interp
+    // `String.prototype[Symbol.iterator]` walks the UTF-16 code units. The array iterator
+    // already does exactly that when handed a string primitive — see `element_at` — so the
+    // machinery is shared rather than reimplemented, but the *prototype* must not be:
+    // `%StringIteratorPrototype%` is a distinct object whose `@@toStringTag` reads
+    // `"String Iterator"`. Sharing `Array.prototype.values` outright made
+    // `Object.getPrototypeOf(""[Symbol.iterator]())` literally
+    // `%ArrayIteratorPrototype%`, so a string iterator reported `[object Array Iterator]`
+    // and `StringIteratorPrototype/Symbol.toStringTag.js` had nothing to point at.
+    let string_iterator = interp.new_native("[Symbol.iterator]", 0, string_iterator);
+    let key = interp
         .realm
-        .array_proto
-        .own_property("values")
-        .and_then(|property| property.value)
-    {
-        let key = interp
-            .realm
-            .well_known_key(crate::interp::WellKnown::Iterator);
-        string_proto.define_key(&key, Property::data(values_fn));
-    }
+        .well_known_key(crate::interp::WellKnown::Iterator);
+    string_proto.define_key(
+        &key,
+        Property::with_attributes(Value::Object(string_iterator), true, false),
+    );
 
     let constructor = interp.new_native_constructor("String", 1, constructor);
     constructor.define(
@@ -553,42 +560,112 @@ fn substr(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     Ok(interp.string_wtf8(from_units(&text[start..end])))
 }
 
+/// §22.1.3.23 `String.prototype.split ( separator, limit )`.
+///
+/// The order of the four conversions is the entire specification here, and every
+/// `separator-override-*` / `limit-*` case in test262 is checking one edge of it:
+///
+/// ```text
+/// 1  RequireObjectCoercible(this)
+/// 2  GetMethod(separator, @@split) → Call(splitter, separator, « O, limit »)
+/// 3  S   = ToString(O)
+/// 4  lim = ToUint32(limit)          ← **before** ToString(separator)
+/// 5  R   = ToString(separator)
+/// 6  lim = 0            → []
+/// 7  separator undefined → [S]      ← even when S is ""
+/// 9  R is empty         → one element per code point
+/// ```
+///
+/// Three of those were wrong here, and none of them is visible without a test that plants
+/// a throwing `@@split`, `toString` or `valueOf` somewhere specific.
 fn split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = text_of(interp, &this)?;
-    if let Some(result) = symbol_dispatch(interp, &this, WellKnown::Split, args)? {
-        return Ok(result);
+    // Step 1. Before anything else: `split.call(undefined, x)` is a TypeError even when
+    // `x` carries a `@@split`.
+    if matches!(this, Value::Undefined | Value::Null) {
+        return Err(interp.type_error("cannot convert undefined or null to object"));
     }
-    let limit = match args.get(1) {
-        None | Some(Value::Undefined) => usize::MAX,
-        Some(value) => value.to_number().max(0.0) as usize,
-    };
-    let parts: Vec<Value> = match arg(args, 0) {
-        // `"abc".split()` is `["abc"]`; `"".split()` is `[]`.
-        Value::Undefined => {
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![interp.string(text)]
+    let separator = arg(args, 0);
+    let limit_arg = arg(args, 1);
+    // Step 2: `GetMethod(separator, @@split)`, and this runs **before** `ToString(this)` —
+    // so a receiver whose `toString` throws is untouched when the separator supplies a
+    // splitter of its own (`this-value-tostring-error`).
+    //
+    // `undefined`/`null` mean "no method", not "throwing method": GetMethod normalises the
+    // two, and anything else present must be callable.
+    //
+    // Only an **object** separator is asked. The specification spells this as one
+    // `GetMethod(separator, @@split)`, whose `GetV` would box a primitive and find a
+    // `@@split` planted on `String.prototype` — but every engine skips it, and
+    // `cstm-split-on-{string,number,boolean,bigint}-primitive` assert exactly that a
+    // throwing getter there is never reached. An object separator is still consulted, which
+    // is what `cstm-split-get-err` / `cstm-split-invocation` / `cstm-split-is-null` cover.
+    if separator.as_object().is_some() {
+        let key = interp.realm.well_known_key(crate::interp::WellKnown::Split);
+        let splitter = interp.read_field_key(&separator, &key)?;
+        match splitter {
+            Value::Undefined | Value::Null => {}
+            Value::Object(function) if function.is_callable() => {
+                return interp.call_value(
+                    Value::Object(function),
+                    separator,
+                    vec![this.clone(), limit_arg],
+                );
             }
+            _ => return Err(interp.type_error("Symbol.split is not a function")),
         }
-        // `ToString(separator)`, not "leave any other kind alone". An object separator runs
-        // its `toString`, and if that answers an object `ToPrimitive` throws — which is what
-        // `transferred-to-number-separator-override-tostring-returns-regexp` asserts. The
-        // `Symbol.split` dispatch above already handled a real RegExp.
-        separator => {
-            let separator = interp.to_js_string(&separator)?;
-            if separator.is_empty() {
-                text.chars()
-                    .map(|character| interp.string(character.to_string()))
-                    .collect()
-            } else {
-                text.split(&*separator)
-                    .map(|part| interp.string(part.to_string()))
-                    .collect()
+    }
+    // Step 3.
+    let text = require_string(interp, &this)?;
+    let text = text.wtf8();
+    // Step 4: `ToUint32(limit)`. Not `Value::to_number` (which is a total conversion and
+    // never runs `valueOf`), and not a clamp at zero: `2**32` wraps to `0`, which is what
+    // makes `"".split("", 2**32)` empty (`separator-undef-limit-zero`).
+    let limit = match &limit_arg {
+        Value::Undefined => u32::MAX,
+        value => Value::Float(interp.to_js_number(value)?).to_uint32(),
+    };
+    // Step 5: `ToString(separator)` — **not** `RequireObjectCoercible`, so
+    // `"gnulluna".split(null)` splits on the four characters `null`.
+    let separator = match &separator {
+        Value::Undefined => None,
+        value => Some(crate::builtins::to_string_wtf8(interp, value)?),
+    };
+    // Step 6.
+    if limit == 0 {
+        let array = interp.new_array(Vec::new());
+        return Ok(Value::Object(array));
+    }
+    let parts: Vec<Value> = match separator {
+        // Step 7: `[S]`, including the empty string — `"".split()` is `[""]`, not `[]`.
+        None => vec![interp.string_wtf8(text.clone())],
+        // Step 9: one element per code point, so an astral character is not split in two.
+        Some(separator) if separator.is_empty() => text
+            .code_points()
+            .into_iter()
+            .map(|point| interp.string_wtf8(point))
+            .collect(),
+        Some(separator) => {
+            // Steps 10–13: a plain substring search. `slice_units` keeps unpaired
+            // surrogates intact, which a `String`-based split could not.
+            let mut parts = Vec::new();
+            let length = separator.utf16_len();
+            let total = text.utf16_len();
+            let mut start = 0;
+            let mut at = 0;
+            while at + length <= total {
+                if text.slice_units(at, at + length) == separator {
+                    parts.push(interp.string_wtf8(text.slice_units(start, at)));
+                    start = at + length;
+                    at = start;
+                } else {
+                    at += 1;
+                }
             }
+            parts.push(interp.string_wtf8(text.slice_units(start, total)));
+            parts
         }
     };
-    let limited: Vec<Value> = parts.into_iter().take(limit).collect();
+    let limited: Vec<Value> = parts.into_iter().take(limit as usize).collect();
     let array = interp.new_array(limited);
     Ok(Value::Object(array))
 }

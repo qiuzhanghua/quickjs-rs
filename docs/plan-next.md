@@ -1,7 +1,8 @@
 # 下一轮开发计划（2026-12-04 定）
 
 起点：`main` @ `f7df7ce`，v0.16.6 已发布（六个 crate 都在 crates.io 上），tag 已推。
-**交接文档以仓库根的 [`handoff.md`](../handoff.md) 为准**，`docs/handoff.md` 是历史版本。
+**交接文档只有一份**：仓库根的 [`handoff.md`](../handoff.md)（`docs/handoff.md` 已在 v0.16.9
+合并删除）。
 
 ## 0. 进度
 
@@ -10,7 +11,7 @@
 | A 五个局部根因 | ✅ 完成（`a4ab910`） | **+66 / −0**，test262 17407 → 17472（95.2%） |
 | B Proxy 穿透 | ✅ 完成（v0.16.7） | **+58 / −0**，`Proxy` 目录 230/274 → **274/274**，全量 17530（95.5%） |
 | C Generator 原型链 | ✅ 完成（v0.16.8） | **+61 / −0**，生成器五族 61 → **0**，全量 17591（95.8%） |
-| D TypedArray.set / split / Date | 待做 | 25 + 15 + 22 条（现在是最大的三簇） |
+| D TypedArray.set / split / Date / toString | ✅ 完成（v0.16.9） | **+170 / −0**，全量 17761（96.8%） |
 
 批次 C 的排期判的是「回归风险最高」，**实际 −0**：会翻红的只有「依赖链形状」的用例，而这类
 用例本批全红。计划里的两条判断被事实推翻，都写进
@@ -20,17 +21,25 @@
 
 剩下最值得做的四簇（都是「一处代码 + 一族用例」，不是四处独立 bug）：
 
+批次 D 的收获在 [`test262-status.md`](test262-status.md) §4.53：不是四簇独立的错，而是
+**同一个形状在八处重复** —— 规范要调用一个能跑脚本的操作，我们读了内部槽。
+
+剩下最值得做的四簇：
+
 ```
-  25  TypedArray/prototype/set            参数转换顺序（先 ToLength 再比较）
-  15  String/prototype/split              待定性
-  14  Date/prototype/Symbol.toPrimitive   hint 分支
-  10  Object/prototype/toString           `Get(O, @@toStringTag)` 要在 ToObject 之后
-  10  Function/prototype/toString         源码格式
+  10  Function/prototype/toString      源码格式（函数序列化）
+  10  ArrayBuffer/prototype/slice      与 Array.prototype.splice 同源：SpeciesCreate + 移动
+  10  Array/prototype/splice
+   9  Promise/prototype/finally        NewPromiseCapability + then 的顺序
+   6  TypedArray/prototype/includes    SameValueZero vs ===
+   5  Iterator/prototype/windows / AsyncDisposableStack/move
 ```
 
-`Object/prototype/toString` 那 10 条读起来像一堆独立断言，其实是**一个函数的结构**：
-规范先 `ToObject(this)` 再 `Get(O, @@toStringTag)`，我们只在 `this` 已是对象时读 tag，
-而 boxed 分支在读到 tag 之前就 return 了。
+还有一块结构性的：**迭代器的内部槽**。`ArrayIteratorPrototype/next/iteration-mutable`、
+`MapIteratorPrototype/next/does-not-have-mapiterator-internal-slots`、
+`StringIteratorPrototype/next/next-missing-internal-slots` 都在要求迭代器把状态放在
+**内部槽**里而不是 `_source`/`_index` 这些可见属性上，并且 Map/Set 的迭代器要**活**
+（不能先快照）。这是十来条用例共用一个改造，比逐条修划算。
 
 批次 B 的教训值得记一笔：那 44 条失败**不是一个功能缺失，而是九个内部方法里同一条规则的
 九次违反**（"`target.[[X]]` 是内部方法，不是属性表"）。同一条规则还在三处 schema 之外的地方
@@ -44,7 +53,7 @@
 ## 1. 实测现状（本机重跑，不是抄来的）
 
 ```
-test262  17591/18357 runnable pass (95.8%), 766 fail, 5539 unsupported of 23896 total
+test262  17761/18357 runnable pass (96.8%), 596 fail, 5539 unsupported of 23896 total
 ```
 
 （批次 A 之前是 `17407/18357 (94.8%)`。）
@@ -125,12 +134,12 @@ test262  17591/18357 runnable pass (95.8%), 766 fail, 5539 unsupported of 23896 
 2. 数字**只写实测**；`verify-claims.py` 会核对 README 里的 26 个数字。
 3. 新增门禁优先于新增功能：这一轮批次 A 的每一条都该在 `scripts/` 里留下一条探针，
    否则下一轮它们会悄悄退化（`builtin-surface.py` 只文件面，管不到语义）。
-4. `docs/handoff.md` 已标记为历史，**以仓库根 `handoff.md` 为准**。
+4. 交接文档只有根 `handoff.md` 一份，改它，别新建第二份。
 
 ## 5. 顺手要还的债
 
-- [ ] `docs/handoff.md` 与根 `handoff.md` 两份并存，前者停在 v0.14/0.16 之前的状态，
-      是本轮第一个踩到的坑（我按 `docs/handoff.md` 找批次编号，结果它根本没有 §4.45+）。
-      已在 `docs/handoff.md` 顶部加指针。
-- [ ] `handoff.md` §8 的「push 五个 tag」已完成（远端 `v0.16.2`–`v0.16.6` 都在），勾掉。
-- [ ] `handoff.md` 里的仓库路径写的是 `/home/q/...`（Linux 机器），本机是 `/Users/q/...`。
+- [x] ~~`docs/handoff.md` 与根 `handoff.md` 两份并存~~ —— **v0.16.9 已合并**：根 `handoff.md`
+      是唯一一份，`docs/handoff.md` 删除，README 与三处测试注释的引用一并改到它。这一条曾是
+      本轮第一个踩到的坑（我按 `docs/handoff.md` 找批次编号，而它根本没有 §4.45+）。
+- [x] ~~`handoff.md` §8 的「push 五个 tag」~~ —— 已完成（远端 `v0.16.2`–`v0.16.9` 都在）。
+- [x] ~~`handoff.md` 里的仓库路径写的是 `/home/q/...`~~ —— 已改为 `/Users/q/...`。

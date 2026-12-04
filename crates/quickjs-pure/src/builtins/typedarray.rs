@@ -466,7 +466,10 @@ fn install_views(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         ("length", length_of),
         ("[Symbol.toStringTag]", tag_of),
     ] {
-        let function = interp.new_native(name, 0, getter);
+        // An accessor's `name` is `get <key>` — `get buffer`, `get [Symbol.toStringTag]` —
+        // not the bare key. `buffer/name.js` and `Symbol.toStringTag/name.js` both read
+        // this back off the descriptor.
+        let function = interp.new_native(format!("get {name}"), 0, getter);
         let key = if name == "[Symbol.toStringTag]" {
             interp
                 .realm
@@ -1134,23 +1137,177 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     Ok(interp.string(parts.join(&separator)))
 }
 
-/// `a.set(source, offset)`.
+/// `a.set(source, offset)` — §23.2.3.24.
+///
+/// The source comes in two shapes with **different** rules, and the whole directory turns
+/// on telling them apart:
+///
+/// * a typed array is recognised by its internal slot, and its length is `[[ArrayLength]]`.
+///   `length` is never read, so a getter planted on `TA.prototype` — or on the source —
+///   must not run (`typedarray-arg-{src,target}-arraylength-internal`);
+/// * anything else is `ToObject`'d and measured with `LengthOfArrayLike(src)`, i.e.
+///   `ToLength(Get(src, "length"))`, which is script and runs `valueOf`.
+///
+/// The copy itself is one `Get` and one write per index, **interleaved**, not a
+/// snapshot-and-write: `array-arg-set-values-in-order` records the target's contents inside
+/// each source getter and requires the earlier writes to be visible, and
+/// `target-shrink-mid-iteration` requires a write after a resize that pushed the view out
+/// of bounds to be dropped rather than land on a stale geometry.
 fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let object = this
+    // Steps 1–2: the receiver must be a typed array, checked before any conversion. The
+    // length read *here* is the one the bounds check below uses — a source `length` getter
+    // that resizes the buffer must not widen or narrow it
+    // (`target-grow-source-length-getter` asserts the `RangeError` the original length
+    // produces even though the buffer has since grown).
+    let target = this
         .as_object()
+        .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (buffer, element, base, length) = validate_view(interp, object)?;
-    let offset = to_index(interp, &arg(args, 1), "offset")?;
-    let values = interp.array_like_to_args(&arg(args, 0))?;
-    if offset + values.len() > length {
+    let (_, _, _, target_length) = validate_view(interp, &target)?;
+    // Steps 3–4. `ToIntegerOrInfinity(offset)` runs script, and a `valueOf` may detach or
+    // resize the target's buffer — hence the detachment check right after.
+    let offset = match args.get(1) {
+        None => 0.0,
+        Some(value) => to_integer_or_infinity(interp, value)?,
+    };
+    if offset < 0.0 {
+        return Err(interp.range_error("offset is out of range"));
+    }
+    let offset = if offset.is_finite() {
+        offset as usize
+    } else {
+        usize::MAX
+    };
+    let src = arg(args, 0);
+
+    // Step 5: a typed-array source, decided by internal slot.
+    if let Some(source) = src.as_object().cloned()
+        && let Some(geometry) = source.typed_array_geometry()
+    {
+        let (source_buffer, source_element, source_base, source_length, source_oob) = geometry;
+        // 5.a: the source's own buffer has to still be attached.
+        if source_oob {
+            return Err(
+                interp.type_error("the source buffer was detached or resized out of bounds")
+            );
+        }
+        // 5.b–c: and so does the target's, *after* the offset conversion ran.
+        let (target_buffer, target_element, target_base, _) = validate_view(interp, &target)?;
+        // 5.f–g.
+        if offset.saturating_add(source_length) > target_length {
+            return Err(interp.range_error("source is too large"));
+        }
+        // `SetTypedArrayFromTypedArray` asks for a **byte-wise** copy when both views share
+        // one buffer and one element type, precisely so that overlap behaves like `memmove`.
+        // Copying element by element instead overwrote the source as it went, which turned
+        // `a.set(a, 1)` into `1,1,1,1` (`typedarray-arg-set-values-same-buffer-same-type`).
+        if Gc::ptr_eq(&source_buffer, &target_buffer) && source_element == target_element {
+            let size = source_element.size();
+            let start = source_base;
+            let end = source_base + source_length * size;
+            let destination = target_base + offset * size;
+            if let Some(storage) = target_buffer.array_buffer_storage() {
+                let mut storage = storage.borrow_mut();
+                if !storage.detached && end <= storage.bytes.len() {
+                    storage.bytes.copy_within(start..end, destination);
+                }
+            }
+            return Ok(Value::Undefined);
+        }
+        // 5.h: element by element, converting through each side's element type.
+        for index in 0..source_length {
+            let value = source
+                .typed_array_element(index)
+                .unwrap_or(Value::Undefined);
+            set_element(interp, &target, offset + index, value)?;
+        }
+        return Ok(Value::Undefined);
+    }
+
+    // Step 6.a: `ToObject(src)`.
+    let source = interp.object_from(&src)?;
+    // 6.b: `LengthOfArrayLike(src)` — `Get(src, "length")` then `ToLength`.
+    let source_length = match interp.get_property(&source, "length")? {
+        None | Some(Value::Undefined) => 0,
+        Some(value) => {
+            let number = interp.to_js_number(&value)?;
+            if number.is_nan() || number <= 0.0 {
+                0
+            } else {
+                // `ToLength` clamps at 2^53 − 1; anything that large is refused by the
+                // bounds check rather than allocated.
+                number.min(9_007_199_254_740_991.0) as usize
+            }
+        }
+    };
+    // 6.d–e: the target's buffer must still be attached.
+    ensure_attached(interp, &target)?;
+    // 6.f.
+    if offset.saturating_add(source_length) > target_length {
         return Err(interp.range_error("source is too large"));
     }
-    // Read every value first, so `a.set(a)` — a self-copy — sees the original contents
-    // rather than a half-overwritten array.
-    for (index, value) in values.into_iter().enumerate() {
-        write_element(interp, &buffer, element, base, offset + index, value)?;
+    // 6.g: one `Get` and one write per index, in order.
+    for index in 0..source_length {
+        let value = interp
+            .get_property(&source, &index.to_string())?
+            .unwrap_or(Value::Undefined);
+        set_element(interp, &target, offset + index, value)?;
     }
     Ok(Value::Undefined)
+}
+
+/// `TypedArraySetElement(target, index, value)` — §10.4.5.16.
+///
+/// The number conversion runs **first** (it is `ToPrimitive` + `ToNumber`, so it can run
+/// script), and only then does the *current* geometry decide whether anything is written.
+/// Re-deriving the view here is what makes a resize during the loop drop the remaining
+/// writes instead of landing on a stale byte offset (`target-shrink-mid-iteration`).
+fn set_element(
+    interp: &mut Interp<'_>,
+    target: &Gc<JsObject>,
+    index: usize,
+    value: Value,
+) -> JsResult<()> {
+    let Some((buffer, element, base, length, out_of_bounds)) = target.typed_array_geometry() else {
+        return Ok(());
+    };
+    let stored = interp.element_value(element, value)?;
+    // `IsValidIntegerIndex`: false when the view no longer fits, or when the index is past
+    // the length it has *now*.
+    if out_of_bounds || index >= length {
+        return Ok(());
+    }
+    let Some(storage) = buffer.array_buffer_storage() else {
+        return Ok(());
+    };
+    let mut storage = storage.borrow_mut();
+    if storage.detached {
+        return Ok(());
+    }
+    element
+        .write(&mut storage.bytes, base + index * element.size(), &stored)
+        .map_err(|reason| match reason {
+            NOT_A_BIGINT => interp.type_error("cannot convert a Number to a BigInt"),
+            other => interp.type_error(other),
+        })
+}
+
+/// Refuse a view whose buffer is gone, without objecting to one merely resized out of
+/// bounds.
+///
+/// `set` runs this *between* its conversions: the spec checks `IsDetachedBuffer` there, and
+/// a view the buffer has shrunk away from is still a view — its writes are simply dropped.
+fn ensure_attached(interp: &Interp<'_>, target: &Gc<JsObject>) -> JsResult<()> {
+    let Some((buffer, _, _, _, _)) = target.typed_array_geometry() else {
+        return Err(interp.type_error("not a typed array"));
+    };
+    let detached = buffer
+        .array_buffer_storage()
+        .is_some_and(|storage| storage.borrow().detached);
+    if detached {
+        return Err(interp.type_error("the buffer is detached"));
+    }
+    Ok(())
 }
 
 /// `a.fill(value, start, end)`.
@@ -2220,17 +2377,32 @@ fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
     // `%TypedArray%.prototype.values` runs `ValidateTypedArray` before building the
     // iterator, so a detached view throws here rather than on the first `next`.
     view_parts(interp, &this)?;
-    crate::builtins::array::iterator(interp, this, crate::builtins::array::IteratorKind::Value)
+    crate::builtins::array::iterator(
+        interp,
+        this,
+        crate::builtins::array::IteratorKind::Value,
+        crate::builtins::array::ARRAY_ITERATOR_TAG,
+    )
 }
 
 fn keys(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     view_parts(interp, &this)?;
-    crate::builtins::array::iterator(interp, this, crate::builtins::array::IteratorKind::Key)
+    crate::builtins::array::iterator(
+        interp,
+        this,
+        crate::builtins::array::IteratorKind::Key,
+        crate::builtins::array::ARRAY_ITERATOR_TAG,
+    )
 }
 
 fn entries(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     view_parts(interp, &this)?;
-    crate::builtins::array::iterator(interp, this, crate::builtins::array::IteratorKind::Entry)
+    crate::builtins::array::iterator(
+        interp,
+        this,
+        crate::builtins::array::IteratorKind::Entry,
+        crate::builtins::array::ARRAY_ITERATOR_TAG,
+    )
 }
 
 /// `a.slice(begin, end)`: a new view with a buffer of its own.
@@ -2399,15 +2571,19 @@ fn length_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
 }
 
 /// The `Symbol.toStringTag` accessor, which names the element type.
+/// §23.2.3.32 `get %TypedArray%.prototype[@@toStringTag]`.
+///
+/// The element type decides the name, and **anything that is not a view answers
+/// `undefined`** — no `TypeError`, and no brand check on the receiver at all, which is why
+/// the getter can be called with `undefined`, a number, a string, a boolean or a symbol
+/// (`this-is-not-object`, `invoked-as-func`). Throwing here instead made all six of those
+/// cases fail on the first line.
 fn tag_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let object = this
-        .as_object()
-        .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let name = object
-        .typed_array_element_type()
-        .map(|element| element.name());
-    Ok(match name {
-        Some(name) => interp.string(name),
+    let Some(object) = this.as_object() else {
+        return Ok(Value::Undefined);
+    };
+    Ok(match object.typed_array_element_type() {
+        Some(element) => interp.string(element.name()),
         None => Value::Undefined,
     })
 }

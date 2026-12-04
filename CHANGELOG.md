@@ -2,6 +2,62 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.9 — 2026-12-05
+
+**「内部槽」和「脚本可见的操作」是两回事。**
+
+全量 test262 **17591 → 17761（96.8%）**，逐用例 **+170 / −0**。
+
+### 同一个错误形状在八处重复
+
+规范说要调用一个**能跑脚本的操作**，我们直接读了**内部槽**：
+
+```
+LengthOfArrayLike(x)          →  x.array_length().unwrap_or(0)
+IsArray(x)                    →  x 恰好是 ObjectKind::Array
+ToObject(this)                →  this 已经是对象才继续
+[[GetPrototypeOf]]()          →  x.proto()
+ToNumber(wrapper)             →  wrapper 的 _value 槽
+[[Delete]] / CreateDataProperty  →  返回 false 就当没发生
+```
+
+读内部槽更快，而且在**普通对象上答案一模一样** —— 差别只在**代理**（内部槽是空的）、
+**用户 getter**（不跑）和**包装对象**（`valueOf` 被换掉了）。受影响的：
+`JSON.parse` 的 reviver 数组长度、`JSON.stringify` 的 replacer 数组 / 数组值 / `space`
+包装对象、`set`/`get __proto__`、`Object.prototype.valueOf`、`isNaN`/`isFinite`、
+`parseInt`/`parseFloat`。
+
+### `Object.prototype.toString`：两个半句的顺序就是全部
+
+规范**先算 `builtinTag`（步骤 4–14）再读 `Get(O, @@toStringTag)`（步骤 15）**，
+且 tag 只有是字符串时才生效。于是 `Boolean.prototype[@@toStringTag]="test262"`
+让 `toString.call(true)` 答 `[object test262]`；非字符串 tag 退回 `builtinTag` 且查找
+停在第一个命中的属性处；`IsArray` 跑在还活着的代理上
+（`proxy-revoked-during-get-call` 在 get 陷阱里撤销代理，仍要求 `[object Array]`）。
+`builtinTag` 只认规范列的槽，`Map`/`Set`/`Promise`/生成器是从 `@@toStringTag` 来的。
+
+### 迭代器原型：三个下位原型是三个对象
+
+Map/Set/String 的迭代器复用了数组迭代器的机器，而那个函数把 tag 写死成
+`"Array Iterator"` —— 每个迭代器共享同一个原型，`new Map().keys()` 报
+`[object Array Iterator]`。顺带修了 `[...str]` 按码点而非码元切分。
+
+### `Wtf8` 一路到底
+
+`encodeURIComponent("\ud800")` 是 `URIError`，`decodeURIComponent("\ud800")` 原样返回 ——
+两条都要求未配对的代理项活到需要拒绝/保留它的那一刻，中途过一遍 Rust `String` 会把它
+折成 U+FFFD。`decodeURI` 还要原样保留转义的大小写（`"%3b"` 不变 `"%3B"`）。
+
+### 三个小的
+
+* `Date.prototype[@@toPrimitive]` 是**符号键**的，而 `define_method` 拿字符串键 ——
+  整个 18 例目录卡在 `typeof d[Symbol.toPrimitive] === "undefined"`。
+* `new.target` **会漏**：`construct` 把值停在 `pending_new_target` 等 `push_frame` 取走，
+  但原生函数没有栈帧，值就留在那儿 —— 原生构造函数里再调普通原生函数，后者看到的是
+  外层 `new` 的 target。加 `active_new_target`。
+* `%TypedArray%.prototype[@@toStringTag]` 是取值器、`name` 是
+  `get [Symbol.toStringTag]`、对非对象答 `undefined` 而不抛错。
+
 ## v0.16.8 — 2026-12-05
 
 **生成器的原型链少一层，`%AsyncIteratorPrototype%` 根本不存在。**

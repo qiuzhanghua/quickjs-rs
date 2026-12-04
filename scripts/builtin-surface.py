@@ -24,7 +24,7 @@ The data has three parts, and the distinction is the whole point:
     line per property, **recorded from the reference binary** rather than transcribed by
     hand. Re-recorded with `--record`; a stale file is reported as a harness bug whenever
     the reference is present, so it cannot drift the way a hand-written table does
-    (`docs/handoff.md` §5: `bench.sh` reading the first table in the file made every case
+    (`handoff.md` §6.5: `bench.sh` reading the first table in the file made every case
     "pass").
   * `KNOWN` — entries of the reference's surface that this tree does not have yet, each
     with the reason it is allowed to be missing. A `KNOWN` entry that starts existing fails

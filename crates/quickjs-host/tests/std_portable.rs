@@ -15,7 +15,7 @@
 //! negative `*` width, the unquoted/octal/trailing-comma corners of the extended dialect).
 //! So a Windows run of this file compares us against the reference's *output*, recorded —
 //! not against a Windows build of the reference, which is the distinction
-//! `docs/handoff.md` §4 item 1 turns on. Recording the answer is what makes the comparison
+//! `docs/m16-plan.md` §9.1 turns on. Recording the answer is what makes the comparison
 //! possible without an oracle on the machine.
 
 use quickjs::{Context, Runtime};

@@ -19,7 +19,7 @@
 //! **not**: the expected strings below are the reference's, but they are recorded here, so
 //! running them on Windows compares us against the reference's *answers*, not against a
 //! Windows build of the reference. That distinction is the whole of
-//! `docs/handoff.md` §4 item 1.
+//! [`docs/m16-plan.md`] §9.1.
 
 use quickjs::{Context, Runtime};
 
@@ -98,7 +98,7 @@ fn getline_strips_only_the_newline() {
 /// and `close()` returns the child's raw wait status (`exit 3` → `768`, which is `3 << 8`).
 ///
 /// Unix only, and not because `popen` is missing on Windows — it is there and it runs
-/// `cmd /c` (`docs/handoff.md` §4 批 3「四、」). What is Unix-only is the *command text*:
+/// `cmd /c` (`docs/m16-plan.md` §4「四、」). What is Unix-only is the *command text*:
 /// `echo hello` and `exit 3` are `sh` syntax, and the same string through `cmd /c` is a
 /// different program. Choosing a shell per test would make the expectation a function of the
 /// platform, which is a worse trade than one test that skips. The platform *choice* itself is

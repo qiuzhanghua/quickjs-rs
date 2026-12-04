@@ -46,13 +46,42 @@ fn stringify(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     // every key, an array is the list of keys that survive. Ignoring it made
     // `JSON.stringify({a:1,b:2}, ["a"])` emit both keys.
     let replacer = Replacer::new(interp, &arg(args, 1))?;
-    // The indent argument may be a number of spaces or a string used verbatim.
-    let indent = match arg(args, 2) {
+    // §25.5.2 steps 5–9: the indent is a number of spaces or a string used verbatim, and a
+    // **wrapper** is unwrapped first. Ignoring the wrapper arm meant
+    // `JSON.stringify(x, null, new Number(2))` came out unindented
+    // (`space-number-object`, `space-string-object`) and `new Number(1.5)` was not the two
+    // spaces `ToIntegerOrInfinity` gives it (`space-number-float`).
+    //
+    // The wrapper is unwrapped with **`ToNumber` / `ToString`, not by reading its slot**:
+    // `new Number(1)` whose `valueOf` answers `3` indents by three, and one whose `valueOf`
+    // throws makes `JSON.stringify` throw (`space-number-object` asserts both).
+    let space = arg(args, 2);
+    let space = match &space {
+        Value::Object(wrapper) => match interp.internal_get(wrapper, "_value") {
+            Some(Value::String(_)) => {
+                let text = interp.to_js_string(&space)?;
+                match interp.string(text) {
+                    Value::String(text) => Value::String(text),
+                    _ => Value::Undefined,
+                }
+            }
+            Some(Value::Int(_) | Value::Float(_)) => Value::Float(interp.to_js_number(&space)?),
+            _ => Value::Undefined,
+        },
+        other => other.clone(),
+    };
+    let indent = match &space {
         Value::Int(_) | Value::Float(_) => {
-            let count = arg(args, 2).to_number().clamp(0.0, 10.0) as usize;
+            // `ToIntegerOrInfinity`, then `min(10, …)`.
+            let count = interp.to_js_number(&space)?.trunc().clamp(0.0, 10.0) as usize;
             " ".repeat(count)
         }
-        Value::String(text) => text.to_string_lossy().chars().take(10).collect(),
+        // The first ten **code units**, so an astral character counts as two.
+        Value::String(text) => text
+            .wtf8()
+            .slice_units(0, 10)
+            .to_string_lossy()
+            .into_owned(),
         _ => String::new(),
     };
     let mut out = String::new();
@@ -110,18 +139,39 @@ impl Replacer {
         if !object.is_array() {
             return Ok(Replacer::None);
         }
-        // `SerializeJSONProperty`'s step 3: every element is coerced, and only a string or
-        // number contributes a key. A repeated key keeps its first position.
-        let length = object.array_length().unwrap_or(0);
+        // §25.5.2 step 4.a: `LengthOfArrayLike(replacer)` — `Get(replacer, "length")` then
+        // `ToLength`, both script-visible. `array_length()` answers `None` for a **proxy**,
+        // which made `JSON.stringify(x, new Proxy(["b"], {}))` emit `{}`.
+        let length = match interp.get_property(object, "length")? {
+            None | Some(Value::Undefined) => 0,
+            Some(value) => {
+                let number = interp.to_js_number(&value)?;
+                if number.is_nan() || number <= 0.0 {
+                    0
+                } else {
+                    number.min(9_007_199_254_740_991.0) as usize
+                }
+            }
+        };
         let mut keys: Vec<String> = Vec::new();
         for index in 0..length {
-            let element = interp.get_property(object, &format!("{index}"))?;
-            let Some(element) = element else {
+            let Some(element) = interp.get_property(object, &index.to_string())? else {
                 continue;
             };
+            // 4.a.iv: a String contributes itself; a Number or BigInt is `ToString`'d; a
+            // String/Number/BigInt **wrapper** is `ToString`'d as well. The wrapper arm was
+            // missing, so `JSON.stringify({a: 2}, [new String("a")])` emitted `{}`.
             let text = match &element {
                 Value::String(text) => text.to_string_lossy().to_string(),
-                Value::Int(_) | Value::Float(_) => number_to_string(element.to_number()),
+                Value::Int(_) | Value::Float(_) | Value::BigInt(_) => {
+                    interp.to_js_string(&element)?
+                }
+                Value::Object(wrapper) => match interp.internal_get(wrapper, "_value") {
+                    Some(Value::String(_) | Value::Int(_) | Value::Float(_) | Value::BigInt(_)) => {
+                        interp.to_js_string(&element)?
+                    }
+                    _ => continue,
+                },
                 _ => continue,
             };
             if !keys.contains(&text) {
@@ -131,13 +181,16 @@ impl Replacer {
         Ok(Replacer::Keys(keys))
     }
 
-    /// Whether `key` may be serialised. Only the array form filters; a function is applied
-    /// to the value instead, in [`Replacer::apply`].
-    fn keeps(&self, key: &str) -> bool {
+    /// The `PropertyList` an array replacer builds, in its own order.
+    ///
+    /// `SerializeJSONObject` walks this list rather than the object's own keys, which is
+    /// the only way `JSON.stringify({a:1,b:2,c:3}, ["c","b","a"])` can answer
+    /// `{"c":3,"b":2,"a":1}` — filtering the object's keys kept insertion order
+    /// (`replacer-array-order`).
+    fn property_list(&self) -> Option<&[String]> {
         match self {
-            // The root is always visited.
-            Replacer::Keys(keys) => key.is_empty() || keys.iter().any(|k| k == key),
-            Replacer::None | Replacer::Function(_) => true,
+            Replacer::Keys(keys) => Some(keys),
+            _ => None,
         }
     }
 
@@ -227,10 +280,10 @@ fn write_value(
         stack,
     } = writer;
     let (indent, depth) = (*indent, *depth);
-    // The array form filters by key before anything else looks at the value.
-    if !replacer.keeps(key) {
-        return Ok(false);
-    }
+    // The array form does **not** filter here: its `PropertyList` decides which keys
+    // `SerializeJSONObject` walks at all (see `write_object`), while an *array* serialises
+    // every position regardless. Filtering by key at this level made
+    // `JSON.stringify([1, {}], [])` emit `[null,null]`.
     // A value carrying a `toJSON` method is replaced by whatever that returns, and
     // the replacement is not asked for `toJSON` again. This is how a `Date`
     // serialises to its ISO string.
@@ -362,7 +415,24 @@ fn write_array(
         stack,
     } = writer;
     let (indent, depth) = (*indent, *depth);
-    let length = array.array_length().unwrap_or(0);
+    // `LengthOfArrayLike`. A plain array answers from its slot; a **proxy** over one has no
+    // slot of its own, so the length comes through `[[Get]]`, which forwards to the target —
+    // reading `array_length()` and defaulting to 0 made
+    // `JSON.stringify(new Proxy([0,1], {}))` emit `[]` (`value-array-proxy`).
+    let length = match array.array_length() {
+        Some(length) => length,
+        None => match interp.get_property(array, "length")? {
+            None | Some(Value::Undefined) => 0,
+            Some(value) => {
+                let number = interp.to_js_number(&value)?;
+                if number.is_nan() || number <= 0.0 {
+                    0
+                } else {
+                    number.min(9_007_199_254_740_991.0) as usize
+                }
+            }
+        },
+    };
     if length == 0 {
         out.push_str("[]");
         return Ok(());
@@ -425,7 +495,18 @@ fn write_object(
     // its handler describes it: reading the property table directly made
     // `JSON.stringify(proxy)` emit `{}` for every proxy.
     let mut keys: Vec<crate::object::PropertyKey> = Vec::new();
-    for key in interp.object_own_property_keys(object)? {
+    // With an array replacer the walk order is the replacer's, and an own key it does not
+    // name is never visited at all.
+    if let Some(list) = replacer.property_list() {
+        for name in list {
+            keys.push(crate::object::PropertyKey::from(name.as_str()));
+        }
+    }
+    for key in if replacer.property_list().is_some() {
+        Vec::new()
+    } else {
+        interp.object_own_property_keys(object)?
+    } {
         if key.is_symbol() {
             // A symbol-keyed property is invisible to `JSON.stringify`.
             continue;
@@ -816,7 +897,24 @@ fn internalize_json_property(
     // nothing to walk, so it goes straight to the call.
     if let Value::Object(object) = &value {
         if object.is_array() {
-            let length = object.array_length().unwrap_or(0);
+            // §25.5.1.1 step 2.a.i: `LengthOfArrayLike(val)`, which is `Get(val, "length")`
+            // followed by `ToLength` — both script-visible. Reading the internal slot
+            // instead answered `0` for a **proxy** over an array (whose own slot is empty),
+            // so the walk skipped an element entirely: `reviver-array-delete-err` plants a
+            // proxy in the array and expects its `deleteProperty` trap to run. A `length`
+            // getter or a `valueOf` in the length likewise has to run
+            // (`reviver-array-length-get-err`, `reviver-array-length-coerce-err`).
+            let length = match interp.get_property(object, "length")? {
+                None | Some(Value::Undefined) => 0,
+                Some(value) => {
+                    let number = interp.to_js_number(&value)?;
+                    if number.is_nan() || number <= 0.0 {
+                        0
+                    } else {
+                        number.min(9_007_199_254_740_991.0) as usize
+                    }
+                }
+            };
             for index in 0..length {
                 let element_key = index.to_string();
                 let replaced = internalize_json_property(interp, object, &element_key, reviver)?;

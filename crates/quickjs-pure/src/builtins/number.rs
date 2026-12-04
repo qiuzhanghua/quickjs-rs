@@ -582,7 +582,10 @@ fn boolean_value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
 /// whitespace is skipped, an optional sign is allowed, a `0x` prefix implies radix
 /// 16, and parsing stops at the first invalid digit rather than failing.
 pub fn parse_int(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
+    // `ToString(string)`, so an object runs `ToPrimitive` — `parseInt(new Number(-1))` is
+    // `-1`, not `NaN` from the `"[object Number]"` the total conversion renders. `trim_start`
+    // is the spec's `StrWhiteSpace` trim, which is what makes `parseInt(" -1 ")` work.
+    let text = interp.to_js_string(&arg(args, 0))?;
     let text = text.trim_start();
     let (sign, rest) = match text.strip_prefix('-') {
         Some(rest) => (-1.0, rest),
@@ -590,7 +593,9 @@ pub fn parse_int(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsRes
     };
     let explicit = match args.get(1) {
         None | Some(Value::Undefined) => 0,
-        Some(value) => value.to_number() as u32,
+        // `ToInt32(radix)`, so `parseInt("11", new Number(2))` is radix 2 and
+        // `parseInt("11", new Boolean(true))` is radix 1 — out of range, hence `NaN`.
+        Some(value) => Value::Float(interp.to_js_number(value)?).to_int32() as u32,
     };
     let (radix, rest) = if explicit == 0 {
         match rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
@@ -627,7 +632,8 @@ pub fn parse_int(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsRes
 
 /// `parseFloat(text)`, which also stops at the first invalid character.
 pub fn parse_float(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
+    // `ToString`, so an object runs `ToPrimitive`: `parseFloat(new Number(-1.1))` is `-1.1`.
+    let text = interp.to_js_string(&arg(args, 0))?;
     let trimmed = text.trim_start();
     // The longest prefix the number grammar accepts; `string_to_number` handles the
     // validation, so this only has to find where the prefix ends.
@@ -678,11 +684,20 @@ pub fn parse_float(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsR
 }
 
 /// The global `isNaN`, which coerces first.
-pub fn global_is_nan(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(arg(args, 0).to_number().is_nan()))
+/// §19.2.2 `isNaN(number)`.
+///
+/// `ToNumber`, which is `ToPrimitive` + a numeric conversion — **not**
+/// `Value::to_number`, the engine's total no-script conversion. The difference is every
+/// case in `isNaN/toprimitive-*`: an object argument has to run its `valueOf`, a symbol is a
+/// `TypeError`, and a `@@toPrimitive` that answers an object is a `TypeError` too. With the
+/// total conversion all nine of those answered `false` without complaining.
+pub fn global_is_nan(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let number = interp.to_js_number(&arg(args, 0))?;
+    Ok(Value::Bool(number.is_nan()))
 }
 
-/// The global `isFinite`, which coerces first.
-pub fn global_is_finite(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(arg(args, 0).to_number().is_finite()))
+/// §19.2.3 `isFinite(number)`: `ToNumber` first, for the same reason.
+pub fn global_is_finite(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let number = interp.to_js_number(&arg(args, 0))?;
+    Ok(Value::Bool(number.is_finite()))
 }

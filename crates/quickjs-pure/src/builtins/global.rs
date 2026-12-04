@@ -138,8 +138,9 @@ fn gc(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value>
 
 /// `encodeURIComponent`, percent-encoding everything outside the unreserved set.
 fn encode_uri_component(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
-    Ok(interp.string(percent_encode(&text, false)))
+    let text = crate::builtins::to_string_wtf8(interp, &arg(args, 0))?;
+    let encoded = percent_encode(interp, &text, false)?;
+    Ok(interp.string(encoded))
 }
 
 /// `encodeURI`, which additionally leaves the URI's own delimiters alone.
@@ -148,36 +149,53 @@ fn encode_uri_component(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -
 /// `encodeURIComponent` is exactly this set, and it is why `encodeURI("a b/c")` is
 /// `"a%20b/c"` while the component form gives `"a%20b%2Fc"`.
 fn encode_uri(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
-    Ok(interp.string(percent_encode(&text, true)))
+    let text = crate::builtins::to_string_wtf8(interp, &arg(args, 0))?;
+    let encoded = percent_encode(interp, &text, true)?;
+    Ok(interp.string(encoded))
 }
 
 /// The shared percent-encoder. `keep_reserved` is the only difference between the two.
-fn percent_encode(text: &str, keep_reserved: bool) -> String {
+///
+/// It walks **code points**, not bytes, because §19.2.6.5's `Encode` step 3 asks whether the
+/// code point is a *lone surrogate* and throws a `URIError` if it is: an unpaired surrogate
+/// has no UTF-8 form, so `encodeURIComponent("\ud800")` is an error rather than
+/// `%EF%BF%BD`. The input is `Wtf8` for exactly that reason — a `String` would have folded
+/// the surrogate into U+FFFD before this could look.
+fn percent_encode(
+    interp: &mut Interp<'_>,
+    text: &crate::value::Wtf8,
+    keep_reserved: bool,
+) -> JsResult<String> {
     let mut out = String::new();
-    for byte in text.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            );
-        let reserved = keep_reserved
-            && matches!(
-                byte,
-                b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
-            );
-        if unreserved || reserved {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
+    for point in text.code_points() {
+        let units = point.to_units();
+        if units.len() == 1 && (0xD800..0xE000).contains(&units[0]) {
+            return Err(uri_error(interp));
+        }
+        for byte in point.as_bytes() {
+            let unreserved = byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+                );
+            let reserved = keep_reserved
+                && matches!(
+                    byte,
+                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+                );
+            if unreserved || reserved {
+                out.push(*byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// `decodeURIComponent`.
 fn decode_uri_component(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
+    let text = crate::builtins::to_string_wtf8(interp, &arg(args, 0))?;
     decode_percent(interp, &text, false)
 }
 
@@ -186,51 +204,125 @@ fn decode_uri_component(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -
 /// §19.2.6.2: a decoded byte that is one of `;/?:@&=+$,#` is put back in its `%XX` form,
 /// so `decodeURI("%2F")` is `"%2F"` while `decodeURIComponent("%2F")` is `"/"`.
 fn decode_uri(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
+    let text = crate::builtins::to_string_wtf8(interp, &arg(args, 0))?;
     decode_percent(interp, &text, true)
 }
 
 /// The shared percent-decoder: `keep_reserved` is `decodeURI`'s extra re-encoding step.
-fn decode_percent(interp: &mut Interp<'_>, text: &str, keep_reserved: bool) -> JsResult<Value> {
+///
+/// Two things make this awkward enough to spell out:
+///
+/// * **a run of escapes is decoded as one UTF-8 sequence.** `%E4%B8` is a truncated
+///   sequence and `%ED%A0%80` decodes to a surrogate — both are `URIError`, and neither
+///   can be judged one byte at a time. The run is therefore held in `pending` and only
+///   flushed once a non-`%` byte (or the end) arrives;
+/// * **everything that is not an escape is copied byte for byte.** Going through a Rust
+///   `String` folded an unpaired surrogate into U+FFFD, so
+///   `decodeURIComponent(String.fromCharCode(0xD800))` no longer answered its argument
+///   (`S15.1.3.2_A2.1_T1` walks all 65536 code units). The input is `Wtf8`, and the copy
+///   moves whole sequences so an unpaired surrogate's three bytes stay together.
+fn decode_percent(
+    interp: &mut Interp<'_>,
+    text: &crate::value::Wtf8,
+    keep_reserved: bool,
+) -> JsResult<Value> {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    // Each escape is held with the **span it came from**, because `decodeURI` re-emits a
+    // reserved character as it was written: `decodeURI("%3b")` is `"%3b"`, keeping the
+    // lower case (`S15.1.3.1_A3_T2`/`_T3`). Reformatting to upper case looked right and
+    // failed four cases.
+    let mut pending: Vec<(u8, usize, usize)> = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] != b'%' {
-            out.push(bytes[index]);
-            index += 1;
+            flush_escapes(interp, &mut pending, &mut out, keep_reserved, bytes)?;
+            let width = sequence_width(bytes[index]);
+            let end = (index + width).min(bytes.len());
+            out.extend_from_slice(&bytes[index..end]);
+            index = end;
             continue;
         }
-        // A `%` has to be followed by exactly two hex digits. Slicing the *bytes*
-        // rather than the `&str` matters: a `%` inside multi-byte text would not sit
-        // on a character boundary, and slicing by index would panic.
-        let decoded = read_escape(bytes, index).ok_or_else(|| uri_error(interp))?;
-        let (byte, next) = decoded;
-        if keep_reserved
-            && matches!(
-                byte,
-                b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
-            )
-        {
-            out.extend_from_slice(&bytes[index..next]);
-        } else {
-            out.push(byte);
-        }
+        let (byte, next) = read_escape(bytes, index).ok_or_else(|| uri_error(interp))?;
+        pending.push((byte, index, next));
         index = next;
     }
-    // The percent-decoded bytes have to spell valid UTF-8; a truncation such as
-    // `decodeURIComponent("%E4%B8")` is a URI error, not replacement characters.
-    String::from_utf8(out)
-        .map(|text| interp.string(text))
-        .map_err(|_| uri_error(interp))
+    flush_escapes(interp, &mut pending, &mut out, keep_reserved, bytes)?;
+    // The whole thing is WTF-8 by construction: valid UTF-8 from the decoded runs, and
+    // whole sequences from the verbatim copy.
+    match crate::value::Wtf8::from_wtf8_bytes(&out) {
+        Some(decoded) => Ok(interp.string_wtf8(decoded)),
+        None => Err(uri_error(interp)),
+    }
+}
+
+/// Decode one run of `%XX` bytes as a UTF-8 sequence and append it.
+fn flush_escapes(
+    interp: &mut Interp<'_>,
+    pending: &mut Vec<(u8, usize, usize)>,
+    out: &mut Vec<u8>,
+    keep_reserved: bool,
+    source: &[u8],
+) -> JsResult<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let decoded_bytes: Vec<u8> = pending.iter().map(|(byte, _, _)| *byte).collect();
+    let decoded = std::str::from_utf8(&decoded_bytes).map_err(|_| uri_error(interp))?;
+    let mut offset = 0;
+    for character in decoded.chars() {
+        if keep_reserved && character.is_ascii() && is_uri_reserved(character as u8) {
+            let (_, start, end) = pending[offset];
+            out.extend_from_slice(&source[start..end]);
+        } else {
+            out.extend_from_slice(character.to_string().as_bytes());
+        }
+        offset += character.len_utf8();
+    }
+    pending.clear();
+    Ok(())
+}
+
+/// `uriReserved` plus `#`, which `decodeURI` leaves escaped.
+fn is_uri_reserved(byte: u8) -> bool {
+    matches!(
+        byte,
+        b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
+    )
+}
+
+/// The byte length of the WTF-8 sequence a leading byte starts, so the verbatim copy can
+/// move a whole code point (or a whole unpaired surrogate) at a time.
+fn sequence_width(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        // A continuation byte cannot start a sequence; one byte is the safe answer.
+        _ => 1,
+    }
 }
 
 /// One `%XX` escape at `index`, answering the byte and the index just past it.
+///
+/// The two digits are checked *as digits*. `u8::from_str_radix` accepts a leading `+`, so
+/// `decodeURIComponent("%+1")` decoded to `0x01` instead of raising a `URIError` — the one
+/// character `S15.1.3.2_A1.2_T1` catches out of its 65536-byte sweep.
 fn read_escape(bytes: &[u8], index: usize) -> Option<(u8, usize)> {
-    let hex = bytes.get(index + 1..index + 3)?;
-    let hex = std::str::from_utf8(hex).ok()?;
-    let byte = u8::from_str_radix(hex, 16).ok()?;
-    Some((byte, index + 3))
+    let high = hex_digit(*bytes.get(index + 1)?)?;
+    let low = hex_digit(*bytes.get(index + 2)?)?;
+    Some((high * 16 + low, index + 3))
+}
+
+/// One hexadecimal digit.
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// `escape(string)` (Annex B §B.2.1.1).

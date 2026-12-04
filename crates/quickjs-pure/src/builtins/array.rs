@@ -1090,16 +1090,20 @@ fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
 /// needs once the interpreter accepts a `next`-carrying object as an iterator. The
 /// `ArrayIterator` class itself (and `Symbol.iterator`) arrives with symbols.
 fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    iterator(interp, this, IteratorKind::Value)
+    iterator(interp, this, IteratorKind::Value, ARRAY_ITERATOR_TAG)
 }
 
 fn keys(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    iterator(interp, this, IteratorKind::Key)
+    iterator(interp, this, IteratorKind::Key, ARRAY_ITERATOR_TAG)
 }
 
 fn entries(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    iterator(interp, this, IteratorKind::Entry)
+    iterator(interp, this, IteratorKind::Entry, ARRAY_ITERATOR_TAG)
 }
+
+/// `%ArrayIteratorPrototype%[@@toStringTag]`, and the tag a typed array's iterator shares
+/// (§23.2.3.x makes `%TypedArray%.prototype.values` answer an array iterator).
+pub(crate) const ARRAY_ITERATOR_TAG: &str = "Array Iterator";
 
 /// What an array iterator yields.
 ///
@@ -1112,10 +1116,65 @@ pub(crate) enum IteratorKind {
     Entry,
 }
 
+/// `tag` names the iterator *kind* — `"Array Iterator"`, `"Map Iterator"` — because that
+/// string is the `@@toStringTag` of the prototype the new object gets.
+///
+/// Map, Set and String reuse this machinery, and each one has to pass its own tag: they
+/// used to hard-code `"Array Iterator"` here, which made **every** iterator's
+/// `Object.getPrototypeOf` the same object — so `new Map().keys()` reported
+/// `[object Array Iterator]` and `MapIteratorPrototype/Symbol.toStringTag.js` could not be
+/// satisfied by any fix at the `Map` end.
 pub(crate) fn iterator(
     interp: &mut Interp<'_>,
     this: Value,
     kind: IteratorKind,
+    tag: &str,
+) -> JsResult<Value> {
+    make_iterator(interp, this, kind, tag, array_iterator_next)
+}
+
+/// `%String.prototype%[@@iterator]`: same machinery, but stepping by **code point**.
+///
+/// `[...str]` and `str[0]` disagree on purpose — iteration keeps a surrogate pair together
+/// while indexing exposes one code unit — so this needs its own `next` rather than reusing
+/// the array one. The source is `ToString(this)` up front (§22.1.5.1 step 2), which also
+/// makes `String.prototype[Symbol.iterator].call(123)` iterate `"123"`.
+pub(crate) fn string_iterator(interp: &mut Interp<'_>, this: Value) -> JsResult<Value> {
+    // `ToString`, keeping the `Wtf8` form: a `String` would have to turn a lone surrogate
+    // into U+FFFD and `[...'\ud800']` has to yield the lone surrogate back.
+    let text = match &this {
+        Value::String(text) => text.clone(),
+        Value::Undefined | Value::Null => {
+            return Err(interp.type_error("cannot convert undefined or null to object"));
+        }
+        other => {
+            let primitive = interp.to_primitive(other.clone(), crate::interp::Hint::String)?;
+            match primitive {
+                Value::String(text) => text,
+                // Everything else is rendered, then read back out of the resulting string
+                // value: this keeps the `Wtf8` without a second conversion API.
+                other => match interp.string(other.to_js_string()) {
+                    Value::String(text) => text,
+                    _ => unreachable!("interp.string always answers a string"),
+                },
+            }
+        }
+    };
+    make_iterator(
+        interp,
+        Value::String(text),
+        IteratorKind::Value,
+        "String Iterator",
+        string_iterator_next,
+    )
+}
+
+fn make_iterator(
+    interp: &mut Interp<'_>,
+    this: Value,
+    kind: IteratorKind,
+    tag: &str,
+    next: crate::object::NativeFn,
 ) -> JsResult<Value> {
     // `ToObject(this)` happens *here*, not on the first `next`: §22.1.5.x step 1 is
     // `Let O be ToObject(this value); ReturnIfAbrupt(O)`, so
@@ -1132,7 +1191,7 @@ pub(crate) fn iterator(
     // array-like up front, but an iterator must not, because
     // `Array.prototype.keys.call({length: 2**32 + 1})` is legal and only advances a
     // few steps before `break`.
-    let proto = interp.new_iterator_prototype("Array Iterator", array_iterator_next);
+    let proto = interp.new_iterator_prototype(tag, next);
     let object = interp.new_object(Some(proto));
     object.define_data("_source", source);
     object.define_data("_index", Value::Int(0));
@@ -1145,6 +1204,51 @@ pub(crate) fn iterator(
         }),
     );
     Ok(Value::Object(object))
+}
+
+/// `%StringIteratorPrototype%.next`, which advances by code point.
+///
+/// A high surrogate followed by a low one is one element, and the index moves by two; a
+/// lone surrogate is an element of its own, which is why this cannot just ask for
+/// `code_points()` up front — the iterator is resumable and its `_index` is observable.
+fn string_iterator_next(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let Some(object) = this.as_object().cloned() else {
+        return Err(interp.type_error("next called on a non-object"));
+    };
+    let source = interp
+        .get_property(&object, "_source")?
+        .unwrap_or(Value::Undefined);
+    let index = interp
+        .get_property(&object, "_index")?
+        .map(|value| value.to_number() as usize)
+        .unwrap_or(0);
+    // `make_iterator` runs `ToObject` on the source, so a string arrives as its wrapper;
+    // `_value` is where that wrapper keeps the text.
+    let text = match &source {
+        Value::String(text) => text.clone(),
+        Value::Object(object) => match interp.internal_get(object, "_value") {
+            Some(Value::String(text)) => text,
+            _ => return interp.iterator_result(Value::Undefined, true),
+        },
+        _ => return interp.iterator_result(Value::Undefined, true),
+    };
+    let text = text.wtf8();
+    let Some(unit) = text.code_unit_at(index) else {
+        return interp.iterator_result(Value::Undefined, true);
+    };
+    // A surrogate pair is one code point; anything else is one code unit.
+    let paired = (0xD800..0xDC00).contains(&unit)
+        && text
+            .code_unit_at(index + 1)
+            .is_some_and(|low| (0xDC00..0xE000).contains(&low));
+    let (element, next_index) = if paired {
+        (text.slice_units(index, index + 2), index + 2)
+    } else {
+        (text.unit_at(index).expect("the unit is there"), index + 1)
+    };
+    object.define_data("_index", Value::Int(next_index as i32));
+    let value = interp.string_wtf8(element);
+    interp.iterator_result(value, false)
 }
 
 /// The shared `next` of the three array iterators.

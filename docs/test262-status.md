@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17591（95.8%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 766 |
+| **可运行中通过** | **17761（96.8%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 596 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -1790,7 +1790,7 @@ FILE 对象是用 `define_hidden` 装的（因为 `Object.keys(std.out)` 该是 
 `-q -d` 的 instantiation 计时（参考 `qjs.c` 里 `empty_run && dump_memory` 那段，100 次取最优）
 也实现了。**必须先 `ctx.global()` 把 realm 逼出来**：`Context::new` 是惰性的而参考的
 `JS_NewContext` 是急的，不逼就是四个空操作。实测 **1.31 ms**（参考 0.069 ms），那是建一个
-realm 的真实成本差，`docs/handoff.md` 记了。
+realm 的真实成本差，[`../handoff.md`](../handoff.md) §5 记了。
 
 **第一次能做的对比**（`-q -d`，两边都是「刚建好一个 realm、一行脚本都没跑」）：
 
@@ -2034,7 +2034,7 @@ TypeError: matchAll needs a global RegExp     # 正则明明是 global
 - **期望值不是手抄的。** 每条探针的答案是参考实现**自己的输出**，用 `--record` 录进脚本；
   有参考构建时每次运行都重新求一遍并比对，对不上就报 `harness:` 错。手写期望值是给 bug
   准备的第二个住处——`bench.sh` 的「记录值」读到文件里第一张表、于是对所有用例都通过，
-  就是同一类事故（`handoff.md` §5 的教训：「一个永远绿的检查比没有检查更糟」）。
+  就是同一类事故（[`../handoff.md`](../handoff.md) §6.5 的教训：「一个永远绿的检查比没有检查更糟」）。
 - **门禁本身被反向验证过。** 故意把 `matchAll:property-exists` 的记录改成 `undefined`，
   结果是红的（`exit=1`）；恢复后绿。一个没被反向验证过的断言，只是「跑起来了」而已。
 
@@ -2778,6 +2778,95 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.53 「内部槽」和「脚本可见的操作」是两回事（✅ 已修，+170 例）
+
+全量 **17591 → 17761（96.8%）**，逐用例 **+170 / −0**。
+
+这一批修的是四簇排期里最大的失败（`Object/prototype/toString` 10、`Date` 26、
+`String/prototype/split` 15、`TypedArray/prototype/set` 25），但真正的收获是发现
+**同一个错误形状在八处重复**：规范说要调用一个**能跑脚本的操作**，我们直接读了**内部槽**。
+
+#### 那个形状
+
+```js
+// 规范                        // 我们原来的做法
+LengthOfArrayLike(x)            x.array_length().unwrap_or(0)
+IsArray(x)                      x 恰好是 ObjectKind::Array
+ToObject(this)                  this 已经是对象才继续
+[[GetPrototypeOf]]()            x.proto()
+ToNumber(wrapper)               wrapper 的 _value 槽
+ToString(wrapper)               wrapper 的 _value 槽
+[[Delete]] / CreateDataProperty  返回 false 就当没发生
+```
+
+读内部槽更快，而且**在普通对象上答案一模一样** —— 差别只在
+**代理**（内部槽是空的）、**用户 getter**（不跑）、**取消的代理**（该抛错）和
+**包装对象**（`valueOf` 被换掉了）。所以这些用例全是「同一族里那几条特别的」。
+
+| 位置 | 症状 | 用例 |
+|---|---|---|
+| `JSON.parse` reviver 的数组长度 | 代理的 length 读成 0，整条分支被跳过 | `reviver-array-delete-err` 等 4 |
+| `JSON.stringify` 的 replacer 数组 | 代理的 replacer 读成空表，输出 `{}` | `replacer-array-proxy` 等 4 |
+| `JSON.stringify` 的数组值 | 代理包着的数组输出 `[]` | `value-array-proxy` |
+| `JSON.stringify` 的 `space` 包装对象 | `new Number(1)` 不缩进 | `space-number-object` 等 3 |
+| `set __proto__` | 环、不可扩展都静默忽略 | `set-cycle` 等 6 |
+| `get __proto__` | 代理的 `getPrototypeOf` 陷阱不跑 | `get-abrupt` |
+| `Object.prototype.valueOf` | 原始值原样返回，`typeof` 是 `"boolean"` | `S15.2.4.4_A12` 等 6 |
+| `isNaN`/`isFinite` | `valueOf` 不跑，Symbol 不抛 | 18 |
+| `parseInt`/`parseFloat` | 包装对象不拆 | 9 |
+
+#### `Object.prototype.toString`：两个半句的顺序就是全部
+
+规范是**先算 `builtinTag`（步骤 4–14）再读 `Get(O, @@toStringTag)`（步骤 15）**，
+且 tag 只有是**字符串**时才生效。三条推论各值一族用例：
+
+* `ToObject(this)` 在**读 tag 之前**，所以 `Boolean.prototype[@@toStringTag] = "test262"`
+  能让 `toString.call(true)` 答 `[object test262]`。原来只在 `this` 已是对象时读 tag。
+* 非字符串的 tag 退回 `builtinTag`，而且**查找在第一个找到的属性处就停**，不会继续往上
+  找字符串。所以把 `genFn.prototype` 的 tag 换成返回 `{}` 的 getter 必须答
+  `[object Object]`（上面还有 `%GeneratorPrototype%` 的 `"Generator"`）。
+* `builtinTag` **先**算，于是 `IsArray` 跑在**还活着的**代理上：
+  `proxy-revoked-during-get-call` 在那个 get 陷阱里撤销代理，仍要求 `[object Array]`。
+
+顺手纠了一个自己造的错：`builtinTag` 只认规范列的槽
+（Array/Arguments/Function/Error/Boolean/Number/String/Date/RegExp），
+`Map`/`Set`/`Promise`/生成器的 `Object` 是**从 `@@toStringTag` 来的**，
+删掉 tag 就该是 `[object Object]`。原来把 `ObjectKind` 当成 `builtinTag` 用，
+把这个区别抹平了。
+
+#### `%IteratorPrototype%` 的三个下位原型是三个对象
+
+`Map`、`Set`、`String` 的迭代器复用了数组迭代器的机器，而那个函数把 tag 写死成
+`"Array Iterator"` —— 于是**每个迭代器的 `Object.getPrototypeOf` 都是同一个对象**，
+`new Map().keys()` 报 `[object Array Iterator]`。tag 是原型身份的一部分，
+所以这一处也让 `MapIteratorPrototype/Symbol.toStringTag` 之类的用例无解。
+
+顺带修了 `[...str]`：字符串迭代器必须按**码点**走，`[... "𝌆"]` 是
+`["𝌆"]` 而不是两个孤立代理项。
+
+#### `Wtf8` 一路到底
+
+`encodeURIComponent("\ud800")` 是 `URIError`，`decodeURIComponent("\ud800")` 原样返回 ——
+两条都要求未配对的代理项**活到**需要拒绝/保留它的那一刻。中途过一遍 Rust `String`
+会把它折成 U+FFFD，于是前者变成 `%EF%BF%BD`、后者变成替换字符。三个 URI 函数和
+`escape`/`unescape` 现在全程 `Wtf8`。
+
+`decodeURI` 还要**原样保留转义的大小写**：`decodeURI("%3b")` 是 `"%3b"`，不是 `"%3B"`
+（`S15.1.3.1_A3_T2`）。所以转义连它来自的**源区间**一起记下来。
+
+#### 三个小的
+
+* `Date.prototype[@@toPrimitive]` 是**符号键**的，而 `define_method` 拿的是字符串键 ——
+  `"[Symbol.toPrimitive]"` 成了一个普通属性名，`typeof d[Symbol.toPrimitive]` 是
+  `undefined`。整个 18 例目录卡在第一条断言上。
+* `new.target` **会漏**。`construct` 把 new.target 停在 `pending_new_target` 里等
+  `push_frame` 取走，但**原生函数没有栈帧**，那个值就留在那儿 ——
+  原生构造函数里再调一个普通的原生函数，后者看到的 `new.target` 是外层 `new` 的。
+  加 `active_new_target`：`call_value` 的两个原生分支把停的值取走并换上，调用结束再换回。
+  `Reflect.construct(ArrayBuffer, [8], Object)` 的原型、`Proxy` 的「必须 new」都靠它。
+* `%TypedArray%.prototype[@@toStringTag]` 是**取值器**且 `name` 必须叫
+  `get [Symbol.toStringTag]`；它对任何非对象都答 `undefined` 而不是抛错。
 
 ### 4.52 生成器的原型链少一层，`%AsyncIteratorPrototype%` 根本不存在（✅ 已修，+61 例）
 

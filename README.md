@@ -4,13 +4,22 @@
 目标：不依赖 C 代码即可构建，功能/语义等价，可替换现有 quickjs 使用场景（嵌入式脚本、CLI 解释器、AOT 编译）。
 
 - 📄 需求分析：[`docs/requirements.md`](docs/requirements.md)（v0.5，关键决策已确认）
-- 🔁 接手/换机器：[`docs/handoff.md`](docs/handoff.md)（开箱步骤 + 已知的坑 + 文件索引）；
+- 🔁 接手/换机器：[`handoff.md`](handoff.md)（开箱步骤 + 已知的坑 + 文件索引，**唯一一份**）；
   本仓库**直接提交 `main`、不用 PR**，门禁 `scripts/check.sh` 就是评审环节
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.16.8**（minor）—— **生成器的原型链少一层，`%AsyncIteratorPrototype%` 根本不存在。**
+- 📌 **v0.16.9**（minor）—— **「内部槽」和「脚本可见的操作」是两回事。**
+  全量 test262 **17591 → 17761（96.8%）**，逐用例 **+170 / −0**。规范说要调用一个能跑
+  脚本的操作（`LengthOfArrayLike`、`IsArray`、`ToObject`、`[[GetPrototypeOf]]`、包装对象的
+  `ToNumber`），我们直接读了内部槽——在普通对象上答案一模一样，差别只在**代理**、
+  **用户 getter** 和**包装对象**。同一个形状在八处重复（JSON 的 reviver/replacer/space、
+  `__proto__` 的读写、`Object.prototype.valueOf`、`isNaN`/`isFinite`、`parseInt`）。
+  另外：`Object.prototype.toString` 的两个半句顺序、迭代器原型的三个对象、
+  字符串与 URI 函数全程 `Wtf8`、`new.target` 在原生函数里会漏。见
+  [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 上一版 **v0.16.8**（minor）—— **生成器的原型链少一层，`%AsyncIteratorPrototype%` 根本不存在。**
   `GeneratorPrototype` 14→0、`GeneratorFunction` 5→0、`AsyncGeneratorPrototype` 23→0、
   `AsyncGeneratorFunction` 6→0、`AsyncIteratorPrototype` 13→0。全量 test262
   **17530 → 17591（95.8%）**，逐用例 **+61 / −0**。test262 取 `%AsyncIteratorPrototype%` 的
@@ -244,7 +253,7 @@
   M7/M8 各有残留，M10c 早期错误是按批推进的长尾。下一步见
   [`docs/m12-plan.md`](docs/m12-plan.md) §5——按“收益 × 可验证性”排，不是按“看起来像优化”排
 - 🔁 换一台机器接手：先跑 `./scripts/setup-oracle.sh`——**否则差分与基准只会打印 SKIPPED
-  而不是失败**。开箱步骤见 [`docs/handoff.md`](docs/handoff.md)
+  而不是失败**。开箱步骤见 [`handoff.md`](handoff.md) §5
 - 📄 变更记录：[`CHANGELOG.md`](CHANGELOG.md)
 
 ## 已确认决策

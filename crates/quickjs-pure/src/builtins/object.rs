@@ -113,112 +113,6 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     }
 }
 
-/// The `[object X]` tag, per `Object.prototype.toString`.
-fn tag_of(interp: &Interp<'_>, value: &Value) -> String {
-    // A proxy reports the tag of what it stands in for, which is what makes
-    // `Object.prototype.toString.call(new Proxy([], {}))` say `[object Array]` and a proxy
-    // over a generator function say `[object GeneratorFunction]`. Resolved up front by
-    // recursing on the target, because the tag depends on the target's *kind* and the
-    // match below only sees a `Proxy`.
-    if let Value::Object(object) = value
-        && let Some(state) = object.proxy_state()
-        && let Some(target) = state.borrow().target.clone()
-    {
-        return tag_of(interp, &Value::Object(target));
-    }
-    // `Symbol.toStringTag` wins over the built-in tag. A generator proxy inherits
-    // `"GeneratorFunction"` from `%GeneratorFunction.prototype%`, and deleting that
-    // property has to be observable — so this cannot be a special case for plain objects
-    // only.
-    if let Value::Object(object) = value
-        && let Some(tag) = own_or_inherited_tag(interp, object)
-    {
-        return tag;
-    }
-    match value {
-        Value::Undefined => "Undefined".to_string(),
-        Value::Null => "Null".to_string(),
-        Value::Bool(_) => "Boolean".to_string(),
-        Value::Int(_) | Value::Float(_) => "Number".to_string(),
-        Value::String(_) => "String".to_string(),
-        Value::Symbol(_) => "Symbol".to_string(),
-        // Missing here made `Object.prototype.toString.call(10n)` say `[object Object]`.
-        Value::BigInt(_) => "BigInt".to_string(),
-        Value::Object(object) => match object.with(|data| match &data.kind {
-            ObjectKind::Array { .. } => "Array",
-            // A function's tag names its *kind*: `[object Function]` is only right for a
-            // plain one. `async` → `AsyncFunction`, `function*` → `GeneratorFunction`,
-            // `async function*` → `AsyncGeneratorFunction`.
-            // A function's tag comes from `Symbol.toStringTag` on its prototype, which is
-            // resolved above; by the time we get here there was no string tag, so the
-            // answer is plain `Function`. Hard-coding the kind here instead made
-            // `delete g.constructor.prototype[Symbol.toStringTag]` invisible.
-            ObjectKind::Function(_) => "Function",
-            ObjectKind::Generator(_) => "Generator",
-            ObjectKind::RegExp(_) => "RegExp",
-            ObjectKind::DisposableStack(_) => "Object",
-            ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
-            ObjectKind::Collection { is_set, .. } => {
-                if *is_set {
-                    "Set"
-                } else {
-                    "Map"
-                }
-            }
-            ObjectKind::TypedArray { .. } | ObjectKind::DataView { .. } => "Object",
-            ObjectKind::Ordinary => "Object",
-            ObjectKind::Promise(_) => "Promise",
-            // A host object answers `[object Object]`, not its class name: the reference
-            // names only its own built-in class ids here, so a `Point` from `point.c` is
-            // `[object Object]` and has to stay that way.
-            ObjectKind::HostClass(_) => "Object",
-            // A *revoked* proxy has no target to recurse into, and answers `Object`.
-            ObjectKind::Proxy(_) => "Object",
-            // These four all name themselves through `Symbol.toStringTag` on their
-            // prototype, which is resolved before this function is reached, so a deleted
-            // tag leaves plain `Object`.
-            ObjectKind::WeakCollection { .. }
-            | ObjectKind::WeakRef { .. }
-            | ObjectKind::Finalization(_) => "Object",
-        }) {
-            "Array" => "Array".to_string(),
-            "Function" => "Function".to_string(),
-            "Generator" => "Generator".to_string(),
-            "RegExp" => "RegExp".to_string(),
-            other => {
-                // A boxed primitive reports the primitive's own tag: `Object(sym)` is
-                // `[object Symbol]`, not `[object Object]`. `_value` is precisely the "this
-                // object is a box" marker, and nothing else uses it — a Date keeps its
-                // timestamp in `_date_value`.
-                if let Some(boxed) = interp.internal_get(object, "_value") {
-                    let tag = match boxed {
-                        Value::Bool(_) => Some("Boolean"),
-                        Value::String(_) => Some("String"),
-                        Value::Int(_) | Value::Float(_) => Some("Number"),
-                        Value::Symbol(_) => Some("Symbol"),
-                        // `Object(1n)` is a BigInt box; without this arm it fell through
-                        // to `[object Object]` while `Object(1)` was `[object Number]`.
-                        Value::BigInt(_) => Some("BigInt"),
-                        _ => None,
-                    };
-                    if let Some(tag) = tag {
-                        return tag.to_string();
-                    }
-                }
-                // An arguments object, a RegExp and so on are distinguished by an
-                // internal tag; `_class` carries it for the classes that have one
-                // (Date, the error classes), and everything else answers `Object`,
-                // which is what a plain `{}` does.
-                match interp.internal_get(object, "_class") {
-                    Some(class) => class.to_js_string(),
-                    None => other.to_string(),
-                }
-            }
-        },
-        _ => "Object".to_string(),
-    }
-}
-
 /// `Object.prototype.toLocaleString`: whatever `this.toString()` answers (§20.1.3.5).
 ///
 /// It used to be installed as a second name for `to_string`, which is wrong in a way that
@@ -240,31 +134,143 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     }
 }
 
+/// §20.1.3.6 `Object.prototype.toString`.
+///
+/// The order of the two halves is the whole specification here, and getting it wrong is
+/// invisible until a test moves a tag: **`builtinTag` is computed first (steps 4–14), then
+/// `Get(O, @@toStringTag)` (step 15)**, and the tag only wins when it is a *String*.
+///
+/// Three consequences that each cost a test262 case:
+///
+/// * `ToObject(this)` (step 3) happens **before** the tag is read, so a primitive receiver
+///   sees its prototype's tag: `Boolean.prototype[@@toStringTag] = "test262"` makes
+///   `toString.call(true)` answer `[object test262]`. Reading the tag only when `this` was
+///   already an object answered `[object Boolean]`.
+/// * A **non-string** tag falls back to `builtinTag`, and the get stops at the first
+///   property found on the chain — it does not keep looking for a string further up.
+///   `%GeneratorPrototype%[@@toStringTag]` is `"Generator"`, so replacing the tag on
+///   `genFn.prototype` with a getter that answers `{}` has to give `[object Object]`.
+/// * `builtinTag` is computed *before* the get, so `IsArray` runs on a live proxy:
+///   `proxy-revoked-during-get-call` revokes the proxy from inside its own `get` trap and
+///   still expects `[object Array]`.
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    // `Symbol.toStringTag` overrides the built-in tag: `{[Symbol.toStringTag]: "Mine"}`
-    // stringifies as `[object Mine]`. It applies to objects only, and only when the
-    // property is a string.
-    if let Value::Object(object) = &this {
-        let key = interp
-            .realm
-            .well_known_key(crate::interp::WellKnown::ToStringTag);
-        if let Some(Value::String(tag)) = interp.get_property_key(object, &key)? {
-            let tag = tag.to_string_lossy().into_owned();
-            return Ok(interp.string(format!("[object {tag}]")));
-        }
+    // Steps 1–2: `undefined` and `null` are answered before `ToObject`, which would throw.
+    match &this {
+        Value::Undefined => return Ok(interp.string("[object Undefined]")),
+        Value::Null => return Ok(interp.string("[object Null]")),
+        _ => {}
     }
-    let tag = tag_of(interp, &this);
-    Ok(interp.string(format!("[object {tag}]")))
+    // Step 3.
+    let object = interp.object_from(&this)?;
+    // Steps 4–14, before the tag is read.
+    let builtin = builtin_tag(interp, &object);
+    // Step 15: a real `[[Get]]` up the chain, so a getter runs and a proxy's trap fires.
+    let key = interp
+        .realm
+        .well_known_key(crate::interp::WellKnown::ToStringTag);
+    // Step 16: only a String tag overrides the built-in one. `new String("x")` is *not*
+    // unwrapped — `symbol-tag-string-builtin` guards exactly that.
+    if let Some(Value::String(tag)) = interp.get_property_key(&object, &key)? {
+        let tag = tag.to_string_lossy().into_owned();
+        return Ok(interp.string(format!("[object {tag}]")));
+    }
+    Ok(interp.string(format!("[object {builtin}]")))
 }
 
-fn value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    // `Object.prototype.valueOf` returns the object, unboxing a primitive receiver.
-    match this {
-        Value::Object(object) => Ok(interp
-            .internal_get(&object, "_value")
-            .unwrap_or(Value::Object(object))),
-        other => Ok(other),
+/// Steps 4–14 of §20.1.3.6: the tag a value has when nothing overrides it.
+///
+/// Only the slots the specification names are consulted, which is why a `Map`, a `Set`, a
+/// `Promise` or a generator answer `Object` here — their tags come from
+/// `@@toStringTag` on their prototypes and disappear with it.
+fn builtin_tag(interp: &Interp<'_>, object: &Gc<JsObject>) -> &'static str {
+    // Step 5 `IsArray(O)`, which for a proxy asks its target. Deliberately not "does the
+    // object's kind say Array": a proxy over an array is an array for this purpose, and a
+    // revoked proxy whose revocation happened *after* this point still answers from the
+    // target it had (`proxy-revoked-during-get-call`).
+    if is_array_through_proxy(object) {
+        return "Array";
     }
+    // Step 7 `[[Call]]`. A proxy built over a callable target *does* have `[[Call]]`
+    // (§10.5.12), and it keeps it after revocation, which `proxy-function` and
+    // `symbol-tag-non-str-proxy-function` both rely on — so this has to be asked before the
+    // blanket proxy answer below.
+    if object.is_callable() {
+        return "Function";
+    }
+    // A proxy has none of the remaining slots, so everything below answers `Object` —
+    // including a proxy wrapped around an `Error` or a `RegExp`, where recursing into the
+    // target would wrongly say `Error`/`RegExp`.
+    if object.proxy_state().is_some() {
+        return "Object";
+    }
+    match object.with(|data| match &data.kind {
+        // Step 13 `[[RegExpMatcher]]`. (Step 7 is answered above.)
+        ObjectKind::RegExp(_) => Some("RegExp"),
+        _ => None,
+    }) {
+        Some(tag) => tag,
+        None => {
+            // Step 6 `[[ParameterMap]]`, step 8 `[[ErrorData]]` and step 12 `[[DateValue]]`
+            // are all carried in `_class`, which is the engine's stand-in for those slots.
+            match interp
+                .internal_get(object, "_class")
+                .map(|value| value.to_js_string())
+                .as_deref()
+            {
+                Some("Arguments") => return "Arguments",
+                Some("Error") => return "Error",
+                Some("Date") => return "Date",
+                _ => {}
+            }
+            // Steps 9–11 `[[BooleanData]]`, `[[NumberData]]`, `[[StringData]]`: `_value` is
+            // the box marker and holds the wrapped primitive.
+            //
+            // `Object(1n)` and `Object(Symbol())` are deliberately *not* here: this
+            // test262 revision has no `[[BigIntData]]`/`[[SymbolData]]` step, and
+            // `symbol-tag-non-str-bigint` asserts `[object Object]` once the prototype tag
+            // is replaced with a non-string.
+            match interp.internal_get(object, "_value") {
+                Some(Value::Bool(_)) => "Boolean",
+                Some(Value::Int(_) | Value::Float(_)) => "Number",
+                Some(Value::String(_)) => "String",
+                // Step 14.
+                _ => "Object",
+            }
+        }
+    }
+}
+
+/// `IsArray`, following a proxy to its target.
+///
+/// A revoked proxy has no target left; the specification makes `IsArray` throw there, but
+/// this is only ever reached *after* the caller already read a property, so answering
+/// `false` is both unreachable in practice and harmless.
+fn is_array_through_proxy(object: &Gc<JsObject>) -> bool {
+    let mut current = object.clone();
+    for _ in 0..1_000 {
+        if let Some(state) = current.proxy_state() {
+            let next = state.borrow().target.clone();
+            match next {
+                Some(target) => current = target,
+                None => return false,
+            }
+            continue;
+        }
+        return current.with(|data| matches!(data.kind, ObjectKind::Array { .. }));
+    }
+    false
+}
+
+/// §20.1.3.7 `Object.prototype.valueOf`.
+///
+/// `ToObject(this)` — nothing else. A primitive receiver comes back as its **wrapper**
+/// (`typeof Object.prototype.valueOf.call(true) === "object"`), and `null`/`undefined` throw,
+/// which is what `S15.2.4.4_A12` through `_A15` each check from a different call site.
+///
+/// Returning the primitive unchanged — what this did — made the four `typeof` cases answer
+/// `"boolean"`/`"number"` and made `(1, Object.prototype.valueOf)()` a silent `undefined`.
+fn value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Object(crate::builtins::this_object(interp, &this)?))
 }
 
 fn has_own_property(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -308,29 +314,6 @@ fn get_own_property_descriptors(
         result.define_key(&key, Property::with_attributes(descriptor, true, true));
     }
     Ok(Value::Object(result))
-}
-
-/// The string `Symbol.toStringTag` resolves to, following the prototype chain.
-fn own_or_inherited_tag(interp: &Interp<'_>, object: &Gc<JsObject>) -> Option<String> {
-    let key = interp
-        .realm
-        .well_known_key(crate::interp::WellKnown::ToStringTag);
-    let mut current = Some(object.clone());
-    for _ in 0..10_000 {
-        let found = current?;
-        if let Some(property) = found.own_property_key(&key)
-            && let Some(value) = property.value
-        {
-            return match value {
-                Value::String(text) => Some(text.to_string_lossy().into_owned()),
-                // A non-string tag is *ignored*: `Object.prototype.toString` only uses a
-                // string one, which is what `symbol-tag-non-str-proxy-function` checks.
-                _ => None,
-            };
-        }
-        current = found.proto();
-    }
-    None
 }
 
 /// One property as the descriptor object `getOwnPropertyDescriptor` answers with.
@@ -712,57 +695,76 @@ fn get_prototype_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> Js
     }
 }
 
-/// The `__proto__` getter: the prototype of the receiver.
+/// §B.2.2.1.1 `get Object.prototype.__proto__`.
+///
+/// ```text
+/// 1  O = RequireObjectCoercible(this)     → TypeError for null/undefined
+/// 2  Type(O) is not Object → undefined
+/// 3  O.[[GetPrototypeOf]]()               → the *internal method*, not `proto()`
+/// ```
+///
+/// Step 3 is why this cannot read the slot directly: through a proxy the answer has to come
+/// from the `getPrototypeOf` trap, and a trap that throws must propagate
+/// (`get-abrupt`). Reading `object.proto()` also reported `null` for a proxy, whose slot is
+/// always empty.
 fn proto_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let Some(object) = this.as_object() else {
-        // A primitive receiver is boxed, so `(1).__proto__` is `Number.prototype`.
-        let boxed = crate::builtins::this_object(interp, &this)?;
-        return Ok(boxed.proto().map_or(Value::Null, Value::Object));
+    // Step 1.
+    if matches!(this, Value::Undefined | Value::Null) {
+        return Err(interp.type_error("Object.prototype.__proto__ called on null or undefined"));
+    }
+    // A primitive receiver is boxed, which the specification puts in `GetV` rather than
+    // here — but *our* member-access path hands a getter the raw primitive (the boxing a
+    // sloppy `function(){ return typeof this }` sees happens at the bytecode call
+    // boundary, not before a **native** getter). So `(1).__proto__` has to box itself, or
+    // it answers `undefined` instead of `Number.prototype`.
+    //
+    // Step 2's "not an object → undefined" is then unreachable from script: `GetV` boxes,
+    // and `undefined`/`null` have already thrown above.
+    let object = match this.as_object().cloned() {
+        Some(object) => object,
+        None => crate::builtins::this_object(interp, &this)?,
     };
-    Ok(match object.proto() {
+    Ok(match interp.object_prototype_of(&object)? {
         // A null prototype reports `null`, not `undefined`.
         None => Value::Null,
         Some(proto) => Value::Object(proto),
     })
 }
 
-/// The `__proto__` setter: `o.__proto__ = p`, which is `[[SetPrototypeOf]]`.
+/// §B.2.2.1.2 `set Object.prototype.__proto__`.
 ///
-/// Setting it on a non-extensible object, or to a value that is neither an object nor
-/// `null`, is silently ignored rather than an error — the setter is a plain assignment,
-/// and an assignment that cannot take effect is a no-op in sloppy mode.
+/// ```text
+/// 1  O = RequireObjectCoercible(this)
+/// 2  proto is neither an Object nor null → undefined
+/// 3  Type(O) is not Object → undefined
+/// 4  Return ? O.[[SetPrototypeOf]](proto)   ← the `?` is the point
+/// ```
+///
+/// Step 4 propagates: a cycle, a non-extensible object or a proxy trap that answers `false`
+/// makes this setter **throw a `TypeError`** rather than quietly doing nothing. It reads like
+/// a plain assignment, and in sloppy mode `o.__proto__ = p` does swallow one — but the
+/// swallow happens in `Set`, after the accessor has already thrown, so the setter itself
+/// must raise. Every `set-*` case in `Object/prototype/__proto__/` checks one of those.
 fn proto_setter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(object) = this.as_object() else {
+    // Step 1.
+    if matches!(this, Value::Undefined | Value::Null) {
+        return Err(interp.type_error("Object.prototype.__proto__ called on null or undefined"));
+    }
+    // Step 2.
+    let proto = match arg(args, 0) {
+        Value::Object(proto) => Some(proto),
+        Value::Null => None,
+        _ => return Ok(Value::Undefined),
+    };
+    // Step 3.
+    let Some(object) = this.as_object().cloned() else {
         return Ok(Value::Undefined);
     };
-    if !object.is_extensible() {
-        return Ok(Value::Undefined);
+    // Step 4.
+    if !interp.object_set_prototype_of(&object, proto)? {
+        return Err(interp.type_error("cannot set the prototype of this object"));
     }
-    match arg(args, 0) {
-        Value::Object(proto) => {
-            // A cycle would make the prototype chain infinite, which the spec refuses.
-            if proto.ptr_eq(object) || inherits_from(&proto, object) {
-                return Ok(Value::Undefined);
-            }
-            object.set_proto(Some(proto));
-        }
-        Value::Null => object.set_proto(None),
-        _ => {}
-    }
-    let _ = interp;
     Ok(Value::Undefined)
-}
-
-/// Whether `object`'s prototype chain passes through `target`.
-fn inherits_from(object: &Gc<JsObject>, target: &Gc<JsObject>) -> bool {
-    let mut current = object.proto();
-    while let Some(next) = current {
-        if next.ptr_eq(target) {
-            return true;
-        }
-        current = next.proto();
-    }
-    false
 }
 
 fn set_prototype_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {

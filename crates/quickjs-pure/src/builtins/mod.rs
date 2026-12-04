@@ -156,6 +156,28 @@ pub fn define_method(
     );
 }
 
+/// `ToString(value)` as WTF-8, without the `RequireObjectCoercible` guard.
+///
+/// Distinct from [`builtins::this_object`]-based conversion in two ways that matter:
+///
+/// * an object goes through `ToPrimitive(String)`, so its `toString`/`valueOf` runs. Using
+///   `Value::to_js_string` — the engine's *total* conversion — skips that, which is why
+///   `parseInt({valueOf(){return 1}, toString(){return 0}})` answered `NaN` instead of `0`;
+/// * the answer keeps `Wtf8`, so an unpaired surrogate survives to be rejected by whoever
+///   needs to reject it. A `String` would have turned it into U+FFFD first.
+pub fn to_string_wtf8(interp: &mut Interp<'_>, value: &Value) -> JsResult<crate::value::Wtf8> {
+    let primitive = if matches!(value, Value::Object(_)) {
+        interp.to_primitive(value.clone(), crate::interp::Hint::String)?
+    } else {
+        value.clone()
+    };
+    match &primitive {
+        Value::String(text) => Ok(text.wtf8().clone()),
+        Value::Symbol(_) => Err(interp.type_error("cannot convert a Symbol to a string")),
+        other => Ok(crate::value::Wtf8::new(other.to_js_string())),
+    }
+}
+
 /// Argument `index`, or `undefined` when it was not passed.
 pub fn arg(args: &[Value], index: usize) -> Value {
     args.get(index).cloned().unwrap_or(Value::Undefined)
