@@ -5,7 +5,7 @@
 //! tracked is the upstream release whose version string is
 //! [`COMPAT_VERSION`].
 //!
-//! # Current state (v0.15.3 — milestones M0–M12a)
+//! # Current state (v0.16.0 — milestones M0–M12a)
 //!
 //! Source is parsed, compiled to bytecode and executed: [`Context::eval`] runs a
 //! script and returns its completion value, and [`Context::output`] holds whatever

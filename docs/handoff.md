@@ -169,7 +169,9 @@ v0.14.3 段。**test262 90.4% 不变（+0 / −0）**——这一轮一个语义
 v0.14.4 修 `@@split` 一族后是 16522，v0.15.0 修五项规范缺口 +29 / -0；
 随后整数限制族 +10 / -0，那 3 个 hang 一并消除；
 再修 `Array.from` 的求值顺序 +20 / -0；
-再修 `IteratorComplete` 在 done 时仍读 value，+19 / -0。）
+再修 `IteratorComplete` 在 done 时仍读 value，+19 / -0；
+v0.16.0 补 31 条内建属性 + 两个提案 + `JSON.rawJSON`，并加内建面对账门禁，
+分母 18232 → 18357，见 `CHANGELOG.md` 的 v0.16.0 段。）
 **v0.14.0 发布时这个数字没有动**（基线文件与 v0.13.1 是同一份，那一版的价值在「让缺口显形」：
 Windows 宿主层、`-d` 报告、`std` 的导出面）。**v0.14.1** 修掉了 `Symbol.matchAll` 整族
 （`docs/test262-status.md` §4.39）—— `RegExp.prototype[Symbol.matchAll]` 原本整个属性都不存在，

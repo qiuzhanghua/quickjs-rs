@@ -2,7 +2,39 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
-## 未发布
+## v0.16.0 — 2026-12-04
+
+**一整个「内建面从来没跟参考比过」的缺口：`String.prototype.toLocaleLowerCase`、`Promise.allKeyed`、`Symbol.matchAll` 这类「整个属性不存在」各自活过至少一个发布。**
+
+这一版的开头不是某个 bug，而是一个**没人问过的问题**：`host-gaps.py` 对账 `std`/`os` 的导出面，
+而引擎自己的内建面**从来没有逐属性跟参考比对过**。三个缺口因此各自以「响亮失败」的形式活过
+至少一个发布——一个 `TypeError`，看着像调用方的 bug：
+
+| 缺口 | 藏着多少 |
+|---|---|
+| `String.prototype.toLocaleLowerCase/UpperCase` | 52 条 test262，全部以 `undefined is not a function` 报出 |
+| `RegExp.prototype[Symbol.matchAll]` | 整族，v0.14.1 已修 |
+| `Promise.allKeyed`/`allSettledKeyed` | 89 条，被 skip 表记成「引擎没这功能」 |
+
+新门禁 `scripts/builtin-surface.py` 枚举两边每个内建对象的每个自有属性 + 描述符形状并 diff，
+进 `check.sh`。快照用 `--record` 从参考二进制**录**，不是手抄；`KNOWN` 48 条带理由，
+**补上了不删就报 `STALE`**——一个没人 prune 的缺口表会停止描述这棵树。
+
+| | 前 | 后 |
+|---|---|---|
+| test262 built-ins | 16581/18357（90.3%） | **16942/18357（92.3%）** |
+| 可运行分母 | 18232 | **18357**（159 条不再被 skip） |
+| `builtin-surface.py` KNOWN | 48 | **7**（另有 2 条 `KIND_GAPS`） |
+
+三节的细节：补齐 31 条内建属性（+150）、两个被 skip 盖住的提案（+168）、
+`JSON.rawJSON` 与 reviver 的 `context.source`（+25）。
+
+**一处环境差异，不是回归**：`Array/S15.4_A1.1_T10` 在本机失败而基线里是 PASS，
+所以这台 Linux 机器上实测是 **16941**，基线（macOS）是 16942，逐用例差分 **+0 / −1**。
+它在第 25 次要一块 512 MiB 的稠密元素向量，而 runner 给每个进程 `ulimit -v 512MiB`。
+基线是在 macOS 上测的，那里 `ulimit -v` 不支持、`2>/dev/null || true` 把失败吞掉了，
+限制根本没生效。同一现象在 `docs/test262-status.md` §4.32 已有完整分析，不是这一版引入的：
+在基线提交上用 worktree 跑同一条用例，**同样 abort**。
 
 ### `json-parse-with-source`，以及它顺手照出来的三个既有缺陷
 
