@@ -638,13 +638,13 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     define_method(&proto, "catch", 1, catch, interp);
     define_method(&proto, "finally", 1, finally, interp);
     // `Object.prototype.toString.call(p)` says `[object Promise]` through this.
-    let tag = interp.string("Promise");
-    proto.define_key(
-        &interp
-            .realm
-            .well_known_key(crate::interp::WellKnown::ToStringTag),
-        Property::with_attributes(tag, false, false),
-    );
+    //
+    // `install_tag` is the one place that knows the attributes every
+    // `Symbol.toStringTag` uses — `{writable:false, enumerable:false, configurable:true}`.
+    // Hand-rolling it here with `with_attributes(tag, false, false)` made `configurable`
+    // false as well (that helper ties the two together), which
+    // `Promise/prototype/Symbol.toStringTag.js` checks.
+    crate::builtins::install_tag(&proto, "Promise", interp);
 
     let constructor = interp.new_native_ctor("Promise", 1, constructor);
     constructor.define(

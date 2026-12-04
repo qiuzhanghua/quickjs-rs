@@ -20,7 +20,7 @@
 //! [`Realm`]: crate::interp::Realm
 
 use crate::builtins::{arg, define_method};
-use crate::interp::{Interp, JsResult, Signal};
+use crate::interp::{Interp, JsResult, Signal, WellKnown};
 use crate::object::Property;
 use crate::value::{JsSymbol, Value};
 use js_gc::Gc;
@@ -78,16 +78,6 @@ pub fn install(interp: &mut Interp<'_>) {
     );
     define_method(&proto, "toString", 0, to_string, interp);
     define_method(&proto, "valueOf", 0, value_of, interp);
-    // `Symbol.prototype[Symbol.toPrimitive]` is what makes `String(sym)` work and
-    // `${sym}` throw: it receives the hint and lets `toString` do the conversion.
-    // Without it, an implicit `ToString` would reach `Object.prototype.toString` and
-    // print `[object Symbol]` instead of throwing.
-    let to_primitive = interp.new_native("[Symbol.toPrimitive]", 1, to_primitive);
-    proto.define(
-        "[Symbol.toPrimitive]",
-        Property::with_attributes(Value::Object(to_primitive), false, false),
-    );
-
     for (name, length, func) in [
         ("for", 1, symbol_for as crate::object::NativeFn),
         ("keyFor", 1, key_for),
@@ -108,6 +98,30 @@ pub fn install(interp: &mut Interp<'_>) {
         well_known.push(symbol);
     }
     interp.realm.set_well_known_symbols(well_known);
+
+    // `Symbol.prototype[Symbol.toPrimitive]` is what makes `String(sym)` work and
+    // `${sym}` throw: it receives the hint and lets `toString` do the conversion.
+    //
+    // Also **after** `set_well_known_symbols`, for the same reason as the tag below — and
+    // it used to be keyed by the literal string `"[Symbol.toPrimitive]"`, which no
+    // `ToPrimitive` looks at: `Symbol.prototype[Symbol.toPrimitive]` was `undefined` and the
+    // method was a stray own property. The conversion still worked because `String(sym)`
+    // falls back to `toString`, which is what made the mistake invisible.
+    let to_primitive = interp.new_native("[Symbol.toPrimitive]", 1, to_primitive);
+    // `{writable: false, enumerable: false, configurable: true}` — checked against the
+    // reference, because the reflex for a method is "writable", and this one is not.
+    proto.define_key(
+        &interp.realm.well_known_key(WellKnown::ToPrimitive),
+        Property::name_or_length(Value::Object(to_primitive)),
+    );
+
+    // §20.4.3.5 `Symbol.prototype[Symbol.toStringTag]` — **after** the well-known symbols
+    // are registered, and that ordering is the whole point: `install_tag` asks the realm for
+    // `Symbol.toStringTag`, and before `set_well_known_symbols` it answers the empty-string
+    // fallback key. Installing it early therefore left a stray `""` own property on
+    // `Symbol.prototype` and no tag at all, while every other `install_tag` caller (Map,
+    // Set, BigInt, …) ran later and worked.
+    crate::builtins::install_tag(&proto, "Symbol", interp);
 
     let global = interp.realm.global.clone();
     global.define(
@@ -214,17 +228,30 @@ fn value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
     Ok(Value::Symbol(this_symbol(interp, &this)?))
 }
 
-/// `Symbol.prototype[Symbol.toPrimitive]`.
+/// `Symbol.prototype[Symbol.toPrimitive](hint)`.
 ///
-/// The hint decides: `"string"` converts, anything else keeps the symbol, and that is
-/// exactly what makes `String(sym)` work while `"" + sym` (hint `"default"`) throws —
-/// the arithmetic path rejects a symbol that comes back unchanged.
+/// `thisSymbolValue(this)` first — unwrapping the box and refusing a non-symbol receiver
+/// with a `TypeError`. Then the hint decides, and **both branches are pinned by test262**
+/// (`Symbol/prototype/Symbol.toPrimitive/this-val-obj-symbol-wrapper.js`):
+///
+/// | hint | answer | consequence |
+/// |---|---|---|
+/// | `"string"` | `SymbolDescriptiveString(sym)` | `${Object(Symbol())}` is `"Symbol()"` |
+/// | anything else | **the symbol itself** | `Object(Symbol()) == "Symbol()"` is `false`, `+Object(Symbol())` throws |
+///
+/// The previous version had the branch but no unwrapping: it returned `this` — the *box* —
+/// for a wrapper, so `Object(sym) + ""` produced an object and never threw, and
+/// `.call({})` answered `{}` instead of a `TypeError`.
+///
+/// Easy to mis-attribute the `String(sym)` / `${sym}` split to this method: that split is
+/// `ToString`'s, which throws for a symbol **primitive** before any `ToPrimitive` runs,
+/// while `String(x)` has a symbol arm of its own. This method never sees either.
 fn to_primitive(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let symbol = this_symbol(interp, &this)?;
     if let Some(Value::String(hint)) = args.first()
         && hint.as_str() == Some("string")
-        && let Value::Symbol(symbol) = &this
     {
         return Ok(interp.string(symbol.to_display_string()));
     }
-    Ok(this)
+    Ok(Value::Symbol(symbol))
 }

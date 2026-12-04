@@ -2503,6 +2503,20 @@ impl JsObject {
         )
     }
 
+    /// The `([[BoundTargetFunction]], [[BoundThis]])` pair, for `OrdinaryHasInstance`'s
+    /// bound-function step (§10.3.1 step 3) — the only caller that needs to look *into* a
+    /// bound function rather than just call it.
+    ///
+    /// `None` for anything that is not a bound function.
+    pub fn bound_target_and_this(&self) -> Option<(Value, Value)> {
+        match &self.data.borrow().kind {
+            ObjectKind::Function(Callable::Bound { target, this, .. }) => {
+                Some((target.clone(), this.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this object has a `[[Construct]]`, i.e. may be the target of `new` or
     /// `Reflect.construct`.
     pub fn is_constructor(&self) -> bool {
@@ -2585,6 +2599,18 @@ impl JsObject {
         data.home_object = home.clone();
         if home.is_some() {
             data.constructible = false;
+            // §15.4 / §10.2.1: a method has **no own `prototype`** — it is created with
+            // `OrdinaryFunctionCreate` and no `MakeConstructor` call. The function object is
+            // built before it is known to be a method (that is what this call marks), so the
+            // property installed back then has to come off here.
+            //
+            // Leaving it on made `{ m() {} }.m` report `length,name,prototype` where the
+            // reference reports `length,name`, and — because the property is
+            // non-configurable — made `Object.defineProperty(m, "prototype", …)` throw
+            // "cannot redefine property", which is the first thing
+            // `Function/prototype/Symbol.hasInstance/this-val-poisoned-prototype.js` does.
+            data.props
+                .retain(|(key, _)| key.as_str() != Some("prototype"));
         }
     }
 

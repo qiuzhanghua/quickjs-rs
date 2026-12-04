@@ -6195,9 +6195,14 @@ impl<'a> Interp<'a> {
 
     /// Call `handler[name]`, or answer `None` when the trap is absent.
     ///
-    /// A trap that is present but not callable is a `TypeError` rather than "no trap":
-    /// the spec checks `IsCallable` and refuses, so `{ get: 1 }` must not quietly fall
-    /// back to the target.
+    /// §10.5.1 `GetMethod(handler, name)`: **`null` and `undefined` both mean "no trap"**,
+    /// and only a value that is neither is `IsCallable`-checked and refused. Treating
+    /// `null` as "present but not callable" made every `{ get: null }` proxy throw
+    /// `TypeError`, where the spec says to fall through to the target — 15 test262 cases,
+    /// one per trap plus the `target-is-proxy` variants.
+    ///
+    /// `{ get: 1 }` still throws: that is the `IsCallable` refusal, and it is the reason
+    /// this cannot simply be "any non-callable means no trap".
     fn proxy_trap(
         &mut self,
         handler: &Value,
@@ -6209,7 +6214,7 @@ impl<'a> Interp<'a> {
         };
         let trap = self.get_property(table, name)?.unwrap_or(Value::Undefined);
         match trap {
-            Value::Undefined => Ok(None),
+            Value::Undefined | Value::Null => Ok(None),
             Value::Object(function) if function.is_callable() => {
                 let answer = self.call_value(Value::Object(function), handler.clone(), args)?;
                 Ok(Some(answer))
@@ -12518,19 +12523,45 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    /// §10.3.1 `OrdinaryHasInstance(C, O)`, step for step.
+    ///
+    /// Four of its steps were missing or wrong, and each one is a test262 case in
+    /// `Function/prototype/Symbol.hasInstance/`:
+    ///
+    /// * step 2 — a non-callable `C` answers `false`, not a `TypeError`;
+    /// * step 3 — a **bound function** recurses into `[[BoundTargetFunction]]` (with
+    ///   `[[BoundThis]]` standing in for the object when that is an object), which is why
+    ///   `f.bind()[Symbol.hasInstance](x)` works at all: a bound function has no
+    ///   `prototype` of its own, so without this step the walk below gives `false`;
+    /// * step 4 — `Get(C, "prototype")` **propagates** a throwing getter;
+    /// * step 6 — a non-object `prototype` is a `TypeError`, not `false`.
     fn instance_of(&mut self, object: &Value, constructor: &Value) -> JsResult<bool> {
+        let Value::Object(function) = constructor else {
+            return Ok(false);
+        };
+        if !function.is_callable() {
+            return Ok(false);
+        }
+        // Step 3: `[[BoundTargetFunction]]`. When `[[BoundThis]]` is an object it is what
+        // the walk starts from, so `bound[Symbol.hasInstance](x)` answers for the original
+        // `this` and not for `x` — which is the case `this-val-bound-target.js` covers.
+        if let Some((target, this)) = function.bound_target_and_this() {
+            let object = if this.as_object().is_some() {
+                this
+            } else {
+                object.clone()
+            };
+            return self.instance_of(&object, &target);
+        }
         let Value::Object(target) = object else {
             return Ok(false);
         };
-        let Value::Object(function) = constructor else {
-            return Err(Signal::Throw(self.make_error(
-                "TypeError",
-                "right-hand side of 'instanceof' is not callable",
-            )));
-        };
         let prototype = self.get_property(function, "prototype")?;
         let Some(Value::Object(prototype)) = prototype else {
-            return Ok(false);
+            return Err(Signal::Throw(self.make_error(
+                "TypeError",
+                "function has non-object prototype in instanceof check",
+            )));
         };
         // `instanceof` walks `[[GetPrototypeOf]]`, so a proxy answers through its trap —
         // which is also what makes `proxyOfInstance instanceof C` work.

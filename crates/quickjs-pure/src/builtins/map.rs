@@ -55,9 +55,14 @@ fn install_map(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         ("values", 0, values),
         ("entries", 0, entries),
     ] {
-        define_method(&proto, name, length, func, interp);
+        define_collection_method(&proto, name, length, func, false, interp);
     }
-    install_size(&proto, interp);
+    install_size(&proto, interp, false);
+    // §24.1.3.15: `Map.prototype[Symbol.toStringTag]` — a data property, and the reason
+    // `Object.prototype.toString.call(Map.prototype)` is `[object Map]` rather than
+    // `[object Object]`. The instance tag came from `_class` and worked; the prototype one
+    // had nothing, which is exactly what `Map/prototype/Symbol.toStringTag.js` reads.
+    crate::builtins::install_tag(&proto, "Map", interp);
     install_iterable(&proto, interp, true);
     install_species_accessor(&constructor, interp);
     // ES2024 `Map.groupBy`. The `Object` counterpart lives in `object.rs`; this one
@@ -91,10 +96,14 @@ fn install_set(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         ("keys", 0, keys),
         ("values", 0, values),
         ("entries", 0, entries),
+    ] {
+        define_collection_method(&proto, name, length, func, true, interp);
+    }
+    for (name, length, func) in [
         // The seven ES2025 set methods (§24.2.3.13–.19). All of them take a
         // `SetRecord` — an arbitrary object read through `size`/`has`/`keys` — not just
         // another `Set`, which is why they are not implemented in terms of each other.
-        ("union", 1, union),
+        ("union", 1, union as crate::object::NativeFn),
         ("intersection", 1, intersection),
         ("difference", 1, difference),
         ("symmetricDifference", 1, symmetric_difference),
@@ -102,9 +111,14 @@ fn install_set(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         ("isSupersetOf", 1, is_superset_of),
         ("isDisjointFrom", 1, is_disjoint_from),
     ] {
-        define_method(&proto, name, length, func, interp);
+        // These seven take a *SetRecord* (any object read through `size`/`has`/`keys`), so
+        // the receiver is still checked by `entries_of` alone; what they must not accept is
+        // a `Map` on the receiver side, which `define_collection_method` cannot express for
+        // them because they are not installed on `Map.prototype` at all.
+        define_collection_method(&proto, name, length, func, true, interp);
     }
-    install_size(&proto, interp);
+    install_size(&proto, interp, true);
+    crate::builtins::install_tag(&proto, "Set", interp);
     install_iterable(&proto, interp, false);
     install_species_accessor(&constructor, interp);
     // ES2024 `Set.groupBy` (§24.2.2.2). The algorithm is the one `Map.groupBy` uses, which
@@ -128,8 +142,13 @@ fn install_set(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
 }
 
 /// `size` is an accessor, so it cannot be assigned and always reflects the entries.
-fn install_size(proto: &Gc<JsObject>, interp: &Interp<'_>) {
+///
+/// Installed once per prototype with the flavour stamped on, exactly like the methods: a
+/// `Map`'s `size` getter must reject a `Set` receiver and vice versa (§24.1.3.10 /
+/// §24.2.3.9 both say `RequireInternalSlot`), and one shared getter cannot know which.
+fn install_size(proto: &Gc<JsObject>, interp: &Interp<'_>, is_set: bool) {
     let getter = interp.new_native("get size", 0, size);
+    interp.internal_set(&getter, "_collection_is_set", Value::Bool(is_set));
     proto.define(
         "size",
         Property {
@@ -185,6 +204,53 @@ fn map_entries_of(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, 
         return Err(interp.type_error("method called on a non-map"));
     }
     Ok((object, entries))
+}
+
+/// Define a `Map`/`Set` prototype method that must reject the *other* collection.
+///
+/// `Set` and `Map` share one representation here (`collection_entries` + a `is_set` flag),
+/// so `RequireInternalSlot(M, [[MapData]])` cannot be answered from the receiver alone:
+/// `Map.prototype.has.call(new Set())` has a perfectly good collection on its hands. The
+/// missing fact is **which prototype the method came from**, so it is stamped onto the
+/// function object here and read back in [`entries_of_method`].
+///
+/// A hidden slot rather than a wrapper per method: the shared bodies (`has`, `delete`,
+/// `forEach`, `keys`, `values`, `entries`, `size`) are installed on both prototypes, and
+/// duplicating each one into a `map_*`/`set_*` pair would be fourteen near-identical stubs.
+fn define_collection_method(
+    proto: &Gc<JsObject>,
+    name: &str,
+    length: u32,
+    func: crate::object::NativeFn,
+    is_set: bool,
+    interp: &mut Interp<'_>,
+) {
+    let value = method(interp, name, length, func).expect("a method");
+    if let Value::Object(function) = &value {
+        interp.internal_set(function, "_collection_is_set", Value::Bool(is_set));
+    }
+    proto.define(name, Property::with_attributes(value, true, false));
+}
+
+/// [`entries_of`] for a method installed by [`define_collection_method`].
+///
+/// The expected flavour comes from the *callee*, and is `None` when the function was
+/// reached some other way (a bound function, say) — permissive in that case, because the
+/// spec's guarantee is about the intrinsic method and guessing would break callers who
+/// legitimately borrowed it.
+fn entries_of_method(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
+    let (object, entries) = entries_of(interp, this)?;
+    let expected = interp
+        .current_native()
+        .and_then(|callee| interp.internal_get(&callee, "_collection_is_set"))
+        .map(|value| value.to_boolean());
+    match expected {
+        Some(expected) if object.collection_is_set() != Some(expected) => {
+            let wants = if expected { "Set" } else { "Map" };
+            Err(interp.type_error(format!("method called on a non-{wants}")))
+        }
+        _ => Ok((object, entries)),
+    }
 }
 
 fn is_set(interp: &Interp<'_>, this: &Value) -> JsResult<bool> {
@@ -336,7 +402,7 @@ fn set_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
 }
 
 fn size(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let (_, entries) = entries_of(interp, &this)?;
+    let (_, entries) = entries_of_method(interp, &this)?;
     Ok(Value::Int(entries.len() as i32))
 }
 
@@ -399,7 +465,7 @@ fn get_or_insert_computed(interp: &mut Interp<'_>, this: Value, args: &[Value]) 
 
 fn get(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let key = arg(args, 0);
-    let (_, entries) = entries_of(interp, &this)?;
+    let (_, entries) = entries_of_method(interp, &this)?;
     Ok(entries
         .into_iter()
         .find(|(existing, _)| existing.same_value_zero(&key))
@@ -408,7 +474,7 @@ fn get(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
 }
 
 fn set(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (object, mut entries) = entries_of(interp, &this)?;
+    let (object, mut entries) = entries_of_method(interp, &this)?;
     let key = normalize_key(arg(args, 0));
     let value = arg(args, 1);
     match entries
@@ -424,7 +490,7 @@ fn set(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
 
 /// `set.add(value)`, which answers the set itself.
 fn add(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (object, mut entries) = entries_of(interp, &this)?;
+    let (object, mut entries) = entries_of_method(interp, &this)?;
     // §24.2.3.1 step 5 stores `-0` as `+0`. `normalize_key` is the one place that knows
     // this, and `add` was the caller that forgot it: `new Set().add(-0)` answered `-0` under
     // `Object.is` while the constructor's own path (through `set_entry`) answered `+0`.
@@ -817,7 +883,7 @@ fn is_disjoint_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
 
 fn has(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let key = arg(args, 0);
-    let (_, entries) = entries_of(interp, &this)?;
+    let (_, entries) = entries_of_method(interp, &this)?;
     Ok(Value::Bool(
         entries
             .into_iter()
@@ -827,7 +893,7 @@ fn has(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
 
 fn delete(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let key = arg(args, 0);
-    let (object, mut entries) = entries_of(interp, &this)?;
+    let (object, mut entries) = entries_of_method(interp, &this)?;
     let before = entries.len();
     entries.retain(|(existing, _)| !existing.same_value_zero(&key));
     let removed = entries.len() != before;
@@ -837,7 +903,7 @@ fn delete(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
 }
 
 fn clear(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let (object, _) = entries_of(interp, &this)?;
+    let (object, _) = entries_of_method(interp, &this)?;
     let is_set = object.collection_is_set().unwrap_or(false);
     object.set_collection(interp.heap, Vec::new(), is_set);
     Ok(Value::Undefined)
@@ -853,7 +919,7 @@ fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         return Err(interp.type_error("forEach needs a callback"));
     }
     let this_arg = arg(args, 1);
-    let (_, entries) = entries_of(interp, &this)?;
+    let (_, entries) = entries_of_method(interp, &this)?;
     // A snapshot, so a callback that deletes the current entry does not disturb the walk —
     // which is what the spec's "visited" bookkeeping amounts to for the common cases.
     for (key, value) in entries {
@@ -868,15 +934,15 @@ fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
 }
 
 fn keys(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let (_, entries) = entries_of(interp, &this)?;
+    let (_, entries) = entries_of_method(interp, &this)?;
     let values: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
     let array = interp.new_array(values);
     iterator(interp, Value::Object(array.clone()), IteratorKind::Value)
 }
 
 fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let (_, entries) = entries_of_method(interp, &this)?;
     let is_set_form = is_set(interp, &this)?;
-    let (_, entries) = entries_of(interp, &this)?;
     let values: Vec<Value> = entries
         .into_iter()
         .map(|(key, value)| if is_set_form { key } else { value })
@@ -886,8 +952,8 @@ fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
 }
 
 fn entries(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let (_, entries) = entries_of_method(interp, &this)?;
     let is_set_form = is_set(interp, &this)?;
-    let (_, entries) = entries_of(interp, &this)?;
     let values: Vec<Value> = entries
         .into_iter()
         .map(|(key, value)| {

@@ -23,6 +23,29 @@ pub fn install(interp: &mut Interp<'_>, function_proto: &Gc<JsObject>) {
     define_method(function_proto, "apply", 2, apply, interp);
     define_method(function_proto, "bind", 1, bind, interp);
     define_method(function_proto, "toString", 0, to_string, interp);
+    // §20.2.3.6: `Function.prototype[Symbol.hasInstance]` is the one place
+    // `OrdinaryHasInstance` is exposed as a function, so a subclass can reach the default
+    // behaviour (`super[Symbol.hasInstance](x)`) while still being able to override it.
+    //
+    // It was missing outright, which cost 10 test262 cases and made
+    // `Function.prototype[Symbol.hasInstance]` a `TypeError: undefined is not a function`.
+    // `instanceof` itself worked, because `instance_of_operator` falls back to the walk —
+    // so the gap only showed up in the tests that name the method.
+    let has_instance = interp.new_native("[Symbol.hasInstance]", 1, symbol_has_instance);
+    let key = interp
+        .realm
+        .well_known_key(crate::interp::WellKnown::HasInstance);
+    // §20.2.3.6: all three attributes are **false** — the only method on
+    // `Function.prototype` that is not writable, and not configurable either. Checked
+    // against the reference rather than derived: the reflex for a method is "writable and
+    // configurable", and `prop-desc.js` contradicts it.
+    function_proto.define_key(
+        &key,
+        Property {
+            value: Some(Value::Object(has_instance)),
+            ..Property::default()
+        },
+    );
     // `%ThrowTypeError%`: the single frozen accessor pair behind `caller`, `arguments` and
     // every other "this property may not be accessed" hole in the language. The spec makes
     // it one shared object with an identity requirement, so it is created once here and
@@ -243,6 +266,22 @@ fn bind(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 /// `%ThrowTypeError%`: unconditionally throws, for every restricted property.
 fn throw_type_error(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value> {
     Err(interp.type_error("'caller', 'callee', and 'arguments' properties may not be accessed"))
+}
+
+/// `Function.prototype[Symbol.hasInstance](V)` — `OrdinaryHasInstance(this, V)`.
+///
+/// **A non-callable `this` answers `false`, it does not throw.** My first version returned a
+/// `TypeError` on the reasoning that this is "the method" and step 2 must refuse; the
+/// reference answers `Function.prototype[Symbol.hasInstance].call({})` with `false`, and
+/// `this-val-not-callable.js` asserts exactly that. Worth the note because the tempting
+/// reading (§10.3.1 having an `IsCallable` branch) is only about `instanceof` itself, which
+/// never reaches here with a non-callable.
+fn symbol_has_instance(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    if !matches!(&this, Value::Object(object) if object.is_callable()) {
+        return Ok(Value::Bool(false));
+    }
+    let answer = interp.ordinary_instance_of(&arg(args, 0), &this)?;
+    Ok(Value::Bool(answer))
 }
 
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

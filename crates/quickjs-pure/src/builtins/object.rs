@@ -196,6 +196,9 @@ fn tag_of(interp: &Interp<'_>, value: &Value) -> String {
                         Value::String(_) => Some("String"),
                         Value::Int(_) | Value::Float(_) => Some("Number"),
                         Value::Symbol(_) => Some("Symbol"),
+                        // `Object(1n)` is a BigInt box; without this arm it fell through
+                        // to `[object Object]` while `Object(1)` was `[object Number]`.
+                        Value::BigInt(_) => Some("BigInt"),
                         _ => None,
                     };
                     if let Some(tag) = tag {

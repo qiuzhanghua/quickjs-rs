@@ -596,7 +596,11 @@ fn split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
 fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let mut text = text_of(interp, &this)?;
     for value in args {
-        text.push_str(&value.to_js_string());
+        // `ToString`, not `Value::to_js_string`: the total convertor renders an object as
+        // `[object Object]` without running `ToPrimitive`, so `"".concat(Object(Symbol()))`
+        // answered `[object Object]` where `Symbol.prototype.toString` should have been
+        // consulted. `to_string_strict` is the spec operation (and refuses a bare symbol).
+        text.push_str(&interp.to_string_strict(value)?);
     }
     Ok(interp.string(text))
 }
@@ -1069,19 +1073,53 @@ fn to_lower_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
     Ok(interp.string(text))
 }
 
+/// Whether `c` is in ECMAScript's `WhiteSpace ∪ LineTerminator` (§11.2, §11.3).
+///
+/// **Deliberately not `char::is_whitespace`**, which is Unicode `White_Space`. The two sets
+/// differ in both directions and each difference is a test262 case:
+///
+/// * `U+FEFF` (ZWNBSP) is ECMAScript WhiteSpace (it is in the *Other* category there) but
+///   not `White_Space`, so `char::is_whitespace` left it in place where `trim` must remove it;
+/// * `U+0085` (NEL) *is* `White_Space` but is not ECMAScript whitespace, so the standard
+///   library removed it where `trim` must keep it.
+///
+/// `U+180E` (Mongolian vowel separator) left the set in Unicode 6.3 and both agree on
+/// excluding it today.
+fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'            // TAB
+        | '\u{000A}'          // LF
+        | '\u{000B}'          // VT
+        | '\u{000C}'          // FF
+        | '\u{000D}'          // CR
+        | '\u{0020}'          // SP
+        | '\u{00A0}'          // NBSP
+        | '\u{1680}'          // OGHAM SPACE MARK
+        | '\u{2000}'
+            ..='\u{200A}' // EN QUAD .. HAIR SPACE
+        | '\u{2028}'          // LS
+        | '\u{2029}'          // PS
+        | '\u{202F}'          // NARROW NBSP
+        | '\u{205F}'          // MEDIUM MATHEMATICAL SPACE
+        | '\u{3000}'          // IDEOGRAPHIC SPACE
+        | '\u{FEFF}' // ZWNBSP
+    )
+}
+
 fn trim(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let text = text_of(interp, &this)?.trim().to_string();
-    Ok(interp.string(text))
+    let text = text_of(interp, &this)?;
+    Ok(interp.string(text.trim_matches(is_js_whitespace).to_string()))
 }
 
 fn trim_start(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let text = text_of(interp, &this)?.trim_start().to_string();
-    Ok(interp.string(text))
+    let text = text_of(interp, &this)?;
+    Ok(interp.string(text.trim_start_matches(is_js_whitespace).to_string()))
 }
 
 fn trim_end(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let text = text_of(interp, &this)?.trim_end().to_string();
-    Ok(interp.string(text))
+    let text = text_of(interp, &this)?;
+    Ok(interp.string(text.trim_end_matches(is_js_whitespace).to_string()))
 }
 
 fn repeat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {

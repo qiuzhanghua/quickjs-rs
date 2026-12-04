@@ -123,23 +123,18 @@ fn install_one(
             Property::with_attributes(Value::Object(method), true, false),
         );
     }
-    let symbol_name = interp.new_native("[Symbol.toStringTag]", 0, to_string_tag);
-    prototype.define_key(
-        &interp.realm.well_known_key(WellKnown::ToStringTag),
-        Property::with_attributes(Value::Object(symbol_name), true, false),
-    );
-    let _ = async_form;
-    constructor
-}
-
-/// The tag `Object.prototype.toString` reports.
-fn to_string_tag(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let stack = state_of(interp, &this)?;
-    Ok(interp.string(if stack.async_form {
+    // A **data** property holding the string, not a method that answers it: the two
+    // differ in `Object.getOwnPropertyDescriptor(..., Symbol.toStringTag).value` and in
+    // whether the property is writable, and `DisposableStack/prototype/Symbol.toStringTag.js`
+    // checks both. The tag is per-prototype here, so the two stacks get their own.
+    let tag = if async_form {
         "AsyncDisposableStack"
     } else {
         "DisposableStack"
-    }))
+    };
+    crate::builtins::install_tag(prototype, tag, interp);
+    let _ = async_form;
+    constructor
 }
 
 fn state_of(interp: &Interp<'_>, this: &Value) -> JsResult<StackState> {

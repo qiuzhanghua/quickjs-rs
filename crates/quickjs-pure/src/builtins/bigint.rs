@@ -31,6 +31,10 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     define_method(&proto, "toString", 0, to_string, interp);
     define_method(&proto, "toLocaleString", 0, to_string, interp);
     define_method(&proto, "valueOf", 0, value_of, interp);
+    // §21.2.3.3. Two things hang off it: the prototype's own tag, and — through the
+    // `_value` fallback in `Object.prototype.toString` — the boxed form, which was
+    // answering `[object Object]` because that match had no `BigInt` arm.
+    crate::builtins::install_tag(&proto, "BigInt", interp);
 
     let global = interp.realm.global.clone();
     global.define(
