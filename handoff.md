@@ -4,7 +4,7 @@
 
 - 仓库：`/home/q/space/research/quickjs-rs`
 - 分支：`main`，直接提交，不走 PR
-- HEAD：`cb4692c`（v0.16.6）
+- HEAD：`7e8830f`（v0.16.6 之后，批次 A 已落地）
 - 最新 tag：`v0.16.6`（v0.16.2–v0.16.6 五个 tag **本地已打、尚未 push**）
 - 工作树：干净
 
@@ -20,10 +20,11 @@
 ## 2. 当前数字（已实测，非估算）
 
 ```
-test262  17406/18357 runnable pass (94.8%), 951 fail, 5539 unsupported of 23896 total
+test262  17472/18357 runnable pass (95.2%), 885 fail, 5539 unsupported of 23896 total
 ```
 
-本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +122 / −0**。
+本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +188 / −0**。
+其中 `17406 → 17472`（+66）是 `docs/plan-next.md` 的批次 A，见其 §0。
 
 逐版本（每一条都能用 `scripts/test262-diff.py` 复算）：
 
@@ -33,6 +34,7 @@ test262  17406/18357 runnable pass (94.8%), 951 fail, 5539 unsupported of 23896 
 | v0.16.4 | 17343 (94.5%) | +59 / −0 | `Set` 七个 set-like 方法；`Iterator` helper 关闭规则 |
 | v0.16.5 | 17399 (94.8%) | +56 / −0 | `v` 模式早期错误；`RegExp.prototype` 十个访问器 |
 | v0.16.6 | 17406 (94.8%) | +7 / −0 | `Array` 三处顺序错误 |
+| 批次 A | 17472 (95.2%) | +66 / −0 | Proxy `null` trap、Map/Set 交叉槽、`trim` 空白集、`@@hasInstance`、`@@toStringTag` |
 
 （v0.16.4 的 +59 = `Set` 的 +31 + `Iterator` 的 +28。）
 

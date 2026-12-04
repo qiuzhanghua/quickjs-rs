@@ -3,11 +3,26 @@
 起点：`main` @ `f7df7ce`，v0.16.6 已发布（六个 crate 都在 crates.io 上），tag 已推。
 **交接文档以仓库根的 [`handoff.md`](../handoff.md) 为准**，`docs/handoff.md` 是历史版本。
 
+## 0. 进度
+
+| 批次 | 状态 | 实测 |
+|---|---|---|
+| A 五个局部根因 | ✅ 完成（`a4ab910`） | **+66 / −0**，test262 17407 → 17472（95.2%） |
+| B Proxy 穿透 | 待做 | `Proxy` 目录 44 条 |
+| C Generator 原型链 | 待做 | 三族合计 50 条 |
+| D TypedArray.set / split / Date | 待做 | 25 + 15 + 22 条 |
+
+批次 A 实际比计划的 62 条多 4 条，而且多出来的部分不是计划的功劳 —— 是**顺手照出来的**：
+`Symbol.prototype[Symbol.toPrimitive]` 当初用**字符串键**定义（`ToPrimitive` 看不见它，
+功能靠 `toString` 兜底"碰巧"能用），以及 `String.prototype.concat` 不走 `ToString`。
+
 ## 1. 实测现状（本机重跑，不是抄来的）
 
 ```
-test262  17407/18357 runnable pass (94.8%), 950 fail, 5539 unsupported of 23896 total
+test262  17472/18357 runnable pass (95.2%), 885 fail, 5539 unsupported of 23896 total
 ```
+
+（批次 A 之前是 `17407/18357 (94.8%)`。）
 
 本机（macOS）比基线多 1 条 —— `Array/S15.4_A1.1_T10`，是 `ulimit -v` 在 macOS 上静默失效，
 基线在 Linux 上测的，这是老账不是修复（`test262-status.md` §2 末尾有同一条说明）。
