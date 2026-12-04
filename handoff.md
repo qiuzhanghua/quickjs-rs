@@ -38,6 +38,12 @@ test262  17406/18357 runnable pass (94.8%), 951 fail, 5539 unsupported of 23896 
 
 ## 3. 下一块的优先级（按实测失败数排序）
 
+> **这一节的数据已过时一层**：真正的排期在 [`docs/plan-next.md`](docs/plan-next.md)，
+> 那一份把下面这些目录级数字**下钻到了根因**（每个根因都跑过探针，不是猜的）。
+> 保留这张表是因为「哪个目录最差」仍然成立，但它不能直接当待办用 —— 46 条
+> `Object/prototype` 里有 15 条其实是同一个 `@@toStringTag` 根因，另外 8 条是 `__proto__` 的
+> `SetImmutablePrototype`。
+
 ```
   61  built-ins/TypedArray/prototype      1335/1396 (95.6%)
   52  built-ins/String/prototype           1017/1069 (95.1%)
@@ -173,9 +179,14 @@ python3 scripts/test262-diff.py /tmp/full.txt
 
 ## 8. 待办
 
-- [ ] **push 五个 tag 和 5 个 commit 到 `gh`**（`git push gh main --tags`）——本次交接时尚未 push
-- [ ] 下一块：`Object/prototype`（46 条，81.5%）或 `TypedArray/prototype`（61 条，95.6%）
+- [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— **已完成**：`git ls-remote --tags gh 'v0.16*'`
+  能看到 `v0.16.2`–`v0.16.6`，crates.io 上三个 crate 的 `max_version` 都是 `0.16.6`
+- [x] ~~下一块：`Object/prototype` 或 `TypedArray/prototype`~~ —— **已定排期**，见
+  [`docs/plan-next.md`](docs/plan-next.md)：五个局部根因（Proxy `null` trap、Map/Set 交叉
+  内部槽、`@@toStringTag`、`Function.prototype[@@hasInstance]`、`trim` 空白集合）合成批次 A，
+  约 62 条，每个根因都有探针证据
 - [ ] 未跟踪的 `.tmp/` 探针目录已在提交前删除；需要时重建
+- [ ] 根 `handoff.md` 与 `docs/handoff.md` 两份并存，后者已标为历史指针
 
 ## 9. 已知遗留
 
