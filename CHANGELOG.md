@@ -2,6 +2,47 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.6 — 2026-12-05
+
+**`Array` 的三个「顺序」错误：`splice` 的三阶段、`reverse` 的 `Get`、`toReversed` 的降序读。**
+
+`Array/prototype` 剩余失败里最大的三条都不是算错值。
+
+### `splice` 的三个阶段必须按序
+
+§23.1.3.29 是 `Set` 元素 → `Delete` 尾部多余索引 → `Set length`。我们写成了"先设 length
+再写元素"，于是缩短的 `splice` 留下旧尾巴：
+
+```js
+var obj = {0:0,1:1,2:2,3:3}; obj.length = 4;
+obj.splice(0, 3, 4, 5);   // length 变 3，但 obj[3] 还是 3
+```
+
+先设 length 之后第 2 步无从观察——`length` 已经把它隐藏了。
+
+### `reverse`/`splice` 读元素必须走 `Get`
+
+`padded_elements` 读密集向量，不查原型链。而这三个方法在规范里是通用的，每步都是
+`HasProperty` + `Get`：
+
+```js
+Array.prototype[1] = 1;
+var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
+```
+
+### `toReversed` 降序读、升序写，`ArrayCreate` 在最前
+
+§23.1.3.34 里 `k` 从 `len-1` 降到 0，写到 `len-k-1`。所以 `a[2]` 的 getter 先跑、`result[0]`
+先写。升序读再反转向量，值对了顺序错了，还把接收者快照了。
+
+`ArrayCreate(len)` 在**读任何索引之前**，所以超长 `length` 是 `RangeError` 且那些会抛异常
+的 getter 一次都不跑。
+
+### 实测
+
+test262 **17399 → 17406/18357（94.8%）**，逐用例 **+7 / −0**。
+`splice` 65/79 → **69/79**，`reverse` 13/18 → **15/18**，`toReversed` 15/17 → **17/17**。
+
 ## v0.16.5 — 2026-12-05
 
 **`v` 模式从"当 `u` 用"到真有早期错误；`RegExp.prototype` 的十个访问器全都不认识自己。**

@@ -1716,26 +1716,39 @@ fn splice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     let removed: Vec<Value> = current
         .splice(start..start + remove, args.iter().skip(2).cloned())
         .collect();
-    // The new length goes through `[[Set]]`, not the array fast path: `splice` is generic
-    // over array-likes, and a plain object's `length` is an ordinary own property that
-    // `array_set_length` cannot reach. Writing the vector directly left
-    // `{0:0,1:1,length:2}.splice(-2,-1,2,3)` at `length === 2` with four elements stored
-    // (`S15.4.4.12_A2_T2` and its three siblings).
+    // §23.1.3.29 runs three phases in this order, and the order is observable:
     //
-    // An actual array takes the fast path, which also skips the `[[Set]]` overhead that
-    // `sort`/`reverse` cannot avoid.
+    // 1. `Set(O, k, …)` for every surviving element (steps 13–15);
+    // 2. `DeletePropertyOrThrow(O, k)` for the indices the new shorter length leaves behind
+    //    (step 16) — without this a shrinking `splice` left the old tail in place, so
+    //    `{0:0,1:1,2:2,3:3}.splice(0,3,4,5)` still had `obj[3] === 3`
+    //    (`S15.4.4.12_A2_T1`);
+    // 3. `Set(O, "length", len - actualDeleteCount + insertCount, true)` **last** (step 17).
+    //
+    // Setting the length first is what the old code did, and it made step 2 impossible to
+    // see. An actual array takes the fast path for the length and for the tail, which is
+    // also what keeps `array_set_length` from having to re-scan.
+    let new_length = current.len();
+    for (index, value) in current.iter().enumerate() {
+        store_or_throw(interp, &array, index, value.clone())?;
+    }
+    // Delete the tail the shortened length exposes. `length` was `length` before, so every
+    // index from `new_length` up to (but not including) it has to go.
+    for index in new_length..length {
+        let key = PropertyKey::from(index.to_string());
+        if interp.has_property_key(&array, &key)? {
+            interp.delete_property_key(&array, &key)?;
+        }
+    }
     if array.is_array() {
-        array.array_set_length(interp.heap, current.len());
+        array.array_set_length(interp.heap, new_length);
     } else {
         interp.set_property_with_key(
             &array,
             &PropertyKey::from("length"),
-            Value::Int(current.len() as i32),
+            Value::Int(new_length as i32),
             crate::interp::DeleteFailure::Throw,
         )?;
-    }
-    for (index, value) in current.into_iter().enumerate() {
-        store_or_throw(interp, &array, index, value)?;
     }
     // `removed` keeps its holes: `new Array(3).splice(0,1)` is one hole, not `undefined`.
     // The species array is created after the removal, because its length is only known
@@ -1863,10 +1876,27 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 /// (`reverse`, `sort`) still has to see all three positions, and it may allocate them: it
 /// is about to write them back anyway.
 fn padded_elements(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Vec<Value>> {
-    let mut items = elements(interp, object)?;
+    // Read through `HasProperty` + `Get`, not the element vector. `reverse`/`splice`/`sort`
+    // are generic and the spec walks them with `Get`, so an index the *prototype* supplies
+    // is present:
+    //
+    //     Array.prototype[1] = 1; var x = [0]; x.length = 2; x.reverse(); // x[0] === 1
+    //
+    // Reading the vector instead answered `undefined` and left a hole
+    // (`S15.4.4.8_A4_T1`). A hole stays a `Hole` so the caller can turn it into a delete.
     let length = receiver_length(interp, object)?;
-    if length > items.len() {
-        items.resize(length, Value::Hole);
+    let mut items: Vec<Value> = Vec::with_capacity(length);
+    for index in 0..length {
+        let key = PropertyKey::from(index.to_string());
+        if interp.has_property_key(object, &key)? {
+            items.push(
+                interp
+                    .get_property_key(object, &key)?
+                    .unwrap_or(Value::Undefined),
+            );
+        } else {
+            items.push(Value::Hole);
+        }
     }
     Ok(items)
 }
@@ -2336,13 +2366,31 @@ fn dense_elements(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Ve
 fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let object = receiver(interp, &this)?;
     let length = receiver_length(interp, &object)?;
-    // `toReversed` ignores `@@species` on purpose — §23.1.3.34 says `ArrayCreate(len)`, and
-    // `ignores-species` asserts `.constructor` is never even read.
+    // `ArrayCreate(len)` runs **before** any index is read, so an absurd `length` is a
+    // `RangeError` and the throwing getters below are never reached
+    // (`length-exceeding-array-length-limit` installs getters that throw if touched).
+    // The limit check is `ArrayCreate`'s, done first so a bad `length` never reaches a
+    // getter.
+    array_create_length(interp, length)?;
     let result = interp.new_array_of_length(length);
-    let mut items = dense_elements(interp, &object)?;
-    items.reverse();
-    for (index, value) in items.into_iter().enumerate() {
-        interp.create_data_property_or_throw(&result, index, value)?;
+    // §23.1.3.34 reads the source **descending**: `k` runs from `len - 1` down to 0, and the
+    // results are written to `len - k - 1`. So a getter on `a[2]` runs first, and the write
+    // to `result[0]` happens before `a[1]` is read. Reading ascending and then reversing the
+    // vector gets the values right and the order wrong (`get-descending-order`), and it also
+    // snapshots the receiver: `length-decreased-while-iterating` has a getter that shortens
+    // the array mid-walk and expects the already-shortened state to be seen.
+    for k in (0..length).rev() {
+        let key = PropertyKey::from(k.to_string());
+        // `Get`, so an absent index reads as `undefined` **and** an index the prototype
+        // supplies is found — `holes-not-preserved` expects `[4,3,2,undefined,0]` from an
+        // array with one hole, because `toReversed` materialises the hole rather than
+        // leaving a gap. A hole is still skipped by `HasProperty` when the prototype has
+        // nothing there, and then `Get` answers `undefined` anyway, so a single `Get`
+        // covers both.
+        let value = interp
+            .get_property_key(&object, &key)?
+            .unwrap_or(Value::Undefined);
+        interp.create_data_property_or_throw(&result, length - k - 1, value)?;
     }
     Ok(Value::Object(result))
 }

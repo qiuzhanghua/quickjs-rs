@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17399（94.8%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 958 |
+| **可运行中通过** | **17406（94.8%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 951 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -2654,6 +2654,46 @@ if !object.is_extensible() && !object.has_own(&arg(args, 1).to_js_string())
 `lastIndex = undefined` 在全局 regexp 上此前返回 `null`：`to_js_number(undefined)` 是 `NaN`，
 而代码把「非有限」一律当越界。规范是 `ToLength`，它**钳位**而不拒绝：`NaN` → 0、
 负数 → 0、小数截断，只有 `+Infinity` 才是"越界"。
+
+### 4.50 `splice`/`reverse`/`toReversed` 的三个「顺序」错误（✅ 已修，+7 例）
+
+`Array/prototype` 的剩余失败里，最大的三条都不是算错值，而是**动作顺序**。
+
+#### `splice` 的三个阶段必须按序
+
+§23.1.3.29 是 `Set` 元素 → `Delete` 尾部多余索引 → `Set length`，而我们写成了
+"先设 length、再写元素"。于是缩短的 `splice` 留下了旧尾巴：
+
+```js
+var obj = {0:0,1:1,2:2,3:3}; obj.length = 4;
+obj.splice(0, 3, 4, 5);   // length 变 3，但 obj[3] 还是 3
+```
+
+先设 length 之后，第 2 步根本无从观察——`length` 已经把它隐藏了。
+
+#### `reverse`/`splice` 读元素必须走 `Get`
+
+`padded_elements` 读的是密集元素向量，不查原型链。而这三个方法在规范里是通用的，
+每一步都是 `HasProperty` + `Get`：
+
+```js
+Array.prototype[1] = 1;
+var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
+```
+
+读向量答 `undefined` 并留下一个洞。
+
+#### `toReversed` 是**降序**读、**升序**写，而且 `ArrayCreate` 在最前
+
+§23.1.3.34 里 `k` 从 `len-1` 降到 0，写到 `len-k-1`。所以 `a[2]` 的 getter 先跑，
+`result[0]` 先写。原来升序读再反转向量，值对了顺序错了（`get-descending-order`），
+也把接收者快照了（`length-decreased-while-iterating` 的 getter 会中途缩短数组）。
+
+而 `ArrayCreate(len)` 在**读任何索引之前**，所以超长 `length` 是 `RangeError` 且那些
+会抛异常的 getter 一次都不跑。
+
+**实测**：`splice` 65/79 → **69/79**，`reverse` 13/18 → **15/18**，`toReversed` 15/17 → **17/17**，
+逐用例 **+7 / −0**。
 
 **实测**：`RegExp/prototype` 64 → **16**，`unicodeSets` 8/37 → **35/37**，`exec` 69/77 → **75/77**，
 逐用例 **+56 / −0**。
