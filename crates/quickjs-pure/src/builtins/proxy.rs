@@ -46,7 +46,14 @@ fn target_and_handler(interp: &mut Interp<'_>, args: &[Value]) -> JsResult<(Gc<J
 }
 
 /// `new Proxy(target, handler)`.
+///
+/// §27.2.1.1 step 1: `new.target` is required, so a plain call is a `TypeError` — unlike
+/// almost every other constructor, which either works without `new` or has a `[[Call]]`
+/// that refuses for its own reason. `Proxy({}, {})` used to build a proxy.
 fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if !interp.is_constructing() {
+        return Err(interp.type_error("Proxy must be called with new"));
+    }
     let (target, handler) = target_and_handler(interp, args)?;
     Ok(Value::Object(interp.new_proxy(target, handler)))
 }

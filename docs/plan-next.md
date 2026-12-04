@@ -8,9 +8,14 @@
 | 批次 | 状态 | 实测 |
 |---|---|---|
 | A 五个局部根因 | ✅ 完成（`a4ab910`） | **+66 / −0**，test262 17407 → 17472（95.2%） |
-| B Proxy 穿透 | 待做 | `Proxy` 目录 44 条 |
+| B Proxy 穿透 | ✅ 完成（v0.16.7） | **+58 / −0**，`Proxy` 目录 230/274 → **274/274**，全量 17530（95.5%） |
 | C Generator 原型链 | 待做 | 三族合计 50 条 |
-| D TypedArray.set / split / Date | 待做 | 25 + 15 + 22 条 |
+| D TypedArray.set / split / Date | 待做 | 25 + 15 + 22 条（现在是最大的三簇） |
+
+批次 B 的教训值得记一笔：那 44 条失败**不是一个功能缺失，而是九个内部方法里同一条规则的
+九次违反**（"`target.[[X]]` 是内部方法，不是属性表"）。同一条规则还在三处 schema 之外的地方
+藏着（`propertyIsEnumerable`、原型链回退、数组写入的内联快路径）。详见
+[`test262-status.md`](test262-status.md) §4.51。
 
 批次 A 实际比计划的 62 条多 4 条，而且多出来的部分不是计划的功劳 —— 是**顺手照出来的**：
 `Symbol.prototype[Symbol.toPrimitive]` 当初用**字符串键**定义（`ToPrimitive` 看不见它，
@@ -19,7 +24,7 @@
 ## 1. 实测现状（本机重跑，不是抄来的）
 
 ```
-test262  17472/18357 runnable pass (95.2%), 885 fail, 5539 unsupported of 23896 total
+test262  17530/18357 runnable pass (95.5%), 827 fail, 5539 unsupported of 23896 total
 ```
 
 （批次 A 之前是 `17407/18357 (94.8%)`。）

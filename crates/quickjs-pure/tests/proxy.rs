@@ -376,7 +376,12 @@ print(kind(() => JSON.stringify(new Proxy({}, {
 }))));
 "#
         ),
-        "{\"j\":1}\ntrue\n{\"s\":2}\ntrue\nk\n{}\n"
+        // The last case is a `TypeError`, not `{}`: `{enumerable: false}` completes to a
+        // **non-configurable** descriptor (`CompletePropertyDescriptor` defaults everything
+        // but `[[Value]]` to `false`), and there is no such property on the target. A trap
+        // may not invent one (§10.5.5 step 17.a) — it is the same rule as
+        // `Proxy/getOwnPropertyDescriptor/resultdesc-is-not-configurable-targetdesc-is-undefined`.
+        "{\"j\":1}\ntrue\n{\"s\":2}\ntrue\nk\nTypeError\n"
     );
 }
 

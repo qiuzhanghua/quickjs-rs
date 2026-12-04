@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17472（95.2%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 885 |
+| **可运行中通过** | **17530（95.5%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 827 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2707,6 +2707,77 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 **实测**：17233 → **17284/18357（93.9% → 94.2%）**，逐用例 **+51 / −0**。
 `ThrowTypeError` 13/13、`Object/seal` 93/93、`Object/isFrozen` 59/59、
 `Object/isSealed` 33/33、`Object/preventExtensions` 40/40。
+
+### 4.51 代理的「穿透」：`target.[[X]]` 是内部方法，不是属性表（✅ 已修，+58 例）
+
+`Proxy` 目录 **230/274 → 274/274**，逐用例 **+58 / −0**（全量 17472 → 17530）。
+
+这一批的失败看着分散（`trap-is-{missing,null,undefined}-target-is-proxy`、`targetdesc-*`、
+`resultdesc-*`、`set/trap-is-missing-receiver-multiple-calls`……），其实是同一个错误：
+**没有 trap 时，规范说 `target.[[X]](…)`，我们做成了读 target 的属性表。**
+
+代理对象自己的属性表是**空的**（属性在 target 上），所以"读表"这个动作对 proxy target
+永远答 `undefined`，而所有基于它的不变量检查也就全部空转。同一条规则在九个内部方法里各错
+一次：
+
+| 内部方法 | 原来 | 现在 |
+|---|---|---|
+| `[[GetOwnProperty]]` | `ordinary_own_property(target)` | `object_get_own_property` |
+| `[[GetPrototypeOf]]` | `target.proto()`（proxy 的 proto 恒为 `None`） | `object_prototype_of` |
+| `[[SetPrototypeOf]]` | `target.set_proto(…)` | `object_set_prototype_of` |
+| `[[IsExtensible]]` | `target.is_extensible()` | `object_is_extensible` |
+| `[[PreventExtensions]]` | `target.set_extensible(false)` | `object_prevent_extensions` |
+| `[[DefineOwnProperty]]` 的不变量 | `ordinary_own_property` | `object_get_own_property` |
+| `[[Delete]]` / `[[HasProperty]]` 的不变量 | 同上 | 同上 |
+| `[[OwnPropertyKeys]]` 的不变量 | `target.property_entries()` | `object_own_property_keys` |
+
+顺带把 `is_fixed_property` 从自由函数改成方法（它要 `[[GetOwnProperty]]` 而不是表）。
+
+#### 三处「属性表读」在 schema 之外
+
+同一类错误在其它地方各露了一次头，每处都是一批失败：
+
+* `Object.prototype.propertyIsEnumerable` 读表 → 经代理的每个属性都答 `false`。
+  `verifyProperty` 用它交叉验证 `enumerable`，所以 **整个**
+  `Proxy/getOwnPropertyDescriptor/trap-is-*` 家族都在"描述符明明是对的"上翻红。
+* `get_property_key_for` 的原型链回退用静态 `lookup_key`，它顺着 `proto()` 走并在代理处
+  直接停下。于是 `Object.create(proxy)` 之后的**每一次读**都答 `undefined`。
+  修法是新的 `walk_get`：每一环都是真正的 `[[Get]]`（代理答自己的、host class 答自己的、
+  普通对象答 `[[GetOwnProperty]]`），并且**报告给 receiver**。
+* `fast_array_set`（`a[i] = v` 的内联快路径）在 `i` 是**洞**时直接写向量。洞不是自有属性，
+  `[[Set]]` 必须交给原型链 —— `new Array(1)` 配代理原型时 `set` trap 一次都不跑。
+
+#### `[[DefineOwnProperty]]` 的五个不变量
+
+§10.5.4 的关键是「Desc **has** [[Writable]]」：`{writable: false}` 与省略 `writable` 是同一个
+`Property`，被当成一样就放过了四个用例。所以 `DescriptorFields` 学会了两件事：
+
+1. 值**是否被指名**（`value`/`writable`/`enumerable`/`configurable` 本来就有）；
+2. 新加的 `get`/`set` 两位，用来知道描述符是**访问器**的。
+
+第 2 点还顺手修了一个更基础的错误：`Object.defineProperty(new Proxy(fn, {}), "prototype",
+{set: f})` 必须像直接在 `fn` 上那样**失败**（`fn.prototype` 是不可配置数据属性）。原来合并
+时把访问器那一半整个丢了，于是"成功"了。
+
+同一处的另一个错误：合并发生在**代理自己**的表上（永远是空），所以省略的属性一律落成
+`false`，`Object.defineProperty(new Proxy({a:1},{}), "a", {value:2})` 把 `a` **锁死**了。
+现在代理拿到的是**原样的部分描述符**，合并交给它最终落到的那个对象（没有 trap 时就是 target）。
+
+#### 两个「本来就该对」的错，被这批用例照出来
+
+* `RegExp` 的 `lastIndex` 用 `with_attributes(v, true, false)`，那个 helper 把
+  `configurable` 绑在 `writable` 上 → `lastIndex` 可配置、可删除。§22.2.5 要求
+  `{writable: true, enumerable: false, configurable: false}`。
+* `Reflect.setPrototypeOf(Object.preventExtensions({}), null)` 答 `true` 并真的改了原型；
+  `OrdinarySetPrototypeOf` 步骤 2 要求非扩展对象答 `false`。数组的 `length` 同理：
+  `Reflect.deleteProperty([1], "length")` 答 `true`。
+
+#### 还有一条：`indexOf` 先问 `HasProperty`
+
+修好 `walk_get` 之后，`Array/prototype/indexOf/calls-only-has-on-prototype-after-length-zeroed`
+从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
+§23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
+不是新错误。
 
 ### 4.11 代理的可调用性在撤销后被丢掉（+9 例）
 

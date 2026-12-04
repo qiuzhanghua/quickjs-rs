@@ -630,6 +630,16 @@ pub struct DescriptorFields {
     pub enumerable: bool,
     /// `[[Configurable]]` is named.
     pub configurable: bool,
+    /// `[[Get]]` is named.
+    ///
+    /// Needed to know that the descriptor is an *accessor* one. Without it, forwarding a
+    /// partial `{set: f}` to a target that owns a data property merged the generic fields
+    /// and dropped the accessor half entirely, so `Object.defineProperty(new
+    /// Proxy(function(){}, {}), "prototype", {set: f})` reported success where the same
+    /// call on the function itself refuses — and the proxy is required to refuse too.
+    pub get: bool,
+    /// `[[Set]]` is named. See [`DescriptorFields::get`].
+    pub set: bool,
 }
 
 impl Property {

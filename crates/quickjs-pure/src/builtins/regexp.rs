@@ -1482,9 +1482,19 @@ fn initialise(
         source: source.to_string(),
         flags: parsed.as_flag_string(),
     });
+    // §22.2.5 step 12: `{[[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: false}`.
+    // `with_attributes` ties `configurable` to `writable`, so it made `lastIndex` both
+    // writable *and* configurable — and a configurable property can be deleted, which is
+    // how `delete regExpProxy.lastIndex` and `getOwnPropertyDescriptor` both caught it.
     object.define(
         "lastIndex",
-        Property::with_attributes(Value::Int(0), true, false),
+        Property {
+            value: Some(Value::Int(0)),
+            writable: true,
+            enumerable: false,
+            configurable: false,
+            ..Property::default()
+        },
     );
     Ok(object)
 }

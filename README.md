@@ -10,7 +10,14 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.16.6**（minor）—— **`Array` 的三个「顺序」错误：`splice` 的三阶段、`reverse` 的 `Get`、`toReversed` 的降序读。**
+- 📌 **v0.16.7**（minor）—— **代理的「穿透」：`target.[[X]]` 是内部方法，不是属性表。**
+  `Proxy` 目录 **230/274 → 274/274**，全量 test262 **17472 → 17530（95.5%）**，
+  逐用例 **+58 / −0**。没有 trap 时规范说 `target.[[X]](…)`，实现做成"读 target 的属性表"；
+  代理自己的表是空的，所以对 proxy target 永远答 `undefined`，不变量检查也全部空转。
+  九个内部方法各错一次，`[[GetPrototypeOf]]` 最狠（proxy 的 `proto()` 恒为 `None`，链在那里断掉）。
+  同一条规则还藏在 `propertyIsEnumerable`、原型链回退 `lookup_key`、数组写入的内联快路径里。
+  见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 上一版 **v0.16.6**（minor）—— **`Array` 的三个「顺序」错误：`splice` 的三阶段、`reverse` 的 `Get`、`toReversed` 的降序读。**
   `splice` 写成"先设 length 再写元素"，于是缩短时旧尾巴还在（`length` 把第 2 步隐藏了）。
   `padded_elements` 读密集向量而不走 `HasProperty`+`Get`，于是 `Array.prototype[1] = 1;
   [0].reverse()` 看不到原型链上的元素。`toReversed` 必须**降序**读、升序写，且 `ArrayCreate`

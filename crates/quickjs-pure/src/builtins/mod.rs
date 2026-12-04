@@ -27,6 +27,10 @@ pub mod map;
 mod math;
 mod number;
 mod object;
+
+/// Re-exported for `Interp`'s `[[DefineOwnProperty]]`, which runs the same
+/// `ValidateAndApplyPropertyDescriptor` comparison on a merged descriptor.
+pub(crate) use object::same_accessor_half;
 pub mod promise;
 pub mod proxy;
 mod reflect;

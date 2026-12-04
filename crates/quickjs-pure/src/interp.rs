@@ -3119,16 +3119,32 @@ impl<'a> Interp<'a> {
         // the value and `enumerable` in place.
         //
         // The merge is a no-op when the property is absent: there is nothing to keep.
+        let was_partial = property.descriptor_fields.is_some();
         let property = match property.descriptor_fields {
             None => property,
             Some(fields) => {
                 let base = self.object_get_own_property(object, key)?;
                 let mut merged = base.clone().unwrap_or_default();
-                if fields.value {
-                    merged.value = property.value.clone();
-                }
-                if fields.writable {
-                    merged.writable = property.writable;
+                // §10.1.6.3 steps 9–11: the *kind* is decided by which fields the
+                // descriptor names, and switching kind discards the other half —
+                // `{set: f}` on a data property is an accessor with no getter, not a data
+                // property whose `get` happens to be absent.
+                let wants_accessor = fields.get || fields.set;
+                let wants_data = fields.value || fields.writable;
+                if wants_accessor {
+                    merged.value = None;
+                    merged.writable = false;
+                    merged.getter = property.getter.clone();
+                    merged.setter = property.setter.clone();
+                } else if wants_data {
+                    merged.getter = None;
+                    merged.setter = None;
+                    if fields.value {
+                        merged.value = property.value.clone();
+                    }
+                    if fields.writable {
+                        merged.writable = property.writable;
+                    }
                 }
                 if fields.enumerable {
                     merged.enumerable = property.enumerable;
@@ -3140,6 +3156,58 @@ impl<'a> Interp<'a> {
                 merged
             }
         };
+        // §10.1.6.3 steps 5–8 `ValidateAndApplyPropertyDescriptor`, on the **merged**
+        // descriptor. `define_property_on` runs the same check before it calls here, so an
+        // ordinary object is already covered; what is *not* is the forwarding a proxy does
+        // when it has no `defineProperty` trap (`target.[[DefineOwnProperty]](P, Desc)`
+        // lands here directly, because `object_define_own_property` is `[[DefineOwnProperty]]`
+        // spelled out). Without it, `Object.defineProperty(new Proxy(new String("str"), {}),
+        // "0", {value: "x"})` rewrote a non-writable, non-configurable index — the target's
+        // own define would have refused.
+        //
+        // Only partial descriptors are validated here. A whole `Property` passed by an
+        // internal caller (`Property::data(…)`) carries attributes that say nothing about
+        // what the descriptor "named", and those callers rely on the write landing.
+        if was_partial && let Some(existing) = self.object_get_own_property(object, key)? {
+            // Every branch below is gated on `!existing.configurable`: a *configurable*
+            // property may be reshaped however the descriptor likes, which is why an
+            // ordinary `{value: 2}` redefine of `{writable: false, configurable: true}`
+            // must succeed. Testing only `writable` refused that and broke
+            // `Object.defineProperty(funcProxy, "name", {value: "foo"})`.
+            let same_kind = existing.is_accessor() == property.is_accessor();
+            if !same_kind {
+                // Step 4: a non-configurable property may not change kind.
+                if !existing.configurable {
+                    return Ok(false);
+                }
+            } else if existing.is_accessor() {
+                // Step 6: an accessor's halves are its value.
+                if !existing.configurable
+                    && (!crate::builtins::same_accessor_half(&property.getter, &existing.getter)
+                        || !crate::builtins::same_accessor_half(&property.setter, &existing.setter))
+                {
+                    return Ok(false);
+                }
+            } else if !existing.configurable && !existing.writable {
+                // Step 7: a non-configurable *and* non-writable data property's value is
+                // fixed, and it may not become writable again.
+                if property.writable {
+                    return Ok(false);
+                }
+                let current = existing.value.clone().unwrap_or(Value::Undefined);
+                let requested = property.value.clone().unwrap_or(Value::Undefined);
+                if !current.same_value(&requested) {
+                    return Ok(false);
+                }
+            }
+            // Step 8: `[[Configurable]]: false` is a one-way door, and `[[Enumerable]]`
+            // is frozen with it.
+            if !existing.configurable
+                && (property.configurable || property.enumerable != existing.enumerable)
+            {
+                return Ok(false);
+            }
+        }
         // A host class that intercepts definitions owns the attributes of the properties it
         // defines: `_class`-style storage on the native side is the usual reason.
         if let Some(exotic) = object.exotic()
@@ -3255,11 +3323,18 @@ impl<'a> Interp<'a> {
 
     /// The `revoke` function for a proxy's slots.
     pub fn new_revoker(&self, slots: crate::object::ProxyRef) -> Gc<JsObject> {
-        JsObject::function(
+        let revoke = JsObject::function(
             self.heap,
             Some(self.realm.function_proto.clone()),
             Callable::Revoker(slots),
-        )
+        );
+        // §27.2.1.2 `Proxy.revocable` steps 6–7: the revoker is built with `length` 0 and
+        // `name` `""`, and both are **own** properties, `length` first. Leaving them to be
+        // inherited from `Function.prototype` reads the same but fails the three cases that
+        // check the own-property list (`revocation-function-{length,name,property-order}`).
+        revoke.define("length", Property::name_or_length(Value::Int(0)));
+        revoke.define("name", Property::name_or_length(self.string("")));
+        revoke
     }
 
     /// A new array.
@@ -5365,10 +5440,73 @@ impl<'a> Interp<'a> {
                 return Ok(Some(crate::object::length_value(length)));
             }
         }
+        // A proxy or a hooked exotic object anywhere above `object` makes the static
+        // table walk below wrong: a proxy's own table is *empty by design* (the properties
+        // live on its target), so the walk skipped that link entirely and everything behind
+        // it read as `undefined`. `Object.create(new Proxy({get x(){return this}}, {})).x`
+        // was the smallest case; test262's `Proxy/get/trap-is-{missing,null,undefined}
+        // -target-is-proxy.js` are the four.
+        if Self::chain_needs_dispatch(object) {
+            return self.walk_get(object, receiver, key);
+        }
         match lookup_key(object, key) {
             Some((_, property)) => self.read_property(property, object, receiver),
             None => Ok(None),
         }
+    }
+
+    /// `[[Get]]` over the prototype chain, one link at a time, with every link allowed to
+    /// answer for itself.
+    ///
+    /// The counterpart of the `lookup_key` shortcut above, used only when a link needs
+    /// dispatch. Each step is a real `[[GetOwnProperty]]` (so a proxy traps and an exotic
+    /// object hooks) and the read reports to `receiver`, which is what makes `this` inside
+    /// an inherited getter the object the read started from.
+    fn walk_get(
+        &mut self,
+        start: &Gc<JsObject>,
+        receiver: Option<&Value>,
+        key: &PropertyKey,
+    ) -> JsResult<Option<Value>> {
+        let receiver = receiver
+            .cloned()
+            .unwrap_or_else(|| Value::Object(start.clone()));
+        let mut current = Some(start.clone());
+        while let Some(holder) = current {
+            // A **proxy** in the chain answers `[[Get]]` itself — trap or not — so the walk
+            // has to ask it, not read its (empty) own-property table. `Object.create(new
+            // Proxy({}, {get: () => 3})).anything` is 3, and asking for the own property
+            // instead found nothing.
+            if let Some(value) = self.proxy_get(&holder, &receiver, key)? {
+                return Ok(Some(value));
+            }
+            // A host class's `get_property` trap replaces the whole read for that holder,
+            // prototype walk included — the same rule `get_property_key_for` applies to the
+            // first object.
+            if let Some(exotic) = holder.exotic()
+                && let Some(value) = exotic.get_property(self, &holder, key, &receiver)?
+            {
+                return Ok(Some(value));
+            }
+            if let Some(property) = self.object_get_own_property(&holder, key)? {
+                return self.read_property(property, &holder, Some(&receiver));
+            }
+            current = self.object_prototype_of(&holder)?;
+        }
+        Ok(None)
+    }
+
+    /// Whether `object` or anything above it has properties that cannot be read out of a
+    /// property table — a proxy, or an exotic object with a `get_own_property` hook.
+    ///
+    /// The static shortcut in [`Interp::get_property_key_for`] is worth keeping because it
+    /// is the hot path for every property read; this is the check that decides whether it
+    /// is safe to take it.
+    fn chain_needs_dispatch(object: &Gc<JsObject>) -> bool {
+        object
+            .chain()
+            .iter()
+            .any(|ancestor| ancestor.proxy_state().is_some() || ancestor.exotic().is_some())
     }
 
     /// The value a property read answers.
@@ -6072,14 +6210,28 @@ impl<'a> Interp<'a> {
         if let Some(proto) = object.proto() {
             return self.ordinary_set_with_receiver(&proto, receiver, key, value, on_failure);
         }
-        // Step 3: nowhere to inherit from, so create on the receiver — if it will take it.
+        // Step 3: nowhere above to inherit from. §10.1.9.2 step 1.d.iii substitutes the
+        // *default* data descriptor here, so control falls into step 2 exactly as if the
+        // target had owned a writable property — which means the **receiver's** own
+        // descriptor is asked for before the write. Skipping that question went straight to
+        // `CreateDataProperty`, so a proxy receiver's `getOwnPropertyDescriptor` trap never
+        // ran on an absent key (`Proxy/set/trap-is-missing-receiver-multiple-calls` counts
+        // exactly those calls).
         let Some(receiver_object) = receiver.as_object().cloned() else {
             return Ok(false);
         };
-        if !self.object_is_extensible(&receiver_object)? {
-            return Ok(false);
+        match self.object_get_own_property(&receiver_object, key)? {
+            Some(existing) if existing.is_accessor() || !existing.writable => Ok(false),
+            Some(existing) => self.object_define_own_property(
+                &receiver_object,
+                key,
+                Property {
+                    value: Some(value),
+                    ..existing
+                },
+            ),
+            None => self.object_define_own_property(&receiver_object, key, Property::data(value)),
         }
-        self.object_define_own_property(&receiver_object, key, Property::data(value))
     }
 
     /// [`lookup_key`] for a store, with a host class's `get_own_property` trap first.
@@ -6161,6 +6313,13 @@ impl<'a> Interp<'a> {
             object.array_set(self.heap, index as usize, Value::Hole);
             return Ok(true);
         }
+        // An array's `length` is a non-configurable own property that lives outside the
+        // property table, so `delete_key` finds nothing and reports success — `Reflect
+        // .deleteProperty([1], "length")` answered `true` and left `length` in place.
+        // §10.4.4.1 step 3 refuses it.
+        if key.as_str() == Some("length") && object.array_length().is_some() {
+            return Ok(false);
+        }
         // The same for an object that is not an array: only a delete that actually
         // removed the property ends the alias.
         let deleted = object.delete_key(key);
@@ -6223,14 +6382,27 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Whether `object`'s own property `key` is one the target refuses to lose.
+    /// Whether the target's own property `key` is one it refuses to lose.
     ///
     /// A non-configurable property is fixed: no trap may hide it, delete it, or change
-    /// its value behind the target's back. This goes through
-    /// [`Self::ordinary_own_property`] rather than the property table so that an array's
-    /// elements and its `length` — both fixed, both outside the table — are covered.
-    fn is_fixed_property(target: &Gc<JsObject>, key: &PropertyKey) -> Option<Property> {
-        Self::ordinary_own_property(target, key).filter(|property| !property.configurable)
+    /// its value behind the target's back.
+    ///
+    /// A **method**, not a free function, because §10.5.1's invariants say
+    /// `target.[[GetOwnProperty]](P)` and the target may itself be a proxy: reading its
+    /// property table directly finds nothing (a proxy's table is empty by design), so every
+    /// invariant check silently passed for a proxy target. That is what
+    /// `Proxy/*/trap-is-*-target-is-proxy.js` are for, and what the batch-B commit fixes.
+    /// [`Self::ordinary_own_property`] still does the work for an ordinary target, which is
+    /// where an array's elements and its `length` — both fixed, both outside the table —
+    /// are covered.
+    fn fixed_property(
+        &mut self,
+        target: &Gc<JsObject>,
+        key: &PropertyKey,
+    ) -> JsResult<Option<Property>> {
+        Ok(self
+            .object_get_own_property(target, key)?
+            .filter(|property| !property.configurable))
     }
 
     /// `[[Get]]` on a proxy. `Some` means the proxy answered, `None` means "not a proxy".
@@ -6257,7 +6429,7 @@ impl<'a> Interp<'a> {
                     .unwrap_or(Value::Undefined),
             ));
         };
-        if let Some(fixed) = Self::is_fixed_property(&target, key) {
+        if let Some(fixed) = self.fixed_property(&target, key)? {
             if fixed.is_accessor() {
                 // A fixed accessor with no getter must read as `undefined`.
                 let has_getter = fixed
@@ -6327,7 +6499,7 @@ impl<'a> Interp<'a> {
         if !result.to_boolean() {
             return Ok(Some(false));
         }
-        if let Some(fixed) = Self::is_fixed_property(&target, key) {
+        if let Some(fixed) = self.fixed_property(&target, key)? {
             if fixed.is_accessor() {
                 let has_setter = fixed
                     .setter
@@ -6348,7 +6520,9 @@ impl<'a> Interp<'a> {
             }
         }
         // A new property cannot appear on a target that refuses new properties.
-        if Self::ordinary_own_property(&target, key).is_none() && !target.is_extensible() {
+        if self.object_get_own_property(&target, key)?.is_none()
+            && !self.object_is_extensible(&target)?
+        {
             return Err(self.type_error(format!(
                 "proxy 'set' added '{key}' to a non-extensible target"
             )));
@@ -6370,15 +6544,15 @@ impl<'a> Interp<'a> {
         else {
             return Ok(Some(self.has_own_or_inherited(&target, key)?));
         };
-        if !result.to_boolean() && Self::is_fixed_property(&target, key).is_some() {
+        if !result.to_boolean() && self.fixed_property(&target, key)?.is_some() {
             return Err(self.type_error(format!(
                 "proxy 'has' denied the non-configurable property '{key}'"
             )));
         }
         // A non-extensible target cannot grow, so every own property it *has* is fixed.
         if !result.to_boolean()
-            && !target.is_extensible()
-            && Self::ordinary_own_property(&target, key).is_some()
+            && !self.object_is_extensible(&target)?
+            && self.object_get_own_property(&target, key)?.is_some()
         {
             return Err(self.type_error(format!(
                 "proxy 'has' denied the own property '{key}' of a non-extensible target"
@@ -6401,14 +6575,14 @@ impl<'a> Interp<'a> {
         else {
             return Ok(Some(self.delete_property_key(&target, key)?));
         };
-        if result.to_boolean() && Self::is_fixed_property(&target, key).is_some() {
+        if result.to_boolean() && self.fixed_property(&target, key)?.is_some() {
             return Err(self.type_error(format!(
                 "proxy 'deleteProperty' removed the non-configurable property '{key}'"
             )));
         }
         if result.to_boolean()
-            && !target.is_extensible()
-            && Self::ordinary_own_property(&target, key).is_some()
+            && !self.object_is_extensible(&target)?
+            && self.object_get_own_property(&target, key)?.is_some()
         {
             return Err(self.type_error(format!(
                 "proxy 'deleteProperty' removed '{key}' from a non-extensible target"
@@ -6440,21 +6614,30 @@ impl<'a> Interp<'a> {
             }
             keys.push(key);
         }
-        for (key, property) in target.property_entries() {
-            if !property.configurable && !keys.contains(&key) {
+        // The invariants are stated over `target.[[OwnPropertyKeys]]()` and
+        // `target.[[GetOwnProperty]](key)`, so both have to dispatch: a proxy target's own
+        // table is empty, which made every check below vacuous.
+        let target_keys = self.object_own_property_keys(&target)?;
+        let extensible = self.object_is_extensible(&target)?;
+        for key in &target_keys {
+            if keys.contains(key) {
+                continue;
+            }
+            if self.fixed_property(&target, key)?.is_some() {
                 return Err(self.type_error(format!(
                     "proxy 'ownKeys' dropped the non-configurable key '{key}'"
                 )));
             }
-            if !target.is_extensible() && !keys.contains(&key) {
+            if !extensible {
                 return Err(self.type_error(format!(
                     "proxy 'ownKeys' dropped '{key}', which a non-extensible target owns"
                 )));
             }
         }
-        if !target.is_extensible() {
-            let own = target.property_entries().len();
-            if keys.len() != own {
+        if !extensible {
+            // §10.5.11 step 12: the lists must match one for one, in any order.
+            if keys.len() != target_keys.len() || target_keys.iter().any(|key| !keys.contains(key))
+            {
                 return Err(
                     self.type_error("proxy 'ownKeys' does not match its non-extensible target")
                 );
@@ -6479,49 +6662,165 @@ impl<'a> Interp<'a> {
             vec![Value::Object(target.clone()), key_value],
         )?
         else {
-            // No trap: the target's own descriptor is the answer. This has to go through
-            // the same synthesis an ordinary object gets, because a proxy's own property
-            // table is empty by design — reading it directly reported `undefined` for
-            // every key, including an array's indices and `length`.
-            return Ok(Some(Self::ordinary_own_property(&target, key)));
+            // No trap: `? target.[[GetOwnProperty]](P)` — the **internal method**, not the
+            // property table. Two things ride on that choice: a target that is itself a
+            // proxy has to re-dispatch (its own table is empty, so reading it reported
+            // `undefined` for every key, `Object.keys` then dropped them all), and an array's
+            // indices and `length` live outside the table and need the ordinary synthesis.
+            // `object_get_own_property` does both.
+            return Ok(Some(self.object_get_own_property(&target, key)?));
         };
-        let answer = if matches!(result, Value::Undefined) {
-            None
-        } else {
-            Some(self.property_from_descriptor(&result)?)
-        };
-        let fixed = Self::is_fixed_property(&target, key);
-        match (&answer, &fixed) {
-            // A non-configurable property cannot be reported as absent.
-            (None, Some(_)) => {
-                return Err(self.type_error(format!(
-                    "proxy 'getOwnPropertyDescriptor' hid the non-configurable property '{key}'"
-                )));
-            }
-            (Some(descriptor), Some(fixed)) => {
-                if descriptor.configurable {
+        // §10.5.5 step 10: neither `undefined` nor an object is a `TypeError` **before**
+        // `ToPropertyDescriptor` runs, because that operation would box the primitive
+        // (`ToPropertyDescriptor(1)` is not `ToPropertyDescriptor(Object(1))`) and answer an
+        // empty descriptor instead of refusing.
+        if !matches!(result, Value::Undefined | Value::Object(_)) {
+            return Err(self.type_error(
+                "proxy 'getOwnPropertyDescriptor' must return an object or undefined",
+            ));
+        }
+        let target_desc = self.object_get_own_property(&target, key)?;
+        let extensible = self.object_is_extensible(&target)?;
+        let Some(descriptor) = (match result {
+            Value::Undefined => None,
+            _ => Some(self.property_from_descriptor(&result)?),
+        }) else {
+            // Steps 12.a–12.d: reporting absent is allowed only when the target's own
+            // descriptor is configurable *and* the target can still grow back.
+            if let Some(target_desc) = &target_desc {
+                if !target_desc.configurable {
                     return Err(self.type_error(format!(
-                        "proxy 'getOwnPropertyDescriptor' made '{key}' configurable"
+                        "proxy 'getOwnPropertyDescriptor' hid the non-configurable property '{key}'"
                     )));
                 }
-                if fixed.is_accessor() != descriptor.is_accessor() {
+                if !extensible {
+                    return Err(self.type_error(format!(
+                        "proxy 'getOwnPropertyDescriptor' hid '{key}' from a non-extensible target"
+                    )));
+                }
+            }
+            return Ok(Some(None));
+        };
+        // Steps 15/16: a non-configurable answer has to be *compatible* with the target,
+        // which is a stronger requirement than "the target is not contradicting it" — the
+        // four branches below are each one test262 case.
+        if !descriptor.configurable {
+            let Some(target_desc) = &target_desc else {
+                return Err(self.type_error(format!(
+                    "proxy 'getOwnPropertyDescriptor' invented the non-configurable property '{key}'"
+                )));
+            };
+            if target_desc.configurable {
+                return Err(self.type_error(format!(
+                    "proxy 'getOwnPropertyDescriptor' made '{key}' non-configurable"
+                )));
+            }
+            let target_is_data = !target_desc.is_accessor();
+            let result_is_data = !descriptor.is_accessor();
+            if result_is_data && !target_is_data {
+                return Err(self.type_error(format!(
+                    "proxy 'getOwnPropertyDescriptor' changed the kind of '{key}'"
+                )));
+            }
+            if target_is_data && !target_desc.writable {
+                if !result_is_data {
                     return Err(self.type_error(format!(
                         "proxy 'getOwnPropertyDescriptor' changed the kind of '{key}'"
                     )));
                 }
-                if !fixed.is_accessor() && !fixed.writable {
-                    let fixed_value = fixed.value.clone().unwrap_or(Value::Undefined);
-                    let reported = descriptor.value.clone().unwrap_or(Value::Undefined);
-                    if !fixed_value.same_value(&reported) {
+                if descriptor.writable {
+                    return Err(self.type_error(format!(
+                        "proxy 'getOwnPropertyDescriptor' made the read-only '{key}' writable"
+                    )));
+                }
+                let fixed_value = target_desc.value.clone().unwrap_or(Value::Undefined);
+                let reported = descriptor.value.clone().unwrap_or(Value::Undefined);
+                if !fixed_value.same_value(&reported) {
+                    return Err(self.type_error(format!(
+                        "proxy 'getOwnPropertyDescriptor' changed the value of '{key}'"
+                    )));
+                }
+            }
+            // Step 16.d: a reported *read-only* data property needs a real read-only data
+            // property behind it. Missing this let a trap bolt a frozen property onto a
+            // writable target intent (`resultdesc-is-not-configurable-not-writable-
+            // targetdesc-is-writable`).
+            if result_is_data && !descriptor.writable {
+                if !target_is_data {
+                    return Err(self.type_error(format!(
+                        "proxy 'getOwnPropertyDescriptor' changed the kind of '{key}'"
+                    )));
+                }
+                if target_desc.writable {
+                    return Err(self.type_error(format!(
+                        "proxy 'getOwnPropertyDescriptor' made '{key}' read-only"
+                    )));
+                }
+            }
+            if descriptor.is_accessor() {
+                // Step 16.e: a getter the target does not have may not be invented, and
+                // vice versa.
+                let same = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
+                    (None | Some(Value::Undefined), None | Some(Value::Undefined)) => true,
+                    (Some(a), Some(b)) => a.same_value(b),
+                    _ => false,
+                };
+                if !same(&target_desc.getter, &descriptor.getter)
+                    || !same(&target_desc.setter, &descriptor.setter)
+                {
+                    return Err(self.type_error(format!(
+                        "proxy 'getOwnPropertyDescriptor' changed the accessors of '{key}'"
+                    )));
+                }
+            }
+        }
+        // Step 18, the mirror of 17.b: a trap may not report a **configurable** property
+        // where the target's own is locked. Without it a handler could advertise
+        // `{value: 1, configurable: true}` for a non-configurable property, and a caller
+        // that believed it would try to redefine something it cannot.
+        if descriptor.configurable
+            && let Some(target_desc) = &target_desc
+            && !target_desc.configurable
+        {
+            return Err(self.type_error(format!(
+                "proxy 'getOwnPropertyDescriptor' made '{key}' configurable"
+            )));
+        }
+        // §10.5.5 step 17: a target that cannot grow may not have a property **appear**
+        // through the trap either, however well-formed the descriptor is. This is the
+        // `resultdesc-is-invalid-descriptor` case: a perfectly valid descriptor for a key
+        // the frozen target does not own.
+        if !extensible {
+            let Some(target_desc) = &target_desc else {
+                return Err(self.type_error(format!(
+                    "proxy 'getOwnPropertyDescriptor' invented '{key}' on a non-extensible target"
+                )));
+            };
+            if target_desc.is_accessor() == descriptor.is_accessor() {
+                let target_is_data = !target_desc.is_accessor();
+                let result_is_data = !descriptor.is_accessor();
+                if target_is_data && !target_desc.writable && descriptor.writable {
+                    return Err(self.type_error(format!(
+                        "proxy 'getOwnPropertyDescriptor' made the read-only '{key}' writable"
+                    )));
+                }
+                if !result_is_data && !target_is_data {
+                    let same = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
+                        (None | Some(Value::Undefined), None | Some(Value::Undefined)) => true,
+                        (Some(a), Some(b)) => a.same_value(b),
+                        _ => false,
+                    };
+                    if !same(&target_desc.getter, &descriptor.getter)
+                        || !same(&target_desc.setter, &descriptor.setter)
+                    {
                         return Err(self.type_error(format!(
-                            "proxy 'getOwnPropertyDescriptor' changed the value of '{key}'"
+                            "proxy 'getOwnPropertyDescriptor' changed the accessors of '{key}'"
                         )));
                     }
                 }
             }
-            _ => {}
         }
-        Ok(Some(answer))
+        Ok(Some(Some(descriptor)))
     }
 
     /// One `[[DefineOwnProperty]]` step of `SetIntegrityLevel` on a proxy (§7.3.3 step 3.a).
@@ -6586,29 +6885,101 @@ impl<'a> Interp<'a> {
             vec![Value::Object(target.clone()), key_value, descriptor],
         )?
         else {
+            // No trap: `? target.[[DefineOwnProperty]](P, Desc)`. `None` is the "keep
+            // going" answer and `object_define_own_property` turns it into exactly that
+            // forwarding — see the note there. (Reading it as "not a proxy" would define
+            // the property on the proxy object itself, whose table is empty and which no
+            // read ever consults.)
             return Ok(None);
         };
         if !result.to_boolean() {
             return Ok(Some(false));
         }
-        let fixed = Self::is_fixed_property(&target, key);
-        let creating = Self::ordinary_own_property(&target, key).is_none();
-        if creating && !target.is_extensible() {
+        // §10.5.4 steps 9–15. Every branch below is keyed on a descriptor field being
+        // **named** (`Desc has [[Writable]]`), which is what `descriptor_fields` carries:
+        // `{writable: false}` and an omitted `writable` are the same `Property` otherwise,
+        // and treating them alike made four cases pass a descriptor the target contradicts.
+        let target_desc = self.object_get_own_property(&target, key)?;
+        let extensible = self.object_is_extensible(&target)?;
+        let named = property
+            .descriptor_fields
+            .unwrap_or(crate::object::DescriptorFields {
+                value: false,
+                writable: false,
+                enumerable: false,
+                configurable: false,
+                get: false,
+                set: false,
+            });
+        if named.configurable && !property.configurable {
+            let Some(target_desc) = &target_desc else {
+                return Err(self.type_error(format!(
+                    "proxy 'defineProperty' invented the non-configurable '{key}'"
+                )));
+            };
+            if target_desc.configurable {
+                return Err(self.type_error(format!(
+                    "proxy 'defineProperty' made '{key}' non-configurable"
+                )));
+            }
+        }
+        // Step 11's other half: reporting that a property was made *configurable* needs a
+        // property that is configurable. Without it `Object.defineProperty(proxy, "foo",
+        // {value: 1, configurable: true})` claimed success over a non-configurable `foo`
+        // and changed nothing (`targetdesc-not-compatible-descriptor-not-configurable-
+        // target`).
+        if named.configurable
+            && property.configurable
+            && let Some(target_desc) = &target_desc
+            && !target_desc.configurable
+        {
+            return Err(
+                self.type_error(format!("proxy 'defineProperty' made '{key}' configurable"))
+            );
+        }
+        // Step 12: a property cannot be reported *made writable* when the target's copy is
+        // read-only. Note the `Some` — an absent target property is *not* a contradiction:
+        // the trap is allowed to claim a definition it did not perform, as long as the
+        // target can still grow (`{value: 2, writable: true}` on an empty proxy target is
+        // legal, and refusing it broke the commonest way to seed a proxy).
+        if named.writable
+            && property.writable
+            && let Some(target_desc) = &target_desc
+            && !target_desc.writable
+        {
+            return Err(self.type_error(format!(
+                "proxy 'defineProperty' made the read-only '{key}' writable"
+            )));
+        }
+        // Step 13: making a property read-only needs an existing read-only property.
+        if named.writable
+            && !property.writable
+            && let Some(target_desc) = &target_desc
+            && !target_desc.is_accessor()
+            && target_desc.writable
+        {
+            return Err(self.type_error(format!("proxy 'defineProperty' made '{key}' read-only")));
+        }
+        // Step 14: a non-writable, non-configurable property's value is fixed.
+        if named.value
+            && let Some(target_desc) = &target_desc
+            && !target_desc.is_accessor()
+            && !target_desc.writable
+            && !target_desc.configurable
+        {
+            let fixed_value = target_desc.value.clone().unwrap_or(Value::Undefined);
+            let reported = property.value.clone().unwrap_or(Value::Undefined);
+            if !fixed_value.same_value(&reported) {
+                return Err(self.type_error(format!(
+                    "proxy 'defineProperty' changed the value of '{key}'"
+                )));
+            }
+        }
+        // Step 15: a non-extensible target cannot grow.
+        if target_desc.is_none() && !extensible {
             return Err(self.type_error(format!(
                 "proxy 'defineProperty' added '{key}' to a non-extensible target"
             )));
-        }
-        if let Some(fixed) = fixed {
-            if property.configurable {
-                return Err(self.type_error(format!(
-                    "proxy 'defineProperty' made the non-configurable '{key}' configurable"
-                )));
-            }
-            if !fixed.writable && property.writable && !fixed.is_accessor() {
-                return Err(self.type_error(format!(
-                    "proxy 'defineProperty' made the read-only '{key}' writable"
-                )));
-            }
         }
         Ok(Some(true))
     }
@@ -6627,7 +6998,12 @@ impl<'a> Interp<'a> {
             vec![Value::Object(target.clone())],
         )?
         else {
-            return Ok(Some(target.proto()));
+            // `? target.[[GetPrototypeOf]]()`. A proxy object stores **no** prototype of its
+            // own (`JsObject::proxy` passes `None`), so `target.proto()` answered `None` for
+            // a proxy target and the chain ended there — `Object.getPrototypeOf(new
+            // Proxy(/(?:)/i, {}))` was `null`, which cost the whole
+            // `trap-is-*-target-is-proxy` family in `Proxy/get`.
+            return Ok(Some(self.object_prototype_of(&target)?));
         };
         let proto = match &result {
             Value::Null => None,
@@ -6636,10 +7012,13 @@ impl<'a> Interp<'a> {
                 return Err(self.type_error("proxy 'getPrototypeOf' must return an object or null"));
             }
         };
-        if !target.is_extensible() && !same_proto(proto.as_ref(), target.proto().as_ref()) {
-            return Err(self.type_error(
-                "proxy 'getPrototypeOf' changed the prototype of a non-extensible target",
-            ));
+        if !self.object_is_extensible(&target)? {
+            let actual = self.object_prototype_of(&target)?;
+            if !same_proto(proto.as_ref(), actual.as_ref()) {
+                return Err(self.type_error(
+                    "proxy 'getPrototypeOf' changed the prototype of a non-extensible target",
+                ));
+            }
         }
         Ok(Some(proto))
     }
@@ -6663,12 +7042,17 @@ impl<'a> Interp<'a> {
             vec![Value::Object(target.clone()), proto_value],
         )?
         else {
-            target.set_proto(proto);
-            return Ok(Some(true));
+            // `? target.[[SetPrototypeOf]](V)` — dispatch, so a proxy target keeps its own
+            // `setPrototypeOf` trap (and its own non-extensible refusal) instead of having
+            // its stored prototype overwritten behind its back.
+            return Ok(Some(self.object_set_prototype_of(&target, proto)?));
         };
         if result.to_boolean()
-            && !target.is_extensible()
-            && !same_proto(proto.as_ref(), target.proto().as_ref())
+            && !self.object_is_extensible(&target)?
+            && !same_proto(
+                Some(&proto).and_then(|p| p.clone()).as_ref(),
+                self.object_prototype_of(&target)?.as_ref(),
+            )
         {
             return Err(self.type_error(
                 "proxy 'setPrototypeOf' changed the prototype of a non-extensible target",
@@ -6688,11 +7072,11 @@ impl<'a> Interp<'a> {
             vec![Value::Object(target.clone())],
         )?
         else {
-            return Ok(Some(target.is_extensible()));
+            return Ok(Some(self.object_is_extensible(&target)?));
         };
         // The answer is not the proxy's to invent: it must agree with the target, or a
         // script could learn `false` while the target keeps accepting new properties.
-        if result.to_boolean() != target.is_extensible() {
+        if result.to_boolean() != self.object_is_extensible(&target)? {
             return Err(self.type_error("proxy 'isExtensible' disagrees with its target"));
         }
         Ok(Some(result.to_boolean()))
@@ -6709,10 +7093,11 @@ impl<'a> Interp<'a> {
             vec![Value::Object(target.clone())],
         )?
         else {
-            target.set_extensible(false);
-            return Ok(Some(true));
+            // `? target.[[PreventExtensions]]()` — a proxy target must run *its* trap, and
+            // its answer can be `false`.
+            return Ok(Some(self.object_prevent_extensions(&target)?));
         };
-        if result.to_boolean() && target.is_extensible() {
+        if result.to_boolean() && self.object_is_extensible(&target)? {
             return Err(self.type_error(
                 "proxy 'preventExtensions' reported success but the target is still extensible",
             ));
@@ -9585,6 +9970,18 @@ impl<'a> Interp<'a> {
         // shape this fast path exists for. A store past the length would grow the array,
         // and whether that is allowed is the slow path's question.
         if index as usize >= object.array_length().unwrap_or(0) {
+            return false;
+        }
+        // Only an *own element* can take the inline store. A hole is not an own property,
+        // so §10.1.9.2 step 1.d sends the store to the prototype chain — where a `set`
+        // trap or a setter decides, and where `new Array(1)` with a proxy above it must
+        // fire the trap (`Proxy/set/call-parameters-prototype-index`). Filling holes is
+        // the one case this path used to swallow.
+        //
+        // The cost is small: `array:indexed` only reads after a 64-element fill, and
+        // `array:push` appends past the length, which this path already refused.
+        if !matches!(object.array_get(index as usize), Some(value) if !matches!(value, Value::Hole))
+        {
             return false;
         }
         // The bound `array_set` refuses past. Checking it here keeps that arm from having
@@ -12622,6 +13019,15 @@ impl<'a> Interp<'a> {
                 }
                 current = node.proto();
             }
+        }
+        // `OrdinarySetPrototypeOf` step 2: a non-extensible object's prototype is fixed, and
+        // re-setting it to the *same* one is a no-op `true`. Missing this made
+        // `Reflect.setPrototypeOf(Object.preventExtensions({}), null)` answer `true` and
+        // actually reparent the object — and it is what
+        // `Proxy/setPrototypeOf/trap-is-undefined-target-is-proxy` trips over, because the
+        // forwarding path has nothing else left to refuse it.
+        if !object.is_extensible() && !same_proto(object.proto().as_ref(), proto.as_ref()) {
+            return Ok(false);
         }
         object.set_proto(proto);
         Ok(true)

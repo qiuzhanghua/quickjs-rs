@@ -504,14 +504,14 @@ fn property_is_enumerable(interp: &mut Interp<'_>, this: Value, args: &[Value]) 
     // computed symbol key through `verifyProperty` — failed on a property that was
     // perfectly enumerable.
     let key = interp.propkey(&arg(args, 0))?;
-    let enumerable = match object.own_property_key(&key) {
-        Some(property) => property.enumerable,
-        None => key
-            .as_str()
-            .and_then(array_index)
-            .and_then(|index| object.array_get(index as usize))
-            .is_some(),
-    };
+    // `? O.[[GetOwnProperty]](P)` — the internal method, not the property table. Reading
+    // the table directly answered `false` for every property reached through a proxy (a
+    // proxy's table is empty by design), and `verifyProperty` calls this to cross-check
+    // `enumerable`, so the whole `Proxy/getOwnPropertyDescriptor/trap-is-*` family failed
+    // on a descriptor that was in fact correct.
+    let enumerable = interp
+        .object_get_own_property(&object, &key)?
+        .is_some_and(|property| property.enumerable);
     Ok(Value::Bool(enumerable))
 }
 
@@ -900,6 +900,53 @@ pub fn define_property_on(
     {
         return Err(interp.type_error("cannot have both a value and a getter/setter"));
     }
+    // A proxy must be handed the **partial** descriptor, not this merged one.
+    //
+    // Two things go wrong if it is merged first. The proxy's own property table is empty,
+    // so `previous` is `None` and every omitted attribute defaults to `false` — the merge
+    // then *locks down* the target's property instead of keeping it
+    // (`Object.defineProperty(new Proxy({a:1},{}), "a", {value:2})` left `a` non-writable,
+    // non-enumerable and non-configurable). And §10.5.4's invariants are stated over "Desc
+    // *has* [[Writable]]", which a merged `Property` cannot express — `{writable: false}`
+    // and an omitted `writable` were indistinguishable, worth four test262 cases.
+    //
+    // So the proxy gets the descriptor as written, plus the record of which fields were
+    // named; `object_define_own_property` merges it against whatever object it lands on
+    // (the target, when there is no trap).
+    if object.proxy_state().is_some() {
+        let named = crate::object::DescriptorFields {
+            value: interp.get_property(&descriptor, "value")?.is_some(),
+            writable: interp.get_property(&descriptor, "writable")?.is_some(),
+            enumerable: interp.get_property(&descriptor, "enumerable")?.is_some(),
+            configurable: interp.get_property(&descriptor, "configurable")?.is_some(),
+            get: has_get,
+            set: has_set,
+        };
+        let property = if has_accessor {
+            Property {
+                getter,
+                setter,
+                value: None,
+                writable: false,
+                enumerable: descriptor_bool(interp, &descriptor, "enumerable")?.unwrap_or(false),
+                configurable: descriptor_bool(interp, &descriptor, "configurable")?
+                    .unwrap_or(false),
+                descriptor_fields: Some(named),
+            }
+        } else {
+            Property {
+                value: interp.get_property(&descriptor, "value")?,
+                writable: descriptor_bool(interp, &descriptor, "writable")?.unwrap_or(false),
+                enumerable: descriptor_bool(interp, &descriptor, "enumerable")?.unwrap_or(false),
+                configurable: descriptor_bool(interp, &descriptor, "configurable")?
+                    .unwrap_or(false),
+                getter: None,
+                setter: None,
+                descriptor_fields: Some(named),
+            }
+        };
+        return interp.object_define_own_property(object, &key, property);
+    }
     // An attribute the descriptor does not mention is *kept* when the property already
     // exists and is of the same kind — `Object.defineProperty({a: 1}, "a", {value: 5})`
     // leaves `a` writable, enumerable and configurable. Only a brand-new property, or a
@@ -1173,7 +1220,7 @@ pub fn define_property_on(
 /// An absent half and an explicit `undefined` are the same thing: an accessor with no
 /// getter reads as `undefined` either way, so redefining it as `undefined` is not a
 /// change and redefining it as a function is.
-fn same_accessor_half(left: &Option<Value>, right: &Option<Value>) -> bool {
+pub(crate) fn same_accessor_half(left: &Option<Value>, right: &Option<Value>) -> bool {
     let left = left
         .as_ref()
         .filter(|value| !matches!(value, Value::Undefined));
@@ -1346,6 +1393,8 @@ fn set_integrity_level(
                 writable: level == IntegrityLevel::Frozen && !property.is_accessor(),
                 enumerable: false,
                 configurable: true,
+                get: false,
+                set: false,
             }),
             ..Property::default()
         };

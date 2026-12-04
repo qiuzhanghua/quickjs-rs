@@ -2,6 +2,49 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.7 — 2026-12-05
+
+**代理的「穿透」：`target.[[X]]` 是内部方法，不是属性表。**
+
+`Proxy` 目录 **230/274 → 274/274**，全量 test262 **17472 → 17530（95.5%）**，逐用例
+**+58 / −0**。
+
+没有 trap 时，规范说的是 `target.[[X]](…)`，实现做成了"读 target 的属性表"。代理自己的
+属性表是**空的**（属性在 target 上），所以对 proxy target 永远答 `undefined`，基于它的
+不变量检查也全部空转。同一条规则在九个内部方法里各错一次：`[[GetOwnProperty]]`、
+`[[GetPrototypeOf]]`（proxy 的 `proto()` 恒为 `None`，链在这里断掉）、`[[SetPrototypeOf]]`、
+`[[IsExtensible]]`、`[[PreventExtensions]]`，以及 `[[DefineOwnProperty]]` / `[[Delete]]` /
+`[[HasProperty]]` / `[[OwnPropertyKeys]]` 的不变量。
+
+同一类错误在 schema 之外还露了三次头：
+
+* `Object.prototype.propertyIsEnumerable` 读表 → 经代理的每个属性都答 `false`，而
+  `verifyProperty` 用它交叉验证 `enumerable`；
+* `get_property_key_for` 的原型链回退用静态 `lookup_key`，顺着 `proto()` 走并在代理处停下，
+  于是 `Object.create(proxy)` 之后**每一次读**都是 `undefined`；
+* `a[i] = v` 的内联快路径在 `i` 是**洞**时直接写向量 —— 洞不是自有属性，`[[Set]]` 必须交给
+  原型链，`new Array(1)` 配代理原型时 `set` trap 一次都不跑。
+
+### `[[DefineOwnProperty]]` 的五个不变量与「是否指名」
+
+§10.5.4 的每条都以「Desc **has** [[Writable]]」开头，而 `{writable: false}` 与省略 `writable`
+是同一个 `Property`。`DescriptorFields` 因此补了 `get`/`set`（用来认出**访问器**描述符），
+代理也改为拿**原样的部分描述符**、由它最终落到的对象做合并 —— 原来在代理自己的空表上合并，
+省略的属性一律落成 `false`，`Object.defineProperty(new Proxy({a:1},{}), "a", {value:2})`
+把 `a` 锁死了。
+
+### 两个"本来就该对"的错
+
+* `RegExp` 的 `lastIndex` 由 `with_attributes(v, true, false)` 建，那个 helper 把
+  `configurable` 绑在 `writable` 上 → 可配置、可删除；§22.2.5 要求不可配置。
+* `Reflect.setPrototypeOf(Object.preventExtensions({}), null)` 答 `true` 并真的改了原型；
+  数组的 `length` 同理（`Reflect.deleteProperty([1], "length")` 答 `true`）。
+
+### 一条由上一批的正确答案照出来的回归
+
+`indexOf`/`lastIndexOf` 原来只做 `[[Get]]`，靠"代理从不派发"碰巧没跑 trap。§23.1.3.15
+步骤 8.e 是先 `HasProperty` 再 `[[Get]]`，两条用例计的就是这个。
+
 ## v0.16.6 — 2026-12-05
 
 **`Array` 的三个「顺序」错误：`splice` 的三阶段、`reverse` 的 `Get`、`toReversed` 的降序读。**

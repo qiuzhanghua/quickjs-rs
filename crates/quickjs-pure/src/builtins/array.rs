@@ -964,7 +964,13 @@ fn index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         if index.saturating_sub(start) > MAX_ARRAY_LIKE {
             return Err(interp.range_error("array-like length is too large to search"));
         }
-        if let Some(value) = receiver_element(interp, &array, index)?
+        // §23.1.3.15 step 8.e: `HasProperty(O, ToString(k))` **before** `[[Get]]`. Asking
+        // only for the value skips the difference, which is observable in two ways: an
+        // absent index must not run a `get` trap on a proxy in the chain, and the array may
+        // have been truncated by the `fromIndex` coercion in the meantime —
+        // `calls-only-has-on-prototype-after-length-zeroed` counts the traps.
+        if receiver_has_index(interp, &array, index)?
+            && let Some(value) = receiver_element(interp, &array, index)?
             && value.strict_equals(&needle)
         {
             return Ok(crate::object::index_value(index));
@@ -1007,7 +1013,11 @@ fn last_index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
         if start.saturating_sub(index) > MAX_ARRAY_LIKE {
             return Err(interp.range_error("array-like length is too large to search"));
         }
-        if let Some(value) = receiver_element(interp, &array, index)?
+        // §23.1.3.17 step 8.e, the mirror of `indexOf`: `HasProperty` first, so an absent
+        // index does not run a `get` trap (`calls-only-has-on-prototype-after-length-
+        // zeroed` for the backwards walk).
+        if receiver_has_index(interp, &array, index)?
+            && let Some(value) = receiver_element(interp, &array, index)?
             && value.strict_equals(&needle)
         {
             return Ok(crate::object::index_value(index));
