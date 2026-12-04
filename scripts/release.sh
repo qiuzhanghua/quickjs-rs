@@ -154,8 +154,18 @@ on_registry=$(curl -sf -H 'User-Agent: release-script' \
     "https://crates.io/api/v1/crates/quickjs-capi/$version" 2>/dev/null \
     | grep -q '"num"' && echo 1 || echo 0)
 
-say "   tag (local)     : ${local_tag:+$tag exists (${local_tag:0:7})}${local_tag:-absent}"
-say "   tag (remote)    : ${remote_tag:+$tag exists (${remote_tag:0:7})}${remote_tag:-absent}"
+tag_state() {
+    # `local_tag` holds the *commit hash* the probe printed, so the two branches have to be
+    # built explicitly: `${x:+exists}${x:-absent}` expands to both halves glued together,
+    # which printed `exists (7bce42c)7bce42c724…`.
+    if [[ -n "$1" ]]; then
+        printf '%s exists (%s)' "$tag" "${1:0:7}"
+    else
+        printf 'absent'
+    fi
+}
+say "   tag (local)     : $(tag_state "$local_tag")"
+say "   tag (remote)    : $(tag_state "$remote_tag")"
 say "   GitHub release  : $([[ $has_release -eq 1 ]] && echo exists || echo absent)"
 say "   crates.io       : $([[ $on_registry -eq 1 ]] && echo "quickjs-capi $version already published" || echo absent)"
 
