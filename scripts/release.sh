@@ -187,8 +187,9 @@ if [[ -n "$local_tag" ]]; then
     say "   $tag already exists locally, skipping"
 else
     # The tag message follows the repository's convention: the headline of the CHANGELOG
-    # section, which is the sentence that says what the release is about.
+    # section, cut at the first sentence for the same reason the release title is.
     headline=$(printf '%s' "$section" | grep -m1 -oE '\*\*.*\*\*' | sed 's/^\*\*//; s/\*\*$//')
+    headline=${headline%%。*}
     run git tag -a "$tag" -m "release: $tag（${headline:-$tag}）"
 fi
 
@@ -220,7 +221,18 @@ else
         [[ -f "$notes_file" ]] || die "--notes $notes_file does not exist"
         body=$(cat "$notes_file")
     fi
-    title="$tag —— $(printf '%s' "$section" | grep -m1 -oE '\*\*.*\*\*' | sed 's/^\*\*//; s/\*\*$//')"
+    # The title is the headline, shortened two ways. A CHANGELOG heading runs to a whole
+    # justified paragraph — the v0.16.0 one is 116 characters — and a release list is one
+    # line per row, so: cut at the first `。`, then hard-truncate as a backstop (a heading
+    # with no full stop in it is a single run-on sentence). The full argument lives in the
+    # body, which is the point of having a body.
+    headline=$(printf '%s' "$section" | grep -m1 -oE '\*\*.*\*\*' | sed 's/^\*\*//; s/\*\*$//')
+    headline=${headline%%。*}
+    if ((${#headline} > 80)); then
+        headline="${headline:0:78}…"
+    fi
+    [[ -n "$headline" ]] || headline=$tag
+    title="$tag —— $headline"
     if [[ $dry_run -eq 1 ]]; then
         say "   would create release $title"
         say "   with body ($(printf '%s' "$body" | wc -l | tr -d ' ') lines) from ${notes_file:-CHANGELOG.md}"
