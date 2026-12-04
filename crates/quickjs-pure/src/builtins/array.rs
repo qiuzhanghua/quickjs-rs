@@ -1193,10 +1193,18 @@ fn make_iterator(
     // few steps before `break`.
     let proto = interp.new_iterator_prototype(tag, next);
     let object = interp.new_object(Some(proto));
-    object.define_data("_source", source);
-    object.define_data("_index", Value::Int(0));
-    object.define_data(
-        "_kind",
+    // **Internal slots**, not properties: `[[IteratedArrayLike]]`, `[[ArrayLikeNextIndex]]`
+    // and `[[ArrayLikeIterationKind]]`. §23.1.5.2.1 step 3 is
+    // `If O does not have all of those internal slots, throw a TypeError`, and two test262
+    // cases pin the two ways a property is not a slot:
+    // `ArrayIteratorPrototype/next/non-own-slots` (`Object.create(iterator).next()` — an
+    // inherited copy is not the state) and the matching
+    // `*IteratorPrototype/next/*-missing-internal-slots` files.
+    interp.internal_set(&object, "_iterated_source", source);
+    interp.internal_set(&object, "_iterated_index", Value::Int(0));
+    interp.internal_set(
+        &object,
+        "_iterated_kind",
         Value::Int(match kind {
             IteratorKind::Value => 0,
             IteratorKind::Key => 1,
@@ -1215,11 +1223,14 @@ fn string_iterator_next(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -
     let Some(object) = this.as_object().cloned() else {
         return Err(interp.type_error("next called on a non-object"));
     };
-    let source = interp
-        .get_property(&object, "_source")?
-        .unwrap_or(Value::Undefined);
+    let Some(source) = interp.internal_get(&object, "_iterated_source") else {
+        return Err(interp.type_error("next called on an object that is not a String Iterator"));
+    };
+    if matches!(source, Value::Undefined) {
+        return interp.iterator_result(Value::Undefined, true);
+    }
     let index = interp
-        .get_property(&object, "_index")?
+        .internal_get(&object, "_iterated_index")
         .map(|value| value.to_number() as usize)
         .unwrap_or(0);
     // `make_iterator` runs `ToObject` on the source, so a string arrives as its wrapper;
@@ -1234,6 +1245,8 @@ fn string_iterator_next(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -
     };
     let text = text.wtf8();
     let Some(unit) = text.code_unit_at(index) else {
+        // Sticky exhaustion, as for the array iterators.
+        interp.internal_set(&object, "_iterated_source", Value::Undefined);
         return interp.iterator_result(Value::Undefined, true);
     };
     // A surrogate pair is one code point; anything else is one code unit.
@@ -1246,25 +1259,40 @@ fn string_iterator_next(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -
     } else {
         (text.unit_at(index).expect("the unit is there"), index + 1)
     };
-    object.define_data("_index", Value::Int(next_index as i32));
+    interp.internal_set(&object, "_iterated_index", Value::Int(next_index as i32));
     let value = interp.string_wtf8(element);
     interp.iterator_result(value, false)
 }
 
-/// The shared `next` of the three array iterators.
+/// The shared `next` of the three array iterators — §23.1.5.2.1.
+///
+/// Three properties of this function are load-bearing and each has its own test:
+///
+/// * the state is in **internal slots**, so `next.call({})` and
+///   `Object.create(iterator).next()` are both a `TypeError` (`non-own-slots`);
+/// * the source is read **live**, so `array.push('a')` after the iterator was made is
+///   visible (`iteration-mutable`);
+/// * exhaustion is **sticky**: the specification sets `[[IteratedArrayLike]]` to
+///   `undefined` when the walk ends, so a later `push` does not revive the iterator
+///   (`iteration-mutable` again, and `args-*-expansion-after-exhaustion`).
 fn array_iterator_next(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let Some(object) = this.as_object().cloned() else {
-        return Err(interp.type_error("next called on a non-object"));
+        return Err(interp.type_error("next called on an object that is not an Array Iterator"));
     };
-    let source = interp
-        .get_property(&object, "_source")?
-        .unwrap_or(Value::Undefined);
+    let Some(source) = interp.internal_get(&object, "_iterated_source") else {
+        return Err(interp.type_error("next called on an object that is not an Array Iterator"));
+    };
+    // Step 4: `undefined` once the walk finished — answered before anything else looks at
+    // the (now irrelevant) source.
+    if matches!(source, Value::Undefined) {
+        return interp.iterator_result(Value::Undefined, true);
+    }
     let index = interp
-        .get_property(&object, "_index")?
+        .internal_get(&object, "_iterated_index")
         .map(|value| value.to_number() as usize)
         .unwrap_or(0);
     let kind = interp
-        .get_property(&object, "_kind")?
+        .internal_get(&object, "_iterated_kind")
         .map(|value| value.to_number() as i32)
         .unwrap_or(0);
     // §23.1.5.2.1 steps 6.a–6.e, the typed-array branch, which is not the same as the
@@ -1282,44 +1310,33 @@ fn array_iterator_next(interp: &mut Interp<'_>, this: Value, _args: &[Value]) ->
         if out_of_bounds {
             return Err(interp.type_error("the buffer was detached or resized out of bounds"));
         }
-        let proto = interp.realm.object_proto.clone();
         if index >= length {
-            interp.set_property(&object, "_source", Value::Undefined)?;
-            let result = interp.new_object(Some(proto));
-            result.define_data("value", Value::Undefined);
-            result.define_data("done", Value::Bool(true));
-            return Ok(Value::Object(result));
+            interp.internal_set(&object, "_iterated_source", Value::Undefined);
+            return interp.iterator_result(Value::Undefined, true);
         }
-        interp.set_property(&object, "_index", Value::Int(index as i32 + 1))?;
+        interp.internal_set(&object, "_iterated_index", Value::Int(index as i32 + 1));
         let element = element_at(interp, &source, index)?;
-        let value = match kind {
-            1 => crate::object::index_value(index),
-            2 => Value::Object(interp.new_array(vec![crate::object::index_value(index), element])),
-            _ => element,
-        };
-        let result = interp.new_object(Some(proto));
-        result.define_data("value", value);
-        result.define_data("done", Value::Bool(false));
-        return Ok(Value::Object(result));
+        let value = iterator_element(interp, kind, index, element);
+        return interp.iterator_result(value, false);
     }
     let length = length_of(interp, &source)?;
-    let proto = interp.realm.object_proto.clone();
-    let result = interp.new_object(Some(proto));
     if index >= length {
-        result.define_data("value", Value::Undefined);
-        result.define_data("done", Value::Bool(true));
-        return Ok(Value::Object(result));
+        interp.internal_set(&object, "_iterated_source", Value::Undefined);
+        return interp.iterator_result(Value::Undefined, true);
     }
-    interp.set_property(&object, "_index", Value::Int(index as i32 + 1))?;
+    interp.internal_set(&object, "_iterated_index", Value::Int(index as i32 + 1));
     let element = element_at(interp, &source, index)?;
-    let value = match kind {
+    let value = iterator_element(interp, kind, index, element);
+    interp.iterator_result(value, false)
+}
+
+/// What one step yields: the value itself, the index, or `[index, value]`.
+fn iterator_element(interp: &mut Interp<'_>, kind: i32, index: usize, element: Value) -> Value {
+    match kind {
         1 => crate::object::index_value(index),
         2 => Value::Object(interp.new_array(vec![crate::object::index_value(index), element])),
         _ => element,
-    };
-    result.define_data("value", value);
-    result.define_data("done", Value::Bool(false));
-    Ok(Value::Object(result))
+    }
 }
 
 /// The clamped length of an array-like, read lazily.

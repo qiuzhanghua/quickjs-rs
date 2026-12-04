@@ -518,13 +518,12 @@ fn is_safe_integer(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> Js
 /// Install `Boolean`.
 pub fn install_boolean(interp: &mut Interp<'_>, boolean_proto: &Gc<JsObject>) {
     define_method(boolean_proto, "toString", 0, boolean_to_string, interp);
-    define_method(
-        boolean_proto,
-        "toLocaleString",
-        0,
-        boolean_to_string,
-        interp,
-    );
+    // **No** `Boolean.prototype.toLocaleString`: §20.4.3 names only `toString` and
+    // `valueOf`, so `true.toLocaleString()` has to reach `Object.prototype`'s — which runs
+    // `this.toString()` and therefore lets a test that overrides `Boolean.prototype.toString`
+    // observe its own override. Defining a second copy here shadowed that, and
+    // `Object/prototype/toLocaleString/primitive_this_value` caught it as
+    // `true.toLocaleString() === "true"` instead of the override's answer.
     define_method(boolean_proto, "valueOf", 0, boolean_value_of, interp);
     let constructor = interp.new_native_constructor("Boolean", 1, boolean_constructor);
     constructor.define(

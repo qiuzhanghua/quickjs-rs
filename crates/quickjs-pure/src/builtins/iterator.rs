@@ -59,6 +59,12 @@ const DONE: &str = "_done";
 /// Set while a helper's `next` is executing, so a re-entrant call is a `TypeError`.
 const RUNNING: &str = "_running";
 
+/// `windows(size, undersized)`: whether the last, short window is yielded.
+///
+/// §24.5.4.9's `undersized` defaults to `"only-full"`; `"allow-partial"` yields whatever is
+/// left when the source runs out.
+const ALLOW_PARTIAL: &str = "_allow_partial";
+
 /// `2^53 - 1`, the upper bound `ToIntegerOrInfinity`'s callers impose on a count
 /// (§7.1.5 gives the range, and `Iterator.prototype.take` refuses past it).
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
@@ -377,7 +383,10 @@ fn count_argument(
     let number = match interp.to_js_number(value) {
         Ok(number) => number,
         Err(signal) => {
-            close_receiver(interp, this)?;
+            // A close that *itself* throws must not mask the original error: `IteratorClose`
+            // returns the incoming throw completion whatever the `return` call did
+            // (`chunks/argument-validation-failure-close-throws`).
+            let _ = close_receiver(interp, this);
             return Err(signal);
         }
     };
@@ -392,7 +401,10 @@ fn count_argument(
     let out_of_range =
         integer.is_nan() || integer < 0.0 || (integer.is_finite() && integer > MAX_SAFE_INTEGER);
     if out_of_range {
-        close_receiver(interp, this)?;
+        // A close that *itself* throws must not mask the original error: `IteratorClose`
+        // returns the incoming throw completion whatever the `return` call did
+        // (`chunks/argument-validation-failure-close-throws`).
+        let _ = close_receiver(interp, this);
         return Err(interp.range_error(message));
     }
     Ok(integer)
@@ -418,16 +430,28 @@ fn integral_count(
         Value::Int(number) => *number as f64,
         Value::Float(number) if number.is_finite() && number.trunc() == *number => *number,
         _ => {
-            close_receiver(interp, this)?;
+            // A close that *itself* throws must not mask the original error: `IteratorClose`
+            // returns the incoming throw completion whatever the `return` call did
+            // (`chunks/argument-validation-failure-close-throws`).
+            let _ = close_receiver(interp, this);
             return Err(rejected);
         }
     };
-    if number < 1.0 {
-        close_receiver(interp, this)?;
+    // §24.5.4.6 step 8 / §24.5.4.9 step 8: `chunkSize < 1 or chunkSize > 2**32 - 1` is a
+    // `RangeError`. The upper bound is `ToUint32`'s, not `MAX_SAFE_INTEGER`'s, which is why
+    // `chunks/chunkSize-out-of-range` accepts `2**32 - 1` and refuses `2**32`.
+    if !(1.0..=MAX_CHUNK_SIZE).contains(&number) {
+        // A close that *itself* throws must not mask the original error: `IteratorClose`
+        // returns the incoming throw completion whatever the `return` call did
+        // (`chunks/argument-validation-failure-close-throws`).
+        let _ = close_receiver(interp, this);
         return Err(interp.range_error(format!("{name} out of range")));
     }
     Ok(number)
 }
+
+/// The largest `chunkSize`/`windowSize` the helpers accept: `2**32 - 1`.
+const MAX_CHUNK_SIZE: f64 = 4_294_967_295.0;
 
 /// Allocate a helper object over `source` with the given `kind`.
 fn helper(
@@ -587,12 +611,13 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 write_hidden(&object, DONE, Value::Bool(true));
                 return Ok(done_result(interp));
             };
-            let left = remaining - 1.0;
-            write_hidden(&object, REMAINING, Value::Float(left));
-            if left <= 0.0 {
-                write_hidden(&object, DONE, Value::Bool(true));
-                close(interp, &source)?;
-            }
+            // The close happens on the call **after** the last value, not during it.
+            // `take` is a generator whose loop re-checks `remaining <= 0` on the next
+            // resume, so `take(1)` yields one value and only the *second* `next` calls
+            // `return` — and if that `return` throws, it is the second call that reports
+            // it (`take/exhaustion-calls-return` asserts the throw and then two quiet
+            // `done` results). Closing eagerly made the first `next` throw instead.
+            write_hidden(&object, REMAINING, Value::Float(remaining - 1.0));
             Ok(value_result(interp, value))
         }
         KIND_DROP => {
@@ -671,27 +696,36 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 Value::Object(array) => array.array_elements().unwrap_or_default(),
                 _ => Vec::new(),
             };
+            let allow_partial = read_hidden(interp, &object, ALLOW_PARTIAL)?.to_boolean();
+            // Both arms end up here when the source runs out: `"only-full"` stops, and
+            // `"allow-partial"` yields whatever is left — one short window, once — which
+            // is what `windows/windows-allow-partial` and `windows/undersized-default`
+            // differ on. An empty buffer is `done` either way
+            // (`windows/iterator-already-exhausted`).
+            let mut exhausted = false;
             if items.is_empty() {
                 // Prime the window, then yield the first one.
                 while items.len() < size {
                     match step_source(interp, &object, &source)? {
                         Some(value) => items.push(value),
                         None => {
-                            write_hidden(&object, DONE, Value::Bool(true));
-                            return Ok(done_result(interp));
+                            exhausted = true;
+                            break;
                         }
                     }
                 }
             } else {
-                // Slide: drop the oldest, take the next. A short read means no full
-                // window is possible any more, and `windows` yields nothing partial.
+                // Slide: drop the oldest, take the next.
                 items.remove(0);
                 match step_source(interp, &object, &source)? {
                     Some(value) => items.push(value),
-                    None => {
-                        write_hidden(&object, DONE, Value::Bool(true));
-                        return Ok(done_result(interp));
-                    }
+                    None => exhausted = true,
+                }
+            }
+            if exhausted {
+                write_hidden(&object, DONE, Value::Bool(true));
+                if !allow_partial || items.is_empty() {
+                    return Ok(done_result(interp));
                 }
             }
             let stored = interp.new_array(items.clone());
@@ -1014,19 +1048,33 @@ fn chunks(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
 }
 
 fn windows(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    // `windows` has no implemented options yet, and the reference refuses every second
-    // argument it was offered — so the rule here is "anything but `undefined` is a
-    // `TypeError`". It is checked before `next` is read, which is what
-    // `argument-effect-order` records.
-    if !matches!(args.get(1), None | Some(Value::Undefined)) {
-        let signal = interp.type_error("bad undersized option");
-        return Err(rejected(interp, &this, signal));
-    }
+    // The order is `windowSize` then `undersized`, and both come before `next` is read
+    // (`windows/argument-effect-order`). Checking `undersized` first reported a `TypeError`
+    // where the spec asks for the `RangeError` an out-of-range `windowSize` produces.
     let size = integral_count(interp, &this, &arg(args, 0), "windowSize")?;
+    // §24.5.4.9 steps 9–12: `undersized` is a String, defaulting to `"only-full"`. Anything
+    // else is a `TypeError` — checked before `next` is read, which is what
+    // `windows/argument-effect-order` records.
+    let allow_partial = match args.get(1) {
+        None | Some(Value::Undefined) => false,
+        Some(Value::String(text)) => match text.as_str() {
+            Some("only-full") => false,
+            Some("allow-partial") => true,
+            _ => {
+                let signal = interp.type_error("bad undersized option");
+                return Err(rejected(interp, &this, signal));
+            }
+        },
+        Some(_) => {
+            let signal = interp.type_error("bad undersized option");
+            return Err(rejected(interp, &this, signal));
+        }
+    };
     let source = source_of(interp, &this)?;
     let value = helper(interp, source, KIND_WINDOWS, None)?;
     if let Value::Object(object) = &value {
         write_hidden(object, REMAINING, Value::Float(size));
+        write_hidden(object, ALLOW_PARTIAL, Value::Bool(allow_partial));
     }
     Ok(value)
 }
@@ -1201,6 +1249,13 @@ fn includes(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
             }
             if number < 0.0 {
                 let signal = interp.range_error("must be positive");
+                return Err(rejected(interp, &this, signal));
+            }
+            // Step 8: "if toSkip is finite and toSkip > 2**53 - 1, throw a RangeError" —
+            // and `IteratorClose` runs first, without reading `next`
+            // (`includes/skipped-elements-too-large-rangeerror`).
+            if number.is_finite() && number > MAX_SAFE_INTEGER {
+                let signal = interp.range_error("skippedElements is too large");
                 return Err(rejected(interp, &this, signal));
             }
             number

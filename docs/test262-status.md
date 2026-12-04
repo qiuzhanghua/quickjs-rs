@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17761（96.8%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 596 |
+| **可运行中通过** | **17844（97.2%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 513 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,106 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.54 「活」的集合与迭代器，以及「槽」不是「属性」（✅ 已修，+83 例）
+
+全量 **17761 → 17844（97.2%）**，逐用例 **+83 / −0**。
+
+这一批的主线是 §4.53 的另一半：上次修的是「读内部槽代替脚本可见的操作」，
+这次是**该是内部槽的地方用了普通属性**，以及**该「活」的地方用了快照**。
+
+#### 属性不是内部槽
+
+`Map`/`Set`/数组的迭代器把状态放在 `_source`/`_index`/`_kind` 三个**普通属性**上。
+规范要求它们不可见，两条 test262 各钉一个方向：
+
+* `iterator.next.call({})` 必须是 `TypeError`
+  （`MapIteratorPrototype/next/does-not-have-mapiterator-internal-slots`）；
+* `Object.create(iterator).next()` 也一样 —— 从原型链上继承来的副本不是状态
+  （`ArrayIteratorPrototype/next/non-own-slots`）。
+
+普通属性两种都过不了：空对象上读不到、`Object.create` 却能读到。改成
+`internal_get`（只查自有槽）之后两条一起通。三个匿名槽名也顺手对齐了规范的叫法。
+
+#### 迭代器和 `forEach` 必须是「活」的
+
+规范里 `%MapIteratorPrototype%.next` **每一步**都重新读 `[[MapData]]`，所以
+`set.add(3)` 在 `next()` 之后是可见的（`SetIteratorPrototype/next/iteration-mutable`）。
+我们先快照成数组再遍历，于是加进去的元素永远看不到。
+
+要「活」就绕不开 `[[MapData]]` 的删除语义：**删除是把槽置空，不是把后面的往前挪**。
+原有的 `retain` 会把列表压紧，正在跑的下标就会跳过一个元素
+（`Map/prototype/forEach/deleted-values-during-foreach`：删掉 `a` 之后 `b` 被跳过）。
+所以 `Collection` 的 `entries` 变成 `Vec<Option<(Value, Value)>>`，`delete` 置 `None`，
+`set`/`add` **追加**而不是重建（`iterates-values-deleted-then-readded` 要求
+删掉再加的元素在**新位置**被访问到）。读取方仍拿过滤后的列表，只有迭代器和 `forEach`
+看得到空槽。
+
+#### 计数参数的四个边界
+
+`take`/`drop`/`chunks`/`windows`/`includes` 的参数校验，规范分三档：
+
+| 输入 | `chunks`/`windows`/`includes` | `take`/`drop` |
+|---|---|---|
+| 字符串 `"2"` | **`TypeError`**（不跑 `ToNumber`） | 接受（跑 `ToNumber`） |
+| `NaN` | `TypeError` | `RangeError` |
+| `Infinity` | `RangeError` | 接受 |
+| `2**32` | `RangeError`（上界是 `ToUint32` 的） | 接受 |
+| `2**53` | `RangeError` | `RangeError` |
+
+漏掉的两条是 `chunks`/`windows` 的 **`2^32 - 1` 上界**（`chunks(2**32)` 该抛
+`RangeError` 而我们接受了）和 `includes` 的 `2^53 - 1` 上界。另外校验失败时的
+`IteratorClose` 如果自己抛错，**原错误要赢**（`argument-validation-failure-close-throws`）——
+`close_receiver(...)?` 里的 `?` 把 getter 的异常漏了出来。
+
+`windows` 的第二个参数 `undersized` 之前完全没实现（"任何值都 `TypeError`"），
+现在按 §24.5.4.9 认 `"only-full"`（默认）与 `"allow-partial"`，并且校验顺序是
+`windowSize` 先、`undersized` 后。
+
+`take` 的关闭时机也错了一格：`take(1)` 的第一 `next` 就调了 `return`，而规范是在
+**下一次** `next`（generator 重新检查 `remaining <= 0` 时）才关。
+`take/exhaustion-calls-return` 让 `return` 抛错，正好把这两格分开。
+
+#### `Promise.prototype.finally` 走的是 `Invoke(then)`，不是内部捷径
+
+`thenFinally` 的最后一步是 `Invoke(promise, "then", « valueThunk »)`，`promise` 是
+`PromiseResolve(C, result)`。我们用的是内部的 `PerformPromiseThen`，于是回调返回一个
+**换过 `then` 的** thenable 时，那个 `then` 从未被调用
+（`resolved-observable-then-calls` 数到了 0 次而不是 1 次）。
+
+同时补了三个细节：
+* 只挂**兑现**处理器。返回一个会拒绝的 promise 必须让整条 `finally` 拒绝，
+  而不是被吞掉后放行原值（`seq` 少了 `4,5` 两步）；
+* `onFinally` **不可调用**时，传给 `then` 的两个参数就是它本身，不是包一层的 shim；
+* 给 thenable 的那对 resolve/reject 用 `JsObject::function` 建的，`length` 是 0，
+  规范要求 1（`resolved-observable-then-calls-argument`）。
+
+#### `ArrayBuffer.prototype.slice` 的 species
+
+原来直接 `new_object` 造一个内在 buffer，于是 `SpeciesConstructor` 的六条用例全部
+「通过得毫无意义」。现在按 §25.1.5.3 走 `SpeciesConstructor(O, %ArrayBuffer%)` +
+`Construct(ctor, «newLen»)`，并补上三个 `TypeError`：物种答案不是 `ArrayBuffer`、
+是**同一个** buffer、比要拷贝的区间**短**。默认构造器必须是**内在** `%ArrayBuffer%`——
+从 `O.constructor` 读来的话，`@@species` 为 `null`/`undefined` 时回退到的是用户那个对象。
+
+顺带：`ArrayBuffer()` 不带 `new` 是 `TypeError`（§25.1.3.1 步骤 1），
+之前它是个能用的普通调用。
+
+#### 五个小的
+
+* `isPrototypeOf` 走的是静态原型槽，代理的 `getPrototypeOf` 陷阱看不到
+  （`arg-is-proxy`）—— 和批次 B 那九个内部方法同一个错，只是方向相反；
+  而且 §20.1.3.4 的**步骤 1（`V` 不是对象就返回 `false`）在 `ToObject(this)` 之前**，
+  所以 `isPrototypeOf.call(null, 10)` 是 `false` 不是 `TypeError`。
+* `__defineGetter__`/`__defineSetter__` 的 `[[Enumerable]]` **恒为 `true`**（B.2.2.2），
+  而且 `DefinePropertyOrThrow` 的拒绝要抛 `TypeError`。后者暴露了一个更底层的问题：
+  传整份 `Property` 会跳过 `ValidateAndApplyPropertyDescriptor`，得传**部分**描述符。
+* `__lookupGetter__`/`__lookupSetter__` 碰到自有的**数据**属性就答 `undefined` 并停下，
+  不该继续往上找。
+* `hasOwnProperty` 是 `ToPropertyKey` **在** `ToObject` 之前。
+* `Boolean.prototype` 没有 `toLocaleString`（§20.4.3 只有 `toString`/`valueOf`）——
+  我们有，而且指向 `boolean_to_string`，于是 `true.toLocaleString()` 绕过了被覆盖的
+  `toString`。
 
 ### 4.53 「内部槽」和「脚本可见的操作」是两回事（✅ 已修，+170 例）
 

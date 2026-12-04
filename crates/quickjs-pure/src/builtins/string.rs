@@ -292,7 +292,7 @@ fn require_string(
 /// already a string. `String.prototype.toString.call(123)` is a `TypeError`, unlike
 /// `String.prototype.trim.call(123)`.
 fn string_object(
-    interp: &Interp<'_>,
+    interp: &mut Interp<'_>,
     this: &Value,
 ) -> Result<js_gc::Gc<crate::value::JsString>, crate::interp::Signal> {
     match this {
@@ -300,10 +300,30 @@ fn string_object(
         // A boxed string carries the primitive in `_value`.
         Value::Object(object) => match interp.internal_get(object, "_value") {
             Some(Value::String(text)) => Ok(text),
-            _ => Err(interp.type_error("String method on a non-string")),
+            // `ToString(this)`, **not** a brand check. `charCodeAt` and the rest of
+            // §22.1.3 are generic: `String.prototype.charCodeAt.call({toString(){throw e}})`
+            // has to run that `toString` and report *its* error, which
+            // `S15.5.4.5_A4` asserts character by character. A brand check here answered
+            // "String method on a non-string" for every one of the five cases.
+            _ => generic_string(interp, this),
         },
-        _ => Err(interp.type_error("String method on a non-string")),
+        _ => generic_string(interp, this),
     }
+}
+
+/// `RequireObjectCoercible(this)` then `ToString(this)`.
+fn generic_string(
+    interp: &mut Interp<'_>,
+    this: &Value,
+) -> Result<js_gc::Gc<crate::value::JsString>, crate::interp::Signal> {
+    if matches!(this, Value::Undefined | Value::Null) {
+        return Err(interp.type_error("String method called on null or undefined"));
+    }
+    let text = interp.checked_to_wtf8(this)?;
+    Ok(js_gc::Gc::new(
+        interp.heap,
+        crate::value::JsString::from_wtf8(text),
+    ))
 }
 
 /// The UTF-16 code units of `text`, which is what index arithmetic counts.
@@ -1281,6 +1301,17 @@ fn pad(interp: &mut Interp<'_>, this: Value, args: &[Value], at_start: bool) -> 
 /// `ToPrimitive` for the string while already inside `ToPrimitive` — unbounded recursion,
 /// which is how the process aborted before this was split apart.
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let text = string_object(interp, &this)?.wtf8().clone();
+    // A **brand check**, which is why this cannot go through `string_object` (the generic
+    // `ToString` path): it is what `ToPrimitive` reaches for a boxed string, so converting
+    // here would ask `ToPrimitive` for the string from inside `ToPrimitive`.
+    let text = match &this {
+        Value::String(text) => text.clone(),
+        Value::Object(object) => match interp.internal_get(object, "_value") {
+            Some(Value::String(text)) => text,
+            _ => return Err(interp.type_error("String.prototype.toString requires a string")),
+        },
+        _ => return Err(interp.type_error("String.prototype.toString requires a string")),
+    };
+    let text = text.wtf8().clone();
     Ok(interp.string_wtf8(text))
 }

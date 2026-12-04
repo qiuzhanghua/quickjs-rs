@@ -149,6 +149,18 @@ fn finally(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
         .map(Value::Object)
         .unwrap_or(Value::Undefined);
     let constructor = interp.species_constructor(&object, default)?;
+    let on_finally = args.first().cloned().unwrap_or(Value::Undefined);
+    // §27.2.5.3 step 3: when `onFinally` is **not callable** the two arguments handed to
+    // `then` are `onFinally` itself, not shims around it. That is observable whenever
+    // `then` is replaced — `invokes-then-with-non-function` checks that `then` receives `1`
+    // rather than a native function.
+    if !matches!(&on_finally, Value::Object(function) if function.is_callable()) {
+        let then = interp.read_field(&this, "then")?;
+        if !matches!(&then, Value::Object(object) if object.is_callable()) {
+            return Err(interp.type_error("then is not a function"));
+        }
+        return interp.call_value(then, this, vec![on_finally.clone(), on_finally]);
+    }
     let callback = callable(args.first());
     let on_fulfilled = interp.builtin_function(
         "",

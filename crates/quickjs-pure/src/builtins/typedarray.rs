@@ -550,6 +550,12 @@ fn install_views(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
 /// `new.target.prototype` getter — so this constructor is registered as
 /// `new_native_ctor`, the one whose instance `new` does not build up front.
 fn buffer_constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // §25.1.3.1 step 1: `If NewTarget is undefined, throw a TypeError exception`. Every
+    // other built-in constructor has a `[[Call]]` that either works or refuses for its own
+    // reason; `ArrayBuffer()` is a plain `TypeError` (`undefined-newtarget-throws`).
+    if !matches!(interp.current_new_target(), Value::Object(_)) {
+        return Err(interp.type_error("Constructor ArrayBuffer requires 'new'"));
+    }
     let length = to_index(interp, &arg(args, 0), "array buffer length")?;
     // The optional second argument is the options bag: `{maxByteLength}` makes the buffer
     // resizable. Absent means fixed-length, which is the case every other caller wants.
@@ -803,26 +809,84 @@ fn buffer_transfer_to_fixed_length(
     buffer_transfer(interp, this, args, false)
 }
 
-/// `buffer.slice(begin, end)`: a copy, which is what keeps the two independent.
+/// §25.1.5.3 `ArrayBuffer.prototype.slice ( start, end )`.
+///
+/// The result comes from **`SpeciesConstructor(O, %ArrayBuffer%)`**, not from a fresh
+/// intrinsic buffer, and every one of the three things that can go wrong with the species'
+/// answer is a `TypeError`: a non-`ArrayBuffer`, the *same* buffer, or one shorter than the
+/// range being copied. Building the buffer directly made all six `species*` cases pass
+/// vacuously with the wrong answer.
+///
+/// `begin`/`end` go through `ToIntegerOrInfinity`, in that order and before the species
+/// lookup: `slice(0, NaN)` copies nothing (`ToIntegerOrInfinity(NaN)` is `0`), where a plain
+/// `to_number` left the `NaN` in place and `clamp_index` read it as "to the end".
 fn buffer_slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let storage = buffer_storage_of(interp, &this)?;
-    let storage = storage.borrow();
-    if storage.detached {
-        return Err(interp.type_error("ArrayBuffer has already been detached"));
+    let length = {
+        let storage = storage.borrow();
+        if storage.detached {
+            return Err(interp.type_error("ArrayBuffer has already been detached"));
+        }
+        storage.bytes.len()
+    };
+    let length_i = length as i64;
+    // Steps 5–6.
+    let first = clamp_index(to_integer_or_infinity(interp, &arg(args, 0))?, length_i, 0);
+    // Steps 7–8: a missing `end` is the whole buffer; a present one is converted too.
+    let last = match args.get(1) {
+        None | Some(Value::Undefined) => length_i,
+        Some(value) => clamp_index(to_integer_or_infinity(interp, value)?, length_i, length_i),
+    };
+    // Step 9.
+    let new_length = (last - first).max(0) as usize;
+    // Step 10.
+    let Some(receiver) = this.as_object().cloned() else {
+        return Err(interp.type_error("not an ArrayBuffer"));
+    };
+    // The default is the **intrinsic** `%ArrayBuffer%`, not `O.constructor`: a `constructor`
+    // whose `@@species` is `null`/`undefined` falls back to the intrinsic, and reading the
+    // default off the receiver answered the user's object instead
+    // (`species-is-null`, `species-is-undefined`).
+    let default = match interp.realm.array_buffer_proto.clone() {
+        Some(proto) => interp
+            .get_property(&proto, "constructor")?
+            .unwrap_or(Value::Undefined),
+        None => Value::Undefined,
+    };
+    let constructor = interp.species_constructor(&receiver, default)?;
+    // Step 11: `Construct(ctor, « newLen »)` — the argument is observable, so it is a
+    // Number that the constructor's own `ToIndex` will see.
+    let produced = interp.construct(
+        constructor.clone(),
+        constructor,
+        vec![Value::Float(new_length as f64)],
+    )?;
+    let Some(produced_object) = produced.as_object().cloned() else {
+        return Err(interp.type_error("species constructor did not answer an ArrayBuffer"));
+    };
+    let Some(destination) = produced_object.array_buffer_storage() else {
+        return Err(interp.type_error("species constructor did not answer an ArrayBuffer"));
+    };
+    if destination.borrow().detached {
+        return Err(interp.type_error("the new ArrayBuffer is detached"));
     }
-    let length = storage.bytes.len() as i64;
-    let begin = clamp_index(arg(args, 0).to_number(), length, 0);
-    let end = clamp_index(arg(args, 1).to_number(), length, length);
-    let bytes = storage.bytes[begin as usize..end.max(begin) as usize].to_vec();
-    drop(storage);
-    let proto = interp
-        .realm
-        .array_buffer_proto
-        .clone()
-        .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let object = interp.new_object(Some(proto));
-    object.set_array_buffer(Rc::new(RefCell::new(BufferStorage::fixed(bytes))));
-    Ok(Value::Object(object))
+    if Rc::ptr_eq(&destination, &storage) {
+        return Err(interp.type_error("species constructor answered the same ArrayBuffer"));
+    }
+    if destination.borrow().bytes.len() < new_length {
+        return Err(interp.type_error("the new ArrayBuffer is too small"));
+    }
+    // Step 13: copy from a snapshot of the source, so a getter on the destination cannot
+    // interfere with the read.
+    let bytes = {
+        let source = storage.borrow();
+        if source.detached {
+            return Err(interp.type_error("ArrayBuffer has already been detached"));
+        }
+        source.bytes[first as usize..first as usize + new_length].to_vec()
+    };
+    destination.borrow_mut().bytes[..new_length].copy_from_slice(&bytes);
+    Ok(Value::Object(produced_object))
 }
 
 /// Resolve a `begin`/`end` argument the way every slice does: relative to the end when

@@ -4,7 +4,7 @@
 
 - 仓库：`/Users/q/space/research/quickjs-rs`（macOS；上一轮在 Linux 机器上，路径写作 `/home/q/...`）
 - 分支：`main`，直接提交，不走 PR
-- HEAD：v0.16.9（批次 A/B/C/D 都已落地）
+- HEAD：v0.17.0（批次 A/B/C/D/E 都已落地）
 - 工作树：干净
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
@@ -23,10 +23,10 @@
 ## 2. 当前数字（已实测，非估算）
 
 ```
-test262  17761/18357 runnable pass (96.8%), 596 fail, 5539 unsupported of 23896 total
+test262  17844/18357 runnable pass (97.2%), 513 fail, 5539 unsupported of 23896 total
 ```
 
-本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +477 / −0**。
+本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +560 / −0**。
 
 | 版本 | 累计 | 逐用例 | 病根 |
 |---|---|---|---|
@@ -35,6 +35,7 @@ test262  17761/18357 runnable pass (96.8%), 596 fail, 5539 unsupported of 23896 
 | v0.16.7（批次 B） | 17530 (95.5%) | +58 / −0 | 代理的九个内部方法「穿透」到 target 时走内部方法而非属性表 |
 | v0.16.8（批次 C） | 17591 (95.8%) | +61 / −0 | 生成器每函数一个 `prototype`、`%AsyncIteratorPrototype%`、异步生成器的 reject/队列/`PromiseResolve`、形参里的 `yield`/`await` |
 | v0.16.9（批次 D） | 17761 (96.8%) | +170 / −0 | 内部槽 vs 脚本可见操作（八处同一形状）、`toString` 的 tag 顺序、迭代器原型三份、`Wtf8` 一路到底、`new.target` 在原生函数里会漏 |
+| v0.17.0（批次 E） | 17844 (97.2%) | +83 / −0 | 迭代器状态改内部槽、集合与 `forEach` 改「活」（`Vec<Option<…>>` 墓碑）、`Iterator` 计数参数的两条上界与关闭顺序、`finally` 的 `Invoke(then)`、`ArrayBuffer.slice` 的 species |
 
 （v0.16.4 的 +59 = `Set` 的 +31 + `Iterator` 的 +28。v0.16.6 是文档版本，没有代码改动。）
 
@@ -44,22 +45,28 @@ test262  17761/18357 runnable pass (96.8%), 596 fail, 5539 unsupported of 23896 
 > **下钻到了根因**（每个根因都跑过探针，不是猜的）。这张表只回答"哪个目录最差"。
 
 ```
-  40 built-ins/Array/prototype
-  26 built-ins/TypedArray/prototype
-  22 built-ins/String/prototype
-  21 built-ins/Iterator/prototype
+  33 built-ins/Array/prototype
+  22 built-ins/Iterator
+  21 built-ins/Function/prototype/toString
   20 built-ins/DataView/prototype
-  19 built-ins/Object/prototype
+  16 built-ins/TypedArray/prototype
   15 built-ins/AsyncDisposableStack/prototype
   14 built-ins/RegExp/named-groups
-  14 built-ins/Function/prototype
   13 built-ins/Iterator/zip
+  12 built-ins/Object/defineProperty
+  10 built-ins/DisposableStack/prototype
 ```
 
-下一轮最划算的是**迭代器的内部槽**（十余条共用一次改造）：`ArrayIteratorPrototype/next/
-iteration-mutable`、`MapIteratorPrototype/next/does-not-have-mapiterator-internal-slots`、
-`StringIteratorPrototype/next/next-missing-internal-slots` 都在要求迭代器把状态放进**内部槽**
-而不是 `_source`/`_index` 这些可见属性，并且 Map/Set 的迭代器要**活**（不能先快照）。
+下一轮最值得做的两块：
+
+* **`Function.prototype.toString` 的源码格式**（`Function/prototype/toString` 21 条，其中
+  10 条是 `assertToStringOrNativeFunction`）。这需要给用户函数保留**源码区间**并按规范
+  切出来；`private-method-class-*` 还要保留 `#f /* a */ ( … )` 这种原样文本。
+  现在一律答 `[native code]`，所以除了 `name`/`length` 之外全错。
+* **`Array/prototype`（33 条）**：`splice` 的长整型长度（`2^53-1`、`2^32`）要求不物化整个
+  数组、`property-traps-order-with-species` 要求三阶段的操作顺序、`species` 的 `length`
+  校验。这是「不物化」的改造，和本轮的「活」是同一个主题。
+
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -338,7 +345,7 @@ python3 scripts/test262-diff.py /tmp/full.txt
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见
   `v0.16.2`–`v0.16.9`
-- [x] ~~批次 A/B/C/D~~ —— 全部完成，见 §2 的表
+- [x] ~~批次 A/B/C/D/E~~ —— 全部完成，见 §2 的表
 - [ ] 未跟踪的 `.tmp/` 探针目录已在提交前删除；需要时重建
 - [ ] `docs/test262-status.md` §4 的编号是历史追加的，§4.45–§4.53 排在中部而 §4.1–§4.44
   在文件前部（中间被 §5–§8 隔开）。这是文件既有的结构问题，不影响内容，暂未整理

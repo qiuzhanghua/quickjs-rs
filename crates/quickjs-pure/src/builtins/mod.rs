@@ -49,6 +49,12 @@ use js_gc::Gc;
 /// Install the standard library on `interp`'s realm.
 pub fn install(interp: &mut Interp<'_>) {
     let object_proto = interp.realm.object_proto.clone();
+    // §20.1.2: `%Object.prototype%` is created with `[[SetPrototypeOf]]` set to
+    // `SetImmutablePrototype`, so its prototype can never change. `Object.setPrototypeOf`
+    // and `Reflect.setPrototypeOf` must answer `false` (and the former throw a `TypeError`)
+    // for it — `Object/prototype/setPrototypeOf-with-non-circular-values` pins that, and
+    // `setPrototypeOf-with-non-circular-values-__proto__` the same through `__proto__`.
+    interp.internal_set(&object_proto, "_immutable_proto", Value::Bool(true));
     let function_proto = interp.realm.function_proto.clone();
     let array_proto = interp.realm.array_proto.clone();
 

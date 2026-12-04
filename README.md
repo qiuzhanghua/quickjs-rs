@@ -10,7 +10,14 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.16.9**（minor）—— **「内部槽」和「脚本可见的操作」是两回事。**
+- 📌 **v0.17.0**（minor）—— **「活」的集合与迭代器，以及「槽」不是「属性」。**
+  全量 test262 **17761 → 17844（97.2%）**，逐用例 **+83 / −0**。迭代器的状态必须是
+  **内部槽**（`next.call({})` 与 `Object.create(it).next()` 都该抛错），集合与 `forEach`
+  必须是**活**的（删一个元素后下标不能跳过下一个——`[[MapData]]` 的删除是把槽置空，
+  不是压紧）。另外：`Iterator` 计数参数的两条上界与关闭顺序、`Promise.prototype.finally`
+  的 `Invoke(then)`、`ArrayBuffer.prototype.slice` 的 species。见
+  [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 上一版 **v0.16.9**（minor）—— **「内部槽」和「脚本可见的操作」是两回事。**
   全量 test262 **17591 → 17761（96.8%）**，逐用例 **+170 / −0**。规范说要调用一个能跑
   脚本的操作（`LengthOfArrayLike`、`IsArray`、`ToObject`、`[[GetPrototypeOf]]`、包装对象的
   `ToNumber`），我们直接读了内部槽——在普通对象上答案一模一样，差别只在**代理**、
@@ -19,7 +26,7 @@
   另外：`Object.prototype.toString` 的两个半句顺序、迭代器原型的三个对象、
   字符串与 URI 函数全程 `Wtf8`、`new.target` 在原生函数里会漏。见
   [`CHANGELOG.md`](CHANGELOG.md)
-- 📌 上一版 **v0.16.8**（minor）—— **生成器的原型链少一层，`%AsyncIteratorPrototype%` 根本不存在。**
+- 📌 v0.16.8（minor）—— **生成器的原型链少一层，`%AsyncIteratorPrototype%` 根本不存在。**
   `GeneratorPrototype` 14→0、`GeneratorFunction` 5→0、`AsyncGeneratorPrototype` 23→0、
   `AsyncGeneratorFunction` 6→0、`AsyncIteratorPrototype` 13→0。全量 test262
   **17530 → 17591（95.8%）**，逐用例 **+61 / −0**。test262 取 `%AsyncIteratorPrototype%` 的
@@ -28,7 +35,7 @@
   顺带修掉：异步生成器方法的 `this` 校验要 `reject` 而不是 `throw`；拆开的状态机把请求队列
   弄丢了（体里重入的 `next()` 永不 settle）；`PromiseResolve` 会读 `constructor`；
   `yield`/`await` 出现在形参表里是早期错误。见 [`CHANGELOG.md`](CHANGELOG.md)
-- 📌 上一版 **v0.16.7**（minor）—— **代理的「穿透」：`target.[[X]]` 是内部方法，不是属性表。**
+- 📌 v0.16.7（minor）—— **代理的「穿透」：`target.[[X]]` 是内部方法，不是属性表。**
   `Proxy` 目录 **230/274 → 274/274**，全量 test262 **17472 → 17530（95.5%）**，
   逐用例 **+58 / −0**。没有 trap 时规范说 `target.[[X]](…)`，实现做成"读 target 的属性表"；
   代理自己的表是空的，所以对 proxy target 永远答 `undefined`，不变量检查也全部空转。

@@ -2,6 +2,59 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.0 — 2026-12-05
+
+**「活」的集合与迭代器，以及「槽」不是「属性」。**
+
+全量 test262 **17761 → 17844（97.2%）**，逐用例 **+83 / −0**。
+
+### 属性不是内部槽
+
+`Map`/`Set`/数组迭代器把状态放在 `_source`/`_index`/`_kind` 三个普通属性上。规范要求
+不可见：`iterator.next.call({})` 与 `Object.create(iterator).next()` 都必须是 `TypeError`。
+普通属性前者读不到、后者却能读到，两个方向都不对。改用 `internal_get`（只查自有槽）。
+
+### 迭代器和 `forEach` 必须是「活」的
+
+`%MapIteratorPrototype%.next` 每一步都重读 `[[MapData]]`，所以 `set.add(3)` 在 `next()`
+之后可见。我们快照成数组再遍历，加进去的元素永远看不到。
+
+要「活」就绕不开删除语义：**删除是把槽置空，不是把后面往前挪**。`retain` 会压紧列表，
+正在跑的下标就会跳过一个元素。`Collection` 的 `entries` 因此变成
+`Vec<Option<(Value, Value)>>`，`delete` 置 `None`，`set`/`add` 追加而非重建。
+
+### 计数参数的四个边界
+
+`take`/`drop` 跑 `ToNumber`，`chunks`/`windows`/`includes` 不跑；上界分别是
+`2^53 - 1` 和 `ToUint32` 的 `2^32 - 1`。漏掉的是后两条。校验失败时的 `IteratorClose`
+如果自己抛错，**原错误要赢**。`windows` 的 `undersized` 之前完全没实现，现在认
+`"only-full"`/`"allow-partial"`。`take` 的关闭时机也错了一格：`take(1)` 的第一 `next`
+就调了 `return`，规范是在**下一次** `next` 才关。
+
+### `Promise.prototype.finally` 走 `Invoke(then)`，不是内部捷径
+
+用 `PerformPromiseThen` 代替 `Invoke(promise, "then", «valueThunk»)`，于是回调返回一个
+换过 `then` 的 thenable 时那个 `then` 从未被调用。同时：只挂兑现处理器（返回会拒绝的
+promise 必须让整条 `finally` 拒绝）、`onFinally` 不可调用时直接传它本身、
+给 thenable 的 resolve/reject 的 `length` 是 1 而非 0。
+
+### `ArrayBuffer.prototype.slice` 的 species
+
+原来直接造内在 buffer，`SpeciesConstructor` 的六条用例「通过得毫无意义」。现在按
+§25.1.5.3 走 `SpeciesConstructor` + `Construct`，并补三个 `TypeError`（不是
+`ArrayBuffer`、同一个 buffer、太短）。默认构造器必须是**内在** `%ArrayBuffer%`。
+顺带：`ArrayBuffer()` 不带 `new` 是 `TypeError`。
+
+### 五个小的
+
+* `isPrototypeOf` 走静态原型槽，代理的 `getPrototypeOf` 陷阱看不到；且步骤 1 在
+  `ToObject(this)` 之前，`isPrototypeOf.call(null, 10)` 是 `false`。
+* `__defineGetter__`/`__defineSetter__` 的 `[[Enumerable]]` 恒为 `true`，拒绝要抛
+  `TypeError`——后者暴露了「传整份 `Property` 会跳过 `ValidateAndApplyPropertyDescriptor`」。
+* `__lookupGetter__`/`__lookupSetter__` 碰到自有数据属性就答 `undefined` 并停下。
+* `hasOwnProperty` 是 `ToPropertyKey` 在 `ToObject` 之前。
+* `Boolean.prototype` 没有 `toLocaleString`（我们有，且绕过了被覆盖的 `toString`）。
+
 ## v0.16.9 — 2026-12-05
 
 **「内部槽」和「脚本可见的操作」是两回事。**

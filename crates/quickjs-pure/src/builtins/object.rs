@@ -274,8 +274,11 @@ fn value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
 }
 
 fn has_own_property(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let object = this_object(interp, &this)?;
+    // §20.1.3.2 step 1 is `ToPropertyKey(P)` and step 2 is `ToObject(this)`. The order is
+    // observable: `hasOwnProperty.call(null, {toString(){throw e}})` reports the key's
+    // error, not the receiver's TypeError (`topropertykey_before_toobject`).
     let key = interp.property_key(&arg(args, 0))?;
+    let object = this_object(interp, &this)?;
     // `[[GetOwnProperty]]`, not a peek at the property table: a proxy answers this with
     // its `getOwnPropertyDescriptor` trap, and it may still be holding a `TypeError` for
     // a handler that lied about a fixed property.
@@ -402,9 +405,14 @@ fn lookup_accessor(
         let Some(object) = current else {
             return Ok(Value::Undefined);
         };
-        if let Some(property) = interp.object_get_own_property(&object, &key)?
-            && property.is_accessor()
-        {
+        if let Some(property) = interp.object_get_own_property(&object, &key)? {
+            // B.2.2.3 step 3: the walk stops at the first property found, and an own **data**
+            // property answers `undefined` — it does not keep looking further up. Continuing
+            // past it found an unrelated accessor on a prototype
+            // (`__lookupGetter__/lookup-own-data`).
+            if !property.is_accessor() {
+                return Ok(Value::Undefined);
+            }
             let half = if want_getter {
                 property.getter
             } else {
@@ -442,14 +450,29 @@ fn define_accessor(
     // Annex B.2.2.2: unspecified attributes default to `true`, unlike
     // `Object.defineProperty`, and the *other* half of an existing accessor is preserved.
     let existing = interp.object_get_own_property(&object, &key)?;
+    // B.2.2.2 step 3 builds the descriptor as exactly `{ [[Get]]: getter, [[Enumerable]]:
+    // true, [[Configurable]]: true }` — `enumerable` is **always** true and does not inherit
+    // the existing property's flag (`define-existing` checks a data property becoming
+    // enumerable). `[[Set]]` is absent, which is what leaves an existing setter alone.
     let mut property = Property {
         value: None,
         getter: None,
         setter: None,
         writable: false,
-        enumerable: existing.as_ref().is_none_or(|p| p.enumerable),
-        configurable: existing.as_ref().is_none_or(|p| p.configurable),
-        descriptor_fields: None,
+        enumerable: true,
+        configurable: true,
+        // A **partial** descriptor, so `ValidateAndApplyPropertyDescriptor` runs. A whole
+        // `Property` skips that check by design (internal callers mean "just write it"), and
+        // with `None` here `__defineGetter__` silently reshaped a non-configurable data
+        // property (`define-non-configurable`).
+        descriptor_fields: Some(crate::object::DescriptorFields {
+            value: false,
+            writable: false,
+            enumerable: true,
+            configurable: true,
+            get: is_getter,
+            set: !is_getter,
+        }),
     };
     if let Some(existing) = &existing
         && existing.is_accessor()
@@ -462,21 +485,41 @@ fn define_accessor(
     } else {
         property.setter = Some(function);
     }
-    interp.object_define_own_property(&object, &key, property)?;
+    if !interp.object_define_own_property(&object, &key, property)? {
+        // Step 5 is `DefinePropertyOrThrow`: a non-configurable property or a non-extensible
+        // object is a `TypeError`, not a silent no-op (`define-non-configurable`,
+        // `define-non-extensible`).
+        return Err(interp.type_error("cannot define the accessor on this object"));
+    }
     Ok(Value::Undefined)
 }
 
 fn is_prototype_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let proto = this_object(interp, &this)?;
+    // §20.1.3.4 step 1 comes **before** step 2: a non-object `V` answers `false` without
+    // `ToObject` ever running, so `isPrototypeOf.call(null, 10)` is `false` rather than the
+    // `TypeError` `ToObject(null)` would raise (`null-this-and-primitive-arg-returns-false`).
     let Some(target) = arg(args, 0).as_object().cloned() else {
         return Ok(Value::Bool(false));
     };
-    Ok(Value::Bool(
-        target
-            .chain()
-            .iter()
-            .any(|ancestor| ancestor.ptr_eq(&proto)),
-    ))
+    let proto = this_object(interp, &this)?;
+    // §20.1.3.4: `O.[[GetPrototypeOf]]()` per hop, **not** a walk of the static slots. The
+    // difference is a proxy: `isPrototypeOf(proxy)` has to consult the `getPrototypeOf` trap
+    // at every step (`arg-is-proxy`), and `chain()` sees the empty slot a proxy keeps and
+    // stops immediately. Same mistake as the batch that fixed the nine proxy internal
+    // methods; this one is the prototype-walk in the *other* direction.
+    let mut current = Some(target);
+    let mut guard = 0;
+    while let Some(object) = current {
+        current = interp.object_prototype_of(&object)?;
+        if current.as_ref().is_some_and(|next| next.ptr_eq(&proto)) {
+            return Ok(Value::Bool(true));
+        }
+        guard += 1;
+        if guard > 10_000 {
+            break;
+        }
+    }
+    Ok(Value::Bool(false))
 }
 
 fn property_is_enumerable(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {

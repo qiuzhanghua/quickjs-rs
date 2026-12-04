@@ -2467,16 +2467,14 @@ impl<'a> Interp<'a> {
                 // the value it produces settles `promise`.
                 // The thenable's `then` gets this promise's own pair, so whatever it
                 // produces settles `promise`.
-                let resolve = JsObject::function(
-                    self.heap,
-                    Some(self.realm.function_proto.clone()),
-                    Callable::PromiseResolve(promise.clone()),
-                );
-                let reject = JsObject::function(
-                    self.heap,
-                    Some(self.realm.function_proto.clone()),
-                    Callable::PromiseReject(promise.clone()),
-                );
+                // `length: 1`, `name: ""` — a resolve/reject function is a
+                // `%Promise.prototype.then%`-style pair, not a bare native. Building them
+                // with `JsObject::function` left `length` at 0, which a test reads straight
+                // off the function (`finally/resolved-observable-then-calls-argument`
+                // requires `resolve.length === 1` for the pair handed to a thenable).
+                let resolve =
+                    self.builtin_function("", 1, Callable::PromiseResolve(promise.clone()));
+                let reject = self.builtin_function("", 1, Callable::PromiseReject(promise.clone()));
                 match self.call_value(
                     then,
                     value,
@@ -7540,6 +7538,8 @@ impl<'a> Interp<'a> {
                     promise: promise.clone(),
                     kind: *kind,
                 }),
+                Callable::ReturnValue(value) => Some(NativeCall::ReturnValue(value.clone())),
+                Callable::ThrowValue(value) => Some(NativeCall::ThrowValue(value.clone())),
                 Callable::SettlePromise {
                     promise,
                     value,
@@ -7716,15 +7716,26 @@ impl<'a> Interp<'a> {
                 )
                 .map(|()| Value::Undefined)
             }
+            Some(NativeCall::ReturnValue(value)) => Ok(value),
+            Some(NativeCall::ThrowValue(value)) => Err(Signal::Throw(value)),
             Some(NativeCall::FinallyShim {
                 callback,
                 fulfilled,
                 constructor,
             }) => {
-                // §27.2.5.4.1: run `onFinally` with no arguments, then hand back a promise
-                // that settles with the *original* outcome once the callback's result has
-                // settled. The callback's own value is discarded — that is the whole
-                // difference between `finally` and `then`.
+                // §27.2.5.3's `thenFinally`/`catchFinally`, step for step. The callback's
+                // own value is discarded; what the caller sees is the *original* outcome,
+                // delayed until `PromiseResolve(C, result)` has settled.
+                //
+                // Two details are observable and both have a test:
+                //
+                // * the wait goes through **`Invoke(promise, "then", …)`**, not an internal
+                //   `PerformPromiseThen`. A callback that returns a thenable with its own
+                //   `then` must have that `then` called
+                //   (`resolved-observable-then-calls` counts it);
+                // * only the **fulfil** handler is supplied. A returned promise that
+                //   *rejects* rejects the whole `finally`, rather than having its failure
+                //   swallowed and the original value passed through.
                 let original = args.first().cloned().unwrap_or(Value::Undefined);
                 let result = match &callback {
                     Some(callback) => {
@@ -7732,28 +7743,25 @@ impl<'a> Interp<'a> {
                     }
                     None => Value::Undefined,
                 };
-                // `PromiseResolve(C, result)`, not the intrinsic: a `result` that is
-                // already a promise of this constructor is reused rather than rewrapped.
+                // `PromiseResolve(C, result)`: a `result` that is already a promise of this
+                // constructor is reused rather than rewrapped, which is what keeps
+                // `mp1.finally(() => mp2)` from gaining a layer.
                 let resolved = self.promise_resolve_for(&constructor, result)?;
-                let Value::Object(resolved) = resolved else {
-                    return Ok(original);
+                let thunk = if fulfilled {
+                    Callable::ReturnValue(original)
+                } else {
+                    Callable::ThrowValue(original)
                 };
-                // The wait is a chained promise rather than a bare return, so a callback
-                // that returns a slow promise really does delay the continuation.
-                let waiting = self.new_promise();
-                let pass = JsObject::function(
-                    self.heap,
-                    Some(self.realm.function_proto.clone()),
-                    Callable::SettlePromise {
-                        promise: waiting.clone(),
-                        value: original,
-                        rejected: !fulfilled,
-                    },
-                );
-                let pass = Value::Object(pass);
-                // Whichever way the callback's promise settles, the original outcome wins.
-                self.perform_then(&resolved, Some(pass.clone()), Some(pass))?;
-                Ok(Value::Object(waiting))
+                // `length: 0` and `name: ""`, and **not** a constructor — the three things
+                // `resolved-observable-then-calls-argument` reads off the thunk while it has
+                // `Promise.prototype.then` replaced. `JsObject::function` on its own gives a
+                // function with no `length` at all.
+                let thunk = self.builtin_function("", 0, thunk);
+                let then = self.read_field(&resolved, "then")?;
+                if !matches!(&then, Value::Object(object) if object.is_callable()) {
+                    return Err(self.type_error("then is not a function"));
+                }
+                self.call_value(then, resolved, vec![Value::Object(thunk)])
             }
             Some(NativeCall::DisposeStep {
                 remaining,
@@ -13193,6 +13201,17 @@ impl<'a> Interp<'a> {
         {
             return Ok(answer);
         }
+        // `SetImmutablePrototype`: `%Object.prototype%`'s own prototype is fixed. The
+        // refusal is `false` rather than a throw — `Object.setPrototypeOf` turns that into
+        // the `TypeError`, `Reflect.setPrototypeOf` returns it, and the `__proto__` setter
+        // throws it (`Object/prototype/setPrototypeOf-with-non-circular-values`).
+        if self
+            .internal_get(object, "_immutable_proto")
+            .is_some_and(|flag| flag.to_boolean())
+            && !same_proto(object.proto().as_ref(), proto.as_ref())
+        {
+            return Ok(false);
+        }
         // `OrdinarySetPrototypeOf` step 6: a prototype chain that loops is a `TypeError`.
         // Without this `Object.setPrototypeOf(o, o)` returned `true` and left the object
         // inheriting from itself, which every later prototype walk then had to defend
@@ -14504,6 +14523,10 @@ enum NativeCall {
         fulfilled: bool,
         constructor: Value,
     },
+    /// A thunk that answers a fixed value, for `finally`'s `valueThunk`.
+    ReturnValue(Value),
+    /// A thunk that throws a fixed value, for `finally`'s `thrower`.
+    ThrowValue(Value),
     /// Settle a promise with a fixed outcome.
     SettlePromise {
         promise: Gc<JsObject>,

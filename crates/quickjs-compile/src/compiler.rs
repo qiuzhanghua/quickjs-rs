@@ -6097,10 +6097,19 @@ impl Compiler {
             self.push_this();
             return;
         }
-        if let Some(target) = self.enclosing_function() {
-            self.state_at(target).needs_this_local = true;
-            self.declare_at(target, "this");
-        }
+        // An arrow at the **top level** of a script or module has no enclosing function,
+        // but it still inherits `this` — the script's or module's own. Falling through to
+        // `emit_var(Get, "this")` without a target made that a *global* lookup, so
+        // `var f = () => typeof this` at top level reported
+        // `ReferenceError: 'this' is not defined` instead of `"object"`
+        // (`Set/prototype/forEach/this-arg-explicit-cannot-override-lexical-this-arrow`
+        // is the test262 case that reaches it, through a native `forEach`).
+        //
+        // The script state is the bottom of the stack, so it is the fallback target. Its
+        // own `provide_this_local` then prepends the `push_this` the arrow reads.
+        let target = self.enclosing_function().unwrap_or(0);
+        self.state_at(target).needs_this_local = true;
+        self.declare_at(target, "this");
         self.emit_var(VarAction::Get, "this");
     }
 

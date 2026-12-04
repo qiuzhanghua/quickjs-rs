@@ -18,7 +18,6 @@
 //! visited — and a snapshot is not. That is a documented simplification: it keeps one
 //! iterator implementation in the engine, and no test here distinguishes the two.
 
-use crate::builtins::array::{IteratorKind, iterator};
 use crate::builtins::{arg, define_method, install_species_accessor, method};
 use crate::interp::{Interp, JsResult, WellKnown};
 use crate::object::{JsObject, Property};
@@ -93,11 +92,24 @@ fn install_set(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         ("delete", 1, delete),
         ("clear", 0, clear),
         ("forEach", 1, for_each),
-        ("keys", 0, keys),
         ("values", 0, values),
         ("entries", 0, entries),
     ] {
         define_collection_method(&proto, name, length, func, true, interp);
+    }
+    // §24.2.3.9: `Set.prototype.keys` **is** `Set.prototype.values` — the same function
+    // object, so `Set.prototype.keys === Set.prototype.values` and its `name` is `"values"`
+    // (`Set/prototype/keys/keys.js`). Installing a second native would answer the same
+    // values and fail the identity.
+    if let Some(values_fn) = proto
+        .own_property("values")
+        .and_then(|property| property.value)
+    {
+        let value = values_fn.clone();
+        if let Value::Object(function) = &values_fn {
+            interp.internal_set(function, "_collection_is_set", Value::Bool(true));
+        }
+        proto.define("keys", Property::with_attributes(value, true, false));
     }
     for (name, length, func) in [
         // The seven ES2025 set methods (§24.2.3.13–.19). All of them take a
@@ -167,18 +179,24 @@ fn install_size(proto: &Gc<JsObject>, interp: &Interp<'_>, is_set: bool) {
 /// a `Set` iterates its *values*. Wiring both to `entries` made `[...new Set([3])]`
 /// produce `[[3, 3]]` — one pair — instead of `[3]`.
 fn install_iterable(proto: &Gc<JsObject>, interp: &mut Interp<'_>, is_map: bool) {
-    let func = if is_map {
-        entries as crate::object::NativeFn
-    } else {
-        values
+    // The identity, not just the behaviour: `Map.prototype[@@iterator]` **is**
+    // `Map.prototype.entries` and `Set.prototype[@@iterator]` **is** `Set.prototype.values`
+    // — one function object, so `===` holds (`Map/prototype/Symbol.iterator.js`). Building a
+    // second native with the same body answers the same results and fails that assertion.
+    let name = if is_map { "entries" } else { "values" };
+    let Some(iterator_fn) = proto.own_property(name).and_then(|property| property.value) else {
+        return;
     };
-    let iterator_fn = method(interp, "[Symbol.iterator]", 0, func).expect("a method");
     let key = interp.realm.well_known_key(WellKnown::Iterator);
     proto.define_key(&key, Property::data(iterator_fn));
 }
 
 /// A collection's entries, named so the signatures below stay readable.
 type Entries = Vec<(Value, Value)>;
+
+/// `[[MapData]]` with its positions: `None` is a deleted entry, kept so a running
+/// iterator's index still points at the entry it meant.
+type Slots = Vec<Option<(Value, Value)>>;
 
 /// The entries of `this`, which must be a `Map` or a `Set`.
 fn entries_of(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
@@ -253,6 +271,30 @@ fn entries_of_method(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject
     }
 }
 
+/// [`entries_of_method`], keeping positions (tombstones included).
+///
+/// Only `delete` needs this: everything else either reads live entries or rebuilds the
+/// collection whole, and a rebuild legitimately discards the tombstones.
+fn entries_of_method_slots(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Slots)> {
+    let object = this
+        .as_object()
+        .ok_or_else(|| interp.type_error("method called on a non-collection"))?;
+    let slots = object
+        .collection_slots()
+        .ok_or_else(|| interp.type_error("method called on a non-collection"))?;
+    let expected = interp
+        .current_native()
+        .and_then(|callee| interp.internal_get(&callee, "_collection_is_set"))
+        .map(|value| value.to_boolean());
+    match expected {
+        Some(expected) if object.collection_is_set() != Some(expected) => {
+            let wants = if expected { "Set" } else { "Map" };
+            Err(interp.type_error(format!("method called on a non-{wants}")))
+        }
+        _ => Ok((object.clone(), slots)),
+    }
+}
+
 fn is_set(interp: &Interp<'_>, this: &Value) -> JsResult<bool> {
     let object = this
         .as_object()
@@ -321,21 +363,30 @@ fn normalize_key(value: Value) -> Value {
 
 fn set_entry(interp: &Interp<'_>, object: &Gc<JsObject>, key: Value) -> JsResult<()> {
     let key = normalize_key(key);
-    let mut entries = object.collection_entries().unwrap_or_default();
+    // The **slots**, not the live entries: a rebuild would compact away the tombstones a
+    // running `forEach` or iterator is using as positions. `Set/prototype/forEach/
+    // iterates-values-deleted-then-readded` is exactly that: delete `2`, then re-add it,
+    // and the re-added entry has to land *after* the walk's current index.
+    let mut slots = object.collection_slots().unwrap_or_default();
     let is_set = object.collection_is_set().unwrap_or(false);
-    match entries
-        .iter_mut()
-        .find(|(existing, _)| existing.same_value_zero(&key))
-    {
+    let existing = slots.iter_mut().find_map(|slot| match slot {
+        Some((existing, _)) if existing.same_value_zero(&key) => Some(slot),
+        _ => None,
+    });
+    match existing {
         // An existing key keeps its position and only its value changes, which is what
         // makes `map.set(k, 1); map.set(k, 2)` iterate `k` once.
-        Some((_, value)) => *value = key.clone(),
+        Some(slot) => {
+            if let Some((_, value)) = slot {
+                *value = key.clone();
+            }
+        }
         // Both classes start the value at `undefined`: a `Set` never reads it, and a `Map`
         // overwrites it as soon as the pair is known.
-        None => entries.push((key.clone(), Value::Undefined)),
+        None => slots.push(Some((key.clone(), Value::Undefined))),
     }
-    let _ = (interp, is_set);
-    object.set_collection(interp.heap, entries, is_set);
+    let _ = interp;
+    object.set_collection_slots(interp.heap, slots, is_set);
     Ok(())
 }
 
@@ -473,35 +524,41 @@ fn get(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
         .unwrap_or(Value::Undefined))
 }
 
+/// §24.1.3.9 `Map.prototype.set`.
+///
+/// Over the **slots**, like [`set_entry`], so a `forEach` that deletes a key and puts it
+/// back sees it again at the new position rather than having the list compacted under its
+/// index (`Map/prototype/forEach/iterates-values-deleted-then-readded`).
 fn set(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (object, mut entries) = entries_of_method(interp, &this)?;
+    let (object, mut slots) = entries_of_method_slots(interp, &this)?;
     let key = normalize_key(arg(args, 0));
     let value = arg(args, 1);
-    match entries
-        .iter_mut()
-        .find(|(existing, _)| existing.same_value_zero(&key))
-    {
-        Some((_, slot)) => *slot = value,
-        None => entries.push((key, value)),
+    let existing = slots.iter_mut().find_map(|slot| match slot {
+        Some((existing, _)) if existing.same_value_zero(&key) => Some(slot),
+        _ => None,
+    });
+    match existing {
+        Some(slot) => {
+            if let Some((_, held)) = slot {
+                *held = value;
+            }
+        }
+        None => slots.push(Some((key, value))),
     }
-    object.set_collection(interp.heap, entries, false);
+    object.set_collection_slots(interp.heap, slots, false);
     Ok(this)
 }
 
 /// `set.add(value)`, which answers the set itself.
+/// §24.2.3.1 `Set.prototype.add`.
+///
+/// Goes through [`set_entry`] rather than a `Vec::push` of its own: that is the one place
+/// that both normalises `-0` and **appends without compacting** the tombstone list, which a
+/// running `forEach` depends on (`Set/prototype/forEach/
+/// iterates-values-deleted-then-readded` visits the re-added entry at its new position).
 fn add(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (object, mut entries) = entries_of_method(interp, &this)?;
-    // §24.2.3.1 step 5 stores `-0` as `+0`. `normalize_key` is the one place that knows
-    // this, and `add` was the caller that forgot it: `new Set().add(-0)` answered `-0` under
-    // `Object.is` while the constructor's own path (through `set_entry`) answered `+0`.
-    let value = normalize_key(arg(args, 0));
-    if !entries
-        .iter()
-        .any(|(existing, _)| existing.same_value_zero(&value))
-    {
-        entries.push((value, Value::Undefined));
-    }
-    object.set_collection(interp.heap, entries, true);
+    let (object, _) = entries_of_method(interp, &this)?;
+    set_entry(interp, &object, arg(args, 0))?;
     Ok(this)
 }
 
@@ -893,12 +950,22 @@ fn has(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
 
 fn delete(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let key = arg(args, 0);
-    let (object, mut entries) = entries_of_method(interp, &this)?;
-    let before = entries.len();
-    entries.retain(|(existing, _)| !existing.same_value_zero(&key));
-    let removed = entries.len() != before;
+    let (object, mut slots) = entries_of_method_slots(interp, &this)?;
+    // `[[MapData]]` is emptied in place, not compacted: a `forEach` or an iterator that is
+    // mid-walk holds an index into this list, and shifting the neighbours down would make it
+    // skip one (`Map/prototype/forEach/deleted-values-during-foreach`).
+    let mut removed = false;
+    for slot in slots.iter_mut() {
+        if let Some((existing, _)) = slot
+            && existing.same_value_zero(&key)
+        {
+            *slot = None;
+            removed = true;
+            break;
+        }
+    }
     let is_set = object.collection_is_set().unwrap_or(false);
-    object.set_collection(interp.heap, entries, is_set);
+    object.set_collection_slots(interp.heap, slots, is_set);
     Ok(Value::Bool(removed))
 }
 
@@ -919,11 +986,25 @@ fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         return Err(interp.type_error("forEach needs a callback"));
     }
     let this_arg = arg(args, 1);
-    let (_, entries) = entries_of_method(interp, &this)?;
-    // A snapshot, so a callback that deletes the current entry does not disturb the walk —
-    // which is what the spec's "visited" bookkeeping amounts to for the common cases.
-    for (key, value) in entries {
-        let payload = if is_set(interp, &this)? {
+    let (object, _) = entries_of_method(interp, &this)?;
+    let is_set_form = is_set(interp, &this)?;
+    // §24.1.3.6 step 6: `entries` is re-read **every iteration**, and `index` only advances
+    // past an entry that is still there. That is what makes the three mutation cases work:
+    // an entry appended by the callback is visited, one deleted before its turn is not, and
+    // one deleted and re-added is visited again at its new position. A snapshot got all
+    // three wrong (`iterates-values-added-after-foreach-begins`,
+    // `iterates-values-deleted-then-readded`, `deleted-values-during-foreach`).
+    let mut index = 0usize;
+    loop {
+        let slots = object.collection_slots().unwrap_or_default();
+        let Some(slot) = slots.get(index) else {
+            break;
+        };
+        index += 1;
+        let Some((key, value)) = slot.clone() else {
+            continue;
+        };
+        let payload = if is_set_form {
             vec![key.clone(), key, this.clone()]
         } else {
             vec![value, key, this.clone()]
@@ -931,6 +1012,110 @@ fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         interp.call_value(callback.clone(), this_arg.clone(), payload)?;
     }
     Ok(Value::Undefined)
+}
+
+/// What a `Map`/`Set` iterator yields, numbered as §24.1.5.1 numbers it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectionKind {
+    /// `entries()` and `[Symbol.iterator]`: a `[key, value]` pair.
+    KeyValue = 1,
+    /// `keys()`.
+    Key = 2,
+    /// `values()`.
+    Value = 3,
+}
+
+/// `CreateMapIterator(map, kind)` / `CreateSetIterator(set, kind)`.
+///
+/// The three fields are **internal slots**, not properties: `[[IteratedMap]]`,
+/// `[[MapNextIndex]]` and `[[MapIterationKind]]`. They have to be invisible, because
+/// `iterator.next.call({})` is a `TypeError` (`does-not-have-mapiterator-internal-slots`)
+/// and so is `Object.create(iterator).next()` — an inherited copy of the state is not the
+/// state (`ArrayIteratorPrototype/next/non-own-slots` checks the same for arrays).
+///
+/// The iterator is **live**: it holds the collection and an index, and each `next` reads
+/// the entries as they stand *now*. That is why `set.add(3)` after a `next()` is visible
+/// (`SetIteratorPrototype/next/iteration-mutable`), and why the collection's deleted
+/// entries stay as empty slots instead of being compacted away.
+fn collection_iterator(
+    interp: &mut Interp<'_>,
+    this: &Value,
+    kind: CollectionKind,
+    tag: &str,
+) -> JsResult<Value> {
+    let (object, _) = entries_of_method(interp, this)?;
+    let proto = interp.new_iterator_prototype(tag, collection_iterator_next);
+    let iterator = interp.new_object(Some(proto));
+    interp.internal_set(&iterator, "_iterated_collection", Value::Object(object));
+    interp.internal_set(&iterator, "_iterated_index", Value::Int(0));
+    interp.internal_set(&iterator, "_iterated_kind", Value::Int(kind as i32));
+    Ok(Value::Object(iterator))
+}
+
+/// `%MapIteratorPrototype%.next`, shared by both collections and all three kinds.
+fn collection_iterator_next(
+    interp: &mut Interp<'_>,
+    this: Value,
+    _args: &[Value],
+) -> JsResult<Value> {
+    let Some(object) = this.as_object().cloned() else {
+        return Err(interp.type_error("next called on an object that is not a Map or Set iterator"));
+    };
+    let Some(collection) = interp.internal_get(&object, "_iterated_collection") else {
+        return Err(interp.type_error("next called on an object that is not a Map or Set iterator"));
+    };
+    let Some(collection) = collection.as_object().cloned() else {
+        // `[[IteratedMap]]` is `undefined` once exhausted; the spec returns `done` there
+        // *before* touching `[[MapData]]`, which is what keeps a `set.add()` afterwards
+        // from reviving the iterator.
+        return interp.iterator_result(Value::Undefined, true);
+    };
+    let mut index = interp
+        .internal_get(&object, "_iterated_index")
+        .map(|value| value.to_number() as usize)
+        .unwrap_or(0);
+    let kind = interp
+        .internal_get(&object, "_iterated_kind")
+        .map(|value| value.to_number() as i32)
+        .unwrap_or(1);
+    let is_set_form = collection.collection_is_set().unwrap_or(false);
+    let Some(slots) = collection.collection_slots() else {
+        return Err(interp.type_error("next called on an object that is not a Map or Set iterator"));
+    };
+    while let Some(slot) = slots.get(index) {
+        index += 1;
+        // An empty slot is a deleted entry: the index has moved past it, but nothing is
+        // yielded, so the walk continues rather than pairing it with `undefined`.
+        let Some((key, value)) = slot else {
+            continue;
+        };
+        interp.internal_set(&object, "_iterated_index", Value::Int(index as i32));
+        let result = match kind {
+            2 => key.clone(),
+            3 => {
+                if is_set_form {
+                    key.clone()
+                } else {
+                    value.clone()
+                }
+            }
+            // §24.4.4.4: a `Set`'s `entries` are `[value, value]`, which is what makes
+            // `for (const [a, b] of set)` give the same value twice.
+            _ => {
+                let pair = if is_set_form {
+                    vec![key.clone(), key.clone()]
+                } else {
+                    vec![key.clone(), value.clone()]
+                };
+                Value::Object(interp.new_array(pair))
+            }
+        };
+        return interp.iterator_result(result, false);
+    }
+    interp.internal_set(&object, "_iterated_index", Value::Int(index as i32));
+    // `Set [[IteratedMap]] to undefined`: sticky exhaustion.
+    interp.internal_set(&object, "_iterated_collection", Value::Undefined);
+    interp.iterator_result(Value::Undefined, true)
 }
 
 /// `%MapIteratorPrototype%` and `%SetIteratorPrototype%` are two different objects, so the
@@ -944,57 +1129,16 @@ fn collection_iterator_tag<'a>(interp: &Interp<'_>, this: &Value) -> JsResult<&'
 }
 
 fn keys(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let (_, entries) = entries_of_method(interp, &this)?;
-    let values: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
-    let array = interp.new_array(values);
     let tag = collection_iterator_tag(interp, &this)?;
-    iterator(
-        interp,
-        Value::Object(array.clone()),
-        IteratorKind::Value,
-        tag,
-    )
+    collection_iterator(interp, &this, CollectionKind::Key, tag)
 }
 
 fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let (_, entries) = entries_of_method(interp, &this)?;
-    let is_set_form = is_set(interp, &this)?;
-    let values: Vec<Value> = entries
-        .into_iter()
-        .map(|(key, value)| if is_set_form { key } else { value })
-        .collect();
-    let array = interp.new_array(values);
     let tag = collection_iterator_tag(interp, &this)?;
-    iterator(
-        interp,
-        Value::Object(array.clone()),
-        IteratorKind::Value,
-        tag,
-    )
+    collection_iterator(interp, &this, CollectionKind::Value, tag)
 }
 
 fn entries(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let (_, entries) = entries_of_method(interp, &this)?;
-    let is_set_form = is_set(interp, &this)?;
-    let values: Vec<Value> = entries
-        .into_iter()
-        .map(|(key, value)| {
-            // A `Set`'s entries are `[value, value]`, which is what makes
-            // `for (const [a, b] of set)` give the same value twice.
-            let pair = if is_set_form {
-                vec![key.clone(), key]
-            } else {
-                vec![key, value]
-            };
-            Value::Object(interp.new_array(pair))
-        })
-        .collect();
-    let array = interp.new_array(values);
     let tag = collection_iterator_tag(interp, &this)?;
-    iterator(
-        interp,
-        Value::Object(array.clone()),
-        IteratorKind::Value,
-        tag,
-    )
+    collection_iterator(interp, &this, CollectionKind::KeyValue, tag)
 }

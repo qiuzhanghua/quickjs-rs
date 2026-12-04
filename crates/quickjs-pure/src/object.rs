@@ -203,8 +203,27 @@ impl JsObject {
         self.data.borrow_mut().kind = ObjectKind::ArrayBuffer(storage);
     }
 
-    /// The entries of this object, when it is a `Map` or a `Set`.
+    /// The live entries of this object, when it is a `Map` or a `Set`.
+    ///
+    /// Tombstones are skipped, so this is what every *reader* wants. A live iterator must
+    /// not use it — see [`JsObject::collection_slots`].
     pub fn collection_entries(&self) -> Option<Vec<(Value, Value)>> {
+        match &self.data.borrow().kind {
+            ObjectKind::Collection { entries, .. } => {
+                Some(entries.iter().flatten().cloned().collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// The entries **with their positions**, tombstones included.
+    ///
+    /// This is `[[MapData]]`, and the reason a `Map`/`Set` iterator can be live: the spec
+    /// deletes by emptying a slot rather than by shifting the list, so an index a running
+    /// iterator holds keeps pointing at the same entry. With `retain`-style deletion,
+    /// `new Set([a,b,c])` walked by `forEach` skipped `b` as soon as the callback removed
+    /// `a` (`Map/prototype/forEach/deleted-values-during-foreach`).
+    pub fn collection_slots(&self) -> Option<Vec<Option<(Value, Value)>>> {
         match &self.data.borrow().kind {
             ObjectKind::Collection { entries, .. } => Some(entries.clone()),
             _ => None,
@@ -219,8 +238,23 @@ impl JsObject {
         }
     }
 
-    /// Make this object a `Map` or `Set` holding `entries`.
+    /// Make this object a `Map` or `Set` holding `entries`, with no tombstones.
+    ///
+    /// The whole-list form: for the callers that rebuild the collection (species results,
+    /// `Set` operations). A method that must *preserve* the positions a running iterator
+    /// depends on uses [`JsObject::set_collection_slots`].
     pub fn set_collection(&self, heap: &js_gc::Heap, entries: Vec<(Value, Value)>, is_set: bool) {
+        let slots: Vec<Option<(Value, Value)>> = entries.into_iter().map(Some).collect();
+        self.set_collection_slots(heap, slots, is_set);
+    }
+
+    /// [`JsObject::set_collection`] with explicit positions, tombstones included.
+    pub fn set_collection_slots(
+        &self,
+        heap: &js_gc::Heap,
+        entries: Vec<Option<(Value, Value)>>,
+        is_set: bool,
+    ) {
         let mut data = self.data.borrow_mut();
         let before = match &data.kind {
             ObjectKind::Collection { entries, .. } => entries.capacity(),
@@ -228,7 +262,7 @@ impl JsObject {
         };
         let after = entries.capacity();
         data.kind = ObjectKind::Collection { entries, is_set };
-        charge_capacity::<(Value, Value)>(heap, before, after);
+        charge_capacity::<Option<(Value, Value)>>(heap, before, after);
     }
 
     /// This object's weak entries, when it is a `WeakMap` or `WeakSet`.
@@ -1266,10 +1300,14 @@ pub enum Callable {
         /// Whether this leg delivers the value or the reason.
         fulfilled: bool,
     },
-    /// Settle a promise with a fixed outcome when called.
+    /// A thunk that answers a fixed value, for `finally`'s `valueThunk`.
     ///
-    /// `finally` needs "wait for this promise, then re-deliver that value", and a
-    /// `NativeFn` cannot carry the value to re-deliver.
+    /// `finally` has to hand `Promise.prototype.then` a function that re-delivers the
+    /// original outcome, and a `NativeFn` is a bare pointer that cannot carry it.
+    ReturnValue(Value),
+    /// A thunk that throws a fixed value, for `finally`'s `thrower`.
+    ThrowValue(Value),
+    /// Settle a promise with a fixed outcome when called.
     SettlePromise {
         /// The promise to settle.
         promise: Gc<JsObject>,
@@ -1413,6 +1451,8 @@ impl Trace for Callable {
                 tracer.visit(promise);
                 error.trace(tracer);
             }
+            Callable::ReturnValue(value) => value.trace(tracer),
+            Callable::ThrowValue(value) => value.trace(tracer),
             Callable::SettlePromise { promise, value, .. } => {
                 tracer.visit(promise);
                 value.trace(tracer);
@@ -1703,7 +1743,14 @@ pub enum ObjectKind {
     /// difference is a flag, and `is_set` is what makes `entries` yield `[v, v]` pairs.
     Collection {
         /// The entries, in insertion order.
-        entries: Vec<(Value, Value)>,
+        ///
+        /// A deleted entry leaves `None` behind instead of shifting its neighbours down.
+        /// That is the specification's own model (`[[MapData]]` is a list whose deletions
+        /// write an *empty* marker), and it is load-bearing: a live iterator holds an
+        /// index into this list, so compacting it would make the iterator revisit one entry
+        /// and skip another. `None` slots are reclaimed only when the whole list is
+        /// rebuilt by `clear` or by a `Set` operation.
+        entries: Vec<Option<(Value, Value)>>,
         /// Whether this is a `Set` rather than a `Map`.
         is_set: bool,
     },
@@ -2062,9 +2109,9 @@ impl Trace for ObjectKind {
                 tracer.visit(buffer)
             }
             ObjectKind::Collection { entries, .. } => {
-                for (key, value) in entries {
-                    key.trace(tracer);
-                    value.trace(tracer);
+                for slot in entries.iter().flatten() {
+                    slot.0.trace(tracer);
+                    slot.1.trace(tracer);
                 }
             }
             ObjectKind::Ordinary => {}
@@ -3622,7 +3669,7 @@ impl Trace for JsObject {
                 total += elements.capacity() * std::mem::size_of::<Value>();
             }
             ObjectKind::Collection { entries, .. } => {
-                total += entries.capacity() * std::mem::size_of::<(Value, Value)>();
+                total += entries.capacity() * std::mem::size_of::<Option<(Value, Value)>>();
             }
             ObjectKind::ArrayBuffer(storage) => {
                 if let Ok(storage) = storage.try_borrow() {
