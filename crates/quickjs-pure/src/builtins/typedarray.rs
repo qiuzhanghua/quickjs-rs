@@ -259,7 +259,13 @@ fn clamp_to_uint8(number: f64) -> u8 {
 }
 
 /// Decode an IEEE-754 binary16 value.
-fn f16_to_f64(bits: u16) -> f64 {
+///
+/// `pub(crate)` because `Math.f16round` is defined in terms of exactly this pair — "round to
+/// nearest binary16, then read back as a double". Sharing the two functions instead of
+/// writing a second half-float conversion is the difference between one rounding rule and
+/// two that can drift: `Math.f16round(x)` has to agree bit for bit with what
+/// `new Float16Array([x])[0]` stores, and the only way to guarantee that is to call it.
+pub(crate) fn f16_to_f64(bits: u16) -> f64 {
     let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
     let exponent = ((bits >> 10) & 0x1f) as i32;
     let mantissa = (bits & 0x3ff) as f64;
@@ -278,7 +284,7 @@ fn f16_to_f64(bits: u16) -> f64 {
 }
 
 /// Encode a value as IEEE-754 binary16, rounding to nearest even.
-fn f64_to_f16(value: f64) -> u16 {
+pub(crate) fn f64_to_f16(value: f64) -> u16 {
     if value.is_nan() {
         return 0x7e00;
     }
@@ -291,7 +297,11 @@ fn f64_to_f16(value: f64) -> u16 {
     if magnitude == 0.0 {
         return sign;
     }
-    if magnitude >= 65504.0 {
+    // The overflow threshold is 65520, not 65504: 65504 is the largest finite binary16 and
+    // the next representable value is infinity, so values in (65504, 65520) round *down* to
+    // 65504 under round-half-to-even (65520 itself is the tie and rounds up). Comparing
+    // against 65504 sent 65505..65519 to infinity, which the reference stores as 65504.
+    if magnitude >= 65520.0 {
         return sign | 0x7c00; // infinity
     }
     if magnitude < 6.103_515_625e-5 {

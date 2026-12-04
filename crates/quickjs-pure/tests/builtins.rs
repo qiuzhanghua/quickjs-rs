@@ -4740,7 +4740,11 @@ print((1.5).toFixed(1), (255).toString(16));
 "#
         ),
         concat!(
-            "message,stack\n",
+            // `stack` is no longer an own property: it is an accessor on `Error.prototype`
+            // (see CHANGELOG v0.16.1), so a fresh error owns only `message`. The
+            // reference agrees — `Object.getOwnPropertyNames(new Error("t"))` is
+            // `[ "message" ]` — and this expectation had been recording the old shape.
+            "message\n",
             " |\n",
             " |\n",
             "0,1,length\n",

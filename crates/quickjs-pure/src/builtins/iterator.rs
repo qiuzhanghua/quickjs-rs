@@ -60,6 +60,9 @@ const DONE: &str = "_done";
 pub fn install(interp: &mut Interp<'_>, object_proto: &js_gc::Gc<JsObject>) {
     let iterator_proto = interp.new_object(Some(object_proto.clone()));
     let iterator = interp.new_native("Iterator", 0, iterator_constructor);
+    // `Iterator.prototype.constructor`'s getter is a bare `fn` pointer and cannot capture
+    // this, so the realm holds it (`realm.iterator_ctor`).
+    interp.realm.iterator_ctor = Some(iterator.clone());
     // `Iterator` is an abstract class: `new` is refused, and calling it says so with a
     // different message, which is how the reference distinguishes the two mistakes.
     iterator.set_constructible(true);
@@ -114,9 +117,26 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &js_gc::Gc<JsObject>) {
         Property::with_attributes(interp.string("Iterator"), false, false),
     );
 
+    // `Iterator.prototype.constructor` is an **accessor**, not a data property
+    // (`sec-set-iteratorprototype-constructor`). Both halves are §7.3.40
+    // `SetterThatIgnoresPrototypeProperties`, the same mechanism `Error.prototype.stack`
+    // needs — so the setter here is one call into it, and the point is the same: assigning
+    // to `Iterator.prototype.constructor` throws instead of shadowing the accessor.
+    //
+    // The getter answers `Iterator` for any object, including `get.call()` with no
+    // receiver at all (`weird-setter` asserts exactly that), which is why it does not read
+    // `this`.
+    let ctor_getter = interp.new_native("get constructor", 0, iterator_constructor_getter);
+    let ctor_setter = interp.new_native("set constructor", 1, iterator_constructor_setter);
     iterator_proto.define(
         "constructor",
-        Property::with_attributes(Value::Object(iterator.clone()), true, false),
+        Property {
+            getter: Some(Value::Object(ctor_getter)),
+            setter: Some(Value::Object(ctor_setter)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
     );
 
     // The helper prototype sits between a helper object and `Iterator.prototype`, so a
@@ -191,6 +211,33 @@ fn iterator_constructor(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -
 
 fn identity_iterator(_interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     Ok(this)
+}
+
+/// `Iterator.prototype.constructor`'s getter: always `Iterator`, whatever `this` is.
+///
+/// `weird-setter` calls `get.call()` with no receiver at all and expects `Iterator` back,
+/// so this deliberately does not validate `this`.
+fn iterator_constructor_getter(
+    interp: &mut Interp<'_>,
+    _this: Value,
+    _args: &[Value],
+) -> JsResult<Value> {
+    match interp.realm.iterator_ctor.clone() {
+        Some(ctor) => Ok(Value::Object(ctor)),
+        None => Ok(Value::Undefined),
+    }
+}
+
+/// `Iterator.prototype.constructor`'s setter: §7.3.40 with `home = Iterator.prototype`.
+fn iterator_constructor_setter(
+    interp: &mut Interp<'_>,
+    this: Value,
+    args: &[Value],
+) -> JsResult<Value> {
+    let Some(home) = interp.realm.iterator_proto.clone() else {
+        return Err(interp.type_error("Iterator.prototype is not installed"));
+    };
+    interp.setter_that_ignores_prototype_properties(this, &home, "constructor", args)
 }
 
 fn dispose_self(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

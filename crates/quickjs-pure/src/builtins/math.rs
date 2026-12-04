@@ -58,6 +58,7 @@ pub fn install(interp: &mut Interp<'_>) {
         ("imul", 2, imul),
         ("hypot", 2, hypot),
         ("fround", 1, fround),
+        ("f16round", 1, f16round),
         ("clz32", 1, clz32),
         ("random", 0, random),
         ("sumPrecise", 1, sum_precise),
@@ -358,6 +359,27 @@ fn fround(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
     let value = number_of(interp, arg(args, 0))?;
     let _ = interp;
     Ok(Value::Float(value as f32 as f64))
+}
+
+/// `Math.f16round`, rounding to the nearest `f16` (§21.3.2.16).
+///
+/// The spec's definition is `RoundHalfToEven` on the binary16 grid, which is exactly what
+/// encoding to binary16 and decoding again does — so this calls the `Float16Array` pair
+/// rather than growing a second rounding rule. That is not only shorter, it is the property
+/// the test asserts: `Math.f16round(x)` has to equal what `new Float16Array([x])[0]`
+/// stores, and two independent implementations of "nearest even on 11-bit significands"
+/// can differ on the ties and the subnormal boundary.
+///
+/// Why it was missing at all is the interesting part: `Float16Array` shipped, `Math.f16round`
+/// did not, so the companion function was absent while the thing it rounds *for* was
+/// present. Five test262 cases, four of which only check the property's shape — the whole
+/// failure was `Math.f16round is not a function`.
+fn f16round(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let value = number_of(interp, arg(args, 0))?;
+    let _ = interp;
+    Ok(Value::Float(super::typedarray::f16_to_f64(
+        super::typedarray::f64_to_f16(value),
+    )))
 }
 
 /// `Math.clz32`, the count of leading zero bits.

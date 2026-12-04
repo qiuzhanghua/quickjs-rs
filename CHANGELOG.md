@@ -2,6 +2,113 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.1 — 2026-12-04
+
+**四个「一个属性、一个方法」的缺口，以及它们照出来的四个既有缺陷。**
+
+这一版按 `scripts/builtin-surface.py` 的缺口表往下做，每条都先量代价再动手。四条都不大，但
+每一条都至少牵出一处**不是缺口、是错答案**的东西——这是这一版真正的内容。
+
+| 缺口 | 用例 | 一句话 |
+|---|---|---|
+| `Math.f16round` | +5 | `Float16Array` 早就实现了，它要舍入的那个函数没接上 |
+| `Set.groupBy` | 0 | `Map.groupBy` 的孪生体，同一条规范、同一个结果 |
+| `RegExp.prototype[@@search]` | 12/23 → **23/23** | `@@replace`/`@@split` 之后，同族最后一个还在直接扫匹配器 |
+| `Error.prototype.stack` | 0/33 → **33/33** | 参考里是**访问器**，我们把它装成了构造时的数据属性 |
+
+内建面门禁的缺口表 **9 → 4**，`KIND_GAPS` **2 → 0**。test262 **+59 / −1**。
+
+### `Math.f16round`，以及它照出的 65504 边界
+
+`Float16Array` 存在而 `Math.f16round` 是 `undefined`——五条用例里四条只检查属性形状，
+全部失败的信息就是「Math.f16round is not a function」。
+
+实现是 `f16_to_f64(f64_to_f16(x))`，直接复用 `Float16Array` 的元素路径。**不是**为了少写几行：
+两条独立实现的「11 位有效数字上取最近偶数」会在 tie 和次正规边界上分歧，而
+`Math.f16round(x) === new Float16Array([x])[0]` 正是用例断言的东西。
+
+接上去当场抓到 `f64_to_f16` 一个既有 bug：`magnitude >= 65504.0` 直接答 Infinity。65504 是
+最大的有限 half，能编码；65505–65519 该**舍**回 65504（最近偶数），真正的溢出阈值是 65520。
+所以 `new Float16Array([65504])[0]` 一直答 Infinity，而参考答 65504——test262 没有用例覆盖
+它，是 `f16round` 的 `value-conversion` 顺手抓到的，连带转正 4 条 `TypedArray` 用例。
+
+### `Set.groupBy`
+
+提案把 `groupBy` 同时挂在两个构造器上，取哪个只影响可发现性，不影响结果——两个都返回 `Map`。
+所以这里直接复用 `Map.groupBy` 的实现而不是包一层：两节规范逐字相同，写两份就是两份会漂移
+的副本。
+
+test262 上游没有 `Set/groupBy` 目录，所以这条的收益全在门禁上（缺口表少一条）。
+
+### `@@search`：同族最后一个还在直接扫匹配器
+
+§22.2.6.13 步骤 5 是 `RegExpExec(rx, S)`，不是编译好的 matcher。`@@replace`（§4.40）和
+`@@split`（§4.41）都修过同一处，`@@search` 是最后一个——它失败的信息是
+`method called on a non-RegExp`，在怪调用方按规范使用钩子。
+
+改完 12/23 → 17/23。剩下的都卡在 `lastIndex` 上，而那段规范的四步每一步都可观测：
+
+```
+4. previousLastIndex = Get(rx, "lastIndex")      // 第 1 次读
+5. 若不为 0 则 Set(rx, "lastIndex", 0)
+6. result = RegExpExec(rx, S)                    // 可能再读
+7. currentLastIndex = Get(rx, "lastIndex")       // 第 2 次读
+8. 若与 previous 不同则 Set 回 previous
+```
+
+「先把 `lastIndex` 清成 0、不恢复」是最自然的读法，也是全错的读法：`lastIndex == 0` 时一次都
+**不该写**，`== 420` 时该写两次，而且第 8 步的恢复正是 `search` 不破坏 `lastIndex` 的原因。
+调整顺序（先写后 exec 而不是先 exec 后写）还会让 `exec` 的计数对不上。**23/23。**
+
+### `Error.prototype.stack`：访问器，以及它要的那个抽象操作
+
+参考里 `stack` 是 `Error.prototype` 上的访问器，所以 `new Error()` **没有自有的 `stack`**。
+我们把它装成构造时的数据属性，35 条用例因此全红。
+
+三个语义点各自有用例：
+
+* getter 只认 `[[ErrorData]]`——有 `Error.prototype` 在原型链上的 `Object.create(Error.prototype)`
+  答 `undefined`，已经有自有 `stack` 的也答 `undefined`，`Error.prototype.stack` 自己是
+  `undefined`，proxy 更是（连 trap 都不该触发）。
+* getter **不物化**：`get.call(e)` 之后 `hasOwnProperty("stack")` 仍是 `false`。我先写的版本
+  会缓存成自有属性，那让答案取决于两次读的**顺序**。
+* setter 是 §7.3.40 `SetterThatIgnoresPrototypeProperties`，不是「在 `this` 上定义一个属性」。
+  这个抽象操作引擎里**根本没有**，所以顺带实现：`this === home` 抛 `TypeError`、值必须已经是
+  String（不走 `ToString`）、已有自有属性决定走 `[[Set]]` 还是 `[[DefineOwnProperty]]`。
+  那条 `[[Set]]` 分支是 proxy 的 `set` trap 能被看见的原因。
+
+`Iterator.prototype.constructor` 要的是同一个操作（`sec-set-iteratorprototype-constructor`），
+所以 `KIND_GAPS` 那两条一起清零——这正是门禁把两条记成同一个根因的价值。
+
+### 顺带撞出的两个既有缺陷
+
+**`Reflect.get` 丢掉了第三个参数。** `Reflect.get(target, key, receiver)` 的 receiver 要交给它
+找到的 getter，否则 `Reflect.get(inner, "stack", proxy)` 会用 `inner` 当 `this` 答出一段
+trace，而正确答案是 `undefined`（proxy 没有 `[[ErrorData]]`）。`Reflect.set` 早就修过同一个
+错误，旁边还留着解释它们的注释——`get` 被落下了。
+
+**引擎自己抛的错误 `Error.isError` 答 `false`。** `internal_error` 设了 `_class` 却没设
+`[[ErrorData]]`，只有构造器设。参考对 `try { null.x } catch (e) { Error.isError(e) }` 答
+`true`。在 `stack` 变成由该槽把守的访问器之前，这个遗漏只是不精确；之后它让每个引擎抛出的
+错误都丢了一个换行——`print_error` 靠「`stack` 是不是字符串」决定要不要补空行。
+
+### 数字
+
+| | 前 | 后 |
+|---|---|---|
+| test262 built-ins | 16942/18357（92.3%） | **17000/18357（92.6%）** |
+| 可运行中失败 | 1415 | **1357** |
+| `builtin-surface.py` KNOWN | 9 | **4** |
+| `builtin-surface.py` KIND_GAPS | 2 | **0** |
+
+`cargo test` 全过，`scripts/check.sh` 全绿，26 个已发布数字全部匹配。
+
+**那条 −1 仍是环境差异，不是回归**：`Array/S15.4_A1.1_T10` 在 Linux 上失败（runner 的
+512 MiB `ulimit -v` 真的生效），基线是 macOS 上测的（`ulimit -v` 不支持、失败被
+`2>/dev/null || true` 吞掉）。`docs/test262-status.md` §4.32 有完整分析。上一版试过「修」它，
+把 `ARRAY_ELEMENT_LIMIT` 改成按字节计，结果 `m15-capi --embed` 立刻红：那个用例是
+`new Array(64<<20).fill(0)`，64M 正好卡在原上限上。
+
 ## v0.16.0 — 2026-12-04
 
 **一整个「内建面从来没跟参考比过」的缺口：`String.prototype.toLocaleLowerCase`、`Promise.allKeyed`、`Symbol.matchAll` 这类「整个属性不存在」各自活过至少一个发布。**

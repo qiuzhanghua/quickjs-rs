@@ -167,6 +167,114 @@ fn install_error_cause(
     Ok(())
 }
 
+/// `Error.prototype.stack`, an accessor rather than a data property.
+///
+/// The observable difference is not the *value* — both shapes answer the same trace text —
+/// it is that a fresh `new Error()` has **no own `stack`**, while the trace still exists.
+/// 35 cases in `Error/prototype/stack` assert exactly this shape, and every one of them
+/// failed while `stack` was a data property installed at construction:
+///
+/// * `instance-no-own-stack` — `hasOwnProperty("stack")` is `false`, and
+///   `getOwnPropertyDescriptor(err, "stack")` is `undefined`;
+/// * `getter-no-error-data` — the getter answers `undefined` for anything without the
+///   `[[ErrorData]]` slot, *including* an object that has `Error.prototype` on its chain
+///   and one that already carries an own `stack`;
+/// * `getter-error-prototype` — `Error.prototype.stack` itself is `undefined`, so the
+///   accessor cannot be "read my own slot" either.
+///
+/// So the trace has to be captured at construction (the frames are gone later) but
+/// *materialised* on first read: `add_stack` stores the text in a hidden internal slot, and
+/// the getter below turns it into a real own property the first time it runs. After that the
+/// own property shadows the accessor, which is what `setter-creates-own-property` then
+/// checks from the other direction.
+///
+/// The setter is not the mirror image: it does **not** consult `[[ErrorData]]` at all
+/// (`setter-creates-own-property` runs it on a plain `{}`), it silently ignores a non-String
+/// value (`setter-non-string-value`, eleven shapes, none of them coerced through
+/// `ToString`), and the property it installs is writable, enumerable and configurable.
+fn install_stack_accessor(interp: &mut Interp<'_>, error_proto: &Gc<JsObject>) {
+    let getter = interp.new_native("get stack", 0, stack_getter);
+    let setter = interp.new_native("set stack", 1, stack_setter);
+    error_proto.define(
+        "stack",
+        Property {
+            getter: Some(Value::Object(getter)),
+            setter: Some(Value::Object(setter)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
+    );
+}
+
+/// The `stack` getter: materialise the trace captured at construction, or `undefined`.
+///
+/// `this` must be an object *and* carry `[[ErrorData]]`. Both checks matter and neither is
+/// implied by the other — see `install_stack_accessor`.
+fn stack_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let Some(object) = this.as_object().cloned() else {
+        return Err(interp.type_error("stack getter called on a non-object"));
+    };
+    // A proxy is not an error, even one wrapping an error: it has no `[[ErrorData]]` of its
+    // own, and the slot is *not* forwarded through the proxy's target. `getter-receiver-is-
+    // proxy` asserts both directions, and it asserts that no trap fires — so this check has
+    // to come before anything that would read a property off the object.
+    if object.proxy_state().is_some() {
+        return Ok(Value::Undefined);
+    }
+    let is_error = matches!(
+        interp.internal_get(&object, "_error_data"),
+        Some(Value::Bool(true))
+    );
+    if !is_error {
+        return Ok(Value::Undefined);
+    }
+    let Some(text) = interp.internal_get(&object, "_stack_trace") else {
+        return Ok(Value::Undefined);
+    };
+    // No materialisation: the getter is a pure read of the captured trace. An earlier
+    // version installed an own `stack` property here, on the theory that a lazily computed
+    // trace should be cached — but `getter-foreign-new-target` proves the reference does
+    // not: after `get.call(e)` the object still has no own `stack`, so property access on an
+    // instance whose prototype chain bypasses `Error.prototype` must stay `undefined`.
+    // Caching also made the answer depend on the *order* of two reads, which is the worst
+    // kind of difference.
+    Ok(text)
+}
+
+/// The `stack` setter — §7.3.40 `SetterThatIgnoresPrototypeProperties(this, Error.prototype,
+/// "stack", v)`, the same abstract operation `Iterator.prototype.constructor` needs.
+///
+/// It is *not* "define an own property on `this`", and the difference is a dozen cases:
+///
+/// * **`this === home` is a `TypeError`.** Assigning to `Error.prototype.stack` must fail
+///   rather than install an own property that would shadow the accessor for every error
+///   (`setter-receiver-is-prototype`).
+/// * **`v` must already be a String.** No `ToString` — `stack = 1`, `undefined`, `null`,
+///   a `String` wrapper and a `Symbol` all throw (`setter-non-string-value`,
+///   `setter-no-argument`, `setter-via-assignment`).
+/// * **An existing own property decides the path.** A non-writable own `stack` throws
+///   (`setter-non-writable-stack`); an own accessor's setter is *called* instead of being
+///   replaced (`setter-own-accessor`).
+/// * **Everything goes through `[[DefineOwnProperty]]`**, so a proxy receiver sees its traps
+///   (`setter-proxy-trap-rejects`, `-throws`, `-wrapping-prototype`) and a non-extensible
+///   receiver throws (`setter-non-extensible-receiver`).
+///
+/// The property it finally installs is writable and configurable but **not enumerable** —
+/// `setter-existing-own-property` checks all three, and an earlier version of this got both
+/// flags backwards.
+fn stack_setter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // The String-only rule is `Error.prototype.stack`'s own, not part of §7.3.40 — which is
+    // why it lives here rather than in the shared operation (`Iterator.prototype.constructor`
+    // accepts any value). No `ToString`: a `String` wrapper, a `Symbol` and a number all
+    // throw (`setter-non-string-value`).
+    if !matches!(args.first(), Some(Value::String(_))) {
+        return Err(interp.type_error("a string is required"));
+    }
+    let home = interp.realm.error_proto.clone();
+    interp.setter_that_ignores_prototype_properties(this, &home, "stack", args)
+}
+
 /// Install `Error` and its subclasses.
 pub fn install(interp: &mut Interp<'_>) {
     let object_proto = interp.realm.object_proto.clone();
@@ -182,6 +290,7 @@ pub fn install(interp: &mut Interp<'_>) {
         Property::with_attributes(interp.string(""), true, false),
     );
     crate::builtins::define_method(&error_proto, "toString", 0, to_string, interp);
+    install_stack_accessor(interp, &error_proto);
     interp.realm.error_proto = error_proto.clone();
 
     for &class in &CLASSES {

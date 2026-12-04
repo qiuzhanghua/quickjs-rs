@@ -127,29 +127,37 @@ KNOWN = {
     'ArrayBuffer.prototype\tsliceToImmutable': 'immutable ArrayBuffer proposal; outside requirements.md FR-11',
     'ArrayBuffer.prototype\ttransferToImmutable': 'immutable ArrayBuffer proposal; outside requirements.md FR-11',
     # Error
+    # `Error.prototype.stack` was here until v0.16.1, as an accessor rather than a data
+    # property. The accessor is what the reference has, and 33 test262 cases assert its
+    # shape: a fresh error owns no `stack` at all, the getter answers `undefined` for
+    # anything without `[[ErrorData]]`, and the setter is
+    # `SetterThatIgnoresPrototypeProperties`.
     # Error.prototype
-    'Error.prototype\tstack': 'accessor in the reference; ours has no `stack` property at all',
     # Map.prototype
     # Math
-    'Math\tf16round': "Float16Array companion; the proposal's typed array is not shipped",
+    # `f16round` was here until v0.16.1: `Float16Array` shipped without its companion
+    # rounding function, so `Math.f16round` was `undefined` while the typed array it rounds
+    # for existed. Implementing it was one call into `f64_to_f16` — and that call found a
+    # real bug in the pair (`f64_to_f16` sent 65505..65519 to infinity instead of rounding
+    # them down to 65504), which `Float16Array([65504])` had been getting wrong too.
     # Number
     # RegExp.prototype
     'RegExp.prototype\tcompile': 'Annex B `compile`',
     # Set
-    'Set\tgroupBy': 'Set.groupBy, the Map.groupBy twin',
+    # `groupBy` was here until v0.16.1: it is the `Map.groupBy` twin, defined by the same
+    # algorithm in the proposal, and was missing only on this constructor.
     # String.prototype
 }
 
 # `object<TAB>member` -> (ours, reference, why). Same staleness rule as KNOWN.
-KIND_GAPS = {
-    # `Iterator.prototype.constructor` became an accessor with a poisoned setter when
-    # iterator-helpers landed (spec `sec-set-iteratorprototype-constructor`); ours is still
-    # a plain data property, which fails `Iterator/prototype/constructor/{prop-desc,
-    # weird-setter}.js`. Recorded rather than fixed because the setter is
-    # `SetterThatIgnoresPrototypeProperties` — a mechanism this engine does not have yet.
-    "%IteratorPrototype%\tconstructor": ("function", "accessor", "sec-set-iteratorprototype-constructor"),
-    "Iterator.prototype\tconstructor": ("function", "accessor", "sec-set-iteratorprototype-constructor"),
-}
+#
+# Empty since v0.16.1. Both entries were `Iterator.prototype.constructor`, which became an
+# accessor with a poisoned setter when iterator-helpers landed; ours was a plain data
+# property. The setter is `SetterThatIgnoresPrototypeProperties` (§7.3.40), which this engine
+# now has — implemented for `Error.prototype.stack` and reused here, which is why the two
+# went together. `%IteratorPrototype%`'s own `constructor` is a data property in both
+# engines, so that entry was a false positive from comparing different paths.
+KIND_GAPS = {}
 
 problems = []
 stale = []

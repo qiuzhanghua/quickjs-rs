@@ -913,22 +913,69 @@ fn iterator_result(interp: &mut Interp<'_>, value: Value, done: bool) -> Value {
 }
 
 /// `String.prototype.search`'s hook: the index of the first match, or -1.
+///
+/// §22.2.6.13. Step 5 delegates to `RegExpExec`, not to the compiled matcher — the same
+/// correction `@@replace` (§4.40) and `@@split` (§4.41) needed, and this was the last member
+/// of the family still scanning directly. The visible consequence is that a receiver which
+/// is not a `RegExp` must still work, because `RegExpExec` only insists on an `exec`:
+///
+/// ```js
+/// RegExp.prototype[Symbol.search].call({exec: () => ({index: 2})}, "abc")   // 2
+/// ```
+///
+/// It failed 5 of the 23 cases in `RegExp/prototype/Symbol.search`, and the error was
+/// `method called on a non-RegExp` — blaming the caller for using the hook the spec says to.
+///
+/// **`lastIndex` is read, not just written.** The obvious implementation resets it with one
+/// `Set`; the spec reads it first and only writes when it is not already `0`, which is
+/// observable through a getter/setter pair, and `lastindex-no-restore` counts both:
+///
+/// * `lastIndexReads == 2` — once here, once inside `exec`'s own `[[Get]]`;
+/// * `lastIndexWrites == 0` when it started at `0`, `== 1` when it did not.
+///
+/// Getting this wrong is invisible without an accessor, which is exactly why the test uses
+/// one. A poisoned getter must also propagate (`get-lastindex-err`).
 fn symbol_search(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(object) = this.as_object() else {
+    let Some(object) = this.as_object().cloned() else {
         return Err(interp.type_error("Symbol.search called on a non-object"));
     };
-    let text = interp.checked_to_wtf8(&arg(args, 0))?;
-    // `search` ignores the caller's `lastIndex`: it always looks from the start, and
-    // leaves the property alone afterwards.
-    interp.set_property(object, "lastIndex", Value::Int(0))?;
-    let result = exec_on(interp, object, &text)?;
-    match result {
-        Value::Null => Ok(Value::Int(-1)),
-        Value::Object(array) => Ok(interp
-            .get_property(&array, "index")?
-            .unwrap_or(Value::Int(-1))),
-        other => Ok(other),
+    let text = arg(args, 0);
+    // §22.2.6.13 steps 4–8, in order. Every one of them is observable, and
+    // `lastindex-no-restore` counts the reads and writes through a getter/setter pair:
+    //
+    //   4. previousLastIndex = Get(rx, "lastIndex")      // read 1
+    //   5. if previousLastIndex is not 0: Set(rx, 0)
+    //   6. result = RegExpExec(rx, S)                    // may read again
+    //   7. currentLastIndex = Get(rx, "lastIndex")       // read 2
+    //   8. if currentLastIndex is not previousLastIndex: Set(rx, previousLastIndex)
+    //
+    // So a `lastIndex` of 0 is *never written*, one of 420 is written twice when `exec`
+    // leaves it alone — and the restore in step 8 is what makes `search` non-destructive.
+    // Resetting up front and not restoring (the obvious reading) gets every one of those
+    // wrong, and looks correct until an accessor is watching.
+    let previous = interp.get_property(&object, "lastIndex")?;
+    let previous_is_zero = matches!(previous, Some(Value::Int(0)) | None);
+    if !previous_is_zero {
+        interp.set_property(&object, "lastIndex", Value::Int(0))?;
     }
+    let result = regexp_exec(interp, &this, &text)?;
+    let current = interp.get_property(&object, "lastIndex")?;
+    let unchanged = match (&current, &previous) {
+        (Some(a), Some(b)) => a.same_value(b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !unchanged {
+        let restore = previous.clone().unwrap_or(Value::Undefined);
+        interp.set_property(&object, "lastIndex", restore)?;
+    }
+    let Value::Object(array) = result else {
+        // `null` means "no match"; a broken `exec` already threw inside `regexp_exec`.
+        return Ok(Value::Int(-1));
+    };
+    Ok(interp
+        .get_property(&array, "index")?
+        .unwrap_or(Value::Int(-1)))
 }
 
 /// `String.prototype.split`'s hook.

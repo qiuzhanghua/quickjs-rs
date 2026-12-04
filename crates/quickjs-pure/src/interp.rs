@@ -198,6 +198,12 @@ pub struct Realm {
     pub async_disposable_stack_proto: Option<Gc<JsObject>>,
     /// `Iterator.prototype`.
     pub iterator_proto: Option<Gc<JsObject>>,
+    /// The `Iterator` constructor itself.
+    ///
+    /// `Iterator.prototype.constructor` is an accessor whose getter has to answer this
+    /// object, and the getter is a bare `fn` pointer that cannot capture it — so the only
+    /// place it can live is the realm.
+    pub iterator_ctor: Option<Gc<JsObject>>,
     /// `%IteratorHelperPrototype%`, the prototype every lazy helper object gets.
     ///
     /// It sits between the helper and `Iterator.prototype`, which is how a helper is both
@@ -1329,6 +1335,7 @@ impl<'a> Interp<'a> {
                 data_view_proto: None,
                 async_disposable_stack_proto: None,
                 iterator_proto: None,
+                iterator_ctor: None,
                 iterator_helper_proto: None,
                 iterator_wrap_proto: None,
                 generator_function_proto: None,
@@ -2891,6 +2898,82 @@ impl<'a> Interp<'a> {
             }));
         }
         Ok(Self::ordinary_own_property(object, key))
+    }
+
+    /// `[[DefineOwnProperty]]`, with the `defineProperty` trap when there is one.
+    /// §7.3.40 `SetterThatIgnoresPrototypeProperties(thisValue, home, propertyKey, value)`.
+    ///
+    /// Written for `Error.prototype.stack`'s setter and the exact mechanism
+    /// `Iterator.prototype.constructor`'s poisoned setter needs, which is why it is an
+    /// abstract operation here rather than a private helper in `error.rs`.
+    ///
+    /// The name is the whole point: the setter must behave as if the prototype were not
+    /// consulted, so `Error.prototype.stack = "x"` **throws** instead of quietly shadowing
+    /// the accessor for every error object in the realm. Everything below follows from that:
+    ///
+    /// 1. `thisValue` must be an object — otherwise `TypeError`.
+    /// 2. `thisValue === home` is a `TypeError`. This is what makes an assignment to the
+    ///    accessor's own home an error rather than a self-shadow.
+    /// 3. `value` must already be a String. There is no `ToString`, deliberately: the caller
+    ///    either has a string or has made a mistake.
+    /// 4. An existing *own* property decides the path — an own setter is called, an own
+    ///    non-writable data property is a `TypeError` — and only a missing own property
+    ///    falls through to defining one.
+    /// 5. The definition goes through `[[DefineOwnProperty]]`, so a proxy receiver gets its
+    ///    traps and a non-extensible receiver is a `TypeError`.
+    ///
+    /// The installed shape is writable + configurable, not enumerable.
+    pub fn setter_that_ignores_prototype_properties(
+        &mut self,
+        this_value: Value,
+        home: &Gc<JsObject>,
+        property_key: &str,
+        args: &[Value],
+    ) -> JsResult<Value> {
+        let Some(receiver) = this_value.as_object().cloned() else {
+            return Err(self.type_error("setter called on a non-object"));
+        };
+        if Gc::ptr_eq(&receiver, home) {
+            return Err(self.type_error("cannot assign to the accessor's own home object"));
+        }
+        // No type check here: §7.3.40 takes an arbitrary `v`, and
+        // `Iterator.prototype.constructor` genuinely accepts any value. The one place that
+        // insists on a String is `Error.prototype.stack`'s setter, which does its own check
+        // before calling this.
+        let value = args.first().cloned().unwrap_or(Value::Undefined);
+        let key = PropertyKey::from(property_key);
+        // Step 4: an own property on the receiver changes what happens, and there are three
+        // distinct paths. `setter-proxy-trap-rejects` spells out the split: the
+        // `defineProperty` trap belongs to `CreateDataPropertyOrThrow`, the `set` trap to
+        // `Set` with `throw = true`, and a test exists for each.
+        if let Some(existing) = self.object_get_own_property(&receiver, &key)? {
+            if existing.is_accessor() && existing.setter.is_none() {
+                // A getter-only own accessor cannot be written through.
+                return Err(self.type_error("no setter for the own property"));
+            }
+            // Everything else — an own data property, or an own accessor *with* a setter —
+            // takes the `Set` path with `throw = true`. That is what routes a proxy's own
+            // `stack` to its `set` trap (`setter-proxy-trap-rejects`), and it is also how
+            // an own user setter receives the value (`setter-own-accessor`), because
+            // `[[Set]]` calls it for us. Going through `[[Set]]` instead of calling the
+            // setter directly is the difference between one code path and two that can
+            // disagree.
+            self.set_property(&receiver, property_key, value.clone())?;
+            return Ok(Value::Undefined);
+        }
+        let property = Property {
+            value: Some(value.clone()),
+            writable: true,
+            // Enumerable, despite the accessor it shadows not being. The reference installs
+            // it that way and six cases check it (`setter-creates-own-property` and friends).
+            enumerable: true,
+            configurable: true,
+            ..Property::default()
+        };
+        if !self.object_define_own_property(&receiver, &key, property)? {
+            return Err(self.type_error("the receiver refused the definition"));
+        }
+        Ok(Value::Undefined)
     }
 
     /// `[[DefineOwnProperty]]`, with the `defineProperty` trap when there is one.
@@ -8139,6 +8222,14 @@ impl<'a> Interp<'a> {
         // literally `"Error"` in both places — the *name* is read from `name`, which is why
         // a `RangeError` still prints as `RangeError`.
         self.internal_set(&error, "_class", self.string("Error"));
+        // `[[ErrorData]]` as well, and for a while this was missing: an engine-thrown error
+        // answered `false` from `Error.isError` while a constructed one answered `true`,
+        // because only the constructor set the slot. The reference answers `true` for both
+        // (`try { null.x } catch (e) { Error.isError(e) }`), and once `stack` became an
+        // accessor gated on this slot the omission stopped being cosmetic: `print_error`
+        // tests `typeof stack === "string"` to decide on a trailing newline, so every
+        // engine-thrown error lost its blank line.
+        self.internal_set(&error, "_error_data", Value::Bool(true));
         // The trace is captured where the error is *made*, which is where the reference
         // captures it too: `JS_ThrowTypeError` and friends call `build_backtrace` on the
         // way out, so a caught engine error already has its stack even if the handler
@@ -8166,9 +8257,16 @@ impl<'a> Interp<'a> {
         if object.has_own("stack") {
             return;
         }
+        // The trace is *captured* here but not installed as a property: `stack` is an
+        // accessor on `Error.prototype`, and a fresh error has no own `stack` at all
+        // (`docs/test262-status.md` §4.45). The frames are only available now, so the text
+        // is kept in a hidden slot and the getter materialises it on first read.
+        //
+        // The slot name is an internal `_`-prefixed key, so `[[OwnPropertyKeys]]` never
+        // shows it — this is the same discipline `_error_data` and `_class` follow.
         let trace = self.stack_trace_skipping(skip);
         let text = self.string(trace);
-        object.define("stack", Property::with_attributes(text, true, false));
+        self.internal_set(object, "_stack_trace", text);
     }
 
     /// The function object currently being called, if any.

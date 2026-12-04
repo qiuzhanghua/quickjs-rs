@@ -146,8 +146,22 @@ fn get(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
     // forwards through this function, so a Proxy's `get` trap appeared to return
     // `undefined` for `Symbol.iterator` even when the trap answered with a function.
     let key = interp.property_key(&arg(args, 1))?;
+    // The third argument is the **receiver**, and dropping it is a real bug, not a
+    // simplification. `[[Get]]` hands the receiver to whatever getter it finds, so
+    // `Reflect.get(inner, "stack", proxy)` must run `stack`'s getter with `this` bound to
+    // the *proxy* — which answers `undefined`, because a proxy carries no `[[ErrorData]]`.
+    // Without it the getter ran with `inner` as `this` and produced a trace.
+    //
+    // The same mistake had already been fixed in `Reflect.set` two screens down, with a
+    // comment explaining it; `get` was left behind. `Error/prototype/stack/getter-receiver-
+    // is-proxy` is what finally noticed, through a `Reflect.get(t, key, receiver)` written
+    // inside a proxy trap — the ordinary "does this forward its receiver" shape.
+    let receiver = match args.get(2) {
+        None | Some(Value::Undefined) => Value::Object(object.clone()),
+        Some(receiver) => receiver.clone(),
+    };
     Ok(interp
-        .get_property_key(&object, &key)?
+        .get_property_key_for(&object, Some(&receiver), &key)?
         .unwrap_or(Value::Undefined))
 }
 

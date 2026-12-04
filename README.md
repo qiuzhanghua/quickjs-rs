@@ -10,13 +10,21 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
+- 📌 **v0.16.1**（minor）—— **四个「一个属性、一个方法」的缺口，以及它们照出来的四个既有缺陷。**
+  `Math.f16round` 缺失而它要舍入的 `Float16Array` 早就有了；`Set.groupBy` 是 `Map.groupBy`
+  的孪生；`RegExp.prototype[@@search]` 是 `@@replace`/`@@split` 之后同一族里最后一个还在直接
+  扫编译好的匹配器的;`Error.prototype.stack` 在参考里是**访问器**而我们是构造时就装好的数据
+  属性。顺带撞出：`f64_to_f16` 把 65505–65519 编成 Infinity、`Reflect.get` 丢掉第三个
+  receiver 参数、`setter` 要的 `SetterThatIgnoresPrototypeProperties`（§7.3.40）引擎里根本
+  没有、以及引擎自己抛的错误 `Error.isError` 答 `false`。test262 **+59 / −1**（−1 是
+  macOS 基线上 `ulimit -v` 静默失效留下的差异，见 §4.32），内建面门禁 9 → 4。
 - 📌 **v0.16.0**（minor）—— **引擎的内建面从来没跟参考逐属性比过，三个「整个属性不存在」因此各自活过至少一个发布。**
   `String.prototype.toLocaleLowerCase` 不存在时，52 条 test262 全部以 `undefined is not a
   function` 报出——看着像调用方的 bug。新门禁 `scripts/builtin-surface.py` 把两边的每个内建
   对象、每个自有属性连同描述符形状逐条 diff，进 `check.sh`；快照从参考二进制录，`KNOWN`
   补上了不删就报 `STALE`。这一版补掉 31 条内建属性、两个被 skip 表盖住的提案
   （`Promise.allKeyed`、`Uint8Array` 的 base64/hex）、`JSON.rawJSON` 与 reviver 的
-  `context.source`。test262 **16581 → 16942（92.3%）**，可运行分母 18232 → 18357，
+  `context.source`。test262 **16581 → 17000（92.6%）**，可运行分母 18232 → 18357，
   见 [`CHANGELOG.md`](CHANGELOG.md)
 - 📌 上一版 **v0.15.3**（patch）—— **`done` 为真之后还去读 `value`：终局那一步的属性 getter 被多跑一次。**
   §7.4.3 只在 `done` 为假时读 `value`。多读的这一次让 `new AggregateError(三步迭代器)`
