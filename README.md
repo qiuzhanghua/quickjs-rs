@@ -10,7 +10,14 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.16.4**（minor）—— **`Set` 七个 set-like 方法的两条路都是可观察的，`Iterator` helper 的两条关闭规则方向相反。**
+- 📌 **v0.16.5**（minor）—— **`v` 模式此前只是"`unicode = true` 的别名"，而它的类语法有两组早期错误。**
+  `( ) { } / |` 在类内必须转义；保留标点的**双写**（`[!!]`/`[##]`/`[a^^]`）是未来运算符占位，必须报错——
+  但 `[^^]` 合法（那是取反加一个 `^`），`[&]` 合法而 `[&&]` 非法。顺带查出 `RegExp.prototype` 不是
+  `RegExp`：十个访问器全错，flag getter 该答 `undefined`、`source` 该答 `"(?:)"`。`source` 还要转义
+  `/`→`\/`、换行、回车；`u` 模式下 `\ud834\udf06` 要合并成一个码点。`exec` 的 `lastIndex` 是
+  `ToLength`（钳位）而不是范围检查。test262 **17343 → 17399（94.5% → 94.8%）**，
+  逐用例 **+56 / −0**。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 上一版 **v0.16.4**（minor）—— **`Set` 七个 set-like 方法的两条路都是可观察的，`Iterator` helper 的两条关闭规则方向相反。**
   `intersection`/`difference`/`isDisjointFrom` 的 `size` 比较不是优化：一条路从不调 `other.keys()`，
   另一条从不调 `other.has`，走错就报错。而 `GetSetRecord` 之后必须**重读** `this`——这些方法都在和
   用户代码交错。`symmetricDifference` 的形状也和直觉相反（不是"两个差集的并集"）。`Iterator` 那边：

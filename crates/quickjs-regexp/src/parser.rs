@@ -13,6 +13,17 @@
 
 use super::{ClassSet, Modifiers, Node, set_has_strings};
 
+/// The punctuators a `v`-mode character class reserves for doubling.
+///
+/// §22.2.1's `ClassSetReservedDoublePunctuator`. `&` and `-` are absent because `&&` and
+/// `--` are already the intersection and difference operators; `_` is absent because it is
+/// not a punctuator, so `[__]` stays an ordinary two-member class. `^` *is* in the set —
+/// `[^^]` looks like a counter-example but is negation followed by one `^`; the real test is
+/// `[a^^]`, which is a `SyntaxError`.
+const RESERVED_DOUBLE_PUNCTUATORS: &[char] = &[
+    '!', '%', '*', '+', ',', '.', ':', ';', '<', '=', '>', '?', '@', '`', '~', '#', '$', '^',
+];
+
 /// Why a pattern could not be parsed.
 #[derive(Debug, Clone)]
 pub struct PatternError {
@@ -654,7 +665,28 @@ impl Parser {
                 code
             }
             'u' => match self.try_hex(4) {
-                Some(value) => value,
+                Some(value) => {
+                    // In `u`/`v` mode a high surrogate followed by a low surrogate is **one**
+                    // code point: `/\ud834\udf06/u` matches U+1D306, not two adjacent
+                    // units. Joining them here is what makes `.source` round-trip
+                    // (`source/value-u` re-parses the reported text and expects a match).
+                    // The pair is spelled as two `\uXXXX` escapes in the source and has to
+                    // become one `char` in the node.
+                    if self.unicode && (0xD800..0xDC00).contains(&value) {
+                        let saved = self.pos;
+                        if self.eat('\\') && self.eat('u') {
+                            match self.try_hex(4) {
+                                Some(low) if (0xDC00..0xE000).contains(&low) => {
+                                    return Ok(0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00));
+                                }
+                                _ => self.pos = saved,
+                            }
+                        } else {
+                            self.pos = saved;
+                        }
+                    }
+                    value
+                }
                 None if !self.unicode => u32::from(b'u'),
                 None => return Err(self.error("invalid escape")),
             },
@@ -771,6 +803,15 @@ impl Parser {
 
     /// One operand of a `v`-mode class: a nested class, an escape, a `\q{…}` set, or a
     /// character (possibly the start of a range).
+    /// Whether the character after the current one is the same punctuator `c`.
+    ///
+    /// Only a *doubled* punctuator is reserved: a lone one is an ordinary member and two
+    /// different ones are two members (`[!%]` is `{!, %}`). The lookahead does not consume,
+    /// so the caller goes on to take `c` as an operand as usual.
+    fn doubled_reserved(&self, c: char) -> bool {
+        self.chars.get(self.pos + 1).copied() == Some(c)
+    }
+
     fn set_operand(&mut self) -> Result<ClassSet, PatternError> {
         let c = self
             .peek()
@@ -787,6 +828,34 @@ impl Parser {
         }
         if c == '\\' {
             return self.set_escape();
+        }
+        // `ClassSetReservedDoublePunctuator` (§22.2.1): in `v` mode a *doubled* reserved
+        // punctuator inside a class is reserved for a future operator, so it is a
+        // `SyntaxError` rather than a redundant two-member union. `&&` and `--` are already
+        // operators and never reach here; `^` and `_` are not punctuators, which is why
+        // `[^^]` stays legal while `[!!]` and `[##]` do not.
+        //
+        // The set is exactly what `breaking-change-from-u-to-v-01..28` enumerates: the 26
+        // files are one character each (the other two cover `[`, `(`, `)` and `-`, which are
+        // illegal even singly).
+        // §22.2.1 `ClassSetSyntaxCharacter`: these five must be escaped inside a `v`-mode
+        // class, singly or not. `[` is handled above (it opens a nested class), and `-` just
+        // below (it is the range and difference operator), so only these remain.
+        if matches!(c, '(' | ')' | '{' | '}' | '/' | '|') {
+            return Err(
+                self.error("this character must be escaped inside a character class in v mode")
+            );
+        }
+        // `&&` is the intersection operator, so a `&&` reached as an *operand* means there
+        // was no left-hand side: `[&&]` is "intersection of nothing". A lone `&` is an
+        // ordinary member (`[&]` is fine) — only the doubled form is an operator.
+        if c == '&' && self.doubled_reserved('&') {
+            return Err(self.error("'&&' needs a left-hand operand"));
+        }
+        if RESERVED_DOUBLE_PUNCTUATORS.contains(&c) && self.doubled_reserved(c) {
+            return Err(
+                self.error("a doubled punctuator is reserved inside a character class in v mode")
+            );
         }
         // A single character may open a range. `-` itself has to be escaped in `v` mode,
         // which is what makes `--` unambiguous.

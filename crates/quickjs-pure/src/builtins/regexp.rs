@@ -60,7 +60,10 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsObj
         ("dotAll", dot_all),
         ("hasIndices", has_indices),
     ] {
-        let getter = interp.new_native(name, 0, getter);
+        // `get unicodeSets`, not `unicodeSets`: §22.2.6's accessors are named with the
+        // `get ` prefix, which `RegExp/prototype/unicodeSets/name` checks. The prefix is a
+        // property of the *function*, applied here because `new_native` takes the bare name.
+        let getter = interp.new_native(format!("get {name}"), 0, getter);
         prototype.define(
             name,
             Property {
@@ -294,9 +297,22 @@ pub fn exec_on(
     };
     let sticky_or_global = data.regex.flags.global || data.regex.flags.sticky;
     let start = if sticky_or_global {
+        // §22.2.6.2 step 4.b: `ToLength(Get(R, "lastIndex"))`. `ToLength` is **not** a
+        // range check — it clamps: `NaN` (so `undefined`, `null`, a throwing `valueOf` that
+        // answers `NaN`) becomes `0`, a negative value becomes `0`, and a fraction is
+        // truncated. Only `+Infinity` survives as "past the end", which the length check
+        // below turns into a `null` result.
         let index = interp.get_property(object, "lastIndex")?;
         let index = interp.to_js_number(&index.unwrap_or(Value::Int(0)))?;
-        if !index.is_finite() || index < 0.0 {
+        let index = if index.is_nan() || index < 0.0 {
+            0.0
+        } else if index.is_infinite() {
+            // Anything at or past `2^53` is past the end of any string.
+            f64::INFINITY
+        } else {
+            index.trunc()
+        };
+        if !index.is_finite() {
             interp.set_property(object, "lastIndex", Value::Int(0))?;
             return Ok(Value::Null);
         }
@@ -493,13 +509,32 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
 }
 
 fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    // §22.2.6.13: `RegExp.prototype` has no pattern, and the spec has it answer `"(?:)"`
+    // rather than throw — which is also what keeps `/` + source + `/` re-parseable.
+    if is_regexp_prototype(interp, &this) {
+        return Ok(interp.string("(?:)"));
+    }
     let data = data_of(interp, &this)?;
     // An empty pattern reports `(?:)` so that `/` + source + `/` parses again.
-    let text = if data.source.is_empty() {
-        "(?:)".to_string()
-    } else {
-        data.source.clone()
-    };
+    if data.source.is_empty() {
+        return Ok(interp.string("(?:)"));
+    }
+    // Section 22.2.6.13 `EscapeRegExpPattern`: exactly three characters would break the
+    // `/source/flags` round trip, so they are escaped and nothing else is. A slash becomes
+    // a backslash followed by a slash; a line feed and a carriage return each become a
+    // backslash followed by the letter. Everything else is reported verbatim, non-ASCII
+    // included — a surrogate pair survives as the pair, which is what `source/value-u`
+    // re-parses.
+    let mut text = String::with_capacity(data.source.len());
+    for c in data.source.chars() {
+        match c {
+            '/' => text.push_str("\\/"),
+            '\n' => text.push_str("\\n"),
+            '\r' => text.push_str("\\r"),
+            _ => text.push(c),
+        }
+    }
+    let text = text;
     Ok(interp.string(&text))
 }
 
@@ -545,8 +580,27 @@ fn data_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<RegExpData> {
     }
 }
 
+/// Every `RegExp.prototype` accessor starts here (§22.2.6.4's preamble).
+///
+/// `RegExp.prototype` is deliberately **not** a `RegExp`: it has no `[[OriginalSource]]`
+/// and no `[[OriginalFlags]]`, and the spec says so explicitly so that the getters answer
+/// the "no pattern" values (`undefined` for a flag, `"(?:)"` for `source`, `""` for
+/// `flags`) instead of throwing. Anything else without the internal slot is a `TypeError`.
+fn is_regexp_prototype(interp: &Interp<'_>, this: &Value) -> bool {
+    let Some(object) = this.as_object() else {
+        return false;
+    };
+    let Some(proto) = interp.realm.regexp_proto.as_ref() else {
+        return false;
+    };
+    object.ptr_eq(proto)
+}
+
 /// One of the boolean flag accessors.
 fn flag_getter(interp: &mut Interp<'_>, this: Value, pick: fn(&Flags) -> bool) -> JsResult<Value> {
+    if is_regexp_prototype(interp, &this) {
+        return Ok(Value::Undefined);
+    }
     let data = data_of(interp, &this)?;
     Ok(Value::Bool(pick(&data.regex.flags)))
 }

@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17343（94.5%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 1014 |
+| **可运行中通过** | **17399（94.8%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 958 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **Linux**、test262 `380d42b7` 上重测，`docs/test262-baseline.txt.gz` 也一并换成
@@ -2605,6 +2605,58 @@ if !object.is_extensible() && !object.has_own(&arg(args, 1).to_js_string())
 
 源 `next` 里再调 helper 自己的 `next`——`throws-typeerror-when-generator-is-running`
 对每个 helper 都测一遍。加了 `RUNNING` 标志。
+
+### 4.49 `v` 模式从"当 `u` 用"到真有早期错误（✅ 已修，+49 例）
+
+`RegExp/prototype/unicodeSets` 29 条失败，其中 26 条是 `breaking-change-from-u-to-v-NN.js`，
+每个文件一行：`/[(]/v`、`/[)]/v`、`/[&&]/v`……全部 `$DONOTEVALUATE()` + 期望 **parse 期**
+`SyntaxError`。
+
+#### 两条独立的规则，之前一条都没有
+
+`v` 模式此前只是"`unicode = true` 的别名"，字符类用的是 `u` 的语法。而 `v` 的类语法有两组
+必须转义/禁止的形状：
+
+| 规则 | 内容 | 用例 |
+|---|---|---|
+| `ClassSetSyntaxCharacter` | `( ) { } / \|` 在类内**必须转义**（`[` 和 `-` 另有含义） | 01–08 |
+| `ClassSetReservedDoublePunctuator` | 保留标点的**双写**是未来运算符占位，必须报错 | 09–28 |
+
+第二个集合容易被想错：`[^^]` 是合法的，但那是因为它是「取反 + 一个 `^`」。真正的探针是
+`[a^^]`，它必须报错。用 oracle 穷举确认后集合是
+`! % * + , . : ; < = > ? @ \` ~ # $ ^`——**不含** `&`（`&&` 已是运算符）、`-`（`--` 同理）、
+`_`（不是标点）。`[&]` 合法而 `[&&]` 非法，因为单独的 `&` 是普通成员。
+
+#### `RegExp.prototype` 不是 RegExp，所有访问器都要特判
+
+`this-val-regexp-prototype` 要求 `get unicodeSets.call(RegExp.prototype)` 答 `undefined`。
+查下去发现**十个**访问器全错：flag getter 一律 `TypeError`，`source` 也 `TypeError`，
+`flags` 连带错误。§22.2.6 的每一条都有一个前置步骤——`RegExp.prototype` 没有
+`[[OriginalSource]]`/`[[OriginalFlags]]`，所以答"无模式"值而不是抛：
+
+- flag getter → `undefined`
+- `source` → `"(?:)"`
+- `flags` → `""`（它逐项读那些 getter，因此自动修好）
+
+顺带发现 getter 的 `name` 少了 `get ` 前缀（`name.js` 断言 `"get unicodeSets"`）。
+
+#### `source` 要转义，`u` 模式要合并代理对
+
+`EscapeRegExpPattern`（§22.2.6.13）只转义三个字符：`/` → `\/`、换行 → `\n`、回车 → `\r`。
+其余**原样输出**，非 ASCII 也是。我们之前直接回显原串，于是 `new RegExp('/').source`
+给出 `"/"`，`eval('/' + source + '/')` 就解析坏了。
+
+`source/value-u` 是另一层：`/\ud834\udf06/u` 的两个 `\uXXXX` 转义是**一个码点** U+1D306，
+解析时要合并（源文本保留两个转义，节点里是合并后的 `char`）。
+
+#### `exec` 的 `lastIndex` 是 `ToLength`，不是范围检查
+
+`lastIndex = undefined` 在全局 regexp 上此前返回 `null`：`to_js_number(undefined)` 是 `NaN`，
+而代码把「非有限」一律当越界。规范是 `ToLength`，它**钳位**而不拒绝：`NaN` → 0、
+负数 → 0、小数截断，只有 `+Infinity` 才是"越界"。
+
+**实测**：`RegExp/prototype` 64 → **16**，`unicodeSets` 8/37 → **35/37**，`exec` 69/77 → **75/77**，
+逐用例 **+56 / −0**。
 
 **实测**：`take` 27/35 → **33/35**，`drop` 30/36 → **36/36**，`chunks` 35/40 → **38/40**，
 `windows` 34/42 → **37/42**，`flatMap`/`map`/`filter` 各 +1～2，逐用例 **+28 / −0**。

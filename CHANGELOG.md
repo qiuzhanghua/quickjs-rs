@@ -2,6 +2,56 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.16.5 — 2026-12-05
+
+**`v` 模式从"当 `u` 用"到真有早期错误；`RegExp.prototype` 的十个访问器全都不认识自己。**
+
+`RegExp/prototype/unicodeSets` 有 29 条失败，其中 26 条是 `breaking-change-from-u-to-v-NN.js`
+——每个文件一行 `/[(]/v`、`/[&&]/v`……全部 `$DONOTEVALUATE()` + 期望 parse 期 `SyntaxError`。
+
+### `v` 类语法的两条规则
+
+此前 `v` 只是「`unicode = true` 的别名」，字符类走 `u` 的语法。`v` 的类内有两组形状：
+
+| 规则 | 内容 | 用例 |
+|---|---|---|
+| `ClassSetSyntaxCharacter` | `( ) { } / \|` **必须转义** | 01–08 |
+| `ClassSetReservedDoublePunctuator` | 保留标点的**双写**是未来运算符占位 | 09–28 |
+
+第二个集合容易想错：`[^^]` 是合法的，但原因是「取反 + 一个 `^`」——真正的探针是 `[a^^]`，
+它必须报错。用 oracle 穷举确认集合是 `! % * + , . : ; < = > ? @ \` ~ # $ ^`，
+**不含** `&`（`&&` 已是运算符）、`-`（`--` 同理）、`_`（不是标点）。`[&]` 合法而 `[&&]` 非法。
+
+### `RegExp.prototype` 不是 `RegExp`
+
+`this-val-regexp-prototype` 要求 `get unicodeSets.call(RegExp.prototype)` 答 `undefined`。
+查下去发现**十个**访问器全错。§22.2.6 每条都有前置步骤：`RegExp.prototype` 没有
+`[[OriginalSource]]`/`[[OriginalFlags]]`，所以答"无模式"值而非抛异常：
+
+- flag getter → `undefined`
+- `source` → `"(?:)"`
+- `flags` → `""`（逐项读那些 getter，自动修好）
+
+顺带：getter 的 `name` 少了 `get ` 前缀。
+
+### `source` 要转义，`u` 模式要合并代理对
+
+`EscapeRegExpPattern`（§22.2.6.13）只转义三个字符：`/`→`\/`、换行→`\n`、回车→`\r`，
+其余原样输出（非 ASCII 也是）。我们直接回显原串，于是 `new RegExp('/').source` 是 `"/"`，
+`eval('/' + source + '/')` 就解析坏了。
+
+`/\ud834\udf06/u` 的两个 `\uXXXX` 是**一个码点** U+1D306，解析时合并（源文本保留两个转义）。
+
+### `exec` 的 `lastIndex` 是 `ToLength`
+
+`lastIndex = undefined` 此前返回 `null`。`ToLength` **钳位**而不拒绝：`NaN`→0、负数→0、
+小数截断，只有 `+Infinity` 是"越界"。
+
+### 实测
+
+test262 **17343 → 17399/18357（94.5% → 94.8%）**，逐用例 **+56 / −0**。
+`RegExp/prototype` 64 → **16**；`unicodeSets` 8/37 → **35/37**；`exec` 69/77 → **75/77**。
+
 ## v0.16.4 — 2026-12-05
 
 **`Set` 的七个 set-like 方法：两条路都是可观察的；`Iterator` helper：两条关闭规则方向相反。**
