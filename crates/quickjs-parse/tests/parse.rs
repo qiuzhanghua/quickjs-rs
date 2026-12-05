@@ -196,7 +196,10 @@ fn render(e: &Expr) -> String {
         ExprKind::Class(_) => "(class)".to_string(),
         ExprKind::NewTarget => "new.target".to_string(),
         ExprKind::ImportMeta => "import.meta".to_string(),
-        ExprKind::ImportCall(spec) => format!("import({})", render(spec)),
+        ExprKind::ImportCall(spec, options) => match options {
+            Some(options) => format!("import({}, {})", render(spec), render(options)),
+            None => format!("import({})", render(spec)),
+        },
         ExprKind::SuperCall(args) => {
             let args: Vec<String> = args.iter().map(render).collect();
             format!("super({})", args.join(", "))

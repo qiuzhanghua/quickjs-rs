@@ -2384,6 +2384,13 @@ pub struct ObjectData {
     /// object report the index back as the *data* property the spec describes, so
     /// `Object.getOwnPropertyDescriptor` does not expose the plumbing.
     pub mapped_arguments: Option<Vec<Option<Gc<crate::value::Cell>>>>,
+    /// Whether this is a module namespace exotic object (§10.4.6).
+    ///
+    /// Same kind of marker as `mapped_arguments` and for the same reason: the bindings are
+    /// stored as accessors (a live binding cannot be a data property), while the descriptor
+    /// script can observe is a data descriptor. This is what lets
+    /// `[[GetOwnProperty]]` tell the two apart without guessing from the property table.
+    pub module_namespace: bool,
     /// Whether this function has a `[[Construct]]`, i.e. may appear as the target of
     /// `new` or `Reflect.construct`.
     ///
@@ -2449,6 +2456,7 @@ impl JsObject {
                 class_constructor: false,
                 constructible: false,
                 mapped_arguments: None,
+                module_namespace: false,
             }),
         }
     }
@@ -3047,6 +3055,9 @@ impl JsObject {
     /// The reference cell behind a mapped `arguments` index, if there is one.
     ///
     /// `None` for every other object, and for an index that is not mapped (a strict
+    /// The reference cell behind a mapped `arguments` index, if there is one.
+    ///
+    /// `None` for every other object, and for an index that is not mapped (a strict
     /// `arguments`, or an index past the parameter list).
     pub fn mapped_argument_cell(&self, index: usize) -> Option<Gc<crate::value::Cell>> {
         self.data
@@ -3054,6 +3065,17 @@ impl JsObject {
             .mapped_arguments
             .as_ref()
             .and_then(|mapped| mapped.get(index).cloned().flatten())
+    }
+
+    /// Whether this object is a module namespace exotic object (§10.4.6).
+    pub fn module_namespace_marker(&self) -> bool {
+        self.data.borrow().module_namespace
+    }
+
+    /// Mark this object as a module namespace. Called once, by the only constructor that
+    /// makes one (`Interp::module_namespace`).
+    pub fn set_module_namespace(&self) {
+        self.data.borrow_mut().module_namespace = true;
     }
 
     /// Stop treating `index` as a mapped `arguments` index, leaving the value it had.

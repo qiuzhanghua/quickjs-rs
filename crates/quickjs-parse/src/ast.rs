@@ -827,8 +827,14 @@ pub enum ExprKind {
     NewTarget,
     /// `import.meta`
     ImportMeta,
-    /// `import(specifier)`
-    ImportCall(Box<Expr>),
+    /// `import(specifier)` / `import(specifier, options)`
+    ///
+    /// The second field is the import-attributes bag, which is `Some` only when the source
+    /// wrote one. It is kept in the tree rather than dropped at parse time because
+    /// §13.3.10.1 step 4 makes it an expression that must still be **evaluated** — its side
+    /// effects happen, in that order, even though this loader reads no attributes
+    /// (`dynamic-import/import-attributes/2nd-param-evaluation-sequence`).
+    ImportCall(Box<Expr>, Option<Box<Expr>>),
     /// `super()` — only valid in a derived constructor.
     SuperCall(Vec<Expr>),
     /// `super.x` / `super[x]` base (never standalone).

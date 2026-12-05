@@ -2562,6 +2562,27 @@ impl Compiler {
             Insn::DeleteVar { name } => name == "arguments",
             _ => false,
         });
+        // A mention that resolves to the body's *own* lexical `arguments` is not a request
+        // for the implicit one — `function f(p = 1) { let arguments; }` shadows it, and the
+        // implicit binding is not created at all. Providing it anyway was worse than useless:
+        // its prologue store resolved past the shadowing `let` and landed on the **global**,
+        // so `function f(p = eval("var arguments")) { let arguments; }` defined
+        // `globalThis.arguments` as a side effect (`globalThis.arguments unchanged` in
+        // test262's `fn-body-cntns-arguments-lex-bind` family).
+        //
+        // Lexical only. `var arguments = 1` in the body is a different thing entirely: the
+        // var *is* the binding, and the implicit arguments object is initialised into it at
+        // entry, which is why `function f(){ return typeof arguments; var arguments = 1 }`
+        // answers `"object"` (`S13_A15_T4`). Suppressing the prologue for those two made
+        // `typeof arguments` `"undefined"`.
+        if self
+            .cur()
+            .vars
+            .iter()
+            .any(|var| var.name == "arguments" && var.needs_check())
+        {
+            return;
+        }
         if !mentioned && !self.cur().needs_arguments_local {
             return;
         }
@@ -2863,14 +2884,35 @@ impl Compiler {
         match &decl.kind {
             ExportKind::Declaration(stmt) => self.stmt(stmt),
             ExportKind::Default(expr) => {
+                // `export default class Foo {}`: evaluate the declaration (which binds
+                // `Foo`), then copy its value into the hidden `*default*` binding, because a
+                // class declaration is a *statement* and `expr` cannot be compiled as one.
+                if let ExprKind::Class(class) = &expr.kind
+                    && class.name.is_some()
+                {
+                    self.stmt(&Stmt {
+                        kind: StmtKind::ClassDecl(class.clone()),
+                        span: expr.span,
+                    })?;
+                    let Some(name) = &class.name else {
+                        return Ok(());
+                    };
+                    self.emit_var(VarAction::Get, &name.name);
+                    let index = self.declare_export_default();
+                    self.emit(Opcode::PutVarRef, &[Op::Slot(Slot::VarRef(index))]);
+                    return Ok(());
+                }
                 // A named default function/class is already a module binding; the export
                 // points at it and there is nothing to evaluate.
-                if matches!(&expr.kind, ExprKind::Function(func) if func.name.is_some())
-                    || matches!(&expr.kind, ExprKind::Class(class) if class.name.is_some())
-                {
+                if matches!(&expr.kind, ExprKind::Function(func) if func.name.is_some()) {
                     return Ok(());
                 }
                 self.expr(expr)?;
+                // §16.2.1.10 step 1.b: an *anonymous* default export is named `"default"`
+                // by `SetFunctionName`, exactly as `var f = function(){}` is named `f`. The
+                // name is observable — `imported.default.name` — and without this an
+                // anonymous `export default class {}` arrived with the empty name.
+                self.set_name_if_anonymous(expr, &Wtf8::new("default"));
                 let index = self.declare_export_default();
                 self.emit(Opcode::PutVarRef, &[Op::Slot(Slot::VarRef(index))]);
                 Ok(())
@@ -2962,15 +3004,26 @@ impl Compiler {
                     return Ok(());
                 }
                 if let ExprKind::Class(class) = &expr.kind
-                    && let Some(name) = &class.name
+                    && class.name.is_some()
                 {
-                    let text = name.name.clone();
+                    // `export default class Foo {}` binds `Foo` in the module scope **and**
+                    // stores the class into the hidden `*default*` binding — it is a
+                    // declaration *and* a value, unlike `export default class {}` which is
+                    // only a value.
+                    //
+                    // Pointing the `default` export straight at `Foo` looked simpler and was
+                    // wrong twice over: `module_binding_index` did not find the lexical
+                    // binding the hoist had just made, so it declared a second one that
+                    // nothing ever wrote, and `export_stmt` then had no code to emit for the
+                    // declaration either. `imported.default` came out `undefined` and `Foo`
+                    // was not in scope inside its own module.
                     self.hoist_stmt(&Stmt {
                         kind: StmtKind::ClassDecl(class.clone()),
                         span: expr.span,
                     })?;
-                    let var_idx = self.module_binding_index(&text);
-                    let _ = var_idx;
+                    let var_idx = self.declare_export_default();
+                    self.exports_local("default", var_idx);
+                    return Ok(());
                 }
                 let var_idx = self.declare_export_default();
                 self.module_meta().exports.push(ExportEntry::Local {
@@ -2996,8 +3049,49 @@ impl Compiler {
                 None => {
                     for specifier in specifiers {
                         let local = Self::module_name_text(&specifier.local).to_string();
-                        let var_idx = self.module_binding_index(&local);
                         let export_name = Self::module_name_text(&specifier.exported).to_string();
+                        // `export { x }` where `x` is itself an **import** re-exports the
+                        // binding the import names, not a binding of this module
+                        // (§16.2.1.6.3: a local export whose local name is imported resolves
+                        // through the imported module). Recording it as a local made two
+                        // modules that both forward one import look like two different
+                        // bindings, and the name was reported ambiguous
+                        // (`import-and-export-propagates-binding`;
+                        // `namespace-unambiguous-if-import-star-as-and-export`).
+                        let closure_names: Vec<String> = self
+                            .cur()
+                            .closure_vars
+                            .iter()
+                            .map(|var| var.name.clone())
+                            .collect();
+                        let forwarded = self
+                            .module_meta()
+                            .imports
+                            .iter()
+                            .filter(|entry| {
+                                closure_names
+                                    .get(entry.var_idx as usize)
+                                    .is_some_and(|name| *name == local)
+                            })
+                            .map(|entry| (entry.module, entry.name.clone(), entry.is_star))
+                            .find(|(_, name, is_star)| !is_star || name.is_empty());
+                        if let Some((request, name, is_star)) = forwarded {
+                            // A namespace import has no export *name* of its own; the
+                            // resolution is `{ [[Module]]: m, [[BindingName]]: namespace }`,
+                            // which is what the marker below records.
+                            let import_name = if is_star {
+                                "*namespace*".to_string()
+                            } else {
+                                name
+                            };
+                            self.module_meta().exports.push(ExportEntry::Indirect {
+                                export_name,
+                                module: request,
+                                import_name,
+                            });
+                            continue;
+                        }
+                        let var_idx = self.module_binding_index(&local);
                         self.module_meta().exports.push(ExportEntry::Local {
                             export_name,
                             var_idx,
@@ -4493,11 +4587,17 @@ impl Compiler {
                 self.emit(Opcode::SpecialObject, &[Op::Int(6)]);
             }
             // `import("x")` compiles to a two-slot push followed by one opcode: the
-            // specifier, then the options object (`undefined` here, since this compiler
-            // does not accept the second argument yet).
-            ExprKind::ImportCall(specifier) => {
+            // specifier, then the options object. Both are evaluated, in that order, because
+            // §13.3.10.1 numbers them that way and their side effects are observable — the
+            // absent second argument is a literal `undefined`, which evaluates to nothing.
+            ExprKind::ImportCall(specifier, options) => {
                 self.expr(specifier)?;
-                self.emit(Opcode::Undefined, &[]);
+                match options {
+                    Some(options) => self.expr(options)?,
+                    None => {
+                        self.emit(Opcode::Undefined, &[]);
+                    }
+                }
                 self.emit(Opcode::Import, &[]);
             }
             ExprKind::PrivateIn { name, object } => {
@@ -6384,7 +6484,13 @@ impl Compiler {
                     self.emit(Opcode::ThrowError, &[Op::Atom(Atom::Null), Op::Int(3)]);
                     return Ok(());
                 }
-                match &argument.kind {
+                // Parentheses are transparent to `delete`: `(x)` is still a Reference to
+                // the binding `x`, so `delete (x)` answers `false` exactly as `delete x`
+                // does, and `delete (a().b)` still evaluates `a()`. Matching on the
+                // unparenthesised operand is what keeps both — matching on `argument.kind`
+                // sent every parenthesised form to the "not a Reference" arm, which cost
+                // `delete(__variable) === false` in test262's `S12.2_A2`.
+                match &argument.unparen().kind {
                     ExprKind::Member {
                         object, property, ..
                     } => {
@@ -6418,7 +6524,24 @@ impl Compiler {
                         });
                         self.state().insn_pos.push(pos);
                     }
-                    _ => self.emit(Opcode::PushFalse, &[]),
+                    // §13.5.1.2 step 2: an operand that is **not** a Reference Record
+                    // answers `true` — there is nothing to delete, and "nothing needed
+                    // deleting" is success. `delete !0`, `delete (1 + 2)` and
+                    // `delete typeof 0` are all `true`, and the operand is still evaluated
+                    // (which is why it is `Drop`ed rather than skipped:
+                    // `delete f()` must call `f`).
+                    //
+                    // Answering `false` here is the C reference's old behaviour and was
+                    // wrong in an observable way: test262's
+                    // `dynamic-import/assignment-expression/logical-and-expr` builds a
+                    // specifier out of `delete void typeof +-~! 0 && b`, and a `false` left
+                    // half turned the whole `&&` into `false`, so the import asked for a
+                    // module named "false".
+                    _ => {
+                        self.expr(argument)?;
+                        self.emit(Opcode::Drop, &[]);
+                        self.emit(Opcode::PushTrue, &[]);
+                    }
                 }
             }
             UnaryOp::Void => {
@@ -8363,9 +8486,29 @@ fn variable_instruction(
         ),
         (VarAction::Get, Slot::Global(_)) => (Opcode::GetVar, operand),
         (VarAction::Get, Slot::GlobalDecl(_)) => (Opcode::GetVar, operand),
-        (VarAction::GetUndef, Slot::Loc(_)) => (Opcode::GetLoc, operand),
+        // `typeof x` is a *reading* of `x` (§13.5.3 evaluates the operand as a Reference and
+        // then `GetValue`s it), so a lexical binding still has its dead zone checked. Only
+        // the *unresolvable* case is different: `typeof undeclared` answers `"undefined"`
+        // instead of throwing, and that is what `GetVarUndef` is for. Skipping the check for
+        // every slot made `typeof x; let x;` print `"undefined"` where the spec requires a
+        // `ReferenceError`.
+        (VarAction::GetUndef, Slot::Loc(index)) => (
+            if lexical {
+                Opcode::GetLocCheck
+            } else {
+                Opcode::GetLoc
+            },
+            vec![Op::Slot(Slot::Loc(index))],
+        ),
         (VarAction::GetUndef, Slot::Arg(_)) => (Opcode::GetArg, operand),
-        (VarAction::GetUndef, Slot::VarRef(_)) => (Opcode::GetVarRef, operand),
+        (VarAction::GetUndef, Slot::VarRef(index)) => (
+            if lexical {
+                Opcode::GetVarRefCheck
+            } else {
+                Opcode::GetVarRef
+            },
+            vec![Op::Slot(Slot::VarRef(index))],
+        ),
         (VarAction::GetUndef, Slot::Global(_) | Slot::GlobalDecl(_)) => {
             (Opcode::GetVarUndef, operand)
         }

@@ -1317,6 +1317,14 @@ pub struct Interp<'a> {
     pub module_loader: Option<Box<dyn crate::module::ModuleLoader>>,
     /// The module the host was asked to run, for `import.meta.main`.
     pub main_module_name: Option<String>,
+    /// The name to register the *entry* module under, when the host supplies one.
+    ///
+    /// The entry's bytes come from a path on disk; this is the name the module graph should
+    /// know it by. They differ for a host that evaluates a file it did not write — a test
+    /// runner that prepends a harness, a bundler, a REPL — and getting it wrong is visible:
+    /// a module importing *itself* resolves the specifier against the real path, finds no
+    /// record under that name, and loads a second copy with its own bindings.
+    pub entry_module_name: Option<String>,
     /// Module bodies currently running, innermost last.
     ///
     /// A dynamic `import()` resolves its specifier relative to the module that ran it, and
@@ -1440,6 +1448,7 @@ impl<'a> Interp<'a> {
             modules: std::collections::BTreeMap::new(),
             module_loader: None,
             main_module_name: None,
+            entry_module_name: None,
             module_stack: Vec::new(),
             unhandled: Vec::new(),
         };
@@ -3048,6 +3057,11 @@ impl<'a> Interp<'a> {
         {
             return Ok(answer);
         }
+        // A module namespace's bindings are accessors internally and data properties to
+        // script; see `namespace_own_property`.
+        if object.module_namespace_marker() {
+            return self.namespace_own_property(object, key);
+        }
         // A mapped `arguments` index is a data property as far as script can see: the
         // accessor pair that aliases the parameter is plumbing, and exposing it would
         // make `Object.getOwnPropertyDescriptor(arguments, "0").value` undefined and
@@ -3079,7 +3093,156 @@ impl<'a> Interp<'a> {
         Ok(Self::ordinary_own_property(object, key))
     }
 
-    /// §7.3.40 `SetterThatIgnoresPrototypeProperties(thisValue, home, propertyKey, value)`.
+    /// Whether `object` is a module namespace exotic object (§10.4.6).
+    ///
+    /// Recognised by shape rather than by a flag: a namespace is the only object whose
+    /// properties are all accessors over a `ModuleBinding` cell. That is the same
+    /// identification `Set`/`Add` membership tests use on function objects, and it keeps the
+    /// distinction in one place instead of adding a boolean every constructor has to
+    /// remember to set.
+    pub fn is_module_namespace(&self, object: &Gc<JsObject>) -> bool {
+        object.module_namespace_marker()
+    }
+
+    /// `[[GetOwnProperty]]` for a module namespace exotic object.
+    ///
+    /// The bindings are stored as getters — that is the only way a live binding can be read
+    /// through the namespace — but §10.4.6.5 says the *observable* descriptor is a data
+    /// descriptor:
+    ///
+    /// ```text
+    /// { [[Value]]: current value, [[Writable]]: true,
+    ///   [[Enumerable]]: true, [[Configurable]]: false }
+    /// ```
+    ///
+    /// So `Object.getOwnPropertyDescriptor(ns, "x").writable` is `true`, and `.get` is
+    /// `undefined`. Reporting the accessor instead — which is what the property table holds
+    /// — made every one of test262's namespace descriptor assertions fail, in both the
+    /// `await-ns-*` and `promise-then-ns-*` families.
+    ///
+    /// `[[Configurable]]: false` is why `Reflect.defineProperty(ns, "x", {value: 1})` answers
+    /// `true` only when the new value is `SameValue` the current one (`await-ns-define-own-
+    /// property`); the ordinary descriptor machinery derives that from these attributes.
+    pub fn namespace_own_property(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+    ) -> JsResult<Option<Property>> {
+        let Some(stored) = Self::ordinary_own_property(object, key) else {
+            return Ok(None);
+        };
+        let Some(Property {
+            getter: Some(getter),
+            ..
+        }) = Some(&stored)
+        else {
+            return Ok(Some(stored));
+        };
+        // Reading the binding is what a namespace `[[Get]]` does, and it can run script
+        // (`export let x` assigned by a getter elsewhere), so the value is materialised here
+        // rather than stored.
+        let value = self.call_value(getter.clone(), Value::Object(object.clone()), Vec::new())?;
+        Ok(Some(Property {
+            value: Some(value),
+            writable: true,
+            enumerable: true,
+            configurable: false,
+            ..Property::default()
+        }))
+    }
+
+    /// `[[DefineOwnProperty]]` for a module namespace exotic object (§10.4.6.6).
+    ///
+    /// Modelled as "does this descriptor describe the property that is already there?",
+    /// because a namespace property's attributes are fixed and its value cannot be changed
+    /// through the namespace. The three ways to succeed:
+    ///
+    /// * a descriptor that names no field at all (`Reflect.defineProperty(ns, k, {})`);
+    /// * one whose `[[Value]]` is `SameValue` the current binding value;
+    /// * one whose attribute fields all restate `{writable: true, enumerable: true,
+    ///   configurable: false}`.
+    ///
+    /// `@@toStringTag` is a real own property of the namespace (a data property, writable
+    /// false), so it goes through the same check against its stored value — which is what
+    /// makes `{value: "Module", writable: false, enumerable: false, configurable: false}`
+    /// answer `true` while `{value: "Other"}` answers `false`.
+    fn namespace_define_own_property(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+        property: &Property,
+    ) -> JsResult<bool> {
+        let Some(current) = self.namespace_own_property(object, key)? else {
+            // A name the namespace does not export cannot be added to it.
+            return Ok(false);
+        };
+        if let Some(value) = &property.value {
+            let current_value = current.value.as_ref().unwrap_or(&Value::Undefined);
+            if !self.same_value(value, current_value)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `[[DefineOwnProperty]]` for a namespace, driven by the *descriptor object*.
+    ///
+    /// §10.4.6.6 is worded entirely in terms of which fields the descriptor **has**: "If
+    /// Desc has [[Value]] and SameValue(Desc.[[Value]], current) is false, return false",
+    /// then the same for [[Writable]], [[Enumerable]] and [[Configurable]], then true. A
+    /// descriptor with no fields at all therefore succeeds, which is what
+    /// `Reflect.defineProperty(ns, k, {})` checks.
+    ///
+    /// Taking the *merged* `Property` instead cannot work: the merge inherits from the
+    /// stored property, and a namespace stores its bindings as accessors, so every
+    /// definition looked like "accessor → data kind changed" or carried `writable: false`
+    /// from the accessor's own entry. Presence is only available here, before the merge.
+    pub fn namespace_define_from_descriptor(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+        descriptor: &Gc<JsObject>,
+    ) -> JsResult<bool> {
+        let Some(current) = self.namespace_own_property(object, key)? else {
+            return Ok(false);
+        };
+        // An accessor descriptor can never describe a namespace binding.
+        if self.get_property(descriptor, "get")?.is_some()
+            || self.get_property(descriptor, "set")?.is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(value) = self.get_property(descriptor, "value")? {
+            let current_value = current.value.as_ref().unwrap_or(&Value::Undefined);
+            if !self.same_value(&value, current_value)? {
+                return Ok(false);
+            }
+        }
+        // The three attribute fields, when named, must restate what the property already
+        // has. Not a fixed shape: an exported binding reports
+        // `{writable: true, enumerable: true, configurable: false}` while `@@toStringTag`
+        // is a real own data property with `{false, false, false}`, and both are namespace
+        // properties. Comparing against `current` is what makes one rule cover both.
+        for (name, have) in [
+            ("writable", current.writable),
+            ("enumerable", current.enumerable),
+            ("configurable", current.configurable),
+        ] {
+            if let Some(named) = self.get_property(descriptor, name)?
+                && named.to_boolean() != have
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `SameValue` (§7.2.9), exposed because the namespace's `[[DefineOwnProperty]]` needs to
+    /// compare a requested value against a live binding.
+    pub fn same_value(&mut self, a: &Value, b: &Value) -> JsResult<bool> {
+        Ok(a.same_value(b))
+    }
+
     ///
     /// Written for `Error.prototype.stack`'s setter and the exact mechanism
     /// `Iterator.prototype.constructor`'s poisoned setter needs, which is why it is an
@@ -3244,6 +3407,23 @@ impl<'a> Interp<'a> {
     ) -> JsResult<bool> {
         if let Some(accepted) = self.proxy_define_property(object, key, property.clone())? {
             return Ok(accepted);
+        }
+        // §10.4.6.6 `[[DefineOwnProperty]]` for a module namespace.
+        //
+        // The only definitions that can succeed are ones describing the property the
+        // namespace *already* has: `Reflect.defineProperty(ns, "x", {})` asks for no change
+        // and answers `true`; so does `{value: <SameValue current>}` or the exact attribute
+        // set `{writable: true, enumerable: true, configurable: false}`. A different value,
+        // `writable: false`, `configurable: true`, or any name the namespace does not
+        // export is `false`.
+        //
+        // The ordinary path gets the no-change case right by accident — it compares against
+        // `[[GetOwnProperty]]` — but cannot describe a namespace binding, because the binding
+        // is an accessor internally while the definition script writes is a data descriptor.
+        // Answering here is what makes that attribute-only definition a no-op rather than a
+        // refusal (`namespace/await-ns-define-own-property`).
+        if object.module_namespace_marker() {
+            return self.namespace_define_own_property(object, key, &property);
         }
         // A proxy always answers above — with `Some` from its trap, or with `None` when
         // the trap is absent, and then the definition belongs to the **target**
@@ -4121,6 +4301,10 @@ impl<'a> Interp<'a> {
             .replace(Gc::new(self.heap, EvalScope { names: eval_cells }));
         let compiled = Gc::new(self.heap, CompiledCode::new(code));
         let closure_vars = compiled.code.closure_vars.clone();
+        // Declaration instantiation is where this belongs: the check needs the caller frame
+        // (recorded just above) and the eval's own var names, and it raises before any of
+        // the eval's code runs.
+        self.check_eval_var_named_arguments(&closure_vars, code_strict)?;
         let env = self.global_env(&closure_vars);
         let callee = Value::Undefined;
         // An async body does not run here: it becomes a coroutine and answers a promise,
@@ -4139,6 +4323,86 @@ impl<'a> Interp<'a> {
         self.eval_caller = previous_caller;
         self.active_eval_scope = previous_eval_scope;
         result
+    }
+
+    /// The declarations an eval cannot instantiate: they are `SyntaxError`/`TypeError`
+    /// rather than bindings.
+    ///
+    /// Two rules, both from `EvalDeclarationInstantiation` (§19.2.1.3) and both about a
+    /// declaration that cannot exist:
+    ///
+    /// * **`var arguments` in a function's parameter scope.** §10.2.1.3 gives a function with
+    ///   parameter expressions a separate parameter environment, and `arguments` is bound
+    ///   implicitly there, so a `var` of that name collides. An arrow that binds no
+    ///   `arguments` of its own has nothing to collide with and is allowed — see the table in
+    ///   [`Interp::check_eval_var_named_arguments`].
+    /// * **A global `var` on a non-extensible global object**, where `CanDeclareGlobalVar` is
+    ///   false; the operation is a `TypeError`, and `eval("var x")` with
+    ///   `Object.preventExtensions(this)` must raise rather than quietly do nothing
+    ///   (`non-definable-global-var` and its four siblings).
+    fn check_eval_var_named_arguments(
+        &self,
+        closure_vars: &[js_compile::bytecode::ClosureVar],
+        strict: bool,
+    ) -> JsResult<()> {
+        if strict {
+            return Ok(());
+        }
+        // A `var` this eval would declare on the global object, where there is no room for it.
+        let global = &self.realm.global;
+        if !global.is_extensible() {
+            for var in closure_vars {
+                if var.is_lexical || var.name == "*default*" {
+                    continue;
+                }
+                let declare = matches!(
+                    var.closure_type,
+                    js_compile::bytecode::ClosureType::GlobalDecl
+                );
+                if declare && global.own_property(&var.name).is_none() {
+                    return Err(Signal::Throw(self.make_error(
+                        "TypeError",
+                        "cannot declare a global in a non-extensible global object",
+                    )));
+                }
+            }
+        }
+        // Only a *direct* eval declares into a caller's environment; an indirect one gets the
+        // global environment, where `var arguments` is an ordinary global.
+        let Some(caller) = self.eval_caller.flatten() else {
+            return Ok(());
+        };
+        if !closure_vars
+            .iter()
+            .any(|var| var.name == "arguments" && !var.is_lexical)
+        {
+            return Ok(());
+        }
+        // The body of a function is a different environment from its parameter list, and only
+        // the parameter list is separate from `arguments`.
+        if !self.in_parameter_list_at(caller) {
+            return Ok(());
+        }
+        let caller_is_arrow = self
+            .frames
+            .get(caller)
+            .is_some_and(|frame| frame.code.code.is_arrow);
+        // A *parameter* named `arguments`, not merely a binding of that name: a body
+        // `let arguments` is in the body's environment, which is the one that is separate and
+        // therefore cannot collide. The slot tells them apart — an argument lives in
+        // `EvalSlot::Arg`, a lexical in `EvalSlot::Local`.
+        let parameter_scope_binds_arguments = self.eval_bindings.iter().any(|binding| {
+            binding.frame == caller
+                && binding.name == "arguments"
+                && matches!(binding.slot, EvalSlot::Arg)
+        });
+        if caller_is_arrow && !parameter_scope_binds_arguments {
+            return Ok(());
+        }
+        Err(Signal::Throw(self.make_error(
+            "SyntaxError",
+            "eval declares 'arguments' in a function's parameter scope",
+        )))
     }
 
     /// The cell-backed subset of `bindings`, in the same priority order.
@@ -5965,6 +6229,23 @@ impl<'a> Interp<'a> {
         value: Value,
         on_failure: DeleteFailure,
     ) -> JsResult<()> {
+        // §10.4.6.7: a module namespace's `[[Set]]` **always** returns false — for an
+        // exported name, for a name that is not exported, and for `@@toStringTag` alike.
+        // Nothing about the receiver or the value changes that, so the whole operation is
+        // one answer.
+        //
+        // Not implementing it explicitly left the ordinary algorithm in charge, and that
+        // says "true" for names the namespace does not own as soon as the value matches or
+        // the key is writable, so `Reflect.set(ns, 'local1', …)` answered `true` and strict
+        // assignment stopped throwing (`await-ns-set-strict`).
+        if object.module_namespace_marker() {
+            return match on_failure {
+                DeleteFailure::Ignore => Ok(()),
+                DeleteFailure::Throw => Err(self.type_error(format!(
+                    "cannot assign to property '{key}' of a module namespace object"
+                ))),
+            };
+        }
         // A proxy's `set` trap decides, and its `false` means the same thing an
         // ordinary refusal means: a `TypeError` in strict code, nothing in sloppy code.
         if object.proxy_state().is_some() {
@@ -10853,9 +11134,25 @@ impl<'a> Interp<'a> {
                 self.push(value);
             }
             GetVarUndef => {
-                let value = self
-                    .get_global(a as usize)
-                    .or_else(|_| Ok(Value::Undefined))?;
+                let slot = a as usize;
+                // `typeof undeclared` answers `"undefined"`; `typeof x` where `x` is in its
+                // **dead zone** still throws (§13.5.3 evaluates the operand as a Reference
+                // and `GetValue`s it, and only the unresolvable case is forgiven).
+                //
+                // The distinction is made by asking whether a binding exists at all: a name
+                // in the realm's lexical table is declared, so a `ReferenceError` from
+                // reading it is the dead zone talking. Swallowing every error made
+                // `eval("typeof x; let x;")` print `"undefined"`.
+                let declared = self.realm.globals.contains_key(&self.global_name(slot));
+                let value = if declared {
+                    self.get_global(slot)?
+                } else {
+                    match self.get_global(slot) {
+                        Ok(value) => value,
+                        Err(Signal::Throw(_)) => Value::Undefined,
+                        Err(other) => return Err(other),
+                    }
+                };
                 self.push(value);
             }
             DeleteVar => {
@@ -11745,10 +12042,14 @@ impl<'a> Interp<'a> {
                 }
             }
             Import => {
-                // `import(specifier)`: the options slot is on top and is not read yet.
-                let _options = self.pop();
+                // `import(specifier, options)`: the options slot is on top. Both are
+                // `GetValue`-ed by the compiler, which is why this pops values rather than
+                // references — and why the validation of `options` (§13.3.10.1 step 10)
+                // happens inside `dynamic_import`, where its failures can be turned into a
+                // rejection instead of a throw.
+                let options = self.pop();
                 let specifier = self.pop();
-                let promise = self.dynamic_import(specifier)?;
+                let promise = self.dynamic_import(specifier, options)?;
                 self.push(promise);
             }
             ForAwaitOfStart => {
@@ -13584,6 +13885,12 @@ impl<'a> Interp<'a> {
                 None => Ok(true),
             };
         }
+        // §10.4.6.7: a module namespace's `[[Set]]` always answers false, whatever the
+        // receiver. This has to be answered here as well as in the storing path below,
+        // because `Reflect.set` reports the refusal as a `bool` instead of raising.
+        if object.module_namespace_marker() {
+            return Ok(false);
+        }
         // §10.4.5.5 step 1.b: a canonical numeric index on an integer-indexed exotic object
         // never reaches `OrdinarySet`, so a setter anywhere on the chain — including
         // `Object.defineProperty(%TypedArray%.prototype, "0", {set})` — must not run.
@@ -14689,6 +14996,21 @@ impl<'a> Interp<'a> {
             .rev()
             .filter_map(|frame| frame.code.code.filename.clone())
             .nth(level)
+    }
+
+    /// The innermost frame name that could be a *file*, skipping `<eval>`-style pseudo-names.
+    ///
+    /// `eval` and `std.evalScript` compile their bodies under `<input>` / `<evalScript>`
+    /// because that is what a stack trace should print, but §19.2.1.1's
+    /// `GetActiveScriptOrModule` makes an eval'd body belong to the script that called it —
+    /// never to something called `<input>`. Resolving `import('./x.js')` against a pseudo-name
+    /// produced the bare specifier `x.js`, which the loader then looked for in the working
+    /// directory instead of beside the file that called `eval`.
+    pub fn script_or_module_file_name(&self) -> Option<String> {
+        self.frames.iter().rev().find_map(|frame| {
+            let name = frame.code.code.filename.as_deref()?;
+            (!name.starts_with('<')).then(|| name.to_string())
+        })
     }
 
     /// The current call stack, formatted the way `qjs` prints `error.stack`.

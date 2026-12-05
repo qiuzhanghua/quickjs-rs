@@ -4331,7 +4331,22 @@ impl<'a> Parser<'a> {
         // (`MemberExpression : new MemberExpression Arguments`), so `new import(x)` is a
         // SyntaxError. `import.meta`, by contrast, *is* a `MemberExpression`, so
         // `new import.meta()` parses and fails at run time for not being a constructor.
-        if matches!(callee.unparen().kind, ExprKind::ImportCall(_)) {
+        //
+        // The whole member chain has to be checked, not just its root: `new import('').p`
+        // reaches `new` through `Member { object: ImportCall, property: p }`, and the grammar
+        // cannot build that either — `. IdentifierName` needs a CallExpression on its left,
+        // and a CallExpression is not a MemberExpression, so there is nothing for `new` to
+        // take. Parentheses do change it: `new (import('')).p` is legal and throws at run
+        // time, because a parenthesised expression *is* a PrimaryExpression.
+        if let Some(import_call) = member_chain_import_call(&callee) {
+            return Err(self.error_at("invalid use of 'import()'", import_call.span));
+        }
+        // The root check is on the callee as written, *not* through parentheses:
+        // `new (import(''))` is legal because a parenthesised expression is a
+        // PrimaryExpression and therefore a MemberExpression, and it fails at run time for
+        // not being a constructor (`syntax/valid/new-covered-expression-is-valid`). The
+        // member-chain walk above stops at a `Paren` for the same reason.
+        if matches!(&callee.kind, ExprKind::ImportCall(..)) {
             return Err(self.error_at("invalid use of 'import()'", callee.span));
         }
         let arguments = if self.at_punct(Punct::LParen) {
@@ -4693,12 +4708,29 @@ impl<'a> Parser<'a> {
         if self.at_punct(Punct::LParen) {
             self.bump()?;
             let specifier = self.parse_assignment(true)?;
+            // The grammar has two forms and both allow a trailing comma:
+            //
+            //     ImportCall : import ( AssignmentExpression ,opt )
+            //                  import ( AssignmentExpression , AssignmentExpression ,opt )
+            //
+            // The second argument is the import-attributes bag (`import(x, { with: … })`).
+            // It stays in the tree: §13.3.10.1 step 4 says the options expression is
+            // evaluated and its value read, so its side effects are observable even though
+            // this loader reads no attributes. Rejecting the syntax outright is what turned
+            // a legal `import(x,)` into a SyntaxError.
+            let mut options = None;
             if self.at_punct(Punct::Comma) {
-                return Err(self.error("import() takes exactly one argument"));
+                self.bump()?;
+                if !self.at_punct(Punct::RParen) {
+                    options = Some(Box::new(self.parse_assignment(true)?));
+                    if self.at_punct(Punct::Comma) {
+                        self.bump()?;
+                    }
+                }
             }
             self.expect_punct(Punct::RParen)?;
             return Ok(Expr::new(
-                ExprKind::ImportCall(Box::new(specifier)),
+                ExprKind::ImportCall(Box::new(specifier), options),
                 self.span_from(start),
             ));
         }
@@ -5336,6 +5368,22 @@ impl Pattern {
 /// stops everywhere else — including a sequence, because `delete (0, o.#x)` parenthesises
 /// `0, o.#x`, and that phrase in place of the operand is `delete 0, o.#x`, which is legal. The
 /// reference agrees: it accepts that one and rejects `delete (g().#x)`.
+/// The `import()` call an unparenthesised member chain bottoms out at, if there is one.
+///
+/// `new` needs a `MemberExpression`, and `import()` is a `CallExpression`, so every shape
+/// where `new` takes an `import()` through member access is a SyntaxError — `new
+/// import('').p` and `new import('')['p']` as much as `new import('')`. The walk stops at a
+/// `Paren`, because `(import(''))` *is* a PrimaryExpression and therefore a MemberExpression:
+/// `new (import('')).p` is legal and throws at run time for not being a constructor.
+fn member_chain_import_call(expr: &Expr) -> Option<&Expr> {
+    match &expr.kind {
+        ExprKind::ImportCall(..) => Some(expr),
+        ExprKind::Member { object, .. } => member_chain_import_call(object),
+        // A parenthesised expression, a call or anything else is not a member chain.
+        _ => None,
+    }
+}
+
 fn deletes_a_private_member(expr: &Expr) -> bool {
     match &expr.unparen().kind {
         ExprKind::Member { property, .. } => matches!(property, MemberProp::Private(_)),

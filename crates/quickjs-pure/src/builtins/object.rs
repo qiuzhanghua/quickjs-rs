@@ -1278,6 +1278,16 @@ pub fn define_property_on(
         object.define_key(&key, accessor);
         return Ok(true);
     }
+    // A module namespace answers `[[DefineOwnProperty]]` itself (§10.4.6.6), and it has to
+    // be asked **before** the descriptor is merged with the existing property. The merge
+    // assumes an ordinary property — it converts a redefine of an accessor into an accessor
+    // descriptor and inherits `writable: false` from it — so by the time
+    // `object_define_own_property` sees the result, "which fields the descriptor named" is
+    // gone. For a namespace that distinction is the whole answer: `{}` names nothing and
+    // succeeds, `{writable: false}` names a field and fails.
+    if object.module_namespace_marker() {
+        return interp.namespace_define_from_descriptor(object, &key, &descriptor);
+    }
     // A new property may not appear on a non-extensible object.
     if previous.is_none() && !object.is_extensible() {
         return Ok(false);

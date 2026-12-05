@@ -122,6 +122,15 @@ pub struct ModuleInner {
     pub namespace: Option<Gc<JsObject>>,
     /// `import.meta`, built at load time.
     pub import_meta: Option<Gc<JsObject>>,
+    /// The wrapper cell behind each `export * as ns from "m"`, keyed by `ns`.
+    ///
+    /// §16.2.1.6.3 `ResolveExport` identifies a binding by *(module, name)*, and the
+    /// ambiguity test compares those identities. A namespace re-export needs a cell in the
+    /// export table, and building a fresh one per lookup gave the same export two different
+    /// identities — so a name reached through two `export *` that both pass through one
+    /// `export * as ns` looked ambiguous. Caching makes the identity stable, which is what
+    /// `namespace-unambiguous-if-export-star-as-from` checks.
+    pub star_cells: BTreeMap<String, Gc<Cell>>,
 }
 
 impl Trace for ModuleRecord {
@@ -208,6 +217,52 @@ pub trait ModuleLoader {
     fn resolve(&self, specifier: &str, referrer: &str) -> Option<String> {
         let _ = (specifier, referrer);
         None
+    }
+}
+
+/// What `ResolveExport` answered, including the two ways it can fail to name a binding.
+///
+/// §16.2.1.6.3 distinguishes them and so must the caller: **not found** is a missing export,
+/// while **ambiguous** is a module that must fail to link even though the name exists twice.
+/// Collapsing both into `Err` is what let the star loop treat an ambiguity as absence and
+/// resolve the name to whichever dependency happened to be listed first.
+enum Resolution {
+    Cell {
+        cell: Gc<Cell>,
+        /// The module the binding actually lives in.
+        module: Gc<ModuleRecord>,
+        /// Its name there — `*namespace*` for a namespace re-export.
+        binding: String,
+    },
+    NotFound,
+    Ambiguous,
+}
+
+impl Resolution {
+    /// Whether two resolutions name the **same binding**.
+    ///
+    /// §16.2.1.6.3 compares `[[Module]]` and `[[BindingName]]`, nothing else: two
+    /// `export *` paths that arrive at one binding are not ambiguous, and two paths that
+    /// arrive at different bindings are. Comparing the export *cells* instead was wrong for
+    /// `export * as ns from "m"`, where the cell belongs to the re-exporting module while the
+    /// binding belongs to `m` — so two modules that both re-export the same namespace looked
+    /// like two different bindings.
+    fn same_binding(&self, other: &Resolution) -> bool {
+        match (self, other) {
+            (
+                Resolution::Cell {
+                    module: a,
+                    binding: a_name,
+                    ..
+                },
+                Resolution::Cell {
+                    module: b,
+                    binding: b_name,
+                    ..
+                },
+            ) => a.ptr_eq(b) && a_name == b_name,
+            _ => false,
+        }
     }
 }
 
@@ -358,6 +413,7 @@ impl<'a> Interp<'a> {
                 kind: ModuleKind::Native,
                 namespace: None,
                 import_meta: None,
+                star_cells: BTreeMap::new(),
             }),
         );
         self.modules.insert(cache_key(name, &[]), record.clone());
@@ -426,12 +482,21 @@ impl<'a> Interp<'a> {
         // Put the loader back whatever happened: it is the host's, and the interpreter
         // only borrows it so that `&mut self` stays available for compiling.
         self.module_loader = Some(loader);
-        let loaded = match loaded {
+        let mut loaded = match loaded {
             Ok(loaded) => loaded,
             Err(message) => {
                 return Err(Signal::Throw(self.make_error("ReferenceError", &message)));
             }
         };
+        // A host-supplied name for the entry module wins over the path. Only the entry:
+        // `referrer` is empty for it and for nothing else, so a nested import keeps the name
+        // its specifier resolved to.
+        if referrer.is_empty()
+            && let Some(name) = &self.entry_module_name
+        {
+            loaded.name = name.clone();
+            loaded.url = name.clone();
+        }
         // One record per *(name, attributes)*, so importing the same file twice runs it
         // once — but importing it as JSON and as text is two modules with two contents,
         // which `hello_module.js` does on purpose.
@@ -529,6 +594,7 @@ impl<'a> Interp<'a> {
                 kind: ModuleKind::JavaScript,
                 namespace: None,
                 import_meta: None,
+                star_cells: BTreeMap::new(),
             }),
         );
         self.install_import_meta(&record)?;
@@ -626,6 +692,7 @@ impl<'a> Interp<'a> {
                 kind,
                 namespace: None,
                 import_meta: None,
+                star_cells: BTreeMap::new(),
             }),
         );
         Ok(record)
@@ -639,8 +706,14 @@ impl<'a> Interp<'a> {
 
     /// `import.meta` for `record`, built once.
     fn install_import_meta(&mut self, record: &Gc<ModuleRecord>) -> JsResult<()> {
-        let proto = self.realm.object_proto.clone();
-        let meta = self.new_object(Some(proto));
+        // §16.2.1.10 / HostGetImportMetaProperties: `import.meta` is an **ordinary object
+        // with a null prototype**. That is observable and test262 leans on it —
+        // `dynamic-import/assignment-expression/import-meta` does `import(import.meta)` and
+        // expects the promise to *reject with a `TypeError`*, which only happens if
+        // `ToString` cannot find a `toString` through a prototype. Giving it
+        // `Object.prototype` (as this did) made that conversion succeed and the import ask
+        // for a module named "[object Object]".
+        let meta = self.new_object(None);
         let url = self.string(record.with(|r| r.url.clone()));
         // Only the two properties the reference defines; a script can add its own.
         meta.define_data("url", url);
@@ -708,6 +781,11 @@ impl<'a> Interp<'a> {
                 let Some(dependency) = dependency else {
                     continue;
                 };
+                // A namespace re-export names the dependency's *namespace*, which is not an
+                // export of it and therefore has nothing to validate.
+                if import_name == "*namespace*" {
+                    continue;
+                }
                 if self.resolve_export(&dependency, import_name).is_err() {
                     let dependency_name = dependency.with(|r| r.name.clone());
                     return Err(Signal::Throw(self.make_error(
@@ -762,7 +840,43 @@ impl<'a> Interp<'a> {
 
     /// The cell behind `name` in `module`, following re-exports.
     pub fn resolve_export(&mut self, module: &Gc<ModuleRecord>, name: &str) -> JsResult<Gc<Cell>> {
-        self.resolve_export_inner(module, name, 0)
+        match self.resolve_export_inner(module, name, 0)? {
+            Resolution::Cell { cell, .. } => Ok(cell),
+            Resolution::NotFound => Err(self.missing_export(module, name)),
+            Resolution::Ambiguous => Err(self.ambiguous_export(module, name)),
+        }
+    }
+
+    /// The wrapper cell behind a module's *own* namespace, cached so its identity is stable.
+    ///
+    /// Same reason as `star_cells`: the ambiguity test compares `(module, binding)`, and an
+    /// `import * as ns` re-export resolves to `{ m, *namespace* }`, so two paths reaching the
+    /// same module's namespace must agree that they name one binding.
+    fn namespace_cell(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Gc<Cell>> {
+        const KEY: &str = "*namespace*";
+        if let Some(cell) = module.with(|r| r.star_cells.get(KEY).cloned()) {
+            return Ok(cell);
+        }
+        let namespace = self.module_namespace(module)?;
+        let cell = self.new_cell(namespace);
+        module.with_mut(|r| r.star_cells.insert(KEY.to_string(), cell.clone()));
+        Ok(cell)
+    }
+
+    /// Why a name that two `export *` declarations both provide cannot be resolved.
+    ///
+    /// §16.2.1.6.3 `ResolveExport` returns **ambiguous** rather than picking one, and
+    /// `GetExportedNames`/`ResolveExport` feed link-time validation: a module with an
+    /// ambiguous name fails to link, so `import()` of it rejects with a `SyntaxError`.
+    /// Taking the first success instead — which is what the star loop used to do — made the
+    /// module load fine and hand back a namespace, and test262's `instn-iee-err-ambiguous`
+    /// family checks exactly that rejection.
+    fn ambiguous_export(&self, module: &Gc<ModuleRecord>, name: &str) -> Signal {
+        let module_name = module.with(|r| r.name.clone());
+        Signal::Throw(self.make_error(
+            "SyntaxError",
+            &format!("Ambiguous export '{name}' in module '{module_name}'"),
+        ))
     }
 
     fn resolve_export_inner(
@@ -770,7 +884,7 @@ impl<'a> Interp<'a> {
         module: &Gc<ModuleRecord>,
         name: &str,
         depth: usize,
-    ) -> JsResult<Gc<Cell>> {
+    ) -> JsResult<Resolution> {
         // A pathological chain (`a` exports from `b`, `b` from `a`) would otherwise
         // recurse until the Rust stack gives out.
         if depth > 64 {
@@ -786,7 +900,11 @@ impl<'a> Interp<'a> {
                     export_name,
                     var_idx,
                 } if export_name == name => {
-                    return Ok(module.with(|r| r.cells[*var_idx as usize].clone()));
+                    return Ok(Resolution::Cell {
+                        cell: module.with(|r| r.cells[*var_idx as usize].clone()),
+                        module: module.clone(),
+                        binding: name.to_string(),
+                    });
                 }
                 js_compile::bytecode::ExportEntry::Indirect {
                     export_name,
@@ -796,24 +914,72 @@ impl<'a> Interp<'a> {
                     let dependency =
                         module.with(|r| r.dependencies.get(*index as usize).cloned().flatten());
                     let Some(dependency) = dependency else {
-                        return Err(self.missing_export(module, name));
+                        return Ok(Resolution::NotFound);
                     };
+                    // `import * as ns from "m"; export { ns }` — §16.2.1.6.3 step 7 resolves
+                    // to `{ [[Module]]: m, [[BindingName]]: namespace }`, so the identity is
+                    // the *target* module and not this one.
+                    if import_name == "*namespace*" {
+                        let cell = self.namespace_cell(&dependency)?;
+                        return Ok(Resolution::Cell {
+                            cell,
+                            module: dependency,
+                            binding: "*namespace*".to_string(),
+                        });
+                    }
                     return self.resolve_export_inner(&dependency, import_name, depth + 1);
                 }
                 js_compile::bytecode::ExportEntry::StarAs { export_name, .. }
                     if export_name == name =>
                 {
                     // The namespace of the re-exported module, wrapped in a cell so the
-                    // export table stays uniform. A fresh cell each time is harmless:
-                    // nothing can assign through it.
+                    // export table stays uniform. The cell is **cached per name**: the
+                    // ambiguity test below compares binding identities, and a fresh cell on
+                    // every lookup made one export look like two.
+                    let target = module.with(|r| {
+                        r.meta.exports.iter().find_map(|entry| match entry {
+                            js_compile::bytecode::ExportEntry::StarAs {
+                                export_name,
+                                module: index,
+                            } if export_name == name => Some(*index),
+                            _ => None,
+                        })
+                    });
+                    let Some(index) = target else {
+                        return Ok(Resolution::NotFound);
+                    };
+                    let dependency =
+                        module.with(|r| r.dependencies.get(index as usize).cloned().flatten());
+                    let Some(dependency) = dependency else {
+                        return Ok(Resolution::NotFound);
+                    };
+                    if let Some(cell) = module.with(|r| r.star_cells.get(name).cloned()) {
+                        return Ok(Resolution::Cell {
+                            cell,
+                            module: dependency,
+                            binding: "*namespace*".to_string(),
+                        });
+                    }
                     let namespace = self.star_namespace(module, name)?;
-                    return Ok(self.new_cell(namespace));
+                    let cell = self.new_cell(namespace);
+                    module.with_mut(|r| r.star_cells.insert(name.to_string(), cell.clone()));
+                    return Ok(Resolution::Cell {
+                        cell,
+                        module: dependency,
+                        binding: "*namespace*".to_string(),
+                    });
                 }
                 _ => {}
             }
         }
         // `export * from "m"`: forwarded names are visible only if nothing above claimed
         // them, which is why this is a second pass.
+        //
+        // Two stars that reach the **same** binding are not ambiguous — `export * from "a";
+        // export * from "b"` where both re-export `c`'s `x` resolves to one thing. Two that
+        // reach different bindings are, and the comparison is on the binding itself (the
+        // module's cell for that name), not on the name.
+        let mut found: Option<Resolution> = None;
         for entry in &exports {
             if let js_compile::bytecode::ExportEntry::Star { module: index } = entry {
                 let dependency =
@@ -821,12 +987,22 @@ impl<'a> Interp<'a> {
                 let Some(dependency) = dependency else {
                     continue;
                 };
-                if let Ok(cell) = self.resolve_export_inner(&dependency, name, depth + 1) {
-                    return Ok(cell);
+                match self.resolve_export_inner(&dependency, name, depth + 1)? {
+                    resolution @ Resolution::Cell { .. } => match &found {
+                        None => found = Some(resolution),
+                        Some(previous) if !previous.same_binding(&resolution) => {
+                            return Ok(Resolution::Ambiguous);
+                        }
+                        Some(_) => {}
+                    },
+                    Resolution::NotFound => {}
+                    // A nested ambiguity is not ours to resolve: it makes *this* name
+                    // ambiguous too, which is what the caller needs to hear.
+                    Resolution::Ambiguous => return Ok(Resolution::Ambiguous),
                 }
             }
         }
-        Err(self.missing_export(module, name))
+        Ok(found.unwrap_or(Resolution::NotFound))
     }
 
     fn missing_export(&self, module: &Gc<ModuleRecord>, name: &str) -> Signal {
@@ -911,11 +1087,25 @@ impl<'a> Interp<'a> {
             return Ok(Value::Object(namespace));
         }
         let names = self.module_export_names(module)?;
-        let proto = self.realm.object_proto.clone();
         let function_proto = self.realm.function_proto.clone();
-        let namespace = self.new_object(Some(proto));
+        // §10.4.6.1: a namespace's `[[Prototype]]` is **null**.
+        //
+        // Not `Object.prototype` with things taken away: `Object.getPrototypeOf(ns)` is
+        // `null` and `ns instanceof Object` is `false`, which test262 asserts directly in
+        // both namespace families. Handing it `object_proto` also leaked every `Object.prototype`
+        // member into the namespace, so `ns.hasOwnProperty` answered a function.
+        let namespace = self.new_object(None);
+        namespace.set_module_namespace();
         for name in &names {
-            let cell = self.resolve_export(module, name)?;
+            // §16.2.1.5.2 `GetModuleNamespace` keeps only the **unambiguous** names: a name
+            // that two `export *` provide is left out of the namespace rather than making
+            // the module unloadable. Importing it is still an error, which is why
+            // `resolve_export` reports ambiguity — but a namespace is a menu, and a dish two
+            // suppliers disagree about is simply not on it (`omitted-from-namespace`).
+            let cell = match self.resolve_export_inner(module, name, 0)? {
+                Resolution::Cell { cell, .. } => cell,
+                Resolution::NotFound | Resolution::Ambiguous => continue,
+            };
             let getter = JsObject::function(
                 self.heap,
                 Some(function_proto.clone()),
@@ -1026,9 +1216,47 @@ impl<'a> Interp<'a> {
     /// The work happens in a job, because §13.3.10.1 makes dynamic import settle through
     /// the promise machinery: `import("x").then(f)` must call `f` after the current
     /// script finishes, never inside the `import` expression.
-    pub fn dynamic_import(&mut self, specifier: Value) -> JsResult<Value> {
+    pub fn dynamic_import(&mut self, specifier: Value, options: Value) -> JsResult<Value> {
         let promise = self.new_promise();
-        let specifier = self.to_js_string(&specifier)?;
+        // §13.3.10.1 steps 5–7, in this order and with this error handling:
+        //
+        //     5. Let promiseCapability be ! NewPromiseCapability(%Promise%).
+        //     6. Let specifierString be ToString(specifier).
+        //     7. IfAbruptRejectPromise(specifierString, promiseCapability).
+        //
+        // Step 7 is the whole point of the ordering: a throwing `toString` — or a Symbol
+        // specifier, which `ToString` rejects — must **reject the promise**, not throw out of
+        // the `import` expression. Throwing here made `import(obj)` with a throwing
+        // `toString` abort the whole script, so `.catch` could never run and test262's 40-odd
+        // `specifier-tostring-abrupt-rejects` cases all failed.
+        //
+        // `GetValue` (step 4) is a plain `?` and genuinely throws synchronously; the compiler
+        // has already evaluated the argument by the time this runs, so that distinction is
+        // kept where it belongs.
+        let specifier = match self.to_js_string(&specifier) {
+            Ok(specifier) => specifier,
+            Err(Signal::Throw(reason)) => {
+                self.reject_promise(&promise, reason);
+                return Ok(Value::Object(promise));
+            }
+            Err(other) => return Err(other),
+        };
+        // §13.3.10.1 steps 9–10: the import-attributes bag.
+        //
+        // This loader applies no attributes — `with: { type: 'json' }` parses and is then
+        // ignored — but the *validation* is not optional, and neither are the observable
+        // reads it performs. Every abrupt completion below rejects the promise rather than
+        // throwing, and the order (options is an object, then `with`, then its keys, then
+        // each value) is what the tests instrument:
+        //
+        //     `import(x, null)`            → TypeError rejection (step 10.a)
+        //     `get with() { throw e }`     → rejection with `e` (step 10.c)
+        //     `with: 'string'`            → TypeError rejection (step 10.d.i)
+        //     `with: { type: 23 }`        → TypeError rejection (step 10.d.v.3)
+        if let Some(rejection) = self.import_attribute_error(&options) {
+            self.reject_promise(&promise, rejection);
+            return Ok(Value::Object(promise));
+        }
         // Resolved relative to whatever is running the import — the reference asks
         // `JS_GetScriptOrModuleName(ctx, 0)`, which is the innermost frame's file name and
         // does not care whether that frame came from a module or a plain script.
@@ -1038,17 +1266,117 @@ impl<'a> Interp<'a> {
         // directory, so `await import('./module-code_FIXTURE.js')` in test262's
         // `dynamic-import` tests failed with "could not load module filename" for a file
         // sitting right next to the test.
-        let referrer = self
-            .script_or_module_name()
-            .or_else(|| self.module_stack.last().cloned())
-            .or_else(|| self.main_module_name.clone())
-            .unwrap_or_default();
+        let referrer = self.import_referrer();
         self.jobs.push_back(crate::interp::Job::Import {
             specifier,
             referrer,
             promise: promise.clone(),
         });
         Ok(Value::Object(promise))
+    }
+
+    /// Validate `import(x, options)`'s second argument, answering the reason to reject with.
+    ///
+    /// Returns `None` when the bag is acceptable — including when it is absent, which is the
+    /// overwhelmingly common case and the only one this loader ever acts on.
+    ///
+    /// The reads are performed even though their results are discarded, because §13.3.10.1
+    /// makes them observable: a `with` getter or a `Proxy` that logs is the entire content of
+    /// the `2nd-param-*` tests. Nothing here throws; every failure becomes a rejection, which
+    /// is `IfAbruptRejectPromise` spelled out.
+    fn import_attribute_error(&mut self, options: &Value) -> Option<Value> {
+        // Step 10: an absent bag is fine, and `undefined` is how "absent" arrives here —
+        // `import(x)` compiles a literal `undefined` into the slot.
+        if matches!(options, Value::Undefined) {
+            return None;
+        }
+        // 10.a: any other non-object is a TypeError.
+        let Value::Object(options) = options else {
+            return Some(self.type_error_value("import options must be an object"));
+        };
+        let options = options.clone();
+        // 10.b–c: `Get(options, "with")`.
+        let with = match self.read_field(&Value::Object(options), "with") {
+            Ok(with) => with,
+            Err(Signal::Throw(reason)) => return Some(reason),
+            Err(_) => return None,
+        };
+        if matches!(with, Value::Undefined) {
+            return None;
+        }
+        // 10.d.i: `with` has to be an object too.
+        let Value::Object(with_object) = &with else {
+            return Some(self.type_error_value("import attributes must be an object"));
+        };
+        let with_object = with_object.clone();
+        // 10.d.ii–iii: `EnumerableOwnPropertyNames`, which can throw from a `Proxy` trap —
+        // so this goes through `[[OwnPropertyKeys]]` and asks enumerability per key rather
+        // than reading the object's own table.
+        let keys = match self.import_attribute_keys(&with) {
+            Ok(keys) => keys,
+            Err(Signal::Throw(reason)) => return Some(reason),
+            Err(_) => return None,
+        };
+        // 10.d.v: each value is read (observably) and has to be a string.
+        for key in keys {
+            let value = match self.read_field(&Value::Object(with_object.clone()), &key) {
+                Ok(value) => value,
+                Err(Signal::Throw(reason)) => return Some(reason),
+                Err(_) => continue,
+            };
+            if !matches!(value, Value::String(_)) {
+                return Some(self.type_error_value("import attribute values must be strings"));
+            }
+        }
+        None
+    }
+
+    /// A `TypeError` as a value, for the reject paths above.
+    fn type_error_value(&mut self, message: &str) -> Value {
+        self.make_error("TypeError", message)
+    }
+
+    /// `EnumerableOwnPropertyNames(value, key)` (§7.3.23), as a list of string keys.
+    ///
+    /// The key list is snapshotted first and enumerability is asked per key as the walk
+    /// reaches it, which is the order the algorithm specifies and the one a `Proxy` can
+    /// observe. Symbols are dropped: an import attribute name is a String.
+    fn import_attribute_keys(&mut self, value: &Value) -> JsResult<Vec<String>> {
+        let Some(object) = value.as_object().cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for key in self.object_own_property_keys(&object)? {
+            let Some(name) = key.as_wtf8() else {
+                // A symbol key is not an import attribute name.
+                continue;
+            };
+            let enumerable = self
+                .object_get_own_property(&object, &key)?
+                .is_some_and(|property| property.enumerable);
+            if enumerable {
+                out.push(name.to_string_lossy().into_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The module name a dynamic import's specifier is resolved against.
+    ///
+    /// The innermost frame that has a *real file* name. `eval` and `std.evalScript` compile
+    /// their bodies under pseudo-names (`<input>`, `<evalScript>`) because that is what a
+    /// stack trace should say, and §19.2.1.1's `GetActiveScriptOrModule` makes an eval'd body
+    /// belong to the script that called it — never to a file named `<input>`. Resolving
+    /// `import('./x.js')` against `<input>` produced the specifier `x.js` with no directory,
+    /// which the loader then looked for in the working directory.
+    ///
+    /// So frames are walked outermost-last until one names something path-like; a pseudo-name
+    /// (`<…>`) is skipped for the same reason a `<builtin>` frame is not a referrer.
+    fn import_referrer(&self) -> String {
+        self.script_or_module_file_name()
+            .or_else(|| self.module_stack.last().cloned())
+            .or_else(|| self.main_module_name.clone())
+            .unwrap_or_default()
     }
 
     /// Evaluate a pending dynamic import and settle its promise.

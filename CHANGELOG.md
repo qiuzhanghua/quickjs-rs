@@ -2,6 +2,63 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.17 — 2026-12-05
+
+**两个结构性缺口：`import()` 与直接 eval。** `test/language` **22099 → 22434（94.5%）**，
+逐用例 **+335 / −0**；`test/built-ins` 仍是 **18351/18351、0 失败**。
+
+### `import()`：300 条失败 → 2 条（余下是 import-text 提案与循环错误传播）
+
+失败的根因不是「`import()` 没实现」，而是七个各自独立的问题：
+
+* **`new import('').p` 该是分析期 SyntaxError。** `ImportCall` 是 *CallExpression*，
+  `new` 只能接 *MemberExpression*，所以整条成员链都要查，不只看根。带括号则相反：
+  `new (import(''))` 合法（括号是 PrimaryExpression），运行期抛 TypeError。原来的
+  `unparen()` 检查两头都错。
+* **`import(x,)` 与 `import(x, options)`。** 语法有两种形态且都允许尾逗号；我们只接受一个
+  参数。第二参数现在留在 AST 里并被**求值**（侧效应可观察），随后按 §13.3.10.1 第 9–10 步
+  校验：非对象 → TypeError；读 `with`；`with` 非对象 → TypeError；枚举其键并逐个读值，
+  非字符串 → TypeError。每一条都是**拒绝 promise**而非抛出。
+* **`ToString(specifier)` 抛出必须拒绝 promise**（第 6–7 步 `IfAbruptRejectPromise`）。
+  同步抛出会让整个脚本死掉，`.catch` 永远跑不到，40 余条 `specifier-tostring-abrupt-rejects`
+  因此全红。
+* **歧义导出。** `ResolveExport` 原来对 `export *` 取第一个成功项；规范要求同名多次解析
+  返回 **ambiguous**。现在按 §16.2.1.6.3 比较 `(模块, 绑定名)`：两条路径到同一绑定不算歧义，
+  到不同绑定才算。顺带补齐了规范的两处细节 —— `import * as ns; export { ns }` 与
+  `export { x } from` 都解析到**目标模块**的绑定，命名空间则**略过**歧义名而不是无法加载。
+* **命名空间对象的形状**：`[[Prototype]]` 是 `null`（于是 `ns instanceof Object` 为 false），
+  描述符是**数据**描述符 `{writable: true, enumerable: true, configurable: false}`（绑定内部
+  仍以访问器存储），`[[Set]]` 恒为 `false`，`[[DefineOwnProperty]]` 只接受「描述已存在属性」
+  的定义。
+* **`delete` 非引用返回 `true`**（§13.5.1.2）——之前返回 `false`，导致
+  `delete void typeof +-~! 0 && b` 这一半短路成 `false`，`import()` 去找名为 "false" 的模块。
+  括号保留引用，所以 `delete (x)` 必须先 unparen 再分类。
+* **`export default class Foo {}`**：既绑定 `Foo` 又写入隐藏的 `*default*`。原来记录了一个
+  指向重复绑定的出口且类本体从未求值，`imported.default` 是 `undefined`。匿名 default 导出
+  另需 `SetFunctionName("default")`。
+
+还有一处**宿主能力**：`qjs --module-name NAME file.js`（不在 `--help` 里，因为帮助文本与参考
+逐字节相同）。test262 的 runner 要把测试写成带前缀的副本放到夹具旁边；没有这个选项，
+一个 import 自己的模块会加载第二份记录，自引用读到的活绑定是那份从未变过的副本。
+`import.meta` 的原型也改成 `null`，`eval` 里的相对 specifier 现在按**最近的真实文件**解析
+（伪文件名 `<input>` 不是路径）。
+
+### 直接 eval：161 条 → 21 条
+
+137 条是同一个缺失的早期错误：**`var arguments` 在函数的形参作用域里**（§19.2.1.3 把 var
+实例化进调用者的变量环境，而 §10.2.1.3 给带形参表达式的函数一个**独立**的形参环境，
+两者只在 `arguments` 上相撞）。箭头函数没有自己的 `arguments` 因此不受限，除非某个形参就叫
+`arguments`。十种形态逐条与参考实现比对一致。
+
+顺带修掉三个真 bug：
+
+* **`typeof` 绕过 TDZ。** `GetUndef` 对所有槽位都用不检查的读，于是 `typeof x; let x;` 打印
+  `"undefined"`；`typeof` 是**读取**操作，只有「无法解析的名字」才被豁免。
+* **`let arguments` 让隐式 arguments 对象漏到全局。** 函数体自己声明了词法 `arguments` 时
+  不该再提供隐式的那个；提供了之后，它的序言赋值会越过遮蔽的 `let` 落到**全局对象**上。
+  （`var arguments` 则相反：那个 var *就是*绑定，隐式对象在入口被初始化进去。）
+* **不可扩展全局对象上的 `var`** 必须抛 TypeError（`CanDeclareGlobalVar` 为假）。
+
 ## v0.17.16 — 2026-12-05
 
 **发布面诚实化：crates.io 的六份 README 改成生成，`quickjs-capi` 补上 `quickjs.h`，兼容目标钉到提交。**

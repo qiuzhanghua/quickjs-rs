@@ -17,13 +17,23 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **22099/23745（93.1%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **22434/23745（94.5%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > 剩余 1646 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.17**（patch）—— **两个结构性缺口：`import()` 与直接 eval。**
+  `test/language` **22099 → 22434（94.5%）**，逐用例 **+335 / −0**；`test/built-ins` 仍是
+  18351/18351、0 失败。`dynamic-import` 300 → 2 条（余下是 import-text 提案与循环错误传播），
+  `eval-code/direct` 161 → 21 条。七个独立根因 + 一个宿主能力：`new import()` 的成员链早期
+  错误、`import(x, options)` 的求值与校验、`ToString` 失败要**拒绝 promise**、`ResolveExport`
+  的歧义规则、命名空间对象的五个内部方法、`delete` 非引用返回 `true`、`export default
+  class Foo{}`；以及 `qjs --module-name`（test262 runner 的自引用问题）。见
+  [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.16（patch）—— **发布面诚实化**：六份 README 改成生成、`quickjs-capi` 补上
+  `quickjs.h`、兼容目标钉到提交 `3d5e064`。见 [`CHANGELOG.md`](CHANGELOG.md)
 - 📌 **v0.17.15**（patch）—— **批次 T：后行断言真的往左走、case folding 用表、`localeCompare` 用 NFC。**
   `test/built-ins` **18351/18351（100%）**，逐用例 **+5 / −0**；**RegExp 1854/1854、String
   1218/1218 全部 100%**。后行断言按 §22.2.2.1 的 direction 反向匹配（一个方向参数替掉三处

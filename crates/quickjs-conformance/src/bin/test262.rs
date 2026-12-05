@@ -712,6 +712,16 @@ impl Runner {
         //
         // The CLI keeps the reference's default; only the ruler turns it off.
         command.arg("--no-unhandled-rejection");
+        // The test was written under a prefixed name so it would sit next to its fixtures, so
+        // a test that imports *itself* would otherwise load a second module record from the
+        // original path — two sets of bindings, and a live-binding check through a
+        // self-import would read the copy that never changed
+        // (`dynamic-import/imported-self-update`). Registering the original path as an alias
+        // makes self-import land on this very module.
+        if needs_real_directory {
+            let canonical = test.path.to_string_lossy().to_string();
+            command.arg("--module-name").arg(canonical);
+        }
         command
             .arg(&entry)
             .stdin(Stdio::null())

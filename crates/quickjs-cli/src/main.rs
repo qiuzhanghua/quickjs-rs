@@ -34,6 +34,19 @@ struct Options {
     experimental: bool,
     memory_limit: Option<usize>,
     stack_size: Option<usize>,
+    /// `--module-name NAME`: the name to register the entry module under.
+    ///
+    /// Deliberately **absent from `--help`**, because that text is asserted byte-identical to
+    /// the reference (`tests/conformance.rs`) and adding a line to it would be a conformance
+    /// regression. It is an option for *tools* — a test runner evaluating a transformed copy
+    /// of a file it did not write — not a user-facing feature of `qjs`, and it is documented
+    /// in `crates/quickjs-cli/README.md` instead.
+    ///
+    /// The file still comes from the command line; only the name the module graph knows it by
+    /// changes. A runner that has to write a transformed copy of a test needs this: the test
+    /// imports *itself* by its original name, and without the name the entry is a different
+    /// module record from the one the self-import loads.
+    module_name: Option<String>,
 }
 
 fn help() -> ExitCode {
@@ -209,6 +222,11 @@ fn parse_args(args: &[String]) -> Result<Options, ExitCode> {
                     "dump" => opts.dump_memory = true,
                     "trace" => opts.trace_memory = true,
                     "no-unhandled-rejection" => opts.track_unhandled_rejection = false,
+                    "module-name" => {
+                        opts.module_name = Some(next_value(args, &mut i, || {
+                            die_raw("expecting module name", 1)
+                        })?);
+                    }
                     "experimental" => opts.experimental = true,
                     "quit" => opts.quit_only = true,
                     "strip-source" => opts.strip_source = true,
@@ -424,7 +442,7 @@ fn main() -> ExitCode {
                 None => quickjs::is_module_source(&source),
             };
             if as_module {
-                return run_module(&mut ctx, &path);
+                return run_module(&mut ctx, &path, opts.module_name.as_deref());
             }
             return run(&mut ctx, &source, &path, opts.strict);
         }
@@ -618,9 +636,12 @@ const REPL_SOURCE: &str = include_str!("repl.js");
 ///
 /// The module is loaded through the same loader the script path uses, so `import`ing it
 /// again from somewhere else finds one record rather than two.
-fn run_module(ctx: &mut quickjs::Context<'_>, path: &str) -> ExitCode {
+fn run_module(ctx: &mut quickjs::Context<'_>, path: &str, name: Option<&str>) -> ExitCode {
     let result = {
         let _session = capi::host::session(ctx);
+        // `--module-name` is applied here rather than at parse time because it is a property
+        // of *this* evaluation, and the context outlives one command line in the REPL.
+        ctx.interp_mut().entry_module_name = name.map(str::to_string);
         ctx.eval_module(path)
     };
     // Written live by the sink; drained rather than reprinted.

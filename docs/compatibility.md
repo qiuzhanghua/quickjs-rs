@@ -120,3 +120,21 @@ page that quotes either.
 
 A later reference release may add symbols. Those are not a compatibility break — they are a new
 surface, and adding them is a minor version.
+
+## `--module-name`, and why it is not in `--help`
+
+`qjs --module-name NAME file.js` registers the entry module under `NAME` instead of the path
+it was read from. The bytes still come from `file.js`; only the name the module graph knows
+them by changes.
+
+It exists for tools, not for people. A test runner that has to evaluate a transformed copy of
+a file — test262's runner prepends a harness and writes `<original>.js` next to its fixtures —
+otherwise gets two module records for one module: the entry under the temp name, and a second
+copy when the file imports *itself* by its original name. The observable consequence is a live
+binding read through the self-import returning the copy that never changed
+(`dynamic-import/imported-self-update`).
+
+It is deliberately **absent from `--help`**, because that text is asserted byte-identical to
+the reference's (`crates/quickjs-cli/tests/conformance.rs`) and documentation output is part
+of a CLI's compatibility surface. A tool that needs it knows where to look; that is this
+section.
