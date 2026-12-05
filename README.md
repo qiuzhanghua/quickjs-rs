@@ -10,7 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.7**（patch）—— **模块 Promise：共享的还是每个一个。**
+- 📌 **v0.17.8**（patch）—— **模块 TypedArray + DataView：先转换，再查范围。**
+  全量 test262 **18101 → 18150（98.9%）**，逐用例 **+49 / −0**。**DataView 100%**、
+  **TypedArrayConstructors 100%**。`setXxx(offset, value)` 的 `ToNumber(value)` 在范围检查
+  **之前**（越界时中毒的 `valueOf` 仍要跑；它分离掉 buffer 时 `TypeError` 要赢过
+  `RangeError`）；构造器与 `from` 用 `ToIndex` 而不是 `ToLength`（`{length: Symbol()}` 是
+  `TypeError`）；`includes` 对无效索引读作 `undefined`。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.7（patch）—— **模块 Promise：共享的还是每个一个。**
   全量 test262 **18081 → 18101（98.6%）**，逐用例 **+20 / −0**，Promise 23 → 3 条。
   `all` 传每元素的 `onFulfilled` 但**共享** `reject`（`any` 是镜像，`allSettled` 两侧都每元素，
   `race` 两侧都共享）——测试拿函数身份直接比；`then` 的 getter 抛错要**拒绝**而不是抛给调用方，

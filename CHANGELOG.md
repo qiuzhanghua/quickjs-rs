@@ -2,6 +2,32 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.8 — 2026-12-05
+
+**模块 TypedArray + DataView：先转换，再查范围。** 全量 test262 **18101 → 18150（98.9%）**，
+逐用例 **+49 / −0**；DataView 509/509、TypedArrayConstructors 658/658，TypedArray 21 → 4。
+
+### `SetViewValue` 的步骤顺序
+
+`setXxx(offset, value)` 的 `ToNumber(value)`/`ToBigInt(value)` 在范围检查**之前**：偏移越界时
+中毒的 `valueOf` 仍要被调到，而它把 buffer 分离掉时分离的 `TypeError` 要赢过范围 `RangeError`。
+
+### `ToIndex`，不是 `ToLength`
+
+构造器与 `from` 的 array-like 分支用 `ToIndex`：`{length: Symbol()}` 是 `TypeError`、
+`{length: 2**53}` 是 `RangeError`；`ToLength` 把两者都变 0 并造出空视图。顺带修了
+`new Uint8Array(Symbol())`、分离 buffer 作参数、以及 offset/length 转换后要复查分离。
+
+### 三个「转换要先跑」的同类
+
+`subarray` 分离后两个 `valueOf` 仍要被调到；`lastIndexOf(s, undefined)` 按
+`ToIntegerOrInfinity` 变 0（只有没传才是从末尾）；`includes` 对无效索引读作 `undefined`。
+
+### 其余
+
+`sort` 的默认比较是 `SortCompare`（`NaN` 最后、`-0` 在 `+0` 前、比较器返回值走 `ToNumber`）；
+`reduce(fn, undefined)` 的初始值是「传了」；`join` 的 separator 走 `ToString`。
+
 ## v0.17.7 — 2026-12-05
 
 **模块 Promise：共享的还是每个一个。** 全量 test262 **18081 → 18101（98.6%）**，

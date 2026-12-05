@@ -4,7 +4,7 @@
 
 - 仓库：`/Users/q/space/research/quickjs-rs`（macOS；上一轮在 Linux 机器上，路径写作 `/home/q/...`）
 - 分支：`main`，直接提交，不走 PR
-- HEAD：v0.17.7（批次 A/B/C/D/E/F/G/H/I/J/K/L 都已落地）
+- HEAD：v0.17.8（批次 A/B/C/D/E/F/G/H/I/J/K/L/M 都已落地）
 - 工作树：干净
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
@@ -23,10 +23,10 @@
 ## 2. 当前数字（已实测，非估算）
 
 ```
-test262  18101/18357 runnable pass (98.6%), 256 fail, 5539 unsupported of 23896 total
+test262  18150/18357 runnable pass (98.9%), 207 fail, 5539 unsupported of 23896 total
 ```
 
-本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +817 / −0**。
+本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +866 / −0**。
 
 | 版本 | 累计 | 逐用例 | 病根 |
 |---|---|---|---|
@@ -43,6 +43,7 @@ test262  18101/18357 runnable pass (98.6%), 256 fail, 5539 unsupported of 23896 
 | v0.17.5（批次 J，Iterator） | 18042 (98.3%) | +19 / −0 | `close()` 的三类校验与「第一个异常赢」、`zip` 逆序关全部、`reduce`/`join` 的 IfAbruptCloseIterator、`concat` 当场读 `@@iterator`、`@@toStringTag` 访问器、`flatMap` 拒绝字符串原始值 |
 | v0.17.6（批次 K，String） | 18081 (98.5%) | +39 / −0 | 参数转换改 `ToNumber`（`Value::to_number` 是总函数）、`IsRegExp` 守卫、`ToUint16` 的模、模板 `raw` 规范化、`[]` 空字符类、`\k` 的 Annex B 退路、`@@toPrimitive` 返回 Symbol |
 | v0.17.7（批次 L，Promise） | 18101 (98.6%) | +20 / −0 | 组合器的「共享 vs 每元素」函数、`then` getter 抛错改拒绝、自解析改拒绝、`withResolvers` 用 this、`Promise` 必须 new、`try` 走 `PromiseResolve` |
+| v0.17.8（批次 M，TypedArray/DataView） | 18150 (98.9%) | +49 / −0 | `SetViewValue` 的转换先于范围检查、`ToIndex` 而非 `ToLength`、`subarray` 延迟分离检查、`includes` 无效索引读 undefined、`sort` 的 `SortCompare` |
 
 （v0.16.4 的 +59 = `Set` 的 +31 + `Iterator` 的 +28。v0.16.6 是文档版本，没有代码改动。）
 
@@ -64,10 +65,9 @@ test262  18101/18357 runnable pass (98.6%), 256 fail, 5539 unsupported of 23896 
   10 built-ins/DisposableStack/prototype
 ```
 
-**下一步（按模块）**：TypedArray+DataView（41）、Iterator 剩下的 zip/zipKeyed
-padding 与生成器状态语义（22，最难的一块，需要把 `zip` 写成真生成器）、
-DisposableStack/AsyncDisposableStack（25）、Map（14）、BigInt（14）、Reflect（11）、
-Regexp 残余（28）。
+**下一步（按模块）**：Regexp 残余（28）、Iterator 的 zip/zipKeyed padding 与生成器状态语义
+（22，最难的一块，需要把 `zip` 写成真生成器）、DisposableStack/AsyncDisposableStack（25）、
+Array（15）、Map（14）、BigInt（14）、Reflect（11）、Math（11）、JSON（10）。
 
 下一轮最值得做的两块：
 

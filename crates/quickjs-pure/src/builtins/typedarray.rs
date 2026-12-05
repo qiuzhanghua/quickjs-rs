@@ -971,6 +971,11 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 .array_buffer_storage()
                 .expect("checked by the guard above");
             let storage = storage.borrow();
+            // §23.2.5.1 step 3: a detached buffer is a `TypeError` before the offset is
+            // even read (`ctors/buffer-arg/detachedbuffer`).
+            if storage.detached {
+                return Err(interp.type_error("the ArrayBuffer is detached"));
+            }
             let total = storage.bytes.len();
             let resizable = storage.is_resizable();
             drop(storage);
@@ -1013,6 +1018,15 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 }
                 ViewLength::Fixed(requested)
             };
+            // The offset and length conversions run script, so either could have detached
+            // the buffer — and the detached `TypeError` is checked again before the view is
+            // made (`ctors/buffer-arg/byteoffset-to-number-detachbuffer`, `…/length-…`).
+            if object
+                .array_buffer_storage()
+                .is_some_and(|storage| storage.borrow().detached)
+            {
+                return Err(interp.type_error("the ArrayBuffer is detached"));
+            }
             (object.clone(), byte_offset, length)
         }
         // `new X(length)` for any *primitive* argument: the spec goes to `ToIndex` before
@@ -1023,6 +1037,10 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
         | Value::String(_)
         | Value::Bool(_)
         | Value::BigInt(_)
+        // A Symbol belongs here too: `ToIndex` is what refuses it, with a `TypeError`
+        // (`ctors/length-arg/is-symbol-throws`). Falling into the iterable arm answered an
+        // empty view instead.
+        | Value::Symbol(_)
         | Value::Null
         | Value::Undefined => {
             let count = to_index(interp, &first, "typed array length")?;
@@ -1044,10 +1062,31 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             // array-like is read through the iterator. That is what the harness's
             // `makeIterable` — a plain object carrying only `Symbol.iterator` — needs, and
             // without it every such source constructed an *empty* view.
+            // The array-like branch takes its count with `ToIndex`, **not** `ToLength`:
+            // `{length: Symbol()}` is a `TypeError` and `{length: 2**53}` a `RangeError`
+            // (`ctors/object-arg/length-is-symbol-throws`, `…/length-excessive-throws`).
             let values = if interp.has_iterator(&first)? {
                 interp.collect_iterable(&first)?
             } else {
-                interp.array_like_to_args(&first)?
+                match first.as_object().cloned() {
+                    Some(object) => {
+                        let raw_length = interp.get_property(&object, "length")?;
+                        let count = match &raw_length {
+                            Some(value) => interp.to_index(value)?,
+                            None => 0,
+                        };
+                        let mut items = Vec::with_capacity(count.min(1024));
+                        for index in 0..count {
+                            items.push(
+                                interp
+                                    .get_property(&object, &index.to_string())?
+                                    .unwrap_or(Value::Undefined),
+                            );
+                        }
+                        items
+                    }
+                    None => Vec::new(),
+                }
             };
             let proto = interp
                 .realm
@@ -1187,9 +1226,11 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // Reading the length afterwards made `join/coerced-separator-grow` answer six zeros
     // instead of four.
     let elements = elements_of(interp, &this)?;
+    // `ToString(separator)`: a Symbol is a `TypeError`, which `to_js_string`'s total path
+    // answered as `"Symbol()"` (`join/return-abrupt-from-separator-symbol`).
     let separator = match arg(args, 0) {
         Value::Undefined => ",".to_string(),
-        other => interp.to_js_string(&other)?,
+        _ => interp.to_string_strict(&arg(args, 0))?,
     };
     let mut parts = Vec::with_capacity(elements.len());
     for (_, element) in elements.iter() {
@@ -1482,7 +1523,28 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     let values = if interp.has_iterator(&source)? {
         interp.collect_iterable(&source)?
     } else {
-        interp.array_like_to_args(&source)?
+        // `ToIndex(Get(items, "length"))` — a throwing `valueOf` there must propagate
+        // (`from/arylk-to-length-error`), and a Symbol is a `TypeError`. `ToLength` swallowed
+        // both by answering `0`.
+        match source.as_object().cloned() {
+            Some(object) => {
+                let raw_length = interp.get_property(&object, "length")?;
+                let count = match &raw_length {
+                    Some(value) => interp.to_index(value)?,
+                    None => 0,
+                };
+                let mut items = Vec::with_capacity(count.min(1024));
+                for index in 0..count {
+                    items.push(
+                        interp
+                            .get_property(&object, &index.to_string())?
+                            .unwrap_or(Value::Undefined),
+                    );
+                }
+                items
+            }
+            None => Vec::new(),
+        }
     };
     // The result is created *before* the mapper runs, and each mapped value is written as
     // soon as it comes back (§23.2.1.2.1 steps 8–10). Both halves are observable: the
@@ -1753,33 +1815,6 @@ fn validate_view(
     Ok((buffer, element, offset, length))
 }
 
-/// As [`validate_view`], but for the two methods that treat an out-of-bounds view as an
-/// *empty* one instead of refusing it.
-///
-/// `subarray` and `copyWithin` re-derive their geometry through
-/// `MakeTypedArrayWithBufferWitnessRecord`, whose `TypedArrayLength` is `0` when the view
-/// does not fit — they only refuse a **detached** buffer. That is why
-/// `fixedLength.subarray(evil, 1)` on a view the buffer has shrunk away answers an empty
-/// view rather than throwing (`subarray/coerced-begin-end-grow`).
-fn witness_view(
-    interp: &Interp<'_>,
-    object: &Gc<JsObject>,
-) -> JsResult<(Gc<JsObject>, ElementType, usize, usize)> {
-    let Some((buffer, element, offset, length, out_of_bounds)) = object.typed_array_geometry()
-    else {
-        return Err(interp.type_error("not a typed array"));
-    };
-    let detached = buffer
-        .array_buffer_storage()
-        .is_some_and(|storage| storage.borrow().detached);
-    if detached {
-        return Err(interp.type_error("the buffer is detached"));
-    }
-    // `out_of_bounds` without detachment already answers `(0, 0)` from `view_geometry`.
-    debug_assert!(!out_of_bounds || (offset == 0 && length == 0));
-    Ok((buffer, element, offset, length))
-}
-
 /// The receiver as `(elements, element type)`, the shape every method here starts from.
 ///
 /// A typed array is never a plain object: unlike `Array.prototype`'s methods, these do not
@@ -1983,8 +2018,11 @@ fn reduce_with(
         indices.reverse();
     }
     let mut ordered = indices.into_iter();
+    // "`initialValue` is present" is `argCount > 1`, not "the value is not `undefined`":
+    // `reduce(fn, undefined)` passes `undefined` as the accumulator and never calls the
+    // callback, even on an empty view (`reduce/callbackfn-not-called-on-empty`).
     let mut accumulator = match args.get(1) {
-        Some(value) if !matches!(value, Value::Undefined) => value.clone(),
+        Some(value) if args.len() > 1 => value.clone(),
         _ => match ordered.next() {
             Some(index) => elements.get(index),
             None => {
@@ -2082,7 +2120,7 @@ fn includes(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     search(interp, this, args, SearchKind::Includes, false)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchKind {
     /// `===`-style, so `NaN` is never found.
     IndexOf,
@@ -2114,10 +2152,11 @@ fn search(
     // `fromIndex` is `ToIntegerOrInfinity`, so a Symbol here is a `TypeError` — which is
     // why the conversion has to happen even when the answer is already decided. Ignoring
     // the argument made `includes(7, Symbol())` return cleanly instead of throwing.
-    let missing = match args.get(1) {
-        None | Some(Value::Undefined) => true,
-        Some(_) => false,
-    };
+    // "`fromIndex` was **not passed**" is `args.len() <= 1`. An explicit `undefined` is
+    // converted like any other value — `ToIntegerOrInfinity(undefined)` is `0`, so
+    // `lastIndexOf(43, undefined)` searches from index 0 and answers `-1`
+    // (`lastIndexOf/tointeger-fromindex`).
+    let missing = args.len() <= 1;
     let start = if from_end {
         // `lastIndexOf`: the default is the last index, and a negative offset counts back
         // from the end; anything below zero means "not found".
@@ -2158,6 +2197,14 @@ fn search(
     }
     for index in order {
         if !elements.has(index) {
+            // §23.2.3.13 step 8.b: `includes` reads an **invalid** index as `undefined`,
+            // where `indexOf`/`lastIndexOf` skip it. That is what makes a view the buffer
+            // was detached or shrunk away from "include `undefined`"
+            // (`includes/detached-buffer-during-fromIndex-returns-true-for-undefined`,
+            // `…/search-undefined-after-shrinking-buffer`).
+            if kind == SearchKind::Includes && needle.same_value_zero(&Value::Undefined) {
+                return Ok(Value::Bool(true));
+            }
             continue;
         }
         let value = elements.get(index);
@@ -2207,11 +2254,7 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
             if element_type.is_bigint() {
                 elements.sort_by(compare_bigints);
             } else {
-                elements.sort_by(|a, b| {
-                    a.to_number()
-                        .partial_cmp(&b.to_number())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+                elements.sort_by(typed_array_sort_compare);
             }
         }
         Some(comparator) if matches!(comparator, Value::Object(o) if o.is_callable()) => {
@@ -2255,7 +2298,11 @@ fn merge_sort_typed(
                     Value::Undefined,
                     vec![left.clone(), right_value.clone()],
                 )?;
-                if answer.to_number() > 0.0 {
+                // `SortCompare` ends with `ToNumber(Call(comparator, …))`, so a comparator
+                // that answers an object has its `@@toPrimitive` run (`sort-tonumber`
+                // counts that call).
+                let answer = interp.to_js_number(&answer)?;
+                if answer > 0.0 {
                     merged.push(right_iter.next().expect("peeked"));
                 } else {
                     merged.push(left_iter.next().expect("peeked"));
@@ -2570,7 +2617,17 @@ fn subarray(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     // `[[ByteOffset]]` keeps its value even when the view is out of bounds, so the *stored*
     // offset is the base — a view the buffer shrank away from still starts where it did, and
     // an `auto`-length subarray of it therefore starts there too once the buffer grows back.
-    let (_, _, _, src_len) = witness_view(interp, &object)?;
+    // The witness is taken first — a resizable buffer's length at *entry* is what clamps
+    // the bounds — but its **detached** check is deferred until after the two arguments
+    // have been converted, because both `valueOf`s are still observable on a view whose
+    // buffer is already gone (`subarray/detached-buffer` asserts `begin` *and* `end` ran).
+    let witness = object.typed_array_geometry();
+    let detached = witness.as_ref().is_some_and(|(buffer, ..)| {
+        buffer
+            .array_buffer_storage()
+            .is_some_and(|storage| storage.borrow().detached)
+    });
+    let src_len = witness.as_ref().map_or(0, |(_, _, _, length, _)| *length);
     // §23.2.3.30: `srcLength` from the record clamps both bounds, so a `valueOf` that grows
     // the buffer cannot widen the window past the length the call started with — but the
     // byte offset is the clamped start index mapped onto the buffer as it is now, which is
@@ -2597,6 +2654,9 @@ fn subarray(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         );
         let count = (end - begin).max(0);
         arguments.push(Value::Int(count as i32));
+    }
+    if detached {
+        return Err(interp.type_error("the buffer is detached"));
     }
     species_construct(interp, &object, arguments)
 }
@@ -2862,17 +2922,26 @@ fn data_view_set(
     args: &[Value],
     element: ElementType,
 ) -> JsResult<Value> {
-    // Same order as `data_view_get`: `ToIndex` first, then the witness record.
+    // §25.3.1.11 SetViewValue, step for step:
+    //
+    // 3. `? ToIndex(byteOffset)`
+    // 4. the witness record, and the detached check
+    // 5. **`? ToNumber(value)` / `? ToBigInt(value)`** — *before* the bounds check
+    // 6. `GetViewByteLength`, then the range check (a `RangeError`)
+    //
+    // The order of 5 and 6 is observable both ways: a poisoned `valueOf` must be reached
+    // even when the offset is out of range (`range-check-after-value-conversion`), and a
+    // `valueOf` that detaches the buffer must make the *detached* `TypeError` win over the
+    // `RangeError` (`detached-buffer-after-*-value`).
     let byte_offset = to_index(interp, &arg(args, 0), "byte offset")?;
+    // The value is converted first, while the view may still be valid.
+    let stored = interp.element_value(element, arg(args, 1))?;
     let (buffer, offset, length) = data_view_witness(interp, this)?;
     let size = element.size();
     if byte_offset + size > length {
         return Err(interp.range_error("byte offset is out of range"));
     }
     let little_endian = arg(args, 2).to_boolean();
-    // The value conversion runs before the buffer is borrowed, for the same reason
-    // `write_element` does it: `valueOf` is script and can reach back into this buffer.
-    let stored = interp.element_value(element, arg(args, 1))?;
     // Little-endian first, into scratch, so the conversion (wrap, clamp, or BigInt modulo)
     // runs before any byte is reversed.
     let mut scratch = [0u8; 8];
@@ -2980,4 +3049,41 @@ fn data_view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -
     }
     instance.set_data_view(buffer, offset, length);
     Ok(Value::Object(instance))
+}
+
+/// §23.2.4.13's default `SortCompare` for a typed array, whose order is **numeric** rather
+/// than `Array.prototype.sort`'s string order.
+///
+/// The three special cases are each a test:
+///
+/// * a `NaN` sorts **after** every number (`sorted-values-nan`), which `partial_cmp`
+///   answers as "equal" and so leaves wherever it started;
+/// * `-0` sorts **before** `+0`;
+/// * everything else is the plain numeric comparison.
+fn typed_array_sort_compare(left: &Value, right: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (left, right) = (left.to_number(), right.to_number());
+    // The spec spells these as "x is NaN" / "y is NaN" before the comparisons, so a NaN
+    // pair still orders as equal but sits at the end.
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            if left < right {
+                Ordering::Less
+            } else if left > right {
+                Ordering::Greater
+            } else if left == 0.0 && right == 0.0 {
+                // `-0` before `+0`; `0 == -0` in Rust, so the bits decide.
+                match (left.is_sign_negative(), right.is_sign_negative()) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
 }

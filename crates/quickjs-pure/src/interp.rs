@@ -8341,6 +8341,30 @@ impl<'a> Interp<'a> {
     ///
     /// `apply` accepts any array-like, not only a real array: the reference reads
     /// `length` and then each index, so `{length: 2, 0: "a", 1: "b"}` works too.
+    /// `ToIndex(value)`: `ToIntegerOrInfinity` and then the `2^53 - 1` bound.
+    ///
+    /// Used by the paths that take a *length* from script data — the typed-array
+    /// constructor's array-like argument, `Array.from`. `ToIntegerOrInfinity` runs
+    /// `ToNumber`, so a Symbol is a `TypeError`; a value past `2^53 - 1` is a
+    /// `RangeError` rather than a silently clamped count.
+    pub fn to_index(&mut self, value: &Value) -> JsResult<usize> {
+        let number = self.to_js_number(value)?;
+        if number.is_nan() {
+            return Ok(0);
+        }
+        let number = number.trunc();
+        if number < 0.0 || number > 9_007_199_254_740_991.0 {
+            return Err(self.range_error("invalid length"));
+        }
+        Ok(number as usize)
+    }
+
+    /// `CreateListFromArrayLike(value)`: the elements of an array-like, for `apply` and the
+    /// other callers that take an argument list from script data.
+    ///
+    /// The length is `ToLength`, which *clamps* rather than refusing — the typed-array
+    /// constructor and `Array.from` need `ToIndex` instead (see
+    /// [`Interp::to_index`]), which is why they do not go through here.
     pub fn array_like_to_args(&mut self, value: &Value) -> JsResult<Vec<Value>> {
         let Some(object) = value.as_object().cloned() else {
             if value.is_nullish() {

@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **18101（98.6%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 256 |
+| **可运行中通过** | **18150（98.9%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 207 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,42 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.62 模块 TypedArray + DataView：先转换，再查范围（✅ 已修，+49 例）
+
+全量 **18101 → 18150（98.9%）**，逐用例 **+49 / −0**。**DataView 509/509**、
+**TypedArrayConstructors 658/658**，TypedArray 21 → 4。
+
+#### `SetViewValue` 的步骤顺序
+
+`DataView.prototype.setXxx(offset, value)` 里 `ToNumber(value)`/`ToBigInt(value)` 在
+**范围检查之前**（§25.3.1.11 步骤 5 先于 6）。两件事都因此可观察：偏移越界时中毒的
+`valueOf` 仍要被调到；而 `valueOf` 把 buffer 分离掉时，**分离的 `TypeError` 要赢过
+范围 `RangeError`**。这一条修掉 20 条。
+
+#### `ToIndex`，不是 `ToLength`
+
+类型化数组构造器与 `from` 的 array-like 分支用 `ToIndex`：`{length: Symbol()}` 是
+`TypeError`、`{length: 2**53}` 是 `RangeError`。`ToLength` 把两者都变成 0，于是构造出空视图。
+新增 `Interp::to_index`。
+
+顺带：`new Uint8Array(Symbol())` 落在原语分支（Symbol 之前漏在列表外，掉进 iterable 分支
+变空视图）；分离的 buffer 作参数要 `TypeError`；`byteOffset`/`length` 的转换把 buffer 分离掉
+时要在建视图**之前**再查一次。
+
+#### 三个「转换要先跑」的同类
+
+* `subarray(begin, end)`：分离后两个 `valueOf` 仍要被调到，`TypeError` 推迟到它们之后；
+* `lastIndexOf(s, undefined)`：`undefined` 要按 `ToIntegerOrInfinity` 变成 0，只有**没传**
+  才是「从末尾找」；
+* `includes` 对**无效索引**读作 `undefined`（`indexOf`/`lastIndexOf` 是跳过），所以一个被
+  分离/缩小的视图「包含 `undefined`」。
+
+#### 其余
+
+`TypedArray.prototype.sort` 的默认比较是 `SortCompare`：`NaN` 排最后、`-0` 在 `+0` 前、比较器
+返回值要 `ToNumber`；`reduce(fn, undefined)` 的初始值是「**传了**」；`join` 的 separator 走
+`ToString`（Symbol → `TypeError`）。
 
 ### 4.61 模块 Promise：共享的还是每个一个（✅ 已修，+20 例）
 
