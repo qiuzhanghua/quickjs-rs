@@ -543,6 +543,12 @@ pub struct Function {
     pub kind: FunctionKind,
     /// Whether the body is strict.
     pub strict: bool,
+    /// Whether this is a **derived** class constructor (`class D extends B`).
+    ///
+    /// §15.7.1 step 12: a derived constructor that returns a non-object is a `TypeError`,
+    /// where a base one silently keeps `this`. The runtime cannot tell the two apart from
+    /// the bytecode alone, so the flag rides along.
+    pub is_derived_constructor: bool,
     /// Whether this came from an arrow function.
     ///
     /// An arrow has no `this` and no `new.target` of its own, so the runtime has to know

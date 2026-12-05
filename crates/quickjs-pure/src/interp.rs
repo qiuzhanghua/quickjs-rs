@@ -5521,6 +5521,11 @@ impl<'a> Interp<'a> {
             && object.is_constructor()
             && object.is_callable()
             && !object.is_bound_function()
+            // …and only when the body is **sloppy**. A strict body reaches the
+            // `%ThrowTypeError%` pair on `Function.prototype` instead, which is what the
+            // whole `Function/15.3.5.4_2-*gs` family is written against
+            // (`onlyStrict`, so every function in them is strict).
+            && !object.function_is_strict()
             && object.own_property(text).is_none()
         {
             return Ok(Some(Value::Undefined));
@@ -9224,13 +9229,31 @@ impl<'a> Interp<'a> {
         // FinalizationRegistry(1)` (which throws) followed by `Symbol()` reported
         // "FinalizationRegistry is not a constructor".
         let outer_new_target = self.pending_new_target.replace(new_target);
+        let callee = callee.clone();
         let result = self.call_value(callee, this.clone(), args);
         self.pending_new_target = outer_new_target;
         let result = result?;
-        // A constructor that returns an object overrides `this`; any other return
-        // value (including `undefined`) is ignored.
+        // A constructor that returns an object overrides `this`; any other return value
+        // (including `undefined`) is ignored — **except** in a derived constructor, where
+        // §15.7.1 step 12 makes a non-object return a `TypeError`
+        // (`Function/internals/Construct/derived-return-val`).
+        let derived = function.with(|data| match &data.kind {
+            ObjectKind::Function(Callable::Bytecode { code, .. }) => {
+                code.code.is_derived_constructor
+            }
+            _ => false,
+        });
         Ok(match result {
             Value::Object(_) => result,
+            // A bare `return;` answers `undefined`, which is **legal** even in a derived
+            // constructor — §9.2.2 step 12 only refuses a *non-undefined* primitive.
+            Value::Undefined => this,
+            _ if derived => {
+                return Err(Signal::Throw(self.make_error(
+                    "TypeError",
+                    "derived constructor may only return an object or undefined",
+                )));
+            }
             _ => this,
         })
     }

@@ -344,6 +344,13 @@ pub struct Function {
     pub span: Span,
     /// Range of the parameter list, for error messages and `length`.
     pub params_span: Span,
+    /// The range `Function.prototype.toString` reports, when it is **not** `span`.
+    ///
+    /// A class is the constructor function object, so `A.toString()` reports the whole
+    /// class definition while the constructor's own `span` — which the line table and
+    /// `params_span` are built from — stays on the `constructor(){}` member
+    /// (`class-declaration-explicit-ctor`).
+    pub source_span: Option<Span>,
 }
 
 /// The body of a [`Function`].

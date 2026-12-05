@@ -393,7 +393,9 @@ fn generator_function_constructor(
             FunctionFactory::Async => "async function",
             FunctionFactory::AsyncGenerator => "async function*",
         };
-        let source = format!("({prefix}({params}) {{{body}}})");
+        // The newline before `)` keeps a trailing `//` in the parameter text from
+        // swallowing it; see `Function`'s constructor.
+        let source = format!("({prefix}({params}\n) {{\n{body}\n}})");
         let program = js_parse::parse_script(&source).map_err(|error| {
             crate::interp::Signal::Throw(interp.make_error("SyntaxError", &error.message))
         })?;
@@ -409,6 +411,10 @@ fn generator_function_constructor(
             // `with_attributes` ties `configurable` to `writable`, so the name came back
             // non-configurable and `instance-name.js` read the difference back.
             object.define("name", Property::name_or_length(interp.string("anonymous")));
+            // The synthesised text, as for `Function` — `GeneratorFunction.js`,
+            // `AsyncFunction.js` and `AsyncGenerator.js` each compare it verbatim.
+            let text = crate::builtins::function::dynamic_source_text(prefix, &params, &body);
+            interp.internal_set(object, "_source_text", interp.string(text));
         }
         Ok(function)
     }

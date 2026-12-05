@@ -137,17 +137,29 @@ pub fn install(interp: &mut Interp<'_>, function_proto: &Gc<JsObject>) {
 /// new function and the body sees only globals, which is why the compiled script is a
 /// plain top-level function.
 fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let body = match args.last() {
-        Some(value) => value.to_js_string(),
-        None => String::new(),
-    };
+    // `ToString` per argument, and it is **observable**: `Function({toString(){...}},
+    // "a2", body)` has to run that `toString`, and `Value::to_js_string` is the total
+    // version that answers `"[object Object]"` without it — which then failed to parse as
+    // a parameter list (`S15.3.4.4_A6_T3`, `…_T4` and the two `apply` twins).
+    // §20.2.1.1 steps 3–5: **every parameter** is `ToString`-ed first, in order, and only
+    // then the body. The order is observable: `new Function({toString(){throw 1}}, body)`
+    // reports the parameter's `1`, not the body's value
+    // (`S15.3.2.1_A3_T1` and `…_T3`).
     let params: Vec<String> = args
         .iter()
         .take(args.len().saturating_sub(1))
-        .map(|value| value.to_js_string())
-        .collect();
+        .map(|value| interp.to_js_string(value))
+        .collect::<JsResult<Vec<String>>>()?;
+    let body = match args.last() {
+        Some(value) => interp.to_js_string(value)?,
+        None => String::new(),
+    };
     let params = params.join(",");
-    let source = format!("(function({params}) {{{body}}})");
+    // The newline before `)` is not cosmetic: §20.2.1.1 wraps the parameter text in
+    // `function anonymous(…\n) {…}` precisely because a parameter string may end in a
+    // `//` comment, which would otherwise swallow the closing paren
+    // (`Function.js` passes exactly that).
+    let source = format!("(function({params}\n) {{\n{body}\n}})");
     let program = js_parse::parse_script(&source)
         .map_err(|error| Signal::Throw(interp.make_error("SyntaxError", &error.message.clone())))?;
     let compiled = js_compile::compile_script(&program)
@@ -159,10 +171,17 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     // The reference names a dynamically created function `anonymous`; without this the
     // compiled expression has no name and `f.name` reads `undefined`.
     if let Value::Object(object) = &function {
-        object.define(
-            "name",
-            Property::with_attributes(interp.string("anonymous"), false, false),
-        );
+        // `{ writable: false, enumerable: false, configurable: true }` — the shape every
+        // function's `name` has, so `verifyConfigurable(Function(), 'name')` passes
+        // (`instance-name`). `with_attributes(value, false, false)` ties `configurable` to
+        // `writable` and made it non-configurable.
+        object.define("name", Property::name_or_length(interp.string("anonymous")));
+        // §20.2.1.1 step 27: the text `toString` must report is **synthesised**, not the
+        // source we compiled. The parameters and body are joined with a newline before `)`
+        // and around the body, which is what `Function.js` compares against verbatim —
+        // comments included, because they are part of the strings the caller passed.
+        let text = dynamic_source_text("function", &params, &body);
+        interp.internal_set(object, "_source_text", interp.string(text));
     }
     Ok(function)
 }
@@ -300,15 +319,21 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
     // §20.2.3.5: a function compiled from script answers with its *original* text. Only
     // a native, bound or host function has no source behind it, and those are exactly
     // the ones the spec lets answer the `[native code]` form.
-    if let Some(text) = source_text(&this) {
+    if let Some(text) = source_text(interp, &this) {
         return Ok(interp.string(text));
     }
     Ok(interp.string(format!("function {name}() {{\n    [native code]\n}}")))
 }
 
 /// The original source text of a script function, if it was compiled from source.
-fn source_text(this: &Value) -> Option<String> {
+fn source_text(interp: &Interp<'_>, this: &Value) -> Option<String> {
     this.as_object().and_then(|object| {
+        // A dynamically created function carries its synthesised text in an **internal
+        // slot** — not a property, so `Object.getOwnPropertyNames` cannot see it — and
+        // that text is what `toString` must answer, not the slice we compiled.
+        if let Some(Value::String(text)) = interp.internal_get(object, "_source_text") {
+            return text.wtf8().as_str().map(str::to_string);
+        }
         object.with(|data| match &data.kind {
             crate::object::ObjectKind::Function(crate::object::Callable::Bytecode {
                 code, ..
@@ -365,4 +390,15 @@ fn column_number(_interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
         Some((_, _, column)) => Value::Int(column as i32),
         None => Value::Undefined,
     })
+}
+
+/// The text `Function.prototype.toString` reports for a dynamically created function.
+///
+/// §20.2.1.1's `CreateDynamicFunction` builds it by concatenation, so the shape is fixed:
+/// `prefix + " anonymous(" + parameters + "\n) {\n" + body + "\n}"`. Comments and odd
+/// whitespace inside the caller's strings survive because this is a plain join rather
+/// than a re-print of the parsed form (`Function.js` and the three async/generator
+/// siblings compare it verbatim).
+pub(crate) fn dynamic_source_text(prefix: &str, params: &str, body: &str) -> String {
+    format!("{prefix} anonymous({params}\n) {{\n{body}\n}}")
 }

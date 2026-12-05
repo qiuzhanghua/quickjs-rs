@@ -202,7 +202,8 @@ fn write_function(out: &mut Vec<u8>, function: &Function, options: Options) {
         u8::from(function.strict)
             | (u8::from(function.is_arrow) << 1)
             | (u8::from(function.has_parameter_expressions) << 2)
-            | (u8::from(function.simple_parameter_list) << 3),
+            | (u8::from(function.simple_parameter_list) << 3)
+            | (u8::from(function.is_derived_constructor) << 4),
     );
     out.extend_from_slice(&function.line.to_be_bytes());
     out.extend_from_slice(&function.column.to_be_bytes());
@@ -485,6 +486,7 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
     let is_arrow = flags & 2 != 0;
     let has_parameter_expressions = flags & 4 != 0;
     let simple_parameter_list = flags & 8 != 0;
+    let is_derived_constructor = flags & 16 != 0;
     let line = reader.u32()?;
     let column = reader.u32()?;
     let body_start = (reader.u32()?, reader.u32()?);
@@ -575,6 +577,7 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
         name,
         kind,
         strict,
+        is_derived_constructor,
         is_arrow,
         has_parameter_expressions,
         simple_parameter_list,
@@ -801,6 +804,7 @@ mod tests {
             name: "<eval>".to_string(),
             kind: FunctionKind::Normal,
             strict: false,
+            is_derived_constructor: false,
             is_arrow: false,
             has_parameter_expressions: false,
             simple_parameter_list: false,

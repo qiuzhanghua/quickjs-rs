@@ -250,6 +250,21 @@ impl JsObject {
         in_table || matches!(&data.kind, ObjectKind::Array { length, .. } if *length > 0)
     }
 
+    /// Whether this function's body is **strict**, which decides what `caller` and
+    /// `arguments` do.
+    ///
+    /// §10.2.5/§10.2.4: a sloppy function answers `undefined` for both; a strict one
+    /// reaches the `%ThrowTypeError%` pair on `Function.prototype` and throws. The
+    /// distinction is exactly the body's own mode — `function f(){"use strict";}` is
+    /// strict even at the top of a sloppy script — so it has to be read off the compiled
+    /// code rather than off the enclosing context.
+    pub fn function_is_strict(&self) -> bool {
+        match &self.data.borrow().kind {
+            ObjectKind::Function(Callable::Bytecode { code, .. }) => code.code.strict,
+            _ => false,
+        }
+    }
+
     /// Whether this object is a `Set` rather than a `Map`.
     pub fn collection_is_set(&self) -> Option<bool> {
         match &self.data.borrow().kind {

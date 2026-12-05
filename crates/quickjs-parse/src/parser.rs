@@ -2511,6 +2511,7 @@ impl<'a> Parser<'a> {
             is_arrow: false,
             span: self.span_from(start),
             params_span,
+            source_span: None,
         })
     }
 
@@ -2654,6 +2655,24 @@ impl<'a> Parser<'a> {
             body_strict || !simple_params || is_method,
             body_start,
         )?;
+        // A `"use strict"` directive retroactively makes the parameter list strict, and
+        // `eval`/`arguments`/`let` may not be binding names there — the list was parsed
+        // before the directive was seen, so the names have to be re-checked now.
+        // `function(eval){"use strict"}` is a `SyntaxError`, and so is
+        // `Function("eval", ""use strict";")` (`15.3.2.1-11-3-s`).
+        if body_strict && !saved_strict {
+            for param in &params {
+                let mut names = Vec::new();
+                param.bound_names(&mut names);
+                for name in names {
+                    if name.name == "eval" || name.name == "arguments" || name.name == "let" {
+                        return Err(
+                            self.error_at("invalid variable name in strict mode", name.span)
+                        );
+                    }
+                }
+            }
+        }
         let params_span_value = Span::new(params_span, params_span);
         self.strict = saved_strict;
         self.lexer.set_strict(saved_strict);
@@ -2730,11 +2749,28 @@ impl<'a> Parser<'a> {
         // a synthetic one created *at* this token (see [`Class::body_end`]).
         let body_end = self.current.span.start;
         self.bump()?; // }
+        // A class is the *constructor function object*, so `A.toString()` reports the whole
+        // class definition, not just the `constructor(){}` member — the two are the same
+        // object, and `Function.prototype.toString` answers with the class's own source
+        // range (`class-declaration-explicit-ctor`). The span is widened after the body so
+        // the closing `}` is included, while `params_span` and the line table keep pointing
+        // at the member itself.
+        let class_span = self.span_from(start);
+        for element in &mut elements {
+            if let ClassElement::Method {
+                kind: MethodKind::Constructor,
+                func,
+                ..
+            } = element
+            {
+                func.source_span = Some(class_span);
+            }
+        }
         Ok(Class {
             name,
             super_class,
             elements,
-            span: self.span_from(start),
+            span: class_span,
             body_end,
         })
     }
@@ -2818,6 +2854,10 @@ impl<'a> Parser<'a> {
                 is_static = true;
             }
         }
+        // `Function.prototype.toString` reports a method without its `static` modifier but
+        // *with* `async`/`*`/`get`/`set`, so the recorded span starts here — the spec's
+        // `MethodDefinition` grammar excludes exactly `static`.
+        let reported_start = self.current.span.start;
 
         // Modifiers: async, get, set, *
         let mut is_async = false;
@@ -2935,8 +2975,9 @@ impl<'a> Parser<'a> {
                     is_generator,
                     strict,
                     is_arrow: false,
-                    span: self.span_from(start),
+                    span: Span::new(reported_start, self.prev_end),
                     params_span,
+                    source_span: None,
                 })
             })();
             self.ctx = saved;
@@ -3713,6 +3754,7 @@ impl<'a> Parser<'a> {
                 is_arrow: true,
                 span,
                 params_span: head.params_span,
+                source_span: None,
             })),
             span,
         )))
@@ -4730,6 +4772,7 @@ impl<'a> Parser<'a> {
                             is_arrow: false,
                             span: self.span_from(property_start),
                             params_span,
+                            source_span: None,
                         })
                     })();
                     self.ctx = saved;

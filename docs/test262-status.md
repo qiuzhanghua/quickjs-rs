@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17971（97.9%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 386 |
+| **可运行中通过** | **18023（98.2%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 334 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,43 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.58 模块 Function：`toString` 的源码区间（✅ 已修，+52 例）
+
+全量 **17971 → 18023（98.2%）**，逐用例 **+52 / −0**。Function 目录 **345 → 496 中 494 通过**。
+
+#### 严格函数的 `caller`/`arguments`
+
+§10.2.5/§10.2.4：宽泛（sloppy）函数对这两个名字答 `undefined`，**严格**函数落到
+`Function.prototype` 上那对 `%ThrowTypeError%` 访问器并抛错。判据是**函数体自己的**模式——
+`function f(){"use strict";}` 在 sloppy 脚本顶层也是严格的——所以从编译好的代码里读，
+不能从外层上下文推。之前只按「是不是构造器」分类，于是 `Function/15.3.5.4_2-*gs` 那 23 条
+（`onlyStrict`，函数全是严格的）全部拿 `undefined`。
+
+#### `"use strict"` 追溯式地让参数表严格
+
+参数表在读到函数体的指令之前就解析完了，那时 `self.strict` 还是外层的值。所以
+`function(eval){"use strict"}` / `Function("eval", "\"use strict\";")` 的早期错误漏了。
+拿到 `strict_seen` 之后要把参数名重查一遍（`eval`/`arguments`/`let`）。
+
+#### `Function.prototype.toString` 的源码区间
+
+* **`static` 不属于方法的文本**。规范的方法文法包含 `async`/`*`/`get`/`set`，唯独不含
+  `static`，所以记录区间时从 `static` **之后**开始。
+* **类是构造函数对象本身**，所以 `A.toString()` 报整个类定义，而构造器方法的 `span`
+  （行表与 `params_span` 都从它来）保持不动——新增 `Function::source_span` 专门承载
+  「报告用区间」。
+* **动态创建的函数报的是拼出来的文本**，不是我们编译的那段源码：§20.2.1.1 把它拼成
+  `prefix + " anonymous(" + params + "\n) {\n" + body + "\n}"`。那两个换行不是装饰——
+  参数或函数体以 `//` 结尾时，不换行会把 `)`/`}` 注释掉（`Function.js` 正是这么传的）。
+
+#### 四个小的
+
+`Function(p, body)` 里**参数先** `ToString`（`A3_T1` 用抛异常的值把顺序钉住），并且用会跑
+用户代码的 `interp.to_js_string` 而不是总函数的 `Value::to_js_string`（后者对对象答
+`[object Object]`，拼出来的参数表根本没法解析）；`Function().name` 的 `configurable` 是
+`true`；`GetIteratorDirect` 的 `next` 不可调用要立刻 `TypeError`；派生构造函数返回
+**非 undefined 的原始值**是 `TypeError`（`return;` 仍然合法）。
 
 ### 4.57 模块 Object：`ToObject` 到处都在（✅ 已修，+61 例）
 

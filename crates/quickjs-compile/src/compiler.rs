@@ -7183,15 +7183,14 @@ impl Compiler {
         // the comments in between kept verbatim), and reconstructing that from a byte
         // span got it wrong in more cases than it got right. A plain function and an
         // arrow are the shapes libraries actually introspect, and those are exact.
-        let method = is_method_syntax(self.source.as_deref(), func);
-        state.span = if method {
-            None
-        } else {
-            Some((
-                func.span.start.offset as usize,
-                func.span.end.offset as usize,
-            ))
-        };
+        // A method's reported text starts at its **key** — `m(){}`, `[expr](){}`,
+        // `#f /* a */ ( /* b */ ) {}` — which is exactly where the parser put `span.start`,
+        // so the same slice works for every form. (`Params_span` is the boundary that
+        // excludes `static`/`async`/`get`, which the spec's method grammar also omits.)
+        // `source_span` is set only where the reported text is not the function's own
+        // range — a class's constructor reports the whole class definition.
+        let reported = func.source_span.unwrap_or(func.span);
+        state.span = Some((reported.start.offset as usize, reported.end.offset as usize));
         state.line = func.span.start.line;
         state.column = func.span.start.column;
         // A function body has no hidden `<ret>` local; the value comes back on
@@ -7541,6 +7540,7 @@ impl Compiler {
             name: state.name,
             kind: state.kind,
             strict: state.strict,
+            is_derived_constructor: matches!(state.ctor_kind, CtorKind::Derived),
             is_arrow: state.is_arrow,
             has_parameter_expressions: state.has_parameter_expressions,
             simple_parameter_list: state.simple_parameter_list,
@@ -7950,33 +7950,6 @@ fn prologue_pattern(prologue: &[(usize, Pattern)], index: usize) -> Option<&Patt
         .iter()
         .find(|(at, _)| *at == index)
         .map(|(_, pattern)| pattern)
-}
-
-/// Whether a parameter pattern contains a default anywhere, at any depth.
-///
-/// The reference decides "this function has parameter expressions" by scanning the
-/// parenthesis for a top-level `=`, which a default buried in a pattern still counts as —
-/// `function f({a = 1})` has a parameter scope just like `function f(a = 1)`.
-/// Whether a function was written in *method* position, which `Function.prototype.toString`
-/// reports without the leading name or modifiers.
-///
-/// The AST does not record this — a method is compiled as an ordinary `Function` — so it
-/// is read back off the source: everything between the start of the definition and its
-/// parameter list. A `function` keyword there means a function expression or declaration;
-/// the absence of one means `m(){}`, `static m(){}`, `get x(){}` and friends.
-fn is_method_syntax(source: Option<&str>, func: &ast::Function) -> bool {
-    let Some(source) = source else {
-        return false;
-    };
-    let start = func.span.start.offset as usize;
-    let params = func.params_span.start.offset as usize;
-    if start >= params {
-        return false;
-    }
-    let Some(head) = source.get(start..params) else {
-        return false;
-    };
-    !head.contains("function")
 }
 
 fn pattern_has_default(pattern: &Pattern) -> bool {

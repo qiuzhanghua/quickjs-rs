@@ -2,6 +2,36 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.4 — 2026-12-05
+
+**模块 Function：`toString` 的源码区间。** 全量 test262 **17971 → 18023（98.2%）**，
+逐用例 **+52 / −0**，Function 目录 494/496。
+
+### 严格函数的 `caller`/`arguments`
+
+判据是函数体自己的模式，不是「是不是构造器」：`function f(){"use strict";}` 在 sloppy 顶层
+也是严格的，读 `f.caller` 要落到 `Function.prototype` 的 `%ThrowTypeError%` 并抛错。为此
+`JsObject::function_is_strict` 从编译好的代码里读。
+
+### `"use strict"` 追溯式地让参数表严格
+
+参数表在读到函数体之前就解析完了，那时还没有 `"use strict"`。拿到 `strict_seen` 后要重查
+参数名：`function(eval){"use strict"}` 与 `Function("eval", …)` 都是 SyntaxError。
+
+### `Function.prototype.toString` 的源码区间
+
+* 方法的文本**不含 `static`**（规范的方法文法含 `async`/`*`/`get`/`set`，唯独不含 static）；
+* **类是构造函数对象本身**，`A.toString()` 报整个类定义——新增 `Function::source_span`
+  承载「报告用区间」，行表仍用方法自己的 `span`；
+* **动态函数报拼出来的文本**：`prefix + " anonymous(" + params + "\n) {\n" + body + "\n}"`。
+  两个换行不是装饰——参数或体以 `//` 结尾时不换行会把 `)`/`}` 注释掉。
+
+### 其余
+
+`Function(p, body)` 参数先 `ToString` 且会跑用户代码；`Function().name` 的 `configurable`
+是 `true`；`GetIteratorDirect` 的 `next` 不可调用立刻 `TypeError`；派生构造函数返回非
+`undefined` 的原始值是 `TypeError`（`return;` 合法）。
+
 ## v0.17.3 — 2026-12-05
 
 **模块 Object：`ToObject` 到处都在。** 全量 test262 **17910 → 17971（97.9%）**，

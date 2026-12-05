@@ -10,7 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.3**（patch）—— **模块 Object：`ToObject` 到处都在。**
+- 📌 **v0.17.4**（patch）—— **模块 Function：`toString` 的源码区间。**
+  全量 test262 **17971 → 18023（98.2%）**，逐用例 **+52 / −0**，Function 目录 494/496。
+  严格函数的 `caller`/`arguments` 要看**函数体自己的**模式（`function f(){"use strict";}` 在
+  sloppy 顶层也是严格的）；`"use strict"` 会**追溯式**地让参数表严格（`function(eval){…}` 是
+  SyntaxError）；`toString` 的方法文本不含 `static`、类是构造函数对象本身（报整个类定义）、
+  动态函数报拼出来的文本且 `)`/`}` 前必须有换行。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.3（patch）—— **模块 Object：`ToObject` 到处都在。**
   全量 test262 **17910 → 17971（97.9%）**，逐用例 **+61 / −0**，Object 目录 **100%**。
   七个静态方法都对手写的原始值快捷分支让步，`ToObject` 该抛的错与该给的包装原型全丢了；
   `EnumerableOwnProperties` 的键列表是快照、可枚举性要**逐个当场**问；`defineProperty` 里

@@ -4,7 +4,7 @@
 
 - 仓库：`/Users/q/space/research/quickjs-rs`（macOS；上一轮在 Linux 机器上，路径写作 `/home/q/...`）
 - 分支：`main`，直接提交，不走 PR
-- HEAD：v0.17.3（批次 A/B/C/D/E/F/G/H 都已落地）
+- HEAD：v0.17.4（批次 A/B/C/D/E/F/G/H/I 都已落地）
 - 工作树：干净
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
@@ -23,10 +23,10 @@
 ## 2. 当前数字（已实测，非估算）
 
 ```
-test262  17971/18357 runnable pass (97.9%), 386 fail, 5539 unsupported of 23896 total
+test262  18023/18357 runnable pass (98.2%), 334 fail, 5539 unsupported of 23896 total
 ```
 
-本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +687 / −0**。
+本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +739 / −0**。
 
 | 版本 | 累计 | 逐用例 | 病根 |
 |---|---|---|---|
@@ -39,6 +39,7 @@ test262  17971/18357 runnable pass (97.9%), 386 fail, 5539 unsupported of 23896 
 | v0.17.1（批次 F） | 17872 (97.4%) | +28 / −0 | 数组方法改成索引空间（`slice`/`reverse`/`splice`/`toSpliced` 不物化）、`HasProperty` 的第二份实现删掉、元素快路径查原型下标、`Array.prototype.toString` 走 `Get(join)` |
 | v0.17.2（批次 G，按模块） | 17910 (97.6%) | +38 / −0 | 括号里的模板字面量（`arrow_follows_paren`）、`f(x = 1)` 的语句级丢弃标志、`\k<name>` 前向引用、组名 `\u` 转义先解码再校验、`groups` 用 CreateDataProperty、`$<name>` 按模板取值、后行断言反向匹配 |
 | v0.17.3（批次 H，Object） | 17971 (97.9%) | +61 / −0 | 静态方法统一 `ToObject`、`EnumerableOwnProperties` 逐键问可枚举、`defineProperty` 的存在性/写回/长度锁、数组 `length` 在键列表首位、`for…in` 跳过洞、`Object.freeze` 对可调整 buffer 视图抛错 |
+| v0.17.4（批次 I，Function） | 18023 (98.2%) | +52 / −0 | 严格函数的 `caller`/`arguments`、`"use strict"` 追溯校验参数名、`toString` 的源码区间（不含 `static`、类=构造器、动态函数拼文本）、`Function` 参数先 ToString |
 
 （v0.16.4 的 +59 = `Set` 的 +31 + `Iterator` 的 +28。v0.16.6 是文档版本，没有代码改动。）
 
