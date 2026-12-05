@@ -45,6 +45,12 @@ fn callable(value: Option<&Value>) -> Option<Value> {
 /// The executor runs **synchronously** — a `resolve` inside it settles the promise before
 /// the constructor returns, and only the reactions are deferred.
 fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // §27.2.3.1 step 1: `If NewTarget is undefined, throw a TypeError exception` — the
+    // `Promise(…)` call form (with or without a receiver) is refused
+    // (`undefined-newtarget`).
+    if !matches!(interp.current_new_target(), Value::Object(_)) {
+        return Err(interp.type_error("Constructor Promise requires 'new'"));
+    }
     let executor = arg(args, 0);
     if !matches!(&executor, Value::Object(object) if object.is_callable()) {
         return Err(interp.type_error("Promise executor is not a function"));
@@ -356,31 +362,45 @@ fn perform_combinator(
             // `Call(resolve, C, «element»)`, then `Invoke(nextPromise, "then", …)`.
             let next_promise =
                 interp.call_value(resolve_method.clone(), constructor.clone(), vec![element])?;
-            // §27.2.4.1.1: the two element functions are built-ins with an empty name and
-            // length 1, in `length`-then-`name` order.
-            let fulfilled = interp.builtin_function(
-                "",
-                1,
-                Callable::CombinatorSettle {
-                    state: state.clone(),
-                    index,
-                    fulfilled: true,
-                },
-            );
-            let rejected = interp.builtin_function(
-                "",
-                1,
-                Callable::CombinatorSettle {
-                    state: state.clone(),
-                    index,
-                    fulfilled: false,
-                },
-            );
-            interp.invoke_then(
-                next_promise,
-                Value::Object(fulfilled),
-                Value::Object(rejected),
-            )
+            // `race` hands the **capability's own** pair to every thenable — there is no
+            // per-element function, so `then` receives exactly the `resolve`/`reject` the
+            // executor was given (`race/same-resolve-function`, `…/same-reject-function`
+            // compare them by identity).
+            if kind == CombinatorKind::Race {
+                return interp.invoke_then(next_promise, resolve.clone(), reject.clone());
+            }
+            // §27.2.4.1.1: the element functions are built-ins with an empty name and
+            // length 1, in `length`-then-`name` order. **Only one of the two is
+            // per-element**, and which one differs by combinator:
+            //
+            // * `all`/`any` pass the capability's *shared* reject (resp. resolve), because
+            //   one rejection (resp. fulfilment) settles the whole thing
+            //   (`all/same-reject-function`, `any/same-resolve-function` compare the
+            //   function the thenable receives by identity);
+            // * `allSettled` needs a per-element function on **both** sides — every
+            //   element reports its own outcome.
+            let per_element = |interp: &mut Interp<'_>, fulfilled: bool| {
+                interp.builtin_function(
+                    "",
+                    1,
+                    Callable::CombinatorSettle {
+                        state: state.clone(),
+                        index,
+                        fulfilled,
+                    },
+                )
+            };
+            let (on_fulfilled, on_rejected) = match kind {
+                // `all` creates the *fulfilled* element function and shares the reject;
+                // `any` is the mirror image — shared resolve, per-element rejected.
+                CombinatorKind::All => (Value::Object(per_element(interp, true)), reject.clone()),
+                CombinatorKind::Any => (resolve.clone(), Value::Object(per_element(interp, false))),
+                _ => (
+                    Value::Object(per_element(interp, true)),
+                    Value::Object(per_element(interp, false)),
+                ),
+            };
+            interp.invoke_then(next_promise, on_fulfilled, on_rejected)
         })(interp);
         if let Err(signal) = step {
             // §7.4.11: only on the throw path, and a failure from `return` is swallowed.
@@ -617,24 +637,36 @@ fn close_iterator(interp: &mut Interp<'_>, iterator: &crate::interp::Iterator) -
 fn try_(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     // `this` is the constructor, so `Sub.try(f)` answers a `Sub`; a non-constructor
     // receiver is the `TypeError` that `try/ctx-non-ctor` asserts.
-    let (promise, resolve, reject) = interp.new_promise_capability_for(&this)?;
     let callback = arg(args, 0);
     let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
-    match interp.call_value(callback, Value::Undefined, rest) {
-        Ok(value) => {
-            interp.call_value(resolve, Value::Undefined, vec![value])?;
-        }
+    let outcome = interp.call_value(callback, Value::Undefined, rest);
+    // The fulfilled path goes through `PromiseResolve(C, result)`, which answers the value
+    // **itself** when it is already a promise of `C` — `Promise.try(() => p) === p`, and
+    // the same for a subclass (`try/avoids-wrap`, `…-for-subclass`). Building a capability
+    // and resolving that always made a second promise.
+    let value = match outcome {
+        Ok(value) => value,
         Err(Signal::Throw(reason)) => {
+            let (promise, _resolve, reject) = interp.new_promise_capability_for(&this)?;
             interp.call_value(reject, Value::Undefined, vec![reason])?;
+            return Ok(promise);
         }
         Err(other) => return Err(other),
-    }
-    Ok(promise)
+    };
+    interp.promise_resolve_for(&this, value)
 }
 
 /// `Promise.withResolvers()` → `{promise, resolve, reject}`.
-fn with_resolvers(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    let (promise, resolve, reject) = interp.new_promise_capability();
+fn with_resolvers(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    // §27.2.4.1 `NewPromiseCapability(%Promise%)`? No — `NewPromiseCapability(this)`: the
+    // *receiver* is the constructor, so `SubPromise.withResolvers()` answers a
+    // `SubPromise`, and a non-object or non-constructor receiver is a `TypeError`
+    // (`withResolvers/ctx-ctor`, `ctx-non-object`, `ctx-non-ctor`).
+    let (promise, resolve, reject) = interp.new_promise_capability_for(&this)?;
+    let promise = match promise {
+        Value::Object(promise) => promise,
+        _ => return Err(interp.type_error("promise capability is not an object")),
+    };
     let result = interp.new_object(Some(interp.realm.object_proto.clone()));
     result.define_data("promise", Value::Object(promise));
     result.define_data("resolve", resolve);

@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **18081（98.5%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 276 |
+| **可运行中通过** | **18101（98.6%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 256 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,41 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.61 模块 Promise：共享的还是每个一个（✅ 已修，+20 例）
+
+全量 **18081 → 18101（98.6%）**，逐用例 **+20 / −0**；Promise 目录 23 → 3 条失败。
+
+#### 组合器里「共享」与「每元素」的分界
+
+`Promise.all`/`any`/`allSettled` 都要给每个 thenable 的 `then` 传一对函数，但**只有一个**是每元素的：
+
+| 组合器 | `onFulfilled` | `onRejected` |
+|---|---|---|
+| `all` | 每元素 | **共享** `reject` |
+| `any` | **共享** `resolve` | 每元素 |
+| `allSettled` | 每元素 | 每元素 |
+| `race` | 共享 `resolve` | 共享 `reject` |
+
+测试直接拿**函数身份**比（`all/same-reject-function`、`race/same-resolve-function`），所以两侧
+都造新函数就错。另外 `race`/`all`/`any` 的「元素函数」不必走 `PromiseResolve`——`race` 直接用
+能力的那对。
+
+#### `then` 的 getter 抛错要**拒绝**，不是抛给调用方
+
+`NewPromiseResolveThenableJob` 第 3 步是 `Completion(Get(resolution, "then"))`，abrupt 时
+`RejectPromise`。我们把异常直接抛给了 `Promise.resolve()` 的调用方（`*-poisoned-then` 五条）。
+
+对称的一件事：**自解析**（`resolve` 拿到 promise 自己）是「拒绝」，不是抛出——规范让
+`Promise Resolve Functions` 做 `RejectPromise` 并返回 `undefined`；而
+`Promise.resolve(C, x)` 里的 `Call(resolve, …)` 本身仍要 `?`（用户 resolve 抛错要传播，
+`resolve/capability-invocation-error`）。
+
+#### 三个小的
+
+`Promise.withResolvers` 用 **`this`** 作构造器（`NewPromiseCapability(this)`），早先只认内在
+`%Promise%`；`Promise(...)` 不带 `new` 是 `TypeError`；`Promise.try` 的兑现路径走
+`PromiseResolve(C, result)`，所以 `Promise.try(() => p) === p`。
 
 ### 4.60 模块 String：`ToNumber` 而不是 `to_number`（✅ 已修，+39 例）
 

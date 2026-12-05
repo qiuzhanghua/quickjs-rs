@@ -2,6 +2,28 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.7 — 2026-12-05
+
+**模块 Promise：共享的还是每个一个。** 全量 test262 **18081 → 18101（98.6%）**，
+逐用例 **+20 / −0**；Promise 目录 23 → 3 条失败。
+
+### 组合器里「共享」与「每元素」的分界
+
+`all` 传每元素的 `onFulfilled` + **共享** `reject`；`any` 是镜像；`allSettled` 两侧都每元素；
+`race` 两侧都共享。测试拿函数身份直接比，所以「两侧都造新函数」是错的。
+
+### `then` 的 getter 抛错要拒绝，不是抛给调用方
+
+`NewPromiseResolveThenableJob` 第 3 步 abrupt 时 `RejectPromise`（`*-poisoned-then` 五条）。
+对称的：自解析是「拒绝」而不是抛出——`Promise Resolve Functions` 做 `RejectPromise` 并返回
+`undefined`；而 `Promise.resolve(C, x)` 里的 `Call(resolve, …)` 仍要 `?`（用户 resolve 抛错
+要传播）。
+
+### 其余
+
+`Promise.withResolvers` 用 `this` 作构造器；`Promise(...)` 不带 `new` 抛；`Promise.try` 的兑现
+路径走 `PromiseResolve(C, result)`，于是 `Promise.try(() => p) === p`。
+
 ## v0.17.6 — 2026-12-05
 
 **模块 String：`ToNumber` 而不是 `to_number`。** 全量 test262 **18042 → 18081（98.5%）**，

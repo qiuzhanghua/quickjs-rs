@@ -1851,6 +1851,9 @@ impl<'a> Interp<'a> {
             }
         }
         let (promise, resolve, _reject) = self.new_promise_capability_for(constructor)?;
+        // §27.2.4.6 step 5: `? Call(resolve, undefined, «x»)` — an exception from a
+        // *user* resolve function propagates (`resolve/capability-invocation-error`), while
+        // the intrinsic one swallows its own self-resolution error.
         self.call_value(resolve, Value::Undefined, vec![value])?;
         Ok(promise)
     }
@@ -2004,8 +2007,21 @@ impl<'a> Interp<'a> {
             self.reject_promise(promise, error);
             return Err(thrown);
         }
+        // §27.2.1.3.1 `NewPromiseResolveThenableJob` step 3: `Get(resolution, "then")` is a
+        // `Completion`, and an abrupt one **rejects** the promise rather than throwing to
+        // whoever resolved it — a poisoned `then` getter is the case every
+        // `*-poisoned-then` test is written against.
         let then = match &value {
-            Value::Object(object) => self.get_property(object, "then")?,
+            Value::Object(object) => match self.get_property(object, "then") {
+                Ok(then) => then,
+                Err(signal) => {
+                    if let Signal::Throw(reason) = signal {
+                        self.reject_promise(promise, reason);
+                        return Ok(());
+                    }
+                    return Err(signal);
+                }
+            },
             _ => None,
         };
         let callable_then = matches!(&then, Some(Value::Object(object)) if object.is_callable());
@@ -7703,7 +7719,11 @@ impl<'a> Interp<'a> {
                 // One-shot: a second call is silently ignored, which
                 // `fulfill_promise`/`reject_promise` enforce by refusing to settle twice.
                 let value = args.first().cloned().unwrap_or(Value::Undefined);
-                self.resolve_promise_with(&promise, value)?;
+                // §27.2.1.3.2 steps 7–8: a self-resolution is **rejected, not thrown** —
+                // the resolve function performs `RejectPromise` and returns `undefined`.
+                // (`ResolvePromise` itself throws as well, so the engine's own callers see
+                // it; only this wrapper swallows it.)
+                let _ = self.resolve_promise_with(&promise, value);
                 Ok(Value::Undefined)
             }
             Some(NativeCall::PromiseReject(promise)) => {
