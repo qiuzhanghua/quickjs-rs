@@ -65,6 +65,9 @@ struct Parser {
     /// `\k<name>` may name a group that appears *later*, so the reference has to be
     /// resolvable before its target is reached. See [`scan_group_names`].
     forward_names: Vec<(String, usize)>,
+    /// How many capturing groups the forward scan found, for the Unicode-mode
+    /// `\1`-with-no-group early error.
+    forward_group_count: usize,
     /// Whether the `u` or `v` flag is set, which turns several Annex B liberties into
     /// syntax errors. See [`Parser::annex_b_char`].
     unicode: bool,
@@ -84,13 +87,16 @@ pub fn parse(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError> 
         names: Vec::new(),
         names_with_index: Vec::new(),
         forward_names: Vec::new(),
+        forward_group_count: 0,
         unicode: flags.unicode || flags.unicode_sets,
         sets: flags.unicode_sets,
     };
     // Every group name in the pattern, collected **before** the parse proper: `\k<name>`
     // may name a group that appears later in the source, so the reference has to be
     // resolvable before its target is reached.
-    parser.forward_names = scan_group_names(&parser.chars);
+    let (names, groups) = scan_group_names(&parser.chars);
+    parser.forward_names = names;
+    parser.forward_group_count = groups;
     let node = parser.disjunction(0)?;
     if parser.pos < parser.chars.len() {
         // Only a stray `)` gets here, since everything else consumes its own tokens.
@@ -214,7 +220,7 @@ fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
 /// A forward scan rather than a second parser: it only has to count capturing groups and
 /// recognise the one construct that names them, and it walks the same way the parser does —
 /// escapes and `[…]` classes are skipped so a `\(` or a `[(?<a>)]` is not miscounted.
-fn scan_group_names(chars: &[char]) -> Vec<(String, usize)> {
+fn scan_group_names(chars: &[char]) -> (Vec<(String, usize)>, usize) {
     let mut names = Vec::new();
     let mut groups = 0usize;
     let mut index = 0usize;
@@ -247,7 +253,7 @@ fn scan_group_names(chars: &[char]) -> Vec<(String, usize)> {
         }
         index += 1;
     }
-    names
+    (names, groups)
 }
 
 impl Parser {
@@ -368,6 +374,12 @@ impl Parser {
         // An assertion cannot be repeated; the spec calls that a SyntaxError and so does
         // the reference.
         if matches!(term, Node::Start | Node::End | Node::WordBoundary(_)) {
+            return Err(self.error("nothing to repeat"));
+        }
+        // §22.2.1's `QuantifiableAssertion`: outside `u`/`v` mode Annex B allows a
+        // lookahead to be quantified, but in Unicode mode `(?=.)*` is a `SyntaxError`
+        // (`unicode_restricted_quantifiable_assertion`).
+        if self.unicode && matches!(term, Node::Look { .. }) {
             return Err(self.error("nothing to repeat"));
         }
         Ok(Node::Repeat {
@@ -662,6 +674,14 @@ impl Parser {
                 }
                 let text: String = self.chars[start..self.pos].iter().collect();
                 let index: usize = text.parse().map_err(|_| self.error("bad backreference"))?;
+                // §22.2.1.1 has no `DecimalEscape` for a number past the capture count in
+                // Unicode mode — `\1` with no group is a `SyntaxError`, where Annex B reads
+                // it as an octal escape (`unicode_restricted_octal_escape`). The group count
+                // is not known here, so the check is made against the forward scan, which
+                // already counted every capturing group in the pattern.
+                if self.unicode && index > self.forward_group_count {
+                    return Err(self.error("invalid escape"));
+                }
                 Ok(Node::Backref(index))
             }
             'k' => {
@@ -701,6 +721,10 @@ impl Parser {
                         self.pos += 2;
                         Ok(Node::Char(letter as u32 % 32))
                     }
+                    // In Unicode mode there is no Annex B fallback here: `\c` must be
+                    // followed by a `ControlLetter`, so `\c` alone or `\c1` is a
+                    // `SyntaxError` (`unicode_restricted_identity_escape_c`).
+                    _ if self.unicode => Err(self.error("invalid escape")),
                     _ => Ok(Node::Char(u32::from(b'\\'))),
                 }
             }
@@ -810,7 +834,15 @@ impl Parser {
             't' => 0x09,
             'f' => 0x0C,
             'v' => 0x0B,
-            '0' => 0x00,
+            // §22.2.1.1: `\0` is NUL only when **not** followed by a decimal digit; in the
+            // strict grammars `\00` and `\01` are octal escapes, which do not exist there
+            // (`unicode_restricted_octal_escape` walks every two-digit form).
+            '0' => {
+                if self.unicode && self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return Err(self.error("invalid escape"));
+                }
+                0x00
+            }
             // Annex B: an incomplete `\x`/`\u` is an *identity* escape for the letter, so
             // `/\u{2}/` is `u` repeated twice while `/\u{2}/u` is the code point 2. The
             // strict grammars keep the error.
@@ -875,16 +907,34 @@ impl Parser {
             'c' => {
                 // Inside a class the same Annex B rule applies: a non-letter after `\c`
                 // is a literal backslash, and the caller reads the letter itself.
+                // Annex B's "not a letter ⇒ literal backslash" only applies outside `u`/`v`
+                // mode; in Unicode mode `\c` must be followed by a `ControlLetter`
+                // (`unicode_restricted_identity_escape_c` walks all 128 ASCII values).
                 let Some(letter) = self.peek() else {
+                    if self.unicode {
+                        return Err(self.error("invalid escape"));
+                    }
                     return Ok(u32::from(b'\\'));
                 };
                 if !letter.is_ascii_alphabetic() {
+                    if self.unicode {
+                        return Err(self.error("invalid escape"));
+                    }
                     return Ok(u32::from(b'\\'));
                 }
                 self.pos += 1;
                 letter as u32 % 32
             }
-            other => other as u32,
+            other => {
+                // §22.2.1.1's `IdentityEscape` in the strict grammars is only a
+                // `SyntaxCharacter` or `/`. Annex B widens it to any character, which is
+                // why `\A` is a literal `A` under `/(?:)/` but a `SyntaxError` under `u`
+                // (`unicode_restricted_identity_escape_alpha`, `…_escape`).
+                if self.unicode && !is_syntax_character(other) {
+                    return Err(self.error("invalid escape"));
+                }
+                other as u32
+            }
         })
     }
 
@@ -1424,4 +1474,13 @@ fn combine_modifiers(add: &str, remove: &str) -> Result<Modifiers, PatternError>
         }
     }
     Ok(modifiers)
+}
+
+/// Whether `c` is one of §22.2.1.1's `SyntaxCharacter`s, or the `/` that
+/// `IdentityEscape` also allows.
+fn is_syntax_character(c: char) -> bool {
+    matches!(
+        c,
+        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/'
+    )
 }

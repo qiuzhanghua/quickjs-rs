@@ -240,6 +240,29 @@ fn hex_digit(nibble: u32) -> u8 {
 fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let pattern = arg(args, 0);
     let flags = arg(args, 1);
+    // §22.2.4.1 steps 3–4: **called as a function** with a RegExp pattern, no flags, and a
+    // `constructor` that is the intrinsic `%RegExp%` answers the argument itself — not a
+    // copy. `RegExp(re)` therefore keeps `re.indicator === 1`
+    // (`S15.10.3.1_A1_T1` … `_T5`).
+    if !interp.is_constructing()
+        && matches!(flags, Value::Undefined)
+        && let Value::Object(object) = &pattern
+        && object.regexp().is_some()
+        // `IsRegExp(pattern)`, not the internal slot: `[Symbol.match] = false` makes the
+        // object "not a regexp" for this step, so a copy is made
+        // (`call_with_regexp_match_falsy`).
+        && crate::builtins::string::is_regexp(interp, &pattern)?
+    {
+        let intrinsic = interp.realm.regexp_ctor.clone();
+        let constructor = interp.get_property(object, "constructor")?;
+        let same = match (constructor.as_ref().and_then(Value::as_object), &intrinsic) {
+            (Some(found), Some(intrinsic)) => found.ptr_eq(intrinsic),
+            _ => false,
+        };
+        if same {
+            return Ok(pattern);
+        }
+    }
     let (source, flags) = if crate::builtins::string::is_regexp(interp, &pattern)? {
         let Value::Object(object) = &pattern else {
             return Err(interp.type_error("a regexp is not an object"));

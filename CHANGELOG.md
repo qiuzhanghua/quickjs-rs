@@ -2,6 +2,19 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.9 — 2026-12-05
+
+**模块 RegExp（二）：`u` 模式没有 Annex B 的自由。** 全量 test262 **18150 → 18160（98.9%）**，
+逐用例 **+10 / −0**；RegExp 28 → 18 条失败。
+
+`u`/`v` 文法去掉了 Annex B 的每一条宽松读法，而词法层此前一律按宽松读：`\A` 之类的
+IdentityEscape 只允许 `SyntaxCharacter` 与 `/`；`\c` 必须是 `c ControlLetter`；`\1` 在组数不足
+时没有 DecimalEscape 这回事；`\0` 只在后面不是数字时是 NUL；断言不可被量词修饰
+（`QuantifiableAssertion` 只在 Annex B 里）。
+
+另外 `RegExp(re)`（函数调用、无 flags、`@@match` 为真、`constructor` 是内在 `%RegExp%`）要返回
+`re` **自己**而不是副本。
+
 ## v0.17.8 — 2026-12-05
 
 **模块 TypedArray + DataView：先转换，再查范围。** 全量 test262 **18101 → 18150（98.9%）**，
