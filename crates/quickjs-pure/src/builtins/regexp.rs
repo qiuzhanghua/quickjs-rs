@@ -7,7 +7,7 @@
 //! `lastIndex`, a failed match resets it to zero, and the returned array carries the
 //! captured groups plus `index`, `input` and (for the `d` flag) `indices`.
 
-use crate::builtins::substitution::{Substitution, get_substitution};
+use crate::builtins::substitution::{Substitution, get_substitution, template_group_names};
 use crate::builtins::{arg, define_method, install_species_accessor};
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property};
@@ -357,8 +357,11 @@ pub fn exec_on(
     let array = interp.new_array(elements);
     let index = input.offset(found.start);
     let input_value = interp.string_wtf8(text.clone());
-    interp.set_property(&array, "index", Value::Int(index as i32))?;
-    interp.set_property(&array, "input", input_value.clone())?;
+    // `CreateDataPropertyOrThrow`, not `Set`: §22.2.7.2 step 18 defines these, so a
+    // `groups`/`index` accessor installed on `Array.prototype` is never consulted — which is
+    // exactly what `named-groups/groups-object` counts.
+    interp.create_named_data_property_or_throw(&array, "index", Value::Int(index as i32))?;
+    interp.create_named_data_property_or_throw(&array, "input", input_value.clone())?;
     // `m.groups`: a null-prototype object mapping each *named* group to its capture, or
     // `undefined` when the pattern has no named groups at all — which is what the spec
     // says, and what `m.groups === undefined` tests check.
@@ -374,11 +377,11 @@ pub fn exec_on(
                 Some((start, end)) => interp.string_wtf8(input.slice(start, end)),
                 None => Value::Undefined,
             };
-            interp.set_property(&groups, name, value)?;
+            interp.create_named_data_property_or_throw(&groups, name, value)?;
         }
         Value::Object(groups)
     };
-    interp.set_property(&array, "groups", groups)?;
+    interp.create_named_data_property_or_throw(&array, "groups", groups)?;
     if data.regex.flags.has_indices {
         let mut pairs = Vec::with_capacity(found.captures.len());
         for capture in &found.captures {
@@ -393,7 +396,32 @@ pub fn exec_on(
             });
         }
         let indices = interp.new_array(pairs);
-        interp.set_property(&array, "indices", Value::Object(indices))?;
+        // §22.2.7.2 steps 19–23: when the pattern has names, `indices` carries its own
+        // `groups` object with the same shape as the match's — null prototype, each name
+        // mapped to `[start, end]` (or `undefined` for a group that did not participate).
+        // The property is defined **always**, with `undefined` when the pattern has no
+        // names (`indices-groups-object-undefined` reads the descriptor back).
+        let groups_value = if data.regex.names.is_empty() {
+            Value::Undefined
+        } else {
+            let groups_indices = interp.new_object(None);
+            for (name, index) in &data.regex.names {
+                let value = match found.captures.get(*index).copied().flatten() {
+                    Some((start, end)) => {
+                        let (start, end) = (input.offset(start), input.offset(end));
+                        let pair = interp
+                            .new_array(vec![Value::Int(start as i32), Value::Int(end as i32)]);
+                        Value::Object(pair)
+                    }
+                    None => Value::Undefined,
+                };
+                interp.create_named_data_property_or_throw(&groups_indices, name, value)?;
+            }
+            Value::Object(groups_indices)
+        };
+        interp.create_named_data_property_or_throw(&indices, "groups", groups_value)?;
+        // `CreateDataPropertyOrThrow`, like `index`/`input`/`groups` above.
+        interp.create_named_data_property_or_throw(&array, "indices", Value::Object(indices))?;
     }
     Ok(Value::Object(array))
 }
@@ -1368,6 +1396,19 @@ fn substitute_generic(
         args.extend(captures.iter().cloned());
         args.push(Value::Int(position as i32));
         args.push(interp.string_wtf8(crate::value::Wtf8::from_units(units)));
+        // 14.c.viii: the **groups** object is the last argument — and only when
+        // `Get(result, "groups")` is not `undefined`. A pattern with no names has no
+        // `groups` property at all, so the callback gets 5 arguments rather than 6
+        // (`Symbol.replace/fn-invoke-args` counts them).
+        let groups = match result.as_object() {
+            Some(hit) => interp
+                .get_property(hit, "groups")?
+                .unwrap_or(Value::Undefined),
+            None => Value::Undefined,
+        };
+        if !matches!(groups, Value::Undefined) {
+            args.push(groups);
+        }
         // 14.c.ix: the *result* of the call is `ToString`-ed, keeping any unpaired surrogate
         // it produced.
         let outcome = interp.call_value(Value::Object(function.clone()), Value::Undefined, args)?;
@@ -1386,22 +1427,28 @@ fn substitute_generic(
             .unwrap_or(Value::Undefined),
         None => Value::Undefined,
     };
+    // §22.1.3.19.1 steps 2–3: `namedCaptures` is `Get(result, "groups")`, and when it is not
+    // `undefined` it is **`ToObject`-ed right away** — so `groups: null` is a `TypeError`
+    // before the template is even looked at (`Symbol.replace/result-coerce-groups-err`), and
+    // `groups: "123"` works through the wrapper (`…/result-coerce-groups` looks up `length`
+    // on it).
+    let named_captures = match named_captures {
+        Value::Undefined => Value::Undefined,
+        other => Value::Object(interp.object_from(&other)?),
+    };
     let mut named: Vec<(String, Vec<u16>)> = Vec::new();
-    let mut has_names = false;
+    let has_names = !matches!(named_captures, Value::Undefined);
     if let Value::Object(groups) = &named_captures {
-        has_names = true;
-        // The property *names* of the groups object, in insertion order, are the group names.
-        for key in groups.own_property_keys() {
-            let Some(name) = key.as_str().map(str::to_string) else {
-                continue;
-            };
+        // The names are taken from the **template**, not from the groups object's own keys:
+        // step 2.c.iii is `Get(namedCaptures, groupName)` for whatever `$<…>` says, so a
+        // name the object inherits resolves too
+        // (`named-groups/groups-object-subclass` puts `b` on the prototype).
+        for name in template_group_names(template) {
             let value = interp
                 .get_property(groups, &name)?
                 .unwrap_or(Value::Undefined);
-            // §22.1.3.19.1 step 2.c.d: an **undefined** capture is the *empty* string, not
-            // `"undefined"`. The property exists on the groups object either way, so this is
-            // a value test, not a presence test — `string-replace-undefined.js` walks a
-            // pattern whose `thd` group never participates.
+            // An **undefined** capture is the *empty* string, not `"undefined"`. That is the
+            // opposite rule from `$n`, and both are the reference's.
             let units = match value {
                 Value::Undefined => Vec::new(),
                 other => interp.checked_to_wtf8(&other)?.to_units(),

@@ -410,3 +410,58 @@ fn lookup_alias(table: &[(&'static str, &'static str)], name: &str) -> Option<&'
         .find(|(alias, _)| *alias == name)
         .map(|(_, canonical)| *canonical)
 }
+
+/// `ID_Start`, as a group name's first character must be.
+///
+/// The same approximation `quickjs-parse` uses for identifiers, repeated here because a
+/// group name is an `IdentifierName` and this crate cannot depend on the parser. The
+/// `Other_ID_Start` set is the handful of characters that are `ID_Start` but neither
+/// alphabetic nor numeric by Rust's own predicates.
+pub fn is_id_start(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic() || c == '$' || c == '_';
+    }
+    c.is_alphabetic() || is_other_id_start(c)
+}
+
+/// `ID_Continue`, as every later character of a group name must be.
+pub fn is_id_continue(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_alphanumeric() || c == '$' || c == '_';
+    }
+    if c.is_alphanumeric() {
+        return true;
+    }
+    // `Other_ID_Start`/`Other_ID_Continue` plus ZWNJ/ZWJ, which the spec allows for script
+    // joining — `(?<_\u200C>x)` is a legal name and
+    // `RegExp/named-groups/non-unicode-property-names` uses exactly that.
+    matches!(c, '\u{200C}' | '\u{200D}')
+        || is_other_id_start(c)
+        || is_other_id_continue(c)
+        || ('\u{0300}'..='\u{036F}').contains(&c)
+}
+
+fn is_other_id_start(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}' | '\u{2E2F}'
+    )
+}
+
+fn is_other_id_continue(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00B7}'
+            | '\u{0387}'
+            | '\u{1369}'
+            | '\u{136A}'
+            | '\u{136B}'
+            | '\u{136C}'
+            | '\u{136D}'
+            | '\u{136E}'
+            | '\u{136F}'
+            | '\u{1370}'
+            | '\u{1371}'
+            | '\u{19DA}'
+    )
+}

@@ -43,16 +43,16 @@ pub(crate) struct Substitution<'a> {
     /// The valid range is `1 ..= captures.len() - 1`; a pattern with no groups passes an
     /// empty slice, which is the same rule with nothing valid in it.
     pub captures: &'a [Option<Vec<u16>>],
-    /// Named groups, already resolved to their values in code units.
+    /// Named groups, one entry per `$<…>` occurrence **in the template, in order**.
     ///
-    /// **`None` is not the same as empty.** `$<name>` is syntax only when the pattern has
-    /// named groups at all: with `namedCaptures` undefined the reference emits a literal
-    /// `$<` and keeps scanning, whereas an empty list would make `"$<y>"` expand to an
-    /// empty string. `/x/` and `"$<y>"` need the literal.
+    /// **`None` is not the same as empty.** `$<name>` is syntax only when `namedCaptures`
+    /// is not `undefined`: otherwise the reference emits a literal `$<` and keeps scanning,
+    /// whereas an empty list would make `"$<y>"` expand to an empty string.
     ///
-    /// Resolved rather than indexed because `RegExp.prototype[@@replace]` takes its
-    /// `namedCaptures` from the `groups` property of an arbitrary `exec` result, so a name
-    /// has no capture number to point at.
+    /// One entry per occurrence rather than a lookup table because the value comes from
+    /// `Get(namedCaptures, groupName)` — an arbitrary object, so a name may be inherited
+    /// and the same name may be read twice. The caller resolves them in template order with
+    /// [`template_group_names`], which is exactly the order this walk consumes them in.
     pub names: Option<&'a [(String, Vec<u16>)]>,
 }
 
@@ -71,6 +71,9 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
     let group_count = sub.captures.len().saturating_sub(1);
     let end_of_match = sub.position + sub.match_len;
     let mut at = 0usize;
+    // Which `$<…>` in the template this is, so a name read out of `names` matches the
+    // occurrence being expanded rather than the first one with the same spelling.
+    let mut occurrence = 0usize;
     while at < points.len() {
         if points[at] != DOLLAR {
             out.push(points[at]);
@@ -144,22 +147,14 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
                     at += 1;
                     continue;
                 };
-                // A name that the pattern does not have reads as an absent property of the
-                // groups object, whose `ToString` is the empty string — *not* literal text.
-                // That is the opposite rule from `$n`, and both are the reference's.
-                let name: Option<String> = Wtf8::from_units(&points[at + 2..close])
-                    .as_str()
-                    .map(str::to_string);
-                let value = name.and_then(|name| {
-                    sub.names
-                        .and_then(|names| names.iter().find(|(n, _)| *n == name))
-                        .map(|(_, units)| units)
-                });
-                // A name the groups object does not have is `undefined`, whose `ToString` is
-                // the empty string — *not* literal text. That is the opposite rule from `$n`.
-                if let Some(units) = value {
+                // A name the groups object does not have is `undefined`, whose `ToString`
+                // is the empty string — *not* literal text. That is the opposite rule from
+                // `$n`, and both are the reference's. The caller already resolved this
+                // occurrence, `undefined` included.
+                if let Some((_, units)) = sub.names.and_then(|names| names.get(occurrence)) {
                     out.extend_from_slice(units);
                 }
+                occurrence += 1;
                 at = close + 1;
             }
             _ => {
@@ -168,4 +163,50 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
             }
         }
     }
+}
+
+/// The group names a template mentions, one per `$<…>` occurrence, in order.
+///
+/// §22.1.3.19.1 step 2.c walks the template and reads `Get(namedCaptures, groupName)` as it
+/// goes, so the *template* decides which names are read — not the groups object's own keys.
+/// That is what lets an inherited name resolve, and what makes `$<length>` on
+/// `groups: "123"` read the wrapper's `length`.
+///
+/// The scan has to agree with [`get_substitution`] about which `$<` sequences are real:
+/// `$<` with no `>` after it is literal, and `$$<a>` is `$` followed by literals.
+pub(crate) fn template_group_names(template: &Wtf8) -> Vec<String> {
+    const DOLLAR: u16 = b'$' as u16;
+    const OPEN: u16 = b'<' as u16;
+    const CLOSE: u16 = b'>' as u16;
+    let units = template.to_units();
+    let mut names = Vec::new();
+    let mut at = 0usize;
+    while at < units.len() {
+        if units[at] != DOLLAR {
+            at += 1;
+            continue;
+        }
+        let Some(next) = units.get(at + 1).copied() else {
+            break;
+        };
+        if next == DOLLAR {
+            at += 2;
+            continue;
+        }
+        if next != OPEN {
+            at += 1;
+            continue;
+        }
+        let Some(offset) = units[at + 2..].iter().position(|&unit| unit == CLOSE) else {
+            // No `>`: `get_substitution` emits a literal `$` and rescans from the `<`.
+            at += 1;
+            continue;
+        };
+        let close = at + 2 + offset;
+        if let Some(name) = Wtf8::from_units(&units[at + 2..close]).as_str() {
+            names.push(name.to_string());
+        }
+        at = close + 1;
+    }
+    names
 }

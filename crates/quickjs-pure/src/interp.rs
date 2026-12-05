@@ -13811,6 +13811,39 @@ impl<'a> Interp<'a> {
         Err(self.type_error("cannot create the property"))
     }
 
+    /// `CreateDataPropertyOrThrow(O, P, V)` for a **string** key.
+    ///
+    /// [`Interp::create_data_property_or_throw`] takes an array index because that is what
+    /// its callers have; this is the same operation for the named properties a built-in
+    /// defines on a result (`"index"`, `"input"`, `"groups"`). The distinction matters:
+    /// `CreateDataProperty` bypasses the prototype chain, so an accessor installed on
+    /// `Array.prototype` cannot see it — while `Set` would run that accessor.
+    pub fn create_named_data_property_or_throw(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &str,
+        value: Value,
+    ) -> JsResult<()> {
+        let key = PropertyKey::from(key);
+        let property = Property {
+            value: Some(value),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+            ..Property::default()
+        };
+        if object.proxy_state().is_none()
+            && let Some(existing) = self.object_get_own_property(object, &key)?
+            && !existing.configurable
+        {
+            return Err(self.type_error("cannot create the property"));
+        }
+        if self.object_define_own_property(object, &key, property)? {
+            return Ok(());
+        }
+        Err(self.type_error("cannot create the property"))
+    }
+
     /// §7.3.20 `SpeciesConstructor(O, defaultConstructor)`.
     ///
     /// `O.constructor[Symbol.species]` decides what a derived array/collection is built

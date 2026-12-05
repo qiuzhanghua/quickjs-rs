@@ -44,6 +44,7 @@ pub fn exec(
         input,
         flags,
         budget: std::cell::Cell::new(input.len().saturating_mul(BUDGET_PER_CHAR) + 4096),
+        in_lookbehind: std::cell::Cell::new(false),
     };
     let starts: Box<dyn Iterator<Item = usize>> = match anchoring {
         Anchoring::At(position) => Box::new(std::iter::once(position)),
@@ -94,6 +95,16 @@ struct Matcher<'a> {
     /// on a pattern that needed more, but it is a *contained* wrong answer: the alternative
     /// is a process that dies mid-test-suite.
     budget: std::cell::Cell<usize>,
+    /// Whether the current position is inside a lookbehind body.
+    ///
+    /// A lookbehind is matched **forwards** here, from each candidate start, but the spec
+    /// matches it *backwards*. The two agree on whether the assertion holds and disagree on
+    /// which iteration a capture keeps: backwards, `(?<=(?<a>\w){3})` assigns `e`, then `d`,
+    /// then `c`, so the *leftmost* iteration is the one left behind. Forwards the rightmost
+    /// would win. Making a capture inside a lookbehind "first write wins" reproduces the
+    /// backwards result without a second matcher
+    /// (`named-groups/lookbehind` checks `{3}`, `{4}` and `+` for exactly this).
+    in_lookbehind: std::cell::Cell<bool>,
 }
 
 /// How much backtracking recursion one input character may cost.
@@ -436,7 +447,11 @@ impl Matcher<'_> {
                         self.node(inner_flags, node, position, caps, &mut |end, inner| {
                             let mut inner = inner.clone();
                             if let Some(slot) = inner.get_mut(*index) {
-                                *slot = Some((position, end));
+                                // Inside a lookbehind only the first write sticks; see
+                                // `in_lookbehind`.
+                                if !self.in_lookbehind.get() || slot.is_none() {
+                                    *slot = Some((position, end));
+                                }
                             }
                             k(end, &inner)
                         })
@@ -488,24 +503,32 @@ impl Matcher<'_> {
             } => {
                 if !*ahead {
                     // A lookbehind asks: does this body end **exactly here** when started
-                    // somewhere earlier? So the search is over start positions, tried from
-                    // the nearest backwards (leftmost-longest is not the rule — the body's
-                    // own backtracking order decides), and the body is run forwards from
-                    // each with a continuation that accepts only `position`.
+                    // somewhere earlier?
                     //
-                    // This is the reason a lookbehind cannot be a simple "step back one
-                    // character": the body may be variable-width (`(?<=a+)`), so the
-                    // start is not a constant, and the body may contain capture groups
-                    // whose captures must survive into the match.
+                    // The spec matches it *backwards* from `position`, and that is not the
+                    // same as running the body forwards from every candidate start:
                     //
-                    // Non-atomic, like the reference: if the body matches from a nearer
-                    // start but the *rest* of the pattern then fails, an earlier start is
-                    // still tried. Doing that by recursion — rather than collecting the
-                    // candidate starts first — keeps the capture semantics identical to
-                    // the lookahead arm below.
-                    let mut start = position;
-                    loop {
+                    // * the **start** the body picks is decided by its own greediness read
+                    //   right-to-left — `(?<=(?<a>\w)+)f` on `abcdef` consumes five
+                    //   characters, so its start is 0, while `(?<=(..|...|....))` prefers
+                    //   `..` and so starts nearest (`named-groups/lookbehind`,
+                    //   `lookBehind/alternations`);
+                    // * the **capture** left behind is the leftmost iteration's, because
+                    //   the iterations run right-to-left and the last assignment wins
+                    //   (`named-groups/lookbehind` checks `{3}`, `{4}` and `+`);
+                    // * the choice is **atomic**: once the body matched from its preferred
+                    //   start, a failing continuation does not retry a different start
+                    //   (`lookBehind/do-not-backtrack` — its body captures `abc` so `\1`
+                    //   cannot match, and the engine must not fall back to capturing `bc`).
+                    //
+                    // Three separate mechanisms reproduce that without a second matcher:
+                    // this loop's direction ([`Matcher::lookbehind_starts`]), the
+                    // "first write wins" capture rule, and stopping after the first start
+                    // that produces a body match.
+                    let starts = self.lookbehind_starts(node, position);
+                    for start in starts {
                         let mut captured: Option<Captures> = None;
+                        let outer = self.in_lookbehind.replace(true);
                         let body_ends_here =
                             self.node(flags, node, start, caps, &mut |end, inner| {
                                 if end == position {
@@ -515,32 +538,14 @@ impl Matcher<'_> {
                                     false
                                 }
                             });
-                        let matched = if body_ends_here { captured } else { None };
-                        if let Some(inner) = matched {
-                            match negated {
-                                false => {
-                                    if k(position, &inner) {
-                                        return true;
-                                    }
-                                    // The assertion held but the rest of the pattern
-                                    // failed; try an earlier start before giving up.
-                                }
-                                true => return true, // a negated assertion that held fails
-                            }
-                        } else if *negated {
-                            // The body did not end here from this start. A negated
-                            // lookbehind succeeds as soon as **no** start works, which is
-                            // only known after every start has been tried — so it has to
-                            // wait until `start == 0`.
-                            if start == 0 {
-                                return k(position, caps);
-                            }
-                        }
-                        if start == 0 {
-                            return false;
-                        }
-                        start -= 1;
+                        self.in_lookbehind.set(outer);
+                        let Some(inner) = (if body_ends_here { captured } else { None }) else {
+                            continue;
+                        };
+                        return if *negated { false } else { k(position, &inner) };
                     }
+                    // No start worked: a negated lookbehind holds, a positive one does not.
+                    return if *negated { k(position, caps) } else { false };
                 }
                 // A lookahead matches the empty string: `position` does not move, and the
                 // captures it makes are kept when it succeeds.
@@ -564,6 +569,41 @@ impl Matcher<'_> {
                     }
                 }
             }
+        }
+    }
+
+    /// The candidate start positions for a lookbehind body ending at `position`, in the
+    /// order a backward match would try them.
+    ///
+    /// Farthest-first for a **greedy unbounded** body (`\w+`, `[abc]+`), because running it
+    /// backwards consumes as much as it can and so begins as early as possible; nearest-first
+    /// otherwise, which is where a fixed-width or alternation body lands — its own first
+    /// alternative is what decides, and that is the shorter one.
+    fn lookbehind_starts(&self, body: &Node, position: usize) -> Vec<usize> {
+        // A lookbehind's body is `disjunction(…)`, which is an `Alt` even when it has one
+        // branch, so the shape has to be seen through that wrapper.
+        let mut body = body;
+        loop {
+            body = match body {
+                Node::Alt(branches) | Node::Concat(branches) => match branches.as_slice() {
+                    [only] => only,
+                    _ => break,
+                },
+                _ => break,
+            };
+        }
+        let greedy_unbounded = matches!(
+            body,
+            Node::Repeat {
+                greedy: true,
+                max: None,
+                ..
+            }
+        );
+        if greedy_unbounded {
+            (0..=position).collect()
+        } else {
+            (0..=position).rev().collect()
         }
     }
 
@@ -650,7 +690,13 @@ impl Matcher<'_> {
             // as `bbb` from iteration two instead of resetting it to `undefined` in the
             // final `ac`.
             let mut entry = caps.clone();
-            if let Some((low, high)) = inner_groups(node) {
+            // Inside a lookbehind the reset is *not* applied: see `in_lookbehind`. Keeping the
+            // earlier iteration's capture and refusing to overwrite it reproduces the
+            // backwards order the spec matches a lookbehind in, where the leftmost iteration
+            // is the one that survives.
+            if !self.in_lookbehind.get()
+                && let Some((low, high)) = inner_groups(node)
+            {
                 for slot in entry.iter_mut().take(high + 1).skip(low) {
                     *slot = None;
                 }

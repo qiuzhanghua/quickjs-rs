@@ -780,6 +780,16 @@ pub struct Compiler {
     /// (`self.private` in `parser.rs`). `FnState` is per-function, so it would lose the outer
     /// class's names the moment a method started.
     private_scopes: Vec<std::collections::HashMap<String, PrivateUse>>,
+    /// Whether the expression [`Compiler::expr`] is about to compile is the one its
+    /// statement asked to discard.
+    ///
+    /// `FnState::discard_value` says "the statement's value is thrown away", which is only
+    /// ever true of the statement's own expression — an assignment nested inside it, as in
+    /// `f(x = 1)`, has a value that is very much used. Clearing the flag on the way in and
+    /// keeping the answer here is what tells the two apart; without it the nested store
+    /// consumed its value, `call` took the callee as its argument, and `f(x = 1)` inside a
+    /// function threw `undefined is not a function`.
+    discard_root: bool,
 }
 
 /// How a use site of a private name compiles.
@@ -1027,6 +1037,7 @@ impl Compiler {
             async_body: false,
             stack: Vec::new(),
             private_scopes: Vec::new(),
+            discard_root: false,
         }
     }
 
@@ -1038,6 +1049,7 @@ impl Compiler {
             async_body: true,
             stack: Vec::new(),
             private_scopes: Vec::new(),
+            discard_root: false,
         }
     }
 
@@ -4144,6 +4156,14 @@ impl Compiler {
     /// which are emitted *after* its children — are blamed on the parent. Without the
     /// restore the `add` in `a + b` would inherit `b`'s position instead of the `+`.
     fn expr(&mut self, expr: &Expr) -> Result<(), SyntaxError> {
+        // `discard_value` belongs to the *statement* that is about to be compiled, so it
+        // may only be honoured by that statement's own top-level expression. Taking it here
+        // is what enforces that: `f(x = 1)` sets it for the call, and the assignment inside
+        // the argument list is a different expression — it must still leave its value on the
+        // stack. Without this the argument vanished, and `call` then consumed the callee as
+        // its argument (`TypeError: undefined is not a function` from `f(x = 1)` inside any
+        // function).
+        self.discard_root = std::mem::take(&mut self.state().discard_value);
         let saved = self.cur().cur_pos;
         // Only the node kinds the reference calls `emit_source_pos` for record a position:
         // the operator a node exists for, and a variable *read*, which the reference
@@ -4186,6 +4206,7 @@ impl Compiler {
                 .push((expr.span, block, in_params));
         }
         let result = self.expr_inner(expr);
+        self.discard_root = false;
         self.state().cur_pos = saved;
         result
     }
@@ -4374,7 +4395,10 @@ impl Compiler {
                 self.expr(alt)?;
                 self.place_label(end_label);
             }
-            ExprKind::Assign { op, target, value } => self.assign(*op, target, value)?,
+            ExprKind::Assign { op, target, value } => {
+                let discard = std::mem::take(&mut self.discard_root);
+                self.assign(*op, target, value, discard)?
+            }
             ExprKind::Update {
                 op,
                 argument,
@@ -6437,10 +6461,16 @@ impl Compiler {
     ///   right-hand side. The test *keeps* the current value and skips the store
     ///   entirely, which is the whole point: `a ||= b` must not evaluate `b` when
     ///   `a` is already truthy.
-    fn assign(&mut self, op: AssignOp, target: &Pattern, value: &Expr) -> Result<(), SyntaxError> {
-        // Reading the flag clears it: only the outermost assignment of an
-        // expression statement may drop its value.
-        let keep = !std::mem::take(&mut self.state().discard_value);
+    fn assign(
+        &mut self,
+        op: AssignOp,
+        target: &Pattern,
+        value: &Expr,
+        discard: bool,
+    ) -> Result<(), SyntaxError> {
+        // `discard` was taken by [`Compiler::expr`] for the expression the statement asked
+        // about, so it is set only when this assignment *is* that expression.
+        let keep = !discard;
         match &target.kind {
             PatternKind::Ident(name) => {
                 // A *simple* store is blamed on the identifier, not on the `=`: a

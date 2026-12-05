@@ -60,6 +60,11 @@ struct Parser {
     /// The same names with their capture indices, which is what `exec` needs to build the
     /// `groups` object.
     names_with_index: Vec<(String, usize)>,
+    /// Every group name in the pattern, scanned before the parse proper.
+    ///
+    /// `\k<name>` may name a group that appears *later*, so the reference has to be
+    /// resolvable before its target is reached. See [`scan_group_names`].
+    forward_names: Vec<(String, usize)>,
     /// Whether the `u` or `v` flag is set, which turns several Annex B liberties into
     /// syntax errors. See [`Parser::annex_b_char`].
     unicode: bool,
@@ -78,9 +83,14 @@ pub fn parse(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError> 
         groups: 0,
         names: Vec::new(),
         names_with_index: Vec::new(),
+        forward_names: Vec::new(),
         unicode: flags.unicode || flags.unicode_sets,
         sets: flags.unicode_sets,
     };
+    // Every group name in the pattern, collected **before** the parse proper: `\k<name>`
+    // may name a group that appears later in the source, so the reference has to be
+    // resolvable before its target is reached.
+    parser.forward_names = scan_group_names(&parser.chars);
     let node = parser.disjunction(0)?;
     if parser.pos < parser.chars.len() {
         // Only a stray `)` gets here, since everything else consumes its own tokens.
@@ -93,6 +103,151 @@ pub fn parse(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError> 
         groups: parser.groups,
         nullable,
     })
+}
+
+/// Read a group name starting at `chars[index]`, stopping at the first character that
+/// cannot continue one. Answers the decoded name and where it stopped.
+///
+/// The name is an `IdentifierName`, so it is validated **after** decoding: a `\u` escape
+/// stands for whatever character it spells, and `(?<\u{1f98a}>)` is as invalid as
+/// `(?<🦊>)`. Validating the source characters instead let every escaped name through,
+/// because an escape always looks like identifier characters (`\`, `u`, digits).
+///
+/// Code units are collected first and joined afterwards, so a surrogate pair written as two
+/// `\uXXXX` escapes is one character — `(?<\ud835\udcd1>…)` names the same group as
+/// `(?<𝓓>…)`.
+fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
+    let mut units: Vec<u16> = Vec::new();
+    let mut index = start;
+    while let Some(c) = chars.get(index) {
+        if *c == '\\' {
+            // Only `\u` escapes belong in a name; anything else ends it and lets the caller
+            // report the unfinished group.
+            if chars.get(index + 1) != Some(&'u') {
+                break;
+            }
+            let mut cursor = index + 2;
+            let scalar = if chars.get(cursor) == Some(&'{') {
+                cursor += 1;
+                let mut value: u32 = 0;
+                let mut digits = 0;
+                while let Some(c) = chars.get(cursor) {
+                    let Some(digit) = c.to_digit(16) else {
+                        break;
+                    };
+                    value = value.saturating_mul(16).saturating_add(digit);
+                    digits += 1;
+                    cursor += 1;
+                }
+                if digits == 0 || digits > 6 || chars.get(cursor) != Some(&'}') {
+                    break;
+                }
+                cursor += 1;
+                Some(value)
+            } else {
+                let mut value: u32 = 0;
+                let mut digits = 0;
+                while digits < 4 {
+                    let Some(c) = chars.get(cursor) else {
+                        break;
+                    };
+                    let Some(digit) = c.to_digit(16) else {
+                        break;
+                    };
+                    value = value * 16 + digit;
+                    digits += 1;
+                    cursor += 1;
+                }
+                if digits < 4 {
+                    break;
+                }
+                Some(value)
+            };
+            let Some(scalar) = scalar else {
+                break;
+            };
+            if scalar <= 0xFFFF {
+                units.push(scalar as u16);
+            } else if let Some(c) = char::from_u32(scalar) {
+                let mut buffer = [0u16; 2];
+                for unit in c.encode_utf16(&mut buffer) {
+                    units.push(*unit);
+                }
+            }
+            index = cursor;
+            continue;
+        }
+        // A literal character ends the name as soon as it is not an identifier character.
+        // (Escapes are pushed unconditionally and validated after decoding, because their
+        // source spelling says nothing about what they name.)
+        if !crate::unicode::is_id_continue(*c) {
+            break;
+        }
+        let mut buffer = [0u16; 2];
+        for unit in c.encode_utf16(&mut buffer) {
+            units.push(*unit);
+        }
+        index += 1;
+    }
+    // A lone surrogate has no `IdentifierName` spelling, so the name ends there and the
+    // caller reports it. `String::from_utf16` refuses exactly that case.
+    let Ok(decoded) = String::from_utf16(&units) else {
+        return (String::new(), start);
+    };
+    let mut name = String::new();
+    for (position, c) in decoded.chars().enumerate() {
+        let ok = if position == 0 {
+            crate::unicode::is_id_start(c)
+        } else {
+            crate::unicode::is_id_continue(c)
+        };
+        if !ok {
+            break;
+        }
+        name.push(c);
+    }
+    (name, index)
+}
+
+/// Every `(?<name>…)` in `chars`, with the capture index it gets.
+///
+/// A forward scan rather than a second parser: it only has to count capturing groups and
+/// recognise the one construct that names them, and it walks the same way the parser does —
+/// escapes and `[…]` classes are skipped so a `\(` or a `[(?<a>)]` is not miscounted.
+fn scan_group_names(chars: &[char]) -> Vec<(String, usize)> {
+    let mut names = Vec::new();
+    let mut groups = 0usize;
+    let mut index = 0usize;
+    let mut in_class = false;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => {
+                // An escape covers the next character whatever it is, inside a class or not.
+                index += 2;
+                continue;
+            }
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => {
+                // `(?:`, `(?=`, `(?!`, and a lookbehind's `(?<=`/`(?<!` are not capturing;
+                // `(?<name>` is.
+                let named = chars.get(index + 1) == Some(&'?')
+                    && chars.get(index + 2) == Some(&'<')
+                    && !matches!(chars.get(index + 3), Some('=') | Some('!'));
+                let capturing = named || (chars.get(index + 1).is_none_or(|next| *next != '?'));
+                if capturing {
+                    groups += 1;
+                }
+                if named {
+                    let (name, _) = read_name_at(chars, index + 3);
+                    names.push((name, groups));
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    names
 }
 
 impl Parser {
@@ -434,20 +589,20 @@ impl Parser {
     /// and `_` and *rejects* everything else rather than silently accepting it: a group
     /// name is user-visible (`m.groups[name]`), so a name the spec rejects must be a
     /// `SyntaxError`, not a working pattern with an odd key.
-    fn group_name(&mut self) -> Result<String, PatternError> {
-        let mut name = String::new();
-        while let Some(c) = self.peek() {
-            let ok = if name.is_empty() {
-                c.is_alphabetic() || c == '$' || c == '_'
-            } else {
-                c.is_alphanumeric() || c == '$' || c == '_'
-            };
-            if !ok {
-                break;
-            }
-            name.push(c);
-            self.pos += 1;
+    /// The name inside a `\k<…>` reference, which must not be registered — it is a use,
+    /// not a declaration. `group_name` would reject it as a duplicate.
+    fn reference_name(&mut self) -> Result<String, PatternError> {
+        let (name, end) = read_name_at(&self.chars, self.pos);
+        self.pos = end;
+        if name.is_empty() || !self.eat('>') {
+            return Err(self.error("invalid group name"));
         }
+        Ok(name)
+    }
+
+    fn group_name(&mut self) -> Result<String, PatternError> {
+        let (name, end) = read_name_at(&self.chars, self.pos);
+        self.pos = end;
         if name.is_empty() {
             return Err(self.error("expecting group name"));
         }
@@ -508,6 +663,26 @@ impl Parser {
                 let text: String = self.chars[start..self.pos].iter().collect();
                 let index: usize = text.parse().map_err(|_| self.error("bad backreference"))?;
                 Ok(Node::Backref(index))
+            }
+            'k' => {
+                // §22.2.1.1: `\k<GroupName>` is a backreference to a **named** group. It is
+                // only that when the pattern declares names at all — Annex B.1.4 makes `\k`
+                // an IdentityEscape otherwise, which is why `/(?:\k)/` matches a literal
+                // `k`. In Unicode mode there is no such liberty, so `\k` without a name
+                // declared is a `SyntaxError`.
+                self.pos += 1;
+                if self.peek() != Some('<') {
+                    if self.unicode || !self.forward_names.is_empty() {
+                        return Err(self.error("expecting group name after '\\k'"));
+                    }
+                    return Ok(Node::Char(u32::from(b'k')));
+                }
+                self.pos += 1;
+                let name = self.reference_name()?;
+                match self.forward_names.iter().find(|(known, _)| *known == name) {
+                    Some((_, index)) => Ok(Node::Backref(*index)),
+                    None => Err(self.error("unknown group name")),
+                }
             }
             'c' => {
                 // Annex B: `\c` followed by anything that is not an ASCII letter is a

@@ -2100,6 +2100,17 @@ fn search(
     let (elements, _) = view_parts(interp, &this)?;
     let needle = arg(args, 0);
     let length = elements.len();
+    // §23.2.3.13 step 5 / §23.2.3.15 step 5 / §23.2.3.16 step 5: an empty view answers
+    // "not found" **before** `fromIndex` is converted. Converting first ran
+    // `fromIndex.valueOf` — or threw its error — where the spec has already returned
+    // (`includes/length-zero-returns-false`, and the same file for `indexOf` and
+    // `lastIndexOf`).
+    if length == 0 {
+        return Ok(match kind {
+            SearchKind::Includes => Value::Bool(false),
+            _ => Value::Int(-1),
+        });
+    }
     // `fromIndex` is `ToIntegerOrInfinity`, so a Symbol here is a `TypeError` — which is
     // why the conversion has to happen even when the answer is already decided. Ignoring
     // the argument made `includes(7, Symbol())` return cleanly instead of throwing.

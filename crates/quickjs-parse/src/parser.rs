@@ -3762,6 +3762,8 @@ impl<'a> Parser<'a> {
         let mut lexer = self.lexer.clone();
         // The opening `(` was already consumed by the caller.
         let mut depth = 1usize;
+        // How many template-literal substitutions the walk is inside.
+        let mut template_depth = 0usize;
         loop {
             let token = lexer.next_token()?;
             match token.kind {
@@ -3778,9 +3780,44 @@ impl<'a> Parser<'a> {
                         lexer.reset_to(token.span.end);
                     }
                 }
+                // A template literal is **not** a single token to this walk: a head chunk
+                // ends at `${`, so the substitution's tokens follow as ordinary ones and
+                // the `}` that closes it has to resume the template rather than close a
+                // brace. Without this, `(function(){ let s = \`${1}\`; })` — any template
+                // with a substitution inside a parenthesised expression — made the walk
+                // lex the tail of the template as code and fail with
+                // `unexpected end of string` before the caller ever got an answer.
+                TokenKind::Template(chunk) => match chunk.kind {
+                    // `` `text` `` — one token, nothing follows it.
+                    crate::token::TemplateKind::NoSubstitution => {}
+                    // `` `text${ `` — open a substitution level.
+                    crate::token::TemplateKind::Head => template_depth += 1,
+                    // `}text${` — the `}` closed one level and opened another: no change.
+                    crate::token::TemplateKind::Middle => {}
+                    // ``}text` `` — the substitution level is closed.
+                    crate::token::TemplateKind::Tail => {
+                        template_depth = template_depth.saturating_sub(1);
+                    }
+                },
                 TokenKind::Punct(Punct::LParen)
                 | TokenKind::Punct(Punct::LBracket)
                 | TokenKind::Punct(Punct::LBrace) => depth += 1,
+                TokenKind::Punct(Punct::RBrace) if template_depth > 0 => {
+                    // This `}` ends a substitution: re-scan it as a template continuation,
+                    // which is what the parser itself does.
+                    template_depth -= 1;
+                    let token = lexer.re_scan_template_continue(token.span.start)?;
+                    if matches!(
+                        token.kind,
+                        TokenKind::Template(crate::token::TemplateToken {
+                            kind: crate::token::TemplateKind::Head
+                                | crate::token::TemplateKind::Middle,
+                            ..
+                        })
+                    ) {
+                        template_depth += 1;
+                    }
+                }
                 TokenKind::Punct(Punct::RParen)
                 | TokenKind::Punct(Punct::RBracket)
                 | TokenKind::Punct(Punct::RBrace) => {
