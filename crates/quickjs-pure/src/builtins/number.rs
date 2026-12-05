@@ -341,125 +341,235 @@ fn compare_bound(
     value_num.mul(&bound_den).cmp(&bound_num.mul(value_den))
 }
 
+/// `ToIntegerOrInfinity`, saturated to `i64`.
+///
+/// Every caller range-checks the answer, and every legal range is far inside `i64`, so
+/// saturating keeps `Infinity` and `1e300` in one out-of-range bucket without a separate
+/// flag. `NaN` is `+0`, which is what `ToIntegerOrInfinity` asks for.
+fn to_integer(interp: &mut Interp<'_>, value: &Value) -> JsResult<i64> {
+    let number = interp.to_js_number(value)?;
+    // `as` on `f64` saturates, so no explicit infinity check is needed.
+    Ok(if number.is_nan() {
+        0
+    } else {
+        number.trunc() as i64
+    })
+}
+
+/// The exact decimal expansion of a finite, positive `value`, as `(digits, exponent)`
+/// meaning `value = 0.<digits> × 10^(exponent + 1)`. Trailing zeros are stripped.
+///
+/// The three `toFixed`/`toExponential`/`toPrecision` conversions all have to round the
+/// *exact* decimal value of the `double`, half away from zero. Doing the arithmetic in
+/// `f64` gets the wrong answer as soon as the digit asked for is past the ~16 that `f64`
+/// itself carries: `(123.456).toExponential(17)` is `1.23456000000000003e+2`, because the
+/// `double` is `123.456000000000003069…`.
+///
+/// Rust's float formatting expands the value exactly for any precision — it falls back to
+/// a bignum expansion rather than rounding — so asking for more digits than a `double` can
+/// possibly need yields the exact value padded with zeros. 767 digits is the worst case (a
+/// subnormal); 780 leaves headroom.
+fn exact_decimal(value: f64) -> (String, i32) {
+    debug_assert!(value.is_finite() && value > 0.0);
+    let text = format!("{value:.780e}");
+    let (mantissa, exponent) = text.split_once('e').expect("`LowerExp` writes an `e`");
+    let exponent: i32 = exponent
+        .parse()
+        .expect("a `double`'s exponent fits in `i32`");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let trimmed = digits.trim_end_matches('0');
+    // `value > 0`, so at least the leading digit survives.
+    (trimmed.to_string(), exponent)
+}
+
+/// Round `digits` from [`exact_decimal`] to `keep` significant digits, half away from
+/// zero — the rule all three conversions use, and one that only makes sense on the exact
+/// decimal: the discard is a tie exactly when its first digit is `5` and everything after
+/// it is zero, and rounding a tie up is the same as rounding up anything `>= 5`.
+///
+/// Answers the new digits, padded to `keep` — or `keep + 1` long when rounding carried out
+/// of the leading digit (`999 → 1000`), in which case the exponent rises by one and the
+/// caller's own padding restores the length.
+fn round_significant(digits: &str, exponent: i32, keep: usize) -> (String, i32) {
+    debug_assert!(keep >= 1);
+    let mut kept: Vec<u8> = digits.bytes().take(keep).collect();
+    let round_up = digits
+        .as_bytes()
+        .get(keep)
+        .is_some_and(|next| *next >= b'5');
+    kept.resize(keep, b'0');
+    if round_up {
+        let mut index = kept.len();
+        loop {
+            if index == 0 {
+                // Every digit carried, so the significand becomes `10…0` one order up.
+                let mut carried = vec![b'1'];
+                carried.resize(kept.len(), b'0');
+                let carried = String::from_utf8(carried).expect("ASCII digits");
+                return (carried, exponent + 1);
+            }
+            index -= 1;
+            if kept[index] == b'9' {
+                kept[index] = b'0';
+            } else {
+                kept[index] += 1;
+                break;
+            }
+        }
+    }
+    (String::from_utf8(kept).expect("ASCII digits"), exponent)
+}
+
+/// `digits`/`exponent` (i.e. `0.<digits> × 10^(exponent + 1)`) spelled positionally with
+/// exactly `decimals` fraction digits, padding on either side as needed.
+fn positional(digits: &str, exponent: i32, decimals: usize) -> String {
+    let mut text = digits.to_string();
+    // One digit per place from `10^exponent` down to `10^-decimals`.
+    let total = (exponent + 1 + decimals as i32).max(0) as usize;
+    text.truncate(total);
+    while text.len() < total {
+        text.push('0');
+    }
+    if decimals == 0 {
+        return text;
+    }
+    // A value below the first fraction place needs its digits pushed right, and a `0` in
+    // front so the result is `0.00…` and never `.00…`.
+    while text.len() <= decimals {
+        text.insert(0, '0');
+    }
+    let split = text.len() - decimals;
+    format!("{}.{}", &text[..split], &text[split..])
+}
+
 fn to_fixed(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let value = number_of(interp, &this)?;
-    let digits = interp.to_js_number(&arg(args, 0))?.max(0.0) as usize;
-    if digits > 100 {
+    // §21.1.3.3 step 2: `ToIntegerOrInfinity` runs first, so a Symbol argument is a
+    // `TypeError` rather than a `RangeError` about a fractional count, and `-0` is
+    // accepted as `0` — `(3).toFixed(-0)` is `"3"`.
+    let digits = to_integer(interp, &arg(args, 0))?;
+    // Step 3 is checked before the value is looked at, which is why `NaN.toFixed(101)` is
+    // a `RangeError` and not `"NaN"`.
+    if !(0..=100).contains(&digits) {
         return Err(interp.range_error("toFixed argument out of range"));
     }
+    let digits = digits as usize;
     if !value.is_finite() {
         return Ok(interp.string(number_to_string(value)));
     }
-    // Rust rounds halves to even; the spec rounds them away from zero, so
-    // `(1.125).toFixed(2)` is `"1.13"` and not `"1.12"`.
-    let factor = 10f64.powi(digits as i32);
-    let rounded = round_half_away(value * factor) / factor;
-    Ok(interp.string(format!("{rounded:.digits$}")))
+    // Step 6: at `10^21` and above the fixed notation is abandoned for `ToString(x)`, so
+    // `(1e21).toFixed()` is `"1e+21"` and not 22 digits. `-0` keeps no sign, since `x < 0`
+    // is false for it.
+    if value.abs() >= 1e21 {
+        return Ok(interp.string(number_to_string(value)));
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let magnitude = value.abs();
+    if magnitude == 0.0 {
+        return Ok(interp.string(format!("{sign}{}", positional("0", 0, digits))));
+    }
+    let (exact, exponent) = exact_decimal(magnitude);
+    // Significant digits that survive the rounding: everything down to `10^-digits`.
+    let keep = exponent + 1 + digits as i32;
+    let text = if keep < 0 {
+        // Entirely below the last place asked for: `(0.0004).toFixed(2)` is `"0.00"`.
+        positional("0", 0, digits)
+    } else if keep == 0 {
+        // The leading digit *is* the rounding digit: `(0.009).toFixed(2)` is `"0.01"`.
+        let lead = if exact.as_bytes()[0] >= b'5' {
+            "1"
+        } else {
+            "0"
+        };
+        // That digit sits in the last fraction place, i.e. at `10^-digits`.
+        positional(lead, -(digits as i32), digits)
+    } else {
+        let (rounded, exponent) = round_significant(&exact, exponent, keep as usize);
+        positional(&rounded, exponent, digits)
+    };
+    Ok(interp.string(format!("{sign}{text}")))
 }
 
 fn to_exponential(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let value = number_of(interp, &this)?;
+    // §21.1.3.2 step 2 comes before step 4: the argument is converted even when the value
+    // is `NaN` or infinite, so `NaN.toExponential(Symbol())` is a `TypeError`.
+    let omitted = matches!(args.first(), None | Some(Value::Undefined));
+    let digits = to_integer(interp, &arg(args, 0))?;
     if !value.is_finite() {
         return Ok(interp.string(number_to_string(value)));
     }
-    let digits = match args.first() {
-        None | Some(Value::Undefined) => {
-            // No argument: as many digits as needed, spelling normalised to `e+N`.
-            return Ok(interp.string(normalise(&format!("{value:e}"))));
-        }
-        Some(digits) => interp.to_js_number(digits)? as usize,
-    };
-    if digits > 100 {
+    // Step 5, again before the value is looked at.
+    if !(0..=100).contains(&digits) {
         return Err(interp.range_error("toExponential argument out of range"));
     }
-    Ok(interp.string(exponential(value, digits)))
-}
-
-/// `toExponential` with an explicit digit count.
-///
-/// Rust's formatter rounds halves to even while the spec rounds them away from zero,
-/// so `(25).toExponential(0)` would be `2e+1` instead of `3e+1`. The rounding is
-/// therefore done here on the mantissa, which for a value like `25` is exact.
-fn exponential(value: f64, digits: usize) -> String {
-    if value == 0.0 {
-        let fraction = if digits == 0 {
-            String::new()
-        } else {
-            format!(".{}", "0".repeat(digits))
-        };
-        return format!("0{fraction}e+0");
+    let digits = digits as usize;
+    if omitted {
+        // Step 10.a: with no argument, as many digits as the value needs.
+        return Ok(interp.string(normalise(&format!("{value:e}"))));
     }
-    let negative = value < 0.0;
+    let sign = if value < 0.0 { "-" } else { "" };
     let magnitude = value.abs();
-    let mut exponent = magnitude.log10().floor() as i32;
-    // `log10` can land one below the true exponent at exact powers of ten.
-    let scale = 10f64.powi(exponent);
-    let mut mantissa = magnitude / scale;
-    if mantissa >= 10.0 {
-        mantissa /= 10.0;
-        exponent += 1;
-    } else if mantissa < 1.0 {
-        mantissa *= 10.0;
-        exponent -= 1;
+    if magnitude == 0.0 {
+        // Step 9: `0` spelled with `digits` fraction places and exponent `+0`.
+        let mantissa = match digits {
+            0 => "0".to_string(),
+            count => format!("0.{}", "0".repeat(count)),
+        };
+        return Ok(interp.string(format!("{sign}{mantissa}e+0")));
     }
-    let factor = 10f64.powi(digits as i32);
-    let mut rounded = round_half_away(mantissa * factor);
-    if rounded >= 10.0 * factor {
-        rounded /= 10.0;
-        exponent += 1;
-    }
-    let integer = (rounded / factor).floor() as u64;
-    let fraction = (rounded - integer as f64 * factor).round() as u64;
-    let sign = if negative { "-" } else { "" };
-    if digits == 0 {
-        format!("{sign}{integer}e{:+}", exponent)
-    } else {
-        format!(
-            "{sign}{integer}.{fraction:0width$}e{:+}",
-            exponent,
-            width = digits
-        )
-    }
-}
-
-/// Round to the nearest integer, halves away from zero.
-fn round_half_away(value: f64) -> f64 {
-    if value >= 0.0 {
-        (value + 0.5).floor()
-    } else {
-        (value - 0.5).ceil()
-    }
+    let (exact, exponent) = exact_decimal(magnitude);
+    let (rounded, exponent) = round_significant(&exact, exponent, digits + 1);
+    let mantissa = match digits {
+        0 => rounded.clone(),
+        count => format!("{}.{}", &rounded[..1], &rounded[1..count + 1]),
+    };
+    Ok(interp.string(format!("{sign}{mantissa}e{exponent:+}")))
 }
 
 fn to_precision(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let value = number_of(interp, &this)?;
-    match args.first() {
-        None | Some(Value::Undefined) => Ok(interp.string(number_to_string(value))),
-        Some(precision) => {
-            // `ToNumber`, which refuses a Symbol and a BigInt: `to_number()` answers `NaN`
-            // for both, so `(1.5).toPrecision(Symbol())` reported a `RangeError` about the
-            // precision instead of the `TypeError` the conversion has to raise.
-            let precision = interp.to_js_number(precision)? as usize;
-            if precision == 0 || precision > 100 {
-                return Err(interp.range_error("toPrecision argument out of range"));
-            }
-            // `toPrecision` chooses the exponential form when the exponent falls
-            // outside `[-7, precision)`, which is why `(25).toPrecision(1)` is `3e+1`
-            // while `(25).toPrecision(2)` is `25`.
-            let exponent = if value == 0.0 {
-                0
-            } else {
-                value.abs().log10().floor() as i32
-            };
-            if exponent < -7 || exponent >= precision as i32 {
-                return Ok(interp.string(exponential(value, precision - 1)));
-            }
-            let decimals = (precision as i32 - 1 - exponent).max(0) as usize;
-            let factor = 10f64.powi(decimals as i32);
-            let rounded = round_half_away(value * factor) / factor;
-            Ok(interp.string(format!("{rounded:.decimals$}")))
-        }
+    // Step 2: no argument at all means `ToString(x)`, with no conversion and no rounding.
+    if matches!(args.first(), None | Some(Value::Undefined)) {
+        return Ok(interp.string(number_to_string(value)));
     }
+    // Step 3: the precision is converted first, which both `nan` and `infinity` check —
+    // `NaN.toPrecision(Symbol())` is a `TypeError`, and the `valueOf` runs exactly once.
+    let precision = to_integer(interp, &arg(args, 0))?;
+    // Steps 4 and 7: a non-finite value is answered before the range check, so
+    // `(Infinity).toPrecision(1000)` is `"Infinity"` rather than a `RangeError`.
+    if !value.is_finite() {
+        return Ok(interp.string(number_to_string(value)));
+    }
+    if !(1..=100).contains(&precision) {
+        return Err(interp.range_error("toPrecision argument out of range"));
+    }
+    let precision = precision as usize;
+    let sign = if value < 0.0 { "-" } else { "" };
+    let magnitude = value.abs();
+    if magnitude == 0.0 {
+        let text = match precision {
+            1 => "0".to_string(),
+            count => format!("0.{}", "0".repeat(count - 1)),
+        };
+        return Ok(interp.string(format!("{sign}{text}")));
+    }
+    let (exact, exponent) = exact_decimal(magnitude);
+    let (rounded, exponent) = round_significant(&exact, exponent, precision);
+    // Step 10.b.iii: exponential notation when the exponent leaves `[-7, p)`. The test is
+    // on the exponent *after* rounding, which is why `0.9999` — stored just under one —
+    // prints as `1e+0` at one significant digit but as `9.999e-1` at four.
+    let text = if exponent < -7 || exponent >= precision as i32 {
+        let mantissa = match precision {
+            1 => rounded.clone(),
+            count => format!("{}.{}", &rounded[..1], &rounded[1..count]),
+        };
+        format!("{mantissa}e{exponent:+}")
+    } else {
+        let decimals = (precision as i32 - 1 - exponent).max(0) as usize;
+        positional(&rounded, exponent, decimals)
+    };
+    Ok(interp.string(format!("{sign}{text}")))
 }
 
 /// Rewrite Rust's `1e5` as JavaScript's `1e+5`.
