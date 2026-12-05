@@ -263,6 +263,27 @@ fn write_function(out: &mut Vec<u8>, function: &Function, options: Options) {
             out.extend_from_slice(&binding.index.to_be_bytes());
             out.extend_from_slice(&binding.owner.to_be_bytes());
         }
+        // Whether the call site has an `arguments` binding; see `EvalSite`.
+        out.push(u8::from(site.arguments_allowed));
+        // The private names a class body around the call site declares, so an AOT product
+        // runs `eval("this.#x")` the same way the interpreter does.
+        out.extend_from_slice(&(site.private_names.len() as u32).to_be_bytes());
+        for private in &site.private_names {
+            write_string(out, &private.name);
+            out.push(match private.kind {
+                crate::bytecode::EvalPrivateKind::Field => 0,
+                crate::bytecode::EvalPrivateKind::Method => 1,
+                crate::bytecode::EvalPrivateKind::Getter => 2,
+                crate::bytecode::EvalPrivateKind::Setter => 3,
+            });
+            match &private.setter {
+                Some(setter) => {
+                    out.push(1);
+                    write_string(out, setter);
+                }
+                None => out.push(0),
+            }
+        }
     }
 
     // The position table travels with the code: an AOT binary that dropped it would
@@ -554,10 +575,30 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
                 owner,
             });
         }
+        let arguments_allowed = reader.take(1)?[0] != 0;
+        let private_count = reader.u32()? as usize;
+        let mut private_names = Vec::with_capacity(private_count);
+        for _ in 0..private_count {
+            let name = reader.string()?;
+            let kind = match reader.take(1)?[0] {
+                0 => crate::bytecode::EvalPrivateKind::Field,
+                1 => crate::bytecode::EvalPrivateKind::Method,
+                2 => crate::bytecode::EvalPrivateKind::Getter,
+                _ => crate::bytecode::EvalPrivateKind::Setter,
+            };
+            let setter = if reader.take(1)?[0] != 0 {
+                Some(reader.string()?)
+            } else {
+                None
+            };
+            private_names.push(crate::bytecode::EvalPrivate { name, kind, setter });
+        }
         eval_sites.push(crate::bytecode::EvalSite {
             line,
             column,
             bindings,
+            private_names,
+            arguments_allowed,
         });
     }
     let position_count = reader.u32()? as usize;
@@ -831,6 +872,21 @@ mod tests {
                         owner: 2,
                     },
                 ],
+                // One private name of each shape the kind tag can take, and the setter
+                // suffix, so the round trip covers all of it.
+                private_names: vec![
+                    crate::bytecode::EvalPrivate {
+                        name: "#f".to_string(),
+                        kind: crate::bytecode::EvalPrivateKind::Field,
+                        setter: None,
+                    },
+                    crate::bytecode::EvalPrivate {
+                        name: "#a".to_string(),
+                        kind: crate::bytecode::EvalPrivateKind::Getter,
+                        setter: Some("#a<set>".to_string()),
+                    },
+                ],
+                arguments_allowed: false,
             }],
             closure_vars: vec![ClosureVar {
                 name: "g".to_string(),

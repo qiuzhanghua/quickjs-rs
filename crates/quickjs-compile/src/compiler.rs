@@ -23,9 +23,9 @@
 
 use crate::bytecode::LineCol;
 use crate::bytecode::{
-    ANONYMOUS_BINDING, Atom, ClosureType, ClosureVar, Constant, EvalSite, EvalVisible, ExportEntry,
-    Function as CompiledFunction, FunctionKind, ImportEntry, ModuleMeta, ModuleRequest, VarDef,
-    VarKind,
+    ANONYMOUS_BINDING, Atom, ClosureType, ClosureVar, Constant, EvalPrivate, EvalPrivateKind,
+    EvalSite, EvalVisible, ExportEntry, Function as CompiledFunction, FunctionKind, ImportEntry,
+    ModuleMeta, ModuleRequest, VarDef, VarKind,
 };
 use crate::disasm;
 use crate::opcode::Opcode;
@@ -564,6 +564,14 @@ struct FnState {
     /// enclosing function's `[[HomeObject]]`. The value is materialised into a local there
     /// by `special_object 4`, the same way `this` is.
     needs_home_object_local: bool,
+    /// Whether this function has an `arguments` binding of its own.
+    ///
+    /// False for a class field initialiser and a static block: §15.7 puts them outside any
+    /// function, so `arguments` does not exist there and `eval('arguments')` inside one is a
+    /// `SyntaxError` rather than the caller's arguments object. The parser already enforces
+    /// that for written code; this carries the same fact to the `eval` call site, which has
+    /// to compile the eval'd source under the caller's restriction.
+    no_arguments_binding: bool,
     /// The same, for `this.active_func`: the function `super()` constructs from.
     ///
     /// An arrow has no `super` of its own, so it reads the enclosing function's — and that
@@ -614,7 +622,7 @@ struct FnState {
     /// `eval("myfunc = 1")` has to find.
     eval_sites: Vec<EvalSite>,
     /// Direct `eval` call sites seen so far: where, and the block that was current.
-    pending_eval_sites: Vec<(Span, u64, bool)>,
+    pending_eval_sites: Vec<(Span, u64, bool, Vec<EvalPrivate>, bool)>,
     /// Whether this body contains `await`.
     ///
     /// For a *module* this decides whether its body is an async function: top-level
@@ -715,6 +723,7 @@ impl FnState {
             needs_new_target_local: false,
             has_this_prologue: false,
             needs_home_object_local: false,
+            no_arguments_binding: false,
             needs_active_func_local: false,
             with_names: Vec::new(),
             emitting_with_guard: false,
@@ -1012,7 +1021,6 @@ pub fn compile_module_with_source(
 }
 
 /// Compile a script whose top level is the body of an `async` function.
-///
 /// The body is an ordinary script in every other way — it still reports a completion value
 /// — but the value is wrapped in `{value}` and the function's kind is `Async`, so running
 /// it answers a promise instead of a value. The wrapper is what keeps that promise from
@@ -1026,6 +1034,50 @@ pub fn compile_script_suspensible(program: &Program) -> Result<CompiledFunction,
 /// Compile a module.
 pub fn compile_module(program: &Program) -> Result<CompiledFunction, SyntaxError> {
     Compiler::new(true).compile(program)
+}
+
+/// Compile a direct `eval` body that inherits private names from its caller.
+///
+/// `class C { #m = 44; f() { return eval("this.#m") } }` is legal — private names are
+/// lexically scoped and the eval runs inside the caller's scope — but the names live in the
+/// *call site's* compilation unit, so they have to be handed over. Seeding them as the
+/// outermost private scope is what lets the eval resolve `#m` to the caller's binding: the
+/// read compiles as an ordinary name lookup of `#m`, which at run time finds the caller's
+/// slot through the same `eval`-scope machinery every other inherited name uses.
+///
+/// `suspensible` selects the `{async: true}` form (`std.evalScript(s, {async: true})`), whose
+/// body may `await`.
+pub fn compile_eval_with_private(
+    program: &Program,
+    private: &[EvalPrivate],
+    suspensible: bool,
+) -> Result<CompiledFunction, SyntaxError> {
+    let mut compiler = if suspensible {
+        Compiler::for_suspensible_script()
+    } else {
+        Compiler::new(false)
+    };
+    if !private.is_empty() {
+        let scope: std::collections::HashMap<String, PrivateUse> = private
+            .iter()
+            .map(|entry| {
+                (
+                    entry.name.clone(),
+                    PrivateUse {
+                        kind: match entry.kind {
+                            EvalPrivateKind::Field => PrivateKind::Field,
+                            EvalPrivateKind::Method => PrivateKind::Method,
+                            EvalPrivateKind::Getter => PrivateKind::Getter,
+                            EvalPrivateKind::Setter => PrivateKind::Setter,
+                        },
+                        setter: entry.setter.clone(),
+                    },
+                )
+            })
+            .collect();
+        compiler.private_scopes.push(scope);
+    }
+    compiler.compile(program)
 }
 
 impl Compiler {
@@ -1837,6 +1889,9 @@ impl Compiler {
                 .iter()
                 .all(|target| target.finally_label.is_none() && !target.has_iterator);
             if plain && self.expr_if_tail_call(expr)? {
+                // A tail call never reaches `expr`, so the direct-eval bookkeeping has to
+                // happen here as well.
+                self.note_direct_eval(expr);
                 return Ok(());
             }
             self.expr(expr)?;
@@ -4100,8 +4155,21 @@ impl Compiler {
         // aside for the rest element below.
         self.emit(Opcode::ToObject, &[]);
         let mut taken: Vec<Wtf8> = Vec::new();
-        // Whether any key was computed, which a rest element cannot exclude.
-        let mut computed = false;
+        // A computed key's *value* is only known at run time, so with a rest element the
+        // exclusion list cannot be an `ArrayFrom` over literal atoms. It becomes a hidden
+        // local array that every key is written into as the pattern is walked — literal
+        // keys by name, computed ones by the value the expression produced. Without this,
+        // `let { [k]: a, ...rest } = o` was refused outright.
+        let needs_key_log = rest.is_some() && computed_key_count(properties) > 0;
+        let key_log = if needs_key_log {
+            let name = "<rest_exclude>";
+            self.declare_hidden_local(name, VarKind::Normal);
+            self.emit(Opcode::ArrayFrom, &[Op::Int(0)]);
+            self.emit_var(VarAction::Put, name);
+            Some(name)
+        } else {
+            None
+        };
         for property in properties {
             let Some(PatternElement::Property {
                 key, value, span, ..
@@ -4128,10 +4196,19 @@ impl Compiler {
             if !nested {
                 self.emit(Opcode::Dup, &[]);
             }
+            let slot = taken.len();
             match key {
                 PropName::Literal(literal) => {
                     let name = self.property_key_text(literal, *span)?;
                     taken.push(name.clone());
+                    if let Some(log) = &key_log {
+                        // `arr index key -> arr`: the key is written into the log before
+                        // the read, so the order of observable operations is unchanged.
+                        self.emit_var(VarAction::Get, log);
+                        self.push_number(slot as f64);
+                        self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&name))]);
+                        self.emit(Opcode::PutArrayEl, &[]);
+                    }
                     self.emit(
                         if nested {
                             Opcode::GetField2
@@ -4142,11 +4219,19 @@ impl Compiler {
                     );
                 }
                 PropName::Computed(index) => {
-                    // A computed key has no name to exclude ahead of time, so a rest
-                    // element that has to skip it is refused below rather than silently
-                    // copying the property into the rest object.
-                    computed = true;
                     self.expr(index)?;
+                    // `key key`: one stays on the stack for the read, the other goes into
+                    // the exclusion log. The index is a compile-time constant, so no counter
+                    // local is needed.
+                    if let Some(log) = &key_log {
+                        taken.push(Wtf8::default());
+                        self.emit(Opcode::Dup, &[]);
+                        self.emit_var(VarAction::Get, log);
+                        self.emit(Opcode::Swap, &[]);
+                        self.push_number(slot as f64);
+                        self.emit(Opcode::Swap, &[]);
+                        self.emit(Opcode::PutArrayEl, &[]);
+                    }
                     self.emit(Opcode::GetArrayEl, &[]);
                 }
                 PropName::Private(_) => {
@@ -4160,20 +4245,22 @@ impl Compiler {
         }
         match rest {
             Some(rest) => {
-                if computed {
-                    return Err(SyntaxError::new(
-                        "a computed key with a rest element is not supported by the compiler yet",
-                        Self::rest_span(rest),
-                    ));
-                }
                 // `target src exclude`: the exclusion list is an array of the keys the
                 // literal part already took, so the rest object gets only the others.
                 self.emit(Opcode::Object, &[]);
                 self.emit(Opcode::Swap, &[]);
-                for name in &taken {
-                    self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(name))]);
+                match &key_log {
+                    // Built while walking the pattern; see `needs_key_log`.
+                    Some(log) => {
+                        self.emit_var(VarAction::Get, log);
+                    }
+                    None => {
+                        for name in &taken {
+                            self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(name))]);
+                        }
+                        self.emit(Opcode::ArrayFrom, &[Op::Int(taken.len() as i32)]);
+                    }
                 }
-                self.emit(Opcode::ArrayFrom, &[Op::Int(taken.len() as i32)]);
                 self.emit(Opcode::CopyDataProperties, &[Op::Int(COPY_ALL_PROPERTIES)]);
                 self.emit(Opcode::Drop, &[]);
                 self.emit(Opcode::Drop, &[]);
@@ -4201,14 +4288,6 @@ impl Compiler {
                 };
                 self.destructure(&pattern, decl)
             }
-        }
-    }
-
-    /// The source range of a rest element, for error messages.
-    fn rest_span(rest: &RestElement) -> Span {
-        match rest {
-            RestElement::Pattern(pattern) => pattern.span,
-            RestElement::Member(member) => member.span,
         }
     }
 
@@ -4285,20 +4364,7 @@ impl Compiler {
         // Note a direct `eval` call before compiling it, because the *whole* function
         // is affected: an eval can name any binding the function declares, so every one
         // of them has to live in a cell for a closure it creates to capture it.
-        if Self::is_direct_eval(expr) {
-            // Every enclosing function is affected too: the eval sees the whole scope
-            // chain, and a closure it creates can capture a binding of any of them.
-            // `for (let i …) { f() }` where `f` contains the eval still needs `i` in a
-            // cell, because the closure the eval builds outlives the loop iteration.
-            for state in &mut self.stack {
-                state.has_direct_eval = true;
-            }
-            let block = self.cur().current_block;
-            let in_params = self.cur().in_params;
-            self.state()
-                .pending_eval_sites
-                .push((expr.span, block, in_params));
-        }
+        self.note_direct_eval(expr);
         let result = self.expr_inner(expr);
         self.discard_root = false;
         self.state().cur_pos = saved;
@@ -4313,13 +4379,20 @@ impl Compiler {
     /// its block is the current block, an enclosing one, or the function scope.
     fn materialize_eval_sites(&mut self) {
         let pending = std::mem::take(&mut self.state().pending_eval_sites);
-        for (span, site_block, in_params) in pending {
-            self.resolve_eval_site(span, site_block, in_params);
+        for (span, site_block, in_params, private, arguments_allowed) in pending {
+            self.resolve_eval_site(span, site_block, in_params, private, arguments_allowed);
         }
     }
 
     /// Resolve the bindings visible at one `eval` call.
-    fn resolve_eval_site(&mut self, span: Span, site_block: u64, site_in_params: bool) {
+    fn resolve_eval_site(
+        &mut self,
+        span: Span,
+        site_block: u64,
+        site_in_params: bool,
+        private_names: Vec<EvalPrivate>,
+        arguments_allowed: bool,
+    ) {
         /// How near a binding is: function distance first, then block depth, then the
         /// later declaration (which shadows the earlier one in the same block).
         type ScopePriority = (usize, usize, std::cmp::Reverse<u32>);
@@ -4416,13 +4489,86 @@ impl Compiler {
             line: span.start.line,
             column: span.start.column,
             bindings,
+            private_names,
+            arguments_allowed,
         });
+    }
+
+    /// The private names visible from the compiler's current position, innermost last.
+    ///
+    /// A direct `eval` inherits these because private names are lexically scoped
+    /// (§15.10.2). Flattened with the **first** occurrence winning as the scopes are walked
+    /// outermost-first, so a nested class's `#x` shadows an outer class's — the same
+    /// shadowing `ClassPlan::find` gives a use site inside the body.
+    fn visible_private_names(&self) -> Vec<EvalPrivate> {
+        let mut out: Vec<EvalPrivate> = Vec::new();
+        for scope in &self.private_scopes {
+            for (name, use_) in scope {
+                if out.iter().any(|entry| &entry.name == name) {
+                    continue;
+                }
+                out.push(EvalPrivate {
+                    name: name.clone(),
+                    kind: match use_.kind {
+                        PrivateKind::Field => EvalPrivateKind::Field,
+                        PrivateKind::Method => EvalPrivateKind::Method,
+                        PrivateKind::Getter => EvalPrivateKind::Getter,
+                        PrivateKind::Setter => EvalPrivateKind::Setter,
+                    },
+                    setter: use_.setter.clone(),
+                });
+            }
+        }
+        out
     }
 
     /// Whether `expr` is `eval(...)` — the direct form, which sees the caller's scope.
     ///
     /// `(0, eval)(…)` and `f.call(null, …)` are *indirect* and get no caller scope; only
     /// a bare identifier callee counts.
+    /// Record everything a direct `eval` call site has to tell the runtime.
+    ///
+    /// Called from both places a call can be compiled: [`Compiler::expr`] for an ordinary
+    /// one, and [`Compiler::expr_if_tail_call`] for a `return eval(…)`, which skips `expr`
+    /// entirely. Missing the tail-call path is not hypothetical — it is why
+    /// `class C { #m; f() { return eval("this.#m") } }` still failed after the private
+    /// names were otherwise wired through.
+    fn note_direct_eval(&mut self, expr: &Expr) {
+        if !Self::is_direct_eval(expr) {
+            return;
+        }
+        // Every enclosing function is affected too: the eval sees the whole scope chain,
+        // and a closure it creates can capture a binding of any of them.
+        // `for (let i …) { f() }` where `f` contains the eval still needs `i` in a cell,
+        // because the closure the eval builds outlives the loop iteration.
+        for state in &mut self.stack {
+            state.has_direct_eval = true;
+        }
+        let block = self.cur().current_block;
+        let in_params = self.cur().in_params;
+        // The private names are snapshotted **here**, at the call site, not when the sites
+        // are materialised: materialisation happens once the whole function is compiled, by
+        // which point every class scope has been popped and the answer would always be
+        // empty.
+        let private = self.visible_private_names();
+        // An arrow has no `arguments` of its own and inherits the restriction from the
+        // nearest real function: `x = () => { () => eval('arguments') }` is still a
+        // class field initializer's arrow, and still has no `arguments` to see.
+        let arguments_allowed = !self
+            .stack
+            .iter()
+            .rev()
+            .find(|state| !state.is_arrow)
+            .is_some_and(|state| state.no_arguments_binding);
+        self.state().pending_eval_sites.push((
+            expr.span,
+            block,
+            in_params,
+            private,
+            arguments_allowed,
+        ));
+    }
+
     fn is_direct_eval(expr: &Expr) -> bool {
         matches!(
             &expr.kind,
@@ -5715,6 +5861,10 @@ impl Compiler {
         add_brand: bool,
     ) -> Result<CompiledFunction, SyntaxError> {
         self.compile_synthetic_function("", true, span, |compiler| {
+            // A field initialiser and a static block are not functions, so neither has an
+            // `arguments` of its own; see `FnState::no_arguments_binding`.
+            let current = compiler.stack.len() - 1;
+            compiler.stack[current].no_arguments_binding = true;
             if instance {
                 // An instance initialiser always carries a `<home_object>` local, because the
                 // brand block below reads it — even when that block turns out to be dead. The
@@ -6333,10 +6483,19 @@ impl Compiler {
 
     /// The innermost enclosing frame that is a real function — an arrow inherits from it
     /// rather than starting a scope of its own.
+    /// The innermost enclosing frame that can own a lexical binding an arrow reads —
+    /// a real function, or a **script** top level.
+    ///
+    /// A script is in the list because an `eval` body is compiled as one and an arrow
+    /// written in eval'd code still has to find the caller's `new.target`, `this.active_func`
+    /// and `[[HomeObject]]`. Excluding it made `eval("() => new.target")` compile the read as
+    /// a *global* lookup of `new.target`, which no frame provides — so it raised
+    /// `ReferenceError` instead of answering the caller's value
+    /// (`arrow-body-direct-eval-err-contains-newtarget`).
     fn enclosing_function(&self) -> Option<usize> {
         (0..self.stack.len())
             .rev()
-            .find(|index| !self.stack[*index].is_arrow && !self.stack[*index].is_script)
+            .find(|index| !self.stack[*index].is_arrow)
     }
 
     fn state_at(&mut self, index: usize) -> &mut FnState {
@@ -9970,4 +10129,24 @@ fn operand_uint(op: &Op) -> Option<u32> {
 /// Disassemble a compiled function.
 pub fn disassemble(function: &CompiledFunction) -> String {
     disasm::disassemble_program(function)
+}
+
+/// How many of an object pattern's keys are computed.
+///
+/// Only the count matters: a rest element needs a run-time key log exactly when at least one
+/// key is not a literal, and the log is sized by walking the pattern anyway.
+fn computed_key_count(properties: &[Option<PatternElement>]) -> usize {
+    properties
+        .iter()
+        .flatten()
+        .filter(|element| {
+            matches!(
+                element,
+                PatternElement::Property {
+                    key: PropName::Computed(_),
+                    ..
+                }
+            )
+        })
+        .count()
 }

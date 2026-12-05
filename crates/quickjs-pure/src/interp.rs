@@ -4078,11 +4078,24 @@ impl<'a> Interp<'a> {
         // even though the source is a bare script — and so is `super.x` when the caller
         // is a method. The eval'd code has no `[[HomeObject]]` of its own; it reads the
         // caller's, which is what `special_object 4` already does.
+        // Nothing of the caller's is inherited by an *indirect* eval: `(0, eval)('super.x')`
+        // and `(0, eval)('arguments')` are both `SyntaxError`s because there is no caller
+        // context at all. The site is what tells the two apart — an indirect call leaves no
+        // site behind, since only a bare `eval(...)` is recorded.
+        let site = self.eval_site_at_cursor();
+        let private = site
+            .map(|site| site.private_names.clone())
+            .unwrap_or_default();
         let context = js_parse::EvalContext {
-            in_method: self.enclosing_home_object().is_some(),
+            in_method: site.is_some() && self.enclosing_home_object().is_some(),
             // `super()` belongs to a derived constructor, and an eval'd body is not a
             // constructor at all: the caller frame's `this` is already built.
             in_derived_constructor: false,
+            // Private names are lexically scoped, so a direct `eval` inside a class body
+            // can see them; see `Interp::eval_private_names`.
+            private_names: private.iter().map(|entry| entry.name.clone()).collect(),
+            arguments_allowed: site.is_none_or(|site| site.arguments_allowed),
+            new_target_allowed: site.is_some(),
         };
         // A *global* eval is not a function body: `new.target` and `super` are out of
         // reach there. Its `{async: true}` form differs in the other direction — the body
@@ -4109,9 +4122,9 @@ impl<'a> Interp<'a> {
             }
         };
         let mut compiled = match if async_body {
-            js_compile::compile_script_suspensible(&program)
+            js_compile::compile_eval_with_private(&program, &private, true)
         } else {
-            js_compile::compile_script(&program)
+            js_compile::compile_eval_with_private(&program, &private, false)
         } {
             Ok(compiled) => compiled,
             // A construct the compiler does not handle yet is reported the same way a
@@ -4128,6 +4141,36 @@ impl<'a> Interp<'a> {
         };
         compiled.set_filename(file);
         Ok(compiled)
+    }
+
+    /// The private names the code at the current position can see, innermost first.
+    ///
+    /// Private names are lexically scoped (§15.10.2 `AllPrivateIdentifiersValid`), and a
+    /// direct `eval` runs inside its caller's scope, so
+    /// `class C { #m = 44; f() { return eval("this.#m") } }` is legal. The names belong to the
+    /// *call site's* compilation unit, so they are recorded on the `EvalSite` and read back
+    /// here rather than being derivable from the eval'd source.
+    ///
+    /// An indirect `eval` gets nothing: `(0, eval)("this.#m")` outside a class is a
+    /// `SyntaxError`, and an indirect call leaves no site behind, which is exactly the test
+    /// [`Interp::run_eval_script`] uses for "direct".
+    fn eval_site_at_cursor(&self) -> Option<&js_compile::bytecode::EvalSite> {
+        let frame = self.frames.last()?;
+        let (line, column) = frame
+            .code
+            .code
+            .position_at(frame.at as u32)
+            .unwrap_or_default();
+        // The nearest site at or before the current position: the recorded position of the
+        // `call` instruction is the callee's, which sits a few columns inside the call
+        // expression the compiler recorded, so an exact match would never be found.
+        frame
+            .code
+            .code
+            .eval_sites
+            .iter()
+            .filter(|site| (site.line, site.column) <= (line, column))
+            .max_by_key(|site| (site.line, site.column))
     }
 
     /// Run an `eval`'d script in the caller's scope.
@@ -4271,7 +4314,16 @@ impl<'a> Interp<'a> {
         } else {
             None
         };
-        let previous_arguments = self.eval_arguments.replace(arguments);
+        // Only a *direct* eval inherits the caller's arguments object. An indirect one runs
+        // in global scope, where `arguments` means whatever the global object says — which
+        // is why `var arguments = 1; class C { x = (0, eval)('arguments;') }` answers `1`
+        // (`indirect-eval-contains-arguments`). Binding the caller's array there made it
+        // answer the array instead.
+        let previous_arguments = if direct {
+            self.eval_arguments.replace(arguments)
+        } else {
+            None
+        };
         let previous_with = self.eval_with.replace(self.with_objects());
         let inherited_new_target = self
             .frames

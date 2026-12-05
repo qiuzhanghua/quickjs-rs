@@ -10,7 +10,7 @@ which the original cannot do, and it is why the C ABI is a separate crate
 
 ```toml
 [dependencies]
-quickjs-pure = "0.17.17"
+quickjs-pure = "0.17.18"
 ```
 
 The package is `quickjs-pure` but the library is `quickjs` (the plain name is taken on
@@ -36,7 +36,7 @@ Not a feature list — two measurements, both reproducible on your machine:
 | | measured | value |
 |---|---|---|
 | conformance | test262 `test/built-ins` (the standard library) | **18351/18351** (100.0%) |
-| conformance | test262 `test/language` (the language) | **22434/23745** (94.5%) |
+| conformance | test262 `test/language` (the language) | **22537/23745** (94.9%) |
 | surface | properties of intrinsics the reference has | **798/802** in scope |
 
 Both conformance rows are test262, and they are deliberately separate. `test/built-ins`

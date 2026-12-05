@@ -722,6 +722,44 @@ pub struct EvalSite {
     pub column: u32,
     /// Visible bindings, innermost scope first, so the first name match wins.
     pub bindings: Vec<EvalVisible>,
+    /// The private names the calling code can see, for an `eval` inside a class body.
+    ///
+    /// `class C { #m = 44; f() { return eval("this.#m") } }` is legal: private names are
+    /// lexically scoped and the eval runs inside the caller's scope. The names come from the
+    /// *call site's* class, not from the eval'd source, so they have to travel with the site.
+    pub private_names: Vec<EvalPrivate>,
+    /// Whether `arguments` is a binding at the call site.
+    ///
+    /// A class field initializer and a static block have none, so `eval('arguments')` in one
+    /// is a `SyntaxError`. The eval'd source cannot know that; the call site can.
+    pub arguments_allowed: bool,
+}
+
+/// One private name an `eval` at a given site can see.
+///
+/// The same three facts the compiler needs to compile a use of it: what kind of thing the
+/// binding holds, and — for an accessor — the companion setter binding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalPrivate {
+    /// The binding name, `#x`.
+    pub name: String,
+    /// What the binding holds.
+    pub kind: EvalPrivateKind,
+    /// `#x<set>`, when the class defines a setter for this name.
+    pub setter: Option<String>,
+}
+
+/// What a private binding holds — the shape [`EvalPrivate`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalPrivateKind {
+    /// `#x = 1`: a property key.
+    Field,
+    /// `#m() {}`: the function.
+    Method,
+    /// `get #a() {}`: the getter function.
+    Getter,
+    /// `set #a(v) {}` with no getter: a binding that is declared but never filled.
+    Setter,
 }
 
 /// One binding an `eval` can see.

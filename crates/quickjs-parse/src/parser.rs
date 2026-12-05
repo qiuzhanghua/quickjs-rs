@@ -117,6 +117,14 @@ struct Label {
 #[derive(Debug, Clone, Default)]
 struct PrivateEnv {
     names: Vec<PrivateName>,
+    /// `#name` uses whose declaration has not been seen yet, with the use's span.
+    ///
+    /// Private names are visible throughout the class body, in **either order**:
+    /// `class D { f() { return this.#m() } #m() {} }` is legal (§15.10.2 validates
+    /// `AllPrivateIdentifiersValid` over the finished body). A one-pass parser cannot answer
+    /// at the use site, so an unresolved name is parked here and settled when the class body
+    /// closes.
+    pending: Vec<(String, Span)>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +194,30 @@ impl PrivateEnv {
 
     fn contains(&self, name: &str) -> bool {
         self.names.iter().any(|n| n.name == name)
+    }
+
+    /// An environment built from names alone — for an `eval` that inherits them.
+    ///
+    /// Only [`PrivateEnv::contains`] is ever asked of this one. Whether a name is a field or
+    /// an accessor decides how it *compiles*, and that is the compiler's copy of the same
+    /// information; the parser's job is the early error, which needs nothing but the set.
+    ///
+    /// The names arrive as *bindings* (`#m`), because that is what the compiler stores; this
+    /// table is keyed on the identifier alone (`m`), because that is what `#m` parses to.
+    fn from_names(names: &[String]) -> PrivateEnv {
+        PrivateEnv {
+            names: names
+                .iter()
+                .map(|name| PrivateName {
+                    name: name.strip_prefix('#').unwrap_or(name).to_string(),
+                    has_get: true,
+                    has_set: true,
+                    is_accessor: true,
+                    accessor_is_static: false,
+                })
+                .collect(),
+            pending: Vec::new(),
+        }
     }
 }
 
@@ -429,13 +461,35 @@ pub fn parse_eval_script(src: &str, strict: bool) -> Result<Program> {
 }
 
 /// What the code that called a direct `eval` allows its body to use.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct EvalContext {
     /// The caller is a method (or a nested arrow in one), so `super.x` is legal — the
     /// eval'd code runs with the caller's `[[HomeObject]]`.
     pub in_method: bool,
     /// The caller is a derived class constructor, so `super()` is legal too.
     pub in_derived_constructor: bool,
+    /// The private names the calling code can see.
+    ///
+    /// Private names are **lexically scoped** (§15.10.2 `AllPrivateIdentifiersValid`), and a
+    /// direct `eval` runs inside the scope of its caller, so
+    /// `class C { #m = 44; f() { return eval("this.#m") } }` is legal and answers `44`. The
+    /// source text alone cannot know that — the names come from the class surrounding the
+    /// *call site*, a different compilation unit — so the caller says which ones are live.
+    /// An indirect `eval` sees none of them, which is why this belongs to the direct-only
+    /// context rather than to the parser.
+    pub private_names: Vec<String>,
+    /// Whether `arguments` is a binding at the call site.
+    ///
+    /// A class field initializer and a static block have none (§15.7 puts them outside any
+    /// function's `arguments`), so `eval('arguments')` there is a `SyntaxError` rather than
+    /// the caller's arguments object.
+    pub arguments_allowed: bool,
+    /// Whether `new.target` is reachable from the call site.
+    ///
+    /// Legal in a direct `eval` inside any function (§15.8.1 makes it a *syntactic* form
+    /// whose target is the enclosing function's), and a `SyntaxError` in an indirect one:
+    /// there is no enclosing function to ask.
+    pub new_target_allowed: bool,
 }
 
 /// Parse `src` as a direct `eval` body with the caller's privileges.
@@ -445,9 +499,21 @@ pub struct EvalContext {
 /// to be told, because the source text alone has no way to know.
 pub fn parse_eval_script_in(src: &str, strict: bool, context: EvalContext) -> Result<Program> {
     let mut parser = Parser::new(src, false)?;
-    parser.ctx.in_function = true;
+    // `in_function` is what makes `new.target` parse, so it *is* `new_target_allowed`: a
+    // direct eval inside a function inherits the form, an indirect one has no enclosing
+    // function and must reject it.
+    parser.ctx.in_function = context.new_target_allowed;
     parser.ctx.in_method = context.in_method;
     parser.ctx.in_derived_constructor = context.in_derived_constructor;
+    parser.ctx.arguments_allowed = context.arguments_allowed;
+    // Seeded as one environment *outside* any class the eval itself declares, so a class
+    // inside the eval body shadows an outer name of the same spelling — exactly what a
+    // nested class does in ordinary code.
+    if !context.private_names.is_empty() {
+        parser
+            .private
+            .push(PrivateEnv::from_names(&context.private_names));
+    }
     if strict {
         parser.enter_strict()?;
     }
@@ -2743,7 +2809,31 @@ impl<'a> Parser<'a> {
             }
             Ok(())
         })();
-        self.private.pop();
+        // Settle the forward references now that the body is complete, bubbling any the
+        // body did not declare outward: an inner class body may name an outer class's
+        // private field, and only the outermost body knows the full set.
+        let settled = match self.private.pop() {
+            Some(mut env) => {
+                let mut carried = Vec::new();
+                for (name, span) in std::mem::take(&mut env.pending) {
+                    if env.contains(&name) {
+                        continue;
+                    }
+                    match self.private.last_mut() {
+                        Some(outer) => outer.pending.push((name, span)),
+                        None => carried.push((name, span)),
+                    }
+                }
+                carried
+            }
+            None => Vec::new(),
+        };
+        if let Some((name, span)) = settled
+            .into_iter()
+            .min_by_key(|(_, span)| span.start.offset)
+        {
+            return Err(self.error_at(format!("undefined private field '#{name}'"), span));
+        }
         result?;
         // The `}` itself, before it is consumed: a class with no written constructor gets
         // a synthetic one created *at* this token (see [`Class::body_end`]).
@@ -4238,12 +4328,21 @@ impl<'a> Parser<'a> {
         if self.at_punct(Punct::Hash) {
             let ident = self.parse_private_name()?;
             if !self.private.iter().any(|env| env.contains(&ident.name)) {
-                // The reference names the field and nothing else:
-                // `js_parse_error(s, "undefined private field '#%s'")`.
-                return Err(self.error_at(
-                    format!("undefined private field '#{}'", ident.name),
-                    ident.span,
-                ));
+                // Private names are valid throughout the class body in either order, so an
+                // unresolved one may simply be a forward reference. Park it and settle when
+                // the body closes; with no class body at all there is nothing to defer to,
+                // and the reference's message is used verbatim
+                // (`js_parse_error(s, "undefined private field '#%s'")`).
+                let Some(innermost) = self.private.last_mut() else {
+                    return Err(self.error_at(
+                        format!("undefined private field '#{}'", ident.name),
+                        ident.span,
+                    ));
+                };
+                // Deferred to the *innermost* class, whose body is the one still being
+                // parsed. If its own body never declares the name it bubbles outward — an
+                // inner class body may legally name an outer class's private field.
+                innermost.pending.push((ident.name.clone(), ident.span));
             }
             return Ok(MemberProp::Private(ident));
         }

@@ -299,18 +299,19 @@ fn parameter_scopes_match_the_reference() {
     assert_cases("parameter_scopes_match_the_reference", &cases);
 }
 
-/// Constructs the compiler rejects with a clear error rather than compiling them
-/// wrongly. Each one is a known gap, listed here so the list cannot silently
-/// grow without a test noticing.
+/// Constructs the compiler still rejects with a clear error rather than compiling them
+/// wrongly, listed here so the list cannot silently grow without a test noticing.
 ///
-/// A destructuring `catch` parameter used to be on this list. It compiles now — its
-/// behaviour is compared in `quickjs-cli`'s `binding_patterns` test — so what replaced it
-/// here is the shape the compiler still refuses.
+/// Two things that used to be on it are now compiled and compared for behaviour instead:
+/// a destructuring `catch` parameter (`quickjs-cli`'s `binding_patterns`) and a **computed
+/// key alongside a rest element**, which needed a run-time exclusion list rather than the
+/// compiled-in array of literal atoms — see `destructure_object`. What is left is the
+/// shape below.
 #[test]
 fn unsupported_constructs_fail_loudly() {
-    // A computed key alongside a rest element needs the exclusion list the reference
-    // threads through the pattern, which this compiler does not build yet.
-    let source = "function f(o, k){ var {[k]: a, ...r} = o; }";
+    // A private name as a *pattern* key: `#x` is a class-scope binding, and binding a
+    // destructured value through it needs a store the class machinery does not expose.
+    let source = "function f(o){ var {#x: a} = o; }";
     let program = parse_script(source).expect("parses");
     let error = compile_script(&program).expect_err(&format!("{source:?} should not compile yet"));
     assert!(!error.message.is_empty(), "{source:?} needs a message");
