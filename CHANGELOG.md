@@ -2,6 +2,37 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.15 — 2026-12-05
+
+**批次 T：后行断言的反向匹配、`Canonicalize` 的 case folding 表、`localeCompare` 的 NFC。**
+全量 test262 **18346 → 18351（99.99%）**，逐用例 **+5 / −0**。`RegExp` 1854/1854、
+`String` 1218/1218 全部 100%，全库只剩 1 条（test262 自身矛盾，见 `docs/test262-status.md` §4.69）。
+
+### 后行断言按 §22.2.2.1 的 direction 反向匹配
+
+`(?<=(b+))c` 该留 `"bbbbbb"` 而不是 `"b"` —— 方向决定贪婪读法，不是候选起点的排序。
+`node`/`seq`/`repeat` 现在都带 direction 参数，后行断言体用 `-1` 跑：字符看 `position - 1`、
+`seq` 从右往左连接（于是 `(?<=\1(\w+))c` 的反向引用能引用右侧先填好的组）、`repeat` 沿方向
+数连续字符。随之删掉 `lookbehind_starts` 整个函数、`in_lookbehind` 这个 `Cell` 以及它的
+「先写先赢」和「repeat 不重置内部捕获」两处特例 —— 一个方向参数替掉三处补丁。
+
+### `Canonicalize` 查表，不查 Rust 的 `to_lowercase`
+
+`/\u0390/iu.test("\u1fd3")` 该为真。`to_lowercase` 是 lowercase 映射而不是 case folding：
+`İ` 会展开成两个码位，`U+1FD3` 则不动。新增 `scripts/gen-case-folding.py` 从 UCD 的
+`CaseFolding.txt` 生成 1533 条简单折叠表（只取 `C`/`S`；`F` 会让 `/ß/iu` 匹配 `"ss"`，`T` 是
+土耳其语变体），二分查找、查不到原样返回。
+
+### `localeCompare` 只做规范对它的唯一硬性要求
+
+§22.1.3.10 把排序留给实现，但规定规范等价的字符串必须相等 —— 后者可测。于是两边各做一次
+NFC 再按码元比较，复用引擎已有的 `normalize_tables.rs`，不需要区域数据。
+
+### 顺带
+
+`%TypedArray%.prototype.sort` 现在按 §23.2.3.29 在每次 `ToNumber` 之后显式检查
+`IsDetachedBuffer`（先前是第二次 `transfer()` 偶然抛错），行为与 V8 一致。
+
 ## v0.17.14 — 2026-12-05
 
 **批次 S：Iterator 的 zip 状态机、Promise 的一次性解析函数、`%AsyncFromSyncIteratorPrototype%`。**

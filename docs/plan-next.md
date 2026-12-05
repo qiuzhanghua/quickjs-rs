@@ -26,6 +26,7 @@
 | P Map/Set/两个 Stack | ✅ 完成（v0.17.11） | **+43 / −0**，全量 18212（99.2%），Map/Set/Weak/DisposableStack 100% |
 | Q BigInt/Number/Math | ✅ 完成（v0.17.12） | **+23 / −0**，全量 18235（99.3%），BigInt 100% |
 | R 转换与观察顺序（Number/JSON/Error/Array/Reflect/Math/Symbol） | ✅ 完成（v0.17.13） | **+58 / −0**，全量 18293（99.7%），Number/JSON/Reflect/Error/Array/Symbol/Math 100% |
+| T 后行断言的反向匹配、case folding 表、localeCompare | ✅ 完成（v0.17.15） | **+5 / −0**，全量 18351（99.99%），RegExp/String 100% |
 | S Iterator zip / Promise / AsyncFromSyncIterator | ✅ 完成（v0.17.14） | **+53 / −0**，全量 18346（99.97%），Iterator/Promise/TypedArray/AsyncDisposableStack 100% |
 
 批次 C 的排期判的是「回归风险最高」，**实际 −0**：会翻红的只有「依赖链形状」的用例，而这类
@@ -68,7 +69,7 @@
 ## 1. 实测现状（本机重跑，不是抄来的）
 
 ```
-test262  18346/18352 runnable pass (99.97%), 6 fail, 5544 unsupported of 23896 total
+test262  18351/18352 runnable pass (99.99%), 1 fail, 5544 unsupported of 23896 total
 ```
 
 （批次 A 之前是 `17407/18357 (94.8%)`。）

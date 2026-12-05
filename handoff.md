@@ -4,7 +4,7 @@
 
 - 仓库：`/Users/q/space/research/quickjs-rs`（macOS；上一轮在 Linux 机器上，路径写作 `/home/q/...`）
 - 分支：`main`，直接提交，不走 PR
-- HEAD：v0.17.14（批次 A…S 都已落地，全量 99.97%）
+- HEAD：v0.17.15（批次 A…T 都已落地，全量 99.99%）
 - 工作树：干净
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
@@ -23,10 +23,10 @@
 ## 2. 当前数字（已实测，非估算）
 
 ```
-test262  18346/18352 runnable pass (99.97%), 6 fail, 5544 unsupported of 23896 total
+test262  18351/18352 runnable pass (99.99%), 1 fail, 5544 unsupported of 23896 total
 ```
 
-本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +1062 / −0**。
+本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +1067 / −0**。
 
 | 版本 | 累计 | 逐用例 | 病根 |
 |---|---|---|---|
@@ -48,6 +48,7 @@ test262  18346/18352 runnable pass (99.97%), 6 fail, 5544 unsupported of 23896 t
 | v0.17.10（批次 O，Array） | 18169 (99.0%) | +9 / −0 | `ArraySetLength` 的两次 ToNumber、包装对象的长度转换、`Array.of` 的尾部 Set、`isArray` 撤销代理、`flat` 的 depth |
 | v0.17.11（批次 P，Map/Set/Stack） | 18212 (99.2%) | +43 / −0 | `new Map(iterable)` 走 set + IteratorClose、两个 Stack 的接口判别（隐藏槽）、`Symbol.dispose` 即 `dispose`、已处置的 `ReferenceError`、`move` 标记旧栈、`disposeAsync` 拒绝而非抛出 |
 | v0.17.12（批次 Q，BigInt/Number/Math） | 18235 (99.3%) | +23 / −0 | `ToIndex`/`ToIntegerOrInfinity` 的又两处、`Math.pow` 的 IEEE 语义、`max/min` 全量转换、`round` 的边界与 `-0`、`sumPrecise` 走迭代器 |
+| v0.17.15（批次 T，后行断言/case folding/localeCompare） | 18351 (99.99%) | +5 / −0 | 后行断言按 §22.2.2.1 的 direction 反向匹配（删掉三处补丁）、`Canonicalize` 查 `CaseFolding.txt` 生成的简单折叠表、`localeCompare` 走 NFC |
 | v0.17.14（批次 S，Iterator/Promise/AsyncFromSyncIterator） | 18346 (99.97%) | +53 / −0 | `Iterator.zip` 的三态状态机、`concat` 记住 `@@iterator` 方法、`%AsyncFromSyncIteratorPrototype%`、`[[AlreadyResolved]]` 是解析函数对的、`DisposableStack` 的收尾 `Await(undefined)`、`toReversed` 用 `CreateSameType` |
 | v0.17.13（批次 R，转换与观察顺序） | 18293 (99.7%) | +58 / −0 | `toFixed`/`toExponential`/`toPrecision` 在**精确十进制**上舍入、`Math.sumPrecise` 改定点 `BigInt`、`flat`/`flatMap` 惰性 `HasProperty`+`Get`、`sort` 写回走继承访问器、错误类的 `message`/`cause` 转换与次序、`Reflect` 的非对象 target 与环路 `false`、JSON 的 `context.source` 归属、`Symbol` 的宽松赋值 |
 
@@ -59,24 +60,20 @@ test262  18346/18352 runnable pass (99.97%), 6 fail, 5544 unsupported of 23896 t
 > **下钻到了根因**（每个根因都跑过探针，不是猜的）。这张表只回答"哪个目录最差"。
 
 ```
-   3 built-ins/RegExp/lookBehind   `(?<=(b+))c` 该取最左起点：回溯方向与贪婪的交互
-   1 built-ins/RegExp              unicode_full_case_folding（需要完整 case folding 表）
-   1 built-ins/String              localeCompare（需要区域数据）
-   1 built-ins/TypedArray          sort 的分离缓冲区与 ToNumber 顺序
+   1 built-ins/TypedArray       sort 的分离缓冲区与 ToNumber 顺序（test262 自身矛盾，见下）
 ```
 
-**下一步（剩 6 条）**，全部是「需要新数据或新机制」而不是协议细节：
+**只剩 1 条，而且它说的是 test262 的错**：`TypedArray/prototype/sort/sort-tonumber.js` 的
+`info` 抄的规范步骤是「先 `ToNumber(Call(comparefn))`，再 `IsDetachedBuffer` 为真就抛
+`TypeError`」，而正文断言「比较器里分离缓冲区不会让 sort 抛错」。按规范走必然抛，断言永远
+到不了。本引擎、Node(V8)、参考 QuickJS 三方行为一致（都抛，且都先跑过 `@@toPrimitive`）。
+我们已按规范显式检查 `IsDetachedBuffer`（此前是 `transfer()` 第二次调用时偶然抛错）。
 
-* **`RegExp/lookBehind` 的 3 条**：引擎把后行断言模拟成「从每个候选起点正向匹配、要求正好
-  结束在当前位置」。真按规范做是**反向**匹配，于是贪婪的 `(b+)` 会一直吃到最左，而
-  `(..|...|....)` 的第一个分支反而取最近。现在的模拟对交替是对的，对贪婪量词错。
-  要修就得给 matcher 加反向步进，或者在这条路径上按「贪婪 → 取最左起点」重新枚举。
-* **`unicode_full_case_folding`**：`\u0390` 与 `\u1fd3` 是同一字符的两种写法，`iu` 模式
-  下要相等。这需要 Unicode 的 CaseFolding.txt 全表（目前只有简单折叠）。
-* **`localeCompare`**：`o` + combining diaeresis 与 `ö` 要判等，需要 Unicode 规范化数据。
-* **`TypedArray/prototype/sort/sort-tonumber`**：比较器把缓冲区分离之后，规范要求
-  `ToNumber(结果)` 先跑完再检查 `IsDetachedBuffer`；参考实现自己在这条上也失败（差分里
-  同样红），优先级最低。
+**若测试必须全绿**，唯一诚实的做法是给 runner 加一个「已知 test262 缺陷」清单并把条目和
+证据写进文档、从分母里扣掉；这需要人来定，我没有擅自加。
+
+**下一块真正的缺口不在 test262 里**：5544 条 unsupported 仍是 runner 与 feature 门控
+（`$262.createRealm`、`$262.agent`、`Atomics` 一族等），实现它们才是继续提升覆盖的方向。
 
 ## 4. 方法：本轮真正有效的两件事
 

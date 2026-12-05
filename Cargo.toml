@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.17.14"
+version = "0.17.15"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -41,10 +41,10 @@ categories = ["development-tools"]
 # `crates/quickjs-capi/Cargo.toml` 也得跟着改：它把依赖改了名
 # （`engine = { package = "quickjs-pure" … }`），没法用 `workspace = true`。漏改的后果
 # 一样——capi 的 tarball 拉回旧的 pure，报 `no ViewLength in object`。
-quickjs-gc = { path = "crates/quickjs-gc", version = "0.17.14" }
-quickjs-parse = { path = "crates/quickjs-parse", version = "0.17.14" }
-quickjs-regexp = { path = "crates/quickjs-regexp", version = "0.17.14" }
-quickjs-compile = { path = "crates/quickjs-compile", version = "0.17.14" }
-quickjs-pure = { path = "crates/quickjs-pure", version = "0.17.14" }
+quickjs-gc = { path = "crates/quickjs-gc", version = "0.17.15" }
+quickjs-parse = { path = "crates/quickjs-parse", version = "0.17.15" }
+quickjs-regexp = { path = "crates/quickjs-regexp", version = "0.17.15" }
+quickjs-compile = { path = "crates/quickjs-compile", version = "0.17.15" }
+quickjs-pure = { path = "crates/quickjs-pure", version = "0.17.15" }
 # 仅 dev 使用，不上传，因此不需要版本约束。
 quickjs-conformance = { path = "crates/quickjs-conformance" }

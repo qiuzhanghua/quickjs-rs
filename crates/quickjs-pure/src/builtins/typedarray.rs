@@ -2258,6 +2258,11 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .ok_or_else(|| interp.type_error("not a typed array"))?;
     let (elements, element_type) = view_parts(interp, &this)?;
     let mut elements = elements.to_vec();
+    // The buffer the comparator's run has to watch: §23.2.3.29 step 2.b checks it after
+    // every `ToNumber`, so a `transfer()` inside the comparator is reported there.
+    let Some((buffer, ..)) = object.typed_array_parts() else {
+        return Err(interp.type_error("not a typed array"));
+    };
     match args.first() {
         // The default order is numeric for a typed array, unlike `Array.prototype.sort`'s
         // string order — `new Int32Array([10, 9]).sort()` is `[9, 10]`.
@@ -2271,7 +2276,7 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         Some(comparator) if matches!(comparator, Value::Object(o) if o.is_callable()) => {
             // A comparator is arbitrary script, so Rust's sort cannot be told it is a
             // total order; this merge sort keeps the comparison count deterministic.
-            merge_sort_typed(interp, &mut elements, comparator)?;
+            merge_sort_typed(interp, &mut elements, comparator, &buffer)?;
         }
         Some(_) => return Err(interp.type_error("comparator is not a function")),
     }
@@ -2290,14 +2295,15 @@ fn merge_sort_typed(
     interp: &mut Interp<'_>,
     items: &mut Vec<Value>,
     comparator: &Value,
+    buffer: &Gc<JsObject>,
 ) -> JsResult<()> {
     if items.len() <= 1 {
         return Ok(());
     }
     let mid = items.len() / 2;
     let mut right = items.split_off(mid);
-    merge_sort_typed(interp, items, comparator)?;
-    merge_sort_typed(interp, &mut right, comparator)?;
+    merge_sort_typed(interp, items, comparator, buffer)?;
+    merge_sort_typed(interp, &mut right, comparator, buffer)?;
     let mut merged = Vec::with_capacity(items.len() + right.len());
     let mut left_iter = std::mem::take(items).into_iter().peekable();
     let mut right_iter = right.into_iter().peekable();
@@ -2313,6 +2319,17 @@ fn merge_sort_typed(
                 // that answers an object has its `@@toPrimitive` run (`sort-tonumber`
                 // counts that call).
                 let answer = interp.to_js_number(&answer)?;
+                // §23.2.3.29 step 2.b: `ToNumber` runs **first** — a `@@toPrimitive` on the
+                // answer is observed even though the result is then discarded — and only
+                // then is the buffer checked. Detaching inside the comparator is therefore
+                // reported by this `TypeError`, not by whatever the next `transfer()` would
+                // have said.
+                if buffer
+                    .array_buffer_storage()
+                    .is_some_and(|storage| storage.borrow().detached)
+                {
+                    return Err(interp.type_error("ArrayBuffer has already been detached"));
+                }
                 if answer > 0.0 {
                     merged.push(right_iter.next().expect("peeked"));
                 } else {

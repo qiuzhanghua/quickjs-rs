@@ -25,6 +25,8 @@ mod parser;
 pub mod unicode;
 mod unicode_tables;
 
+mod casefolding_tables;
+
 pub use matcher::{Anchoring, Captures, Match};
 pub use parser::parse;
 
@@ -316,6 +318,27 @@ fn set_has_strings(set: &ClassSet) -> bool {
         ClassSet::Negated(inner) => set_has_strings(inner),
         ClassSet::Char(_) | ClassSet::Range(..) | ClassSet::Property { .. } => false,
         ClassSet::Predefined { .. } => false,
+    }
+}
+
+/// The longest text a set can consume, in characters.
+///
+/// A lookbehind matched right to left has to know how far back a multi-character set could
+/// reach, and there is no other way to ask: `\q{BC|A}` reaches two, `[a]` one, `\p{RGI_Emoji}`
+/// as far as its longest member. Single-character shapes answer `1`, and an empty set `0`.
+fn set_max_length(set: &ClassSet) -> usize {
+    match set {
+        ClassSet::Char(_) | ClassSet::Range(..) | ClassSet::Property { .. } => 1,
+        ClassSet::Predefined { .. } => 1,
+        ClassSet::Strings(members) => members.iter().map(Vec::len).max().unwrap_or(0),
+        ClassSet::Sequences(members) => {
+            members.iter().map(|member| member.len()).max().unwrap_or(0)
+        }
+        ClassSet::Union(operands) | ClassSet::Intersection(operands) => {
+            operands.iter().map(set_max_length).max().unwrap_or(0)
+        }
+        ClassSet::Difference(left, _) => set_max_length(left),
+        ClassSet::Negated(_) => 1,
     }
 }
 

@@ -7,7 +7,7 @@
 //! passed by shared reference and copied when a group is entered, rather than mutated in
 //! place: a branch that fails must not leave its captures behind.
 
-use super::{ClassSet, Flags, Node, PropertyKind, set_has_strings};
+use super::{ClassSet, Flags, Node, PropertyKind, set_has_strings, set_max_length};
 
 /// Capture register: `caps[0]` is the whole match, `caps[n]` is group `n`.
 pub type Captures = Vec<Option<(usize, usize)>>;
@@ -44,7 +44,6 @@ pub fn exec(
         input,
         flags,
         budget: std::cell::Cell::new(input.len().saturating_mul(BUDGET_PER_CHAR) + 4096),
-        in_lookbehind: std::cell::Cell::new(false),
     };
     let starts: Box<dyn Iterator<Item = usize>> = match anchoring {
         Anchoring::At(position) => Box::new(std::iter::once(position)),
@@ -68,7 +67,14 @@ pub fn exec(
             // the match, because alternatives and greedy repeats are tried in order.
             true
         };
-        if matcher.seq(flags, std::slice::from_ref(node), start, &caps, &mut record) {
+        if matcher.seq(
+            flags,
+            std::slice::from_ref(node),
+            start,
+            &caps,
+            &mut record,
+            FORWARD,
+        ) {
             return found;
         }
     }
@@ -95,17 +101,30 @@ struct Matcher<'a> {
     /// on a pattern that needed more, but it is a *contained* wrong answer: the alternative
     /// is a process that dies mid-test-suite.
     budget: std::cell::Cell<usize>,
-    /// Whether the current position is inside a lookbehind body.
-    ///
-    /// A lookbehind is matched **forwards** here, from each candidate start, but the spec
-    /// matches it *backwards*. The two agree on whether the assertion holds and disagree on
-    /// which iteration a capture keeps: backwards, `(?<=(?<a>\w){3})` assigns `e`, then `d`,
-    /// then `c`, so the *leftmost* iteration is the one left behind. Forwards the rightmost
-    /// would win. Making a capture inside a lookbehind "first write wins" reproduces the
-    /// backwards result without a second matcher
-    /// (`named-groups/lookbehind` checks `{3}`, `{4}` and `+` for exactly this).
-    in_lookbehind: std::cell::Cell<bool>,
 }
+
+/// `+1`: characters are consumed left to right. `-1`: right to left.
+///
+/// §22.2.2.1 `CompilePattern` takes a *direction*, and a lookbehind body is compiled with
+/// `-1`. That is not a detail of how the assertion is checked — it decides which
+/// decomposition of the body the matcher prefers and which iteration a capture ends up
+/// holding:
+///
+/// * `(?<=(b+))c` on `"abbbbbbc"` leaves `"bbbbbb"`, not `"b"`: matched right to left, the
+///   greedy `b+` eats as far left as it can (`lookBehind/greedy-loop`);
+/// * `(?<=\1(\w+))c` on `"ababc"` leaves `"ab"`: the *rightmost* term is matched **first**,
+///   so group 1 is already filled when `\1` is reached — the backreference runs leftwards
+///   over text the group has not "seen" yet in source order
+///   (`lookBehind/back-references-to-captures`);
+/// * `(?<=(?<a>\w){3})` leaves `a = 'c'`, because the three iterations run right to left and
+///   the last assignment (the leftmost iteration) is the one that survives.
+///
+/// So the direction is a parameter of every matching function rather than a flag on the
+/// matcher, and a lookbehind is handled by matching its body with [`BACKWARD`] instead of by
+/// enumerating candidate start positions forwards.
+const FORWARD: i32 = 1;
+/// See [`FORWARD`].
+const BACKWARD: i32 = -1;
 
 /// How much backtracking recursion one input character may cost.
 ///
@@ -148,12 +167,18 @@ impl Matcher<'_> {
             return cp;
         };
         if flags.unicode || flags.unicode_sets {
-            // `LATIN SMALL LETTER LONG S` and `KELVIN SIGN`: whose case folding is `s` and `k`.
-            return match cp {
-                0x017F => u32::from(b's'),
-                0x212A => u32::from(b'k'),
-                _ => single(c.to_lowercase()).unwrap_or(cp),
-            };
+            // §22.2.2.9 step 2.a is the *table*, verbatim: "If the file `CaseFolding.txt`
+            // provides a simple or common case folding mapping for **ch**, return the result
+            // of applying that mapping", and step 2.b otherwise returns the character
+            // unchanged. Not lowercasing: Rust's `to_lowercase` is the Unicode *lowercase*
+            // mapping, which disagrees with case folding in both directions — it folds
+            // `U+0130` to two characters (so the first was taken, calling `İ` a word
+            // character), and it leaves `U+1FD3` and `U+0390` distinct even though they are
+            // simple-foldings of each other (`unicode_full_case_folding`).
+            let _ = c;
+            return super::casefolding_tables::SIMPLE
+                .binary_search_by_key(&cp, |(from, _)| *from)
+                .map_or(cp, |index| super::casefolding_tables::SIMPLE[index].1);
         }
         let Some(upper) = single(c.to_uppercase()) else {
             return cp;
@@ -337,13 +362,58 @@ impl Matcher<'_> {
         position: usize,
         caps: &Captures,
         k: &mut dyn FnMut(usize, &Captures) -> bool,
+        direction: i32,
     ) -> bool {
+        if direction == BACKWARD {
+            // §22.2.2.1: with direction `-1` a concatenation is matched **right to left**, so
+            // a lookbehind body's last term runs first. That ordering is observable — a
+            // backreference before its group is already filled by the time it is reached
+            // (`lookBehind/back-references-to-captures`).
+            let Some((last, rest)) = nodes.split_last() else {
+                return k(position, caps);
+            };
+            return self.node(
+                flags,
+                last,
+                position,
+                caps,
+                &mut |next, caps| self.seq(flags, rest, next, caps, k, direction),
+                direction,
+            );
+        }
         let Some((first, rest)) = nodes.split_first() else {
             return k(position, caps);
         };
-        self.node(flags, first, position, caps, &mut |next, caps| {
-            self.seq(flags, rest, next, caps, k)
-        })
+        self.node(
+            flags,
+            first,
+            position,
+            caps,
+            &mut |next, caps| self.seq(flags, rest, next, caps, k, direction),
+            direction,
+        )
+    }
+
+    /// The index of the character consumed *at* `position`, or `None` at the edge.
+    ///
+    /// Under [`BACKWARD`] the character before `position` is the one an atom takes, so the
+    /// two directions differ in which side is read and which way the cursor moves — not in
+    /// what counts as a match.
+    fn consumed(&self, position: usize, direction: i32) -> Option<usize> {
+        if direction == FORWARD {
+            (position < self.input.len()).then_some(position)
+        } else {
+            position.checked_sub(1)
+        }
+    }
+
+    /// Where the cursor stands after consuming one character at `position`.
+    fn advance(position: usize, direction: i32) -> usize {
+        if direction == FORWARD {
+            position + 1
+        } else {
+            position - 1
+        }
     }
 
     /// Match one node, calling `k` for each position it can end at.
@@ -354,28 +424,37 @@ impl Matcher<'_> {
         position: usize,
         caps: &Captures,
         k: &mut dyn FnMut(usize, &Captures) -> bool,
+        direction: i32,
     ) -> bool {
         match node {
             Node::Empty => k(position, caps),
-            Node::Char(expected) => match self.at(position) {
-                Some(actual) if self.chars_equal(flags, actual, *expected) => k(position + 1, caps),
+            Node::Char(expected) => match self.consumed(position, direction) {
+                Some(at) if self.chars_equal(flags, self.input[at], *expected) => {
+                    k(Self::advance(position, direction), caps)
+                }
                 _ => false,
             },
-            Node::Any => match self.at(position) {
+            Node::Any => match self.consumed(position, direction) {
                 // All four line terminators, not just `\n`: `single_char_matches` (the
                 // repeat fast path) already used `is_line_terminator`, so `/^.$/` and
                 // `/./` disagreed about U+2028 and U+2029.
-                Some(c) if flags.dot_all || !is_line_terminator(c) => k(position + 1, caps),
+                Some(at) if flags.dot_all || !is_line_terminator(self.input[at]) => {
+                    k(Self::advance(position, direction), caps)
+                }
                 _ => false,
             },
-            Node::Class(negated, ranges) => match self.at(position) {
-                Some(c) if self.in_class(flags, c, ranges) != *negated => k(position + 1, caps),
+            Node::Class(negated, ranges) => match self.consumed(position, direction) {
+                Some(at) if self.in_class(flags, self.input[at], ranges) != *negated => {
+                    k(Self::advance(position, direction), caps)
+                }
                 _ => false,
             },
             // A property escape outside a class. `property_holds` decides where the negation
             // goes for the dialect in force, which is the one place `u` and `v` disagree.
-            Node::Property { kind, negated } => match self.at(position) {
-                Some(c) if self.property_holds(flags, *kind, *negated, c) => k(position + 1, caps),
+            Node::Property { kind, negated } => match self.consumed(position, direction) {
+                Some(at) if self.property_holds(flags, *kind, *negated, self.input[at]) => {
+                    k(Self::advance(position, direction), caps)
+                }
                 _ => false,
             },
             // A `v`-mode set may consume one character or several (`\q{BC}`), so matching it
@@ -383,8 +462,18 @@ impl Matcher<'_> {
             // longest-first, which is the greedy reading every engine gives an alternation
             // of literals.
             Node::Set(set) => {
-                for length in self.set_lengths(flags, set, position) {
-                    if k(position + length, caps) {
+                let lengths = if direction == FORWARD {
+                    self.set_lengths(flags, set, position)
+                } else {
+                    self.set_lengths_backward(flags, set, position)
+                };
+                for length in lengths {
+                    let at = if direction == FORWARD {
+                        position + length
+                    } else {
+                        position - length
+                    };
+                    if k(at, caps) {
                         return true;
                     }
                 }
@@ -440,28 +529,34 @@ impl Matcher<'_> {
                 };
                 match index {
                     // A non-capturing group only scopes its contents.
-                    None => self.node(inner_flags, node, position, caps, k),
+                    None => self.node(inner_flags, node, position, caps, k, direction),
                     Some(index) => {
                         // The capture is committed only if the continuation accepts, so a
                         // branch that later fails leaves the register untouched.
-                        self.node(inner_flags, node, position, caps, &mut |end, inner| {
-                            let mut inner = inner.clone();
-                            if let Some(slot) = inner.get_mut(*index) {
-                                // Inside a lookbehind only the first write sticks; see
-                                // `in_lookbehind`.
-                                if !self.in_lookbehind.get() || slot.is_none() {
-                                    *slot = Some((position, end));
+                        self.node(
+                            inner_flags,
+                            node,
+                            position,
+                            caps,
+                            &mut |end, inner| {
+                                let mut inner = inner.clone();
+                                if let Some(slot) = inner.get_mut(*index) {
+                                    // The range is recorded in increasing order whatever the
+                                    // direction: under `BACKWARD` `end` is the *smaller* index,
+                                    // because the cursor was moving left.
+                                    *slot = Some((position.min(end), position.max(end)));
                                 }
-                            }
-                            k(end, &inner)
-                        })
+                                k(end, &inner)
+                            },
+                            direction,
+                        )
                     }
                 }
             }
-            Node::Concat(nodes) => self.seq(flags, nodes, position, caps, k),
+            Node::Concat(nodes) => self.seq(flags, nodes, position, caps, k, direction),
             Node::Alt(branches) => {
                 for branch in branches {
-                    if self.node(flags, branch, position, caps, k) {
+                    if self.node(flags, branch, position, caps, k, direction) {
                         return true;
                     }
                 }
@@ -472,7 +567,9 @@ impl Matcher<'_> {
                 min,
                 max,
                 greedy,
-            } => self.repeat(flags, node, *min, *max, *greedy, 0, position, caps, k),
+            } => self.repeat(
+                flags, node, *min, *max, *greedy, 0, position, caps, k, direction,
+            ),
             Node::Backref(index) => {
                 let Some(Some((start, end))) = caps.get(*index) else {
                     // A backreference to a group that did not participate matches the
@@ -480,20 +577,41 @@ impl Matcher<'_> {
                     return k(position, caps);
                 };
                 let (start, end) = (*start, *end);
-                if end - start > self.input.len() - position {
-                    return false;
-                }
-                let ok = (0..end - start).all(|offset| {
-                    self.chars_equal(
-                        flags,
-                        self.input[start + offset],
-                        self.input[position + offset],
-                    )
-                });
-                if ok {
-                    k(position + (end - start), caps)
+                let length = end - start;
+                if direction == FORWARD {
+                    if length > self.input.len() - position {
+                        return false;
+                    }
+                    let ok = (0..length).all(|offset| {
+                        self.chars_equal(
+                            flags,
+                            self.input[start + offset],
+                            self.input[position + offset],
+                        )
+                    });
+                    if ok {
+                        k(position + length, caps)
+                    } else {
+                        false
+                    }
                 } else {
-                    false
+                    // Right to left, so the comparison pairs the capture's last character
+                    // with the one immediately before `position`.
+                    if length > position {
+                        return false;
+                    }
+                    let ok = (0..length).all(|offset| {
+                        self.chars_equal(
+                            flags,
+                            self.input[end - 1 - offset],
+                            self.input[position - 1 - offset],
+                        )
+                    });
+                    if ok {
+                        k(position - length, caps)
+                    } else {
+                        false
+                    }
                 }
             }
             Node::Look {
@@ -501,59 +619,28 @@ impl Matcher<'_> {
                 ahead,
                 negated,
             } => {
-                if !*ahead {
-                    // A lookbehind asks: does this body end **exactly here** when started
-                    // somewhere earlier?
-                    //
-                    // The spec matches it *backwards* from `position`, and that is not the
-                    // same as running the body forwards from every candidate start:
-                    //
-                    // * the **start** the body picks is decided by its own greediness read
-                    //   right-to-left — `(?<=(?<a>\w)+)f` on `abcdef` consumes five
-                    //   characters, so its start is 0, while `(?<=(..|...|....))` prefers
-                    //   `..` and so starts nearest (`named-groups/lookbehind`,
-                    //   `lookBehind/alternations`);
-                    // * the **capture** left behind is the leftmost iteration's, because
-                    //   the iterations run right-to-left and the last assignment wins
-                    //   (`named-groups/lookbehind` checks `{3}`, `{4}` and `+`);
-                    // * the choice is **atomic**: once the body matched from its preferred
-                    //   start, a failing continuation does not retry a different start
-                    //   (`lookBehind/do-not-backtrack` — its body captures `abc` so `\1`
-                    //   cannot match, and the engine must not fall back to capturing `bc`).
-                    //
-                    // Three separate mechanisms reproduce that without a second matcher:
-                    // this loop's direction ([`Matcher::lookbehind_starts`]), the
-                    // "first write wins" capture rule, and stopping after the first start
-                    // that produces a body match.
-                    let starts = self.lookbehind_starts(node, position);
-                    for start in starts {
-                        let mut captured: Option<Captures> = None;
-                        let outer = self.in_lookbehind.replace(true);
-                        let body_ends_here =
-                            self.node(flags, node, start, caps, &mut |end, inner| {
-                                if end == position {
-                                    captured = Some(inner.clone());
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
-                        self.in_lookbehind.set(outer);
-                        let Some(inner) = (if body_ends_here { captured } else { None }) else {
-                            continue;
-                        };
-                        return if *negated { false } else { k(position, &inner) };
-                    }
-                    // No start worked: a negated lookbehind holds, a positive one does not.
-                    return if *negated { k(position, caps) } else { false };
-                }
-                // A lookahead matches the empty string: `position` does not move, and the
-                // captures it makes are kept when it succeeds.
+                // §22.2.2.1 `CompileAssertion` fixes the body's direction from the
+                // assertion's own kind — `(?=…)` and `(?!…)` compile with `+1`, `(?<=…)` and
+                // `(?<!…)` with `-1` — regardless of the direction the assertion itself is
+                // being matched in. That is why this is a constant rather than `direction`.
+                //
+                // Matching a lookbehind body backwards from `position` covers exactly the
+                // text to its left, so the two kinds differ only in that one number.
+                let body_direction = if *ahead { FORWARD } else { BACKWARD };
                 let mut captured = None;
-                let found = self.node(flags, node, position, caps, &mut |_, inner| {
-                    captured = Some(inner.clone());
-                    true
-                });
+                let found = self.node(
+                    flags,
+                    node,
+                    position,
+                    caps,
+                    &mut |_, inner| {
+                        captured = Some(inner.clone());
+                        true
+                    },
+                    body_direction,
+                );
+                // Either way the assertion consumes nothing, so the outer continuation sees
+                // `position` again; only the captures move.
                 match (found, negated) {
                     (true, false) => {
                         let inner = captured.unwrap_or_else(|| caps.clone());
@@ -572,39 +659,24 @@ impl Matcher<'_> {
         }
     }
 
-    /// The candidate start positions for a lookbehind body ending at `position`, in the
-    /// order a backward match would try them.
+    /// The lengths a set can consume ending at `position`, longest first.
     ///
-    /// Farthest-first for a **greedy unbounded** body (`\w+`, `[abc]+`), because running it
-    /// backwards consumes as much as it can and so begins as early as possible; nearest-first
-    /// otherwise, which is where a fixed-width or alternation body lands — its own first
-    /// alternative is what decides, and that is the shorter one.
-    fn lookbehind_starts(&self, body: &Node, position: usize) -> Vec<usize> {
-        // A lookbehind's body is `disjunction(…)`, which is an `Alt` even when it has one
-        // branch, so the shape has to be seen through that wrapper.
-        let mut body = body;
-        loop {
-            body = match body {
-                Node::Alt(branches) | Node::Concat(branches) => match branches.as_slice() {
-                    [only] => only,
-                    _ => break,
-                },
-                _ => break,
-            };
-        }
-        let greedy_unbounded = matches!(
-            body,
-            Node::Repeat {
-                greedy: true,
-                max: None,
-                ..
-            }
-        );
-        if greedy_unbounded {
-            (0..=position).collect()
-        } else {
-            (0..=position).rev().collect()
-        }
+    /// Under [`BACKWARD`] the member occupies `input[position - length .. position]`, and
+    /// character comparison is symmetric, so probing the *start* forwards answers the same
+    /// question: the set matches the same text either way, only the cursor runs the other
+    /// direction.
+    fn set_lengths_backward(&self, flags: Flags, set: &ClassSet, position: usize) -> Vec<usize> {
+        let longest = set_max_length(set).min(position);
+        let mut lengths: Vec<usize> = (0..=longest)
+            .rev()
+            .filter(|length| {
+                self.set_lengths_unsorted(flags, set, position - length)
+                    .contains(length)
+            })
+            .collect();
+        lengths.sort_unstable_by(|a, b| b.cmp(a));
+        lengths.dedup();
+        lengths
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -619,6 +691,7 @@ impl Matcher<'_> {
         position: usize,
         caps: &Captures,
         k: &mut dyn FnMut(usize, &Captures) -> bool,
+        direction: i32,
     ) -> bool {
         // The fast path: a single-character body with nothing to capture.
         //
@@ -639,22 +712,30 @@ impl Matcher<'_> {
                 _ => false,
             }
         {
-            // How many single characters this body matches starting at `position`.
-            let mut end = position;
-            // `end` is exclusive, so the run may grow while it is still shorter than `max`.
-            while max.is_none_or(|max| ((end - position) as u32) < max) && end < self.input.len() {
-                if !self.single_char_matches(flags, node, end) {
+            // How many single characters this body matches starting at `position` — going
+            // left when the direction is [`BACKWARD`], which is how a lookbehind's `\w+`
+            // eats as far left as it can.
+            let mut cursor = position;
+            let mut available = 0u32;
+            while max.is_none_or(|max| available < max) {
+                let Some(at) = self.consumed(cursor, direction) else {
+                    break;
+                };
+                if !self.single_char_matches(flags, node, at) {
                     break;
                 }
-                end += 1;
+                cursor = Self::advance(cursor, direction);
+                available += 1;
             }
-            let available = (end - position) as u32;
             if available < min {
                 return false;
             }
             let mut count = |taken: u32| -> bool {
-                let at = position + taken as usize;
-                k(at, caps)
+                if direction == FORWARD {
+                    k(position + taken as usize, caps)
+                } else {
+                    k(position - taken as usize, caps)
+                }
             };
             if greedy {
                 for taken in (min..=available).rev() {
@@ -690,27 +771,39 @@ impl Matcher<'_> {
             // as `bbb` from iteration two instead of resetting it to `undefined` in the
             // final `ac`.
             let mut entry = caps.clone();
-            // Inside a lookbehind the reset is *not* applied: see `in_lookbehind`. Keeping the
-            // earlier iteration's capture and refusing to overwrite it reproduces the
-            // backwards order the spec matches a lookbehind in, where the leftmost iteration
-            // is the one that survives.
-            if !self.in_lookbehind.get()
-                && let Some((low, high)) = inner_groups(node)
-            {
+            if let Some((low, high)) = inner_groups(node) {
                 for slot in entry.iter_mut().take(high + 1).skip(low) {
                     *slot = None;
                 }
             }
             let caps = &entry;
-            self.node(flags, node, position, caps, &mut |end, inner| {
-                // A repeat that can match the empty string would loop forever, so an
-                // iteration that consumed nothing is not taken unless the minimum still
-                // has to be met.
-                if end == position && count >= min {
-                    return false;
-                }
-                self.repeat(flags, node, min, max, greedy, count + 1, end, inner, k)
-            })
+            self.node(
+                flags,
+                node,
+                position,
+                caps,
+                &mut |end, inner| {
+                    // A repeat that can match the empty string would loop forever, so an
+                    // iteration that consumed nothing is not taken unless the minimum still
+                    // has to be met.
+                    if end == position && count >= min {
+                        return false;
+                    }
+                    self.repeat(
+                        flags,
+                        node,
+                        min,
+                        max,
+                        greedy,
+                        count + 1,
+                        end,
+                        inner,
+                        k,
+                        direction,
+                    )
+                },
+                direction,
+            )
         };
         if greedy {
             if try_iterate(k) {

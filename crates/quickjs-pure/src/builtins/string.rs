@@ -581,9 +581,17 @@ fn ends_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
 }
 
 fn locale_compare(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = text_of(interp, &this)?;
-    let other = interp.to_string_strict(&arg(args, 0))?;
-    Ok(Value::Int(match text.cmp(&other) {
+    let text = wtf8_of(interp, &this)?;
+    let other = interp.checked_to_wtf8(&arg(args, 0))?;
+    // §22.1.3.10 says two things: the *order* is implementation-defined, and strings that
+    // are **canonically equivalent** must compare equal. The second is testable and the first
+    // is not, so NFC is the whole of what this does — no locale data, because there is no
+    // locale here to have data for. Comparing the normalized forms makes `"o\u0308"` and
+    // `"ö"` one value and leaves every other pair in code-unit order
+    // (`localeCompare/15.5.4.9_CE` is a list of canonical equivalences).
+    let left = crate::normalize::normalize(&text, crate::normalize::Form::Nfc);
+    let right = crate::normalize::normalize(&other, crate::normalize::Form::Nfc);
+    Ok(Value::Int(match left.to_units().cmp(&right.to_units()) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,

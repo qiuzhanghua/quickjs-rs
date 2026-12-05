@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18352 |
-| **可运行中通过** | **18346（99.97%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 6 |
+| **可运行中通过** | **18351（99.99%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 1 |
 | 跳过（引擎完全没这功能） | 5544 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -131,19 +131,17 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | 部件 | 失败数 | 可运行 |
 |---|---|---|
-| RegExp | 4 | 1854 |
-| String | 1 | 1218 |
 | TypedArray | 1 | 1438 |
 
 其余部件（Object、Array、Function、Proxy、Map、Set、Error、JSON、Math、Number、Reflect、
 Symbol、BigInt、Date、TypedArrayConstructors、DataView、DisposableStack、SuppressedError…）
 **全是 0**。
 
-合计 6 条，对上第 2 节的「可运行中失败」。
+合计 1 条，对上第 2 节的「可运行中失败」。
 
 **这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
 `TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
-跟着基线一起改。现在表里加了「可运行」一列，乘一下就能和第 2 节的 18232 对账，抄错会立刻
+跟着基线一起改。现在表里加了「可运行」一列，乘一下就能和第 2 节的 18352 对账，抄错会立刻
 显形（`scripts/verify-claims.py` 目前只校第 2 节的数字，这一列是给人看的自查把手）。
 
 `Promise` 从 372 降到 46 是 v0.13.0 的 `NewPromiseCapability(C)`；`Array` 从 912 降到 116
@@ -2800,7 +2798,100 @@ NaN **不是**短路条件：§21.3.2.24 对每个参数都跑 `ToNumber`，之�
 
 `GetIterator(items)`，所以生成器和**覆写过 `@@iterator` 的数组**都算；此前直接读元素向量。
 
-### 4.67 批次 S：Iterator 的 zip 状态机、Promise 的一次性、AsyncFromSyncIterator（✅ 已修，+53 例）
+### 4.69 批次 T：后行断言真的往左走、case folding 用表、localeCompare 用 NFC（✅ 已修，+5 例）
+
+全量 **18346 → 18351（99.99%）**，逐用例 **+5 / −0**，剩 **1** 条（见下，是 test262 自己的矛盾）。
+**RegExp 1854/1854**、**String 1218/1218** 全部 100%。
+
+#### 后行断言：方向是编译参数，不是「从哪个起点正向跑」
+
+`(?<=(b+))c` 在 `"abbbbbbc"` 上该留下 `"bbbbbb"`，我们留下 `"b"`。原因不是贪婪，而是
+**方向**：§22.2.2.1 的 `CompilePattern` 带一个 direction，后行断言体用 `-1` 编译。整段文本
+从右往左读，贪婪的 `b+` 于是先吃到最左端。
+
+我们原来把后行断言模拟成「从每个候选起点**正向**跑，要求正好结束在当前位置」，再用两条补丁
+凑规范结果：候选起点按「贪婪无界则最远优先」排序、断言体内捕获「先写先赢」。这两条补丁对
+例子的**交替**分支成立，对贪婪量词不成立 —— `lookBehind/greedy-loop` 三条全是这个形状。
+
+这次把方向做成 `node`/`seq`/`repeat` 的参数（`FORWARD`/`BACKWARD`），后行断言就是用
+`BACKWARD` 跑它的体，于是：
+
+* 匹配一个字符是看 `position - 1` 并往左退一格；
+* `seq` 在 `BACKWARD` 下 **从右往左**连接 —— 这正好解释了
+  `(?<=\1(\w+))c` 为什么能匹配：`(\w+)` 先跑，`\1` 后跑，所以反向引用比的是它左边
+  还没"读过"的那段文本（`back-references-to-captures` 第 3、4、6 条）；
+* `repeat` 的快速路径沿方向数连续字符，`available` 个之后从最长往短试；
+* 捕获寄存器一律记成 `(min, max)`，因为 `BACKWARD` 下 `end` 是更小的那个下标。
+
+两条补丁随之删掉：`lookbehind_starts` 这个候选起点枚举函数整个不存在了，
+`in_lookbehind` 这个 `Cell<bool>`（及其"先写先赢"和"repeat 不重置内部捕获"两个特例）也删了。
+**一个方向参数替掉了三处特例**，`lookBehind` 目录 17/17。
+
+#### `Canonicalize` 要的是 CaseFolding.txt，不是 Rust 的 `to_lowercase`
+
+`/\u0390/iu.test("\u1fd3")` 该为真：两者是同一字符的两种写法（`U+0390` 与 `U+1FD3` 互为
+simple case folding）。我们原来用 `char::to_lowercase` 当折叠，它有两个方向的错：
+
+* 它是 **lowercase** 映射，不是 case folding。`İ`（`U+0130`）lowercase 成两个码位，取第一个
+  就让 `\b/i` 把 `U+0130` 当单词字符；
+* `U+1FD3` 的 lowercase 是它自己，于是它和 `U+0390` 不相等。
+
+改成查表：`scripts/gen-case-folding.py` 从 UCD 的 `CaseFolding.txt` 生成
+`crates/quickjs-regexp/src/casefolding_tables.rs`，只取 `C`（common）与 `S`（simple）两个
+status，共 1533 条，二分查找，查不到就原样返回 —— 这正是 §22.2.2.9 step 2 的两句话。
+`F`（full，可能多字符）不取：取它会让 `/ß/iu` 匹配 `"ss"`，而规范的 `Canonicalize` 是
+一字对一字。`T` 是土耳其语变体，与语言无关的引擎不该用。
+
+顺带说明为什么这件事不能"顺手用标准库"：`to_uppercase` 也不行 —— 非 `u` 模式确实按大写折叠
+（并且拒绝跨进 ASCII 的映射），但 `u` 模式要的是一张**数据表**，两者是不同的规则。
+
+#### `localeCompare` 的唯一硬性要求是「规范等价则相等」
+
+§22.1.3.10 把排序留给实现，却硬性规定：按 Unicode 规范等价的字符串必须比较为相等。后者可
+测，前者不可测。所以实现就做后者 —— 两边各做一次 NFC，再按码元比较：
+
+```js
+"o\u0308".localeCompare("ö")   // 0
+```
+
+这不需要区域数据（这里也没有区域可言），需要的是**规范化数据**，而引擎已经有
+（`normalize_tables.rs`，`String.prototype.normalize` 用同一份）。`15.5.4.9_CE` 的 24 对
+例子全过。
+
+#### 剩下的 1 条不是引擎的缺陷
+
+```
+test/built-ins/TypedArray/prototype/sort/sort-tonumber.js
+```
+
+这个用例自己和自己矛盾：`info` 里抄的规范步骤是
+
+```
+a. Let v be ? ToNumber(? Call(comparefn, undefined, « x, y »)).
+b. If IsDetachedBuffer(buffer) is true, throw a TypeError exception.
+```
+
+而正文断言「比较器里分离缓冲区**不会**让 sort 抛错」，只检查 `@@toPrimitive` 被调用过：
+
+```js
+ta.sort(function (a, b) { $DETACHBUFFER(ab); return { [Symbol.toPrimitive]() { called = true; } }; });
+assert.sameValue(true, called);
+```
+
+按 a→b 的顺序，`ToNumber` 跑完（`called` 为真）就该抛 `TypeError`，于是 `ta.sort(...)` 抛出，
+断言永远到不了。实测三方一致：
+
+| 实现 | 结果 |
+|---|---|
+| 本引擎 | `TypeError: ArrayBuffer has already been detached`，`toPrimitive` 已调用 |
+| Node（V8） | `TypeError`，`toPrimitive` 已调用 |
+| 参考实现 QuickJS | `TypeError: ArrayBuffer is detached` |
+
+我们本来因为 `$DETACHBUFFER` 第二次调用 `transfer()` 才抛错（也就是抛错时机偶然正确），
+现在按规范在 `ToNumber` 之后显式检查 `IsDetachedBuffer`，错误来源和行为都与 V8 一致。
+这一条留着红着，因为它说的是 test262 的错，不是引擎的错。
+
+### 4.68 批次 S：Iterator 的 zip 状态机、Promise 的一次性、AsyncFromSyncIterator（✅ 已修，+53 例）
 
 全量 **18293 → 18346（99.97%）**，逐用例 **+53 / −0**，剩余 **6** 条。
 **Iterator 683/683**、**Promise 731/731**、**AsyncFromSyncIteratorPrototype 38/38**、
@@ -2860,7 +2951,7 @@ capability 在 `then` 回调里结算、同步 `IteratorClose` 折进拒绝—�
  1  TypedArray/sort           分离缓冲区与 ToNumber 的顺序
 ```
 
-### 4.66 批次 R：把「转换」和「观察顺序」放回规范的位置（✅ 已修，+58 例）
+### 4.67 批次 R：把「转换」和「观察顺序」放回规范的位置（✅ 已修，+58 例）
 
 全量 **18235 → 18293（99.3% → 99.7%）**，逐用例 **+58 / −0**，剩余 59 条。
 七簇各自独立，但反复出现同一个形状：**规范里有一个「能跑脚本的转换」，我们走了一条
