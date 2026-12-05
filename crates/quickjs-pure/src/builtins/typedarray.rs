@@ -422,7 +422,18 @@ fn install_views(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     define_method(&shared, "set", 1, set_from, interp);
     define_method(&shared, "fill", 1, fill, interp);
     define_method(&shared, "join", 1, join, interp);
-    define_method(&shared, "toString", 0, join, interp);
+    // §23.2.3.31: `%TypedArray%.prototype.toString` **is** `Array.prototype.toString`, the
+    // same function object — `TypedArray/prototype/toString` compares them with
+    // `assert.sameValue`, so defining a wrapper over `join` is not enough.
+    let array_to_string = interp.realm.array_proto.own_property("toString");
+    if let Some(to_string) = array_to_string.and_then(|property| property.value)
+        && matches!(&to_string, Value::Object(function) if function.is_callable())
+    {
+        shared.define(
+            "toString",
+            crate::object::Property::with_attributes(to_string, true, false),
+        );
+    }
     define_method(&shared, "toLocaleString", 0, to_locale_string, interp);
     define_method(&shared, "slice", 2, slice, interp);
     define_method(&shared, "subarray", 2, subarray, interp);
@@ -2324,10 +2335,20 @@ fn write_back(
     element_type: ElementType,
     values: &[Value],
 ) -> JsResult<()> {
-    let Some((buffer, _, base, _)) = object.typed_array_parts() else {
+    let Some((buffer, _, base, _, _)) = object.typed_array_geometry() else {
         return Err(interp.type_error("not a typed array"));
     };
     for (index, value) in values.iter().enumerate() {
+        // `Set(O, ! ToString(index), value, true)`: a view whose buffer shrank away underneath
+        // it has *no* valid indices, so every store is dropped rather than clamped to whatever
+        // still fits — a fixed-length view of four elements on a buffer shrunk to two keeps its
+        // original contents, which is what `sort/comparefn-shrink` asserts. The geometry is
+        // re-read per write because the conversion inside `write_element` runs script
+        // (`valueOf`) that can resize the buffer again.
+        match object.typed_array_geometry() {
+            Some((_, _, _, length, out_of_bounds)) if !out_of_bounds && index < length => {}
+            _ => continue,
+        }
         write_element(interp, &buffer, element_type, base, index, value.clone())?;
     }
     Ok(())
@@ -2466,20 +2487,14 @@ fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 }
 
 fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let receiver = this
-        .as_object()
-        .cloned()
-        .ok_or_else(|| interp.type_error("not a typed array"))?;
     let (elements, element_type) = view_parts(interp, &this)?;
     let mut items = elements.to_vec();
     items.reverse();
-    let elements = items;
-    Ok(Value::Object(species_create(
-        interp,
-        &receiver,
-        element_type,
-        &elements,
-    )?))
+    // §23.2.3.29 step 3 is `TypedArrayCreateSameType`, **not** `TypedArraySpeciesCreate`: the
+    // intrinsic constructor for the element type is used directly, so `constructor` and
+    // `Symbol.species` are never read (`ignores-species` defines a throwing `constructor`
+    // getter).
+    Ok(Value::Object(new_view(interp, element_type, &items)?))
 }
 
 fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {

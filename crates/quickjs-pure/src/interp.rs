@@ -1675,7 +1675,17 @@ impl<'a> Interp<'a> {
         // `prototype` getter therefore still gets a working promise; the alternative is a
         // panic, and the throwing path is covered by `Promise`'s own argument validation.
         let proto = self.ctor_prototype_opt(default).unwrap_or_default();
-        let promise = JsObject::ordinary(self.heap, proto);
+        Self::make_promise_object(self.heap, proto)
+    }
+
+    /// A promise object with an explicit prototype, and nothing else.
+    ///
+    /// Separate from [`Interp::new_promise`] for the callers that have to *report* an abrupt
+    /// `Get(newTarget, "prototype")` — `new Promise(executor)` is specified as
+    /// `OrdinaryCreateFromConstructor`, so a throwing `prototype` getter on `new.target` is an
+    /// exception rather than a reason to fall back (`Promise/get-prototype-abrupt`).
+    pub fn make_promise_object(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Gc<JsObject> {
+        let promise = JsObject::ordinary(heap, proto);
         promise.with_mut(|data| {
             data.kind = ObjectKind::Promise(std::rc::Rc::new(std::cell::RefCell::new(
                 crate::object::PromiseState::default(),
@@ -1990,6 +2000,31 @@ impl<'a> Interp<'a> {
         let promise = self.new_promise();
         self.resolve_promise_with(&promise, value)?;
         Ok(Value::Object(promise))
+    }
+
+    /// Claim `[[AlreadyResolved]]` for `promise`: `true` for the first caller, `false` after.
+    ///
+    /// The pair of resolving functions a promise hands to its executor shares this record, so
+    /// whichever runs first wins and the other is a silent no-op. Promise *status* is not a
+    /// substitute: resolving with a thenable leaves the promise `Pending` for a whole job.
+    pub fn claim_resolution(&mut self, promise: &Gc<JsObject>) -> bool {
+        let Some(state) = self.promise_state(promise) else {
+            return true;
+        };
+        let mut state = state.borrow_mut();
+        if state.resolved {
+            return false;
+        }
+        state.resolved = true;
+        true
+    }
+
+    /// Clear `[[AlreadyResolved]]`, for the job that hands out a fresh pair.
+    fn forget_resolution(&mut self, promise: &Gc<JsObject>) {
+        let Some(state) = self.promise_state(promise) else {
+            return;
+        };
+        state.borrow_mut().resolved = false;
     }
 
     /// `ResolvePromise`: fulfil, unless the value is a thenable — then follow it.
@@ -2516,14 +2551,21 @@ impl<'a> Interp<'a> {
                 let resolve =
                     self.builtin_function("", 1, Callable::PromiseResolve(promise.clone()));
                 let reject = self.builtin_function("", 1, Callable::PromiseReject(promise.clone()));
-                match self.call_value(
-                    then,
-                    value,
-                    vec![Value::Object(resolve), Value::Object(reject)],
-                ) {
+                // §27.2.2.2 step 1: the job builds a **fresh** pair of resolving functions,
+                // so the one-shot record starts over. Without the reset the pair above was
+                // already spent by the `resolve` that queued this job, and a thenable that
+                // calls `reject` left the promise pending forever
+                // (`Promise/all/reject-immed`).
+                self.forget_resolution(&promise);
+                let reject = Value::Object(reject);
+                match self.call_value(then, value, vec![Value::Object(resolve), reject.clone()]) {
                     Ok(_) => Ok(()),
+                    // Step 3.a is `Call(resolvingFunctions.[[Reject]], …)` — **through** the
+                    // reject function, whose one-shot record makes this a no-op once `then`
+                    // has already resolved the promise
+                    // (`exception-after-resolve-in-thenable-job`).
                     Err(Signal::Throw(reason)) => {
-                        self.reject_promise(&promise, reason);
+                        self.call_value(reject, Value::Undefined, vec![reason])?;
                         Ok(())
                     }
                     Err(other) => Err(other),
@@ -7620,11 +7662,15 @@ impl<'a> Interp<'a> {
                     promise,
                     error,
                     rejected,
+                    awaited,
+                    needs_await,
                 } => Some(NativeCall::DisposeStep {
                     remaining: remaining.clone(),
                     promise: promise.clone(),
                     error: error.clone(),
                     rejected: *rejected,
+                    awaited: *awaited,
+                    needs_await: *needs_await,
                 }),
                 Callable::GeneratorResume {
                     generator,
@@ -7725,9 +7771,14 @@ impl<'a> Interp<'a> {
                 Ok(Value::Undefined)
             }
             Some(NativeCall::PromiseResolve(promise)) => {
-                // One-shot: a second call is silently ignored, which
-                // `fulfill_promise`/`reject_promise` enforce by refusing to settle twice.
+                // §27.2.1.3.2 step 4: `[[AlreadyResolved]]` is checked **before** anything
+                // else, so a resolve after a reject does nothing *and* a resolve after a
+                // resolve-with-thenable does nothing — the promise is still `Pending` then,
+                // because the adoption is a queued job.
                 let value = args.first().cloned().unwrap_or(Value::Undefined);
+                if !self.claim_resolution(&promise) {
+                    return Ok(Value::Undefined);
+                }
                 // §27.2.1.3.2 steps 7–8: a self-resolution is **rejected, not thrown** —
                 // the resolve function performs `RejectPromise` and returns `undefined`.
                 // (`ResolvePromise` itself throws as well, so the engine's own callers see
@@ -7737,6 +7788,10 @@ impl<'a> Interp<'a> {
             }
             Some(NativeCall::PromiseReject(promise)) => {
                 let reason = args.first().cloned().unwrap_or(Value::Undefined);
+                // §27.2.1.3.1 step 3: same one-shot record as `resolve`.
+                if !self.claim_resolution(&promise) {
+                    return Ok(Value::Undefined);
+                }
                 self.reject_promise(&promise, reason);
                 Ok(Value::Undefined)
             }
@@ -7869,6 +7924,8 @@ impl<'a> Interp<'a> {
                 promise,
                 error,
                 rejected,
+                awaited,
+                needs_await,
             }) => {
                 let error = if rejected {
                     let reason = args.first().cloned().unwrap_or(Value::Undefined);
@@ -7876,7 +7933,7 @@ impl<'a> Interp<'a> {
                 } else {
                     error
                 };
-                self.dispose_step(&remaining, &promise, error)?;
+                self.dispose_step(&remaining, &promise, error, awaited, needs_await)?;
                 Ok(Value::Undefined)
             }
             Some(NativeCall::ModuleBinding(cell)) => Ok(cell.get()),
@@ -8703,13 +8760,26 @@ impl<'a> Interp<'a> {
     /// predecessor settles.
     pub fn dispose_async_all(&mut self, resources: Vec<(Value, Value)>) -> JsResult<Value> {
         let promise = self.new_promise();
+        // §24.4.3.6 `DisposeResources` step 1: `needsAwait` is true as soon as the stack holds
+        // any resource at all, because every `await using` resource has the async-dispose
+        // hint — including the null/undefined ones that have nothing to call. If none of them
+        // turned out to be awaitable, step 4 still performs one `Await(undefined)`, which is
+        // why `stack.use(null); stack.disposeAsync()` settles one microtask later rather than
+        // in the tick it was called from (`disposeAsync/explicit-await-for-null`).
+        let needs_await = !resources.is_empty();
         let mut pairs = Vec::with_capacity(resources.len());
         for (value, method) in resources {
             let pair = self.new_array(vec![value, method]);
             pairs.push(Value::Object(pair));
         }
         let remaining = self.new_array(pairs);
-        self.dispose_step(&remaining, &promise, Value::Uninitialized)?;
+        self.dispose_step(
+            &remaining,
+            &promise,
+            Value::Uninitialized,
+            false,
+            needs_await,
+        )?;
         Ok(Value::Object(promise))
     }
 
@@ -8723,10 +8793,39 @@ impl<'a> Interp<'a> {
         remaining: &Gc<JsObject>,
         promise: &Gc<JsObject>,
         mut error: Value,
+        awaited: bool,
+        needs_await: bool,
     ) -> JsResult<()> {
         loop {
             let length = remaining.array_length().unwrap_or(0);
             if length == 0 {
+                // Step 4: `needsAwait` true and `hasAwaited` false means one `Await(undefined)`
+                // still has to happen. Re-entering this same step past an already-fulfilled
+                // promise is exactly one tick, and it keeps the folding of `error` in one place.
+                if needs_await && !awaited {
+                    let finished = self.new_array(Vec::new());
+                    let thunk = JsObject::function(
+                        self.heap,
+                        Some(self.realm.function_proto.clone()),
+                        Callable::DisposeStep {
+                            remaining: finished.clone(),
+                            promise: promise.clone(),
+                            error,
+                            rejected: false,
+                            awaited: true,
+                            needs_await: false,
+                        },
+                    );
+                    let tick = self.promise_resolve_value(Value::Undefined)?;
+                    if let Value::Object(tick) = tick {
+                        self.perform_then(
+                            &tick,
+                            Some(Value::Object(thunk.clone())),
+                            Some(Value::Object(thunk)),
+                        )?;
+                    }
+                    return Ok(());
+                }
                 if matches!(error, Value::Uninitialized) {
                     self.fulfill_promise(promise, Value::Undefined);
                 } else {
@@ -8774,6 +8873,8 @@ impl<'a> Interp<'a> {
                             promise: promise.clone(),
                             error: error.clone(),
                             rejected: false,
+                            awaited: true,
+                            needs_await,
                         },
                     );
                     let failed = JsObject::function(
@@ -8784,6 +8885,8 @@ impl<'a> Interp<'a> {
                             promise: promise.clone(),
                             error,
                             rejected: true,
+                            awaited: true,
+                            needs_await,
                         },
                     );
                     self.perform_then(
@@ -14859,6 +14962,8 @@ enum NativeCall {
         promise: Gc<JsObject>,
         error: Value,
         rejected: bool,
+        awaited: bool,
+        needs_await: bool,
     },
 }
 

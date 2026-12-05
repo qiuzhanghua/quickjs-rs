@@ -1404,6 +1404,10 @@ pub enum Callable {
         error: Value,
         /// Whether this continuation is being called with a rejection reason.
         rejected: bool,
+        /// Whether any disposer has actually been awaited so far.
+        awaited: bool,
+        /// Whether §24.4.3.5's closing `Await(undefined)` still has to happen.
+        needs_await: bool,
     },
     /// One of the two shims `Promise.prototype.finally` installs.
     FinallyShim {
@@ -2041,6 +2045,12 @@ pub struct PromiseState {
     /// A rejection that never is becomes an unhandled-rejection report, which the
     /// reference makes fatal at the end of the job queue.
     pub handled: bool,
+    /// `[[AlreadyResolved]]`, the record the resolving functions share.
+    ///
+    /// It is **not** the status: resolving with a thenable leaves the promise `Pending`
+    /// while the adoption job is queued, yet a later `reject` from the same pair must be a
+    /// no-op (`Promise/exception-after-resolve-in-executor`).
+    pub resolved: bool,
 }
 
 impl Default for PromiseState {
@@ -2049,6 +2059,7 @@ impl Default for PromiseState {
             status: PromiseStatus::Pending,
             reactions: Vec::new(),
             handled: false,
+            resolved: false,
         }
     }
 }

@@ -55,13 +55,32 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     if !matches!(&executor, Value::Object(object) if object.is_callable()) {
         return Err(interp.type_error("Promise executor is not a function"));
     }
-    let (promise, resolve, reject) = interp.new_promise_capability();
-    // A throw from the executor rejects the promise rather than escaping. This is the
-    // documented way to build a rejected promise: `new Promise(() => { throw e })`.
-    if let Err(Signal::Throw(reason)) =
-        interp.call_value(executor, Value::Undefined, vec![resolve, reject])
-    {
-        interp.reject_promise(&promise, reason);
+    // §27.2.3.1 step 3: `OrdinaryCreateFromConstructor(NewTarget, "%PromisePrototype%")`, whose
+    // `Get(newTarget, "prototype")` is fallible. The read happens **after** the executor
+    // check — `Reflect.construct(Promise, [1], badTarget)` is the executor's `TypeError` — but
+    // a getter that throws has to escape as itself (`get-prototype-abrupt`).
+    let new_target = interp.current_new_target();
+    let proto = match new_target.as_object() {
+        Some(target) => match interp.get_property(target, "prototype")? {
+            Some(Value::Object(proto)) => Some(proto),
+            _ => interp.realm.promise_proto.clone(),
+        },
+        None => interp.realm.promise_proto.clone(),
+    };
+    let promise = Interp::make_promise_object(interp.heap, proto);
+    let resolve = interp.builtin_function("", 1, Callable::PromiseResolve(promise.clone()));
+    let reject = interp.builtin_function("", 1, Callable::PromiseReject(promise.clone()));
+    let reject_value = Value::Object(reject.clone());
+    // Step 9–10: a throw from the executor goes to the *resolving function*, not to the state
+    // machine directly — so it is a no-op once the executor has already settled the promise by
+    // calling `resolve` (`exception-after-resolve-in-executor`,
+    // `exception-after-resolve-in-thenable-job`).
+    if let Err(Signal::Throw(reason)) = interp.call_value(
+        executor,
+        Value::Undefined,
+        vec![Value::Object(resolve), reject_value.clone()],
+    ) {
+        interp.call_value(reject_value, Value::Undefined, vec![reason])?;
     }
     Ok(Value::Object(promise))
 }

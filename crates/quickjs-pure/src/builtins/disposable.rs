@@ -221,12 +221,24 @@ fn constructor(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
         }
     };
     // Which kind this is follows from the prototype the object was built with, so the same
-    // native function can serve both constructors.
+    // native function can serve both constructors. The **chain** is walked, not just the
+    // first link: `class My extends AsyncDisposableStack {}` gives an instance whose own
+    // prototype is `My.prototype`, and reading one level made its `move()`/`use()` think it
+    // was the synchronous kind (`move/still-returns-new-asyncdisposablestack-when-subclassed`).
     let async_form = interp
         .realm
         .async_disposable_stack_proto
         .as_ref()
-        .is_some_and(|proto| object.proto().is_some_and(|own| own.ptr_eq(proto)));
+        .is_some_and(|proto| {
+            let mut current = object.proto();
+            while let Some(link) = current {
+                if link.ptr_eq(proto) {
+                    return true;
+                }
+                current = link.proto();
+            }
+            false
+        });
     object.set_disposable_stack(StackState::new(async_form));
     Ok(Value::Object(object))
 }
@@ -243,11 +255,12 @@ fn use_(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         return Err(interp.reference_error("DisposableStack has already been disposed"));
     }
     let method = interp.using_method_for(&value, state.async_form)?;
-    // A nullish resource has a nullish method and is still *counted*: `use(null)` is legal
-    // and disposes to nothing.
-    if !value.is_nullish() {
-        state.resources.push((value.clone(), method));
-    }
+    // A nullish resource has a nullish method and is still *counted*: `use(null)` is legal,
+    // disposes to nothing, and — because every resource on an `AsyncDisposableStack` carries
+    // the async-dispose hint — still makes `disposeAsync` perform its closing
+    // `Await(undefined)`. Dropping the entry made `use(null); disposeAsync()` settle a tick
+    // early (`disposeAsync/explicit-await-for-null`).
+    state.resources.push((value.clone(), method));
     write_back(object, state);
     Ok(value)
 }
