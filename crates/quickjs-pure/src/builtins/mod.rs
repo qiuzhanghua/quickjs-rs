@@ -12,6 +12,7 @@
 //!   test suite asserts on `instanceof` and on `e.name`.
 
 pub(crate) mod array;
+mod async_from_sync;
 mod base64;
 pub mod bigint;
 pub(crate) mod date;
@@ -127,6 +128,7 @@ pub fn install(interp: &mut Interp<'_>) {
     // source reaches for `Array`, `Promise`, `Reflect`, `Object`, `TypeError` and the
     // well-known symbols by name. Every one of those has to exist by now.
     from_async::install(interp);
+    async_from_sync::install(interp);
 }
 
 // ---------------------------------------------------------------------------

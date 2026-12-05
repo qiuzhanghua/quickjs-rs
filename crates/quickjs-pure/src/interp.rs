@@ -219,6 +219,13 @@ pub struct Realm {
     pub data_view_proto: Option<Gc<JsObject>>,
     /// The `AsyncDisposableStack` prototype.
     pub async_disposable_stack_proto: Option<Gc<JsObject>>,
+    /// `CreateAsyncFromSyncIterator`, as a script function.
+    ///
+    /// `GetIterator(obj, async)` has to wrap the synchronous iterator it falls back to, and
+    /// the wrapper's state machine is written in JavaScript (see
+    /// [`crate::builtins::async_from_sync`]). Holding the factory here is what lets the Rust
+    /// side call it without a global name a script could shadow.
+    pub async_from_sync: Option<Value>,
     /// `Iterator.prototype`.
     pub iterator_proto: Option<Gc<JsObject>>,
     /// The `Iterator` constructor itself.
@@ -1376,6 +1383,7 @@ impl<'a> Interp<'a> {
                 typed_array_protos: Vec::new(),
                 data_view_proto: None,
                 async_disposable_stack_proto: None,
+                async_from_sync: None,
                 iterator_proto: None,
                 iterator_ctor: None,
                 iterator_helper_proto: None,
@@ -14443,7 +14451,13 @@ impl<'a> Interp<'a> {
             }
         }
         if absent {
-            return self.get_iterator(value);
+            // §7.4.2 step 5: the synchronous iterator is **wrapped**. `for await` and an async
+            // generator's `yield*` both reach here, and the wrapper is what puts
+            // `PromiseResolve(%Promise%, value)` between the sync iterator's `value` and the
+            // caller — a poisoned `constructor` on that value rejects instead of being
+            // yielded, and a rejection closes the synchronous iterator first.
+            let sync = self.get_iterator(value)?;
+            return self.async_from_sync_iterator(sync);
         }
         let iterator = self.call_value(method, value.clone(), Vec::new())?;
         if !matches!(iterator, Value::Object(_)) {
@@ -14463,6 +14477,25 @@ impl<'a> Interp<'a> {
         }
         Ok(Iterator {
             object: iterator,
+            next,
+        })
+    }
+
+    /// `CreateAsyncFromSyncIterator(syncIteratorRecord)` (§27.1.4.1).
+    ///
+    /// The wrapper itself is script (see [`crate::builtins::async_from_sync`]); this only
+    /// hands it the record and reads back its `next`. Both are properties of the wrapper, so
+    /// the returned [`Iterator`] steps through `%AsyncFromSyncIteratorPrototype%.next`.
+    fn async_from_sync_iterator(&mut self, sync: Iterator) -> JsResult<Iterator> {
+        let Some(factory) = self.realm.async_from_sync.clone() else {
+            // No wrapper installed (a realm whose heap refused to hold it): fall back to the
+            // raw synchronous iterator rather than refusing to iterate at all.
+            return Ok(sync);
+        };
+        let wrapper = self.call_value(factory, Value::Undefined, vec![sync.object, sync.next])?;
+        let next = self.read_field(&wrapper, "next")?;
+        Ok(Iterator {
+            object: wrapper,
             next,
         })
     }
