@@ -327,6 +327,18 @@ impl Parser {
             '(' => self.group(depth),
             '*' | '+' | '?' => Err(self.error("nothing to repeat")),
             ')' => Err(self.error("unmatched ')'")),
+            // Annex B's `InvalidBracedQuantifier`: a well-formed `{n}`, `{n,}` or `{n,m}`
+            // with no atom in front of it is a `SyntaxError`, not a literal brace —
+            // `new RegExp("x{1}{1,}")` throws. A brace that is *not* a valid quantifier is
+            // still an ordinary character (`/a{/` matches `"a{"`), which is what
+            // `counted_quantifier` reporting `None` means.
+            '{' if !self.unicode => {
+                if self.counted_quantifier()?.is_some() {
+                    return Err(self.error("nothing to repeat"));
+                }
+                self.pos += 1;
+                Ok(Node::Char('{' as u32))
+            }
             _ => {
                 self.pos += 1;
                 Ok(Node::Char(self.annex_b_char(c)?))
@@ -434,6 +446,17 @@ impl Parser {
             return Ok(None);
         }
         let text: String = self.chars[start..self.pos].iter().collect();
+        // `MV of DecimalDigits` is an arbitrary-precision integer, and a count past `2^32`
+        // simply never matches a string this engine can hold. Clamping keeps
+        // `new RegExp("b{" + Number.MAX_SAFE_INTEGER + "}")` compilable, which
+        // `quantifier-integer-limit` asserts; refusing it was a `SyntaxError` the spec does
+        // not ask for.
+        if let Ok(parsed) = text.parse::<u32>() {
+            return Ok(Some(parsed));
+        }
+        if text.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(Some(u32::MAX));
+        }
         text.parse().map(Some).map_err(|_| {
             self.pos = start;
             self.error("quantifier is too large")
@@ -1320,9 +1343,11 @@ impl Parser {
                 self.pos += 1;
                 let (negated, ranges) = class_for(e);
                 if negated {
-                    // `[\D]` means "not a digit", which cannot be expressed as a range
-                    // list. Saying so beats matching the wrong set.
-                    return Err(self.error("negated class escape inside [...] is not supported"));
+                    // `[\D]` means "not a digit". A negated escape inside a class is a
+                    // *nested set*, not a range list — `ClassSet::Predefined` carries the
+                    // inversion, so `[\S]+` and `[\D]` work the same way `[^\d]` always
+                    // has (`S15.10.2.8_A3_T19` is `[\S]+([ \t]+[\S]+)*`).
+                    return Ok(ClassAtom::Nested(ClassSet::Predefined { negated, ranges }));
                 }
                 Ok(ClassAtom::Set(ranges))
             }

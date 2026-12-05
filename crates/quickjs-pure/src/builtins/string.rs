@@ -895,6 +895,9 @@ fn replace_shared(
                 template,
                 &Substitution {
                     input: &text,
+                    matched: text
+                        .get(position..position + pattern.len())
+                        .unwrap_or_default(),
                     position,
                     match_len: pattern.len(),
                     // A string pattern has no capture groups, which is what makes `$1` and

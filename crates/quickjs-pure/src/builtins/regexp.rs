@@ -247,10 +247,10 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     if !interp.is_constructing()
         && matches!(flags, Value::Undefined)
         && let Value::Object(object) = &pattern
-        && object.regexp().is_some()
-        // `IsRegExp(pattern)`, not the internal slot: `[Symbol.match] = false` makes the
-        // object "not a regexp" for this step, so a copy is made
-        // (`call_with_regexp_match_falsy`).
+        // `IsRegExp(pattern)` **is** the test — a plain object with a truthy `@@match` counts,
+        // which is what `from-regexp-like-short-circuit` uses (`{constructor: RegExp,
+        // [Symbol.match]: true}`). Requiring the internal slot as well fell through to the
+        // copy path, where the object is stringified and its `constructor` never read.
         && crate::builtins::string::is_regexp(interp, &pattern)?
     {
         let intrinsic = interp.realm.regexp_ctor.clone();
@@ -319,27 +319,29 @@ pub fn exec_on(
         return Err(interp.type_error("method called on a non-RegExp"));
     };
     let sticky_or_global = data.regex.flags.global || data.regex.flags.sticky;
+    // §22.2.6.2 step 4.b is `ToLength(Get(R, "lastIndex"))` **before** the flag test, so a
+    // non-global regexp still reads (and converts) `lastIndex` — a `valueOf` runs — and only
+    // then is the value discarded. Skipping the read made `exec/failure-lastindex-access`
+    // count zero reads. `ToLength` is **not** a range check — it clamps: `NaN` (so
+    // `undefined`, `null`, or a `valueOf` answering `NaN`) becomes `0`, a negative value
+    // becomes `0`, and a fraction is truncated. Only `+Infinity` survives as "past the end",
+    // which the length check below turns into a `null` result.
+    let raw = interp.get_property(object, "lastIndex")?;
+    let raw = interp.to_js_number(&raw.unwrap_or(Value::Int(0)))?;
+    let raw = if raw.is_nan() || raw < 0.0 {
+        0.0
+    } else if raw.is_infinite() {
+        // Anything at or past `2^53` is past the end of any string.
+        f64::INFINITY
+    } else {
+        raw.trunc()
+    };
     let start = if sticky_or_global {
-        // §22.2.6.2 step 4.b: `ToLength(Get(R, "lastIndex"))`. `ToLength` is **not** a
-        // range check — it clamps: `NaN` (so `undefined`, `null`, a throwing `valueOf` that
-        // answers `NaN`) becomes `0`, a negative value becomes `0`, and a fraction is
-        // truncated. Only `+Infinity` survives as "past the end", which the length check
-        // below turns into a `null` result.
-        let index = interp.get_property(object, "lastIndex")?;
-        let index = interp.to_js_number(&index.unwrap_or(Value::Int(0)))?;
-        let index = if index.is_nan() || index < 0.0 {
-            0.0
-        } else if index.is_infinite() {
-            // Anything at or past `2^53` is past the end of any string.
-            f64::INFINITY
-        } else {
-            index.trunc()
-        };
-        if !index.is_finite() {
+        if !raw.is_finite() {
             interp.set_property(object, "lastIndex", Value::Int(0))?;
             return Ok(Value::Null);
         }
-        index as usize
+        raw as usize
     } else {
         0
     };
@@ -1370,7 +1372,15 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     let mut out: Vec<u16> = Vec::new();
     let mut next_source_position = 0usize;
     for hit in &hits {
-        let start = next_source_position.max(hit.position);
+        // §22.2.6.11 step 14.j.i: a match whose `index` moved **backwards** is an
+        // ill-behaved `exec` override, and the substitution for it is ignored entirely —
+        // neither the replacement nor the skipped text is appended
+        // (`Symbol.replace/g-pos-decrement`). Clamping the start instead duplicated the
+        // replacement.
+        if hit.position < next_source_position {
+            continue;
+        }
+        let start = hit.position;
         if start > units.len() {
             break;
         }
@@ -1493,6 +1503,7 @@ fn substitute_generic(
         template,
         &Substitution {
             input: units,
+            matched,
             position,
             match_len: matched.len(),
             captures: &owned,

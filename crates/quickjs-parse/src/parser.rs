@@ -4625,6 +4625,47 @@ impl<'a> Parser<'a> {
         let TokenKind::RegExp { pattern, flags } = self.current.kind.clone() else {
             unreachable!("re_scan_regex returns a RegExp token")
         };
+        // The flags are validated **here**, at parse time, not when the opcode first runs:
+        // a negative test262 case calls `$DONOTEVALUATE()` and then writes `/./uv`, and an
+        // engine that compiles the literal lazily reports that `Test262Error` instead of the
+        // `SyntaxError` the file is about (`RegExp/prototype/unicodeSets/uv-flags`).
+        //
+        // Only the flags are checked here. The pattern body is the regexp crate's grammar, and
+        // the parser has no dependency on it; a malformed body still throws when the literal
+        // is first evaluated, which is what `/a{/u` and friends rely on.
+        let mut seen = 0u8;
+        for flag in flags.chars() {
+            let bit = match flag {
+                'g' => 1 << 0,
+                'i' => 1 << 1,
+                'm' => 1 << 2,
+                's' => 1 << 3,
+                'y' => 1 << 4,
+                'u' => 1 << 5,
+                'd' => 1 << 6,
+                'v' => 1 << 7,
+                _ => {
+                    return Err(SyntaxError::new(
+                        "invalid regular expression flags",
+                        self.current.span,
+                    ));
+                }
+            };
+            if seen & bit != 0 {
+                return Err(SyntaxError::new(
+                    "duplicate regular expression flag",
+                    self.current.span,
+                ));
+            }
+            seen |= bit;
+        }
+        // `u` and `v` are two dialects of one strict grammar, so a pattern cannot ask for both.
+        if seen & (1 << 5) != 0 && seen & (1 << 7) != 0 {
+            return Err(SyntaxError::new(
+                "invalid regular expression flags",
+                self.current.span,
+            ));
+        }
         self.bump()?;
         Ok(Expr::new(
             ExprKind::RegExp { pattern, flags },

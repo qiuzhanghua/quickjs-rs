@@ -32,6 +32,13 @@ pub(crate) struct Substitution<'a> {
     /// length; for a regexp it is `end - start`, which is *not* `matched.len()` when the
     /// pattern matched half of a surrogate pair.
     pub match_len: usize,
+    /// The match itself, as `ToString(matchValue)` produced it.
+    ///
+    /// Not `input[position .. position + match_len]`: `RegExp.prototype[@@replace]` takes the
+    /// match from an arbitrary value an `exec` override returned, and its `$&` is that value
+    /// converted to a string — not the slice of the input it claims to come from
+    /// (`Symbol.replace/result-coerce-matched`).
+    pub matched: &'a [u16],
     /// Group `n` at `captures[n]`, **capture 0 being the whole match**, with each capture
     /// already reduced to its code units.
     ///
@@ -91,11 +98,7 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
                 at += 2;
             }
             v if v == AMP => {
-                out.extend_from_slice(
-                    sub.input
-                        .get(sub.position..end_of_match)
-                        .unwrap_or_default(),
-                );
+                out.extend_from_slice(sub.matched);
                 at += 2;
             }
             v if v == BACKTICK => {
