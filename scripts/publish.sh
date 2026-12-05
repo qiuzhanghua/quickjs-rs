@@ -272,7 +272,18 @@ fi
 echo "== publish"
 for crate in "${ORDER[@]}"; do
     echo "  $crate"
-    cargo publish -p "$crate" --registry crates-io
+    # A run that dies partway — a 503 from the registry is the usual way — leaves the
+    # first few crates published and the rest not. Re-running has to finish the job
+    # rather than stop at "already exists", or the only way forward is publishing by
+    # hand in dependency order.
+    if publish_log=$(cargo publish -p "$crate" --registry crates-io 2>&1); then
+        printf '%s\n' "$publish_log" | tail -1
+    elif printf '%s' "$publish_log" | already_released; then
+        echo "    already on crates.io at $version — skipping"
+    else
+        printf '%s\n' "$publish_log" >&2
+        exit 1
+    fi
     # crates.io needs a moment before the next crate can resolve this one.
     sleep 20
 done
