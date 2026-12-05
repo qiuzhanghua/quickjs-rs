@@ -50,14 +50,21 @@ const BUFFER: &str = "_buffer";
 const LIST: &str = "_list";
 const CURSOR: &str = "_cursor";
 const CURSOR_INNER: &str = "_cursorInner";
+/// The iterator methods `concat` captured, in the same order as [`LIST`].
+const LIST_METHODS: &str = "_listMethods";
 const MODE: &str = "_mode";
 const KEYS: &str = "_keys";
 const COUNTER: &str = "_counter";
 const PADDING: &str = "_padding";
+/// Per-source `open`/`closed`/`exhausted` state, as a JS array of ints.
+const ZIP_STATES: &str = "_zipStates";
 const DONE: &str = "_done";
 
 /// Set while a helper's `next` is executing, so a re-entrant call is a `TypeError`.
 const RUNNING: &str = "_running";
+/// Whether the helper has yielded at least once, i.e. its generator state is
+/// `suspended-yield` rather than `suspended-start`.
+const STARTED: &str = "_started";
 
 /// `windows(size, undersized)`: whether the last, short window is yielded.
 ///
@@ -550,12 +557,29 @@ fn helper_next(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     // machinery, because these helpers are native functions with hidden slots, not real
     // generator frames.
     if let Some(object) = this.as_object().cloned() {
-        if read_hidden(interp, &object, RUNNING)?.to_boolean() {
+        // A helper that is already **completed** may be re-entered: `return` on a
+        // suspended-start helper completes it *before* closing its sources, so a source's
+        // `return` that calls back into the helper gets `{done: true}`
+        // (`zip/suspended-start-iterator-close-calls-next`).
+        if read_hidden(interp, &object, RUNNING)?.to_boolean()
+            && !read_hidden(interp, &object, DONE)?.to_boolean()
+        {
             return Err(interp.type_error("iterator helper is already running"));
         }
         write_hidden(&object, RUNNING, Value::Bool(true));
         let outcome = helper_step(interp, &this, args);
         write_hidden(&object, RUNNING, Value::Bool(false));
+        // Track `[[GeneratorState]]`: a value handed out means `suspended-yield`, and that
+        // is what tells `return` whether it is resuming abruptly (state `executing` while the
+        // sources are closed) or completing a helper that never started.
+        if let Ok(value) = &outcome
+            && let Some(result) = value.as_object().cloned()
+            && !interp
+                .get_property(&result, "done")?
+                .is_some_and(|done| done.to_boolean())
+        {
+            write_hidden(&object, STARTED, Value::Bool(true));
+        }
         // A throw from a *callback* closes the source (§7.4.11): `map/mapper-throws`
         // counts exactly one `return` call. A throw from the source's own `next` does not
         // — `step_source` has already marked the helper done in that case, which is what
@@ -671,7 +695,21 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 let inner = read_hidden(interp, &object, INNER)?;
                 if let Value::Object(_) = &inner {
                     let inner_record = iterator_record(interp, &inner)?;
-                    if let Some(value) = step(interp, &inner_record)? {
+                    // §27.1.4.3 step 2.f.ii: `IfAbruptCloseIterator(innerValue, iterated)` —
+                    // the **outer** iterator is closed, the inner one is not. Marking the
+                    // helper done afterwards is what stops `helper_next`'s own error path
+                    // from closing the inner one on the way out
+                    // (`flatMap/inner-iterator-not-closed-when-inner-step-throws`).
+                    let stepped = match step(interp, &inner_record) {
+                        Ok(stepped) => stepped,
+                        Err(signal) => {
+                            write_hidden(&object, DONE, Value::Bool(true));
+                            let source = stored_source(&object, interp)?;
+                            let _ = close(interp, &source);
+                            return Err(signal);
+                        }
+                    };
+                    if let Some(value) = stepped {
                         return Ok(value_result(interp, value));
                     }
                     write_hidden(&object, INNER, Value::Undefined);
@@ -780,7 +818,19 @@ fn zip_next_concat(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<Value
         let inner = read_hidden(interp, object, CURSOR_INNER)?;
         if let Value::Object(_) = &inner {
             let record = iterator_record(interp, &inner)?;
-            if let Some(value) = step(interp, &record)? {
+            // `Iterator.concat`'s only `IteratorClose` is the one a *yield* completing
+            // abruptly runs, so a step that throws propagates **without** closing the
+            // iterator it came from. Marking the helper done is what keeps the error path in
+            // `helper_next` from closing it on the way out
+            // (`underlying-iterator-not-closed-when-step-throws`).
+            let stepped = match step(interp, &record) {
+                Ok(stepped) => stepped,
+                Err(signal) => {
+                    write_hidden(object, DONE, Value::Bool(true));
+                    return Err(signal);
+                }
+            };
+            if let Some(value) = stepped {
                 return Ok(value_result(interp, value));
             }
             write_hidden(object, CURSOR_INNER, Value::Undefined);
@@ -796,9 +846,22 @@ fn zip_next_concat(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<Value
             write_hidden(object, DONE, Value::Bool(true));
             return Ok(done_result(interp));
         }
-        // Each source's `Symbol.iterator` is read here, not at construction, so a consumer
-        // that stops early never touches the later sources.
-        let record = iterator_flattenable(interp, &items[cursor], false)?;
+        // Each source's `@@iterator` was read at construction; here the stored method is
+        // *called*, which is the one call `get-iterator-method-only-once` counts.
+        let methods = read_hidden(interp, object, LIST_METHODS)?;
+        let Some(methods) = methods.as_object() else {
+            write_hidden(object, DONE, Value::Bool(true));
+            return Ok(done_result(interp));
+        };
+        let Some(method) = methods.array_get(cursor) else {
+            write_hidden(object, DONE, Value::Bool(true));
+            return Ok(done_result(interp));
+        };
+        let produced = interp.call_value(method, items[cursor].clone(), Vec::new())?;
+        if !matches!(produced, Value::Object(_)) {
+            return Err(interp.type_error("iterator is not an object"));
+        }
+        let record = iterator_record(interp, &produced)?;
         write_hidden(object, CURSOR, Value::Int(cursor as i32 + 1));
         write_hidden(object, CURSOR_INNER, record.object.clone());
         // Only the object is kept: the next loop turn re-derives the record from it, so
@@ -807,7 +870,20 @@ fn zip_next_concat(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<Value
 }
 
 /// `Iterator.zip(...).next()` / `Iterator.zipKeyed(...).next()`.
+/// `Iterator.zip(...).next()` / `Iterator.zipKeyed(...).next()`.
+///
+/// Follows `IteratorZip`'s closure step by step, because every branch of it is a test: which
+/// source is closed when one finishes early, whether the source that threw is closed (it is
+/// not — it is the one whose completion is already abrupt), and whether a mismatched length
+/// in `strict` mode closes the sources *before* or *after* the remaining ones are stepped.
+///
+/// Per-source state is the reference's three values: open, closed, and **exhausted** — the
+/// last one meaning "this source finished, but `longest` mode keeps yielding its padding
+/// value in that position".
 fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult<Value> {
+    const OPEN: i32 = 0;
+    const CLOSED: i32 = 1;
+    const EXHAUSTED: i32 = 2;
     let mode = read_hidden(interp, object, MODE)?.to_number() as i32;
     let records = unpack_records(interp, object)?;
     if records.is_empty() {
@@ -816,97 +892,100 @@ fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult
         write_hidden(object, DONE, Value::Bool(true));
         return Ok(done_result(interp));
     }
-    let mut values = Vec::with_capacity(records.len());
-    let mut exhausted = 0usize;
-    // `stop` is the index that ended this round — either the one whose `next` threw, or
-    // the first one that reported `done`. What happens next depends on it, so it is
-    // remembered rather than recomputed.
-    let mut stop: Option<usize> = None;
-    for (index, record) in records.iter().enumerate() {
-        match step(interp, record) {
-            Ok(Some(value)) => values.push(Some(value)),
-            Ok(None) => {
-                values.push(None);
-                exhausted += 1;
-                if stop.is_none() && mode != 1 {
-                    // `shortest` stops *here* — the sources after it are closed, not
-                    // stepped. `strict` has to keep reading the remaining sources to know
-                    // whether they finished too, so it records the index and continues.
-                    stop = Some(index);
-                    if mode == 0 {
-                        break;
+    let mut states = zip_states(interp, object, records.len())?;
+    let pads = {
+        let stored = read_hidden(interp, object, PADDING)?;
+        stored
+            .as_object()
+            .map(|array| array.array_elements().unwrap_or_default())
+            .unwrap_or_default()
+    };
+    let count = records.len();
+    let mut values: Vec<Value> = Vec::with_capacity(count);
+    for index in 0..count {
+        if states[index] == EXHAUSTED {
+            values.push(pads.get(index).cloned().unwrap_or(Value::Undefined));
+            continue;
+        }
+        let stepped = match step(interp, &records[index]) {
+            Ok(stepped) => stepped,
+            Err(signal) => {
+                // The source that threw is *not* closed — it is the one whose completion is
+                // already abrupt — but everything still open behind it is, in reverse, and
+                // errors raised while closing are swallowed because the original wins.
+                states[index] = CLOSED;
+                write_hidden(object, DONE, Value::Bool(true));
+                zip_close_open(interp, object, &records, &mut states, true);
+                return Err(signal);
+            }
+        };
+        match stepped {
+            Some(value) => {
+                values.push(value);
+                continue;
+            }
+            None => {
+                states[index] = CLOSED;
+                match mode {
+                    0 => {
+                        // `shortest`: the first source to finish ends the zip, and every
+                        // other open source is closed. Here the close runs with a *normal*
+                        // completion, so a throwing `return` is reported.
+                        write_hidden(object, DONE, Value::Bool(true));
+                        if let Some(signal) =
+                            zip_close_open(interp, object, &records, &mut states, false)
+                        {
+                            return Err(signal);
+                        }
+                        return Ok(done_result(interp));
+                    }
+                    2 => {
+                        // `strict`: a source finishing at position 0 means every *other*
+                        // source must have finished too, and that is checked by stepping
+                        // them. Finishing anywhere else is a length mismatch.
+                        if index != 0 {
+                            let signal = interp.type_error("iterators have different lengths");
+                            write_hidden(object, DONE, Value::Bool(true));
+                            zip_close_open(interp, object, &records, &mut states, true);
+                            return Err(signal);
+                        }
+                        for later in 1..count {
+                            match step(interp, &records[later]) {
+                                Ok(None) => states[later] = CLOSED,
+                                Ok(Some(_)) => {
+                                    let signal =
+                                        interp.type_error("iterators have different lengths");
+                                    write_hidden(object, DONE, Value::Bool(true));
+                                    zip_close_open(interp, object, &records, &mut states, true);
+                                    return Err(signal);
+                                }
+                                Err(signal) => {
+                                    states[later] = CLOSED;
+                                    write_hidden(object, DONE, Value::Bool(true));
+                                    zip_close_open(interp, object, &records, &mut states, true);
+                                    return Err(signal);
+                                }
+                            }
+                        }
+                        write_hidden(object, DONE, Value::Bool(true));
+                        return Ok(done_result(interp));
+                    }
+                    _ => {
+                        // `longest`: keep going while at least one source is still open;
+                        // this position now reads its padding value from here on.
+                        if !states.contains(&OPEN) {
+                            write_hidden(object, DONE, Value::Bool(true));
+                            return Ok(done_result(interp));
+                        }
+                        states[index] = EXHAUSTED;
+                        values.push(pads.get(index).cloned().unwrap_or(Value::Undefined));
+                        continue;
                     }
                 }
             }
-            Err(signal) => {
-                // A source that threw is *not* closed — it is already the one whose
-                // completion is abrupt. Everything opened after it is, and in reverse:
-                // `iterator-zip-iteration-strict-iterator-step-abrupt-completion` expects
-                // "call fourth return, call third return" after `second.next()` throws.
-                close_after(interp, &records, index);
-                write_hidden(object, DONE, Value::Bool(true));
-                return Err(signal);
-            }
         }
     }
-    // Three ways this round can end, and they differ in what gets closed.
-    //
-    //  * every source finished together — a clean end, and nothing is closed: there is no
-    //    live iterator left to tell (`strict-checks-remaining-done` counts zero `return`
-    //    calls);
-    //  * the zip stops early — the sources *after* the one that finished are still live and
-    //    are closed in reverse, while the one that reported `done` is already finished;
-    //  * `strict` sees a mismatch — an error, and the same reverse close.
-    let all_done = exhausted == records.len();
-    match mode {
-        // shortest: the first source to finish ends the zip. Every *other* source is
-        // closed — including ones before it — in reverse order, and a throwing `return`
-        // does not stop the unwind: the first such error is remembered and thrown at the
-        // end (`shortest-iterator-close-abrupt-completion` expects `fourth return` to
-        // throw and still see `third return` and `first return` after it).
-        0 => {
-            if let Some(index) = stop {
-                write_hidden(object, DONE, Value::Bool(true));
-                if let Some(signal) = close_all_except(interp, &records, index) {
-                    return Err(signal);
-                }
-                return Ok(done_result(interp));
-            }
-        }
-        // longest: only when every source is finished.
-        1 => {
-            if all_done {
-                write_hidden(object, DONE, Value::Bool(true));
-                return Ok(done_result(interp));
-            }
-        }
-        // strict: all must agree.
-        _ => {
-            if all_done {
-                write_hidden(object, DONE, Value::Bool(true));
-                return Ok(done_result(interp));
-            }
-            if let Some(index) = stop {
-                write_hidden(object, DONE, Value::Bool(true));
-                close_after(interp, &records, index);
-                return Err(interp.type_error("iterators have different lengths"));
-            }
-        }
-    }
-    // A missing value in `longest` mode comes from the `padding` option, which is what
-    // `{mode:"longest", padding:["pad"]}` means: pad that source with `"pad"`.
-    let pads = read_hidden(interp, object, PADDING)?;
-    let pad_values = pads
-        .as_object()
-        .map(|array| array.array_elements().unwrap_or_default())
-        .unwrap_or_default();
-    let values: Vec<Value> = values
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| {
-            value.unwrap_or_else(|| pad_values.get(index).cloned().unwrap_or(Value::Undefined))
-        })
-        .collect();
+    write_zip_states(interp, object, &states);
     let result = if keyed {
         let keys = read_hidden(interp, object, KEYS)?;
         let names = keys
@@ -915,25 +994,23 @@ fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult
             .unwrap_or_default();
         // A **null** prototype, not `Object.prototype`: the result is a plain record whose
         // keys come from script data, so inheriting anything would let a key like
-        // `toString` collide with a method. `results-object-has-default-attributes` and
-        // `results-object-from-array` both check this.
+        // `toString` collide with a method.
         let entry = interp.new_object(None);
         for (index, value) in values.into_iter().enumerate() {
             let Some(name) = names.get(index).cloned() else {
                 continue;
             };
-            // The stored key is a `Value` so that a symbol key stays a symbol; turning it
-            // into text here made `zipKeyed({[sym]: xs})` drop the property entirely.
             let key = match &name {
                 Value::Symbol(symbol) => crate::object::PropertyKey::Symbol(symbol.clone()),
                 Value::String(text) => crate::object::PropertyKey::String(text.wtf8().clone()),
-                _ => continue,
+                other => crate::object::PropertyKey::from(other.to_js_string()),
             };
             entry.define_key(&key, Property::with_attributes(value, true, true));
         }
         Value::Object(entry)
     } else {
-        Value::Object(interp.new_array(values))
+        let array = interp.new_array(values);
+        Value::Object(array)
     };
     Ok(value_result(interp, result))
 }
@@ -946,7 +1023,33 @@ fn stored_source(object: &JsObject, interp: &mut Interp<'_>) -> JsResult<crate::
     })
 }
 
-fn helper_return(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+fn helper_return(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // §27.1.4.4 step 1 applies to `return` as much as to `next`: a helper is a generator,
+    // and re-entering one that is running is a `TypeError`. The case that notices is a
+    // source `return` that calls back into the helper it belongs to
+    // (`concat/throws-typeerror-when-generator-is-running-return`).
+    let guard = this.as_object().cloned();
+    if let Some(object) = &guard {
+        // A helper that is already **completed** may be re-entered: a `return` on a
+        // suspended-start helper sets the state to completed *before* closing the sources, so
+        // a source's `return` that calls back into the helper gets `{done: true}`
+        // (`zip/suspended-start-iterator-close-calls-next`).
+        if read_hidden(interp, object, RUNNING)?.to_boolean()
+            && !read_hidden(interp, object, DONE)?.to_boolean()
+        {
+            return Err(interp.type_error("iterator helper is already running"));
+        }
+        write_hidden(object, RUNNING, Value::Bool(true));
+    }
+    let outcome = helper_return_body(interp, this, args);
+    if let Some(object) = &guard {
+        write_hidden(object, RUNNING, Value::Bool(false));
+    }
+    outcome
+}
+
+/// [`helper_return`] without the re-entrancy guard.
+fn helper_return_body(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     // Closing a helper closes what is underneath it, once. Without the propagation a
     // `for…of` over `xs.map(f)` that breaks early would leave `xs` open.
     //
@@ -964,7 +1067,24 @@ fn helper_return(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
         if read_hidden(interp, &object, DONE)?.to_boolean() {
             return Ok(done_result(interp));
         }
-        close_helper(interp, &object)?;
+        // §27.1.4.4 step 4 splits on `[[GeneratorState]]`:
+        //
+        // * `suspended-start` sets the state to `completed` **before** `IteratorCloseAll`, so
+        //   a source's `return` that calls back into the helper gets `{done: true}`
+        //   (`zip/suspended-start-iterator-close-calls-next`);
+        // * `suspended-yield` is a `GeneratorResumeAbrupt`, so the state is `executing` while
+        //   the sources close and the same callback is a `TypeError`
+        //   (`zip/suspended-yield-iterator-close-calls-return`).
+        if read_hidden(interp, &object, STARTED)?.to_boolean() {
+            // The helper is completed either way — a source whose `return` throws must not
+            // leave it steppable (`concat/return-method-throws` checks the next two calls).
+            let outcome = close_underlying(interp, &object);
+            write_hidden(&object, DONE, Value::Bool(true));
+            outcome?;
+        } else {
+            write_hidden(&object, DONE, Value::Bool(true));
+            close_underlying(interp, &object)?;
+        }
     }
     Ok(done_result(interp))
 }
@@ -980,6 +1100,11 @@ fn close_helper(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<()> {
         return Ok(());
     }
     write_hidden(object, DONE, Value::Bool(true));
+    close_underlying(interp, object)
+}
+
+/// [`close_helper`] without the `DONE` bookkeeping, for the caller that has already set it.
+fn close_underlying(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<()> {
     for slot in [INNER, CURSOR_INNER] {
         let inner = read_hidden(interp, object, slot)?;
         if let Value::Object(_) = &inner {
@@ -1000,23 +1125,20 @@ fn close_helper(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<()> {
     let kind = read_hidden(interp, object, KIND)?.to_number() as i32;
     if kind == KIND_ZIP || kind == KIND_ZIP_KEYED {
         let records = unpack_records(interp, object)?;
-        // Reverse order, **and closing continues** after one of them throws: the first
-        // exception becomes the completion and the rest are ignored, exactly like an
-        // `IteratorClose` loop with an already-thrown completion
-        // (`zip/iterator-zip-iteration-iterator-close-abrupt-completion`: `third` succeeds,
-        // `second` throws `ExpectedError`, `first` throws `Test262Error`, and the caller
-        // sees `ExpectedError` — after `first.return` has still been called).
-        let mut failure: Option<crate::interp::Signal> = None;
-        for record in records.iter().rev() {
-            if let Err(signal) = close(interp, record)
-                && failure.is_none()
-            {
-                failure = Some(signal);
-            }
-        }
-        if let Some(signal) = failure {
+        // Only the sources still **open** are closed: one that already finished, or that is
+        // being padded, has nothing left to release (`longest-…-close-abrupt-completion`
+        // expects the finished fourth source to be left alone).
+        let mut states =
+            zip_states(interp, object, records.len()).unwrap_or_else(|_| vec![0; records.len()]);
+        // `DONE` is deliberately **not** set here: while a `suspended-yield` helper closes its
+        // sources its generator state is `executing`, so a source's `return` that calls back
+        // into the helper must be a `TypeError` (`suspended-yield-iterator-close-calls-return`).
+        // The caller sets it once the close finishes.
+        // The first failure is the completion, and the rest of the unwind still happens.
+        if let Some(signal) = zip_close_open(interp, object, &records, &mut states, false) {
             return Err(signal);
         }
+        return Ok(());
     }
     Ok(())
 }
@@ -1509,13 +1631,36 @@ fn wrap_return(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
     let Some(object) = this.as_object().cloned() else {
         return Err(interp.type_error("not an object"));
     };
+    // §27.1.4.2.2 step 2 is `RequireInternalSlot(O, [[Iterated]])`: only a wrapper this
+    // function built may answer. Testing for the hidden slot rather than for "not an object"
+    // is what makes `%WrapForValidIteratorPrototype%.return.call({})` a `TypeError` **and**
+    // leaves a property-bag observer with no reads at all
+    // (`from/return-method-throws-for-invalid-this`).
+    if !matches!(
+        read_hidden(interp, &object, KIND)?,
+        Value::Int(kind) if kind == KIND_WRAP
+    ) {
+        return Err(interp.type_error("receiver is not a wrapped iterator"));
+    }
     let source = read_hidden(interp, &object, SOURCE)?;
-    let record = crate::interp::Iterator {
-        object: source,
-        next: read_hidden(interp, &object, SOURCE_NEXT)?,
+    let Value::Object(iterator) = &source else {
+        return Err(interp.type_error("receiver is not a wrapped iterator"));
     };
-    close(interp, &record)?;
-    Ok(done_result(interp))
+    // §27.1.4.2.2 step 3: `GetMethod(iterator, "return")`, then `Call` it and hand its answer
+    // back **unchanged** — the wrapper is transparent, so the caller sees the object the
+    // underlying iterator made (`from/return-method-calls-base-return-method`), and nothing
+    // happens at all when the method is absent.
+    let key = crate::object::PropertyKey::from("return");
+    let Some(method) = interp.get_property_key(iterator, &key)? else {
+        return Ok(done_result(interp));
+    };
+    if matches!(method, Value::Undefined | Value::Null) {
+        return Ok(done_result(interp));
+    }
+    if !matches!(&method, Value::Object(function) if function.is_callable()) {
+        return Err(interp.type_error("return is not a function"));
+    }
+    interp.call_value(method, source, Vec::new())
 }
 
 fn concat(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1532,6 +1677,7 @@ fn concat(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
     // (`get-iterator-method-only-once` counts one property read and zero calls), so what is
     // stored is the iterable, not an iterator.
     let mut items = Vec::with_capacity(args.len());
+    let mut methods = Vec::with_capacity(args.len());
     let key = interp
         .realm
         .well_known_key(crate::interp::WellKnown::Iterator);
@@ -1544,11 +1690,17 @@ fn concat(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
             return Err(interp.type_error("iterable has no iterator method"));
         }
         items.push(item.clone());
+        // The *method* is kept, not just the iterable: `GetIteratorDirect(iterable)` is
+        // `Call(method, iterable)`, and re-reading `@@iterator` at step time is a second
+        // property read (`get-iterator-method-only-once` counts one read in total).
+        methods.push(method);
     }
     let helper = iterator_object(interp, KIND_CONCAT)?;
     if let Value::Object(object) = &helper {
         let list = interp.new_array(items);
         write_hidden(object, LIST, Value::Object(list));
+        let method_list = interp.new_array(methods);
+        write_hidden(object, LIST_METHODS, Value::Object(method_list));
         write_hidden(object, CURSOR, Value::Int(0));
         write_hidden(object, CURSOR_INNER, Value::Undefined);
     }
@@ -1586,42 +1738,86 @@ fn zip(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
         return Err(interp.type_error("not an object"));
     };
     let mode = zip_mode(interp, args.get(1))?;
-    // Only `longest` can pad, so only `longest` reads the option.
-    let pad_source = if mode == 1 {
-        match zip_padding_option(interp, args.get(1))? {
-            Some(value) => Some(interp.get_iterator(&value)?),
-            None => None,
-        }
+    // §27.1.3.1 step 4: `padding` is only **read** in `longest` mode — a getter here must not
+    // fire for `shortest` — and only the value is taken; its iterator is opened *after* the
+    // sources, which is why a poisoned `padding[@@iterator]` closes them
+    // (`padding-iteration-get-iterator-abrupt-completion`).
+    let pad_option = if mode == 1 {
+        zip_padding_option(interp, args.get(1))?
     } else {
         None
     };
     let outer = interp.get_iterator(&Value::Object(iterables))?;
     let mut records = Vec::new();
-    let mut pads = Vec::new();
     // Collect first, then commit: the sources that were already opened have to be closed
     // if a later one fails, and they are closed in reverse order (the most recently opened
     // first), which `iterables-iteration-get-iterator-flattenable-abrupt-completion` counts.
-    let outcome = (|| -> JsResult<()> {
-        while let Some(item) = step(interp, &outer)? {
-            if !matches!(item, Value::Object(_)) {
-                return Err(interp.type_error("not an object"));
+    loop {
+        let item = match step(interp, &outer) {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(signal) => {
+                // The outer iterator is **not** closed: it is the one whose completion is
+                // already abrupt (`iterables-iteration-iterator-step-value-abrupt-completion`
+                // counts no `return` on it).
+                zip_close_collected(interp, &records);
+                return Err(signal);
             }
-            records.push(iterator_flattenable(interp, &item, false)?);
-            pads.push(match &pad_source {
-                Some(source) => step(interp, source)?.unwrap_or(Value::Undefined),
-                None => Value::Undefined,
-            });
+        };
+        let record = match iterator_flattenable(interp, &item, false) {
+            Ok(record) => record,
+            Err(signal) => {
+                zip_close_collected(interp, &records);
+                let _ = close(interp, &outer);
+                return Err(signal);
+            }
+        };
+        records.push(record);
+    }
+    let count = records.len();
+    let mut pads = vec![Value::Undefined; count];
+    if let Some(option) = pad_option {
+        // §27.1.3.1 step 6: pull one padding value per position, then close the padding
+        // iterator — its `return` is called even when it never ran out
+        // (`padding-iteration` records `padding::return`).
+        let source = match interp.get_iterator(&option) {
+            Ok(source) => source,
+            Err(signal) => {
+                zip_close_collected(interp, &records);
+                return Err(signal);
+            }
+        };
+        let mut pulled = 0usize;
+        while pulled < count {
+            match step(interp, &source) {
+                Ok(Some(value)) => {
+                    pads[pulled] = value;
+                    pulled += 1;
+                }
+                Ok(None) => break,
+                Err(signal) => {
+                    zip_close_collected(interp, &records);
+                    return Err(signal);
+                }
+            }
         }
-        Ok(())
-    })();
-    if let Err(signal) = outcome {
-        for record in records.iter().rev() {
-            let _ = close(interp, record);
+        // Still open means the pull stopped at `count` rather than at `done`, and closing it
+        // is part of the specification — a throwing `return` here is reported.
+        if pulled == count
+            && let Err(signal) = close(interp, &source)
+        {
+            zip_close_collected(interp, &records);
+            return Err(signal);
         }
-        let _ = close(interp, &outer);
-        return Err(signal);
     }
     finish_zip(interp, KIND_ZIP, mode, records, pads, None)
+}
+
+/// Close a partially-built source list, in reverse, ignoring every failure.
+fn zip_close_collected(interp: &mut Interp<'_>, records: &[crate::interp::Iterator]) {
+    for record in records.iter().rev() {
+        let _ = close(interp, record);
+    }
 }
 
 /// `Iterator.zipKeyed(iterables, options)`.
@@ -1648,6 +1844,7 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     let mut keys = Vec::new();
     let mut records = Vec::new();
     let mut pads = Vec::new();
+    let mut pad_keys = Vec::new();
     // The key list is snapshotted once, but each key's *enumerability* is re-read at the
     // moment it is reached. That is observable and tested: `iterables-iteration-enumerable`
     // makes `c` non-enumerable from inside `b`'s getter and expects `c` to be skipped, then
@@ -1679,12 +1876,12 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
                 return Err(interp.type_error("not an object"));
             }
             records.push(iterator_flattenable(interp, &item, false)?);
-            pads.push(match &padding {
-                Some(map) => interp
-                    .get_property_key(map, &key)?
-                    .unwrap_or(Value::Undefined),
-                None => Value::Undefined,
-            });
+            // The padding value is read **after** every source is collected (§27.1.3.2
+            // step 6), so a throwing getter still closes all of them
+            // (`zipKeyed/padding-iteration-get-abrupt-completion` expects `third return`
+            // too). The key is remembered here and resolved below.
+            pads.push(Value::Undefined);
+            pad_keys.push(key.clone());
             // Kept as a `Value` so a symbol key stays a symbol in the result object.
             keys.push(match &key {
                 crate::object::PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
@@ -1698,7 +1895,74 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
         let _ = close_all_except(interp, &records, usize::MAX);
         return Err(signal);
     }
+    if let Some(map) = &padding {
+        for (index, key) in pad_keys.iter().enumerate() {
+            match interp.get_property_key(map, key) {
+                Ok(value) => pads[index] = value.unwrap_or(Value::Undefined),
+                Err(signal) => {
+                    let _ = close_all_except(interp, &records, usize::MAX);
+                    return Err(signal);
+                }
+            }
+        }
+    }
     finish_zip(interp, KIND_ZIP_KEYED, mode, records, pads, Some(keys))
+}
+
+/// The per-source state array, created open on first use.
+fn zip_states(interp: &mut Interp<'_>, object: &JsObject, count: usize) -> JsResult<Vec<i32>> {
+    let stored = read_hidden(interp, object, ZIP_STATES)?;
+    if let Some(array) = stored.as_object() {
+        let states: Vec<i32> = array
+            .array_elements()
+            .unwrap_or_default()
+            .iter()
+            .map(|value| value.to_number() as i32)
+            .collect();
+        if states.len() == count {
+            return Ok(states);
+        }
+    }
+    // A fresh zip starts with every source open.
+    let _ = interp;
+    Ok(vec![0i32; count])
+}
+
+/// Persist the states, so the next `next()` sees which sources finished.
+fn write_zip_states(interp: &mut Interp<'_>, object: &JsObject, states: &[i32]) {
+    let values: Vec<Value> = states.iter().map(|state| Value::Int(*state)).collect();
+    let array = interp.new_array(values);
+    write_hidden(object, ZIP_STATES, Value::Object(array));
+}
+
+/// Close every still-open source, in reverse order.
+///
+/// `pending` is `true` when an exception is already on its way out: §7.4.11 step 6 then
+/// keeps that first exception and ignores whatever `return` raises, which is why
+/// `iterator-zip-iteration-iterator-close-abrupt-completion` sees `ExpectedError` even though
+/// a later `return` threw `Test262Error`.
+fn zip_close_open(
+    interp: &mut Interp<'_>,
+    object: &JsObject,
+    records: &[crate::interp::Iterator],
+    states: &mut [i32],
+    pending: bool,
+) -> Option<crate::interp::Signal> {
+    let mut failure = None;
+    for index in (0..records.len()).rev() {
+        if states[index] != 0 {
+            continue;
+        }
+        states[index] = 1;
+        if let Err(signal) = close(interp, &records[index])
+            && failure.is_none()
+            && !pending
+        {
+            failure = Some(signal);
+        }
+    }
+    write_zip_states(interp, object, states);
+    failure
 }
 
 /// `IteratorClose` for every source except `skip`, in reverse order.
@@ -1722,18 +1986,6 @@ fn close_all_except(
         }
     }
     first_error
-}
-
-/// `IteratorClose` for every source after `index`, in reverse order.
-///
-/// Reverse because the spec unwinds a partially-built list: the most recently opened
-/// iterator is the first to be told it will not be read again. Errors are swallowed — the
-/// completion being propagated is already abrupt, and §7.4.11 step 6 says the original
-/// error wins.
-fn close_after(interp: &mut Interp<'_>, records: &[crate::interp::Iterator], index: usize) {
-    for record in records.iter().skip(index + 1).rev() {
-        let _ = close(interp, record);
-    }
 }
 
 fn finish_zip(

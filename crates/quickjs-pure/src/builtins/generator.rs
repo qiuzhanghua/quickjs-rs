@@ -193,6 +193,18 @@ pub fn install(interp: &mut Interp<'_>, proto: &Gc<JsObject>) {
         trampoline
     });
     async_function.set_constructible(true);
+    // §27.7.1: `%AsyncFunction%` is itself a subclass of `Function` — its `[[Prototype]]` is
+    // the `Function` constructor, not `Function.prototype`. `AsyncFunction-is-subclass`
+    // compares them with `assert.sameValue`, and the print formatter made the two look alike
+    // (`function () { [native code] }` both), which is how this went unnoticed.
+    if let Some(Value::Object(function_constructor)) = interp
+        .realm
+        .global
+        .own_property("Function")
+        .and_then(|p| p.value)
+    {
+        async_function.set_proto(Some(function_constructor));
+    }
     let async_function_proto = interp.new_object(Some(function_proto.clone()));
     async_function.define(
         "prototype",
