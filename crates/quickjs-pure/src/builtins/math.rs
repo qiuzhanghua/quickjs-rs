@@ -5,6 +5,7 @@
 //! `Math.round(-0.5)` is `-0` and not `-1`; and `Math.min`/`max` return `NaN` if any
 //! argument is `NaN`, even though `Math.min(1, NaN)` could be read as `1`.
 
+use crate::bigint::BigInt;
 use crate::builtins::{arg, define_method, install_tag};
 use crate::interp::{Interp, JsResult};
 use crate::object::Property;
@@ -423,10 +424,12 @@ fn clz32(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Valu
 /// `1.0000000000000002`: the tiny terms break the tie that `2^-53` alone would lose,
 /// while Kahan/Neumaier summation still rounds that final `1 + 2^-53` back to `1`.
 ///
-/// The accumulator is a three-term expansion — `hi` plus two correction terms that
-/// together carry roughly 159 bits — which is enough for the sums a script builds out
-/// of doubles. Each addition is a `two_sum`, pushing what the hardware rounded into
-/// the next term down.
+/// The accumulator is an **exact expansion** — Shewchuk's algorithm, the one CPython's
+/// `math.fsum` uses — not a fixed three-term one. A three-term expansion carries about
+/// 159 bits, which is exact only while the sum's dynamic range fits in that; the moment a
+/// `1e308` and a `1e-1` meet it has to give up, and
+/// `[1e308, 1e308, 0.1, 0.1, 1e30, 0.1, -1e30, -1e308, -1e308]` came back `Infinity`
+/// instead of `0.30000000000000004` (`sumPrecise/sum`).
 fn sum_precise(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     // §21.3.2.34 step 3 is `GetIterator(items, sync)`: any **iterable** works, so a
     // generator and an array with an overridden `@@iterator` both count.
@@ -435,7 +438,7 @@ fn sum_precise(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         return Err(interp.type_error("Math.sumPrecise argument is not iterable"));
     }
     let iterator = interp.get_iterator(&iterable)?;
-    let mut accumulator = Accumulator::default();
+    let mut expansion = Expansion::default();
     let mut seen = false;
     loop {
         let (element, done) = interp.iterator_step(&iterator)?;
@@ -447,94 +450,153 @@ fn sum_precise(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
             return Err(interp.type_error("Math.sumPrecise element is not a number"));
         }
         seen = true;
-        let number = number_of(interp, element)?;
-        accumulator.add(number);
+        expansion.add(number_of(interp, element)?);
     }
-    // The empty sum is `-0`, which is what the reference returns and what the
-    // addition identity for this operation is defined as.
+    // The empty sum is `-0`, which is the addition identity this operation is defined with
+    // and what the reference returns (`sum-is-minus-zero`).
     if !seen {
         return Ok(Value::Float(-0.0));
     }
-    Ok(Value::Float(accumulator.finish()))
+    Ok(Value::Float(expansion.finish()))
 }
 
-/// A three-term exact-enough floating point accumulator.
-#[derive(Default)]
-struct Accumulator {
-    hi: f64,
-    mid: f64,
-    lo: f64,
+/// An exact accumulator: the running sum as a fixed-point integer in units of `2^-1074`.
+///
+/// Every finite `double` is `mantissa × 2^exponent` with `exponent >= -1074` — the smallest
+/// subnormal — so their sum is too, and a `BigInt` holds it with no loss at all. Cancellation
+/// and dynamic range therefore cost nothing, which no floating-point accumulator can manage:
+/// a three-term expansion carries ~159 bits and had to give up the moment a `1e308` and a
+/// `1e-1` met, and even the exact `f64`-only Shewchuk expansion overflows *intermediately* on
+/// `[1e308, 1e308, …, -1e308, -1e308]` even though the sum is `0.30000000000000004`
+/// (`sumPrecise/sum`).
+struct Expansion {
+    /// The running sum in units of `2^-1074`.
+    total: BigInt,
+    positive_infinity: bool,
+    negative_infinity: bool,
+    nan: bool,
+    /// The sign a **zero** result takes: `-0` only while every value so far has been `-0`,
+    /// which is IEEE addition's rule and what `sum-is-minus-zero` checks
+    /// (`[-0, -0]` is `-0`, `[-0, 0]` is `0`).
+    zero_is_minus: bool,
 }
 
-impl Accumulator {
+impl Default for Expansion {
+    fn default() -> Expansion {
+        Expansion {
+            total: BigInt::zero(),
+            positive_infinity: false,
+            negative_infinity: false,
+            nan: false,
+            // An empty list sums to `-0`.
+            zero_is_minus: true,
+        }
+    }
+}
+
+impl Expansion {
     fn add(&mut self, value: f64) {
-        let (hi, error) = two_sum(self.hi, value);
-        self.hi = hi;
-        // The error is at most half an ulp of `hi`, so it belongs one term down; the
-        // previous `mid` may drop further still.
-        let (mid, error) = two_sum(self.mid, error);
-        self.mid = mid;
-        self.lo += error;
-    }
-
-    /// Round the expansion once, breaking ties with whatever is left below.
-    fn finish(&self) -> f64 {
-        let s = self.hi;
-        // An overflowed sum is already the answer; adding the corrections to an
-        // infinity would turn it into `NaN`.
-        if s.is_infinite() {
-            return s;
+        if value.is_nan() {
+            self.nan = true;
+            return;
         }
-        if self.mid == 0.0 && self.lo == 0.0 {
-            return s;
-        }
-        // Half an ulp at `s`'s own magnitude, which is the tie threshold.
-        let upward = next_after(s) - s;
-        let downward = s - next_after_toward_zero(s);
-        // The tail is `mid + lo`; compare it with the two half-ulps.
-        let tail = self.mid + self.lo;
-        if tail > 0.0 {
-            if tail > upward / 2.0 || (tail == upward / 2.0 && self.lo != 0.0) {
-                return next_after(s);
+        if value.is_infinite() {
+            if value > 0.0 {
+                self.positive_infinity = true;
+            } else {
+                self.negative_infinity = true;
             }
-        } else if tail < 0.0
-            && (-tail > downward / 2.0 || (-tail == downward / 2.0 && self.lo != 0.0))
-        {
-            return next_after_toward_zero(s);
+            return;
         }
-        s
+        let bits = value.to_bits();
+        let negative = bits >> 63 == 1;
+        let biased = ((bits >> 52) & 0x7ff) as i64;
+        let fraction = bits & ((1u64 << 52) - 1);
+        // A subnormal has an implied zero leading bit and the smallest exponent, which is
+        // exactly what a zero exponent field encodes; a normal one has the implicit bit.
+        let (mantissa, exponent) = if biased == 0 {
+            (fraction, -1074)
+        } else {
+            (fraction | (1u64 << 52), biased - 1075)
+        };
+        if mantissa == 0 {
+            self.zero_is_minus &= negative;
+            return;
+        }
+        self.zero_is_minus = false;
+        let term = BigInt::from_u64(mantissa).shl((exponent + 1074) as u64);
+        self.total = if negative {
+            self.total.sub(&term)
+        } else {
+            self.total.add(&term)
+        };
+    }
+
+    /// The exact sum rounded to a `double` once, ties to even.
+    fn finish(&self) -> f64 {
+        // `+∞` and `-∞` together have no sum, and one `NaN` anywhere poisons the whole thing.
+        if self.nan || (self.positive_infinity && self.negative_infinity) {
+            return f64::NAN;
+        }
+        if self.positive_infinity {
+            return f64::INFINITY;
+        }
+        if self.negative_infinity {
+            return f64::NEG_INFINITY;
+        }
+        if self.total.is_zero() {
+            return if self.zero_is_minus { -0.0 } else { 0.0 };
+        }
+        let negative = self.total.is_negative();
+        let magnitude = self.total.abs();
+        let bits = magnitude.bit_length();
+        // The leading bit of the *value*, since the integer counts units of `2^-1074`.
+        let leading = bits as i64 - 1 - 1074;
+        if leading > 1023 {
+            return if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+        }
+        // 53 bits for a normal result, fewer once the exponent is below the subnormal
+        // threshold — the value becomes a subnormal with that many bits of precision, and
+        // rounding it to 53 first would round twice.
+        let precision = if leading >= -1022 { 53 } else { leading + 1075 };
+        let drop = (bits as i64 - precision).max(0) as u64;
+        let mut significand = magnitude.shr(drop);
+        if drop > 0 {
+            // Round to nearest, ties to even: compare what was dropped with half.
+            let dropped = magnitude.sub(&significand.shl(drop));
+            let half = BigInt::one().shl(drop - 1);
+            let up = match dropped.cmp(&half) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => significand.to_u64_wrapping() % 2 == 1,
+                std::cmp::Ordering::Less => false,
+            };
+            if up {
+                significand = significand.add(&BigInt::one());
+            }
+        }
+        // At most 2^53, so the conversion is exact and only the scale is left.
+        let value = scale_by_power_of_two(significand.to_u64_wrapping() as f64, drop as i64 - 1074);
+        if negative { -value } else { value }
     }
 }
 
-/// `a + b` plus what the addition lost.
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let sum = a + b;
-    let recovered = b - (sum - a);
-    (sum, recovered)
-}
-
-/// The next representable double away from zero.
-fn next_after(value: f64) -> f64 {
-    if value == 0.0 {
-        return f64::from_bits(1);
+/// `mantissa × 2^exponent`, exactly.
+///
+/// In two steps when the exponent is below the normal range: the scale factors themselves
+/// have to be representable, and `2^-1074` is not (it is the smallest *subnormal*). Splitting
+/// at `-537` keeps every intermediate normal, and the caller has already rounded `mantissa`
+/// to what the result can hold, so each multiplication is exact.
+fn scale_by_power_of_two(mut mantissa: f64, mut exponent: i64) -> f64 {
+    const SPLIT: i64 = 537;
+    while exponent < -1022 {
+        mantissa *= f64::from_bits(((-SPLIT + 1023) as u64) << 52);
+        exponent += SPLIT;
     }
-    if value > 0.0 {
-        f64::from_bits(value.to_bits() + 1)
-    } else {
-        f64::from_bits(value.to_bits() - 1)
-    }
-}
-
-/// The next representable double toward zero.
-fn next_after_toward_zero(value: f64) -> f64 {
-    if value == 0.0 {
-        return 0.0;
-    }
-    if value > 0.0 {
-        f64::from_bits(value.to_bits() - 1)
-    } else {
-        f64::from_bits(value.to_bits() + 1)
-    }
+    mantissa * f64::from_bits(((exponent + 1023) as u64) << 52)
 }
 
 /// `Math.random`.

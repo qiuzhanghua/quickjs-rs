@@ -89,7 +89,13 @@ impl Test {
         let Some(block) = metadata_block(&source) else {
             return test;
         };
-        let mut lines = block.lines().peekable();
+        // `lines()` splits on `\n` only, and one test in the suite is written with Carriage
+        // Return line terminators throughout — its whole frontmatter is a single `\n`-line,
+        // so `includes: [nativeFunctionMatcher.js]` was never seen and the harness was never
+        // loaded (`Function/prototype/toString/line-terminator-normalisation-CR`). `\r` is a
+        // LineTerminator in the language the suite is testing, so it splits here too.
+        let normalised = block.replace('\r', "\n");
+        let mut lines = normalised.lines().peekable();
         while let Some(line) = lines.next() {
             let trimmed = line.trim();
             // `negative:` is the only nested mapping, so it is read from the lines that
@@ -157,7 +163,13 @@ impl Test {
         // `regexp-modifiers` because `new RegExp("(?i:a)")` throws. A feature the engine *does* support
         // must not appear here — listing it would hide real failures behind a skip.
         const MISSING_FEATURES: &[&str] = &[
+            // The engine has no `Atomics` namespace at all — it is single-threaded and has
+            // no `SharedArrayBuffer` — so `Atomics.pause`, the one member whose feature tag
+            // is spelled differently, is missing for the same reason. Listing it keeps the
+            // whole family in one bucket instead of reporting five failures for a namespace
+            // that does not exist.
             "Atomics",
+            "Atomics.pause",
             "Atomics.waitAsync",
             "SharedArrayBuffer",
             "Temporal",

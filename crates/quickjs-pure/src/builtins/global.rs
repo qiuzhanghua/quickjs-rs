@@ -75,7 +75,12 @@ pub fn install(interp: &mut Interp<'_>, boolean_proto: &Gc<JsObject>) {
         console.define_data(name, Value::Object(print.clone()));
     }
     global.define_data("console", Value::Object(console));
-    global.define_data("globalThis", Value::Object(global.clone()));
+    // `globalThis` is `{ writable: true, enumerable: false, configurable: true }`
+    // (`global/property-descriptor`); `define_data` would make it enumerable.
+    global.define(
+        "globalThis",
+        Property::with_attributes(Value::Object(global.clone()), true, false),
+    );
 
     for (name, value) in [
         ("undefined", Value::Undefined),

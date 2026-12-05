@@ -112,6 +112,17 @@ impl BigInt {
         self.negative
     }
 
+    /// The number of significant bits in the magnitude: `0` for zero, `1` for `1n`.
+    ///
+    /// `Math.sumPrecise` needs it to know where the leading bit of an exact sum sits, which
+    /// is what decides how many bits survive the final rounding.
+    pub fn bit_length(&self) -> u64 {
+        match self.mag.last() {
+            None => 0,
+            Some(top) => (self.mag.len() as u64 - 1) * 32 + (32 - top.leading_zeros() as u64),
+        }
+    }
+
     /// The value as an `f64`, for the relational comparisons that accept a Number.
     ///
     /// Rounding is the platform's, which is what `BigInt < Number` needs: the comparison is

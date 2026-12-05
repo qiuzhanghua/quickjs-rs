@@ -9285,6 +9285,14 @@ impl<'a> Interp<'a> {
                 // object, the answer is the realm's *intrinsic* prototype for this
                 // constructor, not `%Object.prototype%`.
                 _ => {
+                    // `GetPrototypeFromConstructor` step 4 is `GetFunctionRealm(constructor)`,
+                    // and that is a `TypeError` for a revoked proxy. Without it, `new
+                    // revokedProxy()` quietly produced an `%Object.prototype%` instance —
+                    // `base-ctor-revoked-proxy` revokes the proxy from inside its own `get`
+                    // trap, so it is already revoked when this fallback runs.
+                    if prototype_source.proxy_state().is_some() {
+                        self.proxy_parts(&prototype_source)?;
+                    }
                     let fallback = self.get_property(function, "prototype")?;
                     match fallback {
                         Some(Value::Object(proto)) => Some(proto),
@@ -12284,7 +12292,12 @@ impl<'a> Interp<'a> {
                     compare_bigint_and_f64(b, a).map(std::cmp::Ordering::reverse)
                 }
             }
-            _ => left.to_number().partial_cmp(&right.to_number()),
+            // `ToNumeric` on the pair, which refuses a Symbol rather than answering `NaN`:
+            // `Object(Symbol()) <= ""` is a `TypeError`, and the total `to_number` made it
+            // `false` (`Symbol/prototype/Symbol.toPrimitive/…-ordinary-toprimitive`).
+            _ => self
+                .to_js_number(&left)?
+                .partial_cmp(&self.to_js_number(&right)?),
         };
         Ok(ordering_answer(op, ordering))
     }
@@ -12922,6 +12935,13 @@ impl<'a> Interp<'a> {
 
     fn write_field_key(&mut self, object: &Value, key: &PropertyKey, value: Value) -> JsResult<()> {
         let Value::Object(object) = object else {
+            // `PutValue` on a property of a primitive is a silent no-op in sloppy mode and a
+            // `TypeError` in strict mode: `sym.a = 1` on a Symbol must leave `sym.a`
+            // `undefined` rather than throwing (`Symbol/auto-boxing-non-strict`). `null` and
+            // `undefined` still throw, with their own message.
+            if !self.current_strict() && !matches!(object, Value::Null | Value::Undefined) {
+                return Ok(());
+            }
             return Err(Signal::Throw(self.make_error(
                 "TypeError",
                 &format!("cannot set property '{key}' of {}", object.to_js_string()),
