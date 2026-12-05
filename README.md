@@ -10,7 +10,14 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.5**（patch）—— **模块 Iterator：`IteratorClose` 的三件事。**
+- 📌 **v0.17.6**（patch）—— **模块 String：`ToNumber` 而不是 `to_number`。**
+  全量 test262 **18042 → 18081（98.5%）**，逐用例 **+39 / −0**，String 目录 33 → 1 条。
+  `Value::to_number` 是**总函数**（不跑用户代码），拿它当规范的 `ToNumber` 用，于是「抛错的
+  `valueOf` 该让调用失败」「`Symbol` 该是 `TypeError`」全丢了——`substring(0, new Boolean(2))`
+  得空串、`fromCharCode(Infinity)` 饱和成 65535（`ToUint16` 该给 0）。另有 `IsRegExp` 守卫、
+  模板 `raw` 的行终止符规范化、`[]` 是空字符类、`\k` 的 Annex B 退路。见
+  [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.5（patch）—— **模块 Iterator：`IteratorClose` 的三件事。**
   全量 test262 **18023 → 18042（98.3%）**，逐用例 **+19 / −0**。`close()` 此前把「`return`
   不可调用 / 结果不是对象 / 自己抛错」全当成功（前两类该抛 `TypeError`），多迭代器关闭还要
   **关完并让第一个异常赢**；`zip`/`zipKeyed` 的源存在 `_list` 里而 `close_helper` 只看

@@ -399,7 +399,10 @@ fn template_crlf_is_normalised() {
         panic!()
     };
     assert_eq!(cooked_text(&chunk.cooked).as_deref(), Some("a\nb"));
-    assert_eq!(chunk.raw, "a\r\nb");
+    // `raw` is normalised too: the source text's line terminators are `<LF>` by the time
+    // the template is scanned, so `String.raw` of a CRLF template answers LF — which is
+    // what V8 does and what `String/raw/special-characters` compares against.
+    assert_eq!(chunk.raw, "a\nb");
 }
 
 #[test]

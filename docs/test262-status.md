@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **18042（98.3%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 315 |
+| **可运行中通过** | **18081（98.5%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 276 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,42 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.60 模块 String：`ToNumber` 而不是 `to_number`（✅ 已修，+39 例）
+
+全量 **18042 → 18081（98.5%）**，逐用例 **+39 / −0**；String 目录 33 → 1 条失败。
+
+#### `Value::to_number` 是「总函数」，规范要 `ToNumber`
+
+这一批反复出现的形状：参数转换用了**不会跑用户代码**的 `Value::to_number`，于是
+「抛错的 `valueOf` 该让调用失败」「`Symbol` 该是 `TypeError`」这两件事全丢：
+
+| 位置 | 后果 |
+|---|---|
+| `substring(0, new Boolean(2))` | `NaN` → 空串（应 `"a"`） |
+| `slice(0, obj)` / `lastIndexOf(s, obj)` | 抛错的 `valueOf` 被吞 |
+| `String.fromCharCode(Infinity)` | `as i64` 饱和成 `65535`，`ToUint16` 该给 `0` |
+| `String.fromCodePoint(Symbol())` | 该先 `ToNumber` 抛 `TypeError`，而不是 `RangeError` |
+
+同一条规则的第四种表现：`Symbol.prototype[@@toPrimitive]` 返回的是**描述字符串**而不是
+Symbol，于是 `String(Object(Symbol()))` 该抛却成功了。
+
+#### `startsWith`/`endsWith`/`includes` 要 `IsRegExp`
+
+三个方法开头都是 `IsRegExp(searchString)`，真则是 `TypeError`。它是 `IsRegExp`（会读
+`@@match`）而不是内部槽，所以那个 getter 抛错也要传播。
+
+#### 其余
+
+* `repeat` 的 `count` 走 `ToIntegerOrInfinity`（Symbol → `TypeError`，`Infinity` →
+  `RangeError`），并且拒绝造出不可能长的字符串；
+* `String.raw` 的 `length` 也要 `ToLength`（Symbol → `TypeError`），拼装按**码元**进行；
+* 模板的 `raw` 要**规范化行终止符**：源里的 `\r\n` 与孤立 `\r` 都是 `\n`（V8 一致，原先
+  的单测断言是错的，一并改了）；
+* `[]` 在非 `u` 模式下是**空**字符类（Annex B），此前被当成「首位的 `]` 是字面量」；
+* `\k` 只有在**模式声明过命名组**时才是命名引用，否则是 Annex B 的 identity escape
+  （`/\k<x>/` 匹配 `k<x>`）；
+* `String(Symbol())` 给描述字符串，但 `new String(Symbol())` 是 `TypeError`。
 
 ### 4.59 模块 Iterator：`IteratorClose` 的三件事（✅ 部分修复，+19 例）
 

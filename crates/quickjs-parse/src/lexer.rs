@@ -966,7 +966,13 @@ impl<'a> Lexer<'a> {
             TemplateKind::Head | TemplateKind::Middle => self.pos - 2,
         }
         .max(content_start);
-        let raw = self.src[content_start..content_end].to_string();
+        // §11.8.6.1: `raw` is the source text with its **line terminators normalised** —
+        // `\r\n` and a lone `\r` both become `\n`. The source slice still holds the
+        // original bytes, so `String.raw` of a template written with CRLF answered CRLF
+        // where the reference answers LF (`String/raw/special-characters`).
+        let raw = self.src[content_start..content_end]
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         Ok(TemplateToken {
             kind,
             cooked: if valid_escape {

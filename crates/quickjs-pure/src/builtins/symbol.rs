@@ -248,10 +248,11 @@ fn value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
 /// while `String(x)` has a symbol arm of its own. This method never sees either.
 fn to_primitive(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let symbol = this_symbol(interp, &this)?;
-    if let Some(Value::String(hint)) = args.first()
-        && hint.as_str() == Some("string")
-    {
-        return Ok(interp.string(symbol.to_display_string()));
-    }
+    // §20.4.3.5 returns the **Symbol** for every hint, including `"string"` — the
+    // descriptive string is `Symbol.prototype.toString`'s job, not this method's. Answering
+    // the string made `String(Object(Symbol()))` succeed where `ToString` must throw, and
+    // it is exactly the "unbox a wrapper to a Symbol" case
+    // (`String/symbol-wrapping`, `indexOf/searchstring-tostring-errors`).
+    let _ = args;
     Ok(Value::Symbol(symbol))
 }

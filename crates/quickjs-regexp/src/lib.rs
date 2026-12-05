@@ -508,8 +508,10 @@ mod tests {
         assert_eq!(find("[\\d]+", "", "a12").as_deref(), Some("12"));
         assert_eq!(find("\\x41", "", "zA").as_deref(), Some("A"));
         assert_eq!(find("\\u0041", "", "zA").as_deref(), Some("A"));
-        // A `]` first in a class is a literal, and so is a trailing `-`.
-        assert_eq!(find("[]]", "", "x]").as_deref(), Some("]"));
+        // `[]` is an **empty** class outside `u` mode (Annex B), so `[]]` matches nothing at
+        // all — V8 agrees. A trailing `-` is a literal.
+        assert_eq!(find("[]]", "", "x]"), None);
+        assert_eq!(find("[^]", "", "x").as_deref(), Some("x"));
         assert_eq!(find("[a-]", "", "x-").as_deref(), Some("-"));
     }
 

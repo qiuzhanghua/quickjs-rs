@@ -2,6 +2,27 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.6 — 2026-12-05
+
+**模块 String：`ToNumber` 而不是 `to_number`。** 全量 test262 **18042 → 18081（98.5%）**，
+逐用例 **+39 / −0**；String 目录 33 → 1 条失败。
+
+### 「总函数」冒充 `ToNumber`
+
+参数转换用了不跑用户代码的 `Value::to_number`，于是「抛错的 `valueOf` 该让调用失败」与
+「`Symbol` 该是 `TypeError`」全丢：`substring(0, new Boolean(2))` 得空串、
+`slice`/`lastIndexOf` 吞掉 `valueOf` 的异常、`fromCharCode(Infinity)` 饱和成 65535
+（`ToUint16` 该给 0）、`fromCodePoint(Symbol())` 报 `RangeError`。同一规则的第四种表现：
+`Symbol.prototype[@@toPrimitive]` 返回描述字符串而非 Symbol，导致
+`String(Object(Symbol()))` 该抛却成功。
+
+### 其余
+
+`startsWith`/`endsWith`/`includes` 开头要 `IsRegExp`（会读 `@@match`）；`repeat` 的 count 走
+`ToIntegerOrInfinity`；`String.raw` 的 length 走 `ToLength` 且按码元拼装；模板的 `raw` 要
+规范化行终止符（CRLF/CR → LF）；`[]` 在非 `u` 模式下是空字符类；`\k` 只有在模式声明过命名组
+时才是命名引用；`String(Symbol())` 给描述字符串而 `new String(Symbol())` 抛。
+
 ## v0.17.5 — 2026-12-05
 
 **模块 Iterator：`IteratorClose` 的三件事。** 全量 test262 **18023 → 18042（98.3%）**，

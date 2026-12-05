@@ -148,9 +148,25 @@ fn constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     // The conversion has to be `ToString`, not the built-in's own `to_js_string`:
     // an object argument goes through `ToPrimitive`, so `String(err)` gives
     // `"Error: m"` — `Error.prototype.toString` — instead of `[object Object]`.
+    // §22.1.1.1 steps 2–3: with no argument the answer is `""`; with a **Symbol
+    // primitive** it is `SymbolDescriptiveString`; otherwise `ToString`, which means an
+    // `Object(Symbol())` is a `TypeError` because its `ToPrimitive` yields the symbol
+    // (`String/symbol-wrapping`, `indexOf/searchstring-tostring-errors`).
     let text = match args.first() {
-        Some(value) => interp.to_js_string(value)?,
         None => String::new(),
+        Some(Value::Symbol(symbol)) => {
+            // §22.1.1.1 step 4: the symbolic string is only for the *call* form. With a
+            // `new.target` a Symbol argument is a `TypeError` (`String/symbol-wrapping`
+            // asserts `new String(Symbol(…))` throws while `String(Symbol(…))` does not).
+            if matches!(this, Value::Object(_)) {
+                return Err(interp.type_error("cannot convert a Symbol to a string"));
+            }
+            match symbol.description() {
+                Some(text) => format!("Symbol({text})"),
+                None => "Symbol()".to_string(),
+            }
+        }
+        Some(value) => interp.to_string_strict(value)?,
     };
     let value = interp.string(text);
     // `new String(x)` boxes: the receiver is a String *exotic* object, so it needs the
@@ -174,26 +190,41 @@ fn raw(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
     let template = arg(args, 0);
     // `ToObject` refuses `undefined`/`null`, which is what makes `String.raw()` throw.
     let chunks = interp.read_field(&template, "raw")?;
-    let length = interp.read_field(&chunks, "length")?.to_number().max(0.0) as usize;
-    let mut out = String::new();
+    // §22.1.2.4 step 4: `? ToLength(? Get(raw, "length"))` — a Symbol there is a
+    // `TypeError` (`template-length-is-symbol-throws`), and `to_number` answered `NaN`.
+    let raw_length = interp.read_field(&chunks, "length")?;
+    let length = interp.to_js_number(&raw_length)?;
+    let length = if length.is_nan() || length <= 0.0 {
+        0
+    } else {
+        length.min(9_007_199_254_740_991.0) as usize
+    };
+    // The pieces are **code units**, not a `String`: `String.raw` keeps a CRLF exactly as
+    // written in the template, and the result must also keep an unpaired surrogate intact
+    // (`raw/special-characters`).
+    let mut units: Vec<u16> = Vec::new();
     for index in 0..length {
         let chunk = interp.read_field(&chunks, &index.to_string())?;
-        out.push_str(&interp.to_js_string(&chunk)?);
-        if index + 1 < length {
-            if let Some(value) = args.get(index + 1) {
-                out.push_str(&interp.to_js_string(value)?);
-            }
+        units.extend_from_slice(&interp.checked_to_wtf8(&chunk)?.to_units());
+        if index + 1 < length
+            && let Some(value) = args.get(index + 1)
+        {
+            // A Symbol substitution is a `TypeError` (`returns-abrupt-from-substitution-symbol`).
+            units.extend_from_slice(&interp.checked_to_wtf8(value)?.to_units());
         }
     }
-    Ok(interp.string(out))
+    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&units)))
 }
 
 fn from_char_code(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    // `fromCharCode` takes UTF-16 code units, so surrogates can be assembled by hand.
-    let units: Vec<u16> = args
-        .iter()
-        .map(|value| (value.to_number() as i64 & 0xffff) as u16)
-        .collect();
+    // §22.1.2.1 step 3 is `ToUint16(ToNumber(next))`, and each half is observable:
+    // `ToNumber` runs `ToPrimitive` (so a throwing `valueOf` propagates, and a BigInt is a
+    // `TypeError`), and `ToUint16` is a **modulo 2^16**, which is why `Infinity` becomes
+    // `0` rather than `65535` — `as i64` saturated it (`fromCharCode/S9.7_A1`).
+    let mut units: Vec<u16> = Vec::with_capacity(args.len());
+    for value in args {
+        units.push(to_uint16(interp, value)?);
+    }
     // Not `String::from_utf16_lossy`: a unit with no partner is a legal JS string, and
     // replacing it with U+FFFD is exactly the bug this representation exists to avoid.
     Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&units)))
@@ -202,8 +233,13 @@ fn from_char_code(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsRe
 fn from_code_point(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let mut units = Vec::with_capacity(args.len());
     for value in args {
-        let code = value.to_number();
-        if !(0.0..=0x10ffff as f64).contains(&code) {
+        // §22.1.2.2 step 4.a: `? ToNumber(next)` first — a Symbol is a `TypeError` *before*
+        // the range check can answer a `RangeError` (`argument-is-Symbol`), and a throwing
+        // `valueOf` propagates (`argument-not-coercible`).
+        let code = interp.to_js_number(value)?;
+        // Step 4.c: an integral value in range. A fraction is a `RangeError`
+        // (`argument-is-not-integer`), not a truncation.
+        if !(0.0..=0x10ffff as f64).contains(&code) || code.fract() != 0.0 {
             return Err(interp.range_error("invalid code point"));
         }
         let code = code as u32;
@@ -453,8 +489,12 @@ fn last_index_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
     // finds the match at 0.
     let limit = match args.get(1) {
         None | Some(Value::Undefined) => text.len(),
+        // `ToNumber(position)`: an object runs `ToPrimitive`, and a Symbol is a
+        // `TypeError` — `value.to_number()` answered `NaN` for an object and for a Symbol
+        // alike, so a throwing `valueOf` was swallowed
+        // (`lastIndexOf/S15.5.4.8_A4_T1`, `…_T2`).
         Some(value) => {
-            let position = value.to_number();
+            let position = interp.to_js_number(value)?;
             if position.is_nan() {
                 text.len()
             } else if position < 0.0 {
@@ -479,7 +519,16 @@ fn includes(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     // §22.1.3.7 step 2: `RequireObjectCoercible` already happened; then the *search*
     // string is converted, then `position`. The old version stopped after the needle and
     // ignored `position` entirely, so `"word".includes("w", 5)` answered `true`.
-    let needle = interp.to_string_strict(&arg(args, 0))?;
+    // §22.1.3.x step 2: `IsRegExp(searchString)` is checked first, and a true answer is a
+    // `TypeError` — the three "does not accept a regexp" methods. It is `IsRegExp`, not the
+    // internal slot, so `@@match` is consulted and its getter can throw
+    // (`startsWith|endsWith|includes/return-abrupt-from-searchstring-regexp-test`).
+    let needle_value = arg(args, 0);
+    if is_regexp(interp, &needle_value)? {
+        return Err(interp.type_error("searchString may not be a RegExp"));
+    }
+
+    let needle = interp.to_string_strict(&needle_value)?;
     // §22.1.3.7 step 8: `min(max(position, 0), len)` — clamped, not rejected. `Infinity`
     // therefore becomes `len`, where an empty needle still matches (`str.includes("",
     // Infinity)` is `true`), so the later test has to allow `start == len`.
@@ -489,7 +538,16 @@ fn includes(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
 
 fn starts_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let needle = interp.to_string_strict(&arg(args, 0))?;
+    // §22.1.3.x step 2: `IsRegExp(searchString)` is checked first, and a true answer is a
+    // `TypeError` — the three "does not accept a regexp" methods. It is `IsRegExp`, not the
+    // internal slot, so `@@match` is consulted and its getter can throw
+    // (`startsWith|endsWith|includes/return-abrupt-from-searchstring-regexp-test`).
+    let needle_value = arg(args, 0);
+    if is_regexp(interp, &needle_value)? {
+        return Err(interp.type_error("searchString may not be a RegExp"));
+    }
+
+    let needle = interp.to_string_strict(&needle_value)?;
     let start = ((arg_integer_or(interp, args, 1, 0.0)? as i64).max(0) as usize).min(text.len());
     Ok(Value::Bool(
         text.get(start..)
@@ -499,7 +557,16 @@ fn starts_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
 
 fn ends_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let needle = interp.to_string_strict(&arg(args, 0))?;
+    // §22.1.3.x step 2: `IsRegExp(searchString)` is checked first, and a true answer is a
+    // `TypeError` — the three "does not accept a regexp" methods. It is `IsRegExp`, not the
+    // internal slot, so `@@match` is consulted and its getter can throw
+    // (`startsWith|endsWith|includes/return-abrupt-from-searchstring-regexp-test`).
+    let needle_value = arg(args, 0);
+    if is_regexp(interp, &needle_value)? {
+        return Err(interp.type_error("searchString may not be a RegExp"));
+    }
+
+    let needle = interp.to_string_strict(&needle_value)?;
     // `ToIntegerOrInfinity`, not a raw `to_number`: an object `endPosition` has to run its
     // `valueOf`. `clamp` then treats `NaN` as "the whole string", which is what
     // `ToIntegerOrInfinity` giving 0 followed by the `min(text.length, …)` clamp
@@ -535,7 +602,10 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     );
     let end = match args.get(1) {
         None | Some(Value::Undefined) => text.len(),
-        Some(value) => clamp(value.to_number(), text.len()),
+        // `ToIntegerOrInfinity(end)`, through `ToNumber` — `value.to_number()` skipped
+        // `ToPrimitive` and swallowed a throwing `valueOf`
+        // (`slice/S15.5.4.13_A1_T13`).
+        Some(_) => clamp(arg_integer_or(interp, args, 1, 0.0)?, text.len()),
     };
     Ok(interp.string_wtf8(from_units(if start < end {
         &text[start..end]
@@ -550,9 +620,12 @@ fn substring(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
     // it does not accept negative indices, which is the whole difference from `slice`.
     let length = text.len() as f64;
     let a = (arg_integer_or(interp, args, 0, 0.0)? as i64).max(0) as f64;
+    // `ToIntegerOrInfinity(end)`, i.e. through `ToNumber` — a `Value::to_number` on an
+    // object answers `NaN` without running its `valueOf`, so `substring(0, new
+    // Boolean(2))` came back as the empty string (`S15.5.4.15_A3_T11` and the J4 family).
     let b = match args.get(1) {
         None | Some(Value::Undefined) => length,
-        Some(value) => value.to_number().max(0.0),
+        Some(_) => arg_integer_or(interp, args, 1, 0.0)?.max(0.0),
     };
     let (start, end) = if a.is_nan() || b.is_nan() {
         (0, 0)
@@ -1221,15 +1294,22 @@ fn trim_end(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
 
 fn repeat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    let count = arg_number_int(args, 0);
-    if count < 0 {
-        return Err(interp.range_error("repeat count must not be negative"));
+    // §22.1.3.18 step 3 is `ToIntegerOrInfinity(count)`, which is observable: a Symbol is a
+    // `TypeError` and a throwing `valueOf` propagates
+    // (`return-abrupt-from-count-as-symbol`, `return-abrupt-from-count`). A raw
+    // `arg_number_int` answered `NaN` for both and repeated zero times.
+    let number = arg_integer_or(interp, args, 0, 0.0)?;
+    if number < 0.0 || number.is_infinite() {
+        // A negative count and an infinite one are both `RangeError`
+        // (`count-is-infinity-throws`).
+        return Err(interp.range_error("repeat count must be positive and finite"));
     }
-    Ok(interp.string(text.repeat(count as usize)))
-}
-
-fn arg_number_int(args: &[Value], index: usize) -> i64 {
-    arg(args, index).to_number() as i64
+    let count = number as usize;
+    // `String.prototype.repeat` must not build an impossible string.
+    if !text.is_empty() && count.saturating_mul(text.len()) > (1 << 30) {
+        return Err(interp.range_error("repeated string is too long"));
+    }
+    Ok(interp.string(text.repeat(count)))
 }
 
 fn pad_start(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1314,4 +1394,17 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
     };
     let text = text.wtf8().clone();
     Ok(interp.string_wtf8(text))
+}
+
+/// §7.1.11 `ToUint16`, through `ToNumber`.
+///
+/// `ToNumber` is the observable half (`ToPrimitive`, and a `TypeError` for a BigInt), and
+/// the modulo is the other: `ToUint16(Infinity)` is `0`, and `-1` is `65535`.
+fn to_uint16(interp: &mut Interp<'_>, value: &Value) -> JsResult<u16> {
+    let number = interp.to_js_number(value)?;
+    if !number.is_finite() {
+        return Ok(0);
+    }
+    let modulo = number.trunc().rem_euclid(65536.0);
+    Ok(modulo as u16)
 }

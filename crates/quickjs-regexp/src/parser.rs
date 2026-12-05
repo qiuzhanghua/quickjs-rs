@@ -671,6 +671,13 @@ impl Parser {
                 // `k`. In Unicode mode there is no such liberty, so `\k` without a name
                 // declared is a `SyntaxError`.
                 self.pos += 1;
+                // Annex B.1.4: `\k` is an IdentityEscape unless the **pattern declares a
+                // named group at all** — the `<…>` that follows is then just literal text.
+                // `/[\k<x>]/` (no names) matches `k<x>`, which is what
+                // `String/prototype/split/separator-regexp` exercises.
+                if self.forward_names.is_empty() && !self.unicode {
+                    return Ok(Node::Char(u32::from(b'k')));
+                }
                 if self.peek() != Some('<') {
                     if self.unicode || !self.forward_names.is_empty() {
                         return Err(self.error("expecting group name after '\\k'"));
@@ -1173,13 +1180,12 @@ impl Parser {
                 return Err(self.error("unterminated character class"));
             };
             if c == ']' {
-                if first {
-                    // A `]` in the first position is a literal.
-                    self.pos += 1;
-                    ranges.push((u32::from(b']'), u32::from(b']')));
-                    first = false;
-                    continue;
-                }
+                // Annex B's `Term :: [ ]` and `[ ^ ]`: outside `u`/`v` mode an empty class
+                // is legal and matches nothing, so a `]` in the first position **closes**
+                // it. The literal-`]` reading belongs to the Unicode grammar, where `[]` is
+                // a SyntaxError instead (`String/prototype/split/separator-regexp` uses
+                // `/[]/` and `/[^]/`).
+                let _ = first;
                 self.pos += 1;
                 break;
             }
