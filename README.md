@@ -10,7 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.4**（patch）—— **模块 Function：`toString` 的源码区间。**
+- 📌 **v0.17.5**（patch）—— **模块 Iterator：`IteratorClose` 的三件事。**
+  全量 test262 **18023 → 18042（98.3%）**，逐用例 **+19 / −0**。`close()` 此前把「`return`
+  不可调用 / 结果不是对象 / 自己抛错」全当成功（前两类该抛 `TypeError`），多迭代器关闭还要
+  **关完并让第一个异常赢**；`zip`/`zipKeyed` 的源存在 `_list` 里而 `close_helper` 只看
+  `_source`/`_inner`，`return()` 一个都不关；`reduce`/`join` 少了 `IfAbruptCloseIterator`。
+  见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.4（patch）—— **模块 Function：`toString` 的源码区间。**
   全量 test262 **17971 → 18023（98.2%）**，逐用例 **+52 / −0**，Function 目录 494/496。
   严格函数的 `caller`/`arguments` 要看**函数体自己的**模式（`function f(){"use strict";}` 在
   sloppy 顶层也是严格的）；`"use strict"` 会**追溯式**地让参数表严格（`function(eval){…}` 是

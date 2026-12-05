@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **18023（98.2%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 334 |
+| **可运行中通过** | **18042（98.3%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 315 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,37 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.59 模块 Iterator：`IteratorClose` 的三件事（✅ 部分修复，+19 例）
+
+全量 **18023 → 18042（98.3%）**。Iterator 目录 41 → 22 条失败。
+
+#### 关闭时要抛，但不许吞掉原来那个错
+
+`close()`（`IteratorClose`）此前对三类输入一律当成功：`return` **不可调用**、`return` 结果
+**不是对象**、以及 `return` 自己抛错。前两类规范要求 `TypeError`。而多迭代器关闭（`zip`
+的 `return()`）要求**继续关完**、并让**第一个**异常赢——`zip/…-close-abrupt-completion` 里
+`third` 成功、`second` 抛 `ExpectedError`、`first` 抛 `Test262Error`，调用方看到的是
+`ExpectedError`，而 `first.return` 仍然必须被调到。
+
+#### `zip`/`zipKeyed` 的 `return()` 什么都不关
+
+它们的源存在一个**列表**里（`_list`），而 `close_helper` 只看 `_source`/`_inner` 两个槽，
+于是 `it.return()` 一个源都不关。补上「按逆序关全部」之后 zip 的那一族一起动了。
+
+#### `reduce`/`join` 少了 `IfAbruptCloseIterator`
+
+回调和元素的 `ToString` 抛错时源必须被关掉；而 `join` 的**分隔符**转换抛错要在
+`GetIteratorDirect` **之前**发生——所以那时只能关 `return`，绝不能再读 `next`
+（`join/closes-on-separator-coercion-exception` 同时断言这两件事）。
+
+#### 三个小的
+
+* `Iterator.concat(...items)` 要**当场**读每个参数的 `@@iterator`（抛错的 getter 与不可调用
+  的方法都在这里炸），但**不调用**它（`get-iterator-method-only-once` 数到 1 次读、0 次调用）；
+* `Iterator.prototype[@@toStringTag]` 是**访问器**，不是数据属性；
+* `flatMap` 的回调返回**字符串原始值**是 `TypeError`（`String` 包装对象则正常展开），
+  `reduce` 无初始值时回调的索引从 1 开始。
 
 ### 4.58 模块 Function：`toString` 的源码区间（✅ 已修，+52 例）
 

@@ -123,11 +123,25 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &js_gc::Gc<JsObject>) {
         &dispose_key,
         Property::with_attributes(Value::Object(dispose), true, false),
     );
+    // §27.1.3.1: `Iterator.prototype[@@toStringTag]` is an **accessor** pair, not a data
+    // property — the getter answers `"Iterator"` for any receiver (including none), and the
+    // setter is `SetterThatIgnoresPrototypeProperties`, so assigning to it from an ordinary
+    // object shadows the accessor while assigning on the home object throws
+    // (`Symbol.toStringTag/prop-desc`, `…/weird-setter`).
+    let tag_getter = interp.new_native("get [Symbol.toStringTag]", 0, iterator_tag_getter);
+    let tag_setter = interp.new_native("set [Symbol.toStringTag]", 1, iterator_tag_setter);
+    let tag_key = interp
+        .realm
+        .well_known_key(crate::interp::WellKnown::ToStringTag);
     iterator_proto.define_key(
-        &interp
-            .realm
-            .well_known_key(crate::interp::WellKnown::ToStringTag),
-        Property::with_attributes(interp.string("Iterator"), false, false),
+        &tag_key,
+        Property {
+            getter: Some(Value::Object(tag_getter)),
+            setter: Some(Value::Object(tag_setter)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
     );
 
     // `Iterator.prototype.constructor` is an **accessor**, not a data property
@@ -335,11 +349,21 @@ fn close(interp: &mut Interp<'_>, record: &crate::interp::Iterator) -> JsResult<
     };
     let method = interp.get_property(&source, "return")?;
     match method {
+        // §7.4.11 `IteratorClose` steps 4–6: a missing `return` is a no-op, but a
+        // **non-callable** one is a `TypeError`, and a non-object result is one too. Both
+        // are checked and neither was before, so `concat`'s three close tests saw a clean
+        // exit instead of the error the spec asks for
+        // (`return-method-not-callable`, `return-method-returns-non-object`).
+        None | Some(Value::Undefined) | Some(Value::Null) => Ok(()),
         Some(Value::Object(function)) if function.is_callable() => {
-            interp.call_value(Value::Object(function), record.object.clone(), Vec::new())?;
+            let result =
+                interp.call_value(Value::Object(function), record.object.clone(), Vec::new())?;
+            if !matches!(result, Value::Object(_)) {
+                return Err(interp.type_error("iterator return did not answer an object"));
+            }
             Ok(())
         }
-        _ => Ok(()),
+        Some(_) => Err(interp.type_error("iterator return is not a function")),
     }
 }
 
@@ -667,6 +691,16 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 // `flatMap` iterates what the callback returned, and that may be any
                 // iterable — an array is the common case — so it goes through the same
                 // wrapping `Iterator.from` does.
+                // §27.1.4.3 `GetIteratorFlattenable(…, reject-primitives)`: a **string
+                // primitive** is refused, because otherwise every character would be a
+                // separate element — a `String` *wrapper* is a normal iterable and does
+                // flatten (`flatMap/strings-are-not-flattened` checks both halves).
+                if matches!(produced, Value::String(_)) {
+                    let signal = interp.type_error("flatMap callback returned a string");
+                    write_hidden(&object, DONE, Value::Bool(true));
+                    close_helper(interp, &object)?;
+                    return Err(signal);
+                }
                 let wrapped = into_iterator(interp, produced)?;
                 write_hidden(&object, INNER, wrapped);
             }
@@ -958,6 +992,32 @@ fn close_helper(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<()> {
         let record = stored_source(object, interp)?;
         close(interp, &record)?;
     }
+    // `Iterator.zip`/`zipKeyed` keep their sources as a flat list rather than a single
+    // `_source`, so neither of the slots above is one of them. `return()` on a zip closes
+    // **every** underlying iterator, in reverse order — that is the `IteratorClose` its
+    // generator body runs when it is returned from
+    // (`zip/suspended-start-iterator-close-calls-next` and the nine beside it).
+    let kind = read_hidden(interp, object, KIND)?.to_number() as i32;
+    if kind == KIND_ZIP || kind == KIND_ZIP_KEYED {
+        let records = unpack_records(interp, object)?;
+        // Reverse order, **and closing continues** after one of them throws: the first
+        // exception becomes the completion and the rest are ignored, exactly like an
+        // `IteratorClose` loop with an already-thrown completion
+        // (`zip/iterator-zip-iteration-iterator-close-abrupt-completion`: `third` succeeds,
+        // `second` throws `ExpectedError`, `first` throws `Test262Error`, and the caller
+        // sees `ExpectedError` — after `first.return` has still been called).
+        let mut failure: Option<crate::interp::Signal> = None;
+        for record in records.iter().rev() {
+            if let Err(signal) = close(interp, record)
+                && failure.is_none()
+            {
+                failure = Some(signal);
+            }
+        }
+        if let Some(signal) = failure {
+            return Err(signal);
+        }
+    }
     Ok(())
 }
 
@@ -1192,13 +1252,26 @@ fn reduce(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
                 }
             }
         };
-        let mut index = 0i32;
+        // The index is the element's position in the *iterator*, so with no initial value
+        // the first element (already taken as the accumulator) was index 0 and the
+        // callback's first call is on index 1 (`reduce/reducer-args-no-initial-value`).
+        let mut index = if args.len() > 1 { 0 } else { 1 };
         while let Some(value) = step(interp, &record)? {
-            accumulator = interp.call_value(
+            // §27.1.4.8 step 6 wraps the reducer call in `IfAbruptCloseIterator`: a throw
+            // from the callback closes the source (`reduce/reducer-throws` counts one
+            // `return`), and if that close also throws the **original** error wins
+            // (`reducer-throws-then-closing-iterator-also-throws`).
+            match interp.call_value(
                 callback.clone(),
                 Value::Undefined,
                 vec![accumulator, value, Value::Int(index)],
-            )?;
+            ) {
+                Ok(next) => accumulator = next,
+                Err(signal) => {
+                    let _ = close(interp, &record);
+                    return Err(signal);
+                }
+            }
             index += 1;
         }
         Ok(accumulator)
@@ -1208,9 +1281,23 @@ fn reduce(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
 fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     // Like `toArray`, no callback means nothing to close for: `does-not-close-on-*`
     // covers a throwing `next`, a protocol violation and a throwing `next` getter.
+    // §27.1.4.7 step 3: `ToString(separator)` runs **before** `GetIteratorDirect`, and a
+    // throw from it still closes the receiver — but without ever reading `next`
+    // (`join/closes-on-separator-coercion-exception` checks both halves).
     let separator = match args.first() {
         None | Some(Value::Undefined) => ",".to_string(),
-        Some(value) => interp.to_js_string(value)?,
+        Some(value) => match interp.to_js_string(value) {
+            Ok(text) => text,
+            // The receiver is closed *without* `next` ever being read — `close_receiver`
+            // only touches `return`, which is what lets the separator's error win
+            // (`join/closes-on-separator-coercion-exception` asserts `gotNext === false`)
+            // and keeps the order `toString` then `get next`
+            // (`join/next-lookup-after-separator-tostring`).
+            Err(signal) => {
+                let _ = close_receiver(interp, &this);
+                return Err(signal);
+            }
+        },
     };
     let record = source_of(interp, &this)?;
     let mut parts = Vec::new();
@@ -1219,7 +1306,15 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         if matches!(value, Value::Undefined | Value::Null) {
             parts.push(String::new());
         } else {
-            parts.push(interp.to_js_string(&value)?);
+            match interp.to_js_string(&value) {
+                Ok(text) => parts.push(text),
+                // `IfAbruptCloseIterator` around the element's `ToString`
+                // (`join/closes-on-contents-coercion-exception`).
+                Err(signal) => {
+                    let _ = close(interp, &record);
+                    return Err(signal);
+                }
+            }
         }
     }
     Ok(interp.string(parts.join(&separator)))
@@ -1424,14 +1519,29 @@ fn wrap_return(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
 }
 
 fn concat(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    // Every item is checked *now*: `Iterator.concat([1], 5)` throws at the call, not on the
-    // first `next`. Reading each item's `Symbol.iterator` is left until the iteration
-    // reaches it, which is what keeps `Iterator.concat(a, b)` from touching `b` when the
-    // consumer stops inside `a`.
+    // §27.1.3.1 `Iterator.concat(...items)` validates **every** item up front, in order,
+    // and that is two separate observations:
+    //
+    // * a non-object item is a `TypeError` at the call (`Iterator.concat([1], 5)`);
+    // * `GetIteratorDirect`'s method read — `Get(item, @@iterator)` — happens now too, so a
+    //   *throwing getter* throws here, and a missing or non-callable method is a
+    //   `TypeError` here. `arguments-checked-in-order` pins the order: `iterable1`'s getter
+    //   runs once, then `null` is refused, and `iterable2`'s getter never runs.
+    //
+    // The method itself is **not called** until iteration reaches the item
+    // (`get-iterator-method-only-once` counts one property read and zero calls), so what is
+    // stored is the iterable, not an iterator.
     let mut items = Vec::with_capacity(args.len());
+    let key = interp
+        .realm
+        .well_known_key(crate::interp::WellKnown::Iterator);
     for item in args {
         if !matches!(item, Value::Object(_)) {
             return Err(interp.type_error("not an object"));
+        }
+        let method = interp.read_field_key(item, &key)?;
+        if !matches!(&method, Value::Object(function) if function.is_callable()) {
+            return Err(interp.type_error("iterable has no iterator method"));
         }
         items.push(item.clone());
     }
@@ -1717,4 +1827,20 @@ fn unpack_records(
         }
     }
     Ok(records)
+}
+
+/// §27.1.3.1's getter: `"Iterator"`, whatever the receiver is.
+fn iterator_tag_getter(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(interp.string("Iterator"))
+}
+
+/// §27.1.3.1's setter: `SetterThatIgnoresPrototypeProperties`.
+fn iterator_tag_setter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(home) = interp.realm.iterator_proto.clone() else {
+        return Err(interp.type_error("Iterator.prototype is not installed"));
+    };
+    let key = interp
+        .realm
+        .well_known_key(crate::interp::WellKnown::ToStringTag);
+    interp.setter_that_ignores_prototype_properties_key(this, &home, &key, args)
 }

@@ -2,6 +2,33 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.5 — 2026-12-05
+
+**模块 Iterator：`IteratorClose` 的三件事。** 全量 test262 **18023 → 18042（98.3%）**，
+逐用例 **+19 / −0**；Iterator 目录 41 → 22 条失败。
+
+### 关闭要抛，但不许吞掉原来那个错
+
+`close()` 对「`return` 不可调用」「`return` 结果不是对象」「`return` 自己抛」一律当成功，
+前两类规范要求 `TypeError`。多迭代器关闭（`zip` 的 `return()`）还要求**继续关完**并让
+**第一个**异常赢。
+
+### `zip`/`zipKeyed` 的 `return()` 什么都不关
+
+它们的源在 `_list` 里，而 `close_helper` 只看 `_source`/`_inner`，于是 `it.return()` 一个都
+不关。补上「逆序关全部」。
+
+### `reduce`/`join` 少了 `IfAbruptCloseIterator`
+
+回调与元素 `ToString` 抛错时源要关；`join` 的分隔符转换要在 `GetIteratorDirect` **之前**，
+所以那时只能关 `return`、不能再读 `next`。
+
+### 其余
+
+`Iterator.concat(...)` 当场读每个参数的 `@@iterator`（抛错 getter 与不可调用方法都在这里炸）
+但不调用它；`Iterator.prototype[@@toStringTag]` 是访问器；`flatMap` 回调返回字符串原始值是
+`TypeError`；`reduce` 无初始值时索引从 1 开始。
+
 ## v0.17.4 — 2026-12-05
 
 **模块 Function：`toString` 的源码区间。** 全量 test262 **17971 → 18023（98.2%）**，

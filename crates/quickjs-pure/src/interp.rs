@@ -3042,6 +3042,24 @@ impl<'a> Interp<'a> {
         property_key: &str,
         args: &[Value],
     ) -> JsResult<Value> {
+        self.setter_that_ignores_prototype_properties_key(
+            this_value,
+            home,
+            &PropertyKey::from(property_key),
+            args,
+        )
+    }
+
+    /// [`Interp::setter_that_ignores_prototype_properties`] for a key that may be a symbol.
+    ///
+    /// `Iterator.prototype[@@toStringTag]`'s setter is the symbol-keyed caller.
+    pub fn setter_that_ignores_prototype_properties_key(
+        &mut self,
+        this_value: Value,
+        home: &Gc<JsObject>,
+        key: &PropertyKey,
+        args: &[Value],
+    ) -> JsResult<Value> {
         let Some(receiver) = this_value.as_object().cloned() else {
             return Err(self.type_error("setter called on a non-object"));
         };
@@ -3053,12 +3071,11 @@ impl<'a> Interp<'a> {
         // insists on a String is `Error.prototype.stack`'s setter, which does its own check
         // before calling this.
         let value = args.first().cloned().unwrap_or(Value::Undefined);
-        let key = PropertyKey::from(property_key);
         // Step 4: an own property on the receiver changes what happens, and there are three
         // distinct paths. `setter-proxy-trap-rejects` spells out the split: the
         // `defineProperty` trap belongs to `CreateDataPropertyOrThrow`, the `set` trap to
         // `Set` with `throw = true`, and a test exists for each.
-        if let Some(existing) = self.object_get_own_property(&receiver, &key)? {
+        if let Some(existing) = self.object_get_own_property(&receiver, key)? {
             if existing.is_accessor() && existing.setter.is_none() {
                 // A getter-only own accessor cannot be written through.
                 return Err(self.type_error("no setter for the own property"));
@@ -3070,7 +3087,12 @@ impl<'a> Interp<'a> {
             // `[[Set]]` calls it for us. Going through `[[Set]]` instead of calling the
             // setter directly is the difference between one code path and two that can
             // disagree.
-            self.set_property(&receiver, property_key, value.clone())?;
+            self.set_property_with_key(
+                &receiver,
+                key,
+                value.clone(),
+                crate::interp::DeleteFailure::Throw,
+            )?;
             return Ok(Value::Undefined);
         }
         let property = Property {
@@ -3082,7 +3104,7 @@ impl<'a> Interp<'a> {
             configurable: true,
             ..Property::default()
         };
-        if !self.object_define_own_property(&receiver, &key, property)? {
+        if !self.object_define_own_property(&receiver, key, property)? {
             return Err(self.type_error("the receiver refused the definition"));
         }
         Ok(Value::Undefined)
