@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **17910（97.6%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 447 |
+| **可运行中通过** | **17971（97.9%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 386 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,63 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.57 模块 Object：`ToObject` 到处都在（✅ 已修，+61 例）
+
+全量 **17910 → 17971（97.9%）**，逐用例 **+61 / −0**。Object 目录 **3351 → 3409（100%）**。
+
+#### 一个反复出现的形状：静态方法忘了 `ToObject`
+
+`Object.keys`/`getOwnPropertyNames`/`getOwnPropertyDescriptor`/`getOwnPropertySymbols`/`values`/
+`entries`/`getPrototypeOf` 都在最前面做 `ToObject(O)`。旧代码对原始值走了**手写的**快捷分支：
+
+* `Object.keys("ab")` 手写了一串索引（对），但 `Object.keys(null)` 于是**不报错**（错）——
+  `ToObject` 该抛的 `TypeError` 没了；
+* `Object.getPrototypeOf(0)` 答 `Object.prototype`，规范要 `Number.prototype`（包装对象自己的原型）；
+* `Object.getOwnPropertyDescriptor("foo", 0)` 直接拒绝原始值，而它应该答包装对象的索引描述符。
+
+统一改成 `interp.object_from(&arg(args, 0))?` 之后七个方法一起通。
+
+#### `EnumerableOwnProperties` 的键列表是快照，可枚举性是**逐个**问的
+
+§7.3.23 先取 `[[OwnPropertyKeys]]` 的快照，再对每个键**当场** `[[GetOwnProperty]]`、判可枚举、然后
+`Get`。旧代码先把可枚举键**全部**筛出来再逐个取值，于是：陷阱顺序变成
+`ownKeys, gOPD:a, gOPD:b, gOPD:c, get:a, get:b, get:c`（应为交错）；而一个
+让**后面**的键变成不可枚举的 getter 也失效了（`entries/observable-operations`、
+`getter-making-future-key-nonenumerable`）。
+
+#### `defineProperty` 的三处「差一步」
+
+| 现象 | 原因 |
+|---|---|
+| `{get: undefined, set: undefined}` 读回来是数据属性 | 「有 [[Get]]」是**存在性**判断，不是「值不是 undefined」 |
+| `Object.defineProperty(arguments, "0", {value:20, writable:false})` 不改参数 | 规范的步骤 4.a（把值写回映射）**在** 4.d（断开映射）**之前** |
+| `defineProperty(a, 4294967294, {value:100})` 的 `a.length` 仍是 0 | 稀疏索引的 define 也要 `length = index + 1`，与描述符的属性形状无关 |
+| 拒绝截断时 `length` 仍可写 | `ArraySetLength` 步骤 3.i：拒绝时**仍**应用 `[[Writable]]: false` |
+
+#### 数组的 `length` 在键列表里的位置
+
+`length` 是数组出生就有的自有属性，所以 `[[OwnPropertyKeys]]` 里它排在**所有后加的字符串键之前**：
+`arr.a = 1; Object.defineProperty(arr, "length", …)` 之后是 `["length", "a"]`。它是合成出来的、
+不在属性表里，旧代码于是在末尾补一个。
+
+#### `for…in` 跳过洞
+
+`for…in` 对数组的密集元素补 `"enumerable": true`，但它把**洞**也补了——而「洞」正是「该索引有记录
+描述符」的实现方式，于是 `Object.defineProperties(arr, {0: {value: 1001}})`（不可枚举）之后
+`for…in` 仍然报 `"0"`。
+
+#### 其余五处
+
+* `Object.assign` 要复制**符号键**（并且决定冻结目标是否抛错）；
+* `Object.freeze` 对**可调整大小** `ArrayBuffer` 上的视图一律 `TypeError`（§10.4.5.3：不是
+  固定长度就不能 preventExtensions），长度为零也一样；
+* `Object.getOwnPropertyDescriptors` 的结果是**普通**对象（有 `Object.prototype`），只有
+  `Object.groupBy` 的桶才是 null 原型；
+* `GetIteratorDirect` 读到的 `next` 不可调用要**立刻** `TypeError`，不能等到步进（否则
+  `return` 先被调到）；
+* `new (class O extends Object {})({a:1})` 不带参数：§20.1.1.1 步骤 1 要求
+  `new.target` 不是内在 `%Object%` 时走 `OrdinaryCreateFromConstructor`，参数被忽略。
 
 ### 4.56 模板里的 `${{…}}`、`f(x = 1)`，以及命名组的三个方向（✅ 已修，+38 例）
 

@@ -13,7 +13,7 @@
 
 use crate::builtins::{arg, define_method, this_object};
 use crate::interp::{Interp, JsResult};
-use crate::object::{JsObject, ObjectKind, Property, PropertyKey, array_index};
+use crate::object::{JsObject, ObjectKind, Property, PropertyKey};
 use crate::value::Value;
 use js_gc::Gc;
 
@@ -108,6 +108,27 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
 /// `Object(value)`: a new object for `null`/`undefined`, the value itself for an
 /// object, a box for a primitive.
 fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // §20.1.1.1 step 1: `If NewTarget is neither undefined nor the active function, return
+    // OrdinaryCreateFromConstructor(NewTarget, "%Object.prototype%")`. So a subclass's
+    // `super(value)` ignores the argument entirely and builds from `NewTarget.prototype` —
+    // `new (class O extends Object {})({a: 1})` has no `a` on the result
+    // (`Object/subclass-object-arg`).
+    if interp.is_constructing() {
+        let intrinsic = interp
+            .realm
+            .object_proto
+            .own_property("constructor")
+            .and_then(|property| property.value);
+        let target = interp.current_new_target();
+        let is_intrinsic = match (&intrinsic, &target) {
+            (Some(Value::Object(intrinsic)), Value::Object(target)) => intrinsic.ptr_eq(target),
+            _ => false,
+        };
+        if !is_intrinsic {
+            let fallback = interp.realm.object_proto.clone();
+            return Ok(Value::Object(interp.new_ctor_instance(fallback)?));
+        }
+    }
     match args.first() {
         None | Some(Value::Undefined) | Some(Value::Null) => {
             let proto = interp.realm.object_proto.clone();
@@ -129,11 +150,17 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
 /// answering `[object String]`/`[object Object]`. The difference shows up through
 /// `Array.prototype.toLocaleString`, which is specified in terms of this method.
 fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    // `Invoke(this, "toString")` is `GetV`, which for a primitive is
+    // `ToObject(this).[Get](P, this)` — the box is the *owner*, the primitive is the
+    // **receiver**. So a getter installed on `Boolean.prototype.toString` sees `this`
+    // === `true`, not the wrapper (`Object/prototype/toLocaleString/
+    // primitive_this_value_getter` reads `typeof this` inside exactly that getter).
+    let key = PropertyKey::from("toString");
     let method = match &this {
-        Value::Object(object) => interp.get_property(object, "toString")?,
+        Value::Object(object) => interp.get_property_key(object, &key)?,
         primitive => {
             let boxed = interp.object_from(primitive)?;
-            interp.get_property(&boxed, "toString")?
+            interp.get_property_key_for(&boxed, Some(primitive), &key)?
         }
     };
     match method {
@@ -314,9 +341,12 @@ fn get_own_property_descriptors(
     args: &[Value],
 ) -> JsResult<Value> {
     let object = interp.object_from(&arg(args, 0))?;
-    // `Object.groupBy` and this one both build a result whose keys come from data, so the
-    // prototype is `null`: a data key called `toString` must not collide with a method.
-    let result = interp.new_object(None);
+    // §20.1.2.10: `ObjectCreate(null)`? No — an **ordinary** object, with
+    // `%Object.prototype%`. Only `Object.groupBy`'s buckets are null-prototype, and
+    // copying that choice here answered `null` where the test reads `Object.prototype`
+    // (`getOwnPropertyDescriptors/normal-object`).
+    let prototype = interp.realm.object_proto.clone();
+    let result = interp.new_object(Some(prototype));
     for key in interp.object_own_property_keys(&object)? {
         let Some(property) = interp.object_get_own_property(&object, &key)? else {
             continue;
@@ -549,64 +579,12 @@ fn property_is_enumerable(interp: &mut Interp<'_>, this: Value, args: &[Value]) 
     Ok(Value::Bool(enumerable))
 }
 
-/// The own keys of `value`, in the order the spec requires: integer-like keys
-/// ascending, then the rest in insertion order.
-pub fn own_keys(value: &Value) -> Vec<crate::value::Wtf8> {
-    let Some(object) = value.as_object() else {
-        // A string has index keys and `length`.
-        if let Value::String(text) = value {
-            return (0..text.utf16_len())
-                .map(|i| crate::value::Wtf8::new(i.to_string()))
-                .collect();
-        }
-        return Vec::new();
-    };
-    let mut numeric: Vec<u32> = Vec::new();
-    let mut strings: Vec<crate::value::Wtf8> = Vec::new();
-    for index in 0..object.array_length().unwrap_or(0) {
-        if object.array_get(index).is_some() {
-            numeric.push(index as u32);
-        }
-    }
-    for key in object.own_keys() {
-        // An array index is ASCII, so it always has a `&str` form; anything else is an
-        // ordinary key and keeps its code units.
-        match key.as_str().and_then(array_index) {
-            Some(index) => {
-                if !numeric.contains(&index) {
-                    numeric.push(index);
-                }
-            }
-            None => strings.push(key),
-        }
-    }
-    numeric.sort_unstable();
-    let mut out: Vec<crate::value::Wtf8> = numeric
-        .into_iter()
-        .map(|n| crate::value::Wtf8::new(n.to_string()))
-        .collect();
-    out.extend(strings);
-    out
-}
-
 fn keys(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let value = arg(args, 0);
-    let Some(_object) = value.as_object() else {
-        // `Object.keys("ab")` is `["0", "1"]`; `Object.keys(1)` is `[]`.
-        return match value {
-            Value::String(text) => {
-                let keys: Vec<Value> = (0..text.utf16_len())
-                    .map(|index| interp.string(index.to_string()))
-                    .collect();
-                let array = interp.new_array(keys);
-                Ok(Value::Object(array))
-            }
-            _ => {
-                let array = interp.new_array(Vec::new());
-                Ok(Value::Object(array))
-            }
-        };
-    };
+    // §20.1.2.17 step 1 is `ToObject(O)` — through the **wrapper**, so `Object.keys("ab")`
+    // is `["0","1"]` (the index properties are own and enumerable) and `Object.keys(null)`
+    // is the `TypeError` `ToObject` raises (`keys/15.2.3.14-1-4`). Answering the primitive
+    // cases by hand is what lost that error.
+    let value = Value::Object(interp.object_from(&arg(args, 0))?);
     // A proxy reports its own key list, and asks about each key's enumerability one at
     // a time — `Object.keys(proxyOfFrozen)` must not see a key the handler hides.
     let keys: Vec<Value> = own_enumerable_keys(interp, &value)?
@@ -617,6 +595,23 @@ fn keys(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value
     Ok(Value::Object(array))
 }
 
+/// The own **string** keys of `object`, in `[[OwnPropertyKeys]]` order, with no
+/// enumerability filter.
+///
+/// `EnumerableOwnProperties` (§7.3.23) walks the list it snapshotted here and asks
+/// `[[GetOwnProperty]]` for each key **as it reaches it**, so a getter that makes a later
+/// key non-enumerable removes it from the result — and the traps interleave as
+/// `ownKeys, gOPD:a, get:a, gOPD:b, get:b, …` (`entries/observable-operations`,
+/// `entries/getter-making-future-key-nonenumerable`). Filtering the list up front gets both
+/// wrong.
+fn own_string_keys(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Vec<PropertyKey>> {
+    Ok(interp
+        .object_own_property_keys(object)?
+        .into_iter()
+        .filter(|key| !key.is_symbol())
+        .collect())
+}
+
 /// The own enumerable **string** keys of `value`, in the order `[[OwnPropertyKeys]]`
 /// reports them.
 ///
@@ -624,12 +619,27 @@ fn keys(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value
 /// what makes `Object.keys(proxy)` ask the handler: a proxy's own property table is empty
 /// by design, so reading it would answer "no keys" for every proxy.
 fn own_enumerable_keys(interp: &mut Interp<'_>, value: &Value) -> JsResult<Vec<PropertyKey>> {
+    own_enumerable_keys_of(interp, value, false)
+}
+
+/// [`own_enumerable_keys`] with the symbol *keys* kept, for the callers whose specification
+/// says `[[OwnPropertyKeys]]` rather than "string keys".
+///
+/// `Object.assign` is the one that matters: §20.1.2.1 step 4 walks every own enumerable key
+/// **including symbols**, which is also why a frozen target with a symbol-keyed data
+/// property has to throw (`assign/target-is-frozen-data-property-set-throws`). `Object.keys`
+/// and friends filter symbols out on purpose, so the choice belongs at the call site.
+fn own_enumerable_keys_of(
+    interp: &mut Interp<'_>,
+    value: &Value,
+    include_symbols: bool,
+) -> JsResult<Vec<PropertyKey>> {
     let Some(object) = value.as_object().cloned() else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for key in interp.object_own_property_keys(&object)? {
-        if key.is_symbol() {
+        if key.is_symbol() && !include_symbols {
             continue;
         }
         let enumerable = interp
@@ -642,31 +652,44 @@ fn own_enumerable_keys(interp: &mut Interp<'_>, value: &Value) -> JsResult<Vec<P
     Ok(out)
 }
 
-fn values(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let value = arg(args, 0);
+fn values(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // `ToObject(O)` first — `Object.values(null)` is a `TypeError`
+    // (`values/exception-not-object-coercible`) — and the key list is taken **once**,
+    // before any value is read: a getter that makes a later key non-enumerable must not
+    // remove it from the result (`values/getter-making-future-key-nonenumerable`).
+    let object = interp.object_from(&arg(args, 0))?;
     let mut out = Vec::new();
-    if let Value::Object(object) = &value {
-        for key in own_enumerable_keys(interp, &value)? {
-            if let Some(found) = interp.get_property_key(object, &key)? {
-                out.push(found);
-            }
+    for key in own_string_keys(interp, &object)? {
+        let enumerable = interp
+            .object_get_own_property(&object, &key)?
+            .is_some_and(|property| property.enumerable);
+        if !enumerable {
+            continue;
+        }
+        if let Some(found) = interp.get_property_key(&object, &key)? {
+            out.push(found);
         }
     }
-    let _ = this;
     let array = interp.new_array(out);
     Ok(Value::Object(array))
 }
 
 fn entries(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let value = arg(args, 0);
+    // `ToObject` and a single key snapshot, for the same two reasons as [`values`].
+    let object = interp.object_from(&arg(args, 0))?;
     let mut out = Vec::new();
-    if let Value::Object(object) = &value {
-        for key in own_enumerable_keys(interp, &value)? {
-            if let Some(found) = interp.get_property_key(object, &key)? {
-                let name = interp.key_value(&key);
-                let pair = interp.new_array(vec![name, found]);
-                out.push(Value::Object(pair));
-            }
+    for key in own_string_keys(interp, &object)? {
+        // Per key, and *before* the value is read: see [`own_string_keys`].
+        let enumerable = interp
+            .object_get_own_property(&object, &key)?
+            .is_some_and(|property| property.enumerable);
+        if !enumerable {
+            continue;
+        }
+        if let Some(found) = interp.get_property_key(&object, &key)? {
+            let name = interp.key_value(&key);
+            let pair = interp.new_array(vec![name, found]);
+            out.push(Value::Object(pair));
         }
     }
     let array = interp.new_array(out);
@@ -691,7 +714,7 @@ fn assign(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
         // `Object.assign` copies exactly the own enumerable keys, so it goes through
         // `[[OwnPropertyKeys]]` and `[[Get]]` — which is what makes it see a proxy's
         // handler rather than the empty property table behind it.
-        for as_key in own_enumerable_keys(interp, source)? {
+        for as_key in own_enumerable_keys_of(interp, source, true)? {
             if let Some(found) =
                 interp.get_property_key(source.as_object().expect("checked above"), &as_key)?
             {
@@ -735,15 +758,14 @@ fn create(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
 }
 
 fn get_prototype_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    match arg(args, 0) {
-        Value::Object(object) => Ok(interp
-            .object_prototype_of(&object)?
-            .map_or(Value::Null, Value::Object)),
-        Value::Undefined | Value::Null => {
-            Err(interp.type_error("cannot convert undefined or null to object"))
-        }
-        _ => Ok(Value::Object(interp.realm.object_proto.clone())),
-    }
+    // §20.1.2.9 step 1 is `ToObject(O)`, so a primitive answers **its wrapper's**
+    // prototype: `Object.getPrototypeOf(0)` is `Number.prototype`, not
+    // `Object.prototype` (`getPrototypeOf/15.2.3.2-1` and the two beside it), and
+    // `null`/`undefined` are the `TypeError` `ToObject` raises.
+    let object = interp.object_from(&arg(args, 0))?;
+    Ok(interp
+        .object_prototype_of(&object)?
+        .map_or(Value::Null, Value::Object))
 }
 
 /// §B.2.2.1.1 `get Object.prototype.__proto__`.
@@ -877,7 +899,12 @@ fn define_properties(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> J
     for key in interp.object_own_property_keys(&descriptors)? {
         // Only the *enumerable* own properties of the descriptor map are used, which is
         // what makes `Object.defineProperties(o, {a: {...}})` skip a non-enumerable `a`.
-        let enumerable = crate::object::own_property_including_array(&descriptors, &key)
+        // `[[GetOwnProperty]]`, not the property table: the descriptor map may be a
+        // **proxy**, whose own table is empty by design, and §20.1.2.3.1 asks its
+        // `getOwnPropertyDescriptor` trap once per key
+        // (`defineProperties/proxy-no-ownkeys-returned-keys-order` counts those calls).
+        let enumerable = interp
+            .object_get_own_property(&descriptors, &key)?
             .is_some_and(|property| property.enumerable);
         if !enumerable {
             continue;
@@ -928,12 +955,14 @@ pub fn define_property_on(
             return Err(interp.type_error("getter or setter is not callable"));
         }
     }
-    let has_get = getter
-        .as_ref()
-        .is_some_and(|v| !matches!(v, Value::Undefined));
-    let has_set = setter
-        .as_ref()
-        .is_some_and(|v| !matches!(v, Value::Undefined));
+    // "The descriptor **has** [[Get]]" is a presence test, not a value test: §6.2.6.5
+    // `ToPropertyDescriptor` makes `{get: undefined, set: undefined}` an **accessor**
+    // descriptor whose getter and setter are both `undefined`. Testing the value instead
+    // turned it into a data property, so `getOwnPropertyDescriptor` came back with
+    // `value`/`writable` where the test reads `get`/`set`
+    // (`defineProperty/15.2.3.6-4-430` and its siblings).
+    let has_get = getter.is_some();
+    let has_set = setter.is_some();
     // An accessor property *stays* an accessor when the descriptor only touches the
     // generic attributes. `Object.defineProperty(o, "e", {enumerable: true})` on an
     // accessor must keep the getter: ValidateAndApplyPropertyDescriptor step 9 says a
@@ -1114,6 +1143,13 @@ pub fn define_property_on(
                 let blocked = object.last_undeletable_at_or_above(requested, current);
                 if let Some(blocked) = blocked {
                     object.array_truncate(interp.heap, blocked + 1);
+                    // §10.4.2.4 `ArraySetLength` step 3.i: the refusal still applies
+                    // `[[Writable]]: false` when the descriptor asked for it. Returning
+                    // `false` alone left the length writable, which `verifyProperty`
+                    // catches (`defineProperties/15.2.3.7-6-a-164` and `-176`).
+                    if requested_writable == Some(false) {
+                        object.set_length_writable(false);
+                    }
                     return Ok(false);
                 }
             }
@@ -1173,7 +1209,18 @@ pub fn define_property_on(
             // cell's, because the alias is an accessor and the descriptor path built an
             // accessor `Property` with no value at all.
             let value = match interp.get_property(&descriptor, "value")? {
-                Some(value) => value,
+                Some(value) => {
+                    // §10.4.4.2 step 4.a runs **before** step 4.d drops the alias: a
+                    // descriptor that names a value writes it through to the parameter,
+                    // and only then does a non-writable descriptor end the mapping.
+                    // Dropping first left `a` at its old value while `arguments[0]`
+                    // reported the new one (`defineProperty/15.2.3.6-4-292-1` and the
+                    // five beside it).
+                    if let Some(cell) = object.mapped_argument_cell(index as usize) {
+                        cell.set(value.clone());
+                    }
+                    value
+                }
                 None => object
                     .mapped_argument_cell(index as usize)
                     .map(|cell| cell.get())
@@ -1304,31 +1351,16 @@ fn get_own_property_names(
     _this: Value,
     args: &[Value],
 ) -> JsResult<Value> {
-    let value = arg(args, 0);
-    let Some(object) = value.as_object() else {
-        // A string's index properties are own and enumerable but non-writable; a
-        // primitive has no other own keys.
-        let mut names: Vec<Value> = crate::builtins::object::own_keys(&value)
-            .into_iter()
-            .map(|name| interp.string_wtf8(name))
-            .collect();
-        if matches!(&value, Value::String(_)) {
-            names.push(interp.string("length"));
-        }
-        let array = interp.new_array(names);
-        return Ok(Value::Object(array));
-    };
-    let mut names: Vec<Value> = interp
-        .object_own_property_keys(object)?
+    // §20.1.2.10 step 1 is `ToObject(O)`: a string becomes its wrapper, whose index
+    // properties and `length` *are* own properties, and `undefined`/`null` are the
+    // `TypeError` `ToObject` raises (`getOwnPropertyNames/non-object-argument-invalid`).
+    let object = interp.object_from(&arg(args, 0))?;
+    let names: Vec<Value> = interp
+        .object_own_property_keys(&object)?
         .iter()
         .filter(|key| !key.is_symbol())
         .map(|key| interp.key_value(key))
         .collect();
-    // `length` is an own property of an array that is not in its property table, and it
-    // is not enumerable, so only this entry point reports it.
-    if object.is_array() && !names.iter().any(|name| name.to_js_string() == "length") {
-        names.push(interp.string("length"));
-    }
     let array = interp.new_array(names);
     Ok(Value::Object(array))
 }
@@ -1342,12 +1374,11 @@ fn get_own_property_symbols(
     _this: Value,
     args: &[Value],
 ) -> JsResult<Value> {
-    let value = arg(args, 0);
-    let Some(object) = value.as_object() else {
-        return Err(interp.type_error("not an object"));
-    };
+    // `ToObject`, like the rest of §20.1.2: a primitive is boxed rather than refused, and
+    // only `undefined`/`null` throw (`getOwnPropertySymbols/non-object-argument-valid`).
+    let object = interp.object_from(&arg(args, 0))?;
     let symbols: Vec<Value> = interp
-        .object_own_property_keys(object)?
+        .object_own_property_keys(&object)?
         .into_iter()
         .filter(|key| key.is_symbol())
         .map(|key| interp.key_value(&key))
@@ -1361,12 +1392,14 @@ fn get_own_property_descriptor(
     _this: Value,
     args: &[Value],
 ) -> JsResult<Value> {
-    let target = arg(args, 0);
-    let Value::Object(object) = &target else {
-        return Err(interp.type_error("target is not an object"));
-    };
+    // §20.1.2.8 step 1 is `ToObject(O)`: `Object.getOwnPropertyDescriptor("foo", 0)` has
+    // to answer the **wrapper's** index descriptor (`{value: "f", writable: false,
+    // enumerable: true, configurable: false}`), and `"foo"` also owns `length`
+    // (`getOwnPropertyDescriptor/primitive-string`). Refusing a primitive outright made
+    // every one of those a `TypeError`.
+    let object = interp.object_from(&arg(args, 0))?;
     let key = interp.property_key(&arg(args, 1))?;
-    let Some(property) = interp.object_get_own_property(object, &key)? else {
+    let Some(property) = interp.object_get_own_property(&object, &key)? else {
         return Ok(Value::Undefined);
     };
     let proto = interp.realm.object_proto.clone();
@@ -1618,9 +1651,14 @@ fn from_entries(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResu
             let Some(pair) = entry.as_object().cloned() else {
                 return Err(interp.type_error("not an object"));
             };
+            // §20.1.2.7 `AddEntriesFromIterable` reads **both** properties before the
+            // key is converted: `? Get(nextItem, "0")`, `IfAbruptCloseIterator`, `?
+            // Get(nextItem, "1")`, `? ToPropertyKey(k)`. Converting the key first made
+            // the observable order `get 0, toString, get 1` instead of
+            // `get 0, get 1, toString` (`fromEntries/evaluation-order`).
             let key = interp.get_property(&pair, "0")?.unwrap_or(Value::Undefined);
-            let key = interp.property_key(&key)?;
             let value = interp.get_property(&pair, "1")?.unwrap_or(Value::Undefined);
+            let key = interp.property_key(&key)?;
             Ok((key, value))
         })();
         match outcome {

@@ -2,6 +2,38 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.3 — 2026-12-05
+
+**模块 Object：`ToObject` 到处都在。** 全量 test262 **17910 → 17971（97.9%）**，
+逐用例 **+61 / −0**，Object 目录 3351 → 3409（100%）。
+
+### 静态方法忘了 `ToObject`
+
+`Object.keys`/`getOwnPropertyNames`/`getOwnPropertyDescriptor`/`getOwnPropertySymbols`/
+`values`/`entries`/`getPrototypeOf` 都对原始值走了手写快捷分支：`Object.keys(null)` 不抛错、
+`Object.getPrototypeOf(0)` 答 `Object.prototype`（应 `Number.prototype`）、
+`Object.getOwnPropertyDescriptor("foo", 0)` 直接拒绝。统一走 `object_from` 后七个一起通。
+
+### `EnumerableOwnProperties` 的键列表是快照，可枚举性逐个问
+
+旧代码先筛出可枚举键再取值，于是代理陷阱顺序不是交错的 `ownKeys, gOPD:a, get:a, …`，而让
+**后面**的键变不可枚举的 getter 也失效。
+
+### `defineProperty`
+
+* `{get: undefined, set: undefined}` 是**访问器**：「有 [[Get]]」是存在性判断；
+* `arguments` 的映射索引：写回参数的值（步骤 4.a）**在**断开映射（4.d）**之前**；
+* 稀疏索引的 define 也要 `length = index + 1`，与属性形状无关；
+* `ArraySetLength` 拒绝截断时**仍**应用 `[[Writable]]: false`。
+
+### 其余
+
+数组的 `length` 在 `[[OwnPropertyKeys]]` 里排在所有后加字符串键之前（`["length", "a"]`）；
+`for…in` 跳过洞（洞表示该索引有记录描述符）；`Object.assign` 复制符号键；`Object.freeze` 对
+可调整大小 buffer 上的视图一律 `TypeError`（长度零也一样）；`getOwnPropertyDescriptors` 结果
+是普通对象；`GetIteratorDirect` 的 `next` 不可调用要立刻 `TypeError`；
+`new (class O extends Object {})({a:1})` 忽略参数。
+
 ## v0.17.2 — 2026-12-05
 
 **按模块推进 RegExp，挖出两个与正则无关的通用 bug。**

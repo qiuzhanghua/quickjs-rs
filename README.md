@@ -10,7 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.2**（patch）—— **按模块推进 RegExp，挖出两个与正则无关的通用 bug。**
+- 📌 **v0.17.3**（patch）—— **模块 Object：`ToObject` 到处都在。**
+  全量 test262 **17910 → 17971（97.9%）**，逐用例 **+61 / −0**，Object 目录 **100%**。
+  七个静态方法都对手写的原始值快捷分支让步，`ToObject` 该抛的错与该给的包装原型全丢了；
+  `EnumerableOwnProperties` 的键列表是快照、可枚举性要**逐个当场**问；`defineProperty` 里
+  「有 `[[Get]]`」是存在性判断、`arguments` 的映射要先写回再断开、拒绝截断时仍要锁 `length`。
+  见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.2（patch）—— **按模块推进 RegExp，挖出两个与正则无关的通用 bug。**
   全量 test262 **17872 → 17910（97.6%）**，逐用例 **+38 / −0**。① `(function(){ let s =
   \`${1}\`; })()` 这类**括号里的模板字面量**整份解析失败——`arrow_follows_paren` 的 token
   走查不认识 `${…}`；② `f(x = 1)` 在函数体里报 `undefined is not a function`——语句级

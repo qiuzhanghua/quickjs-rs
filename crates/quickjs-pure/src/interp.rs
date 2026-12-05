@@ -1628,6 +1628,23 @@ impl<'a> Interp<'a> {
                 },
             }
         }
+        // An array's `length` is an own property from the moment the array exists, so it
+        // sits **before** every string key added afterwards — `arr.a = 1; arr.length` lists
+        // as `["length", "a"]`, not `["a", "length"]`
+        // (`getOwnPropertyNames/order-after-define-property`). It is synthesised rather
+        // than stored in the property table, which is why it has to be placed here.
+        if object.is_array() && object.proxy_state().is_none() {
+            // Unconditionally: `Object.defineProperty(arr, "length", …)` files `length` in
+            // the property table, at whatever position the *define* happened, but the key
+            // lists it as the array's oldest string property because that is what it is.
+            if let Some(position) = strings
+                .iter()
+                .position(|key| key.as_str() == Some("length"))
+            {
+                strings.remove(position);
+            }
+            strings.insert(0, PropertyKey::from("length"));
+        }
         numeric.sort_unstable();
         let mut keys: Vec<PropertyKey> = numeric
             .into_iter()
@@ -3322,6 +3339,19 @@ impl<'a> Interp<'a> {
             let current = object.array_length().unwrap_or(0);
             let requested = requested as usize;
             if requested < current && object.first_undeletable_at_or_above(requested).is_some() {
+                // §10.4.2.4 `ArraySetLength` step 3.i.2: the refusal still applies
+                // `[[Writable]]: false` when the descriptor asked for it — the length is
+                // left at its old value but locked. Returning `false` alone left it
+                // writable, which `verifyProperty` catches
+                // (`defineProperties/15.2.3.7-6-a-164`).
+                if property
+                    .descriptor_fields
+                    .is_some_and(|fields| fields.writable)
+                    && !property.writable
+                    && object.length_writable()
+                {
+                    object.set_length_writable(false);
+                }
                 return Ok(false);
             }
             object.array_set_length(self.heap, requested);
@@ -3374,6 +3404,13 @@ impl<'a> Interp<'a> {
             // The slot stays, so `length` does not shrink; a hole is not an element, so
             // the table entry is now what a read finds.
             object.array_set(self.heap, index as usize, Value::Hole);
+            // `ArraySetLength` step 2 of `OrdinaryDefineOwnProperty`'s index branch —
+            // `length = index + 1` — applies whatever the descriptor's *attributes* are,
+            // not just to a plain one: `Object.defineProperty(a, 4294967294, {value: 100})`
+            // makes `a.length` 4294967295 (`defineProperty/15.2.3.6-4-183`).
+            if index as usize + 1 > object.array_length().unwrap_or(0) {
+                object.array_set_length(self.heap, index as usize + 1);
+            }
             return Ok(true);
         }
         object.define_key(key, property);
@@ -13392,6 +13429,24 @@ impl<'a> Interp<'a> {
         if let Some(answer) = self.proxy_prevent_extensions(object)? {
             return Ok(answer);
         }
+        // §10.4.5.3 `Integer-Indexed Exotic Objects.[[PreventExtensions]]`:
+        //
+        // 1. If `IsTypedArrayFixedLength(O)` is **false**, throw a `TypeError`.
+        //
+        // A view over a *resizable* `ArrayBuffer` is never fixed-length — even when it was
+        // created with an explicit length, because the buffer can still move it. That is
+        // what makes `Object.freeze` refuse every such view, including a zero-length one
+        // (`freeze/typedarray-backed-by-resizable-buffer`), while a zero-length view over a
+        // plain buffer is allowed.
+        if let Some((buffer, _, _, _, _)) = object.typed_array_geometry()
+            && buffer
+                .array_buffer_storage()
+                .is_some_and(|storage| storage.borrow().is_resizable())
+        {
+            return Err(
+                self.type_error("cannot prevent extensions on a view over a resizable ArrayBuffer")
+            );
+        }
         if let Some(exotic) = object.exotic()
             && let Some(answer) = exotic.prevent_extensions(self, object)?
         {
@@ -13567,7 +13622,14 @@ impl<'a> Interp<'a> {
                 if let Some(length) = object.array_length() {
                     own.retain(|(key, _)| key.as_str() != Some("length"));
                     for index in 0..length {
-                        if object.array_get(index).is_some() {
+                        // A dense element is enumerable; a **hole** is not there at all —
+                        // and a hole is also what an index with a recorded descriptor
+                        // leaves behind, in which case the table entry above already
+                        // carries the real attributes (`defineProperties/15.2.3.7-6-a-198`
+                        // defines index 0 non-enumerable and `for…in` must skip it).
+                        if let Some(value) = object.array_get(index)
+                            && !matches!(value, Value::Hole)
+                        {
                             own.push((crate::value::Wtf8::new(index.to_string()), true));
                         }
                     }
@@ -14143,7 +14205,16 @@ impl<'a> Interp<'a> {
                 self.make_error("TypeError", "iterator is not an object"),
             ));
         }
+        // §7.4.2 `GetIteratorFromMethod` step 3.b: `GetIteratorDirect` reads `next` and
+        // §7.4.1 requires it to be **callable** straight away — a throwing `return` must
+        // not be reached, because the `TypeError` comes before any stepping
+        // (`fromEntries/iterator-not-closed-for-uncallable-next`).
         let next = self.read_field(&iterator, "next")?;
+        if !matches!(&next, Value::Object(function) if function.is_callable()) {
+            return Err(Signal::Throw(
+                self.make_error("TypeError", "iterator's next method is not callable"),
+            ));
+        }
         Ok(Iterator {
             object: iterator,
             next,
@@ -14192,7 +14263,15 @@ impl<'a> Interp<'a> {
                 self.make_error("TypeError", "iterator is not an object"),
             ));
         }
+        // `GetIteratorDirect` requires `next` to be **callable** right away, before any
+        // stepping and therefore before any `return` can be reached
+        // (`fromEntries/iterator-not-closed-for-uncallable-next`).
         let next = self.read_field(&iterator, "next")?;
+        if !matches!(&next, Value::Object(function) if function.is_callable()) {
+            return Err(Signal::Throw(
+                self.make_error("TypeError", "iterator's next method is not callable"),
+            ));
+        }
         Ok(Iterator {
             object: iterator,
             next,
