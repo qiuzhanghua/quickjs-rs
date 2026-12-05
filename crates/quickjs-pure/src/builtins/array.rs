@@ -149,12 +149,28 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     Ok(Value::Object(array))
 }
 
-fn is_array(_interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(
-        arg(args, 0)
-            .as_object()
-            .is_some_and(|object| object.is_array()),
-    ))
+fn is_array(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // §7.2.2 `IsArray`: a proxy is followed to its target, and a **revoked** proxy has no
+    // `[[ProxyHandler]]` left to follow — that is a `TypeError`
+    // (`isArray/proxy-revoked`). Reading the slot answered `true` from the (dead) proxy's
+    // own kind instead.
+    let mut current = arg(args, 0).as_object().cloned();
+    // Bounded: a proxy chain cannot be longer than the heap allows, but the walk is cheap
+    // and the guard keeps a hostile cycle from hanging.
+    for _ in 0..10_000 {
+        let Some(object) = current else {
+            return Ok(Value::Bool(false));
+        };
+        if object.proxy_state().is_some() {
+            let Some((target, _handler)) = interp.proxy_parts(&object)? else {
+                return Err(interp.type_error("cannot use a proxy that has been revoked"));
+            };
+            current = Some(target);
+            continue;
+        }
+        return Ok(Value::Bool(object.is_array()));
+    }
+    Ok(Value::Bool(false))
 }
 
 /// `Array.from(source, mapfn, thisArg)`.
@@ -372,9 +388,19 @@ fn fill_from_constructor(
     let Some(object) = created.as_object().cloned() else {
         return Err(interp.type_error("constructor did not answer an object"));
     };
+    let count = values.len();
     for (index, value) in values.into_iter().enumerate() {
         interp.create_data_property_or_throw(&object, index, value)?;
     }
+    // §23.1.2.3 step 7: `Set(A, "length", len, true)` — through the ordinary `Set`, so a
+    // script-visible `length` write happens (`of/sets-length` counts it) and a refusal is
+    // a `TypeError` (`of/return-abrupt-from-setting-length`).
+    interp.set_property_with_key(
+        &object,
+        &PropertyKey::from("length"),
+        crate::object::length_value(count),
+        crate::interp::DeleteFailure::Throw,
+    )?;
     Ok(Value::Object(object))
 }
 
@@ -2239,9 +2265,11 @@ fn merge_sort(interp: &mut Interp<'_>, items: &mut Vec<Value>, comparator: &Valu
 
 fn flat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let array = receiver(interp, &this)?;
+    // `ToIntegerOrInfinity(depth)`: a Symbol is a `TypeError`
+    // (`flat/symbol-object-create-null-depth-throws`).
     let depth = match args.first() {
         None | Some(Value::Undefined) => 1,
-        Some(value) => value.to_number() as i64,
+        Some(_) => arg_integer_or(interp, args, 0, 1.0)? as i64,
     };
     // The species array is created **before** any element is read (§23.1.3.14 step 4),
     // and each flattened element is written as it is reached. Gathering everything first

@@ -197,6 +197,13 @@ fn set(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
         Some(&receiver),
         crate::interp::DeleteFailure::Ignore,
     )?;
+    // A refused array `length` store is a *refusal*, not a success: the write path reports
+    // it through `DeleteFailure::Ignore` as "accepted", because the sloppy-mode assignment
+    // that also uses that path has no answer to give. `Reflect.set` does, and
+    // `define-own-prop-length-coercion-order-set` asserts `!Reflect.set(…)` for a `length`
+    // a `valueOf` locked mid-conversion.
+    let accepted = accepted
+        && !(key.as_str() == Some("length") && object.is_array() && !object.length_writable());
     Ok(Value::Bool(accepted))
 }
 

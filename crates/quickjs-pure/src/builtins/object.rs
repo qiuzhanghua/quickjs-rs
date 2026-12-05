@@ -1106,6 +1106,17 @@ pub fn define_property_on(
         let requested_writable = descriptor_bool(interp, &descriptor, "writable")?;
         // `length` may only ever be a non-enumerable data property: it cannot become
         // configurable, enumerable, or an accessor.
+        // §10.4.2.4 `ArraySetLength` step 5 (`ToUint32` vs `ToNumber`, a `RangeError`) runs
+        // **before** the `[[Enumerable]]`/`[[Configurable]]` refusal below, so
+        // `Object.defineProperty([], "length", {value: -1, configurable: true})` is a
+        // `RangeError` and not the `TypeError` a refused definition would produce
+        // (`length/define-own-prop-length-error`).
+        let requested_uint = match &requested_value {
+            // Two `ToNumber` calls, both observable — see
+            // `Interp::coerce_array_length_twice`.
+            Some(value) => Some(interp.coerce_array_length_twice(value)?),
+            None => None,
+        };
         if configurable
             || descriptor_bool(interp, &descriptor, "enumerable")? == Some(true)
             || (has_get || has_set)
@@ -1117,10 +1128,6 @@ pub fn define_property_on(
         // is a valid length while `{valueOf: () => 2.5}` is a `RangeError`. Comparing
         // `ToNumber` against the current length also made `{toString: () => "2"}` look like
         // `NaN` and refused it.
-        let requested_uint = match &requested_value {
-            Some(value) => Some(interp.array_length_of(value)?),
-            None => None,
-        };
         if !object.length_writable() {
             // A read-only `length` refuses both a new value and being made writable again.
             if requested_writable == Some(true) {

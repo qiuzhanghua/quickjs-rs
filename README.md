@@ -10,7 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.9**（patch）—— **模块 RegExp（二）：`u` 模式没有 Annex B 的自由。**
+- 📌 **v0.17.10**（patch）—— **模块 Array：`ArraySetLength` 的两次转换。**
+  全量 test262 **18160 → 18169（99.0%）**，逐用例 **+9 / −0**，Array 15 → 6 条。
+  §10.4.2.4 把值转换**两次**（`ToUint32` 与 `ToNumber`），于是「`valueOf` 第一次跑完就把
+  `length` 设成不可写」会让写入被拒绝（严格模式 `TypeError`、`Reflect.set` 答 `false`）；
+  只转换一次时这类用例静默成功。另有 `Array.of` 的尾部 `Set(length)`、`Array.isArray` 对
+  已撤销代理抛错。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.9（patch）—— **模块 RegExp（二）：`u` 模式没有 Annex B 的自由。**
   全量 test262 **18150 → 18160（98.9%）**，逐用例 **+10 / −0**，RegExp 28 → 18 条。
   `u`/`v` 文法去掉了 Annex B 的每一条宽松读法：`\A` 之类的 IdentityEscape 只允许
   `SyntaxCharacter` 与 `/`、`\c` 必须是 `c ControlLetter`、组数不足的 `\1` 是 `SyntaxError`、

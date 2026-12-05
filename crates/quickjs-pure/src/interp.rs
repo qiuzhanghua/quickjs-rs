@@ -6125,6 +6125,11 @@ impl<'a> Interp<'a> {
             }
         }
         if text == Some("length") && object.is_array() {
+            // §10.4.2.4 steps 3–5: **two** `ToNumber` conversions, then the writability
+            // test. A `valueOf` that locks `length` on its second call therefore turns the
+            // store into a refused write rather than a silent success
+            // (`length/define-own-prop-length-coercion-order-set`).
+            let rounded = self.coerce_array_length_twice(&value)?;
             if !object.length_writable() {
                 return match on_failure {
                     DeleteFailure::Throw => Err(self.type_error("'length' is read-only")),
@@ -6135,6 +6140,7 @@ impl<'a> Interp<'a> {
             // not `NaN` — `to_number` on the object itself skips `ToPrimitive` and
             // answered `NaN`, which left the assignment silently ignored
             // (`S15.4.5.2_A3_T2`).
+            let _ = rounded;
             let length = self.to_js_number(&value)?;
             // Step 3: `ToUint32(value)` must round-trip, or the length is not an array
             // length at all. `a.length = 4294967297` and `a.length = 4.5` are both
@@ -6485,7 +6491,10 @@ impl<'a> Interp<'a> {
     ///
     /// A *revoked* proxy is a `TypeError` rather than `None`, because every operation on
     /// one has to fail: the slots the traps would have been read from are gone.
-    fn proxy_parts(&mut self, object: &Gc<JsObject>) -> JsResult<Option<(Gc<JsObject>, Value)>> {
+    pub(crate) fn proxy_parts(
+        &mut self,
+        object: &Gc<JsObject>,
+    ) -> JsResult<Option<(Gc<JsObject>, Value)>> {
         let Some(state) = object.proxy_state() else {
             return Ok(None);
         };
@@ -12978,6 +12987,24 @@ impl<'a> Interp<'a> {
     /// `NaN` falls through to `ToString` and is parsed as decimal digits. That is why
     /// `{toString: () => "2"}` is a legal length while `{valueOf: () => 2.5}` is a
     /// `RangeError` — and why this cannot be a plain `ToNumber`.
+    /// `ToNumber(value)` for `ArraySetLength`, which the spec performs **twice**.
+    ///
+    /// §10.4.2.4 steps 3–5 are `ToUint32(Desc.[[Value]])`, then `ToNumber(Desc.[[Value]])`,
+    /// then a `RangeError` when they disagree. Two conversions rather than one is
+    /// observable: a `valueOf` that runs the first time can make `length` non-writable
+    /// before the second, which turns the store into a refused write
+    /// (`length/define-own-prop-length-coercion-order`, `…-set`).
+    pub fn coerce_array_length_twice(&mut self, value: &Value) -> JsResult<u32> {
+        let first = self.array_length_of(value)?;
+        let second = self.array_length_of(value)?;
+        debug_assert_eq!(first, second);
+        Ok(first)
+    }
+
+    /// `ArraySetLength`'s `ToNumber(value)`, then the `ToUint32` round-trip check.
+    ///
+    /// Separate from [`Interp::coerce_array_length_twice`] so the callers that need one
+    /// conversion can say so; a caller that needs the spec's two uses that instead.
     pub fn array_length_of(&mut self, value: &Value) -> JsResult<u32> {
         let number = match value {
             Value::Int(number) => *number as f64,
@@ -12986,20 +13013,16 @@ impl<'a> Interp<'a> {
             // `null` is 0, `false` is 0, `true` is 1. Refusing them made
             // `Object.defineProperty(a, "length", {value: null})` a `RangeError` where the
             // reference answers 0.
-            Value::Null | Value::Bool(_) => value.to_number(),
+            Value::Null | Value::Bool(_) | Value::Undefined => value.to_number(),
+            // A string goes through the full numeric-literal grammar: `"0x00B"` is 11 and
+            // `"  5  "` is 5, which is exactly what `string_to_number` implements.
+            Value::String(text) => crate::value::string_to_number(&text.to_string_lossy()),
             _ => {
+                // The primitive comes back through this same conversion, so a wrapper of a
+                // boolean (`new Boolean(false)`) is `0` rather than the `NaN` that
+                // `ToNumber("false")` would give — `S15.4.5.1_A1.3_T1` walks every wrapper.
                 let primitive = self.to_primitive(value.clone(), Hint::Number)?;
-                match primitive {
-                    Value::Int(number) => number as f64,
-                    Value::Float(number) => number,
-                    other => {
-                        // `ToString` then `ToNumber`, so a string length goes through the
-                        // full numeric-literal grammar: `"0x00B"` is 11 and `"  5  "` is 5.
-                        // `Value::to_number` on the string already implements exactly that.
-                        let text = self.to_js_string(&other)?;
-                        crate::value::string_to_number(&text)
-                    }
-                }
+                return self.array_length_of(&primitive);
             }
         };
         // `ToUint32` of anything outside `0 ..= 2^32-1` that is still an integer is a

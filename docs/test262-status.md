@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **18160（98.9%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 197 |
+| **可运行中通过** | **18169（99.0%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 188 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,27 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.64 模块 Array：`ArraySetLength` 的两次转换（✅ 已修，+9 例）
+
+全量 **18160 → 18169（99.0%）**，逐用例 **+9 / −0**。Array 15 → 6 条。
+
+#### `ArraySetLength` 把值转换**两次**
+
+§10.4.2.4 步骤 3–5 是 `ToUint32(Desc.[[Value]])`、`ToNumber(Desc.[[Value]])`、再比较——
+**两次** `ToNumber`。这不是笔误：`valueOf` 第一次跑完可以把 `length` 设成不可写，于是第二次
+转换之后的可写性检查就失败了，`array.length = length` 变成「被拒绝的写入」（严格模式
+`TypeError`、`Reflect.set` 答 `false`）。我们只转换一次，于是这类用例静默成功。
+
+顺带修了那次转换对**包装对象**的处理：`new Boolean(false)` 回退成 `ToNumber("false")` = `NaN`，
+`x.length = new Boolean(false)` 因此抛 `RangeError`。
+
+#### 顺带的两个
+
+* `Array.of.call(C, …)` 末尾还有一次 `Set(A, "length", len, true)`——要能被看到、被拒绝
+  （`of/sets-length`、`of/return-abrupt-from-setting-length`）；
+* `Array.isArray` 对**已撤销的代理**要 `TypeError`（`§7.2.2` 跟着 `[[ProxyTarget]]` 走，
+  而撤销后没有目标可跟）；`flat(depth)` 的 depth 走 `ToIntegerOrInfinity`，Symbol 是 `TypeError`。
 
 ### 4.63 模块 RegExp（二）：`u` 模式没有 Annex B 的自由（✅ 已修，+10 例）
 

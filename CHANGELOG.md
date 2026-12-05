@@ -2,6 +2,21 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.10 — 2026-12-05
+
+**模块 Array：`ArraySetLength` 的两次转换。** 全量 test262 **18160 → 18169（99.0%）**，
+逐用例 **+9 / −0**；Array 15 → 6 条失败。
+
+§10.4.2.4 步骤 3–5 是 `ToUint32(Desc.[[Value]])`、`ToNumber(Desc.[[Value]])`、再比较——**两次**
+`ToNumber`。`valueOf` 第一次跑完可以把 `length` 设成不可写，于是第二次之后的可写性检查失败：
+`array.length = length` 成为「被拒绝的写入」（严格模式 `TypeError`、`Reflect.set` 答 `false`）。
+只转换一次时这类用例静默成功。顺带修了包装对象：`new Boolean(false)` 曾回退成
+`ToNumber("false")` = `NaN`。
+
+另外：`Array.of.call(C, …)` 末尾的 `Set(A, "length", …)` 要能被看到、被拒绝；
+`Array.isArray` 对已撤销的代理要 `TypeError`；`flat(depth)` 的 depth 走
+`ToIntegerOrInfinity`。
+
 ## v0.17.9 — 2026-12-05
 
 **模块 RegExp（二）：`u` 模式没有 Annex B 的自由。** 全量 test262 **18150 → 18160（98.9%）**，
