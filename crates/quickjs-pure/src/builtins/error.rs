@@ -74,13 +74,15 @@ fn aggregate_error_constructor(
     this: Value,
     args: &[Value],
 ) -> JsResult<Value> {
-    // Step order is the spec's: `IteratorToList(errors)` first, then `ToString(message)`,
-    // then `InstallErrorCause` — so an invalid `errors` wins over an invalid `message`.
+    // §20.2.1.1: `ToString(message)` is step 3, `InstallErrorCause` step 4 and
+    // `IteratorToList(errors)` step 5 — the message is converted **before** the iterable is
+    // drained, which `order-of-args-evaluation` checks by recording both. `ToString` also
+    // refuses a Symbol (and a `Symbol.toPrimitive` answering one), which the total
+    // `to_js_string` did not (`message-tostring-abrupt-symbol`).
     let errors = arg(args, 0);
-    let list = interp.collect_iterable(&errors)?;
     let message = match args.get(1) {
         None | Some(Value::Undefined) => None,
-        Some(value) => Some(interp.to_js_string(value)?),
+        Some(value) => Some(interp.checked_to_string(value)?),
     };
     // The instance, from `new.target` when called with `new` and from the class otherwise.
     let target = match &this {
@@ -109,6 +111,7 @@ fn aggregate_error_constructor(
     }
     // `errors` is an own, non-enumerable, writable and configurable data property: it is a
     // real array built from the iterable, so `e.errors` is a fresh array each time.
+    let list = interp.collect_iterable(&errors)?;
     let array = interp.new_array(list);
     target.define(
         "errors",
@@ -436,18 +439,26 @@ fn suppressed_error_constructor(
             interp.new_object(Some(proto))
         }
     };
-    object.define("error", Property::with_attributes(error, true, true));
-    object.define(
-        "suppressed",
-        Property::with_attributes(suppressed, true, true),
-    );
-    if !matches!(message, Value::Undefined) {
-        let text = interp.to_js_string(&message)?;
+    // §27.3.1.1 step 3: the message is converted **first** and installed first, so the
+    // order of the own properties is `message`, `error`, `suppressed`
+    // (`order-of-args-evaluation`). `ToString` also runs `ToPrimitive` and refuses a
+    // Symbol, which `to_js_string` answered as text (`message-tostring-abrupt-symbol`).
+    // All three are non-enumerable (`message-method-prop`).
+    let message = match message {
+        Value::Undefined => None,
+        other => Some(interp.checked_to_string(&other)?),
+    };
+    if let Some(text) = message {
         object.define(
             "message",
-            Property::with_attributes(interp.string(text), true, true),
+            Property::with_attributes(interp.string(text), true, false),
         );
     }
+    object.define("error", Property::with_attributes(error, true, false));
+    object.define(
+        "suppressed",
+        Property::with_attributes(suppressed, true, false),
+    );
     interp.internal_set(&object, "_class", interp.string("Error"));
     interp.internal_set(&object, "_error_data", Value::Bool(true));
     interp.add_stack(&object);
@@ -491,16 +502,32 @@ fn error_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
     // The `has` test matters: `new Error("m", {})` must not define `cause` at all
     // (`"cause" in e` is false), while `new Error("m", {cause: undefined})` must.
     // It runs before `message` because the spec installs it first.
-    if let Some(Value::Object(options)) = args.get(1) {
-        if let Some(cause) = interp.get_property(options, "cause")? {
-            target.define("cause", Property::with_attributes(cause, true, false));
-        }
-    }
-    if let Some(Value::String(_)) = args.first() {
+    // §20.5.1.1 step 3: `ToString(message)`. A Symbol is a `TypeError` and an object whose
+    // `toString`/`valueOf` throws propagates, so the total `to_js_string` is wrong here —
+    // it turned `new Error(Symbol())` into an error whose message *was* the symbol
+    // (`error-message-tostring-symbol`, `error-message-tostring-toprimitive`).
+    let message = arg(args, 0);
+    if !matches!(message, Value::Undefined) {
+        let text = interp.checked_to_string(&message)?;
         target.define(
             "message",
-            Property::with_attributes(arg(args, 0), true, false),
+            Property::with_attributes(interp.string(text), true, false),
         );
+    }
+    // Step 4 is `InstallErrorCause`, which comes *after* the message: `constructor`
+    // checks the order by pushing both side effects into one array.
+    if let Some(Value::Object(options)) = args.get(1) {
+        let options = options.clone();
+        // `HasProperty(options, "cause")` — the `in` test, not a read: a proxy's `has`
+        // trap has to run, and its abrupt completion propagates (`cause_abrupt`), while
+        // `{cause: undefined}` still installs the property.
+        let key = interp.property_key(&interp.string("cause"))?;
+        if interp.has_own_or_inherited(&options, &key)? {
+            let cause = interp
+                .get_property_key(&options, &key)?
+                .unwrap_or(Value::Undefined);
+            target.define("cause", Property::with_attributes(cause, true, false));
+        }
     }
     // An explicit `name` on the instance, so `e.name` survives a prototype change.
     if class != "Error" && !target.has_own("name") {
@@ -535,10 +562,12 @@ pub fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
         .get_property(object, "name")?
         .filter(|value| !matches!(value, Value::Undefined))
         .map_or_else(|| "Error".to_string(), |value| value.to_js_string());
-    let message = interp
-        .get_property(object, "message")?
-        .filter(|value| !matches!(value, Value::Undefined))
-        .map_or_else(String::new, |value| value.to_js_string());
+    // §20.5.3.4 steps 5 and 8 are `ToString`, so a Symbol message is a `TypeError` rather
+    // than its description (`tostring-message-throws-symbol`).
+    let message = match interp.get_property(object, "message")? {
+        None | Some(Value::Undefined) => String::new(),
+        Some(value) => interp.checked_to_string(&value)?,
+    };
     let text = match (name.is_empty(), message.is_empty()) {
         (true, true) => String::new(),
         (true, false) => message,

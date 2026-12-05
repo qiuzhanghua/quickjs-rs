@@ -515,34 +515,6 @@ fn receiver_has(interp: &mut Interp<'_>, object: &Gc<JsObject>, index: usize) ->
     interp.has_property_key(object, &PropertyKey::from(index.to_string()))
 }
 
-/// The elements of an array, reading through a proxy's `get` trap when it is one.
-///
-/// This is the single entry point every array method uses, which is why the proxy case
-/// belongs here rather than in each method: a proxy of an array has no element vector of
-/// its own, so reading one directly answered "empty array" for every higher-order method
-/// — `Array.prototype.map.call(proxyOfArray, f)` silently produced `[]`.
-fn elements(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Vec<Value>> {
-    if object.proxy_state().is_some() {
-        let length = length_of(interp, &Value::Object(object.clone()))?;
-        let mut out = Vec::with_capacity(length);
-        for index in 0..length {
-            let key = PropertyKey::from(index.to_string());
-            out.push(
-                interp
-                    .get_property_key(object, &key)?
-                    .unwrap_or(Value::Undefined),
-            );
-        }
-        return Ok(out);
-    }
-    // The dense vector is only the *prefix*: an array's `length` may exceed it, and the
-    // difference is trailing holes. `new Array(3).fill(1)` has an empty vector and
-    // `length: 3`, so returning the vector alone made `fill` write nothing at all. The
-    // vector is not padded here — that would allocate the holes this change exists to
-    // avoid — so the caller has to compare against `array_length`.
-    Ok(object.array_elements().unwrap_or_default())
-}
-
 /// The `thisArg` of a callback-taking method: the **second** argument, or `undefined`.
 ///
 /// Every one of `forEach`/`map`/`filter`/`some`/`every`/`find`/`findIndex`/`flatMap`
@@ -773,6 +745,12 @@ fn is_concat_spreadable(interp: &mut Interp<'_>, value: &Value) -> JsResult<bool
         && !matches!(flag, Value::Undefined)
     {
         return Ok(flag.to_boolean());
+    }
+    // `IsArray`, which **throws** for a revoked proxy — its proxy slots are checked before
+    // the target's kind, so `[].concat(revokedProxy)` is a `TypeError` rather than "one
+    // element" (`is-concat-spreadable-is-array-proxy-revoked`).
+    if object.proxy_state().is_some() {
+        interp.proxy_parts(&object.clone())?;
     }
     Ok(object.is_array())
 }
@@ -1584,17 +1562,20 @@ fn reduce_with(
     }
     // No `thisArg`: `reduce`'s second argument is the initial accumulator, so the
     // callback always runs with `this === undefined`.
-    let indices: Vec<usize> = if right_to_left {
-        (0..length).rev().collect()
+    // A lazy range, not a collected `Vec`: `length` may be up to 2^53-1
+    // (`reduceRight/length-near-integer-limit` plants three properties on an array-like
+    // that long, and materialising the indices aborted on a 72-petabyte allocation).
+    let indices: Box<dyn Iterator<Item = usize>> = if right_to_left {
+        Box::new((0..length).rev())
     } else {
-        (0..length).collect()
+        Box::new(0..length)
     };
     // The walk has to stay lazy: an earlier version collected every present element up
     // front, which read the whole view before the first callback ran — so a callback that
     // resized the buffer was invisible to it
     // (`reduce/resizable-buffer-shrink-mid-iteration`). `HasProperty` and `[[Get]]` are both
     // asked per index, after the previous callback returned, exactly like `every`.
-    let mut ordered = indices.into_iter();
+    let mut ordered = indices;
     // `[[Get]]` for one index, or `None` when it is absent — a hole, or a typed array index
     // the buffer no longer covers.
     let mut next_present = |interp: &mut Interp<'_>| -> JsResult<Option<(usize, Value)>> {
@@ -2154,9 +2135,18 @@ fn store_or_throw(
     // knows the dense vector and refuses an index that has a property-table entry, which
     // surfaced as `'2' is read-only` for the `precise-*` fixtures: they install a
     // `get`/`set` pair at a fixed index, and `sort`'s write-back must reach the setter.
-    if array
-        .own_property(&index.to_string())
-        .is_some_and(|property| property.getter.is_some() || property.setter.is_some())
+    //
+    // An index the object does not own at all, but the *prototype* supplies, has to go
+    // through `[[Set]]` too — `Object.prototype[2]`'s setter is what
+    // `precise-prototype-accessors` records. `array_store` would have written an own element
+    // over it and left the setter unrun.
+    let key = PropertyKey::from(index.to_string());
+    let inherited =
+        array.own_property(&index.to_string()).is_none() && interp.has_property_key(array, &key)?;
+    if inherited
+        || array
+            .own_property(&index.to_string())
+            .is_some_and(|property| property.getter.is_some() || property.setter.is_some())
     {
         return interp.set_property_with_key(
             array,
@@ -2271,83 +2261,73 @@ fn flat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         None | Some(Value::Undefined) => 1,
         Some(_) => arg_integer_or(interp, args, 0, 1.0)? as i64,
     };
-    // The species array is created **before** any element is read (§23.1.3.14 step 4),
-    // and each flattened element is written as it is reached. Gathering everything first
-    // and asking for the species at the end is observably different:
-    // `flat/proxy-access-count` records the order of the `length`/`constructor`/index
-    // reads, and it expects `constructor` right after the receiver's `length`.
+    // §23.1.3.14: `LengthOfArrayLike` is step 3 and `ArraySpeciesCreate` step 4, so the
+    // receiver's `length` is read before `constructor` (`flat/proxy-access-count`).
+    let length = receiver_length(interp, &array)?;
     let result = interp.array_species_create(&this, 0)?;
-    let items = receiver_items(interp, &array)?;
     let mut next = 0usize;
-    flatten_into(interp, &items, depth, &result, &mut next)?;
-    set_result_length(interp, &result, next)?;
+    flatten_source(interp, &array, length, depth, &result, &mut next)?;
+    // No explicit `length` write: `CreateDataPropertyOrThrow` grows a real array as it goes,
+    // and a `Symbol.species` constructor's object must not be given a `length` the spec never
+    // asks for (`flatMap/this-value-ctor-object-species-custom-ctor` asserts
+    // `hasOwnProperty(actual, "length")` is `false`).
     Ok(Value::Object(result))
 }
 
-/// [`flatten`], writing straight into an already-created result.
+/// `FlattenIntoArray` over a source object, one index at a time.
 ///
-/// The `CreateDataPropertyOrThrow` per element is §23.1.3.14 step 4.e's, and it is not the
-/// same as filling a vector: a species array with a read-only index refuses the write
-/// instead of silently collecting it.
-fn flatten_into(
+/// The walk is lazy: `HasProperty` then `Get` for an index, and a spreadable element is
+/// descended into **before** the next index is touched. Reading the whole source first and
+/// then recursing reordered the observations — `flat/proxy-access-count` records them
+/// through a proxy and expects `length, constructor, 0, 1, 2, 3, length, 0, 1, 4`.
+fn flatten_source(
     interp: &mut Interp<'_>,
-    source: &[Value],
+    source: &Gc<JsObject>,
+    length: usize,
     depth: i64,
     result: &Gc<JsObject>,
     next: &mut usize,
 ) -> JsResult<()> {
-    for value in source {
-        // A hole stays out of the result: `[1,,3].flat()` is `[1, 3]`.
-        if matches!(value, Value::Hole) {
-            continue;
-        }
-        match value.as_object() {
-            Some(object) if depth > 0 && object.is_array() => {
-                let nested = elements(interp, object)?;
-                flatten_into(interp, &nested, depth - 1, result, next)?;
-            }
-            _ => {
-                interp.create_data_property_or_throw(result, *next, value.clone())?;
-                *next += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Every element of the receiver, holes included, read through the generic path.
-///
-/// `elements()` answers from the element vector and returns nothing at all for an
-/// array-like, which is why `flat` over `{length: 2, 0: 1, 1: 2}` came back empty.
-fn receiver_items(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Vec<Value>> {
-    let length = receiver_length(interp, object)?;
-    let mut out = Vec::with_capacity(length.min(1024));
     for index in 0..length {
-        out.push(receiver_element(interp, object, index)?.unwrap_or(Value::Hole));
-    }
-    Ok(out)
-}
-
-fn flatten(
-    interp: &mut Interp<'_>,
-    source: &[Value],
-    depth: i64,
-    out: &mut Vec<Value>,
-) -> JsResult<()> {
-    for value in source {
-        // A hole stays out of the result: `[1,,3].flat()` is `[1, 3]`.
-        if matches!(value, Value::Hole) {
+        // Step 3.b: `HasProperty(source, P)`. A hole is skipped without a `[[Get]]`.
+        if !receiver_has_index(interp, source, index)? {
             continue;
         }
-        match value.as_object() {
-            Some(object) if depth > 0 && object.is_array() => {
-                let nested = elements(interp, object)?;
-                flatten(interp, &nested, depth - 1, out)?;
-            }
-            _ => out.push(value.clone()),
-        }
+        let Some(element) = receiver_element(interp, source, index)? else {
+            continue;
+        };
+        flatten_element(interp, element, depth, result, next)?;
     }
     Ok(())
+}
+
+/// One `FlattenIntoArray` step for an element that has already been read: recurse when it
+/// is an array and `depth` has room left, otherwise append it.
+fn flatten_element(
+    interp: &mut Interp<'_>,
+    element: Value,
+    depth: i64,
+    result: &Gc<JsObject>,
+    next: &mut usize,
+) -> JsResult<()> {
+    // Step 3.c.iv.2: `IsArray(element)`, which **throws** for a revoked proxy. A plain
+    // `is_array()` answered `false` there and the revoked proxy was appended as a value.
+    let spreadable = match element.as_object() {
+        Some(object) if depth > 0 => {
+            if object.proxy_state().is_some() {
+                interp.proxy_parts(&object.clone())?;
+            }
+            object.is_array()
+        }
+        _ => false,
+    };
+    let Some(object) = element.as_object().filter(|_| spreadable).cloned() else {
+        interp.create_data_property_or_throw(result, *next, element)?;
+        *next += 1;
+        return Ok(());
+    };
+    let length = receiver_length(interp, &object)?;
+    flatten_source(interp, &object, length, depth - 1, result, next)
 }
 
 /// `a.flatMap(fn, thisArg)`: `map` then flatten one level, in one pass.
@@ -2367,6 +2347,11 @@ fn flat_map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     let result = interp.array_species_create(&this, 0)?;
     let mut next = 0;
     for index in 0..length {
+        // `HasProperty` before `[[Get]]`, so a proxy's `has` trap runs for every index
+        // (`flatMap/proxy-access-count`).
+        if !receiver_has_index(interp, &array, index)? {
+            continue;
+        }
         let Some(value) = receiver_element(interp, &array, index)? else {
             continue;
         };
@@ -2379,14 +2364,9 @@ fn flat_map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
                 Value::Object(array.clone()),
             ],
         )?;
-        let mut flat = Vec::new();
-        flatten(interp, &[mapped], 1, &mut flat)?;
-        for value in flat {
-            interp.create_data_property_or_throw(&result, next, value)?;
-            next += 1;
-        }
+        // `FlattenIntoArray` with a depth of 1, straight into the result.
+        flatten_element(interp, mapped, 1, &result, &mut next)?;
     }
-    set_result_length(interp, &result, next)?;
     Ok(Value::Object(result))
 }
 
