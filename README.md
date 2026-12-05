@@ -10,7 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.10**（patch）—— **模块 Array：`ArraySetLength` 的两次转换。**
+- 📌 **v0.17.11**（patch）—— **模块 Map/Set 与两个 Stack：接口是分开的。**
+  全量 test262 **18169 → 18212（99.2%）**，逐用例 **+43 / −0**。**Map/Set/WeakMap/WeakSet
+  与 DisposableStack 全部 100%**。`new Map(iterable)` 走 `Get(map,"set")` + 逐条
+  `Call(set, …)` + `IteratorClose`（不是快照）；两个 Stack 共用一个内部槽，所以「用 A 的方法
+  操作 B」要靠**方法自己属于哪个接口**来拒（函数对象上的隐藏槽）；`Symbol.dispose` 就是
+  `dispose`；已处置时 `defer` 是 `ReferenceError`。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.10（patch）—— **模块 Array：`ArraySetLength` 的两次转换。**
   全量 test262 **18160 → 18169（99.0%）**，逐用例 **+9 / −0**，Array 15 → 6 条。
   §10.4.2.4 把值转换**两次**（`ToUint32` 与 `ToNumber`），于是「`valueOf` 第一次跑完就把
   `length` 设成不可写」会让写入被拒绝（严格模式 `TypeError`、`Reflect.set` 答 `false`）；

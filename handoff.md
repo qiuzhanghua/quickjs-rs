@@ -4,7 +4,7 @@
 
 - 仓库：`/Users/q/space/research/quickjs-rs`（macOS；上一轮在 Linux 机器上，路径写作 `/home/q/...`）
 - 分支：`main`，直接提交，不走 PR
-- HEAD：v0.17.10（批次 A…O 都已落地，全量 99.0%）
+- HEAD：v0.17.11（批次 A…P 都已落地，全量 99.2%）
 - 工作树：干净
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
@@ -23,10 +23,10 @@
 ## 2. 当前数字（已实测，非估算）
 
 ```
-test262  18169/18357 runnable pass (99.0%), 188 fail, 5539 unsupported of 23896 total
+test262  18212/18357 runnable pass (99.2%), 145 fail, 5539 unsupported of 23896 total
 ```
 
-本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +885 / −0**。
+本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +928 / −0**。
 
 | 版本 | 累计 | 逐用例 | 病根 |
 |---|---|---|---|
@@ -46,6 +46,7 @@ test262  18169/18357 runnable pass (99.0%), 188 fail, 5539 unsupported of 23896 
 | v0.17.8（批次 M，TypedArray/DataView） | 18150 (98.9%) | +49 / −0 | `SetViewValue` 的转换先于范围检查、`ToIndex` 而非 `ToLength`、`subarray` 延迟分离检查、`includes` 无效索引读 undefined、`sort` 的 `SortCompare` |
 | v0.17.9（批次 N，RegExp 二） | 18160 (98.9%) | +10 / −0 | `u` 模式的受限转义（IdentityEscape/`\c`/`\1`/`\00`）、断言不可量化、`RegExp(re)` 返回自身 |
 | v0.17.10（批次 O，Array） | 18169 (99.0%) | +9 / −0 | `ArraySetLength` 的两次 ToNumber、包装对象的长度转换、`Array.of` 的尾部 Set、`isArray` 撤销代理、`flat` 的 depth |
+| v0.17.11（批次 P，Map/Set/Stack） | 18212 (99.2%) | +43 / −0 | `new Map(iterable)` 走 set + IteratorClose、两个 Stack 的接口判别（隐藏槽）、`Symbol.dispose` 即 `dispose`、已处置的 `ReferenceError`、`move` 标记旧栈、`disposeAsync` 拒绝而非抛出 |
 
 （v0.16.4 的 +59 = `Set` 的 +31 + `Iterator` 的 +28。v0.16.6 是文档版本，没有代码改动。）
 
@@ -67,10 +68,9 @@ test262  18169/18357 runnable pass (99.0%), 188 fail, 5539 unsupported of 23896 
   10 built-ins/DisposableStack/prototype
 ```
 
-**下一步（按模块，剩 188 条）**：Iterator 的 zip/zipKeyed padding 与生成器状态语义（22，最难，
-需要把 `zip` 写成真生成器）、RegExp 残余（18）、Map/Set（22）、
-DisposableStack/AsyncDisposableStack（24）、BigInt（14）、Reflect（11）、Math（11）、JSON（10）、
-Number（9）、Array（6）。
+**下一步（按模块，剩 145 条）**：Iterator 的 zip/zipKeyed padding 与生成器状态语义（22，最难，
+需要把 `zip` 写成真生成器）、RegExp 残余（18）、BigInt（14）、Reflect（11）、Math（11）、
+JSON（10）、Number（9）、Array（6）、AsyncDisposableStack（3）、Promise（3）。
 
 下一轮最值得做的两块：
 

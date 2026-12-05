@@ -2,6 +2,23 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.11 — 2026-12-05
+
+**模块 Map/Set 与两个 Stack：接口是分开的。** 全量 test262 **18169 → 18212（99.2%）**，
+逐用例 **+43 / −0**；Map/Set/WeakMap/WeakSet 与 DisposableStack 全部 100%。
+
+### `new Map(iterable)` 走的是 `set`，不是快照
+
+`Get(map, "set")` 读一次、不可调用是 `TypeError`、每个条目 `Call(set, map, «k, v»)`（子类覆盖
+会跑、抛错会传播）、途中 abrupt 要 `IteratorClose`、条目不是对象也是 `TypeError`。
+
+### 两个 Stack 共享一个内部槽，接口却是分开的
+
+`DisposableStack` 与 `AsyncDisposableStack` 共用内部槽，于是「用 A 的方法操作 B」看不出区别。
+判据是**被调方法属于哪个接口**——函数对象上一个隐藏槽。顺带：`Symbol.dispose` **就是**
+`dispose`；已处置的 stack 上 `defer`/`adopt`/`use`/`move` 是 `ReferenceError`；`move()` 要把旧
+stack 标记为已处置；`disposeAsync` 的坏接收者是拒绝的 promise；两个构造器不带 `new` 抛。
+
 ## v0.17.10 — 2026-12-05
 
 **模块 Array：`ArraySetLength` 的两次转换。** 全量 test262 **18160 → 18169（99.0%）**，

@@ -102,7 +102,23 @@ fn install_one(
         ("dispose", 0, dispose),
         ("disposeAsync", 0, dispose_async),
     ] {
+        // `DisposableStack.prototype` has no `disposeAsync` and `AsyncDisposableStack`'s
+        // has no `dispose`: §24.3.3 and §24.4.3 are separate interfaces, and a shared
+        // method would also make the two stacks interchangeable to `state_of`.
+        let wrong_kind =
+            (method == "dispose" && async_form) || (method == "disposeAsync" && !async_form);
+        if wrong_kind {
+            continue;
+        }
         define_method(prototype, method, length, func, interp);
+        // Stamp which interface this method belongs to, so `state_of_kind` can refuse a
+        // receiver of the other kind.
+        if let Some(Value::Object(function)) = prototype
+            .own_property(method)
+            .and_then(|property| property.value)
+        {
+            interp.internal_set(&function, "_stack_async", Value::Bool(async_form));
+        }
     }
     // `disposed` is an accessor so it cannot be set, and `Symbol.dispose` is what makes
     // `using stack = new DisposableStack()` work.
@@ -116,11 +132,22 @@ fn install_one(
             ..Property::default()
         },
     );
-    for which in [WellKnown::Disposable, WellKnown::AsyncDisposable] {
-        let method = interp.new_native("[Symbol.dispose]", 0, dispose);
+    // `Symbol.dispose` **is** `dispose` and `Symbol.asyncDispose` **is** `disposeAsync` —
+    // one function object each, so `===` holds and the `name` is the method's
+    // (`Symbol.dispose.js`, `Symbol.asyncDispose.js`). Building fresh natives gave two
+    // extra functions whose names were the symbol spelling.
+    let (symbol, name) = if async_form {
+        (WellKnown::AsyncDisposable, "disposeAsync")
+    } else {
+        (WellKnown::Disposable, "dispose")
+    };
+    if let Some(method) = prototype
+        .own_property(name)
+        .and_then(|property| property.value)
+    {
         prototype.define_key(
-            &interp.realm.well_known_key(which),
-            Property::with_attributes(Value::Object(method), true, false),
+            &interp.realm.well_known_key(symbol),
+            Property::with_attributes(method, true, false),
         );
     }
     // A **data** property holding the string, not a method that answers it: the two
@@ -147,12 +174,39 @@ fn state_of(interp: &Interp<'_>, this: &Value) -> JsResult<StackState> {
     }
 }
 
+/// [`state_of`] for a method of one interface, refusing the other stack.
+///
+/// Both stacks share one internal slot here, so `RequireInternalSlot(stack,
+/// [[DisposableState]])` cannot be answered from the slot alone: an
+/// `AsyncDisposableStack` has a perfectly good stack on its hands. The interfaces are
+/// separate (§24.3.3 vs §24.4.3), and using one's method on the other is a `TypeError`
+/// (`*/this-does-not-have-internal-*-state-throws`).
+fn state_of_kind(interp: &Interp<'_>, this: &Value) -> JsResult<StackState> {
+    // Which interface the *method* belongs to, stamped on the function object by
+    // [`mark_async`] when it is installed. The receiver alone cannot say: the two stacks
+    // share one internal slot here, exactly like `Map` and `Set`.
+    let async_form = interp
+        .current_native()
+        .and_then(|callee| interp.internal_get(&callee, "_stack_async"))
+        .is_some_and(|value| value.to_boolean());
+    let state = state_of(interp, this)?;
+    if state.async_form != async_form {
+        return Err(interp.type_error("method called on the wrong kind of stack"));
+    }
+    Ok(state)
+}
+
 fn write_back(object: &Gc<JsObject>, state: StackState) {
     object.set_disposable_stack(state);
 }
 
 /// `new DisposableStack()`.
 fn constructor(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    // §24.3.1.1 / §24.4.1.1 step 1: `If NewTarget is undefined, throw a TypeError`. The
+    // call form builds a stack here, which is what `undefined-newtarget-throws` refuses.
+    if !interp.is_constructing() {
+        return Err(interp.type_error("Constructor DisposableStack requires 'new'"));
+    }
     // `new` hands us the fresh object, whose prototype came from the constructor; a plain
     // call has no receiver and builds one from the intrinsic prototype.
     let object = match this.as_object() {
@@ -183,9 +237,10 @@ fn use_(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         return Err(interp.type_error("use called on a non-object"));
     };
     let value = arg(args, 0);
-    let mut state = state_of(interp, &this)?;
+    let mut state = state_of_kind(interp, &this)?;
     if state.disposed {
-        return Err(interp.type_error("DisposableStack has already been disposed"));
+        // §24.3.3.x: a disposed stack's `defer` is a **ReferenceError**, not a `TypeError`.
+        return Err(interp.reference_error("DisposableStack has already been disposed"));
     }
     let method = interp.using_method_for(&value, state.async_form)?;
     // A nullish resource has a nullish method and is still *counted*: `use(null)` is legal
@@ -210,9 +265,10 @@ fn adopt(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     {
         return Err(interp.type_error("adopt needs a disposal function"));
     }
-    let mut state = state_of(interp, &this)?;
+    let mut state = state_of_kind(interp, &this)?;
     if state.disposed {
-        return Err(interp.type_error("DisposableStack has already been disposed"));
+        // §24.3.3.x: a disposed stack's `defer` is a **ReferenceError**, not a `TypeError`.
+        return Err(interp.reference_error("DisposableStack has already been disposed"));
     }
     // The callback receives the value: `adopt` is how a resource that does not know
     // `Symbol.dispose` is given a disposer that does. The wrapper *is* the resource as far
@@ -262,9 +318,10 @@ fn defer(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     {
         return Err(interp.type_error("defer needs a callback"));
     }
-    let mut state = state_of(interp, &this)?;
+    let mut state = state_of_kind(interp, &this)?;
     if state.disposed {
-        return Err(interp.type_error("DisposableStack has already been disposed"));
+        // §24.3.3.x: a disposed stack's `defer` is a **ReferenceError**, not a `TypeError`.
+        return Err(interp.reference_error("DisposableStack has already been disposed"));
     }
     // A deferred callback takes no arguments, so the resource is an absent receiver and the
     // method is the callback itself.
@@ -278,15 +335,19 @@ fn move_(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Valu
     let Some(object) = this.as_object() else {
         return Err(interp.type_error("move called on a non-object"));
     };
-    let mut state = state_of(interp, &this)?;
+    let mut state = state_of_kind(interp, &this)?;
     if state.disposed {
-        return Err(interp.type_error("DisposableStack has already been disposed"));
+        // §24.3.3.x: a disposed stack's `defer` is a **ReferenceError**, not a `TypeError`.
+        return Err(interp.reference_error("DisposableStack has already been disposed"));
     }
     let moved = StackState {
         resources: std::mem::take(&mut state.resources),
         async_form: state.async_form,
         disposed: false,
     };
+    // §24.3.3.7 step 6: the **old** stack is marked disposed, so a second `move` or a
+    // later `defer` on it is refused (`move/sets-state-to-disposed`).
+    state.disposed = true;
     write_back(object, state);
     // The new stack comes from the *intrinsic* prototype — replacing or deleting the global
     // binding must not redirect `move`, which is what the test suite checks.
@@ -306,7 +367,7 @@ fn dispose(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
     let Some(object) = this.as_object() else {
         return Err(interp.type_error("dispose called on a non-object"));
     };
-    let mut state = state_of(interp, &this)?;
+    let mut state = state_of_kind(interp, &this)?;
     if state.disposed {
         return Ok(Value::Undefined);
     }
@@ -322,10 +383,28 @@ fn dispose(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
 /// The resources are handed to the interpreter rather than run here: awaiting a disposer
 /// means parking between two of them, which is the microtask queue's job.
 fn dispose_async(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let Some(object) = this.as_object() else {
-        return Err(interp.type_error("disposeAsync called on a non-object"));
+    // `disposeAsync` is an **async function**: a bad receiver or a disposed stack is a
+    // *rejected promise*, never a synchronous throw
+    // (`disposeAsync/this-not-object-rejects`, `…-state-rejects`).
+    let failure = |interp: &mut Interp<'_>, signal: crate::interp::Signal| -> JsResult<Value> {
+        let crate::interp::Signal::Throw(reason) = signal else {
+            return Err(signal);
+        };
+        let promise = interp.new_promise();
+        interp.reject_promise(&promise, reason);
+        Ok(Value::Object(promise))
     };
-    let mut state = state_of(interp, &this)?;
+    let Some(object) = this.as_object() else {
+        return failure(
+            interp,
+            interp.type_error("disposeAsync called on a non-object"),
+        );
+    };
+    let state = match state_of_kind(interp, &this) {
+        Ok(state) => state,
+        Err(signal) => return failure(interp, signal),
+    };
+    let mut state = state;
     if state.disposed {
         return interp.promise_resolve_value(Value::Undefined);
     }

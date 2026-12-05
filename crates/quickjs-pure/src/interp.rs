@@ -9484,6 +9484,15 @@ impl<'a> Interp<'a> {
         Signal::Throw(self.make_error("RangeError", message.as_ref()))
     }
 
+    /// A `ReferenceError`, as the value to throw.
+    ///
+    /// `throw` uses it for "called on a disposed stack": `DisposableStack.prototype.defer`
+    /// and its siblings report a `ReferenceError` there, which is what
+    /// `adopt|defer|move/throws-if-disposed` assert.
+    pub fn reference_error(&self, message: impl AsRef<str>) -> Signal {
+        Signal::Throw(self.make_error("ReferenceError", message.as_ref()))
+    }
+
     /// The `ReferenceError` a read of an uninitialised binding raises.
     /// The name of the binding `slot` refers to, for an error message.
     fn binding_name(&self, slot: usize, kind: VarSlot) -> String {

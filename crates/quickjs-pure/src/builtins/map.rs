@@ -188,7 +188,9 @@ fn install_iterable(proto: &Gc<JsObject>, interp: &mut Interp<'_>, is_map: bool)
         return;
     };
     let key = interp.realm.well_known_key(WellKnown::Iterator);
-    proto.define_key(&key, Property::data(iterator_fn));
+    // `{ writable: true, enumerable: false, configurable: true }` — `Property::data` makes
+    // every property enumerable, and `Symbol.iterator/prop-desc` reads the flag back.
+    proto.define_key(&key, Property::with_attributes(iterator_fn, true, false));
 }
 
 /// A collection's entries, named so the signatures below stay readable.
@@ -304,7 +306,19 @@ fn is_set(interp: &Interp<'_>, this: &Value) -> JsResult<bool> {
         .ok_or_else(|| interp.type_error("method called on a non-collection"))
 }
 
-/// Build a `Map` or a `Set`, filling it from an iterable argument.
+/// `new Map(iterable)` / `new Set(iterable)` — §24.1.1.1 and §24.2.1.1.
+///
+/// The iterable path is the specification's, not a snapshot of it:
+///
+/// * `Get(map, "set")` (resp. `"add"`) is read **once**, and a non-callable method is a
+///   `TypeError` before the iterator is even created;
+/// * each entry goes through `Call(set, map, «k, v»)`, so a subclass's override runs —
+///   `constructor-from-iterable` counts the calls (`Map/iterable-calls-set`,
+///   `Set/set-iterable-calls-add`), and a throwing one propagates;
+/// * an abrupt completion anywhere in the loop runs `IteratorClose`
+///   (`iterator-close-after-set-failure`), and a `return` that throws does not replace the
+///   original error;
+/// * a non-object entry is a `TypeError`, again after closing.
 fn make_collection(
     interp: &mut Interp<'_>,
     this: &Value,
@@ -325,20 +339,48 @@ fn make_collection(
     object.set_collection(interp.heap, Vec::new(), is_set_form);
     let source = arg(args, 0);
     if !matches!(source, Value::Undefined | Value::Null) {
-        for entry in interp.array_like_to_args(&source)? {
-            if is_set_form {
-                set_entry(interp, &object, entry)?;
-            } else {
-                // A `Map` source yields `[key, value]` pairs.
-                let pair = interp.array_like_to_args(&entry)?;
-                set_entry(interp, &object, arg(&pair, 0))?;
-                if let Some(object) = this.as_object() {
-                    let mut entries = object.collection_entries().unwrap_or_default();
-                    if let Some(last) = entries.last_mut() {
-                        last.1 = arg(&pair, 1);
-                    }
-                    object.set_collection(interp.heap, entries, false);
+        let adder_key = if is_set_form { "add" } else { "set" };
+        let adder = interp.get_property(&object, adder_key)?;
+        let adder = match adder {
+            Some(Value::Object(function)) if function.is_callable() => Value::Object(function),
+            _ => {
+                return Err(interp.type_error(format!("{adder_key} is not a function")));
+            }
+        };
+        let iterator = interp.get_iterator(&source)?;
+        loop {
+            let step = (|interp: &mut Interp<'_>| -> JsResult<Option<Value>> {
+                let (entry, done) = interp.iterator_step(&iterator)?;
+                Ok((!done).then_some(entry))
+            })(interp);
+            let entry = match step {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(signal) => {
+                    let _ = interp.close_iterator(&iterator);
+                    return Err(signal);
                 }
+            };
+            let outcome = (|interp: &mut Interp<'_>| -> JsResult<()> {
+                if is_set_form {
+                    interp.call_value(adder.clone(), Value::Object(object.clone()), vec![entry])?;
+                    return Ok(());
+                }
+                let Some(pair) = entry.as_object().cloned() else {
+                    return Err(interp.type_error("iterator value is not an entry object"));
+                };
+                let key = interp.get_property(&pair, "0")?.unwrap_or(Value::Undefined);
+                let value = interp.get_property(&pair, "1")?.unwrap_or(Value::Undefined);
+                interp.call_value(
+                    adder.clone(),
+                    Value::Object(object.clone()),
+                    vec![key, value],
+                )?;
+                Ok(())
+            })(interp);
+            if let Err(signal) = outcome {
+                let _ = interp.close_iterator(&iterator);
+                return Err(signal);
             }
         }
     }
@@ -444,11 +486,18 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
 
 /// `new Map(iterable)`.
 fn map_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // §24.1.1.1 step 1 / §24.2.1.1 step 1: `If NewTarget is undefined, throw a TypeError`.
+    if !interp.is_constructing() {
+        return Err(interp.type_error("Constructor Map requires 'new'"));
+    }
     make_collection(interp, &this, args, false)
 }
 
 /// `new Set(iterable)`.
 fn set_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    if !interp.is_constructing() {
+        return Err(interp.type_error("Constructor Set requires 'new'"));
+    }
     make_collection(interp, &this, args, true)
 }
 
