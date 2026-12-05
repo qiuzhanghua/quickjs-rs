@@ -2,6 +2,41 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.14 — 2026-12-05
+
+**批次 S：Iterator 的 zip 状态机、Promise 的一次性解析函数、`%AsyncFromSyncIteratorPrototype%`。**
+全量 test262 **18293 → 18346（99.97%）**，逐用例 **+53 / −0**，剩余 6 条。
+Iterator 683/683、Promise 731/731、AsyncFromSyncIteratorPrototype 38/38、
+AsyncDisposableStack 103/103、TypedArray 1438/1438、AsyncFunction 全部 100%。
+
+### `Iterator.zip` 是状态机，不是三个标志
+
+每个源三态：open / closed / **exhausted**（已结束，但 `longest` 在这个位置继续产出 padding）。
+`strict` 在位置 0 结束时去步进其余源判断长度，在别的位置直接判长度不一致——两条路径都先把
+还开着的源逆序关掉；抛错的源自己不关（它的完成已经是 abrupt）；`exhausted` 的源不再参与关闭。
+`padding` 是**先收集完所有源之后**才取的，取到 `count` 个就关掉它。
+
+### `%AsyncFromSyncIteratorPrototype%` 之前不存在
+
+`GetIterator(obj, async)` 回退到 `@@iterator` 时要包一层。少了它，`for await` 和 async
+生成器的 `yield*` 就少了 `PromiseResolve(%Promise%, value)`（读 `value.constructor` 的那一步，
+被毒化的包装对象本应拒绝）和「拒绝时先 `IteratorClose` 同步迭代器」。包装器用 JavaScript
+写，因为它需要的状态机正是引擎自己的 async 函数在跑的机器。
+
+### `[[AlreadyResolved]]` 属于解析函数对，不属于 promise
+
+`resolve(thenable)` 之后 promise 仍是 `Pending`，但同一对函数的 `reject` 必须已经无效——
+拿 promise 状态当判据会把「已 resolve 的 executor 再抛错」变成反向拒绝。记录由
+`NewPromiseResolveThenableJob` 重开：作业发的是新的一对函数。
+
+### 顺带
+
+`DisposeResources` 的 `needsAwait`（栈上有 null 资源也要在末尾补一次 `Await(undefined)`）；
+`AsyncDisposableStack` 的种类判断要遍历原型链；`toReversed` 用 `TypedArrayCreateSameType`
+不读 `@@species`；`%TypedArray%.prototype.toString` 就是 `Array.prototype.toString` 本身；
+`RegExp` 的 Annex B `InvalidBracedQuantifier`、任意精度量词、类内否定转义、`lastIndex`
+的无条件读、`$&` 用 `ToString(result[0])`、字面量 flags 在解析期校验。
+
 ## v0.17.13 — 2026-12-05
 
 **批次 R：把「转换」和「观察顺序」放回规范的位置。** 全量 test262

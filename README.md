@@ -11,7 +11,7 @@
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
 - 📌 **v0.17.12**（patch）—— **模块 BigInt / Number / Math。**
-  全量 test262 **18235 → 18293（99.7%）**，逐用例 **+58 / −0**，**Number/JSON/Reflect/Error 一族 100%**。
+  全量 test262 **18293 → 18346（99.97%）**，逐用例 **+53 / −0**，**Iterator/Promise/TypedArray/AsyncDisposableStack 100%**。
   `asIntN/asUintN` 的 `bits` 走 `ToIndex`、`toString` 的 `radix` 走 `ToIntegerOrInfinity`；
   `Math.pow` 跟着 `**` 的 IEEE 754-2019 语义（`1 ** NaN` 是 `NaN`，C 的 `powf` 答 1）；
   `Math.round` 不是 `floor(x+0.5)`（边界差一个单位，负数舍入到零要给 `-0`）；

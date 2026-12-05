@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18352 |
-| **可运行中通过** | **18293（99.7%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 59 |
+| **可运行中通过** | **18346（99.97%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 6 |
 | 跳过（引擎完全没这功能） | 5544 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -131,20 +131,15 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | 部件 | 失败数 | 可运行 |
 |---|---|---|
-| Iterator | 22 | 683 |
-| RegExp | 18 | 1854 |
-| AsyncFromSyncIteratorPrototype | 7 | 38 |
-| TypedArray | 4 | 1438 |
-| AsyncDisposableStack | 3 | 103 |
-| Promise | 3 | 731 |
-| AsyncFunction | 1 | 17 |
+| RegExp | 4 | 1854 |
 | String | 1 | 1218 |
+| TypedArray | 1 | 1438 |
 
 其余部件（Object、Array、Function、Proxy、Map、Set、Error、JSON、Math、Number、Reflect、
 Symbol、BigInt、Date、TypedArrayConstructors、DataView、DisposableStack、SuppressedError…）
 **全是 0**。
 
-合计 59 条，对上第 2 节的「可运行中失败」。
+合计 6 条，对上第 2 节的「可运行中失败」。
 
 **这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
 `TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
@@ -2804,6 +2799,66 @@ NaN **不是**短路条件：§21.3.2.24 对每个参数都跑 `ToNumber`，之�
 #### `Math.sumPrecise` 要真迭代器
 
 `GetIterator(items)`，所以生成器和**覆写过 `@@iterator` 的数组**都算；此前直接读元素向量。
+
+### 4.67 批次 S：Iterator 的 zip 状态机、Promise 的一次性、AsyncFromSyncIterator（✅ 已修，+53 例）
+
+全量 **18293 → 18346（99.97%）**，逐用例 **+53 / −0**，剩余 **6** 条。
+**Iterator 683/683**、**Promise 731/731**、**AsyncFromSyncIteratorPrototype 38/38**、
+**AsyncDisposableStack 103/103**、**TypedArray 1438/1438**、AsyncFunction 100%。
+
+#### `Iterator.zip` 是状态机，不是三个标志
+
+`IteratorZip` 的闭包对每个源维护三态：**open**（随时会被关）、**closed**、
+**exhausted**（已结束，但 `longest` 模式在这个位置继续产出 padding 值）。三条规则都靠它：
+
+* 某个源结束时，`strict` 在**位置 0** 去步进其余源判断长度是否一致，在别的位置直接
+  判长度不一致——两条路径都先把还开着的源逆序关掉；
+* **抛错的源自己不关**（它的完成已经是 abrupt），它后面开着的都关；
+* `exhausted` 的源不再参与关闭，这正是 `longest` 模式下「第四个源已经结束，`return`
+  不该找它」的那条断言。
+
+`padding` 是**先收集完所有源之后**才取的（`GetIterator(paddingOption)` 排在源之后），
+取到 `count` 个就把它关掉。所以 `padding[@@iterator]` 抛错时三个源都已经被关了——顺序反过
+来只能关掉零个。外层 iterables 迭代器自己抛错时**不关它**。
+
+#### `@AsyncFromSyncIteratorPrototype` 之前根本不存在
+
+`GetIterator(obj, async)` 回退到 `@@iterator` 时，规范要求把同步迭代器**包**进
+`CreateAsyncFromSyncIterator`。我们原样返回，于是 `for await` 和 async 生成器的 `yield*`
+直接对着同步迭代器取值，少了整整两步：
+
+* 每个结果的 `value` 要过 `PromiseResolve(%Promise%, value)` —— 那个读
+  `value.constructor` 的步骤，所以被毒化的包装对象**不会**被拒绝；
+* 拒绝时先 `IteratorClose` 同步迭代器（`closeOnRejection`），于是 `finally` 会跑。
+
+包装器用 JavaScript 写（`builtins/async_from_sync.rs`），因为它需要的状态机——promise
+capability 在 `then` 回调里结算、同步 `IteratorClose` 折进拒绝——正是引擎自己的 async 函数
+在跑的机器。三个方法按 §27.1.4.2 实现：`next` 用记录里的 `next`；`return` 走
+`GetMethod(iterator, "return")`（没有就是 `{value, done: true}`，且**无参调用不传参**）；
+`throw` 在没有 `throw` 方法时先关再用新建的 `TypeError` 拒绝，而关闭本身抛错时那个错优先。
+
+#### `[[AlreadyResolved]]` 是解析函数对的，不是 promise 的状态
+
+`resolve(thenable)` 之后 promise 仍是 `Pending`（采用是排队的作业），但同一对解析函数的
+`reject` 必须已经无声无息。用 promise 状态当判据就会在「已 resolve 的 executor 再抛错」上
+把 promise 反过来拒绝掉。记录挂在 promise 上、由 `NewPromiseResolveThenableJob` 重开：作业
+发的是**新的一对**函数，记录重新开始。
+
+#### `Math.sumPrecise` 之后的又一次「精确」教训
+
+`toReversed` 用 `TypedArrayCreateSameType` 而不是 `TypedArraySpeciesCreate`（不读
+`constructor`/`@@species`），`toString` 就是 `Array.prototype.toString` 那个函数对象本身，
+写回时按**当前几何**逐元素判断——缓冲区缩小后视图没有合法下标，保留原内容而不是把能塞的
+塞进去。
+
+#### 还剩 6 条
+
+```
+ 3  RegExp/lookBehind         `(?<=(b+))c` 该取最左起点；回溯方向与贪婪的交互
+ 1  RegExp/unicode_full_case_folding  需要完整的 case folding 表
+ 1  String/localeCompare      需要区域数据
+ 1  TypedArray/sort           分离缓冲区与 ToNumber 的顺序
+```
 
 ### 4.66 批次 R：把「转换」和「观察顺序」放回规范的位置（✅ 已修，+58 例）
 
