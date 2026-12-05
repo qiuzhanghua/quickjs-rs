@@ -4,7 +4,7 @@
 
 - 仓库：`/Users/q/space/research/quickjs-rs`（macOS；上一轮在 Linux 机器上，路径写作 `/home/q/...`）
 - 分支：`main`，直接提交，不走 PR
-- HEAD：v0.17.12（批次 A…Q 都已落地，全量 99.3%）
+- HEAD：v0.17.13（批次 A…R 都已落地，全量 99.7%）
 - 工作树：干净
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
@@ -23,10 +23,10 @@
 ## 2. 当前数字（已实测，非估算）
 
 ```
-test262  18235/18357 runnable pass (99.3%), 122 fail, 5539 unsupported of 23896 total
+test262  18293/18352 runnable pass (99.7%), 59 fail, 5544 unsupported of 23896 total
 ```
 
-本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +951 / −0**。
+本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +1009 / −0**。
 
 | 版本 | 累计 | 逐用例 | 病根 |
 |---|---|---|---|
@@ -48,6 +48,7 @@ test262  18235/18357 runnable pass (99.3%), 122 fail, 5539 unsupported of 23896 
 | v0.17.10（批次 O，Array） | 18169 (99.0%) | +9 / −0 | `ArraySetLength` 的两次 ToNumber、包装对象的长度转换、`Array.of` 的尾部 Set、`isArray` 撤销代理、`flat` 的 depth |
 | v0.17.11（批次 P，Map/Set/Stack） | 18212 (99.2%) | +43 / −0 | `new Map(iterable)` 走 set + IteratorClose、两个 Stack 的接口判别（隐藏槽）、`Symbol.dispose` 即 `dispose`、已处置的 `ReferenceError`、`move` 标记旧栈、`disposeAsync` 拒绝而非抛出 |
 | v0.17.12（批次 Q，BigInt/Number/Math） | 18235 (99.3%) | +23 / −0 | `ToIndex`/`ToIntegerOrInfinity` 的又两处、`Math.pow` 的 IEEE 语义、`max/min` 全量转换、`round` 的边界与 `-0`、`sumPrecise` 走迭代器 |
+| v0.17.13（批次 R，转换与观察顺序） | 18293 (99.7%) | +58 / −0 | `toFixed`/`toExponential`/`toPrecision` 在**精确十进制**上舍入、`Math.sumPrecise` 改定点 `BigInt`、`flat`/`flatMap` 惰性 `HasProperty`+`Get`、`sort` 写回走继承访问器、错误类的 `message`/`cause` 转换与次序、`Reflect` 的非对象 target 与环路 `false`、JSON 的 `context.source` 归属、`Symbol` 的宽松赋值 |
 
 （v0.16.4 的 +59 = `Set` 的 +31 + `Iterator` 的 +28。v0.16.6 是文档版本，没有代码改动。）
 
@@ -57,33 +58,27 @@ test262  18235/18357 runnable pass (99.3%), 122 fail, 5539 unsupported of 23896 
 > **下钻到了根因**（每个根因都跑过探针，不是猜的）。这张表只回答"哪个目录最差"。
 
 ```
-  33 built-ins/Array/prototype
-  22 built-ins/Iterator
-  21 built-ins/Function/prototype/toString
-  20 built-ins/DataView/prototype
-  16 built-ins/TypedArray/prototype
-  15 built-ins/AsyncDisposableStack/prototype
-  14 built-ins/RegExp/named-groups
-  13 built-ins/Iterator/zip
-  12 built-ins/Object/defineProperty
-  10 built-ins/DisposableStack/prototype
+  22 built-ins/Iterator                zip(16) + concat(3) + from(2) + prototype(1)
+  18 built-ins/RegExp                  prototype(5) + lookBehind(3) + 十条长尾
+   7 built-ins/AsyncFromSyncIteratorPrototype
+   4 built-ins/TypedArray/prototype    sort-shrink、toReversed-species、toString 身份
+   3 built-ins/AsyncDisposableStack/prototype
+   3 built-ins/Promise                 executor 之后的忽略异常、GetPrototype abrupt
 ```
 
-**下一步（按模块，剩 122 条）**：Iterator 的 zip/zipKeyed padding 与生成器状态语义（22，最难，
-需要把 `zip` 写成真生成器）、RegExp 残余（18）、Reflect（11）、JSON（10）、Number（7，Unicode
-数字格式与 `toFixed` 的精确十进制）、Array（6）、Math（2，`sumPrecise` 的精确求和）、
-AsyncDisposableStack（3）、Promise（3）、Function（2）。
+**下一步（剩 59 条）**，两块是结构性的，其余是长尾：
 
-下一轮最值得做的两块：
-
-* **`Function.prototype.toString` 的源码格式**（`Function/prototype/toString` 21 条，其中
-  10 条是 `assertToStringOrNativeFunction`）。这需要给用户函数保留**源码区间**并按规范
-  切出来；`private-method-class-*` 还要保留 `#f /* a */ ( … )` 这种原样文本。
-  现在一律答 `[native code]`，所以除了 `name`/`length` 之外全错。
-* **`Array/prototype`（33 条）**：`splice` 的长整型长度（`2^53-1`、`2^32`）要求不物化整个
-  数组、`property-traps-order-with-species` 要求三阶段的操作顺序、`species` 的 `length`
-  校验。这是「不物化」的改造，和本轮的「活」是同一个主题。
-
+* **`Iterator.zip`/`zipKeyed`（16 条）**：`zip` 现在不是真生成器，`padding` 与「关闭全部」
+  的顺序都靠内部状态模拟。要重写成生成器状态机（`yield` 在 `next()` 之间暂停、`return`
+  逆序关、`padding` 到期后继续拉取并丢弃）。这是本轮唯一被判断为「做不了就停」的量级。
+* **`%AsyncFromSyncIteratorPrototype%`（7 条）**：`GetIterator(obj, async)` 回退到
+  `@@iterator` 时，规范要求把同步迭代器包进 `CreateAsyncFromSyncIterator`；我们现在原样
+  返回，于是 `AsyncFromSyncIteratorContinuation` 的
+  `PromiseResolve(%Promise%, value)`（读 `value.constructor`，因此可被毒化）、
+  「abrupt 时先关同步迭代器」、`done`/`value` 的 `IfAbruptRejectPromise` 全都不发生。
+  要新建这个内在对象（`next`/`return`/`throw` 三个方法 + 内部槽），再让
+  `for await`/`yield*` 的回退路径走它。`Array.fromAsync` 里已有一份 JS 版
+  `createAsyncFromSyncIterator`（`builtins/from_async.rs`）可以照抄。
 
 ## 4. 方法：本轮真正有效的两件事
 

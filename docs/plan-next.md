@@ -25,6 +25,7 @@
 | O Array 模块 | ✅ 完成（v0.17.10） | **+9 / −0**，全量 18169（99.0%），15 → 6 条 |
 | P Map/Set/两个 Stack | ✅ 完成（v0.17.11） | **+43 / −0**，全量 18212（99.2%），Map/Set/Weak/DisposableStack 100% |
 | Q BigInt/Number/Math | ✅ 完成（v0.17.12） | **+23 / −0**，全量 18235（99.3%），BigInt 100% |
+| R 转换与观察顺序（Number/JSON/Error/Array/Reflect/Math/Symbol） | ✅ 完成（v0.17.13） | **+58 / −0**，全量 18293（99.7%），Number/JSON/Reflect/Error/Array/Symbol/Math 100% |
 
 批次 C 的排期判的是「回归风险最高」，**实际 −0**：会翻红的只有「依赖链形状」的用例，而这类
 用例本批全红。计划里的两条判断被事实推翻，都写进
@@ -66,7 +67,7 @@
 ## 1. 实测现状（本机重跑，不是抄来的）
 
 ```
-test262  18235/18357 runnable pass (99.3%), 122 fail, 5539 unsupported of 23896 total
+test262  18293/18352 runnable pass (99.7%), 59 fail, 5544 unsupported of 23896 total
 ```
 
 （批次 A 之前是 `17407/18357 (94.8%)`。）

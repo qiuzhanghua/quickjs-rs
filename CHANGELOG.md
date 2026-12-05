@@ -2,6 +2,78 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.13 — 2026-12-05
+
+**批次 R：把「转换」和「观察顺序」放回规范的位置。** 全量 test262
+**18235 → 18293（99.3% → 99.7%）**，逐用例 **+58 / −0**，剩余 59 条。
+Number / JSON / Reflect / Error 一族 / Array / Symbol / Math 全部 100%。
+
+这一批七簇看着不相干，其实是同一个形状的七次重复：**规范里有一个「能跑脚本的转换」，
+我们走了一条不跑脚本的捷径** —— `to_js_string` 而不是 `ToString`、读内部槽而不是
+`ToPrimitive`、读元素向量而不是 `HasProperty`+`Get`。于是该抛的不抛、`valueOf` 不跑、
+顺序不对。
+
+### `toFixed`/`toExponential`/`toPrecision` 在精确十进制上舍入
+
+三个转换共用一条规则：对 double 的**精确十进制展开**按四舍五入（远离零）保留指定位数。
+在 `f64` 上算到 16 位以后就是错的 —— `(123.456).toExponential(17)` 是
+`1.23456000000000003e+2`，因为那个 double 其实是 `123.456000000000003069…`。Rust 的浮点
+格式化对任意精度都是精确展开（内部退化成大整数），所以取 780 位（double 最坏 767 位）就是
+精确值加零，再在十进制字符串上舍入。顺带修了三处顺序：`ToIntegerOrInfinity` 在非有限值
+检查之前（`NaN.toExponential(Symbol())` 是 `TypeError`）、`toPrecision` 的非有限值在范围
+检查之前（`(Infinity).toPrecision(1000)` 是 `"Infinity"`）、`toFixed` 在 `10^21` 以上改用
+`ToString`。
+
+### `Math.sumPrecise` 就是定点大整数
+
+每个有限 double 都是 `mantissa × 2^e` 且 `e >= -1074`，所以整个和也能用「`2^-1074` 为单位」
+的整数表示：一个 `BigInt` 就精确够了，最后一次舍入（半偶数，次正规按当时的可用位数舍入，
+否则会舍两次）。这不是性能选择而是正确性选择 —— 三项展开只带 ~159 位，`1e308` 和 `1e-1`
+一碰就得放弃；纯 `f64` 的 Shewchuk 展开虽然精确，却会**中间溢出**：
+
+```js
+Math.sumPrecise([1e308, 1e308, 0.1, 0.1, 1e30, 0.1, -1e30, -1e308, -1e308])  // 0.30000000000000004
+```
+
+顺带得到 `-0` 的正负规则（空表与 `[-0,-0]` 是 `-0`，`[-0,0]` 是 `0`）。
+
+### `flat`/`flatMap` 惰性、`sort` 写回走继承访问器
+
+`FlattenIntoArray` 是 `HasProperty` 后 `Get`，可展开的元素**先递归**再碰下一个下标，
+`length` 也先于 `constructor` 读（`flat/proxy-access-count` 用 proxy 记录十条 get）。结果
+不再显式写 `length`：`CreateDataPropertyOrThrow` 自己会撑大真数组，而 `Symbol.species`
+自定义构造器的对象不该多出一个 `length`。`sort` 的写回在**继承来的**下标上也走 `[[Set]]`，
+于是 `Object.prototype[2]` 的 setter 会跑（`precise-prototype-accessors`）。
+`reduceRight` 的下标不再 materialise 成 `Vec`（`length` 近 `2^53` 时那是 72PB 的分配）。
+
+### 错误类：`message` 的 `ToString`、`cause` 的 `HasProperty`、以及次序
+
+`new Error(Symbol())` 必须是 `TypeError`；`InstallErrorCause` 用 `HasProperty`（`in`）判
+存在，所以 proxy 的 `has` 陷阱会跑、其 abrupt 会传播，而它**排在 `message` 之后**。
+`AggregateError` 的 `ToString(message)` 在 `IteratorToList(errors)` 之前，`SuppressedError`
+的 `message` 最先定义且三个属性都不可枚举。
+
+### `Reflect` 的两条
+
+非对象 `target` 在 `isExtensible`/`setPrototypeOf`/`preventExtensions` 上是 `TypeError`；
+`[[SetPrototypeOf]]` 的环路返回 **`false`**（§10.1.2.1 step 5.a），由
+`Object.setPrototypeOf` 转成 `TypeError`。C API 的 `JS_SetPrototype` 因此要自己把 `false`
+转成 `TypeError` —— 它是**抛异常**那种形式，否则调用方只拿到一个没有异常说明的 `-1`。
+
+### JSON：`toJSON` 也查 BigInt，`context.source` 属于「那个被解析的值」
+
+`GetV(1n, "toJSON")` 走 `BigInt.prototype` 且 `this` 是原语；BigInt 包装对象按 step 4.d 拆成
+原语后 step 5 报 `TypeError`。`IsArray` 对已撤销 proxy 抛错（replacer 数组、`concat`、
+`flat` 三处同源）。`reviver` 的第三个参数只有在键上**仍是解析时那个值**时才带 `source` ——
+前置修改过的键没有（`reviver-forward-modifies-object`）。
+
+### `Symbol` 与 runner 的两个
+
+宽松模式下给原语的属性赋值是静默无操作（`sym.a = 1` 不抛）；关系比较末尾的 `ToNumeric`
+拒绝符号（`Object(Symbol()) <= ""` 是 `TypeError`）。`globalThis` 不可枚举；
+`NewTarget.prototype` 取不到时走 `GetFunctionRealm`（撤销的 proxy 是 `TypeError`）；runner
+的 frontmatter 也按 `\r` 分列 —— 全套里唯一用 CR 行终止符的用例因此看不到自己的 `includes`。
+
 ## v0.17.12 — 2026-12-05
 
 **模块 BigInt / Number / Math。** 全量 test262 **18212 → 18235（99.3%）**，逐用例 **+23 / −0**；

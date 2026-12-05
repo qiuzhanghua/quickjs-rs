@@ -64,10 +64,10 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | 数量 |
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
-| 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **18235（99.3%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 122 |
-| 跳过（引擎完全没这功能） | 5539 |
+| 可运行（runner 不跳过） | 18352 |
+| **可运行中通过** | **18293（99.7%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 59 |
+| 跳过（引擎完全没这功能） | 5544 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
 > （`Array/S15.4_A1.1_T10`：`ulimit -v` 在 macOS 上静默失效，那条用例本来就 PASS），
@@ -131,24 +131,20 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | 部件 | 失败数 | 可运行 |
 |---|---|---|
-| RegExp | 132 | 1854 |
-| Object | 129 | 3409 |
-| String | 120 | 1218 |
-| Array | 116 | 3067 |
-| TypedArrayConstructors | 102 | 658 |
-| Function | 91 | 496 |
-| Iterator | 83 | 683 |
-| TypedArray | 66 | 1438 |
-| Proxy | 63 | 274 |
-| Set | 54 | 382 |
-| Error | 39 | 88 |
-| Promise | 35 | 731 |
-| Map | 31 | 203 |
-| Date | 26 | 599 |
-| JSON | 26 | 164 |
-| DataView | 24 | 509 |
+| Iterator | 22 | 683 |
+| RegExp | 18 | 1854 |
+| AsyncFromSyncIteratorPrototype | 7 | 38 |
+| TypedArray | 4 | 1438 |
+| AsyncDisposableStack | 3 | 103 |
+| Promise | 3 | 731 |
+| AsyncFunction | 1 | 17 |
+| String | 1 | 1218 |
 
-合计 1415 条，对上第 2 节的「可运行中失败」。
+其余部件（Object、Array、Function、Proxy、Map、Set、Error、JSON、Math、Number、Reflect、
+Symbol、BigInt、Date、TypedArrayConstructors、DataView、DisposableStack、SuppressedError…）
+**全是 0**。
+
+合计 59 条，对上第 2 节的「可运行中失败」。
 
 **这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
 `TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
@@ -2808,6 +2804,105 @@ NaN **不是**短路条件：§21.3.2.24 对每个参数都跑 `ToNumber`，之�
 #### `Math.sumPrecise` 要真迭代器
 
 `GetIterator(items)`，所以生成器和**覆写过 `@@iterator` 的数组**都算；此前直接读元素向量。
+
+### 4.66 批次 R：把「转换」和「观察顺序」放回规范的位置（✅ 已修，+58 例）
+
+全量 **18235 → 18293（99.3% → 99.7%）**，逐用例 **+58 / −0**，剩余 59 条。
+七簇各自独立，但反复出现同一个形状：**规范里有一个「能跑脚本的转换」，我们走了一条
+不跑脚本的捷径**（`to_js_string` 而不是 `ToString`、读内部槽而不是 `ToPrimitive`、
+读元素向量而不是 `HasProperty`+`Get`），于是异常不抛、`valueOf` 不跑、顺序不对。
+
+| 模块 | 前 → 后 | 根因 |
+|---|---|---|
+| Number | 9 → **0** | `toFixed`/`toExponential`/`toPrecision` 在 `f64` 上做十进制舍入 |
+| JSON | 7 → **0** | `toJSON` 不查 BigInt；`IsArray`/`HasProperty` 缺失；`context.source` 无「值是否被改过」 |
+| Error 一族 | 14 → **0** | `message` 该走 `ToString`；`cause` 该走 `HasProperty`，且次序在 `message` 之后 |
+| Array | 6 → **0** | `flat`/`flatMap` 先物化再递归；`sort` 写回绕过继承的访问器 |
+| Reflect | 14 → **0** | 非对象 `target` 是 `TypeError`；环路返回 `false` 而不是抛 |
+| Math | 2 → **0** | `sumPrecise` 的三项展开不够精确 |
+| Symbol | 3 → **0** | 宽松模式下给原语属性赋值静默无操作；关系比较末尾的 `ToNumeric` |
+| global / Function / runner | 3 → **0** | `globalThis` 可枚举；`GetFunctionRealm`；frontmatter 只按 `\n` 分列 |
+
+#### `toFixed`/`toExponential`/`toPrecision`：在精确十进制上舍入
+
+三个转换共用一条规则：对 double 的**精确十进制展开**按四舍五入（远离零）保留指定位数。
+在 `f64` 上算到 16 位以后就是错的：
+
+```js
+(123.456).toExponential(17)   // 1.23456000000000003e+2（该 double 是 123.456000000000003069…）
+(1e-21).toPrecision(16)       // 9.999999999999999e-22（不是 1.000000000000000e-21）
+```
+
+Rust 的浮点格式化对任意精度都是**精确展开**（内部退化成大整数），所以取 780 位（double
+最坏 767 位，次正规）就是精确值加零；再在十进制字符串上舍入，丢弃部分首位 `>= 5` 即进位
+（恰好一半也进位，因为符号已提出）。顺带修了三处**顺序**：`ToIntegerOrInfinity` 在非有限值
+检查之前（`NaN.toExponential(Symbol())` 是 `TypeError`），`toPrecision` 的非有限值在范围检查
+之前（`(Infinity).toPrecision(1000)` 是 `"Infinity"`），`toFixed` 在 `10^21` 以上改用
+`ToString`（`(1e21).toFixed()` 是 `"1e+21"`）。
+
+#### `Math.sumPrecise`：精确求和就是定点大整数
+
+每个有限 double 都是 `mantissa × 2^e` 且 `e >= -1074`，所以**整个和**也可以用「`2^-1074`
+为单位」的整数表示 —— 一个 `BigInt` 就精确够了，最后一次舍入（半偶数；次正规按当时的可用
+位数舍入，否则会舍两次）。这不是性能选择而是正确性选择：三项展开只带 ~159 位，`1e308` 与
+`1e-1` 一碰就得放弃；纯 `f64` 的 Shewchuk 展开虽然精确，却会**中间溢出**：
+
+```js
+Math.sumPrecise([1e308, 1e308, 0.1, 0.1, 1e30, 0.1, -1e30, -1e308, -1e308])  // 0.30000000000000004
+```
+
+顺带得到 `-0` 的正负规则（空表与 `[-0,-0]` 是 `-0`，`[-0,0]` 是 `0`）。
+
+#### `flat`/`flatMap`：`FlattenIntoArray` 是惰性的
+
+`HasProperty` 后 `Get`，可展开的元素**先递归**再碰下一个下标；`length` 也先于 `constructor` 读。
+一次读完全部元素再递归会改变可观察顺序（`flat/proxy-access-count` 用 proxy 记录十条 get）。
+结果也不再显式写 `length`：`CreateDataPropertyOrThrow` 自己会撑大真数组，而 `Symbol.species`
+自定义构造器的对象不该多出一个 `length`。
+
+#### `sort` 写回：继承来的下标也走 `[[Set]]`
+
+`Object.prototype[2]` 的 setter 必须跑。`sort` 的写回此前只在**自有**访问器时走 `[[Set]]`，
+否则直接写元素向量 —— 于是原型链上的访问器被绕过，`precise-prototype-accessors` 只看到
+第一个观测。
+
+#### 错误类：`message` 的 `ToString`，`cause` 的 `HasProperty`，以及次序
+
+`new Error(Symbol())` 必须是 `TypeError`（`ToString` 拒绝符号），`new Error({toString:
+undefined, valueOf: undefined})` 也是。`InstallErrorCause` 用 `HasProperty`（`in`）判存在，
+所以 proxy 的 `has` 陷阱会跑、其 abrupt 会传播；而它**排在 `message` 之后**
+（`constructor` 把两个副作用推进同一个数组来验证次序）。`AggregateError` 的
+`ToString(message)` 在 `IteratorToList(errors)` 之前，`SuppressedError` 的 `message` 最先定义
+且三个属性都不可枚举。
+
+#### `reflect` 的两条：非对象 `target`、环路 `false`
+
+`isExtensible`/`setPrototypeOf`/`preventExtensions` 对非对象 `target` 是 `TypeError`，不是
+`false`。`[[SetPrototypeOf]]` 的环路按 §10.1.2.1 step 5.a 返回 **`false`**（由
+`Object.setPrototypeOf` 转成 `TypeError`，`Reflect.setPrototypeOf` 如实回报）—— 这条改动让
+C API 的 `JS_SetPrototype` 必须自己把 `false` 转成 `TypeError`，因为它是**抛异常**那种形式，
+否则调用方只拿到一个没有异常说明的 `-1`。
+
+#### JSON：`context.source` 属于「那个被解析的值」
+
+`reviver` 的第三个参数只有在**键上仍是解析时那个值**时才带 `source`：前置修改过的键没有
+（`reviver-forward-modifies-object`）。实现上把「解析值」和「源文本」一起记下，`SameValue`
+比较后再给。另外 `IsArray`/`IsArray(element)` 对已撤销 proxy 抛 `TypeError`（`JSON.stringify`
+的 replacer 数组、`concat` 的可展开判断、`flat` 的展开判断三处同源）。
+
+#### 还剩什么（59 条）
+
+```
+ 16  Iterator/zip + zipKeyed   `zip` 不是真生成器，padding 与 close 语义重写
+  7  AsyncFromSyncIteratorPrototype  `GetIterator(async)` 的回退要包成
+                                      %AsyncFromSyncIteratorPrototype%，现在直接原样返回
+ 10  RegExp                     长尾（闭包捕获、`quantifier-integer-limit`、大小写折叠表）
+  5  Iterator/concat + from     协议细节：`@@iterator` 只读一次、brand 检查
+  4  TypedArray/prototype        sort 收缩缓冲区、`toReversed` 的 species、`toString` 身份
+  3  AsyncDisposableStack        作业次序、子类 `move()`
+  3  Promise                     executor 之后的忽略异常、`GetPrototype` abrupt
+  其余 11                        单点
+```
 
 ### 4.65 模块 Map/Set 与两个 Stack：接口是分开的（✅ 已修，+43 例）
 
