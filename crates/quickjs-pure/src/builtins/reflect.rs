@@ -9,6 +9,7 @@
 use crate::builtins::{arg, define_method, install_tag};
 use crate::interp::{Interp, JsResult};
 
+use crate::object::Property;
 use crate::value::Value;
 
 /// Install `Reflect`.
@@ -32,10 +33,18 @@ pub fn install(interp: &mut Interp<'_>) {
         ("isExtensible", 1, is_extensible),
         ("preventExtensions", 1, prevent_extensions),
     ] {
+        // `define_method` already installs `{ writable: true, enumerable: false,
+        // configurable: true }`, which is exactly what §28.1 asks for — `prop-desc` reads
+        // `enumerable` back and asserts `false`.
         define_method(&reflect, name, length, func, interp);
     }
     let global = interp.realm.global.clone();
-    global.define_data("Reflect", Value::Object(reflect));
+    // The global binding is `{ writable: true, enumerable: false, configurable: true }`,
+    // which `define_data` (enumerable) does not give — `prop-desc` verifies all three.
+    global.define(
+        "Reflect",
+        Property::with_attributes(Value::Object(reflect), true, false),
+    );
 }
 
 fn apply(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -137,8 +146,11 @@ fn delete_property(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsR
     let Some(object) = target.as_object().cloned() else {
         return Err(interp.type_error("Reflect.deleteProperty target is not an object"));
     };
-    let key = arg(args, 1).to_js_string();
-    Ok(Value::Bool(interp.delete_property(&object, &key)?))
+    // `ToPropertyKey`, not `to_js_string`: a symbol key has to stay a symbol
+    // (`delete-symbol-properties`), and a property key whose `toString` throws has to
+    // propagate (`return-abrupt-from-property-key`).
+    let key = interp.property_key(&arg(args, 1))?;
+    Ok(Value::Bool(interp.delete_property_key(&object, &key)?))
 }
 
 fn get(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -274,9 +286,10 @@ fn get_prototype_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> Js
 }
 
 fn set_prototype_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // §28.2.2 step 1: a non-object target is a `TypeError` (`target-is-not-object-throws`).
     let target = arg(args, 0);
     let Some(object) = target.as_object().cloned() else {
-        return Ok(Value::Bool(false));
+        return Err(interp.type_error("Reflect.setPrototypeOf target is not an object"));
     };
     let proto = match arg(args, 1) {
         Value::Object(proto) => Some(proto),
@@ -289,17 +302,19 @@ fn set_prototype_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> Js
 }
 
 fn is_extensible(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    // §28.2.4 step 1: a non-object target is a `TypeError`, not `false`
+    // (`isExtensible/target-is-not-object-throws`, `…-target-is-symbol-throws`).
     let target = arg(args, 0);
-    Ok(Value::Bool(match target.as_object() {
-        Some(object) => interp.object_is_extensible(object)?,
-        None => false,
-    }))
+    let Some(object) = target.as_object().cloned() else {
+        return Err(interp.type_error("Reflect.isExtensible target is not an object"));
+    };
+    Ok(Value::Bool(interp.object_is_extensible(&object)?))
 }
 
 fn prevent_extensions(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let target = arg(args, 0);
     let Some(object) = target.as_object().cloned() else {
-        return Ok(Value::Bool(false));
+        return Err(interp.type_error("Reflect.preventExtensions target is not an object"));
     };
     Ok(Value::Bool(interp.object_prevent_extensions(&object)?))
 }

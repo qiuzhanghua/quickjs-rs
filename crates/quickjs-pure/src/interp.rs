@@ -13388,9 +13388,11 @@ impl<'a> Interp<'a> {
             let mut guard = 0;
             while let Some(node) = current {
                 if node.ptr_eq(object) {
-                    return Err(Signal::Throw(
-                        self.make_error("TypeError", "circular prototype chain"),
-                    ));
+                    // §10.1.2.1 step 5.a: a cycle is `return false`, not a throw —
+                    // `Object.setPrototypeOf` turns that `false` into the `TypeError`,
+                    // while `Reflect.setPrototypeOf` reports it
+                    // (`setPrototypeOf/return-false-if-target-is-prototype-of-proto`).
+                    return Ok(false);
                 }
                 guard += 1;
                 if guard > 1000 {

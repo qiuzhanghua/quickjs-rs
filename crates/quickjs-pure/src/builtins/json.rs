@@ -111,8 +111,13 @@ fn stringify(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
 /// A replacer function is called with this as `this` for the root, and `this[""]` is the
 /// value — which is how a replacer that recurses through `this` gets its starting point.
 fn make_root_holder(interp: &mut Interp<'_>, value: &Value) -> JsResult<Value> {
-    let holder = interp.new_object(None);
-    interp.set_property(&holder, "", value.clone())?;
+    // §25.5.1.1 step 6: `OrdinaryObjectCreate(%Object.prototype%)`, and the root goes on it
+    // with `CreateDataProperty` — not `Set`. Two consequences, both tested: a
+    // `Object.prototype[""]` setter must **not** run (`reviver-wrapper` plants one that
+    // throws), and the holder inherits `Object.prototype` rather than having a null
+    // prototype (`reviver-wrapper` checks `Object.getPrototypeOf(wrapper)`).
+    let holder = interp.new_object(Some(interp.realm.object_proto.clone()));
+    holder.define("", Property::with_attributes(value.clone(), true, true));
     Ok(Value::Object(holder))
 }
 
@@ -135,6 +140,13 @@ impl Replacer {
         };
         if object.is_callable() {
             return Ok(Replacer::Function(value.clone()));
+        }
+        // §25.5.2 step 4.b.i is `IsArray`, which **throws** for a revoked proxy: its proxy
+        // slots are checked before the target's own kind. `is_array()` alone answers
+        // `false` for a revoked proxy, so it silently became "no replacer"
+        // (`replacer-array-proxy-revoked`).
+        if object.proxy_state().is_some() {
+            interp.proxy_parts(object)?;
         }
         if !object.is_array() {
             return Ok(Replacer::None);
@@ -222,21 +234,43 @@ impl Replacer {
 ///
 /// `_value` is the slot this engine's `new Number(x)` and `Object(x)` fill in, so it is
 /// the same thing the spec's internal slots carry.
-fn unwrap_primitive_wrapper(interp: &Interp<'_>, value: &Value) -> Value {
-    let Some(object) = value.as_object() else {
-        return value.clone();
+fn unwrap_primitive_wrapper(interp: &mut Interp<'_>, value: &Value) -> JsResult<Value> {
+    let Some(object) = value.as_object().cloned() else {
+        return Ok(value.clone());
     };
-    let Some(inner) = interp.internal_get(object, "_value") else {
-        return value.clone();
+    let Some(inner) = interp.internal_get(&object, "_value") else {
+        return Ok(value.clone());
     };
     // Only a box of a *primitive*: an ordinary object that happens to have `_value` must
-    // keep serialising as an object.
-    match inner {
-        Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Bool(_) | Value::BigInt(_) => {
-            inner
-        }
-        _ => value.clone(),
+    // keep serialising as an object. (`Object.prototype.valueOf.call(realObject)` must not
+    // hand its `this` back as if it were boxed.)
+    let boxed = matches!(
+        inner,
+        Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Bool(_) | Value::BigInt(_)
+    );
+    if !boxed {
+        return Ok(value.clone());
     }
+    // §25.5.2.2 `SerializeJSONProperty` step 3: `ToNumber`/`ToString` on the wrapper —
+    // i.e. `ToPrimitive`, which runs the **script's** `valueOf`/`toString`. Reading the
+    // internal slot answered the original value even when the wrapper's `valueOf` had been
+    // replaced (`value-number-object`, `value-string-object`).
+    let hint = if matches!(inner, Value::String(_)) {
+        crate::interp::Hint::String
+    } else {
+        crate::interp::Hint::Number
+    };
+    let primitive = interp.to_primitive(Value::Object(object), hint)?;
+    Ok(match primitive {
+        Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Bool(_) => primitive,
+        // §25.5.2.2 step 4.d is `ToBigInt`, and step 5 turns the answer into the error: a
+        // BigInt has no JSON form, so `Object(0n)` is as unserialisable as `0n`
+        // (`value-bigint`).
+        Value::BigInt(_) => primitive,
+        // `ToPrimitive` on a Number box may legitimately answer something exotic; fall back
+        // to the slot rather than serialising an object.
+        _ => inner,
+    })
 }
 
 /// The verbatim JSON text of a `[[IsRawJSON]]` object, if that is what `object` is.
@@ -297,7 +331,7 @@ fn write_value(
     // `[[StringData]]`, `[[BooleanData]]` and `[[BigIntData]]` before looking at the
     // object's enumerable keys, and a wrapper has none of its own — which is why skipping
     // the step printed an empty object.
-    let value = &unwrap_primitive_wrapper(interp, value);
+    let value = &unwrap_primitive_wrapper(interp, value)?;
     // A value carrying `[[IsRawJSON]]` is emitted verbatim, after `toJSON` and the replacer
     // have had their say — `JSON.stringify({toJSON: () => JSON.rawJSON(3)})` is `"3"`, and
     // a replacer that returns a rawJSON object gets the same treatment.
@@ -390,16 +424,34 @@ fn write_value(
 
 /// `SerializeJSONProperty`'s `toJSON` step, applied once.
 fn call_to_json(interp: &mut Interp<'_>, value: &Value, key: &str) -> JsResult<Value> {
-    let Value::Object(object) = value else {
-        return Ok(value.clone());
+    // §25.5.2.2 step 2 covers a BigInt *primitive* as well as an object: `GetV(1n,
+    // "toJSON")` reads through `BigInt.prototype`, and the method is called with the
+    // primitive as `this` — `value-bigint-tojson-receiver` asserts from inside it that
+    // `typeof this` is `"bigint"`.
+    let (owner, method) = match value {
+        Value::Object(object) => (value.clone(), interp.get_property(object, "toJSON")?),
+        Value::BigInt(_) => {
+            let Some(proto) = interp.realm.bigint_proto.clone() else {
+                return Ok(value.clone());
+            };
+            // A primitive has no own properties, so the read starts at the prototype while
+            // the receiver stays the primitive instead of becoming a fresh wrapper.
+            let method = interp.get_property_key_for(
+                &proto,
+                Some(value),
+                &crate::object::PropertyKey::from("toJSON"),
+            )?;
+            (value.clone(), method)
+        }
+        _ => return Ok(value.clone()),
     };
-    let Some(method) = interp.get_property(object, "toJSON")? else {
+    let Some(method) = method else {
         return Ok(value.clone());
     };
     if !matches!(&method, Value::Object(function) if function.is_callable()) {
         return Ok(value.clone());
     }
-    interp.call_value(method, value.clone(), vec![interp.string(key)])
+    interp.call_value(method, owner, vec![interp.string(key)])
 }
 
 fn write_array(
@@ -527,9 +579,14 @@ fn write_object(
         // surrogate, and flattening it here would print a different property name.
         let key_text = key.as_str().unwrap_or_default().to_string();
         let key_json = key.as_wtf8().cloned().unwrap_or_default();
-        let Some(value) = interp.get_property_key(object, &key)? else {
-            continue;
-        };
+        // §25.5.2.1 step 8.a is `SerializeJSONProperty(P, value)`, which begins with
+        // `Get(holder, P)`: a key deleted between the snapshot and now reads as `undefined`
+        // and still goes through `toJSON` and the replacer, which may put it back
+        // (`replacer-function-object-deleted-property`). Skipping the missing key instead
+        // dropped it from the output.
+        let value = interp
+            .get_property_key(object, &key)?
+            .unwrap_or(Value::Undefined);
         let mut piece = String::new();
         // Render the value first so an unrepresentable one can be skipped whole.
         if !write_value(
@@ -847,6 +904,9 @@ fn parse(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Valu
         let table = interp.new_object(None);
         table.define_data("", interp.string(text.trim()));
         interp.internal_set(root, "_json_source", Value::Object(table));
+        let parsed = interp.new_object(None);
+        parsed.define_data("", value.clone());
+        interp.internal_set(root, "_json_parsed", Value::Object(parsed));
     }
     internalize_json_property(interp, root, "", &reviver)
 }
@@ -961,10 +1021,24 @@ fn internalize_json_property(
 }
 
 /// The source text recorded for `holder[key]`, if any.
-fn json_source_of(interp: &Interp<'_>, holder: &Gc<JsObject>, key: &str) -> Option<Value> {
+///
+/// The record is only good while the property still holds the value that was parsed:
+/// `InternalizeJSONProperty` reads `val` back with `Get`, so a reviver that has already
+/// overwritten a later key leaves nothing to attach a source to, and
+/// `reviver-forward-modifies-object` asserts exactly that (`this[1] = 42` makes the source
+/// of key `"1"` `undefined`). The parsed value is kept alongside the text, in a second
+/// hidden table, and compared by `SameValue`.
+fn json_source_of(interp: &mut Interp<'_>, holder: &Gc<JsObject>, key: &str) -> Option<Value> {
     let table = interp.internal_get(holder, "_json_source")?;
     let table = table.as_object()?;
-    table.own_property(key).and_then(|property| property.value)
+    let source = table.own_property(key)?.value?;
+    let parsed = interp.internal_get(holder, "_json_parsed")?;
+    let parsed = parsed.as_object()?.own_property(key)?.value?;
+    // `[[GetOwnProperty]]`, not the property table: an array keeps its elements outside
+    // that table, so `own_property("0")` answered `None` for every array element.
+    let key = crate::object::PropertyKey::from(key);
+    let current = interp.object_get_own_property(holder, &key).ok()??.value?;
+    current.same_value(&parsed).then_some(source)
 }
 
 /// A `SyntaxError` that reports where in the JSON text parsing failed.
@@ -1477,15 +1551,24 @@ impl Parser<'_> {
         elements: Vec<Value>,
         sources: Vec<String>,
     ) -> Value {
-        let array = interp.new_array(elements);
-        if sources.iter().any(|source| !source.is_empty()) {
-            let table = interp.new_object(None);
-            for (index, source) in sources.into_iter().enumerate() {
-                if !source.is_empty() {
-                    table.define_data(&index.to_string(), interp.string(source));
-                }
+        let table = interp.new_object(None);
+        let parsed = interp.new_object(None);
+        let mut recorded = false;
+        for (index, (element, source)) in elements.iter().zip(sources).enumerate() {
+            if source.is_empty() {
+                continue;
             }
+            recorded = true;
+            let name = index.to_string();
+            table.define_data(&name, interp.string(source));
+            // The value the source belongs to, so a reviver that has since overwritten the
+            // element can be told there is nothing to report.
+            parsed.define_data(&name, element.clone());
+        }
+        let array = interp.new_array(elements);
+        if recorded {
             interp.internal_set(&array, "_json_source", Value::Object(table));
+            interp.internal_set(&array, "_json_parsed", Value::Object(parsed));
         }
         Value::Object(array)
     }
@@ -1495,23 +1578,26 @@ impl Parser<'_> {
         &self,
         interp: &mut Interp<'_>,
         object: &Gc<JsObject>,
-        sources: Vec<(String, String)>,
+        sources: Vec<(String, Value, String)>,
     ) {
         if sources.is_empty() {
             return;
         }
         let table = interp.new_object(None);
-        for (key, source) in sources {
+        let parsed = interp.new_object(None);
+        for (key, value, source) in sources {
             table.define_data(&key, interp.string(source));
+            parsed.define_data(&key, value);
         }
         interp.internal_set(object, "_json_source", Value::Object(table));
+        interp.internal_set(object, "_json_parsed", Value::Object(parsed));
     }
 
     fn object(&mut self, interp: &mut Interp<'_>) -> Result<Value, JsonError> {
         self.position += 1;
         let proto = interp.realm.object_proto.clone();
         let object = interp.new_object(Some(proto));
-        let mut sources: Vec<(String, String)> = Vec::new();
+        let mut sources: Vec<(String, Value, String)> = Vec::new();
         self.skip_whitespace();
         if matches!(self.peek(), Some(b'}')) {
             self.position += 1;
@@ -1535,7 +1621,7 @@ impl Parser<'_> {
             if value.as_object().is_none()
                 && let Some(source) = self.source_of(self.last_span)
             {
-                sources.push((key.clone(), source));
+                sources.push((key.clone(), value.clone(), source));
             }
             object.define_data(&key, value);
             self.skip_whitespace();

@@ -1240,7 +1240,14 @@ pub unsafe extern "C" fn JS_SetPrototype(
             other => interp.object_from(other)?,
         };
         let accepted = interp.object_set_prototype_of(&object, proto)?;
-        Ok(if accepted { 0 } else { -1 })
+        // This is the *throwing* form: the reference calls `JS_SetPrototypeInternal` with
+        // `throw_flag` set, so a refusal — the operation itself fails quietly — surfaces as
+        // a `TypeError`. Answering a bare `-1` left the caller with an error code and no
+        // exception to describe it.
+        if !accepted {
+            return Err(interp.type_error("circular prototype chain"));
+        }
+        Ok(0)
     });
     match result {
         Ok(answer) => answer,
