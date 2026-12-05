@@ -10,7 +10,7 @@ parameter/body restrictions of a strict-mode function.
 
 ```toml
 [dependencies]
-quickjs-parse = "0.5"
+quickjs-parse = "0.17.16"
 ```
 
 The package is `quickjs-parse` but the library is `js_parse`:
@@ -59,11 +59,24 @@ Both are places where a parser can look right and be wrong:
 `parser_limits::DEFAULT_MAX_DEPTH` caps nesting, so a pathological input reports a
 syntax error instead of overflowing the stack.
 
+## Measured
+
+<!-- generated:capability -->
+| | measured | value |
+|---|---|---|
+| test262 `test/language` (syntax, early errors, evaluation) | runnable | **22099/23745** (93.1%) |
+<!-- /generated:capability -->
+
 ## Status
 
-Part of the [quickjs-rs] project. The parser accepts the upstream test suite and
-examples with the same verdicts as the reference (`qjsc -c`) — see `tests/` for the
-differential harnesses against a locally built oracle.
+Part of the [quickjs-rs] project. The parser's accept/reject verdicts are compared against
+the reference's own compiler (`qjsc -c`) on the upstream suite, the examples and test262,
+so a construct this crate refuses and the reference accepts — or the reverse — is a test
+failure rather than a difference nobody noticed.
+
+**Pre-1.0**, and `pub` items in this crate have changed in 0.x minors. The stability
+promise, and which crates are intended for 1.0, is in
+[`docs/compatibility.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/compatibility.md).
 
 [`quickjs-pure`]: https://crates.io/crates/quickjs-pure
 [quickjs-rs]: https://github.com/qiuzhanghua/quickjs-rs

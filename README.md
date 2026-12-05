@@ -1,6 +1,6 @@
 # quickjs-rs
 
-用**纯 Rust** 重写 [bellard/quickjs](https://github.com/bellard/quickjs)（基线 `VERSION = 2026-06-04`），
+用**纯 Rust** 重写 [bellard/quickjs](https://github.com/bellard/quickjs)（基线**钉在提交** `3d5e064`、`VERSION = 2026-06-04`，见 [`scripts/oracle-pin.txt`](scripts/oracle-pin.txt)），
 目标：不依赖 C 代码即可构建，功能/语义等价，可替换现有 quickjs 使用场景（嵌入式脚本、CLI 解释器、AOT 编译）。
 
 - 📄 需求分析：[`docs/requirements.md`](docs/requirements.md)（v0.5，关键决策已确认）
@@ -9,9 +9,32 @@
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
+- 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.12**（patch）—— **模块 BigInt / Number / Math。**
-  全量 test262 **18346 → 18351（99.99%）**，逐用例 **+5 / −0**，**RegExp/String 100%**。
+
+> **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
+>
+> | 套件 | 覆盖 | 可运行通过 |
+> |---|---|---|
+> | `test/built-ins` | 标准库 | **18351/18351（100%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **22099/23745（93.1%）** |
+>
+> 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
+> 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
+> 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
+> 剩余 1646 条失败就是下一阶段的工作面。两张表都由
+> [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.15**（patch）—— **批次 T：后行断言真的往左走、case folding 用表、`localeCompare` 用 NFC。**
+  `test/built-ins` **18351/18351（100%）**，逐用例 **+5 / −0**；**RegExp 1854/1854、String
+  1218/1218 全部 100%**。后行断言按 §22.2.2.1 的 direction 反向匹配（一个方向参数替掉三处
+  特例）；`Canonicalize` 查 UCD 生成的简单折叠表而不是 `to_lowercase`；`localeCompare` 只做
+  规范硬要求的「规范等价则相等」。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.14（patch）—— **批次 S：Iterator 的 `zip` 状态机、Promise 的一次性、`%AsyncFromSyncIteratorPrototype%`。**
+  `test/built-ins` **18293 → 18346（99.97%）**，逐用例 **+53 / −0**。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.13（patch）—— **批次 R：把「转换」和「观察顺序」放回规范的位置。**
+  `test/built-ins` **18235 → 18293（99.7%）**，逐用例 **+58 / −0**。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.12（patch）—— **模块 BigInt / Number / Math。**
+  `test/built-ins` **18212 → 18235**，**RegExp/String 100%**。
   `asIntN/asUintN` 的 `bits` 走 `ToIndex`、`toString` 的 `radix` 走 `ToIntegerOrInfinity`；
   `Math.pow` 跟着 `**` 的 IEEE 754-2019 语义（`1 ** NaN` 是 `NaN`，C 的 `powf` 答 1）；
   `Math.round` 不是 `floor(x+0.5)`（边界差一个单位，负数舍入到零要给 `-0`）；

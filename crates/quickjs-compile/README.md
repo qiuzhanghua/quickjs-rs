@@ -11,7 +11,7 @@ behaviour matches.
 
 ```toml
 [dependencies]
-quickjs-compile = "0.5"
+quickjs-compile = "0.17.16"
 ```
 
 The package is `quickjs-compile` but the library is `js_compile`:
@@ -58,12 +58,29 @@ the wrong answer. Sentinel block keys are therefore values no source offset can
 produce, and a lookup for a function-scoped `var` is kept strictly separate from the
 scope-chain walk that finds lexical bindings.
 
+## Measured
+
+<!-- generated:capability -->
+| | measured | value |
+|---|---|---|
+| opcodes in the instruction set | counted from `src/opcode.rs` | **250** |
+| test262 `test/language` (what the compiler emits) | runnable | **22099/23745** (93.1%) |
+| test262 `test/built-ins` | runnable | **18351/18351** (100.0%) |
+| bytecode vs the reference, instruction for instruction | needs the oracle built | `cargo test -p quickjs-compile` |
+<!-- /generated:capability -->
+
 ## Status
 
-The compiler covers the constructs the VM can execute — expressions, control flow,
-functions and closures, classes' absence aside — and reports
-`… is not supported by the compiler yet` for the rest rather than emitting wrong code.
-Milestone M5 extends the set.
+The compiler covers the language the VM executes — classes with private fields and static
+blocks, generators, async functions, destructuring, `for await`, modules — and still
+reports `… is not supported by the compiler yet` rather than emitting wrong code for
+anything it does not, so an unimplemented construct is a loud error and never a wrong
+answer.
+
+**Pre-1.0**, and `pub` items in this crate have changed in 0.x minors: the bytecode type
+and the opcode table are not frozen, because a new syntax form sometimes needs a new
+instruction. The stability promise is in
+[`docs/compatibility.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/compatibility.md).
 
 [`quickjs-pure`]: https://crates.io/crates/quickjs-pure
 [`quickjs-parse`]: https://crates.io/crates/quickjs-parse

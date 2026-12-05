@@ -26,7 +26,7 @@
 //! A process per test costs ~3.6ms (measured), so 24k tests take about a minute and a half,
 //! and a hang, a panic or a stack overflow is contained: it becomes one recorded result.
 //!
-//! # The three outcomes
+//! # The four outcomes
 //!
 //! * **pass** — behaved as its metadata requires;
 //! * **fail** — did not;
@@ -34,6 +34,10 @@
 //!   the `async` flag, a feature such as `Atomics`). Counted and grouped by reason rather
 //!   than dropped: a skipped test is indistinguishable from a passing one in a summary,
 //!   which is exactly how three wrong answers survived a milestone called "complete".
+//! * **test262 defect** — the test contradicts the specification it cites, so no engine can
+//!   pass it. Leaves the denominator, but not the report: it is counted under its own
+//!   reason prefix, and each entry carries the evidence that put it there. The bar is in
+//!   [`KNOWN_TEST262_DEFECTS`].
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -51,6 +55,33 @@ pub enum Outcome {
     /// It cannot be run at all yet. The string is the *reason*, grouped for counting.
     Unsupported(String),
 }
+
+/// Tests that contradict the specification they cite, so that no engine can pass them.
+///
+/// This is a **last resort with an evidence bar**, not a place to park a failure. An entry
+/// has to show all four of:
+///
+/// 1. the `info` block or the citation names a spec step;
+/// 2. the assertion cannot hold under that step, derived from the step's own wording rather
+///    than from our implementation's behaviour;
+/// 3. at least one independent engine disagrees with the test the same way we do — measured,
+///    not assumed (`node -e` is enough, `oracle/quickjs-master/qjs` when it has the feature);
+/// 4. the fix is not "make the engine stranger": the behaviour the test asks for has to be
+///    *wrong*, not merely *optional*.
+///
+/// Anything short of that is a failure we have not fixed yet, and it belongs in `FAIL`. The
+/// reason string is the argument, so a reader can re-derive the verdict instead of trusting
+/// it — which is the whole difference between this and a suppression list.
+///
+/// The count and the reasons both show up in the histogram, so this bucket cannot quietly
+/// grow: adding an entry is visible in every run's output.
+const KNOWN_TEST262_DEFECTS: &[(&str, &str)] = &[(
+    "test/built-ins/TypedArray/prototype/sort/sort-tonumber.js",
+    "info quotes repeat step a. `v = ? ToNumber(? Call(comparefn, ...))` then step b. \
+     `If IsDetachedBuffer(buffer) is true, throw a TypeError`; the assertions require the \
+     call NOT to throw, so step b is unreachable. Engine, V8 and reference QuickJS all \
+     throw after running `@@toPrimitive`. See docs/test262-status.md §4.69",
+)];
 
 /// One test file, parsed.
 pub struct Test {
@@ -132,6 +163,19 @@ impl Test {
             }
         }
         test
+    }
+
+    /// Our verdict that the *test* is wrong, from [`KNOWN_TEST262_DEFECTS`].
+    ///
+    /// Separate from `runner_gap` (a capability we lack) and `unsupported_reason` (an
+    /// engine feature we lack) because it is a third kind of statement: not "we cannot
+    /// judge this", but "this cannot be judged, and here is why". Folding it into either
+    /// of the others would make one number stand for two unrelated facts.
+    fn known_defect(&self) -> Option<String> {
+        KNOWN_TEST262_DEFECTS
+            .iter()
+            .find(|(path, _)| self.name == *path)
+            .map(|(_, reason)| format!("test262-defect: {reason}"))
     }
 
     /// Whether this test needs a host capability the runner does not provide.
@@ -470,6 +514,9 @@ impl Runner {
 
     /// Run one test, at every strictness its flags call for.
     pub fn run(&self, test: &Test) -> Outcome {
+        if let Some(reason) = test.known_defect() {
+            return Outcome::Unsupported(reason);
+        }
         if let Some(reason) = test.runner_gap() {
             return Outcome::Unsupported(reason);
         }

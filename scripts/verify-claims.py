@@ -36,16 +36,21 @@ problems = []
 checked = 0
 
 
-def check(name, published, measured):
-    """Compare one published number with its measurement."""
+def check(name, published, measured, where="README"):
+    """Compare one published number with its measurement.
+
+    `where` names the document the number was read from. It is not cosmetic: a failure that
+    says "README says X" when the number came from `docs/test262-status.md` sends the reader
+    to a file that does not contain it.
+    """
     global checked
     checked += 1
     ok = published == measured
     if not ok:
-        problems.append(f"{name}: README says {published}, measured {measured}")
+        problems.append(f"{name}: {where} says {published}, measured {measured}")
     if VERBOSE or not ok:
         mark = "ok  " if ok else "FAIL"
-        print(f"  {mark} {name}: README {published}, measured {measured}")
+        print(f"  {mark} {name}: {where} {published}, measured {measured}")
     return ok
 
 
@@ -291,20 +296,38 @@ def main():
     row = readme_row("TDZ/作用域")
     check("TDZ 不变量测试数", row[0], invariants)
 
-    # -- test262 baseline, from the committed outcome file -----------------
-    baseline = ROOT / "docs/test262-baseline.txt.gz"
-    if baseline.is_file():
+    # -- test262 baselines, from the committed outcome files ----------------
+    #
+    # Two suites and two files, checked separately. They used to be one number published as
+    # "the whole suite" while only `test/built-ins` was ever run; the language suite sat at
+    # 93% and nothing said so. Each column of the status table is now checked against the file
+    # that measures it, so the aggregate cannot come back.
+    #
+    # A skipped case is not a runnable one. That is the point of the four buckets: a skipped
+    # feature or a defective test leaves the denominator instead of dragging the percentage
+    # down, and `runnable == passing + failing` is what holds the two rows together.
+    status = read(STATUS)
+    for column, name in enumerate(
+        ("docs/test262-baseline.txt.gz", "docs/test262-language-baseline.txt.gz")
+    ):
+        baseline = ROOT / name
+        if not baseline.is_file():
+            continue
         lines = gzip.open(baseline, "rt").read().splitlines()
-        running = sum(1 for line in lines if line.startswith(("PASS", "FAIL")))
         passing = sum(1 for line in lines if line.startswith("PASS"))
-        status = read(STATUS)
-        match = re.search(r"\*\*可运行中通过\*\* \| \*\*(\d+)（([\d.]+)%）", status)
-        if match:
-            check("test262 通过数", int(match.group(1)), passing)
-            check("test262 可运行数", re.search(
-                r"可运行（runner 不跳过） \| (\d+)", status).group(1) and
-                int(re.search(r"可运行（runner 不跳过） \| (\d+)", status).group(1)),
-                running)
+        failing = sum(1 for line in lines if line.startswith("FAIL"))
+        label = "test/built-ins" if column == 0 else "test/language"
+        for row, expected in (("可运行中通过", passing), ("可运行中失败", failing)):
+            # The label is bold in the table (`| **可运行中通过** | …`), so the marker is
+            # optional emphasis rather than part of the text.
+            cells = re.search(rf"\|\s*\**{row}\**[^|]*\|([^|]*)\|([^|]*)\|", status)
+            if cells is None:
+                continue
+            cell = cells.group(column + 1)
+            number = re.search(r"\*\*(\d+)", cell) or re.search(r"(?<![\d.])(\d+)(?![\d.%])", cell)
+            if number is not None:
+                check(f"test262 {label} {row}", int(number.group(1)), expected,
+                      where="docs/test262-status.md")
 
     # -- the C ABI surface (M15) -------------------------------------------
     #

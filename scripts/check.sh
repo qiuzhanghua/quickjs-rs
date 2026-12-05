@@ -111,6 +111,13 @@ echo "== scripts/m15-capi.sh --exports (the 211-symbol surface)"
 echo "== scripts/m15-capi.sh --embed (a from-scratch C host)"
 ./scripts/m15-capi.sh --embed
 
+# The only mode here that is not a differential, and therefore the only one that still runs
+# on a machine with no reference build: does the header this crate *ships* compile and run a
+# C host? A package whose README says "the C API" and which ships no header is a package a
+# host cannot use, and nothing above would notice that on its own.
+echo "== scripts/m15-capi.sh --header (the shipped include/quickjs.h)"
+./scripts/m15-capi.sh --header
+
 # The upstream suite, test by test. This is the step that used to be ad hoc, and the
 # reason `test_loop.js` and `test_bigint.js` went unmeasured: it is skipped, loudly,
 # when the reference interpreter is not built.
@@ -140,6 +147,13 @@ BENCH_MODE=check ./scripts/bench.sh >/dev/null
 # so it gets a test.
 echo "== scripts/verify-claims.py (numbers README.md publishes)"
 python3 ./scripts/verify-claims.py
+
+# The crate READMEs are the crates.io landing pages, and theirs are the numbers a user reads
+# before deciding to add the dependency. They were hand-written prose tables and had rotted
+# fifteen minor versions behind the engine; this regenerates them from the committed
+# measurements and fails when a file on disk disagrees with today's measurement.
+echo "== scripts/gen-capability-report.py --check (crate README numbers vs the measurement)"
+python3 ./scripts/gen-capability-report.py --check
 
 # Every internal dependency names the version this tree publishes. A stale `^0.16.1` pin
 # is satisfied by the already-published 0.16.2, so `cargo publish` verifies the tarball

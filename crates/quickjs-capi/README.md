@@ -5,19 +5,37 @@ The QuickJS C API, on top of the pure-Rust engine. This is M15 in
 the library that makes `libquickjs.so` replaceable at link time, so the existing Go, Python
 and Rust bindings — and every C module written against `quickjs.h` — keep working.
 
-**Status: M15 done (S1–S7).** All **211** symbols the reference exports are exported here, plus the
-11 `js_*` allocator entry points and `JS_IsException` (the header's `static inline`, exported
-so Rust tests can take its address) — **223** in all. A real C class — `Point`, with an
-opaque payload, magic accessors and a finalizer — compiles against the reference header and
-links against this library, and
-`qjs -m` loads `fib.so`/`point.so`/`bjson.so` with output **byte-identical** to the reference.
+**The header is in this package**: `include/quickjs.h`. It is the reference interpreter's own
+header, shipped with its MIT notice, and `tests/header.rs` fails if everything from
+`#ifndef QUICKJS_H` onward stops being byte-identical to the reference's — because half of
+that file is `static inline` code that expands in *your* translation unit, so a header that
+spelled it differently would be a different ABI rather than a compatible one. It is the only
+header in this crate, and a C host needs nothing else.
 
-"All 223 exported" is not "all 223 behave identically": 194 are exact, 17 are partial and 12
-are *present and refuse*, and each one says so in [`tests/symbols.rs`](tests/symbols.rs) — a
-literal 223-row table of symbol plus a one-line verdict (`yes`, `partly`, `no`), with a test
-that fails when a symbol is added without a row or a row outlives its symbol. The gaps are named and reasoned
-below. The crate stays `publish = false` until S7's from-scratch embedding path is exercised
-from C.
+All **211** symbols the reference exports are exported here, plus the 11 `js_*` allocator
+entry points and `JS_IsException` (the header's `static inline`, exported so Rust tests can
+take its address) — **223** in all. A real C class — `Point`, with an opaque payload, magic
+accessors and a finalizer — compiles against the shipped header and links against this
+library, and `qjs -m` loads `fib.so`/`point.so`/`bjson.so` with output **byte-identical** to
+the reference.
+
+"All 223 exported" is not "all 223 behave identically", and the counts are below rather than
+in this sentence, because they were hand-written here once and drifted. Each symbol has a
+literal row in [`tests/symbols.rs`](tests/symbols.rs) — symbol plus a one-line verdict
+(`yes`, `partly`, `no`) — and a test that fails when a symbol is added without a row or a row
+outlives its symbol. The gaps are named and reasoned below.
+
+## The numbers
+
+<!-- generated:capability -->
+| | measured | value |
+|---|---|---|
+| exported symbols | reference's own list | **223** |
+| verdicts | exact / partial / refusing | **194 / 17 / 12** |
+| header | `include/quickjs.h` in this package | **shipped** |
+| engine behind the ABI, `test/built-ins` | test262 runnable | **18351/18351** (100.0%) |
+| engine behind the ABI, `test/language` | test262 runnable | **22099/23745** (93.1%) |
+<!-- /generated:capability -->
 
 ## Why this is not a shim
 
@@ -136,7 +154,14 @@ cargo test -p quickjs-capi --test symbols  # one test per behaviour, plus the 22
 ./scripts/m15-capi.sh --exports            # our nm -D vs the reference's, name for name
 ./scripts/m15-capi.sh --embed              # tests/c/embed.c built twice and compared
 ./scripts/m15-capi.sh --symbols            # what the acceptance files need vs what we export
+./scripts/m15-capi.sh --header             # a C host built from include/, with no oracle present
 ```
+
+`--header` is the one that matters for anyone installing this crate: it compiles and runs a
+small host using only `include/quickjs.h` and the built library, so a header that fails to
+ship — or ships without a declaration the library exports — fails there. Every other mode
+here is a differential and skips when no reference build is present; this one has nothing to
+compare, so it runs anywhere gcc does.
 
 `--abi` is the one that matters for the ABI: it compiles a C file against the *reference*
 `quickjs.h` and links it against *our* library, so the header's inline constructors expand in
@@ -216,3 +241,12 @@ For an interrupt — "this script has run too long" — install the handler with
 *catchable* here (the reference makes it uncatchable), and a `catch` around the call therefore
 behaves differently. `JS_SetUncatchableException` is accepted and does nothing, which is
 honest rather than silent: a *pending* exception is already past every script `catch`.
+
+<!-- generated:capability -->
+| | measured | value |
+|---|---|---|
+| exported symbols | reference's own list | **146** |
+| verdicts | exact / partial / refusing | **120 / 15 / 11** |
+| header | `include/quickjs.h` in this package | **shipped** |
+| engine conformance behind the ABI | test262 runnable | **18351/18351** (100.0%) |
+<!-- /generated:capability -->

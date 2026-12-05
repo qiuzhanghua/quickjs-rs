@@ -55,11 +55,28 @@ clean() {
     make -C "$DEST" clean >>"$LOG" 2>&1 || true
 }
 
-echo "downloading bellard/quickjs master -> $TARBALL"
+# The reference is pinned, not floating. `scripts/oracle-pin.txt` names the commit and the
+# `VERSION` it carries, and both are checked below: every "compatible with QuickJS" claim in
+# this repository, the 223-row symbol table and the shipped `quickjs.h` are statements about
+# *that* build, and `refs/heads/master` would make them statements about nothing in
+# particular.
+PIN="$REPO_ROOT/scripts/oracle-pin.txt"
+[ -f "$PIN" ] || {
+    echo "missing $PIN; it names the reference commit to fetch" >&2
+    exit 1
+}
+PIN_COMMIT=$(sed -n 's/^commit //p' "$PIN")
+PIN_VERSION=$(sed -n 's/^version //p' "$PIN")
+[ -n "$PIN_COMMIT" ] && [ -n "$PIN_VERSION" ] || {
+    echo "$PIN must contain 'commit <sha>' and 'version <VERSION>'" >&2
+    exit 1
+}
+
+echo "downloading bellard/quickjs $PIN_COMMIT (VERSION $PIN_VERSION) -> $TARBALL"
 # `oracle/` is git-ignored, so a fresh clone does not have it and `curl -o` would fail
 # with error 23 ("Failure writing output to destination") before downloading anything.
 mkdir -p "$PARENT"
-curl -fsSL -o "$TARBALL" https://codeload.github.com/bellard/quickjs/tar.gz/refs/heads/master
+curl -fsSL -o "$TARBALL" "https://codeload.github.com/bellard/quickjs/tar.gz/$PIN_COMMIT"
 
 # A pre-existing `$DEST` whose binaries failed the check above is in the way: a stale or
 # half-built tree. Say so rather than deleting it, so a botched build cannot destroy the
@@ -68,12 +85,33 @@ if [ -e "$DEST" ] && [ "$DEST" != "$PARENT/quickjs-master" ]; then
     echo "refusing to overwrite $DEST: remove it yourself, or pass another target" >&2
     exit 1
 fi
-tar xzf "$TARBALL" -C "$PARENT"
-# The tarball's top-level directory is always `quickjs-master`, so nothing needs
-# moving unless the caller asked for another name.
-if [ "$DEST" != "$PARENT/quickjs-master" ]; then
-    mv "$PARENT/quickjs-master" "$DEST"
+# The archive's top-level directory is not a constant: `refs/heads/master` produced
+# `quickjs-master`, while a *commit* archive produces `quickjs-<sha>`. Its name is read out of
+# the archive rather than guessed — and read *before* unpacking, because discovering it
+# afterwards means `find`-ing in `$PARENT`, which silently finds nothing when `$PARENT` is a
+# symlink (macOS's `/tmp` is one, and `find` does not follow it).
+TOP=$(tar tzf "$TARBALL" | head -1 | cut -d/ -f1)
+[ -n "$TOP" ] || {
+    echo "the archive $TARBALL is empty or unreadable" >&2
+    exit 1
+}
+if [ -e "$PARENT/$TOP" ]; then
+    echo "refusing to unpack over $PARENT/$TOP: remove it yourself" >&2
+    exit 1
 fi
+tar xzf "$TARBALL" -C "$PARENT"
+if [ "$DEST" != "$PARENT/$TOP" ]; then
+    mv "$PARENT/$TOP" "$DEST"
+fi
+# The download is a commit archive, so a wrong or moved pin shows up here rather than as a
+# mysterious diff three scripts later.
+GOT_VERSION=$(cat "$DEST/VERSION" 2>/dev/null || echo missing)
+if [ "$GOT_VERSION" != "$PIN_VERSION" ]; then
+    echo "$PIN_COMMIT carries VERSION $GOT_VERSION, but $PIN says $PIN_VERSION" >&2
+    echo "  update scripts/oracle-pin.txt, then re-run the symbol table and re-copy the header" >&2
+    exit 1
+fi
+echo "oracle pinned: $PIN_COMMIT, VERSION $GOT_VERSION"
 : >"$LOG"
 
 echo "building reference qjsc, then qjs (-j$NPROC, ~1 min)"

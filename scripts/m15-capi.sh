@@ -16,6 +16,11 @@
 #   --baseline   build the reference .so modules and record what the reference qjs
 #                prints for each driver. Run once per oracle build; committed nowhere
 #                (the output lives in target/m15/baseline, which is gitignored).
+#   --header     compile and run a C host against the header this crate *ships*
+#                (crates/quickjs-capi/include/quickjs.h) and nothing from the oracle
+#                tree. Every other mode is a differential and skips when no reference
+#                build is present; this one has nothing to compare, so it runs anywhere,
+#                and it is the check that a host installing the package gets a header.
 #   (default)    run the same three drivers on OUR qjs and diff stdout/stderr/exit
 #                code against the baseline, byte for byte.
 #
@@ -24,6 +29,7 @@
 #
 #   ./scripts/m15-capi.sh --symbols
 #   ./scripts/m15-capi.sh --abi
+#   ./scripts/m15-capi.sh --header
 #   ./scripts/m15-capi.sh --baseline
 #   ./scripts/m15-capi.sh
 #
@@ -71,8 +77,16 @@ PLATFORM=${M15_PLATFORM:-$(uname -s)}
 case "$PLATFORM" in
     Linux) ;;
     *)
-        echo "m15-capi: SKIPPED (the C ABI acceptance needs ELF: .so, nm -D, -rdynamic; on $PLATFORM run it in the ubuntu CI job)" >&2
-        exit 0
+        # `--header` is the one mode that is not ELF-specific: it compiles a C program against
+        # a header and links a `cdylib`, and neither names a platform artifact except in the
+        # file extension. Letting it through keeps the skip honest for the four modes that
+        # really are ELF-only without also suppressing the one that is not.
+        if [ "${1-}" = "--header" ]; then
+            :
+        else
+            echo "m15-capi: SKIPPED (the C ABI acceptance needs ELF: .so, nm -D, -rdynamic; on $PLATFORM run it in the ubuntu CI job)" >&2
+            exit 0
+        fi
         ;;
 esac
 
@@ -597,9 +611,15 @@ cmd_embed() {
         "$objdir"/intl/*.o "$objdir"/temporal/*.o -lm -ldl -lpthread ||
         die "could not link embed.c against the reference objects"
 
+    # Ours compiles against **this crate's shipped header**, not the oracle's. The two are
+    # byte-identical from the include guard onward (`tests/header.rs` asserts it), so this
+    # changes nothing about the program — and that is the point: if the diff is identical,
+    # the package's own header is sufficient for a C host, which is what a host installing
+    # `quickjs-capi` actually gets.
     gcc -O1 -Wall -Wextra -Wno-unused-parameter -o "$dir/embed-ours" "$src" \
-        -I"$ORACLE" -L"$ROOT/target/debug" -lquickjs -lm -Wl,-rpath,"$ROOT/target/debug" ||
-        die "could not link embed.c against our libquickjs.so"
+        -I"$ROOT/crates/quickjs-capi/include" -L"$ROOT/target/debug" -lquickjs -lm \
+        -Wl,-rpath,"$ROOT/target/debug" ||
+        die "could not link embed.c against our libquickjs.so using the shipped header"
 
     # A runaway loop is what the interrupt step exists for; the timeout is the belt to that
     # braces, so a regression is a failure rather than a hung CI job.
@@ -709,14 +729,98 @@ cmd_accept() {
     echo "m15-capi ok: three drivers byte-identical to the reference"
 }
 
+cmd_help() {
+    sed -n '2,30p' "$0" | sed 's/^# \?//'
+}
+
+# `--header`: the package is enough for a C host, with no oracle on the machine at all.
+#
+# Every other mode here is a *differential* — it needs a reference build to compare against,
+# which means the check silently skips on a machine that has none. This one has nothing to
+# compare: it asks the only question a host installing `quickjs-capi` actually asks, which is
+# whether `#include <quickjs.h>` plus `-lquickjs` compiles and runs. The header it uses is the
+# one inside the crate's own `include/`, so a header that fails to ship, or ships without a
+# declaration the library exports, fails here.
+cmd_header() {
+    command -v gcc >/dev/null 2>&1 ||
+        die "no gcc; a C host is a C program"
+    cargo build -q -p quickjs-capi || die "could not build quickjs-capi"
+    lib=$ROOT/target/debug
+    # A `cdylib` is named for the platform, so the check is for "the library exists", not for
+    # an ELF spelling of it. `--header` runs on macOS for exactly this reason.
+    so=$lib/libquickjs.so
+    [ -f "$so" ] || so=$lib/libquickjs.dylib
+    [ -f "$so" ] || so=$lib/quickjs.dll
+    [ -f "$so" ] || die "no libquickjs shared library in target/debug"
+    inc=$ROOT/crates/quickjs-capi/include
+    [ -f "$inc/quickjs.h" ] || die "the crate ships no include/quickjs.h"
+
+    dir=$WORK/header
+    mkdir -p "$dir"
+    cat >"$dir/host.c" <<'EOF'
+/* A host written the way the README tells a host to write one: the shipped header, nothing
+   from the reference tree, no qjs. It evaluates an expression, reads the result and tears
+   down, which is the smallest program that touches the runtime, the context, a value, an
+   exception path and teardown. */
+#include <stdio.h>
+#include <string.h>
+#include "quickjs.h"
+
+int main(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    if (!rt) return 1;
+    JS_SetMemoryLimit(rt, 64 * 1024 * 1024);
+    JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) return 2;
+
+    const char *src = "1 + 2";
+    JSValue v = JS_Eval(ctx, src, strlen(src), "<host>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) return 3;
+    int32_t n = 0;
+    if (JS_ToInt32(ctx, &n, v) < 0) return 4;
+    JS_FreeValue(ctx, v);
+    if (n != 3) return 5;
+
+    /* The exception path has to work through the shipped header too: `JS_GetException`
+       returns a value the host frees, and the pending flag clears. */
+    const char *bad_src = "throw new Error('x')";
+    JSValue bad = JS_Eval(ctx, bad_src, strlen(bad_src), "<host>", JS_EVAL_TYPE_GLOBAL);
+    if (!JS_IsException(bad)) return 6;
+    JSValue exc = JS_GetException(ctx);
+    if (JS_IsNull(exc) || JS_IsUndefined(exc)) return 7;
+    JS_FreeValue(ctx, exc);
+    if (JS_HasException(ctx)) return 8;
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    printf("header ok\n");
+    return 0;
+}
+EOF
+    # `-Wno-unused-parameter` and no `-Werror`: the header is the *reference's*, and its inline
+    # functions take parameters their bodies do not use (`JS_DupValue`'s `ctx`). That is a
+    # warning in someone else's source, and making it fatal would mean the only way to ship
+    # their header verbatim is to edit it — which is the one thing this crate must not do.
+    # Every other mode here compiles C against that header with the same flag, for the same
+    # reason.
+    gcc -O1 -Wall -Wextra -Wno-unused-parameter -o "$dir/host" "$dir/host.c" \
+        -I"$inc" -L"$lib" -lquickjs -lm -Wl,-rpath,"$lib" ||
+        die "the shipped header does not compile a C host"
+    out=$(cd "$dir" && ./host) || die "the host built against the shipped header failed"
+    [ "$out" = "header ok" ] || die "unexpected host output: $out"
+    echo "m15-capi header ok: include/quickjs.h builds and runs a C host with no oracle present"
+}
+
 case "${1-}" in
 --symbols) shift || true; cmd_symbols "${1-}" ;;
 --abi) cmd_abi ;;
 --exports) cmd_exports ;;
 --embed) cmd_embed ;;
+--header) cmd_header ;;
 --baseline) cmd_baseline ;;
 --help | -h)
-    sed -n '2,30p' "$0" | sed 's/^# \?//'
+    cmd_help
     ;;
 "") cmd_accept ;;
 *) die "unknown option '$1' (try --help)" ;;

@@ -10,7 +10,7 @@ last strong handle goes.
 
 ```toml
 [dependencies]
-quickjs-gc = "0.5"
+quickjs-gc = "0.17.16"
 ```
 
 The package is `quickjs-gc` but the library is `js_gc`, so the import is:
@@ -70,11 +70,22 @@ lifetime then becomes part of the engine's test suite rather than a source of fl
 failures. `set_threshold` additionally lets the heap collect itself once enough objects
 have been allocated, and `live_count` / `allocated_bytes` make the heap observable.
 
+## Measured
+
+<!-- generated:capability -->
+| | measured | value |
+|---|---|---|
+| dependencies | none outside `std` | asserted by `scripts/check-no-engine-deps.sh` |
+| `unsafe` | none | asserted by `scripts/check-unsafe.sh` |
+<!-- /generated:capability -->
+
 ## Status
 
 Part of the [quickjs-rs] project — a from-scratch Rust implementation of
-[QuickJS](https://github.com/bellard/quickjs). The crate is usable on its own; its API
-may still change before 1.0.
+[QuickJS](https://github.com/bellard/quickjs). It is usable on its own, and it is the crate
+whose API is closest to stable: `Heap`/`Gc`/`WeakGc`/`Trace`/`Tracer` have not changed in
+many minor releases. **Pre-1.0** regardless — see
+[`docs/compatibility.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/compatibility.md).
 
 [`quickjs-pure`]: https://crates.io/crates/quickjs-pure
 [quickjs-rs]: https://github.com/qiuzhanghua/quickjs-rs

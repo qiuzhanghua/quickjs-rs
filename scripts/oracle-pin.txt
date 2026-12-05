@@ -1,0 +1,14 @@
+# The reference implementation this project measures itself against.
+#
+# `scripts/setup-oracle.sh` fetches exactly this commit, and fails when the tarball's
+# `VERSION` file disagrees with the line below. Before this file existed the script took
+# `refs/heads/master`, so "QuickJS-compatible" silently meant "compatible with whatever
+# master was the day the machine last ran the setup" — and the 223-symbol table, the header
+# copy and every differential harness were pinned to a target nobody could name.
+#
+# Changing either line is a deliberate act: it means re-running the symbol table, re-copying
+# `crates/quickjs-capi/include/quickjs.h`, and re-reading the diffs. `docs/compatibility.md`
+# states the same version to users, and `crates/quickjs-capi/tests/header.rs` fails when the
+# shipped header stops matching the oracle's.
+commit 3d5e064e9dd67c70f7962836505a7fa067bf0a4e
+version 2026-06-04

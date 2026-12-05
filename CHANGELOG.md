@@ -2,6 +2,62 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.16 — 2026-12-05
+
+**发布面诚实化：crates.io 的六份 README 改成生成，`quickjs-capi` 补上 `quickjs.h`，兼容目标钉到提交。**
+没有引擎行为变化；test262 数字不变。这一版改的是**页面上写了什么**，因为 1.0 是一个关于页面的承诺。
+
+### 六份 crate README 的数字不再手抄
+
+`quickjs-pure` 的「目前不支持」一栏列了 14 项 —— `class`、生成器、`async`、解构、展开、
+`Date`、`RegExp`、`Symbol`、`Map`/`Set`、`Promise`、`Proxy`、`BigInt`、`TypedArray`、`ArrayBuffer`
+—— 逐项实测**全部已经能用**，那一栏落后了十五个 minor。`quickjs-compile` 还写着「classes'
+absence aside」并承诺「M5 扩展」，`quickjs-regexp` 还写着「后行断言在编译期拒绝」。
+
+低估和高估一样是错的，而且更难发现：没人会为「少写了功能」提 issue。所以数字不再是人写的散文：
+`scripts/gen-capability-report.py` 从**已入库的测量**生成，`scripts/check.sh` 在生成结果与磁盘不符时
+失败。四条数据源分别是 `docs/test262-baseline.txt.gz`、`docs/test262-language-baseline.txt.gz`、
+`scripts/builtin-surface.txt`、`crates/quickjs-capi/tests/symbols.rs`。
+
+顺带修掉两处同源的漂移：README 里的 `quickjs-x = "0.5"` 依赖片段（一直没跟上 workspace 版本，
+现在由生成器从 `Cargo.toml` 写入），以及 223 个符号的计数（现在从判定表里数，`194 / 17 / 12`）。
+
+### 口径：两个 test262 套件分开报，从不相加
+
+`test/language` 有 24115 个文件，**一个都没跑过**，而发布页写着「全量 test262 99.99%」。
+实测 `test/built-ins` 是 100%（18351/18351），`test/language` 是 **93.1%（22099/23745）**。
+两个数字现在都在页面上，`scripts/verify-claims.py` 逐列对账（28 项），相加会让强的一半替弱的一半
+背书 —— 这正是上一版做过的事。
+
+新增 `docs/test262-language-baseline.txt.gz`，并把 `docs/test262-status.md` 的第 2 节改成两列表。
+
+### `quickjs-capi` 终于带上了 `quickjs.h`
+
+之前用 `cargo package --list` 看，包里**没有头文件**，而 `tests/c/embed.c` 的 `#include "quickjs.h"`
+是从 `oracle/` 拿的。装了 crate 的 C 宿主拿到一个 `.so` 却没有东西可编译。
+
+现在 `crates/quickjs-capi/include/quickjs.h` 随包发布：参考实现的原文件，保留其 MIT 声明，前置一段
+来源说明。`tests/header.rs` 断言 `#ifndef QUICKJS_H` 之后的内容与参考逐字节相同 ——
+「同一个头文件」从声明变成测量。新增 `scripts/m15-capi.sh --header`：只用手上的 `include/` 编译并运行
+一个 C 宿主，是这个脚本里唯一不需要 oracle 的模式（因此在没有参考构建的机器上也跑，`check.sh` 里就有它）。
+
+### 兼容目标钉到提交
+
+`scripts/setup-oracle.sh` 原来拉 `refs/heads/master`，于是「兼容 QuickJS」等于「兼容那台机器上次跑
+setup 当天的 master」。新增 `scripts/oracle-pin.txt`（提交 `3d5e064`、`VERSION 2026-06-04`），
+脚本拉该提交并在解包后校验 `VERSION`，不符就失败。顺带修掉解包：提交归档的顶层目录名是
+`quickjs-<sha>` 而不是 `quickjs-master`，且 macOS 的 `/tmp` 是符号链接、`find` 不跟随它 ——
+顶层名现在从归档本身读出。
+
+### 新增 `docs/compatibility.md`
+
+1.0 的答案写在文件里而不是靠暗示：六个已发布的 crate 是承诺对象，四个（`quickjs-host`/`aot`/`cli`/
+`conformance`）不是；Rust API 的 semver 规则与「行为变化不算破坏性变更」（这个 crate 的存在意义就是
+跟规范对齐）；C ABI 的 `JSValue` 8 字节 NaN-boxing 为什么**不能**改（`JS_FreeValue` 在调用方展开）；
+明确不承诺 `Intl`/`Temporal`/`Atomics`/`SharedArrayBuffer`/`ShadowRealm`、字节码格式、panic-freedom。
+
+**现在还不是 1.0**，理由也写在那里：引擎不是瓶颈，`pub` 面还在动。
+
 ## v0.17.15 — 2026-12-05
 
 **批次 T：后行断言的反向匹配、`Canonicalize` 的 case folding 表、`localeCompare` 的 NFC。**
