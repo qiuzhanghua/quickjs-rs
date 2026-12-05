@@ -112,9 +112,14 @@ fn to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
     let big = this_bigint(interp, &this)?;
     let radix = match arg(args, 0) {
         Value::Undefined => 10,
-        other => {
-            let radix = other.to_number();
-            if !(2.0..=36.0).contains(&radix) || radix.fract() != 0.0 {
+        _ => {
+            // §21.2.3.3 step 4 is `ToIntegerOrInfinity(radix)`: `ToNumber` first (a Symbol
+            // is a `TypeError`, a BigInt is one too), and the range check after.
+            // `to_number` answered `NaN` for both and the range check then reported a
+            // `RangeError` (`radix-tointegerorinfinity-throws-symbol`, `…-bigint`).
+            let radix = interp.to_js_number(&arg(args, 0))?;
+            let radix = if radix.is_nan() { 0.0 } else { radix.trunc() };
+            if !(2.0..=36.0).contains(&radix) {
                 return Err(interp.range_error("radix must be between 2 and 36"));
             }
             radix as u32
@@ -131,11 +136,14 @@ fn value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
 }
 
 /// The bit count an `asIntN`/`asUintN` call asks for.
+/// §21.2.2.x step 1: `? ToIndex(bits)`.
+///
+/// `ToIndex` is `ToIntegerOrInfinity` and then the `0 ..= 2^53-1` bound, so the two halves
+/// are both observable: `to_number` on the argument skipped `ToPrimitive` (a wrapped value
+/// or a throwing `valueOf` never ran), and a **Symbol** is a `TypeError` rather than the
+/// `RangeError` this used to answer.
 fn bits_of(interp: &mut Interp<'_>, args: &[Value]) -> JsResult<u64> {
-    let bits = arg(args, 0).to_number();
-    if !bits.is_finite() || bits < 0.0 || bits.fract() != 0.0 {
-        return Err(interp.range_error("invalid bit count"));
-    }
+    let bits = interp.to_index(&arg(args, 0))?;
     Ok(bits as u64)
 }
 

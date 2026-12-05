@@ -65,8 +65,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 |---|---|
 | `test/built-ins` 用例总数 | 23896 |
 | 可运行（runner 不跳过） | 18357 |
-| **可运行中通过** | **18212（99.2%）** ← 首个基线 7536（42.7%） |
-| 可运行中失败 | 145 |
+| **可运行中通过** | **18235（99.3%）** ← 首个基线 7536（42.7%） |
+| 可运行中失败 | 122 |
 | 跳过（引擎完全没这功能） | 5539 |
 
 > 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
@@ -2778,6 +2778,36 @@ var x = [0]; x.length = 2; x.reverse();   // x[0] 必须是 1
 从绿变红 —— 因为 `indexOf` 原来只做 `[[Get]]`，靠"代理从来不派发"才碰巧没跑 trap。
 §23.1.3.15 步骤 8.e 是先 `HasProperty` 再 `[[Get]]`。这条回归是**上一批的正确答案**照出来的，
 不是新错误。
+
+### 4.66 模块 BigInt / Number / Math（✅ 已修，+23 例）
+
+全量 **18212 → 18235（99.3%）**，逐用例 **+23 / −0**。**BigInt 76/76**。
+
+#### `ToIndex` 与 `ToIntegerOrInfinity` 又一次
+
+* `BigInt.asIntN/asUintN` 的 `bits` 走 `ToIndex`（Symbol → `TypeError`、包装对象要跑
+  `valueOf`、`NaN` → 0），此前用 `to_number` 全吞掉；
+* `BigInt.prototype.toString` 的 `radix` 走 `ToIntegerOrInfinity`（Symbol/BigInt → `TypeError`，
+  而不是 `RangeError`）。
+
+#### `Math.pow` 跟着 `**` 走，不跟着 C 的 `pow`
+
+ES2016 起 `**` 是 IEEE 754-2019 的取幂：`1 ** NaN`、`(-1) ** ±Infinity` 都是 **NaN**，
+而 C 的 `powf` 答 `1`。
+
+#### `Math.max`/`min` 先把每个参数都转换
+
+NaN **不是**短路条件：§21.3.2.24 对每个参数都跑 `ToNumber`，之后才问有没有 NaN。
+
+#### `Math.round` 不是 `floor(x + 0.5)`
+
+规范说的是「最接近的整数，正好一半时取大者」。两者在边界上差一个单位：`0.5 - 2^-54` 应该进位，
+而 `(0.5 - 2^-54) + 0.5` 不可表示、变成 `1`，floor 也是 `1`。另外负数舍入到零要给 **`-0`**
+（`-1 + 1` 给的是 `+0`）。
+
+#### `Math.sumPrecise` 要真迭代器
+
+`GetIterator(items)`，所以生成器和**覆写过 `@@iterator` 的数组**都算；此前直接读元素向量。
 
 ### 4.65 模块 Map/Set 与两个 Stack：接口是分开的（✅ 已修，+43 例）
 

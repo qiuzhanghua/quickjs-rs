@@ -10,7 +10,13 @@
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 📌 **v0.17.11**（patch）—— **模块 Map/Set 与两个 Stack：接口是分开的。**
+- 📌 **v0.17.12**（patch）—— **模块 BigInt / Number / Math。**
+  全量 test262 **18212 → 18235（99.3%）**，逐用例 **+23 / −0**，**BigInt 76/76**。
+  `asIntN/asUintN` 的 `bits` 走 `ToIndex`、`toString` 的 `radix` 走 `ToIntegerOrInfinity`；
+  `Math.pow` 跟着 `**` 的 IEEE 754-2019 语义（`1 ** NaN` 是 `NaN`，C 的 `powf` 答 1）；
+  `Math.round` 不是 `floor(x+0.5)`（边界差一个单位，负数舍入到零要给 `-0`）；
+  `Math.max/min` 要把每个参数都 `ToNumber`。见 [`CHANGELOG.md`](CHANGELOG.md)
+- 📌 v0.17.11（patch）—— **模块 Map/Set 与两个 Stack：接口是分开的。**
   全量 test262 **18169 → 18212（99.2%）**，逐用例 **+43 / −0**。**Map/Set/WeakMap/WeakSet
   与 DisposableStack 全部 100%**。`new Map(iterable)` 走 `Get(map,"set")` + 逐条
   `Call(set, …)` + `IteratorClose`（不是快照）；两个 Stack 共用一个内部槽，所以「用 A 的方法

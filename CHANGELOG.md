@@ -2,6 +2,28 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.12 — 2026-12-05
+
+**模块 BigInt / Number / Math。** 全量 test262 **18212 → 18235（99.3%）**，逐用例 **+23 / −0**；
+BigInt 76/76。
+
+### `ToIndex` 与 `ToIntegerOrInfinity` 又一次
+
+`BigInt.asIntN/asUintN` 的 `bits` 走 `ToIndex`（Symbol → `TypeError`、包装对象要跑 `valueOf`）；
+`BigInt.prototype.toString` 的 `radix` 走 `ToIntegerOrInfinity`（Symbol/BigInt 是 `TypeError`
+而不是 `RangeError`）。
+
+### `Math.pow` 跟着 `**` 走
+
+ES2016 起 `**` 是 IEEE 754-2019 的取幂：`1 ** NaN`、`(-1) ** ±Infinity` 都是 `NaN`，而 C 的
+`powf` 答 `1`。`Math.max`/`min` 则要把**每个**参数都 `ToNumber`（NaN 不短路）。
+
+### `Math.round` 不是 `floor(x + 0.5)`
+
+规范是「最接近的整数，正好一半时取大者」。两者在边界上差一个单位：`0.5 - 2^-54` 该进位，而
+`(0.5-2^-54) + 0.5` 不可表示、变成 1。负数舍入到零要给 `-0`。`Math.sumPrecise` 走
+`GetIterator`，生成器与覆写 `@@iterator` 的数组都算。
+
 ## v0.17.11 — 2026-12-05
 
 **模块 Map/Set 与两个 Stack：接口是分开的。** 全量 test262 **18169 → 18212（99.2%）**，

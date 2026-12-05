@@ -151,14 +151,18 @@ fn round(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Valu
     if !value.is_finite() {
         return Ok(Value::Float(value));
     }
-    let rounded = (value + 0.5).floor();
-    // `Math.round(-0.4)` is `-0`, not `0`.
-    let rounded = if rounded == 0.0 && value < 0.0 {
-        -0.0
-    } else {
-        rounded
-    };
-    let _ = interp;
+    // §21.3.2.28 is "the integer closest to `x`, and the larger of the two when they are
+    // equally close" — *not* `floor(x + 0.5)`. The two differ by a whole unit at the
+    // boundary: `0.5 - 2^-54` rounds up, but `(0.5 - 2^-54) + 0.5` is not representable and
+    // rounds to `1`, whose floor is also `1` (`S15.8.2.15_A7`).
+    let floor = value.floor();
+    let fraction = value - floor;
+    let rounded = if fraction >= 0.5 { floor + 1.0 } else { floor };
+    // A negative input that rounds to zero answers **-0**: the spec spells this out, and
+    // the arithmetic gets it wrong — `-1 + 1` is `+0`.
+    if rounded == 0.0 && value.is_sign_negative() {
+        return Ok(Value::Float(-0.0));
+    }
     Ok(Value::Float(rounded))
 }
 
@@ -191,6 +195,12 @@ fn cbrt(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value
 fn pow(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let base = number_of(interp, arg(args, 0))?;
     let exponent = number_of(interp, arg(args, 1))?;
+    // §21.3.2.26 says "the result of `base ** exponent`", and the exponentiation operator
+    // follows IEEE 754-2019 rather than the old `pow`: `1 ** NaN` and `(-1) ** ±Infinity`
+    // are **NaN**, where C's `powf` answers `1`.
+    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+        return Ok(Value::Float(f64::NAN));
+    }
     Ok(Value::Float(base.powf(exponent)))
 }
 
@@ -279,15 +289,23 @@ fn min(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
         return Ok(Value::Float(f64::INFINITY));
     }
     let mut best = f64::INFINITY;
+    let mut saw_nan = false;
     for value in args {
         let number = to_number(interp, value)?;
         if number.is_nan() {
-            return Ok(Value::Float(f64::NAN));
+            saw_nan = true;
+            continue;
+        }
+        if saw_nan {
+            continue;
         }
         // `Math.min(0, -0)` is `-0`, so an equal comparison keeps the negative one.
         if number < best || (number == best && number.is_sign_negative()) {
             best = number;
         }
+    }
+    if saw_nan {
+        return Ok(Value::Float(f64::NAN));
     }
     let _ = interp;
     Ok(Value::Float(best))
@@ -298,14 +316,24 @@ fn max(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
         return Ok(Value::Float(f64::NEG_INFINITY));
     }
     let mut best = f64::NEG_INFINITY;
+    let mut saw_nan = false;
     for value in args {
+        // Every argument is coerced, **even after a NaN**: §21.3.2.24 step 3 runs
+        // `ToNumber(next)` for all of them and only then asks whether one was NaN.
         let number = to_number(interp, value)?;
         if number.is_nan() {
-            return Ok(Value::Float(f64::NAN));
+            saw_nan = true;
+            continue;
+        }
+        if saw_nan {
+            continue;
         }
         if number > best || (number == best && !number.is_sign_negative()) {
             best = number;
         }
+    }
+    if saw_nan {
+        return Ok(Value::Float(f64::NAN));
     }
     let _ = interp;
     Ok(Value::Float(best))
@@ -400,21 +428,27 @@ fn clz32(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Valu
 /// of doubles. Each addition is a `two_sum`, pushing what the hardware rounded into
 /// the next term down.
 fn sum_precise(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(iterable) = arg(args, 0).as_object().cloned() else {
+    // §21.3.2.34 step 3 is `GetIterator(items, sync)`: any **iterable** works, so a
+    // generator and an array with an overridden `@@iterator` both count.
+    let iterable = arg(args, 0);
+    if iterable.as_object().is_none() {
         return Err(interp.type_error("Math.sumPrecise argument is not iterable"));
-    };
-    let length = iterable.array_length().unwrap_or(0);
+    }
+    let iterator = interp.get_iterator(&iterable)?;
     let mut accumulator = Accumulator::default();
     let mut seen = false;
-    for index in 0..length {
-        let Some(element) = iterable.array_get(index) else {
-            continue;
-        };
+    loop {
+        let (element, done) = interp.iterator_step(&iterator)?;
+        if done {
+            break;
+        }
         if !matches!(element, Value::Int(_) | Value::Float(_)) {
+            let _ = interp.close_iterator(&iterator);
             return Err(interp.type_error("Math.sumPrecise element is not a number"));
         }
         seen = true;
-        accumulator.add(number_of(interp, element.clone())?);
+        let number = number_of(interp, element)?;
+        accumulator.add(number);
     }
     // The empty sum is `-0`, which is what the reference returns and what the
     // addition identity for this operation is defined as.
