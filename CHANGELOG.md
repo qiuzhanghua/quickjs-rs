@@ -2,6 +2,62 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.29 — 2026-12-06
+
+**模板的转义规则两个方向都反了，指令序言被第一个非 ASCII 字面量截断。**
+`test/language` **23153/23499（98.5%）→ 23184/23499（98.7%）**，失败 **346 → 315**；
+`test/built-ins` 仍是 **18351/18351、0 失败**。
+`literals/string` 59/73 → **73/73（100%）**，`expressions/template-literal` 56/57。
+
+### 无标签模板必须报错，带标签必须接受
+
+§12.9.6.1 的 `TemplateCharacters` 含有 `NotEscapeSequence`，它的 `TV` 是**空**、`TRV` 是
+原文——所以 `tag\`\01\`` 合法且 `cooked` 为 `undefined`。无标签时这条产生式不存在，
+同样的文本是 `SyntaxError`。
+
+词法器早就在做对的事（非法转义时记 `cooked: None`，因为它在扫描时不知道后面有没有
+标签），但 `parse_template` 从不看那个 `None`。加一个 `tagged` 参数：
+
+* 无标签 + `cooked == None` → `SyntaxError`（11 条 `invalid-*-escape-sequence-*`）；
+* 带标签 → 照旧 `undefined`。
+
+注意 oracle 在带标签那条上是**错的**（它对 `tag\`\01\`` 报 `malformed escape sequence`），
+所以这一簇不能靠 diff oracle 验证。
+
+### 字符串里的裸 U+2028 / U+2029 是合法的
+
+`json-superset` 提案早已并入：§12.9.4 现在说「所有码点都可以字面出现在字符串字面量里，
+除了收尾引号、U+005C、U+000D 和 U+000A」。我们用的是 `is_line_terminator`，把 U+2028
+和 U+2029 也拒了（`line-separator`、`paragraph-separator` 及各 `-eval` 变体，8 条）。
+改成只拒 `\n`/`\r`。
+
+同一条规则在模板里的另一半**方向相反**：`TRV` 只把 `<CR>` 和 `<CR><LF>` 归一化成 `<LF>`，
+U+2028 要原样保留——我们把它也折成了 `\n`，于是 `String.raw` 和 `raw[0]` 都答错
+（`tv-line-terminator-sequence`）。
+
+### 指令序言被第一个含反斜杠的字面量截断
+
+```js
+function f() { "\1"; "use strict"; }
+// 期望 SyntaxError：Annex B 让八进制转义在整个 body 范围内非法
+```
+
+`directive_value` 见到含 `\` 的字面量就返回 `None`，而 `None` 的含义是**序言结束**——
+于是后面的 `"use strict"` 不再被当作指令，body 一直按 sloppy 解析，那个非法转义也从未被
+报出（9 条 `legacy-*-strict-explicit-pragma`）。
+
+按规范，`"\1"` **是**一条指令（`StringLiteral` 本身合法），只是不可能等于 `use strict`：
+`UseStrictDirective` 要求 SV **恰好**是 `"use strict"`，所以 `"\u0020use strict"` 只是
+普通指令。返回值改成原文，比较自然失败，序言照常延续。
+
+序言一旦延续，还要能回溯到**已经扫过**的转义。`had_legacy_octal()` 只描述当前 token，
+对 `enter_strict` 那种「问题就在手边」的情形够用，但函数体不行——转义可能隔了好几个
+token。词法器因此多一个 `legacy_octal_seen` 计数（`reset_legacy_octal_count` 由每个函数体
+开头调用），序言结束时一次问清：`strict_seen && count > 0` 即早期错误。
+
+这和参数名的处理是同构的，代码里早就写着「`"use strict"` retroactively makes the
+parameter list strict」——同一件事，只是参数名的回溯做了，字面量的没有。
+
 ## v0.17.28 — 2026-12-06
 
 **模块序言缺了四条早期错误，BigInt 的比较全都走了浮点。**

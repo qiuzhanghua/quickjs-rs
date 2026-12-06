@@ -1363,8 +1363,20 @@ impl<'a> Parser<'a> {
         if !raw.starts_with('"') && !raw.starts_with('\'') {
             return None;
         }
+        // A raw `StringLiteral` is *any* literal without an escape sequence — and this
+        // test is what decides whether a prologue ends, so it must not be confused with
+        // "is this `use strict`". `function f(){ "\\1"; "use strict" }` is a function whose
+        // body starts with an **OctalEscapeSequence** directive followed by the strict one,
+        // and the second is therefore an early error; rejecting the first outright ended the
+        // prologue instead, so the body parsed sloppy and the illegal escape was never
+        // reported (`literals/string/legacy-*-strict-explicit-pragma`).
         if raw.trim_matches(|c| c == '"' || c == '\'').contains('\\') {
-            return None;
+            // Still a directive — it just cannot *be* `use strict`: `UseStrictDirective`
+            // requires the SV to be exactly `"use strict"`, so `"use\\u0020strict"` is an
+            // ordinary directive. Reporting the raw text keeps the prologue going (which is
+            // what makes a later `use strict` an early error) while making the comparison
+            // fail for the right reason rather than by accident.
+            return Some(raw.to_string());
         }
         // A directive is ASCII by construction (`"use strict"` and friends), so the lossy
         // conversion cannot be lossy here.
@@ -2884,6 +2896,12 @@ impl<'a> Parser<'a> {
         let mut body = Vec::new();
         let mut prologue = true;
         let mut strict_seen = false;
+        // Any Annex B octal escape in this body makes a later `"use strict"` directive an
+        // early error, however many tokens separate them: `function f() { "\1"; "use
+        // strict" }` is a `SyntaxError` (Annex B B.1.2 makes the ban cover the whole
+        // function body, not just the token after the directive). The lexer counts them so
+        // the question can be asked once the body ends.
+        self.lexer.reset_legacy_octal_count();
         self.bump()?; // {
         // Where the final duplicate-parameter check points: the reference runs it with the
         // body's first token as `s->token`, so an empty body reports the `}` and
@@ -2912,6 +2930,12 @@ impl<'a> Parser<'a> {
         // The body's own mode, still in force while the early errors below are
         // checked; the enclosing mode is restored once they are done.
         let body_strict = self.strict;
+        if strict_seen && self.lexer.legacy_octal_count() > 0 {
+            return Err(self.error_at(
+                "octal escape sequences are not allowed in strict mode",
+                Span::new(params_span, params_span),
+            ));
+        }
         if strict_seen && !simple_params {
             return Err(self.error_at(
                 // The reference spells the directive with double quotes inside the message.
@@ -4705,7 +4729,7 @@ impl<'a> Parser<'a> {
                             self.error("tagged template cannot be used in an optional chain")
                         );
                     }
-                    let quasi = self.parse_template()?;
+                    let quasi = self.parse_template(true)?;
                     expr = Expr::new(
                         ExprKind::TaggedTemplate {
                             tag: Box::new(expr),
@@ -5015,7 +5039,7 @@ impl<'a> Parser<'a> {
                 ))
             }
             TokenKind::Template(_) => {
-                let template = self.parse_template()?;
+                let template = self.parse_template(false)?;
                 Ok(Expr::new(
                     ExprKind::Template(Box::new(template)),
                     self.span_from(start),
@@ -5492,7 +5516,15 @@ impl<'a> Parser<'a> {
         Ok(Expr::new(ExprKind::Object(properties), span))
     }
 
-    fn parse_template(&mut self) -> Result<TemplateLiteral> {
+    /// A template literal, tagged or not.
+    ///
+    /// The difference is the whole of the escape rules. §12.9.6.1 `TemplateCharacters`
+    /// admits a `NotEscapeSequence`, whose `TV` is **empty** and whose `TRV` is the source
+    /// text — so a tagged template may contain `\01`, `\8` or `\u{110000}` and reports
+    /// `cooked` as `undefined`. Untagged, `TemplateCharacters` has no such production and
+    /// those are `SyntaxError`s. The lexer already records `cooked: None` for exactly this
+    /// case (it cannot know which it is scanning), so the judgement belongs here.
+    fn parse_template(&mut self, tagged: bool) -> Result<TemplateLiteral> {
         let mut quasis = Vec::new();
         let mut expressions = Vec::new();
         loop {
@@ -5501,6 +5533,9 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.error("expecting a template literal")),
             };
             let tail = matches!(kind, TemplateKind::NoSubstitution | TemplateKind::Tail);
+            if cooked.is_none() && !tagged {
+                return Err(self.error("malformed escape sequence in template literal"));
+            }
             quasis.push(TemplateChunk { cooked, raw, tail });
             if tail {
                 self.bump()?;

@@ -33,6 +33,16 @@ pub struct Lexer<'a> {
     column: u32,
     strict: bool,
     legacy_octal: bool,
+    /// How many legacy octal escapes have been scanned since the last reset.
+    ///
+    /// `legacy_octal` describes the *current* token, which is enough when a directive is
+    /// recognised at the top of a prologue: the offending literal is the token in hand.
+    /// A function body is different — `function f() { "\1"; "use strict" }` scans the
+    /// escape several tokens before the directive is seen, and the current-token flag has
+    /// long been overwritten. The running count lets the parser ask "was any escape seen
+    /// while this mode was in force?", which is the question the early error actually asks
+    /// (§12.9.4 / Annex B B.1.2 make it about the *whole* body).
+    legacy_octal_seen: u64,
     /// Whether the token just scanned spelled part of its name with a `\u` escape.
     ///
     /// It matters beyond bookkeeping: an escaped spelling is never *the* keyword, so
@@ -114,6 +124,7 @@ impl<'a> Lexer<'a> {
             column: 1,
             strict: false,
             legacy_octal: false,
+            legacy_octal_seen: 0,
             saw_escape: false,
         }
     }
@@ -151,6 +162,20 @@ impl<'a> Lexer<'a> {
     /// after the offending literal was already scanned.
     pub fn had_legacy_octal(&self) -> bool {
         self.legacy_octal
+    }
+
+    /// How many legacy octal escapes have been scanned since [`Lexer::reset_mode`].
+    ///
+    /// A counter rather than a flag because the same question is asked at two scopes: a
+    /// function body starts its own count so that its own escapes are separable from the
+    /// enclosing function's.
+    pub fn legacy_octal_count(&self) -> u64 {
+        self.legacy_octal_seen
+    }
+
+    /// Begin a fresh legacy-escape count, for a scope that is about to parse its own body.
+    pub fn reset_legacy_octal_count(&mut self) {
+        self.legacy_octal_seen = 0;
     }
 
     /// Scan the next token.
@@ -503,6 +528,7 @@ impl<'a> Lexer<'a> {
             // Hand back to the general scanner by re-reading the leading `0`.
             self.reset_to(start);
             self.legacy_octal = true;
+            self.legacy_octal_seen += 1;
             self.bump();
             let mut digits = String::from("0");
             let mut rest = String::new();
@@ -557,6 +583,7 @@ impl<'a> Lexer<'a> {
         // `017` and `019` are both Annex B legacy literals, forbidden in strict
         // mode.
         self.legacy_octal = true;
+        self.legacy_octal_seen += 1;
         let value = if all_octal {
             radix_digits_to_f64(&text, 8)
         } else {
@@ -637,7 +664,13 @@ impl<'a> Lexer<'a> {
                 // accumulator is plain code units, so a lone surrogate is simply held.
                 return Ok(TokenKind::String(Wtf8::from_units(&out)));
             }
-            if is_line_terminator(c) {
+            // §12.9.4: "All code points may appear literally in a string literal except
+            // for the closing quote code points, U+005C, U+000D and U+000A." U+2028 and
+            // U+2029 are line terminators everywhere *else* in the grammar and were
+            // forbidden here until the `json-superset` proposal, which is now merged — so
+            // this tests U+000A/U+000D only, not `is_line_terminator`
+            // (`literals/string/line-separator`, `paragraph-separator`).
+            if matches!(c, '\n' | '\r') {
                 return Err(self.error("unexpected end of string", start));
             }
             if c == '\\' {
@@ -758,6 +791,7 @@ impl<'a> Lexer<'a> {
             '0' => {
                 // `\0` followed by a digit is a legacy octal escape.
                 self.legacy_octal = true;
+                self.legacy_octal_seen += 1;
                 if context == EscapeContext::Template {
                     return Err(self.invalid_escape(context, start));
                 }
@@ -804,6 +838,7 @@ impl<'a> Lexer<'a> {
             }
             '1'..='7' => {
                 self.legacy_octal = true;
+                self.legacy_octal_seen += 1;
                 if context == EscapeContext::Template {
                     // Templates never allow octal escapes: this is an invalid
                     // escape sequence, so `cooked` becomes `undefined`.
@@ -833,6 +868,7 @@ impl<'a> Lexer<'a> {
             }
             '8' | '9' => {
                 self.legacy_octal = true;
+                self.legacy_octal_seen += 1;
                 if context == EscapeContext::Template {
                     return Err(self.invalid_escape(context, start));
                 }
@@ -951,9 +987,17 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 c if is_line_terminator(c) => {
-                    // Line terminators are normalised to LF in templates.
+                    // §12.9.6.1: `TRV` normalises `<CR>` and `<CR><LF>` to `<LF>`, and
+                    // **nothing else**. A raw U+2028 or U+2029 stays itself in both the
+                    // cooked value and `raw` — folding it to `\n` made `String.raw` of a
+                    // template written with a literal LINE SEPARATOR answer `"\n"`
+                    // (`tv-line-terminator-sequence`).
                     self.bump();
-                    push_char_units(&mut cooked, '\n');
+                    if matches!(c, '\n' | '\r') {
+                        push_char_units(&mut cooked, '\n');
+                    } else {
+                        push_char_units(&mut cooked, c);
+                    }
                 }
                 other => {
                     push_char_units(&mut cooked, other);
