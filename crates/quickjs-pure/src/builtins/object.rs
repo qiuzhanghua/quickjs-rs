@@ -1286,6 +1286,10 @@ pub fn define_property_on(
     // gone. For a namespace that distinction is the whole answer: `{}` names nothing and
     // succeeds, `{writable: false}` names a field and fails.
     if object.module_namespace_marker() {
+        // §10.4.6.6 asks for the exports list first, so a deferred namespace evaluates its
+        // module even though the definition is going to be refused. Symbol-like keys are
+        // exempt: `Reflect.defineProperty(ns, "then", …)` must not reach into the module.
+        interp.trigger_deferred_namespace_for_key(object, &key)?;
         return interp.namespace_define_from_descriptor(object, &key, &descriptor);
     }
     // A new property may not appear on a non-extensible object.

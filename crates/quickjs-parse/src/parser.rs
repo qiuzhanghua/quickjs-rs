@@ -3468,6 +3468,7 @@ impl<'a> Parser<'a> {
             self.semicolon()?;
             return Ok(Stmt::new(
                 StmtKind::Import(Box::new(ImportDecl {
+                    phase: ImportPhase::Evaluation,
                     specifiers,
                     source,
                     attributes,
@@ -3476,12 +3477,29 @@ impl<'a> Parser<'a> {
                 self.span_from(start),
             ));
         }
+        // `import defer * as ns from "m"` — the whole of the defer proposal's grammar.
+        //
+        // `defer` stays an ordinary identifier everywhere else, so the decision is made on
+        // the token *after* it: `import defer from "m"` is a default import of a binding
+        // called `defer`, while `import defer x from "m"` and `import defer as ns from "m"`
+        // are errors about a clause the grammar does not have. Consuming the name only when
+        // a `*` follows keeps all three honest with no separate lookahead rule.
+        if self.at_ident("defer") && matches!(self.peek()?.kind, TokenKind::Punct(Punct::Star)) {
+            self.bump()?; // defer
+            self.bump()?; // *
+            if !self.eat_contextual("as")? {
+                return Err(self.unexpected());
+            }
+            let local = self.expect_ident()?;
+            specifiers.push(ImportSpecifier::Namespace(local));
+            return self.finish_import(start, specifiers, ImportPhase::Defer);
+        }
         // Default import.
         if matches!(self.current.kind, TokenKind::Ident(_)) {
             let local = self.expect_ident()?;
             specifiers.push(ImportSpecifier::Default(local));
             if !self.eat_punct(Punct::Comma)? {
-                return self.finish_import(start, specifiers);
+                return self.finish_import(start, specifiers, ImportPhase::Evaluation);
             }
         }
         if self.at_punct(Punct::Star) {
@@ -3491,7 +3509,7 @@ impl<'a> Parser<'a> {
             }
             let local = self.expect_ident()?;
             specifiers.push(ImportSpecifier::Namespace(local));
-            return self.finish_import(start, specifiers);
+            return self.finish_import(start, specifiers, ImportPhase::Evaluation);
         }
         if self.at_punct(Punct::LBrace) {
             self.bump()?;
@@ -3523,10 +3541,15 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.unexpected());
         }
-        self.finish_import(start, specifiers)
+        self.finish_import(start, specifiers, ImportPhase::Evaluation)
     }
 
-    fn finish_import(&mut self, start: Position, specifiers: Vec<ImportSpecifier>) -> Result<Stmt> {
+    fn finish_import(
+        &mut self,
+        start: Position,
+        specifiers: Vec<ImportSpecifier>,
+        phase: ImportPhase,
+    ) -> Result<Stmt> {
         if !self.eat_contextual("from")? {
             return Err(self.unexpected());
         }
@@ -3561,6 +3584,7 @@ impl<'a> Parser<'a> {
         }
         Ok(Stmt::new(
             StmtKind::Import(Box::new(ImportDecl {
+                phase,
                 specifiers,
                 source,
                 attributes,
@@ -5318,13 +5342,49 @@ impl<'a> Parser<'a> {
         let start = self.current.span.start;
         self.bump()?; // import
         if self.at_punct(Punct::Dot) {
+            self.bump()?;
+            // `import.meta`, and the proposal-only `import.defer(…)` / `import.source(…)`.
+            //
+            // The two proposals spell theirs as a *call*, so the name is followed by `(`
+            // and nothing else: `typeof import.defer` and `import.source.UNKNOWN` are
+            // SyntaxErrors, and the paren below is what produces that message rather than
+            // silently parsing a property read on a value that does not exist.
+            //
+            // They are expressions, not `import.meta`, so script code may use them — the
+            // module-only restriction is on `meta` alone and is checked below.
+            let phase = if self.at_ident("defer") {
+                Some(ImportPhase::Defer)
+            } else if self.at_ident("source") {
+                Some(ImportPhase::Source)
+            } else {
+                None
+            };
+            if let Some(phase) = phase {
+                self.bump()?;
+                if !self.at_punct(Punct::LParen) {
+                    return Err(self.unexpected());
+                }
+                self.bump()?;
+                // `import.defer ( AssignmentExpression )` — exactly one argument, so the
+                // parenthesised form takes no comma and no spread. A spread is rejected by
+                // naming it, because `bump`ping past `...` would parse the array as the
+                // specifier and accept a form the grammar does not have.
+                if self.at_punct(Punct::Ellipsis) {
+                    return Err(self.error("import.defer takes no spread argument"));
+                }
+                let specifier = self.parse_assignment(true)?;
+                self.expect_punct(Punct::RParen)?;
+                return Ok(Expr::new(
+                    ExprKind::ImportCall(Box::new(specifier), None, phase),
+                    self.span_from(start),
+                ));
+            }
             if !self.module {
                 return Err(self.error_at(
                     "import.meta only valid in module code",
                     self.span_from(start),
                 ));
             }
-            self.bump()?;
             if !self.at_ident("meta") {
                 return Err(self.error("expecting 'meta' after 'import.'"));
             }
@@ -5356,7 +5416,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_punct(Punct::RParen)?;
             return Ok(Expr::new(
-                ExprKind::ImportCall(Box::new(specifier), options),
+                ExprKind::ImportCall(Box::new(specifier), options, ImportPhase::Evaluation),
                 self.span_from(start),
             ));
         }

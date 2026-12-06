@@ -2447,6 +2447,12 @@ pub struct ObjectData {
     /// script can observe is a data descriptor. This is what lets
     /// `[[GetOwnProperty]]` tell the two apart without guessing from the property table.
     pub module_namespace: bool,
+    /// The module a *deferred* namespace stands for, if this is one.
+    ///
+    /// `Some` only for the object `import defer * as ns` binds: reading it has to evaluate
+    /// the module first (import-defer's `[[Deferred]]`). It stays `None` for an ordinary
+    /// namespace, so the check on the hot path is one `Option`.
+    pub deferred_namespace_module: Option<Gc<crate::module::ModuleRecord>>,
     /// Whether this function has a `[[Construct]]`, i.e. may appear as the target of
     /// `new` or `Reflect.construct`.
     ///
@@ -2483,6 +2489,9 @@ impl Trace for ObjectData {
                 tracer.visit(cell);
             }
         }
+        if let Some(module) = &self.deferred_namespace_module {
+            tracer.visit(module);
+        }
         self.kind.trace(tracer);
     }
 }
@@ -2513,6 +2522,7 @@ impl JsObject {
                 constructible: false,
                 mapped_arguments: None,
                 module_namespace: false,
+                deferred_namespace_module: None,
             }),
         }
     }
@@ -3132,6 +3142,18 @@ impl JsObject {
     /// makes one (`Interp::module_namespace`).
     pub fn set_module_namespace(&self) {
         self.data.borrow_mut().module_namespace = true;
+    }
+
+    /// Attach the module a deferred namespace stands for, making reads evaluate it.
+    pub fn set_deferred_namespace_module(&self, module: Gc<crate::module::ModuleRecord>) {
+        let mut data = self.data.borrow_mut();
+        data.module_namespace = true;
+        data.deferred_namespace_module = Some(module);
+    }
+
+    /// The module a deferred namespace stands for; `None` for every other object.
+    pub fn deferred_namespace_module(&self) -> Option<Gc<crate::module::ModuleRecord>> {
+        self.data.borrow().deferred_namespace_module.clone()
     }
 
     /// Stop treating `index` as a mapped `arguments` index, leaving the value it had.

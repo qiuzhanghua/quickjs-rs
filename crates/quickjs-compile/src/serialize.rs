@@ -65,7 +65,7 @@ pub const MAGIC: [u8; 4] = *b"QJSB";
 /// 9 added the file name, the optional source text and the module tables. A blob written
 /// by 8 still *loads* its bytecode correctly, but it cannot say which file it came from
 /// or what it imports, so it is rejected rather than half-run.
-pub const VERSION: u16 = 9;
+pub const VERSION: u16 = 10;
 
 /// Why a blob could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +341,7 @@ fn write_module_meta(out: &mut Vec<u8>, meta: Option<&ModuleMeta>) {
             write_string(out, key);
             write_string(out, value);
         }
+        out.push(phase_tag(request.phase));
     }
     out.extend_from_slice(&(meta.imports.len() as u32).to_be_bytes());
     for import in &meta.imports {
@@ -348,6 +349,7 @@ fn write_module_meta(out: &mut Vec<u8>, meta: Option<&ModuleMeta>) {
         write_string(out, &import.name);
         out.extend_from_slice(&import.var_idx.to_be_bytes());
         out.push(u8::from(import.is_star));
+        out.push(phase_tag(import.phase));
     }
     out.extend_from_slice(&(meta.exports.len() as u32).to_be_bytes());
     for export in &meta.exports {
@@ -658,6 +660,24 @@ fn read_optional_string(reader: &mut Reader<'_>) -> Result<Option<String>, Decod
     }
 }
 
+/// The one-byte encoding of an [`ImportPhase`](js_parse::ast::ImportPhase).
+fn phase_tag(phase: js_parse::ast::ImportPhase) -> u8 {
+    match phase {
+        js_parse::ast::ImportPhase::Evaluation => 0,
+        js_parse::ast::ImportPhase::Defer => 1,
+        js_parse::ast::ImportPhase::Source => 2,
+    }
+}
+
+fn read_phase_tag(tag: u8) -> Result<js_parse::ast::ImportPhase, DecodeError> {
+    match tag {
+        0 => Ok(js_parse::ast::ImportPhase::Evaluation),
+        1 => Ok(js_parse::ast::ImportPhase::Defer),
+        2 => Ok(js_parse::ast::ImportPhase::Source),
+        other => Err(DecodeError::BadTag("import phase", other)),
+    }
+}
+
 fn read_module_meta(reader: &mut Reader<'_>) -> Result<Option<Box<ModuleMeta>>, DecodeError> {
     match reader.u8()? {
         0 => return Ok(None),
@@ -675,9 +695,11 @@ fn read_module_meta(reader: &mut Reader<'_>) -> Result<Option<Box<ModuleMeta>>, 
             let value = reader.string()?;
             attributes.push((key, value));
         }
+        let phase = read_phase_tag(reader.u8()?)?;
         requests.push(ModuleRequest {
             specifier,
             attributes,
+            phase,
         });
     }
     let import_count = reader.u32()? as usize;
@@ -687,11 +709,13 @@ fn read_module_meta(reader: &mut Reader<'_>) -> Result<Option<Box<ModuleMeta>>, 
         let name = reader.string()?;
         let var_idx = reader.u32()?;
         let is_star = reader.u8()? != 0;
+        let phase = read_phase_tag(reader.u8()?)?;
         imports.push(ImportEntry {
             module,
             name,
             var_idx,
             is_star,
+            phase,
         });
     }
     let export_count = reader.u32()? as usize;

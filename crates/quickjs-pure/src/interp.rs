@@ -594,6 +594,8 @@ pub enum Job {
         referrer: String,
         /// The promise `import()` handed back.
         promise: Gc<JsObject>,
+        /// Which phase `import`/`import.defer`/`import.source` asked for.
+        phase: js_parse::ast::ImportPhase,
     },
     /// An async generator resuming after the value it awaited settled.
     GeneratorResume {
@@ -1622,6 +1624,12 @@ impl<'a> Interp<'a> {
         if let Some(keys) = self.proxy_own_keys(object)? {
             return Ok(keys);
         }
+        // §10.4.6.10 `[[OwnPropertyKeys]]`: the list of a namespace's exports is only
+        // available once the module is evaluated, so a deferred namespace evaluates here —
+        // with no symbol-like exemption, because this operation has no key to exempt.
+        if object.module_namespace_marker() {
+            self.trigger_deferred_namespace(object)?;
+        }
         // Integer-like keys ascending, then the string keys in insertion order, then the
         // symbols — the order every schema that walks an object expects.
         let entries = object.property_entries();
@@ -2621,8 +2629,9 @@ impl<'a> Interp<'a> {
                 specifier,
                 referrer,
                 promise,
+                phase,
             } => {
-                self.run_dynamic_import(&specifier, &referrer, &promise);
+                self.run_dynamic_import(&specifier, &referrer, &promise, phase);
                 Ok(())
             }
         }
@@ -3084,7 +3093,13 @@ impl<'a> Interp<'a> {
         }
         // A module namespace's bindings are accessors internally and data properties to
         // script; see `namespace_own_property`.
+        //
+        // This is also where a *deferred* namespace evaluates its module, and it is the one
+        // place that has to be: §10.4.6 answers `[[Get]]`, `[[GetOwnProperty]]` and
+        // `[[HasProperty]]` all through `GetModuleExportsList`, and in this engine all three
+        // arrive here. `@@…` keys and `"then"` are exempt — see `is_symbol_like_namespace_key`.
         if object.module_namespace_marker() {
+            self.trigger_deferred_namespace_for_key(object, key)?;
             return self.namespace_own_property(object, key);
         }
         // A mapped `arguments` index is a data property as far as script can see: the
@@ -3127,6 +3142,44 @@ impl<'a> Interp<'a> {
     /// remember to set.
     pub fn is_module_namespace(&self, object: &Gc<JsObject>) -> bool {
         object.module_namespace_marker()
+    }
+
+    /// `IsSymbolLikeNamespaceKey` — the keys a deferred namespace never evaluates for.
+    ///
+    /// A symbol never triggers, because the namespace machinery itself walks symbols:
+    /// `Object.prototype.toString.call(ns)` reads `@@toStringTag` through this very
+    /// function, and triggering there would make a mere type inspection run a module.
+    ///
+    /// `"then"` never triggers when the object is deferred, and that is the subtle half:
+    /// the namespace is about to be handed to a promise as a resolution value, and the
+    /// promise machinery reads `then` to decide whether it is a thenable. Evaluating a
+    /// module as a side effect of *ignoring* a `then` that is not exported would evaluate
+    /// it in the middle of `await import.defer(…)`.
+    pub(crate) fn is_symbol_like_namespace_key(object: &Gc<JsObject>, key: &PropertyKey) -> bool {
+        if key.is_symbol() {
+            return true;
+        }
+        match key.as_str() {
+            Some("then") => object.deferred_namespace_module().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Evaluate a deferred namespace before the operation that asked for its exports.
+    ///
+    /// Every MOP entry point that §10.4.6 sends through `GetModuleExportsList` calls this
+    /// with the key it was given, so the symbol-like exemption is applied once rather than
+    /// at each site. An ordinary object — a namespace that is not deferred included — costs
+    /// one marker test.
+    pub(crate) fn trigger_deferred_namespace_for_key(
+        &mut self,
+        object: &Gc<JsObject>,
+        key: &PropertyKey,
+    ) -> JsResult<()> {
+        if object.module_namespace_marker() && !Self::is_symbol_like_namespace_key(object, key) {
+            self.trigger_deferred_namespace(object)?;
+        }
+        Ok(())
     }
 
     /// `[[GetOwnProperty]]` for a module namespace exotic object.
@@ -3448,6 +3501,7 @@ impl<'a> Interp<'a> {
         // Answering here is what makes that attribute-only definition a no-op rather than a
         // refusal (`namespace/await-ns-define-own-property`).
         if object.module_namespace_marker() {
+            self.trigger_deferred_namespace_for_key(object, key)?;
             return self.namespace_define_own_property(object, key, &property);
         }
         // A proxy always answers above — with `Some` from its trap, or with `None` when
@@ -6263,10 +6317,20 @@ impl<'a> Interp<'a> {
     /// is the hot path for every property read; this is the check that decides whether it
     /// is safe to take it.
     fn chain_needs_dispatch(object: &Gc<JsObject>) -> bool {
-        object
-            .chain()
-            .iter()
-            .any(|ancestor| ancestor.proxy_state().is_some() || ancestor.exotic().is_some())
+        // A module namespace answers through `[[GetOwnProperty]]` (§10.4.6), and a
+        // *deferred* one evaluates its module there — so the static property-table walk is
+        // the wrong shortcut for it. This is the receiver's own marker, checked first: a
+        // namespace's `[[Prototype]]` is null, so `chain()` below is empty for it and the
+        // loop would never see it. Non-deferred namespaces pay a walk instead of a table
+        // lookup; there are never many of them and they are read by importers.
+        if object.module_namespace_marker() {
+            return true;
+        }
+        object.chain().iter().any(|ancestor| {
+            ancestor.proxy_state().is_some()
+                || ancestor.exotic().is_some()
+                || ancestor.module_namespace_marker()
+        })
     }
 
     /// The value a property read answers.
@@ -6309,6 +6373,10 @@ impl<'a> Interp<'a> {
         if matches!(proto, Value::Null) {
             return Ok(Value::Undefined);
         }
+        // `super.x` is `OrdinaryGet` with `startObject` as the base, so a namespace on the
+        // way is asked for its exports list — and a deferred one evaluates there, for a
+        // name the base does *not* have as much as for one it does.
+        self.trigger_deferred_namespace_for_key(&start, &key)?;
         match lookup_key(&start, &key) {
             Some((_, property)) if property.is_accessor() => match &property.getter {
                 Some(getter) if !matches!(getter, Value::Undefined) => {
@@ -6338,6 +6406,9 @@ impl<'a> Interp<'a> {
         if !matches!(proto, Value::Null)
             && let Some((owner, property)) = lookup_key(&self.require_object(proto)?, &key)
         {
+            // §10.4.6.6 / `OrdinarySetWithOwnDescriptor`: the descriptor is fetched from the
+            // prototype before the store, which is where a deferred namespace evaluates.
+            self.trigger_deferred_namespace_for_key(&owner, &key)?;
             if property.is_accessor() {
                 if let Some(setter) = &property.setter
                     && !matches!(setter, Value::Undefined)
@@ -6353,6 +6424,10 @@ impl<'a> Interp<'a> {
             }
             let _ = owner;
         }
+        // `OrdinarySetWithOwnDescriptor` reaches the store only after asking the *receiver*
+        // for its own descriptor — which is where a deferred namespace evaluates, and the
+        // only reason `super[key] = v` runs a module whose `[[Set]]` refuses everything.
+        self.trigger_deferred_namespace_for_key(&target, &key)?;
         self.set_property_with_key(&target, &key, value, DeleteFailure::Throw)
     }
 
@@ -7068,6 +7143,10 @@ impl<'a> Interp<'a> {
         {
             return Ok(answer);
         }
+        // §10.4.6.9 `[[Delete]]` also asks for the exports list — every export is
+        // non-configurable, so the answer is always `false`, but a deferred namespace
+        // evaluates first and symbol-like keys are exempt.
+        self.trigger_deferred_namespace_for_key(object, key)?;
         // §10.4.5.5 `IntegerIndexedDelete`: a canonical numeric index never reaches the
         // property table. Every *invalid* index — out of range, `"-0"`, `"1.5"`, a
         // detached buffer — answers `true` (there is nothing to delete), and a *valid*
@@ -7987,6 +8066,12 @@ impl<'a> Interp<'a> {
         {
             return Ok(typed_array_index_is_valid(object, numeric));
         }
+        // §10.4.6.4 `[[HasProperty]]` asks for the exports list, so a deferred namespace
+        // evaluates its module here — before the own-key test, because the list is what
+        // decides the answer. Symbol-like keys are exempt, as everywhere else.
+        if object.module_namespace_marker() && !Self::is_symbol_like_namespace_key(object, key) {
+            self.trigger_deferred_namespace(object)?;
+        }
         // A host class answers `in` for its own keys, which may live nowhere in a property
         // table — `"x" in point` is true because the class says so, not because a property
         // exists.
@@ -8006,6 +8091,9 @@ impl<'a> Interp<'a> {
         // A hole is *not* the end of the search: the chain may still have the key, which
         // is why `Array.prototype[4] = 5` makes `4 in [1,2,3,4,]` true.
         for ancestor in object.chain() {
+            // A namespace further up the chain is still asked for its exports list, so a
+            // deferred one evaluates here — `Object.create(ns); key in obj` is the case.
+            self.trigger_deferred_namespace_for_key(&ancestor, key)?;
             // A proxy further up the chain answers for itself.
             if let Some(answer) = self.proxy_has(&ancestor, key)? {
                 return Ok(answer);
@@ -12716,15 +12804,23 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            Import => {
+            Import | ImportDefer | ImportSource => {
                 // `import(specifier, options)`: the options slot is on top. Both are
                 // `GetValue`-ed by the compiler, which is why this pops values rather than
                 // references — and why the validation of `options` (§13.3.10.1 step 10)
                 // happens inside `dynamic_import`, where its failures can be turned into a
                 // rejection instead of a throw.
+                //
+                // The proposal forms have the same stack shape and no options bag: the
+                // compiler pushes a literal `undefined`, and the phase is the opcode.
+                let phase = match op {
+                    ImportDefer => js_parse::ast::ImportPhase::Defer,
+                    ImportSource => js_parse::ast::ImportPhase::Source,
+                    _ => js_parse::ast::ImportPhase::Evaluation,
+                };
                 let options = self.pop();
                 let specifier = self.pop();
-                let promise = self.dynamic_import(specifier, options)?;
+                let promise = self.dynamic_import(specifier, options, phase)?;
                 self.push(promise);
             }
             ForAwaitOfStart => {

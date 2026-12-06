@@ -25,6 +25,7 @@ use crate::interp::{Interp, JsResult, Signal, WellKnown};
 use crate::object::{Callable, ClosureEnv, CompiledCode, JsObject, Property};
 use crate::value::{Cell, Value};
 use js_compile::bytecode::Function as CompiledFunction;
+use js_parse::ast::ImportPhase;
 
 /// The reference's textual specifier rule, shared with the AOT bundler.
 ///
@@ -46,7 +47,18 @@ pub enum ModuleStatus {
     Linking,
     /// Imports resolved and exports validated.
     Linked,
-    /// Body running or already run, so a re-entrant evaluation must not run it twice.
+    /// Body running right now.
+    ///
+    /// Distinct from [`ModuleStatus::Evaluated`] because the deferred-import proposal asks
+    /// the difference: `ReadyForSyncExecution` answers *false* for a module that is
+    /// `~evaluating~`, and the only way a namespace read can observe that is if the two
+    /// states are not the same flag. A re-entrant evaluation still stops at either.
+    Evaluating,
+    /// Body has run to completion, or has failed.
+    ///
+    /// A body that threw is `Evaluated` too — §16.2.1.5.3.1 records the completion in
+    /// `[[EvaluationError]]` and marks the module evaluated, so a second attempt reports
+    /// the *same* exception object rather than running the body again.
     Evaluated,
 }
 
@@ -98,6 +110,19 @@ impl ModuleRecord {
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut ModuleInner) -> R) -> R {
         f(&mut self.inner.borrow_mut())
     }
+
+    /// Whether the module's body contains a top-level `await`.
+    ///
+    /// §16.2.1.5.3.1's `[[HasTLA]]`. A body with one compiles to an async function, so the
+    /// flag is the compiled kind rather than a second piece of bookkeeping: the two can
+    /// never disagree.
+    pub fn has_tla(&self) -> bool {
+        self.with(|r| {
+            r.code
+                .as_ref()
+                .is_some_and(|code| code.code.kind.is_async())
+        })
+    }
 }
 
 /// Everything a module record holds; see [`ModuleRecord`].
@@ -116,10 +141,24 @@ pub struct ModuleInner {
     pub dependencies: Vec<Option<Gc<ModuleRecord>>>,
     /// Where it is in its lifetime.
     pub status: ModuleStatus,
+    /// The completion of a body that threw, rethrown on every later attempt.
+    ///
+    /// §16.2.1.5.3.1 stores the *abrupt completion* on the record. Without it a second
+    /// read through a deferred namespace ran the body again and produced a second, equal,
+    /// but not identical error object — which `import-defer/errors/module-throws` compares
+    /// by identity.
+    pub evaluation_error: Option<Value>,
     /// What kind of module it is.
     pub kind: ModuleKind,
     /// The namespace object, built on first use.
     pub namespace: Option<Gc<JsObject>>,
+    /// The deferred namespace object, built on first use.
+    ///
+    /// A second object rather than a flag on the first: the deferred namespace's whole
+    /// point is that reading it evaluates the module, and the eager one must stay usable on
+    /// a module that is still `Linked`. It is cached here so two `import defer` clauses for
+    /// one module hand back the same object, which the proposal requires.
+    pub deferred_namespace: Option<Gc<JsObject>>,
     /// `import.meta`, built at load time.
     pub import_meta: Option<Gc<JsObject>>,
     /// The wrapper cell behind each `export * as ns from "m"`, keyed by `ns`.
@@ -152,6 +191,12 @@ impl Trace for ModuleInner {
         }
         if let Some(namespace) = &self.namespace {
             tracer.visit(namespace);
+        }
+        if let Some(namespace) = &self.deferred_namespace {
+            tracer.visit(namespace);
+        }
+        if let Some(error) = &self.evaluation_error {
+            error.trace(tracer);
         }
         if let Some(meta) = &self.import_meta {
             tracer.visit(meta);
@@ -410,8 +455,10 @@ impl<'a> Interp<'a> {
                 // also what lets an ordinary module import one inside a cycle.
                 dependencies: Vec::new(),
                 status: ModuleStatus::Evaluated,
+                evaluation_error: None,
                 kind: ModuleKind::Native,
                 namespace: None,
+                deferred_namespace: None,
                 import_meta: None,
                 star_cells: BTreeMap::new(),
             }),
@@ -591,8 +638,10 @@ impl<'a> Interp<'a> {
                 cells,
                 dependencies,
                 status: ModuleStatus::Unlinked,
+                evaluation_error: None,
                 kind: ModuleKind::JavaScript,
                 namespace: None,
+                deferred_namespace: None,
                 import_meta: None,
                 star_cells: BTreeMap::new(),
             }),
@@ -689,8 +738,10 @@ impl<'a> Interp<'a> {
                 // Nothing to link and nothing to run: a data module is born evaluated,
                 // which is what lets `import x from "./m.json"` work inside a cycle.
                 status: ModuleStatus::Evaluated,
+                evaluation_error: None,
                 kind,
                 namespace: None,
+                deferred_namespace: None,
                 import_meta: None,
                 star_cells: BTreeMap::new(),
             }),
@@ -728,7 +779,10 @@ impl<'a> Interp<'a> {
             // Already linked, or being linked right now — the latter is a cycle, and it is
             // exactly why the status is set *before* recursing: a cycle stops here rather
             // than recursing forever.
-            ModuleStatus::Linking | ModuleStatus::Linked | ModuleStatus::Evaluated => {
+            ModuleStatus::Linking
+            | ModuleStatus::Linked
+            | ModuleStatus::Evaluating
+            | ModuleStatus::Evaluated => {
                 return Ok(());
             }
             ModuleStatus::Unlinked => {}
@@ -757,7 +811,13 @@ impl<'a> Interp<'a> {
                 )));
             };
             if entry.is_star {
-                let namespace = self.module_namespace(&dependency)?;
+                // `import defer * as ns` binds the deferred namespace — a different object
+                // from the eager one, and the only way a `defer` request is observable.
+                let namespace = if entry.phase == ImportPhase::Defer {
+                    self.module_deferred_namespace(&dependency)?
+                } else {
+                    self.module_namespace(&dependency)?
+                };
                 let cell = module.with(|r| r.cells[entry.var_idx as usize].clone());
                 cell.set(namespace);
                 continue;
@@ -853,13 +913,34 @@ impl<'a> Interp<'a> {
     /// `import * as ns` re-export resolves to `{ m, *namespace* }`, so two paths reaching the
     /// same module's namespace must agree that they name one binding.
     fn namespace_cell(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Gc<Cell>> {
-        const KEY: &str = "*namespace*";
-        if let Some(cell) = module.with(|r| r.star_cells.get(KEY).cloned()) {
+        self.namespace_cell_of_phase(module, false)
+    }
+
+    /// The same, but the wrapper holds the *deferred* namespace.
+    fn deferred_namespace_cell(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Gc<Cell>> {
+        self.namespace_cell_of_phase(module, true)
+    }
+
+    fn namespace_cell_of_phase(
+        &mut self,
+        module: &Gc<ModuleRecord>,
+        deferred: bool,
+    ) -> JsResult<Gc<Cell>> {
+        let key = if deferred {
+            "*deferred-namespace*"
+        } else {
+            "*namespace*"
+        };
+        if let Some(cell) = module.with(|r| r.star_cells.get(key).cloned()) {
             return Ok(cell);
         }
-        let namespace = self.module_namespace(module)?;
+        let namespace = if deferred {
+            self.module_deferred_namespace(module)?
+        } else {
+            self.module_namespace(module)?
+        };
         let cell = self.new_cell(namespace);
-        module.with_mut(|r| r.star_cells.insert(KEY.to_string(), cell.clone()));
+        module.with_mut(|r| r.star_cells.insert(key.to_string(), cell.clone()));
         Ok(cell)
     }
 
@@ -920,7 +1001,20 @@ impl<'a> Interp<'a> {
                     // to `{ [[Module]]: m, [[BindingName]]: namespace }`, so the identity is
                     // the *target* module and not this one.
                     if import_name == "*namespace*" {
-                        let cell = self.namespace_cell(&dependency)?;
+                        // A `defer` request re-exported this way still hands back the
+                        // *deferred* namespace: the phase belongs to the request, and
+                        // reading through the export is what has to trigger evaluation.
+                        let phase = module.with(|r| {
+                            r.meta
+                                .requests
+                                .get(*index as usize)
+                                .map(|request| request.phase)
+                        });
+                        let cell = if phase == Some(ImportPhase::Defer) {
+                            self.deferred_namespace_cell(&dependency)?
+                        } else {
+                            self.namespace_cell(&dependency)?
+                        };
                         return Ok(Resolution::Cell {
                             cell,
                             module: dependency,
@@ -1083,7 +1177,28 @@ impl<'a> Interp<'a> {
     /// The getter reads the cell, which is what makes the binding live: `export let x`
     /// followed by `x = 1` in the exporting module is visible here without copying.
     pub fn module_namespace(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Value> {
-        if let Some(namespace) = module.with(|r| r.namespace.clone()) {
+        self.build_namespace(module, false)
+    }
+
+    /// The *deferred* namespace object of `module`, built on first use.
+    ///
+    /// Identical to [`Interp::module_namespace`] in every observable way except one: reading
+    /// it evaluates the module first. That is import-defer's `[[Deferred]]`, which is a
+    /// property of the *object*, not of the module — one module can be imported both ways
+    /// and the two namespaces are distinct objects.
+    pub fn module_deferred_namespace(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Value> {
+        self.build_namespace(module, true)
+    }
+
+    fn build_namespace(&mut self, module: &Gc<ModuleRecord>, deferred: bool) -> JsResult<Value> {
+        let cached = module.with(|r| {
+            if deferred {
+                r.deferred_namespace.clone()
+            } else {
+                r.namespace.clone()
+            }
+        });
+        if let Some(namespace) = cached {
             return Ok(Value::Object(namespace));
         }
         let names = self.module_export_names(module)?;
@@ -1124,33 +1239,102 @@ impl<'a> Interp<'a> {
                 },
             );
         }
-        // A namespace reports `[object Module]`, and cannot gain properties.
+        // A namespace reports `[object Module]`, and cannot gain properties. A *deferred*
+        // one says "Deferred Module" — the one visible difference between the two objects,
+        // and what a test can use to tell them apart.
         let tag_key = self.realm.well_known_key(WellKnown::ToStringTag);
-        let tag = self.string("Module");
+        let tag = self.string(if deferred {
+            "Deferred Module"
+        } else {
+            "Module"
+        });
         namespace.define_key(&tag_key, Property::with_attributes(tag, false, false));
         self.object_prevent_extensions(&namespace)?;
-        module.with_mut(|r| r.namespace = Some(namespace.clone()));
+        if deferred {
+            namespace.set_deferred_namespace_module(module.clone());
+        }
+        module.with_mut(|r| {
+            if deferred {
+                r.deferred_namespace = Some(namespace.clone());
+            } else {
+                r.namespace = Some(namespace.clone());
+            }
+        });
         Ok(Value::Object(namespace))
     }
 
     /// Run `module`'s body, evaluating its dependencies first.
     ///
-    /// Post-order, once each: a module already evaluated is skipped, which is what
-    /// §16.2.1.5.2.2's "evaluated or evaluating" guard amounts to, and what makes a cycle
-    /// terminate instead of recursing.
+    /// Post-order, once each: a module already evaluated — or being evaluated right now —
+    /// is skipped, which is what §16.2.1.5.3.1's "evaluated or evaluating" guard amounts
+    /// to, and what makes a cycle terminate instead of recursing.
+    ///
+    /// The two states are kept apart because the deferred-import proposal can observe the
+    /// difference: see [`Interp::trigger_deferred_namespace`].
     pub fn evaluate_module_body(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
-        if module.with(|r| r.status) == ModuleStatus::Evaluated {
-            return Ok(());
+        match module.with(|r| r.status) {
+            // `Evaluated` here means "finished", including "finished by throwing": the
+            // completion below is stored, so re-reporting it is the whole of the work.
+            ModuleStatus::Evaluated => {
+                return match module.with(|r| r.evaluation_error.clone()) {
+                    Some(error) => Err(Signal::Throw(error)),
+                    None => Ok(()),
+                };
+            }
+            ModuleStatus::Evaluating => return Ok(()),
+            ModuleStatus::Unlinked | ModuleStatus::Linking | ModuleStatus::Linked => {}
         }
         // Mark before recursing so a cycle stops here.
-        module.with_mut(|r| r.status = ModuleStatus::Evaluated);
+        module.with_mut(|r| r.status = ModuleStatus::Evaluating);
 
-        let dependencies: Vec<Gc<ModuleRecord>> = module
-            .with(|r| r.dependencies.clone())
-            .into_iter()
-            .flatten()
-            .collect();
-        for dependency in dependencies {
+        let result = self.evaluate_module_inner(module);
+        match &result {
+            Ok(()) => module.with_mut(|r| r.status = ModuleStatus::Evaluated),
+            Err(Signal::Throw(reason)) => module.with_mut(|r| {
+                // §16.2.1.5.3.1 step 20: a failed evaluation is recorded on the record and
+                // the module counts as evaluated. Running the body a second time would
+                // produce a second, *different* exception object, and the proposal's tests
+                // compare the two by identity.
+                r.evaluation_error = Some(reason.clone());
+                r.status = ModuleStatus::Evaluated;
+            }),
+            // `Signal::Yield` and friends are not completions of the body: leave the module
+            // `Evaluating` so the next attempt starts over.
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// The body of [`Interp::evaluate_module_body`], with the status already set.
+    fn evaluate_module_inner(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
+        // Which dependencies this evaluation runs, and in which order.
+        //
+        // §16.2.1.5.3.1 asks for one flattened list, and the deferred-import proposal is
+        // why it is not simply "one entry per request": a request at phase `defer` is
+        // **not** evaluated, but its *asynchronous* transitive dependencies are, because
+        // an async module's ordering is decided by the graph that reaches it and not by
+        // whether some other module happens to read through a deferred namespace first.
+        // So `import defer * as ns from "./later.js"` whose `./later.js` imports a module
+        // with top-level await still runs that await, before the importer's body.
+        let requests = module.with(|r| r.meta.requests.clone());
+        let mut evaluation_list: Vec<Gc<ModuleRecord>> = Vec::new();
+        let mut seen: Vec<usize> = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            let Some(required) = module.with(|r| r.dependencies.get(index).cloned().flatten())
+            else {
+                continue;
+            };
+            if request.phase == ImportPhase::Defer {
+                self.gather_asynchronous_transitive_dependencies(
+                    &required,
+                    &mut seen,
+                    &mut evaluation_list,
+                );
+            } else if !evaluation_list.iter().any(|m| m.ptr_eq(&required)) {
+                evaluation_list.push(required);
+            }
+        }
+        for dependency in evaluation_list {
             self.evaluate_module_body(&dependency)?;
         }
 
@@ -1177,11 +1361,130 @@ impl<'a> Interp<'a> {
             self.execute(code, env, Value::Undefined, Vec::new(), Value::Undefined)
         };
         self.module_stack.pop();
-        result.map(|_| ()).inspect_err(|_| {
-            // A body that threw leaves the module unevaluated, so a later import of it
-            // retries rather than silently reporting success.
-            module.with_mut(|r| r.status = ModuleStatus::Linked);
-        })
+        result.map(|_| ())
+    }
+
+    /// Evaluate the asynchronous modules a deferred request drags in, and nothing else.
+    fn evaluate_async_transitive_dependencies(
+        &mut self,
+        module: &Gc<ModuleRecord>,
+    ) -> JsResult<()> {
+        let mut seen = Vec::new();
+        let mut list = Vec::new();
+        self.gather_asynchronous_transitive_dependencies(module, &mut seen, &mut list);
+        for dependency in list {
+            self.evaluate_module_body(&dependency)?;
+        }
+        Ok(())
+    }
+
+    /// `GatherAsynchronousTransitiveDependencies` — the async modules a deferred request
+    /// drags into evaluation order without evaluating itself.
+    ///
+    /// Walks the request graph and stops at the first `[[HasTLA]]` module on each path,
+    /// because that module's own dependencies are already part of *its* evaluation. A
+    /// module that is evaluating or done contributes nothing, and a synthetic (JSON/text/
+    /// native) module has no requests to follow.
+    fn gather_asynchronous_transitive_dependencies(
+        &mut self,
+        module: &Gc<ModuleRecord>,
+        seen: &mut Vec<usize>,
+        out: &mut Vec<Gc<ModuleRecord>>,
+    ) {
+        let identity = module.identity();
+        if seen.contains(&identity) {
+            return;
+        }
+        seen.push(identity);
+        if !module.with(|r| r.kind == ModuleKind::JavaScript) {
+            return;
+        }
+        match module.with(|r| r.status) {
+            ModuleStatus::Evaluating | ModuleStatus::Evaluated => return,
+            _ => {}
+        }
+        if module.has_tla() {
+            if !out.iter().any(|m| m.ptr_eq(module)) {
+                out.push(module.clone());
+            }
+            return;
+        }
+        let count = module.with(|r| r.meta.requests.len());
+        let mut collected: Vec<Gc<ModuleRecord>> = Vec::new();
+        for index in 0..count {
+            let Some(required) = module.with(|r| r.dependencies.get(index).cloned().flatten())
+            else {
+                continue;
+            };
+            self.gather_asynchronous_transitive_dependencies(&required, seen, &mut collected);
+        }
+        for candidate in collected {
+            if !out.iter().any(|m| m.ptr_eq(&candidate)) {
+                out.push(candidate);
+            }
+        }
+    }
+
+    /// `ReadyForSyncExecution` — whether evaluating `module` right now cannot suspend.
+    ///
+    /// This engine runs a module body to completion inside [`Interp::evaluate_module_body`],
+    /// draining the job queue for a top-level `await` as it goes, so there is never a module
+    /// parked in `~evaluating-async~`: the only two answers here are "already done" and
+    /// "on the stack right now". Everything else — a body with top-level await anywhere
+    /// below it, or a cycle back into one that is running — means a deferred namespace
+    /// cannot be read synchronously, which is the `TypeError` the proposal specifies.
+    fn ready_for_sync_execution(
+        &mut self,
+        module: &Gc<ModuleRecord>,
+        seen: &mut Vec<usize>,
+    ) -> bool {
+        let identity = module.identity();
+        if seen.contains(&identity) {
+            return true;
+        }
+        seen.push(identity);
+        match module.with(|r| r.status) {
+            ModuleStatus::Evaluated => return true,
+            ModuleStatus::Evaluating => return false,
+            _ => {}
+        }
+        if module.has_tla() {
+            return false;
+        }
+        let count = module.with(|r| r.meta.requests.len());
+        for index in 0..count {
+            let Some(required) = module.with(|r| r.dependencies.get(index).cloned().flatten())
+            else {
+                continue;
+            };
+            if !self.ready_for_sync_execution(&required, seen) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `EnsureDeferredNamespaceEvaluation` — the trigger behind every read of a deferred
+    /// namespace.
+    ///
+    /// `None` for an ordinary namespace, which is what makes this cheap on the hot path: a
+    /// namespace built by `import * as ns` has no module attached and answers immediately.
+    pub(crate) fn trigger_deferred_namespace(&mut self, object: &Gc<JsObject>) -> JsResult<()> {
+        let Some(module) = object.deferred_namespace_module() else {
+            return Ok(());
+        };
+        // Only a module that has *not* finished can be evaluated here, and only such a
+        // module can be unready: a module that threw is finished too, and re-reporting its
+        // completion is what `evaluate_module_body` does.
+        if module.with(|r| r.status) != ModuleStatus::Evaluated {
+            let mut seen = Vec::new();
+            if !self.ready_for_sync_execution(&module, &mut seen) {
+                return Err(self.type_error(
+                    "cannot read a deferred module namespace while its module is evaluating",
+                ));
+            }
+        }
+        self.evaluate_module_body(&module)
     }
 
     /// Drive a module's own promise to a settled state.
@@ -1216,7 +1519,12 @@ impl<'a> Interp<'a> {
     /// The work happens in a job, because §13.3.10.1 makes dynamic import settle through
     /// the promise machinery: `import("x").then(f)` must call `f` after the current
     /// script finishes, never inside the `import` expression.
-    pub fn dynamic_import(&mut self, specifier: Value, options: Value) -> JsResult<Value> {
+    pub fn dynamic_import(
+        &mut self,
+        specifier: Value,
+        options: Value,
+        phase: ImportPhase,
+    ) -> JsResult<Value> {
         let promise = self.new_promise();
         // §13.3.10.1 steps 5–7, in this order and with this error handling:
         //
@@ -1271,6 +1579,7 @@ impl<'a> Interp<'a> {
             specifier,
             referrer,
             promise: promise.clone(),
+            phase,
         });
         Ok(Value::Object(promise))
     }
@@ -1380,11 +1689,41 @@ impl<'a> Interp<'a> {
     }
 
     /// Evaluate a pending dynamic import and settle its promise.
-    pub fn run_dynamic_import(&mut self, specifier: &str, referrer: &str, promise: &Gc<JsObject>) {
+    pub fn run_dynamic_import(
+        &mut self,
+        specifier: &str,
+        referrer: &str,
+        promise: &Gc<JsObject>,
+        phase: ImportPhase,
+    ) {
         let outcome = self
             .load_module(specifier, &[], referrer)
             .and_then(|module| {
                 self.link_module(&module)?;
+                // `import.defer(x)` resolves once the module is *loaded and linked*, and
+                // hands back the namespace object without evaluating anything — that is
+                // the entire difference from `import(x)`, and it is why the promise still
+                // rejects for a missing or unparsable module.
+                if phase == ImportPhase::Defer {
+                    // The async part of the graph still runs: `InnerModuleEvaluation` would
+                    // gather a deferred request's asynchronous transitive dependencies, and a
+                    // dynamic import has no importer to do it for it. So the module's own
+                    // top-level-await dependencies are evaluated here, and the promise
+                    // resolves with an unevaluated module either way.
+                    self.evaluate_async_transitive_dependencies(&module)?;
+                    return self.module_deferred_namespace(&module);
+                }
+                if phase == ImportPhase::Source {
+                    // §16.2.1.7.2 `GetModuleSource`: a Source Text Module Record — which is
+                    // the only kind this engine has — always answers with a `SyntaxError`,
+                    // "a source phase import is not available". The *load* still happens
+                    // first, which is why a missing file rejects with the loader's error
+                    // instead: the promise settles one step later than the resolution.
+                    return Err(Signal::Throw(self.make_error(
+                        "SyntaxError",
+                        "a source phase import is not available for this module",
+                    )));
+                }
                 let name = module.with(|r| r.name.clone());
                 self.module_stack.push(name);
                 let evaluated = self.evaluate_module_body(&module);

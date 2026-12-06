@@ -3414,7 +3414,7 @@ impl Compiler {
     /// environment at a fixed index, and the host fills it from the exporter's cell —
     /// which is why a cyclic import can bind before the other module has evaluated.
     fn hoist_import(&mut self, decl: &ImportDecl) -> Result<(), SyntaxError> {
-        let request = self.module_request(&decl.source, &decl.attributes);
+        let request = self.module_request(&decl.source, &decl.attributes, decl.phase);
         for specifier in &decl.specifiers {
             let (local, name, is_star) = match specifier {
                 ImportSpecifier::Default(ident) => {
@@ -3441,6 +3441,7 @@ impl Compiler {
                 name,
                 var_idx,
                 is_star,
+                phase: decl.phase,
             });
         }
         Ok(())
@@ -3515,7 +3516,7 @@ impl Compiler {
                 attributes,
             } => match source {
                 Some(source) => {
-                    let request = self.module_request(source, attributes);
+                    let request = self.module_request(source, attributes, ImportPhase::Evaluation);
                     for specifier in specifiers {
                         self.module_meta().exports.push(ExportEntry::Indirect {
                             export_name: Self::module_name_text(&specifier.exported).to_string(),
@@ -3582,7 +3583,7 @@ impl Compiler {
                 exported,
                 attributes,
             } => {
-                let request = self.module_request(source, attributes);
+                let request = self.module_request(source, attributes, ImportPhase::Evaluation);
                 match exported {
                     Some(name) => {
                         self.module_meta().exports.push(ExportEntry::StarAs {
@@ -3671,22 +3672,30 @@ impl Compiler {
     /// Deduplicated on the specifier *and* its attributes: the same file imported once as
     /// JSON and once as text is two modules with two different contents, which is exactly
     /// what `hello_module.js` does.
-    fn module_request(&mut self, specifier: &str, attributes: &[ImportAttribute]) -> u32 {
+    fn module_request(
+        &mut self,
+        specifier: &str,
+        attributes: &[ImportAttribute],
+        phase: ImportPhase,
+    ) -> u32 {
         let attributes: Vec<(String, String)> = attributes
             .iter()
             .map(|attribute| (attribute.key.clone(), attribute.value.clone()))
             .collect();
         let meta = self.module_meta();
-        if let Some(index) = meta
-            .requests
-            .iter()
-            .position(|request| request.specifier == specifier && request.attributes == attributes)
-        {
+        // De-duplicated on the specifier *and* the phase: one module can be asked for twice,
+        // once eagerly and once deferred, and the two answers are different objects.
+        if let Some(index) = meta.requests.iter().position(|request| {
+            request.specifier == specifier
+                && request.attributes == attributes
+                && request.phase == phase
+        }) {
             return index as u32;
         }
         meta.requests.push(ModuleRequest {
             specifier: specifier.to_string(),
             attributes,
+            phase,
         });
         meta.requests.len() as u32 - 1
     }
@@ -5353,7 +5362,7 @@ impl Compiler {
             // specifier, then the options object. Both are evaluated, in that order, because
             // §13.3.10.1 numbers them that way and their side effects are observable — the
             // absent second argument is a literal `undefined`, which evaluates to nothing.
-            ExprKind::ImportCall(specifier, options) => {
+            ExprKind::ImportCall(specifier, options, phase) => {
                 self.expr(specifier)?;
                 match options {
                     Some(options) => self.expr(options)?,
@@ -5361,7 +5370,14 @@ impl Compiler {
                         self.emit(Opcode::Undefined, &[]);
                     }
                 }
-                self.emit(Opcode::Import, &[]);
+                // The phase is the opcode, not an operand: `import(x)` and `import.defer(x)`
+                // have the same stack shape, and a separate instruction keeps the ordinary
+                // form byte-identical to the reference's.
+                match phase {
+                    ImportPhase::Evaluation => self.emit(Opcode::Import, &[]),
+                    ImportPhase::Defer => self.emit(Opcode::ImportDefer, &[]),
+                    ImportPhase::Source => self.emit(Opcode::ImportSource, &[]),
+                }
             }
             ExprKind::PrivateIn { name, object } => {
                 // `#x in o`: the object, then the binding, then one opcode which decides what

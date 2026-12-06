@@ -175,6 +175,11 @@ C 是可接受的降落点；但 163 条能救就该救。判定用探针：随�
 
 这条要写进 `MISSING_FEATURES` 的注释，因为下一个人一定会再想跳一次。
 
+**后续（v0.17.38）**：`import-defer` 已经不是"留在失败里的信息"，它被**实现**了——相位、
+延迟命名空间对象、求值触发点都做齐，242 条由负转正，`import/import-defer` 到 99/103。
+剩下的 4 条要真正的 `[[AsyncEvaluation]]` 排序。`source-phase-imports` 仍在原地：
+静态 `import source x from` 依旧拒绝，那 243 条继续走"正向 + 解析器拒绝 = 不支持"的判定。
+
 ---
 
 ## 4. M10b-3：`disasm_diff` 的 class 用例（部分完成）

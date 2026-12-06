@@ -657,10 +657,21 @@ pub enum Opcode {
     TypeofIsFunction = 249,
     /// `with_has_var` — 5 byte(s), pops 1, pushes 1
     WithHasVar = 250,
+    /// `import_defer` — 1 byte(s), pops 2, pushes 1
+    ///
+    /// `import.defer(specifier)` from the import-defer proposal. The reference has no such
+    /// instruction — it has no such proposal — so this sits in the four unused opcode
+    /// numbers (251..=255) and leaves every reference-defined instruction where it was.
+    ImportDefer = 251,
+    /// `import_source` — 1 byte(s), pops 2, pushes 1
+    ///
+    /// `import.source(specifier)` from source-phase-imports; see `import_defer`.
+    ImportSource = 252,
 }
 
-/// Number of finished instructions (the reference `OP_COUNT`).
-pub const OP_COUNT: u8 = 251;
+/// Number of finished instructions (the reference `OP_COUNT`, plus the two proposal
+/// instructions above).
+pub const OP_COUNT: u8 = 253;
 
 /// An instruction that only exists while a function is being compiled.
 ///
@@ -842,7 +853,7 @@ impl Opcode {
 }
 
 /// Every finished opcode, indexed by discriminant.
-static OP_ALL: [Opcode; 251] = [
+static OP_ALL: [Opcode; 253] = [
     Opcode::Invalid,
     Opcode::PushI32,
     Opcode::PushConst,
@@ -1094,10 +1105,12 @@ static OP_ALL: [Opcode; 251] = [
     Opcode::TypeofIsUndefined,
     Opcode::TypeofIsFunction,
     Opcode::WithHasVar,
+    Opcode::ImportDefer,
+    Opcode::ImportSource,
 ];
 
 /// Static descriptions, indexed by discriminant.
-static OP_INFO: [OpInfo; 251] = [
+static OP_INFO: [OpInfo; 253] = [
     OpInfo {
         name: "invalid",
         size: 1,
@@ -2855,6 +2868,20 @@ static OP_INFO: [OpInfo; 251] = [
         n_push: 1,
         format: OpFormat::Atom,
     },
+    OpInfo {
+        name: "import_defer",
+        size: 1,
+        n_pop: 2,
+        n_push: 1,
+        format: OpFormat::None,
+    },
+    OpInfo {
+        name: "import_source",
+        size: 1,
+        n_pop: 2,
+        n_push: 1,
+        format: OpFormat::None,
+    },
 ];
 
 /// Descriptions of the temporary opcodes.
@@ -3247,8 +3274,8 @@ const OP_BY_BYTE: [Option<Opcode>; 256] = [
     Some(Opcode::TypeofIsUndefined),
     Some(Opcode::TypeofIsFunction),
     Some(Opcode::WithHasVar),
-    None,
-    None,
+    Some(Opcode::ImportDefer),
+    Some(Opcode::ImportSource),
     None,
     None,
     None,

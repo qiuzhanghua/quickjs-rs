@@ -847,7 +847,11 @@ pub enum ExprKind {
     /// §13.3.10.1 step 4 makes it an expression that must still be **evaluated** — its side
     /// effects happen, in that order, even though this loader reads no attributes
     /// (`dynamic-import/import-attributes/2nd-param-evaluation-sequence`).
-    ImportCall(Box<Expr>, Option<Box<Expr>>),
+    ///
+    /// The third field is the phase. `import.defer(x)` has no options bag at all — its
+    /// grammar is `import.defer ( AssignmentExpression )` — so a non-`Evaluation` phase
+    /// always pairs with `None`.
+    ImportCall(Box<Expr>, Option<Box<Expr>>, ImportPhase),
     /// `super()` — only valid in a derived constructor.
     SuperCall(Vec<Expr>),
     /// `super.x` / `super[x]` base (never standalone).
@@ -1333,6 +1337,8 @@ impl ModuleName {
 /// `import …`
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
+    /// Which phase of the module the clause names.
+    pub phase: ImportPhase,
     /// What is imported.
     pub specifiers: Vec<ImportSpecifier>,
     /// Module specifier string.
@@ -1341,6 +1347,38 @@ pub struct ImportDecl {
     pub attributes: Vec<ImportAttribute>,
     /// Source range.
     pub span: Span,
+}
+
+/// The phase a module request asks for.
+///
+/// This is the source-phase-imports proposal's `[[Phase]]`. A plain `import` asks for the
+/// *evaluation* phase, which is the only one ECMA-262 itself defines; the other two come
+/// from proposals that hang off the same grammar:
+///
+/// * `import defer * as ns from "m"` — a namespace whose module is not evaluated until
+///   something reads through it (the import-defer proposal);
+/// * `import source x from "m"` — the module *source object* rather than its namespace
+///   (source-phase-imports).
+///
+/// The phase belongs to the request rather than to the binding, because two clauses naming
+/// one specifier at different phases are two requests: §16.2.1.5 de-duplicates
+/// `[[RequestedModules]]` on `[[Specifier]]` **and** `[[Phase]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportPhase {
+    /// `import …` / `import(…)` — evaluate the module and hand back its namespace.
+    #[default]
+    Evaluation,
+    /// `import defer …` / `import.defer(…)` — evaluate on first use.
+    Defer,
+    /// `import source …` / `import.source(…)` — hand back the source text.
+    Source,
+}
+
+impl ImportPhase {
+    /// Whether this is the ordinary, spec-defined phase.
+    pub fn is_evaluation(self) -> bool {
+        self == ImportPhase::Evaluation
+    }
 }
 
 /// One entry of an import clause.

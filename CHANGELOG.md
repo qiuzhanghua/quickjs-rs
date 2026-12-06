@@ -2,6 +2,73 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.38 — 2026-12-06
+
+**`import defer`：命名空间可以推迟求值。**
+`test/language` **23323 → 23566（99.2%）**，失败 **176 → 179** —— 失败变多是分母变大的
+副作用：`import/import-defer`、`expressions/dynamic-import` 里 246 条提案用例不再被跳过，
+其中 **242 条现在真的通过**（跳过数 333 → 87）。`test/built-ins` 仍 **18351/18351、0 失败**。
+
+`import/import-defer` 到 **99/103**，`expressions/dynamic-import` 到 **1003/1005**（两条
+失败都是旧的）。
+
+### 相位属于请求，不属于绑定
+
+§16.2.1.5 的 `[[RequestedModules]]` 按 `[[Specifier]]` **和** `[[Phase]]` 去重，所以
+`import * as a from "m"` 旁边再写一条 `import defer * as b from "m"` 是**两个**请求、一个
+模块记录、两个命名空间对象。`ModuleRequest` 与 `ImportEntry` 都多了 `phase`，静态语法只
+认 `import defer * as ns from "m"` 这一种形状——`defer` 在别处仍是普通标识符，所以
+`import defer from "m"` 是"导入一个叫 `defer` 的默认绑定"，`import defer x from "m"` 与
+`import defer { … } from "m"` 是语法错误。
+
+两个命名空间对象是**两个对象**：`Object.prototype.toString.call` 分别是 `"Module"` 和
+`"Deferred Module"`，`import.defer()` 和 `import defer *` 拿到的是同一个（记录上有缓存）。
+
+### 读延迟命名空间会先跑模块
+
+§10.4.6 的 `[[Get]]`／`[[GetOwnProperty]]`／`[[HasProperty]]`／`[[DefineOwnProperty]]`／
+`[[Delete]]`／`[[OwnPropertyKeys]]` 全部经过 `GetModuleExportsList`，而它的第一步就是
+`EnsureDeferredNamespaceEvaluation`。`[[Set]]`、`[[GetPrototypeOf]]`、`[[IsExtensible]]`、
+`[[PreventExtensions]]`、`[[SetPrototypeOf]]` **不**触发。
+`IsSymbolLikeNamespaceKey` 里有两条例外：任何 `@@…` 键都不触发（否则
+`Object.prototype.toString.call(ns)` 会跑一个模块），以及 `"then"`（否则 promise 把命名
+空间当 thenable 检查时会跑一个模块）。
+
+顺带三处必须逐个补的入口：`super[key]` 的读与写走 `lookup_key` 直查属性表（`OrdinaryGet`
+从 `startObject` 开始对**每一环**问 `[[GetOwnProperty]]`，`OrdinarySetWithOwnDescriptor` 在
+存储前问**接收者**的），`key in Object.create(ns)` 走的是 `has_own_or_inherited` 的原型链
+循环，`Object.defineProperty` 在 `builtins/object.rs` 里就直接分派到命名空间那条路了。
+
+### `~evaluating~` 与 `~evaluated~` 得是两个状态
+
+`ReadyForSyncExecution` 对 `~evaluating~`／`~evaluating-async~` 答 `false`，所以
+`ModuleStatus` 多了 `Evaluating`——原来求值一开始就标 `Evaluated`，后者一启动就把崩溃
+短路和"正在求值"混成同一个值。真实的效果是 `import defer * as self from "自己"` 在自
+己的求值过程中读自己是 `TypeError`（`errors/get-self-while-evaluating`）。
+
+模块体抛错后，异常被记在记录上，状态按 §16.2.1.5.3.1 算 **`evaluated`**。原来的实现把
+状态退回 `Linked`，于是第二次读会重跑模块体、抛出**相等但不同一**的对象，而
+`errors/module-throws/trigger-evaluation` 比的是 `===`。
+
+### 延迟请求的异步传递依赖照样跑
+
+`GatherAsynchronousTransitiveDependencies`：`import defer * as ns from "./x.js"` 不跑
+`./x.js`，但 `./x.js` 传递依赖里的**顶层 await 模块**会跑——异步模块的先后由到达它的图
+决定，不能因为某个导入者先读了命名空间就换顺序。动态 `import.defer()` 没有导入者替它做
+这一步，所以它自己做完再 resolve。
+
+### 还差的
+
+剩 4 条要真正的 `[[AsyncEvaluation]]` 排序（`flattening-order`、
+`async-cycle-dependency-of-deferred-module`、两个 `get-*-while-evaluating-async`）：本引擎
+把每个模块体**同步**跑完（`await_module_promise` 抽干任务队列），所以一个模块体挂起时
+没有可观察的 `~evaluating-async~`，状态也只在整轮抽干后翻成 `evaluated`。这和
+`module-code/top-level-await` 那 5 条失败是同一个缺口。
+
+`dynamic-import` 顺手把 `import.source()` 的语法也收下了（静态的 `import source x from`
+仍然拒绝并继续跳过）：源码文本模块的 `GetModuleSource` 按 §16.2.1.7.2 一律抛
+`SyntaxError`，36 条 `catch/*import-source*` 因此通过。
+
 ## v0.17.37 — 2026-12-06
 
 **直接 `eval` 的变量环境。**

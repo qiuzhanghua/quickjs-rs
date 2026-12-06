@@ -683,6 +683,13 @@ pub struct ModuleRequest {
     pub specifier: String,
     /// `with { type: "json" }` and friends, in source order.
     pub attributes: Vec<(String, String)>,
+    /// Which phase of the module is wanted.
+    ///
+    /// §16.2.1.5 de-duplicates `[[RequestedModules]]` on the specifier *and* the phase, so
+    /// `import * as a from "m"` next to `import defer * as b from "m"` is two requests for
+    /// one module — which is what lets the same module have both an eager and a deferred
+    /// namespace.
+    pub phase: js_parse::ast::ImportPhase,
 }
 
 /// One imported binding.
@@ -696,6 +703,11 @@ pub struct ImportEntry {
     pub var_idx: u32,
     /// `import * as ns from "m"`: the binding is the module's namespace object.
     pub is_star: bool,
+    /// Which phase of the module the binding reads.
+    ///
+    /// Only `import defer * as ns` is both `is_star` and `Defer`; every other combination
+    /// either does not exist in the grammar or is the evaluation phase.
+    pub phase: js_parse::ast::ImportPhase,
 }
 
 /// One exported name.

@@ -17,13 +17,29 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23323/23499（99.3%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23566/23745（99.2%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.38**（patch）—— **`import defer`：命名空间可以推迟求值。**
+  `test/language` **23323 → 23566（99.2%）**，失败 176 → 179 —— 但分母同时从 23499 涨到
+  23745，因为 246 条 `import-defer`／`source-phase-imports` 提案用例不再被跳过，其中 242 条
+  现在真的通过。跳过数 333 → 87。
+  相位是**请求**的属性而不是绑定的（§16.2.1.5 去重比 `[[Specifier]]` 和 `[[Phase]]` 两者），
+  于是同一个模块可以同时有急切和推迟两个命名空间对象——它们是两个对象，`toStringTag`
+  分别是 `"Module"` 和 `"Deferred Module"`。读它会先跑模块：`[[Get]]`／`[[GetOwnProperty]]`／
+  `[[HasProperty]]`／`[[DefineOwnProperty]]`／`[[Delete]]`／`[[OwnPropertyKeys]]` 都经过
+  `GetModuleExportsList`，而 `@@…` 与 `"then"` 永不触发（后者是为了让 promise 的 thenable
+  检查不去跑一个模块）。
+  `ReadyForSyncExecution` 需要 `~evaluating~` 与 `~evaluated~` 是**两个**状态，所以
+  `ModuleStatus` 多了一个 `Evaluating`；模块抛错后异常被记在记录上并按规范算"已求值"，
+  否则第二次读会重跑模块体、抛出一个**相等但不同一**的对象。`defer` 请求的异步传递依赖
+  仍按 `GatherAsynchronousTransitiveDependencies` 先跑完。**动态 `import.defer()` 也顺带
+  把 `import.source()` 的语法收下了**：源码文本模块的 `GetModuleSource` 按 §16.2.1.7.2
+  一律抛 `SyntaxError`。剩 4 条要真正的 `[[AsyncEvaluation]]` 排序，本引擎还没有。
 - 📌 **v0.17.37**（patch）—— **直接 `eval` 的变量环境。**
   `test/language` **23289 → 23323（99.3%）**，失败 210 → 176。`eval-code/direct`
   265 → 280、`indirect` 44 → 51。eval 的顶层 `let`/`const`/`class` 有自己的环境

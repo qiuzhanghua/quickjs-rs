@@ -585,3 +585,108 @@ fn a_missing_native_module_is_a_load_error() {
         "unexpected error: {error}"
     );
 }
+
+#[test]
+fn a_deferred_import_evaluates_on_first_read_not_at_link() {
+    // The import-defer proposal. `import defer * as ns` binds a namespace whose module has
+    // *not* run; `ns.value` runs it, once, and the binding was live all along.
+    assert_eq!(
+        run(&[
+            (
+                "main.js",
+                r#"
+globalThis.evaluations = [];
+import defer * as ns from "./lib.js";
+print("before:" + evaluations.length);
+print("value:" + ns.value);
+print("after:" + evaluations.join(","));
+print("again:" + ns.value);
+print("after twice:" + evaluations.join(","));
+"#
+            ),
+            (
+                "lib.js",
+                r#"
+evaluations.push("lib");
+export let value = 7;
+"#
+            ),
+        ]),
+        "before:0\nvalue:7\nafter:lib\nagain:7\nafter twice:lib\n"
+    );
+}
+
+#[test]
+fn a_deferred_namespace_is_its_own_object_and_says_so() {
+    // Two `defer` clauses for one module share one deferred namespace, and that object is
+    // *not* the eager one. The tag is the only visible difference between the two.
+    assert_eq!(
+        run(&[
+            (
+                "main.js",
+                r#"
+import * as eager from "./lib.js";
+import defer * as a from "./lib.js";
+import defer * as b from "./lib.js";
+const c = await import.defer("./lib.js");
+print(Object.prototype.toString.call(eager));
+print(Object.prototype.toString.call(a));
+print("same:" + (a === b && b === c));
+print("distinct:" + (a !== eager));
+"#
+            ),
+            ("lib.js", "export let value = 7;"),
+        ]),
+        "[object Module]\n[object Deferred Module]\nsame:true\ndistinct:true\n"
+    );
+}
+
+#[test]
+fn reading_then_on_a_deferred_namespace_does_not_evaluate_the_module() {
+    // `IsSymbolLikeNamespaceKey`: the promise machinery asks every resolution value for
+    // `then`. Triggering there would evaluate a module as a side effect of `await`.
+    assert_eq!(
+        run(&[
+            (
+                "main.js",
+                r#"
+import defer * as ns from "./lib.js";
+print("then:" + ns.then);
+print("evaluated:" + (globalThis.evaluations !== undefined));
+"#
+            ),
+            (
+                "lib.js",
+                r#"
+globalThis.evaluations = [];
+evaluations.push("lib");
+export let value = 7;
+"#
+            ),
+        ]),
+        "then:undefined\nevaluated:false\n"
+    );
+}
+
+#[test]
+fn a_module_that_threw_reports_the_same_error_twice() {
+    // §16.2.1.5.3.1 records the completion and marks the module evaluated, so the second
+    // read rethrows *that* object. Re-running the body would build a second, equal one.
+    assert_eq!(
+        run(&[
+            (
+                "main.js",
+                r#"
+import defer * as ns from "./lib.js";
+let first, second;
+try { ns.value } catch (e) { first = e }
+try { ns.value } catch (e) { second = e }
+print(String(first === second));
+print(first.message);
+"#
+            ),
+            ("lib.js", r#"throw new Error("boom");"#),
+        ]),
+        "true\nboom\n"
+    );
+}

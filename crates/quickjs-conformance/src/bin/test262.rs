@@ -261,19 +261,17 @@ impl Test {
             // Skipped on the feature we lack rather than on `uint8array-base64`, which we
             // have; the surface gate records the same three properties as gaps.
             "immutable-arraybuffer",
-            // Two module-syntax proposals that neither engine has — measured, because
-            // the answer decides whether to skip them and the answer was "no".
+            // A module-syntax proposal neither engine has — measured, because the answer
+            // decides whether to skip it and the answer was "no".
             //
-            // `import defer * as ns from "x"` and `import source x from "x"` both die at
-            // the same token in `qjs` 2026-06-04 as they do here (`from clause expected`
-            // at 1:14 / 1:15), so 252 and 243 tests respectively have no oracle. Listing
-            // either feature here is still wrong, and the numbers say why:
-            // skipping `source-phase-imports` removed 243 *passing* tests
-            // (15144 → 14901) and skipping `import-defer` removed 93 more — most of both
-            // sets are negative tests that demand the syntax be rejected, which a blanket
-            // refusal satisfies honestly. That is the `regexp-modifiers` argument, and it
-            // wins here too: a failing positive test is information about the proposal,
-            // a vanished passing test is information about nothing.
+            // `import source x from "x"` dies at the same token in `qjs` 2026-06-04 as it
+            // does here (`from clause expected` at 1:15), so 243 tests have no oracle.
+            // Listing the feature here is still wrong, and the numbers say why: skipping it
+            // removed 243 *passing* tests (15144 → 14901), because most of the set are
+            // negative tests that demand the syntax be rejected, which a blanket refusal
+            // satisfies honestly. That is the `regexp-modifiers` argument, and it wins here
+            // too: a failing positive test is information about the proposal, a vanished
+            // passing test is information about nothing.
         ];
         for feature in &self.features {
             if MISSING_FEATURES.contains(&feature.as_str()) {
@@ -293,15 +291,14 @@ impl Test {
     /// *default* import of a binding called `defer`).
     ///
     /// So the decision waits until something is known: a test is unsupported only when it
-    /// is positive *and* our parser actually rejected it. See [`judge`]. Both proposals
-    /// were checked against `qjs` 2026-06-04, which rejects the same tokens
+    /// is positive *and* our parser actually rejected it. See [`judge`]. The proposal was
+    /// checked against `qjs` 2026-06-04, which rejects the same tokens
     /// (`from clause expected`), so there is no oracle to diff against either.
     fn unimplemented_syntax(&self) -> Option<&'static str> {
-        const PROPOSALS: &[&str] = &[
-            "import-defer",
-            "source-phase-imports",
-            "source-phase-imports-module-source",
-        ];
+        // `import-defer` has left this list: the phase, the deferred namespace object and
+        // the evaluation trigger are all implemented, so its tests run for real and are
+        // judged like any other.
+        const PROPOSALS: &[&str] = &["source-phase-imports", "source-phase-imports-module-source"];
         if self.negative.is_some() {
             return None;
         }
