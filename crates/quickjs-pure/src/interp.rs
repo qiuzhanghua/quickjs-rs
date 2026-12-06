@@ -4675,12 +4675,12 @@ impl<'a> Interp<'a> {
                     // A handler lives on the stack of the frame that is throwing —
                     // `catch` pushed it there — so this frame gets the first chance
                     // to catch before it is popped.
-                    let value = value;
+                    let mut value = value;
                     loop {
                         if self.frames.len() <= depth {
                             return Err(Signal::Throw(value));
                         }
-                        if self.catch_here(value.clone()).is_some() {
+                        if self.catch_here(&mut value).is_some() {
                             break;
                         }
                         self.frames.pop();
@@ -4703,23 +4703,74 @@ impl<'a> Interp<'a> {
     /// Install a handler for `value` if this frame has one, resuming at it.
     ///
     /// The scan is the reference's: walk the frame's stack downwards looking for the
-    /// innermost [`Value::CatchOffset`], discarding whatever sat above it. Offset
-    /// `0` is an enumerator marker rather than a handler — it exists so that a
-    /// `break` out of a `for-of` can find and close the iterator — so it is skipped
-    /// here and the unwinding continues.
-    fn catch_here(&mut self, value: Value) -> Option<()> {
-        let frame = self.frames.last_mut()?;
-        while let Some(top) = frame.stack.pop() {
-            if let Value::CatchOffset(offset) = top {
-                if offset == 0 {
-                    continue;
-                }
-                frame.stack.push(value);
+    /// innermost [`Value::CatchOffset`], discarding whatever sat above it. Offset `0` is an
+    /// enumerator marker rather than a handler — `for of` keeps one under its record so
+    /// that `break` and `return` can find the iterator — and an exception reaching one
+    /// **closes that iterator** before the unwinding continues.
+    ///
+    /// Skipping the marker instead leaked the iterator of every `for of` whose body threw:
+    /// `for (const x of xs) { throw new Error }` never called `return`. It was also the
+    /// whole of a nineteen-case `dstr` cluster, where `[ {}[thrower()] ] = iterable` has to
+    /// close the iterator while the reference to store into is being worked out.
+    ///
+    /// `value` is `&mut` because closing the iterator may replace it: see
+    /// [`Interp::close_iterator_on_throw`] for which of the two exceptions wins.
+    fn catch_here(&mut self, value: &mut Value) -> Option<()> {
+        loop {
+            // Popped one at a time so no frame borrow is held across the close below.
+            let top = self.frames.last_mut()?.stack.pop()?;
+            let Value::CatchOffset(offset) = top else {
+                continue;
+            };
+            if offset != 0 {
+                let frame = self.frames.last_mut().expect("the frame was just read");
+                frame.stack.push(value.clone());
                 frame.pc = offset as usize;
                 return Some(());
             }
+            // The record's `iter` and `next` sit directly below the marker.
+            let close = {
+                let frame = self.frames.last_mut().expect("the frame was just read");
+                let next = frame.stack.pop();
+                let iterator = frame.stack.pop();
+                match (iterator, next) {
+                    (Some(iterator), Some(_next)) => Some(iterator),
+                    // A malformed record cannot be closed, but unwinding still has to go
+                    // on: this is not a handler, so there is nothing to resume at.
+                    _ => None,
+                }
+            };
+            if let Some(iterator) = close {
+                self.close_iterator_on_throw(iterator);
+            }
         }
-        None
+    }
+
+    /// `IteratorClose` on the exception path — §7.4.6 reached with a *throw* completion.
+    ///
+    /// Two things differ from the ordinary close, both from the spec's step ordering:
+    ///
+    /// * the original exception **wins**. Step 4 (`If completion is a throw completion,
+    ///   return ? completion`) comes before step 5, so an exception raised by `return()`
+    ///   itself — or by reading it — is discarded;
+    /// * a non-object result is **not** a `TypeError`, because step 6 is never reached.
+    ///
+    /// The reference does exactly this in `JS_IteratorClose(…, is_exception_pending=TRUE)`:
+    /// it saves the pending exception, clears the slot, and re-throws the saved one from
+    /// `done:` no matter what happened in between.
+    fn close_iterator_on_throw(&mut self, iterator: Value) {
+        if matches!(iterator, Value::Undefined) {
+            return;
+        }
+        let Ok(method) = self.read_field(&iterator, "return") else {
+            return;
+        };
+        if matches!(method, Value::Undefined | Value::Null) {
+            return;
+        }
+        // A throw from `return()` replaces nothing: the exception already being unwound is
+        // the one that propagates.
+        let _ = self.call_value(method, iterator, Vec::new());
     }
 
     fn push_frame(
@@ -5526,7 +5577,14 @@ impl<'a> Interp<'a> {
         }
         if lexical {
             if let Some(cell) = self.realm.globals.get(&name).cloned() {
-                if is_const && !matches!(cell.get(), Value::Uninitialized) {
+                // A lexical global starts out `Uninitialized` and only `init_global` ends
+                // that, so a store reaching here is either a plain assignment to a slot
+                // still in its dead zone — `x = 1; let x` at the top level, a
+                // `ReferenceError` — or a write to a `const` whose initialiser already ran.
+                if matches!(cell.get(), Value::Uninitialized) {
+                    return Err(self.dead_zone_global(&name));
+                }
+                if is_const {
                     return Err(self.read_only_global(&name));
                 }
                 cell.set(value);
@@ -5845,6 +5903,11 @@ impl<'a> Interp<'a> {
     /// The `TypeError` a store to a `const` global raises.
     fn read_only_global(&self, name: &str) -> Signal {
         Signal::Throw(self.make_error("TypeError", &format!("'{name}' is read-only")))
+    }
+
+    /// The `ReferenceError` a store to a not-yet-initialised lexical global raises.
+    fn dead_zone_global(&self, name: &str) -> Signal {
+        Signal::Throw(self.make_error("ReferenceError", &format!("'{name}' is not initialized")))
     }
 
     // -- properties ---------------------------------------------------------
@@ -9480,8 +9543,8 @@ impl<'a> Interp<'a> {
         self.frames.push(frame);
         // A `throw` unwinds from where the frame parked, exactly as if the exception had
         // happened at the `yield`.
-        if let Some(exception) = raised {
-            if self.catch_here(exception.clone()).is_none() {
+        if let Some(mut exception) = raised {
+            if self.catch_here(&mut exception).is_none() {
                 self.pop_frame();
                 state.phase = GeneratorPhase::Completed;
                 return Err(Signal::Throw(exception));
@@ -9556,14 +9619,14 @@ impl<'a> Interp<'a> {
                     // The frame that threw gets the first chance to catch, exactly as in
                     // the ordinary call loop; a frame above the generator's is popped and
                     // the exception carries on down.
-                    let exception = exception;
+                    let mut exception = exception;
                     loop {
                         if self.frames.len() <= depth {
                             // The generator's own frame is gone, so nothing here caught it.
                             state.phase = GeneratorPhase::Completed;
                             return Err(Signal::Throw(exception));
                         }
-                        if self.catch_here(exception.clone()).is_some() {
+                        if self.catch_here(&mut exception).is_some() {
                             break;
                         }
                         self.pop_frame();
@@ -11031,7 +11094,14 @@ impl<'a> Interp<'a> {
             PutLocCheck | SetLocCheck => {
                 let slot = self.slot_operand(op, a);
                 let value = self.pop();
-                if matches!(value, Value::Uninitialized) {
+                // The dead zone is a property of the **slot**, not of the value being
+                // stored: `x = 1; let x` is a `ReferenceError` because `x` has not been
+                // initialised yet. Testing the value instead — which is never
+                // `Uninitialized` in practice — let every such store through, so the check
+                // only ever fired for an explicit `x = undefined`-shaped accident. Reads
+                // (`get_loc_check`) were already asking the slot, which is why
+                // `print(x); let x` threw while `x = 1; let x` did not.
+                if matches!(self.get_loc(slot), Value::Uninitialized) {
                     return Err(self.dead_zone(slot, VarSlot::Loc));
                 }
                 // The initialiser goes through `put_loc`, not this, so any store that
@@ -11161,10 +11231,17 @@ impl<'a> Interp<'a> {
                     cell.set(value);
                     return self.step();
                 }
-                // Same rule as `PutLocCheck`: a checked store to a captured binding
-                // refuses a `const` once its initialiser has run.
-                if op == PutVarRefCheck && self.is_read_only(slot, VarSlot::Closure) {
-                    return Err(self.read_only(slot, VarSlot::Closure));
+                // Same two rules as `PutLocCheck`: a checked store to a captured binding
+                // asks the cell about the dead zone, then refuses a `const` whose
+                // initialiser has already run.
+                if op == PutVarRefCheck {
+                    let current = self.cell_value(slot)?;
+                    if matches!(current, Value::Uninitialized) {
+                        return Err(self.dead_zone(slot, VarSlot::Closure));
+                    }
+                    if self.is_read_only(slot, VarSlot::Closure) {
+                        return Err(self.read_only(slot, VarSlot::Closure));
+                    }
                 }
                 self.set_cell(slot, value)?;
             }
@@ -12009,14 +12086,28 @@ impl<'a> Interp<'a> {
                 // An exhausted iterator is replaced by `undefined` (see below), so a
                 // second step must not call `next` again — `Array.from` and a
                 // destructuring pattern both keep stepping past the end.
-                let (value, done) = if matches!(self.peek(iterator_slot), Value::Undefined) {
-                    (Value::Undefined, true)
+                let stepped = if matches!(self.peek(iterator_slot), Value::Undefined) {
+                    Ok((Value::Undefined, true))
                 } else {
                     let iterator = Iterator {
                         object: self.peek(iterator_slot),
                         next: self.peek(1 + extra),
                     };
-                    self.iterator_step(&iterator)?
+                    self.iterator_step(&iterator)
+                };
+                let (value, done) = match stepped {
+                    Ok(stepped) => stepped,
+                    Err(signal) => {
+                        // An exception from `next()` is not an abrupt completion of the
+                        // *body*, so §7.4.6 does not apply and the iterator must not be
+                        // closed: `[ , ] = iterable` with a throwing `next` expects
+                        // `returnCount === 0`. Clearing the slot is how the reference says
+                        // so (`js_for_of_next`: `sp[offset] = JS_UNDEFINED` before it
+                        // returns -1), and it is also what makes the destructor below — the
+                        // exception path's `catch_offset 0` close — a no-op here.
+                        self.clear_iterator_slot(iterator_slot);
+                        return Err(signal);
+                    }
                 };
                 if done {
                     // The result's `value` is meaningless once the iterator is done:
@@ -12119,6 +12210,19 @@ impl<'a> Interp<'a> {
                 // on it. Unwrapping happens in `iterator_get_value_done`.
                 let extra = a as usize;
                 let iterator_slot = 2 + extra;
+                // The enumerator marker is **disabled for the step**, and
+                // `iterator_get_value_done` puts it back once the result has survived the
+                // awaiting. Both halves are load-bearing for the async case:
+                //
+                // * a rejection is not "the body threw", so the loop must not close the
+                //   iterator *again* — the wrapper already did;
+                // * but until the result arrives the record is live, so a later failure
+                //   still has to close it.
+                //
+                // The reference says the same in one line each
+                // (`js_for_await_of_next`: `sp[-1] = JS_UNDEFINED; /* disable the catch
+                // offset so that exceptions do not close the iterator */`).
+                self.clear_iterator_slot(extra);
                 let result = if matches!(self.peek(iterator_slot), Value::Undefined) {
                     Value::Undefined
                 } else {
@@ -12136,6 +12240,14 @@ impl<'a> Interp<'a> {
                 // `result -> value done`. A missing result object means the iterator was
                 // already exhausted, which the loop treats as `done`.
                 let result = self.pop();
+                // Re-arm the marker `for_await_of_next` disabled; the step got this far, so
+                // from here on the record is closeable again.
+                {
+                    let depth = self.frame().stack.len();
+                    if depth >= 2 {
+                        self.frame_mut().stack[depth - 1] = Value::CatchOffset(0);
+                    }
+                }
                 let done = match &result {
                     Value::Object(object) => self
                         .get_property(object, "done")?
@@ -14097,16 +14209,19 @@ impl<'a> Interp<'a> {
             _ => return Ok(()),
         };
         // An object *rest* element passes the keys already taken by the literal part as
-        // an array of strings; a spread passes `null`, which excludes nothing. Only the
-        // string keys of the exclusion array are meaningful, so an array is read by its
-        // elements rather than by its own property names.
-        let mut excluded: Vec<crate::value::Wtf8> = Vec::new();
+        // an array of **key values**; a spread passes `null`, which excludes nothing. The
+        // array is read by its elements rather than by its own property names, and the
+        // values stay `PropertyKey`s: a computed key can be a symbol, and
+        // `{[sym]: a, ...rest}` has to leave `sym` out of `rest`
+        // (`object-rest-proxy-gopd-not-called-on-excluded-keys`). Flattening them to
+        // strings made a symbol exclusion a no-op.
+        let mut excluded: Vec<PropertyKey> = Vec::new();
         if let Value::Object(list) = exclusion
             && let Some(length) = list.array_length()
         {
             for index in 0..length {
                 if let Some(value) = list.array_get(index) {
-                    excluded.push(self.propkey_of(&value)?);
+                    excluded.push(self.propkey(&value)?);
                 }
             }
         }
@@ -14115,13 +14230,12 @@ impl<'a> Interp<'a> {
         // Reading the property table directly made every spread of a proxy empty.
         let keys = self.object_own_property_keys(source)?;
         for as_key in keys {
-            if as_key.is_symbol() {
-                // A spread copies string-keyed properties only.
-                continue;
-            }
-            if excluded.contains(&crate::value::Wtf8::new(
-                as_key.as_str().unwrap_or_default(),
-            )) {
+            // §7.3.25 step 4 walks `[[OwnPropertyKeys]]`, so **symbol**-keyed properties
+            // are copied as well — `{...{[Symbol("s")]: 1}}` has one own symbol key.
+            // Skipping them silently lost every symbol on every spread and every object
+            // rest element (`obj-rest-order`).
+            //
+            if excluded.contains(&as_key) {
                 continue;
             }
             let enumerable = self
@@ -14824,16 +14938,7 @@ impl<'a> Interp<'a> {
                 self.make_error("TypeError", "iterator is not an object"),
             ));
         }
-        // §7.4.2 `GetIteratorFromMethod` step 3.b: `GetIteratorDirect` reads `next` and
-        // §7.4.1 requires it to be **callable** straight away — a throwing `return` must
-        // not be reached, because the `TypeError` comes before any stepping
-        // (`fromEntries/iterator-not-closed-for-uncallable-next`).
         let next = self.read_field(&iterator, "next")?;
-        if !matches!(&next, Value::Object(function) if function.is_callable()) {
-            return Err(Signal::Throw(
-                self.make_error("TypeError", "iterator's next method is not callable"),
-            ));
-        }
         Ok(Iterator {
             object: iterator,
             next,
@@ -14901,15 +15006,7 @@ impl<'a> Interp<'a> {
                 self.make_error("TypeError", "iterator is not an object"),
             ));
         }
-        // `GetIteratorDirect` requires `next` to be **callable** right away, before any
-        // stepping and therefore before any `return` can be reached
-        // (`fromEntries/iterator-not-closed-for-uncallable-next`).
         let next = self.read_field(&iterator, "next")?;
-        if !matches!(&next, Value::Object(function) if function.is_callable()) {
-            return Err(Signal::Throw(
-                self.make_error("TypeError", "iterator's next method is not callable"),
-            ));
-        }
         Ok(Iterator {
             object: iterator,
             next,
@@ -14948,9 +15045,30 @@ impl<'a> Interp<'a> {
     }
 
     /// One step of an internal iterator: the value and whether it is exhausted.
+    /// Replace the iterator slot of an iteration record with `undefined`.
+    ///
+    /// `slot` counts values above it, the same convention `for_of_next`'s operand uses. An
+    /// `undefined` record is what every close path already treats as "nothing to close", so
+    /// one store both records "this iterator must not be closed" and keeps
+    /// [`Interp::catch_here`] from calling `return` on an iterator whose `next` threw.
+    fn clear_iterator_slot(&mut self, slot: usize) {
+        let frame = self.frame_mut();
+        let depth = frame.stack.len();
+        if depth > slot {
+            frame.stack[depth - 1 - slot] = Value::Undefined;
+        }
+    }
+
     pub(crate) fn iterator_step(&mut self, iterator: &Iterator) -> JsResult<(Value, bool)> {
-        // A real iterator (`next` is a function) answers with a result object.
-        if matches!(&iterator.next, Value::Object(object) if object.is_callable()) {
+        // §7.4.4 `IteratorNext`: `Call(iteratorRecord.[[NextMethod]], …)` is where a
+        // non-callable `next` is rejected — **not** `GetIteratorDirect`, which only reads
+        // the property. The difference is observable: `[ …{}[yield] ] = it` suspends
+        // before the first step, so an iterator with no `next` still gets its `return`
+        // called by `it.return()` instead of failing up front
+        // (`array-rest-iter-rtrn-close-err`).
+        if let Value::Object(object) = &iterator.next
+            && object.is_callable()
+        {
             let result =
                 self.call_value(iterator.next.clone(), iterator.object.clone(), Vec::new())?;
             let Some(result) = result.as_object().cloned() else {
@@ -14972,10 +15090,14 @@ impl<'a> Interp<'a> {
                 .unwrap_or(Value::Undefined);
             return Ok((value, false));
         }
-        // An iterator whose `next` is not callable is treated as exhausted, which is
-        // what `for (x of {})` relies on: `for_of_start` has already refused the ones
-        // that are not iterable at all.
-        Ok((Value::Undefined, true))
+        // §7.4.4: `next` was read by `GetIteratorDirect` but its callability is only
+        // tested at the call. Treating a non-callable `next` as "exhausted" instead made
+        // `Object.fromEntries({[Symbol.iterator]: () => ({next: null})})` succeed with an
+        // empty object, where §21.1.2.2's `? IteratorStepValue` must throw a `TypeError`.
+        Err(Signal::Throw(self.make_error(
+            "TypeError",
+            "iterator's next method is not callable",
+        )))
     }
 
     /// `[...iterable]`: append everything the iterator yields, and answer the next

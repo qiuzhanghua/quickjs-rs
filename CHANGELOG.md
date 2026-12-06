@@ -2,6 +2,75 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.19 — 2026-12-05
+
+**迭代器关闭的四条规则，和 TDZ 写入的缺失。** `test/language` **22537 → 22629（95.3%）**，
+逐用例 **+92 / −0**；`test/built-ins` 仍是 **18351/18351、0 失败**。
+
+四个 `dstr` 目录全部清零：`expressions/assignment/dstr` 30 → 0、
+`statements/for-of/dstr` 25 → 0、`statements/for-in/dstr` 4 → 0、
+`expressions/object/dstr` 3 → 0。
+
+### 迭代器关闭：一个错误的 `continue` 牵扯出五处
+
+起点是 19 条「模式中途异常时要关闭迭代器」。挖下去发现 `Interp::catch_here` ——
+异常展开时扫栈找 catch 标记 —— **跳过了 `CatchOffset(0)`**，而那是枚举器标记，
+不是空标记：
+
+```rust
+if let Value::CatchOffset(offset) = top {
+    if offset == 0 { continue; }   // 参考实现是 JS_IteratorClose(…, TRUE) 再继续
+```
+
+后果远大于解构：**任何函数体抛异常退出的 `for of` 都不会关闭迭代器**。
+`for (const x of xs) { throw new Error }` 从来没调用过 `return()`，而我们一个测试都没发现。
+改为按参考实现展开：关掉迭代器，继续往外走。
+
+沿着这条线又找到四处：
+
+* **`next()` 抛出时不该关闭。**`[ , ] = iterable` 要求 `returnCount === 0`。参考实现的做法是
+  在 `js_for_of_next` 返回 −1 前把迭代器槽位写成 `undefined` —— 关闭路径看到 `undefined`
+  自然跳过。照做。
+* **`next` 不可调用是 `IteratorNext` 的错，不是 `GetIterator` 的。**我们把它提前到
+  `for_of_start`，于是 `[...{}[yield]] = it` 在挂起之前就抛 `TypeError`；而它在
+  `yield` 处停下、由 `it.return()` 去关闭的路径根本走不到。移回 step。
+* **`for await` 的标记要在 step 前禁用、await 后恢复。**否则 Promise 拒绝会被关两次：
+  `AsyncFromSyncIterator` 自己关一次，循环的标记再关一次（`for-await-next-rejected-promise-close`
+  数到 `returnCount === 2`）。
+* **成员目标要在取值之前求引用。**`[ {}[thrower()] ] = iterable` 的 `nextCount` 必须是 0 ——
+  引用先算、且算它时异常仍要关闭迭代器（因为那一步记录还活着）。数组模式与 rest 都改成
+  先算引用（`prepare_member_target` / `store_member_value`）。
+* **模式本身是一个「打开的迭代器」。**`function* g(){ [ {} = yield ] = it }` 被 `return()`
+  恢复时要关闭它。为此 `destructure_array` 注册一个 `has_iterator` 的跳转目标，
+  `emit_unwind_for_return` 的 `nip_catch` 正好能露出它留下的 `iter next` 对。
+
+### TDZ：写入从来没检查过
+
+`x = 1; let x` 不抛异常。`PutLocCheck` 检查的是**要存进去的值**是否 `Uninitialized` ——
+那个值永远不是；应该检查**槽位当前的内容**。闭合变量（`PutVarRefCheck`）与词法全局
+（`put_global`）三条路径全缺同一件事。读一直是好的，所以只有写入漏了。
+顺手带上 `statements/let/*-set-before-initialization` 三条。
+
+### 对象展开丢掉全部符号键
+
+`CopyDataProperties` 里有一行 `if as_key.is_symbol() { continue; }`，注释写「展开只复制字符串键」。
+§7.3.25 第 4 步走的是 `[[OwnPropertyKeys]]`，符号键也在内。所有 `{...o}` 与所有对象 rest
+元素都在静默丢符号键。同时对象 rest 的排除表原本被压成字符串，于是
+`{[sym]: a, ...rest}` 排不掉 `sym` —— 现在整条链用 `PropertyKey`，符号按身份比较。
+
+### 解析器的四道早期错误
+
+`[...x,]`、`[...x = 1]`、`{...rest,}`、`{rest = 1}`、严格模式 `{ eval = 0 } = {}`。
+前两个形态作为**字面量**合法，所以不能在书写处报错；记录在一张按 span 索引的旁表里
+（和已有的 `cover_inits` 同一手法），等字面量真的被当作模式时再报。
+
+### 仍然不对的两处（已记录，未修）
+
+* `{[k]: o.p} = src` 的求值顺序：目标是成员时，规范要求**先算目标引用再读源属性**，我们相反。
+  要改得在已经通过 900 条的模式路径里做栈重排，风险高于收益（2 条用例）。
+* `({__proto__: a, __proto__: b} = {})` 应合法（重复 `__proto__` 只约束字面量）。修它需要
+  把这条检查也推迟到「确定不是模式」之后，而推迟点覆盖不全反而会把现在正确的报错放过去（1 条用例）。
+
 ## v0.17.18 — 2026-12-05
 
 **私有名的词法作用域，与解构的运行时排除表。** `test/language` **22434 → 22537（94.9%）**，

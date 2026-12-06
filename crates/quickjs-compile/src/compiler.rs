@@ -4094,6 +4094,19 @@ impl Compiler {
     }
 
     /// `[…]` on the left: drain an iterator, binding one target per element.
+    ///
+    /// A target that stores into a **property** — `[o.p] = it` — has its reference worked
+    /// out *before* the value is pulled. That ordering is observable twice over
+    /// (`array-elem-iter-thrw-close`):
+    ///
+    /// * `next` must not have been called yet when the reference throws, so
+    ///   `[ {}[thrower()] ] = iterable` reports `nextCount === 0`;
+    /// * the iterator must still be closed, because the throw happens while the record is
+    ///   live — which is `catch_here`'s `catch_offset 0` doing its work.
+    ///
+    /// Doing it the other way round — pull the value, then evaluate the reference — got
+    /// both wrong: an extra `next` call, and, when the reference threw, an iterator that had
+    /// already been drained past.
     fn destructure_array(
         &mut self,
         elements: &[Option<PatternElement>],
@@ -4104,12 +4117,46 @@ impl Compiler {
         // pattern accepts any iterable and closes the iterator when the pattern ends
         // early. `for_of_next` pushes the value and a `done` flag; the flag comes off
         // first because it is on top.
+        //
+        // It also counts as an open iterator for `return` and `break`: a pattern is not a
+        // loop, but the record is live across everything the pattern evaluates, so
+        // `function* g(){ [ {} = yield ] = it }` resumed with `return()` has to close it
+        // (`array-elem-iter-rtrn-close`). `emit_unwind_for_return` finds it by this entry
+        // and `nip_catch` uncovers exactly the `iter next` pairs it left behind.
+        //
+        // A `break`/`continue` cannot occur inside a pattern, so `names` and both labels
+        // are empty and `drop_count` — read only by that unreachable path — keeps the
+        // reference's 2.
+        self.push_jump_target(JumpTarget {
+            names: Vec::new(),
+            break_label: None,
+            continue_label: None,
+            drop_count: 2,
+            finally_label: None,
+            is_regular_stmt: false,
+            has_iterator: true,
+            is_async_iterator: false,
+        });
         self.emit(Opcode::ForOfStart, &[]);
         for element in elements {
-            self.emit(Opcode::ForOfNext, &[Op::Int(0)]);
-            self.emit(Opcode::Drop, &[]);
             match element {
-                Some(PatternElement::Pattern(pattern)) => self.destructure(pattern, decl)?,
+                Some(PatternElement::Pattern(pattern)) => {
+                    match Self::member_element_target(pattern, decl) {
+                        // A prepared reference sits above the record, so `for_of_next` is
+                        // told how many values are in the way.
+                        Some(member) => {
+                            let extra = self.prepare_member_target(member)?;
+                            self.emit(Opcode::ForOfNext, &[Op::Int(extra)]);
+                            self.emit(Opcode::Drop, &[]);
+                            self.destructure_prepared(pattern, member)?;
+                        }
+                        None => {
+                            self.emit(Opcode::ForOfNext, &[Op::Int(0)]);
+                            self.emit(Opcode::Drop, &[]);
+                            self.destructure(pattern, decl)?;
+                        }
+                    }
+                }
                 Some(PatternElement::Property { span, .. }) => {
                     return Err(SyntaxError::new(
                         "a property pattern is not a valid array element",
@@ -4117,18 +4164,31 @@ impl Compiler {
                     ));
                 }
                 // An elision skips the value, which is already on the stack.
-                None => self.emit(Opcode::Drop, &[]),
+                None => {
+                    self.emit(Opcode::ForOfNext, &[Op::Int(0)]);
+                    self.emit(Opcode::Drop, &[]);
+                    self.emit(Opcode::Drop, &[]);
+                }
             }
         }
         if let Some(rest) = rest {
             // The remaining values go into a fresh array. The target and its running
             // index stay on the stack above the iterator, which is what the operand of
             // `for_of_next` accounts for: two values sit above the iterator triple.
+            let prepared = match decl {
+                None => Self::member_rest_target(rest),
+                // A binding pattern cannot store into a property.
+                Some(_) => None,
+            };
+            let extra = match prepared {
+                Some(member) => 2 + self.prepare_member_target(member)?,
+                None => 2,
+            };
             self.emit(Opcode::ArrayFrom, &[Op::Int(0)]);
             self.emit(Opcode::Push0, &[]);
             let top = self.new_label();
             self.place_label(top);
-            self.emit(Opcode::ForOfNext, &[Op::Int(2)]);
+            self.emit(Opcode::ForOfNext, &[Op::Int(extra)]);
             let done = self.new_label();
             self.emit_jump(Opcode::IfTrue, done, &[]);
             self.emit(Opcode::DefineArrayEl, &[]);
@@ -4137,10 +4197,101 @@ impl Compiler {
             self.place_label(done);
             self.emit(Opcode::Drop, &[]);
             self.emit(Opcode::Drop, &[]);
-            self.destructure_rest(rest, decl)?;
+            match prepared {
+                Some(member) => self.store_member_value(member)?,
+                None => self.destructure_rest(rest, decl)?,
+            }
         }
         self.emit(Opcode::IteratorClose, &[]);
+        self.pop_jump_target();
         Ok(())
+    }
+
+    /// The property an array element stores into, when it stores into one at all.
+    ///
+    /// `Assign` is peeled because `[o.p = d] = it` evaluates `o.p`'s reference at the same
+    /// point `[o.p] = it` does; the default value is applied afterwards, on the pulled
+    /// value. Nothing deeper is: a nested pattern's own targets are reached by recursing
+    /// into `destructure`, and those never straddle a `for_of_next`.
+    fn member_element_target(
+        pattern: &Pattern,
+        decl: Option<VarDeclKind>,
+    ) -> Option<&ast::MemberPattern> {
+        if decl.is_some() {
+            return None;
+        }
+        match &pattern.kind {
+            PatternKind::Member(member) => Some(member),
+            PatternKind::Assign { target, .. } => Self::member_element_target(target, decl),
+            _ => None,
+        }
+    }
+
+    /// The same, for a rest element.
+    fn member_rest_target(rest: &RestElement) -> Option<&ast::MemberPattern> {
+        match rest {
+            RestElement::Member(member) => Some(member),
+            RestElement::Pattern(pattern) => match &pattern.kind {
+                PatternKind::Member(member) => Some(member),
+                _ => None,
+            },
+        }
+    }
+
+    /// Push a member target's reference — the object, and the key when the property is
+    /// computed — and answer how many values that put above the iterator record.
+    fn prepare_member_target(&mut self, member: &ast::MemberPattern) -> Result<i32, SyntaxError> {
+        self.expr(&member.object)?;
+        match &member.property {
+            MemberProp::Ident(_) | MemberProp::Private(_) => Ok(1),
+            MemberProp::Computed(index) => {
+                self.expr(index)?;
+                Ok(2)
+            }
+        }
+    }
+
+    /// Store the value on top of the stack through a prepared member reference.
+    ///
+    /// `obj value` for a named property, `obj key value` for a computed one — the orders
+    /// `put_field` and `put_array_el` take, so no reordering is needed here. The `swap` and
+    /// `rot3l` in [`Compiler::destructure`]'s member case exist only because *it* starts
+    /// with the value already on the stack.
+    fn store_member_value(&mut self, member: &ast::MemberPattern) -> Result<(), SyntaxError> {
+        match &member.property {
+            MemberProp::Ident(name) => {
+                self.emit(Opcode::PutField, &[Op::Atom(Atom::from_text(&name.name))]);
+            }
+            MemberProp::Computed(_) => self.emit(Opcode::PutArrayEl, &[]),
+            MemberProp::Private(name) => {
+                let binding = format!("#{}", name.name);
+                let (kind, setter) = self.private_use(&binding, member.span)?;
+                self.private_store(&binding, kind, setter.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The value of an array element whose member reference is already prepared.
+    ///
+    /// Only the default-value test differs from [`Compiler::destructure`]: the reference
+    /// and the value are both on the stack while the test runs, which is why the object is
+    /// evaluated before the default rather than after it.
+    fn destructure_prepared(
+        &mut self,
+        pattern: &Pattern,
+        member: &ast::MemberPattern,
+    ) -> Result<(), SyntaxError> {
+        if let PatternKind::Assign { default, .. } = &pattern.kind {
+            let has_value = self.new_label();
+            self.emit(Opcode::Dup, &[]);
+            self.emit(Opcode::IsUndefined, &[]);
+            self.emit_jump(Opcode::IfFalse, has_value, &[]);
+            self.emit(Opcode::Drop, &[]);
+            self.expr(default)?;
+            self.place_label(has_value);
+        }
+        self.store_member_value(member)
     }
 
     /// `{…}` on the left: read properties off one boxed source object.

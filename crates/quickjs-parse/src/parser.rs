@@ -54,6 +54,15 @@ struct Snapshot<'a> {
     private: Vec<PrivateEnv>,
     top_level: bool,
     cover_inits: Vec<Span>,
+    /// Spans of array and object literals whose **last** element is a spread followed by
+    /// a trailing comma — `[...x,]`, `{...rest,}`.
+    ///
+    /// Both are valid *literals*, so the parser cannot reject them where they are written;
+    /// both are early errors once the literal turns out to be a destructuring pattern
+    /// (`[ AssignmentElementList , ]` has no room for a rest element, and
+    /// `{[AssignmentRestProperty]}` has none either). Recorded here and consulted by
+    /// `expr_to_pattern`, the same way `cover_inits` records `{a = 1}`.
+    spread_trailing_comma: Vec<Span>,
     pending_exports: Vec<(String, Span)>,
     current_legacy_octal: bool,
     scopes: Vec<Scope>,
@@ -398,6 +407,8 @@ pub struct Parser<'a> {
     /// the object is converted to a destructuring pattern, so any entry left
     /// over at the end of a statement is a syntax error.
     cover_inits: Vec<Span>,
+    /// The same idea for `[...x,]` / `{...rest,}`; see [`Parser::spread_trailing_comma`].
+    spread_trailing_comma: Vec<Span>,
     /// `export {name}` clauses whose local binding still has to be checked
     /// against the module's declared names (forward references are legal).
     pending_exports: Vec<(String, Span)>,
@@ -600,6 +611,7 @@ impl<'a> Parser<'a> {
             max_depth: DEFAULT_MAX_DEPTH,
 
             cover_inits: Vec::new(),
+            spread_trailing_comma: Vec::new(),
             pending_exports: Vec::new(),
             in_formal_parameters: false,
             scopes: vec![Scope::function(Vec::new())],
@@ -989,6 +1001,7 @@ impl<'a> Parser<'a> {
             private: self.private.clone(),
             top_level: self.top_level,
             cover_inits: self.cover_inits.clone(),
+            spread_trailing_comma: self.spread_trailing_comma.clone(),
             pending_exports: self.pending_exports.clone(),
             current_legacy_octal: self.current_legacy_octal,
             scopes: self.scopes.clone(),
@@ -1008,6 +1021,7 @@ impl<'a> Parser<'a> {
         self.private = snap.private;
         self.top_level = snap.top_level;
         self.cover_inits = snap.cover_inits;
+        self.spread_trailing_comma = snap.spread_trailing_comma;
         self.pending_exports = snap.pending_exports;
         self.current_legacy_octal = snap.current_legacy_octal;
         self.scopes = snap.scopes;
@@ -3499,6 +3513,7 @@ impl<'a> Parser<'a> {
             }
             ExprKind::Paren(inner) => self.expr_to_pattern_inner(*inner, kind, nested),
             ExprKind::Array { elements } => {
+                self.check_spread_trailing_comma(span, "rest element must be the last one")?;
                 let mut out = Vec::new();
                 let mut rest = None;
                 let count = elements.len();
@@ -3528,6 +3543,7 @@ impl<'a> Parser<'a> {
                 ))
             }
             ExprKind::Object(properties) => {
+                self.check_spread_trailing_comma(span, "assignment rest property must be last")?;
                 self.cover_inits
                     .retain(|cover| !span_contains(span, *cover));
                 let mut out = Vec::new();
@@ -3572,6 +3588,14 @@ impl<'a> Parser<'a> {
                 // `{a = 1}` inside a pattern: the target must itself be a pattern.
                 let target = match target.kind {
                     PatternKind::Ident(ident) => {
+                        // The name checks the bare-identifier arm below runs have to run
+                        // here too, because this arm copies the identifier straight into a
+                        // pattern instead of recursing. `{ eval = 0 } = {}` is a
+                        // `SyntaxError` in strict mode for exactly that reason
+                        // (`obj-id-init-simple-strict`), and a shorthand with a default is
+                        // the only way to reach a pattern target without passing through
+                        // the other arm.
+                        self.check_target_name(&ident.name, ident.span, kind)?;
                         Pattern::new(PatternKind::Ident(ident), target.span)
                     }
                     other => {
@@ -3629,6 +3653,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Reject a literal recorded as `[…spread,]` now that it has turned out to be a
+    /// destructuring pattern.
+    fn check_spread_trailing_comma(&mut self, span: Span, message: &str) -> Result<()> {
+        if let Some(position) = self.spread_trailing_comma.iter().position(|s| *s == span) {
+            self.spread_trailing_comma.remove(position);
+            return Err(self.error_at(message, span));
+        }
+        // Anything nested inside is consumed by its own conversion, so a leftover can only
+        // belong to a literal that never became a pattern; dropping those keeps the table
+        // from growing across a whole script.
+        self.spread_trailing_comma
+            .retain(|candidate| !span_contains(span, *candidate));
+        Ok(())
+    }
+
+    /// The early errors on a name used as an assignment or binding target.
+    ///
+    /// Shared by the two paths that turn an identifier into a pattern: a bare one, and the
+    /// target of a shorthand default (`{a = 1}`), which does not recurse.
+    fn check_target_name(&mut self, name: &str, span: Span, kind: TargetKind) -> Result<()> {
+        if kind == TargetKind::Binding {
+            self.check_binding_name(name, span)?;
+        } else {
+            self.check_identifier(name, span)?;
+            if self.strict && (name == "eval" || name == "arguments") {
+                return Err(self.error_at(
+                    format!("invalid assignment to '{name}' in strict mode"),
+                    span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn expr_to_rest(&mut self, expr: Expr, kind: TargetKind) -> Result<RestElement> {
         // Array and object literals wrap their spread elements, so the target is
         // one level in.
@@ -3636,6 +3694,15 @@ impl<'a> Parser<'a> {
             ExprKind::Spread(inner) => *inner,
             other => Expr::new(other, expr.span),
         };
+        // `[...x = 1] = []`. The literal form is a *spread of an assignment*, which is
+        // legal, so this is where the pattern reading has to refuse it: §14.3's
+        // `RestElement : ... BindingIdentifier` has no room for an initializer, and the
+        // reference says the same in `js_parse_destructuring_element`.
+        if let ExprKind::Assign { op, .. } = &expr.unparen().kind
+            && op.is_simple()
+        {
+            return Err(self.error_at("rest element cannot have a default value", expr.span));
+        }
         if kind == TargetKind::Binding {
             return Ok(RestElement::Pattern(
                 self.expr_to_pattern_inner(expr, kind, true)?,
@@ -4840,13 +4907,18 @@ impl<'a> Parser<'a> {
         let start = self.current.span.start;
         self.expect_punct(Punct::LBracket)?;
         let mut elements = Vec::new();
+        // Whether the comma just consumed came after a spread *and* closed the literal,
+        // which is `[...x,]` — legal as a literal, an early error as a pattern.
+        let mut spread_comma_closed = false;
         while !self.at_punct(Punct::RBracket) {
             if self.at_punct(Punct::Comma) {
                 self.bump()?;
                 elements.push(None);
+                spread_comma_closed = false;
                 continue;
             }
-            if self.at_punct(Punct::Ellipsis) {
+            let spread = self.at_punct(Punct::Ellipsis);
+            if spread {
                 let spread_start = self.current.span.start;
                 self.bump()?;
                 let argument = self.parse_assignment(true)?;
@@ -4861,12 +4933,14 @@ impl<'a> Parser<'a> {
             if !self.eat_punct(Punct::Comma)? {
                 break;
             }
+            spread_comma_closed = spread && self.at_punct(Punct::RBracket);
         }
         self.expect_punct(Punct::RBracket)?;
-        Ok(Expr::new(
-            ExprKind::Array { elements },
-            self.span_from(start),
-        ))
+        let span = self.span_from(start);
+        if spread_comma_closed {
+            self.spread_trailing_comma.push(span);
+        }
+        Ok(Expr::new(ExprKind::Array { elements }, span))
     }
 
     fn parse_object_literal(&mut self) -> Result<Expr> {
@@ -4874,6 +4948,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(Punct::LBrace)?;
         let mut properties: Vec<ObjectProperty> = Vec::new();
         let mut proto_count = 0;
+        let mut spread_comma_closed = false;
         while !self.at_punct(Punct::RBrace) {
             let property_start = self.current.span.start;
             if self.at_punct(Punct::Ellipsis) {
@@ -5050,15 +5125,20 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
+            // `{…, …}` — whether the property just pushed was a spread is what decides
+            // whether the comma that closed the literal is the illegal one.
+            let spread = matches!(properties.last(), Some(ObjectProperty::Spread(_)));
             if !self.eat_punct(Punct::Comma)? {
                 break;
             }
+            spread_comma_closed = spread && self.at_punct(Punct::RBrace);
         }
         self.expect_punct(Punct::RBrace)?;
-        Ok(Expr::new(
-            ExprKind::Object(properties),
-            self.span_from(start),
-        ))
+        let span = self.span_from(start);
+        if spread_comma_closed {
+            self.spread_trailing_comma.push(span);
+        }
+        Ok(Expr::new(ExprKind::Object(properties), span))
     }
 
     fn parse_template(&mut self) -> Result<TemplateLiteral> {

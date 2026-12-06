@@ -10,7 +10,7 @@ parameter/body restrictions of a strict-mode function.
 
 ```toml
 [dependencies]
-quickjs-parse = "0.17.18"
+quickjs-parse = "0.17.19"
 ```
 
 The package is `quickjs-parse` but the library is `js_parse`:
@@ -64,7 +64,7 @@ syntax error instead of overflowing the stack.
 <!-- generated:capability -->
 | | measured | value |
 |---|---|---|
-| test262 `test/language` (syntax, early errors, evaluation) | runnable | **22537/23745** (94.9%) |
+| test262 `test/language` (syntax, early errors, evaluation) | runnable | **22629/23745** (95.3%) |
 <!-- /generated:capability -->
 
 ## Status
