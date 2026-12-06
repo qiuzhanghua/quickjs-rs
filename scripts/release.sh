@@ -190,7 +190,10 @@ else
     # section, cut at the first sentence for the same reason the release title is.
     headline=$(printf '%s' "$section" | grep -m1 -oE '\*\*.*\*\*' | sed 's/^\*\*//; s/\*\*$//')
     headline=${headline%%。*}
-    run git tag -a "$tag" -m "release: $tag（${headline:-$tag}）"
+    # `${tag}` and not `$tag`: bash 3.2 (macOS) treats the UTF-8 continuation bytes of the
+    # following `（` as part of the variable name, so `$tag（` reads as the unbound variable
+    # `tag\xef\xbc\x88` and `set -u` aborts the release. Braces end the name explicitly.
+    run git tag -a "$tag" -m "release: ${tag}（${headline:-$tag}）"
 fi
 
 # ---------------------------------------------------------------------------
