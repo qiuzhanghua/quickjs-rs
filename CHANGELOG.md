@@ -2,6 +2,57 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.32 — 2026-12-06
+
+**模板对象要有身份，属性定义要真的"定义"。**
+`test/language` **23215 → 23228（98.8%）**，失败 **284 → 271**；`test/built-ins` 仍
+**18351/18351、0 失败**。`expressions/object` 20 → 10，`expressions/tagged-template` 16 →
+23（共 24），`expressions/template-literal` **57/57（100%）**。
+
+### 模板对象按调用点缓存，并且真的冻结
+
+```js
+function run(){ tag`head${a}tail` }
+run(); run();   // 两次必须拿到同一个对象
+```
+
+§13.2.8.1 把它放在 realm 的 `[[TemplateMap]]` 里、按 **parse node** 索引。运行时没有
+parse node，而且这个引擎每次建闭包都会新建一个 `CompiledCode`，所以代码对象也不能当键
+（`factory()()` 的两次调用会得到两个对象）。做法是编译期给每个站点发一个**进程内唯一**的
+编号，写进 `Constant::Template`：同一个函数体的所有闭包共享它，每次 `eval` 编译新单元就
+换新的——正好是 `cache-eval-inner-function` 要的「同一 eval 内相同、不同 eval 之间不同」。
+
+顺带真的 `SetIntegrityLevel(frozen)`：原来只 `set_extensible(false)`，下标仍然可写可配置，
+而 `template-object` 用 `verifyProperty` 逐条查。
+
+### `define_array_el` 走的是 `[[Set]]`，不是 `CreateDataProperty`
+
+计算键的对象字面量和类字段都用这个操作码，而它落到 `write_field_key`——普通赋值的路径。
+于是 `{ ['__proto__']: v }` 沿原型链找到 `Object.prototype` 的 `__proto__` 访问器，**把原型
+改了**，还不留下自有属性（`computed-__proto__`、`__proto__-duplicate-computed`）。
+
+抽出一个 `define_field`（`CreateDataPropertyOrThrow`），两个操作码共用。它还要挡一件
+`object_define_own_property` 挡不住的事：那个函数只校验**局部描述符**（内部调用传的是整份
+`Property`，属性位不代表"描述符说了什么"），所以不可配置既有属性会被直接覆盖。补上后
+`class C { static ['prototype'] = 1 }` 才按规范抛 `TypeError`。
+
+### `{ __proto__: undefined }` 不改原型
+
+§13.2.5.1 step 6：值不是对象也不是 `null` 时**什么都不做**。我们把原始值当成了"没有原型"，
+结果 `{ __proto__: 1 }` 得到了 `null` 原型（`__proto__-value-non-object`）。
+
+### `{* foo}` / `{async foo}` / `{get foo}` 是早期错误
+
+修饰符吃掉了却没有 `( … ) { … }`，那就是压根不是属性定义。原来当成普通简写解析，然后运行
+时报"名字未定义"，而规范要的是解析期 `SyntaxError`（`prop-def-invalid-{star,async}-prefix`）。
+
+### BigInt 可以做属性名
+
+§12.9.7 允许 `BigIntLiteral` 作 `PropertyName`，键是它的**十进制数值**：`{ 0x10n: 1 }` 的键是
+`"16"`。走 `f64` 会把 `999999999999999999n` 舍入——而那正是测试挑的值——所以在十进制字符
+串上做乘法。另外模板里的 `\01` 之类**不再**被标记成 legacy octal：`NotEscapeSequence` 不是
+`OctalEscapeSequence`，带标签的模板写在严格模式里也合法。
+
 ## v0.17.31 — 2026-12-06
 
 **class 的早期错误和 `this` 的初始状态。**

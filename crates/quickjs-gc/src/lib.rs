@@ -768,6 +768,14 @@ impl<T: Trace + 'static> Gc<T> {
         self.ptr == other.ptr
     }
 
+    /// A stable identity for the box, for tables keyed by "which object is this".
+    ///
+    /// Only meaningful while some handle keeps the box alive, which is the case for every
+    /// caller: a live `Gc` is what is being hashed.
+    pub fn identity(&self) -> usize {
+        self.ptr.as_ptr() as *const () as usize
+    }
+
     /// A mutable borrow of the value, when this handle is its *only* owner.
     ///
     /// This is what lets a string grow in place: `s += "abc"` in a loop is a copy of the

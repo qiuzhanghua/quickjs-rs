@@ -267,6 +267,15 @@ pub struct Realm {
     well_known_symbols: WellKnownSymbols,
     /// The classes the host registered, and the prototype each one hands its instances.
     pub host_classes: HostClasses,
+    /// `[[TemplateMap]]` — §13.2.8.1 `GetTemplateObject`'s registry, keyed by call site.
+    ///
+    /// The spec keys it by *parse node*, which the runtime does not have; a compiled code
+    /// object plus the index of the `push_const` that names the template is the same
+    /// thing, because that pair is exactly one source location. It also gives the answer
+    /// the tests demand for `eval`: each `eval` call compiles a fresh code object, so two
+    /// calls of `eval("tag`${a}`")` see different objects while two iterations of a loop
+    /// *inside* one eval see the same one (`cache-eval-inner-function`).
+    template_map: std::collections::HashMap<u32, js_gc::WeakGc<JsObject>>,
 }
 
 /// The host's class registry: the `JS_NewClass` / `JS_SetClassProto` half of the class API.
@@ -1402,6 +1411,7 @@ impl<'a> Interp<'a> {
                 iterator_protos: std::collections::BTreeMap::new(),
                 well_known_symbols: WellKnownSymbols::default(),
                 host_classes: HostClasses::new(),
+                template_map: std::collections::HashMap::new(),
             },
             frames: Vec::new(),
             free_values: Vec::new(),
@@ -11953,51 +11963,25 @@ impl<'a> Interp<'a> {
                 // `{m: (0, function(){})}` stays anonymous. Naming every function that
                 // reaches a property definition got that case wrong, and the compiler is
                 // the only place that can tell the two apart.
-                if let Some(target) = object.as_object() {
-                    // Only an *array* stores into the element vector. A numeric key
-                    // on an ordinary object is an ordinary property, which is what
-                    // makes `{1: 'a'}` iterate as a key rather than disappear.
-                    let stored = target.is_array()
-                        && key.as_str().and_then(array_index).is_some_and(|index| {
-                            target.array_set(self.heap, index as usize, value.clone())
-                        });
-                    if !stored {
-                        // `CreateDataPropertyOrThrow`, not a raw table insert: a class
-                        // field is defined with `[[DefineOwnProperty]]`, so a frozen
-                        // receiver throws (`class Test { f = Object.freeze(this); g = 1 }`
-                        // must fail on `g`) and a **proxy** receiver runs its
-                        // `defineProperty` trap (`class-field-is-observable-by-proxy`
-                        // counts the trap's calls). `define_data_key` writes straight into
-                        // the table, which did neither.
-                        // `?` and not `unwrap_or(false)`: a proxy's `defineProperty` trap
-                        // may *throw*, and that exception is the answer
-                        // (`public-class-field-initialization-is-visible-to-proxy` throws
-                        // a `Test262Error` from the trap and expects it, not a `TypeError`).
-                        let defined =
-                            self.object_define_own_property(target, &key, Property::data(value))?;
-                        if !defined {
-                            let target = Value::Object(target.clone());
-                            return Err(Signal::Throw(self.make_error(
-                                "TypeError",
-                                &format!(
-                                    "cannot define property '{key}' of {}",
-                                    target.to_js_string()
-                                ),
-                            )));
-                        }
-                    }
-                }
+                self.define_field(&object, &key, value)?;
                 self.push(object);
             }
             DefineArrayEl => {
                 // `obj key value -> obj key`. The *value* form of the key is what goes
                 // back on the stack — the compiler stores it into the pattern's binding —
                 // so the symbol is not stringified on the way through.
+                //
+                // `define_field` and not `write_field_key`: this is `CreateDataProperty`,
+                // and only the define algorithm gives `{ ['__proto__']: v }` an ordinary
+                // own property. Going through `[[Set]]` found `Object.prototype`'s
+                // `__proto__` accessor on the prototype chain and *changed the prototype*
+                // instead, and it would have called a user setter from a literal
+                // (`computed-__proto__`, `__proto__-duplicate-computed`).
                 let value = self.pop();
                 let key_value = self.pop();
                 let object = self.peek(0);
                 let key = self.propkey(&key_value)?;
-                self.write_field_key(&object, &key, value)?;
+                self.define_field(&object, &key, value)?;
                 self.push(key_value);
             }
             SetHomeObject => {
@@ -12181,9 +12165,16 @@ impl<'a> Interp<'a> {
                 self.push(object);
             }
             SetProto => {
+                // `{ __proto__: v }` — §13.2.5.1 step 6: nothing is defined and nothing is
+                // changed unless `v` is an object or `null`. A primitive was taken as "no
+                // prototype" instead, so `{ __proto__: undefined }` came out with `null`
+                // where the answer is an ordinary object
+                // (`__proto__-value-non-object`).
                 let proto = self.pop();
                 let object = self.pop();
-                if let Some(target) = object.as_object() {
+                if matches!(proto, Value::Null | Value::Object(_))
+                    && let Some(target) = object.as_object()
+                {
                     target.set_proto(proto.as_object().cloned());
                 }
                 self.push(object);
@@ -12637,7 +12628,23 @@ impl<'a> Interp<'a> {
             }
             // A tagged template's call site: a frozen array of the cooked chunks with a
             // frozen `raw` array beside it, which is what `String.raw` reads back.
-            Some(Constant::Template { cooked, raw }) => {
+            //
+            // §13.2.8.1 caches it on the realm: `runTemplate()` called twice must hand the
+            // tag the *same* object, and only a registry gives that. The site is
+            // (code object, constant index) — see [`Realm::template_map`].
+            Some(Constant::Template { site, cooked, raw }) => {
+                // Weakly held, and reaped when the map gets crowded: a program that calls
+                // `eval` with a tagged template in a loop compiles a fresh site each time,
+                // and keeping a strong handle would grow this map without bound. Losing an
+                // expired entry costs nothing — nothing is using the object it named.
+                if let Some(cached) = self
+                    .realm
+                    .template_map
+                    .get(site)
+                    .and_then(|weak| weak.upgrade())
+                {
+                    return Ok(Value::Object(cached));
+                }
                 let cooked_values: Vec<Value> = cooked
                     .iter()
                     .map(|chunk| match chunk {
@@ -12648,13 +12655,25 @@ impl<'a> Interp<'a> {
                 let raw_values: Vec<Value> =
                     raw.iter().map(|text| self.string(text.clone())).collect();
                 let raw_array = self.new_array(raw_values);
-                raw_array.set_extensible(false);
                 let template = self.new_array(cooked_values);
                 template.define(
                     "raw",
-                    Property::with_attributes(Value::Object(raw_array), false, false),
+                    Property::with_attributes(Value::Object(raw_array.clone()), false, false),
                 );
-                template.set_extensible(false);
+                // `SetIntegrityLevel(…, frozen)`, not just a refusal of new properties: the
+                // template object's indices have to be non-writable and non-configurable, and
+                // so does `length`. `set_extensible(false)` alone left every index writable,
+                // which is what `template-object` checks with `verifyProperty`.
+                // An array of template strings cannot be a proxy, so neither call can be
+                // refused — `freeze_object` is `?` rather than best-effort on purpose.
+                crate::builtins::object::freeze_object(self, &raw_array)?;
+                crate::builtins::object::freeze_object(self, &template)?;
+                if self.realm.template_map.len() > 256 {
+                    self.realm
+                        .template_map
+                        .retain(|_, weak| weak.upgrade().is_some());
+                }
+                self.realm.template_map.insert(*site, template.downgrade());
                 Value::Object(template)
             }
             _ => Value::Undefined,
@@ -13767,6 +13786,68 @@ impl<'a> Interp<'a> {
             ));
         };
         Ok(object.carries_brand(&brand))
+    }
+
+    /// `CreateDataPropertyOrThrow(object, key, value)` — §7.3.3.
+    ///
+    /// What a property definition does: `[[DefineOwnProperty]]` with all three attributes
+    /// true. Not `[[Set]]`, which walks the prototype chain and may run a setter there.
+    fn define_field(&mut self, object: &Value, key: &PropertyKey, value: Value) -> JsResult<()> {
+        if let Some(target) = object.as_object() {
+            // `CreateDataProperty` cannot reshape a non-configurable own property: its
+            // descriptor asks for `writable` and `configurable`, and a non-configurable
+            // property may become neither (`class C { static ['prototype'] = 1 }` is a
+            // `TypeError`, since the constructor's `prototype` is both). The general define
+            // path only validates *partial* descriptors — see the note there — so this has
+            // to be said here.
+            if self
+                .object_get_own_property(target, key)?
+                .is_some_and(|existing| {
+                    !existing.configurable && (existing.is_accessor() || !existing.writable)
+                })
+            {
+                return Err(Signal::Throw(self.make_error(
+                    "TypeError",
+                    &format!(
+                        "cannot define property '{key}' of {}",
+                        Value::Object(target.clone()).to_js_string()
+                    ),
+                )));
+            }
+            // Only an *array* stores into the element vector. A numeric key
+            // on an ordinary object is an ordinary property, which is what
+            // makes `{1: 'a'}` iterate as a key rather than disappear.
+            let stored = target.is_array()
+                && key.as_str().and_then(array_index).is_some_and(|index| {
+                    target.array_set(self.heap, index as usize, value.clone())
+                });
+            if !stored {
+                // `CreateDataPropertyOrThrow`, not a raw table insert: a class
+                // field is defined with `[[DefineOwnProperty]]`, so a frozen
+                // receiver throws (`class Test { f = Object.freeze(this); g = 1 }`
+                // must fail on `g`) and a **proxy** receiver runs its
+                // `defineProperty` trap (`class-field-is-observable-by-proxy`
+                // counts the trap's calls). `define_data_key` writes straight into
+                // the table, which did neither.
+                // `?` and not `unwrap_or(false)`: a proxy's `defineProperty` trap
+                // may *throw*, and that exception is the answer
+                // (`public-class-field-initialization-is-visible-to-proxy` throws
+                // a `Test262Error` from the trap and expects it, not a `TypeError`).
+                let defined =
+                    self.object_define_own_property(target, key, Property::data(value))?;
+                if !defined {
+                    let target = Value::Object(target.clone());
+                    return Err(Signal::Throw(self.make_error(
+                        "TypeError",
+                        &format!(
+                            "cannot define property '{key}' of {}",
+                            target.to_js_string()
+                        ),
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn write_field_key(&mut self, object: &Value, key: &PropertyKey, value: Value) -> JsResult<()> {

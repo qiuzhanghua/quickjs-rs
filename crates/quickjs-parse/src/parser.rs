@@ -2684,10 +2684,18 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(PropName::Literal(PropKey::Num(v)))
             }
-            TokenKind::BigInt(big) => Err(self.error(format!(
-                "BigInt property keys are not supported ('{}n')",
-                big.digits
-            ))),
+            // §12.9.7: a `BigIntLiteral` is a valid `PropertyName`, and its name is the
+            // **numeric value** in decimal — `{ 0x10n: 1 }` has the key `"16"`. Going
+            // through `f64` would round `999999999999999999n`, which is exactly the value
+            // `literal-property-name-bigint` picks, so the conversion is done in decimal
+            // digits.
+            TokenKind::BigInt(big) => {
+                self.bump()?;
+                Ok(PropName::Literal(PropKey::Str(Wtf8::new(bigint_key_text(
+                    &big.digits,
+                    big.radix,
+                )))))
+            }
             TokenKind::Punct(Punct::LBracket) => {
                 self.bump()?;
                 let expr = self.parse_assignment(true)?;
@@ -5457,6 +5465,16 @@ impl<'a> Parser<'a> {
                         shorthand: false,
                         span,
                     });
+                } else if is_async || is_generator || accessor.is_some() {
+                    // `{* foo}`, `{async foo}`, `{get foo}`, `{set foo}`: the modifier was
+                    // consumed but no `( … ) { … }` followed, so this is not a property
+                    // definition at all. Without this they parsed as an ordinary shorthand
+                    // and then failed at run time as an undefined name, where the spec makes
+                    // them early errors (`prop-def-invalid-star-prefix`,
+                    // `prop-def-invalid-async-prefix`).
+                    return Err(
+                        self.error_at("invalid property name", self.span_from(property_start))
+                    );
                 } else if self.eat_punct(Punct::Colon)? {
                     let value = self.parse_assignment(true)?;
                     if !is_computed
@@ -5575,6 +5593,38 @@ impl<'a> Parser<'a> {
             expressions,
         })
     }
+}
+
+/// The decimal spelling of a BigInt literal's digits, for use as a property name.
+///
+/// Schoolbook multiply-and-add over a decimal digit string: a literal may be far larger
+/// than any integer type here, and exactness is the whole point of the key being a BigInt.
+fn bigint_key_text(digits: &str, radix: u32) -> String {
+    if radix == 10 {
+        // `0123n` is not a BigInt literal (leading zeros are refused by the scanner), so
+        // the digits are already in their canonical form.
+        return digits.to_string();
+    }
+    // Little-endian decimal digits, so that multiplying by the radix is a single pass.
+    let mut value: Vec<u8> = vec![0];
+    for c in digits.chars() {
+        let digit = c.to_digit(radix).expect("the scanner validated the radix");
+        let mut carry = digit;
+        for slot in value.iter_mut() {
+            let product = u32::from(*slot) * radix + carry;
+            *slot = (product % 10) as u8;
+            carry = product / 10;
+        }
+        while carry > 0 {
+            value.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    value
+        .iter()
+        .rev()
+        .map(|digit| char::from(b'0' + digit))
+        .collect()
 }
 
 /// Which kind of function is being parsed (affects whether a name is required).

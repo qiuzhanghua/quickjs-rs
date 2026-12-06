@@ -1461,6 +1461,15 @@ enum IntegrityLevel {
     Frozen,
 }
 
+/// `SetIntegrityLevel(object, frozen)`, for the runtime's own frozen objects.
+///
+/// The template object is the one place the spec asks for this outside `Object.freeze`, and
+/// it cannot go through the builtin: that reads `Object.preventExtensions`, which a script
+/// may have replaced.
+pub(crate) fn freeze_object(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<()> {
+    set_integrity_level(interp, object, IntegrityLevel::Frozen)
+}
+
 fn set_integrity_level(
     interp: &mut Interp<'_>,
     object: &Gc<JsObject>,

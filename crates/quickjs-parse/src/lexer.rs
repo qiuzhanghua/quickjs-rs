@@ -789,12 +789,19 @@ impl<'a> Lexer<'a> {
                 push_char_units(out, '\0')
             }
             '0' => {
-                // `\0` followed by a digit is a legacy octal escape.
-                self.legacy_octal = true;
-                self.legacy_octal_seen += 1;
+                // A template's `\01` is a `NotEscapeSequence`, not an
+                // `OctalEscapeSequence`: §12.9.6.1's `TemplateCharacters` has no octal
+                // production at all, so tagging it with the legacy-escape flag made a
+                // *tagged* template in strict code a `SyntaxError` when the whole point of
+                // `NotEscapeSequence` is that it is not one
+                // (`tagged-template/invalid-escape-sequences`, which must pass with and
+                // without `"use strict"`).
                 if context == EscapeContext::Template {
                     return Err(self.invalid_escape(context, start));
                 }
+                // `\0` followed by a digit is a legacy octal escape.
+                self.legacy_octal = true;
+                self.legacy_octal_seen += 1;
                 if self.strict {
                     return Err(self.error(
                         "octal escape sequences are not allowed in strict mode",
@@ -837,13 +844,18 @@ impl<'a> Lexer<'a> {
                 // continuation). `\r\n` was already folded by `bump`.
             }
             '1'..='7' => {
-                self.legacy_octal = true;
-                self.legacy_octal_seen += 1;
+                // A template's `\01` is a `NotEscapeSequence`, not an
+                // `OctalEscapeSequence`: §12.9.6.1's `TemplateCharacters` has no octal
+                // production at all, so tagging it with the legacy-escape flag made a
+                // *tagged* template in strict code a `SyntaxError` when the whole point of
+                // `NotEscapeSequence` is that it is not one
+                // (`tagged-template/invalid-escape-sequences`, which must pass with and
+                // without `"use strict"`).
                 if context == EscapeContext::Template {
-                    // Templates never allow octal escapes: this is an invalid
-                    // escape sequence, so `cooked` becomes `undefined`.
                     return Err(self.invalid_escape(context, start));
                 }
+                self.legacy_octal = true;
+                self.legacy_octal_seen += 1;
                 if self.strict {
                     return Err(self.error(
                         "octal escape sequences are not allowed in strict mode",
@@ -867,11 +879,18 @@ impl<'a> Lexer<'a> {
                 out.push(value as u16);
             }
             '8' | '9' => {
-                self.legacy_octal = true;
-                self.legacy_octal_seen += 1;
+                // A template's `\01` is a `NotEscapeSequence`, not an
+                // `OctalEscapeSequence`: §12.9.6.1's `TemplateCharacters` has no octal
+                // production at all, so tagging it with the legacy-escape flag made a
+                // *tagged* template in strict code a `SyntaxError` when the whole point of
+                // `NotEscapeSequence` is that it is not one
+                // (`tagged-template/invalid-escape-sequences`, which must pass with and
+                // without `"use strict"`).
                 if context == EscapeContext::Template {
                     return Err(self.invalid_escape(context, start));
                 }
+                self.legacy_octal = true;
+                self.legacy_octal_seen += 1;
                 if self.strict {
                     return Err(self.error(
                         "octal escape sequences are not allowed in strict mode",

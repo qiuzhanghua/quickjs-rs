@@ -80,6 +80,16 @@ enum StaticInitItem<'a> {
     },
 }
 
+/// The next template-site identity, process-wide.
+///
+/// A counter rather than something derived from the unit: two compilation units that both
+/// number their sites from zero would collide in the realm's registry, and a collision
+/// there is observable — it would hand the *same* template object to two unrelated sites.
+fn next_template_site() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// How one field names its property.
 ///
 /// A computed key is *not* re-evaluated per instance: the reference evaluates it once at
@@ -5193,6 +5203,7 @@ impl Compiler {
     /// because its contents never change; the reference builds one per call site and
     /// reuses it, while this builds one per evaluation, which only `tag` code that
     /// compares template objects across calls could tell apart.
+    /// A fresh template site id. See [`Constant::Template`].
     fn tagged_template(&mut self, tag: &Expr, quasi: &TemplateLiteral) -> Result<(), SyntaxError> {
         let cooked = quasi
             .quasis
@@ -5200,7 +5211,11 @@ impl Compiler {
             .map(|chunk| chunk.cooked.clone())
             .collect();
         let raw = quasi.quasis.iter().map(|chunk| chunk.raw.clone()).collect();
-        let index = self.push_constant(Constant::Template { cooked, raw });
+        let index = self.push_constant(Constant::Template {
+            site: next_template_site(),
+            cooked,
+            raw,
+        });
         let count = quasi.expressions.len() + 1;
         // `o.m`…`` passes `o` as `this`, exactly as `o.m(…)` does.
         if let ExprKind::Member {

@@ -372,6 +372,15 @@ pub enum Constant {
     /// it back verbatim, and a tagged template may legally contain an invalid escape
     /// sequence whose cooked form is `undefined`.
     Template {
+        /// A realm-wide identity for this source location.
+        ///
+        /// §13.2.8.1 keys the template registry by *parse node*, and the runtime needs
+        /// something equally stable: two closures made from one function body must share
+        /// the template object, while two `eval` calls of the same text must not. A closure
+        /// gets a freshly built `CompiledCode` in this engine, so the code object cannot be
+        /// the key; a counter taken at compile time is stable for every closure of the site
+        /// and fresh for every compilation unit.
+        site: u32,
         /// Cooked text; `None` for a chunk with an invalid escape sequence.
         cooked: Vec<Option<Wtf8>>,
         /// Source text of each chunk, verbatim.

@@ -27,7 +27,7 @@ pub mod json;
 pub mod map;
 mod math;
 mod number;
-mod object;
+pub(crate) mod object;
 
 /// Re-exported for `Interp`'s `[[DefineOwnProperty]]`, which runs the same
 /// `ValidateAndApplyPropertyDescriptor` comparison on a merged descriptor.

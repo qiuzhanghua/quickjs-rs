@@ -401,8 +401,9 @@ fn write_constant(out: &mut Vec<u8>, constant: &Constant, options: Options) {
             out.push(3);
             write_function(out, function, options);
         }
-        Constant::Template { cooked, raw } => {
+        Constant::Template { site, cooked, raw } => {
             out.push(4);
+            out.extend_from_slice(&site.to_be_bytes());
             out.extend_from_slice(&(cooked.len() as u32).to_be_bytes());
             for quasi in cooked {
                 match quasi {
@@ -729,6 +730,7 @@ fn read_constant(reader: &mut Reader<'_>) -> Result<Constant, DecodeError> {
         }
         3 => Ok(Constant::Function(Box::new(read_function(reader)?))),
         4 => {
+            let site = reader.u32()?;
             let count = reader.u32()? as usize;
             let mut cooked = Vec::with_capacity(count);
             for _ in 0..count {
@@ -743,7 +745,7 @@ fn read_constant(reader: &mut Reader<'_>) -> Result<Constant, DecodeError> {
             for _ in 0..raw_count {
                 raw.push(reader.string()?);
             }
-            Ok(Constant::Template { cooked, raw })
+            Ok(Constant::Template { site, cooked, raw })
         }
         other => Err(DecodeError::BadTag("constant", other)),
     }
