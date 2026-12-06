@@ -6245,7 +6245,13 @@ impl<'a> Interp<'a> {
             match &parent {
                 Value::Null => (Some(self.realm.function_proto.clone()), None),
                 Value::Object(parent_class) => {
-                    if !parent_class.is_callable() {
+                    // `IsConstructor`, not `IsCallable`: §15.7.14 ClassDefinitionEvaluation
+                    // step 9 rejects a heritage without `[[Construct]]` *before* reading
+                    // `superclass.prototype`, so an arrow function and a generator — both
+                    // callable, neither constructible — are a `TypeError` and their
+                    // `prototype` getter must never run
+                    // (`subclass/superclass-arrow-function`, `…-generator-function`).
+                    if !parent_class.is_constructor() {
                         return Err(Signal::Throw(
                             self.make_error("TypeError", "parent class must be constructor"),
                         ));

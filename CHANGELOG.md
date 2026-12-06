@@ -2,6 +2,62 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.23 — 2026-12-06
+
+**常量折叠删掉了别人要跳进去的那条指令。** `test/language` **23034 → 23071（97.2%）**，
+逐用例 **+37 / −0**；`test/built-ins` 仍是 **18351/18351、0 失败**。
+
+### `if (a && false)` 会走错分支
+
+一个真正的语义错误，不是覆盖率问题：
+
+```js
+var d = {};
+if (d && d.configurable && false) print("then"); else print("else");
+// 我们打 "then"
+```
+
+`&&` 的链在末尾产出一个标签，最后那个操作数紧贴在语句自己的条件跳转前面。
+`fold_constant_conditions` 看到「常量 + 条件跳转」就**把两条都删掉**，可那个常量前面
+正有一个标签指着它 —— 于是标签的槽位空了，而空槽位会解析到**下一条还存在**的指令，
+也就是跳转的另一侧。链结束处的标签成了「跳到 then」。
+
+修法是给折叠加一道守卫：`is_label_at(label_at, index + 1)` 时不折。这是保守方向
+（少做一个优化），不会生成错误的码。
+
+**它为什么一直没被发现：** 受影响的分支必须有标签指向、且条件里带常量 `false`。真实代码
+里 `descriptor && descriptor.configurable && false` 这种写法几乎不存在，但 test262 的
+生成器恰好这么写——`forbidden-ext/b2` 那一族 32 条（class 方法、生成器、async 方法、
+对象方法、箭头函数的每一种组合）全都带着它，全红。
+
+### `class extends` 要 `IsConstructor`，不是 `IsCallable`
+
+§15.7.14 第 9 步在**读 `superclass.prototype` 之前**就拒绝没有 `[[Construct]]` 的父类。
+箭头函数和生成器都可调用但不可构造，所以 `class A extends (() => {})` 必须是 `TypeError`，
+而且那个被 `defineProperty` 挂上去的 `prototype` getter **一次都不能跑**
+（`subclass/superclass-arrow-function` 就是靠 getter 里 `throw` 来验证的）。
+原先用 `is_callable()`，于是先读了 `prototype`，getter 抛出的 `Test262Error` 盖住了
+本该有的 `TypeError`。
+
+### 一次误诊，记在这里
+
+最初看到 32 条 `forbidden-ext` 的失败信息里写着
+`If this test defined an own "caller" property on the inner function, then it should be
+accessible…`，就判断成了 `arguments`/`caller` 的映射语义问题，甚至准备去查
+`Function.prototype.caller`。实际那条 `assert` 在一个 `if (descriptor && descriptor.configurable
+&& false)` 里 —— **它根本不该被执行**。报错信息描述的是「如果分支跑了会怎样」，
+而分支本身跑错了。
+
+记下来的理由：这 32 条的失败信息全都指向一个**不存在**的功能缺口，而真正的成因
+（折叠删标签目标）在另一个文件里、和 `caller` 毫无关系。失败信息是观察到的现象，
+不是诊断。
+
+### 仍然不对的
+
+`statements/class` / `expressions/class` 还剩约 20 条，没有共同成因：静态初始化器的
+`this` TDZ、私有字段在计算属性名里的可见性、直接 `eval` 里的 `new.target` /
+私有名、`getter`/`setter` 单元素访问器应为不可配置的报错。
+
 ## v0.17.19 — 2026-12-05
 
 **迭代器关闭的四条规则，和 TDZ 写入的缺失。** `test/language` **22537 → 22629（95.3%）**，

@@ -10,7 +10,7 @@ last strong handle goes.
 
 ```toml
 [dependencies]
-quickjs-gc = "0.17.22"
+quickjs-gc = "0.17.23"
 ```
 
 The package is `quickjs-gc` but the library is `js_gc`, so the import is:

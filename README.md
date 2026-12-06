@@ -17,13 +17,19 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23034/23745（97.1%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23071/23745（97.2%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.23**（patch）—— **常量折叠删掉了别人要跳进去的那条指令。**
+  `test/language` **23034 → 23071（97.2%）**，逐用例 **+37 / −0**；`test/built-ins` 仍是
+  18351/18351。`if (a && false) then else` 会走错分支：`&&` 的链末尾有标签，而折叠把
+  「常量 + 条件跳转」两条都删了，空槽位解析到跳转的另一侧。加上「标签处不折」的守卫。
+  另外 `class extends` 要 `IsConstructor` 而不是 `IsCallable`。细节见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.66。
 - 📌 **v0.17.22**（patch）—— **`GetBindingValue` 的第二次 `HasProperty`。**
   `test/language` **23024 → 23034**，逐用例 **+10 / −0**；`test/built-ins` 仍是 18351/18351。
   `statements/with` **181/181（100%）**。`HasBinding`、`GetBindingValue`、

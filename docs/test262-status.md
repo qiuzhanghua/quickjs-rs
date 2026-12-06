@@ -66,8 +66,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23034（97.1%）** |
-| 可运行中失败 | **0** | 711 |
+| **可运行中通过** | **18351（100%）** | **23071（97.2%）** |
+| 可运行中失败 | **0** | 674 |
 | 跳过——引擎没这个功能 | 5257 | 65 |
 | 跳过——runner 没这个能力 | 287 | 22 |
 | 跳过——用例与它自己引的规范矛盾 | 1 | 0 |
@@ -3118,6 +3118,73 @@ abrupt 都要 `IteratorClose`、条目不是对象也是 `TypeError`。20 条用
 
 另外 `RegExp(re)`（作为**函数**调用、无 flags、`@@match` 为真、`constructor` 是内在
 `%RegExp%`）要返回 `re` **自己**，不是副本——`S15.10.3.1_A1_T1` 靠 `re.indicator` 验证。
+
+### 4.66 常量折叠删掉了别人要跳进去的那条指令（✅ 已修，+37 例）
+
+`test/language` **23034 → 23071（97.2%）**，逐用例 **+37 / −0**；`test/built-ins` 仍是
+18351/18351、0 失败。
+
+#### 现象
+
+```js
+var d = {};
+if (d && d.configurable && false) print("then"); else print("else");
+// 参考实现打 "else"，我们打 "then"
+```
+
+`&&` 是唯一一个「链尾带标签」的表达式：它把每个非末尾操作数的值 `dup` 出来，
+`if_false <end>` 跳走，末尾再 `drop`、`place_label(end)`。所以链的结果那一格**永远是一个
+跳转目标**。条件里又恰好有一个常量 `false` 时，语句自己的 `if_false` 就紧贴在它后面。
+
+`fold_constant_conditions` 的职责是「常量 + 条件跳转 → 只留一条 goto / 两条都删」。
+它把两条都删了。可那个常量前面正有一个标签指着它（`&&` 链的 `end`），于是：
+
+* 标签槽位空了；
+* 空槽位在解析时落到**下一条还存在**的指令；
+* 而下一条剩下的指令是跳转的另一侧。
+
+⇒ 链结束处的标签变成了「跳到 then」。
+
+#### 修法
+
+叠加一道守卫，标签处不折：
+
+```rust
+if is_label_at(label_at, index + 1) {
+    continue;
+}
+```
+
+保守方向——少做一个优化，不可能生成错误的码。`disasm_diff` 那 27 条逐指令比对仍然全绿，
+说明参考实现在同一位置也不折（oracle 的 dump 里该处保留着 `if_false`）。
+
+#### 一次误诊
+
+最初这 32 条的失败信息是：
+
+```
+If this test defined an own "caller" property on the inner function,
+then it should be accessible and should return the value it was set to.
+```
+
+于是判成 `arguments`/`caller` 映射语义的问题，甚至准备去查 `Function.prototype.caller`。
+实际那条 `assert` 在 `if (descriptor && descriptor.configurable && false)` 里 ——
+**它永远不该被执行**。失败信息描述的是「如果分支跑了会怎样」，而分支本身跑错了。
+
+这 32 条分布在 `forbidden-ext/b2` 的每一种函数形态上（class 方法与静态方法、生成器、
+async 方法、async 生成器、对象方法、箭头函数、async 箭头函数），全部同一个成因。
+记在这里的理由：**失败信息是观察到的现象，不是诊断**；32 条都指向一个并不存在的功能缺口，
+而真正的成因在另一个文件里。
+
+#### `class extends` 要 `IsConstructor`
+
+§15.7.14 第 9 步在**读 `superclass.prototype` 之前**就拒绝没有 `[[Construct]]` 的父类。
+箭头函数与生成器都可调用、都不可构造，所以 `class A extends (() => {})` 必须是
+`TypeError`，且那个用 `defineProperty` 挂上去的 `prototype` getter **一次都不能跑**——
+`subclass/superclass-arrow-function` 正是靠 getter 里 `throw` 来验证的。原先用
+`is_callable()`，先读了 `prototype`，getter 抛的 `Test262Error` 盖住了本该有的 `TypeError`。
+改成 `is_constructor()`，顺带 `superclass-{arrow,async,async-generator,generator}-function`
+5 条归零。
 
 ### 4.65 `GetBindingValue` 的第二次 `HasProperty`（✅ 已修，+10 例，`statements/with` 100%）
 

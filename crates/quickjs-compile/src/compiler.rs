@@ -9304,7 +9304,7 @@ fn peephole(
     }
 
     // A constant condition is decided here rather than at run time.
-    fold_constant_conditions(insns);
+    fold_constant_conditions(insns, label_at);
     // The conditional folding below is about pairs of *real* branches, so it runs
     // before a jump to the next instruction is dropped: `do { … if (c) continue }
     // while (t)` puts `continue` exactly on the condition, and the reference inverts
@@ -9535,7 +9535,7 @@ fn constant_truth(op: Opcode, operands: &[Op]) -> Option<bool> {
 ///
 /// Two instructions become one, so the slot the test occupied is left empty rather
 /// than shifting everything after it: labels have already been resolved to indices.
-fn fold_constant_conditions(insns: &mut [Option<(Opcode, Vec<Op>)>]) {
+fn fold_constant_conditions(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &[Option<u32>]) {
     for index in 0..insns.len() {
         let Some((push_op, push_operands)) = insns[index].clone() else {
             continue;
@@ -9546,6 +9546,15 @@ fn fold_constant_conditions(insns: &mut [Option<(Opcode, Vec<Op>)>]) {
         let Some((branch_op, branch_operands)) = insns.get(index + 1).cloned().flatten() else {
             continue;
         };
+        // A label on the branch means something else jumps *here* — the value is on the
+        // stack and the conditional is what pops it. Deleting the branch would leave that
+        // jump with no instruction, and a label whose slot is empty resolves to the next
+        // one that is not, i.e. to the far side of the branch. That is how
+        // `if (a && false) then else` jumped to `then`: `&&` ends its chain on a label, and
+        // the constant `false` sits directly in front of the statement's own conditional.
+        if is_label_at(label_at, index + 1) {
+            continue;
+        }
         let (destination, taken) = match branch_op {
             Opcode::IfTrue => (branch_operands.first().cloned(), truth),
             Opcode::IfFalse => (branch_operands.first().cloned(), !truth),
