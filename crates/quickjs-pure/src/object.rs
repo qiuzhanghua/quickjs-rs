@@ -3267,6 +3267,29 @@ impl JsObject {
 
     /// Define or replace an own property, keeping the original position when the
     /// key already exists.
+    /// `CreateDataPropertyOrThrow`'s inner step, answering `false` where the definition is
+    /// not allowed instead of applying it anyway.
+    ///
+    /// Only one case can fail: an own property that is non-configurable cannot be turned
+    /// into a fully-writable, fully-configurable one, and cannot change between data and
+    /// accessor. `define_key` skipped the check entirely, so
+    /// `class C { static ["prototype"]() {} }` quietly replaced the constructor's
+    /// non-writable `prototype` where §15.7.14's `DefineMethod` throws
+    /// (`static-method-non-configurable-err` and its three siblings).
+    pub fn create_data_property_key(&self, key: &PropertyKey, property: Property) -> bool {
+        if let Some(existing) = self.own_property_key(key)
+            && !existing.configurable
+            && (existing.is_accessor() || !existing.writable)
+        {
+            return false;
+        }
+        self.define_key(key, property);
+        true
+    }
+
+    /// Define or replace an own property under an arbitrary key — `[[DefineOwnProperty]]`
+    /// with no validation. Use [`Self::create_data_property_key`] where the spec asks for
+    /// `CreateDataProperty` and can fail.
     pub fn define_key(&self, key: &PropertyKey, property: Property) {
         let mut data = self.data.borrow_mut();
         match data.props.iter_mut().find(|(existing, _)| existing == key) {

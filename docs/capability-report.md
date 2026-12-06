@@ -30,15 +30,15 @@ Pass rate over the runnable set: **100.0%**.
 
 | | count |
 |---|---|
-| passing | **23192** |
-| failing | **307** |
+| passing | **23215** |
+| failing | **284** |
 | runnable (the denominator) | **23499** |
 | skipped — engine feature absent | 311 |
 | skipped — runner capability absent | 22 |
 | skipped — test contradicts its own spec citation | 0 |
 | total | 23832 |
 
-Pass rate over the runnable set: **98.7%**.
+Pass rate over the runnable set: **98.8%**.
 
 ### Why each skip is not a pass
 

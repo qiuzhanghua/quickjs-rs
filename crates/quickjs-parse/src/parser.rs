@@ -72,6 +72,15 @@ struct Snapshot<'a> {
 #[derive(Debug, Clone, Copy)]
 struct FnCtx {
     in_function: bool,
+    /// Whether `new.target` may appear here.
+    ///
+    /// Not the same question as [`Self::in_function`], which is about `return`: an arrow
+    /// body *is* a place a `return` can appear, but an arrow creates no function code of
+    /// its own, so `new.target` inside one means the enclosing function's — and at the top
+    /// level there is none. Sharing one flag made `(0, eval)("() => new.target")` parse,
+    /// where the reference reports a `SyntaxError`
+    /// (`elements/arrow-body-indirect-eval-err-contains-newtarget`).
+    new_target_allowed: bool,
     in_generator: bool,
     in_async: bool,
     /// Inside a method (or a nested arrow in one): `super.x` is legal.
@@ -96,6 +105,7 @@ impl Default for FnCtx {
     fn default() -> FnCtx {
         FnCtx {
             in_function: false,
+            new_target_allowed: false,
             in_generator: false,
             in_async: false,
             in_method: false,
@@ -522,6 +532,7 @@ pub fn parse_eval_script_in(src: &str, strict: bool, context: EvalContext) -> Re
     // direct eval inside a function inherits the form, an indirect one has no enclosing
     // function and must reject it.
     parser.ctx.in_function = context.new_target_allowed;
+    parser.ctx.new_target_allowed = context.new_target_allowed;
     parser.ctx.in_method = context.in_method;
     parser.ctx.in_derived_constructor = context.in_derived_constructor;
     parser.ctx.arguments_allowed = context.arguments_allowed;
@@ -2756,6 +2767,7 @@ impl<'a> Parser<'a> {
         let saved = self.ctx;
         self.ctx = FnCtx {
             in_function: true,
+            new_target_allowed: true,
             in_generator: is_generator,
             in_async: is_async,
             in_method: false,
@@ -3114,6 +3126,7 @@ impl<'a> Parser<'a> {
         let saved_top = self.top_level;
         self.ctx = FnCtx {
             in_function: true,
+            new_target_allowed: true,
             in_generator: false,
             in_async: false,
             // `super.x` is legal in a static block: its home object is the class.
@@ -3282,6 +3295,7 @@ impl<'a> Parser<'a> {
             let saved = self.ctx;
             self.ctx = FnCtx {
                 in_function: true,
+                new_target_allowed: true,
                 in_generator: is_generator,
                 in_async: is_async,
                 in_method: true,
@@ -3363,6 +3377,7 @@ impl<'a> Parser<'a> {
         let saved_top = self.top_level;
         self.ctx = FnCtx {
             in_function: true,
+            new_target_allowed: true,
             in_generator: false,
             in_async: false,
             in_method: true,
@@ -4173,6 +4188,9 @@ impl<'a> Parser<'a> {
         let saved_top = self.top_level;
         self.ctx = FnCtx {
             in_function: true,
+            // An arrow has no `new.target` of its own; the enclosing one is what a use
+            // inside it means, and there may be none.
+            new_target_allowed: saved_ctx.new_target_allowed,
             in_generator: false,
             in_async: head.is_async,
             in_method: saved_ctx.in_method,
@@ -4817,7 +4835,7 @@ impl<'a> Parser<'a> {
             if !self.at_ident("target") {
                 return Err(self.error("expecting target"));
             }
-            if !self.ctx.in_function {
+            if !self.ctx.new_target_allowed {
                 return Err(self.error("new.target only allowed within functions"));
             }
             self.bump()?;
@@ -5371,6 +5389,7 @@ impl<'a> Parser<'a> {
                     let saved = self.ctx;
                     self.ctx = FnCtx {
                         in_function: true,
+                        new_target_allowed: true,
                         in_generator: is_generator,
                         in_async: is_async,
                         in_method: true,

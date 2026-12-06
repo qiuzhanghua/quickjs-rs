@@ -10136,10 +10136,15 @@ impl<'a> Interp<'a> {
                 .map(|c| c.name.clone()),
         }
         .unwrap_or_default();
-        Signal::Throw(self.make_error(
-            "ReferenceError",
-            &format!("cannot access '{name}' before initialization"),
-        ))
+        // The reference has a wording of its own for `this`, because the dead zone it sits
+        // in is the derived constructor's rather than a `let`'s: `constructor(){ return; }`
+        // reports `this is not initialized`.
+        let message = if name == "this" {
+            "this is not initialized".to_string()
+        } else {
+            format!("cannot access '{name}' before initialization")
+        };
+        Signal::Throw(self.make_error("ReferenceError", &message))
     }
 
     fn throw_reference(&self, name: &str) -> Signal {
@@ -11279,6 +11284,22 @@ impl<'a> Interp<'a> {
                 }
                 self.push(value);
             }
+            PutVarRefCheckInit => {
+                // The captured-form twin of `PutLocCheckInit`. Both exist because `super()`
+                // may be written inside an arrow, and there `this` is a var-ref rather than
+                // a local.
+                let slot = self.slot_operand(op, a);
+                let value = self.pop();
+                // The wording differs from the local form because the reference reaches
+                // this case through `get_var_ref_checkthis`, which reports the dead zone
+                // rather than the double initialisation.
+                if !matches!(self.cell_value(slot)?, Value::Uninitialized) {
+                    return Err(Signal::Throw(
+                        self.make_error("ReferenceError", "this is not initialized"),
+                    ));
+                }
+                self.set_cell(slot, value)?;
+            }
             PutVarRef | PutVarRef0 | PutVarRef1 | PutVarRef2 | PutVarRef3 | PutVarRefCheck => {
                 let slot = self.slot_operand(op, a);
                 let value = self.pop();
@@ -12117,8 +12138,10 @@ impl<'a> Interp<'a> {
                     None => symbol_key_name(&key),
                 };
                 self.set_function_name_wtf8(&function, &accessor_prefixed(&name, b));
-                if let Some(array) = object.as_object() {
-                    define_function_property(array, &key, function, b);
+                if let Some(array) = object.as_object()
+                    && !define_function_property(array, &key, function, b)
+                {
+                    return Err(self.type_error("property is not configurable"));
                 }
                 self.push(object);
             }
@@ -12150,8 +12173,10 @@ impl<'a> Interp<'a> {
                         self.set_function_name_wtf8(&function, &name);
                     }
                 }
-                if let Some(array) = object.as_object() {
-                    define_function_property(array, &key, function, a);
+                if let Some(array) = object.as_object()
+                    && !define_function_property(array, &key, function, a)
+                {
+                    return Err(self.type_error("property is not configurable"));
                 }
                 self.push(object);
             }
@@ -15913,7 +15938,12 @@ fn symbol_key_name(key: &PropertyKey) -> crate::value::Wtf8 {
 /// `z` twice, and replacing the property wholesale dropped the getter, so `a.z` read
 /// `undefined`. The reference passes `JS_PROP_HAS_GET`/`JS_PROP_HAS_SET` to
 /// `JS_DefineProperty`, which leaves the other half alone.
-fn define_function_property(object: &Gc<JsObject>, key: &PropertyKey, function: Value, flags: u32) {
+fn define_function_property(
+    object: &Gc<JsObject>,
+    key: &PropertyKey,
+    function: Value,
+    flags: u32,
+) -> bool {
     let enumerable = flags & 4 != 0;
     let kind = flags & 3;
     let existing = object.own_property_key(key);
@@ -15945,7 +15975,7 @@ fn define_function_property(object: &Gc<JsObject>, key: &PropertyKey, function: 
             ..Property::default()
         },
     };
-    object.define_key(key, property);
+    object.create_data_property_key(key, property)
 }
 
 // ---------------------------------------------------------------------------

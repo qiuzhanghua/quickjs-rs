@@ -2,6 +2,69 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.31 — 2026-12-06
+
+**class 的早期错误和 `this` 的初始状态。**
+`test/language` **23192 → 23215（98.8%）**，失败 **307 → 284**；`test/built-ins` 仍
+**18351/18351、0 失败**。`statements/class` 20 → 10，`expressions/class` 13 → 2。
+
+### 派生构造函数返回 `undefined` 时得到的是**那个** `this`
+
+```js
+class D extends B { constructor(){ super(); return; } }
+new D().prop   // 期望 1
+```
+
+`construct` 拿到的 `undefined` 被换成了它**自己**在调用 body 之前造的那个占位对象，而
+`super()` 造的那个才是真正的实例。等 `undefined` 回来时帧已经没了，所以这件事只能在
+编译期做：派生构造函数的每个 `return` 现在都落到 `this` 这个（词法）局部上——
+
+* `return;` → `get_loc this; return`；
+* `return <expr>` → `dup; is_undefined; if_false; drop; get_loc this; return`，因为只有
+  运行到才知道值是不是 `undefined`（其它原始值是 `TypeError`，对象直接顶替 `this`）。
+
+顺带解决的：`constructor(){ return; }` 还没 `super()` 时必须报 `ReferenceError`——读那个
+局部本来就抛，只要让消息说 `this is not initialized`（参考的措辞，和 `let` 的
+`cannot access 'x' before initialization` 不同）。
+
+尾调用在这条路上要关掉：它在返回值上直接换帧，`this` 的替换就没机会跑了。
+
+### `super()` 写在箭头里也要拒绝第二次
+
+`PutInitChecked` 落到 var-ref 上时映射的是普通 `PutVarRef`，于是
+`(() => super())()` 能重复初始化 `this`（`fields-run-once-on-double-super`）。
+`put_var_ref_check_init` 这个操作码在表里早就有、实现里没有——补上，消息用参考的
+`this is not initialized`（它走的是 `get_var_ref_checkthis` 那条路）。
+
+### 匿名函数装进字段要拿到字段名
+
+`static #f = () => 1` 的箭头函数名是 `"#f"`，`static f = function(){}` 是 `"f"`——字段
+初始化器是 `NamedEvaluation` 的目标，我们一个都没命名。三种键各走各的指令：字面量用
+`set_name`，私有名用 `#` 加上去，计算键用 `set_name_computed`。
+
+### 类名必须在静态字段跑之前就定好
+
+```js
+var E = class { static f = this.name };   // f 求值时 E 还不叫 E
+```
+
+参考的做法是 `OP_set_class_name`——一个**编译期**标记，没有任何运行时效果，它把前面那条
+`define_class` 指令的名字操作数补上。这也是为什么静态字段能看见正确的 `this.name`：名字
+在 `define_class` 执行时就定了，而静态初始化器在那之后才跑。
+
+### `super()` 的早期错误：`class C { static ['prototype']() {} }`
+
+构造函数的 `prototype` 不可写也不可配置，而 `DefineMethod` 是
+`CreateDataPropertyOrThrow`：对这样的既有属性定义必然失败，于是 `TypeError`。我们的
+`define_key` 无条件覆盖。加一个会失败的 `create_data_property_key`，方法定义的两条路径
+在失败时抛参考的 `property is not configurable`。
+
+### `new.target` 在箭头里是外层的，不是自己的
+
+`new.target` 之前复用 `in_function` 这个「能不能写 `return`」的标记，于是
+`(0, eval)("() => new.target")` 能解析——而间接 eval 里根本没有外层函数可问，是
+`SyntaxError`。拆出 `FnCtx::new_target_allowed`，箭头从外层继承它（不是设成 true）。
+
 ## v0.17.30 — 2026-12-06
 
 **`.source` 多转义了一层，`toString` 干脆没转义，孤代理在 `.source` 里变成了 U+FFFD。**

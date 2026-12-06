@@ -2041,6 +2041,9 @@ impl Compiler {
             // `function* g(){ return f(yield) }`. The reference emits `call1` plus
             // `return_async` there and has no tail form for a suspending body at all.
             let plain = !self.cur().is_suspending()
+                // A derived constructor's return is not just the value: a non-object answer
+                // becomes `this`, so the frame has to survive to run that.
+                && self.cur().ctor_kind != CtorKind::Derived
                 && self
                     .cur()
                     .jump_targets
@@ -2073,6 +2076,32 @@ impl Compiler {
                 self.emit(Opcode::Undefined, &[]);
             }
             self.emit(Opcode::ReturnAsync, &[]);
+            return Ok(());
+        }
+        // A derived constructor's result is `this` whenever the body does not answer an
+        // object, and `this` is a local in the dead zone until `super()` returns — which is
+        // why reading it here is also what turns `constructor(){ return; }` into the
+        // ReferenceError the reference reports. The interpreter could not do this on its
+        // own: by the time it sees `undefined` come back, the frame that held `this` is
+        // gone, and `construct`'s own idea of `this` is the placeholder it made before the
+        // body ran (`derived-class-return-override-with-{undefined,empty}`).
+        if self.cur().ctor_kind == CtorKind::Derived {
+            if !has_value {
+                self.emit_var(VarAction::Get, "this");
+                self.emit(Opcode::Return, &[]);
+                return Ok(());
+            }
+            // `return <expr>` is only *sometimes* `this`: `undefined` is, any other
+            // primitive is a `TypeError` (raised by `construct`), and an object replaces
+            // `this` outright. Which one it is can only be known at run time.
+            let keep = self.new_label();
+            self.emit(Opcode::Dup, &[]);
+            self.emit(Opcode::IsUndefined, &[]);
+            self.emit_jump(Opcode::IfFalse, keep, &[]);
+            self.emit(Opcode::Drop, &[]);
+            self.emit_var(VarAction::Get, "this");
+            self.place_label(keep);
+            self.emit(Opcode::Return, &[]);
             return Ok(());
         }
         if has_value {
@@ -5711,9 +5740,43 @@ impl Compiler {
     /// runtime cannot know without being told: the function object is created
     /// before the store. `set_name` carries the name across.
     fn set_name_if_anonymous(&mut self, value: &Expr, name: &Wtf8) {
-        if value.is_anonymous_function_definition() {
-            self.emit(Opcode::SetName, &[Op::Atom(Atom::from_wtf8(name))]);
+        if !value.is_anonymous_function_definition() {
+            return;
         }
+        // A class cannot use `set_name`, because its static field initialisers have already
+        // run by the time the store happens and they can see `this.name`:
+        // `var E = class { static f = this.name }` has to answer `"E"`. The reference patches
+        // the `define_class` instruction's name operand instead, which is why
+        // `set_class_name` is a compile-time marker with no runtime effect
+        // (`class-name-static-initializer-anonymous`).
+        if matches!(value.unparen().kind, ExprKind::Class(_)) {
+            if let Some(index) = self.last_define_class() {
+                let atom = Atom::from_wtf8(name);
+                if let Some(Insn::Fixed { operands, .. }) = self.state().insns.get_mut(index) {
+                    // `define_class <atom> <flags>`: the name is operand 0.
+                    operands[0] = Op::Atom(atom);
+                }
+            }
+            return;
+        }
+        self.emit(Opcode::SetName, &[Op::Atom(Atom::from_wtf8(name))]);
+    }
+
+    /// The index of the most recent `define_class` in this function's instruction stream.
+    ///
+    /// A backwards scan, because everything the class body emitted for the *enclosing*
+    /// function is still there after it — the static initialiser's call, the class
+    /// binding's store, `leave_scope` — and only the `define_class` carries the name.
+    fn last_define_class(&self) -> Option<usize> {
+        self.cur().insns.iter().rposition(|insn| {
+            matches!(
+                insn,
+                Insn::Fixed {
+                    op: Opcode::DefineClass,
+                    ..
+                }
+            )
+        })
     }
 
     /// The same, for a computed key: the name comes from the value on the stack
@@ -6222,7 +6285,27 @@ impl Compiler {
                             FieldKey::Literal(_) => {}
                         }
                         match value {
-                            Some(value) => compiler.expr(value)?,
+                            Some(value) => {
+                                compiler.expr(value)?;
+                                // A field initialiser is a `NamedEvaluation` target:
+                                // `x = function(){}` names the function `"x"`, and a private
+                                // field keeps its `#` (`static #f = () => 1` is named
+                                // `"#f"` (elements/static-field-anonymous-function-name).
+                                match key {
+                                    FieldKey::Literal(literal) => {
+                                        let text = compiler.property_key_text(literal, span)?;
+                                        compiler.set_name_if_anonymous(value, &text);
+                                    }
+                                    FieldKey::Private(binding) => {
+                                        compiler.set_name_if_anonymous(value, &Wtf8::new(binding));
+                                    }
+                                    // The key is a value on the stack, and `set_name_computed`
+                                    // is exactly the instruction for that.
+                                    FieldKey::Computed(_) => {
+                                        compiler.set_name_if_anonymous_computed(value);
+                                    }
+                                }
+                            }
                             None => compiler.emit(Opcode::Undefined, &[]),
                         }
                         match key {
@@ -9157,7 +9240,10 @@ fn variable_instruction(
         // routing them to the ordinary forms keeps the match total without inventing
         // opcodes the reference does not have.
         (VarAction::PutInitChecked, Slot::Arg(_)) => (Opcode::PutArg, operand),
-        (VarAction::PutInitChecked, Slot::VarRef(_)) => (Opcode::PutVarRef, operand),
+        // The captured form of `PutLocCheckInit`: `super()` inside an arrow that closes over
+        // the constructor's `this` still has to refuse a second initialisation, and the
+        // plain store accepted it (`fields-run-once-on-double-super`).
+        (VarAction::PutInitChecked, Slot::VarRef(_)) => (Opcode::PutVarRefCheckInit, operand),
         (VarAction::PutInitChecked, Slot::Global(_) | Slot::GlobalDecl(_)) => {
             (Opcode::PutVarInit, operand)
         }

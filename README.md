@@ -17,13 +17,21 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23192/23499（98.7%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23215/23499（98.8%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.31**（patch）—— **class 的早期错误和 `this` 的初始状态。**
+  `test/language` **23192 → 23215（98.8%）**，失败 307 → 284。派生构造函数返回
+  `undefined` 时拿到的是 `construct` 的占位对象而不是 `super()` 造的那个；`super()`
+  写在箭头里能重复初始化 `this`（`put_var_ref_check_init` 操作码在表里但没有实现）；
+  字段初始化器没做 `NamedEvaluation`（`static #f = () => 1` 该叫 `"#f"`）；`OP_set_class_name`
+  是编译期补名字的操作数补丁，不做它就看不见 `this.name`；`DefineMethod` 是
+  `CreateDataPropertyOrThrow`，`static ['prototype'](){}` must throw；`new.target` 复用了
+  「能不能写 `return`」的标记，于是箭头把间接 eval 里的它放过了。
 - 📌 **v0.17.30**（patch）—— **正则的 `.source` 一套三处各错一样。**
   `test/language` **23184 → 23192（98.7%）**，失败 315 → 307。`EscapeRegExpPattern`
   对每个 `/` 都加反斜杠（`\/` 变 `\/`）；`toString` 用内部槽而不是 `source` getter
