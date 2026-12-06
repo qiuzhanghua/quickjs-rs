@@ -58,6 +58,177 @@ accessible…`，就判断成了 `arguments`/`caller` 的映射语义问题，�
 `this` TDZ、私有字段在计算属性名里的可见性、直接 `eval` 里的 `new.target` /
 私有名、`getter`/`setter` 单元素访问器应为不可配置的报错。
 
+## v0.17.22 — 2026-12-05
+
+**`GetBindingValue` 的第二次 `HasProperty`。** `test/language` **23024 → 23034**，
+逐用例 **+10 / −0**；`test/built-ins` 仍是 18351/18351。`statements/with` **181/181（100%）**。
+
+### 同一个问题要问两遍
+
+§9.1.1.2 里 `HasBinding`、`GetBindingValue`、`SetMutableBinding` 是**三个**操作，
+各自独立地问 `[[HasProperty]]`。所以 `with (proxy) { Object() }` 的陷阱顺序是
+`has, get Symbol.unscopables, has, get` —— 两个 `has`。v0.17.21 只做了第一个，
+读和写直接用 `get_array_el`/`put_field`，少了一个。
+
+补上的是 `with_get_var`/`with_put_var` 两个指令（`opcode.rs` 里早已声明 113/114，
+运行时一行没有）。**格式改了**：参考的 `atom_label_u8` 把「找不到就跳到外层」的标签和
+`is_with` 标志烘进指令里，而这里的守卫已经是独立指令，所以只需要「第二次 `HasProperty`
++ 取/存」这半截 —— `atom` 5 字节即可。`n_pop`/`n_push` 也一并修正（声明是错的，
+而栈深正是从这张表算的）。
+
+栈序按 `put_field`（`obj value`）而不是参考的 `value obj`：这样 `perm3`/`insert2`
+的重排序列能和 `o.x++` 的成员表达式路径共用。
+
+### 解析必须先于右值
+
+```js
+with (env) { (function(){ "use strict"; NaN = (delete env.NaN, 0); })(); }
+// 期望 ReferenceError
+```
+
+§13.15.2 的顺序是 `ResolveBinding` → 求右值 → `PutValue`。那个 `has` 发生在**右值之前**，
+右值删掉属性正是为了让写回时失败。原来的顺序是「求右值，然后守卫」，守卫看到的是删除之后
+的状态，落到外层，抛的是 `TypeError`。
+
+新增 `with_assign`/`with_update`，替掉 v0.17.21 那个「编译成 with 对象成员」的临时办法 ——
+成员表达式的接收者确实先求值了，但**守卫**不是成员表达式的一部分。现在守卫（`has` +
+`unscopables`）在右值之前、`with_put_var` 里的第二次 `has` 在右值之后，正好是规范的两步。
+顺带删掉「只在 sloppy 下走拆分」的妥协：`with_put_var` 做全了 `SetMutableBinding` 的
+第二次 `has`，两种模式现在都对，**−0**。
+
+### 一处白跑
+
+隐藏局部 `<with>` 原来只豁免「自己那一个」名字的守卫，读外层 `with` 的隐藏局部时会被
+**别的** with 对象守卫一遍（问 `o` 有没有叫 `<with>` 的属性，永远 `false`，白跑一趟
+而且陷阱可数）。现在 `with_names` 里的名字一律不进守卫链。
+
+## v0.17.21 — 2026-12-05
+
+**`with` 里的引用：一次求值，不是两次。** `test/language` **22822 → 23024（97.0%）**，
+逐用例 **+202 / −0**；`test/built-ins` 仍是 **18351/18351、0 失败**。
+`statements/with` 122 → 174，`compound-assignment` 389 → 433，`assignmenttargettype` **324/324**。
+
+### `HasBinding` 不是 `HasProperty`
+
+§9.1.1.2.1 有两步：`HasProperty`，**然后**看对象的 `Symbol.unscopables` 有没有列出这个名字。
+所以 `globalThis[Symbol.unscopables] = { v: true }` 之后 `with (globalThis) { v }` 读到的是
+**外层**的 `v`。漏掉第二步，`unscopables-with*` 一族 32 条全红（散在 function /
+arrow-function / generator / async-function 每个目录一份）。新指令 `with_has_var`
+把两步合起来，读、写、`delete` 三处共用。
+
+### `delete p` 删的是 with 对象的属性
+
+`with (o) { delete p }` 里 `p` 是一个 Reference，base 是 `o`，所以删的是 `o.p`——即使
+全局有个 `p`。原来直接编译成 `delete_var p`，删掉的是全局的，于是 `S12.10_A1.*` 里每条
+`del = delete p3` 之后所有 `p3` 都成了 `ReferenceError`（29 条）。
+
+### 位置决定遮蔽
+
+```js
+function f(){ with (o) { var v = 1 } }   // 写 o.v —— with 在 f 体内，比 f 的环境更近
+with (o) { function g(){ var v = 1 } }   // 写 g 的局部 v —— with 在 g 之外
+```
+
+两条都对。「是不是本函数的局部变量」不能单独决定要不要守卫：得看这个 `with` 是
+**本函数开的**还是**创建本函数时就已经开着的**。`FnState::inherited_with_names` 记住后者。
+混为一谈时必然有一族红 —— 之前正是如此。
+
+### 读改写必须把对象求值一次
+
+`x += 1`、`x++`、`x ||= v` 是「读同一个引用，再写回同一个引用」。两个独立的守卫在
+**读会改变答案**时就错了：
+
+```js
+var scope = { get x(){ delete this.x; return 2 } };
+with (scope) { x++; }    // scope.x 应为 3
+```
+
+写守卫重新问了一次 `has`，此时属性已被删掉，于是落到外层，`scope.x` 永远是 `undefined`。
+做法不是实现参考那套 `with_make_ref` 引用对象（指令都抄过来了，运行时一行没有），而是
+把名字编译成 with 对象的**成员**：`get_field2`/`put_field` 本来就把接收者求值一次。
+**只在 sloppy 下走这条路**——`put_field` 是 `[[Set]]`，而 `SetMutableBinding` 要先问
+`HasProperty`、strict 下属性没了就抛 `ReferenceError`；少了这一问，strict 的
+`with (o) { x |= 4 }` 会把被删的属性重新造出来（15 条，原本因为旧路径恰好抛错而通过）。
+下一版用 `with_put_var` 补全了这一步，妥协随之删掉。
+
+### 四条语法早期错误
+
+单语句位置的 `function` 声明（穿透标签；`async function` 连 Annex B 的例外都没有）、
+`var` 反过来是 `Statement` 而不是 `Declaration`（`if (1) var x = 1` 合法）、
+`ExpressionStatement` 的 `[lookahead ∉ { let [ }]`、以及 `with (e) s` 的完成值是
+`UpdateEmpty(s, undefined)`——空 body 也产出 `undefined`，不继承上一条语句的值。
+
+### 顺带
+
+strict 下 `eval++` 与 `eval = 1` 是同一条早期错误（§13.4/§13.15 都过 `AssignmentTargetType`）；
+`({}) = 1` 不是解构目标而 `({} = 1)` 是；strict 形参名报 "argument"；`eval => 1` 也过参数检查。
+
+## v0.17.20 — 2026-12-05
+
+**十一条各自独立的规则。** `test/language` **22629 → 22822（96.1%）**，逐用例 **+193 / −0**；
+`test/built-ins` 仍是 **18351/18351、0 失败**。
+
+### 标识符用真的 UCD 表
+
+`is_alphabetic()` 是对 `ID_Start` 的粗略近似：它把 `Other_Alphabetic` 里那些不是
+`Alphabetic` 的字符算进去了，又把 `ID_Continue` 独有的组合符漏掉了。新增
+`scripts/gen-unicode-id-tables.py` 读 `DerivedCoreProperties.txt`，生成
+`crates/quickjs-parse/src/unicode_id_tables.rs`（1509 段）。`identifiers` 目录 268/268。
+
+### `Number::toString` 需要一个能被编译器看见的位置
+
+数值属性键必须走规范的数字转字符串，`get 0.0000001(){}` 绑定的是 `"1e-7"`。
+这个函数原来在 `quickjs-pure`，编译器看不到它，于是自己用 `format!("{}")` 兜底 ——
+对 `1e-7` 给出 `"0.0000001"`。搬到新的 `crates/quickjs-compile/src/number.rs`，
+由 pure 重新导出。
+
+### `(y)++` 不是「非变量」
+
+§13.4 把操作数当 `LeftHandSideExpression` 求值，括号不改变它是一个 Reference。
+原来直接读 `argument.kind`，于是所有带括号的目标都报「increment of a non-variable」——
+语言里没有这个错误。
+
+### `GetArrayEl` 的 §7.1.1 顺序
+
+`ToPropertyKey` 必须在 nullish 检查**之后**：`o[Symbol.toPrimitive 抛异常]` 在 `o` 为
+null 时应该先抛 `TypeError`。`GetArrayEl`/`GetArrayEl2`/`GetArrayEl3` 都改了；
+`PutArrayEl` 刻意不动（参考实现是那个顺序）。
+
+### 严格模式的五道早期错误
+
+箭头函数体、函数名在**体**里才发现严格时的补查、单标识符箭头形参、
+async 箭头形参列表是 async 上下文。
+
+### async 协程帧的 `callee`
+
+`special_object 2`（函数自名绑定）取的是帧里的 `callee`，协程帧没设。现在设了。
+
+### 可挂起的体里没有尾调用
+
+`function* g(){ return f(yield) }` 的 `return` 不是返回给调用者，而是 `return_async`。
+尾调用会把帧换掉、把被调用者的结果直接交给恢复者，于是 `it.next(42)` 得到
+`{done:true, value:undefined}`。参考实现在这里发 `call1` + `return_async`，
+对可挂起的体根本没有尾调用形式。照做。
+
+### 符号键方法的 `.name`
+
+`[sym](){}` 的 `name` 是 `"[desc]"`，无描述的符号是 `""`。
+
+### 类字段走 `object_define_own_property`
+
+字段初始化器是在**自己的**属性上定义，冻结对象要抛 `TypeError`，Proxy 的
+`defineProperty` 陷阱要跑。原来直接 `define`，两件事都漏了。改成走内部方法并用 `?`
+传播 —— `unwrap_or(false)` 会把「定义失败」当成「定义成功」。
+
+### `eval("var a")` 与参数作用域
+
+§19.2.1.1 第 8 步：直接 eval 的 `var` 与形参同名是 `SyntaxError`。
+
+### `static constructor;`
+
+类里不能有叫 `constructor` 的字段。顺带修了测试运行器：`"use strict";` 要插在 hashbang
+**之后**，否则 `#!` 开头的用例全线语法错。
+
 ## v0.17.19 — 2026-12-05
 
 **迭代器关闭的四条规则，和 TDZ 写入的缺失。** `test/language` **22537 → 22629（95.3%）**，
