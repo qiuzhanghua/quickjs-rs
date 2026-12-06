@@ -17,13 +17,19 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23260/23499（99.0%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23276/23499（99.1%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.35**（patch）—— **逻辑赋值也算 `NamedEvaluation`，模块命名空间的死区要抛。**
+  `test/language` **23260 → 23276（99.1%）**，失败 239 → 223。
+  `expressions/logical-assignment` 到 **81/81**：`x ||= function(){}` 里那个函数该叫 `x`，
+  普通 `=` 的路径一直对、逻辑赋值那条漏了 `set_name`。另外命名空间里未初始化的绑定读取
+  必须报 `ReferenceError`（循环依赖时可见），`for…in` 还要单独补，因为它不经过
+  `[[GetOwnProperty]]`。
 - 📌 **v0.17.34**（patch）—— **`finally` 正常结束时它的值不算数。**
   `test/language` **23253 → 23260（99.0%）**，失败 246 → 239。完成正常的 finalizer 被
   丢弃（§14.15.3 step 7），突然结束才顶替；`EvalError(1)` 不带 `new` 时叫 `"Error"`，

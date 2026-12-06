@@ -8405,7 +8405,22 @@ impl<'a> Interp<'a> {
                 self.dispose_step(&remaining, &promise, error, awaited, needs_await)?;
                 Ok(Value::Undefined)
             }
-            Some(NativeCall::ModuleBinding(cell)) => Ok(cell.get()),
+            Some(NativeCall::ModuleBinding(cell)) => {
+                // §10.4.6.8 `[[Get]]` step 4: a binding that has not been initialised yet
+                // throws rather than reading `undefined`. A namespace can be observed
+                // before its module has finished evaluating — a cycle, or
+                // `Object.freeze(ns)` in the importer — and every read of the still-dead
+                // `let` must be a `ReferenceError`
+                // (`module-code/namespace/internals/get-str-found-uninit` and seven
+                // siblings).
+                let value = cell.get();
+                if matches!(value, Value::Uninitialized) {
+                    return Err(Signal::Throw(
+                        self.make_error("ReferenceError", "module binding is not initialized"),
+                    ));
+                }
+                Ok(value)
+            }
             Some(NativeCall::CompletedReturn {
                 generator,
                 promise,
@@ -14802,6 +14817,16 @@ impl<'a> Interp<'a> {
             // keeps `x` out of the loop even when the prototype has one.
             let mut visited: Vec<crate::value::Wtf8> = Vec::new();
             for object in chain {
+                // A namespace's bindings are materialised by `[[GetOwnProperty]]`, and a
+                // binding still in its dead zone throws there (§10.4.6.8). Enumerating
+                // through the raw table skipped that, so `for (var k in ns)` on a namespace
+                // whose module was still evaluating saw the keys and read `undefined`
+                // (`namespace/internals/enumerate-binding-uninit`).
+                if object.module_namespace_marker() {
+                    for key in object.own_property_keys() {
+                        self.object_get_own_property(&object, &key)?;
+                    }
+                }
                 let mut own: Vec<(crate::value::Wtf8, bool)> = object
                     .own_property_keys()
                     .iter()

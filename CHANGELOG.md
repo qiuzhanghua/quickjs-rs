@@ -2,6 +2,29 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.35 — 2026-12-06
+
+**逻辑赋值也算 `NamedEvaluation`，模块命名空间的死区要抛。**
+`test/language` **23260 → 23276（99.1%）**，失败 **239 → 223**；`test/built-ins` 仍
+**18351/18351、0 失败**。`expressions/logical-assignment` **81/81（100%）**，
+`module-code/namespace` 10 → 3。
+
+### `x ||= function(){}` 里那个函数叫 `x`
+
+`||=`/`&&=`/`??=` 的右值是 `NamedEvaluation` 的目标，和普通赋值一样。普通 `=` 那条路一直
+是对的，逻辑赋值那条忘了 `set_name`，于是六个 `lgcl-*-namedevaluation-{function,arrow-
+function,class-expression}` 全都得到空名字。
+
+### 命名空间里未初始化的绑定
+
+`export let x` 在模块求值完成前是可观察的——循环依赖、或者导入方在求值期间就碰了
+`import * as ns`。此时读 `ns.x` 必须是 `ReferenceError`，我们答 `undefined`
+（`namespace/internals/get-str-found-uninit` 及七个同类）。
+
+绑定访问器是 `Callable::ModuleBinding`，那里现在检查 `Uninitialized`。`for…in` 还要单独
+补一句：它走的是原始属性表，不经过 `[[GetOwnProperty]]`，所以从不触发那个 getter
+（`enumerate-binding-uninit`）。
+
 ## v0.17.34 — 2026-12-06
 
 **`finally` 正常结束时它的值不算数，而 `EvalError(1)` 得叫 EvalError。**

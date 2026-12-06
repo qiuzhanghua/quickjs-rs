@@ -7490,6 +7490,10 @@ impl Compiler {
                 self.emit_jump(logical_jump(op), end, &[]);
                 self.emit(Opcode::Drop, &[]);
                 self.expr(value)?;
+                // `x ||= function(){}` is a `NamedEvaluation` of the right-hand side, so the
+                // function is named `x` — the same rule plain assignment follows
+                // (`lgcl-*-namedevaluation-function`).
+                self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
                 self.emit(Opcode::Dup, &[]);
                 self.emit_var(VarAction::Put, &name.name);
                 self.place_label(end);
