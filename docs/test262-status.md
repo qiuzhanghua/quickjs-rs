@@ -66,8 +66,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23024（97.0%）** |
-| 可运行中失败 | **0** | 721 |
+| **可运行中通过** | **18351（100%）** | **23034（97.1%）** |
+| 可运行中失败 | **0** | 711 |
 | 跳过——引擎没这个功能 | 5257 | 65 |
 | 跳过——runner 没这个能力 | 287 | 22 |
 | 跳过——用例与它自己引的规范矛盾 | 1 | 0 |
@@ -3118,6 +3118,74 @@ abrupt 都要 `IteratorClose`、条目不是对象也是 `TypeError`。20 条用
 
 另外 `RegExp(re)`（作为**函数**调用、无 flags、`@@match` 为真、`constructor` 是内在
 `%RegExp%`）要返回 `re` **自己**，不是副本——`S15.10.3.1_A1_T1` 靠 `re.indicator` 验证。
+
+### 4.65 `GetBindingValue` 的第二次 `HasProperty`（✅ 已修，+10 例，`statements/with` 100%）
+
+`test/language` **23024 → 23034**，逐用例 **+10 / −0**；`test/built-ins` 仍是 18351/18351。
+`statements/with` **181/181（100%）**——上一节结束时是 174。
+
+#### 为什么同一个问题要问两遍
+
+§9.1.1.2 里，`HasBinding` 与 `GetBindingValue`/`SetMutableBinding` 是**三个**操作，
+各自独立地问 `[[HasProperty]]`：
+
+```
+HasBinding(N)        → HasProperty(N)          （+ Symbol.unscopables）
+GetBindingValue(N,S) → HasProperty(N), 然后 [[Get]]
+SetMutableBinding(N,S,V) → HasProperty(N), 然后 [[Set]]
+```
+
+所以 `with (proxy) { Object() }` 的陷阱顺序是
+`has, get Symbol.unscopables, has, get` —— 两个 `has`。§4.64 只做了 `HasBinding`
+那一个（`with_has_var`），读和写直接用 `get_array_el`/`put_field`，于是少了一个 `has`。
+代理陷阱顺序用例（`get-binding-value-*-with-proxy-env`、`set-mutable-binding-idref-with-
+proxy-env`、…-compound-assign…）数得清清楚楚。
+
+补上的是参考实现的两个指令，`with_get_var`/`with_put_var`。它们在 `opcode.rs` 里早已
+声明（113/114），运行时一行都没有。**格式改了**：参考的 `atom_label_u8` 把「找不到就跳
+到外层」的标签和 `is_with` 标志烘进指令里，而这一层的守卫已经是独立指令
+（`with_has_var`），所以这里只需要「第二次 `HasProperty` + 取/存」这半截——`atom` 5 字节
+即可。`n_pop`/`n_push` 也一并改正（声明是 `with_get_var` 压 0 个、`with_put_var` 弹 0 个，
+都错；栈深是从这张表算的）。
+
+**栈序按 `put_field` 而不是参考的**：`obj value`（值在顶）。参考是 `value obj`，但
+`perm3`/`insert2` 的重排序列和成员表达式那套共用，统一到 `put_field` 能直接复用
+`o.x++` 的指令形状——`get_field2` 换成 `dup; with_get_var`，`put_field` 换成
+`with_put_var`，中间一模一样。
+
+#### 解析必须先于右值
+
+修好陷阱顺序后还剩下最刁的一条：
+
+```js
+var env = Object.create(new Int32Array(10));
+Object.defineProperty(env, "NaN", { configurable: true, value: 100 });
+with (env) {
+  (function(){ "use strict"; NaN = (delete env.NaN, 0); })();
+  // 期望 ReferenceError：解析 NaN 时 env 有它，写回时已经被删了
+}
+```
+
+§13.15.2 的顺序是 `ResolveBinding` → 求 `AssignmentExpression` → `PutValue`。所以那个
+`has` 发生在**右值之前**——右值删掉属性正是为了让写回时的 `has` 失败。我们原来的顺序
+是「求右值，然后才守卫」，于是守卫看到的是删除之后的状态，落到外层，抛的是
+`TypeError`（写 `NaN`）。
+
+`sloppy` 下 §4.64 里那个「把名字编译成 with 对象成员」的临时办法也有同样的问题：成员
+表达式是「接收者，然后值」，接收者确实先求值了，但**守卫**不是成员表达式的一部分。
+所以那条路径被整个换掉了：现在 `with_assign`/`with_update` 直接按上面两个新指令写，
+`with_reference` 的守卫（`has` + `unscopables`）在右值之前，`with_put_var` 里的第二次
+`has` 在右值之后——正好是规范的两步。
+
+顺带把 §4.64 里「只在 sloppy 下走拆分」的妥协删掉了：`put_field` 是 `[[Set]]`，缺
+`SetMutableBinding` 的第二次 `HasProperty`，所以当时 strict 代码只能退回旧路径；
+`with_put_var` 做全了这一步，两种模式现在都对，**−0**。
+
+#### 还顺手修的一处
+
+隐藏局部 `<with>` 原来只豁免「自己那一个」名字的守卫，读外层 `with` 的隐藏局部时会被
+**别的** with 对象守卫一遍（问 `o` 有没有叫 `<with>` 的属性，永远是 `false`，白跑一趟
+还有陷阱可数）。现在凡是 `with_names` 里的名字都不进守卫链——源码写不出这些名字。
 
 ### 4.64 `with` 里的「引用」：一次求值，不是两次（✅ 已修，+202 例）
 

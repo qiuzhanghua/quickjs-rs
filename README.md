@@ -17,13 +17,22 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23024/23745（97.0%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23034/23745（97.1%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.22**（patch）—— **`GetBindingValue` 的第二次 `HasProperty`。**
+  `test/language` **23024 → 23034**，逐用例 **+10 / −0**；`test/built-ins` 仍是 18351/18351。
+  `statements/with` **181/181（100%）**。`HasBinding`、`GetBindingValue`、
+  `SetMutableBinding` 是三个各自独立问 `[[HasProperty]]` 的操作，§4.64 只做了第一个，所以
+  代理看到的 `has` 少一次、`unscopables` getter 删掉属性后 strict 代码也不抛
+  `ReferenceError`。补上 `with_get_var`/`with_put_var` 两个指令（`opcode.rs` 里早已声明、
+  运行时一行没有）。顺带把「解析必须先于右值」修对——`NaN = (delete env.NaN, 0)` 那个
+  顺序，以及删掉 §4.64 里「只在 sloppy 下走拆分」的妥协。细节见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.65。
 - 📌 **v0.17.21**（patch）—— **`with` 里的引用：一次求值，不是两次。**
   `test/language` **22822 → 23024（97.0%）**，逐用例 **+202 / −0**；`test/built-ins` 仍是
   18351/18351、0 失败。`statements/with` 122 → 174。三件事：`HasBinding` 不是

@@ -11516,6 +11516,23 @@ impl<'a> Interp<'a> {
                 let bound = self.with_has_binding(&object, &name)?;
                 self.push(Value::Bool(bound));
             }
+            WithGetVar => {
+                // `obj -> value`: the second half of `GetBindingValue`.
+                let object = self.pop();
+                let name = self.atom_text(a as usize);
+                let value = self.with_get_binding(&object, &name)?;
+                self.push(value);
+            }
+            WithPutVar => {
+                // `obj value ->`: the second half of `SetMutableBinding`. The operand order
+                // is `put_field`'s (value on top), not the reference's, so that the
+                // read-modify-write shapes (`perm3`/`insert2`) can be shared with the
+                // member-expression forms.
+                let value = self.pop();
+                let object = self.pop();
+                let name = self.atom_text(a as usize);
+                self.with_put_binding(&object, &name, value)?;
+            }
 
             // -- control flow -----------------------------------------------
             Goto | Goto8 | Goto16 => {
@@ -13958,6 +13975,41 @@ impl<'a> Interp<'a> {
         };
         let excluded = self.read_field_key(&unscopables, &key)?;
         Ok(!excluded.to_boolean())
+    }
+
+    /// `GetBindingValue(N, S)` for an Object Environment Record: §9.1.1.2.4.
+    ///
+    /// `HasProperty` is asked a **second** time — the guard already asked it — because the
+    /// object may have changed in between: `GetBindingValue` step 2 is a fresh lookup, and
+    /// a proxy sees two `has` traps plus the `get`. The `unscopables` step is *not*
+    /// repeated: that belongs to `HasBinding`, not to `GetBindingValue`.
+    ///
+    /// When the property has gone, strict code throws and sloppy code reads `undefined`
+    /// from the environment (step 2's `S` is the strictness of the *running* code, not of
+    /// the declaration).
+    fn with_get_binding(&mut self, object: &Value, name: &str) -> JsResult<Value> {
+        let key = PropertyKey::from(name);
+        if !self.has_property_value(object, &key)? {
+            if self.frame().code.code.strict {
+                return Err(self.throw_reference(name));
+            }
+            return Ok(Value::Undefined);
+        }
+        self.read_field_key(object, &key)
+    }
+
+    /// `SetMutableBinding(N, V, S)` for an Object Environment Record: §9.1.1.2.5.
+    ///
+    /// Same second `HasProperty`, and the same strict-mode `ReferenceError` when the
+    /// property is gone — before the store, which is what makes
+    /// `set-mutable-binding-binding-deleted-with-typed-array-in-proto-chain-strict-mode`
+    /// a `ReferenceError` rather than whatever the failed store would have thrown.
+    fn with_put_binding(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
+        let key = PropertyKey::from(name);
+        if !self.has_property_value(object, &key)? && self.frame().code.code.strict {
+            return Err(self.throw_reference(name));
+        }
+        self.write_field_key(object, &key, value)
     }
 
     /// `HasProperty(O, P)` on a `Value`, without the `in`-operator error for a primitive.

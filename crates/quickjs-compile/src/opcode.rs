@@ -381,9 +381,9 @@ pub enum Opcode {
     ToObject = 111,
     /// `to_propkey` — 1 byte(s), pops 1, pushes 1
     ToPropkey = 112,
-    /// `with_get_var` — 10 byte(s), pops 1, pushes 0
+    /// `with_get_var` — 5 byte(s), pops 1, pushes 1
     WithGetVar = 113,
-    /// `with_put_var` — 10 byte(s), pops 2, pushes 1
+    /// `with_put_var` — 5 byte(s), pops 2, pushes 0
     WithPutVar = 114,
     /// `with_delete_var` — 10 byte(s), pops 1, pushes 0
     WithDeleteVar = 115,
@@ -1891,17 +1891,17 @@ static OP_INFO: [OpInfo; 251] = [
     },
     OpInfo {
         name: "with_get_var",
-        size: 10,
+        size: 5,
         n_pop: 1,
-        n_push: 0,
-        format: OpFormat::AtomLabelU8,
+        n_push: 1,
+        format: OpFormat::Atom,
     },
     OpInfo {
         name: "with_put_var",
-        size: 10,
+        size: 5,
         n_pop: 2,
-        n_push: 1,
-        format: OpFormat::AtomLabelU8,
+        n_push: 0,
+        format: OpFormat::Atom,
     },
     OpInfo {
         name: "with_delete_var",
