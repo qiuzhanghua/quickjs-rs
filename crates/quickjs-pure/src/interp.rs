@@ -10038,6 +10038,25 @@ impl<'a> Interp<'a> {
     /// it belongs to; it reads that from the callee instead. This is also what a
     /// stack trace would use.
     pub fn current_callee(&self) -> Option<Gc<JsObject>> {
+        // A native has no frame of its own — it is recorded in `current_native` — so asking
+        // `frames` answered with the *bytecode caller's* callee. `Error`'s constructor reads
+        // the class off this, and every plain call therefore built an `Error`:
+        // `EvalError(1)` had the name `"Error"` (`try/S12.14_A19_T1`).
+        //
+        // Only while the native is the innermost thing running. It stays recorded while the
+        // native drives *through* user code — `Iterator.prototype.take` calls the `next` a
+        // script wrote — and answering with it there gave that user code the native's callee:
+        // `super()` looked up the native's prototype instead of its own constructor's.
+        // `native_frames` records `frames.len()` from before the native ran, so an equal
+        // length means nothing has been pushed since.
+        if let Some(native) = &self.current_native
+            && self
+                .native_frames
+                .last()
+                .is_some_and(|(_, depth)| *depth == self.frames.len())
+        {
+            return Some(native.clone());
+        }
         match &self.frames.last()?.callee {
             Value::Object(object) => Some(object.clone()),
             _ => None,

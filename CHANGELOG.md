@@ -2,6 +2,39 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.34 — 2026-12-06
+
+**`finally` 正常结束时它的值不算数，而 `EvalError(1)` 得叫 EvalError。**
+`test/language` **23253 → 23260（99.0%）**，失败 **246 → 239**；`test/built-ins` 仍
+**18351/18351、0 失败**。`statements/try` 13 → 6。
+
+### `finally` 的完成值
+
+```js
+eval('4; try { } finally { 5; }')          // undefined，不是 5
+eval('9; try { 10; } finally { }')         // 10
+eval('try { 39 } finally { 42; break; }')  // 42 —— 突然结束才带值
+eval('try { 39 } finally { break; }')      // undefined
+```
+
+§14.15.3 step 7：完成正常的 finalizer 被丢弃，语句答的是 `try` 块那个值。突然结束
+（`break`/`return`/`throw`）才顶替，而那时带的是 finalizer 自己算出来的值。
+
+所以 finalizer 入口把 `<ret>` 存到旁边并**清空**，正常走到结尾时再恢复——`break` 在那
+之前就跳走了，`42; break;` 的 42 因此留了下来；而裸 `break;` 留下的是空，正好是
+`UpdateEmpty(F, undefined)` 要填的那个空。
+
+### `current_callee` 看的是**最内层**那个
+
+`Error` 的构造器从被调函数的 `_class` 槽读类名，而 native 没有自己的帧（记在
+`current_native` 里），于是 `frames.last()` 给出的是**字节码调用者**——`EvalError(1)`
+（不带 `new`）因此造出一个名字叫 `"Error"` 的实例。
+
+但这个槽只在 native 是**最内层**时才对：`Iterator.prototype.take` 会去调脚本写的
+`next`，那时 native 仍被记录着，而用户代码里的 `super()` 会拿到 native 的原型。所以
+还要核对 `native_frames` 里记的帧深度等于当前深度——这一版最初的改法漏了这一步，
+47 条 built-ins 立刻变红。
+
 ## v0.17.33 — 2026-12-06
 
 **`using` 一条声明可以有好几个资源，而它们都必须被释放。**

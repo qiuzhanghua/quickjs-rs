@@ -30,8 +30,8 @@ Pass rate over the runnable set: **100.0%**.
 
 | | count |
 |---|---|
-| passing | **23253** |
-| failing | **246** |
+| passing | **23260** |
+| failing | **239** |
 | runnable (the denominator) | **23499** |
 | skipped — engine feature absent | 311 |
 | skipped — runner capability absent | 22 |

@@ -17,13 +17,18 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23253/23499（99.0%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23260/23499（99.0%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.34**（patch）—— **`finally` 正常结束时它的值不算数。**
+  `test/language` **23253 → 23260（99.0%）**，失败 246 → 239。完成正常的 finalizer 被
+  丢弃（§14.15.3 step 7），突然结束才顶替；`EvalError(1)` 不带 `new` 时叫 `"Error"`，
+  因为 `current_callee` 问的是 `frames.last()`，而 native 没有自己的帧——但只在 native
+  是最内层时才算它，否则 native 驱动用户代码时会串。
 - 📌 **v0.17.33**（patch）—— **`using` 一条声明可以有好几个资源，而它们都必须被释放。**
   `test/language` **23228 → 23253（99.0%）**，失败 271 → 246。`using` 只认第一个声明符；
   `await using` 的 `asyncDispose` rejection 没人接（"本运行时没有 `Promise`"这句注释早就

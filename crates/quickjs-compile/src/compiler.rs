@@ -4075,6 +4075,29 @@ impl Compiler {
             has_iterator: false,
             is_async_iterator: false,
         });
+        // §14.15.3 step 7: a finalizer that completes **normally** is discarded — the
+        // `try` block's completion is what the statement answers. Only an abrupt exit from
+        // the finalizer (`break`, `return`, a throw) replaces it, and that path jumps out
+        // before the restore below.
+        //
+        // Without this the finalizer's last expression statement won: `eval('4; try { }
+        // catch { } finally { 5; }')` answered `5` where the spec says `undefined`
+        // (`cptn-finally-skip-catch`, `completion-values`).
+        let saved_completion = if finalizer.is_some() && self.completion_slot().is_some() {
+            self.declare_hidden_local("<finally.ret>", VarKind::Normal);
+            self.emit_var(VarAction::Get, "<ret>");
+            self.emit_var(VarAction::Put, "<finally.ret>");
+            // And the body starts from *empty*, because an abrupt exit from the finalizer
+            // keeps whatever the finalizer itself produced: `finally { break; }` answers
+            // `undefined`, not the `try` block's value, while `finally { 42; break; }`
+            // answers `42`. §14.15.3's `UpdateEmpty(F, undefined)` is what fills the empty
+            // one in.
+            self.emit(Opcode::Undefined, &[]);
+            self.emit_var(VarAction::Put, "<ret>");
+            true
+        } else {
+            false
+        };
         if let Some(finalizer) = finalizer {
             let finally_key = Self::try_block_key(stmt, TryPart::Finally);
             let finally_parent = self.cur().current_block;
@@ -4084,10 +4107,28 @@ impl Compiler {
             self.emit_scope_leave(finally_key);
             self.state().current_block = finally_parent;
         }
+        if saved_completion {
+            // The finalizer's own statements have already run, so restoring now is what
+            // discards a normal completion.
+            self.emit_var(VarAction::Get, "<finally.ret>");
+            self.emit_var(VarAction::Put, "<ret>");
+        }
         self.pop_jump_target();
         self.emit(Opcode::Ret, &[]);
         self.place_label(end_label);
         Ok(())
+    }
+
+    /// The slot of the completion-value local, when this body has one.
+    ///
+    /// Only a script or `eval` body has `<ret>`: a function's completion value is not
+    /// observable, so there is nothing to keep.
+    fn completion_slot(&self) -> Option<u32> {
+        self.cur()
+            .vars
+            .iter()
+            .position(|var| var.name == "<ret>")
+            .map(|index| index as u32)
     }
 
     /// Compile `for`/`in` and `for`/`of`.
