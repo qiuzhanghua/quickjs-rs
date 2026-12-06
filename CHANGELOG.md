@@ -2,6 +2,66 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.25 — 2026-12-06
+
+**`instanceof` 绕过了它自己的协议，提案测试被算成了失败。**
+`test/language` **23071/23745（97.2%）→ 23087/23499（98.2%）**，失败 **674 → 412**；
+`test/built-ins` 仍是 **18351/18351、0 失败**。
+
+分母变小了 246：250 条 `import-defer`/`source-phase` 提案用例从 FAIL 改判为 unsupported。
+这不是把红的涂成灰的——下面第 2 节说明为什么只有一部分能这样改，以及为什么另外 242 条
+必须继续跑。
+
+### `instanceof` 直接调了 `OrdinaryHasInstance`
+
+`Instanceof` 指令调的是 `instance_of`，也就是 §10.3.6.2 的 `OrdinaryHasInstance`。可是
+§13.10.2 的 `InstanceofOperator(O, C)` 在它前面还有三步：
+
+1. `C` 不是对象 → `TypeError`；
+2. 取 `C[Symbol.hasInstance]`，有就调它；
+4. `C` 是对象但不可调用 → `TypeError`。
+
+少了第 1 步和第 2 步，`true instanceof true`、`1 instanceof Math` 都静默返回 `false`
+而不是抛；`f[Symbol.hasInstance] = ...` 这种定制完全被忽略。9 条 `expressions/instanceof`
+归零。
+
+要注意两个函数的分工，别把两者合并：`ordinary_instance_of` 的 step 2 是「不可调用就返回
+`false`」（`Function.prototype[Symbol.hasInstance]` 走它，`f.call(null, x)` 那条路径依赖
+这个宽容），`instance_of_operator` 才抛。改错方向会把 40 条变成红。
+
+### 提案测试：只有「解析不进去」才算不支持
+
+`import-defer` 与 `source-phase-imports` 两个语法提案都不支持（`qjs` 2026-06-04 也不支持，
+所以没有 oracle）。它们此前被算成 248 条**失败**，把 97.2% 压在那里。
+
+但直接按 feature 跳过是错的，而且错得可测：这两个标签下共 ~490 条用例，其中 **242 条是
+负例**——要求这段语法被拒绝，而一个根本不认识它的解析器恰好满足全部 242 条；按 feature
+一刀切会删掉 242 条**正在通过**的用例。这正是源码里那条注释当年拒绝跳过的理由。
+
+正确的分界线在源码里判不出来，要等运行结果：**正例 + 我们真的没解析进去 = 不支持**。
+把判定从 `unsupported_reason`（运行前）挪到 `judge`（拿到 stderr 之后），条件是
+「非负例，且输出里有一条以 `SyntaxError:` 开头的行」。这样一来：
+
+* 248 条正例的解析失败 → unsupported；
+* 242 条负例照跑，继续通过；
+* 4 条**能解析**的正例照跑——它们是普通 ES（`import defer from "x"` 是名为 `defer` 的
+  *默认导入*，特性标签来自 fixture），其中 2 条通过、2 条失败。失败的那 2 条保留为失败：
+  能解析而挂在运行时，那是真 bug 的形状，不该被这条规则吸收。
+
+验过通过数没有下降（23087 → 23087，不是 −2）。
+
+### 三条语法早期错误
+
+* **`for-of` 的右侧是 `AssignmentExpression`，`for-in` 的是 `Expression`。**两者不同是
+  可观察的：`for (x in {a:1}, {})` 合法（`,` 属于序列表达式），`for (x of [], [])` 是 `)`
+  处的 `SyntaxError`。我们两个都用完整 `Expression`，于是三条 `for-of/head-*-no-expr` 全红；
+  改的时候顺手把 `for-in` 一起收紧，`for-in/head-expr-expr` 立刻反过来红——所以按 `is_of`
+  分支。
+* **Annex B 只延伸普通函数声明。**`if (1) function f(){}` 合法，`if (1) function* g(){}`
+  不合法——`B.3.2` 把 `IfStatement` 延伸到 `FunctionDeclaration`，而 `GeneratorDeclaration`
+  是另一个产生式；`label: function* g(){}` 同理（`LabelledItem : FunctionDeclaration`
+  也没有生成器形式）。四条 `statements/if/*gen*` 归零。
+
 ## v0.17.24 — 2026-12-06
 
 **一个只会看一半的检查，报了一整年的绿。** 源码与测试**没有变化**：`test/language`

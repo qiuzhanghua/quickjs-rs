@@ -17,13 +17,20 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23071/23745（97.2%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23087/23499（98.2%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.25**（patch）—— **`instanceof` 绕过了它自己的协议，提案测试被算成了失败。**
+  `test/language` **23071/23745（97.2%）→ 23087/23499（98.2%）**，失败 674 → 412。
+  `Instanceof` 指令调的是 `OrdinaryHasInstance`，跳过了 §13.10.2 的
+  `Symbol.hasInstance` 查找和两步 `TypeError`。另：`import-defer`/`source-phase` 的 248 条
+  正例从 FAIL 改判 unsupported（判定挪到拿到 stderr 之后，条件是「真的解析不进去」，
+  所以 242 条负例和 4 条能解析的正例照跑）；`for-of` 右侧是 `AssignmentExpression` 而
+  `for-in` 是 `Expression`；Annex B 不延伸到生成器声明。
 - 📌 **v0.17.24**（patch）—— **一个只会看一半的检查，报了一整年的绿。**
   源码与测试没有变化（`test/language` 仍 23071/23745，`test/built-ins` 仍 18351/18351）；
   这一版修发布链。`[workspace.dependencies]` 的五个精确 pin 是「每次发布必须一起改」的

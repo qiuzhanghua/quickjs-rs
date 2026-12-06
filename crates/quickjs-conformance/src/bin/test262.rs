@@ -283,6 +283,34 @@ impl Test {
         None
     }
 
+    /// The unimplemented *syntax* proposal this test is tagged with, if any.
+    ///
+    /// These cannot go in `MISSING_FEATURES`: a feature skip is decided before the test
+    /// runs, and it would throw away real passes. Of the ~490 cases tagged with the two
+    /// proposals, 242 are **negative** tests that demand the syntax be rejected, and a
+    /// parser that does not know the syntax satisfies every one of them; two more are
+    /// ordinary ES spelled with a proposal-adjacent name (`import defer from "x"` is a
+    /// *default* import of a binding called `defer`).
+    ///
+    /// So the decision waits until something is known: a test is unsupported only when it
+    /// is positive *and* our parser actually rejected it. See [`judge`]. Both proposals
+    /// were checked against `qjs` 2026-06-04, which rejects the same tokens
+    /// (`from clause expected`), so there is no oracle to diff against either.
+    fn unimplemented_syntax(&self) -> Option<&'static str> {
+        const PROPOSALS: &[&str] = &[
+            "import-defer",
+            "source-phase-imports",
+            "source-phase-imports-module-source",
+        ];
+        if self.negative.is_some() {
+            return None;
+        }
+        PROPOSALS
+            .iter()
+            .find(|proposal| self.features.iter().any(|f| f == *proposal))
+            .copied()
+    }
+
     /// Whether this test is asynchronous (`flags: [async]`).
     ///
     /// INTERPRETING.md: for such a test the runner must evaluate `doneprintHandle.js` and
@@ -865,6 +893,19 @@ fn run_with_timeout(mut command: Command, limit: Duration) -> RunResult {
 /// a message containing the constructor name, so the phase is inferred from that.
 fn judge(test: &Test, code: i32, stdout: &str, stderr: &str, is_module: bool) -> Outcome {
     let _ = is_module;
+    // A positive test that needs a syntax proposal, and that our parser rejected, is
+    // *unsupported* rather than failing — the distinction `unimplemented_syntax` explains.
+    // A `SyntaxError` is the shape a missing grammar rule takes, and it is the only shape
+    // accepted here: a test that parses and then throws stays a failure, so this cannot
+    // quietly absorb a real bug.
+    if let Some(proposal) = test.unimplemented_syntax()
+        && code != 0
+        && format!("{stderr}\n{stdout}")
+            .lines()
+            .any(|line| line.trim_start().starts_with("SyntaxError:"))
+    {
+        return Outcome::Unsupported(format!("feature:{proposal}"));
+    }
     // An `async` test passes only if the run *said so*: INTERPRETING.md requires judging
     // on `$DONE`, not on the exit status. A test that never calls `$DONE` (because an
     // assertion threw, or a promise never settled) is a failure, and stderr alone would

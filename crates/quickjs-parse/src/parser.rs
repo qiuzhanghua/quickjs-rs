@@ -1636,6 +1636,16 @@ impl<'a> Parser<'a> {
                     self.error("invalid 'function' declaration in a single statement context")
                 );
             }
+            // Only the *plain* form is extended. `B.3.2` rewrites `IfStatement` to accept a
+            // `FunctionDeclaration`, and a `GeneratorDeclaration` is a different production
+            // — so `if (1) function* g(){}` stays a `SyntaxError`, as does the same thing
+            // behind a label (`LabelledItem : FunctionDeclaration` has no generator form
+            // either). `async function` is rejected just above for the same reason.
+            if matches!(self.peek()?.kind, TokenKind::Punct(Punct::Star)) {
+                return Err(
+                    self.error("invalid generator declaration in a single statement context")
+                );
+            }
             let func = self.parse_function(FunctionForm::Declaration, false, None)?;
             if let Some(name) = &func.name {
                 self.declare_function(&name.name)?;
@@ -1809,6 +1819,20 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// The right-hand side of a `for`-`in`/`for`-`of` head.
+    ///
+    /// The two differ, and the difference is observable: the grammar says
+    /// `for ( x in Expression )` but `for ( x of AssignmentExpression )`. So
+    /// `for (x in {a:1}, {})` is legal (a sequence) while `for (x of [], [])` is a
+    /// `SyntaxError` at the `)` (`for-of/head-expr-no-expr`, `for-in/head-expr-expr`).
+    fn parse_for_in_of_right(&mut self, is_of: bool) -> Result<Expr> {
+        if is_of {
+            self.parse_assignment(true)
+        } else {
+            self.parse_expression(true)
+        }
+    }
+
     fn parse_for(&mut self) -> Result<Stmt> {
         let start = self.current.span.start;
         self.bump()?; // for
@@ -1890,7 +1914,7 @@ impl<'a> Parser<'a> {
                     return Err(self.error("for await is only valid with 'of'"));
                 }
                 self.bump()?; // in / of
-                let right = self.parse_expression(true)?;
+                let right = self.parse_for_in_of_right(is_of)?;
                 self.expect_punct(Punct::RParen)?;
                 self.loop_depth += 1;
                 let body = self.parse_single_statement();
@@ -1929,7 +1953,7 @@ impl<'a> Parser<'a> {
             }
             let target = self.expr_to_pattern(expr, TargetKind::Assignment)?;
             self.bump()?; // in / of
-            let right = self.parse_expression(true)?;
+            let right = self.parse_for_in_of_right(is_of)?;
             self.expect_punct(Punct::RParen)?;
             self.loop_depth += 1;
             let body = self.parse_single_statement();

@@ -11495,7 +11495,11 @@ impl<'a> Interp<'a> {
             Instanceof => {
                 let constructor = self.pop();
                 let object = self.pop();
-                let answer = self.instance_of(&object, &constructor)?;
+                // `InstanceofOperator`, not `OrdinaryHasInstance`: the operator consults
+                // `Symbol.hasInstance` first and throws for a right-hand side that is not an
+                // object (step 1) or not callable (step 4). Calling `instance_of` directly
+                // skipped both the protocol and the two `TypeError`s.
+                let answer = self.instance_of_operator(&object, &constructor)?;
                 self.push(Value::Bool(answer));
             }
             In => {
@@ -14046,17 +14050,42 @@ impl<'a> Interp<'a> {
     ///
     /// The C API's `JS_IsInstanceOf` must honour a `Symbol.hasInstance` override, which is the
     /// whole reason the operator is a hook rather than a prototype walk.
+    ///
+    /// §13.10.2 `InstanceofOperator(O, C)`, which is stricter than
+    /// [`Interp::ordinary_instance_of`]: step 1 throws when `C` is not an object at all
+    /// (`true instanceof true`) and step 4 throws when it is an object but not callable
+    /// (`1 instanceof Math`). Both used to answer `false`, which is `OrdinaryHasInstance`'s
+    /// rule (its step 2) and not this operator's — so nine `expressions/instanceof` cases
+    /// expected a `TypeError` and got a value.
     pub fn instance_of_operator(&mut self, object: &Value, constructor: &Value) -> JsResult<bool> {
-        if let Value::Object(function) = constructor {
-            let key = self.realm.well_known_key(WellKnown::HasInstance);
-            let method = self.get_property_key(function, &key)?;
-            if let Some(method) = method
-                && !matches!(method, Value::Undefined)
-            {
-                let answer = self.call_value(method, constructor.clone(), vec![object.clone()])?;
-                return Ok(answer.to_boolean());
-            }
+        // Step 1, before any method lookup.
+        if constructor.as_object().is_none() {
+            return Err(Signal::Throw(self.make_error(
+                "TypeError",
+                "right-hand side of 'instanceof' is not an object",
+            )));
         }
+        let Value::Object(function) = constructor else {
+            unreachable!("just checked");
+        };
+        // Step 2. A primitive `C` cannot reach here, so `get_property_key` on the object is
+        // the whole of it.
+        let key = self.realm.well_known_key(WellKnown::HasInstance);
+        let method = self.get_property_key(function, &key)?;
+        if let Some(method) = method
+            && !matches!(method, Value::Undefined)
+        {
+            let answer = self.call_value(method, constructor.clone(), vec![object.clone()])?;
+            return Ok(answer.to_boolean());
+        }
+        // Step 4.
+        if !function.is_callable() {
+            return Err(Signal::Throw(self.make_error(
+                "TypeError",
+                "right-hand side of 'instanceof' is not callable",
+            )));
+        }
+        // Step 5.
         self.instance_of(object, constructor)
     }
 
