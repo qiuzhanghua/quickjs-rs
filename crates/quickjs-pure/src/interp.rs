@@ -4077,20 +4077,23 @@ impl<'a> Interp<'a> {
         file: &str,
         async_body: bool,
     ) -> JsResult<CompiledFunction> {
-        // A *direct* eval inherits the strictness of the code that called it, which is
-        // why `eval("x = 1")` in a strict function is a ReferenceError instead of an
-        // implicit global. The caller's frame is the innermost one here, because a
-        // native function does not push a frame of its own.
-        let strict = self.current_strict();
-        // `eval` runs in the caller's function context, so `new.target` is legal here
-        // even though the source is a bare script — and so is `super.x` when the caller
-        // is a method. The eval'd code has no `[[HomeObject]]` of its own; it reads the
-        // caller's, which is what `special_object 4` already does.
         // Nothing of the caller's is inherited by an *indirect* eval: `(0, eval)('super.x')`
         // and `(0, eval)('arguments')` are both `SyntaxError`s because there is no caller
         // context at all. The site is what tells the two apart — an indirect call leaves no
         // site behind, since only a bare `eval(...)` is recorded.
         let site = self.eval_site_at_cursor();
+        // Strictness follows the same rule, and it is *not* a detail: §19.2.1.1 step 4
+        // makes the eval code strict when the caller is strict **and the call is direct**.
+        // So `var s = eval; s("var eval;")` called from strict code is sloppy — legal —
+        // while `eval("var eval;")` there is a `SyntaxError`
+        // (`statements/variable/12.2.1-*-s`). Inheriting unconditionally rejected the
+        // indirect form. A `"use strict"` prologue in the source still works either way:
+        // the parser reads the directive itself, which is how a script becomes strict.
+        let strict = site.is_some() && self.current_strict();
+        // `eval` runs in the caller's function context, so `new.target` is legal here
+        // even though the source is a bare script — and so is `super.x` when the caller
+        // is a method. The eval'd code has no `[[HomeObject]]` of its own; it reads the
+        // caller's, which is what `special_object 4` already does.
         let private = site
             .map(|site| site.private_names.clone())
             .unwrap_or_default();

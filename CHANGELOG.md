@@ -2,6 +2,31 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.27 — 2026-12-06
+
+**间接 `eval` 继承了调用者的严格模式。** `test/language` **23105/23499（98.3%）→
+23121/23499（98.4%）**，失败 **394 → 378**；`test/built-ins` 仍是 **18351/18351、0 失败**。
+
+§19.2.1.1 第 4 步：eval 代码变严格的条件是「调用者是严格代码**且这是直接 eval**」。
+两个条件，我们只判了一个：
+
+```js
+"use strict";
+var s = eval;
+s('var eval;');   // 间接 eval → sloppy → 合法
+eval('var eval;'); // 直接 eval → strict → SyntaxError
+```
+
+`compile_global_script` 里那句 `let strict = self.current_strict()` 无条件继承，于是间接
+形式也被当成严格代码，`var eval`/`var arguments`/`eval = 42` 全被拒
+（`statements/variable/12.2.1-{9,10,20,21}-s` 四条，加 `eval-code/indirect` 里的几条）。
+
+区别的判据本来就在手边：`eval_site_at_cursor()` 返回 `Some` 才是直接调用——紧邻的注释
+已经在用它区分 `(0, eval)('super.x')` 与 `eval('super.x')`，只是没用在严格性上。
+改成 `site.is_some() && self.current_strict()`。
+
+源码自带 `"use strict"` 的路径不受影响：指令序言由解析器自己读，那正是脚本变严格的方式。
+
 ## v0.17.26 — 2026-12-06
 
 **`ToNumeric` 做成了 `ToNumber`，算术运算的 `ToPrimitive` 顺序反了。**

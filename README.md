@@ -17,13 +17,18 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23105/23499（98.3%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23121/23499（98.4%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.27**（patch）—— **间接 `eval` 继承了调用者的严格模式。**
+  `test/language` **23105 → 23121（98.4%）**，失败 394 → 378。§19.2.1.1 第 4 步要求
+  「调用者严格**且**是直接 eval」两个条件，`compile_global_script` 只判了前者，于是
+  `"use strict"; var s = eval; s('var eval;')` 被拒（间接 eval 是 sloppy）。
+  判据本来就在手边：`eval_site_at_cursor()` 返回 `Some` 才是直接调用。
 - 📌 **v0.17.26**（patch）—— **`ToNumeric` 做成了 `ToNumber`，算术的求值顺序反了。**
   `test/language` **23087 → 23105（98.3%）**，失败 412 → 394。`-Object(5n)`/`~Object(5n)`
   抛「cannot convert bigint to number」——一元 `-`/`~` 定义在 Numeric 上，兜底却用了
