@@ -11498,6 +11498,24 @@ impl<'a> Interp<'a> {
                 let answer = self.has_property(&key, &object)?;
                 self.push(Value::Bool(answer));
             }
+            WithHasVar => {
+                // `obj -> bool`: does this `with` object bind the name?
+                //
+                // §9.1.1.2.1 `HasBinding` for an Object Environment Record is **not**
+                // `HasProperty`: step 2 skips the property entirely when the object's
+                // `Symbol.unscopables` lists it. So `globalThis[Symbol.unscopables] = {v:
+                // true}` makes `with (globalThis) { v }` read the *outer* `v`, which is what
+                // the thirty-odd `unscopables-with` cases assert.
+                //
+                // One instruction rather than a hand-expanded sequence of `in`, a
+                // `Symbol.unscopables` lookup and a second `in`: the same question is asked
+                // by both the read/write guard and `delete`, and a compiler-side expansion
+                // would be about ten instructions per name per `with` object.
+                let object = self.pop();
+                let name = self.atom_text(a as usize);
+                let bound = self.with_has_binding(&object, &name)?;
+                self.push(Value::Bool(bound));
+            }
 
             // -- control flow -----------------------------------------------
             Goto | Goto8 | Goto16 => {
@@ -13919,6 +13937,38 @@ impl<'a> Interp<'a> {
         let left = self.to_primitive(left, Hint::Default)?;
         let right = self.to_primitive(right, Hint::Default)?;
         Ok(left.loose_equals(&right))
+    }
+
+    /// `HasBinding(N)` for an Object Environment Record whose binding object is `object`.
+    ///
+    /// §9.1.1.2.1: `HasProperty` **and then** not listed in the object's
+    /// `Symbol.unscopables`. The `unscopables` object is read with a plain `Get`, so a
+    /// getter on it runs exactly once per lookup — `with/with-get-unscopables-once` counts
+    /// the calls.
+    fn with_has_binding(&mut self, object: &Value, name: &str) -> JsResult<bool> {
+        let key = PropertyKey::from(name);
+        if !self.has_property_value(object, &key)? {
+            return Ok(false);
+        }
+        let unscopables_key = self.realm.well_known_key(WellKnown::Unscopables);
+        let unscopables = self.read_field_key(object, &unscopables_key)?;
+        let Value::Object(_) = unscopables else {
+            // `undefined` (the usual case) or a primitive: nothing is excluded.
+            return Ok(true);
+        };
+        let excluded = self.read_field_key(&unscopables, &key)?;
+        Ok(!excluded.to_boolean())
+    }
+
+    /// `HasProperty(O, P)` on a `Value`, without the `in`-operator error for a primitive.
+    fn has_property_value(&mut self, object: &Value, key: &PropertyKey) -> JsResult<bool> {
+        match object {
+            Value::Object(target) => self.has_property_key(target, key),
+            // `with` boxes its object when the statement is entered (`to_object`), so a
+            // primitive cannot arrive here; `false` is the honest answer rather than a
+            // panic if it ever does.
+            _ => Ok(false),
+        }
     }
 
     fn has_property(&mut self, key: &Value, object: &Value) -> JsResult<bool> {

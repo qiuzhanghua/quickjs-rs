@@ -17,13 +17,22 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **22822/23745（96.1%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23024/23745（97.0%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.21**（patch）—— **`with` 里的引用：一次求值，不是两次。**
+  `test/language` **22822 → 23024（97.0%）**，逐用例 **+202 / −0**；`test/built-ins` 仍是
+  18351/18351、0 失败。`statements/with` 122 → 174。三件事：`HasBinding` 不是
+  `HasProperty`（还要看 `Symbol.unscopables`，新增 `with_has_var` 指令）；
+  `delete p` 删的是 with 对象的属性而不是全局；以及 `x += 1`/`x++`/`x ||= v` 必须把对象
+  求值**一次**——`with (scope) { x++ }` 里 getter 顺手删掉属性时，写守卫重新 `has` 就找不到
+  了，写会落到外层。做法是把名字编译成 with 对象的成员（`get_field2`/`put_field` 本来
+  就只求值一次），而不是实现参考那套 `with_make_ref` 引用对象。细节见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.64。
 - 📌 **v0.17.20**（patch）—— **十一条各自独立的规则。**
   `test/language` **22629 → 22822（96.1%）**，逐用例 **+193 / −0**；`test/built-ins` 仍是
   18351/18351、0 失败。没有一条是大规则，共同形态是「我们写了一句自认的近似，语言里没有

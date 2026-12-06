@@ -655,10 +655,12 @@ pub enum Opcode {
     TypeofIsUndefined = 248,
     /// `typeof_is_function` — 1 byte(s), pops 1, pushes 1
     TypeofIsFunction = 249,
+    /// `with_has_var` — 5 byte(s), pops 1, pushes 1
+    WithHasVar = 250,
 }
 
 /// Number of finished instructions (the reference `OP_COUNT`).
-pub const OP_COUNT: u8 = 250;
+pub const OP_COUNT: u8 = 251;
 
 /// An instruction that only exists while a function is being compiled.
 ///
@@ -840,7 +842,7 @@ impl Opcode {
 }
 
 /// Every finished opcode, indexed by discriminant.
-static OP_ALL: [Opcode; 250] = [
+static OP_ALL: [Opcode; 251] = [
     Opcode::Invalid,
     Opcode::PushI32,
     Opcode::PushConst,
@@ -1091,10 +1093,11 @@ static OP_ALL: [Opcode; 250] = [
     Opcode::IsNull,
     Opcode::TypeofIsUndefined,
     Opcode::TypeofIsFunction,
+    Opcode::WithHasVar,
 ];
 
 /// Static descriptions, indexed by discriminant.
-static OP_INFO: [OpInfo; 250] = [
+static OP_INFO: [OpInfo; 251] = [
     OpInfo {
         name: "invalid",
         size: 1,
@@ -2845,6 +2848,13 @@ static OP_INFO: [OpInfo; 250] = [
         n_push: 1,
         format: OpFormat::None,
     },
+    OpInfo {
+        name: "with_has_var",
+        size: 5,
+        n_pop: 1,
+        n_push: 1,
+        format: OpFormat::Atom,
+    },
 ];
 
 /// Descriptions of the temporary opcodes.
@@ -3236,7 +3246,7 @@ const OP_BY_BYTE: [Option<Opcode>; 256] = [
     Some(Opcode::IsNull),
     Some(Opcode::TypeofIsUndefined),
     Some(Opcode::TypeofIsFunction),
-    None,
+    Some(Opcode::WithHasVar),
     None,
     None,
     None,

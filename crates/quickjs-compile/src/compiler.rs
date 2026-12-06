@@ -572,6 +572,17 @@ struct FnState {
     needs_active_func_local: bool,
     /// Hidden locals of the `with` blocks currently open, innermost last.
     with_names: Vec<String>,
+    /// How many of [`FnState::with_names`] were already open when this function was
+    /// created, i.e. belong to an *enclosing* function.
+    ///
+    /// The distinction decides shadowing, and it is positional rather than lexical. A
+    /// `with` opened **inside** this function's body sits nearer than the function's own
+    /// environment, so it shadows even a `var` of this function:
+    /// `function f(){ with(o){ var v = 1 } }` writes `o.v`. A `with` opened **outside**
+    /// does not: `with(o){ function f(){ var v = 1 } }` writes `f`'s local `v`, because
+    /// `f`'s environment is the inner one. Treating both alike broke one family or the
+    /// other — `S12.10_A1.2` and `S12.10_A1.7` are these two cases.
+    inherited_with_names: usize,
     /// Set while a with-guard is being emitted, so the guard's own accesses are not
     /// wrapped in another guard.
     emitting_with_guard: bool,
@@ -716,6 +727,7 @@ impl FnState {
             no_arguments_binding: false,
             needs_active_func_local: false,
             with_names: Vec::new(),
+            inherited_with_names: 0,
             emitting_with_guard: false,
             self_name: None,
             has_direct_eval: false,
@@ -1240,6 +1252,12 @@ impl Compiler {
     /// `in`, which is `HasProperty` — the same question the spec's Object Environment
     /// Record asks.
     fn with_stmt(&mut self, object: &Expr, body: &Stmt) -> Result<(), SyntaxError> {
+        // `with (e) s` completes with `UpdateEmpty(s, undefined)` — an *empty* body still
+        // produces `undefined`, it does not inherit the previous statement's value. So
+        // `eval("1; with({}){}")` is `undefined` while `eval("1; with({}){2;}")` is `2`.
+        // Without this the sticky `<ret>` local leaked the `1` through, the same way it
+        // would for an `if` or a loop.
+        self.reset_value();
         let name = self.next_with_name();
         // The object expression is evaluated *outside* the scope it introduces, so no
         // wrapper may be emitted for the names it mentions.
@@ -1290,17 +1308,18 @@ impl Compiler {
     /// the read itself; the outer guards and the plain access are what the `if_false`
     /// jumps to, so the innermost object wins.
     fn emit_with_guarded(&mut self, action: VarAction, name: &str) {
-        let names = self.cur().with_names.clone();
+        let names = self.visible_with_names(name);
         let done = self.new_label();
         let mut starts = Vec::new();
         // Innermost object first: the last `with` opened is the one that shadows the
         // others, so its guard has to be the first chance to satisfy the name.
         for with_name in names.iter().rev() {
             let next = self.new_label();
-            // `in` takes the key then the object.
-            self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_text(name))]);
+            // `with_has_var` takes the object and carries the name as an atom. It is not
+            // `in`: an Object Environment Record also consults `Symbol.unscopables`, so
+            // `globalThis[Symbol.unscopables] = {v: true}` leaves `v` to the outer scope.
             self.emit_var(VarAction::Get, with_name);
-            self.emit(Opcode::In, &[]);
+            self.emit(Opcode::WithHasVar, &[Op::Atom(Atom::from_text(name))]);
             self.emit_jump(Opcode::IfFalse, next, &[]);
             starts.push(next);
             match action {
@@ -1322,6 +1341,144 @@ impl Compiler {
         }
         self.emit_var(action, name);
         self.place_label(done);
+    }
+
+    /// The `with` blocks that can shadow `name`, innermost last.
+    ///
+    /// A parameter or a local of this function is *inside* every `with` this function
+    /// opened, so those shadow it; a `with` that was already open when this function was
+    /// created is outside the function's own environment, so the local wins and that
+    /// block is skipped. See [`FnState::inherited_with_names`].
+    fn visible_with_names(&self, name: &str) -> Vec<String> {
+        let state = self.cur();
+        let start = if self.is_slot(name) {
+            state.inherited_with_names
+        } else {
+            0
+        };
+        state.with_names[start..]
+            .iter()
+            .filter(|hidden| hidden.as_str() != name)
+            .cloned()
+            .collect()
+    }
+
+    /// `<with local>.name`, for compiling an identifier as a member of the with object.
+    fn member_of_with(&self, with_local: &str, name: &str, span: Span) -> Expr {
+        Expr::new(
+            ExprKind::Member {
+                object: Box::new(Expr::new(
+                    ExprKind::Ident(Ident {
+                        name: with_local.to_string(),
+                        span,
+                    }),
+                    span,
+                )),
+                property: MemberProp::Ident(Ident {
+                    name: name.to_string(),
+                    span,
+                }),
+                optional: false,
+            },
+            span,
+        )
+    }
+
+    /// Compile `x` as a **reference** to the with object's property, resolving the object
+    /// once for the whole read-modify-write.
+    ///
+    /// `x += 1`, `x++` and `x ||= v` read and then write the same name. Two independent
+    /// guards get that wrong the moment the read changes the answer: with
+    /// `{ get x(){ delete this.x; return 2 } }`, `with (o) { x++ }` reads through the
+    /// getter — which removes the property — and then the write's own guard no longer
+    /// finds it, so the store landed on the *global* `x` and `o.x` stayed `undefined`. The
+    /// reference resolves the base once (`with_make_ref`) and reuses it for both halves.
+    ///
+    /// The same shape comes out of compiling the name as a **member** of the with object:
+    /// `get_field2`/`put_field` already evaluate their receiver once, and the hidden
+    /// `<with>` local holds exactly the object the guard just tested. So each candidate
+    /// object gets `if the name is bound here, compile as `this.name`; otherwise fall
+    /// through to the next object`, and the last fallback is the ordinary name.
+    fn with_reference(
+        &mut self,
+        name: &str,
+        guarded: &mut dyn FnMut(&mut Self, &str) -> Result<(), SyntaxError>,
+        plain: &mut dyn FnMut(&mut Self) -> Result<(), SyntaxError>,
+    ) -> Result<(), SyntaxError> {
+        let targets = self.visible_with_names(name);
+        if targets.is_empty() {
+            return plain(self);
+        }
+        let done = self.new_label();
+        let result = self.with_reference_inner(name, &targets, guarded, plain, done);
+        self.place_label(done);
+        result
+    }
+
+    fn with_reference_inner(
+        &mut self,
+        name: &str,
+        targets: &[String],
+        guarded: &mut dyn FnMut(&mut Self, &str) -> Result<(), SyntaxError>,
+        plain: &mut dyn FnMut(&mut Self) -> Result<(), SyntaxError>,
+        done: Label,
+    ) -> Result<(), SyntaxError> {
+        let Some((innermost, outer)) = targets.split_last() else {
+            return plain(self);
+        };
+        let next = self.new_label();
+        self.emit_var(VarAction::Get, innermost);
+        self.emit(Opcode::WithHasVar, &[Op::Atom(Atom::from_text(name))]);
+        self.emit_jump(Opcode::IfFalse, next, &[]);
+        guarded(self, innermost)?;
+        self.emit_jump(Opcode::Goto, done, &[]);
+        self.place_label(next);
+        self.with_reference_inner(name, outer, guarded, plain, done)
+    }
+
+    /// `delete name`, honouring any enclosing `with`.
+    ///
+    /// Inside a `with` the name may be a property of the with object, and then `delete`
+    /// removes *that* property instead of touching the outer binding —
+    /// `with (o) { delete p }` answers `true` and leaves `o` without `p` even when a
+    /// global `p` exists. Left to the resolver it deleted the global instead, so the
+    /// `statements/with/S12.10_A1.*` family then saw a `ReferenceError` on every later
+    /// `p`.
+    ///
+    /// Emitted as a sequence here rather than during resolution because a resolution slot
+    /// holds one instruction, and this is a loop over the with objects plus a fallback.
+    fn delete_ident(&mut self, name: &str) {
+        let names = self.cur().with_names.clone();
+        let done = self.new_label();
+        let mut starts = Vec::new();
+        if !names.is_empty() {
+            self.state().emitting_with_guard = true;
+            // Innermost object first, like the read/write guard: the last `with` opened is
+            // the one that shadows the others.
+            for with_name in names.iter().rev() {
+                let next = self.new_label();
+                self.emit_var(VarAction::Get, with_name);
+                self.emit(Opcode::WithHasVar, &[Op::Atom(Atom::from_text(name))]);
+                self.emit_jump(Opcode::IfFalse, next, &[]);
+                // `delete` takes the receiver then the key.
+                self.emit_var(VarAction::Get, with_name);
+                self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_text(name))]);
+                self.emit(Opcode::Delete, &[]);
+                self.emit_jump(Opcode::Goto, done, &[]);
+                self.place_label(next);
+                starts.push(next);
+            }
+            self.state().emitting_with_guard = false;
+        }
+        // The fallback: not a property of any with object, so the ordinary rule applies.
+        let pos = self.cur().cur_pos;
+        self.state().insns.push(Insn::DeleteVar {
+            name: name.to_string(),
+        });
+        self.state().insn_pos.push(pos);
+        if !names.is_empty() {
+            self.place_label(done);
+        }
     }
 
     fn emit_var(&mut self, action: VarAction, name: &str) {
@@ -1363,10 +1520,19 @@ impl Compiler {
                 return;
             }
         }
-        // Inside a `with`, every name lookup consults the with objects first. The
-        // hidden `<with…>` locals themselves are exempt, or the guard would recurse.
-        let guarded = !self.cur().with_names.is_empty()
-            && !self.cur().with_names.iter().any(|hidden| hidden == name)
+        // Inside a `with`, every name lookup consults the with objects first. Two names
+        // are exempt:
+        //
+        // * the hidden `<with…>` locals themselves, or the guard would recurse;
+        // * a name this function **declares** — a parameter, a `var`, or a `let` of the
+        //   current body. `with` sits *outside* the function's own environment, so a
+        //   function declared inside a `with` still resolves its own bindings first:
+        //   `with (o) { function f(){ var value = "x" } }` writes `f`'s local `value`, not
+        //   `o.value`. Guarding it anyway wrote through to the with object whenever it
+        //   happened to have the name, which is why
+        //   `statements/with/S12.10_A1.7` saw `myObj.value` change. The runtime's
+        //   `eval_binding_value` already models the same order.
+        let guarded = !self.visible_with_names(name).is_empty()
             && matches!(action, VarAction::Get | VarAction::Put | VarAction::PutInit)
             && !self.state().emitting_with_guard;
         if guarded {
@@ -6822,16 +6988,7 @@ impl Compiler {
                         self.emit(Opcode::Delete, &[]);
                     }
                     ExprKind::Ident(name) => {
-                        // `delete name`: a declared global, a local and an argument all
-                        // answer `false`, but an *implicit* global (`x = 1` with no
-                        // declaration) is a configurable property of the global object
-                        // and really goes away. Which of those a name is only the
-                        // resolver knows, so the decision waits for it.
-                        let pos = self.cur().cur_pos;
-                        self.state().insns.push(Insn::DeleteVar {
-                            name: name.name.clone(),
-                        });
-                        self.state().insn_pos.push(pos);
+                        self.delete_ident(&name.name);
                     }
                     // §13.5.1.2 step 2: an operand that is **not** a Reference Record
                     // answers `true` — there is nothing to delete, and "nothing needed
@@ -6878,6 +7035,99 @@ impl Compiler {
         Ok(())
     }
 
+    /// A store to a plain identifier, with no `with` in the way.
+    fn assign_ident_plain(
+        &mut self,
+        op: AssignOp,
+        name: &Ident,
+        value: &Expr,
+        discard: bool,
+    ) -> Result<(), SyntaxError> {
+        // `discard` was taken by [`Compiler::expr`] for the expression the statement asked
+        // about, so it is set only when this assignment *is* that expression.
+        let keep = !discard;
+        // A *simple* store is blamed on the identifier, not on the `=`: a
+        // strict-mode `not_def = 1` raises when the name is written, which the
+        // reference reports at the name's column. A compound store is blamed on
+        // the operator instead (`a += poisoned` raises inside `ToPrimitive`,
+        // which the reference reports at the `+=`), so only the simple case
+        // moves the position.
+        let saved = self.cur().cur_pos;
+        let name_pos = Some(name.span.start);
+        if matches!(op, AssignOp::Assign) {
+            self.state().cur_pos = name_pos;
+        }
+        // A *compound* store reads the binding before it combines, and that read
+        // is blamed on the identifier: `not_def += 2` fails while reading
+        // `not_def`, so the position is the name's, not the `+=`'s. The
+        // combination that follows is blamed on the operator, which is why
+        // `cur_pos` is put back to the operator position before it is emitted.
+        self.state().cur_pos = name_pos;
+        match op {
+            AssignOp::Assign => {
+                self.expr(value)?;
+                self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                // A discarded store to a *slot* consumes its value, so no copy
+                // is needed. A global store goes through `put_var`, which the
+                // reference always pairs with a `dup` — matching it keeps the
+                // bytecode identical. Getting this wrong is not only an extra
+                // instruction: a stray copy gives the peephole a chance to fold
+                // the store into an unrelated later read.
+                let slot = self.is_slot(&name.name);
+                if keep || !slot {
+                    self.emit(Opcode::Dup, &[]);
+                }
+                self.state().no_value = !keep && slot;
+                self.emit_var(VarAction::Put, &name.name);
+            }
+            AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
+                let end = self.new_label();
+                self.emit_var(VarAction::Get, &name.name);
+                self.state().cur_pos = saved;
+                self.emit(Opcode::Dup, &[]);
+                self.emit_logical_test(op);
+                self.emit_jump(logical_jump(op), end, &[]);
+                self.emit(Opcode::Drop, &[]);
+                self.expr(value)?;
+                self.emit(Opcode::Dup, &[]);
+                self.emit_var(VarAction::Put, &name.name);
+                self.place_label(end);
+            }
+            _ => {
+                self.emit_var(VarAction::Get, &name.name);
+                self.expr(value)?;
+                self.state().cur_pos = saved;
+                self.emit(compound_opcode(op), &[]);
+                self.emit(Opcode::Dup, &[]);
+                self.emit_var(VarAction::Put, &name.name);
+            }
+        }
+        self.state().cur_pos = saved;
+        Ok(())
+    }
+
+    /// `<with local>.name` as an assignment target.
+    fn member_pattern_of_with(&self, with_local: &str, name: &str, span: Span) -> Pattern {
+        let expr = self.member_of_with(with_local, name, span);
+        let ExprKind::Member {
+            object,
+            property,
+            optional: _,
+        } = expr.kind
+        else {
+            unreachable!("member_of_with builds a member expression");
+        };
+        Pattern::new(
+            PatternKind::Member(Box::new(MemberPattern {
+                object,
+                property,
+                span,
+                op_pos: None,
+            })),
+            span,
+        )
+    }
+
     /// Compile an assignment.
     ///
     /// Three operator families, three shapes:
@@ -6905,64 +7155,38 @@ impl Compiler {
         let keep = !discard;
         match &target.kind {
             PatternKind::Ident(name) => {
-                // A *simple* store is blamed on the identifier, not on the `=`: a
-                // strict-mode `not_def = 1` raises when the name is written, which the
-                // reference reports at the name's column. A compound store is blamed on
-                // the operator instead (`a += poisoned` raises inside `ToPrimitive`,
-                // which the reference reports at the `+=`), so only the simple case
-                // moves the position.
-                let saved = self.cur().cur_pos;
-                let name_pos = Some(name.span.start);
-                if matches!(op, AssignOp::Assign) {
-                    self.state().cur_pos = name_pos;
-                }
-                // A *compound* store reads the binding before it combines, and that read
-                // is blamed on the identifier: `not_def += 2` fails while reading
-                // `not_def`, so the position is the name's, not the `+=`'s. The
-                // combination that follows is blamed on the operator, which is why
-                // `cur_pos` is put back to the operator position before it is emitted.
-                self.state().cur_pos = name_pos;
-                match op {
-                    AssignOp::Assign => {
-                        self.expr(value)?;
-                        self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
-                        // A discarded store to a *slot* consumes its value, so no copy
-                        // is needed. A global store goes through `put_var`, which the
-                        // reference always pairs with a `dup` — matching it keeps the
-                        // bytecode identical. Getting this wrong is not only an extra
-                        // instruction: a stray copy gives the peephole a chance to fold
-                        // the store into an unrelated later read.
-                        let slot = self.is_slot(&name.name);
-                        if keep || !slot {
-                            self.emit(Opcode::Dup, &[]);
-                        }
-                        self.state().no_value = !keep && slot;
-                        self.emit_var(VarAction::Put, &name.name);
-                    }
-                    AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
-                        let end = self.new_label();
-                        self.emit_var(VarAction::Get, &name.name);
-                        self.state().cur_pos = saved;
-                        self.emit(Opcode::Dup, &[]);
-                        self.emit_logical_test(op);
-                        self.emit_jump(logical_jump(op), end, &[]);
-                        self.emit(Opcode::Drop, &[]);
-                        self.expr(value)?;
-                        self.emit(Opcode::Dup, &[]);
-                        self.emit_var(VarAction::Put, &name.name);
-                        self.place_label(end);
-                    }
-                    _ => {
-                        self.emit_var(VarAction::Get, &name.name);
-                        self.expr(value)?;
-                        self.state().cur_pos = saved;
-                        self.emit(compound_opcode(op), &[]);
-                        self.emit(Opcode::Dup, &[]);
-                        self.emit_var(VarAction::Put, &name.name);
+                // A *compound* store inside a `with` reads and then writes the same name,
+                // so the object must be resolved once — the read can delete the property
+                // and a second guard would then fall through to the outer binding. See
+                // [`Compiler::with_reference`]. A plain `=` has no read, so it keeps the
+                // ordinary path (which is also where `NamedEvaluation` lives).
+                //
+                // **Sloppy mode only.** Compiling the name as `this.name` stores with
+                // `put_field`, which is `[[Set]]`; §9.1.1.2.2 `SetMutableBinding` asks
+                // `HasProperty` first and throws a `ReferenceError` in strict code when the
+                // property has gone (the reference's `put_ref_value` does exactly that).
+                // Without that second question a strict
+                // `with (o) { x |= 4 }` re-created the deleted property instead of throwing
+                // (`compound-assignment-operator-calls-putvalue-lref--v--2`). In sloppy mode
+                // there is nothing to throw and the two agree, so the split is used there
+                // and strict code keeps the guarded path — which reaches the same
+                // `ReferenceError` by falling through to an unresolvable global.
+                if !matches!(op, AssignOp::Assign) && !self.cur().strict {
+                    let plain_name = name.name.clone();
+                    if !self.visible_with_names(&plain_name).is_empty() {
+                        let span = name.span;
+                        return self.with_reference(
+                            &plain_name,
+                            &mut |compiler, with_local| {
+                                let pattern =
+                                    compiler.member_pattern_of_with(with_local, &plain_name, span);
+                                compiler.assign(op, &pattern, value, discard)
+                            },
+                            &mut |compiler| compiler.assign_ident_plain(op, name, value, discard),
+                        );
                     }
                 }
-                self.state().cur_pos = saved;
-                Ok(())
+                self.assign_ident_plain(op, name, value, discard)
             }
             PatternKind::Member(member) => {
                 // `super.x = v` is not a store through a value: it starts at the home
@@ -7334,6 +7558,39 @@ impl Compiler {
     }
 
     fn update(&mut self, op: UpdateOp, argument: &Expr, prefix: bool) -> Result<(), SyntaxError> {
+        // `x++` inside a `with` is a read-modify-write of a *property*, so it has to
+        // resolve the object once. See [`Compiler::with_reference`]. The guarded branch
+        // compiles `this.name`, which cannot come back here; the fallback must skip the
+        // split, or it recurses forever.
+        let unparened = argument.unparen();
+        // See the note in the `Assign` arm: `put_field` is `[[Set]]`, not
+        // `SetMutableBinding`, so the strict-mode "the name may have vanished" check is
+        // missing and only sloppy code may take this path.
+        if let ExprKind::Ident(ident) = &unparened.kind
+            && !self.cur().strict
+        {
+            let name = ident.name.clone();
+            if !self.visible_with_names(&name).is_empty() {
+                let span = unparened.span;
+                return self.with_reference(
+                    &name,
+                    &mut |compiler, with_local| {
+                        let member = compiler.member_of_with(with_local, &name, span);
+                        compiler.update(op, &member, prefix)
+                    },
+                    &mut |compiler| compiler.update_plain(op, unparened, prefix),
+                );
+            }
+        }
+        self.update_plain(op, argument, prefix)
+    }
+
+    fn update_plain(
+        &mut self,
+        op: UpdateOp,
+        argument: &Expr,
+        prefix: bool,
+    ) -> Result<(), SyntaxError> {
         let instruction = match (op, prefix) {
             (UpdateOp::Increment, true) => Opcode::Inc,
             (UpdateOp::Increment, false) => Opcode::PostInc,
@@ -7578,6 +7835,7 @@ impl Compiler {
         // A function defined inside a `with` block keeps seeing that object: the guard
         // chain names the enclosing `<with>` locals, which resolve outward into closure
         // variables exactly like any other captured binding.
+        state.inherited_with_names = self.cur().with_names.len();
         state.with_names = self.cur().with_names.clone();
         state.is_arrow = func.is_arrow;
         state.created_in_block = self.cur().current_block;

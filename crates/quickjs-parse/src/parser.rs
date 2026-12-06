@@ -1411,6 +1411,17 @@ impl<'a> Parser<'a> {
             // No top-level rejection here, unlike a plain `using`: the reference's check
             // lives on the `using` path only (`fd->is_eval && scope_level == body_scope`),
             // while `await using` reaches a branch that does not ask.
+            //
+            // The `case`-clause ban *does* apply, and for the same reason it applies to a
+            // plain `using`: a clause is a statement list with nothing to terminate it, so
+            // there is no point at which the resource could be disposed
+            // (`await-using/syntax/await-using-invalid-switchstatement-caseclause`).
+            if self.in_case_clause {
+                return Err(self.error_at(
+                    "using declaration is not allowed in this context",
+                    self.span_from(start),
+                ));
+            }
             self.bump()?; // await
             let decl = self.parse_var_decl_with_keyword(VarDeclKind::AwaitUsing, "using")?;
             self.semicolon()?;
@@ -1588,6 +1599,15 @@ impl<'a> Parser<'a> {
         if self.at_keyword(Keyword::Continue) {
             return self.parse_break_continue(false);
         }
+        // `VariableStatement` is a `Statement`, not a `Declaration`: `if (x) var y = 1;`
+        // and `with ({}) var y = 1;` are both legal. Only `let`, `const`, `function` and
+        // `class` are restricted to a statement *list*. Recognising `var` only in
+        // `parse_statement_list_item` made every single-statement position reject it.
+        if self.at_keyword(Keyword::Var) {
+            let decl = self.parse_var_decl(VarDeclKind::Var, false, true)?;
+            self.semicolon()?;
+            return Ok(Stmt::new(StmtKind::VarDecl(decl), self.span_from(start)));
+        }
         if self.at_keyword(Keyword::With) {
             return self.parse_with();
         }
@@ -1595,6 +1615,18 @@ impl<'a> Parser<'a> {
             self.bump()?;
             self.semicolon()?;
             return Ok(Stmt::new(StmtKind::Debugger, self.span_from(start)));
+        }
+        // `async function f(){}` is a declaration too, and Annex B never extended the
+        // single-statement positions to cover it — only the plain form, and only in sloppy
+        // mode. Left unhandled here it split into two statements (`async;` by ASI, then the
+        // declaration in the enclosing list), so `with ({}) async function f(){}` was
+        // accepted (`statements/with/decl-async-fun`).
+        if self.at_ident("async") {
+            let peek = self.peek()?;
+            if matches!(peek.kind, TokenKind::Keyword(Keyword::Function)) && !peek.newline_before {
+                return Err(self
+                    .error("invalid 'async function' declaration in a single statement context"));
+            }
         }
         if self.at_keyword(Keyword::Function) {
             // Annex B: function declarations in statement position are legal in
@@ -1654,6 +1686,16 @@ impl<'a> Parser<'a> {
                 if matches!(peek.kind, TokenKind::Punct(Punct::Colon)) {
                     return self.parse_labeled();
                 }
+            }
+        }
+        // `ExpressionStatement` carries `[lookahead ∉ { let [ }]`: a statement may not
+        // *begin* with `let`, so `let\n[0] = 0` is a `SyntaxError` and not a member
+        // expression on an identifier called `let`. The newline changes nothing — the
+        // restriction is on the first two tokens.
+        if self.at_ident("let") {
+            let peek = self.peek()?;
+            if matches!(peek.kind, TokenKind::Punct(Punct::LBracket)) {
+                return Err(self.error("unexpected 'let [' in a statement"));
             }
         }
         self.parse_expression_statement()
@@ -1729,7 +1771,7 @@ impl<'a> Parser<'a> {
         let start = self.current.span.start;
         self.bump()?; // do
         self.loop_depth += 1;
-        let body = self.parse_statement();
+        let body = self.parse_single_statement();
         self.loop_depth -= 1;
         let body = body?;
         if !self.eat_keyword(Keyword::While)? {
@@ -1756,7 +1798,7 @@ impl<'a> Parser<'a> {
         let test = self.parse_expression(true)?;
         self.expect_punct(Punct::RParen)?;
         self.loop_depth += 1;
-        let body = self.parse_statement();
+        let body = self.parse_single_statement();
         self.loop_depth -= 1;
         Ok(Stmt::new(
             StmtKind::While {
@@ -1851,7 +1893,7 @@ impl<'a> Parser<'a> {
                 let right = self.parse_expression(true)?;
                 self.expect_punct(Punct::RParen)?;
                 self.loop_depth += 1;
-                let body = self.parse_statement();
+                let body = self.parse_single_statement();
                 self.loop_depth -= 1;
                 let head = ForHead::VarDecl(decl);
                 let span = self.span_from(start);
@@ -1890,7 +1932,7 @@ impl<'a> Parser<'a> {
             let right = self.parse_expression(true)?;
             self.expect_punct(Punct::RParen)?;
             self.loop_depth += 1;
-            let body = self.parse_statement();
+            let body = self.parse_single_statement();
             self.loop_depth -= 1;
             let head = ForHead::Assign(Box::new(target));
             let span = self.span_from(start);
@@ -1937,7 +1979,7 @@ impl<'a> Parser<'a> {
         };
         self.expect_punct(Punct::RParen)?;
         self.loop_depth += 1;
-        let body = self.parse_statement();
+        let body = self.parse_single_statement();
         self.loop_depth -= 1;
         Ok(Stmt::new(
             StmtKind::For {
@@ -2182,6 +2224,32 @@ impl<'a> Parser<'a> {
         ))
     }
 
+    /// A statement in a position that holds exactly one, where the grammar allows no
+    /// declaration.
+    ///
+    /// `if (x) function f(){}` is the Annex B exception (`IfStatement` was extended to
+    /// accept one) and is handled at the `if`. Everywhere else — the bodies of `with`,
+    /// `while`, `do`, `for` — a function declaration is a `SyntaxError`, and so is one
+    /// behind any number of labels: `with({}) label: function f(){}` is the same mistake
+    /// spelled longer.
+    fn parse_single_statement(&mut self) -> Result<Stmt> {
+        let stmt = self.parse_statement()?;
+        // A labelled function declaration is a `LabelledFunctionStatement`, which the
+        // statement *list* accepts in sloppy mode; here it is still a declaration in a
+        // single-statement position.
+        let mut innermost = &stmt;
+        while let StmtKind::Labeled { body, .. } = &innermost.kind {
+            innermost = body;
+        }
+        if matches!(innermost.kind, StmtKind::FuncDecl(_)) {
+            return Err(self.error_at(
+                "function declarations can't appear in single-statement context",
+                stmt.span,
+            ));
+        }
+        Ok(stmt)
+    }
+
     fn parse_with(&mut self) -> Result<Stmt> {
         let start = self.current.span.start;
         let span = self.current.span;
@@ -2192,7 +2260,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(Punct::LParen)?;
         let object = self.parse_expression(true)?;
         self.expect_punct(Punct::RParen)?;
-        let body = self.parse_statement()?;
+        let body = self.parse_single_statement()?;
         Ok(Stmt::new(
             StmtKind::With {
                 object: Box::new(object),
@@ -3556,7 +3624,22 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Pattern::new(PatternKind::Ident(ident), span))
             }
-            ExprKind::Paren(inner) => self.expr_to_pattern_inner(*inner, kind, nested),
+            // `(a) = 1` and `(a.b) = 1` are fine — parens do not change a simple target —
+            // but `({}) = 1` is not: `AssignmentTargetType` of a *ParenthesizedExpression*
+            // is `simple` only when what it wraps is, and an object or array literal
+            // becomes a pattern only where the grammar says so, which never sits behind a
+            // parenthesis. `({} = 1)` is still valid, because there the parens wrap the
+            // whole assignment and the literal is the direct left-hand side.
+            ExprKind::Paren(inner) => {
+                let pattern = self.expr_to_pattern_inner(*inner, kind, nested)?;
+                if matches!(
+                    pattern.unparen_kind(),
+                    PatternKind::Object { .. } | PatternKind::Array { .. }
+                ) {
+                    return Err(self.error_at("invalid assignment target", span));
+                }
+                Ok(pattern)
+            }
             ExprKind::Array { elements } => {
                 self.check_spread_trailing_comma(span, "rest element must be the last one")?;
                 let mut out = Vec::new();
@@ -4358,7 +4441,20 @@ impl<'a> Parser<'a> {
     /// `js_parse_error(s, "invalid increment/decrement operand")`.
     fn check_simple_target(&self, expr: &Expr) -> Result<()> {
         match &expr.unparen().kind {
-            ExprKind::Ident(_) => Ok(()),
+            // `eval++` is the same early error as `eval = 1`: §13.4 and §13.15 both fold
+            // the operand through `AssignmentTargetType`, so the strict-mode ban covers
+            // increment and decrement as well as assignment. Only the assignment path
+            // checked it, which is why `"use strict"; eval++` was accepted
+            // (`expressions/postfix-increment/eval`).
+            ExprKind::Ident(ident) => {
+                if self.strict && (ident.name == "eval" || ident.name == "arguments") {
+                    return Err(self.error_at(
+                        format!("invalid assignment to '{}' in strict mode", ident.name),
+                        ident.span,
+                    ));
+                }
+                Ok(())
+            }
             ExprKind::Member {
                 optional: false, ..
             } => Ok(()),

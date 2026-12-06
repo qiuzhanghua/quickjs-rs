@@ -66,8 +66,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **22822（96.1%）** |
-| 可运行中失败 | **0** | 923 |
+| **可运行中通过** | **18351（100%）** | **23024（97.0%）** |
+| 可运行中失败 | **0** | 721 |
 | 跳过——引擎没这个功能 | 5257 | 65 |
 | 跳过——runner 没这个能力 | 287 | 22 |
 | 跳过——用例与它自己引的规范矛盾 | 1 | 0 |
@@ -3118,6 +3118,120 @@ abrupt 都要 `IteratorClose`、条目不是对象也是 `TypeError`。20 条用
 
 另外 `RegExp(re)`（作为**函数**调用、无 flags、`@@match` 为真、`constructor` 是内在
 `%RegExp%`）要返回 `re` **自己**，不是副本——`S15.10.3.1_A1_T1` 靠 `re.indicator` 验证。
+
+### 4.64 `with` 里的「引用」：一次求值，不是两次（✅ 已修，+202 例）
+
+`test/language` **22822 → 23024（97.0%）**，逐用例 **+202 / −0**；`test/built-ins` 仍是
+18351/18351。`statements/with` **122 → 174（181 条）**，`compound-assignment` 389 → 433，
+`assignment` 461 → 473，`assignmenttargettype` **324/324**。
+
+#### `HasBinding` 不是 `HasProperty`
+
+`with` 的守卫原来是一句 `in`。§9.1.1.2.1 的 `HasBinding` 有两步：`HasProperty`，**然后**
+看对象的 `Symbol.unscopables` 有没有列出这个名字。所以
+
+```js
+globalThis[Symbol.unscopables] = { v: true };
+with (globalThis) { v; }      // 读到的是**外层**的 v
+```
+
+一开始漏掉第二步，`unscopables-with*` 一族（32 条，散在 function / arrow-function /
+generator / async-function … 每个目录一份）全红。新指令 `with_has_var`（原子参数，弹对象、
+压布尔）把这两步合起来，读、写、`delete` 三处共用——手工展开要十条指令/每名字/每对象，而
+且 `unscopables` 的 getter 会被调多次（`with-get-unscopables-once` 就在数这个）。
+
+#### `delete p` 删的是 with 对象的属性
+
+`with (o) { delete p }` 里 `p` 是一个 **Reference**，base 是 `o`，所以删的是 `o.p`——即使
+全局有个 `p`。我们直接编译成了 `delete_var p`，删掉了**全局**的 `p`，于是
+`statements/with/S12.10_A1.*` 里每一条 `del = delete p3;` 之后所有 `p3` 都成了
+`ReferenceError`（29 条）。现在每个 with 对象先 `with_has_var`，命中就
+`get obj; push key; delete`，都没命中才落到 `DeleteVar`/`push_false`。
+
+#### 位置决定遮蔽：`with` 在函数外还是内
+
+两条看起来矛盾、其实都是对的：
+
+```js
+function f(){ with (o) { var v = 1 } }   // 写 o.v —— with 在 f 体内，比 f 的环境更近
+with (o) { function g(){ var v = 1 } }   // 写 g 的局部 v —— with 在 g 之外
+```
+
+所以「是不是本函数的局部变量」不能单独决定要不要守卫：得看这个 `with` 是**本函数开的**还是
+**创建本函数时就已经开着的**。`FnState::inherited_with_names` 记住后者；局部/参数名只被
+本函数开的 `with` 遮蔽。把两者混为一谈时，`S12.10_A1.2`（要写 `myObj.value`）和
+`S12.10_A1.7`（要写函数局部）必然有一族红——之前正是如此。
+
+#### 读改写必须把对象求值一次
+
+这是本批最大的一块。`x += 1`、`x++`、`x ||= v` 是「读同一个引用，再写回同一个引用」。
+两个独立的守卫在**读会改变答案**时就错了：
+
+```js
+var scope = { get x(){ delete this.x; return 2 } };
+with (scope) { x++; }
+// scope.x 应为 3：读经 getter（顺手删了属性）返回 2，写要写回 scope
+```
+
+我们的写守卫重新问了一次 `has`，此时属性已被删掉，于是落到外层 `x`，`scope.x` 永远是
+`undefined`（`S11.3.1_A5_T1`）。参考实现为此有 `with_make_ref`/`make_var_ref`/
+`get_ref_value`/`put_ref_value` 一整套引用对象，`opcode.rs` 里连指令都抄过来了，但运行
+时一行都没实现。
+
+这条路径没走那套机制：把名字编译成 with 对象的**成员**就行——`get_field2`/`put_field`
+本来就把接收者求值一次，而隐藏局部 `<with>` 里装的正是守卫刚测过的那个对象。于是
+
+```
+get <with>; with_has_var x; if_false 外层
+    <按 `<with>.x` 编译 x op= v>          ← 成员表达式，天然一次
+    goto done
+外层:
+    <按普通 x op= v 编译>
+done:
+```
+
+嵌套 `with` 递归成一条链（最内层先问）。
+
+**只在 sloppy 模式下走这条路。** `put_field` 是 `[[Set]]`，而 §9.1.1.2.2
+`SetMutableBinding` 要先问 `HasProperty`、strict 模式下属性没了就抛 `ReferenceError`
+（参考的 `put_ref_value` 正是这么写的）。少了这一问，strict 的
+`with (o) { x |= 4 }` 会把被删的属性重新造出来而不是抛
+（`compound-assignment-operator-calls-putvalue-lref--v--2` 等 15 条——它们**原本通过**，
+是因为旧的错误路径恰好落到了一个不存在的全局上抛出了 `ReferenceError`）。sloppy 模式下
+两者一致，所以 sloppy 走拆分、strict 保留旧路径：**−0**，而且没有假装做到了没做的事。
+
+#### 四条语法早期错误
+
+* `with ({}) function f(){}`、`while (0) function f(){}`、`do …`、`for (…)` 都是
+  `SyntaxError`——单语句位置不接受声明（`if (x) function f(){}` 是 Annex B 的唯一例外，
+  而且 `async function` 连这个例外都没有）。新增 `parse_single_statement`，并且
+  **穿透标签**：`with ({}) label: function f(){}` 是同一个错误的长写法。
+* `var` 反过来是 `Statement` 而不是 `Declaration`：`if (1) var x = 1;`、
+  `with ({}) var x = 1;` 都合法。原来只在 `parse_statement_list_item` 里认 `var`，
+  于是每个单语句位置都拒绝它（`scope-var-open`/`scope-var-close`）。
+* `ExpressionStatement` 的 `[lookahead ∉ { let [ }]`：语句不能以 `let [` 开头，
+  换行不改结论（`let-array-with-newline`）。
+* `with (e) s` 的完成值是 `UpdateEmpty(s, undefined)`——**空 body 也产出 `undefined`**，
+  不继承上一条语句的值。所以 `eval("1; with({}){}")` 是 `undefined`、`eval("1; with({}){2;}")`
+  是 `2`。漏掉的是 `reset_value()`，那个 `<ret>` 局部是粘的。
+* `await using` 在 `case`/`default` 子句里同样非法（子句没有终止点，资源无处释放）。
+
+#### 顺带：三条不相干的早期错误
+
+* `"use strict"; eval++` —— §13.4 与 §13.15 都把操作数过一遍 `AssignmentTargetType`，
+  所以 strict 下 `eval`/`arguments` 的禁令覆盖自增自减，和 `eval = 1` 是同一条。
+* `({}) = 1` —— 括号里的对象/数组字面量不是解构目标。`({} = 1)` 仍然合法（括号包住整个
+  赋值）。`(a) = 1`、`(a.b) = 1` 也仍然合法：括号不改简单目标。
+* strict 下形参名报「argument」而不是「variable」（`function f(eval){}`），并且函数名
+  在**体**里才发现是严格时要事后补查（`function eval(){ "use strict" }`）；
+  `eval => 1` 这种单标识符箭头形参也要过参数检查。
+
+#### 仍然缺的
+
+`with` 里读/写之前的**第二次 `HasProperty`**（`GetBindingValue`/`SetMutableBinding` 都要
+再问一遍）还没做，所以 8 条陷阱顺序用例还红：它们数的是
+`has, get unscopables, has, get/set, …` 这一串。要补的话就是参考的
+`with_get_var`/`with_put_var` 两个指令。
 
 ### 4.63 十一条各自独立的规则，合起来 +193 例（✅ 已修）
 
