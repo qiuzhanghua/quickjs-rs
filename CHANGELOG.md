@@ -2,6 +2,74 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.24 — 2026-12-06
+
+**一个只会看一半的检查，报了一整年的绿。** 源码与测试**没有变化**：`test/language`
+仍是 **23071/23745（97.2%）**，`test/built-ins` 仍是 **18351/18351、0 失败**。
+这一版修的是发布链。
+
+### `crates/*/Cargo.toml` 里根本没有 pin
+
+`[workspace.dependencies]` 里的五个精确版本 pin 是「每次发布必须一起改」的那五个，
+而 `scripts/check-versions.py` 只 glob `crates/*/Cargo.toml` —— 那里写着的是
+
+```toml
+quickjs-compile.workspace = true
+```
+
+**没有 `path = `，所以一条也扫不到**。它每次只查到 `quickjs-capi` 里那两条改名的依赖
+（`engine`、`js-gc`），然后打印「every internal dependency names the workspace version」。
+五个 pin 停在 `0.17.19`，而 workspace 版本是 `0.17.23`，检查器说没问题。
+
+这比没有检查更坏：脚本自己的文档引用了 `Cargo.toml` 里那段「漏改的后果」的注释，
+然后没有检查注释说的那张表。
+
+### 后果：v0.17.23 发不出去
+
+`cargo publish` 把 path 去掉只留版本，于是 `quickjs-pure` 的 tarball 去 crates.io 解析
+`quickjs-compile = "0.17.19"`——**能解析**，因为 0.17.19 真的在 registry 上。然后拿那个
+旧 crate 编译本版源码：
+
+```
+error[E0432]: unresolved import `js_compile::Opcode::WithHasVar`
+  --> src/interp.rs:11507:13
+```
+
+`WithHasVar` 是 0.17.21 才加的。`publish.sh` 的 `dependency_not_published` 豁免也救不了
+——它判的是「依赖尚未发布」，而 0.17.19 **已发布**。所以失败信息读起来像 `quickjs-pure`
+自己的源码编译错误，搜索起点在错的文件里。
+
+### 修了什么
+
+* 根 `Cargo.toml` 的五个 pin 跟着 `workspace.package.version` 一起改到 0.17.24。
+* `check-versions.py` 现在**先扫根 manifest**：`[workspace.dependencies]` 里每个
+  `path = …` 项（含 `package = "…"` 改名的）都要带本版版本号，且五个内部 crate 一个都不能缺
+  （删掉一条条目原本也是隐形的）。顺带验了它会报错：把 `quickjs-compile` 改回 0.17.19，
+  立刻 FAIL 并 exit 1。
+
+### 版本号为什么跳过 0.17.20–0.17.22 的 crates.io
+
+那三个 commit 的 `[workspace.dependencies]` 同样停在 0.17.19，其中 **0.17.21 与 0.17.22
+必然发不出去**：它们的 `quickjs-pure` 源码用了 0.17.21/22 才加的 `WithHasVar`、
+`with_get_var`、`with_put_var`，拿 0.17.19 的依赖编译是必然失败。要发就得改写那三个已
+推送的 commit 或移动它们的 tag。
+
+选择是**不改写已发布的 tag 和 GitHub release**：v0.17.20/21/22 保留为 GitHub-only 的
+源码历史（tag 指向真实提交，可检出、可本地构建、`check.sh` 全绿），crates.io 从
+0.17.19 直接到 **0.17.24**——这一版含前三版的全部内容。宁可让 registry 上的版本号有
+缺口，也不要让 tag 和它实际发布的字节对不上。
+
+### 顺带：`release.sh` 在 macOS 的 bash 3.2 下跑不起来
+
+```bash
+run git tag -a "$tag" -m "release: $tag（${headline:-$tag}）"
+#                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unbound variable
+```
+
+bash 3.2 把紧跟 `$tag` 的 `（` 的 UTF-8 续字节（`\xef\xbc\x88`）当成变量名的一部分，
+于是 `set -u` 下报 `tag\xef\xbc\x88: unbound variable`。只在「tag 尚不存在」的那条分支上
+触发，也就是**每个版本第一次发布**时必炸。改成 `${tag}（…）`，花括号把名字断开。
+
 ## v0.17.23 — 2026-12-06
 
 **常量折叠删掉了别人要跳进去的那条指令。** `test/language` **23034 → 23071（97.2%）**，

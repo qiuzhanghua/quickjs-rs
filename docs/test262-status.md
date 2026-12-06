@@ -3119,6 +3119,95 @@ abrupt 都要 `IteratorClose`、条目不是对象也是 `TypeError`。20 条用
 另外 `RegExp(re)`（作为**函数**调用、无 flags、`@@match` 为真、`constructor` 是内在
 `%RegExp%`）要返回 `re` **自己**，不是副本——`S15.10.3.1_A1_T1` 靠 `re.indicator` 验证。
 
+### 4.67 一个只会看一半的检查（发布链修复，源码无变化）
+
+`test/language` **23071/23745（97.2%）**，`test/built-ins` **18351/18351、0 失败**——
+和 §4.66 结束时**完全一样**。这一节记的是发布链上的一个洞，因为它比测试数字更容易
+再犯。
+
+#### pins 住在哪
+
+`Cargo.toml` 的 `[workspace.dependencies]` 里，五个内部 crate 各有一条精确版本 pin：
+
+```toml
+quickjs-compile = { path = "crates/quickjs-compile", version = "0.17.24" }
+```
+
+`crates/quickjs-pure/Cargo.toml` 里只有一行：
+
+```toml
+quickjs-compile.workspace = true
+```
+
+**没有 `path = `**。而 `scripts/check-versions.py` 是这么写的：
+
+```python
+for manifest in sorted(REPO.glob("crates/*/Cargo.toml")):
+    ...
+    if "path" not in fields:
+        continue
+```
+
+于是它每次只看到 `quickjs-capi` 里那两条改名的依赖（`engine`、`js-gc`——capi 不能继承，
+因为要把 import 改名），打印 `every internal dependency names the workspace version`，
+而五个 pin 全部停在 `0.17.19`。**零失败，零信息。**
+
+脚本自己的 docstring 引用了 `Cargo.toml` 里那段「漏改的后果」的注释，然后没有检查注释
+所说的那张表。这就是「检查」最容易退化成的东西：一个恰好通过的空壳。
+
+#### 失败长什么样
+
+`cargo publish` 把 path 去掉、只留版本约束，于是 `quickjs-pure` 的 tarball 去 registry
+解析 `quickjs-compile = "0.17.19"` —— **能解析**，0.17.19 真的在。然后拿那个旧 crate 编
+本版源码：
+
+```
+error[E0432]: unresolved import `js_compile::Opcode::WithHasVar`
+   --> src/interp.rs:11507:13
+```
+
+`WithHasVar` 是 0.17.21 才加的。`publish.sh` 的 `dependency_not_published` 豁免也拦不住，
+因为它判的是「依赖尚未发布」，而 0.17.19 已发布。**失败信息指向一个自身完全正确的
+crate**，搜索起点从一开始就在错的文件里。
+
+#### 修法
+
+1. 根 `Cargo.toml` 的五个 pin 与 `workspace.package.version` 一起改。
+2. `check-versions.py` **先扫根 manifest**：`[workspace.dependencies]` 里每个带 `path =`
+   的项（含 `package = "…"` 改名的）都要等于本版版本号；并且五个内部 crate 一条都不能缺
+   （删掉整条条目原本也是隐形的）。
+
+验过它会报错，不是又写了一个恰好通过的东西：
+
+```
+$ sed -i '' 's/quickjs-compile … version = "0.17.24"/… "0.17.19"/' Cargo.toml
+$ python3 scripts/check-versions.py ; echo $?
+  FAIL Cargo.toml [workspace.dependencies] quickjs-compile:
+       version is 0.17.19, workspace is 0.17.24
+1
+```
+
+#### 为什么 crates.io 跳过了 0.17.20–0.17.22
+
+那三个 commit 的 pins 同样停在 0.17.19，而 **0.17.21/0.17.22 必然发不出去**：它们的
+`quickjs-pure` 源码用了当期才加的 `WithHasVar` / `with_get_var` / `with_put_var`，
+拿 0.17.19 的依赖编译必然失败。要发就得改写已推送的 commit 或移动已发布的 tag。
+
+选择是不改写：v0.17.20/21/22 保留为 GitHub-only 的源码历史（tag 指向真实提交，可检出、
+可本地构建、`check.sh` 全绿），crates.io 从 0.17.19 直接到 0.17.24（含前三版全部内容）。
+**宁可 registry 上的版本号有缺口，也不要让 tag 和它实际发布的字节对不上。**
+
+#### `release.sh` 在 bash 3.2 下第一次发布必炸
+
+```bash
+run git tag -a "$tag" -m "release: $tag（${headline:-$tag}）"
+#                               ^^^^^ unbound variable
+```
+
+bash 3.2（macOS 自带）把紧跟 `$tag` 的 `（` 的 UTF-8 续字节当成变量名的一部分，
+`set -u` 下报 `tag\xef\xbc\x88: unbound variable`。只走「tag 尚不存在」这条分支——
+也就是**每个版本的第一次发布**。改成 `${tag}（…）`。
+
 ### 4.66 常量折叠删掉了别人要跳进去的那条指令（✅ 已修，+37 例）
 
 `test/language` **23034 → 23071（97.2%）**，逐用例 **+37 / −0**；`test/built-ins` 仍是

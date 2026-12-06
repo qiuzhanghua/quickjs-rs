@@ -24,6 +24,16 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.24**（patch）—— **一个只会看一半的检查，报了一整年的绿。**
+  源码与测试没有变化（`test/language` 仍 23071/23745，`test/built-ins` 仍 18351/18351）；
+  这一版修发布链。`[workspace.dependencies]` 的五个精确 pin 是「每次发布必须一起改」的
+  那五个，而 `check-versions.py` 只扫 `crates/*/Cargo.toml`——那里写的是
+  `.workspace = true`，没有 `path =`，一条也扫不到。于是 v0.17.23 的 tarball 去 registry
+  拿 0.17.19 的 `quickjs-compile` 编译，报 `unresolved import WithHasVar`，看起来像源码
+  错误。检查器现在先扫根 manifest，并验过它会 FAIL。
+  因 pin 缺失，**crates.io 从 0.17.19 直接到 0.17.24**，v0.17.20/21/22 保留为
+  GitHub-only（不改写已发布的 tag）。另修 `release.sh` 在 bash 3.2 下 `$tag（` 的
+  unbound variable。细节见 [`docs/test262-status.md`](docs/test262-status.md) §4.67。
 - 📌 **v0.17.23**（patch）—— **常量折叠删掉了别人要跳进去的那条指令。**
   `test/language` **23034 → 23071（97.2%）**，逐用例 **+37 / −0**；`test/built-ins` 仍是
   18351/18351。`if (a && false) then else` 会走错分支：`&&` 的链末尾有标签，而折叠把
