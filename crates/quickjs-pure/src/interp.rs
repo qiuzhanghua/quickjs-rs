@@ -1334,6 +1334,12 @@ pub struct Interp<'a> {
     pub module_loader: Option<Box<dyn crate::module::ModuleLoader>>,
     /// The module the host was asked to run, for `import.meta.main`.
     pub main_module_name: Option<String>,
+    /// `[[ModuleAsyncEvaluationCount]]` — the next `[[AsyncEvaluationOrder]]` to hand out.
+    ///
+    /// Monotonic for the life of the interpreter and never reset: an engine *may* reset it
+    /// when nothing is pending (the reset is unobservable), but a counter that only grows
+    /// is unobservable for the same reason and cannot get the comparison backwards.
+    pub next_module_async_evaluation_order: u64,
     /// The name to register the *entry* module under, when the host supplies one.
     ///
     /// The entry's bytes come from a path on disk; this is the name the module graph should
@@ -1467,6 +1473,7 @@ impl<'a> Interp<'a> {
             modules: std::collections::BTreeMap::new(),
             module_loader: None,
             main_module_name: None,
+            next_module_async_evaluation_order: 0,
             entry_module_name: None,
             module_stack: Vec::new(),
             unhandled: Vec::new(),
@@ -6053,7 +6060,10 @@ impl<'a> Interp<'a> {
             return Some(cell);
         }
         let cell = self.new_cell(Value::Undefined);
-        Some(local_vars.declare(name, phase, cell))
+        // §19.2.1.3 `EvalDeclarationInstantiation` creates every binding it adds with
+        // `deletable = *true*`. That is the whole of
+        // `eval("var x; delete x; x")` being a `ReferenceError`.
+        Some(local_vars.declare_deletable(name, phase, cell))
     }
 
     /// Make sure `frame` has a `LocalVars`, creating it on demand.
@@ -8377,6 +8387,22 @@ impl<'a> Interp<'a> {
                     value: value.clone(),
                     rejected: *rejected,
                 }),
+                Callable::ModuleEvaluationFulfilled { module } => {
+                    Some(NativeCall::ModuleEvaluationFulfilled {
+                        module: module.clone(),
+                    })
+                }
+                Callable::ModuleEvaluationRejected { module } => {
+                    Some(NativeCall::ModuleEvaluationRejected {
+                        module: module.clone(),
+                    })
+                }
+                Callable::ModuleNamespaceForImport { module, promise } => {
+                    Some(NativeCall::ModuleNamespaceForImport {
+                        module: module.clone(),
+                        promise: promise.clone(),
+                    })
+                }
             },
             _ => None,
         });
@@ -8686,6 +8712,20 @@ impl<'a> Interp<'a> {
                 } else {
                     self.fulfill_promise(&promise, value);
                 }
+                Ok(Value::Undefined)
+            }
+            Some(NativeCall::ModuleEvaluationFulfilled { module }) => {
+                self.async_module_execution_fulfilled(&module)?;
+                Ok(Value::Undefined)
+            }
+            Some(NativeCall::ModuleEvaluationRejected { module }) => {
+                let reason = args.first().cloned().unwrap_or(Value::Undefined);
+                self.async_module_execution_rejected_public(&module, reason);
+                Ok(Value::Undefined)
+            }
+            Some(NativeCall::ModuleNamespaceForImport { module, promise }) => {
+                let namespace = self.module_namespace(&module)?;
+                self.fulfill_promise(&promise, namespace);
                 Ok(Value::Undefined)
             }
             Some(NativeCall::Bound {
@@ -11669,8 +11709,17 @@ impl<'a> Interp<'a> {
                 // `x = 1` with no declaration — and goes away if it is configurable,
                 // which is what `delete` on an implicit global answers.
                 let name = self.atom_text(a as usize);
+                // A binding a direct `eval` created in the caller's variable environment
+                // comes first: it is deletable, and removing it is what makes the name
+                // unbound again.
+                let local = match self.visible_local_vars() {
+                    Some((local_vars, _)) => local_vars.delete(&name),
+                    None => None,
+                };
                 let global = self.realm.global.clone();
-                let deleted = if self.realm.globals.contains_key(&name) {
+                let deleted = if let Some(deleted) = local {
+                    deleted
+                } else if self.realm.globals.contains_key(&name) {
                     false
                 } else if global.own_property(&name).is_some() {
                     self.delete_property(&global, &name)?
@@ -16365,6 +16414,19 @@ enum NativeCall {
         promise: Gc<JsObject>,
         value: Value,
         rejected: bool,
+    },
+    /// §16.2.1.5.3.1 `AsyncModuleExecutionFulfilled(module)`.
+    ModuleEvaluationFulfilled {
+        module: Gc<crate::module::ModuleRecord>,
+    },
+    /// §16.2.1.5.3.1 `AsyncModuleExecutionRejected(module, error)`.
+    ModuleEvaluationRejected {
+        module: Gc<crate::module::ModuleRecord>,
+    },
+    /// §16.2.1.5.4: resolve a pending `import()` with the module's namespace.
+    ModuleNamespaceForImport {
+        module: Gc<crate::module::ModuleRecord>,
+        promise: Gc<JsObject>,
     },
     /// Continue an async generator after its `await` settled.
     GeneratorResume {

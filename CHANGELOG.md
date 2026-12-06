@@ -2,6 +2,73 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.39 — 2026-12-06
+
+**顶层 `await` 的模块求值改成真的异步了。**
+`test/language` **23566 → 23578（99.3%）**，失败 **179 → 167**，回归 0。
+`module-code/top-level-await` 到 **251/251（100%）**，`import/import-defer` 到
+**103/103（100%）**，`expressions/dynamic-import` 到 **1004/1005**。`test/built-ins` 仍
+**18351/18351、0 失败**。
+
+上一版把 `import defer` 做到了 99/103，剩下 4 条都卡在同一件事上：本引擎把每个模块体
+**同步跑完**（`await_module_promise` 抽干任务队列），所以一个模块挂起时没有可观察的
+`~evaluating-async~`。这次把 §16.2.1.5.3.1 整个搬了过来。
+
+### `InnerModuleEvaluation` 有它自己的 DFS 栈
+
+`ModuleStatus` 多了 `EvaluatingAsync`，`ModuleRecord` 多了 `[[AsyncEvaluation]]`、
+`[[AsyncEvaluationOrder]]`、`[[PendingAsyncDependencies]]`、`[[AsyncParentModules]]`、
+`[[CycleRoot]]`、`[[DFSIndex]]`/`[[DFSAncestorIndex]]`、`[[TopLevelCapability]]`。
+同步模块照旧当场跑完；有顶层 `await` 的模块只**启动**它的 body，把 settle 处理挂上去，
+自己停在 `EvaluatingAsync`，由 `AsyncModuleExecutionFulfilled` 在稍后接手。
+
+之前那条"把模块跑完再返回"的路只剩一个调用者：`evaluate_module_and_wait`，也就是宿主
+（`qjs -m file.js` 不能返回 promise）。图里的东西全部由 promise 驱动。
+
+### 顺序是可观察的，所以 `[[AsyncEvaluationOrder]]` 不能省
+
+`AsyncModuleExecutionFulfilled` 收集所有因它而就绪的祖先，**按 order 升序**执行。
+`fulfillment-order` 断言的正是这个顺序；`gather_available_ancestors` 递归时只穿过没有
+顶层 `await` 的模块（有 TLA 的还没跑 body，不可能替别人就绪）。
+
+### `IsModuleSCCEvaluated`：问的是 cycle root，不是自己
+
+`GatherAsynchronousTransitiveDependencies` 与 `ReadyForSyncExecution` 的停止条件在
+import-defer 提案里换成了它：
+
+```
+1. If module.[[CycleRoot]] is not EMPTY, return module.[[CycleRoot]].[[Status]] is EVALUATED
+2. Return module.[[Status]] is EVALUATED
+```
+
+差别在环里可见。`async-cycle-dependency-of-deferred-module` 里 `B` 的 body 已经跑完
+（`evaluated`），但它和 `A` 同属一个环、`A` 还在 `await`，所以 `B` 所在的 SCC 没完成 ——
+延迟命名空间必须等 `A`。拿模块自己的状态当答案，`Middle` 就会在 `A` 挂起时提前执行。
+同一处还有一个曾经的错误：停止条件不该跳过 `~evaluating-async~`（旧措辞只列
+`~evaluating~` 和 `~evaluated~`），否则 `middle → d → b → a-tla` 这条链一个都没收集到。
+
+### `EvaluateSync` 是另一个入口
+
+`EnsureDeferredNamespaceEvaluation` 走的是它，不是 `Evaluate`。差别在于它**不看**
+`[[PendingAsyncDependencies]]`：`ReadyForSyncExecution` 已经保证整条链上没有东西真的在等
+（一个 `evaluated` 模块会短路整条遍历，哪怕它的 cycle root 还停着），再把它算成待等依赖
+就会让一个本该立刻跑完的模块挂起。`nsD.z` 读的是 `d`，而 `d` 只依赖已完成的 `b`。
+
+### `[[TopLevelCapability]]` 挂在 cycle root 上
+
+一个模块的完成 promise 是**每个环一份**、只建一次。第二次 `import()` 同一个仍在等
+的模块会挂到同一个 promise 上，因此不可能比第一次更早观察到完成
+（`dynamic-import-of-waiting-module`）。动态 import 自己也不再同步完成：它把
+`FinishDynamicImport` 的两个处理挂到模块的 capability 上。
+
+### 顺带：`eval` 创建的绑定可以删
+
+`eval-code/direct/var-env-{var,func}-init-local-new-delete`。§19.2.1.3 建这些绑定时是
+`CreateMutableBinding(name, **true**)`，所以 `delete x` 成功、之后 `x` 是
+`ReferenceError`。`LocalVars` 的条目上多一个 `deletable`，`delete` 移除条目，读取落空后
+自然走到全局、再落空就是 `ReferenceError`。编译器那头原来对 `GlobalDecl` 直接发
+`push_false`（"声明的绑定删不掉"），那对脚本顶层的 `var` 成立，对 eval 的不成立。
+
 ## v0.17.38 — 2026-12-06
 
 **`import defer`：命名空间可以推迟求值。**

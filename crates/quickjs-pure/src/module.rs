@@ -54,6 +54,13 @@ pub enum ModuleStatus {
     /// `~evaluating~`, and the only way a namespace read can observe that is if the two
     /// states are not the same flag. A re-entrant evaluation still stops at either.
     Evaluating,
+    /// Body suspended at a top-level `await`, or waiting for a dependency that is.
+    ///
+    /// §16.2.1.5.3.1's `~evaluating-async~`. A module in this state has a body that has
+    /// **started** — its `[[AsyncEvaluation]]` is set and it holds an
+    /// `[[AsyncEvaluationOrder]]` — and it will be moved to `Evaluated` by the module
+    /// machinery, not by whatever call happened to reach it.
+    EvaluatingAsync,
     /// Body has run to completion, or has failed.
     ///
     /// A body that threw is `Evaluated` too — §16.2.1.5.3.1 records the completion in
@@ -125,6 +132,36 @@ impl ModuleRecord {
     }
 }
 
+/// §16.2.1.5.3.1's `[[CycleRoot]]`, defaulting to the module itself.
+///
+/// A free function rather than a method because the default is the module's own `Gc`
+/// handle, which `&ModuleRecord` does not carry. `None` means "not in a cycle (yet)", and
+/// a module that is not in a cycle is its own root — which is why the two are the same
+/// answer here.
+fn cycle_root_of(module: &Gc<ModuleRecord>) -> Gc<ModuleRecord> {
+    module
+        .with(|r| r.cycle_root.clone())
+        .unwrap_or_else(|| module.clone())
+}
+
+/// `IsModuleSCCEvaluated(module)` — is the whole strongly-connected component done?
+///
+/// The question is asked of the **cycle root**, not of the module: a module inside a cycle
+/// stops being `~evaluating-async~` only when its root does, and a member whose own body has
+/// already run is still part of a component that has not. Treating "my body finished" as
+/// "my component finished" is what made a deferred read run past an in-flight cycle
+/// (`async-cycle-dependency-of-deferred-module`: `B` is `evaluated` while its root `A` is
+/// parked, and the importer has to wait for `A`).
+///
+/// `[[CycleRoot]]` is empty until the component is popped off the DFS stack, so a module
+/// that has never been in a cycle answers for itself.
+fn is_module_scc_evaluated(module: &Gc<ModuleRecord>) -> bool {
+    match module.with(|r| r.cycle_root.clone()) {
+        Some(root) => root.with(|r| r.status) == ModuleStatus::Evaluated,
+        None => module.with(|r| r.status) == ModuleStatus::Evaluated,
+    }
+}
+
 /// Everything a module record holds; see [`ModuleRecord`].
 pub struct ModuleInner {
     /// Canonical identity: the cache key, and what a cycle compares.
@@ -148,6 +185,38 @@ pub struct ModuleInner {
     /// but not identical error object — which `import-defer/errors/module-throws` compares
     /// by identity.
     pub evaluation_error: Option<Value>,
+    /// §16.2.1.5.3.1's `[[AsyncEvaluation]]`: the body has started and has not finished.
+    ///
+    /// Not the same as `status == EvaluatingAsync`, because the flag is also what an
+    /// *importer* looks at: a request whose target has this set makes the importer wait.
+    pub async_evaluation: bool,
+    /// §16.2.1.5.3.1's `[[AsyncEvaluationOrder]]`.
+    ///
+    /// A monotonic counter, never reset. The ordering of modules that become ready in one
+    /// batch is decided by it and is observable — `module-code/top-level-await/fulfillment-order`
+    /// is exactly that assertion — so it cannot be "whatever order the vector happens to
+    /// have".
+    pub async_evaluation_order: u64,
+    /// §16.2.1.5.3.1's `[[PendingAsyncDependencies]]`.
+    pub pending_async_dependencies: usize,
+    /// §16.2.1.5.3.1's `[[AsyncParentModules]]`: who is waiting for this module.
+    pub async_parent_modules: Vec<Gc<ModuleRecord>>,
+    /// §16.2.1.5.3.1's `[[CycleRoot]]`; `None` means "this module".
+    pub cycle_root: Option<Gc<ModuleRecord>>,
+    /// §16.2.1.5.3.1's `[[DFSIndex]]`: where the depth-first walk reached this module.
+    pub dfs_index: usize,
+    /// §16.2.1.5.3.1's `[[DFSAncestorIndex]]`: the earliest index reachable from here.
+    ///
+    /// Equal to `dfs_index` exactly when this module is the root of its cycle, which is how
+    /// §16.2.1.5.3.1 step 17 knows where to stop popping the stack.
+    pub dfs_ancestor_index: usize,
+    /// `[[TopLevelCapability]]`: the promise a caller waits on for this module.
+    ///
+    /// Stored as the capability triple so both settling functions are available — the
+    /// module owns the promise, and whoever imports it chains onto the same one, which is
+    /// what makes the *second* `import()` of a waiting module resolve no earlier than the
+    /// first (`dynamic-import-of-waiting-module`).
+    pub top_level_capability: Option<(Gc<JsObject>, Value, Value)>,
     /// What kind of module it is.
     pub kind: ModuleKind,
     /// The namespace object, built on first use.
@@ -197,6 +266,17 @@ impl Trace for ModuleInner {
         }
         if let Some(error) = &self.evaluation_error {
             error.trace(tracer);
+        }
+        for parent in &self.async_parent_modules {
+            tracer.visit(parent);
+        }
+        if let Some(root) = &self.cycle_root {
+            tracer.visit(root);
+        }
+        if let Some((promise, resolve, reject)) = &self.top_level_capability {
+            tracer.visit(promise);
+            resolve.trace(tracer);
+            reject.trace(tracer);
         }
         if let Some(meta) = &self.import_meta {
             tracer.visit(meta);
@@ -328,7 +408,7 @@ impl<'a> Interp<'a> {
         }
         self.link_module(&module)?;
         self.module_stack.push(name);
-        let result = self.evaluate_module_body(&module);
+        let result = self.evaluate_module_and_wait(&module);
         self.module_stack.pop();
         result?;
         self.module_namespace(&module)
@@ -358,7 +438,7 @@ impl<'a> Interp<'a> {
         }
         self.link_module(&module)?;
         self.module_stack.push(name);
-        let result = self.evaluate_module_body(&module);
+        let result = self.evaluate_module_and_wait(&module);
         self.module_stack.pop();
         result?;
         self.module_namespace(&module)
@@ -456,6 +536,14 @@ impl<'a> Interp<'a> {
                 dependencies: Vec::new(),
                 status: ModuleStatus::Evaluated,
                 evaluation_error: None,
+                async_evaluation: false,
+                async_evaluation_order: 0,
+                pending_async_dependencies: 0,
+                async_parent_modules: Vec::new(),
+                cycle_root: None,
+                dfs_index: 0,
+                dfs_ancestor_index: 0,
+                top_level_capability: None,
                 kind: ModuleKind::Native,
                 namespace: None,
                 deferred_namespace: None,
@@ -639,6 +727,14 @@ impl<'a> Interp<'a> {
                 dependencies,
                 status: ModuleStatus::Unlinked,
                 evaluation_error: None,
+                async_evaluation: false,
+                async_evaluation_order: 0,
+                pending_async_dependencies: 0,
+                async_parent_modules: Vec::new(),
+                cycle_root: None,
+                dfs_index: 0,
+                dfs_ancestor_index: 0,
+                top_level_capability: None,
                 kind: ModuleKind::JavaScript,
                 namespace: None,
                 deferred_namespace: None,
@@ -739,6 +835,14 @@ impl<'a> Interp<'a> {
                 // which is what lets `import x from "./m.json"` work inside a cycle.
                 status: ModuleStatus::Evaluated,
                 evaluation_error: None,
+                async_evaluation: false,
+                async_evaluation_order: 0,
+                pending_async_dependencies: 0,
+                async_parent_modules: Vec::new(),
+                cycle_root: None,
+                dfs_index: 0,
+                dfs_ancestor_index: 0,
+                top_level_capability: None,
                 kind,
                 namespace: None,
                 deferred_namespace: None,
@@ -782,6 +886,7 @@ impl<'a> Interp<'a> {
             ModuleStatus::Linking
             | ModuleStatus::Linked
             | ModuleStatus::Evaluating
+            | ModuleStatus::EvaluatingAsync
             | ModuleStatus::Evaluated => {
                 return Ok(());
             }
@@ -1263,64 +1368,214 @@ impl<'a> Interp<'a> {
         Ok(Value::Object(namespace))
     }
 
-    /// Run `module`'s body, evaluating its dependencies first.
+    /// §16.2.1.5.3.2 `Evaluate()` — start evaluating `module`, answer its completion promise.
     ///
-    /// Post-order, once each: a module already evaluated — or being evaluated right now —
-    /// is skipped, which is what §16.2.1.5.3.1's "evaluated or evaluating" guard amounts
-    /// to, and what makes a cycle terminate instead of recursing.
+    /// Nearly every caller of the old `evaluate_module_body` wants this instead, because
+    /// with top-level `await` "evaluating" is no longer a call that returns when it is
+    /// done: it is a *promise*. The one thing the promise guarantees is that whoever holds
+    /// it learns when the graph finished, which is what `import()` and the entry point both
+    /// need.
     ///
-    /// The two states are kept apart because the deferred-import proposal can observe the
-    /// difference: see [`Interp::trigger_deferred_namespace`].
-    pub fn evaluate_module_body(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
+    /// `[[TopLevelCapability]]` is per **cycle root**, not per module, and it is created
+    /// once: a second `import()` of a module that is still waiting chains onto the very
+    /// same promise, so it cannot observe a completion the first one has not seen yet
+    /// (`module-code/top-level-await/dynamic-import-of-waiting-module`).
+    pub fn evaluate_module(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Gc<JsObject>> {
+        // Already under way, or finished: the promise belongs to the cycle root.
+        let root = match module.with(|r| r.status) {
+            ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated => {
+                let root = cycle_root_of(module);
+                module.with_mut(|r| r.cycle_root = Some(root.clone()));
+                root
+            }
+            _ => module.clone(),
+        };
+        if let Some((promise, _, _)) = root.with(|r| r.top_level_capability.clone()) {
+            return Ok(promise);
+        }
+        let (capability, resolve, reject) = self.new_promise_capability();
+        root.with_mut(|r| r.top_level_capability = Some((capability.clone(), resolve, reject)));
+
+        if root.with(|r| r.status) != ModuleStatus::Linked {
+            // Started by someone else and finished before we got here; the promise was
+            // created above for that case and is settled below.
+            self.settle_from_record(&root);
+            return Ok(capability);
+        }
+
+        let mut stack: Vec<Gc<ModuleRecord>> = Vec::new();
+        let mut index = 0usize;
+        match self.inner_module_evaluation(&root, &mut stack, &mut index, false) {
+            Ok(()) => {
+                // A cycle that became async keeps its promise for the async machinery to
+                // settle; everything else is done and settles itself.
+                if !root.with(|r| r.async_evaluation) {
+                    self.settle_from_record(&root);
+                    debug_assert_eq!(root.with(|r| r.status), ModuleStatus::Evaluated);
+                }
+            }
+            Err(Signal::Throw(reason)) => {
+                // §16.2.1.5.3.2 step 5.c: every module still on the stack failed with the
+                // same completion. Leaving them `Evaluating` would let a later `import()` of
+                // one of them run its body again.
+                for failed in stack.drain(..) {
+                    failed.with_mut(|r| {
+                        if r.status == ModuleStatus::Evaluating
+                            || r.status == ModuleStatus::EvaluatingAsync
+                        {
+                            r.evaluation_error = Some(reason.clone());
+                            r.status = ModuleStatus::Evaluated;
+                            r.async_evaluation = false;
+                            r.cycle_root = Some(root.clone());
+                        }
+                    });
+                }
+                let (_, _, reject_fn) = root
+                    .with(|r| r.top_level_capability.clone())
+                    .expect("just created");
+                self.call_value(reject_fn, Value::Undefined, vec![reason])?;
+            }
+            Err(other) => return Err(other),
+        }
+        Ok(capability)
+    }
+
+    /// Evaluate `module` and drive the job queue until it is done.
+    ///
+    /// This is what the *host* does — `qjs -m file.js` cannot return a promise, so the entry
+    /// point blocks — and it is the only place in this engine that waits on module
+    /// evaluation. Everything inside the graph is promise-driven so that a module with a
+    /// top-level `await` defers itself and nothing else.
+    pub fn evaluate_module_and_wait(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
+        let promise = self.evaluate_module(module)?;
+        self.drain_jobs()?;
+        match self
+            .promise_state(&promise)
+            .map(|state| state.borrow().status.clone())
+        {
+            Some(crate::object::PromiseStatus::Fulfilled(_)) => Ok(()),
+            Some(crate::object::PromiseStatus::Rejected(reason)) => Err(Signal::Throw(reason)),
+            Some(crate::object::PromiseStatus::Pending) => Err(Signal::Throw(self.make_error(
+                "TypeError",
+                "promise is pending: top-level await never settled",
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// §16.2.1.5.3.1 `EvaluateSync(module)` — run a module to completion *now*.
+    ///
+    /// The entry point behind `EnsureDeferredNamespaceEvaluation`, and a genuinely different
+    /// one from [`Interp::evaluate_module`]: it does not create a capability, it does not
+    /// wait, and it does not park. The caller has already asked
+    /// [`Interp::ready_for_sync_execution`] and been told that nothing on the graph is
+    /// suspended, so every body it reaches can run to its end synchronously.
+    fn evaluate_module_sync(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
         match module.with(|r| r.status) {
-            // `Evaluated` here means "finished", including "finished by throwing": the
-            // completion below is stored, so re-reporting it is the whole of the work.
             ModuleStatus::Evaluated => {
                 return match module.with(|r| r.evaluation_error.clone()) {
                     Some(error) => Err(Signal::Throw(error)),
                     None => Ok(()),
                 };
             }
-            ModuleStatus::Evaluating => return Ok(()),
-            ModuleStatus::Unlinked | ModuleStatus::Linking | ModuleStatus::Linked => {}
+            ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => {
+                return Err(self.type_error(
+                    "cannot read a deferred module namespace while its module is evaluating",
+                ));
+            }
+            _ => {}
         }
-        // Mark before recursing so a cycle stops here.
-        module.with_mut(|r| r.status = ModuleStatus::Evaluating);
-
-        let result = self.evaluate_module_inner(module);
-        match &result {
-            Ok(()) => module.with_mut(|r| r.status = ModuleStatus::Evaluated),
-            Err(Signal::Throw(reason)) => module.with_mut(|r| {
-                // §16.2.1.5.3.1 step 20: a failed evaluation is recorded on the record and
-                // the module counts as evaluated. Running the body a second time would
-                // produce a second, *different* exception object, and the proposal's tests
-                // compare the two by identity.
-                r.evaluation_error = Some(reason.clone());
-                r.status = ModuleStatus::Evaluated;
-            }),
-            // `Signal::Yield` and friends are not completions of the body: leave the module
-            // `Evaluating` so the next attempt starts over.
-            Err(_) => {}
+        let mut stack = Vec::new();
+        let mut index = 0usize;
+        match self.inner_module_evaluation(module, &mut stack, &mut index, true) {
+            Ok(()) => Ok(()),
+            Err(Signal::Throw(reason)) => {
+                for failed in stack.drain(..) {
+                    failed.with_mut(|r| {
+                        r.evaluation_error = Some(reason.clone());
+                        r.status = ModuleStatus::Evaluated;
+                    });
+                }
+                Err(Signal::Throw(reason))
+            }
+            Err(other) => Err(other),
         }
-        result
     }
 
-    /// The body of [`Interp::evaluate_module_body`], with the status already set.
-    fn evaluate_module_inner(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
-        // Which dependencies this evaluation runs, and in which order.
-        //
-        // §16.2.1.5.3.1 asks for one flattened list, and the deferred-import proposal is
-        // why it is not simply "one entry per request": a request at phase `defer` is
-        // **not** evaluated, but its *asynchronous* transitive dependencies are, because
-        // an async module's ordering is decided by the graph that reaches it and not by
-        // whether some other module happens to read through a deferred namespace first.
-        // So `import defer * as ns from "./later.js"` whose `./later.js` imports a module
-        // with top-level await still runs that await, before the importer's body.
+    /// Settle a finished module's top-level capability from its recorded outcome.
+    ///
+    /// A no-op when the module is not finished yet, which is the async case: there the
+    /// settlement arrives through the body's promise instead.
+    fn settle_from_record(&mut self, module: &Gc<ModuleRecord>) {
+        if module.with(|r| r.status) != ModuleStatus::Evaluated {
+            return;
+        }
+        let Some((promise, resolve, reject)) = module.with(|r| r.top_level_capability.clone())
+        else {
+            return;
+        };
+        if self.promise_state(&promise).is_some_and(|state| {
+            !matches!(state.borrow().status, crate::object::PromiseStatus::Pending)
+        }) {
+            return;
+        }
+        match module.with(|r| r.evaluation_error.clone()) {
+            Some(error) => {
+                let _ = self.call_value(reject, Value::Undefined, vec![error]);
+            }
+            None => {
+                let _ = self.call_value(resolve, Value::Undefined, vec![Value::Undefined]);
+            }
+        }
+    }
+
+    /// §16.2.1.5.3.1 `InnerModuleEvaluation`.
+    ///
+    /// Depth-first, once each, with the DFS indices the spec uses to find cycles and the
+    /// async bookkeeping that decides who executes and in what order. A sync module runs
+    /// its body here and is done; an async one starts its body, parks in
+    /// `EvaluatingAsync`, and is finished later by
+    /// [`Interp::async_module_execution_fulfilled`].
+    fn inner_module_evaluation(
+        &mut self,
+        module: &Gc<ModuleRecord>,
+        stack: &mut Vec<Gc<ModuleRecord>>,
+        index: &mut usize,
+        sync_only: bool,
+    ) -> JsResult<()> {
+        // Already started, or finished: follow a cycle root and report a stored failure.
+        if matches!(
+            module.with(|r| r.status),
+            ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated
+        ) {
+            if let Some(error) = module.with(|r| r.evaluation_error.clone()) {
+                return Err(Signal::Throw(error));
+            }
+            return Ok(());
+        }
+        // On the stack right now: a cycle, which terminates here.
+        if module.with(|r| r.status) == ModuleStatus::Evaluating {
+            return Ok(());
+        }
+        module.with_mut(|r| {
+            r.status = ModuleStatus::Evaluating;
+            r.dfs_index = *index;
+            r.dfs_ancestor_index = *index;
+            r.pending_async_dependencies = 0;
+        });
+        *index += 1;
+        stack.push(module.clone());
+
+        // The requests, flattened the way §16.2.1.5.3.1 asks: one entry per request, except
+        // that a `defer` request contributes its *asynchronous* transitive dependencies and
+        // not itself. That is what keeps
+        // `import defer * as ns from "./later.js"` from running `later.js` while still
+        // running `later.js`'s own top-level awaits, whose ordering no importer may move.
         let requests = module.with(|r| r.meta.requests.clone());
         let mut evaluation_list: Vec<Gc<ModuleRecord>> = Vec::new();
         let mut seen: Vec<usize> = Vec::new();
-        for (index, request) in requests.iter().enumerate() {
-            let Some(required) = module.with(|r| r.dependencies.get(index).cloned().flatten())
+        for (position, request) in requests.iter().enumerate() {
+            let Some(required) = module.with(|r| r.dependencies.get(position).cloned().flatten())
             else {
                 continue;
             };
@@ -1334,34 +1589,287 @@ impl<'a> Interp<'a> {
                 evaluation_list.push(required);
             }
         }
-        for dependency in evaluation_list {
-            self.evaluate_module_body(&dependency)?;
+
+        for required in &evaluation_list {
+            self.inner_module_evaluation(required, stack, index, sync_only)?;
+            // §16.2.1.5.3.1 step 11.c: what the required module's *state* means for us.
+            //
+            // `evaluating` means it is above us on the stack — a cycle — and its ancestor
+            // index is ours. Anything else is finished or parked, and a parked one is a
+            // dependency we will have to wait for.
+            //
+            // The `evaluating` case still has to be checked for `[[AsyncEvaluation]]`, and
+            // that is the whole point of `pending-async-dep-from-cycle`: a module that is
+            // *still on the stack* has nevertheless already run its own request loop and
+            // parked at its top-level `await`, so it holds an `[[AsyncEvaluationOrder]]`
+            // while its status is still `evaluating`. Step 11.c.v tests that field on
+            // `requiredModule` **as it stands** — only step 11.c.iv replaces it with the
+            // cycle root, and that branch is the other one. Skipping the test here made the
+            // importer believe it had no async dependency and run its body before the cycle
+            // leaf had finished.
+            let status = required.with(|r| r.status);
+            let (waiting_on, parked) = if status == ModuleStatus::Evaluating {
+                let ancestor = required.with(|r| r.dfs_ancestor_index);
+                module.with_mut(|r| r.dfs_ancestor_index = r.dfs_ancestor_index.min(ancestor));
+                let parked = required.with(|r| r.async_evaluation);
+                (required.clone(), parked)
+            } else {
+                let root = cycle_root_of(required);
+                root.with_mut(|r| r.cycle_root = Some(root.clone()));
+                if let Some(error) = root.with(|r| r.evaluation_error.clone()) {
+                    return Err(Signal::Throw(error));
+                }
+                let parked = root.with(|r| r.async_evaluation);
+                (root, parked)
+            };
+            // `sync_only` is `EvaluateSync`, which reaches a module through a deferred
+            // namespace read rather than through `InnerModuleEvaluation`'s own recursion.
+            // `ReadyForSyncExecution` has already established that nothing on the chain is
+            // *actually* waiting — an `evaluated` module short-circuits the walk even when
+            // its cycle root is parked — so counting the pending dependency here would park
+            // a module that the proposal requires to run right now.
+            if parked && !sync_only {
+                module.with_mut(|r| r.pending_async_dependencies += 1);
+                waiting_on.with_mut(|r| r.async_parent_modules.push(module.clone()));
+            }
         }
 
+        // §16.2.1.5.3.1 steps 12–14: run it, start it, or park it.
+        let pending = module.with(|r| r.pending_async_dependencies);
+        if sync_only {
+            // `EvaluateSync`: run the body here, whatever the request list said. A module
+            // with top-level `await` cannot be reached this way — `ReadyForSyncExecution`
+            // refuses it — so this is the plain synchronous execution.
+            self.execute_module_body_only(module)?;
+            module.with_mut(|r| r.status = ModuleStatus::Evaluated);
+        } else if pending > 0 {
+            module.with_mut(|r| {
+                r.async_evaluation = true;
+                r.async_evaluation_order = self.next_module_async_evaluation_order;
+            });
+            self.next_module_async_evaluation_order += 1;
+        } else if module.has_tla() {
+            module.with_mut(|r| {
+                r.async_evaluation = true;
+                r.async_evaluation_order = self.next_module_async_evaluation_order;
+            });
+            self.next_module_async_evaluation_order += 1;
+            self.execute_async_module(module)?;
+        } else {
+            self.execute_module_body_only(module)?;
+        }
+
+        // §16.2.1.5.3.1 steps 15–17: when we are the root of the cycle we just closed, pop
+        // it. Modules that stayed sync are finished; the ones that parked become
+        // `EvaluatingAsync` and remember who owns their completion.
+        let index_here = module.with(|r| r.dfs_index);
+        let ancestor_here = module.with(|r| r.dfs_ancestor_index);
+        if index_here == ancestor_here {
+            loop {
+                let Some(popped) = stack.pop() else { break };
+                popped.with_mut(|r| {
+                    r.status = if r.async_evaluation && !sync_only {
+                        ModuleStatus::EvaluatingAsync
+                    } else {
+                        ModuleStatus::Evaluated
+                    };
+                    r.cycle_root = Some(module.clone());
+                });
+                if popped.ptr_eq(module) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `module`'s body once, as an ordinary synchronous call.
+    ///
+    /// The hoisted bindings already exist: `link_module` ran the prologue pass with a truthy
+    /// `this`, which is what the guard in the compiled prefix detects. Here the receiver is
+    /// `undefined`, so the body itself runs.
+    fn execute_module_body_only(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
         let Some(code) = module.with(|r| r.code.clone()) else {
-            // A JSON/text module has no body; its value is already in its cell.
+            // A JSON/text/native module has no body; its value is already in its cell.
             return Ok(());
         };
         let name = module.with(|r| r.name.clone());
         let env = self.module_env(module);
-        // The hoisted bindings already exist: `link_module` ran the prologue pass with a
-        // truthy `this`, which is what the guard in the compiled prefix detects. Here the
-        // receiver is `undefined`, so the body itself runs.
-        //
-        // A body with top-level `await` is compiled as an async function, so it answers a
-        // promise instead of a value. The evaluation is then driven to completion here:
-        // draining the queue is what advances the coroutine, and there is nothing else
-        // pending at this point, since module evaluation is what started it.
-        let async_body = code.code.kind.is_async();
         self.module_stack.push(name);
-        let result = if async_body {
-            self.run_async_body(code, env, Value::Undefined)
-                .and_then(|promise| self.await_module_promise(promise))
-        } else {
-            self.execute(code, env, Value::Undefined, Vec::new(), Value::Undefined)
-        };
+        let result = self.execute(code, env, Value::Undefined, Vec::new(), Value::Undefined);
         self.module_stack.pop();
         result.map(|_| ())
+    }
+
+    /// §16.2.1.5.3.1 `ExecuteAsyncModule` — start a body with top-level `await` and arrange
+    /// to be told when it settles.
+    ///
+    /// The body returns a promise; the two handlers are the whole of the async machinery's
+    /// entry point. Nothing here waits — that is the point. Waiting is what the old
+    /// implementation did, and it is why a module with a top-level `await` used to block
+    /// every sibling in the graph instead of merely deferring itself.
+    fn execute_async_module(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
+        let Some(code) = module.with(|r| r.code.clone()) else {
+            return Ok(());
+        };
+        let name = module.with(|r| r.name.clone());
+        let env = self.module_env(module);
+        self.module_stack.push(name);
+        let started = self.run_async_body(code, env, Value::Undefined);
+        self.module_stack.pop();
+        let promise = match started {
+            Ok(promise) => promise,
+            Err(Signal::Throw(reason)) => {
+                // A body that throws before its first `await` still answers a promise, so
+                // this is not a completion — but if it happens, treat it as one rather than
+                // losing it.
+                return Err(Signal::Throw(reason));
+            }
+            Err(other) => return Err(other),
+        };
+        let Value::Object(promise) = promise else {
+            return Ok(());
+        };
+        let on_fulfilled = JsObject::function(
+            self.heap,
+            Some(self.realm.function_proto.clone()),
+            Callable::ModuleEvaluationFulfilled {
+                module: module.clone(),
+            },
+        );
+        let on_rejected = JsObject::function(
+            self.heap,
+            Some(self.realm.function_proto.clone()),
+            Callable::ModuleEvaluationRejected {
+                module: module.clone(),
+            },
+        );
+        self.perform_then(
+            &promise,
+            Some(Value::Object(on_fulfilled)),
+            Some(Value::Object(on_rejected)),
+        )?;
+        Ok(())
+    }
+
+    /// §16.2.1.5.3.1 `GatherAvailableAncestors` — who became ready because `module` finished.
+    ///
+    /// Each module waiting on `module` loses one pending dependency. One that reaches zero
+    /// joins the list, and only a module *without* top-level `await` lets the walk continue
+    /// through it: one with TLA has not run its body yet, so it cannot have finished for
+    /// anybody else.
+    fn gather_available_ancestors(
+        &mut self,
+        module: &Gc<ModuleRecord>,
+        exec_list: &mut Vec<Gc<ModuleRecord>>,
+    ) {
+        let parents = module.with(|r| r.async_parent_modules.clone());
+        for parent in parents {
+            if exec_list.iter().any(|m| m.ptr_eq(&parent)) {
+                continue;
+            }
+            if cycle_root_of(&parent).with(|r| r.evaluation_error.is_some()) {
+                continue;
+            }
+            let ready = parent.with_mut(|r| {
+                if r.pending_async_dependencies > 0 {
+                    r.pending_async_dependencies -= 1;
+                }
+                r.pending_async_dependencies == 0
+            });
+            if ready {
+                let has_tla = parent.has_tla();
+                exec_list.push(parent.clone());
+                if !has_tla {
+                    self.gather_available_ancestors(&parent, exec_list);
+                }
+            }
+        }
+    }
+
+    /// §16.2.1.5.3.1 `AsyncModuleExecutionFulfilled`.
+    pub fn async_module_execution_fulfilled(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
+        if module.with(|r| r.status) == ModuleStatus::Evaluated {
+            return Ok(());
+        }
+        module.with_mut(|r| r.async_evaluation = false);
+        self.mark_module_evaluated(module);
+
+        let mut exec_list: Vec<Gc<ModuleRecord>> = Vec::new();
+        self.gather_available_ancestors(module, &mut exec_list);
+        exec_list.sort_by_key(|m| m.with(|r| r.async_evaluation_order));
+
+        for ready in exec_list {
+            if ready.with(|r| r.status) == ModuleStatus::Evaluated {
+                continue;
+            }
+            if ready.has_tla() {
+                self.execute_async_module(&ready)?;
+                continue;
+            }
+            match self.execute_module_body_only(&ready) {
+                Ok(()) => {
+                    ready.with_mut(|r| r.async_evaluation = false);
+                    self.mark_module_evaluated(&ready);
+                }
+                Err(Signal::Throw(reason)) => {
+                    self.async_module_execution_rejected(&ready, reason);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Interp::async_module_execution_rejected`], for the promise-reaction arm in
+    /// `interp.rs` — the algorithm itself does not report failures, because the only thing
+    /// it can do with one is reject a promise that is already rejecting.
+    pub(crate) fn async_module_execution_rejected_public(
+        &mut self,
+        module: &Gc<ModuleRecord>,
+        reason: Value,
+    ) {
+        self.async_module_execution_rejected(module, reason);
+    }
+
+    /// §16.2.1.5.3.1 `AsyncModuleExecutionRejected`.
+    fn async_module_execution_rejected(&mut self, module: &Gc<ModuleRecord>, reason: Value) {
+        if module.with(|r| r.status) == ModuleStatus::Evaluated {
+            return;
+        }
+        module.with_mut(|r| {
+            r.evaluation_error = Some(reason.clone());
+            r.status = ModuleStatus::Evaluated;
+            r.async_evaluation = false;
+        });
+        // Everyone waiting on it fails with the same reason, and one of them may be the
+        // cycle root whose promise a caller is holding.
+        let (promise, _, reject) = module
+            .with(|r| r.top_level_capability.clone())
+            .map_or((None, Value::Undefined, Value::Undefined), |(p, r, j)| {
+                (Some(p), r, j)
+            });
+        if promise.is_some() {
+            let _ = self.call_value(reject, Value::Undefined, vec![reason.clone()]);
+        }
+        let parents = module.with(|r| r.async_parent_modules.clone());
+        for parent in parents {
+            self.async_module_execution_rejected(&parent, reason.clone());
+        }
+    }
+
+    /// Finish a module: `Evaluated`, and settle whoever is waiting on its promise.
+    fn mark_module_evaluated(&mut self, module: &Gc<ModuleRecord>) {
+        module.with_mut(|r| r.status = ModuleStatus::Evaluated);
+        let Some((promise, resolve, _)) = module.with(|r| r.top_level_capability.clone()) else {
+            return;
+        };
+        if self.promise_state(&promise).is_some_and(|state| {
+            !matches!(state.borrow().status, crate::object::PromiseStatus::Pending)
+        }) {
+            return;
+        }
+        let _ = self.call_value(resolve, Value::Undefined, vec![Value::Undefined]);
     }
 
     /// Evaluate the asynchronous modules a deferred request drags in, and nothing else.
@@ -1373,7 +1881,8 @@ impl<'a> Interp<'a> {
         let mut list = Vec::new();
         self.gather_asynchronous_transitive_dependencies(module, &mut seen, &mut list);
         for dependency in list {
-            self.evaluate_module_body(&dependency)?;
+            let promise = self.evaluate_module(&dependency)?;
+            self.await_module_promise(Value::Object(promise))?;
         }
         Ok(())
     }
@@ -1399,9 +1908,18 @@ impl<'a> Interp<'a> {
         if !module.with(|r| r.kind == ModuleKind::JavaScript) {
             return;
         }
-        match module.with(|r| r.status) {
-            ModuleStatus::Evaluating | ModuleStatus::Evaluated => return,
-            _ => {}
+        // The import-defer proposal's own wording of this step: stop for `~evaluating~` or
+        // for `IsModuleSCCEvaluated`. Both halves matter and neither is "my status is
+        // evaluated":
+        //
+        //  * a parked module is walked *through*, because what is actually being waited on
+        //    may be further down its graph (`middle → d → b → a-tla`, where `b` has already
+        //    run but `a-tla` has not);
+        //  * a module inside a cycle is finished only when its **root** is, so `b` is not
+        //    "done" while `a-tla` is parked.
+        if module.with(|r| r.status) == ModuleStatus::Evaluating || is_module_scc_evaluated(module)
+        {
+            return;
         }
         if module.has_tla() {
             if !out.iter().any(|m| m.ptr_eq(module)) {
@@ -1443,9 +1961,14 @@ impl<'a> Interp<'a> {
             return true;
         }
         seen.push(identity);
+        // Steps 5–6, in this order: the component question first, the module's own status
+        // second. Both `~evaluating~` **and** `~evaluating-async~` answer false here, which
+        // is what turns a namespace read into a `TypeError` instead of a body starting.
+        if is_module_scc_evaluated(module) {
+            return true;
+        }
         match module.with(|r| r.status) {
-            ModuleStatus::Evaluated => return true,
-            ModuleStatus::Evaluating => return false,
+            ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => return false,
             _ => {}
         }
         if module.has_tla() {
@@ -1484,7 +2007,19 @@ impl<'a> Interp<'a> {
                 ));
             }
         }
-        self.evaluate_module_body(&module)
+        match module.with(|r| r.status) {
+            // Finished already, including "finished by throwing": the recorded completion is
+            // the answer, and re-running the body would build a second, non-identical error.
+            ModuleStatus::Evaluated => match module.with(|r| r.evaluation_error.clone()) {
+                Some(error) => Err(Signal::Throw(error)),
+                None => Ok(()),
+            },
+            // `ready_for_sync_execution` said nothing below it can suspend, so this really
+            // does finish before the call returns — and it must not go through
+            // `evaluate_module`, whose async bookkeeping parks a module reached through a
+            // read (`async-cycle-dependency-of-deferred-module`).
+            _ => self.evaluate_module_sync(&module),
+        }
     }
 
     /// Drive a module's own promise to a settled state.
@@ -1696,47 +2231,88 @@ impl<'a> Interp<'a> {
         promise: &Gc<JsObject>,
         phase: ImportPhase,
     ) {
-        let outcome = self
+        // Load and link. `import.defer` and `import.source` answer here; only the ordinary
+        // phase goes on to evaluate, and that one cannot answer yet.
+        let module = match self
             .load_module(specifier, &[], referrer)
-            .and_then(|module| {
-                self.link_module(&module)?;
-                // `import.defer(x)` resolves once the module is *loaded and linked*, and
-                // hands back the namespace object without evaluating anything — that is
-                // the entire difference from `import(x)`, and it is why the promise still
-                // rejects for a missing or unparsable module.
-                if phase == ImportPhase::Defer {
-                    // The async part of the graph still runs: `InnerModuleEvaluation` would
-                    // gather a deferred request's asynchronous transitive dependencies, and a
-                    // dynamic import has no importer to do it for it. So the module's own
-                    // top-level-await dependencies are evaluated here, and the promise
-                    // resolves with an unevaluated module either way.
-                    self.evaluate_async_transitive_dependencies(&module)?;
-                    return self.module_deferred_namespace(&module);
-                }
-                if phase == ImportPhase::Source {
-                    // §16.2.1.7.2 `GetModuleSource`: a Source Text Module Record — which is
-                    // the only kind this engine has — always answers with a `SyntaxError`,
-                    // "a source phase import is not available". The *load* still happens
-                    // first, which is why a missing file rejects with the loader's error
-                    // instead: the promise settles one step later than the resolution.
-                    return Err(Signal::Throw(self.make_error(
-                        "SyntaxError",
-                        "a source phase import is not available for this module",
-                    )));
-                }
-                let name = module.with(|r| r.name.clone());
-                self.module_stack.push(name);
-                let evaluated = self.evaluate_module_body(&module);
-                self.module_stack.pop();
-                evaluated?;
-                self.module_namespace(&module)
-            });
-        match outcome {
-            Ok(namespace) => self.fulfill_promise(promise, namespace),
-            Err(Signal::Throw(reason)) => self.reject_promise(promise, reason),
-            Err(other) => {
-                let _ = other;
+            .and_then(|module| self.link_module(&module).map(|()| module))
+        {
+            Ok(module) => module,
+            Err(Signal::Throw(reason)) => {
+                self.reject_promise(promise, reason);
+                return;
             }
+            Err(_) => return,
+        };
+        // `import.defer(x)` resolves once the module is *loaded and linked*, and hands back
+        // the namespace object without evaluating anything — that is the entire difference
+        // from `import(x)`, and it is why the promise still rejects for a missing or
+        // unparsable module.
+        if phase == ImportPhase::Defer {
+            // The async part of the graph still runs: `InnerModuleEvaluation` would gather a
+            // deferred request's asynchronous transitive dependencies, and a dynamic import
+            // has no importer to do it for it. So the module's own top-level-await
+            // dependencies are evaluated here, and the promise resolves with an unevaluated
+            // module either way.
+            let outcome = self
+                .evaluate_async_transitive_dependencies(&module)
+                .and_then(|()| self.module_deferred_namespace(&module));
+            match outcome {
+                Ok(namespace) => self.fulfill_promise(promise, namespace),
+                Err(Signal::Throw(reason)) => self.reject_promise(promise, reason),
+                Err(_) => {}
+            }
+            return;
+        }
+        if phase == ImportPhase::Source {
+            // §16.2.1.7.2 `GetModuleSource`: a Source Text Module Record — which is the only
+            // kind this engine has — always answers with a `SyntaxError`, "a source phase
+            // import is not available". The *load* still happens first, which is why a
+            // missing file rejects with the loader's error instead: the promise settles one
+            // step later than the resolution.
+            let reason = self.make_error(
+                "SyntaxError",
+                "a source phase import is not available for this module",
+            );
+            self.reject_promise(promise, reason);
+            return;
+        }
+        // §16.2.1.5.4 `FinishDynamicImport`: the import settles when the *module* does, not
+        // when this call returns. Chaining onto the module's own `[[TopLevelCapability]]` is
+        // what leaves an importer of a parked module pending — and what makes a second
+        // `import()` of that module resolve no earlier than the first.
+        let name = module.with(|r| r.name.clone());
+        self.module_stack.push(name);
+        let started = self.evaluate_module(&module);
+        self.module_stack.pop();
+        let capability = match started {
+            Ok(capability) => capability,
+            Err(Signal::Throw(reason)) => {
+                self.reject_promise(promise, reason);
+                return;
+            }
+            Err(_) => return,
+        };
+        let on_fulfilled = JsObject::function(
+            self.heap,
+            Some(self.realm.function_proto.clone()),
+            Callable::ModuleNamespaceForImport {
+                module: module.clone(),
+                promise: promise.clone(),
+            },
+        );
+        let on_rejected = JsObject::function(
+            self.heap,
+            Some(self.realm.function_proto.clone()),
+            Callable::PromiseReject(promise.clone()),
+        );
+        let chained = self.perform_then(
+            &capability,
+            Some(Value::Object(on_fulfilled)),
+            Some(Value::Object(on_rejected)),
+        );
+        if let Err(Signal::Throw(reason)) = chained {
+            self.reject_promise(promise, reason);
         }
     }
 }

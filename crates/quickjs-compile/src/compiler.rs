@@ -9002,9 +9002,16 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                 // A binding — a local, an argument, or a declared global — cannot be
                 // deleted, and the reference encodes that as a constant `push_false`.
                 // Only an implicit global needs the runtime lookup.
+                // `GlobalDecl` counts: a script-level `var` is a property of the global
+                // object and the delete is answered there (non-configurable, so `false`),
+                // but a `var` an `eval` created lives in the caller's `LocalVars` and *is*
+                // deletable (§19.2.1.3 creates it with `deletable = true`). Emitting a
+                // constant `false` decided that at compile time and made
+                // `eval("var x; delete x")` answer `false`
+                // (`eval-code/direct/var-env-var-init-local-new-delete`).
                 if matches!(
                     resolve_slot(stack, current, name, 0, false),
-                    Slot::Global(_)
+                    Slot::Global(_) | Slot::GlobalDecl(_)
                 ) {
                     let atom = intern_atom(&mut stack[current], name);
                     out.push(Some((Opcode::DeleteVar, vec![Op::AtomId(atom)])));

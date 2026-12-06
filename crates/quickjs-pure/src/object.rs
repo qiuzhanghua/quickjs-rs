@@ -1380,6 +1380,29 @@ pub enum Callable {
         /// Whether this delivers the value or raises the reason.
         kind: crate::interp::ResumeKind,
     },
+    /// §16.2.1.5.3.1 `AsyncModuleExecutionFulfilled(module)`, as a promise reaction.
+    ///
+    /// The settle handler on a module body that had a top-level `await`. A `Callable`
+    /// rather than a `Job` because the promise machinery is what decides when it runs, and
+    /// because a body that fulfils synchronously must not be finished before its caller has
+    /// had the chance to see it as `evaluating-async`.
+    ModuleEvaluationFulfilled {
+        /// The module whose body settled.
+        module: Gc<crate::module::ModuleRecord>,
+    },
+    /// §16.2.1.5.3.1 `AsyncModuleExecutionRejected(module, error)`.
+    ModuleEvaluationRejected {
+        /// The module whose body rejected; the reason is the call's first argument.
+        module: Gc<crate::module::ModuleRecord>,
+    },
+    /// §16.2.1.5.4 `FinishDynamicImport`'s fulfilment: resolve a pending `import()` with
+    /// the namespace of the module it waited for.
+    ModuleNamespaceForImport {
+        /// The module whose evaluation just finished.
+        module: Gc<crate::module::ModuleRecord>,
+        /// The promise `import()` handed back.
+        promise: Gc<JsObject>,
+    },
     /// Reads a module namespace's binding out of the cell it is stored in.
     ///
     /// A namespace object is an ordinary object whose exports are getters, so a getter
@@ -1500,6 +1523,12 @@ impl Trace for Callable {
                 tracer.visit(promise);
             }
             Callable::ModuleBinding { cell } => tracer.visit(cell),
+            Callable::ModuleEvaluationFulfilled { module }
+            | Callable::ModuleEvaluationRejected { module } => tracer.visit(module),
+            Callable::ModuleNamespaceForImport { module, promise } => {
+                tracer.visit(module);
+                tracer.visit(promise);
+            }
             Callable::DisposeStep {
                 remaining,
                 promise,
@@ -1666,7 +1695,24 @@ pub struct ClosureEnv {
 /// two calls to `f` get two `x`s. Each entry therefore records the phase it was declared
 /// in, so a lookup from the parameter list cannot see a body declaration.
 pub struct LocalVars {
-    names: std::cell::RefCell<Vec<(String, Gc<Cell>, u8)>>,
+    names: std::cell::RefCell<Vec<LocalVar>>,
+}
+
+/// One binding an `eval` put in the caller's variable environment.
+struct LocalVar {
+    /// The name it answers to.
+    name: String,
+    /// Where the value lives.
+    cell: Gc<Cell>,
+    /// The phase it was declared in, so a lookup from the parameter list cannot see a body
+    /// declaration.
+    phase: u8,
+    /// §19.2.1.3's `CreateMutableBinding(name, *true*)`.
+    ///
+    /// A binding an `eval` creates can be deleted, and one the caller declared itself
+    /// cannot. Both kinds land in this one list, so the flag lives on the entry rather than
+    /// being inferred from anything.
+    deletable: bool,
 }
 
 impl Default for LocalVars {
@@ -1688,33 +1734,59 @@ impl LocalVars {
         self.names
             .borrow()
             .iter()
-            .find(|(bound, _, at)| bound == name && *at <= phase)
-            .map(|(_, cell, _)| cell.clone())
+            .find(|var| var.name == name && var.phase <= phase)
+            .map(|var| var.cell.clone())
     }
 
     /// The cell for `name`, declaring it if this is the first time.
     pub fn declare(&self, name: &str, phase: u8, cell: Gc<Cell>) -> Gc<Cell> {
+        self.declare_with(name, phase, cell, false)
+    }
+
+    /// The same, for a binding `delete` may remove — what an `eval` creates.
+    pub fn declare_deletable(&self, name: &str, phase: u8, cell: Gc<Cell>) -> Gc<Cell> {
+        self.declare_with(name, phase, cell, true)
+    }
+
+    fn declare_with(&self, name: &str, phase: u8, cell: Gc<Cell>, deletable: bool) -> Gc<Cell> {
         let mut names = self.names.borrow_mut();
-        if let Some((_, cell, _)) = names.iter().find(|(bound, _, _)| bound == name) {
-            return cell.clone();
+        if let Some(existing) = names.iter().find(|var| var.name == name) {
+            return existing.cell.clone();
         }
-        names.push((name.to_string(), cell.clone(), phase));
+        names.push(LocalVar {
+            name: name.to_string(),
+            cell: cell.clone(),
+            phase,
+            deletable,
+        });
         cell
     }
 
     /// Whether `name` has been declared at all.
     pub fn contains(&self, name: &str) -> bool {
-        self.names
-            .borrow()
-            .iter()
-            .any(|(bound, _, _)| bound == name)
+        self.names.borrow().iter().any(|var| var.name == name)
+    }
+
+    /// `delete name`: `None` when this set does not bind the name at all.
+    ///
+    /// `Some(true)` removes the entry, so a later read falls through to the global object
+    /// and, finding nothing there, is a `ReferenceError` — which is exactly what
+    /// `eval("var x; delete x; x")` has to be.
+    pub fn delete(&self, name: &str) -> Option<bool> {
+        let mut names = self.names.borrow_mut();
+        let index = names.iter().position(|var| var.name == name)?;
+        if !names[index].deletable {
+            return Some(false);
+        }
+        names.remove(index);
+        Some(true)
     }
 }
 
 impl Trace for LocalVars {
     fn trace(&self, tracer: &mut Tracer) {
-        for (_, cell, _) in self.names.borrow().iter() {
-            tracer.visit(cell);
+        for var in self.names.borrow().iter() {
+            tracer.visit(&var.cell);
         }
     }
 }
