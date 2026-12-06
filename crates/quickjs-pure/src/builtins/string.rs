@@ -152,8 +152,11 @@ fn constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     // primitive** it is `SymbolDescriptiveString`; otherwise `ToString`, which means an
     // `Object(Symbol())` is a `TypeError` because its `ToPrimitive` yields the symbol
     // (`String/symbol-wrapping`, `indexOf/searchstring-tostring-errors`).
+    // WTF-8 rather than `String`: `to_string_strict` answers a lossy `String`, so
+    // `String(regexpWhoseSourceHasALoneSurrogate)` came back with U+FFFD where the code
+    // unit was — while `regexp.toString()` on its own had already produced it correctly.
     let text = match args.first() {
-        None => String::new(),
+        None => crate::value::Wtf8::new(""),
         Some(Value::Symbol(symbol)) => {
             // §22.1.1.1 step 4: the symbolic string is only for the *call* form. With a
             // `new.target` a Symbol argument is a `TypeError` (`String/symbol-wrapping`
@@ -161,14 +164,14 @@ fn constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
             if matches!(this, Value::Object(_)) {
                 return Err(interp.type_error("cannot convert a Symbol to a string"));
             }
-            match symbol.description() {
+            crate::value::Wtf8::new(match symbol.description() {
                 Some(text) => format!("Symbol({text})"),
                 None => "Symbol()".to_string(),
-            }
+            })
         }
-        Some(value) => interp.to_string_strict(value)?,
+        Some(value) => interp.checked_to_wtf8(value)?,
     };
-    let value = interp.string(text);
+    let value = interp.string_wtf8(text);
     // `new String(x)` boxes: the receiver is a String *exotic* object, so it needs the
     // text itself plus the `length` and index properties described in §10.4.3.4.
     // Filling only `_value` left `new String("ab").length` `undefined` and made every
@@ -1077,8 +1080,8 @@ fn invoke_builtin_dispatch(
     force_global: bool,
 ) -> JsResult<Value> {
     let source = match pattern {
-        Value::Undefined => String::new(),
-        other => interp.to_js_string(&other)?,
+        Value::Undefined => crate::value::Wtf8::new(""),
+        other => interp.checked_to_wtf8(&other)?,
     };
     let flags = if force_global { "g" } else { "" };
     let regexp = crate::builtins::regexp::new_regexp(interp, &source, flags)?;

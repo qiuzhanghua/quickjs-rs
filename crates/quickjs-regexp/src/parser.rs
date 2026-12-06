@@ -179,6 +179,11 @@ fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
                 for unit in c.encode_utf16(&mut buffer) {
                     units.push(*unit);
                 }
+            } else {
+                // `\u{110000}` is past the last code point: no `IdentifierName` can be
+                // spelled with it, so the name is invalid rather than merely short
+                // (`invalid-non-id-start-groupspecifier-9-u`).
+                return (String::new(), start);
             }
             index = cursor;
             continue;
@@ -200,6 +205,14 @@ fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
     let Ok(decoded) = String::from_utf16(&units) else {
         return (String::new(), start);
     };
+    // Truncating here was a silent misparse. A *literal* character stops the loop above
+    // before it is pushed, so everything that reaches this point was pushed because it
+    // looked like part of the name — an escape, or a literal that is `ID_Continue`. If it
+    // turns out not to be a `RegExpIdentifierName` character after decoding, the name is
+    // not a name: `(?<a\\uD83D\\uDF12>.)` used to be read as a group called `a` with the
+    // escape silently dropped, where the spec makes the whole pattern a `SyntaxError`
+    // (`named-groups/invalid-non-id-start-groupspecifier-*`). Answering with no name at all
+    // is what the caller already means by "this is not a valid name".
     let mut name = String::new();
     for (position, c) in decoded.chars().enumerate() {
         let ok = if position == 0 {
@@ -208,7 +221,7 @@ fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
             crate::unicode::is_id_continue(c)
         };
         if !ok {
-            break;
+            return (String::new(), start);
         }
         name.push(c);
     }
@@ -391,6 +404,14 @@ impl Parser {
         // §22.2.1's `QuantifiableAssertion`: outside `u`/`v` mode Annex B allows a
         // lookahead to be quantified, but in Unicode mode `(?=.)*` is a `SyntaxError`
         // (`unicode_restricted_quantifiable_assertion`).
+        //
+        // A lookbehind is different in every mode: Annex B widens `QuantifiableAssertion` to
+        // `(?= … )` and `(?! … )` only, never to `(?<= … )` / `(?<! … )`. Its match is
+        // zero-width but *backwards*, and repeating it has no reading the engine could give
+        // (`invalid-{optional,range}-negative-lookbehind` and their positive twins).
+        if matches!(term, Node::Look { ahead: false, .. }) {
+            return Err(self.error("nothing to repeat"));
+        }
         if self.unicode && matches!(term, Node::Look { .. }) {
             return Err(self.error("nothing to repeat"));
         }
@@ -638,8 +659,12 @@ impl Parser {
     fn group_name(&mut self) -> Result<String, PatternError> {
         let (name, end) = read_name_at(&self.chars, self.pos);
         self.pos = end;
+        // `read_name_at` answers with an empty name for every spelling that is not a
+        // `RegExpIdentifierName` — no name at all, a leading digit, an escape decoding to
+        // a non-identifier character, a code point past the end. One message for all of
+        // them, because the reference has one: `invalid group name`.
         if name.is_empty() {
-            return Err(self.error("expecting group name"));
+            return Err(self.error("invalid group name"));
         }
         if self.names.contains(&name) {
             // Duplicate names are a `SyntaxError` in every flag mode; the reference says
@@ -655,7 +680,11 @@ impl Parser {
         if self.eat('>') {
             return Ok(());
         }
-        Err(self.error("expecting '>'"))
+        // The reference has one wording for "the text between `(?<` and `>` was not a
+        // group name", whether the name was empty, stopped early on `(?<a-b>`, or ran off
+        // the end. Splitting it into "expecting '>'" made `(?<a-b>.)` report a puzzling
+        // message about a `>` that is very much there.
+        Err(self.error("invalid group name"))
     }
 
     fn expect_close(&mut self) -> Result<(), PatternError> {
@@ -731,7 +760,7 @@ impl Parser {
                 let name = self.reference_name()?;
                 match self.forward_names.iter().find(|(known, _)| *known == name) {
                     Some((_, index)) => Ok(Node::Backref(*index)),
-                    None => Err(self.error("unknown group name")),
+                    None => Err(self.error("group name not defined")),
                 }
             }
             'c' => {

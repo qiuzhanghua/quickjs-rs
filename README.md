@@ -17,13 +17,20 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23184/23499（98.7%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23192/23499（98.7%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.30**（patch）—— **正则的 `.source` 一套三处各错一样。**
+  `test/language` **23184 → 23192（98.7%）**，失败 315 → 307。`EscapeRegExpPattern`
+  对每个 `/` 都加反斜杠（`\/` 变 `\/`）；`toString` 用内部槽而不是 `source` getter
+  （`String(new RegExp("/"))` 答 `"///"`）；`print(/x/)` 答 `{  }`（第二份打印器没有
+  RegExp 分支）。孤代理一路被 `String` 换成 U+FFFD，`RegExpData.source` 改成 `Wtf8`。
+  `(?<a\uD83D\uDF12>.)` 曾被读成叫 `a` 的组、转义静默丢掉；`(?<=a)*` 在任何 flag 下
+  都该是 `SyntaxError`（Annex B 只放宽 lookahead）。
 - 📌 **v0.17.29**（patch）—— **模板的转义规则两个方向都反了。**
   `test/language` **23153 → 23184（98.7%）**，失败 346 → 315。`literals/string` 到
   **73/73**。无标签模板必须报非法转义、**带标签必须接受**（`cooked` 为 `undefined`，

@@ -274,7 +274,7 @@ fn bind(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // the result is `"bound "` with a trailing space rather than `""`.
     let name = interp.get_property(this.as_object().expect("callable"), "name")?;
     let name = match name {
-        Some(Value::String(text)) => text.to_string_lossy().to_string(),
+        Some(Value::String(text)) => text.to_source_text().into_owned(),
         _ => String::new(),
     };
     let text = format!("bound {name}");

@@ -2,6 +2,61 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.30 — 2026-12-06
+
+**`.source` 多转义了一层，`toString` 干脆没转义，孤代理在 `.source` 里变成了 U+FFFD。**
+`test/language` **23184 → 23192（98.7%）**，失败 **315 → 307**；`test/built-ins` 仍
+**18351/18351、0 失败**。`literals/regexp` 从 4 类错收敛到 1 类。
+
+### `EscapeRegExpPattern` 不能对每个 `/` 都加反斜杠
+
+`source` 存的是**原文**。`new RegExp("\\/")` 的原文已经是 `\/`，那条 `/` 本来就被转义了，
+再加一层就变成 `\\/`——`literals/regexp/S7.8.5_A1.4_T2` 断言 `eval("/" + "\\" + "/" +
+"/").source === "\\/"`，我们答 `\\\\/`。只记一个「上一个字符是不是反斜杠」即可。
+
+### `toString` 用的是内部槽，不是 `source` getter
+
+§22.2.6.9 step 4 是 `ToString(Get(R, "source"))`。直接用槽就绕过了转义：
+
+```js
+String(new RegExp("/"))    // 我们 "///"  参考 "/\//"
+String(new RegExp("a/b"))  // 我们 "/a/b/" 参考 "/a\/b/"
+```
+
+两者都重新解析成别的东西。抽成 `escaped_source` 共用一个实现，同时删掉 `print.rs` 里
+第二份手写的转义（那份把 `\` 双写，和这一份对不上）。
+
+### `print` 里的正则打印成 `{  }`
+
+`print` 走的是 `interp::Printer`，不是 `print.rs` 的 `Printer`——两份打印器，前者没有
+RegExp 分支。`print(/\//)` 原样输出 `{  }`，因为「没有可枚举属性」。补上后与参考逐字一致
+（`/\//`、`/a\/b/`、数组里的 `[ /\// ]` 都对）。
+
+### 孤代理：`String` 装不下，就一路换成 `Wtf8`
+
+`RegExpData.source` 原本是 `String`，于是 `new RegExp("\ud800").source` 是 3 个 U+FFFD、
+`length` 是 3 而不是 1。改成 `Wtf8` 后 `.source` 正确。顺带两处同源的丢失：
+
+* `compile_text` 把孤代理拼成 `\uD800` 再交给引擎——引擎读 `char`，装不下，而
+  `\uD800` 匹配的就是同一个码元，所以这不是改写语义；
+* `String(obj)` 走 `to_string_strict` 返回 `String`，会把 toString 刚给对的孤代理再弄丢。
+  改用 `checked_to_wtf8`。
+
+### 组名和 lookbehind 的早期错误
+
+* `(?<a\uD83D\uDF12>.)` 被读成叫 `a` 的组，转义被**静默丢掉**。`read_name_at` 现在
+  遇到解不出的名字就整个作废，不是截断；空名的消息统一成参考的 `invalid group name`
+  （原来还分了 `expecting group name` / `expecting '>'` 两种）。
+* `(?<=a)*` 在**任何** flag 下都是 `SyntaxError`。Annex B 只把 `QuantifiableAssertion`
+  放宽到 look**ahead**；零宽且**向后**的断言重复没有可给的含义。
+
+### 还剩的 4 条：`eval` 里的孤代理
+
+`S7.8.5_A*_T2` 用 `eval("/" + "\ud800" + "/")`。词法器读 `&str`，装不下孤代理，所以
+eval 的源文本先按 `to_source_text()` 把孤代理拼成 `\uD800` 再交给解析器：**匹配行为已经
+对了**（`test(孤代理)` 为 true），但 `.source` 报的是拼出来的 `\uD800` 而不是原来那个码元。
+要连拼写也对，得让词法器读 WTF-8，那是另一件事。
+
 ## v0.17.29 — 2026-12-06
 
 **模板的转义规则两个方向都反了，指令序言被第一个非 ASCII 字面量截断。**

@@ -27,6 +27,7 @@
 
 use std::fmt::Write as _;
 
+use crate::builtins::regexp::escaped_source;
 use crate::object::PropertyKey;
 use crate::{Gc, Interp, JsObject, JsResult, Value};
 
@@ -309,7 +310,12 @@ impl Printer<'_, '_> {
         // message and its stack — the reference's `js_print_regexp`, `get_date_string` and
         // `js_print_error`. Each prints as one token, so the `{ }` wrapper is skipped.
         if let Some(data) = object.regexp() {
-            let _ = write!(self.out, "/{}/{}", regexp_source(&data.source), data.flags);
+            let _ = write!(
+                self.out,
+                "/{}/{}",
+                escaped_source(&data.source).to_string_lossy(),
+                data.flags
+            );
             return Ok(());
         }
         if class == "Date" {
@@ -585,33 +591,6 @@ fn is_identifier(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
-
-/// A `RegExp` source with `/` escaped, which is what `js_print_regexp` does so the literal
-/// stays readable. An empty pattern prints as `(?:)` rather than `//`, which would be a
-/// comment.
-fn regexp_source(source: &str) -> String {
-    if source.is_empty() {
-        return "(?:)".to_string();
-    }
-    let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '/' => out.push_str("\\/"),
-            // A `\` in the pattern keeps its escape and gets one of its own.
-            '\\' => {
-                out.push_str("\\\\");
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// A time value as `toISOString()` writes it, including the `Invalid Date` case.

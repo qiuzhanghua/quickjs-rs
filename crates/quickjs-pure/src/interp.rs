@@ -11994,7 +11994,7 @@ impl<'a> Interp<'a> {
                 // and what keeps `/a/g.source` from being affected by a patched `RegExp`.
                 let flags = self.pop();
                 let pattern = self.pop();
-                let pattern = self.to_js_string(&pattern)?;
+                let pattern = self.checked_to_wtf8(&pattern)?;
                 let flags = self.to_js_string(&flags)?;
                 let object = crate::builtins::regexp::new_regexp(self, &pattern, &flags)?;
                 self.push(Value::Object(object));
@@ -16068,6 +16068,17 @@ impl Printer<'_, '_> {
         if level >= Self::MAX_DEPTH {
             let class = if object.is_array() { "Array" } else { "Object" };
             self.out.push_str(&format!("[{class}]"));
+            return;
+        }
+        // A `RegExp` prints as its own literal, `js_print_regexp`'s `/%s/%s`. Without this
+        // it fell through to the plain-object form and `print(/x/)` answered `{  }` — no
+        // properties, so nothing to show, and the value's identity lost.
+        if let Some(data) = object.regexp() {
+            let source = crate::builtins::regexp::escaped_source(&data.source);
+            self.out.push('/');
+            self.out.push_str(&source.to_string_lossy());
+            self.out.push('/');
+            self.out.push_str(&data.flags);
             return;
         }
         // `Date` and `Error` print as themselves rather than as bags of properties:

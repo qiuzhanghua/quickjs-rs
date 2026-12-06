@@ -296,6 +296,12 @@ impl JsString {
         self.flat()
     }
 
+    /// The text as source code for the parser, which reads `&str` and so has to have a
+    /// lone surrogate spelled out as its `\uXXXX` escape. See [`Wtf8::to_source_text`].
+    pub fn to_source_text(&self) -> std::borrow::Cow<'_, str> {
+        self.flat().to_source_text()
+    }
+
     /// The text, when it has no unpaired surrogate.
     pub fn as_str(&self) -> Option<&str> {
         self.flat().as_str()

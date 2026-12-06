@@ -451,6 +451,46 @@ impl Wtf8 {
         }
     }
 
+    /// The text as **source code**, for a parser that reads `&str`.
+    ///
+    /// Every string here is valid UTF-8 except one that contains an unpaired surrogate, and
+    /// a `&str` cannot spell those — yet `eval("\ud800")` really does hand the parser a
+    /// source text containing one, as a `.source` must give it back
+    /// (`literals/regexp/S7.8.5_A1.1_T2`). Where such a code unit can legally appear in
+    /// source — inside a string literal, a template literal, a regexp literal or a comment —
+    /// its `\uXXXX` escape means the same thing, so spelling it is not a change of meaning
+    /// but the only way to write it down at all. (The one place the two are distinguishable
+    /// is `String.raw` of a template that holds a surrogate *literally*.)
+    pub fn to_source_text(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(text) = self.as_str() {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let units = self.to_units();
+        let mut out = String::with_capacity(units.len() + 8);
+        let mut index = 0;
+        while index < units.len() {
+            let unit = units[index];
+            let pair = units.get(index + 1).copied();
+            match (unit, pair) {
+                (high @ 0xD800..=0xDBFF, Some(low @ 0xDC00..=0xDFFF)) => {
+                    let scalar =
+                        0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                    out.push(char::from_u32(scalar).expect("a pair is a scalar"));
+                    index += 2;
+                }
+                (lone @ 0xD800..=0xDFFF, _) => {
+                    out.push_str(&format!("\\u{lone:04X}"));
+                    index += 1;
+                }
+                (unit, _) => {
+                    out.push(char::from_u32(u32::from(unit)).expect("a BMP unit is a scalar"));
+                    index += 1;
+                }
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    }
+
     /// The code points the regular expression engine matches against.
     ///
     /// This is [`Wtf8::code_points`] flattened to `u32`, with a lone surrogate kept as its

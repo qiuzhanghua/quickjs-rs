@@ -24,7 +24,12 @@ pub struct RegExpData {
     /// The compiled pattern, shared between `exec` calls.
     pub regex: std::rc::Rc<Regex>,
     /// Pattern source as written, which `.source` reports.
-    pub source: String,
+    ///
+    /// WTF-8, not `String`: a pattern may legitimately contain a lone surrogate —
+    /// `new RegExp("\ud800")` compiles fine and `.source` has to give the same code unit
+    /// back (`literals/regexp/S7.8.5_A1.1_T2`, `S7.8.5_A2.1_T2`). A `String` would have
+    /// replaced it with U+FFFD on the way in.
+    pub source: crate::value::Wtf8,
     /// The flags, in canonical order.
     pub flags: String,
 }
@@ -270,7 +275,7 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         let source = interp
             .get_property(object, "source")?
             .unwrap_or(Value::Undefined);
-        let source = interp.to_js_string(&source)?;
+        let source = interp.checked_to_wtf8(&source)?;
         let flags = if matches!(flags, Value::Undefined) {
             let flags = interp
                 .get_property(object, "flags")?
@@ -286,8 +291,8 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         // `"asdf".replace(new RegExp(undefined, "g"), "1")` replaced once rather than five
         // times — test262's `replace/S15.5.4.11_A1_T17`.
         let source = match &pattern {
-            Value::Undefined => String::new(),
-            other => interp.to_js_string(other)?,
+            Value::Undefined => crate::value::Wtf8::new(""),
+            other => interp.checked_to_wtf8(other)?,
         };
         let flags = if matches!(flags, Value::Undefined) {
             String::new()
@@ -553,12 +558,15 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
     let Some(data) = object.regexp() else {
         return Err(interp.type_error("RegExp.prototype.toString called on a non-RegExp"));
     };
-    let source = if data.source.is_empty() {
-        "(?:)".to_string()
-    } else {
-        data.source.clone()
-    };
-    Ok(interp.string(format!("/{source}/{}", data.flags)))
+    // §22.2.6.9 step 4 is `ToString(Get(R, "source"))`, so the *getter* is what supplies
+    // the text — and it is the getter, not the slot, that escapes `/`. Using the slot made
+    // `String(new RegExp("/"))` answer `"///"` and `String(new RegExp("a/b"))` answer
+    // `"/a/b/"`, both of which re-parse as something else entirely.
+    let mut units = vec![u16::from(b'/')];
+    units.extend_from_slice(&escaped_source(&data.source).to_units());
+    units.push(u16::from(b'/'));
+    units.extend(data.flags.encode_utf16());
+    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&units)))
 }
 
 fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -568,27 +576,81 @@ fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
         return Ok(interp.string("(?:)"));
     }
     let data = data_of(interp, &this)?;
+    Ok(interp.string_wtf8(escaped_source(&data.source)))
+}
+
+/// §22.2.6.13 `EscapeRegExpPattern`, plus the "empty answers `(?:)`" rule that both the
+/// `source` getter and `toString` need so that `/` + source + `/` parses back.
+///
+/// Exactly this much is escaped: a `/` that is not already escaped, and the two line
+/// terminators a pattern can contain. Everything else is reported verbatim, non-ASCII
+/// included — a surrogate pair survives as the pair, which is what `source/value-u`
+/// re-parses.
+pub(crate) fn escaped_source(source: &crate::value::Wtf8) -> crate::value::Wtf8 {
     // An empty pattern reports `(?:)` so that `/` + source + `/` parses again.
-    if data.source.is_empty() {
-        return Ok(interp.string("(?:)"));
+    if source.is_empty() {
+        return crate::value::Wtf8::new("(?:)");
     }
-    // Section 22.2.6.13 `EscapeRegExpPattern`: exactly three characters would break the
-    // `/source/flags` round trip, so they are escaped and nothing else is. A slash becomes
-    // a backslash followed by a slash; a line feed and a carriage return each become a
-    // backslash followed by the letter. Everything else is reported verbatim, non-ASCII
-    // included — a surrogate pair survives as the pair, which is what `source/value-u`
-    // re-parses.
-    let mut text = String::with_capacity(data.source.len());
-    for c in data.source.chars() {
-        match c {
-            '/' => text.push_str("\\/"),
-            '\n' => text.push_str("\\n"),
-            '\r' => text.push_str("\\r"),
-            _ => text.push(c),
+    let units = source.to_units();
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    // Which characters to escape depends on what is already there. `source` is the pattern
+    // *as written*, so `new RegExp("\\/")` — whose text is `\/` — already has its slash
+    // escaped and must not get a second backslash. Escaping unconditionally turned
+    // `eval("/" + "\\" + "/" + "/").source` into `"\\/"` where the answer is `"\/"`
+    // (`literals/regexp/S7.8.5_A1.4_T2`, `S7.8.5_A2.4_T2`). A backslash is what makes the
+    // next character literal, so all that is needed is to remember whether the previous
+    // character was one.
+    let mut escaped = false;
+    for unit in units {
+        match unit {
+            u if u == u16::from(b'/') && !escaped => out.extend([u16::from(b'\\'), u]),
+            u if u == u16::from(b'\n') => out.extend([u16::from(b'\\'), u16::from(b'n')]),
+            u if u == u16::from(b'\r') => out.extend([u16::from(b'\\'), u16::from(b'r')]),
+            u => out.push(u),
+        }
+        escaped = unit == u16::from(b'\\') && !escaped;
+    }
+    crate::value::Wtf8::from_units(&out)
+}
+
+/// The text handed to [`Regex::compile`], which reads `char`s and so cannot hold a lone
+/// surrogate.
+///
+/// A lone surrogate in a pattern is a code unit to match, and `\uD800` is the escape that
+/// spells exactly that code unit — in every flag mode, since `\uXXXX` is an atom either
+/// way. Spelling it out is therefore the same pattern, not a rewrite of what it means. The
+/// reference accepts these too: `new RegExp("\ud800", "u")` compiles there and reports
+/// `.source` as `"\ud800"`.
+fn compile_text(source: &crate::value::Wtf8) -> String {
+    if let Some(text) = source.as_str() {
+        return text.to_string();
+    }
+    let units = source.to_units();
+    let mut out = String::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        let pair = units.get(index + 1).copied();
+        match (unit, pair) {
+            // A well-formed pair is one code point; keep it.
+            (high @ 0xD800..=0xDBFF, Some(low @ 0xDC00..=0xDFFF)) => {
+                let scalar =
+                    0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                out.push(char::from_u32(scalar).expect("a surrogate pair is a scalar"));
+                index += 2;
+            }
+            // A lone surrogate has no `char`, so it is spelled as its escape.
+            (lone @ 0xD800..=0xDFFF, _) => {
+                out.push_str(&format!("\\u{lone:04X}"));
+                index += 1;
+            }
+            (unit, _) => {
+                out.push(char::from_u32(u32::from(unit)).expect("a BMP unit is a scalar"));
+                index += 1;
+            }
         }
     }
-    let text = text;
-    Ok(interp.string(&text))
+    out
 }
 
 /// `RegExp.prototype.flags` — §22.2.4.8.
@@ -1515,7 +1577,11 @@ fn substitute_generic(
 
 /// Build a `RegExp` object for `source`/`flags`, reusing an existing one when the same
 /// pattern was compiled before.
-pub fn new_regexp(interp: &mut Interp<'_>, source: &str, flags: &str) -> JsResult<Gc<JsObject>> {
+pub fn new_regexp(
+    interp: &mut Interp<'_>,
+    source: &crate::value::Wtf8,
+    flags: &str,
+) -> JsResult<Gc<JsObject>> {
     let prototype = default_prototype(interp);
     let object = interp.new_object(Some(prototype));
     initialise(interp, object, source, flags)
@@ -1545,13 +1611,13 @@ fn allocate(interp: &mut Interp<'_>) -> JsResult<Gc<JsObject>> {
 fn initialise(
     interp: &mut Interp<'_>,
     object: Gc<JsObject>,
-    source: &str,
+    source: &crate::value::Wtf8,
     flags: &str,
 ) -> JsResult<Gc<JsObject>> {
     let Some(parsed) = Flags::parse(flags) else {
         return Err(invalid_pattern(interp, String::new(), "flags"));
     };
-    let regex = match Regex::compile(source, parsed) {
+    let regex = match Regex::compile(&compile_text(source), parsed) {
         Ok(regex) => regex,
         Err(error) => {
             // The reference reports the engine's own message, not a generic one.
@@ -1560,7 +1626,7 @@ fn initialise(
     };
     object.set_regexp(RegExpData {
         regex: std::rc::Rc::new(regex),
-        source: source.to_string(),
+        source: source.clone(),
         flags: parsed.as_flag_string(),
     });
     // §22.2.5 step 12: `{[[Writable]]: true, [[Enumerable]]: false, [[Configurable]]: false}`.
