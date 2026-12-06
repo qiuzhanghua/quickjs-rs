@@ -17,13 +17,30 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23578/23745（99.3%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23589/23745（99.3%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.40**（patch）—— **块级 `let` 不再被外层看见，类名对 heritage 可见。**
+  `test/language` **23578 → 23589（99.3%）**，失败 167 → 156，回归 0。
+  `resolve_slot` 走出当前函数找绑定时有四段分支，最后那条"按名字扫整个 `vars`"的兜底
+  **没筛作用域**，于是任何块里的 `let` 都成了外层可见：`var x; var p=()=>x; { let x = 1 }`
+  里 `p()` 答的是块里的值。改成只认函数作用域与创建点那条链上的块，`scope-lex-*` 一族
+  的 10 条一并清掉。另外 §15.7.14 的 heritage 本来就该在 classEnv **内**求值（绑定此时在
+  死区，直接读仍抛，但在那儿创建的函数闭包能捕获它）——实现里为了"看不到类名"退回了父块，
+  修了作用域判断后这两条先红后绿。
+- 📌 **v0.17.39**（patch）—— **顶层 `await` 的模块求值改成真的异步。**
+  `test/language` **23566 → 23578（99.3%）**，失败 179 → 167。`module-code/top-level-await`
+  到 **251/251**，`import/import-defer` 到 **103/103**。上一版 import defer 剩的 4 条卡在
+  同一件事：本引擎同步跑完每个模块体，所以挂起时没有可观察的 `~evaluating-async~`。
+  这次搬来完整的 §16.2.1.5.3.1：`ModuleStatus::EvaluatingAsync` 加六个 `[[AsyncEvaluation]]`
+  相关字段，有 TLA 的模块只**启动** body 再由 `AsyncModuleExecutionFulfilled` 接手；就绪的
+  祖先按 `[[AsyncEvaluationOrder]]` 升序执行（`fulfillment-order` 断言这个）。停止条件问的是
+  `IsModuleSCCEvaluated`（**cycle root** 的状态，不是自己的），`EvaluateSync` 是另一个不看
+  `[[PendingAsyncDependencies]]` 的入口。顺带 eval 创建的绑定改成 deletable。
 - 📌 **v0.17.38**（patch）—— **`import defer`：命名空间可以推迟求值。**
   `test/language` **23323 → 23566（99.2%）**，失败 176 → 179 —— 但分母同时从 23499 涨到
   23745，因为 246 条 `import-defer`／`source-phase-imports` 提案用例不再被跳过，其中 242 条

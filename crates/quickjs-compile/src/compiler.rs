@@ -2852,10 +2852,20 @@ impl Compiler {
             return;
         }
         let state = self.state();
-        // A binding of the *parameter* scope does not count: the body's `var` of the
-        // same name is a different binding and needs a slot of its own.
+        // Only a binding of *this* function scope counts as "already declared". A
+        // parameter or a block-scoped `let` of the same name is a different binding that
+        // the new `var` shadows, and needs a slot of its own.
+        //
+        // Counting them made a named function expression's own name vanish:
+        // `function n() { let n = 1 }` found the `let` and returned early, so no
+        // function-scope slot was ever pushed. The prologue that initialises the name then
+        // resolved `n` at block 0, skipped the block-scoped binding (a different block) and
+        // walked out through the closure table — writing the function into the *global*
+        // `n`. That is `scope-lex-open` under `expressions/call` and three siblings.
         if state.vars.iter().enumerate().any(|(index, v)| {
-            v.name == name && state.var_block.get(index).copied() != Some(PARAM_SCOPE)
+            v.name == name
+                && state.var_block.get(index).copied() == Some(FUNCTION_SCOPE)
+                && !v.is_lexical
         }) {
             return;
         }
@@ -3184,7 +3194,13 @@ impl Compiler {
         // without mentioning it, so its presence is a third reason: in strict mode
         // `eval("f = 1")` has to raise a `TypeError` rather than a `ReferenceError`, and
         // that only happens if the binding exists.
-        let declared = self.stack[current].vars.iter().any(|v| v.name == name);
+        // Only a *function-scope* declaration can already hold the name. A block-scoped
+        // `let` of the same name shadows it without replacing it, so the binding still has
+        // to be created — see `declare_var`.
+        let declared = self.stack[current]
+            .vars
+            .iter()
+            .any(|v| v.name == name && !v.is_lexical);
         if !declared && !self.mentions(&name) && !self.stack[current].has_direct_eval {
             return;
         }
@@ -6713,15 +6729,26 @@ impl Compiler {
         }
         self.emit_scope_enter(key);
 
-        // The heritage clause is evaluated outside the class's own scope: it cannot see
-        // the class binding it is about to initialise.
-        let saved_block = self.cur().current_block;
-        self.state().current_block = parent_block;
+        // The heritage clause is evaluated **inside** the class's own scope.
+        //
+        // §15.7.14 `ClassDefinitionEvaluation` steps 2–5: the class binding is created in
+        // `classEnv` first, then "Set the running execution context's LexicalEnvironment to
+        // classEnv" and *only then* evaluate `ClassHeritage`. The binding is still in its
+        // dead zone at that point, so reading it from the heritage is a `ReferenceError` —
+        // but a function *created* there closes over it and sees the class once the binding
+        // is filled. That is what
+        // `statements/class/scope-name-lex-open-heritage` checks: `probeHeritage()` returns
+        // the class itself, `setHeritage` throws `TypeError` because the binding is
+        // immutable, and the outer `C` is untouched.
+        //
+        // Reverting to the enclosing block here made the heritage's nested functions
+        // capture the *outer* `C` instead, and the two tests only passed while the
+        // enclosing-scope search was unscoped enough to reach the class binding by accident.
+        let _ = parent_block;
         match &class.super_class {
             Some(parent) => self.expr(parent)?,
             None => self.emit(Opcode::Undefined, &[]),
         }
-        self.state().current_block = saved_block;
         let has_heritage = class.super_class.is_some();
 
         // `<class_fields_init>` is declared *after* the heritage, so its dead-zone mark
@@ -9311,7 +9338,10 @@ fn resolve_slot(
             .get(owner + 1)
             .map(|s| s.created_in_block)
             .unwrap_or(0);
-        let lexical = block_chain(&stack[owner], entry)
+        let visible_blocks = block_chain(&stack[owner], entry);
+        let lexical = visible_blocks
+            .iter()
+            .copied()
             .into_iter()
             .find_map(|scope| {
                 stack[owner]
@@ -9368,7 +9398,24 @@ fn resolve_slot(
                 let hidden = stack
                     .get(owner + 1)
                     .is_some_and(|child| child.created_in_params);
-                (var.name == name && (!hidden || visible_in_params(var))).then_some(index)
+                // Only a binding this frame can actually see: the function scope, or a
+                // block the creating function was born inside.
+                //
+                // This pass exists for the `var` and function declarations the block walk
+                // above cannot see — they carry the `FUNCTION_SCOPE` sentinel rather than a
+                // block key — and for a block whose key is not yet on the chain, which is
+                // how a class name is reachable from its own heritage expression. What it
+                // must **not** do is match any same-named binding regardless of scope:
+                // that made every `let` in an enclosing function visible from outside its
+                // block, so `var x; var p = () => x; { let x = 1 } p()` answered the block's
+                // value. That is the whole `scope-lex-open` family.
+                let visible = match stack[owner].var_block.get(index).copied() {
+                    Some(FUNCTION_SCOPE) => true,
+                    Some(block) => visible_blocks.contains(&block),
+                    None => false,
+                };
+                (var.name == name && visible && (!hidden || visible_in_params(var)))
+                    .then_some(index)
             })
         {
             let var = &stack[owner].vars[index];

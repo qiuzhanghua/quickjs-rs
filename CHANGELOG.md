@@ -2,6 +2,47 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.40 — 2026-12-06
+
+**块级 `let` 不再被外层看见，类名对 heritage 可见。**
+`test/language` **23578 → 23589（99.3%）**，失败 **167 → 156**，回归 0。
+`test/built-ins` 仍 **18351/18351、0 失败**。
+
+### 外层作用域的查找少了一个作用域判断
+
+`resolve_slot`（`crates/quickjs-compile/src/compiler.rs`）在走出当前函数去找绑定时有四段
+分支：参数作用域、实参、`block_chain` 上的词法绑定、以及一条"按名字扫整个 `vars`"的兜底。
+最后那条**没有筛作用域**——只要名字对上就用。于是任何一个块里的 `let` 都成了外层可见：
+
+```js
+var x = "outside";
+var p = function () { return x; };
+{ let x = "inside"; }
+p();   // 答 "inside"
+```
+
+`var` 撞上它时返回的就是块里那个 slot。这一条覆盖 `scope-lex-*` 一族里的
+`statements/{block,for,for-of,switch,try}`、`block-scope/leave` 等 10 条。改成只接受
+函数作用域（`FUNCTION_SCOPE` 哨兵）或创建点那一条链上的块。
+
+### 类 heritage 在 classEnv **内**求值
+
+§15.7.14 步骤 2–5：类绑定先在 `classEnv` 里建好，再把词法环境切到 `classEnv`，**之后**才
+求值 `ClassHeritage`。实现里反了——为了"heritage 看不到类名"，把 `current_block` 退回父块。
+规范的做法是留在类作用域里：此时绑定还在死区，直接读仍是 `ReferenceError`，但在 heritage
+里**创建**的函数闭包会捕获它，类初始化后就能读到。
+
+`statements/class/scope-name-lex-open-heritage` 断言的正是这个：`probeHeritage()` 返回类本身、
+`setHeritage` 抛 `TypeError`（绑定不可变）、外层 `C` 不受影响。上一版这两条能过，只是因为我
+们的外层查找不分作用域、恰好够到了类绑定——修了作用域判断它们就红了，把 heritage 摆正
+之后又绿回来（这也是本轮唯一一次"先红后绿"）。
+
+### 顺带
+
+`declare_var` 的"已声明"判断只看**函数作用域**。原来块级 `let n` 也被算作已声明，于是
+`function n() { let n = 1 }` 的自名绑根本没有 slot，初始化 prologue 顺着闭包表一路走到全局，
+把函数写进了全局 `n`——`expressions/call/scope-lex-open` 那一簇的病根。
+
 ## v0.17.39 — 2026-12-06
 
 **顶层 `await` 的模块求值改成真的异步了。**

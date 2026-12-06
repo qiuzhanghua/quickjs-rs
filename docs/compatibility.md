@@ -84,13 +84,17 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
 - **`ShadowRealm`**, the immutable-`ArrayBuffer` proposal, `regexp-duplicate-named-groups`, and
   the source-phase-imports proposal: outside the target.
 
-  `import defer` is *not* in that list any more. The phase, the deferred namespace object and
-  the evaluation trigger are implemented, and 242 of the proposal's test262 cases pass. What is
-  missing is the ordering the proposal's own tests can observe: this engine evaluates a module
-  body synchronously — draining the job queue for a top-level `await` as it goes — so a module
-  is never parked in `~evaluating-async~`, and four cases that need that state fail. The same
-  gap is why five `module-code/top-level-await` cases fail. `$262.AbstractModuleSource` is
-  also absent, which is what keeps three runner-capability skips on the books.
+  `import defer` is *not* in that list any more, and neither is the module ordering it depends
+  on. The phase, the deferred namespace object and the evaluation trigger are implemented, and
+  **all 103** of the proposal's test262 cases pass. `module-code/top-level-await` is **251/251**:
+  a module with a top-level `await` now parks in `~evaluating-async~` and is finished by
+  `AsyncModuleExecutionFulfilled` rather than blocking its whole graph, and the order modules
+  become ready in follows `[[AsyncEvaluationOrder]]`.
+
+  What is still absent is `$262.AbstractModuleSource`, which keeps three runner-capability
+  skips on the books. The static form of source-phase imports (`import source x from "m"`) is
+  rejected, so its 243 tests continue to be judged "positive test + parser refusal =
+  unsupported"; the *dynamic* form parses and rejects per §16.2.1.7.2.
 - **A specific bytecode format.** `quickjs-compile`'s instruction set is not frozen; a new
   syntax form sometimes needs a new instruction. The serialized form is for the unfinished AOT
   milestone, not a stable interchange format.

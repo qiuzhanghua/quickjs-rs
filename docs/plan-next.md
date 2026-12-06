@@ -1,4 +1,8 @@
-# 下一轮开发计划（2026-12-04 定）
+# 下一轮开发计划
+
+> **本文是历史排期表（v0.16.6 → v0.17.15，批次 A…T），已全部完成。**
+> **当前状态与"下一块做什么"请看 [`handoff.md`](../handoff.md) §2 / §3。**
+> 下面保留了当时每一批的判据与实测，因为"为什么这么排"仍然有参考价值。
 
 起点：`main` @ `f7df7ce`，v0.16.6 已发布（六个 crate 都在 crates.io 上），tag 已推。
 **交接文档只有一份**：仓库根的 [`handoff.md`](../handoff.md)（`docs/handoff.md` 已在 v0.16.9
@@ -29,47 +33,15 @@
 | T 后行断言的反向匹配、case folding 表、localeCompare | ✅ 完成（v0.17.15） | **+5 / −0**，全量 18351（99.99%），RegExp/String 100% |
 | S Iterator zip / Promise / AsyncFromSyncIterator | ✅ 完成（v0.17.14） | **+53 / −0**，全量 18346（99.97%），Iterator/Promise/TypedArray/AsyncDisposableStack 100% |
 
-批次 C 的排期判的是「回归风险最高」，**实际 −0**：会翻红的只有「依赖链形状」的用例，而这类
-用例本批全红。计划里的两条判断被事实推翻，都写进
-[`test262-status.md`](test262-status.md) §4.52 了：`%GeneratorFunction.prototype%.prototype`
-接的是 `%GeneratorPrototype%`（不是 per-function 对象），per-function `prototype` 没有
-`constructor`（§27.3.3.1 不调 `MakeConstructor`）。
+`test/built-ins` 自 v0.17.15 起稳定在 **18351/18351（100%）**，之后三轮
+（v0.17.38 `import defer`、v0.17.39 异步 TLA、v0.17.40 作用域）都只动 `test/language`，
+`built-ins` 一次都没红过。`test/language` 现在 **23589/23745（99.3%）**。
 
-剩下最值得做的四簇（都是「一处代码 + 一族用例」，不是四处独立 bug）：
-
-批次 D 的收获在 [`test262-status.md`](test262-status.md) §4.53：不是四簇独立的错，而是
-**同一个形状在八处重复** —— 规范要调用一个能跑脚本的操作，我们读了内部槽。
-
-剩下最值得做的四簇：
+## 1. 实测现状（本文写作时；最新数字见 handoff.md §2）
 
 ```
-  10  Function/prototype/toString      源码格式（函数序列化）
-  10  ArrayBuffer/prototype/slice      与 Array.prototype.splice 同源：SpeciesCreate + 移动
-  10  Array/prototype/splice
-   9  Promise/prototype/finally        NewPromiseCapability + then 的顺序
-   6  TypedArray/prototype/includes    SameValueZero vs ===
-   5  Iterator/prototype/windows / AsyncDisposableStack/move
-```
-
-还有一块结构性的：**迭代器的内部槽**。`ArrayIteratorPrototype/next/iteration-mutable`、
-`MapIteratorPrototype/next/does-not-have-mapiterator-internal-slots`、
-`StringIteratorPrototype/next/next-missing-internal-slots` 都在要求迭代器把状态放在
-**内部槽**里而不是 `_source`/`_index` 这些可见属性上，并且 Map/Set 的迭代器要**活**
-（不能先快照）。这是十来条用例共用一个改造，比逐条修划算。
-
-批次 B 的教训值得记一笔：那 44 条失败**不是一个功能缺失，而是九个内部方法里同一条规则的
-九次违反**（"`target.[[X]]` 是内部方法，不是属性表"）。同一条规则还在三处 schema 之外的地方
-藏着（`propertyIsEnumerable`、原型链回退、数组写入的内联快路径）。详见
-[`test262-status.md`](test262-status.md) §4.51。
-
-批次 A 实际比计划的 62 条多 4 条，而且多出来的部分不是计划的功劳 —— 是**顺手照出来的**：
-`Symbol.prototype[Symbol.toPrimitive]` 当初用**字符串键**定义（`ToPrimitive` 看不见它，
-功能靠 `toString` 兜底"碰巧"能用），以及 `String.prototype.concat` 不走 `ToString`。
-
-## 1. 实测现状（本机重跑，不是抄来的）
-
-```
-test262  18351/18352 runnable pass (99.99%), 1 fail, 5544 unsupported of 23896 total
+test/built-ins  18351/18351 runnable pass (100.0%), 0 fail, 5545 unsupported of 23896 total
+test/language   23589/23745 runnable pass ( 99.3%), 156 fail,   87 unsupported of 23832 total
 ```
 
 （批次 A 之前是 `17407/18357 (94.8%)`。）

@@ -2,10 +2,13 @@
 
 交接文档。**读完这一页应当能直接接着做，不需要翻会话记录，也不需要翻别的文档。**
 
-- 仓库：`/Users/q/space/research/quickjs-rs`（macOS；上一轮在 Linux 机器上，路径写作 `/home/q/...`）
+- 仓库：`/Users/q/space/research/quickjs-rs`（macOS，最后一次更新在这台机器上）
+- **下一台是 Linux**，路径会不同（上一台 Linux 写作 `/home/q/...`）。`cd` 进去之后一切
+  命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- HEAD：v0.17.15（批次 A…T 都已落地，全量 99.99%）
+- **HEAD：v0.17.40**（`test/language` 23589/23745，失败 156）
 - 工作树：干净
+- 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
 > 两份并存本身就是坑——接手者按 README 的指引读到的是**旧的那份**，在里面找一个根本不
@@ -20,60 +23,90 @@
 本轮的目标一直是同一句话：**按失败签名聚类持续修 test262 失败用例**，每轮修完 → 全量实测 →
 `./scripts/check.sh` → CHANGELOG + 版本号 → 发布。用户明确说过"不用问，继续做"。
 
+**每轮都必须真的发布**（push + tag + GitHub release + crates.io 六个 crate）。曾经有过
+"提交了但忘了发"的情况，用户会问。
+
 ## 2. 当前数字（已实测，非估算）
 
-```
-test262  18351/18352 runnable pass (99.99%), 1 fail, 5544 unsupported of 23896 total
+两个套件分开报，**从不相加**：
+
+| | `test/built-ins`（标准库） | `test/language`（语言本身） |
+|---|---|---|
+| 用例总数 | 23896 | 23832 |
+| **可运行中通过** | **18351（100%）** | **23589（99.3%）** |
+| 可运行中失败 | **0** | **156** |
+| 跳过 | 5545 | 87 |
+
+```bash
+# 两个数字的来源（都要跑，别只跑一个）
+./target/release/test262 --root $T262 --dir test/built-ins  --show-failures 0 --outcomes /tmp/bi.txt
+./target/release/test262 --root $T262 --dir test/language   --show-failures 0 --outcomes /tmp/la.txt
 ```
 
-本轮起点是 v0.16.3 的 `17284/18357 (94.2%)`，**累计 +1067 / −0**。
+`test/built-ins` 从 v0.17.15 起一直是 100%，**任何一轮都不能把它弄红**。真值校验器是
+`scripts/verify-claims.py`，它拿 README 里发布的数字与这两个 gz 基线对账。
 
-| 版本 | 累计 | 逐用例 | 病根 |
+### 最近三轮
+
+| 版本 | `test/language` | 逐用例 | 病根 |
 |---|---|---|---|
-| v0.16.4 | 17406 (94.8%) | +63 / −0 | `Object.prototype.toString` 的 `[object Set]` 与 `SameValueZero` |
-| v0.16.5 | 17472 (95.2%) | +66 / −0 | 批次 A：五个局部根因（Proxy `null` trap、Map/Set 交叉内部槽、`@@toStringTag`、`Function.prototype[@@hasInstance]`、`trim` 空白集合） |
-| v0.16.7（批次 B） | 17530 (95.5%) | +58 / −0 | 代理的九个内部方法「穿透」到 target 时走内部方法而非属性表 |
-| v0.16.8（批次 C） | 17591 (95.8%) | +61 / −0 | 生成器每函数一个 `prototype`、`%AsyncIteratorPrototype%`、异步生成器的 reject/队列/`PromiseResolve`、形参里的 `yield`/`await` |
-| v0.16.9（批次 D） | 17761 (96.8%) | +170 / −0 | 内部槽 vs 脚本可见操作（八处同一形状）、`toString` 的 tag 顺序、迭代器原型三份、`Wtf8` 一路到底、`new.target` 在原生函数里会漏 |
-| v0.17.0（批次 E） | 17844 (97.2%) | +83 / −0 | 迭代器状态改内部槽、集合与 `forEach` 改「活」（`Vec<Option<…>>` 墓碑）、`Iterator` 计数参数的两条上界与关闭顺序、`finally` 的 `Invoke(then)`、`ArrayBuffer.slice` 的 species |
-| v0.17.1（批次 F） | 17872 (97.4%) | +28 / −0 | 数组方法改成索引空间（`slice`/`reverse`/`splice`/`toSpliced` 不物化）、`HasProperty` 的第二份实现删掉、元素快路径查原型下标、`Array.prototype.toString` 走 `Get(join)` |
-| v0.17.2（批次 G，按模块） | 17910 (97.6%) | +38 / −0 | 括号里的模板字面量（`arrow_follows_paren`）、`f(x = 1)` 的语句级丢弃标志、`\k<name>` 前向引用、组名 `\u` 转义先解码再校验、`groups` 用 CreateDataProperty、`$<name>` 按模板取值、后行断言反向匹配 |
-| v0.17.3（批次 H，Object） | 17971 (97.9%) | +61 / −0 | 静态方法统一 `ToObject`、`EnumerableOwnProperties` 逐键问可枚举、`defineProperty` 的存在性/写回/长度锁、数组 `length` 在键列表首位、`for…in` 跳过洞、`Object.freeze` 对可调整 buffer 视图抛错 |
-| v0.17.4（批次 I，Function） | 18023 (98.2%) | +52 / −0 | 严格函数的 `caller`/`arguments`、`"use strict"` 追溯校验参数名、`toString` 的源码区间（不含 `static`、类=构造器、动态函数拼文本）、`Function` 参数先 ToString |
-| v0.17.5（批次 J，Iterator） | 18042 (98.3%) | +19 / −0 | `close()` 的三类校验与「第一个异常赢」、`zip` 逆序关全部、`reduce`/`join` 的 IfAbruptCloseIterator、`concat` 当场读 `@@iterator`、`@@toStringTag` 访问器、`flatMap` 拒绝字符串原始值 |
-| v0.17.6（批次 K，String） | 18081 (98.5%) | +39 / −0 | 参数转换改 `ToNumber`（`Value::to_number` 是总函数）、`IsRegExp` 守卫、`ToUint16` 的模、模板 `raw` 规范化、`[]` 空字符类、`\k` 的 Annex B 退路、`@@toPrimitive` 返回 Symbol |
-| v0.17.7（批次 L，Promise） | 18101 (98.6%) | +20 / −0 | 组合器的「共享 vs 每元素」函数、`then` getter 抛错改拒绝、自解析改拒绝、`withResolvers` 用 this、`Promise` 必须 new、`try` 走 `PromiseResolve` |
-| v0.17.8（批次 M，TypedArray/DataView） | 18150 (98.9%) | +49 / −0 | `SetViewValue` 的转换先于范围检查、`ToIndex` 而非 `ToLength`、`subarray` 延迟分离检查、`includes` 无效索引读 undefined、`sort` 的 `SortCompare` |
-| v0.17.9（批次 N，RegExp 二） | 18160 (98.9%) | +10 / −0 | `u` 模式的受限转义（IdentityEscape/`\c`/`\1`/`\00`）、断言不可量化、`RegExp(re)` 返回自身 |
-| v0.17.10（批次 O，Array） | 18169 (99.0%) | +9 / −0 | `ArraySetLength` 的两次 ToNumber、包装对象的长度转换、`Array.of` 的尾部 Set、`isArray` 撤销代理、`flat` 的 depth |
-| v0.17.11（批次 P，Map/Set/Stack） | 18212 (99.2%) | +43 / −0 | `new Map(iterable)` 走 set + IteratorClose、两个 Stack 的接口判别（隐藏槽）、`Symbol.dispose` 即 `dispose`、已处置的 `ReferenceError`、`move` 标记旧栈、`disposeAsync` 拒绝而非抛出 |
-| v0.17.12（批次 Q，BigInt/Number/Math） | 18235 (99.3%) | +23 / −0 | `ToIndex`/`ToIntegerOrInfinity` 的又两处、`Math.pow` 的 IEEE 语义、`max/min` 全量转换、`round` 的边界与 `-0`、`sumPrecise` 走迭代器 |
-| v0.17.15（批次 T，后行断言/case folding/localeCompare） | 18351 (99.99%) | +5 / −0 | 后行断言按 §22.2.2.1 的 direction 反向匹配（删掉三处补丁）、`Canonicalize` 查 `CaseFolding.txt` 生成的简单折叠表、`localeCompare` 走 NFC |
-| v0.17.14（批次 S，Iterator/Promise/AsyncFromSyncIterator） | 18346 (99.97%) | +53 / −0 | `Iterator.zip` 的三态状态机、`concat` 记住 `@@iterator` 方法、`%AsyncFromSyncIteratorPrototype%`、`[[AlreadyResolved]]` 是解析函数对的、`DisposableStack` 的收尾 `Await(undefined)`、`toReversed` 用 `CreateSameType` |
-| v0.17.13（批次 R，转换与观察顺序） | 18293 (99.7%) | +58 / −0 | `toFixed`/`toExponential`/`toPrecision` 在**精确十进制**上舍入、`Math.sumPrecise` 改定点 `BigInt`、`flat`/`flatMap` 惰性 `HasProperty`+`Get`、`sort` 写回走继承访问器、错误类的 `message`/`cause` 转换与次序、`Reflect` 的非对象 target 与环路 `false`、JSON 的 `context.source` 归属、`Symbol` 的宽松赋值 |
+| v0.17.38 | 23566（99.2%） | +243 / −0 | `import defer`：相位属于**请求**而非绑定，延迟命名空间对象，读它先跑模块 |
+| v0.17.39 | 23578（99.3%） | +12 / −0 | 顶层 `await` 的模块求值改成真的异步（完整的 §16.2.1.5.3.1） |
+| v0.17.40 | **23589（99.3%）** | +10 / −0 | 块级 `let` 不再被外层看见；类 heritage 在 classEnv 内求值 |
 
-（v0.16.4 的 +59 = `Set` 的 +31 + `Iterator` 的 +28。v0.16.6 是文档版本，没有代码改动。）
+三版合计 **+265 / −0**。更早的批次 A…T（v0.16.4–v0.17.15，`built-ins` 17284 → 18351）
+见 [`docs/plan-next.md`](docs/plan-next.md) 的表和 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 3. 下一块的优先级（按实测失败数排序）
 
-> 真正的排期在 [`docs/plan-next.md`](docs/plan-next.md)——那一份把下面这些目录级数字
-> **下钻到了根因**（每个根因都跑过探针，不是猜的）。这张表只回答"哪个目录最差"。
+剩余 156 条的实测聚类（`--outcomes` 跑的，不是猜的）：
 
 ```
-   1 built-ins/TypedArray       sort 的分离缓冲区与 ToNumber 顺序（test262 自身矛盾，见下）
+  23  scope-lex-* 之外的作用域/声明类        statements/function, function-code, global-code
+  15  order-of-evaluation                    expressions/{bitwise,shift,division,…}
+  12  eval-code                              direct 4 + indirect 8
+   9  statements/class                       private field 与 direct eval、subclass-Function
+   6  expressions/object, expressions/super
+   4  generator-created-after-decl-inst      三个目录各 1 + expressions/async-generator
+   4  literals/regexp                        S7.8.5_A*（正则字面量里的 `\` 与换行）
+   2  static-init-await-binding              static block 里绑 `await` 名字
+   2  unpaired surrogate 的 module export name
+  79  其余（每族 1–2 条）
 ```
 
-**只剩 1 条，而且它说的是 test262 的错**：`TypedArray/prototype/sort/sort-tonumber.js` 的
-`info` 抄的规范步骤是「先 `ToNumber(Call(comparefn))`，再 `IsDetachedBuffer` 为真就抛
-`TypeError`」，而正文断言「比较器里分离缓冲区不会让 sort 抛错」。按规范走必然抛，断言永远
-到不了。本引擎、Node(V8)、参考 QuickJS 三方行为一致（都抛，且都先跑过 `@@toPrimitive`）。
-我们已按规范显式检查 `IsDetachedBuffer`（此前是 `transfer()` 第二次调用时偶然抛错）。
+### 3.1 最值得先做的三簇
 
-**若测试必须全绿**，唯一诚实的做法是给 runner 加一个「已知 test262 缺陷」清单并把条目和
-证据写进文档、从分母里扣掉；这需要人来定，我没有擅自加。
+**（a）`order-of-evaluation` 15 条 —— 一处改动，一族用例。**
+`expressions/{bitwise-and,bitwise-or,bitwise-xor,division,left-shift,modulus,multiplication,
+right-shift,subtraction,unsigned-right-shift}/order-of-evaluation.js` 全在断言同一个形状：
+二元运算的 `ToPrimitive`/`ToNumeric` 顺序，以及**左操作数的 `valueOf` 必须在读右操作数之前**。
+这是把 `binary_arith` 的求值次序摆正一次的事，不是 15 个 bug。先取一条读断言，再用
+`disasm_diff` 对参考字节码——参考实现这一簇是对的。
 
-**下一块真正的缺口不在 test262 里**：5544 条 unsupported 仍是 runner 与 feature 门控
-（`$262.createRealm`、`$262.agent`、`Atomics` 一族等），实现它们才是继续提升覆盖的方向。
+**（b）`statements/function` / `function-code` / `global-code` 的作用域与声明（约 23 条）。**
+`S13.2.2_A19_T{4,6,8}`、`S13_A15_T{1,3}`、`block-decl-onlystrict`、`switch-*-decl-onlystrict`、
+`global-code/script-decl-*`。主题是**严格/非严格下的函数声明提升规则**（Annex B 的
+`B.3.3`：块内函数声明在 sloppy 下要被提升成 `var` 并赋给外层同名变量），以及脚本级
+`let`/`var`/`function` 的冲突检查。注意 `$262.evalScript` 这条路径在 v0.17.37 被改成
+`std.evalScript`（它**不是** eval），`global-code/script-decl-*` 依赖那个语义。
+
+**（c）`eval-code/indirect` 8 条 —— 间接 eval 的全局环境记录。**
+`global-env-rec{,-catch,-eval,-fun,-with}` 五条是同一件事：间接 eval 的 `varEnv`/`lexEnv`
+是**全局环境记录**，要看穿 `with` 和 `catch`。这与 v0.17.37 做的直接 eval 变量环境是
+同一套机制的另一半，当时明确把间接那半留下了（注释在 `interp.rs` 的 `declare_eval_local`
+附近）。**做之前先读 v0.17.37 那一节的决策**，那里记了 `eval_caller: Option<Option<usize>>`
+这个陷阱。
+
+### 3.2 明确不要碰的
+
+- **`literals/regexp/S7.8.5_A*`（4 条）**：断言的是正则**字面量**里 `\` 后跟换行的行为，
+  与 test262 自己后来的修正冲突。先与参考实现在同一文件上对答案再决定。
+- **`statements/class/elements/private-field-visible-to-direct-eval-on-initializer`（4 条）**：
+  要 direct eval 看见类私有名（`EvalSite.private_names` 已经有这个通道，v0.17.37 前后建的），
+  现在是 `TypeError: not a symbol`——是那条通道没接上，不是新功能。
+- **`module-code/instn-*`（约 10 条）**：`export *` 与 default 的组合、循环里同名导出的
+  歧义。`resolve_export_inner` 的歧义判定已经很细（见 `namespace` 那几条测试），动之前
+  先看 `docs/test262-status.md` 里 namespace 那节。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -108,6 +141,17 @@ test262  18351/18352 runnable pass (99.99%), 1 fail, 5544 unsupported of 23896 t
 
 **接手第一件事就是这个，不是读代码。**
 
+### 5.0 这次换到 Linux：和 macOS 的四处差别
+
+| 差别 | 在 Linux 上会怎样 | 要做什么 |
+|---|---|---|
+| **C ABI 门禁** | macOS 上 `m15-capi.sh` 的四个模式**全部 SKIPPED**（它要 ELF：`libquickjs.so`、`nm -D`、`-rdynamic`）；Linux 上**会真跑** | 这是好事，但意味着 `check.sh` 第一次可能报出 macOS 上从没验过的错。**先单独跑** `./scripts/m15-capi.sh`、`--exports`、`--embed`，再跑整套 |
+| **`ulimit -v`** | macOS 上**静默失效**，所以 `Array/S15.4_A1.1_T10` 那条一直 PASS；Linux 上真的生效 | 全量数字会比 macOS **少 1 条**（历史上是 17470 vs 17471）。差分请**逐用例**比对，别直接比通过数 |
+| **性能基线** | `bench.sh --assert` 读的是 `docs/m12-plan.md` 里**最后一个** `<!-- nfr2-baseline -->` 表 | 换了机器必须重测并在 `docs/m12-plan.md` 追加一张新表。沿用 macOS 的记录值 → 闸门永远红或永远绿 |
+| **test262 checkout** | `/tmp` 会被清空（这台 Linux 上曾经整块消失，clone 回来时大了 3 条） | 重新 clone 后 `git rev-parse --short HEAD` 必须仍是 `380d42b7`，否则数字不可比。`test262.sh` 会打印这句 |
+
+### 5.1 不在 git 里、必须重建的东西
+
 | 东西 | 大小 | 怎么来 | 没有会怎样 |
 |---|---|---|---|
 | `oracle/quickjs-master/` | ~31M | `./scripts/setup-oracle.sh`（网络一次 + C 工具链） | `lang-diff.py`、`realworld.sh`、`bench.sh` 全部只打印 **SKIPPED 而不是失败**——所有"与参考实现逐字节一致""0.11×–0.47×"的说法在那台机器上都**无法验证** |
@@ -123,18 +167,32 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 ```sh
 git clone git@github.com:qiuzhanghua/quickjs-rs.git
 cd quickjs-rs
+git log --oneline -1              # 应当是 v0.17.40
 
-./scripts/setup-oracle.sh         # 必需，且需要网络一次 + C 工具链（见上表）
-cargo build --release -p quickjs-cli
+# test262：Linux 上要自己 clone（macOS 那台在 /tmp/test262-380d42b7）
+git clone --depth 1 --filter=blob:none --sparse \
+    https://github.com/tc39/test262 /tmp/test262
+git -C /tmp/test262 sparse-checkout set harness test/built-ins test/language
+git -C /tmp/test262 checkout 380d42b7     # 基线钉在这个提交上，否则分母会漂
+
+./scripts/setup-oracle.sh         # 必需，且需要网络一次 + C 工具链
+cargo build --release             # 全工作区，不只是 -p quickjs-cli
+
+# Linux 上这四步真跑（macOS 上跳过），先单独验
+./scripts/m15-capi.sh && ./scripts/m15-capi.sh --exports && \
+    ./scripts/m15-capi.sh --embed && ./scripts/m15-capi.sh --header
+
 ./scripts/check.sh                # 提交前的门禁，全绿就说明接手正确
-./scripts/bench.sh --assert       # NFR-2 ③：任何用例掉到记录值以下 → 退出码 4
+./scripts/bench.sh --assert       # NFR-2 ③；换了机器先按 §5.0 重测基线
 ```
+
+`T262=/tmp/test262` 之后所有 test262 命令用它作 `--root`。全套跑一遍约 10 分钟。
 
 `check.sh` 会跑 fmt + clippy `-D warnings` + 全部测试 + 上游差分 + NFR-6/NFR-7 断言 +
 bench checksum + `verify-claims`，**退出码 0 且最后一行是**：
 
 ```
-all 26 published numbers match what the suites measure
+all 28 published numbers match what the suites measure
 ```
 
 **但"退码 0"里有一部分是 SKIPPED，而且它在不同的机器上是不同的四步。** `m15-capi.sh` 的
@@ -227,6 +285,33 @@ not a regression in this change.
 | `Property::with_attributes(v, writable, enumerable)` | 它把 `configurable` 绑在 `writable` 上 → 要 `{w:false,c:true}` 的地方全成 `{w:false,c:false}` | 那个 helper 在批次 C/D 里错了**四次**（两个 `constructor`、动态函数的 `name`、`Date` 的 `@@toPrimitive`）。要 `configurable` 独立就用 `name_or_length` 或 `configurable_only` |
 | 读内部槽代替规范操作 | 在普通对象上答案一模一样，差别只在代理 / 用户 getter / 包装对象 | `LengthOfArrayLike`、`IsArray`、`ToObject`、`[[GetPrototypeOf]]` 都是**能跑脚本的**，八处栽在这上面（`docs/test262-status.md` §4.53） |
 
+### 6.5b 这三轮新踩的五个坑（v0.17.38–v0.17.40）
+
+**（1）"提交了"不等于"发布了"。** v0.17.38 的 commit 落在本地，push / tag / release /
+crates.io 一步都没做，用户直接问"v0.17.38 又没发？"。**每轮的最后一步必须是
+`./scripts/release.sh`**，它会在 preflight 里检查"有 commit 没 push"并**拒绝往下走**——
+所以顺序只能是 commit → `git push gh main` → `release.sh`。`release.sh` 可从任意中断点重跑。
+
+**（2）`Option<Option<T>>` 的 `is_some()` 永远为真。** `eval_caller` 是
+`Option<Option<usize>>`，外层 `Some` 只表示"字段被写过"。问 `is_some()` 判断"有没有调用者"
+会恒真，必须 `.flatten()`。v0.17.37 踩过，v0.17.39 改模块求值时差点再踩。
+
+**（3）作用域查找的"兜底分支"必须筛作用域。** `resolve_slot` 有四段分支，最后那段按名字
+扫整个 `vars` 而**没筛作用域**，于是任何块里的 `let` 都成了外层可见（v0.17.40）。教训不是
+"这条写错了"，而是**"按名字找绑定"这个动作本身**在任何地方都要带上作用域条件——同一个文件
+里 `declare_var` 也犯了同一族的错（把块级 `let` 当成"已声明"）。
+
+**（4）规范里"退回外层再求值"这种修饰往往是把规范读反了。** heritage 那一处，实现里写着
+"The heritage clause is evaluated outside the class's own scope"，理由是"它不该看见类名"。
+规范的真实做法是**留在 classEnv 里**——绑定此时在死区，直接读照样抛，但闭包能捕获它。两句
+话都"说得通"，差别只在测试能看见哪一种。**看到"我们为了让 X 看不见 Y 而退回了 Z"这种注释，
+就要去核对步骤号。**
+
+**（5）`gather`/`ready` 这类遍历的停止条件，两个函数常常不一样。**
+`GatherAsynchronousTransitiveDependencies` 只停 `~evaluating~` 和 `IsModuleSCCEvaluated`，
+`ReadyForSyncExecution` 还要停 `~evaluating-async~`。把两条写成一个辅助函数会同时错两处
+（v0.17.39 实际发生了）。**同名遍历要各写各的，注释里写清"另一处为什么不一样"。**
+
 ### 6.6 事故：`scripts/publish.sh` 删掉了 Rust 工具链（2026-12-02）
 
 **症状**：跑完 `./scripts/publish.sh` 之后 `cargo: command not found`，`rustc` 也没了，
@@ -284,30 +369,43 @@ trap；再加一条纵深防御：标着 `scratch` 但不在本仓库 `target/` 
 | NFR-6 该不该放开、0.5× 的障碍是什么 | [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) |
 | C ABI 层为什么必须位兼容 | [`docs/m15-plan.md`](docs/m15-plan.md) |
 | 这轮改了什么 | [`CHANGELOG.md`](CHANGELOG.md) |
-| 解释器 | `crates/quickjs-pure/src/interp.rs`（`run_fast` 快路、`execute_fused` 融合、`step` 慢路） |
+| 解释器 | `crates/quickjs-pure/src/interp.rs`（`run_fast` 快路、`execute_fused` 融合、`step` 慢路）。MOP 的命名空间入口搜 `trigger_deferred_namespace_for_key` |
 | 指令解码与融合 | `crates/quickjs-pure/src/insn.rs` |
 | 字符串/值表示 | `crates/quickjs-pure/src/value.rs`（`Wtf8`、`Bytes`、`JsString`） |
 | GC 与 `Gc::get_mut` | `crates/quickjs-gc/src/lib.rs` |
 | 宿主层（`std`/`os`/事件循环） | `crates/quickjs-host/src/` |
+| **模块系统**（加载/link/求值/延迟命名空间/异步 TLA） | `crates/quickjs-pure/src/module.rs`——`InnerModuleEvaluation` 在文件中部，`import defer` 的触发点搜 `trigger_deferred_namespace` |
+| **作用域解析**（`let` 可见性、类作用域、闭包转发） | `crates/quickjs-compile/src/compiler.rs` 的 `resolve_slot` / `declare_var`——**改作用域前先读 §6.5b（3）** |
 | 模块解析 / 内建模块名 | `crates/quickjs-pure/src/module.rs`（`load_native` 钩子）、`crates/quickjs-cli/src/modules.rs` |
 | 基准 | `scripts/bench/microbench.js`、`scripts/bench.sh`（`--assert` 跑回归判定） |
 | 上游 C 源码（对照用） | `oracle/quickjs-master/`（`quickjs-libc.c` 的 `_WIN32` 分支是 M16 的规格） |
 
 ## 8. 常用命令
 
+`T262` 是 test262 的根：macOS 上是 `/tmp/test262-380d42b7`，Linux 上新 clone 的按 §5 写。
+
 ```bash
-# 单目录
-./target/release/test262 --root /tmp/test262-380d42b7 \
-  --dir test/built-ins/Object/prototype --show-failures 3
+export T262=/tmp/test262          # ← 换机器第一件事
 
-# 只要失败清单
-./target/release/test262 --root /tmp/test262-380d42b7 \
-  --dir test/built-ins/X --show-failures 0 --outcomes /tmp/o.txt
-grep '^FAIL' /tmp/o.txt
+# 单目录（先跑小的，快）
+./target/release/test262 --root $T262 --dir test/language/import --show-failures 3
 
-# 全量（约 10 分钟）→ 差分；差分脚本报 +fixed / −regressed 两个数，后者必须是 0
-TEST262_ROOT=/tmp/test262-380d42b7 TEST262_OUTCOMES=/tmp/full.txt ./scripts/test262.sh
-python3 scripts/test262-diff.py /tmp/full.txt
+# 只要失败清单（聚类就靠这个）
+./target/release/test262 --root $T262 --dir test/language \
+    --show-failures 0 --outcomes /tmp/la.txt
+grep '^FAIL' /tmp/la.txt | sed 's|.*test/language/||'
+
+# 全量两个套件（各约 5 分钟）→ 差分；−regressed 必须是 0
+./target/release/test262 --root $T262 --dir test/built-ins --show-failures 0 --outcomes /tmp/bi.txt
+./target/release/test262 --root $T262 --dir test/language   --show-failures 0 --outcomes /tmp/la.txt
+
+# 逐用例差分（**唯一正确的比较方式**，别比通过总数——macOS 与 Linux 差 1 条）
+python3 - <<'EOF'
+def load(p): return {r[1]:r[0] for r in (l.rstrip('\n').split('\t') for l in open(p) if l.strip())}
+old, new = load('/tmp/la_prev.txt'), load('/tmp/la.txt')
+print("回归:", [n for n in old if old[n]=='PASS' and new.get(n)!='PASS'])
+print("新通过:", sum(1 for n in old if old[n]!='PASS' and new.get(n)=='PASS'))
+EOF
 
 # 门禁（fmt + clippy + tests + 6 个门禁，必须 exit 0）
 ./scripts/check.sh
@@ -315,32 +413,52 @@ python3 scripts/test262-diff.py /tmp/full.txt
 # 性能回归（不进 check.sh：墙钟阈值在共享机器上按构造就是 flaky）
 ./scripts/bench.sh --assert
 
-# 发布（顺序：gc, parse, regexp, compile, pure, capi）
-./scripts/publish.sh --upload
-./scripts/release.sh --github-only     # GitHub release
+# 发布：一条命令做完全部四步（tag、push、GitHub release、crates.io 六个 crate）
+# 前置：工作树干净、已在 main 上、**且 commit 已经 push**（否则 preflight 拒绝）
+git push gh main && ./scripts/release.sh
+./scripts/release.sh --dry-run         # 只打印计划，不动任何东西
 ```
 
-本机的 test262 checkout 在 `/tmp/test262-380d42b7`（不是文档里常见的 `/tmp/tc39-test262`）。
-`/tmp/tc39-test262` 在这台机器上 clone 会 `curl 56 Recv failure`，**别重试**，直接用已有的。
+macOS 那台的 checkout 在 `/tmp/test262-380d42b7`（不是文档里常见的 `/tmp/tc39-test262`）；
+`/tmp/tc39-test262` 在那台机器上 clone 会 `curl 56 Recv failure`，别重试。Linux 上按 §5 自己
+clone 并 `checkout 380d42b7`。
 
 ## 9. 提交约定（照做即可）
 
 1. 改代码 → `cargo fmt --all`
-2. 全量 test262 → `scripts/test262-diff.py` 确认 **−0 回归**（有回归先修，不要带着发）
+2. 全量两个套件 → `python3 scripts/test262-diff.py /tmp/la.txt` 确认 **−0 回归**
+   （有回归先修，不要带着发；`built-ins` 必须仍是 18351/18351）
 3. `./scripts/check.sh` → exit 0
-4. 更新四份文档，数字**必须来自实测**：
-   - `docs/test262-baseline.txt.gz` ← `gzip -c /tmp/full.txt`
+4. 更新**五份**文档，数字**必须来自实测**：
+   - `docs/test262-baseline.txt.gz` 与 `docs/test262-language-baseline.txt.gz`
+     ← 两个 outcomes 文件 gzip 一遍（`mtime=0`，见下面的 `conv` 片段）
    - `docs/test262-status.md` §2 表格（通过数/失败数）+ 新增一节 §4.NN
-   - `README.md` 顶部加一条 bullet，上一条降级为「上一版」
+   - `docs/capability-report.md` 与五个 crate 的 README：**不要手改**，跑
+     `python3 scripts/gen-capability-report.py`（`--check` 是门禁）
+   - `README.md` 顶部加一条 bullet，上一条保持不动（历史条目从不下移）
    - `CHANGELOG.md` 新增版本条目
-5. `Cargo.toml` + `crates/quickjs-capi/Cargo.toml` 一起升版本（`check-versions.py` 会验）
-6. 再跑一次 `check.sh`（`verify-claims.py` 会核对 README 里的 26 个数字）
-7. `git commit` → `git tag vX.Y.Z` → `git push gh main --tags` → `./scripts/publish.sh --upload`
-   → `./scripts/release.sh --github-only`
-8. 六个 crate 全部 `Published` 才算完；用 crates.io API 复核 `max_version`
+   - **`handoff.md` 的 §2 / §3 / §10 / §11**（数字、失败聚类、待办、已知遗留）
+5. `Cargo.toml` + `crates/quickjs-capi/Cargo.toml` 一起升版本（`check-versions.py` 会验）；
+   五个 `crates/*/README.md` 里的版本串一起改
+6. 再跑一次 `check.sh`（`verify-claims.py` 会核对 README 里的 **28** 个数字）
+7. `git commit` → **`git push gh main`** → `./scripts/release.sh`
+   （这一条做 tag、push tag、GitHub release、crates.io 六次上传；**只 commit 不发版 = 没做完**，
+   见 §6.5b（1）。`release.sh` 可重跑）
+8. 六个 crate 全部 `Published` 才算完；`gh release list | head -1` 与
+   `git ls-remote --tags gh | grep vX.Y.Z` 各确认一次
 
 **注意**：`verify-claims.py` 会把 README 里发布的所有数字和实测对账。写文档时不要四舍五入
 或凭记忆填。
+
+基线 gz 必须用 `mtime=0` 重压，否则每次生成都是二进制 diff（`gzip -c` 会带时间戳）：
+
+```python
+import gzip
+for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
+                 ("/tmp/bi.txt", "docs/test262-baseline.txt.gz")]:
+    with open(dst, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as g:
+        g.write(open(src, "rb").read())
+```
 
 **一条纪律**：`scripts/check.sh` 全绿才提交。它已经抓到过：稀疏数组答错、
 `FinalizationRegistry` 不触发、`test_with` 的 `ReferenceError`、以及一个永远绿的回归检查。
@@ -353,6 +471,10 @@ python3 scripts/test262-diff.py /tmp/full.txt
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见
   `v0.16.2`–`v0.16.9`
 - [x] ~~批次 A/B/C/D/E~~ —— 全部完成，见 §2 的表
+- [x] ~~v0.17.38 / v0.17.39 / v0.17.40 三版全部发布~~ —— tag、GitHub release、crates.io 六个
+  crate 均已确认
+- [ ] **Linux 首次接手**：按 §5.0 + §5.1 走一遍；`m15-capi.sh` 四个模式真跑一遍；重测
+  `bench.sh` 基线并往 `docs/m12-plan.md` 追加一张新表
 - [ ] 未跟踪的 `.tmp/` 探针目录已在提交前删除；需要时重建
 - [ ] `docs/test262-status.md` §4 的编号是历史追加的，§4.45–§4.53 排在中部而 §4.1–§4.44
   在文件前部（中间被 §5–§8 隔开）。这是文件既有的结构问题，不影响内容，暂未整理
@@ -363,3 +485,9 @@ python3 scripts/test262-diff.py /tmp/full.txt
   `docs/requirements.md` §4。
 - **C ABI 的 211 个符号只在 CI 的 ubuntu 任务里检查**，macOS 上相关门禁 SKIPPED。
 - **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C），换机器必须新增一张。
+- **`test/language` 还剩 156 条**，聚类见 §3。其中 `order-of-evaluation`（15 条）与
+  `statements/function`+`function-code`+`global-code` 的作用域/声明（约 23 条）是
+  "一处改动一族用例"的类型，性价比最高。
+- **`source-phase-imports`（静态 `import source x from`）仍未实现**：243 条继续走"正向 +
+  解析器拒绝 = 不支持"的判定，不计入失败。动态 `import.source()` 已收下语法（按
+  §16.2.1.7.2 一律抛 `SyntaxError`）。
