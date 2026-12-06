@@ -2,6 +2,53 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.26 — 2026-12-06
+
+**`ToNumeric` 做成了 `ToNumber`，算术运算的 `ToPrimitive` 顺序反了。**
+`test/language` **23087/23499（98.2%）→ 23105/23499（98.3%）**，失败 **412 → 394**；
+`test/built-ins` 仍是 **18351/18351、0 失败**。
+
+### 一元 `-` 和 `~` 对装箱 bigint 失效
+
+`-x` 与 `~x` 定义在 **Numeric** 上，不是 Number 上——§13.5.5/§13.5.6 里是
+`Numeric::unaryMinus` 与 `Numeric::bitwiseNOT`，bigint 精确地答。
+
+`Neg`/`Not` 先匹配 `Value::BigInt`，所以 `~5n` 一直是好的；落到 `numeric()`（即
+`ToNumber`）的**装箱**形式则被折成浮点：
+
+```js
+~Object(5n)   // TypeError: cannot convert bigint to number
+-Object(5n)   // 同上
+```
+
+新增 `to_numeric()`：先 `ToPrimitive(number)`，再按结果分支。`Neg`、`Not`、
+`advance_numeric`（`++`/`--`）共用。`+Object(5n)` 仍然抛——一元 `+` 是 `ToNumber`，
+规范就是这么定的，两条路径因此必须分开。
+
+### 二元算术：先求右操作数的 `ToPrimitive`
+
+§13.15.3 第 1–3 步是 `lprim = ToPrimitive(lval)`、`rprim = ToPrimitive(rval)`，
+**然后**才判是否同型。原来的代码反着来：
+
+```rust
+let right = self.numeric(raw_right)?;   // 先右
+let left  = self.numeric(raw_left)?;
+```
+
+后果可观察：`{valueOf(){log.push("a")}} & {valueOf(){log.push("b")}}` 的日志是 `b,a`；
+左操作数 `valueOf` 抛异常时右操作数先被求值，于是「左侧的副作用没发生」
+（`S11.10.1_A2.3_T1`、`order-of-evaluation`）。
+
+### 二元算术：按**原始值**判断 bigint 分支
+
+同一个地方还有第二个错。原来用 `matches!(raw_left, Value::BigInt(_))` 挑 bigint 分支
+——看的是栈上的**原始值**。`Object(5n) & Object(3n)` 两边都还是对象，于是走 `ToNumber`
+路径抛「cannot convert bigint to number」，而 `Object(5n) & 3n`（有一边已经是 bigint）
+反而正常。改成先 `ToPrimitive` 两个，再按原始值判型。
+
+两处都修好后，`expressions/{bitwise-and,or,xor}` 各 30/30、`left-shift` 45/45、
+`right-shift` 37/37。
+
 ## v0.17.25 — 2026-12-06
 
 **`instanceof` 绕过了它自己的协议，提案测试被算成了失败。**

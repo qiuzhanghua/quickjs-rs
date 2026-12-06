@@ -11368,18 +11368,35 @@ impl<'a> Interp<'a> {
             Sub | Mul | Div | Mod | Pow | And | Or | Xor | Shl | Sar | Shr => {
                 let raw_right = self.pop();
                 let raw_left = self.pop();
-                // BigInt arithmetic is a separate path, and not only for the type of the
-                // result: `ToNumber` of a bigint throws, so mixing the two must be an error
-                // rather than a silent conversion.
-                if matches!(raw_left, Value::BigInt(_)) || matches!(raw_right, Value::BigInt(_)) {
+                // Two numbers need no `ToPrimitive` at all, which is every `x - y` and
+                // `flags | mask` in real code.
+                if is_number(&raw_left) && is_number(&raw_right) {
+                    self.push(arithmetic(op, raw_left, raw_right)?);
+                } else {
+                    // §13.15.3 steps 1–3: **both** operands are made primitive before the
+                    // disjointness check, left first. Getting the order wrong was observable
+                    // — `ToPrimitive` on the right ran first, so a `valueOf` log read `b,a`
+                    // and a throw from the *left* operand never happened
+                    // (`S11.10.1_A2.3_T1`, `order-of-evaluation`).
+                    //
+                    // Doing the check on the *primitives* rather than on the raw values is
+                    // the second half: `Object(5n) & Object(3n)` has a bigint on neither
+                    // side of the stack yet, so the old check sent it down the `ToNumber`
+                    // path and raised "cannot convert bigint to number"
+                    // (`bigint-non-primitive`).
                     let left = self.primitive_of(raw_left)?;
                     let right = self.primitive_of(raw_right)?;
-                    let value = self.bigint_arithmetic(op, left, right)?;
-                    self.push(value);
-                } else {
-                    let right = self.numeric(raw_right)?;
-                    let left = self.numeric(raw_left)?;
-                    self.push(arithmetic(op, left, right)?);
+                    // BigInt arithmetic is a separate path, and not only for the type of
+                    // the result: `ToNumber` of a bigint throws, so mixing the two must be
+                    // an error rather than a silent conversion.
+                    if matches!(left, Value::BigInt(_)) || matches!(right, Value::BigInt(_)) {
+                        let value = self.bigint_arithmetic(op, left, right)?;
+                        self.push(value);
+                    } else {
+                        let right = self.numeric(right)?;
+                        let left = self.numeric(left)?;
+                        self.push(arithmetic(op, left, right)?);
+                    }
                 }
             }
             Neg => {
@@ -11391,8 +11408,13 @@ impl<'a> Interp<'a> {
                         self.push(self.bigint(negated));
                     }
                     other => {
-                        let value = self.numeric(other)?;
-                        self.push(negate(value));
+                        let value = self.numeric_operand(other)?;
+                        if let Value::BigInt(big) = &value {
+                            let negated = big.negate();
+                            self.push(self.bigint(negated));
+                        } else {
+                            self.push(negate(value));
+                        }
                     }
                 }
             }
@@ -11437,8 +11459,13 @@ impl<'a> Interp<'a> {
                         self.push(self.bigint(inverted));
                     }
                     other => {
-                        let value = self.numeric(other)?;
-                        self.push(Value::Int(!value.to_int32()));
+                        let value = self.numeric_operand(other)?;
+                        if let Value::BigInt(big) = &value {
+                            let inverted = big.bitnot();
+                            self.push(self.bigint(inverted));
+                        } else {
+                            self.push(Value::Int(!value.to_int32()));
+                        }
                     }
                 }
             }
@@ -12850,13 +12877,37 @@ impl<'a> Interp<'a> {
             let next = if up { big.add(&one) } else { big.sub(&one) };
             return Ok((value, self.bigint(next)));
         }
-        let old = self.numeric(value)?;
+        let old = self.numeric_operand(value)?;
+        if let Value::BigInt(big) = &old {
+            let one = crate::bigint::BigInt::from_i64(1);
+            let next = if up { big.add(&one) } else { big.sub(&one) };
+            return Ok((old, self.bigint(next)));
+        }
         let new = if up {
             increment(old.clone())
         } else {
             decrement(old.clone())
         };
         Ok((old, new))
+    }
+
+    /// `ToNumeric` for a unary or update operand: `ToPrimitive(number)`, then either branch.
+    ///
+    /// The unary operators are defined on `Numeric`, not on `Number`: `-x` and `~x` are
+    /// `Numeric::unaryMinus`/`bitwiseNOT`, which a bigint answers exactly. [`Interp::numeric`]
+    /// is `ToNumber` and collapses a bigint to a float, so an operand that is a *wrapper
+    /// object* — `-Object(5n)` — lost its bigint-ness before the operator ever saw it and
+    /// raised "cannot convert bigint to number". A primitive bigint never took that path
+    /// (`Neg`/`Not` matched `Value::BigInt` first), which is why only the boxed form broke.
+    fn numeric_operand(&mut self, value: Value) -> JsResult<Value> {
+        let primitive = match value {
+            Value::Int(_) | Value::Float(_) | Value::BigInt(_) => value,
+            other => self.to_primitive(other, Hint::Number)?,
+        };
+        match primitive {
+            Value::BigInt(_) => Ok(primitive),
+            other => self.numeric(other),
+        }
     }
 
     fn numeric(&mut self, value: Value) -> JsResult<Value> {

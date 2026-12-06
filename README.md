@@ -17,13 +17,19 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23087/23499（98.2%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23105/23499（98.3%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.26**（patch）—— **`ToNumeric` 做成了 `ToNumber`，算术的求值顺序反了。**
+  `test/language` **23087 → 23105（98.3%）**，失败 412 → 394。`-Object(5n)`/`~Object(5n)`
+  抛「cannot convert bigint to number」——一元 `-`/`~` 定义在 Numeric 上，兜底却用了
+  `ToNumber`。另：二元算术先跑右操作数的 `ToPrimitive`（日志读到 `b,a`），且按栈上的原始值
+  而不是 `ToPrimitive` 之后的值判断 bigint 分支，于是 `Object(5n) & Object(3n)` 失败而
+  `Object(5n) & 3n` 正常。
 - 📌 **v0.17.25**（patch）—— **`instanceof` 绕过了它自己的协议，提案测试被算成了失败。**
   `test/language` **23071/23745（97.2%）→ 23087/23499（98.2%）**，失败 674 → 412。
   `Instanceof` 指令调的是 `OrdinaryHasInstance`，跳过了 §13.10.2 的
