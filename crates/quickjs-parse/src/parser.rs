@@ -679,6 +679,7 @@ impl<'a> Parser<'a> {
     /// `export {a}` requires `a` to be declared somewhere in the module (forward
     /// references are legal, so this can only run once the whole body is known).
     fn check_module_exports(&mut self, body: &[Stmt]) -> Result<()> {
+        self.check_duplicate_exports(body)?;
         if self.pending_exports.is_empty() {
             return Ok(());
         }
@@ -693,6 +694,73 @@ impl<'a> Parser<'a> {
                 // it prints no position. See `SyntaxError::positionless`.
                 return Err(self
                     .error_at(format!("exported variable '{name}' does not exist"), span)
+                    .positionless());
+            }
+        }
+        Ok(())
+    }
+
+    /// §16.2.3.1 step 5.c.i / 6.a: `ExportedNames` holds no duplicates.
+    ///
+    /// Every `export` clause contributes its exported names, and one name twice is a
+    /// `SyntaxError` however it is spelled — `export { x }; export { x }`,
+    /// `export { x as z }; export { y as z }`, `export default x; export { y as default }`.
+    /// The two clauses can be far apart, so this is a whole-body pass rather than a check
+    /// at each clause.
+    ///
+    /// **`export * from "m"` is the exception and it is not special-cased: it contributes
+    /// nothing here.** Its `ExportEntry` is `[[ModuleRequest]]: none`, so §16.2.1.1 starts
+    /// its `[[ExportName]]` as `null` and only `BoundNames` calls fill it in — a star
+    /// re-export is added to `ExportedNames` at *instantiation* from the resolved module,
+    /// and resolving a name that a star also provides is explicitly not a conflict
+    /// (`export { x } from "m"; export * from "m"` is legal). `export * as z` is a
+    /// different production and does contribute `z`.
+    fn check_duplicate_exports(&mut self, body: &[Stmt]) -> Result<()> {
+        // `(name, span)` per contributed name, in source order so the error blames the
+        // later clause — which is where the reference points too.
+        let mut seen: Vec<(String, Span)> = Vec::new();
+        for stmt in body {
+            let StmtKind::Export(decl) = &stmt.kind else {
+                continue;
+            };
+            match &decl.kind {
+                // No `UnicodeEscape` is allowed in a module export name, so a lone
+                // surrogate cannot be written here; `escape` is the right spelling for
+                // the rest and keeps the key comparable to the `export { x }` form.
+                ExportKind::Default(_) => seen.push(("default".to_string(), decl.span)),
+                ExportKind::Declaration(inner) => {
+                    let mut names = Vec::new();
+                    collect_module_binding(inner, &mut names);
+                    for name in names {
+                        seen.push((name, decl.span));
+                    }
+                }
+                ExportKind::Named {
+                    specifiers,
+                    source: _,
+                    attributes: _,
+                } => {
+                    for specifier in specifiers {
+                        seen.push((specifier.exported.as_str().to_string(), specifier.span));
+                    }
+                }
+                ExportKind::All {
+                    exported: Some(name),
+                    ..
+                } => seen.push((name.as_str().to_string(), decl.span)),
+                // `export * from "m"` — contributes nothing, per the doc comment.
+                ExportKind::All { exported: None, .. } => {}
+            }
+        }
+        let mut reported: Vec<&str> = Vec::new();
+        for (index, (name, span)) in seen.iter().enumerate() {
+            if seen[..index].iter().any(|(earlier, _)| earlier == name) {
+                if reported.contains(&name.as_str()) {
+                    continue;
+                }
+                reported.push(name);
+                return Err(self
+                    .error_at(format!("duplicate export '{name}'"), *span)
                     .positionless());
             }
         }
@@ -3387,6 +3455,14 @@ impl<'a> Parser<'a> {
                 ImportSpecifier::Namespace(id) => id,
                 ImportSpecifier::Named { local, .. } => local,
             };
+            // An `ImportedBinding` is a `BindingIdentifier`, and module code is always
+            // strict, so `import { x as eval }` and `import { arguments } from "m"` are
+            // early errors (§16.2.1.1). Only `declare_lexical` ran here, which checks for
+            // duplicates and nothing about the name — so `as eval` was accepted outright and
+            // the bare form failed later with "Could not find export 'eval'", a *resolution*
+            // error where the test wants a parse-time one
+            // (`module-code/early-import-{eval,arguments}` and the `-as-` pair).
+            self.check_binding_name(&local.name, local.span)?;
             self.declare_lexical(&local.name)?;
             if let Some(scope) = self.scopes.last_mut()
                 && !scope.import_names.iter().any(|n| n == &local.name)
@@ -3450,7 +3526,18 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(ModuleName::Str(as_specifier(&value)))
             }
-            TokenKind::Ident(_) => Ok(ModuleName::Ident(self.expect_ident()?)),
+            // `ModuleExportName : IdentifierName | StringLiteral` — an *IdentifierName*, so
+            // every reserved word is allowed here and none of the name-position checks
+            // apply (`export { _await as await }`, `import { if as if_ }`). Going through
+            // `expect_ident` rejected `await`: the lexer hands it back as an identifier and
+            // `expect_ident` refuses it in a module, which is the right answer for a
+            // *binding* and the wrong one for a module export name
+            // (`module-code/instn-named-id-name`).
+            TokenKind::Ident(name) => {
+                let span = self.current.span;
+                self.bump()?;
+                Ok(ModuleName::Ident(Ident { name, span }))
+            }
             TokenKind::Keyword(kw) => {
                 let span = self.current.span;
                 self.bump()?;
@@ -3500,18 +3587,36 @@ impl<'a> Parser<'a> {
         if self.eat_keyword(Keyword::Default)? {
             let value = if self.at_keyword(Keyword::Function) {
                 let func = self.parse_function(FunctionForm::Expression, false, None)?;
+                // `export default function F(){}` declares `F` — the export is anonymous but
+                // the *name* is a binding of the module scope, so a second `F` is a
+                // `SyntaxError` (`export-default-*-declaration-binding-exists`). It is a
+                // lexical binding and not a hoisted function declaration: §16.2.3.1 puts a
+                // `HoistableDeclaration` in `VarDeclaredNames` only under `export
+                // HoistableDeclaration`, and this production is not that one.
+                if let Some(name) = &func.name {
+                    self.check_binding_name(&name.name, name.span)?;
+                    self.declare_lexical(&name.name)?;
+                }
                 Expr::new(ExprKind::Function(Box::new(func)), self.span_from(start))
             } else if self.at_ident("async") {
                 let peek = self.peek()?;
                 if matches!(peek.kind, TokenKind::Keyword(Keyword::Function)) {
                     self.bump()?;
                     let func = self.parse_function(FunctionForm::Expression, true, Some(start))?;
+                    if let Some(name) = &func.name {
+                        self.check_binding_name(&name.name, name.span)?;
+                        self.declare_lexical(&name.name)?;
+                    }
                     Expr::new(ExprKind::Function(Box::new(func)), self.span_from(start))
                 } else {
                     self.parse_assignment(true)?
                 }
             } else if self.at_keyword(Keyword::Class) {
                 let class = self.parse_class(true)?;
+                if let Some(name) = &class.name {
+                    self.check_binding_name(&name.name, name.span)?;
+                    self.declare_lexical(&name.name)?;
+                }
                 Expr::new(ExprKind::Class(Box::new(class)), self.span_from(start))
             } else {
                 let expr = self.parse_assignment(true)?;
@@ -3592,6 +3697,22 @@ impl<'a> Parser<'a> {
                 // `export { a }` re-exports a binding of this module and must name one;
                 // `export { a } from "m"` names an export of `m` and is checked when the
                 // module is linked, not here.
+                //
+                // A **string** in the local position has no binding to name at all:
+                // §16.2.3.1 makes `ReferencedBindings of ExportClause contains any
+                // StringLiterals` an early error, which is how `export { "foo" as "bar" }`
+                // is rejected while `export { "foo" as "bar" } from "m"` is fine
+                // (`export-expname-string-binding`, `…-unpaired-surrogate`).
+                for specifier in &specifiers {
+                    if matches!(specifier.local, ModuleName::Str(_)) {
+                        return Err(self
+                            .error_at(
+                                "a string export name must be followed by 'from'",
+                                specifier.span,
+                            )
+                            .positionless());
+                    }
+                }
                 self.pending_exports.extend(candidates);
             }
             if has_from {

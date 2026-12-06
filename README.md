@@ -17,13 +17,20 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23121/23499（98.4%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23153/23499（98.5%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.28**（patch）—— **模块序言缺了四条早期错误，BigInt 的比较全都走了浮点。**
+  `test/language` **23121 → 23153（98.5%）**，失败 378 → 346。重复导出从未检查过
+  （`export * from` 天然不贡献名字，不需要特判）；`import { x as eval }` 被接受；
+  `export default function F(){}` 的 `F` 没进模块作用域；`export { "foo" as "bar" }`
+  无 `from` 也通过。BigInt 比较三处都先折成浮点：×String 该走 `StringToBigInt`、
+  ×Number 该精确缩放比较（256 位的十六进制字面量由 2^971 处一位决定）、×Symbol 该抛。
+  另有字符串 `<` 用了 `to_string_lossy`，孤立代理处两边都变 U+FFFD 而判等。
 - 📌 **v0.17.27**（patch）—— **间接 `eval` 继承了调用者的严格模式。**
   `test/language` **23105 → 23121（98.4%）**，失败 394 → 378。§19.2.1.1 第 4 步要求
   「调用者严格**且**是直接 eval」两个条件，`compile_global_script` 只判了前者，于是

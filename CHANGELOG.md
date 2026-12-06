@@ -2,6 +2,62 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.28 — 2026-12-06
+
+**模块序言缺了四条早期错误，BigInt 的比较全都走了浮点。**
+`test/language` **23121/23499（98.4%）→ 23153/23499（98.5%）**，失败 **378 → 346**；
+`test/built-ins` 仍是 **18351/18351、0 失败**。`module-code` 557/596 → 568/596。
+
+### 模块序言的四条早期错误
+
+* **重复导出从未检查。**`ExportEntries` 的 `[[ExportName]]` 必须唯一（§16.2.3.1），
+  但两条 clause 可以隔很远，所以这是一趟全 body 的扫描，`exported_names` 一条条累积：
+  `export { x }; export { x }`、`export { x as z }; export { y as z }`、
+  `export default x; export { y as default }`、`export { x as z }; export * as z from "m"`——
+  五种拼法全都要报。
+  **`export * from "m"` 不贡献任何名字，而且不需要特判**：它的 `ExportEntry` 是
+  `[[ModuleRequest]]: none`，§16.2.1.1 让 `[[ExportName]]` 从 `null` 开始，只有
+  `BoundNames` 调用才填。所以 `export { x } from "m"; export * from "m"` 合法，而
+  `export * as z` 是另一个产生式、确实贡献 `z`。
+* **`import { x as eval }` 被接受。**`ImportedBinding` 是 `BindingIdentifier`，模块代码
+  永远严格，所以 `eval`/`arguments` 是早期错误。这里只调了 `declare_lexical`（查重），
+  name 检查一条没有——裸形式 `import { eval }` 于是拖到解析期之后，报
+  `Could not find export 'eval'`：一个**链接期**错误出现在要求解析期错误的地方。
+* **`export default function F(){}` 的 `F` 不是绑定。**这条产生式按**表达式**解析，
+  于是具名函数的 `F` 既没进模块作用域也没参与查重，`class F{}; export default function F(){}`
+  静默通过。它是**词法**绑定而不是提升的函数声明：§16.2.3.1 只把
+  `export HoistableDeclaration` 放进 `VarDeclaredNames`，这条不是那个产生式。
+* **`export { "foo" as "bar" }` 没有 `from` 也被接受。**§16.2.3.1 让
+  `ReferencedBindings of ExportClause` 含任何 `StringLiteral` 成为早期错误——本地位置上的
+  字符串根本没有可指的绑定。带 `from` 的同一个写法仍然合法。
+
+另外 `parse_module_name` 走了 `expect_ident`，而 `ModuleExportName` 是 **IdentifierName**：
+任何保留字都合法，名字位置的检查一条都不适用。于是 `export { _await as await }` 和
+`import { if as if_ }` 全被拒（`instn-named-id-name`）。
+
+### BigInt 的比较：三处都错在「先变成浮点」
+
+* **BigInt × String 该走 `StringToBigInt`。**§7.2.13 第 3.d-3.e 步是
+  `let ny = StringToBigInt(py)`，不是 `ToNumber`。
+  `"9007199254740993" > 9007199254740992n` 为真，正是因为在整数域里比较；
+  先把字符串折成 double 就两者相等了。而 `StringToBigInt("0.")` 是 `undefined`
+  （语法是 `StringIntegerLiteral`，没有小数点和指数），所以 `1n > "0."` 是 `false`。
+* **BigInt × Number 该精确比较。**f64 是 `m * 2^e`（`m` 是 53 位整数），把 bigint 按同一个
+  2 的幂缩放之后就是整数比较，任何宽度都成立。原来超过 `i128` 就把 **bigint 转成 f64**
+  ——四舍五入到最近的双精度。而
+  `0xfffffffffffff7ff…n < Number.MAX_VALUE`（256 个十六进制位）恰好由 2^971 处的**一位**
+  决定，舍入正好把它抹掉。
+* **BigInt × Symbol 该抛。**`3n < Symbol()` 是 `TypeError`，我们答 `false`——`Value::to_number`
+  是全函数（`Number(x)` 也要用它），所以检查提到一个具名的小助手 `to_number_operand` 里。
+
+### 字符串比较是码元序，不是码点序
+
+`"\uDC00" > "\uD800"` 为真，因为 0xDC00 > 0xD800。原来用
+`to_string_lossy().cmp(...)`——**恰好**在孤立代理处把两边都换成 U+FFFD，于是判等。
+换成逐 UTF-16 码元比较（`JsString` 的码元缓存让第一次访问之后全是 O(1)，不分配）。
+两者的差别只在「代理对遇上 U+E000 以上的 BMP 字符」时显现：码元序里 astral 字符的首个
+码元是 0xD800–0xDBFF，小于 0xE000–0xFFFF。
+
 ## v0.17.27 — 2026-12-06
 
 **间接 `eval` 继承了调用者的严格模式。** `test/language` **23105/23499（98.3%）→

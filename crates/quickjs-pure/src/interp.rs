@@ -13035,14 +13035,28 @@ impl<'a> Interp<'a> {
             // per iteration of every loop in every program. Without this arm it took the
             // `to_number` path twice, which is a `match` plus a conversion each.
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-            (Value::String(a), Value::String(b)) => {
-                Some(a.to_string_lossy().cmp(&b.to_string_lossy()))
-            }
+            // **Code unit** order, not code point order. They differ exactly where a
+            // surrogate pair meets a BMP character above U+E000: `"\uDC00" > "\uD800"` is
+            // true because 0xDC00 > 0xD800, while comparing code points would have turned
+            // both lone surrogates into U+FFFD and called them equal
+            // (`greater-than/S11.8.2_A4.12_T1`).
+            (Value::String(a), Value::String(b)) => Some(compare_code_units(a, b)),
             (Value::BigInt(a), Value::BigInt(b)) => Some(a.cmp(b)),
             // A bigint against a number compares the *mathematical* values, so `2n < 2.5`
             // is true even though `2.5` has no bigint form.
+            // §7.2.13 step 3.d-3.e: a bigint against a string goes through
+            // `StringToBigInt`, **not** `ToNumber` — `"9007199254740993" > 9007199254740992n`
+            // is true because both sides stay exact integers, which converting the string to
+            // a double would destroy. A string that is not an integer literal makes the
+            // whole comparison `undefined`, i.e. `false` for every relational operator.
+            (Value::BigInt(a), Value::String(text)) => {
+                string_to_bigint(&text.to_string_lossy()).map(|b| a.cmp(&b))
+            }
+            (Value::String(text), Value::BigInt(b)) => {
+                string_to_bigint(&text.to_string_lossy()).map(|a| b.cmp(&a).reverse())
+            }
             (Value::BigInt(a), other) if !matches!(other, Value::BigInt(_)) => {
-                let b = other.to_number();
+                let b = self.number_operand(other)?;
                 if b.is_nan() {
                     None
                 } else {
@@ -13050,7 +13064,7 @@ impl<'a> Interp<'a> {
                 }
             }
             (other, Value::BigInt(b)) if !matches!(other, Value::BigInt(_)) => {
-                let a = other.to_number();
+                let a = self.number_operand(other)?;
                 if a.is_nan() {
                     None
                 } else {
@@ -13065,6 +13079,18 @@ impl<'a> Interp<'a> {
                 .partial_cmp(&self.to_js_number(&right)?),
         };
         Ok(ordering_answer(op, ordering))
+    }
+
+    /// `ToNumber(V)`, refusing a Symbol instead of answering `NaN`.
+    ///
+    /// §7.1.4 throws for a Symbol, and the relational operators inherit that: `3n < Symbol()`
+    /// is a `TypeError`, not `false`. `Value::to_number` is a total function — it has to be,
+    /// because it is also what `Number(x)` uses — so the check lives here.
+    fn number_operand(&self, value: &Value) -> JsResult<f64> {
+        if matches!(value, Value::Symbol(_)) {
+            return Err(self.type_error("cannot convert symbol to number"));
+        }
+        Ok(value.to_number())
     }
 
     fn binary_add(&mut self) -> JsResult<()> {
@@ -16396,29 +16422,106 @@ fn compare_bigint_and_f64(big: &crate::bigint::BigInt, number: f64) -> Option<st
             Ordering::Greater
         });
     }
-    let truncated = number.trunc();
-    // A number wider than `i128` still has an exact integer part, but no bigint form we can
-    // build cheaply; the sign of the difference is all that is needed, so compare against
-    // the bigint's own magnitude instead.
-    if truncated.abs() >= 1.7e38 {
-        let big_as_f64 = big.to_f64();
-        return big_as_f64.partial_cmp(&number);
-    }
-    let integer = crate::bigint::BigInt::from_f64_truncated(truncated);
-    match big.cmp(&integer) {
-        Ordering::Equal => {
-            // Same integer part: the fraction decides, and a negative number's fraction is
-            // below the integer (`-1.5` truncates to `-1`).
-            if number > truncated {
-                Some(Ordering::Less)
-            } else if number < truncated {
-                Some(Ordering::Greater)
-            } else {
-                Some(Ordering::Equal)
-            }
+    // The comparison is **exact**, because rounding it is observable: an f64 is
+    // `m * 2^e` with `m` a 53-bit integer, so scaling the bigint by the same power of two
+    // turns this into an integer comparison at any width. Converting the *bigint* to f64
+    // instead — which is what this used to do once the number was wider than `i128` —
+    // rounds it to the nearest double, and `0xfffffffffffff7ff…n < Number.MAX_VALUE` is
+    // decided by a difference of one bit at 2^971, which rounding erases
+    // (`less-than/bigint-and-number-extremes`).
+    // Both branches answer `big.cmp(number)`; which side gets scaled depends on the sign of
+    // the exponent, because scaling the smaller one keeps the shift bounded by the f64's own
+    // range (at most 1074 bits) instead of by the bigint's width.
+    let (mantissa, exponent) = decompose_f64(number);
+    let product = crate::bigint::BigInt::from_i64(mantissa);
+    Some(if exponent >= 0 {
+        // `number = mantissa * 2^exponent`, and that product is the exact f64 value.
+        big.cmp(&product.shl(exponent as u64))
+    } else {
+        // `number = mantissa / 2^-exponent`; scale the *bigint* up instead so both sides stay
+        // integers.
+        big.shl((-exponent) as u64).cmp(&product)
+    })
+}
+
+/// `value` as `(mantissa, exponent)` with `value == mantissa * 2^exponent` exactly.
+///
+/// `mantissa` carries the sign and is the f64's significand with its implicit bit made
+/// explicit, so `|mantissa| <= 2^53` and the `i64` conversion is exact. `value` must be
+/// finite.
+fn decompose_f64(value: f64) -> (i64, i32) {
+    let bits = value.abs().to_bits();
+    let raw_exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    // A subnormal has no implicit bit and an exponent of `1 - 1023`; a normal one carries a
+    // leading 1 at bit 52, and the `-1075` folds in the bias and the 52 fraction bits.
+    let (significand, exponent) = if raw_exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1u64 << 52), raw_exponent - 1075)
+    };
+    let significand = significand as i64;
+    let mantissa = if value < 0.0 {
+        -significand
+    } else {
+        significand
+    };
+    (mantissa, exponent)
+}
+
+/// The UTF-16 code unit ordering of two strings, which is what `<` compares.
+///
+/// `JsString` caches its code units on first access, so the first `code_unit_at` builds the
+/// cache and the rest are O(1) — no allocation here, and no decoding in the loop.
+fn compare_code_units(
+    a: &crate::value::JsString,
+    b: &crate::value::JsString,
+) -> std::cmp::Ordering {
+    let (left, right) = (a.utf16_len(), b.utf16_len());
+    for index in 0..left.min(right) {
+        let (x, y) = (
+            a.code_unit_at(index).unwrap_or(0),
+            b.code_unit_at(index).unwrap_or(0),
+        );
+        if x != y {
+            return x.cmp(&y);
         }
-        other => Some(other),
     }
+    // A proper prefix sorts first, which is what the length comparison gives.
+    left.cmp(&right)
+}
+
+/// `StringToBigInt(argument)` (§7.1.14): the string read as an **integer** literal.
+///
+/// `undefined` — `None` here — for anything that is only a *number* literal: `"0."`,
+/// `".0"`, `"0e0"` and `"Infinity"` all fail, which is why `1n > "0."` is `false` rather
+/// than `true` (`greater-than/bigint-and-incomparable-string`). Leading zeros are outside
+/// the grammar too (`"007"`), and so is whitespace between the sign and the digits.
+///
+/// The empty string *is* `0n`: §7.1.14 turns a whitespace-only literal into `0`.
+fn string_to_bigint(text: &str) -> Option<crate::bigint::BigInt> {
+    let trimmed = text.trim();
+    let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    let signed = body.len() != trimmed.len();
+    // A radix prefix admits no sign, and the digits must follow immediately.
+    let (radix, digits) = if let Some(rest) = body.strip_prefix("0x").or(body.strip_prefix("0X")) {
+        (16, rest)
+    } else if let Some(rest) = body.strip_prefix("0o").or(body.strip_prefix("0O")) {
+        (8, rest)
+    } else if let Some(rest) = body.strip_prefix("0b").or(body.strip_prefix("0B")) {
+        (2, rest)
+    } else {
+        (10, body)
+    };
+    if signed && radix != 10 && signed {
+        // `StrNonDecimalIntegerLiteral` has no sign.
+        return None;
+    }
+    if radix == 10 && digits.len() > 1 && digits.starts_with('0') {
+        // `StrUnsignedDecimalLiteral : 0 | NonZeroDigit DecimalDigits?`.
+        return None;
+    }
+    crate::bigint::BigInt::from_string(trimmed)
 }
 
 /// `CanonicalNumericIndexString(argument)` (§7.1.21).
