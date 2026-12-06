@@ -366,28 +366,18 @@ fn define_method_flags(kind: PropertyKind) -> i32 {
 
 /// Convert a numeric property key to the text an atom would be made from.
 ///
-/// Only the range where Rust and JavaScript agree on the spelling is accepted.
-/// Both print the shortest representation that round-trips, so plain decimal
-/// digits match; they diverge at the extremes, where JavaScript switches to an
-/// exponent (`1e-7`, `1e+21`) and Rust does not. Rather than emit an atom that
-/// differs from the reference, those keys are rejected.
-fn numeric_key_text(value: f64, span: Span) -> Result<String, SyntaxError> {
-    if !value.is_finite() {
-        return Err(SyntaxError::new(
-            "a non-finite numeric property key is not supported by the compiler yet",
-            span,
-        ));
-    }
-    if value == value.trunc() && value.abs() < 1e21 {
-        return Ok(format!("{}", value as i64));
-    }
-    if value.abs() >= 1e-6 && value.abs() < 1e21 {
-        return Ok(format!("{value}"));
-    }
-    Err(SyntaxError::new(
-        "a numeric property key outside [1e-6, 1e21) is not supported by the compiler yet",
-        span,
-    ))
+/// `PropertyKey` of a number is `ToString(number)`, the same conversion every other place
+/// uses — so this goes through [`crate::number::number_to_string`] rather than formatting
+/// the value here. It used to accept only `[1e-6, 1e21)` and reject the rest, on the
+/// theory that Rust's `{}` and JavaScript's spelling diverge at the extremes; they do, and
+/// that is exactly why the spec's own algorithm is the thing to call. `get 0.0000001() {}`
+/// binds the key `"1e-7"`, and the rejection made it a `SyntaxError` instead.
+///
+/// The `Result` is kept because the call sites are in a `?` chain, and a key conversion
+/// that could still fail (a non-finite value from a source literal, which the lexer does
+/// not produce) belongs on the same path as the rest of a property name's errors.
+fn numeric_key_text(value: f64, _span: Span) -> Result<String, SyntaxError> {
+    Ok(crate::number::number_to_string(value))
 }
 
 /// Collect the operands of a same-operator logical run, in source order.
@@ -1883,11 +1873,20 @@ impl Compiler {
             // value afterwards. A `finally` or an open iterator in scope forces the
             // normal path, because the cleanup has to run after the call returns —
             // which is exactly what a tail call refuses to do.
-            let plain = self
-                .cur()
-                .jump_targets
-                .iter()
-                .all(|target| target.finally_label.is_none() && !target.has_iterator);
+            //
+            // A **generator or async function** never tail-calls either: its `return` is
+            // not a return to the caller but `return_async`, which reads the value off the
+            // stack and finishes the coroutine. A tail call replaces the frame and hands
+            // the callee's result straight to whoever resumed us, so the value vanished and
+            // `it.next(42)` answered `{done: true, value: undefined}` for
+            // `function* g(){ return f(yield) }`. The reference emits `call1` plus
+            // `return_async` there and has no tail form for a suspending body at all.
+            let plain = !self.cur().is_suspending()
+                && self
+                    .cur()
+                    .jump_targets
+                    .iter()
+                    .all(|target| target.finally_label.is_none() && !target.has_iterator);
             if plain && self.expr_if_tail_call(expr)? {
                 // A tail call never reaches `expr`, so the direct-eval bookkeeping has to
                 // happen here as well.
@@ -7341,6 +7340,12 @@ impl Compiler {
             (UpdateOp::Decrement, true) => Opcode::Dec,
             (UpdateOp::Decrement, false) => Opcode::PostDec,
         };
+        // `(y)++` and `((o.x))++` are the same updates as the unparenthesised forms: §13.4
+        // evaluates the operand as a `LeftHandSideExpression` and the parentheses around a
+        // reference change nothing — they do not copy the value. Reading `argument.kind`
+        // directly therefore rejected every parenthesised target with "increment of a
+        // non-variable", which is not a thing the language has (`target-cover-id`).
+        let argument = argument.unparen();
         if let ExprKind::Member {
             object,
             property,

@@ -165,6 +165,7 @@ mod lexer;
 pub mod parser;
 mod token;
 mod unicode_id;
+mod unicode_id_tables;
 
 pub use error::{LexError, ParseError, Result, SyntaxError};
 pub use lexer::Lexer;

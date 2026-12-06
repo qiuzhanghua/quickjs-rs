@@ -2814,7 +2814,7 @@ impl<'a> Interp<'a> {
         this: Value,
     ) -> JsResult<Value> {
         let promise = self.new_promise();
-        let coroutine = self.new_coroutine_from(code, env, this, Vec::new())?;
+        let coroutine = self.new_coroutine_from(code, env, this, Vec::new(), Value::Undefined)?;
         if let Err(Signal::Throw(reason)) =
             self.drive_async(&coroutine, &promise, ResumeKind::Start, Value::Undefined)
         {
@@ -2835,19 +2835,27 @@ impl<'a> Interp<'a> {
         let Some((code, env)) = bytecode_of(&object) else {
             return Err(self.type_error("not a function"));
         };
-        self.new_coroutine_from(code, env, this, args)
+        self.new_coroutine_from(code, env, this, args, function)
     }
 
     /// Build a coroutine over an already-resolved body.
+    ///
+    /// `callee` is the function object the body belongs to, or `undefined` when there is
+    /// none — a module with top-level `await`. It has to be handed over rather than
+    /// defaulted: the frame's callee is what `special_object 2` answers, and an async
+    /// function's body uses that to initialise its own-name binding. Passing `undefined`
+    /// made `var f = async function Binding(){ return typeof Binding }` answer
+    /// `"undefined"`, so a named async function expression could not see its own name and
+    /// `Binding = 1` inside it silently succeeded (`named-reassign-fn-name-in-body`).
     fn new_coroutine_from(
         &mut self,
         code: Gc<CompiledCode>,
         env: Gc<ClosureEnv>,
         this: Value,
         args: Vec<Value>,
+        callee: Value,
     ) -> JsResult<Gc<JsObject>> {
-        let function = Value::Undefined;
-        self.push_frame(code, env, this, args, function)?;
+        self.push_frame(code, env, this, args, callee)?;
         let frame = self.frames.pop().expect("push_frame just pushed it");
         let state = GeneratorState {
             frame: Some(frame),
@@ -4424,6 +4432,44 @@ impl<'a> Interp<'a> {
         let Some(caller) = self.eval_caller.flatten() else {
             return Ok(());
         };
+        // §19.2.1.1 step 8: in a sloppy eval, a `var` name that the *running lexical
+        // environment* already binds is a `SyntaxError`. While a default expression is being
+        // evaluated that environment is the **parameter** scope, so
+        // `function(a = eval("var a = 42")){}` throws rather than writing to the parameter —
+        // the eval would otherwise declare into an environment that is about to be copied
+        // into the body. A *different* name is fine, and so is the same name in a function
+        // with a simple parameter list, where there is no separate parameter environment and
+        // the `var` belongs to the function's own.
+        //
+        // The names come from `args`, which is exactly the plain-identifier parameters. A
+        // pattern parameter's bindings are also in that scope but are not recoverable from
+        // the bytecode, so `function([a] = eval("var a")){}` is still accepted; that gap is
+        // narrower than the one this closes and needs the parameter scope published in the
+        // compiled function to fix.
+        if self.in_parameter_list_at(caller) {
+            let parameter_names: Vec<String> = self
+                .frames
+                .get(caller)
+                .map(|frame| {
+                    frame
+                        .code
+                        .code
+                        .args
+                        .iter()
+                        .map(|arg| arg.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let collides = closure_vars.iter().any(|var| {
+                !var.is_lexical && var.name != "*default*" && parameter_names.contains(&var.name)
+            });
+            if collides {
+                return Err(Signal::Throw(self.make_error(
+                    "SyntaxError",
+                    "eval declares a var that the parameter scope already binds",
+                )));
+            }
+        }
         if !closure_vars
             .iter()
             .any(|var| var.name == "arguments" && !var.is_lexical)
@@ -11748,6 +11794,22 @@ impl<'a> Interp<'a> {
             GetArrayEl | GetArrayEl2 | GetArrayEl3 => {
                 let key = self.pop();
                 let object = self.pop();
+                // §7.1.1 `GetValue` step 3 orders these two conversions: `ToObject(V.[[Base]])`
+                // first, then `ToPropertyKey(V.[[ReferencedName]])`. So a nullish base is a
+                // `TypeError` and the key is **never coerced** — `null[{toString(){throw}}]`
+                // throws the TypeError, not the key's exception
+                // (`S11.3.1_A6_T1`). A write has the opposite order, which is why
+                // `PutArrayEl` deliberately does not do this.
+                //
+                // Only nullish is checked here, and the full boxing is still left to
+                // `read_field_key`: a string base has an index fast path that turning it
+                // into a `String` object up front would throw away.
+                if object.is_nullish() {
+                    return Err(Signal::Throw(self.make_error(
+                        "TypeError",
+                        &format!("cannot read property of {}", object.to_js_string()),
+                    )));
+                }
                 let key = self.propkey(&key)?;
                 let value = self.read_field_key(&object, &key)?;
                 if matches!(op, GetArrayEl2 | GetArrayEl3) {
@@ -11804,7 +11866,29 @@ impl<'a> Interp<'a> {
                             target.array_set(self.heap, index as usize, value.clone())
                         });
                     if !stored {
-                        target.define_data_key(&key, value);
+                        // `CreateDataPropertyOrThrow`, not a raw table insert: a class
+                        // field is defined with `[[DefineOwnProperty]]`, so a frozen
+                        // receiver throws (`class Test { f = Object.freeze(this); g = 1 }`
+                        // must fail on `g`) and a **proxy** receiver runs its
+                        // `defineProperty` trap (`class-field-is-observable-by-proxy`
+                        // counts the trap's calls). `define_data_key` writes straight into
+                        // the table, which did neither.
+                        // `?` and not `unwrap_or(false)`: a proxy's `defineProperty` trap
+                        // may *throw*, and that exception is the answer
+                        // (`public-class-field-initialization-is-visible-to-proxy` throws
+                        // a `Test262Error` from the trap and expects it, not a `TypeError`).
+                        let defined =
+                            self.object_define_own_property(target, &key, Property::data(value))?;
+                        if !defined {
+                            let target = Value::Object(target.clone());
+                            return Err(Signal::Throw(self.make_error(
+                                "TypeError",
+                                &format!(
+                                    "cannot define property '{key}' of {}",
+                                    target.to_js_string()
+                                ),
+                            )));
+                        }
                     }
                 }
                 self.push(object);
@@ -11950,14 +12034,14 @@ impl<'a> Interp<'a> {
                 if let (Value::Object(function), Value::Object(object)) = (&function, &object) {
                     function.set_home_object(Some(object.clone()));
                 }
-                if let Some(text) = key.as_wtf8() {
-                    self.set_function_name_wtf8(&function, &accessor_prefixed(text, b));
-                } else {
-                    self.set_function_name(
-                        &function,
-                        &key_with_accessor_prefix(&key.to_string(), b),
-                    );
-                }
+                let name = match key.as_wtf8() {
+                    Some(text) => text.clone(),
+                    // A symbol atom — one of the well-known symbols, which the lexer keeps
+                    // as an atom rather than a runtime value. Its name is the bracketed
+                    // description, like any other symbol key.
+                    None => symbol_key_name(&key),
+                };
+                self.set_function_name_wtf8(&function, &accessor_prefixed(&name, b));
                 if let Some(array) = object.as_object() {
                     define_function_property(array, &key, function, b);
                 }
@@ -11975,15 +12059,21 @@ impl<'a> Interp<'a> {
                 if let (Value::Object(function), Value::Object(object)) = (&function, &object) {
                     function.set_home_object(Some(object.clone()));
                 }
-                match key.as_wtf8() {
-                    Some(text) => {
+                // A symbol key names the method `[description]`, or `""` without one —
+                // §7.3.24, the same rule [`Interp::function_name_from_key`] applies to
+                // `set_name_computed`. Falling back to `to_string` here named every
+                // `{ [sym](){} }` method `Symbol()` instead.
+                match &key {
+                    PropertyKey::Symbol(_) => {
+                        // The accessor prefix still applies: `get [Symbol.iterator](){}`
+                        // is named `"get [Symbol.iterator]"`.
+                        let name = accessor_prefixed(&symbol_key_name(&key), a);
+                        self.set_function_name_wtf8(&function, &name);
+                    }
+                    PropertyKey::String(text) => {
                         let name = accessor_prefixed(text, a);
                         self.set_function_name_wtf8(&function, &name);
                     }
-                    None => self.set_function_name(
-                        &function,
-                        &key_with_accessor_prefix(&key.to_string(), a),
-                    ),
                 }
                 if let Some(array) = object.as_object() {
                     define_function_property(array, &key, function, a);
@@ -12025,8 +12115,8 @@ impl<'a> Interp<'a> {
             SetNameComputed => {
                 let key = self.peek(1);
                 let function = self.peek(0);
-                let name = self.propkey_of(&key)?.to_string_lossy().into_owned();
-                self.set_function_name(&function, &name);
+                let name = self.function_name_from_key(&key)?;
+                self.set_function_name_wtf8(&function, &name);
             }
 
             // -- arrays -----------------------------------------------------
@@ -13138,6 +13228,26 @@ impl<'a> Interp<'a> {
     /// throw, not `[object Object]`. Swallowing it made `` `${o}` `` report the string
     /// `[object Object]` and carry on, which is the worst kind of wrong answer: the
     /// program continues with a value nobody asked for.
+    /// `SetFunctionName`'s name for a computed key, which is not `ToPropertyKey`.
+    ///
+    /// §7.3.24 step 1: when the key is a **Symbol**, the name is `"[" + description + "]"`
+    /// — or the empty string when the symbol has no description. Going through
+    /// `ToPropertyKey` instead gave `Symbol(test262)` and `Symbol()`, so every
+    /// `{ [sym](){} }` method had the wrong `name` (`fn-name-fn` and its generated
+    /// relatives, in both `expressions/object` and `statements/class`).
+    ///
+    /// Everything else is an ordinary `ToPropertyKey` — a string key keeps its code units,
+    /// which is what makes `{ "\uD800": function () {} }.name` the lone surrogate.
+    fn function_name_from_key(&mut self, value: &Value) -> JsResult<crate::value::Wtf8> {
+        if let Value::Symbol(symbol) = value {
+            return Ok(match symbol.description() {
+                Some(description) => crate::value::Wtf8::new(format!("[{description}]")),
+                None => crate::value::Wtf8::default(),
+            });
+        }
+        self.propkey_of(value)
+    }
+
     fn propkey_of(&mut self, value: &Value) -> JsResult<crate::value::Wtf8> {
         use crate::value::Wtf8;
         Ok(match value {
@@ -15562,11 +15672,17 @@ fn accessor_prefixed(key: &crate::value::Wtf8, flags: u32) -> crate::value::Wtf8
     crate::value::Wtf8::from_units(&units)
 }
 
-fn key_with_accessor_prefix(key: &str, flags: u32) -> String {
-    match flags & 3 {
-        1 => format!("get {key}"),
-        2 => format!("set {key}"),
-        _ => key.to_string(),
+/// `SetFunctionName`'s name for a symbol property key: `[description]`, or `""`.
+///
+/// §7.3.24 step 1. A symbol without a description names the function the empty string, not
+/// `Symbol()` — the two are different and test262 checks both.
+fn symbol_key_name(key: &PropertyKey) -> crate::value::Wtf8 {
+    let PropertyKey::Symbol(symbol) = key else {
+        return crate::value::Wtf8::default();
+    };
+    match symbol.description() {
+        Some(description) => crate::value::Wtf8::new(format!("[{description}]")),
+        None => crate::value::Wtf8::default(),
     }
 }
 

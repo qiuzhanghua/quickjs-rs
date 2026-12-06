@@ -422,6 +422,14 @@ pub struct Parser<'a> {
     /// reserved word there — so without this flag the expressions parse *successfully*
     /// and `new GeneratorFunction("x = yield", "")` quietly built a function.
     in_formal_parameters: bool,
+    /// Set once an arrow head has consumed its `=>`, so a later error is final.
+    ///
+    /// An arrow head is speculative: anything before `=>` may still turn out to be a
+    /// parenthesised expression, and the caller restores the position and tries that
+    /// instead. After `=>` there is nothing else it can be, so the error must not be
+    /// thrown away — the parameter checks run at that point and their message is the one a
+    /// reader needs (`eval => 1` in strict code said "expecting ';'" at the `=`).
+    arrow_head_committed: bool,
     /// Open lexical scopes, innermost last.
     scopes: Vec<Scope>,
 }
@@ -614,6 +622,7 @@ impl<'a> Parser<'a> {
             spread_trailing_comma: Vec::new(),
             pending_exports: Vec::new(),
             in_formal_parameters: false,
+            arrow_head_committed: false,
             scopes: vec![Scope::function(Vec::new())],
         })
     }
@@ -1253,9 +1262,16 @@ impl<'a> Parser<'a> {
     fn check_binding_name(&self, name: &str, span: Span) -> Result<()> {
         self.check_identifier(name, span)?;
         if self.strict && (name == "eval" || name == "arguments") {
-            // One message for both, and it names neither: `js_parse_error(s, "invalid
-            // variable name in strict mode")`.
-            return Err(self.error_at("invalid variable name in strict mode", span));
+            // One message for both, and it names neither. Which of the two the reference
+            // uses depends on where the name sits: `js_parse_destructuring_var` covers
+            // every formal parameter and says "argument", while a `var`/`let`/function name
+            // says "variable".
+            let message = if self.in_formal_parameters {
+                "invalid argument name in strict code"
+            } else {
+                "invalid variable name in strict mode"
+            };
+            return Err(self.error_at(message, span));
         }
         if self.strict && name == "let" {
             return Err(self.error_at(
@@ -2535,6 +2551,15 @@ impl<'a> Parser<'a> {
             if is_async && ident.name == "await" {
                 return Err(self.error_at("invalid use of 'await' as a function name", ident.span));
             }
+            // §15.2.1: a `BindingIdentifier` may not be `eval` or `arguments` in strict
+            // code — the same rule `check_binding_name` applies to a `var`/`let`, with the
+            // function-specific wording the reference uses. A *declaration* reaches it
+            // through `expect_binding_ident`; an expression name is read with plain
+            // `expect_ident`, so the check has to be made here for the two to agree.
+            // Sloppy code keeps `(function eval(){})`, which is legal.
+            if self.strict && (ident.name == "eval" || ident.name == "arguments") {
+                return Err(self.error_at("invalid function name in strict code", ident.span));
+            }
             Some(ident)
         } else {
             if form == FunctionForm::Declaration {
@@ -2581,6 +2606,20 @@ impl<'a> Parser<'a> {
         self.ctx = saved;
         self.top_level = saved_top;
         let (params, params_span, body, strict) = result?;
+        // §15.2.1, the *other half* of the function-name rule: a name that was legal when
+        // it was read becomes illegal if the body turns out to be strict. The check in the
+        // `name` block above can only see the enclosing mode — `function eval(){ "use
+        // strict" }` is read while the function is still sloppy — so the body's own mode has
+        // to be applied afterwards. The reference makes exactly this second check
+        // (`js_parse_function_decl2`, after the body); without it the four `name-*-strict-body`
+        // cases in `expressions/function` accepted the declaration.
+        if strict
+            && let Some(ident) = &name
+            && (ident.name == "eval" || ident.name == "arguments")
+        {
+            let span = ident.span;
+            return Err(self.error_at("invalid function name in strict code", span));
+        }
         Ok(Function {
             name,
             params,
@@ -3120,7 +3159,13 @@ impl<'a> Parser<'a> {
             return Err(self.error("expecting '(' after an accessor name"));
         }
         if let PropName::Literal(PropKey::Str(name)) = &key {
-            if name == "constructor" && !is_static {
+            // §15.7.1: a `FieldDefinition` may not be named `constructor`, and `static`
+            // does not exempt it — `class C { static constructor; }` is as much an early
+            // error as the instance form. Only a *method* named `constructor` is special
+            // (the constructor), and a computed `["constructor"]` is an ordinary name.
+            // Reading the rule as "the instance constructor's name" let the static form
+            // through (`fields-literal-name-static-propname-constructor`).
+            if name == "constructor" {
                 return Err(self.error("classes may not have a field named 'constructor'"));
             }
             if name == "prototype" && is_static {
@@ -3840,8 +3885,16 @@ impl<'a> Parser<'a> {
         let snapshot = self.snapshot();
         let head = match self.parse_arrow_head() {
             Ok(head) => head,
-            Err(_) => {
+            Err(error) => {
+                // `arrow_follows_paren` already saw the `=>` for the parenthesised form, and
+                // `arrow_head_committed` says the same for both forms; either way this *is*
+                // an arrow and the error is the real one. Restoring and reporting whatever
+                // the expression interpretation tripped over instead gave "expecting ';'"
+                // for `(eval) => 1` and for `eval => 1` under `"use strict"`.
                 self.restore(snapshot);
+                if starts_paren || self.arrow_head_committed {
+                    return Err(error);
+                }
                 return Ok(None);
             }
         };
@@ -3922,8 +3975,20 @@ impl<'a> Parser<'a> {
         // Like a function body: the arrow's own directive governs the arrow, and the
         // enclosing scope's mode is restored afterwards.
         let saved_strict = self.strict;
+        let params_span = self.prev_end;
+        // §15.3.1: `"use strict"` may not appear in a function whose parameter list is not
+        // a `SimpleParameterList`, because a non-simple list is evaluated *before* the
+        // directive could take effect — `[a] = a` in the parameters of a strict function
+        // would be evaluated in the wrong mode. This is the same rule
+        // `parse_function_body` applies, and an arrow body reaches it through this
+        // function instead, which is why `(a, ...rest) => { "use strict"; }` used to be
+        // accepted.
+        let simple_params = params
+            .iter()
+            .all(|pattern| matches!(pattern.unparen_kind(), PatternKind::Ident(_)));
         self.expect_punct(Punct::LBrace)?;
         self.push_scope(Scope::function(simple_parameter_names(params)));
+        let mut strict_seen = false;
         let result = (|| -> Result<Vec<Stmt>> {
             let mut body = Vec::new();
             let mut prologue = true;
@@ -3934,7 +3999,10 @@ impl<'a> Parser<'a> {
                 let stmt = self.parse_statement_list_item()?;
                 if prologue {
                     match self.directive_value(&stmt) {
-                        Some(directive) if directive == "use strict" => self.enter_strict()?,
+                        Some(directive) if directive == "use strict" => {
+                            strict_seen = true;
+                            self.enter_strict()?;
+                        }
                         Some(_) => {}
                         None => prologue = false,
                     }
@@ -3948,6 +4016,12 @@ impl<'a> Parser<'a> {
         self.strict = saved_strict;
         self.lexer.set_strict(saved_strict);
         let body = result?;
+        if strict_seen && !simple_params {
+            return Err(self.error_at(
+                "\"use strict\" not allowed in function with default or destructuring parameter",
+                Span::new(params_span, params_span),
+            ));
+        }
         self.bump()?;
         Ok((FunctionBody::Block(body), body_strict))
     }
@@ -4041,6 +4115,7 @@ impl<'a> Parser<'a> {
     /// Speculatively parse an arrow head, consuming `=>` on success.
     fn parse_arrow_head(&mut self) -> Result<Option<ArrowHead>> {
         let start = self.current.span.start;
+        self.arrow_head_committed = false;
         let mut is_async = false;
         if self.at_ident("async") {
             let peek = self.peek()?;
@@ -4056,22 +4131,57 @@ impl<'a> Parser<'a> {
             is_async = true;
         }
         let params_start = self.current.span.start;
+        // An async arrow's parameter list is parsed **in async mode**, which is what makes
+        // `await` an operator there rather than a name. The reference reaches the same
+        // place from the other direction — it detects `async (…) =>` before parsing the
+        // parenthesis and starts a whole async function — so `async(await) => {}` and
+        // `async(x = await) => {}` are early errors on both engines. Without the flag the
+        // cover grammar accepted every one of them (`expressions/async-arrow-function`).
+        //
+        // Only the parameter list: the body's own context is built by the caller, which is
+        // where a non-async nested arrow gets `in_async: false` again — so the `await` in
+        // `async(a = () => await) => {}` stays an ordinary identifier.
+        let saved_ctx = self.ctx;
+        if is_async {
+            self.ctx.in_async = true;
+            self.ctx.in_generator = false;
+        }
         let params = if self.at_punct(Punct::LParen) {
-            self.parse_formal_parameters()?
+            self.parse_formal_parameters()
         } else if matches!(self.current.kind, TokenKind::Ident(_)) {
-            let ident = self.expect_ident()?;
-            vec![Pattern::new(
-                PatternKind::Ident(ident),
-                self.span_from(params_start),
-            )]
+            self.expect_ident().map(|ident| {
+                vec![Pattern::new(
+                    PatternKind::Ident(ident),
+                    self.span_from(params_start),
+                )]
+            })
         } else {
+            self.ctx = saved_ctx;
             return Ok(None);
         };
+        self.ctx = saved_ctx;
+        let params = params?;
         let params_span = self.span_from(params_start);
         if !self.at_punct(Punct::Arrow) || self.current.newline_before {
             return Ok(None);
         }
         self.bump()?; // =>
+        self.arrow_head_committed = true;
+        // `eval => 1` is a one-parameter list, so the parameter rules apply to it exactly
+        // as they do to `(eval) => 1`. The parenthesised form is checked inside
+        // `parse_formal_parameters`; this covers the bare identifier, which used to skip
+        // the check entirely (`arrowparameters-bindingidentifier-no-eval`). Done after the
+        // `=>` because only then is the head known to be an arrow, and an error is final.
+        //
+        // `in_formal_parameters` again while checking, so the message is the parameter
+        // wording ("invalid argument name in strict code") rather than the variable one.
+        let saved_formals = self.in_formal_parameters;
+        self.in_formal_parameters = true;
+        let checked = params
+            .iter()
+            .try_for_each(|param| self.check_parameter(param));
+        self.in_formal_parameters = saved_formals;
+        checked?;
         Ok(Some(ArrowHead {
             params,
             is_async,

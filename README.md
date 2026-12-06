@@ -17,13 +17,22 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **22629/23745（95.3%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **22822/23745（96.1%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.20**（patch）—— **十一条各自独立的规则。**
+  `test/language` **22629 → 22822（96.1%）**，逐用例 **+193 / −0**；`test/built-ins` 仍是
+  18351/18351、0 失败。没有一条是大规则，共同形态是「我们写了一句自认的近似，语言里没有
+  这回事」：标识符改用真 UCD 表（`char::is_alphabetic()` 是近似，60 条 `part-unicode-*`
+  全红）、`get 0.0000001(){}` 不再被编译器自己拒绝、`(y)++` 是普通自增、符号键的方法名是
+  `[desc]` 而不是 `Symbol(desc)`、async 函数的 coroutine 帧补上 `callee`（自名绑定）、
+  生成器里的 `return f()` 不再是尾调用（`tail_call` 把 `return_async` 顶掉，值凭空消失）、
+  类字段走 `CreateDataPropertyOrThrow`（冻结对象抛、Proxy 陷阱跑）、以及 §7.1.1 里读和写
+  相反的转换顺序。细节见 [`docs/test262-status.md`](docs/test262-status.md) §4.63。
 - 📌 **v0.17.19**（patch）—— **迭代器关闭的四条规则，和 TDZ 写入的缺失。**
   `test/language` **22537 → 22629（95.3%）**，逐用例 **+92 / −0**；`test/built-ins` 仍是
   18351/18351、0 失败。四个 `dstr` 目录全部清零。起点是 `catch_here` 把枚举器标记

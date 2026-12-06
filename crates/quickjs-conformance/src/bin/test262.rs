@@ -367,6 +367,39 @@ var $262 = {
 };
 "#;
 
+/// Where the `"use strict"` directive has to go, as `(prefix, skip)`.
+///
+/// Normally the directive goes in front of everything and `skip` is 0. A file that starts
+/// with a **hashbang** is the exception: `#!` is only a comment at the very first two
+/// characters of a source text (§Hashbang Comments), so anything inserted before it turns
+/// the line into a syntax error. That is why `comments/hashbang/not-empty` failed in the
+/// strict run and passed in the sloppy one — `variable name expected`, at the `!`.
+///
+/// Putting the directive *after* the hashbang line is the only arrangement that keeps both
+/// properties: the hashbang stays first, and the directive still opens the body, where a
+/// directive prologue begins. `skip` is then the length of that line, so the caller writes
+/// the rest of the source itself rather than a duplicate.
+///
+/// The terminator may be any of the four the grammar allows — `\n`, `\r`, `\u{2028}`,
+/// `\u{2029}` — which is exactly what `hashbang/line-terminator-*` measure.
+fn strict_pieces(source: &str) -> (String, usize) {
+    let plain = "\"use strict\";\n".to_string();
+    let Some(rest) = source.strip_prefix("#!") else {
+        return (plain, 0);
+    };
+    let end = match rest.find(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        Some(index) => index + 2,
+        // A file that is nothing but a hashbang: keep it, then the directive.
+        None => source.len(),
+    };
+    let mut prefix = source[..end].to_string();
+    if !prefix.ends_with(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        prefix.push('\n');
+    }
+    prefix.push_str(&plain);
+    (prefix, end)
+}
+
 /// How long one test may take before it is called a hang.
 ///
 /// Generous, because a few tests legitimately do heavy work (large string builds, deep
@@ -535,7 +568,16 @@ impl Runner {
         // the *source text* mode, and module code is strict by definition), so the pair
         // would evaluate identical bytes twice. The harness prelude is a script, and it
         // runs in the mode a global script has by default.
-        let strictness: &[bool] = if is_module {
+        // A `raw` test whose file opens with a hashbang has no second mode either, for a
+        // reason that is the test's own subject: `#!` is a comment only at the very start
+        // of a source text, so inserting `"use strict"` anywhere keeps it a hashbang but
+        // changes what the file *means* — `comments/hashbang/use-strict` exists precisely
+        // to assert that the hashbang line is not a directive prologue, and it fails the
+        // moment the body really is strict (its `with` becomes a `SyntaxError`). The file
+        // asks to be used as-is (`raw`), so it is.
+        let hashbang_raw =
+            test.source.starts_with("#!") && test.flags.iter().any(|flag| flag == "raw");
+        let strictness: &[bool] = if is_module || hashbang_raw {
             &[false]
         } else if test.flags.iter().any(|flag| flag == "onlyStrict") {
             &[true]
@@ -638,8 +680,13 @@ impl Runner {
             // `onlyStrict` test was silently running in sloppy mode. The harness is
             // written to work either way, so hoisting the directive costs nothing.
             let raw = test.flags.iter().any(|flag| flag == "raw");
+            // `skip` is non-zero only for a hashbang in a `raw` test, and only a `raw` test
+            // can have one: a harness written in front would already have destroyed it.
+            let mut skip = 0;
             if strict {
-                source.push_str("\"use strict\";\n");
+                let (prefix, consumed) = strict_pieces(&test.source);
+                source.push_str(&prefix);
+                skip = consumed;
             }
             // A `raw` test gets no harness at all.
             if !raw {
@@ -654,7 +701,7 @@ impl Runner {
             if reports_throw {
                 source.push_str(&wrap_to_report_throw(&test.source));
             } else {
-                source.push_str(&test.source);
+                source.push_str(&test.source[skip..]);
             }
         }
         if let Err(error) = std::fs::write(&path, source) {

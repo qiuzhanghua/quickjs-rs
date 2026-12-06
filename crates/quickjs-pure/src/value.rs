@@ -1037,33 +1037,11 @@ fn is_decimal_literal(text: &str) -> bool {
 
 /// `ToString` applied to a number.
 ///
-/// The thresholds are the ones the spec's `Number::toString` uses: exponential
-/// form below `1e-6` and from `1e21` up, decimal form in between. Within the
-/// decimal range Rust's shortest-round-trip formatter already agrees with
-/// JavaScript digit for digit — including the notorious `0.30000000000000004` —
-/// so only the exponent spelling has to be normalised.
-pub fn number_to_string(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 {
-            "Infinity".to_string()
-        } else {
-            "-Infinity".to_string()
-        };
-    }
-    if value == 0.0 {
-        // `ToString(-0)` is `"0"`; `print(-0)` is a different question, see
-        // [`number_to_string_for_print`].
-        return "0".to_string();
-    }
-    let magnitude = value.abs();
-    if magnitude >= 1e21 || magnitude < 1e-6 {
-        return normalise_exponent(format!("{value:e}"));
-    }
-    format!("{value}")
-}
+/// Defined in `quickjs-compile` and re-exported here, because the **compiler** needs the
+/// same string for a numeric property key — `get 0.0000001() {}` binds the key `"1e-7"` —
+/// and two copies of the exponent thresholds are two things that can drift. The tests for
+/// it live next to the definition.
+pub use js_compile::number_to_string;
 
 /// `ToString` as the engine's `print` applies it, which differs from the language
 /// one for negative zero.
@@ -1076,22 +1054,6 @@ pub fn number_to_string_for_print(value: f64) -> String {
         return "-0".to_string();
     }
     number_to_string(value)
-}
-
-/// Rewrite Rust's exponent spelling as JavaScript's: always signed, never padded.
-///
-/// Rust writes `1e-7` and `1e21`; JavaScript writes `1e-7` and `1e+21`. The
-/// difference is only the explicit `+`.
-fn normalise_exponent(text: String) -> String {
-    let Some((mantissa, exponent)) = text.split_once('e') else {
-        return text;
-    };
-    if exponent.starts_with('-') {
-        text
-    } else {
-        let digits = exponent.strip_prefix('+').unwrap_or(exponent);
-        format!("{mantissa}e+{digits}")
-    }
 }
 
 impl Trace for Value {

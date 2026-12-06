@@ -66,8 +66,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **22629（95.3%）** |
-| 可运行中失败 | **0** | 1116 |
+| **可运行中通过** | **18351（100%）** | **22822（96.1%）** |
+| 可运行中失败 | **0** | 923 |
 | 跳过——引擎没这个功能 | 5257 | 65 |
 | 跳过——runner 没这个能力 | 287 | 22 |
 | 跳过——用例与它自己引的规范矛盾 | 1 | 0 |
@@ -3118,6 +3118,93 @@ abrupt 都要 `IteratorClose`、条目不是对象也是 `TypeError`。20 条用
 
 另外 `RegExp(re)`（作为**函数**调用、无 flags、`@@match` 为真、`constructor` 是内在
 `%RegExp%`）要返回 `re` **自己**，不是副本——`S15.10.3.1_A1_T1` 靠 `re.indicator` 验证。
+
+### 4.63 十一条各自独立的规则，合起来 +193 例（✅ 已修）
+
+`test/language` **22629 → 22822（96.1%）**，逐用例 **+193 / −0**；`test/built-ins` 仍是
+18351/18351。这一批没有一条「大规则」，都是**单点**；放在一起是因为它们的共同形态是
+「我们写了一句自认的近似/缩写，语言里没有这回事」。
+
+| 修的东西 | 例数 | 一句话 |
+|---|---|---|
+| 标识符用真 UCD 表 | +60 | `char::is_alphabetic()` 是近似，`ID_Start`/`ID_Continue` 不是 |
+| 严格模式下的函数名 | +14 | 名字在**体**里才发现是严格，于是要事后补查 |
+| 符号键的方法名 | +12 | `{ [sym](){} }.name` 是 `[desc]` 或 `""`，不是 `Symbol(desc)` |
+| 生成器/async 里的 `return f()` 不是尾调用 | +9 | `tail_call` 把 `return_async` 顶掉了，值凭空消失 |
+| 严格模式下箭头体的参数检查 | +9 | 四条早期错误规则，箭头体走了另一条代码路径 |
+| `eval("var a")` 撞参数作用域 | +9 | §19.2.1.1 第 8 步：运行中的词法环境已绑定该名 → `SyntaxError` |
+| 非 canonical 数字属性键 | +8 | 编译器自己拒绝 `get 0.0000001(){}`，规范要求键是 `"1e-7"` |
+| 括号里的自增目标 | +8 | `(y)++` 不是「非变量」，括号不改引用 |
+| 读写顺序：先 `ToObject` 还是先转键 | +8 | `null[k]` 不转键，`null[k]=v` 转 |
+| async 函数的 coroutine 帧没有 `callee` | +7 | `special_object 2` 拿到 `undefined`，自名绑定失效 |
+| 类字段用 `CreateDataPropertyOrThrow` | +6 | 冻结对象要 `TypeError`，Proxy 要跑 `defineProperty` 陷阱 |
+| async 箭头的参数列表是 async 上下文 | +5 | `async(await) => {}` 是早期错误 |
+| 其余（`static constructor;`、hashbang + `"use strict"`、`with` 里的 `name++`） | +9 | 各自一条规则 |
+
+#### 两条「编译器自己承认的缺口」
+
+代码里原来有两条 `… is not supported by the compiler yet`，都是**自行加的保守拒绝**：
+
+* `a numeric property key outside [1e-6, 1e21) is not supported` —— 注释理由是「Rust 和
+  JavaScript 在极端值上指数写法不同，所以**拒绝**」。两个前提都对，结论反了：应该调规范的
+  算法，而不是拒绝合法输入。修法是把 `Number::toString` 从 `quickjs-pure` **下沉**到
+  `quickjs-compile`（编译器在编译期就要它，`get 0.0000001(){}` 绑定的是 `"1e-7"`），由
+  `quickjs-pure` 再导出——一份实现，两处调用，不会漂。
+* `increment of a non-variable is not supported` —— `(y)++`/`((o.x))++` 被当成非法目标。
+  §13.4 的操作数是 `LeftHandSideExpression`，括号不改引用、也不复制值，所以
+  `argument.unparen()` 之后就是普通自增。
+
+#### 三处「看起来该省，其实不能省」
+
+1. **尾调用**。`return f(x)` 编译成 `tail_call`，省一个帧；但生成器/async 的 `return` 不是
+   回到调用者，而是 `return_async`（把值从栈上取走、结束协程）。`tail_call` 复用帧并把
+   被调者的结果直接交给**恢复生成器的人**，于是 `function* g(){ return f(yield) }` 的
+   `it.next(42)` 回答 `{done:true, value:undefined}`。参考实现在 suspending body 里根本没有
+   尾调用形式（`call1` + `return_async`）。
+2. **`callee` 帧字段**。async 函数的 coroutine 帧把 `callee` 写成 `undefined`，而
+   `special_object 2`（`SetFunctionName` 用的「当前函数」）正是读它——于是
+   `var f = async function Binding(){ return typeof Binding }` 回答 `"undefined"`，赋值
+   `Binding = 1` 静默成功。同步函数一直是对的，所以这一条只在 async 上暴露。
+3. **`CreateDataPropertyOrThrow`**。类字段用 `define_data_key` 直接写属性表，绕过了
+   `[[DefineOwnProperty]]`：冻结对象不抛 `TypeError`，Proxy 的 `defineProperty` 陷阱不跑。
+   改走已有的 `object_define_own_property` 并把 `false` 变成 `TypeError`——注意是 `?` 而不是
+   `unwrap_or(false)`，因为陷阱**自己抛的**异常才是答案
+   （`public-class-field-initialization-is-visible-to-proxy` 抛 `Test262Error` 并期望它）。
+
+#### 一个「读和写顺序相反」的地方
+
+§7.1.1 `GetValue` 第 3 步：先 `ToObject(base)`，再 `ToPropertyKey(name)`。所以
+`null[{toString(){throw}}]` 抛的是 `TypeError`（键**根本没转**），而 `null[prop] = v` 先转键
+再抛——写入的顺序是反的。`S11.3.1_A6_T1` 的第二个 `assert.throws(TypeError)` 就是这一条。
+修在 `GetArrayEl`/`GetArrayEl2`/`GetArrayEl3`，写入路径（`PutArrayEl`）刻意不动；只判
+nullish 而不整体装箱，是为了不扔掉字符串索引的快路径。
+
+#### 标识符表：从「近似」到 UCD
+
+`unicode_id.rs` 原来是 `char::is_alphabetic()` 加十几个 `Other_ID_*`，注释写着「覆盖了现实
+中会出现的每个标识符」。确实如此，也确实是错的：`test/language/identifiers/part-unicode-*.js`
+每一条列出**一整个 Unicode 版本**的 `ID_Continue`，60 条全红。
+
+新表由 `scripts/gen-unicode-id-tables.py` 读 `DerivedCoreProperties.txt` 生成
+（`ID_Start`/`ID_Continue` 共 1509 个区间），**不从 test262 的期望值反推**——那样表和用例会
+按构造一致，什么也没证明。`$`、`_`、ZWNJ、ZWJ 由文法另外列出，所以留在代码里。
+`identifiers` 目录 **268/268**。
+
+#### 测试装置的一个 bug：hashbang 与 `"use strict"`
+
+`#!` 只在源文本**最前两个字符**才是注释。runner 给 strict 运行插 `"use strict";` 时把它插在
+最前面，于是 hashbang 不再是注释，`!` 变成语法错误——`comments/hashbang/not-empty` 在 strict
+那一遍失败、sloppy 那一遍通过。修法是**把指令插在 hashbang 行之后**：hashbang 仍在最前，
+指令仍开在 body 开头（指令序言从那里开始）。四个行终止符都要认（`\n`/`\r`/U+2028/U+2029）。
+
+而 `hashbang/use-strict` 是反过来的：它要证明 hashbang 行**不构成**指令序言，所以那个 `raw`
+文件只跑一遍（它的 body 里有个 `with`，真按严格跑就成 `SyntaxError` 了）。
+
+#### 仍然缺的
+
+`with` 里的引用（`x++` 必须把 `x` 求值**一次**成 Reference，而不是守卫读 + 守卫写两次）还
+没做——参考实现为此有 `with_make_ref`/`make_var_ref`/`get_ref_value`/`put_ref_value` 四个
+指令加一个 `var_ref` 槽，约 68 例。它是这一批之后最大的一块。
 
 ### 4.62 模块 TypedArray + DataView：先转换，再查范围（✅ 已修，+49 例）
 
