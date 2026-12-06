@@ -273,9 +273,9 @@ pub enum Opcode {
     PutVar = 57,
     /// `put_var_init` — 3 byte(s), pops 1, pushes 0
     PutVarInit = 58,
-    /// `get_ref_value` — 1 byte(s), pops 2, pushes 3
+    /// `get_ref_value` — 1 byte(s), pops 0, pushes 1
     GetRefValue = 59,
-    /// `put_ref_value` — 1 byte(s), pops 3, pushes 0
+    /// `put_ref_value` — 1 byte(s), pops 2, pushes 0
     PutRefValue = 60,
     /// `get_field` — 5 byte(s), pops 1, pushes 1
     GetField = 61,
@@ -391,13 +391,13 @@ pub enum Opcode {
     WithMakeRef = 116,
     /// `with_get_ref` — 10 byte(s), pops 1, pushes 0
     WithGetRef = 117,
-    /// `make_loc_ref` — 7 byte(s), pops 0, pushes 2
+    /// `make_loc_ref` — 7 byte(s), pops 0, pushes 1
     MakeLocRef = 118,
-    /// `make_arg_ref` — 7 byte(s), pops 0, pushes 2
+    /// `make_arg_ref` — 7 byte(s), pops 0, pushes 1
     MakeArgRef = 119,
-    /// `make_var_ref_ref` — 7 byte(s), pops 0, pushes 2
+    /// `make_var_ref_ref` — 7 byte(s), pops 0, pushes 1
     MakeVarRefRef = 120,
-    /// `make_var_ref` — 5 byte(s), pops 0, pushes 2
+    /// `make_var_ref` — 5 byte(s), pops 0, pushes 1
     MakeVarRef = 121,
     /// `for_in_start` — 1 byte(s), pops 1, pushes 1
     ForInStart = 122,
@@ -1514,14 +1514,14 @@ static OP_INFO: [OpInfo; 251] = [
     OpInfo {
         name: "get_ref_value",
         size: 1,
-        n_pop: 2,
-        n_push: 3,
+        n_pop: 0,
+        n_push: 1,
         format: OpFormat::None,
     },
     OpInfo {
         name: "put_ref_value",
         size: 1,
-        n_pop: 3,
+        n_pop: 2,
         n_push: 0,
         format: OpFormat::None,
     },
@@ -1928,28 +1928,28 @@ static OP_INFO: [OpInfo; 251] = [
         name: "make_loc_ref",
         size: 7,
         n_pop: 0,
-        n_push: 2,
+        n_push: 1,
         format: OpFormat::AtomU16,
     },
     OpInfo {
         name: "make_arg_ref",
         size: 7,
         n_pop: 0,
-        n_push: 2,
+        n_push: 1,
         format: OpFormat::AtomU16,
     },
     OpInfo {
         name: "make_var_ref_ref",
         size: 7,
         n_pop: 0,
-        n_push: 2,
+        n_push: 1,
         format: OpFormat::AtomU16,
     },
     OpInfo {
         name: "make_var_ref",
         size: 5,
         n_pop: 0,
-        n_push: 2,
+        n_push: 1,
         format: OpFormat::Atom,
     },
     OpInfo {

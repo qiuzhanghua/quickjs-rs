@@ -66,6 +66,12 @@ struct Snapshot<'a> {
     pending_exports: Vec<(String, Span)>,
     current_legacy_octal: bool,
     scopes: Vec<Scope>,
+    /// Whether the function body being parsed has called `eval` directly.
+    ///
+    /// Saved and restored around every nested function, because a nested `eval` declares its
+    /// `var`s in the *nested* variable environment and so says nothing about this one. Read
+    /// into [`ast::Function::has_direct_eval`] when the body finishes.
+    saw_direct_eval: bool,
 }
 
 /// Context of the function currently being parsed.
@@ -402,6 +408,12 @@ pub struct Parser<'a> {
     /// Whether the token currently held by the parser contains an Annex B octal
     /// literal or escape (checked again when strictness is switched on).
     current_legacy_octal: bool,
+    /// Whether the function body being parsed has called `eval` directly.
+    ///
+    /// Saved and restored around every nested function, because a nested `eval` declares its
+    /// `var`s in the *nested* variable environment and so says nothing about this one. Read
+    /// into [`ast::Function::has_direct_eval`] when the body finishes.
+    saw_direct_eval: bool,
     /// Whether the statement list being parsed is a `case`/`default` clause body.
     ///
     /// `using` is allowed in a block, a `for` head, a function body or a class static
@@ -635,6 +647,7 @@ impl<'a> Parser<'a> {
             in_formal_parameters: false,
             arrow_head_committed: false,
             scopes: vec![Scope::function(Vec::new())],
+            saw_direct_eval: false,
         })
     }
 
@@ -1093,6 +1106,7 @@ impl<'a> Parser<'a> {
             pending_exports: self.pending_exports.clone(),
             current_legacy_octal: self.current_legacy_octal,
             scopes: self.scopes.clone(),
+            saw_direct_eval: self.saw_direct_eval,
         }
     }
 
@@ -1113,6 +1127,7 @@ impl<'a> Parser<'a> {
         self.pending_exports = snap.pending_exports;
         self.current_legacy_octal = snap.current_legacy_octal;
         self.scopes = snap.scopes;
+        self.saw_direct_eval = snap.saw_direct_eval;
     }
 
     fn bump(&mut self) -> Result<()> {
@@ -2810,11 +2825,13 @@ impl<'a> Parser<'a> {
         // enclosing script was compiled as strict, and a later `function g(){}` lost its
         // declaration status — `typeof g` then raised instead of answering, because an
         // implicit global is not a declaration.
+        let saved_eval = std::mem::replace(&mut self.saw_direct_eval, false);
         let params_result = self.parse_formal_parameters();
         let result = match params_result {
             Ok(params) => self.parse_function_body(params, false),
             Err(err) => Err(err),
         };
+        let has_direct_eval = std::mem::replace(&mut self.saw_direct_eval, saved_eval);
         self.ctx = saved;
         self.top_level = saved_top;
         let (params, params_span, body, strict) = result?;
@@ -2840,6 +2857,7 @@ impl<'a> Parser<'a> {
             is_generator,
             strict,
             is_arrow: false,
+            has_direct_eval,
             span: self.span_from(start),
             params_span,
             source_span: None,
@@ -3333,6 +3351,7 @@ impl<'a> Parser<'a> {
             };
             let saved_top = self.top_level;
             self.top_level = false;
+            let saved_eval = std::mem::replace(&mut self.saw_direct_eval, false);
             let result = (|| -> Result<Function> {
                 let params = self.parse_formal_parameters()?;
                 let (params, params_span, body, strict) = self.parse_function_body(params, true)?;
@@ -3344,14 +3363,17 @@ impl<'a> Parser<'a> {
                     is_generator,
                     strict,
                     is_arrow: false,
+                    has_direct_eval: false,
                     span: Span::new(reported_start, self.prev_end),
                     params_span,
                     source_span: None,
                 })
             })();
+            let has_direct_eval = std::mem::replace(&mut self.saw_direct_eval, saved_eval);
             self.ctx = saved;
             self.top_level = saved_top;
-            let func = result?;
+            let mut func = result?;
+            func.has_direct_eval = has_direct_eval;
             if is_static {
                 if let PropName::Literal(PropKey::Str(name)) = &key {
                     if name == "prototype" {
@@ -4232,6 +4254,10 @@ impl<'a> Parser<'a> {
         self.loop_depth = 0;
         self.switch_depth = 0;
         self.top_level = false;
+        // An arrow is its own function code, so a direct `eval` in it declares into *its*
+        // variable environment, not the enclosing one — save and restore, exactly as for a
+        // written function.
+        let saved_eval = std::mem::replace(&mut self.saw_direct_eval, false);
         let body_start = self.current.span.start;
         let (body, strict) = if self.at_punct(Punct::LBrace) {
             let (block, strict) = self.parse_arrow_block(&head.params)?;
@@ -4243,6 +4269,7 @@ impl<'a> Parser<'a> {
             let strict = self.strict;
             (FunctionBody::Expr(Box::new(expr)), (end, strict))
         };
+        let has_direct_eval = std::mem::replace(&mut self.saw_direct_eval, saved_eval);
         self.ctx = saved_ctx;
         self.loop_depth = saved_loop;
         self.switch_depth = saved_switch;
@@ -4260,6 +4287,7 @@ impl<'a> Parser<'a> {
                 is_generator: false,
                 strict,
                 is_arrow: true,
+                has_direct_eval,
                 span,
                 params_span: head.params_span,
                 source_span: None,
@@ -4758,6 +4786,17 @@ impl<'a> Parser<'a> {
                     );
                 }
                 TokenKind::Punct(Punct::LParen) => {
+                    // `eval(...)` — and `(eval)(...)`, which §13.3.6.1 counts as direct
+                    // too, because the parentheses wrap an `IdentifierReference` — may
+                    // declare `var`s in the enclosing function's variable environment.
+                    // Recorded for the whole function body: see
+                    // [`ast::Function::has_direct_eval`].
+                    if matches!(
+                        &expr.unparen().kind,
+                        ExprKind::Ident(ident) if ident.name == "eval"
+                    ) {
+                        self.saw_direct_eval = true;
+                    }
                     let arguments = self.parse_arguments()?;
                     expr = Expr::at_operator(
                         ExprKind::Call {
@@ -5427,6 +5466,7 @@ impl<'a> Parser<'a> {
                     };
                     let saved_top = self.top_level;
                     self.top_level = false;
+                    let saved_eval = std::mem::replace(&mut self.saw_direct_eval, false);
                     let func_result = (|| -> Result<Function> {
                         let params = self.parse_formal_parameters()?;
                         let (params, params_span, body, strict) =
@@ -5439,14 +5479,17 @@ impl<'a> Parser<'a> {
                             is_generator,
                             strict,
                             is_arrow: false,
+                            has_direct_eval: false,
                             span: self.span_from(property_start),
                             params_span,
                             source_span: None,
                         })
                     })();
+                    let has_direct_eval = std::mem::replace(&mut self.saw_direct_eval, saved_eval);
                     self.ctx = saved;
                     self.top_level = saved_top;
-                    let func = func_result?;
+                    let mut func = func_result?;
+                    func.has_direct_eval = has_direct_eval;
                     let kind = match accessor {
                         Some(kind) => {
                             if is_generator || is_async {

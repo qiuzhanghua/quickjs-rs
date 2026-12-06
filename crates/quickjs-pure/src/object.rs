@@ -265,6 +265,26 @@ impl JsObject {
         }
     }
 
+    /// What this object is a Reference to, when it is one.
+    ///
+    /// A Reference never escapes to script — it lives on the operand stack between the
+    /// `make_*_ref` that builds it and the `get_ref_value`/`put_ref_value` that consume it
+    /// — so nothing but the reference opcodes should ever see `Some`.
+    pub fn reference(&self) -> Option<RefTarget> {
+        // Cloned rather than borrowed: the borrow guard would have to be held while the
+        // opcode runs script (a getter, a `ReferenceError`), and a reference is two words.
+        let data = self.data.borrow();
+        match &data.kind {
+            ObjectKind::Reference(target) => Some(target.clone()),
+            _ => None,
+        }
+    }
+
+    /// Turn this object into a Reference.
+    pub fn set_reference(&self, target: RefTarget) {
+        self.data.borrow_mut().kind = ObjectKind::Reference(target);
+    }
+
     /// Whether this object is a `Set` rather than a `Map`.
     pub fn collection_is_set(&self) -> Option<bool> {
         match &self.data.borrow().kind {
@@ -1871,6 +1891,38 @@ pub enum ObjectKind {
     /// `Date` to a method expecting a `Point` is a `TypeError` rather than a reinterpreted
     /// pointer.
     HostClass(Box<HostData>),
+    /// A **specification Reference** (§6.2.5), held as a value so that an lvalue can be
+    /// resolved once and used twice.
+    ///
+    /// `x *= f()` must read `x` before `f()` runs and store to the *same* binding
+    /// afterwards (§13.15.3 steps 1–7). Re-resolving the name after the right-hand side
+    /// gives a different binding when `f` runs a direct `eval("var x")`, which creates a
+    /// shadowing local — that is exactly what `compound-assignment/S11.13.2_A6.*` check.
+    ///
+    /// A reference never escapes to script: it lives on the operand stack between the
+    /// `make_*_ref` that builds it and the `get_ref_value`/`put_ref_value` that consume it,
+    /// which is why it can be an ordinary object rather than a new `Value` variant.
+    Reference(RefTarget),
+}
+
+/// What a [`ObjectKind::Reference`] points at.
+#[derive(Clone)]
+pub enum RefTarget {
+    /// A binding in a reference cell: a captured local, a closure variable, or a declared
+    /// global.
+    Cell(Gc<Cell>),
+    /// `base[name]`, resolved through `[[Get]]`/`[[Set]]` when the value is read or stored.
+    ///
+    /// A `base` of `undefined` is an **unresolvable** reference — a name that is on neither
+    /// the global binding table nor the global object. §6.2.5.5 makes reading one a
+    /// `ReferenceError` and writing one, in sloppy code, a new global property.
+    Property {
+        /// The object to read from or write to — normally the global object. `undefined`
+        /// marks an unresolvable reference.
+        base: Value,
+        /// The property key on that object.
+        name: PropertyKey,
+    },
 }
 
 impl ObjectKind {
@@ -1881,6 +1933,7 @@ impl ObjectKind {
     pub fn variant_name(&self) -> &'static str {
         match self {
             ObjectKind::Ordinary => "Object",
+            ObjectKind::Reference(_) => "Reference",
             ObjectKind::Array { .. } => "Array",
             ObjectKind::Function(_) => "Function",
             ObjectKind::RegExp(_) => "RegExp",
@@ -2161,6 +2214,9 @@ impl Trace for ObjectKind {
                 }
             }
             ObjectKind::Ordinary => {}
+            // The cell is a GC value; a `Property` reference's base may be an object.
+            ObjectKind::Reference(RefTarget::Cell(cell)) => tracer.visit(cell),
+            ObjectKind::Reference(RefTarget::Property { base, .. }) => base.trace(tracer),
             ObjectKind::Array { elements, .. } => {
                 for element in elements {
                     element.trace(tracer);

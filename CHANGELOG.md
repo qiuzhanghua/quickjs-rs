@@ -2,6 +2,61 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.36 — 2026-12-06
+
+**左值只解析一次：`x *= (eval("var x = 2"), 4)`。**
+`test/language` **23276 → 23289（99.1%）**，失败 **223 → 210**；`test/built-ins` 仍
+**18351/18351、0 失败**。`expressions/compound-assignment` 444 → **455/455（100%）**。
+
+### 规范说 `lref` 只解析一次
+
+§13.15.3：`lref` 在第 1 步求值，`lval` 第 2 步读出来，右值第 3–4 步，`PutValue(lref, r)` 第 7 步。
+所以两边用的是**同一个**引用。可我们的字节码是 `get_var_ref x; <右值>; mul; set_var_ref x`——
+解析了两次，而 `eval("var x = 2")` 在中间给调用者的变量环境**加了一个同名新绑定**，于是读的是
+外层那个、写的是新的那个：
+
+```js
+function f(){ var x = 3; return (function(){ x *= (eval("var x = 2;"), 4); return x })() }
+// 规范：内层 2（新绑定）、外层 12（老绑定）  我们原来：12 / 3
+```
+
+**参考实现也答错**，所以这一簇不能拿 oracle 对答案。
+
+### Reference 是一个值
+
+`ObjectKind::Reference(RefTarget)`：`Cell(Gc<Cell>)` 或 `Property { base, name }`（`base`
+是 `undefined` 就是 §6.2.5.5 的不可解析引用）。字节码形状与参考一致，只是它的
+`[obj, atom]` 两槽在我们这里是一个对象：
+
+```
+make_*_ref        [ref]              ; 现在就把绑定钉住
+get_ref_value     [ref, v]           ; 不消耗 ref，像 get_field2
+<右值> <运算符>
+insert2           [v, ref, v]
+put_ref_value     [v]
+```
+
+`make_var_ref` 走名字（全局对象 / 直接 eval 造出来的同名局部），`make_var_ref_ref` 走
+闭包表里的 cell——**但那里也要先问 `eval_created_local`**，因为更早的一次 `eval("var x = 9")`
+已经把它影子掉了，那种情况下读写都该落在新的那个上。`make_loc_ref`/`make_arg_ref` 找不到
+cell 会把局部变量强制捕获（参考的 `capture_var`）。
+
+### 只在需要时才这么做
+
+`FnState::eval_can_declare` 由解析器填（`Function::has_direct_eval`，「本函数体内出现过
+`eval(`」），因为编译器**必须先知道**才能决定要不要在右值之前钉住。没有 eval 的函数里
+赋值一个字节都没变——所以这不是拿全局性能换正确性。
+
+顺带修正了 `get_ref_value`/`put_ref_value`/`make_*_ref` 在操作码表里的栈效应：参考的
+两槽引用（`pops 2, pushes 3`）在我们单槽形式上不成立，而 `compute_stack_size` 是拿它算
+操作数栈容量的。
+
+### 还差的
+
+`with (scope) { x = (scope.x = 2, 1) }`（`assignment/S11.13.1_A6_T3`）同样要"先解析"，
+但触发条件不是 eval 而是**右值自己创建了那个属性**，所以得在 `with` 里无条件钉住，还要
+把"命中哪个 with 对象"也存下来。1 条测试，`with` 那套机制已经够微妙，暂时留着。
+
 ## v0.17.35 — 2026-12-06
 
 **逻辑赋值也算 `NamedEvaluation`，模块命名空间的死区要抛。**

@@ -206,6 +206,15 @@ enum VarAction {
     SetInit,
     /// Write a binding that lives in a reference cell.
     PutRef,
+    /// Read through a reference the caller already pushed: `[ref] -> [ref, value]`.
+    GetRef,
+    /// Push a **Reference** (§6.2.5) to the binding, so the same lvalue can be read and
+    /// written without resolving the name twice.
+    ///
+    /// Only emitted where a direct `eval` may run in between: `x *= (eval("var x = 2"), 4)`
+    /// must read the `x` of §13.15.3 step 2 and store to *that* one at step 7, and by then
+    /// the eval has declared a shadowing binding with the same name.
+    MakeRef,
 }
 
 #[derive(Debug, Clone)]
@@ -606,6 +615,14 @@ struct FnState {
     /// which can outlive the function. Both need the bindings to live in cells, so this
     /// flag makes the function treat all of them as captured.
     has_direct_eval: bool,
+    /// Whether this function's body contains a direct `eval` **anywhere**, known before any
+    /// of it is compiled.
+    ///
+    /// [`Self::has_direct_eval`] is learned as the eval call is compiled, which is too late
+    /// for an lvalue that must be resolved *before* the right-hand side that contains the
+    /// eval. This one is seeded from the AST, so `x *= (eval("var x = 2"), 4)` knows to pin
+    /// the reference before it emits the read.
+    eval_can_declare: bool,
     /// Whether the parameter list contains a default expression, which is what gives
     /// the function a second variable environment (see [`PARAM_SCOPE`]).
     has_parameter_expressions: bool,
@@ -741,6 +758,7 @@ impl FnState {
             emitting_with_guard: false,
             self_name: None,
             has_direct_eval: false,
+            eval_can_declare: false,
             body_start: (0, 0),
             has_parameter_expressions: false,
             simple_parameter_list: true,
@@ -7464,10 +7482,32 @@ impl Compiler {
         // combination that follows is blamed on the operator, which is why
         // `cur_pos` is put back to the operator position before it is emitted.
         self.state().cur_pos = name_pos;
+        // A direct `eval` in the right-hand side can declare a `var` with this name in the
+        // *caller's* variable environment, and from then on the name means that binding.
+        // §13.15.3 resolves the lvalue once, at step 1, and stores through it at step 7 —
+        // so the binding has to be pinned before the right-hand side runs.
+        // `compound-assignment/S11.13.2_A6.*` and `assignment/S11.13.1_A6_*` are entirely
+        // about this. One `__proto__`-shaped corner costs a reference object; every other
+        // assignment is byte-for-byte what it was.
+        let pinned = self.cur().eval_can_declare;
+        if pinned {
+            self.emit_var(VarAction::MakeRef, &name.name);
+        }
         match op {
             AssignOp::Assign => {
                 self.expr(value)?;
                 self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                if pinned {
+                    // `[ref, v] -> [v, ref, v] -> [v]`, the same `insert2` fold the
+                    // member stores use.
+                    if keep {
+                        self.emit(Opcode::Insert2, &[]);
+                    }
+                    self.emit(Opcode::PutRefValue, &[]);
+                    self.state().no_value = !keep;
+                    self.state().cur_pos = saved;
+                    return Ok(());
+                }
                 // A discarded store to a *slot* consumes its value, so no copy
                 // is needed. A global store goes through `put_var`, which the
                 // reference always pairs with a `dup` — matching it keeps the
@@ -7483,7 +7523,16 @@ impl Compiler {
             }
             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
                 let end = self.new_label();
-                self.emit_var(VarAction::Get, &name.name);
+                // The pinned read leaves `[ref, v]`, so the branch that skips the store has
+                // to `nip` the reference away; the branch that stores consumes it.
+                self.emit_var(
+                    if pinned {
+                        VarAction::GetRef
+                    } else {
+                        VarAction::Get
+                    },
+                    &name.name,
+                );
                 self.state().cur_pos = saved;
                 self.emit(Opcode::Dup, &[]);
                 self.emit_logical_test(op);
@@ -7494,17 +7543,37 @@ impl Compiler {
                 // function is named `x` — the same rule plain assignment follows
                 // (`lgcl-*-namedevaluation-function`).
                 self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
-                self.emit(Opcode::Dup, &[]);
-                self.emit_var(VarAction::Put, &name.name);
+                if pinned {
+                    self.emit(Opcode::Insert2, &[]);
+                    self.emit(Opcode::PutRefValue, &[]);
+                } else {
+                    self.emit(Opcode::Dup, &[]);
+                    self.emit_var(VarAction::Put, &name.name);
+                }
                 self.place_label(end);
+                if pinned {
+                    self.emit(Opcode::Nip, &[]);
+                }
             }
             _ => {
-                self.emit_var(VarAction::Get, &name.name);
+                self.emit_var(
+                    if pinned {
+                        VarAction::GetRef
+                    } else {
+                        VarAction::Get
+                    },
+                    &name.name,
+                );
                 self.expr(value)?;
                 self.state().cur_pos = saved;
                 self.emit(compound_opcode(op), &[]);
-                self.emit(Opcode::Dup, &[]);
-                self.emit_var(VarAction::Put, &name.name);
+                if pinned {
+                    self.emit(Opcode::Insert2, &[]);
+                    self.emit(Opcode::PutRefValue, &[]);
+                } else {
+                    self.emit(Opcode::Dup, &[]);
+                    self.emit_var(VarAction::Put, &name.name);
+                }
             }
         }
         self.state().cur_pos = saved;
@@ -8193,6 +8262,9 @@ impl Compiler {
         state.inherited_with_names = self.cur().with_names.len();
         state.with_names = self.cur().with_names.clone();
         state.is_arrow = func.is_arrow;
+        // Known before the body is compiled, so an lvalue can decide whether to pin its
+        // reference before emitting the read. See [`FnState::eval_can_declare`].
+        state.eval_can_declare = func.has_direct_eval;
         state.created_in_block = self.cur().current_block;
         // A default anywhere in the parameter list is what gives the function two
         // variable environments. The reference decides this the same way: it scans the
@@ -8814,7 +8886,36 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                     }));
                     continue;
                 }
-                out.push(Some(variable_instruction(stack, current, *action, slot)));
+                if *action == VarAction::MakeRef {
+                    // A reference to a *local* has to keep working after the enclosing
+                    // frame is gone, and `get_ref_value` reads a cell — so the binding is
+                    // forced into one, exactly as the reference implementation's
+                    // `capture_var` does. Only an access that a direct `eval` in the same
+                    // function can shadow ever asks for this, so the cost is confined to
+                    // functions that contain one.
+                    match slot {
+                        Slot::Loc(index) => {
+                            if let Some(var) = stack[current].vars.get_mut(index as usize) {
+                                var.is_captured = true;
+                            }
+                        }
+                        Slot::Arg(index) => {
+                            if let Some(arg) = stack[current].args.get_mut(index as usize) {
+                                arg.is_captured = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let (opcode, mut operands) = variable_instruction(stack, current, *action, slot);
+                if *action == VarAction::MakeRef {
+                    // Operand 0 is the placeholder `variable_instruction` could not fill
+                    // in; the name is in hand here, and it has to be *interned* — this arm
+                    // bypasses `Insn::Fixed`, which is where `Op::Atom` normally becomes an
+                    // `Op::AtomId`.
+                    operands[0] = Op::AtomId(intern_atom(&mut stack[current], name));
+                }
+                out.push(Some((opcode, operands)));
             }
             Insn::CloseCaptured { name, block } => {
                 // The block matters: a loop variable is scoped to the `for` head's own
@@ -9394,6 +9495,23 @@ fn variable_instruction(
         _ => false,
     };
     let operand = vec![Op::Slot(slot)];
+    // `make_*_ref` carries the name as well as the slot: the reference's runtime resolution
+    // consults the names a direct `eval` has declared in this frame, which is a by-name
+    // question, so the atom cannot be dropped. `variable_instruction` never sees the name, so
+    // the caller patches operand 0 in (see `Compiler::emit_var`).
+    //
+    // Operand 1 is a *bare* slot index, not an `Op::Slot`: the opcode already says which
+    // table it counts in, and `OpFormat::AtomU16`'s second operand is written by the plain
+    // `u16` encoder, which an `Op::Slot` would silently skip — leaving the instruction two
+    // bytes short and the whole stream desynchronised.
+    let ref_slot = match slot {
+        Slot::Arg(index)
+        | Slot::Loc(index)
+        | Slot::VarRef(index)
+        | Slot::Global(index)
+        | Slot::GlobalDecl(index) => index,
+    };
+    let ref_operand = vec![Op::AtomId(0), Op::Int(ref_slot as i32)];
     match (action, slot) {
         (VarAction::Get, Slot::Loc(index)) => (
             if lexical {
@@ -9499,6 +9617,19 @@ fn variable_instruction(
         (VarAction::PutRef, Slot::Arg(_)) => (Opcode::PutArg, operand),
         (VarAction::PutRef, Slot::VarRef(_)) => (Opcode::PutVarRef, operand),
         (VarAction::PutRef, Slot::Global(_) | Slot::GlobalDecl(_)) => (Opcode::PutVarRef, operand),
+        // A reference pins the binding so that one lvalue can be read and stored without
+        // resolving the name in between. Which opcode builds it depends on where the
+        // binding lives; the atom rides along because the *runtime* resolution can still
+        // override the static answer — see `Interp::make_var_ref`.
+        (VarAction::MakeRef, Slot::Loc(_)) => (Opcode::MakeLocRef, ref_operand),
+        (VarAction::MakeRef, Slot::Arg(_)) => (Opcode::MakeArgRef, ref_operand),
+        (VarAction::MakeRef, Slot::VarRef(_)) => (Opcode::MakeVarRefRef, ref_operand),
+        (VarAction::MakeRef, Slot::Global(_) | Slot::GlobalDecl(_)) => {
+            (Opcode::MakeVarRef, vec![ref_operand[0].clone()])
+        }
+        // Reading through a reference does not consult the binding at all — the reference
+        // already points at it — so the slot plays no part.
+        (VarAction::GetRef, _) => (Opcode::GetRefValue, Vec::new()),
     }
 }
 

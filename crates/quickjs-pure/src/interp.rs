@@ -23,8 +23,8 @@ use js_gc::{Gc, Heap, WeakGc};
 
 use crate::object::{
     Callable, ClassDef, ClassId, ClosureEnv, CompiledCode, EvalScope, JsObject, LocalVars,
-    NativeFn, ObjectKind, Opaque, Property, PropertyKey, array_index, has_own, lookup_key,
-    lookup_key_above, same_proto,
+    NativeFn, ObjectKind, Opaque, Property, PropertyKey, RefTarget, array_index, has_own,
+    lookup_key, lookup_key_above, same_proto,
 };
 use crate::value::{Cell, Value, number_to_string};
 
@@ -10191,6 +10191,48 @@ impl<'a> Interp<'a> {
         Signal::Throw(self.make_error("ReferenceError", &message))
     }
 
+    /// The reference a `make_*_ref` opcode builds, from the object it produced.
+    fn reference_target(&mut self, offset: usize) -> JsResult<RefTarget> {
+        match self.peek(offset) {
+            Value::Object(object) => object.reference().ok_or_else(|| {
+                self.type_error("a reference operation on something that is not a reference")
+            }),
+            _ => Err(self.type_error("a reference operation on a non-object")),
+        }
+    }
+
+    /// `ResolveBinding(name)` for a name the compiler could only resolve statically as "a
+    /// global".
+    ///
+    /// Three answers, in the order §9.1.1.4 asks them:
+    ///
+    /// * a local a direct `eval` declared in this frame — the innermost variable
+    ///   environment, so it wins;
+    /// * an existing global binding or an existing property of the global object;
+    /// * nothing, which is an **unresolvable** reference (base `undefined`) rather than a
+    ///   failure: reading it throws and a sloppy write creates the global.
+    fn global_reference(&mut self, name: &crate::value::Wtf8) -> JsResult<RefTarget> {
+        if let Some((local_vars, phase)) = self.visible_local_vars() {
+            let key = name.to_string_lossy();
+            if local_vars.contains(&key)
+                && let Some(cell) = local_vars.get(&key, phase)
+            {
+                return Ok(RefTarget::Cell(cell));
+            }
+        }
+        let key = PropertyKey::String(name.clone());
+        let global = self.realm.global.clone();
+        let has = self.has_own_or_inherited(&global, &key)?;
+        Ok(RefTarget::Property {
+            base: if has {
+                Value::Object(global)
+            } else {
+                Value::Undefined
+            },
+            name: key,
+        })
+    }
+
     fn throw_reference(&self, name: &str) -> Signal {
         Signal::Throw(self.make_error("ReferenceError", &format!("'{name}' is not defined")))
     }
@@ -12073,6 +12115,137 @@ impl<'a> Interp<'a> {
                 let error_state = self.pop();
                 if !matches!(error_state, Value::Uninitialized) {
                     return Err(Signal::Throw(error_state));
+                }
+            }
+            // -- references -------------------------------------------------
+            //
+            // §6.2.5's Reference, as a value the operand stack can carry. Only emitted
+            // where a direct `eval` could declare a shadowing `var` between the read and
+            // the store (§13.15.3 resolves the lvalue once), so nothing hot goes through
+            // here.
+            MakeLocRef | MakeArgRef | MakeVarRefRef | MakeVarRef => {
+                let name = self.atom_wtf8(a as usize);
+                let target = match op {
+                    // A *global*: the name is looked up afresh, because an `eval` earlier in
+                    // this very function may already have declared it as a local, and
+                    // because an implicit global may not exist at all.
+                    MakeVarRef => self.global_reference(&name)?,
+                    // A slot. `eval_created_local` is the same override an ordinary
+                    // `get_var_ref` makes, so `eval("var x = 9"); x *= (…)` reads the eval's
+                    // `x` while `x *= (eval("var x = 2"), 4)` reads the outer one — the
+                    // difference is only *when* the reference was taken.
+                    // A slot. Three cases, and the first two are easy to confuse:
+                    //
+                    // * a *local* or *argument* — its cell number is in `loc_cell`/`arg_cell`,
+                    //   not the slot itself, and `resolve` has already forced it to be
+                    //   captured so a cell exists;
+                    // * a *global* reached through the closure table — the cell there is a
+                    //   placeholder (`is_global_slot`), so the binding has to be reached by
+                    //   name after all;
+                    // * anything else in the closure table — a real cell, but a direct `eval`
+                    //   may have shadowed the name with a fresh local, and that shadow is what
+                    //   an ordinary read would find.
+                    MakeVarRefRef if self.is_global_slot(b as usize) => {
+                        self.global_reference(&name)?
+                    }
+                    _ => {
+                        let slot = b as usize;
+                        let cell = match op {
+                            MakeLocRef => self
+                                .frame()
+                                .code
+                                .loc_cell
+                                .get(slot)
+                                .copied()
+                                .filter(|cell| *cell >= 0)
+                                .and_then(|cell| self.frame().cells.get(cell as usize).cloned()),
+                            MakeArgRef => self
+                                .frame()
+                                .code
+                                .arg_cell
+                                .get(slot)
+                                .copied()
+                                .filter(|cell| *cell >= 0)
+                                .and_then(|cell| self.frame().cells.get(cell as usize).cloned()),
+                            _ => self.eval_created_local(slot),
+                        };
+                        match cell.or_else(|| self.frame().env.cells.get(slot).cloned()) {
+                            Some(cell) => RefTarget::Cell(cell),
+                            None => {
+                                return Err(Signal::Throw(self.make_error(
+                                    "InternalError",
+                                    "a reference to a slot with no cell",
+                                )));
+                            }
+                        }
+                    }
+                };
+                let object = self.new_object(None);
+                object.set_reference(target);
+                self.push(Value::Object(object));
+            }
+            GetRefValue => {
+                // `[ref] -> [ref, value]`: the reference stays, exactly like a `get_field2`,
+                // so a second half can store through it.
+                let reference = self.reference_target(0)?;
+                let value = match reference {
+                    RefTarget::Cell(cell) => cell.get(),
+                    RefTarget::Property { base, name } => {
+                        // An unresolvable reference is a name that is on neither the global
+                        // binding table nor the global object, and reading one is a
+                        // `ReferenceError` in every mode (§6.2.5.5).
+                        if matches!(base, Value::Undefined) {
+                            return Err(self.throw_reference(
+                                &name
+                                    .as_wtf8()
+                                    .map(|t| t.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                            ));
+                        }
+                        self.get_property_key(
+                            base.as_object().ok_or_else(|| {
+                                self.type_error("a reference base must be an object")
+                            })?,
+                            &name,
+                        )?
+                        .unwrap_or(Value::Undefined)
+                    }
+                };
+                self.push(value);
+            }
+            PutRefValue => {
+                // `[ref, value] -> []`.
+                let value = self.pop();
+                let reference = self.reference_target(0)?;
+                self.pop();
+                match reference {
+                    RefTarget::Cell(cell) => cell.set(value),
+                    RefTarget::Property { base, name } => {
+                        if matches!(base, Value::Undefined) {
+                            // Sloppy code creates the global; strict code refuses
+                            // (§9.1.1.4.6 `SetMutableBinding` on an unresolvable name).
+                            if self.current_strict() {
+                                return Err(self.throw_reference(
+                                    &name
+                                        .as_wtf8()
+                                        .map(|t| t.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
+                                ));
+                            }
+                            let global = self.realm.global.clone();
+                            self.set_property_with_key(
+                                &global,
+                                &name,
+                                value,
+                                DeleteFailure::Ignore,
+                            )?;
+                        } else {
+                            let object = base.as_object().ok_or_else(|| {
+                                self.type_error("a reference base must be an object")
+                            })?;
+                            self.set_property_with_key(object, &name, value, DeleteFailure::Throw)?;
+                        }
+                    }
                 }
             }
             UsingDisposeAsync => {

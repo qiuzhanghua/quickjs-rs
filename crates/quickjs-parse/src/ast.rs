@@ -340,6 +340,19 @@ pub struct Function {
     pub strict: bool,
     /// `=>`
     pub is_arrow: bool,
+    /// Whether the body contains a call whose callee is the identifier `eval`.
+    ///
+    /// A *direct* `eval` can declare `var`s in this function's variable environment, so a
+    /// name that resolves into an enclosing one today may resolve to a fresh binding after
+    /// the eval runs. Anything that resolves a binding once and uses it twice — a compound
+    /// assignment, `x = (eval("var x"), 1)` — needs to know that *before* it emits the first
+    /// half, which is why the parser records it rather than the compiler discovering it
+    /// part-way through the right-hand side.
+    ///
+    /// Deliberately over-approximate: `eval?.()`, `(0, eval)()` and an `eval` inside a
+    /// nested function all set it, and none of them can actually declare anything here.
+    /// The cost is a reference object in a function that already contains one.
+    pub has_direct_eval: bool,
     /// Source range.
     pub span: Span,
     /// Range of the parameter list, for error messages and `length`.
