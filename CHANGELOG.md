@@ -2,6 +2,56 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.37 — 2026-12-06
+
+**直接 `eval` 的变量环境。**
+`test/language` **23289 → 23323（99.3%）**，失败 **210 → 176**；`test/built-ins` 仍
+**18351/18351、0 失败**。`eval-code/direct` 265 → **280/286**，`eval-code/indirect`
+44 → **51/60**。
+
+### `eval` 的 `let` 有自己的环境
+
+§19.2.1.3 给每次求值建一个**新的**声明式环境，所以 `eval("let x = 3")` 之后 `x` 不该存在。
+我们把 eval 体当普通脚本编译，顶层 `let` 就进了 realm 的全局词法表。现在解析器路径上多一个
+`Compiler::eval_body`，把顶层的 `let`/`const`/`class` 编成 eval 帧自己的局部——`var` 不动，
+那些归调用者的变量环境，由运行时负责。
+
+`$262.evalScript` **不是** eval：test262 的 `global-code/script-decl-lex*` 要它建全局词法
+绑定，而 `(0, eval)` 建不了。所以跑测试的宿主改成 `std.evalScript`（`--std`），那条路径
+显式标成非 eval 体。
+
+### `var` 撞上调用者的词法绑定是 `SyntaxError`
+
+`let x; eval("var x")` → `SyntaxError`；但**间接** eval 不算，因为它的 `varEnv` 就是全局
+环境，§19.2.1.3 那条"从 thisLex 走到 varEnv"的循环没有东西可走
+（`eval-code/indirect/var-env-lower-lex-non-strict`）。这里有个陷阱：`eval_caller` 是
+`Option<Option<usize>>`，外层 `Some` 只表示"字段被写过"，问 `is_some()` 永远为真——得
+`flatten()`。
+
+顺带：闭包表里每条 `GlobalDecl` 既可能是声明也可能只是**提及**，只有声明才该参与冲突检查
+（否则 `for (let a …) eval("() => a")` 会被当成声明了 `a`）；`arguments` 也不算词法绑定。
+
+### 严格 eval 的 `var` 是它自己的
+
+`put_global`/`get_global` 里 `eval_scope` 现在排在调用者绑定**之前**：严格 eval 声明的名字
+必须压过调用者的同名变量，且读和写要一致。`eval_scope` 也从单个 `Option` 变成**栈**，
+因为 eval 会嵌套——`eval("var o='str2'; eval('o')")` 内层得看见外层。
+
+### `eval("function NaN(){}")` 是 `TypeError`
+
+`var` 走 `CanDeclareGlobalVar`（存在即通过），函数声明走 `CanDeclareGlobalFunction`（既有
+属性不可配置时还要求它是可写可枚举的数据属性）。`ClosureVar` 因此多了 `is_function_decl`。
+
+### `new.target` 在直接 eval 里
+
+顶层 `eval("new.target")` 是 `SyntaxError`——§19.2.1.1 问的是**调用者的函数**，而脚本体不是
+函数。箭头里也一样，要看的是最近的非箭头帧。`Function` 因此多了 `is_script_body`。
+
+### 还差的
+
+`var-env-*-new-delete`（eval 声明的绑定可删、删掉后闭包读取要 `ReferenceError`）、
+`parse-failure-5`、`var-env-func-init-global-update-configurable`。
+
 ## v0.17.36 — 2026-12-06
 
 **左值只解析一次：`x *= (eval("var x = 2"), 4)`。**

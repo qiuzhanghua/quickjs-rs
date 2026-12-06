@@ -1109,10 +1109,16 @@ pub struct Interp<'a> {
     /// Strict eval gets a *fresh* variable environment, so a `var` inside it does not
     /// become a global. Name lookups still fall through to the realm, which is why
     /// `eval("a")` sees a global `a` and `eval("a = 3")` writes it.
-    eval_scope: Option<BTreeMap<String, Value>>,
+    /// A **stack**, innermost last, because evals nest: the inner eval of
+    /// `eval("var a; eval('a')")` must still see the outer one's `a`, and each strict eval
+    /// gets a fresh environment of its own layered over the previous.
+    eval_scope: Vec<BTreeMap<String, Value>>,
     /// How deep the interpreter currently is inside an `eval`, so a `var` it declares can
     /// be created configurable — the distinction `(1, eval)("var g")` exists to exploit.
     eval_depth: usize,
+    /// Whether the program currently being compiled is an `eval` body rather than a
+    /// global script. See [`Compiler::eval_body`].
+    compiling_eval_body: bool,
     /// The calling frame's own bindings, which the running `eval` can read and write.
     ///
     /// Held separately from [`Interp::eval_scope`] because these already exist: reads
@@ -1420,8 +1426,9 @@ impl<'a> Interp<'a> {
                 cache.resize_with(GLOBAL_CACHE_SLOTS, || None);
                 cache
             },
-            eval_scope: None,
+            eval_scope: Vec::new(),
             eval_depth: 0,
+            compiling_eval_body: false,
             eval_bindings: Vec::new(),
             eval_arguments: None,
             eval_with: None,
@@ -3993,7 +4000,7 @@ impl<'a> Interp<'a> {
     /// for a `Function` body; a *direct* eval that reads a local variable would need
     /// the compiler to hand its variable environment over, which is not implemented.
     pub fn eval_in_global(&mut self, source: &str) -> JsResult<Value> {
-        self.eval_in_global_named(source, EVAL_FILE, false)
+        self.eval_in_global_named(source, EVAL_FILE, false, true)
     }
 
     /// `std.evalScript(source)`: the same evaluation, reported under its own file name.
@@ -4002,7 +4009,10 @@ impl<'a> Interp<'a> {
     /// shows `<evalScript>` — and the name is visible in every stack trace that passes
     /// through the code, so they cannot share one constant.
     pub fn eval_script_in_global(&mut self, source: &str, barrier: bool) -> JsResult<Value> {
-        self.eval_in_global_named(source, EVAL_SCRIPT_FILE, barrier)
+        // *Not* an eval body: `evalScript` evaluates a global script, so its top-level
+        // `let`/`const`/`class` are global lexical bindings that outlive the call — which
+        // is exactly what `global-code/script-decl-lex*` assert.
+        self.eval_in_global_named(source, EVAL_SCRIPT_FILE, barrier, false)
     }
 
     /// Evaluate `source` as a global script, reported under `file`.
@@ -4016,6 +4026,7 @@ impl<'a> Interp<'a> {
         source: &str,
         file: &str,
         barrier: bool,
+        is_eval: bool,
     ) -> JsResult<Value> {
         // Marked for the duration, so `declare_var_global` knows a `var` from here is an
         // eval-created global binding — configurable, unlike a script's own `var`.
@@ -4024,7 +4035,7 @@ impl<'a> Interp<'a> {
             let depth = self.frames.len();
             self.trace_barriers.push(depth);
         }
-        let result = self.eval_in_global_inner(source, file);
+        let result = self.eval_in_global_inner(source, file, is_eval);
         if barrier {
             self.trace_barriers.pop();
         }
@@ -4032,8 +4043,11 @@ impl<'a> Interp<'a> {
         result
     }
 
-    fn eval_in_global_inner(&mut self, source: &str, file: &str) -> JsResult<Value> {
-        let compiled = self.compile_global_script(source, file, false)?;
+    fn eval_in_global_inner(&mut self, source: &str, file: &str, is_eval: bool) -> JsResult<Value> {
+        self.compiling_eval_body = is_eval;
+        let compiled = self.compile_global_script(source, file, false);
+        self.compiling_eval_body = false;
+        let compiled = compiled?;
         let strict = compiled.strict;
         self.run_eval_script(compiled, strict)
     }
@@ -4116,7 +4130,19 @@ impl<'a> Interp<'a> {
             // can see them; see `Interp::eval_private_names`.
             private_names: private.iter().map(|entry| entry.name.clone()).collect(),
             arguments_allowed: site.is_none_or(|site| site.arguments_allowed),
-            new_target_allowed: site.is_some(),
+            // §19.2.1.1 asks the *caller's* function for `new.target`, and a script or
+            // module body is not one: at the top level `eval('new.target')` is a
+            // `SyntaxError`, not `undefined` (`eval-code/direct/new.target`).
+            // The *nearest non-arrow* frame, because an arrow has no `new.target` of its
+            // own and `() => eval("new.target")` at the top level is still a
+            // `SyntaxError` (`new.target-arrow`).
+            new_target_allowed: site.is_some()
+                && !self
+                    .frames
+                    .iter()
+                    .rposition(|frame| !frame.code.code.is_arrow)
+                    .map(|index| self.frames[index].code.code.is_script_body)
+                    .unwrap_or(true),
         };
         // A *global* eval is not a function body: `new.target` and `super` are out of
         // reach there. Its `{async: true}` form differs in the other direction — the body
@@ -4142,10 +4168,11 @@ impl<'a> Interp<'a> {
                 )));
             }
         };
+        let is_eval_body = self.compiling_eval_body;
         let mut compiled = match if async_body {
-            js_compile::compile_eval_with_private(&program, &private, true)
+            js_compile::compile_eval_with_private(&program, &private, true, is_eval_body)
         } else {
-            js_compile::compile_eval_with_private(&program, &private, false)
+            js_compile::compile_eval_with_private(&program, &private, false, is_eval_body)
         } {
             Ok(compiled) => compiled,
             // A construct the compiler does not handle yet is reported the same way a
@@ -4330,11 +4357,9 @@ impl<'a> Interp<'a> {
         // object, so `eval("var gv=1")` leaves `gv` globally visible. Deciding this on
         // strictness alone is the spec's rule; getting it wrong made every sloppy `var`
         // vanish into a scope nobody reads back from.
-        let previous_scope = if code_strict {
-            self.eval_scope.replace(BTreeMap::new())
-        } else {
-            None
-        };
+        if code_strict {
+            self.eval_scope.push(BTreeMap::new());
+        }
         // Only a *direct* eval inherits the caller's arguments object. An indirect one runs
         // in global scope, where `arguments` means whatever the global object says — which
         // is why `var arguments = 1; class C { x = (0, eval)('arguments;') }` answers `1`
@@ -4388,7 +4413,9 @@ impl<'a> Interp<'a> {
         } else {
             self.execute(compiled, env, this, Vec::new(), callee)
         };
-        self.eval_scope = previous_scope;
+        if code_strict {
+            self.eval_scope.pop();
+        }
         self.eval_arguments = previous_arguments;
         self.eval_with = previous_with;
         self.eval_new_target = previous_new_target;
@@ -4419,24 +4446,112 @@ impl<'a> Interp<'a> {
         strict: bool,
     ) -> JsResult<()> {
         if strict {
+            // A strict eval declares nothing outside itself, so none of the checks below
+            // apply — they are all about the environment the declarations land in.
             return Ok(());
         }
-        // A `var` this eval would declare on the global object, where there is no room for it.
-        let global = &self.realm.global;
-        if !global.is_extensible() {
-            for var in closure_vars {
-                if var.is_lexical || var.name == "*default*" {
-                    continue;
-                }
-                let declare = matches!(
+        // §19.2.1.3 step 5.a: a `var` name that the *caller's* lexical environment already
+        // binds is a `SyntaxError`, because the declaration would have to go into a
+        // variable environment that sits inside that binding. `{ let x; eval("var x") }`
+        // and a top-level `let x; eval("var x")` are both refused
+        // (`var-env-lower-lex-non-strict`, `var-env-global-lex-non-strict`).
+        //
+        // The realm's `let`/`const`/`class` table is the global case; a caller frame's
+        // lexical local is the nested one. `EvalSlot::Local` covers both, so the check has
+        // to ask each binding whether it is lexical — which the *compiled code* knows.
+        // A **declaration**, not a mention: the closure table carries an entry for every
+        // global name the body touches, and only `GlobalDecl` means the eval itself would
+        // create the binding. Without this, `for (let a …) eval("() => a")` looked like an
+        // eval declaring `a` and was refused.
+        let var_names = closure_vars.iter().filter(|var| {
+            !var.is_lexical
+                // `arguments` is not a lexical declaration wherever it appears: the
+                // implicit one is var-like, and a *parameter* named `arguments` is handled
+                // by the parameter-scope rule further down. Treating it as lexical made
+                // every `eval("var arguments")` inside a nested arrow a `SyntaxError`.
+                && var.name != "*default*"
+                && var.name != "arguments"
+                && matches!(
                     var.closure_type,
                     js_compile::bytecode::ClosureType::GlobalDecl
-                );
-                if declare && global.own_property(&var.name).is_none() {
-                    return Err(Signal::Throw(self.make_error(
-                        "TypeError",
-                        "cannot declare a global in a non-extensible global object",
-                    )));
+                )
+        });
+        for var in var_names {
+            if self.realm.globals.contains_key(&var.name) {
+                return Err(Signal::Throw(self.make_error(
+                    "SyntaxError",
+                    &format!(
+                        "eval declares '{}', which an enclosing lexical binding also names",
+                        var.name
+                    ),
+                )));
+            }
+            // Only a *direct* eval has a caller environment to collide with. An indirect
+            // one declares into the global environment, whose `thisLex` is already
+            // `varEnv`, so the walk in §19.2.1.3 step 5.d has nothing to traverse —
+            // `{ let x; (0, eval)("var x") }` is legal
+            // (`eval-code/indirect/var-env-lower-lex-non-strict`).
+            let lexical = self.eval_caller.flatten().is_some()
+                && self.eval_bindings.iter().any(|binding| {
+                    binding.name == var.name
+                        && matches!(binding.slot, EvalSlot::Local)
+                        && self
+                            .frames
+                            .get(binding.frame)
+                            .and_then(|frame| frame.code.code.vars.get(binding.index))
+                            .is_some_and(|local| local.is_lexical)
+                });
+            if lexical {
+                return Err(Signal::Throw(self.make_error(
+                    "SyntaxError",
+                    &format!(
+                        "eval declares '{}', which an enclosing lexical binding also names",
+                        var.name
+                    ),
+                )));
+            }
+        }
+        // A `var` this eval would declare on the global object, where there is no room for it.
+        //
+        // Two different rules, and the difference is the whole reason `ClosureVar` carries
+        // `is_function_decl`:
+        //
+        // * `CanDeclareGlobalVar` — `var` — only asks that the global object be extensible
+        //   when the property does not exist at all, so `eval("var NaN")` is fine.
+        // * `CanDeclareGlobalFunction` also refuses an existing property that is
+        //   non-configurable unless it is a writable, enumerable data property, so
+        //   `eval("function NaN(){}")` is a `TypeError`
+        //   (`non-definable-global-function`).
+        let global = &self.realm.global;
+        for var in closure_vars {
+            if var.is_lexical || var.name == "*default*" {
+                continue;
+            }
+            if !matches!(
+                var.closure_type,
+                js_compile::bytecode::ClosureType::GlobalDecl
+            ) {
+                continue;
+            }
+            match global.own_property(&var.name) {
+                None => {
+                    if !global.is_extensible() {
+                        return Err(Signal::Throw(self.make_error(
+                            "TypeError",
+                            "cannot declare a global in a non-extensible global object",
+                        )));
+                    }
+                }
+                Some(existing) => {
+                    if var.is_function_decl
+                        && !existing.configurable
+                        && !(!existing.is_accessor() && existing.writable && existing.enumerable)
+                    {
+                        return Err(Signal::Throw(self.make_error(
+                            "TypeError",
+                            &format!("cannot declare global function '{}'", var.name),
+                        )));
+                    }
                 }
             }
         }
@@ -5452,7 +5567,7 @@ impl<'a> Interp<'a> {
             && self.eval_with.is_none()
             && self.eval_arguments.is_none()
             && self.eval_bindings.is_empty()
-            && self.eval_scope.is_none()
+            && self.eval_scope.is_empty()
             // **Not** `frame().local_vars.is_none()`: a closure created inside a frame
             // that ran a direct `eval("var z = 1")` inherits the eval's variables through
             // its `ClosureEnv`, so the test has to be the same one the general path makes.
@@ -5500,18 +5615,15 @@ impl<'a> Interp<'a> {
         if let Some(value) = self.with_lookup(name)? {
             return Ok(value);
         }
-        // A variable a direct `eval` declared shadows everything the compiler resolved,
-        // including an enclosing function's binding: the eval put it in the caller's own
-        // variable environment, which is nearer than any captured scope.
-        if let Some((local_vars, phase)) = self.visible_local_vars()
-            && let Some(cell) = local_vars.get(name, phase)
-        {
-            return Ok(cell.get());
-        }
-        // The frame that called `eval` is the innermost scope the eval'd code sees, so
-        // its local `a` wins over a global `a`.
-        if let Some(value) = self.eval_binding_value(name) {
-            return Ok(value);
+        // A name a **running** eval declared itself outranks the caller's bindings — that
+        // is what makes a strict eval's `var` private to it. It has to come first here, and
+        // first in `put_global`, or a nested eval would read the caller's variable while
+        // writing its own: `eval("var o = 'str2'; eval('o')")` inside a function that also
+        // has an `o`.
+        for scope in self.eval_scope.iter().rev() {
+            if let Some(value) = scope.get(name) {
+                return Ok(value.clone());
+            }
         }
         // A closure created by an `eval` resolves its free names against the bindings
         // that eval saw, even after the eval (and its frames) are gone.
@@ -5528,13 +5640,21 @@ impl<'a> Interp<'a> {
             }
             return Ok(value);
         }
+        // A variable a direct `eval` declared shadows everything the compiler resolved,
+        // including an enclosing function's binding: the eval put it in the caller's own
+        // variable environment, which is nearer than any captured scope.
+        if let Some((local_vars, phase)) = self.visible_local_vars()
+            && let Some(cell) = local_vars.get(name, phase)
+        {
+            return Ok(cell.get());
+        }
+        // The frame that called `eval` is the innermost scope the eval'd code sees, so
+        // its local `a` wins over a global `a`.
+        if let Some(value) = self.eval_binding_value(name) {
+            return Ok(value);
+        }
         // A binding declared by the strict `eval` currently running shadows anything
         // further out, so `eval("var v = 1")`'s `v` is found before `globalThis.v`.
-        if let Some(scope) = &self.eval_scope
-            && let Some(value) = scope.get(name)
-        {
-            return Ok(value.clone());
-        }
         if lexical {
             // A lexical global is a binding in a side table, so the dead zone is
             // visible and it is nowhere on the global object.
@@ -5596,6 +5716,33 @@ impl<'a> Interp<'a> {
             self.set_property_with(&owner, &name, value, DeleteFailure::Ignore)?;
             return Ok(());
         }
+        // A *strict* eval has a variable environment of its own, so a name it declared
+        // there shadows the caller's binding of the same name: in
+        // `function f(){ "use strict"; var v = 0; eval("var v = 1") }` the outer `v` must
+        // stay 0 (`eval-code/direct/var-env-var-strict-caller`). `eval_scope` is `Some`
+        // only while such an eval runs, and holds only the names it declared, so this is
+        // narrower than it looks.
+        //
+        // It sits ahead of the caller's bindings below on purpose: the *reads* take the
+        // same order (`get_global`), and a store that disagreed with its own read would
+        // write somewhere the eval cannot see.
+        let closure_scope = self
+            .frame()
+            .env
+            .eval_scope
+            .as_ref()
+            .and_then(|scope| scope.get(&name))
+            .cloned();
+        if let Some(cell) = closure_scope {
+            cell.set(value);
+            return Ok(());
+        }
+        for scope in self.eval_scope.iter_mut().rev() {
+            if let Some(slot) = scope.get_mut(&name) {
+                *slot = value;
+                return Ok(());
+            }
+        }
         // A variable the running eval *declared* takes the write before any caller
         // binding: `eval("var c = 1")` creates `c` in the eval's own variable
         // environment even when an enclosing function has a `var c` of its own.
@@ -5612,28 +5759,9 @@ impl<'a> Interp<'a> {
         if self.set_eval_binding(&name, &value)? {
             return Ok(());
         }
-        // A closure that outlived its `eval` writes through to the same cell it reads.
-        if let Some(cell) = self
-            .frame()
-            .env
-            .eval_scope
-            .as_ref()
-            .and_then(|scope| scope.get(&name))
-            .cloned()
-        {
-            cell.set(value);
-            return Ok(());
-        }
-        // Inside a strict `eval`, a name it declared itself is stored there. An
-        // *assignment* to a name nobody declared is not a declaration, so it falls
-        // through: strict mode raises `ReferenceError` for it, which is what
+        // An *assignment* to a name nobody declared is not a declaration, so it falls
+        // through to the global: strict mode raises `ReferenceError` for it, which is what
         // `eval("1 + (@not_def = 1)")` has to do.
-        if let Some(scope) = self.eval_scope.as_mut()
-            && scope.contains_key(&name)
-        {
-            scope.insert(name, value);
-            return Ok(());
-        }
         if lexical {
             if let Some(cell) = self.realm.globals.get(&name).cloned() {
                 // A lexical global starts out `Uninitialized` and only `init_global` ends
@@ -5918,18 +6046,18 @@ impl<'a> Interp<'a> {
         // eval's scope, not to the global object: `eval("var v = 1")` must not make
         // `typeof v` answer `"number"` afterwards. A name the realm already has is
         // initialised in place, which is what a re-declaration inside eval does.
-        if self.eval_scope.is_some() && !lexical && !self.global_knows(&name) {
+        if !self.eval_scope.is_empty() && !lexical && !self.global_knows(&name) {
             self.eval_scope
-                .as_mut()
+                .last_mut()
                 .expect("checked above")
                 .insert(name, value);
             return Ok(());
         }
-        if let Some(scope) = self.eval_scope.as_mut()
-            && scope.contains_key(&name)
-        {
-            scope.insert(name, value);
-            return Ok(());
+        for scope in self.eval_scope.iter_mut().rev() {
+            if let Some(slot) = scope.get_mut(&name) {
+                *slot = value;
+                return Ok(());
+            }
         }
         if lexical {
             // The cell exists (created at declaration time) holding the dead-zone
@@ -16012,7 +16140,7 @@ impl<'a> Interp<'a> {
         // A strict `eval`'s `var` belongs to the eval's own scope: declaring it on the
         // global object is exactly the leak `typeof my_var === "undefined"` after
         // `eval("var my_var=2")` rules out.
-        if let Some(scope) = self.eval_scope.as_mut() {
+        if let Some(scope) = self.eval_scope.last_mut() {
             scope.entry(name.to_string()).or_insert(Value::Undefined);
             return;
         }
@@ -16024,6 +16152,17 @@ impl<'a> Interp<'a> {
             cell.set(Value::Undefined);
             return;
         }
+        // The caller's frame already binds the name, so the declaration is satisfied by
+        // that binding and there is nothing new to create. Without this the fall-through
+        // below declared a *global* as well, so `var q; eval("var q = 5")` left a
+        // `globalThis.q` behind (`eval-code/direct/var-env-var-init-local-exstng`).
+        if self.eval_caller.flatten().is_some_and(|caller| {
+            self.eval_bindings
+                .iter()
+                .any(|binding| binding.name == name && binding.frame == caller)
+        }) {
+            return;
+        }
         let global = self.realm.global.clone();
         if global.own_property(name).is_some() {
             return;
@@ -16032,7 +16171,7 @@ impl<'a> Interp<'a> {
         // eval — `(1, eval)("var g")` — is created with `configurable: true`, which is the
         // whole point of that trick and what lets `Object.defineProperty` reshape it
         // afterwards. `eval_scope` is `Some` while an eval is running.
-        let from_eval = self.eval_depth > 0 || self.eval_scope.is_some();
+        let from_eval = self.eval_depth > 0 || !self.eval_scope.is_empty();
         global.define(
             name,
             Property {

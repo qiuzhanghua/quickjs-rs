@@ -538,6 +538,8 @@ struct FnState {
     /// no `this` of its own — but its top-level declarations are *module*-scoped
     /// instead of global, which is what this flag changes.
     is_module: bool,
+    /// Whether this frame is an `eval` body; see [`Compiler::eval_body`].
+    is_eval_body: bool,
     /// Whether the function is an arrow, which never gets its own `arguments`.
     is_arrow: bool,
     /// The name a *named function expression* binds inside its own body.
@@ -740,6 +742,7 @@ impl FnState {
             line: 1,
             column: 1,
             is_script: false,
+            is_eval_body: false,
             is_module: false,
             is_arrow: false,
             defined_args: 0,
@@ -794,6 +797,13 @@ impl FnState {
         if self.is_module {
             return false;
         }
+        // An `eval` body's lexical declarations belong to the environment §19.2.1.3 creates
+        // for that one evaluation, so they stay locals of the eval's own frame. Its `var`s
+        // do declare globally here — the runtime moves them into the caller's variable
+        // environment — because the compiler cannot tell whether the caller has a function.
+        if self.is_eval_body && def.is_lexical {
+            return false;
+        }
         self.is_script && (!def.is_lexical || self.current_block == self.body_block)
     }
 }
@@ -804,6 +814,15 @@ pub struct Compiler {
     /// `Function.prototype.toString`.
     source: Option<String>,
     module: bool,
+    /// Whether the program is an **`eval` body** rather than a script.
+    ///
+    /// §19.2.1.3 declares an eval's `let`/`const`/`class` in a fresh declarative environment
+    /// created for that one evaluation, so they must not reach the realm's global lexical
+    /// table: `eval("let x = 3")` leaves `x` unbound afterwards, and judging by
+    /// `typeof xNonStrict` is exactly what `eval-code/direct/lex-env-distinct-let` does.
+    /// The `var`s are a separate matter — those belong to the caller's variable environment,
+    /// which the *runtime* resolves.
+    eval_body: bool,
     /// Whether the program itself is the body of an `async` function.
     ///
     /// This is the reference's `JS_EVAL_FLAG_ASYNC`: the body may `await`, and its
@@ -1081,12 +1100,19 @@ pub fn compile_eval_with_private(
     program: &Program,
     private: &[EvalPrivate],
     suspensible: bool,
+    eval_body: bool,
 ) -> Result<CompiledFunction, SyntaxError> {
     let mut compiler = if suspensible {
-        Compiler::for_suspensible_script()
+        let mut compiler = Compiler::new(false);
+        compiler.async_body = true;
+        compiler
     } else {
         Compiler::new(false)
     };
+    // `evalScript` reaches this same function but evaluates a *global script*, whose
+    // top-level `let` is a global lexical binding; only a real `eval` gets the
+    // per-evaluation environment §19.2.1.3 creates.
+    compiler.eval_body = eval_body;
     if !private.is_empty() {
         let scope: std::collections::HashMap<String, PrivateUse> = private
             .iter()
@@ -1116,6 +1142,7 @@ impl Compiler {
         Compiler {
             source: None,
             module,
+            eval_body: false,
             async_body: false,
             stack: Vec::new(),
             private_scopes: Vec::new(),
@@ -1123,11 +1150,13 @@ impl Compiler {
         }
     }
 
+    /// Create a compiler for an `eval` body.
     /// Create a compiler for a script whose top level is an `async` function body.
     fn for_suspensible_script() -> Compiler {
         Compiler {
             source: None,
             module: false,
+            eval_body: false,
             async_body: true,
             stack: Vec::new(),
             private_scopes: Vec::new(),
@@ -1143,6 +1172,7 @@ impl Compiler {
         // is having no `arguments` of its own and no receiver — see `is_module`.
         state.is_script = !self.module;
         state.is_module = self.module;
+        state.is_eval_body = self.eval_body;
         if self.module {
             state.module = Some(ModuleMeta::default());
         }
@@ -2653,7 +2683,15 @@ impl Compiler {
                 if let Some(name) = &func.name {
                     // A function declaration is a `var` binding that happens to
                     // hold a function, not a lexical one.
-                    let def = VarDef::var(name.name.clone());
+                    let mut def = VarDef::var(name.name.clone());
+                    // Marked so that an `eval` establishing it can apply
+                    // `CanDeclareGlobalFunction` rather than the laxer `var` rule. Only
+                    // the *global* form is marked: the kind is printed by the
+                    // disassembler, and a local function declaration is `var g` there,
+                    // exactly like the reference.
+                    if self.cur().declares_globally(&def) {
+                        def.kind = crate::bytecode::VarKind::GlobalFunctionDecl;
+                    }
                     self.declare_var(&name.name.clone(), def);
                 }
                 // The function object is created when the scope is entered, so it
@@ -3225,6 +3263,8 @@ impl Compiler {
                 existing.closure_type = ClosureType::GlobalDecl;
                 existing.is_const = def.is_const;
                 existing.is_lexical = def.is_lexical;
+                existing.is_function_decl =
+                    def.kind == crate::bytecode::VarKind::GlobalFunctionDecl;
             }
             return;
         }
@@ -3232,6 +3272,7 @@ impl Compiler {
             name: name.to_string(),
             is_const: def.is_const,
             is_lexical: def.is_lexical,
+            is_function_decl: def.kind == crate::bytecode::VarKind::GlobalFunctionDecl,
             closure_type: ClosureType::GlobalDecl,
             var_idx: 0,
         });
@@ -3261,6 +3302,7 @@ impl Compiler {
             name: name.to_string(),
             is_const: def.is_const,
             is_lexical: def.is_lexical,
+            is_function_decl: false,
             closure_type: ClosureType::ModuleDecl,
             var_idx: 0,
         });
@@ -3303,6 +3345,7 @@ impl Compiler {
             // the cell an import is in its dead zone, and reading it there must say so
             // rather than answer `undefined`.
             is_lexical: true,
+            is_function_decl: false,
             closure_type: ClosureType::ModuleImport,
             var_idx: 0,
         });
@@ -8664,6 +8707,9 @@ impl Compiler {
             kind: state.kind,
             strict: state.strict,
             is_derived_constructor: matches!(state.ctor_kind, CtorKind::Derived),
+            // `is_script`/`is_module` are set only on the outermost function, which is
+            // exactly the "script, eval or module body" the flag names.
+            is_script_body: state.is_script || state.is_module,
             is_arrow: state.is_arrow,
             has_parameter_expressions: state.has_parameter_expressions,
             simple_parameter_list: state.simple_parameter_list,
@@ -9452,6 +9498,9 @@ fn ensure_closure(
         name: name.to_string(),
         is_const,
         is_lexical,
+        // Only a declaration in the script's own scope can be one, and that path records
+        // it directly (`declare_global`); a capture of it forwards the name, not the kind.
+        is_function_decl: false,
         closure_type,
         var_idx: var_idx as u16,
     });

@@ -341,6 +341,15 @@ pub struct ClosureVar {
     pub is_const: bool,
     /// Whether the captured binding is block-scoped.
     pub is_lexical: bool,
+    /// Whether the captured binding is a hoisted **function declaration**.
+    ///
+    /// Only the *global* case needs to know: an `eval` that declares a function
+    /// establishes it with `CanDeclareGlobalFunction`, which refuses a non-configurable
+    /// property unless it is a writable, enumerable data property. `CanDeclareGlobalVar`
+    /// — the `var` rule — accepts anything that merely exists. `eval("function NaN(){}")`
+    /// is therefore a `TypeError` while `eval("var NaN")` is fine
+    /// (`eval-code/direct/non-definable-global-function`).
+    pub is_function_decl: bool,
     /// How the closure reaches it.
     pub closure_type: ClosureType,
     /// Index into the parent's locals, arguments or reference cells.
@@ -558,6 +567,12 @@ pub struct Function {
     /// where a base one silently keeps `this`. The runtime cannot tell the two apart from
     /// the bytecode alone, so the flag rides along.
     pub is_derived_constructor: bool,
+    /// Whether this is a **script**, `eval` or module body rather than a function.
+    ///
+    /// The distinction is observable to an `eval` inside it: §19.2.1.1 asks the *caller's*
+    /// function for `new.target`, and a script body has none — `eval('new.target')` at the
+    /// top level is a `SyntaxError`, not `undefined`.
+    pub is_script_body: bool,
     /// Whether this came from an arrow function.
     ///
     /// An arrow has no `this` and no `new.target` of its own, so the runtime has to know

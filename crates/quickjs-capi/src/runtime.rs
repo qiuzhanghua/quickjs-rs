@@ -1114,7 +1114,9 @@ pub(crate) unsafe fn eval_with_this_raw(
         // script cannot start while another is running.
         let outcome = match this {
             Some(this) => interp.eval_script_with_this(&source, &name, this),
-            None => interp.eval_in_global_named(&source, &name, false),
+            // `JS_Eval` is not a JavaScript `eval`: the source is a global script, so
+            // its top-level `let` must remain a global lexical binding.
+            None => interp.eval_in_global_named(&source, &name, false, false),
         };
         return match outcome {
             Ok(value) => convert::encode(&value),

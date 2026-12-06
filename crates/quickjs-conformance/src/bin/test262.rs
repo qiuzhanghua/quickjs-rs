@@ -383,7 +383,11 @@ const RUNNER_PREFIX: &str = "__qjs_runner_";
 const HOST_OBJECT: &str = r#"
 var $262 = {
   global: globalThis,
-  evalScript: function (source) { return (0, eval)(source); },
+  // A **global script evaluation**, not an indirect `eval`: the two differ observably,
+  // and `global-code/script-decl-lex*` assert the difference. `evalScript("let x")` has to
+  // leave a global lexical binding behind, which `(0, eval)` and its per-evaluation
+  // environment (§19.2.1.2) does not.
+  evalScript: function (source) { return std.evalScript(source); },
   detachArrayBuffer: function (buffer) {
     // `ArrayBuffer.prototype.transfer` performs DetachArrayBuffer on its receiver as a
     // side effect, which is exactly the operation wanted here.
@@ -771,7 +775,10 @@ impl Runner {
                 "ulimit -v {} 2>/dev/null || true; exec \"$0\" \"$@\"",
                 ADDRESS_SPACE_LIMIT_KB
             ))
-            .arg(&self.engine);
+            .arg(&self.engine)
+            // `$262.evalScript` needs a real global-script evaluation, which the host
+            // `std` module provides (`std.evalScript`). See `HOST_OBJECT`.
+            .arg("--std");
         if is_module {
             command.arg("-m");
         }

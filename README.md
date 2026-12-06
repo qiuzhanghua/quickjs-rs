@@ -17,13 +17,20 @@
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
 > | `test/built-ins` | 标准库 | **18351/18351（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23289/23499（99.1%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23323/23499（99.3%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.37**（patch）—— **直接 `eval` 的变量环境。**
+  `test/language` **23289 → 23323（99.3%）**，失败 210 → 176。`eval-code/direct`
+  265 → 280、`indirect` 44 → 51。eval 的顶层 `let`/`const`/`class` 有自己的环境
+  （§19.2.1.3）；`var` 撞上调用者词法绑定是 `SyntaxError`（间接 eval 不算）；
+  严格 eval 的 `var` 排在调用者绑定之前，`eval_scope` 从单值变成栈以支持嵌套；
+  `eval("function NaN(){}")` 走 `CanDeclareGlobalFunction` 而非 `var` 规则；
+  顶层 `eval("new.target")` 是 `SyntaxError`。`$262.evalScript` 改用 `std.evalScript`。
 - 📌 **v0.17.36**（patch）—— **左值只解析一次。**
   `test/language` **23276 → 23289（99.1%）**，失败 223 → 210。
   `expressions/compound-assignment` 到 **455/455**。`x *= (eval("var x = 2"), 4)` 的
