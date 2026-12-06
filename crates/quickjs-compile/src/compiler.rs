@@ -1744,6 +1744,10 @@ impl Compiler {
     fn declare_using(&mut self, name: &str) -> (u32, u32) {
         let mut def = VarDef::lexical(name);
         def.kind = VarKind::Using;
+        // A `using` binding is immutable, exactly like a `const`: assigning to one is a
+        // `TypeError` at run time, which is what `using-invalid-assignment-*-for` assert.
+        // `VarDef::lexical` leaves `is_const` false, so the store would have landed.
+        def.is_const = true;
         let value = self.declare(name, def);
         let mut method = VarDef::lexical(using_method_name(name));
         method.kind = VarKind::UsingMethod;
@@ -1888,8 +1892,18 @@ impl Compiler {
                 let for_parent = self.cur().current_block;
                 self.push_block(for_key, for_parent);
                 self.emit_scope_enter(for_key);
+                let mut using_head = None;
                 if let Some(init) = init {
                     match init {
+                        ForInit::VarDecl(decl) if decl.kind.is_using() => {
+                            // A `using` resource declared in the head lives until the whole
+                            // statement ends, not one iteration, so the disposal region has
+                            // to wrap the loop — and there may be several of them, each
+                            // needing its own region so that a later initialiser that
+                            // throws still disposes the earlier resources
+                            // (`initializer-disposed-if-subsequent-initializer-throws-in-forstatement-head`).
+                            using_head = Some(decl);
+                        }
                         ForInit::VarDecl(decl) => {
                             self.var_decl(decl)?;
                         }
@@ -1909,72 +1923,17 @@ impl Compiler {
                         }
                     }
                 }
-                // A `let`/`const` in the head gets a *fresh binding per iteration*,
-                // so a closure made in the body captures that iteration's value
-                // instead of sharing one. The reference expresses this with
-                // `close_loc`, which swaps in a new reference cell holding the
-                // current value; the three points below are the ones it uses — after
-                // the initialiser, before the update, and after the loop.
-                let loop_bindings = match init {
-                    Some(ForInit::VarDecl(decl)) if decl.kind != VarDeclKind::Var => {
-                        let mut names: Vec<String> = Vec::new();
-                        for declarator in &decl.declarators {
-                            let mut idents = Vec::new();
-                            declarator.target.bound_names(&mut idents);
-                            names.extend(idents.into_iter().map(|ident| ident.name));
-                        }
-                        names
+                // A `using` head's resource is disposed when the statement ends, on every
+                // way out: `break`, `return`, an exception, and reaching the end.
+                let flow = match using_head {
+                    Some(decl) => self.for_using_head(
+                        decl, 0, init, test, update, body, labels, for_key, for_parent,
+                    ),
+                    None => {
+                        self.for_loop_tail(init, test, update, body, labels, for_key, for_parent)
                     }
-                    _ => Vec::new(),
                 };
-                // The reference also closes right after the initialiser, so the first
-                // iteration's closures get their own cell rather than sharing the one
-                // the initialiser wrote into.
-                for name in &loop_bindings {
-                    let pos = self.cur().cur_pos;
-                    self.state().insns.push(Insn::CloseCaptured {
-                        name: name.clone(),
-                        block: for_key,
-                    });
-                    self.state().insn_pos.push(pos);
-                }
-                let top = self.new_label();
-                let cont = self.new_label();
-                let end = self.new_label();
-                self.place_label(top);
-                if let Some(test) = test {
-                    self.expr(test)?;
-                    self.emit_jump(Opcode::IfFalse, end, &[]);
-                }
-                // `continue` runs the update expression first, so it lands on
-                // `cont`, which sits just before the update.
-                self.loop_body(body, labels, cont, end)?;
-                self.place_label(cont);
-                // Each iteration ends with a fresh cell, so the closures the body just
-                // created keep the cell they captured and the update writes to a new
-                // one. Without this every closure in the loop shares one binding.
-                let binding_block = for_key;
-                for name in &loop_bindings {
-                    let pos = self.cur().cur_pos;
-                    self.state().insns.push(Insn::CloseCaptured {
-                        name: name.clone(),
-                        block: binding_block,
-                    });
-                    self.state().insn_pos.push(pos);
-                }
-                if let Some(update) = update {
-                    self.state().discard_value = true;
-                    let result = self.expr(update);
-                    self.state().discard_value = false;
-                    result?;
-                    if !std::mem::take(&mut self.state().no_value) {
-                        self.emit(Opcode::Drop, &[]);
-                    }
-                }
-                self.emit_jump(Opcode::Goto, top, &[]);
-                self.place_label(end);
-                self.emit_scope_leave(for_key);
-                self.state().current_block = for_parent;
+                flow?;
             }
             StmtKind::Return(value) => self.return_stmt(value.as_deref())?,
             StmtKind::Throw(expr) => {
@@ -2257,30 +2216,207 @@ impl Compiler {
         let Some(decl) = Self::using_declaration(stmt) else {
             unreachable!("using_region is only called for a using declaration");
         };
-        // `using` binds exactly one name and has no pattern form, which the parser
+        self.using_declarator(stmt, decl, 0, rest)
+    }
+
+    /// One declarator of a `using` declaration, plus the region around everything after it.
+    ///
+    /// A `using` may list several resources — `using a = x, b = y;` — and each one is
+    /// disposed when the block ends, in **reverse** order: §14.3.1.4 pushes them onto
+    /// `DisposableResourceStack` in source order and §9.5.5 disposes from the top. Nesting
+    /// one region per declarator gives exactly that, because the inner region ends first
+    /// (`multiple-resources-disposed-in-reverse-order`). Compiling only the first left the
+    /// rest undisposed.
+    fn using_declarator(
+        &mut self,
+        stmt: &Stmt,
+        decl: &VarDecl,
+        index: usize,
+        rest: &[Stmt],
+    ) -> Result<(), SyntaxError> {
+        let Some(declarator) = decl.declarators.get(index) else {
+            return self.stmts(rest);
+        };
+        // `using` binds a plain identifier and has no pattern form, which the parser
         // enforces; the region still has to know *which* slot to dispose.
-        let name = decl
-            .declarators
-            .first()
-            .and_then(|declarator| match &declarator.target.kind {
-                PatternKind::Ident(ident) => Some(ident.name.clone()),
-                _ => None,
-            });
-        self.stmt(stmt)?;
+        let name = match &declarator.target.kind {
+            PatternKind::Ident(ident) => Some(ident.name.clone()),
+            _ => None,
+        };
+        let single = Stmt {
+            kind: StmtKind::VarDecl(VarDecl {
+                kind: decl.kind,
+                declarators: vec![declarator.clone()],
+                span: declarator.span,
+            }),
+            span: declarator.span,
+        };
+        self.stmt(&single)?;
         let Some(name) = name else {
             // Unreachable for a well-formed `using`, but a bare `using` with no declarator
             // must not make the compiler panic.
-            return self.stmts(rest);
+            return self.using_declarator(stmt, decl, index + 1, rest);
         };
         let Some(value_slot) = self.using_value_slot(&name) else {
             // Declared globally, which the parser rules out for a script; a module's
             // top level is a scope, and there the disposal stays a known gap.
-            return self.stmts(rest);
+            return self.using_declarator(stmt, decl, index + 1, rest);
         };
         // A block that ends in a `return` or a `throw` never reaches its own epilogue; the
         // exit path already disposed.
         let live = !rest.last().is_some_and(Self::terminates);
-        self.using_region_around(value_slot, live, |compiler| compiler.stmts(rest))
+        let _ = stmt;
+        self.using_region_around(
+            value_slot,
+            live,
+            decl.kind == VarDeclKind::AwaitUsing,
+            |compiler| compiler.using_declarator(stmt, decl, index + 1, rest),
+        )
+    }
+
+    /// One `using` declarator of a `for` head, wrapped in its disposal region, and then the
+    /// next — so the resources nest inside-out and dispose in reverse order.
+    #[allow(clippy::too_many_arguments)]
+    fn for_using_head(
+        &mut self,
+        decl: &VarDecl,
+        index: usize,
+        init: &Option<ForInit>,
+        test: &Option<Box<Expr>>,
+        update: &Option<Box<Expr>>,
+        body: &Stmt,
+        labels: &[String],
+        for_key: u64,
+        for_parent: u64,
+    ) -> Result<(), SyntaxError> {
+        let Some(declarator) = decl.declarators.get(index) else {
+            return self.for_loop_tail(init, test, update, body, labels, for_key, for_parent);
+        };
+        let name = match &declarator.target.kind {
+            PatternKind::Ident(ident) => Some(ident.name.clone()),
+            _ => None,
+        };
+        self.var_decl(&VarDecl {
+            kind: decl.kind,
+            declarators: vec![declarator.clone()],
+            span: declarator.span,
+        })?;
+        let Some(slot) = name.and_then(|name| self.using_value_slot(&name)) else {
+            return self.for_using_head(
+                decl,
+                index + 1,
+                init,
+                test,
+                update,
+                body,
+                labels,
+                for_key,
+                for_parent,
+            );
+        };
+        self.using_region_around(
+            slot,
+            true,
+            decl.kind == VarDeclKind::AwaitUsing,
+            |compiler| {
+                compiler.for_using_head(
+                    decl,
+                    index + 1,
+                    init,
+                    test,
+                    update,
+                    body,
+                    labels,
+                    for_key,
+                    for_parent,
+                )
+            },
+        )
+    }
+
+    /// The half of a `for` statement that runs inside its head's disposal region: the
+    /// per-iteration bindings, the test, the body and the update.
+    ///
+    /// Split out so that a `using` head can wrap exactly this much — see the
+    /// `StmtKind::For` arm — because the resource lives as long as the statement.
+    #[allow(clippy::too_many_arguments)]
+    fn for_loop_tail(
+        &mut self,
+        init: &Option<ForInit>,
+        test: &Option<Box<Expr>>,
+        update: &Option<Box<Expr>>,
+        body: &Stmt,
+        labels: &[String],
+        for_key: u64,
+        for_parent: u64,
+    ) -> Result<(), SyntaxError> {
+        // A `let`/`const` in the head gets a *fresh binding per iteration*,
+        // so a closure made in the body captures that iteration's value
+        // instead of sharing one. The reference expresses this with
+        // `close_loc`, which swaps in a new reference cell holding the
+        // current value; the three points below are the ones it uses — after
+        // the initialiser, before the update, and after the loop.
+        let loop_bindings = match init {
+            Some(ForInit::VarDecl(decl)) if decl.kind != VarDeclKind::Var => {
+                let mut names: Vec<String> = Vec::new();
+                for declarator in &decl.declarators {
+                    let mut idents = Vec::new();
+                    declarator.target.bound_names(&mut idents);
+                    names.extend(idents.into_iter().map(|ident| ident.name));
+                }
+                names
+            }
+            _ => Vec::new(),
+        };
+        // The reference also closes right after the initialiser, so the first
+        // iteration's closures get their own cell rather than sharing the one
+        // the initialiser wrote into.
+        for name in &loop_bindings {
+            let pos = self.cur().cur_pos;
+            self.state().insns.push(Insn::CloseCaptured {
+                name: name.clone(),
+                block: for_key,
+            });
+            self.state().insn_pos.push(pos);
+        }
+        let top = self.new_label();
+        let cont = self.new_label();
+        let end = self.new_label();
+        self.place_label(top);
+        if let Some(test) = test {
+            self.expr(test)?;
+            self.emit_jump(Opcode::IfFalse, end, &[]);
+        }
+        // `continue` runs the update expression first, so it lands on
+        // `cont`, which sits just before the update.
+        self.loop_body(body, labels, cont, end)?;
+        self.place_label(cont);
+        // Each iteration ends with a fresh cell, so the closures the body just
+        // created keep the cell they captured and the update writes to a new
+        // one. Without this every closure in the loop shares one binding.
+        let binding_block = for_key;
+        for name in &loop_bindings {
+            let pos = self.cur().cur_pos;
+            self.state().insns.push(Insn::CloseCaptured {
+                name: name.clone(),
+                block: binding_block,
+            });
+            self.state().insn_pos.push(pos);
+        }
+        if let Some(update) = update {
+            self.state().discard_value = true;
+            let result = self.expr(update);
+            self.state().discard_value = false;
+            result?;
+            if !std::mem::take(&mut self.state().no_value) {
+                self.emit(Opcode::Drop, &[]);
+            }
+        }
+        self.emit_jump(Opcode::Goto, top, &[]);
+        self.place_label(end);
+        self.emit_scope_leave(for_key);
+        self.state().current_block = for_parent;
+        Ok(())
     }
 
     /// The slot a `using` binding's value lives in.
@@ -2322,6 +2458,7 @@ impl Compiler {
         &mut self,
         value_slot: u32,
         live: bool,
+        is_await_using: bool,
         inside: impl FnOnce(&mut Self) -> Result<(), SyntaxError>,
     ) -> Result<(), SyntaxError> {
         let catch_label = self.new_label();
@@ -2372,7 +2509,35 @@ impl Compiler {
             is_async_iterator: false,
         });
         self.emit(Opcode::UsingDisposeInit, &[]);
-        self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))]);
+        if is_await_using {
+            // `AsyncDisposableStack`'s order: call the method, **await** its result, and
+            // fold a rejection into the error state. The catch is what turns that
+            // rejection — which arrives as an exception from `await` — into the merged
+            // error, so one failure is rethrown as itself and two become a
+            // `SuppressedError` (§27.1.3.3's `DisposeResources` steps 5–6).
+            //
+            // The shape is the reference's `js_emit_dispose_scope`, adapted to this
+            // engine's error-state protocol: `using_dispose_init` pushed the state and
+            // `using_dispose_end` will consume it, so both arms have to leave it in place.
+            let catch_label = self.new_label();
+            let merged_label = self.new_label();
+            self.emit_jump(Opcode::Catch, catch_label, &[]);
+            self.emit(
+                Opcode::UsingDisposeAsync,
+                &[Op::Slot(Slot::Loc(value_slot))],
+            );
+            self.emit(Opcode::Await, &[]);
+            // The awaited value, and the catch offset the successful path still holds.
+            self.emit(Opcode::Drop, &[]);
+            self.emit(Opcode::Drop, &[]);
+            self.emit_jump(Opcode::Goto, merged_label, &[]);
+            self.place_label(catch_label);
+            self.emit(Opcode::UsingDisposeMerge, &[]);
+            self.place_label(merged_label);
+            self.state().has_await = true;
+        } else {
+            self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))]);
+        }
         self.emit(Opcode::UsingDisposeEnd, &[]);
         self.pop_jump_target();
         self.emit(Opcode::Ret, &[]);
@@ -4009,21 +4174,23 @@ impl Compiler {
         // `for (using x of …)` disposes once per iteration, so the body is a disposal
         // region rather than the whole loop: the resource is the element that this
         // iteration produced.
-        let using_slot = match left {
+        let using_head = match left {
             ForHead::VarDecl(decl) if decl.kind.is_using() => {
-                decl.declarators
-                    .first()
-                    .and_then(|declarator| match &declarator.target.kind {
-                        PatternKind::Ident(ident) => self.using_value_slot(&ident.name),
-                        _ => None,
-                    })
+                let slot =
+                    decl.declarators
+                        .first()
+                        .and_then(|declarator| match &declarator.target.kind {
+                            PatternKind::Ident(ident) => self.using_value_slot(&ident.name),
+                            _ => None,
+                        });
+                slot.map(|slot| (slot, decl.kind == VarDeclKind::AwaitUsing))
             }
             _ => None,
         };
-        match using_slot {
-            Some(slot) => {
+        match using_head {
+            Some((slot, awaited)) => {
                 let live = !Self::terminates(body);
-                self.using_region_around(slot, live, |compiler| compiler.stmt(body))?;
+                self.using_region_around(slot, live, awaited, |compiler| compiler.stmt(body))?;
             }
             None => self.stmt(body)?,
         }

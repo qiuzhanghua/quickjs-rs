@@ -431,16 +431,24 @@ fn a_module_top_level_using_is_disposed_when_the_body_throws() {
 /// The reference reports a *link* error for this, without a position — our parser makes the
 /// same check itself, so it has to say so explicitly (`SyntaxError::positionless`).
 #[test]
-fn a_using_binding_cannot_be_exported() {
-    assert_eq!(
-        fails(&[(
+fn a_using_binding_can_be_exported() {
+    // A top-level `using` is a lexical binding of the module's own scope, and §16.2.3.1
+    // asks only that the local name resolve. It was a `SyntaxError` here — and still is in
+    // the reference — on the reading that a `using` is not a *module variable*, but
+    // test262's `using/initializer-disposed-at-end-of-imported-module` exports one and the
+    // spec agrees with it.
+    let output = run(&[
+        (
             "main.js",
-            "using a = { [Symbol.dispose]() {} };\nexport { a };\n"
-        )]),
-        // The trailing newline is the printer's: an error with an empty `stack` string
-        // still gets the newline that precedes it.
-        "SyntaxError: exported variable 'a' does not exist\n"
-    );
+            "import { seen } from './lib.js';\nprint(seen());\n",
+        ),
+        (
+            "lib.js",
+            "export let disposed = false;\nusing r = { [Symbol.dispose]() { disposed = true; } };\nexport { r };\nexport function seen() { return disposed; }\n",
+        ),
+    ]);
+    // The resource is disposed when `lib.js` finishes evaluating, before `main.js` runs.
+    assert_eq!(output, "true\n");
 }
 
 /// The module body function object has no `name`, so a trace reaching it says

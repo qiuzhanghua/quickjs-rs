@@ -12042,13 +12042,29 @@ impl<'a> Interp<'a> {
                 }
             }
             UsingDisposeAsync => {
-                // `await using` needs a promise to await and this runtime has no
-                // `Promise` builtin, so the disposer is called synchronously and its result
-                // discarded. That is correct for a disposer that returns nothing and is
-                // reported as a gap rather than silently skipped.
+                // `error_state -> error_state, promise`: the disposer is called here and
+                // its result wrapped, so the `await` the compiler emits next is what
+                // actually waits. Calling it and dropping the result lost every failure
+                // from an `async [Symbol.asyncDispose]` — the rejection had no handler and
+                // no path back into the error state
+                // (`throws-error-as-is-if-only-one-error-during-disposal`).
                 let slot = self.slot_operand(op, a);
-                let error_state = self.using_dispose_once(slot, Value::Uninitialized)?;
+                let error_state = self.pop();
+                let value = self.get_loc(slot);
+                let method = self.get_loc(slot + 1);
+                let promise = if value.is_nullish()
+                    || matches!(value, Value::Uninitialized)
+                    || matches!(method, Value::Undefined | Value::Uninitialized)
+                {
+                    // Nothing to dispose: `await undefined` is a no-op, as it is in the
+                    // reference (`sp[0] = JS_UNDEFINED`).
+                    Value::Undefined
+                } else {
+                    let result = self.call_value(method, value, Vec::new())?;
+                    self.promise_resolve_value(result)?
+                };
                 self.push(error_state);
+                self.push(promise);
             }
             GetSuper => {
                 // `obj -> obj's prototype`: the starting point of a `super` lookup.

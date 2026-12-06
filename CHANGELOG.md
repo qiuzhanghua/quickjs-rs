@@ -2,6 +2,66 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.33 — 2026-12-06
+
+**`using` 一条声明可以有好几个资源，而它们都必须被释放。**
+`test/language` **23228 → 23253（99.0%）**，失败 **271 → 246**；`test/built-ins` 仍
+**18351/18351、0 失败**。`statements/using` 74 → **79/80**，`statements/await-using`
+87 → **97/98**。
+
+### 一条 `using` 里的多个资源
+
+```js
+{ using a = x, b = y; }   // 释放顺序 b, a
+for (using p = x, q = thrower();;) { }
+```
+
+原来只认第一个声明符：`b` 从不释放，而 `for` 头里第二个初始化器抛出时第一个也不会释放
+（`initializer-disposed-if-subsequent-initializer-throws-in-forstatement-head`）。现在每个
+声明符各自套一层区域——内层先结束，正好是 §9.5.5 的逆序——`for` 头也一样（那里资源活到
+**整条语句**结束，不是一次迭代）。
+
+### `await using` 真的等那个 promise
+
+`using_dispose_async` 原来"调用一下、丢掉返回值"，注释还写着"本运行时没有 `Promise`"——
+早就有了。于是 `async [Symbol.asyncDispose]() { throw e }` 的 rejection 没人接，既没进错误
+状态也没进 `SuppressedError`。现在它压 promise，由编译器在释放子程序里 `await`：
+
+```
+using_dispose_init
+catch L; using_dispose_async slot; await; drop; drop; goto M
+L: using_dispose_merge
+M: using_dispose_end
+```
+
+一个失败原样抛，两个失败合成 `SuppressedError`（§27.1.3.3 `DisposeResources` 5–6）。
+这也让"块结束后的语句在另一个 microtask 里求值"成立
+（`await-using-implies-await-if-evaluated`）。
+
+### `using` 绑定不可赋值
+
+和 `const` 一样，赋值是运行时 `TypeError`。`declare_using` 建的 `VarDef` 没设 `is_const`，
+所以 `for (...) { x = ... }` 静默写进去了（`using-invalid-assignment-*-for`）。
+
+### `for (using x in y)` 是非法的
+
+for-in 没有释放点——循环就是资源的生命周期而它从不结束。参考也是这个名字的报错。
+
+### `for (using …)` 的头判定反了
+
+`ForDeclaration : using ForBinding`，所以判据和 `let` 一样：关键字后面跟着一个绑定。
+原来问的是"绑定**之后**是不是 `of`/`in`"——恰好是规范 lookahead 限制**禁止**的那个形状，
+于是每个经典 `for` 头都变成 `SyntaxError`。改成看前面那一刻，还要真的核对 `await` 后面
+那个词是 `using`：只按词数跳过的话，`for (await new Promise(…); …)` 会把 `new` 当成
+`using`、`Promise` 当成绑定名（`top-level-await/syntax/for-await-expr-new-expr`）。
+
+### 模块顶层的 `using` 可以导出
+
+`export { resource }` 原来报 `exported variable 'resource' does not exist`——那段代码里写着
+"参考把它从 `add_global_var` 里排除了"。**参考确实也拒绝**，但 test262 说可以：顶层
+`using` 是模块作用域的词法绑定，§16.2.3.1 只要求本地名可解析，没有任何条款排除它。这里
+规范的答案更新，按规范来。释放点在模块求值结束时，也顺带对上了。
+
 ## v0.17.32 — 2026-12-06
 
 **模板对象要有身份，属性定义要真的"定义"。**

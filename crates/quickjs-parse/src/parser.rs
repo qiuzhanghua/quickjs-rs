@@ -1589,9 +1589,21 @@ impl<'a> Parser<'a> {
         // The lexer is already positioned after the current token, so the first
         // `next_token` yields the token that follows it. `using` itself is `skip` words in,
         // and the binding is the token after it.
+        //
+        // The words being skipped are checked, not assumed: with only one word before
+        // `using` — `await using …` — a bare skip made `for (await new Promise(…); …)`
+        // look like an `await using` head, because `new` stood in for `using` and `Promise`
+        // for the binding (`top-level-await/syntax/for-await-expr-new-expr`).
         let mut binding = None;
-        for _ in 0..=skip {
-            binding = Some(lexer.next_token()?);
+        for word in 0..=skip {
+            let token = lexer.next_token()?;
+            if word == 0
+                && skip > 0
+                && !matches!(&token.kind, TokenKind::Ident(name) if name == "using")
+            {
+                return Ok(None);
+            }
+            binding = Some(token);
         }
         let Some(binding) = binding else {
             return Ok(None);
@@ -1631,23 +1643,22 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// Whether `using x of …` starts a `for` head here.
+    /// Whether `using …` starts a `for` head here.
     ///
-    /// The head has no initialiser, so the token after the binding is `of` (or `in`, which
-    /// the caller then rejects: a `using` may only iterate a `for`-`of`).
+    /// The head is `ForDeclaration : using ForBinding`, and it may be either of the two
+    /// shapes a `for` head has — `for (using x = y;;)` and `for (using x of y)`. So the test
+    /// is the same one `let` uses: a binding starts right after the keyword.
+    ///
+    /// Asking instead whether the token *after the binding* is `of`/`in` was exactly the
+    /// case the spec's lookahead restriction forbids, and it made every classic head a
+    /// `SyntaxError` (`using/syntax/using-for-statement`).
     fn using_starts_for_head(&self) -> Result<bool> {
-        Ok(matches!(
-            self.using_head_tail(0)?.map(|token| token.kind),
-            Some(TokenKind::Ident(name)) if name == "of" || name == "in"
-        ))
+        Ok(self.using_head_tail(0)?.is_some())
     }
 
-    /// Whether `await using x of …` starts a `for` head here.
+    /// Whether `await using …` starts a `for` head here.
     fn await_using_starts_for_head(&self) -> Result<bool> {
-        Ok(matches!(
-            self.using_head_tail(1)?.map(|token| token.kind),
-            Some(TokenKind::Ident(name)) if name == "of" || name == "in"
-        ))
+        Ok(self.using_head_tail(1)?.is_some())
     }
 
     fn parse_statement(&mut self) -> Result<Stmt> {
@@ -2003,6 +2014,15 @@ impl<'a> Parser<'a> {
                 }
                 if is_await && !is_of {
                     return Err(self.error("for await is only valid with 'of'"));
+                }
+                // `for (using x in y)` has no disposal point — the loop is the resource's
+                // scope and it never ends — so the spec forbids `using` in a for-in
+                // outright. The reference says so by name.
+                if kind.is_using() && !is_of {
+                    return Err(self.error_at(
+                        "using declaration not allowed in for-in",
+                        self.span_from(decl_start),
+                    ));
                 }
                 self.bump()?; // in / of
                 let right = self.parse_for_in_of_right(is_of)?;
@@ -5731,14 +5751,15 @@ fn simple_parameter_names(params: &[Pattern]) -> Vec<String> {
 fn collect_module_binding(stmt: &Stmt, out: &mut Vec<String>) {
     match &stmt.kind {
         StmtKind::VarDecl(decl) => {
-            // A `using` declaration is a lexical binding of the module's own scope but not
-            // a *module variable*, so it cannot be exported: the reference excludes it from
-            // `add_global_var` and `export {a}` of one reports
-            // `exported variable 'a' does not exist`. Leaving it in this list would make
-            // that export silently succeed.
-            if decl.kind.is_using() {
-                return;
-            }
+            // A `using` declaration's binding is a lexical binding of the module's own
+            // scope, so `export { it }` is legal — §16.2.3.1 asks only that the local name
+            // resolve, and nothing excludes `using`.
+            //
+            // Excluding it made `export { resource }` of a top-level `using` a
+            // `SyntaxError` (`using/initializer-disposed-at-end-of-imported-module`). The
+            // reference rejects it too — explicit resource management is newer than that
+            // build — so this is a case where the spec and the oracle disagree and the
+            // spec, which is what test262 measures, wins.
             for declarator in &decl.declarators {
                 let mut names = Vec::new();
                 declarator.target.bound_names(&mut names);
