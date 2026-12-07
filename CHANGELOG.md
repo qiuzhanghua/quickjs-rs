@@ -2,6 +2,75 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.41 — 2026-12-07
+
+**二元运算的求值次序，以及两条「同一规则写了两遍」。**
+`test/language` **23589 → 23604（99.4%）**，失败 **156 → 141**，回归 0。
+`test/built-ins` **18350 → 18351（100%）**，`Array` 到 **3067/3067**。
+逐用例 **+16 / −0**。
+
+### 非 `+` 的算术：只要两次 `ToNumeric`
+
+§13.15.3 是两句——`ToNumeric(lhs)`、然后 `ToNumeric(rhs)`。实现里先对**两边**跑了一遍
+`ToPrimitive` 再各自 `ToNumber`，中间那两行是多余的第 0、1 步，而多余的步骤可观察：
+
+```js
+Symbol("1") - { valueOf() { trace += "4"; throw new Error("rhs"); } }
+// 规范：ToNumeric(lhs) 先抛 TypeError，trace 停在 "123"
+// 我们：右侧 valueOf 先跑了，trace 是 "1234"，抛的还是右侧那个错
+```
+
+注意这不是"多跑了一次"，是**答错了哪一个异常**。改成 `numeric_operand`（`ToPrimitive`
+带 number 提示，并**保留 bigint**——否则 `Object(5n) & Object(3n)` 会走 `ToNumber` 报错）
+之后，一处修复覆盖 11 个目录的 `order-of-evaluation`。
+
+### `**` 和 `Math.pow` 是同一条 IEEE 754 `pow` 规则，只修了一处
+
+`Math.pow` 早就处理了 IEEE 754-2019 与 C `powf` 的两处分歧（`1 ** NaN` 与
+`(-1) ** ±Infinity` 都是 `NaN`，`powf` 答 `1`），但 `**` 运算符走的是自己的 `a.powf(b)`：
+
+```
+(-1) ** Infinity   →  我们 1，参考 NaN
+```
+
+§21.3.2.26 原文写的就是"the result of `base ** exponent`"，所以抽 `js_pow` 给两处共用。
+
+### bigint 的 `<<`/`>>`：负数是反方向，不是错误
+
+`BigInt::leftShift(x, y)` 第 1 步是「若 `y < 0`，返回 `x / 2^-y` 向下取整」，
+`signedRightShift(x, y)` 被**定义成** `leftShift(x, -y)`：
+
+```js
+5n >> -1n    // 10n，不是 RangeError
+-5n << -1n   // -3n，向下取整而不是 -2n
+```
+
+实现里对负移位量直接抛 `RangeError: BigInt shift count must be non-negative`——规范里
+没有这条规则。bigint 移位**唯一的界是分配**：补上参考实现的 `MAX_BITS`（`2^20` 位）之后，
+`1n << (2n ** 40n)` 从「让 `Vec` 申请 137 GB 并 abort」变成 `RangeError: BigInt is too
+large to allocate`。
+
+### `ARRAY_ELEMENT_LIMIT` 原来比它保护的进程还大
+
+`Array/S15.4_A1.1_T10` 要 `2^25` 个元素，而 `ARRAY_ELEMENT_LIMIT` 是 `2^26` **元素** ×
+16 字节 = **1 GiB**，runner 给每个引擎进程的地址空间却是 **512 MiB**。守卫的界比进程上限
+还大，所以它永远来不及返回 `false`，进程先 "memory allocation of 536870912 bytes failed"。
+
+降到 `2^24`（256 MiB，上限的一半）后那条用例通过。**但第一版改成了 `2^22`，把
+`m15-capi.sh --embed` 里一条本该 1.2 秒 OOM 的用例变成了卡死**——这是同一个错的第二次，
+值得记：越界的写入变成**属性表**条目（不计入堆，内存上限看不见），而 `fill` 是纯 Rust
+循环、从不返回解释器（每指令的 `check_memory` 一次也没跑）。给 `fill` 的循环补上
+`check_memory_limit()` 之后，现在 7 毫秒就答 `out of memory`。
+
+这条一直以「macOS 恒比 Linux 多 1 条」的形式记在文档里当**环境差异**。它不是——是两个 bug
+互相掩盖：macOS 的 `ulimit -v` 静默失效，让那条用例一直 PASS，于是没人问「一个合法程序
+为什么会耗尽 512 MiB」。**"某台机器上少一条"这种解释，本身就是一条待查的缺陷。**
+
+### 顺带
+
+`fill` 的循环现在每轮查一次内存上限。这是那句"builtin 的 Rust 循环不是解释器，所以检查点
+管不到它"的第一次落地——凡是按元素个数循环的 builtin 都有同一个缺口。
+
 ## v0.17.40 — 2026-12-06
 
 **块级 `let` 不再被外层看见，类名对 heritage 可见。**

@@ -29,6 +29,11 @@ use std::fmt;
 /// is a `RangeError` rather than an allocation the process cannot survive.
 const MAX_POW_BITS: u64 = 1 << 24;
 
+/// The widest magnitude a `BigInt` may have: `2^20` bits, matching the reference's
+/// `JS_BIGINT_MAX_SIZE` (`(1024 * 1024) / 64` 64-bit limbs). A shift past this is a
+/// `RangeError`, not an allocation.
+pub const MAX_BITS: u64 = 1 << 20;
+
 /// An arbitrary-precision integer.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BigInt {
@@ -380,6 +385,20 @@ impl BigInt {
             }
         }
         Some(result)
+    }
+
+    /// `self << bits`, or `None` when the result would exceed [`MAX_BITS`].
+    ///
+    /// The reference bounds a bigint's magnitude at `JS_BIGINT_MAX_SIZE` limbs
+    /// (`(1024 * 1024) / 64`, i.e. `2^20` bits) and raises
+    /// `RangeError: BigInt is too large to allocate` past it. Without the same bound here
+    /// `1n << (2n ** 40n)` asked the allocator for 137 GB and aborted the process — an
+    /// apology is not an answer, and aborting is worse than either.
+    pub fn shl_checked(&self, bits: u64) -> Option<BigInt> {
+        if !self.is_zero() && self.bit_length().saturating_add(bits) > MAX_BITS {
+            return None;
+        }
+        Some(self.shl(bits))
     }
 
     /// `self << bits`.

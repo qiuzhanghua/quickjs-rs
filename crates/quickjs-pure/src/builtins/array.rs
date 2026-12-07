@@ -1773,6 +1773,11 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         return Err(interp.range_error("array-like length is too large to fill"));
     }
     for index in start..end {
+        // A builtin's `for` loop never returns to the interpreter, so the per-instruction
+        // memory checkpoint never runs: `new Array(64 << 20).fill(0)` under
+        // `--memory-limit 8M` ground for a minute instead of reporting `out of memory`.
+        // Asking here is what makes the limit apply to the work the limit is about.
+        interp.check_memory_limit()?;
         write_element(interp, &array, index, value.clone())?;
     }
     Ok(Value::Object(array))

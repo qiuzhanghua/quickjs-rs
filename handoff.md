@@ -6,7 +6,7 @@
 - **下一台是 Linux**，路径会不同（上一台 Linux 写作 `/home/q/...`）。`cd` 进去之后一切
   命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **HEAD：v0.17.40**（`test/language` 23589/23745，失败 156）
+- **HEAD：v0.17.41**（`test/language` 23604/23745 失败 141；`test/built-ins` 18351/18351）
 - 工作树：干净
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
@@ -33,8 +33,8 @@
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23589（99.3%）** |
-| 可运行中失败 | **0** | **156** |
+| **可运行中通过** | **18351（100%）** | **23604（99.4%）** |
+| 可运行中失败 | **0** | **141** |
 | 跳过 | 5545 | 87 |
 
 ```bash
@@ -50,52 +50,68 @@
 
 | 版本 | `test/language` | 逐用例 | 病根 |
 |---|---|---|---|
-| v0.17.38 | 23566（99.2%） | +243 / −0 | `import defer`：相位属于**请求**而非绑定，延迟命名空间对象，读它先跑模块 |
 | v0.17.39 | 23578（99.3%） | +12 / −0 | 顶层 `await` 的模块求值改成真的异步（完整的 §16.2.1.5.3.1） |
-| v0.17.40 | **23589（99.3%）** | +10 / −0 | 块级 `let` 不再被外层看见；类 heritage 在 classEnv 内求值 |
+| v0.17.40 | 23589（99.3%） | +10 / −0 | 块级 `let` 不再被外层看见；类 heritage 在 classEnv 内求值 |
+| v0.17.41 | **23604（99.4%）** | +16 / −0 | 非 `+` 算术只要两次 `ToNumeric`；`**` 与 `Math.pow` 共用 `js_pow`；bigint 负移位是反方向；`ARRAY_ELEMENT_LIMIT` 收紧到 runner 上限之下 |
 
-三版合计 **+265 / −0**。更早的批次 A…T（v0.16.4–v0.17.15，`built-ins` 17284 → 18351）
+三版合计 **+38 / −0**（v0.17.38 的 +243 在上一版之前）。更早的批次 A…T
+（v0.16.4–v0.17.15，`built-ins` 17284 → 18351）
 见 [`docs/plan-next.md`](docs/plan-next.md) 的表和 [`CHANGELOG.md`](CHANGELOG.md)。
+
+> **v0.17.41 是这台 Linux 机器上的第一版。** 它顺手清掉了「macOS 恒比 Linux 多 1 条」那条
+> 记了很久的"环境差异"：`Array/S15.4_A1.1_T10` 在两个平台上现在都通过。见 §3.3。
 
 ## 3. 下一块的优先级（按实测失败数排序）
 
-剩余 156 条的实测聚类（`--outcomes` 跑的，不是猜的）：
+剩余 141 条的实测聚类（`--outcomes` 跑的，不是猜的）。
+
+**先按目录看形状**：
 
 ```
-  23  scope-lex-* 之外的作用域/声明类        statements/function, function-code, global-code
-  15  order-of-evaluation                    expressions/{bitwise,shift,division,…}
-  12  eval-code                              direct 4 + indirect 8
-   9  statements/class                       private field 与 direct eval、subclass-Function
-   6  expressions/object, expressions/super
-   4  generator-created-after-decl-inst      三个目录各 1 + expressions/async-generator
-   4  literals/regexp                        S7.8.5_A*（正则字面量里的 `\` 与换行）
-   2  static-init-await-binding              static block 里绑 `await` 名字
-   2  unpaired surrogate 的 module export name
-  79  其余（每族 1–2 条）
+  16  module-code          export * 与 default 的组合、循环里同名导出的歧义
+  12  eval-code            indirect 7（全局环境记录）+ direct 5
+   9  global-code          脚本级 let/var/function 冲突 + 块内函数声明
+   9  statements/class     private field 与 direct eval、subclass-Function
+   7  expressions/assignment
+   7  statements/function  S13.2.2_A19_T{4,6,8}、S13_A15_T{1,3}
+   6  expressions/object   4  expressions/super   4  literals
+   5  expressions/generators  5  statements/generators  5  function-code
+   5  statements/for-in
+  ~60  其余
 ```
 
-### 3.1 最值得先做的三簇
+**再按根因归堆**——同一个病根横跨目录，这才是该动手的单位：
 
-**（a）`order-of-evaluation` 15 条 —— 一处改动，一族用例。**
-`expressions/{bitwise-and,bitwise-or,bitwise-xor,division,left-shift,modulus,multiplication,
-right-shift,subtraction,unsigned-right-shift}/order-of-evaluation.js` 全在断言同一个形状：
-二元运算的 `ToPrimitive`/`ToNumeric` 顺序，以及**左操作数的 `valueOf` 必须在读右操作数之前**。
-这是把 `binary_arith` 的求值次序摆正一次的事，不是 15 个 bug。先取一条读断言，再用
-`disasm_diff` 对参考字节码——参考实现这一簇是对的。
+```
+  11  块级函数声明（Annex B B.3.3）    function-code/{block,switch-*}-decl-onlystrict,
+                                      global-code/{block,switch-*}-decl-strict,
+                                      statements/function/S13.2.2_A19_T{4,6,8}, S13_A15_T{1,3}
+   7  间接 eval 的全局环境记录         eval-code/indirect/global-env-rec{,-catch,-eval,-fun,-with}
+   6  脚本级声明冲突                   global-code/script-decl-*、decl-lex-restricted-global
+   5  参数作用域与 arguments           statements/function/scope-param-{elem,rest}-var-open、
+                                      function-code/S10.2.1_A{2,3}
+   3  var 环境 + configurable 全局     eval-code/{direct,indirect}/var-env-func-init-global-*、
+                                      eval-code/direct/var-env-func-strict-caller
+  ~10 module-code/instn-*             export * + default、循环同名导出
+  ~99 其余（每族 1–2 条）
+```
 
-**（b）`statements/function` / `function-code` / `global-code` 的作用域与声明（约 23 条）。**
-`S13.2.2_A19_T{4,6,8}`、`S13_A15_T{1,3}`、`block-decl-onlystrict`、`switch-*-decl-onlystrict`、
-`global-code/script-decl-*`。主题是**严格/非严格下的函数声明提升规则**（Annex B 的
-`B.3.3`：块内函数声明在 sloppy 下要被提升成 `var` 并赋给外层同名变量），以及脚本级
-`let`/`var`/`function` 的冲突检查。注意 `$262.evalScript` 这条路径在 v0.17.37 被改成
-`std.evalScript`（它**不是** eval），`global-code/script-decl-*` 依赖那个语义。
+### 3.1 最值得先做的两簇（都是"一处改动一族用例"）
 
-**（c）`eval-code/indirect` 8 条 —— 间接 eval 的全局环境记录。**
-`global-env-rec{,-catch,-eval,-fun,-with}` 五条是同一件事：间接 eval 的 `varEnv`/`lexEnv`
-是**全局环境记录**，要看穿 `with` 和 `catch`。这与 v0.17.37 做的直接 eval 变量环境是
-同一套机制的另一半，当时明确把间接那半留下了（注释在 `interp.rs` 的 `declare_eval_local`
-附近）。**做之前先读 v0.17.37 那一节的决策**，那里记了 `eval_caller: Option<Option<usize>>`
-这个陷阱。
+**（a）块级函数声明（11 条，Annex B B.3.3）。** `function-code/*-decl-onlystrict` 与
+`global-code/*-decl-strict` 是同一个形状的两个方向：sloppy 下块内 `function f(){}` 要被提升
+成 `var f` 并**赋值给外层同名变量**，严格下则只留在块里。`S13.2.2_A19_T{4,6,8}` 与
+`S13_A15_T{1,3}` 测的是同一件事的可观察面（外层 `typeof f`、赋值时机）。
+先读 `crates/quickjs-compile/src/compiler.rs` 的 `declare_var` 与块级函数声明那条路径——
+**注意 §6.5b（3）**：v0.17.40 刚在那里栽过"按名字找绑定没筛作用域"。
+注意 `$262.evalScript` 在 v0.17.37 被改成 `std.evalScript`（它**不是** eval），
+`global-code/script-decl-*` 依赖那个语义。
+
+**（b）间接 eval 的全局环境记录（7 条）。** `global-env-rec{,-catch,-eval,-fun,-with}` 五条
+是同一件事：间接 eval 的 `varEnv`/`lexEnv` 是**全局环境记录**，要看穿 `with` 和 `catch`。
+这与 v0.17.37 做的直接 eval 变量环境是同一套机制的另一半，当时明确把间接那半留下了
+（注释在 `interp.rs` 的 `declare_eval_local` 附近）。**做之前先读 v0.17.37 那一节**，
+那里记了 `eval_caller: Option<Option<usize>>` 这个陷阱（`is_some()` 恒真，必须 `.flatten()`）。
 
 ### 3.2 明确不要碰的
 
@@ -105,8 +121,21 @@ right-shift,subtraction,unsigned-right-shift}/order-of-evaluation.js` 全在断�
   要 direct eval 看见类私有名（`EvalSite.private_names` 已经有这个通道，v0.17.37 前后建的），
   现在是 `TypeError: not a symbol`——是那条通道没接上，不是新功能。
 - **`module-code/instn-*`（约 10 条）**：`export *` 与 default 的组合、循环里同名导出的
-  歧义。`resolve_export_inner` 的歧义判定已经很细（见 `namespace` 那几条测试），动之前
+  歧义。`resolve_export_inner` 的歧义判定已经很细（见 namespace 那几条测试），动之前
   先看 `docs/test262-status.md` 里 namespace 那节。
+
+### 3.3 这台 Linux 机器上的三件环境事实（v0.17.41 实测）
+
+1. **两个平台的分母现在一样了。** `Array/S15.4_A1.1_T10` 在 macOS 上一直 PASS 是因为
+   `ulimit -v` 静默失效，不是引擎好。根因是 `ARRAY_ELEMENT_LIMIT`（`2^26` 元素 = 1 GiB）
+   比 runner 给的 512 MiB 地址空间还大，守卫永远来不及生效。v0.17.41 收紧到 `2^24`。
+2. **`m15-capi.sh` 的四个模式在这台机器上真跑**，而且是这一轮唯一的 stop-ship 门禁：
+   降 `ARRAY_ELEMENT_LIMIT` 之后 `--embed` 的 `new Array(64<<20).fill(0)` 超时，
+   因为越界写入落进**属性表**（不计入堆）而 `fill` 是纯 Rust 循环（每指令的
+   `check_memory` 一次也没跑）。修法是给那个循环加 `check_memory_limit()`。
+   **动内存 / 大数组相关的任何东西之后，先单独跑 `./scripts/m15-capi.sh --embed`。**
+3. **`bench.sh` 的性能基线仍是 macOS 的**（`docs/m12-plan.md` 最后一张表）。这台机器上
+   `--assert` 还没有可信基线，换手时按 §5.0 重测一张新的。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -116,13 +145,18 @@ right-shift,subtraction,unsigned-right-shift}/order-of-evaluation.js` 全在断�
 结果顺序不对、"`has` 不该被调用"），其实是同一个结构的两个侧面。按目录逐个法子看会
 看成 31 个独立的 bug。
 
-同样的模式重复出现了五次：
+同样的模式重复出现了七次：
 
 - `own_keys()` 只返回字符串键 → `freeze`/`seal`/`isFrozen`/`isSealed` **四个函数**同时错
 - `%ThrowTypeError%` 没有唯一入口 → 13 条用例全靠那一行 `arguments.callee`
 - `GetSetRecord` 不校验 `size` → 七个方法各挂一条 `size-is-a-number`
 - `padded_elements` 读密集向量 → `reverse`/`splice`/`sort` 一起错
 - **读内部槽代替规范操作** → 八处，见 `docs/test262-status.md` §4.53
+- **先对两边跑 `ToPrimitive`、再各自 `ToNumeric`** → 11 个目录的 `order-of-evaluation`
+  同时错（v0.17.41）。而它错的方式不是"多跑了一次"，是**答错了哪一个异常**
+- **同一条 IEEE 754 规则写了两遍、只修了一遍** → `Math.pow` 修了 `(-1)**Infinity` 而
+  `**` 没修（v0.17.41）。规范原文是 "the result of `base ** exponent`"，本来就只能有一个
+  实现；**看到两个调用点各自 `powf`，就该把它们并成一个函数**
 
 ### 4.2 用 oracle 穷举差分，不要猜规范
 
@@ -146,7 +180,7 @@ right-shift,subtraction,unsigned-right-shift}/order-of-evaluation.js` 全在断�
 | 差别 | 在 Linux 上会怎样 | 要做什么 |
 |---|---|---|
 | **C ABI 门禁** | macOS 上 `m15-capi.sh` 的四个模式**全部 SKIPPED**（它要 ELF：`libquickjs.so`、`nm -D`、`-rdynamic`）；Linux 上**会真跑** | 这是好事，但意味着 `check.sh` 第一次可能报出 macOS 上从没验过的错。**先单独跑** `./scripts/m15-capi.sh`、`--exports`、`--embed`，再跑整套 |
-| **`ulimit -v`** | macOS 上**静默失效**，所以 `Array/S15.4_A1.1_T10` 那条一直 PASS；Linux 上真的生效 | 全量数字会比 macOS **少 1 条**（历史上是 17470 vs 17471）。差分请**逐用例**比对，别直接比通过数 |
+| **`ulimit -v`** | macOS 上**静默失效**，所以 `Array/S15.4_A1.1_T10` 那条一直 PASS；Linux 上真的生效 | v0.17.41 起两个平台不再有差（那条用例的真因已修，见 §3.3）。但差分仍请**逐用例**比对，别直接比通过数 |
 | **性能基线** | `bench.sh --assert` 读的是 `docs/m12-plan.md` 里**最后一个** `<!-- nfr2-baseline -->` 表 | 换了机器必须重测并在 `docs/m12-plan.md` 追加一张新表。沿用 macOS 的记录值 → 闸门永远红或永远绿 |
 | **test262 checkout** | `/tmp` 会被清空（这台 Linux 上曾经整块消失，clone 回来时大了 3 条） | 重新 clone 后 `git rev-parse --short HEAD` 必须仍是 `380d42b7`，否则数字不可比。`test262.sh` 会打印这句 |
 
@@ -167,7 +201,7 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 ```sh
 git clone git@github.com:qiuzhanghua/quickjs-rs.git
 cd quickjs-rs
-git log --oneline -1              # 应当是 v0.17.40
+git log --oneline -1              # 应当是 v0.17.41
 
 # test262：Linux 上要自己 clone（macOS 那台在 /tmp/test262-380d42b7）
 git clone --depth 1 --filter=blob:none --sparse \
@@ -285,7 +319,7 @@ not a regression in this change.
 | `Property::with_attributes(v, writable, enumerable)` | 它把 `configurable` 绑在 `writable` 上 → 要 `{w:false,c:true}` 的地方全成 `{w:false,c:false}` | 那个 helper 在批次 C/D 里错了**四次**（两个 `constructor`、动态函数的 `name`、`Date` 的 `@@toPrimitive`）。要 `configurable` 独立就用 `name_or_length` 或 `configurable_only` |
 | 读内部槽代替规范操作 | 在普通对象上答案一模一样，差别只在代理 / 用户 getter / 包装对象 | `LengthOfArrayLike`、`IsArray`、`ToObject`、`[[GetPrototypeOf]]` 都是**能跑脚本的**，八处栽在这上面（`docs/test262-status.md` §4.53） |
 
-### 6.5b 这三轮新踩的五个坑（v0.17.38–v0.17.40）
+### 6.5b 这几轮新踩的坑（v0.17.38–v0.17.41）
 
 **（1）"提交了"不等于"发布了"。** v0.17.38 的 commit 落在本地，push / tag / release /
 crates.io 一步都没做，用户直接问"v0.17.38 又没发？"。**每轮的最后一步必须是
@@ -311,6 +345,22 @@ crates.io 一步都没做，用户直接问"v0.17.38 又没发？"。**每轮的
 `GatherAsynchronousTransitiveDependencies` 只停 `~evaluating~` 和 `IsModuleSCCEvaluated`，
 `ReadyForSyncExecution` 还要停 `~evaluating-async~`。把两条写成一个辅助函数会同时错两处
 （v0.17.39 实际发生了）。**同名遍历要各写各的，注释里写清"另一处为什么不一样"。**
+
+**（6）一个常量同时被"资源上限"和"快路径"两种职责用到时，只顾一头就会两处都坏。**
+`ARRAY_ELEMENT_LIMIT` 既是稀疏存储的**守卫**（越过它就写属性表），也是稠密写入的**预算**
+（它以下都是一次 `Vec` 写入）。v0.17.41 把它从 `2^26` 收到 `2^22` 是为了满足
+"小于 runner 的 512 MiB 地址空间"这一个约束，结果把 `fill` 的 5900 万次写入推出了快路径：
+属性表**不计入堆**（所以 `--memory-limit` 看不见它增长），而 `fill` 是纯 Rust 循环
+（所以每指令的 `check_memory` 一次也不跑）——两条机制同时失效，1.2 秒的 OOM 变成卡死。
+最终取 `2^24`（256 MiB，上限的一半），**同时**给 `fill` 的循环补 `check_memory_limit()`。
+**看到 `pub const XXX_LIMIT` 这样的名字，先问它有几个职责。**
+
+**（7）"某台机器上少一条"是缺陷，不是环境差异。**
+`Array/S15.4_A1.1_T10` 被当成"macOS 恒比 Linux 多 1 条"记了好几版，理由是 `ulimit -v`
+在 macOS 上静默失效。这个解释**每一句都对**，但它把读者的注意力从"为什么一个合法程序
+要 1 GiB"上移开了。真因是守卫常量比它保护的进程上限还大。两个 bug（守卫太大、
+限制没生效）互相掩盖，看起来就像一条无害的平台差异。**任何"平台差异"的记录，都要配一句
+"这为什么不是 bug"，否则它就是一张写好的免死金牌。**
 
 ### 6.6 事故：`scripts/publish.sh` 删掉了 Rust 工具链（2026-12-02）
 
@@ -473,8 +523,16 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
 - [x] ~~批次 A/B/C/D/E~~ —— 全部完成，见 §2 的表
 - [x] ~~v0.17.38 / v0.17.39 / v0.17.40 三版全部发布~~ —— tag、GitHub release、crates.io 六个
   crate 均已确认
-- [ ] **Linux 首次接手**：按 §5.0 + §5.1 走一遍；`m15-capi.sh` 四个模式真跑一遍；重测
-  `bench.sh` 基线并往 `docs/m12-plan.md` 追加一张新表
+- [x] ~~**Linux 首次接手**~~ —— v0.17.41 在这台机器上做的：test262 重新 clone 并钉在
+  `380d42b7`（`/tmp/tc39-test262`），`m15-capi.sh` 四个模式**真跑**并抓到一条 stop-ship
+  （§3.3 第 2 条），两个套件全量重测。**还没做**：`bench.sh` 的 Linux 基线（见下）
+- [ ] **`docs/m12-plan.md` 需要一张 Linux 的性能基线表** —— 现在最后一张仍是 macOS 的，
+  这台机器上 `bench.sh --assert` 还不可信。按 §5.0 重测并追加（`<!-- nfr2-baseline -->`
+  标记之后），然后才能相信 `--assert` 的绿
+- [ ] **凡按元素个数循环的 builtin 都缺 `check_memory_limit()`** —— v0.17.41 只给
+  `Array.prototype.fill` 补了。`copyWithin`、`push` 的批量路径、`TypedArray` 的
+  `fill`/`set`/`sort` 写回、`String.prototype.repeat` 等都在同一个形状里（纯 Rust 循环
+  不返回解释器）。不是 bug，是内存上限在这些路径上不生效
 - [ ] 未跟踪的 `.tmp/` 探针目录已在提交前删除；需要时重建
 - [ ] `docs/test262-status.md` §4 的编号是历史追加的，§4.45–§4.53 排在中部而 §4.1–§4.44
   在文件前部（中间被 §5–§8 隔开）。这是文件既有的结构问题，不影响内容，暂未整理
@@ -483,11 +541,17 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
 
 - **NFR-2 未达标**（每用例 ≥0.15×）：记为已知缺口，判据不下调，见
   `docs/requirements.md` §4。
-- **C ABI 的 211 个符号只在 CI 的 ubuntu 任务里检查**，macOS 上相关门禁 SKIPPED。
-- **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C），换机器必须新增一张。
-- **`test/language` 还剩 156 条**，聚类见 §3。其中 `order-of-evaluation`（15 条）与
-  `statements/function`+`function-code`+`global-code` 的作用域/声明（约 23 条）是
-  "一处改动一族用例"的类型，性价比最高。
+- **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
+  （v0.17.41 起这台机器上已验证）。
+- **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C），这台 Linux 还没有表。
+- **稠密数组仍是 O(index) 的存储代价**：越过 `ARRAY_ELEMENT_LIMIT`（`2^24`）的索引
+  存成普通属性（正确，但属性表是线性扫描，成批写入会退化成 O(n²)）。参考实现用哈希表。
+  这是已登记的表示层缺口（`docs/test262-status.md` 4.22 末尾）。
+- **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— 仍然没有兜底，
+  任何真正的 OOM（超出 `ARRAY_ELEMENT_LIMIT` 的守卫范围、也不在 `check_memory_limit`
+  覆盖的路径上）仍会核心转储。v0.17.41 缩小了这个窗口，没有关掉它。
+- **`test/language` 还剩 141 条**，聚类见 §3。其中块级函数声明（11 条）与间接 eval 的
+  全局环境记录（7 条）是"一处改动一族用例"的类型，性价比最高。
 - **`source-phase-imports`（静态 `import source x from`）仍未实现**：243 条继续走"正向 +
   解析器拒绝 = 不支持"的判定，不计入失败。动态 `import.source()` 已收下语法（按
   §16.2.1.7.2 一律抛 `SyntaxError`）。

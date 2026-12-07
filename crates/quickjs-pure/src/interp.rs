@@ -5221,6 +5221,17 @@ impl<'a> Interp<'a> {
     /// script that catches it, drops the reference and carries on is legitimate: measured
     /// on `qjs --memory-limit 1M`, the engine recovers.
     fn check_memory(&mut self) -> JsResult<()> {
+        self.check_memory_limit()
+    }
+
+    /// [`Self::check_memory`], callable from a builtin's own loop.
+    ///
+    /// The per-instruction checkpoint cannot help a builtin that never returns to the
+    /// interpreter: `Array.prototype.fill` on a 64M-element array is one Rust `for` loop,
+    /// so `new Array(64 << 20).fill(0)` under `--memory-limit 8M` ran for a minute instead
+    /// of reporting `out of memory`. The loop is also where the allocate-and-drop shape
+    /// the limit exists for lives, so it has to ask.
+    pub(crate) fn check_memory_limit(&mut self) -> JsResult<()> {
         // One `Cell` read and a predictable branch when no limit is set, and an integer
         // compare when one is. Containers report their own growth as it happens
         // (`Heap::adjust_payload`), so this total is up to date without walking the heap —
@@ -11748,19 +11759,26 @@ impl<'a> Interp<'a> {
                 if is_number(&raw_left) && is_number(&raw_right) {
                     self.push(arithmetic(op, raw_left, raw_right)?);
                 } else {
-                    // §13.15.3 steps 1–3: **both** operands are made primitive before the
-                    // disjointness check, left first. Getting the order wrong was observable
-                    // — `ToPrimitive` on the right ran first, so a `valueOf` log read `b,a`
-                    // and a throw from the *left* operand never happened
-                    // (`S11.10.1_A2.3_T1`, `order-of-evaluation`).
+                    // `ApplyStringOrNumericBinaryOperator` for every operator but `+` is
+                    // two steps, not four: `ToNumeric(lhs)`, then `ToNumeric(rhs)`.
+                    // There is **no** separate `ToPrimitive` pass over both operands —
+                    // `ToNumeric` does its own, with the "number" hint, and it can throw
+                    // (a symbol) or return a bigint.
                     //
-                    // Doing the check on the *primitives* rather than on the raw values is
-                    // the second half: `Object(5n) & Object(3n)` has a bigint on neither
-                    // side of the stack yet, so the old check sent it down the `ToNumber`
-                    // path and raised "cannot convert bigint to number"
-                    // (`bigint-non-primitive`).
-                    let left = self.primitive_of(raw_left)?;
-                    let right = self.primitive_of(raw_right)?;
+                    // Running `ToPrimitive` on both sides first, as this used to, is
+                    // observable in two ways, both of them in `order-of-evaluation`:
+                    // a `valueOf` log on the right operand ran when it should not have
+                    // (trace `1234` where the spec says `123`), and a `TypeError` from
+                    // the left operand's own `ToNumeric` was replaced by whatever the
+                    // right operand threw on the way.
+                    //
+                    // `numeric_operand` is exactly that shape: `ToPrimitive(number)` then
+                    // either `ToNumber` or keep the bigint. Keeping the bigint matters
+                    // for the disjointness check below — `Object(5n) & Object(3n)` has a
+                    // bigint on neither side of the stack until each operand has been
+                    // converted (`bigint-non-primitive`).
+                    let left = self.numeric_operand(raw_left)?;
+                    let right = self.numeric_operand(raw_right)?;
                     // BigInt arithmetic is a separate path, and not only for the type of
                     // the result: `ToNumber` of a bigint throws, so mixing the two must be
                     // an error rather than a silent conversion.
@@ -11768,8 +11786,6 @@ impl<'a> Interp<'a> {
                         let value = self.bigint_arithmetic(op, left, right)?;
                         self.push(value);
                     } else {
-                        let right = self.numeric(right)?;
-                        let left = self.numeric(left)?;
                         self.push(arithmetic(op, left, right)?);
                     }
                 }
@@ -13510,23 +13526,44 @@ impl<'a> Interp<'a> {
             Or => a.bitor(&b),
             Xor => a.bitxor(&b),
             Shl | Sar => {
-                // A shift count is a `BigInt` here, and both directions are exact; a
-                // negative count would be the other direction, which the spec forbids.
+                // Both `<<` and `>>` are `BigInt::leftShift(x, y)` — `signedRightShift(x, y)`
+                // is *defined* as `leftShift(x, -y)` — and `leftShift` reverses direction
+                // for a negative `y` rather than refusing it: `5n >> -1n` is `10n` and
+                // `-5n << -1n` is `-3n` (floor division, so it is not `-2n`).
+                //
+                // Refusing a negative count here was answering
+                // "BigInt shift count must be non-negative", a `RangeError` the spec has no
+                // such rule for; the *only* bound on a bigint shift is allocation.
                 let Some(count) = b.to_i64() else {
-                    return Err(Signal::Throw(
-                        self.make_error("RangeError", "BigInt shift count is too large"),
-                    ));
+                    // A count outside `i64` is at least `2^63` in magnitude, so the
+                    // effective direction decides everything: shifting left is
+                    // unallocatable, shifting right flushes to `0` or `-1`.
+                    let effective_left = (op == Shl) != b.is_negative();
+                    if effective_left {
+                        return Err(Signal::Throw(
+                            self.make_error("RangeError", "BigInt is too large to allocate"),
+                        ));
+                    }
+                    return Ok(self.bigint(if a.is_negative() {
+                        crate::bigint::BigInt::from_i64(-1)
+                    } else {
+                        crate::bigint::BigInt::zero()
+                    }));
                 };
-                if count < 0 {
-                    return Err(Signal::Throw(self.make_error(
-                        "RangeError",
-                        "BigInt shift count must be non-negative",
-                    )));
-                }
-                if op == Shl {
-                    a.shl(count as u64)
+                let (left, magnitude) = if count < 0 {
+                    (op == Sar, count.unsigned_abs())
                 } else {
-                    a.shr(count as u64)
+                    (op == Shl, count as u64)
+                };
+                if left {
+                    let Some(shifted) = a.shl_checked(magnitude) else {
+                        return Err(Signal::Throw(
+                            self.make_error("RangeError", "BigInt is too large to allocate"),
+                        ));
+                    };
+                    shifted
+                } else {
+                    a.shr(magnitude)
                 }
             }
             // `>>>` is defined only for 32-bit integers, so a bigint has no unsigned shift.
@@ -16964,7 +17001,7 @@ fn arithmetic_slow(op: Opcode, left: Value, right: Value) -> JsResult<Value> {
         Mul => Value::Float(a * b),
         Div => Value::Float(a / b),
         Mod => Value::Float(js_mod(a, b)),
-        Pow => Value::Float(a.powf(b)),
+        Pow => Value::Float(js_pow(a, b)),
         And => Value::Int(left.to_int32() & right.to_int32()),
         Or => Value::Int(left.to_int32() | right.to_int32()),
         Xor => Value::Int(left.to_int32() ^ right.to_int32()),
@@ -17009,6 +17046,21 @@ fn ordering_answer(op: Opcode, ordering: Option<std::cmp::Ordering>) -> Value {
         _ => false,
     };
     Value::Bool(answer)
+}
+
+/// `**` and `Math.pow`, which are the same operation.
+///
+/// IEEE 754-2019 `pow` rather than C's `powf`: `1 ** NaN` and `(-1) ** ±Infinity` are
+/// **NaN**, where `powf` answers `1`. `Math.pow` had this correction and the operator did
+/// not, so `(-1) ** Infinity` answered `1` while `Math.pow(-1, Infinity)` answered `NaN`
+/// — the same rule, spelled out in §21.3.2.26 and reached by two independent callers
+/// (`applying-the-exp-operator_A7`/`_A8`).
+pub fn js_pow(base: f64, exponent: f64) -> f64 {
+    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+        f64::NAN
+    } else {
+        base.powf(exponent)
+    }
 }
 
 /// `%`, which follows the sign of the dividend rather than Rust's.

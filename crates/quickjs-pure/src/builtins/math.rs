@@ -196,13 +196,10 @@ fn cbrt(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value
 fn pow(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let base = number_of(interp, arg(args, 0))?;
     let exponent = number_of(interp, arg(args, 1))?;
-    // §21.3.2.26 says "the result of `base ** exponent`", and the exponentiation operator
-    // follows IEEE 754-2019 rather than the old `pow`: `1 ** NaN` and `(-1) ** ±Infinity`
-    // are **NaN**, where C's `powf` answers `1`.
-    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
-        return Ok(Value::Float(f64::NAN));
-    }
-    Ok(Value::Float(base.powf(exponent)))
+    // §21.3.2.26 says "the result of `base ** exponent`", so the operator and this
+    // function share one implementation — see `interp::js_pow` for the two places C's
+    // `powf` disagrees with IEEE 754-2019.
+    Ok(Value::Float(crate::interp::js_pow(base, exponent)))
 }
 
 fn acosh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {

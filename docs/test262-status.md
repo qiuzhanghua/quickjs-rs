@@ -66,8 +66,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23589（99.3%）** |
-| 可运行中失败 | **0** | 156 |
+| **可运行中通过** | **18351（100%）** | **23604（99.4%）** |
+| 可运行中失败 | **0** | 141 |
 | 跳过——引擎没这个功能 | 5257 | 65 |
 | 跳过——runner 没这个能力 | 287 | 22 |
 | 跳过——用例与它自己引的规范矛盾 | 1 | 0 |
@@ -77,13 +77,18 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 > 像语言也实现了。实测之后它是 94.5%（1311 条失败）。两个数字现在都在页面上，且都不许
 > 单独引用——相加会让强的一半替弱的一半背书，这正是上一版做过的事。
 
-> 这一版的数字在 **macOS**、test262 `380d42b7` 上重测。注意这台机器**恒比 Linux 多 1 条**
-> （`Array/S15.4_A1.1_T10`：`ulimit -v` 在 macOS 上静默失效，那条用例本来就 PASS），
-> 所以 Linux 上应当读到 17471 —— 差分请用逐用例，不要直接比通过数。
-> `docs/test262-baseline.txt.gz` 也一并换成
-> 了这次的结果（上一次钉的是 `4db99ac4`，在 macOS 上测）。换机器重测是必要的：4.32 末尾那条
-> "环境性回归"就是 macOS 上 `ulimit -v` 静默失效留下的痕迹。`scripts/verify-claims.py` 会拿这张
-> 表和基线文件对账，所以两者必须同源。
+> 这一版的数字在 **Linux**、test262 `380d42b7` 上重测。
+>
+> **那条长期存在的「macOS 恒比 Linux 多 1 条」没有了。** 它记的是
+> `Array/S15.4_A1.1_T10`：macOS 上 `ulimit -v` 静默失效，那条用例本来就 PASS，Linux 上限制
+> 真生效就 abort。两版都把它写成"环境差异"是对的，但把它当成差异记下来之后就没人再问
+> 「为什么一个合法程序会耗尽 512 MiB」。根因是我们自己的两个常量互相矛盾——
+> `ARRAY_ELEMENT_LIMIT` 是 `2^26` 个元素，16 字节一个，合 **1 GiB**，而 runner 给每个引擎
+> 进程的地址空间是 **512 MiB**：守卫的界比它保护的进程还大，于是进程先 abort，守卫永远
+> 来不及说 `false`。降到 `2^24`（256 MiB，runner 上限的一半）后这条用例在 Linux 上也通过，
+> 两个平台的分母终于一致（见 4.61）。**"某台机器上少一条"这种解释，本身就是一条待查的缺陷。**
+>
+> `scripts/verify-claims.py` 会拿这张表和基线文件对账，所以两者必须同源。
 
 与上一次记录（10845/17665）相比净 +371 例、回归 0 例，但那一次 6220 条跳过里有 822 条
 是被过期的跳过表挡住的（`flag:async` 与 `explicit-resource-management`），解锁后分母
@@ -3650,6 +3655,119 @@ Symbol，于是 `String(Object(Symbol()))` 该抛却成功了。
 * `\k` 只有在**模式声明过命名组**时才是命名引用，否则是 Annex B 的 identity escape
   （`/\k<x>/` 匹配 `k<x>`）；
 * `String(Symbol())` 给描述字符串，但 `new String(Symbol())` 是 `TypeError`。
+
+### 4.61 二元运算的求值次序，以及两条「同一规则写了两遍」（✅ 已修，+16 例）
+
+全量 `test/language` **23589 → 23604（99.4%）**，`test/built-ins` **18350 → 18351（100%）**，
+逐用例 **+16 / −0**。
+
+#### （a）非 `+` 的算术只要两次 `ToNumeric`，不是四步
+
+§13.15.3 对 `-`、`*`、`/`、`%`、`**`、`&`、`|`、`^`、`<<`、`>>`、`>>>` 的求值是两句：
+
+```
+1. let lnum be ? ToNumeric(lval)
+2. let rnum be ? ToNumeric(rval)
+```
+
+而实现里先跑了一遍 **`ToPrimitive` 过两边**、再各自 `ToNumber`：
+
+```rust
+let left = self.primitive_of(raw_left)?;
+let right = self.primitive_of(raw_right)?;   // ← 这一次不该在这里发生
+```
+
+`ToNumeric` 自己就会做 `ToPrimitive`（带 number 提示），所以那两行是多余的第 0、1 步。多余的
+部分**可观察**，两种方式：
+
+| 断言 | 规范期望 `trace` | 我们答的 |
+|---|---|---|
+| `?ToNumeric(lhs) throws`（右侧 `valueOf` 也抛） | `123` | `1234` —— 右侧 `valueOf` 跑了 |
+| 同上，异常类型 | 左侧的 `TypeError` | 右侧抛的 `Test262Error` |
+
+第二种更值得记：**不是"多跑了一次"，是"答错了哪一个异常"**。改成 `numeric_operand`（
+`ToPrimitive(number)` + 保留 bigint）之后一处修复覆盖 11 个目录的 `order-of-evaluation`。
+
+`numeric_operand` 里必须**保留 bigint** 而不是一律折成 `ToNumber`：`Object(5n) & Object(3n)`
+在两侧都还没 `ToPrimitive` 时栈上没有 bigint，折成 float 就会走 `ToNumber` 路径并报
+"cannot convert bigint to number"（这是 `bigint-non-primitive` 当年修过的同一处）。
+
+#### （b）`**` 和 `Math.pow` 是同一条 IEEE 754 `pow` 规则，只修了一处
+
+`Math.pow` 早在某次修复里就处理了 IEEE 754-2019 与 C `powf` 的两处分歧（`1 ** NaN` 和
+`(-1) ** ±Infinity` 都是 `NaN`，`powf` 答 `1`），但 `**` 运算符走的是 `arithmetic_slow` 里
+自己的 `a.powf(b)`，**没有那条修正**：
+
+```
+(-1) ** Infinity   →  我们 1，参考 NaN
+```
+
+§21.3.2.26 原文就是"the result of `base ** exponent`"，所以两处必须同一个函数。抽出
+`js_pow`，两个调用点都用它。
+
+#### （c）`<<`/`>>` 的 bigint 移位：负数不是错误，是反方向
+
+`BigInt::leftShift(x, y)` 第 1 步就是「若 `y < 0`，返回 `x / 2^-y` 向下取整」，
+而 `signedRightShift(x, y)` 被**定义成** `leftShift(x, -y)`。所以：
+
+```
+5n >> -1n  →  10n        -5n << -1n  →  -3n   （向下取整，不是 -2n）
+```
+
+实现里对负的移位量直接 `RangeError: BigInt shift count must be non-negative` —— 规范里
+没有这条规则。bigint 移位**唯一的界是分配**：参考实现在 `JS_BIGINT_MAX_SIZE`
+（`2^20` 位）以上答 `RangeError: BigInt is too large to allocate`。
+
+补上这条界还顺手修了一个 abort：`1n << (2n ** 40n)` 让 `Vec` 申请 **137 GB** 并杀掉进程。
+`shl` 现在有 `shl_checked`，解释器在超界时答 `RangeError` 而不是交给分配器。
+
+#### （d）`ARRAY_ELEMENT_LIMIT` 比它保护的进程还大
+
+这是 §2 里「macOS 恒比 Linux 多 1 条」的真正根因，记在 4.32 末尾当"环境差异"已经很久了。
+
+`Array/S15.4_A1.1_T10` 依次存 `x[2^i - 2]`，`i` 到 25 时要 `2^25` 个元素。而
+`ARRAY_ELEMENT_LIMIT` 是 `2^26` **元素**× 16 字节 = **1 GiB**，runner 给每个引擎进程的地址
+空间是 **512 MiB**。守卫的界比进程上限还大，所以它永远来不及返回 `false`——
+"memory allocation of 536870912 bytes failed"。
+
+降到 `2^24`（256 MiB，runner 上限的一半）之后那条用例通过。但**第一版改成了 `2^22`，结果
+把一个本该 1.2 秒 OOM 的程序变成了卡死**——这一段值得单独记，因为它是同一个错的第二次。
+
+#### （e）守卫改了之后，`embed.c` 才告诉我少了一个检查点
+
+`m15-capi.sh --embed` 里有一段 `new Array(64 << 20).fill(0)`，配 8 MiB 的
+`JS_SetMemoryLimit`，要求它答 `InternalError: out of memory`。把界降到 `2^22` 之后它超时了：
+
+```
+FAIL exit 124 vs 0
+```
+
+原因是两个缺口叠加：
+
+1. 越过 `ARRAY_ELEMENT_LIMIT` 的写入变成**属性表**条目，而属性表不计入堆
+   （`external_bytes` 里为此写过一段注释解释为什么），所以内存上限**看不见它增长**；
+2. `fill` 是一个纯 Rust 的 `for` 循环，**从不返回解释器**，所以每指令一次的
+   `check_memory` 检查点一次也没跑。它的 `MAX_ARRAY_LIKE` 界恰好等于 `2^26`，而 `64 << 20`
+   正好是 `2^26`，`>` 不成立，于是被放行。
+
+改动前它是"1.2 秒 OOM"，因为 6300 万次写入全部走稠密向量，而 `charge_capacity` 会记账。
+界一降，同一段代码改走属性表，两条机制同时失效。
+
+修法是给 `fill` 的循环加上 `interp.check_memory_limit()`（把私有的 `check_memory` 开一个
+`pub(crate)` 入口）。现在 7 毫秒就答 `out of memory`，比原来快 170 倍。
+
+**三条教训**：
+
+1. **一个界同时被"上限"和"快路径"两种职责用到时，不能只顾一头。** `2^22` 满足了「小于进程
+   上限」，却把大量工作推出了快路径。
+2. **"容器报告自己的增长"这条机制只覆盖被报告的那几个容器。** 属性表是故意不报的，所以
+   任何把它当主要存储的路径都不受内存上限约束。
+3. **C 门禁是 Linux 上真跑的那四步之一**（handoff §5.0 写过）。这一轮它第二次抓到
+   macOS 上抓不到的东西。
+
+**记住这一条的形状**：一个"守卫常量"和它想保护的资源上限分处两个文件、各自被拍过一次
+脑袋，就必然有一天前者大于后者。当时之所以没被发现，是因为 macOS 上 `ulimit -v` 静默失效，
+限制根本没生效——**两个 bug 互相掩盖，看起来像一条环境差异**。
 
 ### 4.59 模块 Iterator：`IteratorClose` 的三件事（✅ 部分修复，+19 例）
 

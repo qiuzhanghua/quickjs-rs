@@ -3827,7 +3827,28 @@ pub fn lookup(object: &Gc<JsObject>, name: &str) -> Option<(Gc<JsObject>, Proper
 /// elements in a hash map) answers instantly. Refusing past this bound keeps the process
 /// alive; the conformance tests that really do store near `2^32` are recorded in
 /// `docs/test262-status.md` as a limitation rather than quietly answered wrong.
-pub const ARRAY_ELEMENT_LIMIT: usize = 1 << 26;
+///
+/// **This bound has to sit below the process's own address-space limit, or it never fires
+/// in time.** It was `2^26` elements — 1 GiB at 16 bytes per `Value` — while the test262
+/// runner gives every engine process `ulimit -v 512MiB`, so a `Vec` of 33 million holes
+/// aborted the process before the guard could say `false`. `Array/S15.4_A1.1_T10` grew an
+/// array to `2^25` and died with "memory allocation of 536870912 bytes failed".
+///
+/// So the number is a **byte budget**, not a count: `2^24` elements is 256 MiB, half the
+/// runner's ceiling. Two constraints pin it from both sides:
+///
+/// * *Below* it, a store is one `Value` in a vector — cheap, and its growth is reported to
+///   the heap, so a `--memory-limit` stops a runaway loop (`fill` on a 64M-element array
+///   must OOM rather than grind).
+/// * *Above* it, a store becomes an ordinary property: correct, sparse, but the table is a
+///   linear scan, so a loop of such stores is quadratic. Keeping the dense range wide
+///   keeps that pathological shape out of programs that were only mildly large.
+///
+/// Going all the way down to `2^22` (which also fits) was tried and reverted: it pushed a
+/// 64M-element `fill` into the property table, where the memory limit cannot see it grow
+/// and the linear scan turns the loop into a hang. The bound is a budget, so it has to
+/// leave room for the work the dense path exists to do.
+pub const ARRAY_ELEMENT_LIMIT: usize = 1 << 24;
 
 /// An array's `length` as a JavaScript number.
 ///
