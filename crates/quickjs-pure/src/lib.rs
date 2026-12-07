@@ -84,7 +84,7 @@
 #![warn(missing_docs)]
 
 pub use js_compile;
-pub use js_gc::{CollectStats, Gc, Heap, Trace, Tracer, WeakGc};
+pub use js_gc::{AllocEvent, AllocTrace, CollectStats, Gc, Heap, Trace, Tracer, WeakGc};
 pub use js_parse;
 
 mod bignum;

@@ -49,6 +49,109 @@ struct Options {
     module_name: Option<String>,
 }
 
+/// `-T`/`--trace`: the writer behind the allocation trace, and the handle that flushes it.
+///
+/// The format is the reference's, because the point of this flag is to be *read the same
+/// way* as `qjs -T`: one line per event, `A <size> -> H<offset>.<size>` for an allocation and
+/// `F H<offset>.<size>` for a release. The offset is relative to the first address the trace
+/// ever saw, printed with the reference's `%+06lld` field, so a trace is comparable between
+/// two runs of the same program even though the absolute addresses are not.
+#[derive(Clone)]
+struct TraceWriter {
+    out: std::rc::Rc<std::cell::RefCell<std::io::BufWriter<std::io::Stdout>>>,
+    base: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+}
+
+impl TraceWriter {
+    fn new() -> TraceWriter {
+        TraceWriter {
+            out: std::rc::Rc::new(std::cell::RefCell::new(std::io::BufWriter::with_capacity(
+                1 << 16,
+                std::io::stdout(),
+            ))),
+            base: std::rc::Rc::new(std::cell::Cell::new(None)),
+        }
+    }
+
+    /// The callback to hand [`quickjs::Heap::set_trace`].
+    ///
+    /// It owns clones of the writer and the base, so it stays valid after this struct is
+    /// dropped — the heap drops it, and `BufWriter` flushes on drop.
+    fn callback(&self) -> impl FnMut(quickjs::AllocEvent) + 'static {
+        let out = self.out.clone();
+        let base = self.base.clone();
+        move |event| {
+            // `H%+06lld.%zd`: the field is the sign plus six digits, which is what a
+            // six-figure address offset needs and what makes two traces line up in a diff.
+            let (prefix, size, address) = match event {
+                quickjs::AllocEvent::Allocate { address, bytes } => ("A ", bytes, address),
+                quickjs::AllocEvent::Free { address, bytes } => ("F ", bytes, address),
+            };
+            let origin = match base.get() {
+                Some(origin) => origin,
+                None => {
+                    base.set(Some(address));
+                    address
+                }
+            };
+            let offset = address as isize - origin as isize;
+            // `try_borrow_mut`: the callback runs inside the allocation path, so a re-entrant
+            // call would find the writer borrowed. Dropping a line is the right degradation —
+            // the same rule the heap's own trace hook documents.
+            let Ok(mut out) = out.try_borrow_mut() else {
+                return;
+            };
+            let line = if prefix == "A " {
+                format!("A {size} -> H{offset:+06}.{size}\n")
+            } else {
+                format!("F H{offset:+06}.{size}\n")
+            };
+            // Ignoring the error is deliberate and matches every other write in this file:
+            // `qjs -T | head` is how a long trace gets read, and a broken pipe is not an
+            // error worth an exit code.
+            let _ = out.write_all(line.as_bytes());
+        }
+    }
+
+    /// Push everything written so far out, so a trace is complete before the process exits
+    /// and before any report printed after it.
+    fn flush(&self) {
+        let _ = self.out.borrow_mut().flush();
+    }
+}
+
+/// The script's `print`, with the pending trace lines pushed out first.
+///
+/// Two writers on one stdout need an order, and the trace is buffered for speed while `print`
+/// is line-flushed (the engine needs that: a timer callback's output has to appear when it
+/// happens, not when the script ends). Left alone, a trace therefore came out *after* every
+/// `print` in the program, which destroys the one thing it is read for — seeing which
+/// allocations belong to which phase.
+///
+/// Rather than make the trace unbuffered (a syscall per allocation, thousands of them), the
+/// trace is flushed at the moment the script interrupts it. The output then reads in program
+/// order and the trace costs one write per printed line.
+struct InterleavedSink {
+    out: std::io::Stdout,
+    trace: Option<TraceWriter>,
+}
+
+impl std::io::Write for InterleavedSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(trace) = &self.trace {
+            trace.flush();
+        }
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(trace) = &self.trace {
+            trace.flush();
+        }
+        self.out.flush()
+    }
+}
+
 fn help() -> ExitCode {
     // Upstream `help()` prints the usage and exits with 1, so scripts probing
     // `--help` see the same status.
@@ -332,6 +435,21 @@ fn main() -> ExitCode {
     };
 
     let mut rt = quickjs::Runtime::new();
+    // `-T`/`--trace`: every allocation and release, in the reference's format.
+    //
+    // Installed *here*, before the context is built, because that is where `qjs.c` installs
+    // its `trace_mf` — at `JS_NewRuntime2` — so the lines a reader sees include building the
+    // realm. Installing it after `Context::new` would silently omit the largest single group
+    // of allocations in a short run, which is exactly the group someone reaching for this
+    // flag is usually trying to find.
+    //
+    // It used to be parsed, stored, and never read: `-T` printed nothing and said nothing,
+    // which is the one kind of option this file refuses to have (see the module doc).
+    let mut tracing = opts.trace_memory.then(|| {
+        let trace = TraceWriter::new();
+        rt.heap().set_trace(Some(Box::new(trace.callback())));
+        trace
+    });
     // Both limits are enforced as of M12a. They used to be parsed, advertised, and then
     // refused with `not implemented yet` — the honest thing at the time, because accepting
     // them silently would have been a promise the engine could not keep: a user who passes
@@ -379,7 +497,10 @@ fn main() -> ExitCode {
     // `print` writes straight to stdout, flushed per line, the way the reference does with
     // `fputs` + `fflush`. Without it a script's output would only appear once it finished,
     // which makes a timer callback's output indistinguishable from the script body's.
-    ctx.set_output_sink(Box::new(std::io::stdout()));
+    ctx.set_output_sink(Box::new(InterleavedSink {
+        out: std::io::stdout(),
+        trace: tracing.clone(),
+    }));
     // `scriptArgs` is the positional list as `qjs` defines it: element 0 is the script
     // when a script was named, and the trailing arguments when `-e` supplied the source.
     ctx.set_script_args(opts.script_args.clone());
@@ -451,6 +572,14 @@ fn main() -> ExitCode {
         }
         ExitCode::SUCCESS
     })();
+
+    // Before the memory report, so a `-T -d` run reads as "the trace, then the summary",
+    // and before any exit path below returns: the trace is the *primary* output of `-T`, and
+    // losing the tail of it because the script threw would be the same silent-nothing this
+    // option used to be.
+    if let Some(trace) = tracing.as_mut() {
+        trace.flush();
+    }
 
     if opts.dump_memory && code == ExitCode::SUCCESS {
         // After the script *and* after the event loop, which is where `qjs.c` puts it: the

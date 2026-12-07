@@ -10,7 +10,7 @@ parameter/body restrictions of a strict-mode function.
 
 ```toml
 [dependencies]
-quickjs-parse = "0.17.44"
+quickjs-parse = "0.17.45"
 ```
 
 The package is `quickjs-parse` but the library is `js_parse`:

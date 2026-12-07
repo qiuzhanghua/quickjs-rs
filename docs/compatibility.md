@@ -38,9 +38,9 @@ decision someone has to make rather than work someone has to do; the third is a 
    the dispatch loop alone is 39.5% of that case's self cost, and Rust has no computed goto.
    Either the dispatch is re-architected or the requirement is formally amended. The document
    says the threshold is not to be lowered, so the decision is the former.
-3. **NFR-9's debug surface is incomplete**: `-T`/`--trace` is accepted and never read (the flag
-   silently does nothing), and the CLI exposes no bytecode disassembly even though
-   `quickjs-compile::disassemble` exists and is what the differential tests use.
+3. **NFR-9's debug surface is one switch short**: the CLI exposes no bytecode disassembly,
+   even though `quickjs-compile::disassemble` exists and is what the differential tests use
+   (`-T`/`--trace` was the other half of this item until v0.17.45 wired it to the heap).
 
 ## The crates, and what each one is for
 

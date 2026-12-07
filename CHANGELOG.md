@@ -2,6 +2,55 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.45 — 2026-12-10
+
+**`-T`/`--trace` 从「接受但静默不做」变成真的分配跟踪。**
+
+这个选项从 CLI 存在第一天起就被解析、存进 `Options`、再也没被读过：`qjs -T` 什么都不打印，
+退出码 0。这个文件里别处已经写过「静默的 no-op 比明确拒绝更糟」，而它是最后一个——现在接完。
+
+### 三个部件
+
+**`quickjs-gc`：`Heap::set_trace`。** 默认关闭，`register` 与 `release_payload` 各上报一条
+`AllocEvent`（`Allocate { address, bytes }` / `Free { address, bytes }`）。关掉时成本是一次
+`Cell` 级读取。回调在 `Gc::new` 与 drop 路径里跑，所以它：
+
+* **不能从同一个堆再分配** —— 内部用 `try_borrow_mut`，重入的事件被丢掉而不是 panic。
+  把一个诊断工具变成崩溃，是这里最不能犯的错；
+* **不能死锁** —— 同上，没有 `RefCell::borrow_mut`，也就没有「已经在借用中」的 panic。
+
+两条都有测试（`crates/quickjs-gc/tests/trace.rs::a_callback_that_allocates_neither_deadlocks_nor_crashes`）。
+
+**两个计数各自成立，而且方向相反**，这一点值得写下来，因为它看起来像 bug：
+
+| 不变量 | 内容 | 测试 |
+|---|---|---|
+| 按**地址** | 每个 `Allocate` 恰好对应一次同地址的 `Free`，不能反序、不能重复 | `every_allocation_is_freed_once` |
+| 按**字节** | **不对账**：`Free` 报的是释放那一刻的载荷，而 `Allocate` 报的是出生时的大小，中间 `a.push(x)` 长过的部分只在去程出现 | `growth_in_place_is_taken_back_at_release` |
+
+要让字节严格对称，就得把每一次 `adjust_payload` 也上报——那是「每 push 一个元素一条事件」，
+一条关于变更而不是关于分配的轨迹。非对称是对的取舍，`AllocEvent` 的文档里写明了。
+
+**CLI：格式和次序。** 打印成参考的形状 `A <size> -> H<offset>.<size>` / `F H<offset>.<size>`
+（`%+06lld` 六位带符号偏移，基准是本次轨迹见到的第一个地址），并且**在 `Runtime::new` 之后、
+`Context::new` 之前**装上——那是 `qjs.c` 装 `trace_mf` 的位置，所以建 realm 的那一大批分配
+也在轨迹里。装在 `Context::new` 之后会漏掉短程序里最大的一组分配，而那正是要看 `-T` 的人
+想找的东西。
+
+次序是这一版唯一不那么显然的地方：轨迹为了速度走 64 KiB 缓冲，而 `print` 是逐行 flush 的
+（引擎需要这样：定时器回调的输出必须当场出现）。两个各管各的缓冲，结果是**所有轨迹行都排在
+所有 `print` 之后**——一条读不出「这一段在干什么」的轨迹。解法不是让轨迹变成无缓冲（每次分配
+一次 syscall），而是让脚本输出在打断轨迹时先把轨迹冲出去：
+`InterleavedSink` 在每次 `write`/`flush` 前调用 `trace.flush()`。代价是一行输出一次 syscall，
+换来的是轨迹按程序顺序读。
+
+### 顺带
+
+* `quickjs::AllocEvent` / `AllocTrace` 从 `quickjs-gc` 重新导出，宿主不必依赖 `gc` crate。
+* 测试里**没有 `unsafe`**：给回调一个能重入的堆用 `Rc<Heap>`，而不是裸指针——`scripts/check-unsafe.sh`
+  会拒，而且拒得对（这个 crate 的 `unsafe` 预算花在 GC 上）。
+* `test/language` 23740/23740、`test/built-ins` 18351/18351 不变；`cargo test` 77 个套件全绿。
+
 ## v0.17.44 — 2026-12-09
 
 **`test/language` 到 100%。** 剩余 64 条全部落地：59 条修好，5 条作为引擎能力缺口

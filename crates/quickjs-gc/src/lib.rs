@@ -342,6 +342,45 @@ pub struct CollectStats {
     pub passes: usize,
 }
 
+/// One allocation or release, as `qjs -T` reports it.
+///
+/// The invariant is **by address**, not by byte count: every `Allocate` is followed by
+/// exactly one `Free` of the same address, and never the reverse. That is what
+/// `every_allocation_is_freed_once` checks, and it is the property a trace is actually read
+/// for — "did this object ever go away, and when".
+///
+/// Byte counts deliberately do *not* reconcile to [`Heap::used_bytes`]. A `Free` reports the
+/// payload as it was **when the box went away**, while its `Allocate` reported it at birth, so
+/// a container that grew in between (`a.push(x)`, `adjust_payload`) reports more on the way out
+/// than on the way in. Making the pair symmetric would mean tracing every payload adjustment,
+/// which is one event per array append — a trace that says nothing about allocations and
+/// everything about mutation. The asymmetry is the right trade and is worth knowing about
+/// before reading a trace as a balance sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocEvent {
+    /// A box was allocated.
+    Allocate {
+        /// The box's address, which is what makes a trace readable as a sequence: the same
+        /// address appearing twice is the allocator reusing a slot.
+        address: usize,
+        /// Bytes this box accounts for: the box itself plus the payload it reported.
+        bytes: usize,
+    },
+    /// A box was released, with the byte count its `Allocate` reported.
+    Free {
+        /// The address the box was allocated at.
+        address: usize,
+        /// The same byte count the matching `Allocate` carried.
+        bytes: usize,
+    },
+}
+
+/// The callback `qjs -T` installs: one call per allocation and per release.
+///
+/// A named alias rather than the spelled-out type because it appears in a field, a setter and
+/// a doc link, and `RefCell<Option<Box<dyn FnMut(AllocEvent)>>>` in all three is noise.
+pub type AllocTrace = Box<dyn FnMut(AllocEvent)>;
+
 /// Owns the live-object registry for one JavaScript runtime.
 pub struct Heap {
     boxes: RefCell<Vec<Option<NonNull<Header>>>>,
@@ -349,6 +388,13 @@ pub struct Heap {
     live: Cell<usize>,
     allocated: Cell<usize>,
     threshold: Cell<usize>,
+    /// Where allocation events go, when something is watching (`qjs -T`).
+    ///
+    /// A `RefCell<Option<…>>` rather than a plain `Option` because the heap is shared as
+    /// `&Heap` everywhere: adding a `&mut` accessor would thread a second borrow through
+    /// every allocation site in the engine. Off by default, so the cost when nobody is
+    /// watching is one `Cell`-sized load per allocation.
+    trace: RefCell<Option<AllocTrace>>,
     /// The memory limit in bytes, or `None` for "no limit".
     ///
     /// A `Cell` because a limit is set once by the host and read on every allocation, and
@@ -373,6 +419,41 @@ impl Heap {
             allocated: Cell::new(0),
             threshold: Cell::new(usize::MAX),
             memory_limit: Cell::new(None),
+            trace: RefCell::new(None),
+        }
+    }
+
+    /// Watch every allocation and release from this heap, or stop watching with `None`.
+    ///
+    /// This is what `qjs -T` installs, and it is the only way to see the engine's own
+    /// allocation pattern — [`Heap::used_bytes`] is a running total with no history.
+    ///
+    /// The callback runs **inside** `Gc::new` and inside the drop path, so it must not
+    /// allocate from this heap, free anything, or panic: a trace that can itself allocate
+    /// would recurse, and one that can panic would abort a program that was only being
+    /// observed. A callback that does re-enter is skipped rather than deadlocking or
+    /// panicking (see `Heap::note`), which loses one event and keeps the program alive.
+    pub fn set_trace(&self, trace: Option<AllocTrace>) {
+        *self.trace.borrow_mut() = trace;
+    }
+
+    /// Whether anything is watching.
+    pub fn is_tracing(&self) -> bool {
+        self.trace.borrow().is_some()
+    }
+
+    /// Deliver one event, if anything is watching.
+    ///
+    /// `try_borrow_mut`, not `borrow_mut`: the callback may reach `Gc::new` (it is ordinary
+    /// user code from the heap's point of view), and that would find this `RefCell` already
+    /// borrowed. Panicking there would turn "someone turned on tracing" into a crash in the
+    /// allocator, which is the worst possible place for one.
+    #[inline]
+    fn note(&self, event: AllocEvent) {
+        if let Ok(mut slot) = self.trace.try_borrow_mut()
+            && let Some(callback) = slot.as_mut()
+        {
+            callback(event);
         }
     }
 
@@ -456,9 +537,21 @@ impl Heap {
     ///
     /// `h` must be a live box whose value has not been taken.
     unsafe fn release_payload(&self, h: NonNull<Header>) {
-        let payload = unsafe { (h.as_ref().payload_fn)(h) };
+        // SAFETY: the caller guarantees a live box; both readers below need only that.
+        let (payload, size) = unsafe {
+            let header = h.as_ref();
+            ((header.payload_fn)(h), header.size)
+        };
         self.allocated
             .set(self.allocated.get().saturating_sub(payload));
+        // The `Free` half of the pair `register` reported. It is emitted here rather than in
+        // `deregister` because the payload is only measurable while the value is still
+        // there — and this is the one call site both the reference-counting path and the
+        // collector go through, exactly once each.
+        self.note(AllocEvent::Free {
+            address: h.as_ptr() as usize,
+            bytes: size + payload,
+        });
     }
 
     /// Whether the heap is over its limit right now, collecting first if it might be.
@@ -534,8 +627,15 @@ impl Heap {
         // bytes never change, and they are the whole reason the counter exists.
         // SAFETY: the box is live and holds its value.
         let payload = unsafe { (header.payload_fn)(h) };
-        self.allocated
-            .set(self.allocated.get() + header.size + payload);
+        let bytes = header.size + payload;
+        self.allocated.set(self.allocated.get() + bytes);
+        // Last, and after every borrow above has been released: the callback is ordinary
+        // user code and may do anything except allocate from this heap.
+        drop(boxes);
+        self.note(AllocEvent::Allocate {
+            address: h.as_ptr() as usize,
+            bytes,
+        });
     }
 
     fn deregister(&self, h: NonNull<Header>) {
