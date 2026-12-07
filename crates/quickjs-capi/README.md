@@ -34,7 +34,7 @@ outlives its symbol. The gaps are named and reasoned below.
 | verdicts | exact / partial / refusing | **194 / 17 / 12** |
 | header | `include/quickjs.h` in this package | **shipped** |
 | engine behind the ABI, `test/built-ins` | test262 runnable | **18351/18351** (100.0%) |
-| engine behind the ABI, `test/language` | test262 runnable | **23604/23745** (99.4%) |
+| engine behind the ABI, `test/language` | test262 runnable | **23626/23745** (99.5%) |
 <!-- /generated:capability -->
 
 ## Why this is not a shim

@@ -2,6 +2,113 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.42 — 2026-12-07
+
+**作用域与声明：六个根因，二十八个用例。**
+`test/language` **23604 → 23626（99.5%）**，失败 **141 → 119**，回归 0。
+`test/built-ins` 仍 **18351/18351、0 失败**。逐用例 **+28 / −0**。
+
+### 严格模式下，块里的函数声明是块级绑定
+
+`FunctionDeclarationInstantiation` 分三种情形，实现里只认了一种。原来是**无条件**
+`declare_var`——函数作用域的一个 `var`——于是：
+
+```js
+"use strict";
+(function(){ { function f(){} } f })();   // 规范：ReferenceError，我们：能读到 f
+```
+
+§14.1.2 的规则是「块内 + 严格 ⇒ 块级词法绑定」，Annex B.3.3.1 的 `var` 提升**只对
+sloppy 生效**。`function-code/{block,switch-*}-decl-onlystrict` 与
+`global-code/{block,switch-*}-decl-strict` 六条断言的就是这个，其中两处在声明**之前**
+读一次、**之后**再读一次，两次都必须是 `ReferenceError`。
+
+改对之后立刻冒出第二个错：`{ function f(){} f() }` 在自己的块里读不到。原因是块入口的
+`emit_scope_enter` 先 `Fclosure`+`PutLoc` 写入函数，随后 `block_vars_reversed` 又对每个
+**词法**绑定发 `SetLocUninitialized`，把它盖成死区标记。函数声明虽然是词法的，但它
+**由块入口初始化**，这正是 `VarKind::FunctionDecl`/`is_hoisted_declaration()` 早就在表达
+的意思——只是没有调用点用它。
+
+### B.3.3 的 `var` 提升只管**普通**函数
+
+同一处还漏了一半：
+
+```js
+switch (0) { default: function* x() {} }
+x;   // sloppy 下也是 ReferenceError
+```
+
+Annex B.3.3.1 替换的是 `FunctionDeclaration` 这一条产生式，生成器与 `async` 函数走
+`HoistableDeclaration` 的另外两条，都不在其中。解析器早就在 `plain_fn_names` 里记着这个
+区别（B.3.3.4 的重复允许也只管普通函数），编译器这里没有跟着分。
+`statements/switch/scope-lex-{generator,async-generator,async-function}` 三条。
+
+### `if` 的单一语句位置不许带标签的函数声明
+
+§14.6.1 有一条早期错误：`if (E) Statement` 在 `IsLabelledFunction(Statement)` 为真时是
+`SyntaxError`。裸的 `if (x) function f(){}` 是 Annex B 放行的例外，但
+`if (x) label: function f(){}` 不是——B.3.3 只替换 `FunctionDeclaration`，带标签的那个
+到达 `if` 时是 `LabelledStatement`，不在替换范围内。
+
+`parse_single_statement` 早就有这个检查（`with({}) label: function f(){}` 用它），
+`parse_if` 却直接调 `parse_statement`，于是三类 `labelled-fn-stmt-*` 全部被接受。
+
+### 间接 eval 的环境记录就是全局环境记录
+
+`eval-code/indirect/global-env-rec*` 五条测同一件事，而实现里三处都以为是「调用者的」：
+
+| 快照 | 原来 | 现在 |
+|---|---|---|
+| 调用者的帧绑定 | 无条件扫整个 `frames` 栈 | 只有直接 eval 才扫 |
+| `with` 对象 | 无条件记录 | 只有直接 eval 才记录 |
+| 外层直接 eval 的 `eval_scope` | 仍然叠在栈上 | 间接 eval 期间整个拿开 |
+
+```js
+function inner(){ var g = "local"; return (0, eval)("g"); }
+inner();   // 规范："global"，我们："local"
+```
+
+第三条最隐蔽：`eval_scope` 是一个**跨 eval 的栈**，所以「不 push」不够，得把外层已有的
+那几层暂时拿开再放回。作对之后 `eval("var o='str2'; (0, eval)('o')")` 才答全局的 `o`。
+第一版把它放在 `push` 之后，于是 strict 的间接 eval 连自己的变量都看不见，
+`var-env-var-strict` 立刻回归——**顺序在这里就是语义**。
+
+### 脚本级 `let` 撞上已存在的 `var` 是 `SyntaxError`，且全有或全无
+
+§16.1.7 step 5：建词法绑定之前，`HasVarDeclaration(name)` 与 `HasLexicalDeclaration(name)`
+都必须为假。解析器管得了同一个脚本内（`let x; let x`），管不了**跨脚本**：
+
+```js
+var x;                              // 脚本 A
+std.evalScript("var y; let x;");    // 脚本 B —— SyntaxError
+y;                                  // ReferenceError：B 里一个绑定都不许留下
+```
+
+`realm.declared` 原本只被 `declare_global` 自己填充（即词法名），从不记录 `var`——所以
+`var` 那一侧永远是空的。补上之后还有第二个问题：检查是**逐名**做的，先检查的先建绑定，
+于是被拒的脚本留下了 `y`。改成两趟：先把所有词法名查一遍，全过了再建。
+
+`eval-"var g"` 与脚本的 `var g` 必须分开——前者是 configurable 的，`HasVarDeclaration`
+不认它，`var g; eval("let g")` 合法。
+
+### `hoist_target` 按名字找槽，不看作用域
+
+这是 handoff §6.5b(3) 那条教训的**第五次**出现，也是本轮的回归来源：
+
+```js
+for (let c of a) { function Coll(){} ... }
+for (let c of b) { function Coll(){} ... }   // 第二个 Coll 不是函数
+```
+
+`hoist_target` 用 `vars.iter().position(|v| v.name == name)` 找槽，于是两个兄弟循环的
+同名声明指向**同一个** slot，第二个的 `Fclosure` 覆盖了第一个的。之前之所以没暴露，是
+因为块内函数一律是 `var`（一个函数一个槽）；一旦严格模式把它变成块级绑定，两个块就该有
+两个槽——而按名字找的代码看不出来。
+
+**"按名字找绑定"这个动作，在任何地方都要带上作用域条件。** 同一个文件里
+`resolve_slot`（v0.17.40）、`declare_var`（v0.17.40）、`hoist_target`（本轮）已经各栽
+过一次。
+
 ## v0.17.41 — 2026-12-07
 
 **二元运算的求值次序，以及两条「同一规则写了两遍」。**

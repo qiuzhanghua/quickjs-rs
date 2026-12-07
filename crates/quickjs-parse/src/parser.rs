@@ -1878,9 +1878,17 @@ impl<'a> Parser<'a> {
         self.expect_punct(Punct::LParen)?;
         let test = self.parse_expression(true)?;
         self.expect_punct(Punct::RParen)?;
-        let cons = self.parse_statement()?;
+        // §14.6.1: `if (E) Statement` is a Syntax Error if `IsLabelledFunction(Statement)`.
+        // A *bare* function declaration is the Annex B.3.3 exception this grammar keeps
+        // (`if (x) function f(){}` is legal sloppy code), but one behind a label is not:
+        // B.3.3 only replaces the `FunctionDeclaration` production, and `label: function
+        // f(){}` reaches the `if` as a `LabelledStatement` whose body is one.
+        //
+        // `parse_single_statement` enforces the general rule; the `if` position needs the
+        // narrower one, so the label is checked separately here.
+        let cons = self.parse_if_clause()?;
         let alt = if self.eat_keyword(Keyword::Else)? {
-            Some(Box::new(self.parse_statement()?))
+            Some(Box::new(self.parse_if_clause()?))
         } else {
             None
         };
@@ -1892,6 +1900,23 @@ impl<'a> Parser<'a> {
             },
             self.span_from(start),
         ))
+    }
+
+    /// One clause of an `if`: any statement, except a labelled function declaration.
+    fn parse_if_clause(&mut self) -> Result<Stmt> {
+        let stmt = self.parse_statement()?;
+        let mut innermost = &stmt;
+        while let StmtKind::Labeled { body, .. } = &innermost.kind {
+            innermost = body;
+        }
+        // `innermost != &stmt` means at least one label was unwrapped.
+        if !std::ptr::eq(innermost, &stmt) && matches!(innermost.kind, StmtKind::FuncDecl(_)) {
+            return Err(self.error_at(
+                "function declarations can't appear in single-statement context",
+                stmt.span,
+            ));
+        }
+        Ok(stmt)
     }
 
     fn parse_do_while(&mut self) -> Result<Stmt> {

@@ -4020,7 +4020,7 @@ impl<'a> Interp<'a> {
         code.set_filename("<builtin>");
         let compiled = Gc::new(self.heap, CompiledCode::new(code));
         let closure_vars = compiled.code.closure_vars.clone();
-        let env = self.global_env(&closure_vars);
+        let env = self.global_env(&closure_vars)?;
         let this = Value::Object(self.realm.global.clone());
         self.execute(compiled, env, this, Vec::new(), Value::Undefined)
     }
@@ -4044,7 +4044,7 @@ impl<'a> Interp<'a> {
     pub fn run_script_with_this(&mut self, code: CompiledFunction, this: Value) -> JsResult<Value> {
         let compiled = Gc::new(self.heap, CompiledCode::new(code));
         let closure_vars = compiled.code.closure_vars.clone();
-        let env = self.global_env(&closure_vars);
+        let env = self.global_env(&closure_vars)?;
         let callee = Value::Undefined;
         let result = self.execute(compiled, env, this, Vec::new(), callee)?;
         // The script is done, so the microtasks it queued run before the host sees the
@@ -4372,7 +4372,21 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        for frame_index in (0..self.frames.len()).rev() {
+        // Only a *direct* eval resolves names in the caller's environment. An indirect
+        // eval runs in the global environment (§19.2.1.1 step 2: `varEnv` and `lexEnv`
+        // are the global environment record), so none of the caller's frames are
+        // visible — not the innermost one, not any enclosing one.
+        //
+        // Collecting them unconditionally made every `indirect/global-env-rec*` case
+        // answer the caller's local instead of the global: `function inner(){ var g =
+        // "local"; return (0, eval)("g"); }` answered `"local"`, and the `-with`/`-catch`
+        // variants saw through the `with`/`catch` scopes for the same reason.
+        let caller_frames = if direct {
+            (0..self.frames.len()).rev().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for frame_index in caller_frames {
             // Skip the innermost frame's flat scan when the compiler already answered
             // for it; an enclosing frame still needs one, because the eval resolves
             // those names dynamically.
@@ -4418,6 +4432,22 @@ impl<'a> Interp<'a> {
         // object, so `eval("var gv=1")` leaves `gv` globally visible. Deciding this on
         // strictness alone is the spec's rule; getting it wrong made every sloppy `var`
         // vanish into a scope nobody reads back from.
+        // An **indirect** eval's `lexEnv` is the global environment record, so a scope
+        // belonging to an enclosing *direct* eval is not in it either. This stack outlives
+        // one eval, which is why the flag has to hide it rather than just not push:
+        // `eval("var o = 'str2'; (0, eval)('o')")` must answer the global `o`, not the
+        // enclosing eval's (`indirect/global-env-rec-eval`). Taken aside and put back so
+        // the enclosing eval still sees its own variables afterwards.
+        //
+        // This runs **before** the `push` below, so an indirect eval that is itself strict
+        // keeps the fresh scope it is about to get — taking the stack afterwards would hide
+        // its own variables too, and `(0, eval)('"use strict"; var x = 1; x')` would lose
+        // them.
+        let hidden_scopes = if direct {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.eval_scope)
+        };
         if code_strict {
             self.eval_scope.push(BTreeMap::new());
         }
@@ -4431,7 +4461,16 @@ impl<'a> Interp<'a> {
         } else {
             None
         };
-        let previous_with = self.eval_with.replace(self.with_objects());
+        // A `with` in scope is part of the caller's *lexical* environment, so — like the
+        // bindings above — it belongs to a direct eval only. An indirect eval runs in the
+        // global environment, where the only object in scope is the global one
+        // (`indirect/global-env-rec-with`: inside `with (o)`, `(0, eval)(...)` must still
+        // see the *global* `__10_4_2_1_4`, not `o`'s).
+        let previous_with = self.eval_with.replace(if direct {
+            self.with_objects()
+        } else {
+            Vec::new()
+        });
         let inherited_new_target = self
             .frames
             .iter()
@@ -4464,7 +4503,7 @@ impl<'a> Interp<'a> {
         // (recorded just above) and the eval's own var names, and it raises before any of
         // the eval's code runs.
         self.check_eval_var_named_arguments(&closure_vars, code_strict)?;
-        let env = self.global_env(&closure_vars);
+        let env = self.global_env(&closure_vars)?;
         let callee = Value::Undefined;
         // An async body does not run here: it becomes a coroutine and answers a promise,
         // which is what makes `await` legal in it. `this` still has to be the caller's
@@ -4476,6 +4515,10 @@ impl<'a> Interp<'a> {
         };
         if code_strict {
             self.eval_scope.pop();
+        }
+        // Put the enclosing direct eval's scopes back before its own restoration runs.
+        if !hidden_scopes.is_empty() {
+            self.eval_scope = hidden_scopes;
         }
         self.eval_arguments = previous_arguments;
         self.eval_with = previous_with;
@@ -4792,7 +4835,29 @@ impl<'a> Interp<'a> {
 
     /// The environment of a script or of any function compiled at global scope:
     /// every entry is a global binding, so each one resolves to the realm's cell.
-    fn global_env(&mut self, closure_vars: &[js_compile::bytecode::ClosureVar]) -> Gc<ClosureEnv> {
+    fn global_env(
+        &mut self,
+        closure_vars: &[js_compile::bytecode::ClosureVar],
+    ) -> JsResult<Gc<ClosureEnv>> {
+        // §16.1.7's `GlobalDeclarationInstantiation` is **all-or-nothing**: the step-5 loop
+        // that checks every `lexNames` name runs to completion before any binding is
+        // created, so a rejected script leaves the global environment untouched. Doing the
+        // check per-name as the bindings are created let the names that came *before* the
+        // offender through, and `assert.throws(ReferenceError, () => x)` after
+        // `std.evalScript("var x; let bad;")` failed because `x` had already been
+        // declared (`global-code/script-decl-lex-var` and its siblings).
+        for closure_var in closure_vars {
+            if !closure_var.is_lexical {
+                continue;
+            }
+            if !matches!(
+                closure_var.closure_type,
+                ClosureType::GlobalDecl | ClosureType::ModuleDecl | ClosureType::ModuleImport
+            ) {
+                continue;
+            }
+            self.check_global_lexical_free(&closure_var.name)?;
+        }
         let mut cells = Vec::with_capacity(closure_vars.len());
         for closure_var in closure_vars {
             let cell = match closure_var.closure_type {
@@ -4802,7 +4867,7 @@ impl<'a> Interp<'a> {
                     // A lexical declaration: the cell is created here holding the
                     // dead-zone marker, which is what makes the binding exist and
                     // unreadable before its initialiser runs.
-                    self.declare_global(&closure_var.name, closure_var.is_const);
+                    self.declare_global(&closure_var.name, closure_var.is_const)?;
                     self.realm.globals[&closure_var.name].clone()
                 }
                 ClosureType::GlobalDecl | ClosureType::ModuleDecl | ClosureType::ModuleImport => {
@@ -4825,7 +4890,7 @@ impl<'a> Interp<'a> {
             };
             cells.push(cell);
         }
-        Gc::new(
+        Ok(Gc::new(
             self.heap,
             ClosureEnv {
                 cells,
@@ -4833,7 +4898,7 @@ impl<'a> Interp<'a> {
                 local_vars: None,
                 local_phase: 1,
             },
-        )
+        ))
     }
 
     /// Push a frame and run until it returns.
@@ -16364,13 +16429,22 @@ impl<'a> Interp<'a> {
                 ..Property::default()
             },
         );
+        // A script's own `var` is recorded so that a *later* script's `let` of the same
+        // name can see it: §16.1.7 step 5's `HasVarDeclaration`. An eval-created global
+        // does not count — `(1, eval)("var g")` leaves a configurable property, which
+        // `HasRestrictedGlobalProperty` does not treat as a declaration, and
+        // `var g; eval("let g")` is legal.
+        if !from_eval && self.eval_depth == 0 {
+            self.realm.declared.push(name.to_string());
+        }
     }
 
     /// Declare a *lexical* global binding, which starts in its dead zone.
     ///
     /// Only `let`/`const`/`class` need this: a `var` global is a property of the
     /// global object and is created when its initialiser runs.
-    pub fn declare_global(&mut self, name: &str, is_const: bool) {
+    pub fn declare_global(&mut self, name: &str, is_const: bool) -> JsResult<()> {
+        self.check_global_lexical_free(name)?;
         if is_const {
             self.realm.lexical_consts.insert(name.to_string());
         }
@@ -16382,6 +16456,35 @@ impl<'a> Interp<'a> {
             self.realm.globals.insert(name.to_string(), cell);
             self.realm.declared.push(name.to_string());
         }
+        Ok(())
+    }
+
+    /// §16.1.7 step 5: no lexical global may be created where a `var`, function or lexical
+    /// declaration of the same name already exists.
+    ///
+    /// This is the *cross-script* half of the rule. The parser already rejects `let x; let x`
+    /// and `var x; let x` inside one script; a second script's `let x` colliding with the
+    /// `var x` the first one declared is only visible at run time, and it is what
+    /// `global-code/script-decl-lex-var`, `…-lex-lex` and `…-lex-restricted-global` assert.
+    ///
+    /// Separated from [`Self::declare_global`] because the check has to run for **every**
+    /// name before **any** binding is created, which is what `global_env` does.
+    fn check_global_lexical_free(&mut self, name: &str) -> JsResult<()> {
+        let kind = if self.realm.globals.contains_key(name) {
+            Some("lexical")
+        } else if self.realm.declared.iter().any(|declared| declared == name) {
+            Some("var")
+        } else {
+            None
+        };
+        let Some(kind) = kind else {
+            return Ok(());
+        };
+        let message = format!(
+            "let binding '{}' collides with an existing {} declaration",
+            name, kind
+        );
+        Err(Signal::Throw(self.make_error("SyntaxError", &message)))
     }
 }
 

@@ -1721,6 +1721,11 @@ impl Compiler {
                     // entering the scope: `check_ctor` proves it, so its dead-zone marker
                     // was emitted with the constructor's own prologue.
                     && state.vars[*index].name != "this"
+                    // A strict-mode block function declaration is lexical, but it is
+                    // initialised *by* the scope entry (`Fclosure` `PutLoc` above), so it
+                    // must not be overwritten with a dead-zone marker afterwards — that
+                    // made `{ function f(){} f() }` throw inside its own block.
+                    && !state.vars[*index].kind.is_hoisted_declaration()
             })
             .collect();
         out.reverse();
@@ -2680,19 +2685,61 @@ impl Compiler {
                 }
             }
             StmtKind::FuncDecl(func) => {
+                // §14.1.2 / B.3.3: where a function declaration binds depends on
+                // **where it is written** and **whether the code is strict**.
+                //
+                // * At the top level of a function body, a script or a module — always a
+                //   `var` binding of that scope.
+                // * Inside a block (or `switch` case) in **sloppy** code — Annex B
+                //   B.3.3.1 makes it *also* a `var` of the enclosing function, and the
+                //   value is copied out to that `var` when the declaration is evaluated.
+                // * Inside a block in **strict** code — a block-scoped lexical binding
+                //   and nothing else. `{ function f(){} } f` is a `ReferenceError`
+                //   (`function-code/block-decl-onlystrict` and its `switch` siblings,
+                //   plus `global-code/{block,switch-*}-decl-strict`).
+                //
+                // Binding it as a `var` unconditionally made the strict case leak `f`
+                // into the enclosing function, so both the leading and trailing `f`
+                // reference in the test resolved instead of throwing.
+                let nested = self.cur().current_block != self.cur().body_block;
+                // B.3.3.1's `var`-hoisting covers **plain** function declarations only. An
+                // `async function` or a generator in a block is block-scoped in sloppy
+                // code too — `switch (0) { default: function* x(){} } x` is a
+                // `ReferenceError` where `function x(){}` would have created a `var`
+                // (the parser makes the same distinction: see `plain_fn_names`).
+                let plain = !func.is_async && !func.is_generator;
+                let block_scoped = nested && (self.cur().strict || !plain);
                 if let Some(name) = &func.name {
-                    // A function declaration is a `var` binding that happens to
-                    // hold a function, not a lexical one.
-                    let mut def = VarDef::var(name.name.clone());
-                    // Marked so that an `eval` establishing it can apply
-                    // `CanDeclareGlobalFunction` rather than the laxer `var` rule. Only
-                    // the *global* form is marked: the kind is printed by the
-                    // disassembler, and a local function declaration is `var g` there,
-                    // exactly like the reference.
-                    if self.cur().declares_globally(&def) {
-                        def.kind = crate::bytecode::VarKind::GlobalFunctionDecl;
+                    if block_scoped {
+                        // Lexical: lives in the block and is invisible outside it, but —
+                        // unlike `let` — it is *initialised* by the block's entry
+                        // (`VarKind::FunctionDecl` is what `is_hoisted_declaration`
+                        // answers true for, which keeps `emit_scope_enter` from writing a
+                        // dead-zone marker over the function it just created).
+                        let mut def = VarDef::lexical(name.name.clone());
+                        def.is_const = false;
+                        // A generator or `async` function declaration is a different
+                        // kind in the reference's dumps, so keep the distinction.
+                        def.kind = if func.is_async || func.is_generator {
+                            crate::bytecode::VarKind::NewFunctionDecl
+                        } else {
+                            crate::bytecode::VarKind::FunctionDecl
+                        };
+                        self.declare(&name.name.clone(), def);
+                    } else {
+                        // A function declaration is a `var` binding that happens to
+                        // hold a function, not a lexical one.
+                        let mut def = VarDef::var(name.name.clone());
+                        // Marked so that an `eval` establishing it can apply
+                        // `CanDeclareGlobalFunction` rather than the laxer `var` rule. Only
+                        // the *global* form is marked: the kind is printed by the
+                        // disassembler, and a local function declaration is `var g` there,
+                        // exactly like the reference.
+                        if self.cur().declares_globally(&def) {
+                            def.kind = crate::bytecode::VarKind::GlobalFunctionDecl;
+                        }
+                        self.declare_var(&name.name.clone(), def);
                     }
-                    self.declare_var(&name.name.clone(), def);
                 }
                 // The function object is created when the scope is entered, so it
                 // exists before the declaration is reached. Its body is compiled
@@ -4950,12 +4997,37 @@ impl Compiler {
     }
 
     /// Where a name lives, for a hoisted declaration.
+    ///
+    /// The search is scoped to the *declaring block*, never by name alone: two sibling
+    /// `for` loops that each hold `function Coll(){}` declare two different bindings, and
+    /// a name-only scan gives both the first one's slot — so the second loop's `Fclosure`
+    /// overwrote the first loop's cell and the *first* occurrence of the name answered
+    /// whatever the last `Fclosure` wrote. That is what turned
+    /// `resizable-buffer-shrink-mid-iteration` into "callback is not a function" once
+    /// strict-mode block functions became lexical bindings (before that they were `var`s,
+    /// which are deliberately one per function).
+    ///
+    /// The same mistake was made in `resolve_slot` and in `declare_var` (see handoff
+    /// §6.5b (3)); "find a binding by name" always needs the scope in the answer.
     fn hoist_target(&self, name: &str) -> HoistTarget {
         let state = self.cur();
+        let block = state.current_block;
         if let Some(index) = state.args.iter().position(|a| a.name == name) {
             return HoistTarget::Arg(index as u32);
         }
-        if let Some(index) = state.vars.iter().position(|v| v.name == name) {
+        // The innermost binding of this name that belongs to the block being hoisted.
+        // Falling back to a name-only search would reach a same-named binding in a sibling
+        // scope, so a miss here means the declaration is global, not "look elsewhere".
+        if let Some(index) = state
+            .vars
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, var)| {
+                var.name == name && state.var_block.get(*index).copied() == Some(block)
+            })
+            .map(|(index, _)| index)
+        {
             return HoistTarget::Loc(index as u32);
         }
         // A global function declaration is not a slot at all.

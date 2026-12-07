@@ -66,8 +66,8 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23604（99.4%）** |
-| 可运行中失败 | **0** | 141 |
+| **可运行中通过** | **18351（100%）** | **23626（99.5%）** |
+| 可运行中失败 | **0** | 119 |
 | 跳过——引擎没这个功能 | 5257 | 65 |
 | 跳过——runner 没这个能力 | 287 | 22 |
 | 跳过——用例与它自己引的规范矛盾 | 1 | 0 |
@@ -3584,6 +3584,77 @@ nullish 而不整体装箱，是为了不扔掉字符串索引的快路径。
 `TypedArray.prototype.sort` 的默认比较是 `SortCompare`：`NaN` 排最后、`-0` 在 `+0` 前、比较器
 返回值要 `ToNumber`；`reduce(fn, undefined)` 的初始值是「**传了**」；`join` 的 separator 走
 `ToString`（Symbol → `TypeError`）。
+
+### 4.70 作用域与声明：六个根因，二十八个用例（✅ 已修，+28 例）
+
+全量 `test/language` **23604 → 23626（99.5%）**，失败 **141 → 119**，逐用例 **+28 / −0**。
+`test/built-ins` 仍 **18351/18351**。
+
+#### （a）严格模式下块里的函数声明是块级绑定
+
+`FunctionDeclarationInstantiation` 分三种情形，实现里只认了一种：原来**无条件**
+`declare_var`。于是 `"use strict"; (function(){ { function f(){} } f })()` 能读到 `f`，而
+§14.1.2 要求块级 + 严格 ⇒ 块级词法绑定（Annex B.3.3.1 的 `var` 提升只对 sloppy 生效）。
+`function-code/{block,switch-*}-decl-onlystrict` 与 `global-code/{block,switch-*}-decl-strict`
+六条，其中两处在声明前后各读一次，两次都必须 `ReferenceError`。
+
+改对之后冒出第二个错：`{ function f(){} f() }` 在自己的块里也读不到。块入口先
+`Fclosure`+`PutLoc` 写入，随后 `block_vars_reversed` 又对每个**词法**绑定发
+`SetLocUninitialized`，把它盖成死区标记。函数声明是词法的，但**由块入口初始化**——这正是
+`VarKind::FunctionDecl` / `is_hoisted_declaration()` 早就在表达的意思，只是没有调用点用它。
+
+#### （b）B.3.3 的 `var` 提升只管**普通**函数
+
+`switch(0){default: function* x(){}} x` 在 sloppy 下也是 `ReferenceError`。Annex B.3.3.1
+替换的是 `FunctionDeclaration` 一条产生式，生成器与 `async` 函数走
+`HoistableDeclaration` 的另外两条。解析器早在 `plain_fn_names` 里记着这个区别（B.3.3.4
+的重复允许也只管普通函数），编译器没跟着分。
+
+#### （c）`if` 的单一语句位置不许带标签的函数声明
+
+§14.6.1 的早期错误：`if (E) Statement` 在 `IsLabelledFunction(Statement)` 为真时是
+`SyntaxError`。裸的 `if (x) function f(){}` 是 Annex B 放行的例外；`if (x) label: function
+f(){}` 不是——B.3.3 只替换 `FunctionDeclaration`，带标签的那个到达 `if` 时是
+`LabelledStatement`。`parse_single_statement` 早就有这个检查，`parse_if` 却直接调
+`parse_statement`。
+
+#### （d）间接 eval 的环境记录**就是**全局环境记录
+
+`eval-code/indirect/global-env-rec*` 五条，实现里三处都以为是「调用者的」：
+
+| 快照 | 原来 | 现在 |
+|---|---|---|
+| 调用者的帧绑定 | 无条件扫整个 `frames` 栈 | 只有直接 eval 才扫 |
+| `with` 对象 | 无条件记录 | 只有直接 eval 才记录 |
+| 外层直接 eval 的 `eval_scope` | 仍叠在栈上 | 间接 eval 期间整个拿开 |
+
+第三条最隐蔽：`eval_scope` 是**跨 eval 的栈**，所以「不 push」不够，得把外层已有的那几层
+暂时拿开再放回。第一版把它放在 `push` 之后，strict 的间接 eval 连自己的变量都看不见，
+`var-env-var-strict` 立刻回归——**顺序在这里就是语义**。
+
+#### （e）脚本级 `let` 撞上已存在的 `var`，且全有或全无
+
+§16.1.7 step 5 的两条检查，解析器管得了同一脚本内，管不了跨脚本。`realm.declared` 原本
+只被 `declare_global` 自己填充（即词法名），从不记录 `var`，所以 `var` 那一侧永远空。
+补上之后还有第二个问题：检查是**逐名**做的，先检查的先建绑定，被拒的脚本留下了别的名字。
+改成两趟：先查所有词法名，全过了再建。
+
+`eval-"var g"` 与脚本的 `var g` 必须分开——前者 configurable，`HasVarDeclaration` 不认它。
+
+#### （f）`hoist_target` 按名字找槽，不看作用域
+
+```js
+for (let c of a) { function Coll(){} ... }
+for (let c of b) { function Coll(){} ... }   // 第二个 Coll 不是函数
+```
+
+`hoist_target` 用 `vars.iter().position(|v| v.name == name)`，两个兄弟循环的同名声明指向
+**同一个** slot，第二个的 `Fclosure` 覆盖了第一个的。之前没暴露，是因为块内函数一律是
+`var`（一个函数一个槽）；一旦严格模式把它变成块级绑定，两个块就该有两个槽。
+
+这是 handoff §6.5b(3) 那条教训的**第五次**出现。`resolve_slot`（v0.17.40）、
+`declare_var`（v0.17.40）、`hoist_target`（本轮）各栽一次——**"按名字找绑定"这个动作，
+在任何地方都要带上作用域条件。**
 
 ### 4.61 模块 Promise：共享的还是每个一个（✅ 已修，+20 例）
 
