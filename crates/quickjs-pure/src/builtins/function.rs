@@ -171,6 +171,17 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     // The reference names a dynamically created function `anonymous`; without this the
     // compiled expression has no name and `f.name` reads `undefined`.
     if let Value::Object(object) = &function {
+        // §20.2.1.1 step 7: `GetPrototypeFromConstructor(NewTarget, "%Function.prototype%")`
+        // — the created function's prototype comes from `new.target`, which is what makes
+        // `class Subclass extends Function {}; new Subclass()` a `Subclass` and a `Function`
+        // at once (`subclass-builtins/subclass-Function`). The compiled literal is built
+        // with `%Function.prototype%`, so only a construct with some *other* target has
+        // anything to change; leaving it alone kept the plain prototype and failed
+        // `sub instanceof Subclass`.
+        if matches!(interp.current_new_target(), Value::Object(_)) {
+            let proto = interp.ctor_prototype(interp.realm.function_proto.clone())?;
+            object.set_proto(Some(proto));
+        }
         // `{ writable: false, enumerable: false, configurable: true }` — the shape every
         // function's `name` has, so `verifyConfigurable(Function(), 'name')` passes
         // (`instance-name`). `with_attributes(value, false, false)` ties `configurable` to

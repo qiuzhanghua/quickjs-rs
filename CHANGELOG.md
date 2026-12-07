@@ -2,6 +2,127 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.43 — 2026-12-08
+
+**求值次序与位置：十一个根因，五十五个用例。**
+`test/language` **23626 → 23681（99.7%）**，失败 **119 → 64**，回归 0。
+`test/built-ins` 仍 **18351/18351、0 失败**。逐用例 **+55 / −0**。
+
+这一版的主线是同一句话的两个方向：**某件事该在什么时候发生**（求值次序、TDZ、环境记录
+在哪一步建立），以及**一个名字该在哪里解析**（`with` 的对象、`#name` 的类作用域、
+`yield`/`await` 的语法上下文）。每条都不是新功能，而是把已经写了一半的规则补成规范里的
+那一条。
+
+### 构造函数也有 `[[HomeObject]]`，而且是原型
+
+`super.x` 在方法里早就对了，在构造函数里却是 `value is not an object`：`define_class` 给
+构造函数显式写了 `set_home_object(None)`。§15.7.14 把 `constructor` 元素按 `DefineMethod`
+求值在 **`proto`** 上，所以构造函数的 home object 就是类的原型，`super.x` 从
+`C.prototype` 的 `[[Prototype]]`（即 `B.prototype`）开始找。
+
+修好之后顺手带出两条 `import defer`：`super[key] = v` 的接收者若是延迟命名空间，规范要求
+`[[Set]]` 走到它、从而触发求值——而 base 为 `null` 时 `ToObject` 先抛，`[[Set]]` 根本没
+发生。`trigger-exported-string-super-property-set-exported` 与其孪生因此从绿变红，再由这条
+修正变回绿。四个用例：`statements/class/super/in-constructor`、
+`class-body-method-definition-super-property`、`expressions/new.target/value-via-super-property`、
+`module-code/namespace/internals/super-set-to-tdz-binding-with-accessor`。
+
+一条不对称必须记住：**构造函数不是方法**。`set_home_object` 会清掉 `[[Construct]]` 与
+`prototype`（那正是"函数变成方法"的时刻），用它给构造函数打标记会让 `new C` 变成
+`TypeError` —— 一改就是 2229 条。所以新增了 `set_constructor_home_object`，只写字段。
+
+### 私有名在**类体求值之前**就位
+
+```js
+class C { [self.#f] = 'Test262'; #f = 'foo'; }
+```
+
+`#f` 由**后面**的元素声明，但计算键在求值时就要解析它：§15.7.14 第 8 步把
+`PrivateBoundIdentifiers` 全部 `InitializeBinding` 完才轮到元素。逐元素创建符号时，早于它
+的计算键读到的是死区（`ReferenceError: cannot access '#f' before initialization`），而规范
+要的是 `self` 上没有这个字段的 `TypeError`。
+
+`private_symbol` 只在类体**有计算键**时整体提前——没有计算键的类，参考实现就是按成员顺序
+创建的，逐字节的 disasm 差分盯着这一条（`disasm_diff` 的
+`private_member_shapes_match_the_reference`）。
+
+### 解构赋值：目标引用先于取值
+
+§13.15.5.6 的第 1 步是求值目标（`lref`），第 2 步才是 `GetV`。我们的 `destructure_object`
+把顺序反了，于是三件事同时错：源 getter 在目标抛错之前就跑掉了
+（`privatefieldset-evaluation-order-1`），目标的 `targetKey` 该在**最后** `PutValue` 时才
+`ToString`（`keyed-destructuring-property-reference-target-evaluation-order` 的两条，含
+`with` 版）。目标是成员表达式时，引用先压栈、源用 `dup` 与 `rot3l`/`rot3r`/`swap2` 转上去，
+四种（名字/计算 × 名字/计算）形状在注释里逐行写明。
+
+### 参数列表里的 `eval` 有自己的变量环境
+
+15 条 `scope-param-*-var-open` 是同一件事：非简单参数列表里出现直接 `eval` 时，§10.2.1.3
+第 31 步要在**任何默认值求值之前**建一个声明式环境记录（`var` 声明落在参数作用域**外面**），
+因为在参数里创建的闭包会**捕获**它——包括在 `eval` **之前**创建的那个。原来 `LocalVars` 是
+`eval` 自己懒创建的，于是先创建的闭包捕到了空，读的是全局。
+
+箭头函数不在此列：它没有自己的变量环境（`eval("var c = 1")` 在 A 的参数里、`eval("c")` 在
+同一次调用的箭头默认值里），给它建记录反而把外层那份**挡住**了——参考实现自带的
+`tests/test_language.js` 抓到这一条。
+
+### 重名参数只有最后一个有名字
+
+`function f(x, x) { arguments[0] = 9; return x }` 答 2：§10.4.4.2 的 `mappedNames` 是**倒着**
+走的，重名的绑定属于最后一次出现，`arguments[1]` 才是被映射的那个。前一个槽保留位置、丢掉
+名字，运行时按 `ANONYMOUS_BINDING` 判断哪些位置不映射。形参叫 `arguments` 时
+（`function f(arguments){}`）不再创建隐式绑定——否则它自己的序言 `put` 解析到形参槽，把实参
+覆盖成实参对象。
+
+### `with`：对象表达式在外层 `with` 里求值，每个 `with` 一个槽
+
+`with (a) { with (b) {} }` 里的 `b` 是**通过 `a` 解析**的（`with (__obj) { with (__obj) {} }`
+的内层对象是 `__obj.__obj`）。求值对象表达式前把 `with_names` 清空，等于关掉了外层守卫。
+同一处还有第二个错：`<with>` 这个隐藏槽按**嵌套深度**命名，两个**兄弟** `with` 于是共用一
+个槽，先创建的闭包看着后一个对象 —— `S13.2.2_A19_T{4,6,8}` 与 `S13_A15_T{1,3}`。
+
+### `for-in`/`for-of` 的两件事
+
+* 头的表达式跑在**自己的 TDZ 环境**里，那个环境**永不初始化**（第一次迭代另给绑定），所以
+  在头里创建的闭包永远读死区。做法是头求值之后、第一次绑定之前，对每个循环绑定发一次
+  `CloseLoc`——和每次迭代末尾是同一个指令。六条 `scope-{head,body}-lex-*`。
+* `for-in` 的键是**快照**，但 `EnumerateObjectProperties` 是在**走到那个键时**再问一次对象：
+  `for (var k in o) { delete o.b }` 不该访问 `b`（`S12.6.4_A7_T2`）。记录里带上目标对象，
+  每次前进时重新 `lookup_key` + `enumerable`。
+* `for (async of [1])` 是早期错误（`[lookahead ∉ { let, async of }]`），但 `for await (async of
+  …)` 不是（那条产生式只排除 `let`），`for (\u0061sync of …)` 也不是（限制盯的是**记号文本**，
+  转义写出来长于五个字符）。
+
+### 生成器对象在参数绑定**之后**创建
+
+§14.4.10 `EvaluateBody` 先 `FunctionDeclarationInstantiation`，再
+`OrdinaryCreateFromConstructor`。原来是先建对象、再跑参数，于是
+`function* g(a = (g.prototype = null)) {}` 生成的对象原型还是旧的（四条
+`generator-created-after-decl-inst`）。顺带：参数抛错时不再留下半个生成器。
+
+### 函数名的 `yield`/`await` 语境，按声明/表达式分开
+
+* 函数**表达式**的名字在新的函数里读：`function* g(){ (function yield(){}) }` 与
+  `class C { static { (function * await(await){}) } }` 合法（6 条 `static-init-await-binding`
+  与 `yield-as-function-expression-binding-identifier`）。
+* 函数**声明**的名字是外层代码的绑定，所以 `async function f(){ function await(){} }` 和
+  `class C { static { function await(){} } }` 仍是 `SyntaxError`——这两条是回归测试（
+  `await-BindingIdentifier-nested`、`static-init-await-binding-invalid`），第一次改就把它们
+  弄红了。声明版的 `function* yield(){}`（sloppy）合法，参考实现拒绝的是**表达式**那一半。
+
+### 其余三条
+
+* **`subclass-Function`**：`Function` 构造函数少了 `GetPrototypeFromConstructor`——
+  `class Sub extends Function {}; new Sub()` 造出来的函数原型是 `%Function.prototype%`，
+  `sub instanceof Sub` 为 `false`。
+* **派生构造函数里的箭头**：`() => this` 在 `class B extends A` 的构造函数里是
+  `ReferenceError: 'this' is not defined`。派生构造函数的 `this` 是**词法**绑定（死区到
+  `super()`），而序言里那句 `push_this; put_loc this` 带着 block `0`，解析不到 body block 里的
+  绑定，于是被编译成**全局写**。有词法 `this` 时不再补序言（闭包读的就是那个槽）。
+* **`__proto__` 的重复只对 `ObjectLiteral` 报错**：`({__proto__: a, __proto__: b} = x)` 是
+  `ObjectAssignmentPattern`，允许重复。计数记下来、由 `expr_to_pattern` 决定，与
+  `cover_inits` 同一套做法。
+
 ## v0.17.42 — 2026-12-07
 
 **作用域与声明：六个根因，二十八个用例。**

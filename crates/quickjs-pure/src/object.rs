@@ -2863,6 +2863,17 @@ impl JsObject {
         }
     }
 
+    /// Record the object a class constructor's `super` resolves against.
+    ///
+    /// §15.7.14 evaluates the `constructor` element through `DefineMethod` with the class
+    /// prototype, so that prototype *is* the constructor's `[[HomeObject]]`. It is not a
+    /// method, though: it keeps `[[Construct]]` and its own `prototype` property, which is
+    /// why this does not go through [`JsObject::set_home_object`] — that one marks the
+    /// function as a method and would make `new C` a `TypeError`.
+    pub fn set_constructor_home_object(&self, home: Gc<JsObject>) {
+        self.data.borrow_mut().home_object = Some(home);
+    }
+
     /// The brand symbol this object owns as a class home object, if it is one.
     pub fn private_brand(&self) -> Option<Gc<crate::value::JsSymbol>> {
         self.data.borrow().private_brand.clone()

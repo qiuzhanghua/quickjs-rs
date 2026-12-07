@@ -5154,6 +5154,28 @@ impl<'a> Interp<'a> {
         // Taken before the `push` borrows `self.frames`, because the operand stack comes
         // out of the same recycle pool the locals did.
         let stack = self.take_values(stack_depth, Value::Undefined);
+        // §10.2.1.3 step 31: a non-simple parameter list containing an `eval` gets its
+        // variable environment — a declarative record *outside* the parameter scope —
+        // before a single default runs. A closure created in the parameter list captures
+        // that record, so it has to exist even when the `eval` that fills it runs later:
+        // in `function f(a = () => x, b = (eval('var x = "inside"'), 0)) {}` both closures
+        // answer `"inside"` (`scope-param-{elem,rest}-var-open`). Created lazily by the
+        // `eval` itself, the first closure captured nothing and read the *global* `x`.
+        let local_vars = (code.code.has_parameter_expressions
+            // An arrow has no variable environment of its own: its `var`s — and a
+            // parameter-list `eval`'s — belong to the enclosing function, which is what
+            // `env.local_vars` carries. Giving the arrow frame a record of its own hid
+            // the enclosing one (`eval("var c = 1")` in one parameter list, `eval("c")`
+            // in an arrow's default declares into the arrow, so the read must fall
+            // through to the function).
+            && !code.code.is_arrow
+            && code.code.body_start != (0, 0)
+            && code
+                .code
+                .eval_sites
+                .iter()
+                .any(|site| (site.line, site.column) < code.code.body_start))
+        .then(|| Gc::new(self.heap, LocalVars::new()));
         self.frames.push(Frame {
             code,
             env,
@@ -5163,7 +5185,7 @@ impl<'a> Interp<'a> {
             passed_overflow: passed_overflow.map(Box::new),
             locals,
             cells,
-            local_vars: None,
+            local_vars,
             // Exactly the depth the compiler computed, so the operand stack never
             // reallocates. (`16` was an arbitrary guess, and a loop that pushed more than
             // that reallocated on its way in — a malloc per call.) The recycle pool keeps
@@ -6455,7 +6477,11 @@ impl<'a> Interp<'a> {
     fn super_read(&mut self, receiver: &Value, proto: &Value, key: &Value) -> JsResult<Value> {
         let start = self.require_object(proto)?;
         let key = self.propkey(key)?;
-        // `super.x` on a null prototype (a class extending `null`) resolves to nothing.
+        // `MakeSuperPropertyReference` ends with `RequireObjectCoercible(baseValue)`, so a
+        // null base is a `TypeError` here too — `class C extends null { m(){ super.x } }`
+        // (`prop-{dot,expr}-cls-null-proto`). The branch below is therefore unreachable for
+        // `super`, and kept only because `require_object` is the same gate every other
+        // caller goes through.
         if matches!(proto, Value::Null) {
             return Ok(Value::Undefined);
         }
@@ -6487,8 +6513,29 @@ impl<'a> Interp<'a> {
         key: &Value,
         value: Value,
     ) -> JsResult<()> {
+        // §6.2.3.2 step 6.c: a failed `[[Set]]` is a `TypeError` only when the reference
+        // is strict, and a `Super Reference`'s strict flag is the strictness of the code
+        // that wrote it (§13.3.7's `super` reference is created with `strict` from the
+        // running context). A sloppy method assigning to a frozen `super` property
+        // therefore fails *silently* — `super.y = 9` after `Object.freeze(obj)` must not
+        // throw, while the same line in a strict method must
+        // (`super/prop-{dot,expr}-obj-ref-non-strict` against their strict siblings).
+        let strict = self.frame().code.code.strict;
+        let on_failure = if strict {
+            DeleteFailure::Throw
+        } else {
+            DeleteFailure::Ignore
+        };
         let target = self.require_object(receiver)?;
         let key = self.propkey(key)?;
+        // §6.2.3.2 step 6.b: `base.[[Set]]` is reached through `RequireObjectCoercible` on
+        // the reference's base, and a `super` base can be `null` — `Object.setPrototypeOf(C,
+        // null); C.m()` leaves `super` with no base to write through, which is a
+        // `TypeError` in **both** modes (it is not a failed `[[Set]]`, it is an unusable
+        // reference: `target-super-{identifier,computed}-reference-null`).
+        if matches!(proto, Value::Null) || matches!(proto, Value::Undefined) {
+            return Err(self.type_error("super has no base object to write through"));
+        }
         if !matches!(proto, Value::Null)
             && let Some((owner, property)) = lookup_key(&self.require_object(proto)?, &key)
         {
@@ -6506,7 +6553,10 @@ impl<'a> Interp<'a> {
             // A data property on the prototype is writable or not; reading `owner` at
             // all is only for the attribute check.
             if !property.writable {
-                return Err(self.type_error(format!("'{key}' is read-only")));
+                return match on_failure {
+                    DeleteFailure::Throw => Err(self.type_error(format!("'{key}' is read-only"))),
+                    DeleteFailure::Ignore => Ok(()),
+                };
             }
             let _ = owner;
         }
@@ -6514,7 +6564,7 @@ impl<'a> Interp<'a> {
         // for its own descriptor — which is where a deferred namespace evaluates, and the
         // only reason `super[key] = v` runs a module whose `[[Set]]` refuses everything.
         self.trigger_deferred_namespace_for_key(&target, &key)?;
-        self.set_property_with_key(&target, &key, value, DeleteFailure::Throw)
+        self.set_property_with_key(&target, &key, value, on_failure)
     }
 
     /// The object a `super` operation needs, or the `TypeError` the spec raises.
@@ -6587,7 +6637,16 @@ impl<'a> Interp<'a> {
         // A class is not callable without `new`, and its `prototype` is not writable —
         // both follow from being a class and are what `class A {}; A()` throws on.
         function.set_class_constructor(true);
-        function.set_home_object(None);
+        // A constructor is evaluated as a method **of the class prototype**
+        // (§15.7.14: `ClassElementEvaluation` runs `DefineMethod` with `proto` for the
+        // `constructor` element), so that is its `[[HomeObject]]` — which is what makes
+        // `super.x` inside a derived constructor look up `B.prototype`'s prototype, i.e.
+        // `A.prototype`. Leaving this `None` gave every constructor a `super` base of
+        // `null`: `super.x` threw "value is not an object" instead of reading
+        // `A.prototype.x` (`super/in-constructor`), and a `super[k] = v` whose receiver
+        // is a deferred namespace threw *before* the `[[Set]]` that evaluates it
+        // (`import-defer/…-super-property-set-exported`).
+        function.set_constructor_home_object(proto.clone());
         self.set_function_name(&ctor, name);
         self.define_class_properties(function, &ctor, &proto)?;
         Ok((ctor, proto))
@@ -8960,11 +9019,24 @@ impl<'a> Interp<'a> {
                     let frame = self.frame();
                     frame
                         .code
-                        .arg_cell
+                        .code
+                        .args
                         .iter()
-                        .map(|cell| {
-                            (*cell >= 0)
-                                .then(|| frame.cells.get(*cell as usize).cloned())
+                        .zip(frame.code.arg_cell.iter())
+                        .map(|(arg, cell)| {
+                            // §10.4.4.2 walks the parameter names **backwards** when it
+                            // builds `mappedNames`, so a repeated name belongs to its last
+                            // occurrence and the earlier slots map nothing. The compiler
+                            // marks those by dropping the name (see
+                            // `compile_function_with_name`), which is the only way an
+                            // argument slot is anonymous in a *simple* parameter list.
+                            let named = arg.name != js_compile::bytecode::ANONYMOUS_BINDING;
+                            named
+                                .then(|| {
+                                    (*cell >= 0)
+                                        .then(|| frame.cells.get(*cell as usize).cloned())
+                                        .flatten()
+                                })
                                 .flatten()
                         })
                         .collect()
@@ -9305,6 +9377,17 @@ impl<'a> Interp<'a> {
         };
         // Run to the first suspension. For a generator that is `initial_yield`, so no
         // body code runs; for a malformed body it would be the first `yield`.
+        //
+        // It happens **before** the generator object exists: §14.4.10 `EvaluateBody` runs
+        // `FunctionDeclarationInstantiation` — the parameter list — first and only then
+        // `OrdinaryCreateFromConstructor`, so `function* g(a = (g.prototype = null)) {}`
+        // builds its generator from the prototype the default just installed
+        // (`generator-created-after-decl-inst`). Reading `g.prototype` first also let a
+        // throwing default leave a half-made generator behind.
+        match self.step_generator(&mut state, ResumeKind::Start, Value::Undefined) {
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
         // An `async function*` answers an async generator: same coroutine, but its
         // methods return promises and `for await` reaches it through `Symbol.asyncIterator`.
         let default_proto = if is_async {
@@ -9321,10 +9404,6 @@ impl<'a> Interp<'a> {
         // the chain and made `Object.getPrototypeOf(g()) === g.prototype` false.
         let proto = self.generator_instance_proto(&object, default_proto)?;
         let generator = self.new_object(Some(proto));
-        match self.step_generator(&mut state, ResumeKind::Start, Value::Undefined) {
-            Ok(_) => {}
-            Err(error) => return Err(error),
-        }
         generator.with_mut(|data| {
             data.kind = ObjectKind::Generator(Box::new(state));
         });
@@ -11465,6 +11544,27 @@ impl<'a> Interp<'a> {
                 self.push(a);
                 self.push(b);
                 self.push(d);
+            }
+            Perm5 => {
+                // `a b c d e -> d a b c e`: the fifth element stays on top and the fourth
+                // moves to the bottom. That is the reordering a postfix `super[k]++` needs
+                // — the stack holds `receiver proto key old new`, and `put_super_value`
+                // consumes the last four while the *old* value has to survive underneath
+                // as the expression's result.
+                //
+                // Unlike `Perm3`/`Perm4`, which are prefix-swaps the reference also has,
+                // this one is defined here because the reference folds the whole update
+                // into `inc`-style opcodes that this engine does not emit.
+                let e = self.pop();
+                let d = self.pop();
+                let c = self.pop();
+                let b = self.pop();
+                let a = self.pop();
+                self.push(d);
+                self.push(a);
+                self.push(b);
+                self.push(c);
+                self.push(e);
             }
             Insert2 => {
                 // `obj a -> a obj a`
@@ -15422,6 +15522,14 @@ impl<'a> Interp<'a> {
             record.define_data(&index.to_string(), self.string_wtf8(key));
         }
         record.define_data("__index", Value::Int(0));
+        // The object the walk started from, so `for_in_advance` can ask again whether a
+        // key is still a live enumerable property. `EnumerateObjectProperties` asks
+        // `[[GetOwnProperty]]` as the loop *reaches* each key, which is why deleting a
+        // property before its turn drops it from the rest of the iteration
+        // (`S12.6.4_A7_T2`: `for (var k in o) { delete o.b; … }` must not visit `b`).
+        if let Value::Object(object) = value {
+            record.define_data("__target", Value::Object(object.clone()));
+        }
         Ok(record)
     }
 
@@ -15454,7 +15562,21 @@ impl<'a> Interp<'a> {
             record.define_data("__index", Value::Int(index + 1));
             let text = candidate.to_js_string();
             let Some(Value::Object(proxy)) = &proxy else {
-                return Ok(Some(text));
+                // Not a proxy: the key list was a snapshot, so the property may have been
+                // deleted (or made non-enumerable) since. §14.7.5.9's
+                // `EnumerateObjectProperties` asks the object again as each key is
+                // reached, and a key that is gone is simply not visited.
+                let Some(Value::Object(target)) = record
+                    .own_property("__target")
+                    .and_then(|property| property.value)
+                else {
+                    return Ok(Some(text));
+                };
+                let key = PropertyKey::from(text.as_str());
+                if lookup_key(&target, &key).is_some_and(|(_, property)| property.enumerable) {
+                    return Ok(Some(text));
+                }
+                continue;
             };
             // The candidate is already a key string here, so the lookup does not need a
             // second `ToPropertyKey` conversion.
@@ -15572,7 +15694,7 @@ impl<'a> Interp<'a> {
     }
 
     /// `new.target.prototype`, or `default_proto` when this is a plain call.
-    fn ctor_prototype(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>> {
+    pub(crate) fn ctor_prototype(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>> {
         let Some(target) = self.active_new_target.as_object().cloned() else {
             return Ok(default_proto);
         };

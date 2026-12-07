@@ -848,6 +848,11 @@ pub struct Compiler {
     /// consumed its value, `call` took the callee as its argument, and `f(x = 1)` inside a
     /// function threw `undefined is not a function`.
     discard_root: bool,
+    /// How many `with` blocks the program has compiled, for their hidden locals' names.
+    ///
+    /// One counter for the whole compilation, not one per function: a name in a nested
+    /// function must not collide with a `with` local it inherited as a closure variable.
+    with_seq: u32,
 }
 
 /// How a use site of a private name compiles.
@@ -1147,6 +1152,7 @@ impl Compiler {
             stack: Vec::new(),
             private_scopes: Vec::new(),
             discard_root: false,
+            with_seq: 0,
         }
     }
 
@@ -1161,6 +1167,7 @@ impl Compiler {
             stack: Vec::new(),
             private_scopes: Vec::new(),
             discard_root: false,
+            with_seq: 0,
         }
     }
 
@@ -1317,11 +1324,13 @@ impl Compiler {
         // would for an `if` or a loop.
         self.reset_value();
         let name = self.next_with_name();
-        // The object expression is evaluated *outside* the scope it introduces, so no
-        // wrapper may be emitted for the names it mentions.
-        let saved = std::mem::take(&mut self.state().with_names);
+        // The object expression is evaluated *outside* the scope this statement
+        // introduces — but **inside** every enclosing one. `with (a) { with (b) {} }`
+        // resolves `b` through `a` first, so taking the enclosing guards away here made
+        // the inner object the literal `b` instead of `a.b`: `with (__obj) { with (__obj) }`
+        // bound the inner block to `__obj` rather than to `__obj.__obj`
+        // (`S13.2.2_A19_T4`).
         self.expr(object)?;
-        self.state().with_names = saved;
         self.emit(Opcode::ToObject, &[]);
         self.declare_hidden_local(&name, VarKind::With);
         // Pushed before the store so the store itself is not guarded by an *outer*
@@ -1333,14 +1342,16 @@ impl Compiler {
         result
     }
 
-    /// A hidden-local name for one `with` block, distinct from every enclosing one.
-    fn next_with_name(&self) -> String {
-        let depth = self.cur().with_names.len();
-        if depth == 0 {
-            "<with>".to_string()
-        } else {
-            format!("<with{depth}>")
-        }
+    /// A hidden-local name for one `with` block.
+    ///
+    /// Unique for the whole program, not just for the nesting depth: a closure created in
+    /// one `with` keeps its object alive after the block ends, so a *sibling* `with` at the
+    /// same depth must not reuse the slot — `with (o) { f = () => a }` followed by
+    /// `with (o2) { f() }` has to answer `o.a`, and reusing one `<with>` local made the
+    /// closure read the second object (`S13.2.2_A19_T6`, `S13_A15_T{1,3}`).
+    fn next_with_name(&mut self) -> String {
+        self.with_seq += 1;
+        format!("<with{}>", self.with_seq)
     }
 
     /// Declare a hidden local that must stay a *local* even in a script.
@@ -3078,6 +3089,18 @@ impl Compiler {
             }
             return;
         }
+        // §10.2.1.3 step 24: `argumentsObjectNeeded` is false when the parameter list
+        // itself binds `arguments`. `function f(arguments) { return arguments }` answers
+        // the *argument* (`S13_A15_T1`); declaring the implicit binding anyway made its
+        // prologue `put` resolve to the parameter's slot — a parameter is looked up before
+        // the function scope — and overwrite it with the arguments object.
+        if self.stack[current]
+            .args
+            .iter()
+            .any(|arg| arg.name == "arguments")
+        {
+            return;
+        }
         // Only a *body* mention needs the body's binding: the parameter list has one of
         // its own (see [`Compiler::provide_param_arguments`]).
         //
@@ -3189,13 +3212,26 @@ impl Compiler {
         if !self.stack[current].needs_this_local || self.stack[current].has_this_prologue {
             return;
         }
-        if !self.stack[current]
+        // A *derived constructor* already has `this` as a lexical local of its body block:
+        // it sits in the dead zone until `super()` fills it. Nothing may be prepended
+        // there — `push_this; put_loc this` would hand the arrow a receiver before
+        // `super()` ran, and because the initialiser carries block `0` while the binding
+        // lives in the body block, the store did not even find it and was compiled as a
+        // *global* write: `ReferenceError: 'this' is not defined`
+        // (`lexical-super-property-from-within-constructor`). The arrow reads the same slot
+        // through a reference cell, which is what the closure already does.
+        //
+        // An *ordinary* local named `this` is a different matter: `declare_at` created it
+        // for exactly this arrow, and the prologue below is what fills it
+        // (`arrow/lexical-this`, `private-field-access-on-inner-arrow-function`).
+        if self.stack[current]
             .vars
             .iter()
-            .any(|var| var.name == "this")
+            .any(|var| var.name == "this" && var.is_lexical)
         {
-            self.declare_hidden_local("this", VarKind::Normal);
+            return;
         }
+        self.declare_hidden_local("this", VarKind::Normal);
         self.prepend_initialiser(
             "this",
             Insn::Fixed {
@@ -4307,6 +4343,21 @@ impl Compiler {
         // The iterated expression is evaluated inside the loop's scope, after the
         // bindings exist in the temporal dead zone.
         self.expr(right)?;
+        // §14.7.5.10 `ForIn/OfHeadEvaluation` step 2: the head expression runs in a **TDZ
+        // environment** of its own — one that is never initialised, because the first
+        // iteration gets a fresh binding — so a closure created there reads the dead zone
+        // for ever: `for (let x in { i: probe = () => typeof x }) ; probe()` throws a
+        // `ReferenceError` (`for-in/scope-head-lex-{open,close}`, and the `for-of` twins).
+        // Handing the *iteration* a fresh cell is what separates the two, and it is the
+        // same `CloseLoc` the end of every body already emits.
+        for name in Self::loop_binding_names(left) {
+            let pos = self.cur().cur_pos;
+            self.state().insns.push(Insn::CloseCaptured {
+                name,
+                block: loop_key,
+            });
+            self.state().insn_pos.push(pos);
+        }
 
         let next = self.new_label();
         let test = self.new_label();
@@ -4877,6 +4928,100 @@ impl Compiler {
                         .unwrap_or(pattern.span),
                 ));
             };
+            // A **member** target — `{a: o.p} = src` — has its reference evaluated
+            // *before* the property is read (§13.15.5.6 runs step 1, the target, before
+            // step 2, `GetV`), and both halves of that order are observable: a source
+            // getter must not run when the target throws
+            // (`privatefieldset-evaluation-order-1`), and the target's computed key is
+            // only stringified by the final `PutValue`
+            // (`keyed-destructuring-property-reference-target-evaluation-order`).
+            //
+            // So the reference is built first and the source is read through it: the
+            // source is duplicated, the reference's object and key are pushed on top, and
+            // one rotation brings the source back up so `get_field`/`get_array_el` can
+            // consume it without disturbing the reference below.
+            //
+            //   named target     `src -> src src obj -> src obj src` (rot3l)
+            //   computed target  `src -> src src obj key -> src obj key src` (rot3l)
+            //   computed name    `src name src obj -> src obj name src` (rot3r)
+            //   both computed    `src name src obj key -> src obj key name src` (swap2)
+            //
+            // `src` is only ever a *copy* in the top half, so the source survives for the
+            // next property and for the rest element.
+            if let Some(member) = Self::member_element_target(value, decl) {
+                let slot = taken.len();
+                let computed = match &member.property {
+                    MemberProp::Computed(index) => Some(index.as_ref()),
+                    _ => None,
+                };
+                match key {
+                    PropName::Literal(literal) => {
+                        let name = self.property_key_text(literal, *span)?;
+                        taken.push(name.clone());
+                        if let Some(log) = &key_log {
+                            self.emit_var(VarAction::Get, log);
+                            self.push_number(slot as f64);
+                            self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&name))]);
+                            self.emit(Opcode::PutArrayEl, &[]);
+                        }
+                        self.emit(Opcode::Dup, &[]);
+                        self.expr(&member.object)?;
+                        if let Some(index) = computed {
+                            self.expr(index)?;
+                        }
+                        self.emit(Opcode::Rot3l, &[]);
+                        match computed {
+                            // The name is a string atom already, so `get_array_el`'s
+                            // `ToPropertyKey` is a no-op — but it stringifies in the *read*,
+                            // and a literal name has nothing observable to evaluate.
+                            Some(_) => {
+                                self.emit(
+                                    Opcode::PushAtomValue,
+                                    &[Op::Atom(Atom::from_wtf8(&name))],
+                                );
+                                self.emit(Opcode::GetArrayEl, &[]);
+                            }
+                            None => {
+                                self.emit(Opcode::GetField, &[Op::Atom(Atom::from_wtf8(&name))])
+                            }
+                        }
+                    }
+                    PropName::Computed(index) => {
+                        // The name is stringified **here**, not at the read: `ToPropertyKey`
+                        // belongs to `PropertyName`, which the spec evaluates first
+                        // (`…-evaluation-order` logs "source-key-tostring" before
+                        // "target"). The source is copied before the name so that the copy
+                        // lands *under* it, ready to be rotated up under the reference.
+                        self.emit(Opcode::Dup, &[]);
+                        self.expr(index)?;
+                        self.emit(Opcode::ToPropkey, &[]);
+                        if let Some(log) = &key_log {
+                            taken.push(Wtf8::default());
+                            self.emit_var(VarAction::Get, log);
+                            self.push_number(slot as f64);
+                            self.emit(Opcode::Rot3l, &[]);
+                            self.emit(Opcode::PutArrayEl, &[]);
+                        }
+                        self.expr(&member.object)?;
+                        match computed {
+                            Some(index) => {
+                                self.expr(index)?;
+                                self.emit(Opcode::Swap2, &[]);
+                            }
+                            None => self.emit(Opcode::Rot3r, &[]),
+                        }
+                        self.emit(Opcode::GetArrayEl, &[]);
+                    }
+                    PropName::Private(_) => {
+                        return Err(SyntaxError::new(
+                            "private fields are not supported by the compiler yet",
+                            value.span,
+                        ));
+                    }
+                }
+                self.destructure_prepared(value, member)?;
+                continue;
+            }
             // Every read needs the source twice: to read from, and to keep for the next
             // property. `get_field2` is that duplicate-and-read in one instruction, but it
             // leaves the copy *under* the value, so it is only usable when whatever
@@ -6864,6 +7009,49 @@ impl Compiler {
             self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(*slot))]);
         }
 
+        // Every private **field** gets its symbol here, before a single element is
+        // evaluated — but only when the body also has a computed key, because that is the
+        // only thing that can observe the order. §15.7.14 step 8 binds all of
+        // `PrivateBoundIdentifiers` up front (`CreateImmutableBinding` +
+        // `InitializeBinding(dn, dn)`), so a computed key may name a private field declared
+        // *later* in the body, and the answer is whatever `PrivateFieldGet` says about the
+        // receiver, not a dead-zone `ReferenceError`:
+        // `class C { [self.#f] = 1; #f = 2 }` is a `TypeError` because `self` has no such
+        // field (`private-field-is-visible-in-computed-properties`). Creating each symbol
+        // at its own element instead left the earlier key reading an uninitialised
+        // binding.
+        //
+        // The guard is what keeps the bytecode identical to the reference's for every
+        // class without a computed key: there the symbol is created in member order, and
+        // the disassembly diff pins that down.
+        //
+        // Methods and accessors keep filling their bindings in element order either way:
+        // theirs hold the *closure*, which the class only creates when that element is
+        // reached.
+        let has_computed_key = class.elements.iter().any(|element| {
+            let key = match element {
+                ClassElement::Method { key, .. } | ClassElement::Field { key, .. } => key,
+                ClassElement::StaticBlock { .. } => return false,
+            };
+            matches!(key, PropName::Computed(_))
+        });
+        if has_computed_key {
+            for element in &class.elements {
+                if let ClassElement::Field {
+                    key: PropName::Private(ident),
+                    ..
+                } = element
+                {
+                    let binding = format!("#{}", ident.name);
+                    self.emit(
+                        Opcode::PrivateSymbol,
+                        &[Op::Atom(Atom::from_text(&binding))],
+                    );
+                    self.emit_var(VarAction::PutInit, &binding);
+                }
+            }
+        }
+
         // The constructor is compiled before `define_class` because that instruction
         // consumes it; a class without one gets the implicit version.
         let constructor = class.elements.iter().find_map(|element| match element {
@@ -6985,26 +7173,27 @@ impl Compiler {
                     value,
                     ..
                 } => {
-                    // A private field's *symbol* is created here, at the member, and stored
-                    // in its binding: the field's property is keyed by it, so it has to exist
-                    // before any initialiser runs, and a fresh one per class body is what
-                    // makes two classes that both write `#x` independent.
+                    // A private field's symbol may have been created at the top of the
+                    // class body — see `has_computed_key` — and here it is created in
+                    // member order, which is the shape the reference emits.
                     //
                     // A computed key is evaluated once, here, and `to_propkey`'d once — a key
                     // whose `toString` has a side effect must not run again per instance.
                     let key = match field_key {
                         PropName::Private(ident) => {
                             let binding = format!("#{}", ident.name);
-                            if *is_static {
-                                self.emit(Opcode::Swap, &[]);
-                            }
-                            self.emit(
-                                Opcode::PrivateSymbol,
-                                &[Op::Atom(Atom::from_text(&binding))],
-                            );
-                            self.emit_var(VarAction::PutInit, &binding);
-                            if *is_static {
-                                self.emit(Opcode::Swap, &[]);
+                            if !has_computed_key {
+                                if *is_static {
+                                    self.emit(Opcode::Swap, &[]);
+                                }
+                                self.emit(
+                                    Opcode::PrivateSymbol,
+                                    &[Op::Atom(Atom::from_text(&binding))],
+                                );
+                                self.emit_var(VarAction::PutInit, &binding);
+                                if *is_static {
+                                    self.emit(Opcode::Swap, &[]);
+                                }
                             }
                             FieldKey::Private(binding)
                         }
@@ -8185,6 +8374,63 @@ impl Compiler {
         // directly therefore rejected every parenthesised target with "increment of a
         // non-variable", which is not a thing the language has (`target-cover-id`).
         let argument = argument.unparen();
+        // `super[k]++` is a read-modify-write of a `Super Reference`, so the receiver,
+        // prototype and key have to survive the read. The stack shape mirrors the
+        // `Member`/`Computed` arm below, with `get_super_value` standing in for
+        // `get_array_el3` (it consumes what it reads, so `dup3` keeps a copy):
+        //
+        //   `recv proto key` → `dup3` → `recv proto key recv proto key`
+        //   → `to_propkey` → `get_super_value` → `recv proto keyp val`
+        //   → `post_inc` → `recv proto keyp old new` → `perm4` → `old recv proto keyp new`
+        //   → `put_super_value` → `old`
+        //
+        // The key is converted **once** (`to_propkey` before the `dup3` chain), which is
+        // what `getsuperbase-before-topropertykey-putvalue-increment` counts: the `super`
+        // base is fetched before `ToPropertyKey` runs, and the key's `toString` runs once
+        // for the whole update rather than once per half.
+        if let ExprKind::Member {
+            object,
+            property,
+            optional: _,
+        } = &argument.kind
+            && matches!(object.unparen().kind, ExprKind::SuperProp)
+        {
+            let _ = self.cur().leaves_value;
+            self.state().cur_pos = Some(argument.span.start);
+            self.super_base();
+            match property {
+                MemberProp::Ident(name) => self.emit(
+                    Opcode::PushAtomValue,
+                    &[Op::Atom(Atom::from_text(&name.name))],
+                ),
+                MemberProp::Computed(index) => self.expr(index)?,
+                MemberProp::Private(_) => {
+                    return Err(SyntaxError::new(
+                        "private fields are not supported by the compiler yet",
+                        argument.span,
+                    ));
+                }
+            }
+            self.emit(Opcode::ToPropkey, &[]);
+            self.emit(Opcode::Dup3, &[]);
+            self.emit(Opcode::GetSuperValue, &[]);
+            // `get_super_value` consumed the copy, so the stack is `recv proto keyp val`.
+            self.emit(instruction, &[]);
+            // → `recv proto keyp old new`; `perm4` turns that into `old recv proto keyp new`
+            // for a postfix update, so the old value survives as the expression's result.
+            // A prefix update needs `new` under the store instead (`insert4`), exactly like
+            // the `insert2`/`insert3` forms above.
+            self.emit(
+                if prefix {
+                    Opcode::Insert4
+                } else {
+                    Opcode::Perm5
+                },
+                &[],
+            );
+            self.emit(Opcode::PutSuperValue, &[]);
+            return Ok(());
+        }
         if let ExprKind::Member {
             object,
             property,
@@ -8486,7 +8732,19 @@ impl Compiler {
         let mut defined_args = func.params.len() as u32;
         for (index, param) in func.params.iter().enumerate() {
             match simple_parameter(param) {
-                Some(name) => state.args.push(VarDef::var(name.name.clone())),
+                Some(name) => {
+                    // §10.4.4.2 builds `mappedNames` by walking the parameters
+                    // **backwards**, so a repeated name belongs to its *last* occurrence:
+                    // `function f(x, x) { arguments[0] = 9; return x }` answers the second
+                    // argument, and `arguments[1]` is the mapped index
+                    // (`function-code/S10.2.1_A2`). The earlier slot keeps its positional
+                    // place in `args` — the runtime reads it by index — but loses the name,
+                    // exactly as a pattern parameter's slot has none.
+                    if let Some(earlier) = state.args.iter_mut().find(|arg| arg.name == name.name) {
+                        earlier.name = ANONYMOUS_BINDING.to_string();
+                    }
+                    state.args.push(VarDef::var(name.name.clone()));
+                }
                 None => {
                     state.args.push(VarDef::var(ANONYMOUS_BINDING));
                     prologue.push((index, param.clone()));

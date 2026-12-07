@@ -54,6 +54,15 @@ struct Snapshot<'a> {
     private: Vec<PrivateEnv>,
     top_level: bool,
     cover_inits: Vec<Span>,
+    /// Spans of object literals whose `__proto__` property appears more than once.
+    ///
+    /// Annex B.3.1's early error is about **ObjectLiteral** only: the same brace form
+    /// standing in for an `ObjectAssignmentPattern` may repeat `__proto__` freely
+    /// (`destructuring/obj-prop-__proto__dup`). The two are the same production until the
+    /// `=` is reached, so the count cannot be rejected where it is seen — it is recorded
+    /// here and consulted by `expr_to_pattern`, exactly like `cover_inits`
+    /// and `spread_trailing_comma`.
+    duplicate_protos: Vec<Span>,
     /// Spans of array and object literals whose **last** element is a spread followed by
     /// a trailing comma — `[...x,]`, `{...rest,}`.
     ///
@@ -429,6 +438,15 @@ pub struct Parser<'a> {
     /// the object is converted to a destructuring pattern, so any entry left
     /// over at the end of a statement is a syntax error.
     cover_inits: Vec<Span>,
+    /// Spans of object literals whose `__proto__` property appears more than once.
+    ///
+    /// Annex B.3.1's early error is about **ObjectLiteral** only: the same brace form
+    /// standing in for an `ObjectAssignmentPattern` may repeat `__proto__` freely
+    /// (`destructuring/obj-prop-__proto__dup`). The two are the same production until the
+    /// `=` is reached, so the count cannot be checked where it is seen — it is recorded
+    /// here and consulted by `expr_to_pattern`, exactly like `cover_inits`
+    /// and `spread_trailing_comma`.
+    duplicate_protos: Vec<Span>,
     /// The same idea for `[...x,]` / `{...rest,}`; see [`Parser::spread_trailing_comma`].
     spread_trailing_comma: Vec<Span>,
     /// `export {name}` clauses whose local binding still has to be checked
@@ -642,6 +660,7 @@ impl<'a> Parser<'a> {
             max_depth: DEFAULT_MAX_DEPTH,
 
             cover_inits: Vec::new(),
+            duplicate_protos: Vec::new(),
             spread_trailing_comma: Vec::new(),
             pending_exports: Vec::new(),
             in_formal_parameters: false,
@@ -1102,6 +1121,7 @@ impl<'a> Parser<'a> {
             private: self.private.clone(),
             top_level: self.top_level,
             cover_inits: self.cover_inits.clone(),
+            duplicate_protos: self.duplicate_protos.clone(),
             spread_trailing_comma: self.spread_trailing_comma.clone(),
             pending_exports: self.pending_exports.clone(),
             current_legacy_octal: self.current_legacy_octal,
@@ -1123,6 +1143,7 @@ impl<'a> Parser<'a> {
         self.private = snap.private;
         self.top_level = snap.top_level;
         self.cover_inits = snap.cover_inits;
+        self.duplicate_protos = snap.duplicate_protos;
         self.spread_trailing_comma = snap.spread_trailing_comma;
         self.pending_exports = snap.pending_exports;
         self.current_legacy_octal = snap.current_legacy_octal;
@@ -1445,11 +1466,19 @@ impl<'a> Parser<'a> {
 
     fn parse_statement_list_item_guarded(&mut self) -> Result<Stmt> {
         let cover_mark = self.cover_inits.len();
+        let proto_mark = self.duplicate_protos.len();
         let stmt = self.parse_statement_list_item_inner()?;
         if self.cover_inits.len() > cover_mark {
             let span = self.cover_inits[cover_mark];
             self.cover_inits.truncate(cover_mark);
             return Err(self.error_at("expecting '}'", span));
+        }
+        // A `__proto__` that was still counted at the end of a statement belongs to a real
+        // object literal, so Annex B.3.1 applies: `({__proto__: a, __proto__: b})`.
+        if self.duplicate_protos.len() > proto_mark {
+            let span = self.duplicate_protos[proto_mark];
+            self.duplicate_protos.truncate(proto_mark);
+            return Err(self.error_at("duplicate __proto__ property name", span));
         }
         Ok(stmt)
     }
@@ -2101,6 +2130,24 @@ impl<'a> Parser<'a> {
             let is_of = self.at_contextual("of");
             if is_await && !is_of {
                 return Err(self.error("for await is only valid with 'of'"));
+            }
+            // §14.7.5: the head's AssignmentExpression production carries a
+            // `[lookahead ∉ { let, async of }]` restriction, so a *bare* `async` before
+            // `of` is a syntax error — `for (async of [1]) ;` must not parse at all.
+            // `for await (async of …)` is a different production, whose restriction covers
+            // only `let` (`head-lhs-async` in `for-await-of` uses that licence).
+            // The restriction is on the token's text, so `for (\u0061sync of [7])` stays
+            // legal (`head-lhs-async-escaped`); a token written with an escape is longer
+            // than the five characters the literal spelling takes. Parentheses lift the
+            // restriction too, which is why only the bare identifier form is rejected.
+            if is_of
+                && !is_await
+                && matches!(&expr.kind, ExprKind::Ident(ident) if ident.name == "async")
+                && expr.span.end.offset - expr.span.start.offset == 5
+            {
+                return Err(
+                    self.error_at("'for of' expression cannot start with 'async'", expr.span)
+                );
             }
             let target = self.expr_to_pattern(expr, TargetKind::Assignment)?;
             self.bump()?; // in / of
@@ -2790,13 +2837,38 @@ impl<'a> Parser<'a> {
         let start = start.unwrap_or(self.current.span.start);
         self.bump()?; // function
         let is_generator = self.eat_punct(Punct::Star)?;
+        let saved = self.ctx;
+        // A function **expression**'s name is read with `yield`/`await` unreserved: the
+        // name belongs to the function being written, not to the body it appears in, which
+        // is what makes `function* g() { (function yield() {}) }` and
+        // `class C { static { (function * await(await){}) } }` legal
+        // (`yield-as-function-expression-binding-identifier`, `static-init-await-binding`).
+        //
+        // A **declaration** is different: its name is a binding of the enclosing code, and
+        // the nesting early error is about exactly that — `async function f() { function
+        // await() {} }` and `class C { static { function await() {} } }` are `SyntaxError`s
+        // while their parenthesised expression twins are not, and
+        // `function* g() { function yield() {} }` is rejected while
+        // `function* g() { (function yield() {}) }` is not
+        // (`await-BindingIdentifier-nested`, `static-init-await-binding-invalid`).
+        let mut name_ctx = saved;
+        if form != FunctionForm::Declaration {
+            name_ctx.in_generator = false;
+            name_ctx.in_async = false;
+            name_ctx.in_static_block = false;
+        }
+        self.ctx = name_ctx;
         let name = if matches!(self.current.kind, TokenKind::Ident(_)) {
             let ident = if form == FunctionForm::Declaration {
                 self.expect_binding_ident()?
             } else {
                 self.expect_ident()?
             };
-            if is_generator && ident.name == "yield" {
+            // The reference rejects `yield` as a generator **expression**'s name and
+            // accepts it as a declaration's, which is the asymmetry test262 pins down:
+            // the declaration form has a case that requires `function* yield(){}` to
+            // parse, and the reference refuses the expression form.
+            if is_generator && ident.name == "yield" && form == FunctionForm::Expression {
                 return Err(self.error_at("invalid use of 'yield' as a function name", ident.span));
             }
             if is_async && ident.name == "await" {
@@ -2832,7 +2904,10 @@ impl<'a> Parser<'a> {
         {
             self.declare_block_function(&ident.name, !is_async && !is_generator)?;
         }
-        let saved = self.ctx;
+        let saved_top = self.top_level;
+        self.top_level = false;
+        // The parameters and body are the new function's own: `yield` is reserved exactly
+        // when this is a generator, `await` exactly when it is async.
         self.ctx = FnCtx {
             in_function: true,
             new_target_allowed: true,
@@ -2843,8 +2918,6 @@ impl<'a> Parser<'a> {
             in_static_block: false,
             arguments_allowed: true,
         };
-        let saved_top = self.top_level;
-        self.top_level = false;
         // Strictness is per function: `function f(){ "use strict"; }` must leave the
         // code *after* it sloppy. Without this save the directive leaked outwards, the
         // enclosing script was compiled as strict, and a later `function g(){}` lost its
@@ -3882,6 +3955,12 @@ impl<'a> Parser<'a> {
     // -- patterns from expressions ----------------------------------------
 
     fn expr_to_pattern(&mut self, expr: Expr, kind: TargetKind) -> Result<Pattern> {
+        // Whatever brace form this pattern came from, it is a pattern and not an
+        // `ObjectLiteral`, so any duplicate `__proto__` inside it is legal
+        // (Annex B.3.1's early error is about the literal). The record is dropped here
+        // rather than matched by span because the nested literals of a destructuring
+        // target are all converted in this one call.
+        self.duplicate_protos.clear();
         self.expr_to_pattern_inner(expr, kind, false)
     }
 
@@ -5631,10 +5710,11 @@ impl<'a> Parser<'a> {
                     {
                         proto_count += 1;
                         if proto_count > 1 {
-                            return Err(self.error_at(
-                                "duplicate __proto__ property name",
-                                self.span_from(property_start),
-                            ));
+                            // Not decided here: this brace form may still turn out to be
+                            // an `ObjectAssignmentPattern`, where the Annex B early error
+                            // does not apply. `expr_to_pattern` reports it if the literal
+                            // stays a literal.
+                            self.duplicate_protos.push(self.span_from(property_start));
                         }
                     }
                     properties.push(ObjectProperty::Property {

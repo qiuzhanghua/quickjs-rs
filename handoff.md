@@ -2,11 +2,11 @@
 
 交接文档。**读完这一页应当能直接接着做，不需要翻会话记录，也不需要翻别的文档。**
 
-- 仓库：`/Users/q/space/research/quickjs-rs`（macOS，最后一次更新在这台机器上）
-- **下一台是 Linux**，路径会不同（上一台 Linux 写作 `/home/q/...`）。`cd` 进去之后一切
-  命令行都相对仓库根，见 §5
+- 仓库：**`/home/q/space/research/quickjs-rs`**（Linux 这台就是当前开发机）
+- 上一台是 macOS（写作 `/Users/q/...`），那台的分母与这台一致，见 §3.3。
+  `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **HEAD：v0.17.41**（`test/language` 23604/23745 失败 141；`test/built-ins` 18351/18351）
+- **HEAD：v0.17.43**（`test/language` 23681/23745 失败 64；`test/built-ins` 18351/18351）
 - 工作树：干净
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
@@ -33,8 +33,8 @@
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23604（99.4%）** |
-| 可运行中失败 | **0** | **141** |
+| **可运行中通过** | **18351（100%）** | **23681（99.7%）** |
+| 可运行中失败 | **0** | **64** |
 | 跳过 | 5545 | 87 |
 
 ```bash
@@ -46,15 +46,16 @@
 `test/built-ins` 从 v0.17.15 起一直是 100%，**任何一轮都不能把它弄红**。真值校验器是
 `scripts/verify-claims.py`，它拿 README 里发布的数字与这两个 gz 基线对账。
 
-### 最近三轮
+### 最近四轮
 
 | 版本 | `test/language` | 逐用例 | 病根 |
 |---|---|---|---|
-| v0.17.39 | 23578（99.3%） | +12 / −0 | 顶层 `await` 的模块求值改成真的异步（完整的 §16.2.1.5.3.1） |
 | v0.17.40 | 23589（99.3%） | +10 / −0 | 块级 `let` 不再被外层看见；类 heritage 在 classEnv 内求值 |
-| v0.17.41 | **23604（99.4%）** | +16 / −0 | 非 `+` 算术只要两次 `ToNumeric`；`**` 与 `Math.pow` 共用 `js_pow`；bigint 负移位是反方向；`ARRAY_ELEMENT_LIMIT` 收紧到 runner 上限之下 |
+| v0.17.41 | 23604（99.4%） | +16 / −0 | 非 `+` 算术只要两次 `ToNumeric`；`**` 与 `Math.pow` 共用 `js_pow`；bigint 负移位是反方向；`ARRAY_ELEMENT_LIMIT` 收紧到 runner 上限之下 |
+| v0.17.42 | 23626（99.5%） | +28 / −0 | 严格模式块级函数声明、Annex B 的 `var` 提升只管普通函数、间接 eval 的全局环境记录、脚本级声明冲突 |
+| v0.17.43 | **23681（99.7%）** | +55 / −0 | 构造函数的 `[[HomeObject]]`、私有名提前、解构目标引用先于取值、参数 `eval` 的变量环境、`with` 的两个槽、for-in/of 头的 TDZ、生成器建对象时机、函数名的 `yield`/`await` 语境 |
 
-三版合计 **+38 / −0**（v0.17.38 的 +243 在上一版之前）。更早的批次 A…T
+四版合计 **+109 / −0**（v0.17.38 的 +243 在更早）。批次 A…T
 （v0.16.4–v0.17.15，`built-ins` 17284 → 18351）
 见 [`docs/plan-next.md`](docs/plan-next.md) 的表和 [`CHANGELOG.md`](CHANGELOG.md)。
 
@@ -63,79 +64,43 @@
 
 ## 3. 下一块的优先级（按实测失败数排序）
 
-剩余 141 条的实测聚类（`--outcomes` 跑的，不是猜的）。
-
-**先按目录看形状**：
-
-```
-  16  module-code          export * 与 default 的组合、循环里同名导出的歧义
-  12  eval-code            indirect 7（全局环境记录）+ direct 5
-   9  global-code          脚本级 let/var/function 冲突 + 块内函数声明
-   9  statements/class     private field 与 direct eval、subclass-Function
-   7  expressions/assignment
-   7  statements/function  S13.2.2_A19_T{4,6,8}、S13_A15_T{1,3}
-   6  expressions/object   4  expressions/super   4  literals
-   5  expressions/generators  5  statements/generators  5  function-code
-   5  statements/for-in
-  ~60  其余
-```
-
-**再按根因归堆**——同一个病根横跨目录，这才是该动手的单位：
+剩余 **64** 条的实测聚类（`--outcomes` 跑的，不是猜的）。
+基线文件：`docs/test262-language-baseline.txt.gz`。
 
 ```
-  11  块级函数声明（Annex B B.3.3）    function-code/{block,switch-*}-decl-onlystrict,
-                                      global-code/{block,switch-*}-decl-strict,
-                                      statements/function/S13.2.2_A19_T{4,6,8}, S13_A15_T{1,3}
-   7  间接 eval 的全局环境记录         eval-code/indirect/global-env-rec{,-catch,-eval,-fun,-with}
-   6  脚本级声明冲突                   global-code/script-decl-*、decl-lex-restricted-global
-   5  参数作用域与 arguments           statements/function/scope-param-{elem,rest}-var-open、
-                                      function-code/S10.2.1_A{2,3}
-   3  var 环境 + configurable 全局     eval-code/{direct,indirect}/var-env-func-init-global-*、
-                                      eval-code/direct/var-env-func-strict-caller
-  ~10 module-code/instn-*             export * + default、循环同名导出
-  ~99 其余（每族 1–2 条）
+  11  module-code/instn-*  export * + default 的歧义、循环里同名导出
+   5  eval-code            var 环境 + configurable 全局、`arguments` 在参数里的边界
+   4  statements/class     private 名对 direct eval 可见（§3.2 说不要碰，见下）
+   4  literals/regexp      §3.2 明确不要碰
+   3  statements/async-generator   promise tick 的调度次序
+   4  global-code / 2 directive-prologue  脚本级声明与 "use strict" 的早期错误
+  ~33  其余（每族 1–2 条）
 ```
 
-### 3.1 最值得先做的两簇（都是"一处改动一族用例"）
+### 3.1 现在最像"一处改动一族用例"的两簇
 
-**（a）块级函数声明（11 条，Annex B B.3.3）。** `function-code/*-decl-onlystrict` 与
-`global-code/*-decl-strict` 是同一个形状的两个方向：sloppy 下块内 `function f(){}` 要被提升
-成 `var f` 并**赋值给外层同名变量**，严格下则只留在块里。`S13.2.2_A19_T{4,6,8}` 与
-`S13_A15_T{1,3}` 测的是同一件事的可观察面（外层 `typeof f`、赋值时机）。
-先读 `crates/quickjs-compile/src/compiler.rs` 的 `declare_var` 与块级函数声明那条路径——
-**注意 §6.5b（3）**：v0.17.40 刚在那里栽过"按名字找绑定没筛作用域"。
-注意 `$262.evalScript` 在 v0.17.37 被改成 `std.evalScript`（它**不是** eval），
-`global-code/script-decl-*` 依赖那个语义。
+**（a）`module-code/instn-*`（约 11 条）。** `export *` 与 `default` 的组合
+（`instn-iee-err-dflt-thru-star*`、`instn-named-err-dflt-thru-star*`）、循环里同名导出的歧义
+（`instn-star-iee-{single,multi}-cycle-same-name`）、以及 `export default function(){}` 的
+匿名函数要不要名字（`instn-named-bndng-dflt-{fun,gen}-anon`）。
+先读 `resolve_export_inner` 与 `docs/test262-status.md` 的 namespace 那节——歧义判定已经很细，
+动之前先把三条 `instn-*` 的错误信息抄下来对比。
 
-**（b）间接 eval 的全局环境记录（7 条）。** `global-env-rec{,-catch,-eval,-fun,-with}` 五条
-是同一件事：间接 eval 的 `varEnv`/`lexEnv` 是**全局环境记录**，要看穿 `with` 和 `catch`。
-这与 v0.17.37 做的直接 eval 变量环境是同一套机制的另一半，当时明确把间接那半留下了
-（注释在 `interp.rs` 的 `declare_eval_local` 附近）。**做之前先读 v0.17.37 那一节**，
-那里记了 `eval_caller: Option<Option<usize>>` 这个陷阱（`is_some()` 恒真，必须 `.flatten()`）。
+**（b）`eval-code` 的 var 环境（5 条）。** `var-env-func-init-global-update-configurable`
+（direct + indirect）要的是「eval 在全局建的同名函数声明不覆盖不可配置的旧值」；
+`var-env-func-strict-caller` 是严格调用者一侧的对称面；
+`arrow-fn-body-cntns-arguments-lex-bind-…` 与 `parse-failure-5` 是 `arguments` 在参数作用域里
+的边界（v0.17.43 刚动过 `provide_arguments`，先读那里）。
 
 ### 3.2 明确不要碰的
 
 - **`literals/regexp/S7.8.5_A*`（4 条）**：断言的是正则**字面量**里 `\` 后跟换行的行为，
   与 test262 自己后来的修正冲突。先与参考实现在同一文件上对答案再决定。
-- **`statements/class/elements/private-field-visible-to-direct-eval-on-initializer`（4 条）**：
-  要 direct eval 看见类私有名（`EvalSite.private_names` 已经有这个通道，v0.17.37 前后建的），
-  现在是 `TypeError: not a symbol`——是那条通道没接上，不是新功能。
-- **`module-code/instn-*`（约 10 条）**：`export *` 与 default 的组合、循环里同名导出的
-  歧义。`resolve_export_inner` 的歧义判定已经很细（见 namespace 那几条测试），动之前
-  先看 `docs/test262-status.md` 里 namespace 那节。
-
-### 3.3 这台 Linux 机器上的三件环境事实（v0.17.41 实测）
-
-1. **两个平台的分母现在一样了。** `Array/S15.4_A1.1_T10` 在 macOS 上一直 PASS 是因为
-   `ulimit -v` 静默失效，不是引擎好。根因是 `ARRAY_ELEMENT_LIMIT`（`2^26` 元素 = 1 GiB）
-   比 runner 给的 512 MiB 地址空间还大，守卫永远来不及生效。v0.17.41 收紧到 `2^24`。
-2. **`m15-capi.sh` 的四个模式在这台机器上真跑**，而且是这一轮唯一的 stop-ship 门禁：
-   降 `ARRAY_ELEMENT_LIMIT` 之后 `--embed` 的 `new Array(64<<20).fill(0)` 超时，
-   因为越界写入落进**属性表**（不计入堆）而 `fill` 是纯 Rust 循环（每指令的
-   `check_memory` 一次也没跑）。修法是给那个循环加 `check_memory_limit()`。
-   **动内存 / 大数组相关的任何东西之后，先单独跑 `./scripts/m15-capi.sh --embed`。**
-3. **`bench.sh` 的性能基线仍是 macOS 的**（`docs/m12-plan.md` 最后一张表）。这台机器上
-   `--assert` 还没有可信基线，换手时按 §5.0 重测一张新的。
+- **`statements/class/elements/private-*-visible-to-direct-eval-on-initializer`（4 条）**：
+  要 direct eval 看见类私有名（`EvalSite.private_names` 已经有这个通道），
+  现在是 `TypeError: not a symbol` / `not an object`——是那条通道没接上，不是新功能。
+- **`module-code/source-phase-import`、`import/import-attributes`、`expressions/import.meta`**：
+  提案特性，先看上游参考实现有没有。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -404,6 +369,30 @@ trap；再加一条纵深防御：标着 `scratch` 但不在本仓库 `target/` 
 3. **`edit_file` 会丢掉文件的可执行位。** `scripts/publish.sh` 改完变成 `100644`，
    `./scripts/publish.sh` 直接 `权限不够`。改脚本后必须 `git diff --summary` 看 mode，
    用 `chmod +x` 补回来——`git ls-tree HEAD` 里是 `100755`。
+
+### 6.5c v0.17.43 新踩的三个
+
+**（1）"把函数标记成方法"不是可以借用的动作。** 构造函数要 `[[HomeObject]]`，而唯一写这个字段
+的入口 `JsObject::set_home_object` 顺手做了另外两件事：清 `[[Construct]]`、删掉 `prototype`——
+因为对方法来说那正是"成为方法"的时刻。直接复用让 `new C` 变成 `TypeError`，一次 2229 条
+（`statements/class` 全红）。**一个 setter 名字里只有"设置"，却承担了状态迁移时，要用它之前
+先读它做了什么。** 新加的是 `set_constructor_home_object`，只写字段。
+
+**（2）"提前建立环境"要按"谁有这个环境"筛。** 参数列表里的直接 `eval` 需要一个提前存在的
+`LocalVars`，于是按 `has_parameter_expressions && eval_sites 在 body_start 之前` 建。箭头函数
+也满足这两个条件——但箭头**没有自己的变量环境**，它的 `var` 属于外层。给它建了一份空记录，
+正好把外层那份**挡住**，`eval("var c = 1")`（参数里）与 `eval("c")`（箭头默认值里）就断了。
+参考实现自带的 `tests/test_language.js` 抓到了，test262 一条都没有。**判据要写成"这个函数有
+自己的 X 吗"，而不是"它的形状看起来需要 X 吗"。**
+
+**（3）早期错误里的"嵌套但不跨函数边界"是按<产生式位置>判的，不是按词法作用域。**
+`async function f(){ function await(){} }` 是 `SyntaxError`，
+`async function f(){ (function await(){}) }` 不是；`class C { static { function await(){} } }`
+是，`class C { static { (function * await(await){}) } }` 不是。区别只在**声明的名字**属于外层
+代码、**表达式的名字**属于它自己。第一次改把两侧都放开了，立刻红了三条回归
+（`await-BindingIdentifier-nested`、`static-init-await-binding-invalid`、
+`for-await-of/head-lhs-async`——最后这条还叠了"`for await` 的 lookahead 只排除 `let`"）。
+**"某一类节点在某个上下文里被禁止"这类规则，先问它是哪个非终结符的早期错误。**
 
 ## 7. 文件索引
 
