@@ -187,7 +187,7 @@ cargo build --release             # 全工作区，不只是 -p quickjs-cli
 bench checksum + `verify-claims`，**退出码 0 且最后一行是**：
 
 ```
-all 28 published numbers match what the suites measure
+all 30 published numbers match what the suites measure
 ```
 
 **但"退码 0"里有一部分是 SKIPPED，而且它在不同的机器上是不同的四步。** `m15-capi.sh` 的

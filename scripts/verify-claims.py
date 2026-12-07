@@ -329,6 +329,41 @@ def main():
                 check(f"test262 {label} {row}", int(number.group(1)), expected,
                       where="docs/test262-status.md")
 
+    # -- the 1.0 argument (docs/compatibility.md) --------------------------
+    #
+    # This file argues whether the project is 1.0 and quotes both pass rates to do it. It said
+    # `test/language` was at 93.1% for eight releases after it stopped being true, because
+    # nothing checked it — README, the status table and the C ABI counts were all gated and
+    # this one was not. A number that argues a decision is exactly the number that must not
+    # drift, so it is read back here: the pattern is the bullet list in §Conformance.
+    compatibility = ROOT / "docs" / "compatibility.md"
+    if compatibility.is_file():
+        text = read(compatibility)
+        for label, path, column in (
+            ("test/built-ins", "docs/test262-baseline.txt.gz", 0),
+            ("test/language", "docs/test262-language-baseline.txt.gz", 1),
+        ):
+            baseline = ROOT / path
+            if not baseline.is_file():
+                continue
+            lines = gzip.open(baseline, "rt").read().splitlines()
+            passing = sum(1 for line in lines if line.startswith("PASS"))
+            failing = sum(1 for line in lines if line.startswith("FAIL"))
+            runnable = passing + failing
+            published = re.search(
+                rf"^- `{re.escape(label)}` — [^\n]*?\*\*(\d+(?:\.\d+)?)%\*\*", text, re.M
+            )
+            if published is None:
+                continue
+            percent = float(published.group(1))
+            measured = round(100.0 * passing / runnable, 1) if runnable else 100.0
+            check(
+                f"compatibility {label} 通过率",
+                f"{percent:.1f}",
+                f"{measured:.1f}",
+                where="docs/compatibility.md",
+            )
+
     # -- the C ABI surface (M15) -------------------------------------------
     #
     # README publishes "参考实现的 211 个导出符号全部导出" and "30 个是在位但拒绝". Both used to
