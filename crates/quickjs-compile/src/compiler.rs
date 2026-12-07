@@ -247,7 +247,13 @@ enum Insn {
     /// It is not a `Var` action because `delete_var` carries an *atom*: the runtime
     /// looks the name up on the global object, which is what distinguishes an implicit
     /// global (configurable, deletable) from a declared one (a binding, always `false`).
-    DeleteVar { name: String },
+    DeleteVar {
+        name: String,
+        /// The block the `delete` was written in, so the name resolves against the scope
+        /// it is actually in — a `catch` parameter, for instance, lives in the handler's
+        /// block and is not reachable from block `0`.
+        block: u64,
+    },
     /// An instruction that dead-code elimination removed. It keeps its slot so
     /// that label indices stay valid, and resolves to no bytecode.
     Dead,
@@ -320,6 +326,12 @@ fn nests_a_pattern(pattern: &Pattern) -> bool {
         _ => false,
     }
 }
+
+/// The hidden module binding that holds a module's `import.meta` object.
+///
+/// No program can spell it: the name starts with `*` and ends with `*`, which is not an
+/// identifier. The host fills it when the module record is built.
+pub const IMPORT_META_BINDING: &str = "*import.meta*";
 
 /// `copy_data_properties` flags for an object-literal spread.
 ///
@@ -848,6 +860,15 @@ pub struct Compiler {
     /// consumed its value, `call` took the callee as its argument, and `f(x = 1)` inside a
     /// function threw `undefined is not a function`.
     discard_root: bool,
+    /// A name whose **next** store must not be wrapped in a `with` guard.
+    ///
+    /// The fallback branch of [`Compiler::with_reference`] runs only after every guard has
+    /// answered "not here", so the reference it stores through has already been resolved
+    /// and must not be resolved a second time: `with (o) { x = (o.x = 2, 1) }` stores into
+    /// the binding `x` had *before* `o.x` existed (`expressions/assignment/S11.13.1_A6_T3`).
+    /// The right-hand side's own references to the same name are still guarded, which is
+    /// why this exempts one store rather than the whole name.
+    exempt_put: Option<String>,
     /// How many `with` blocks the program has compiled, for their hidden locals' names.
     ///
     /// One counter for the whole compilation, not one per function: a name in a nested
@@ -1152,6 +1173,7 @@ impl Compiler {
             stack: Vec::new(),
             private_scopes: Vec::new(),
             discard_root: false,
+            exempt_put: None,
             with_seq: 0,
         }
     }
@@ -1167,6 +1189,7 @@ impl Compiler {
             stack: Vec::new(),
             private_scopes: Vec::new(),
             discard_root: false,
+            exempt_put: None,
             with_seq: 0,
         }
     }
@@ -1354,6 +1377,65 @@ impl Compiler {
         format!("<with{}>", self.with_seq)
     }
 
+    /// Resolve a `with`-guarded binding **now**, into a hidden local, for a store later.
+    ///
+    /// The hidden local holds the with object that claims `name`, or `undefined` when none
+    /// does. §8.6.1 `SingleNameBinding` steps 2–4 resolve the target before the property is
+    /// read and before the initialiser runs, so the `HasBinding` probe is observable at that
+    /// point and only there —
+    /// `destructuring/binding/keyed-destructuring-property-reference-target-evaluation-order-
+    /// with-bindings` counts the order of `has` against `get`. A store that probes at the end
+    /// instead puts that `has` after both.
+    fn pin_with_binding(&mut self, name: &str) -> String {
+        let targets = self.visible_with_names(name);
+        let slot = self.next_with_name();
+        self.declare_hidden_local(&slot, VarKind::Normal);
+        if targets.is_empty() {
+            self.emit(Opcode::Undefined, &[]);
+            self.emit_var(VarAction::Put, &slot);
+            return slot;
+        }
+        let done = self.new_label();
+        let saved = std::mem::replace(&mut self.state().emitting_with_guard, true);
+        // Innermost object first, exactly like every other `with` guard.
+        for with_local in targets.iter().rev() {
+            let next = self.new_label();
+            self.emit_var(VarAction::Get, with_local);
+            self.emit(Opcode::WithHasVar, &[Op::Atom(Atom::from_text(name))]);
+            self.emit_jump(Opcode::IfFalse, next, &[]);
+            self.emit_var(VarAction::Get, with_local);
+            self.emit_var(VarAction::Put, &slot);
+            self.emit_jump(Opcode::Goto, done, &[]);
+            self.place_label(next);
+        }
+        self.emit(Opcode::Undefined, &[]);
+        self.emit_var(VarAction::Put, &slot);
+        self.place_label(done);
+        self.state().emitting_with_guard = saved;
+        slot
+    }
+
+    /// Store the value on top of the stack through a reference [`Self::pin_with_binding`]
+    /// resolved: `value ->`.
+    fn store_pinned_binding(&mut self, name: &str, slot: &str) {
+        let plain = self.new_label();
+        let done = self.new_label();
+        self.emit_var(VarAction::Get, slot);
+        self.emit(Opcode::Dup, &[]);
+        self.emit(Opcode::IsUndefined, &[]);
+        self.emit_jump(Opcode::IfTrue, plain, &[]);
+        // `value obj -> obj value`, which is the operand order `with_put_var` takes.
+        self.emit(Opcode::Swap, &[]);
+        self.emit(Opcode::WithPutVar, &[Op::Atom(Atom::from_text(name))]);
+        self.emit_jump(Opcode::Goto, done, &[]);
+        self.place_label(plain);
+        self.emit(Opcode::Drop, &[]);
+        let saved = std::mem::replace(&mut self.state().emitting_with_guard, true);
+        self.emit_var(VarAction::Put, name);
+        self.state().emitting_with_guard = saved;
+        self.place_label(done);
+    }
+
     /// Declare a hidden local that must stay a *local* even in a script.
     ///
     /// A script's `var` is a property of the global object, but the `with` object is not
@@ -1434,6 +1516,15 @@ impl Compiler {
         if state.with_names.iter().any(|hidden| hidden == name) {
             return Vec::new();
         }
+        // Every compiler-generated local is named `<…>`, which no program can spell, so a
+        // `with` object can never legitimately own one. Guarding them was a wasted
+        // `HasProperty` per access — and for a *store* it was visibly wrong: the pinned
+        // reference a destructuring binding keeps (`<with2>` and friends) is written right
+        // after a guard already ran, so the extra probe showed up in
+        // `…-target-evaluation-order-with-bindings`'s log as `binding::<with2>`.
+        if name.starts_with('<') && name.ends_with('>') {
+            return Vec::new();
+        }
         let start = if self.is_slot(name) {
             state.inherited_with_names
         } else {
@@ -1472,7 +1563,16 @@ impl Compiler {
             return plain(self);
         }
         let done = self.new_label();
+        // The fallback branch runs after every guard has answered "not here", so the name
+        // is definitely **not** a property of any with object. Its own accesses must not
+        // be guarded again: the guard would run *after* the right-hand side and would now
+        // succeed, which is exactly the `with (scope) { x = (scope.x = 2, 1) }` case —
+        // §6.2.3.2 resolves `x` once, before the assignment expression runs, and the store
+        // must land on the binding that resolution found
+        // (`expressions/assignment/S11.13.1_A6_T3`).
+        let saved_exempt = self.exempt_put.replace(name.to_string());
         let result = self.with_reference_inner(name, &targets, guarded, plain, done);
+        self.exempt_put = saved_exempt;
         self.place_label(done);
         result
     }
@@ -1534,8 +1634,10 @@ impl Compiler {
         }
         // The fallback: not a property of any with object, so the ordinary rule applies.
         let pos = self.cur().cur_pos;
+        let block = self.cur().current_block;
         self.state().insns.push(Insn::DeleteVar {
             name: name.to_string(),
+            block,
         });
         self.state().insn_pos.push(pos);
         if !names.is_empty() {
@@ -1594,7 +1696,16 @@ impl Compiler {
         //   happened to have the name, which is why
         //   `statements/with/S12.10_A1.7` saw `myObj.value` change. The runtime's
         //   `eval_binding_value` already models the same order.
-        let guarded = !self.visible_with_names(name).is_empty()
+        // A store whose reference was already resolved (see `exempt_put`).
+        let exempt = matches!(
+            action,
+            VarAction::Put | VarAction::PutInit | VarAction::PutRef
+        ) && self.exempt_put.as_deref() == Some(name);
+        if exempt {
+            self.exempt_put = None;
+        }
+        let guarded = !exempt
+            && !self.visible_with_names(name).is_empty()
             && matches!(action, VarAction::Get | VarAction::Put | VarAction::PutInit)
             && !self.state().emitting_with_guard;
         if guarded {
@@ -2528,6 +2639,12 @@ impl Compiler {
         let catch_label = self.new_label();
         let end_label = self.new_label();
         let dispose_label = self.new_label();
+        // Entry point shared by both completions: the normal one falls into it after
+        // `using_dispose_init`, the abrupt one `gosub`s straight to it with its state ready.
+        let body_label = self.new_label();
+        // Where the abrupt completion enters the disposal subroutine: the state is on the
+        // stack, one slot below the return address `gosub` pushes.
+        let abrupt_label = self.new_label();
 
         self.emit_jump(Opcode::Catch, catch_label, &[]);
         self.push_jump_target(JumpTarget {
@@ -2554,9 +2671,26 @@ impl Compiler {
 
         // An exception unwinds to here with the thrown value on the stack, which is exactly
         // the shape `using_dispose` expects as its error state.
+        //
+        // For an `await using` binding the abrupt path has to run the **same awaited**
+        // epilogue as the normal one — `Dispose(resource, hint, method)` awaits the
+        // disposal whatever the completion was — and it enters it with the thrown value as
+        // the error state. Calling the plain `using_dispose` here instead left the async
+        // disposer's promise unhandled and lost its failure entirely: the body's own error
+        // came out unmerged and the rejection was reported as an unhandled promise
+        // (`await-using/throws-suppressederror-if-multiple-errors-during-disposal`).
         self.place_label(catch_label);
-        self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))]);
-        self.emit(Opcode::Throw, &[]);
+        if is_await_using {
+            // `[thrown] -> [completion, state]`, the shape the epilogue expects on entry.
+            self.emit(Opcode::Undefined, &[]);
+            self.emit(Opcode::Swap, &[]);
+            self.emit_jump(Opcode::Gosub, abrupt_label, &[]);
+            // Unreachable: `using_dispose_end` throws the (possibly merged) error.
+            self.emit(Opcode::Throw, &[]);
+        } else {
+            self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))]);
+            self.emit(Opcode::Throw, &[]);
+        }
 
         self.place_label(dispose_label);
         // Inside the subroutine the return value and the `gosub` return address are both
@@ -2573,6 +2707,14 @@ impl Compiler {
             is_async_iterator: false,
         });
         self.emit(Opcode::UsingDisposeInit, &[]);
+        // The normal path falls through; the abrupt one arrives here and puts its state
+        // above the return address `gosub` just pushed, which is the order the body
+        // expects (the state is what `using_dispose_end` pops, the address is what `ret`
+        // pops).
+        self.emit_jump(Opcode::Goto, body_label, &[]);
+        self.place_label(abrupt_label);
+        self.emit(Opcode::Swap, &[]);
+        self.place_label(body_label);
         if is_await_using {
             // `AsyncDisposableStack`'s order: call the method, **await** its result, and
             // fold a rejection into the error state. The catch is what turns that
@@ -3112,7 +3254,7 @@ impl Compiler {
             Insn::Var {
                 name, in_params, ..
             } => name == "arguments" && !*in_params,
-            Insn::DeleteVar { name } => name == "arguments",
+            Insn::DeleteVar { name, .. } => name == "arguments",
             _ => false,
         });
         // A mention that resolves to the body's *own* lexical `arguments` is not a request
@@ -3280,11 +3422,28 @@ impl Compiler {
         // Only a *function-scope* declaration can already hold the name. A block-scoped
         // `let` of the same name shadows it without replacing it, so the binding still has
         // to be created — see `declare_var`.
-        let declared = self.stack[current]
+        // A *shadowing* `var`/function declaration of the same name is a different binding
+        // in a different environment: `var f = function n(){ var n; return n }` answers
+        // `undefined`, because the body's own `var n` is nearer than the function
+        // expression's name (§15.2.1 creates that name in a wrapper environment). Storing
+        // the closure into the var's slot made it answer the function, so the prologue is
+        // skipped then — every reference in the body resolves to the `var`.
+        //
+        // A `FunctionName` entry is the opposite case: resolution already created the
+        // self-name slot lazily (a nested function mentioned it), and that slot is exactly
+        // what the prologue has to fill.
+        let shadowed = self.stack[current]
             .vars
             .iter()
-            .any(|v| v.name == name && !v.is_lexical);
-        if !declared && !self.mentions(&name) && !self.stack[current].has_direct_eval {
+            .any(|v| v.name == name && !v.is_lexical && v.kind != VarKind::FunctionName);
+        if shadowed {
+            return;
+        }
+        let created_lazily = self.stack[current]
+            .vars
+            .iter()
+            .any(|v| v.name == name && v.kind == VarKind::FunctionName);
+        if !created_lazily && !self.mentions(&name) && !self.stack[current].has_direct_eval {
             return;
         }
         self.stack[current].self_name_initialized = true;
@@ -3484,6 +3643,11 @@ impl Compiler {
                 if matches!(&expr.kind, ExprKind::Function(func) if func.name.is_some()) {
                     return Ok(());
                 }
+                // An *anonymous* default function was hoisted into `*default*` already —
+                // see `hoist_export` — so there is nothing left to evaluate.
+                if matches!(&expr.kind, ExprKind::Function(_)) {
+                    return Ok(());
+                }
                 self.expr(expr)?;
                 // §16.2.1.10 step 1.b: an *anonymous* default export is named `"default"`
                 // by `SetFunctionName`, exactly as `var f = function(){}` is named `f`. The
@@ -3496,6 +3660,36 @@ impl Compiler {
             }
             ExportKind::Named { .. } | ExportKind::All { .. } => Ok(()),
         }
+    }
+
+    /// The hidden module binding `import.meta` reads.
+    ///
+    /// Declared on the **module body**, which is the bottom frame — not on whichever
+    /// function the expression appears in. A method is compiled as a separate
+    /// `CompiledFunction`, and declaring the binding there would give it a closure variable
+    /// of its own that the host never fills (every module function would then see a
+    /// different `import.meta`). The nested function reaches the body's binding through the
+    /// ordinary closure chain.
+    fn declare_import_meta_binding(&mut self) {
+        let current = self.stack.len() - 1;
+        let state = &mut self.stack[0];
+        if !state
+            .closure_vars
+            .iter()
+            .any(|var| var.name == IMPORT_META_BINDING)
+        {
+            state.closure_vars.push(ClosureVar {
+                name: IMPORT_META_BINDING.to_string(),
+                is_const: true,
+                is_lexical: true,
+                is_function_decl: false,
+                closure_type: ClosureType::ModuleDecl,
+                var_idx: 0,
+            });
+        }
+        // The read itself is an ordinary closure read: `resolve_slot` walks out to the
+        // body and produces a `Ref` entry, which is what links a nested function to it.
+        let _ = current;
     }
 
     /// A module name as the string it denotes.
@@ -3601,6 +3795,36 @@ impl Compiler {
                     })?;
                     let var_idx = self.declare_export_default();
                     self.exports_local("default", var_idx);
+                    return Ok(());
+                }
+                // An **anonymous** `export default function(){}` (or generator, async
+                // function, async generator) is a `HoistableDeclaration`, so the function
+                // object is created while the module is *instantiated*: §16.2.1.6 runs
+                // `InstantiateFunctionObject` for every function declaration, and this
+                // production counts. `import f from "./this-very-module.js"; f()` must work
+                // before the export statement runs, which compiling it as an expression in
+                // statement order did not (`instn-named-bndng-dflt-{fun,gen}-anon`).
+                //
+                // The binding is the hidden `*default*`. The name `"default"` is
+                // §16.2.1.10 step 1.b's `SetFunctionName`, spelled here as the function's
+                // *name* because the prologue's `fclosure` builds it with no creation site
+                // to name it from. `Function.prototype.toString` still reports the source
+                // text, which is a separate span.
+                if let ExprKind::Function(func) = &expr.kind
+                    && func.name.is_none()
+                {
+                    let var_idx = self.declare_export_default();
+                    let mut named = (**func).clone();
+                    named.name = Some(Ident::new("default"));
+                    let function = self.compile_function(&named)?;
+                    let pool_index = self.push_constant(Constant::Function(Box::new(function)));
+                    let target = self.hoist_target("*default*");
+                    let block = self.cur().current_block;
+                    self.state().hoisted.push((block, target, pool_index));
+                    self.module_meta().exports.push(ExportEntry::Local {
+                        export_name: "default".to_string(),
+                        var_idx,
+                    });
                     return Ok(());
                 }
                 let var_idx = self.declare_export_default();
@@ -4547,6 +4771,40 @@ impl Compiler {
             };
             match &declarator.target.kind {
                 PatternKind::Ident(name) => {
+                    // A `var` whose name an enclosing `with` object carries resolves its
+                    // **binding** before the initialiser runs: §14.3.2.1 resolves the
+                    // identifier, then evaluates the initialiser, then stores. The order is
+                    // observable exactly once — `with (o) { var y = (delete o.y, 7) }` must
+                    // write `7` into `o`, because `y` still resolved to the with object
+                    // before `o.y` was deleted (`statements/variable/binding-resolution`).
+                    // A `let`/`const` inside the same block is a lexical binding of the
+                    // block, which the object environment never captures, so it keeps the
+                    // plain path.
+                    if decl.kind == VarDeclKind::Var
+                        && !self.visible_with_names(&name.name).is_empty()
+                    {
+                        let plain_name = name.name.clone();
+                        self.with_reference(
+                            &plain_name,
+                            &mut |compiler, with_local| {
+                                compiler.with_assign(
+                                    with_local,
+                                    name,
+                                    AssignOp::Assign,
+                                    init,
+                                    false,
+                                    true,
+                                )
+                            },
+                            &mut |compiler| {
+                                compiler.expr(init)?;
+                                compiler.set_name_if_anonymous(init, &Wtf8::new(&name.name));
+                                compiler.emit_var(VarAction::Put, &name.name);
+                                Ok(())
+                            },
+                        )?;
+                        continue;
+                    }
                     self.expr(init)?;
                     self.set_name_if_anonymous(init, &Wtf8::new(&name.name));
                     if decl.kind.is_using() {
@@ -5022,6 +5280,21 @@ impl Compiler {
                 self.destructure_prepared(value, member)?;
                 continue;
             }
+            // A `var` binding of the form `{k: name = default}` resolves `name`'s reference
+            // **after** the property name and **before** the property is read (§8.6.1
+            // `SingleNameBinding` steps 2–4), which is why the pin is emitted inside each
+            // key arm below rather than here: the key's own evaluation comes first
+            // (`…-target-evaluation-order-with-bindings` logs `source-key-tostring`,
+            // `binding::target`, `get source`, `binding::default`).
+            let mut pinned: Option<(String, String)> = match (decl, &value.kind) {
+                (Some(VarDeclKind::Var), PatternKind::Assign { target, .. }) => {
+                    match &target.kind {
+                        PatternKind::Ident(name) => Some((name.name.clone(), String::new())),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
             // Every read needs the source twice: to read from, and to keep for the next
             // property. `get_field2` is that duplicate-and-read in one instruction, but it
             // leaves the copy *under* the value, so it is only usable when whatever
@@ -5043,6 +5316,7 @@ impl Compiler {
                         self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&name))]);
                         self.emit(Opcode::PutArrayEl, &[]);
                     }
+                    self.pin_pending_binding(&mut pinned);
                     self.emit(
                         if nested {
                             Opcode::GetField2
@@ -5066,6 +5340,14 @@ impl Compiler {
                         self.emit(Opcode::Swap, &[]);
                         self.emit(Opcode::PutArrayEl, &[]);
                     }
+                    // `ToPropertyKey` belongs to `PropertyName`, which the spec evaluates
+                    // *before* the target's reference — so the coercion is done here when a
+                    // binding has to be pinned between the two. `get_array_el`'s own
+                    // `ToPropertyKey` on an already-converted key is the identity.
+                    if pinned.is_some() {
+                        self.emit(Opcode::ToPropkey, &[]);
+                    }
+                    self.pin_pending_binding(&mut pinned);
                     self.emit(Opcode::GetArrayEl, &[]);
                 }
                 PropName::Private(_) => {
@@ -5075,7 +5357,16 @@ impl Compiler {
                     ));
                 }
             }
-            self.destructure(value, decl)?;
+            match pinned {
+                Some((name, slot)) => {
+                    let target = match &value.kind {
+                        PatternKind::Assign { target, .. } => target.as_ref(),
+                        _ => value,
+                    };
+                    self.destructure_pinned_default(value, target, &name, &slot)?;
+                }
+                None => self.destructure(value, decl)?,
+            }
         }
         match rest {
             Some(rest) => {
@@ -5103,6 +5394,40 @@ impl Compiler {
             // The source was only kept for a rest element.
             None => self.emit(Opcode::Drop, &[]),
         }
+        Ok(())
+    }
+
+    /// Resolve the pending `with`-guarded binding, if the pattern element has one.
+    fn pin_pending_binding(&mut self, pinned: &mut Option<(String, String)>) {
+        if let Some((name, slot)) = pinned {
+            *slot = self.pin_with_binding(name);
+        }
+    }
+
+    /// `target = default` where the target's reference is already pinned: the default test
+    /// runs on the value on the stack, and the store goes through `slot`.
+    fn destructure_pinned_default(
+        &mut self,
+        value: &Pattern,
+        target: &Pattern,
+        name: &str,
+        slot: &str,
+    ) -> Result<(), SyntaxError> {
+        let PatternKind::Assign { default, .. } = &value.kind else {
+            self.store_pinned_binding(name, slot);
+            return Ok(());
+        };
+        let has_value = self.new_label();
+        self.emit(Opcode::Dup, &[]);
+        self.emit(Opcode::IsUndefined, &[]);
+        self.emit_jump(Opcode::IfFalse, has_value, &[]);
+        self.emit(Opcode::Drop, &[]);
+        self.expr(default)?;
+        if let PatternKind::Ident(bound) = &target.kind {
+            self.set_name_if_anonymous(default, &Wtf8::new(&bound.name));
+        }
+        self.place_label(has_value);
+        self.store_pinned_binding(name, slot);
         Ok(())
     }
 
@@ -5272,18 +5597,31 @@ impl Compiler {
             } else {
                 state.current_block
             };
+            // Whether this frame's *body* block is in the environment the site sits in.
+            // A call inside a parameter list is compiled after the body block has been
+            // opened, so `current_block` disagrees with what the environment really holds
+            // — nothing of the body exists while the defaults run.
+            let params_only = if level == deepest {
+                site_in_params
+            } else {
+                state.created_in_params
+            };
             // The chain of live blocks, innermost first, with a depth for each. The walk
             // stops at `NO_PARENT`, which is a sentinel rather than `0` because a real
             // block can start at source offset zero.
-            let mut live: Vec<(u64, usize)> = vec![(here, 0)];
+            let mut live: Vec<(u64, usize)> = Vec::new();
+            if !params_only {
+                live.push((here, 0));
+            }
             let mut block = here;
-            while let Some(parent) = state
-                .blocks
-                .iter()
-                .find(|candidate| candidate.key == block)
-                .map(|candidate| candidate.parent)
-                .filter(|parent| *parent != NO_PARENT)
-                .filter(|parent| parent != &block)
+            while !params_only
+                && let Some(parent) = state
+                    .blocks
+                    .iter()
+                    .find(|candidate| candidate.key == block)
+                    .map(|candidate| candidate.parent)
+                    .filter(|parent| *parent != NO_PARENT)
+                    .filter(|parent| parent != &block)
             {
                 live.push((parent, live.len()));
                 block = parent;
@@ -5311,11 +5649,7 @@ impl Compiler {
             // A parameter list cannot see the body, so a body `var` is not a binding the
             // eval can name: `(a = eval("var c = 1"), p = () => c) => { var c = 2 }` must
             // not let that eval write the body's `c`.
-            let hides_body = if level == deepest {
-                site_in_params
-            } else {
-                state.created_in_params
-            };
+            let hides_body = params_only;
             for (index, var) in state.vars.iter().enumerate() {
                 let block = state
                     .var_block
@@ -5323,6 +5657,20 @@ impl Compiler {
                     .copied()
                     .unwrap_or(FUNCTION_SCOPE);
                 if hides_body && block == FUNCTION_SCOPE && !visible_in_params(var) {
+                    continue;
+                }
+                // A binding of a block the site is **not inside** is not in scope at all,
+                // so the eval can neither see nor write it. The two sentinels are the
+                // exceptions: `FUNCTION_SCOPE` is reachable from anywhere in the function
+                // and `PARAM_SCOPE` is the parameter list's own environment. Keeping the
+                // out-of-scope ones put the *body's* `let arguments` in the table for an
+                // eval written in the parameter list, which then made that eval's
+                // `var arguments` look like a re-declaration and silently vanish
+                // (`eval-code/direct/arrow-fn-body-cntns-arguments-…`).
+                if block != FUNCTION_SCOPE
+                    && block != PARAM_SCOPE
+                    && !live.iter().any(|(key, _)| *key == block)
+                {
                     continue;
                 }
                 bindings.push((
@@ -5589,7 +5937,15 @@ impl Compiler {
             }
             // `import.meta`: the host fills a per-module object at link time.
             ExprKind::ImportMeta => {
-                self.emit(Opcode::SpecialObject, &[Op::Int(6)]);
+                // `import.meta` is one object per **module**, not one per call: the host
+                // creates it when the record is built and stores it in this hidden module
+                // binding, so a function defined in one module and called from another still
+                // reports *its own* `import.meta`
+                // (`expressions/import.meta/distinct-for-each-module`). Reading it through
+                // `special_object 6` consulted the dynamically innermost module instead,
+                // which is the caller's.
+                self.declare_import_meta_binding();
+                self.emit_var(VarAction::Get, IMPORT_META_BINDING);
             }
             // `import("x")` compiles to a two-slot push followed by one opcode: the
             // specifier, then the options object. Both are evaluated, in that order, because
@@ -6099,6 +6455,56 @@ impl Compiler {
                         self.expr(argument)?;
                     }
                     self.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)]);
+                    return Ok(());
+                }
+                // `with (o) { f() }` calls `o.f` **with `o` as `this`**: §13.3.6.1 asks the
+                // caller's reference for `WithBaseObject`, and an object environment record
+                // answers its binding object. Reading the callee and then `call`ing it lost
+                // the receiver, so `with (obj) { method() }` ran the method with `undefined`
+                // (`expressions/call/with-base-obj`).
+                if let ExprKind::Ident(name) = &callee.unparen().kind
+                    && !Self::has_spread(arguments)
+                    && !self.visible_with_names(&name.name).is_empty()
+                {
+                    let plain_name = name.name.clone();
+                    let callee_name = name.name.clone();
+                    self.with_reference(
+                        &plain_name,
+                        &mut |compiler, with_local| {
+                            // `obj obj -> obj value`: the first copy is the callee's
+                            // receiver and the second is `with_get_var`'s base, which it
+                            // consumes. One copy is not enough — `call_method` reads the
+                            // receiver from under the function, and without it the method
+                            // ran with `undefined` (sloppy mode then substituted the global
+                            // object, which is why the bug showed up as `this` being
+                            // `globalThis`).
+                            compiler.emit_var(VarAction::Get, with_local);
+                            compiler.emit_var(VarAction::Get, with_local);
+                            compiler.emit(
+                                Opcode::WithGetVar,
+                                &[Op::Atom(Atom::from_text(&callee_name))],
+                            );
+                            for argument in arguments {
+                                compiler.expr(argument)?;
+                            }
+                            compiler.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)]);
+                            Ok(())
+                        },
+                        &mut |compiler| {
+                            // The guard above already answered "not a with object", so the
+                            // read must not be re-guarded — the property could have appeared
+                            // in between, and the reference was resolved before that.
+                            let saved =
+                                std::mem::replace(&mut compiler.state().emitting_with_guard, true);
+                            compiler.emit_var(VarAction::Get, &callee_name);
+                            compiler.state().emitting_with_guard = saved;
+                            for argument in arguments {
+                                compiler.expr(argument)?;
+                            }
+                            compiler.emit(Opcode::Call, &[Op::Int(arguments.len() as i32)]);
+                            Ok(())
+                        },
+                    )?;
                     return Ok(());
                 }
                 self.chain_link(callee, end)?;
@@ -7449,6 +7855,16 @@ impl Compiler {
         // born before the body existed.
         let from_params = self.cur().created_in_params;
         if let Some(target) = self.enclosing_function() {
+            // A **script** (or module) binds no `arguments`: `var f = () => arguments`
+            // at the top level reads a *global* name, which is a `ReferenceError` unless
+            // something defined one. Declaring a local here made that read answer the
+            // frame's `undefined` instead of throwing, and — worse — a `typeof arguments`
+            // anywhere in the file left a `var arguments` on the global object
+            // (`eval-code/direct/arrow-fn-body-cntns-arguments-…` asserts
+            // `globalThis.arguments` is unchanged).
+            if self.stack[target].is_script || self.stack[target].is_module {
+                return;
+            }
             self.state_at(target).needs_arguments_local = true;
             if from_params {
                 self.state_at(target).needs_param_arguments = true;
@@ -7565,8 +7981,13 @@ impl Compiler {
     fn unary(&mut self, op: UnaryOp, argument: &Expr) -> Result<(), SyntaxError> {
         match op {
             UnaryOp::Typeof => {
-                // `typeof x` must not throw on an undeclared name.
-                if let ExprKind::Ident(name) = &argument.kind {
+                // `typeof x` must not throw on an undeclared name — and parentheses do not
+                // change that, because `(x)` is still an *identifier reference* (§13.5.3
+                // evaluates the operand as a Reference and only then reads it). Looking at
+                // the unparenthesised form is what makes `typeof (nope)` answer
+                // `"undefined"` instead of throwing
+                // (`eval-code/direct/var-env-func-strict-caller` is where it showed up).
+                if let ExprKind::Ident(name) = &argument.unparen().kind {
                     self.emit_var(VarAction::GetUndef, &name.name);
                 } else {
                     self.expr(argument)?;
@@ -7719,13 +8140,16 @@ impl Compiler {
         op: AssignOp,
         value: &Expr,
         keep: bool,
+        names_it: bool,
     ) -> Result<(), SyntaxError> {
         let atom = Atom::from_text(&name.name);
         self.state().cur_pos = Some(name.span.start);
         match op {
             AssignOp::Assign => {
                 self.expr(value)?;
-                self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                if names_it {
+                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                }
                 if keep {
                     self.emit(Opcode::Dup, &[]);
                 }
@@ -7808,6 +8232,7 @@ impl Compiler {
         name: &Ident,
         value: &Expr,
         discard: bool,
+        names_it: bool,
     ) -> Result<(), SyntaxError> {
         // `discard` was taken by [`Compiler::expr`] for the expression the statement asked
         // about, so it is set only when this assignment *is* that expression.
@@ -7836,14 +8261,24 @@ impl Compiler {
         // `compound-assignment/S11.13.2_A6.*` and `assignment/S11.13.1_A6_*` are entirely
         // about this. One `__proto__`-shaped corner costs a reference object; every other
         // assignment is byte-for-byte what it was.
-        let pinned = self.cur().eval_can_declare;
+        // §13.15.3 evaluates the **left-hand side** first, so an undeclared name is known
+        // to be unresolvable *before* the right-hand side runs, and `PutValue` on an
+        // unresolvable reference throws in strict mode. Resolving at the store instead let
+        // the right-hand side create the global — `"use strict"; undeclared = (this.
+        // undeclared = 5)` must throw `ReferenceError`, and did not
+        // (`identifier-resolution/assign-to-global-undefined`). Sloppy mode is unaffected
+        // either way, so only strict code pays for the reference object.
+        let pinned =
+            self.cur().eval_can_declare || (self.cur().strict && !self.is_slot(&name.name));
         if pinned {
             self.emit_var(VarAction::MakeRef, &name.name);
         }
         match op {
             AssignOp::Assign => {
                 self.expr(value)?;
-                self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                if names_it {
+                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                }
                 if pinned {
                     // `[ref, v] -> [v, ref, v] -> [v]`, the same `insert2` fold the
                     // member stores use.
@@ -7869,9 +8304,11 @@ impl Compiler {
                 self.emit_var(VarAction::Put, &name.name);
             }
             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
-                let end = self.new_label();
+                let (keep_label, end) = (self.new_label(), self.new_label());
                 // The pinned read leaves `[ref, v]`, so the branch that skips the store has
-                // to `nip` the reference away; the branch that stores consumes it.
+                // to `nip` the reference away; the branch that *stores* has already consumed
+                // it, so the two cannot share one `nip` at the join point — a shared one ate
+                // the object-literal value (`{ [x ??= 1]: 2 }` compiled to `undefined`).
                 self.emit_var(
                     if pinned {
                         VarAction::GetRef
@@ -7883,7 +8320,7 @@ impl Compiler {
                 self.state().cur_pos = saved;
                 self.emit(Opcode::Dup, &[]);
                 self.emit_logical_test(op);
-                self.emit_jump(logical_jump(op), end, &[]);
+                self.emit_jump(logical_jump(op), keep_label, &[]);
                 self.emit(Opcode::Drop, &[]);
                 self.expr(value)?;
                 // `x ||= function(){}` is a `NamedEvaluation` of the right-hand side, so the
@@ -7897,10 +8334,12 @@ impl Compiler {
                     self.emit(Opcode::Dup, &[]);
                     self.emit_var(VarAction::Put, &name.name);
                 }
-                self.place_label(end);
+                self.emit_jump(Opcode::Goto, end, &[]);
+                self.place_label(keep_label);
                 if pinned {
                     self.emit(Opcode::Nip, &[]);
                 }
+                self.place_label(end);
             }
             _ => {
                 self.emit_var(
@@ -7954,6 +8393,11 @@ impl Compiler {
         let keep = !discard;
         match &target.kind {
             PatternKind::Ident(name) => {
+                // `(fn) = function(){}` does not name the function: a parenthesised target is
+                // not an `IdentifierReference`, which is what §13.15.1's `IsIdentifierRef`
+                // asks (`expressions/assignment/fn-name-lhs-cover`). The parser keeps the
+                // parentheses as a wider span — see `expr_to_pattern`'s `Paren` arm.
+                let names_it = target.span == name.span;
                 // Any store to a name a `with` may capture resolves the reference first and
                 // keeps that resolution for both halves — see [`Compiler::with_assign`].
                 // Plain `=` needs it just as much as `+=`: `x = (delete env.x, 0)` must
@@ -7963,12 +8407,14 @@ impl Compiler {
                     return self.with_reference(
                         &plain_name,
                         &mut |compiler, with_local| {
-                            compiler.with_assign(with_local, name, op, value, !discard)
+                            compiler.with_assign(with_local, name, op, value, !discard, names_it)
                         },
-                        &mut |compiler| compiler.assign_ident_plain(op, name, value, discard),
+                        &mut |compiler| {
+                            compiler.assign_ident_plain(op, name, value, discard, names_it)
+                        },
                     );
                 }
-                self.assign_ident_plain(op, name, value, discard)
+                self.assign_ident_plain(op, name, value, discard, names_it)
             }
             PatternKind::Member(member) => {
                 // `super.x = v` is not a store through a value: it starts at the home
@@ -9355,7 +9801,7 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                     out.push(None);
                 }
             }
-            Insn::DeleteVar { name } => {
+            Insn::DeleteVar { name, block } => {
                 // A binding — a local, an argument, or a declared global — cannot be
                 // deleted, and the reference encodes that as a constant `push_false`.
                 // Only an implicit global needs the runtime lookup.
@@ -9367,7 +9813,7 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                 // `eval("var x; delete x")` answer `false`
                 // (`eval-code/direct/var-env-var-init-local-new-delete`).
                 if matches!(
-                    resolve_slot(stack, current, name, 0, false),
+                    resolve_slot(stack, current, name, *block, false),
                     Slot::Global(_) | Slot::GlobalDecl(_)
                 ) {
                     let atom = intern_atom(&mut stack[current], name);
@@ -9668,7 +10114,20 @@ fn resolve_slot(
             .get(owner + 1)
             .map(|s| s.created_in_block)
             .unwrap_or(0);
-        let visible_blocks = block_chain(&stack[owner], entry);
+        // A function born in a parameter list sees that list's bindings and **not** the
+        // body's: the body block did not exist when the defaults ran, so its `let`/`const`
+        // are not in the environment the closure captured (§10.2.1.3 builds the body's
+        // bindings only after the parameters are bound). The chain is cut at the body, so
+        // `(p = 0, q = () => arguments) => { let arguments = "local" }` makes `q()` read the
+        // parameter environment (`eval-code/direct/arrow-fn-body-cntns-arguments-…`).
+        let created_in_params = stack
+            .get(owner + 1)
+            .is_some_and(|child| child.created_in_params);
+        let mut visible_blocks = block_chain(&stack[owner], entry);
+        if created_in_params {
+            let body = stack[owner].body_block;
+            visible_blocks.retain(|block| *block != body);
+        }
         let lexical = visible_blocks
             .iter()
             .copied()

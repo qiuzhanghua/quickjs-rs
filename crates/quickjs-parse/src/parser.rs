@@ -558,10 +558,14 @@ pub struct EvalContext {
 /// to be told, because the source text alone has no way to know.
 pub fn parse_eval_script_in(src: &str, strict: bool, context: EvalContext) -> Result<Program> {
     let mut parser = Parser::new(src, false)?;
-    // `in_function` is what makes `new.target` parse, so it *is* `new_target_allowed`: a
-    // direct eval inside a function inherits the form, an indirect one has no enclosing
-    // function and must reject it.
-    parser.ctx.in_function = context.new_target_allowed;
+    // `new_target_allowed` is what makes `new.target` parse: a direct eval inside a function
+    // inherits the form, an indirect one has no enclosing function and must reject it.
+    //
+    // `in_function` is a *different* question — it is what lets a `return` through — and
+    // eval code is parsed with the **Script** goal, whose `StatementList` has no
+    // `ReturnStatement` at all. Setting it here made `eval("return;")` legal inside a
+    // function, where the reference answers `SyntaxError`
+    // (`eval-code/direct/parse-failure-5`).
     parser.ctx.new_target_allowed = context.new_target_allowed;
     parser.ctx.in_method = context.in_method;
     parser.ctx.in_derived_constructor = context.in_derived_constructor;
@@ -1655,7 +1659,27 @@ impl<'a> Parser<'a> {
         if binding.newline_before || !matches!(binding.kind, TokenKind::Ident(_)) {
             return Ok(None);
         }
-        Ok(Some(lexer.next_token()?))
+        let tail = lexer.next_token()?;
+        // `ForDeclaration : using [no LineTerminator here] [lookahead ≠ of] ForBinding`, which
+        // only bites in a `for-of`/`for-in` head: `for (using of of [0, 1, 2])` assigns to a
+        // variable named `using` and iterates `of[2]`
+        // (`statements/using/syntax/using-for-using-of-of`), while `for (using of = null;;)`
+        // is an ordinary classic `for` and *does* declare `of`
+        // (`using-for-statement`). `is_of_followed_by_head` tells the two apart.
+        let binding_is_of = matches!(&binding.kind, TokenKind::Ident(name) if name == "of");
+        let head_follows = match &tail.kind {
+            TokenKind::Keyword(Keyword::In) => true,
+            TokenKind::Ident(name) => name == "of",
+            _ => false,
+        };
+        // Only the plain `using` form carries that lookahead. `await using of of []` is a
+        // `for-of` whose declaration binds `of` — the proposal spells the restriction on the
+        // `using` production alone (`await-using-valid-for-await-using-of-of`, whose title
+        // says exactly this: "interpreted as 'await using'").
+        if skip == 0 && binding_is_of && head_follows {
+            return Ok(None);
+        }
+        Ok(Some(tail))
     }
 
     /// Whether `await using` starts a declaration here.
@@ -2851,6 +2875,11 @@ impl<'a> Parser<'a> {
         // `function* g() { function yield() {} }` is rejected while
         // `function* g() { (function yield() {}) }` is not
         // (`await-BindingIdentifier-nested`, `static-init-await-binding-invalid`).
+        // Whether the *enclosing* code treats `await` as reserved decides the name check
+        // below: at the top level of a script it is an ordinary identifier, which is why
+        // `async function await(){}` is legal there
+        // (`expressions/await/await-BindingIdentifier-in-global`).
+        let await_reserved_here = self.await_is_reserved();
         let mut name_ctx = saved;
         if form != FunctionForm::Declaration {
             name_ctx.in_generator = false;
@@ -2871,7 +2900,17 @@ impl<'a> Parser<'a> {
             if is_generator && ident.name == "yield" && form == FunctionForm::Expression {
                 return Err(self.error_at("invalid use of 'yield' as a function name", ident.span));
             }
-            if is_async && ident.name == "await" {
+            // An **expression** never may: `(async function await(){})` and
+            // `(async function* await(){})` are `SyntaxError`s while the declarations are
+            // legal at the top level of a script
+            // (`expressions/async-generator/early-errors-expression-await-as-function-
+            // binding-identifier` against `expressions/await/await-BindingIdentifier-in-
+            // global`). A declaration is only refused where the *enclosing* code reserves
+            // the word.
+            if is_async
+                && ident.name == "await"
+                && (form == FunctionForm::Expression || await_reserved_here)
+            {
                 return Err(self.error_at("invalid use of 'await' as a function name", ident.span));
             }
             // §15.2.1: a `BindingIdentifier` may not be `eval` or `arguments` in strict
@@ -3593,6 +3632,15 @@ impl<'a> Parser<'a> {
             return self.finish_import(start, specifiers, ImportPhase::Defer);
         }
         // Default import.
+        //
+        // `from` is an ordinary identifier here: `import from from "m"` imports the default
+        // binding *named* `from` (`source-phase-import/import-source`'s
+        // `binding-name_FIXTURE.js` is built on exactly that). An ``import from "m"`` with a
+        // single `from` is the empty clause followed by the source, so the name is only
+        // taken when another `from` follows it.
+        if self.at_contextual("from") && !matches!(self.peek()?.kind, TokenKind::Ident(_)) {
+            return self.finish_import(start, specifiers, ImportPhase::Evaluation);
+        }
         if matches!(self.current.kind, TokenKind::Ident(_)) {
             let local = self.expect_ident()?;
             specifiers.push(ImportSpecifier::Default(local));
@@ -3734,6 +3782,18 @@ impl<'a> Parser<'a> {
     fn parse_module_name(&mut self) -> Result<ModuleName> {
         match self.current.kind.clone() {
             TokenKind::String(value) => {
+                let span = self.current.span;
+                // `ModuleExportName : StringLiteral` carries an early error:
+                // `IsStringWellFormedUnicode(the SV of ModuleExportName)` must be true, so a
+                // *lone surrogate* in the literal is a `SyntaxError` —
+                // `export { Foo as "\uD83D" }` and `export { "☿" as "\uD83D" } from "m"`
+                // both are (`export-expname{,-from-as}-unpaired-surrogate`). Any other
+                // string is a legal export name, including ones that are not identifiers.
+                if !value.is_valid() {
+                    return Err(
+                        self.error_at("module export name contains an unpaired surrogate", span)
+                    );
+                }
                 self.bump()?;
                 Ok(ModuleName::Str(as_specifier(&value)))
             }
@@ -4000,7 +4060,14 @@ impl<'a> Parser<'a> {
                 ) {
                     return Err(self.error_at("invalid assignment target", span));
                 }
-                Ok(pattern)
+                // The parentheses are *kept*, as a span that is wider than the pattern's
+                // own. §13.15.1's `IsIdentifierRef` is a static property of the
+                // production, and `(fn)` is a `ParenthesizedExpression`, not an
+                // `IdentifierReference` — so `(fn) = function(){}` does **not** name the
+                // function (`expressions/assignment/fn-name-lhs-cover`), while `fn = …`
+                // does. The flag rides on the span because that is the only thing the
+                // pattern carries that the inner form does not.
+                Ok(Pattern::new(pattern.kind, span))
             }
             ExprKind::Array { elements } => {
                 self.check_spread_trailing_comma(span, "rest element must be the last one")?;
@@ -5075,6 +5142,22 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct(Punct::QuestionDot) => {
                     return Err(self.error("new keyword cannot be used with an optional chain"));
                 }
+                // `MemberExpression : MemberExpression TemplateLiteral` binds **inside**
+                // `new`: `new tag\`x\`` is `new (tag\`x\`)` — the tag runs first and the
+                // constructor is whatever it returned
+                // (`expressions/tagged-template/constructor-invocation`). Without this the
+                // loop stopped at the backtick, `new tag` was constructed on its own, and the
+                // template then tagged *that*.
+                TokenKind::Template(_) => {
+                    let quasi = self.parse_template(true)?;
+                    callee = Expr::new(
+                        ExprKind::TaggedTemplate {
+                            tag: Box::new(callee),
+                            quasi: Box::new(quasi),
+                        },
+                        self.span_from(start),
+                    );
+                }
                 _ => break,
             }
         }
@@ -5375,7 +5458,13 @@ impl<'a> Parser<'a> {
                 hash,
             ));
         }
-        let object = self.parse_unary()?;
+        // `ShiftExpression`, exactly as the grammar says — so `#f in {} << 0` is
+        // `#f in ({} << 0)`, and the object handed to the runtime is the *number* `0`,
+        // which is a `TypeError` (`expressions/in/private-field-rhs-non-object`). Parsing
+        // only a unary expression left the `<< 0` for the enclosing binary loop, which
+        // read it as `(#f in {}) << 0` and answered `0` instead of throwing. Level 9 is
+        // `<<`/`>>`/`>>>` in `binary_operator`, so 9 is where the shift group starts.
+        let object = self.parse_binary(true, 9)?;
         Ok(Expr::new(
             ExprKind::PrivateIn {
                 name: ident,

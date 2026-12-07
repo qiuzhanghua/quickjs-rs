@@ -596,6 +596,9 @@ pub enum Job {
         promise: Gc<JsObject>,
         /// Which phase `import`/`import.defer`/`import.source` asked for.
         phase: js_parse::ast::ImportPhase,
+        /// The `with { … }` attributes, which decide the module's *kind* (JSON, text,
+        /// bytes) and are part of its cache key.
+        attributes: Vec<(String, String)>,
     },
     /// An async generator resuming after the value it awaited settled.
     GeneratorResume {
@@ -2637,8 +2640,9 @@ impl<'a> Interp<'a> {
                 referrer,
                 promise,
                 phase,
+                attributes,
             } => {
-                self.run_dynamic_import(&specifier, &referrer, &promise, phase);
+                self.run_dynamic_import(&specifier, &referrer, &promise, phase, &attributes);
                 Ok(())
             }
         }
@@ -2969,7 +2973,13 @@ impl<'a> Interp<'a> {
             }
             Ok((value, false)) => {
                 // Parked on `await`: follow what it awaited and resume with the outcome.
-                let awaited = match self.promise_resolve_value(value) {
+                //
+                // `Await` is `PromiseResolve(%Promise%, value)` (§27.7.5.3), so a value that
+                // is already a promise is asked for its **`constructor`** before being used
+                // unchanged — a getter there is observable, which is what
+                // `for-await-of/ticks-…-constructor-lookup-two` counts. The shortcut this
+                // replaced did no read at all.
+                let awaited = match self.promise_resolve_intrinsic(value) {
                     Ok(awaited) => awaited,
                     Err(Signal::Throw(error)) => {
                         self.reject_promise(promise, error);
@@ -3261,13 +3271,42 @@ impl<'a> Interp<'a> {
             // A name the namespace does not export cannot be added to it.
             return Ok(false);
         };
-        if let Some(value) = &property.value {
+        // §10.4.6.6: every field the descriptor **names** must restate what the binding
+        // already reports, and a field it does not name is not compared. That distinction
+        // is what `descriptor_fields` exists for: `SetIntegrityLevel` sends
+        // `{[[Configurable]]: false}` (plus `[[Writable]]: false` when freezing), and a
+        // namespace must refuse both — its exports are live bindings, so `Object.freeze(ns)`
+        // is a `TypeError` (`namespace/internals/define-own-property`). Comparing only the
+        // value let the freeze through.
+        let named = property.descriptor_fields.unwrap_or_default();
+        let whole = property.descriptor_fields.is_none();
+        if let Some(value) = &property.value
+            && (whole || named.value)
+        {
             let current_value = current.value.as_ref().unwrap_or(&Value::Undefined);
             if !self.same_value(value, current_value)? {
                 return Ok(false);
             }
         }
-        Ok(true)
+        for (is_named, want, have) in [
+            (whole || named.writable, property.writable, current.writable),
+            (
+                whole || named.enumerable,
+                property.enumerable,
+                current.enumerable,
+            ),
+            (
+                whole || named.configurable,
+                property.configurable,
+                current.configurable,
+            ),
+        ] {
+            if is_named && want != have {
+                return Ok(false);
+            }
+        }
+        // An accessor descriptor can never describe a namespace binding.
+        Ok(!((whole && property.is_accessor()) || named.get || named.set))
     }
 
     /// `[[DefineOwnProperty]]` for a namespace, driven by the *descriptor object*.
@@ -4090,8 +4129,13 @@ impl<'a> Interp<'a> {
         is_eval: bool,
     ) -> JsResult<Value> {
         // Marked for the duration, so `declare_var_global` knows a `var` from here is an
-        // eval-created global binding — configurable, unlike a script's own `var`.
-        self.eval_depth += 1;
+        // eval-created global binding — configurable, unlike a script's own `var`. Only a
+        // real `eval` counts: `std.evalScript` evaluates a *script*, and §16.1.7's
+        // `CreateGlobalVarBinding` for one is non-configurable
+        // (`global-code/script-decl-{var,func}` inspect exactly that difference).
+        if is_eval {
+            self.eval_depth += 1;
+        }
         if barrier {
             let depth = self.frames.len();
             self.trace_barriers.push(depth);
@@ -4100,7 +4144,9 @@ impl<'a> Interp<'a> {
         if barrier {
             self.trace_barriers.pop();
         }
-        self.eval_depth -= 1;
+        if is_eval {
+            self.eval_depth -= 1;
+        }
         result
     }
 
@@ -4359,6 +4405,29 @@ impl<'a> Interp<'a> {
                     else {
                         continue;
                     };
+                    // The arithmetic above only holds when the *dynamic* call chain is the
+                    // compiler's static one, which it is not for a synthetic function: a
+                    // class field initialiser is called by the constructor, so its enclosing
+                    // frame at run time is the constructor and not the frame the site was
+                    // compiled in. The slot is therefore only believed when it still names
+                    // what the compiler said it did; otherwise the by-name scan below finds
+                    // the binding in the frame that really has it — which is how
+                    // `class C { #m = 44; v = eval("this.#m") }` gets the symbol from the
+                    // script's class scope (`private-field-visible-to-direct-eval-on-
+                    // initializer`).
+                    let names_match = self.frames.get(frame).is_some_and(|owner| {
+                        let table = if binding.is_arg {
+                            &owner.code.code.args
+                        } else {
+                            &owner.code.code.vars
+                        };
+                        table
+                            .get(binding.index as usize)
+                            .is_some_and(|def| def.name == binding.name)
+                    });
+                    if !names_match {
+                        continue;
+                    }
                     bindings.push(EvalBinding {
                         name: binding.name.clone(),
                         frame,
@@ -4877,7 +4946,7 @@ impl<'a> Interp<'a> {
                     // Declaring it at instantiation time (rather than at the
                     // initialiser) is also what makes it non-configurable: the store
                     // then lands on an existing property instead of creating one.
-                    self.declare_var_global(&closure_var.name);
+                    self.declare_var_global(&closure_var.name, closure_var.is_function_decl);
                     // The cell is a placeholder that nothing indexes; it cannot be
                     // omitted because the slot has to hold something.
                     self.new_cell(Value::Undefined)
@@ -5162,13 +5231,10 @@ impl<'a> Interp<'a> {
         // answer `"inside"` (`scope-param-{elem,rest}-var-open`). Created lazily by the
         // `eval` itself, the first closure captured nothing and read the *global* `x`.
         let local_vars = (code.code.has_parameter_expressions
-            // An arrow has no variable environment of its own: its `var`s — and a
-            // parameter-list `eval`'s — belong to the enclosing function, which is what
-            // `env.local_vars` carries. Giving the arrow frame a record of its own hid
-            // the enclosing one (`eval("var c = 1")` in one parameter list, `eval("c")`
-            // in an arrow's default declares into the arrow, so the read must fall
-            // through to the function).
-            && !code.code.is_arrow
+            // An arrow gets one too: `(() => { eval('var x = 1') })` declares `x` in the
+            // arrow's own variable environment, and the closures created around it have
+            // to see it. The record it *inherits* is still consulted — see
+            // [`Interp::eval_local_vars`], which walks the chain rather than picking one.
             && code.code.body_start != (0, 0)
             && code
                 .code
@@ -5396,10 +5462,12 @@ impl<'a> Interp<'a> {
     /// is written through to its own slot instead, so this cannot shadow a real local.
     fn eval_created_local(&self, slot: usize) -> Option<Gc<Cell>> {
         let name = &self.frame().code.code.closure_vars.get(slot)?.name;
+        // The frame's **own** variable environment only. A `LocalVars` belonging to an
+        // enclosing frame is a different environment: `get_var_ref` is already reading the
+        // closure cell the compiler resolved, and letting an outer frame's eval-declared
+        // name win over it made `function T(){ var c = "global"; f = function(a, b = c){} }`
+        // answer the *arrow's* `eval("var c = 1")` (`1`) instead of the closure's value.
         let (local_vars, phase) = self.visible_local_vars()?;
-        if !local_vars.contains(name) {
-            return None;
-        }
         local_vars.get(name, phase)
     }
 
@@ -5457,6 +5525,61 @@ impl<'a> Interp<'a> {
             .local_vars
             .clone()
             .map(|local_vars| (local_vars, frame.env.local_phase))
+    }
+
+    /// The `LocalVars` that holds `name`, innermost first, with the phase to read it at.
+    ///
+    /// [`Self::visible_local_vars`] answers with *one* record, which is right for a plain
+    /// function and wrong for an **arrow**: an arrow's own record holds only what an
+    /// `eval` declared in its own parameter list, and everything else it can see lives in
+    /// the record it inherited from the frame it was created in. Looking at only one of the
+    /// two hid the outer one — `function f(a = eval("var c = 1"), p = (d = eval("c")) => d)`
+    /// answered `ReferenceError` — while looking at only the other lost the arrow's own
+    /// (`(() => { eval("var x = 1") })`).
+    ///
+    /// So the chain is walked: the frame's own record, then the record it inherits, then
+    /// the next frame out, and so on.
+    fn eval_local_vars(&self, name: &str) -> Option<(Gc<LocalVars>, u8)> {
+        let (top, top_phase) = match self.eval_caller.flatten() {
+            Some(caller) => (
+                caller,
+                if self.in_parameter_list_at(caller) {
+                    0
+                } else {
+                    1
+                },
+            ),
+            None => (
+                self.frames.len().checked_sub(1)?,
+                if self.in_parameter_list() { 0 } else { 1 },
+            ),
+        };
+        for position in (0..=top).rev() {
+            let Some(frame) = self.frames.get(position) else {
+                continue;
+            };
+            let phase = if position == top { top_phase } else { 1 };
+            if let Some(local_vars) = &frame.local_vars
+                && local_vars.get(name, phase).is_some()
+            {
+                return Some((local_vars.clone(), phase));
+            }
+            // The record this frame inherited. Its own phase is what was in force when the
+            // closure was made: a default expression's declarations are only visible to
+            // the closures created while the parameters ran.
+            if let Some(local_vars) = &frame.env.local_vars
+                && local_vars.get(name, frame.env.local_phase).is_some()
+            {
+                return Some((local_vars.clone(), frame.env.local_phase));
+            }
+        }
+        None
+    }
+
+    /// The cell of a variable a direct `eval` declared, if one is in scope under `name`.
+    fn lookup_eval_local(&self, name: &str) -> Option<Gc<Cell>> {
+        let (local_vars, phase) = self.eval_local_vars(name)?;
+        local_vars.get(name, phase)
     }
 
     /// Whether the innermost frame is still evaluating its parameter list.
@@ -5802,9 +5925,7 @@ impl<'a> Interp<'a> {
         // A variable a direct `eval` declared shadows everything the compiler resolved,
         // including an enclosing function's binding: the eval put it in the caller's own
         // variable environment, which is nearer than any captured scope.
-        if let Some((local_vars, phase)) = self.visible_local_vars()
-            && let Some(cell) = local_vars.get(name, phase)
-        {
+        if let Some(cell) = self.lookup_eval_local(name) {
             return Ok(cell.get());
         }
         // The frame that called `eval` is the innermost scope the eval'd code sees, so
@@ -5906,9 +6027,7 @@ impl<'a> Interp<'a> {
         // binding: `eval("var c = 1")` creates `c` in the eval's own variable
         // environment even when an enclosing function has a `var c` of its own.
         if self.eval_caller.flatten().is_some()
-            && let Some((local_vars, phase)) = self.visible_local_vars()
-            && local_vars.contains(&name)
-            && let Some(cell) = local_vars.get(&name, phase)
+            && let Some(cell) = self.lookup_eval_local(&name)
         {
             cell.set(value);
             return Ok(());
@@ -5946,10 +6065,7 @@ impl<'a> Interp<'a> {
         // A variable a direct `eval` declared in this call shadows the global object, even
         // when the global already has a property of that name — `var c = "global"` at the
         // top level must not capture `eval("var c = 1")` inside a function.
-        if let Some((local_vars, phase)) = self.visible_local_vars()
-            && local_vars.contains(&name)
-            && let Some(cell) = local_vars.get(&name, phase)
-        {
+        if let Some(cell) = self.lookup_eval_local(&name) {
             cell.set(value);
             return Ok(());
         }
@@ -6010,17 +6126,57 @@ impl<'a> Interp<'a> {
                 if self.current_strict() {
                     return Err(self.throw_reference(&name));
                 }
-                // A direct eval declares here rather than on the global object: its
-                // `var`s belong to the caller's variable environment. `declare_eval_local`
-                // also covers a plain assignment to a variable an earlier eval made.
-                if let Some(cell) = self.declare_eval_local(&name) {
-                    cell.set(value);
-                    return Ok(());
-                }
+                // A plain assignment to a name nobody declared creates a **global**
+                // property, eval or not (§6.2.3.2 step 6: an unresolvable reference in
+                // sloppy code is `CreateDataPropertyOrThrow(globalObject, …)`). It is not a
+                // declaration, so it does not go into the caller's variable environment —
+                // doing that here made `new Function("eval('public = 1;')")()` leave no
+                // `globalThis.public` at all, because the value landed in a `LocalVars`
+                // entry nothing else could see (`directive-prologue/10.1.1-3{1,2}-s`).
+                //
+                // A `var` an earlier eval declared in that environment has already been
+                // found by the `LocalVars` check above, so reaching here means there is no
+                // such binding.
                 global.define_data(&name, value);
                 Ok(())
             }
         }
+    }
+
+    /// The reference cell of a binding of the frame that called `eval`, if it has one,
+    /// together with whether the binding refuses assignment.
+    fn eval_binding_cell(&self, name: &str) -> Option<(Gc<Cell>, bool)> {
+        let binding = self.eval_bindings.iter().find(|b| b.name == name)?;
+        let owner = self.frames.get(binding.frame)?;
+        let (cell, read_only) = match binding.slot {
+            EvalSlot::Arg => (
+                owner
+                    .code
+                    .arg_cell
+                    .get(binding.index)
+                    .copied()
+                    .unwrap_or(-1),
+                false,
+            ),
+            EvalSlot::Local => (
+                owner
+                    .code
+                    .loc_cell
+                    .get(binding.index)
+                    .copied()
+                    .unwrap_or(-1),
+                owner
+                    .code
+                    .code
+                    .vars
+                    .get(binding.index)
+                    .is_some_and(|def| def.is_const),
+            ),
+        };
+        if cell < 0 {
+            return None;
+        }
+        Some((owner.cells.get(cell as usize).cloned()?, read_only))
     }
 
     /// The value of a binding of the frame that called `eval`, if there is one.
@@ -6564,6 +6720,13 @@ impl<'a> Interp<'a> {
         // for its own descriptor — which is where a deferred namespace evaluates, and the
         // only reason `super[key] = v` runs a module whose `[[Set]]` refuses everything.
         self.trigger_deferred_namespace_for_key(&target, &key)?;
+        // The receiver's `[[GetOwnProperty]]` is a real read of the binding, so a name still
+        // in its dead zone throws a `ReferenceError` *here*, before the store can refuse
+        // anything (`namespace/internals/super-access-to-tdz-binding`). The deferred the
+        // trigger above performs is the same read for the deferred kind.
+        if target.module_namespace_marker() {
+            let _ = self.object_get_own_property(&target, &key)?;
+        }
         self.set_property_with_key(&target, &key, value, on_failure)
     }
 
@@ -9800,6 +9963,44 @@ impl<'a> Interp<'a> {
     }
 
     /// Whether `value` would be followed by `ResolvePromise` rather than fulfilled as-is.
+    /// `Await`'s `PromiseResolve(%Promise%, value)`, reading `then` exactly **once**.
+    ///
+    /// `Some(promise)` means the value is a thenable and the caller has to wait for that
+    /// promise; `None` means it was not, and no round trip is needed at all. The one-read
+    /// rule is the spec's: `PromiseResolve` builds a capability and calls its `resolve`
+    /// with the value, and *that* is where `Get(resolution, "then")` happens — once.
+    /// Asking [`Interp::is_thenable`] first and then resolving read it twice, which a
+    /// `get then` counter sees (`…-return-then-getter-ticks`).
+    fn await_once(&mut self, value: Value, intrinsic: bool) -> JsResult<Option<Value>> {
+        if let Value::Object(object) = &value
+            && self.promise_state(object).is_some()
+        {
+            // Already a promise: `PromiseResolve` answers it unchanged and `then` is never
+            // read. The `constructor` check belongs to the intrinsic form only.
+            return if intrinsic {
+                self.promise_resolve_intrinsic(value).map(Some)
+            } else {
+                Ok(Some(value))
+            };
+        }
+        let Value::Object(object) = &value else {
+            return Ok(None);
+        };
+        let Some(then) = self.get_property(object, "then")? else {
+            return Ok(None);
+        };
+        if !matches!(&then, Value::Object(function) if function.is_callable()) {
+            return Ok(None);
+        }
+        let promise = self.new_promise();
+        self.jobs.push_back(Job::Thenable {
+            then,
+            value,
+            promise: promise.clone(),
+        });
+        Ok(Some(Value::Object(promise)))
+    }
+
     fn is_thenable(&mut self, value: &Value) -> JsResult<bool> {
         let Value::Object(object) = value else {
             return Ok(false);
@@ -9889,18 +10090,43 @@ impl<'a> Interp<'a> {
         // completes it — both arrive as the settled value rather than as the promise
         // object. A plain value skips the round trip, which is also what keeps `yield 1`
         // from costing an extra tick.
-        let awaits_value = self.is_thenable(&value)?;
+        // A resumed body has already awaited it: `yield v` and the `return v` that
+        // completes an async generator both compile to `await v` *inside* the body, so the
+        // value that comes back here is the settled one. Awaiting it again read the value's
+        // `then` a second time, which is visible in the tick order:
+        // `it.return({ get then() { log.push("get then") } })` must read `then` exactly once
+        // (`async-generator/yield-return-then-getter-ticks`, and the `yield-star` twin).
+        // `it.return(v)` on a suspended generator is `AsyncGeneratorAwaitReturn`: the value
+        // is awaited by the *machine*, not by the body, because the body has no `return`
+        // statement to run. A value that comes from a `yield` or from a source-level
+        // `return` was already awaited by the `await` the compiler emits there, so awaiting
+        // it again would read its `then` a second time
+        // (`async-generator/{yield,yield-star}-return-then-getter-ticks`).
+        let awaits_value = kind == ResumeKind::Return;
         if awaits_value {
             // A **completed** generator's value is `AsyncGeneratorAwaitReturn`'s, which
             // says `PromiseResolve(%Promise%, value)` — the `constructor`-reading one. A
             // value that merely gets `yield`ed is awaited by the body's own `Await`, where
             // no `PromiseResolve` appears, so that path keeps the shortcut.
-            let awaited = match if done {
-                self.promise_resolve_intrinsic(value)
-            } else {
-                self.promise_resolve_value(value)
-            } {
-                Ok(awaited) => awaited,
+            let plain = value.clone();
+            let awaited = match self.await_once(value, done) {
+                Ok(Some(awaited)) => awaited,
+                Ok(None) => {
+                    // Not a thenable: `Await` answers the value itself, and the result is
+                    // immediate — `it.return('sent-value')` on a generator that is still
+                    // suspended at start resolves with that very string
+                    // (`AsyncGeneratorPrototype/return/return-suspendedStart`).
+                    let result = if ready {
+                        plain
+                    } else {
+                        self.iterator_result(plain, done)?
+                    };
+                    return self.settle_async_request(
+                        generator,
+                        promise,
+                        AsyncOutcome::Value(result),
+                    );
+                }
                 Err(Signal::Throw(reason)) => {
                     return self.settle_async_request(
                         generator,
@@ -10623,13 +10849,43 @@ impl<'a> Interp<'a> {
     /// * nothing, which is an **unresolvable** reference (base `undefined`) rather than a
     ///   failure: reading it throws and a sloppy write creates the global.
     fn global_reference(&mut self, name: &crate::value::Wtf8) -> JsResult<RefTarget> {
-        if let Some((local_vars, phase)) = self.visible_local_vars() {
-            let key = name.to_string_lossy();
-            if local_vars.contains(&key)
-                && let Some(cell) = local_vars.get(&key, phase)
-            {
-                return Ok(RefTarget::Cell(cell));
-            }
+        let text = name.to_string_lossy();
+        if let Some(cell) = self.lookup_eval_local(&text) {
+            return Ok(RefTarget::Cell {
+                cell,
+                read_only: false,
+            });
+        }
+        // A direct `eval`'s name may be a binding of the frame that called it: inside
+        // `function f(){ var a = 2; eval("a = 3") }` the eval'd `a` is `f`'s local, and the
+        // reference has to point at *its cell* so the store lands there. Resolving it as a
+        // global made a strict caller's store a `ReferenceError`
+        // (`'a' is not defined` in the upstream `test_builtin.js`). Every binding of a
+        // function containing a direct `eval` is captured, so a cell always exists.
+        if let Some((cell, read_only)) = self.eval_binding_cell(&text) {
+            return Ok(RefTarget::Cell { cell, read_only });
+        }
+        // The eval's *own* `var`s (a strict eval gets a variable environment of its own) are
+        // a plain map, so the reference is addressed by (scope, name) instead of by cell.
+        if let Some(depth) = self
+            .eval_scope
+            .iter()
+            .rev()
+            .position(|scope| scope.contains_key(text.as_ref()))
+        {
+            return Ok(RefTarget::EvalScope {
+                depth,
+                name: text.into_owned(),
+            });
+        }
+        // A **lexical global** — a script-level `let`/`const`/`class` — is a binding in a
+        // side table, not a property of the global object, so the object lookup below would
+        // call it unresolvable: `"use strict"; let s = 0; for (… of …) { s += x }` answered
+        // `ReferenceError: 's' is not defined`
+        // (`statements/for-of/head-let-fresh-binding-per-iteration`, strict half).
+        if let Some(cell) = self.realm.globals.get(text.as_ref()).cloned() {
+            let read_only = self.realm.lexical_consts.contains(text.as_ref());
+            return Ok(RefTarget::Cell { cell, read_only });
         }
         let key = PropertyKey::String(name.clone());
         let global = self.realm.global.clone();
@@ -11888,7 +12144,7 @@ impl<'a> Interp<'a> {
                 // A binding a direct `eval` created in the caller's variable environment
                 // comes first: it is deletable, and removing it is what makes the name
                 // unbound again.
-                let local = match self.visible_local_vars() {
+                let local = match self.eval_local_vars(&name) {
                     Some((local_vars, _)) => local_vars.delete(&name),
                     None => None,
                 };
@@ -12596,27 +12852,38 @@ impl<'a> Interp<'a> {
                     }
                     _ => {
                         let slot = b as usize;
-                        let cell = match op {
-                            MakeLocRef => self
-                                .frame()
-                                .code
-                                .loc_cell
-                                .get(slot)
-                                .copied()
-                                .filter(|cell| *cell >= 0)
-                                .and_then(|cell| self.frame().cells.get(cell as usize).cloned()),
-                            MakeArgRef => self
-                                .frame()
-                                .code
-                                .arg_cell
-                                .get(slot)
-                                .copied()
-                                .filter(|cell| *cell >= 0)
-                                .and_then(|cell| self.frame().cells.get(cell as usize).cloned()),
-                            _ => self.eval_created_local(slot),
+                        let code = self.frame().code.clone();
+                        let (cell, read_only) = match op {
+                            MakeLocRef => (
+                                code.loc_cell
+                                    .get(slot)
+                                    .copied()
+                                    .filter(|cell| *cell >= 0)
+                                    .and_then(|cell| {
+                                        self.frame().cells.get(cell as usize).cloned()
+                                    }),
+                                code.code.vars.get(slot).is_some_and(|def| def.is_const),
+                            ),
+                            MakeArgRef => (
+                                code.arg_cell
+                                    .get(slot)
+                                    .copied()
+                                    .filter(|cell| *cell >= 0)
+                                    .and_then(|cell| {
+                                        self.frame().cells.get(cell as usize).cloned()
+                                    }),
+                                false,
+                            ),
+                            _ => (
+                                self.eval_created_local(slot),
+                                code.code
+                                    .closure_vars
+                                    .get(slot)
+                                    .is_some_and(|var| var.is_const),
+                            ),
                         };
                         match cell.or_else(|| self.frame().env.cells.get(slot).cloned()) {
-                            Some(cell) => RefTarget::Cell(cell),
+                            Some(cell) => RefTarget::Cell { cell, read_only },
                             None => {
                                 return Err(Signal::Throw(self.make_error(
                                     "InternalError",
@@ -12635,7 +12902,14 @@ impl<'a> Interp<'a> {
                 // so a second half can store through it.
                 let reference = self.reference_target(0)?;
                 let value = match reference {
-                    RefTarget::Cell(cell) => cell.get(),
+                    RefTarget::Cell { cell, .. } => cell.get(),
+                    RefTarget::EvalScope { depth, name } => self
+                        .eval_scope
+                        .iter()
+                        .rev()
+                        .nth(depth)
+                        .and_then(|scope| scope.get(&name).cloned())
+                        .unwrap_or(Value::Undefined),
                     RefTarget::Property { base, name } => {
                         // An unresolvable reference is a name that is on neither the global
                         // binding table nor the global object, and reading one is a
@@ -12665,7 +12939,38 @@ impl<'a> Interp<'a> {
                 let reference = self.reference_target(0)?;
                 self.pop();
                 match reference {
-                    RefTarget::Cell(cell) => cell.set(value),
+                    RefTarget::Cell { cell, read_only } => {
+                        // A pinned reference bypasses the resolved-slot forms, which are
+                        // where both the dead-zone check and the `const` check live. The
+                        // dead zone first: `let x; f = () => x = 1` must throw when the store
+                        // happens before the initialiser (`statements/let/*-closure-set-
+                        // before-initialization`), and writing `Uninitialized` away silently
+                        // made the assignment a no-op that then reported success.
+                        if matches!(cell.get(), Value::Uninitialized) {
+                            return Err(Signal::Throw(self.make_error(
+                                "ReferenceError",
+                                "cannot access a binding before initialization",
+                            )));
+                        }
+                        // Then `const`: `"use strict"; (function myfunc(){ myfunc = 1 })()` is
+                        // a `TypeError`, and a sloppy store is a silent no-op
+                        // (`upstream test_language.js`'s `test_function_expr_name`).
+                        if read_only {
+                            if self.current_strict() {
+                                return Err(Signal::Throw(self.make_error(
+                                    "TypeError",
+                                    "assignment to a constant variable",
+                                )));
+                            }
+                        } else {
+                            cell.set(value);
+                        }
+                    }
+                    RefTarget::EvalScope { depth, name } => {
+                        if let Some(scope) = self.eval_scope.iter_mut().rev().nth(depth) {
+                            scope.insert(name, value);
+                        }
+                    }
                     RefTarget::Property { base, name } => {
                         if matches!(base, Value::Undefined) {
                             // Sloppy code creates the global; strict code refuses
@@ -12689,20 +12994,45 @@ impl<'a> Interp<'a> {
                             let object = base.as_object().ok_or_else(|| {
                                 self.type_error("a reference base must be an object")
                             })?;
+                            // The reference was resolved before the right-hand side ran, and
+                            // that side may have **deleted** the binding:
+                            // `x = (delete global.x, 2)` must throw in strict code rather
+                            // than silently recreate `x`. §9.1.1.4.5 `SetMutableBinding` asks
+                            // `HasBinding` first and, in strict code, throws a
+                            // `ReferenceError` when the binding is gone
+                            // (`assignment-operator-calls-putvalue-lref--rval--1`). Sloppy
+                            // code creates the property again, which is what it always did.
+                            let exists = self.has_own_or_inherited(object, &name)?;
+                            if !exists && self.current_strict() {
+                                return Err(self.throw_reference(
+                                    &name
+                                        .as_wtf8()
+                                        .map(|t| t.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
+                                ));
+                            }
                             self.set_property_with_key(object, &name, value, DeleteFailure::Throw)?;
                         }
                     }
                 }
             }
             UsingDisposeAsync => {
-                // `error_state -> error_state, promise`: the disposer is called here and
-                // its result wrapped, so the `await` the compiler emits next is what
+                // `…, error_state -> …, error_state, promise`: the disposer is called here
+                // and its result wrapped, so the `await` the compiler emits next is what
                 // actually waits. Calling it and dropping the result lost every failure
                 // from an `async [Symbol.asyncDispose]` — the rejection had no handler and
                 // no path back into the error state
                 // (`throws-error-as-is-if-only-one-error-during-disposal`).
+                //
+                // The error state is **not** popped and pushed back around the call: a
+                // disposer that throws *synchronously* (a plain `[Symbol.dispose]` on an
+                // `await using` binding does exactly that) would take the state with it,
+                // and the pending callback marker that sits above it would be gone too — so
+                // the failure skipped its own `using_dispose_merge` and the enclosing
+                // region saw the body's error alone
+                // (`throws-suppressederror-if-multiple-errors-during-disposal`, whose `_2`
+                // is a sync disposer).
                 let slot = self.slot_operand(op, a);
-                let error_state = self.pop();
                 let value = self.get_loc(slot);
                 let method = self.get_loc(slot + 1);
                 let promise = if value.is_nullish()
@@ -12716,7 +13046,6 @@ impl<'a> Interp<'a> {
                     let result = self.call_value(method, value, Vec::new())?;
                     self.promise_resolve_value(result)?
                 };
-                self.push(error_state);
                 self.push(promise);
             }
             GetSuper => {
@@ -13091,8 +13420,12 @@ impl<'a> Interp<'a> {
                     let next = iterator.next.clone();
                     self.call_value(next, iterator.object, Vec::new())?
                 };
-                let promise = self.promise_resolve_value(result)?;
-                self.push(promise);
+                // The **raw** result, not a promise wrapped around it: the `await` the
+                // compiler emits next is `PromiseResolve(%Promise%, result)` itself, and
+                // doing the resolution here *and* there read the value's `constructor`
+                // twice — once for the wrapper, once for the await
+                // (`for-await-of/ticks-with-…-constructor-lookup` counts exactly that).
+                self.push(result);
             }
             IteratorGetValueDone => {
                 // `result -> value done`. A missing result object means the iterator was
@@ -14549,19 +14882,34 @@ impl<'a> Interp<'a> {
     }
 
     fn write_field_key(&mut self, object: &Value, key: &PropertyKey, value: Value) -> JsResult<()> {
-        let Value::Object(object) = object else {
-            // `PutValue` on a property of a primitive is a silent no-op in sloppy mode and a
-            // `TypeError` in strict mode: `sym.a = 1` on a Symbol must leave `sym.a`
-            // `undefined` rather than throwing (`Symbol/auto-boxing-non-strict`). `null` and
-            // `undefined` still throw, with their own message.
-            if !self.current_strict() && !matches!(object, Value::Null | Value::Undefined) {
-                return Ok(());
+        // `PutValue` on a property whose base is a **primitive** boxes the base first
+        // (§6.2.3.2 step 6.a.ii) and then does an ordinary `[[Set]]` on the temporary
+        // object. That is observable twice: a *setter* found on the primitive's prototype
+        // runs (`0..x = 1` with a proxy on `Number.prototype` calls its `set` trap), and
+        // the write itself still lands nowhere, because the box is discarded —
+        // `Symbol/auto-boxing-non-strict`'s `sym.a = 1` leaves `sym.a` `undefined`.
+        // Treating the whole thing as a no-op got the first half wrong, and throwing got
+        // the second.
+        let boxed = match object {
+            Value::Object(object) => object.clone(),
+            Value::Null | Value::Undefined => {
+                return Err(Signal::Throw(self.make_error(
+                    "TypeError",
+                    &format!("cannot set property '{key}' of {}", object.to_js_string()),
+                )));
             }
-            return Err(Signal::Throw(self.make_error(
-                "TypeError",
-                &format!("cannot set property '{key}' of {}", object.to_js_string()),
-            )));
+            // A **Symbol** is the one primitive whose box has no room for the new property:
+            // a derived property found on `Symbol.prototype` is set through normally (a
+            // proxy there runs its `set` trap), but a property that would only land on the
+            // temporary wrapper is refused — a `TypeError` in strict mode and a silent
+            // no-op in sloppy (`Symbol/auto-boxing-strict` against `…-non-strict`, and
+            // `types/reference/put-value-prop-base-primitive` for the trap half). That is
+            // checked *after* the set below, by whether the wrapper gained an own property:
+            // deciding before it skipped the trap.
+            primitive => crate::builtins::this_object(self, primitive)?,
         };
+        let is_symbol_base = matches!(object, Value::Symbol(_));
+        let object = &boxed;
         // The write half of the property inline cache, in effect: an own, writable,
         // non-accessor data property already holds this key, so `[[Set]]` has nothing to
         // decide — no prototype walk (an own property shadows the chain before a setter
@@ -14589,7 +14937,20 @@ impl<'a> Interp<'a> {
         } else {
             DeleteFailure::Ignore
         };
-        self.set_property_with_key(object, key, value, on_failure)
+        let result = self.set_property_with_key(object, key, value, on_failure);
+        // A symbol base that only *gained* an own property on its throwaway wrapper is the
+        // refusal described above — the wrapper is discarded, so the store would otherwise
+        // report success and change nothing.
+        if is_symbol_base && boxed.own_property_key(key).is_some() {
+            if self.frame().code.code.strict {
+                return Err(Signal::Throw(self.make_error(
+                    "TypeError",
+                    &format!("cannot set property '{key}' of a symbol"),
+                )));
+            }
+            return Ok(());
+        }
+        result
     }
 
     /// `ToString`, as the spec defines it: a symbol is a `TypeError`.
@@ -15487,6 +15848,17 @@ impl<'a> Interp<'a> {
                         (key, enumerable)
                     })
                     .collect();
+                // A typed array's elements are not in the property table either: they live in
+                // the underlying buffer, so the `own_property` filter above reported every
+                // index as non-enumerable and `for (const k in new Uint8Array(3))` enumerated
+                // nothing while `Object.keys` listed `0,1,2`
+                // (`statements/for-in/resizable-buffer`). A length-tracking view asks the
+                // buffer for its length, which is what `typed_array_length` does.
+                if let Some(length) = object.typed_array_length() {
+                    for index in 0..length {
+                        own.push((crate::value::Wtf8::new(index.to_string()), true));
+                    }
+                }
                 if let Some(length) = object.array_length() {
                     own.retain(|(key, _)| key.as_str() != Some("length"));
                     for index in 0..length {
@@ -16505,7 +16877,7 @@ impl<'a> Interp<'a> {
     /// Writable and enumerable but not configurable: `globalThis.v` reads it,
     /// `for-in` lists it, `delete` refuses. A name that is already there — a built-in
     /// such as `print`, or a redeclaration — is left alone.
-    pub fn declare_var_global(&mut self, name: &str) {
+    pub fn declare_var_global(&mut self, name: &str, is_function: bool) {
         // A strict `eval`'s `var` belongs to the eval's own scope: declaring it on the
         // global object is exactly the leak `typeof my_var === "undefined"` after
         // `eval("var my_var=2")` rules out.
@@ -16533,14 +16905,36 @@ impl<'a> Interp<'a> {
             return;
         }
         let global = self.realm.global.clone();
-        if global.own_property(name).is_some() {
-            return;
-        }
         // A `var` in a *direct* declaration is non-configurable, but one introduced by an
         // eval — `(1, eval)("var g")` — is created with `configurable: true`, which is the
         // whole point of that trick and what lets `Object.defineProperty` reshape it
         // afterwards. `eval_scope` is `Some` while an eval is running.
         let from_eval = self.eval_depth > 0 || !self.eval_scope.is_empty();
+        if let Some(existing) = global.own_property(name) {
+            // A **function** declaration goes through `CreateGlobalFunctionBinding`
+            // (§9.1.1.4.18), not `CreateGlobalVarBinding`: when the property that is
+            // already there is *configurable*, it is redefined with the attributes a
+            // declaration has — writable, enumerable, non-configurable — and the incoming
+            // function value is stored afterwards. `var` leaves an existing property
+            // completely alone. That difference is the whole of
+            // `global-code/script-decl-func`'s "like-named configurable property".
+            if is_function && existing.configurable {
+                global.define(
+                    name,
+                    Property {
+                        value: existing.value.clone(),
+                        writable: true,
+                        enumerable: true,
+                        // `D`: `CreateGlobalFunctionBinding`'s third argument, `false` for
+                        // a script and `true` for an eval (§19.2.1.3 asks for `true`, which
+                        // is why `eval("function f(){}")` leaves a configurable global).
+                        configurable: from_eval,
+                        ..Property::default()
+                    },
+                );
+            }
+            return;
+        }
         global.define(
             name,
             Property {
@@ -16599,14 +16993,30 @@ impl<'a> Interp<'a> {
         } else {
             None
         };
-        let Some(kind) = kind else {
-            return Ok(());
-        };
-        let message = format!(
-            "let binding '{}' collides with an existing {} declaration",
-            name, kind
-        );
-        Err(Signal::Throw(self.make_error("SyntaxError", &message)))
+        if let Some(kind) = kind {
+            let message = format!(
+                "let binding '{}' collides with an existing {} declaration",
+                name, kind
+            );
+            return Err(Signal::Throw(self.make_error("SyntaxError", &message)));
+        }
+        // §9.1.1.4.16 `HasRestrictedGlobalProperty`: an own property of the global object
+        // that cannot be deleted blocks a lexical declaration of the same name. That is
+        // what makes `let undefined;`, `let NaN;` and `let Infinity;` `SyntaxError`s — the
+        // three non-configurable globals — while `let Object;` is fine (every constructor
+        // on the global object is configurable). A host that defines a non-configurable
+        // global is caught the same way (`global-code/script-decl-lex-restricted-global`).
+        let global = self.realm.global.clone();
+        if let Some(property) = global.own_property(name)
+            && !property.configurable
+        {
+            let message = format!(
+                "global lexical binding '{}' shadows a non-configurable global property",
+                name
+            );
+            return Err(Signal::Throw(self.make_error("SyntaxError", &message)));
+        }
+        Ok(())
     }
 }
 

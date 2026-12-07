@@ -6,7 +6,7 @@
 - 上一台是 macOS（写作 `/Users/q/...`），那台的分母与这台一致，见 §3.3。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **HEAD：v0.17.43**（`test/language` 23681/23745 失败 64；`test/built-ins` 18351/18351）
+- **HEAD：v0.17.44**（`test/language` **23740/23740，0 失败**；`test/built-ins` 18351/18351）
 - 工作树：干净
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
@@ -33,9 +33,9 @@
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23681（99.7%）** |
-| 可运行中失败 | **0** | **64** |
-| 跳过 | 5545 | 87 |
+| **可运行中通过** | **18351（100%）** | **23740（100%）** |
+| 可运行中失败 | **0** | **0** |
+| 跳过 | 5545 | 92 |
 
 ```bash
 # 两个数字的来源（都要跑，别只跑一个）
@@ -50,57 +50,53 @@
 
 | 版本 | `test/language` | 逐用例 | 病根 |
 |---|---|---|---|
-| v0.17.40 | 23589（99.3%） | +10 / −0 | 块级 `let` 不再被外层看见；类 heritage 在 classEnv 内求值 |
-| v0.17.41 | 23604（99.4%） | +16 / −0 | 非 `+` 算术只要两次 `ToNumeric`；`**` 与 `Math.pow` 共用 `js_pow`；bigint 负移位是反方向；`ARRAY_ELEMENT_LIMIT` 收紧到 runner 上限之下 |
-| v0.17.42 | 23626（99.5%） | +28 / −0 | 严格模式块级函数声明、Annex B 的 `var` 提升只管普通函数、间接 eval 的全局环境记录、脚本级声明冲突 |
-| v0.17.43 | **23681（99.7%）** | +55 / −0 | 构造函数的 `[[HomeObject]]`、私有名提前、解构目标引用先于取值、参数 `eval` 的变量环境、`with` 的两个槽、for-in/of 头的 TDZ、生成器建对象时机、函数名的 `yield`/`await` 语境 |
+| v0.17.41 | 23604（99.4%） | +16 / −0 | 两次 `ToNumeric` 的次序；`**` 与 `Math.pow` 共用一个 `js_pow` |
+| v0.17.42 | 23626（99.5%） | +28 / −0 | 严格模式块级函数声明、Annex B 的 `var` 提升只管普通函数、间接 eval 的全局环境记录 |
+| v0.17.43 | 23681（99.7%） | +55 / −0 | 构造函数的 `[[HomeObject]]`、私有名提前、解构目标引用先于取值、参数 `eval` 的变量环境 |
+| v0.17.44 | **23740（100%）** | +59 / −0 | `import.meta` 每模块一个、生成器方法保留 `prototype`、`with` 的绑定与 `this`、`PutValue` 之前的一步、模块图两趟 |
 
-四版合计 **+109 / −0**（v0.17.38 的 +243 在更早）。批次 A…T
-（v0.16.4–v0.17.15，`built-ins` 17284 → 18351）
-见 [`docs/plan-next.md`](docs/plan-next.md) 的表和 [`CHANGELOG.md`](CHANGELOG.md)。
+**`test/language` 已经没有失败用例了。** 剩下的 92 条跳过都各有理由（见 `CHANGELOG` 的
+v0.17.44 段和 `docs/test262-status.md` 的跳过表），其中 5 条是这一版新记进去的：4 条正则
+字面量里的孤立代理项（源码在引擎里是 `&str`）、1 条 `import source` 提案语法（参考实现
+同样拒绝，没有 oracle）。
 
-> **v0.17.41 是这台 Linux 机器上的第一版。** 它顺手清掉了「macOS 恒比 Linux 多 1 条」那条
-> 记了很久的"环境差异"：`Array/S15.4_A1.1_T10` 在两个平台上现在都通过。见 §3.3。
+> **下一轮该做什么，不再是"按失败签名聚类"了** —— 分母里没有失败可聚。可选的方向：
+> ① 把那 5 条跳过变成真通过（前者要动整个 lexer 的字符串表示，后者要等提案）；
+> ② 转向 `test/staging`、`test/intl402` 或真实语料；③ `docs/requirements.md` 的 NFR-2
+> （性能）仍是已记录缺口，`bench.sh --assert` 会打出来。**不要**为了凑数去放宽跳过判据。
 
-## 3. 下一块的优先级（按实测失败数排序）
+## 3. 下一块的优先级
 
-剩余 **64** 条的实测聚类（`--outcomes` 跑的，不是猜的）。
-基线文件：`docs/test262-language-baseline.txt.gz`。
+**分母里没有失败可聚了**——`test/language` 23740/23740。所以这一节从「修什么」变成
+「还能往哪儿走」，以及「哪些东西不许动」。
 
-```
-  11  module-code/instn-*  export * + default 的歧义、循环里同名导出
-   5  eval-code            var 环境 + configurable 全局、`arguments` 在参数里的边界
-   4  statements/class     private 名对 direct eval 可见（§3.2 说不要碰，见下）
-   4  literals/regexp      §3.2 明确不要碰
-   3  statements/async-generator   promise tick 的调度次序
-   4  global-code / 2 directive-prologue  脚本级声明与 "use strict" 的早期错误
-  ~33  其余（每族 1–2 条）
-```
+### 3.1 已知缺口（都在跳过表里，不是 bug）
 
-### 3.1 现在最像"一处改动一族用例"的两簇
+| 缺口 | 条数 | 真因 | 要动什么 |
+|---|---|---|---|
+| 正则字面量里的孤立代理项 | 4 | eval 源码在引擎里是 `&str`，孤立代理项只能写成 `\uXXXX`；而 `RegExp.source` 报告「照写的样子」 | lexer / `Program` 的源码类型（wtf8 化），影响面大 |
+| `import source x from "m"` | 1 | 提案语法，参考实现同样拒绝 | 等提案，或先实现 source-phase 模块 |
+| `Temporal` | 4624 | 整个命名空间没有 | 单独的大工程 |
+| `Atomics` / `SharedArrayBuffer` | 487 | 单线程、无共享内存 | 需要线程模型 |
+| `$262.createRealm` 等 runner 能力 | 22+ | 单 realm | host 层 |
 
-**（a）`module-code/instn-*`（约 11 条）。** `export *` 与 `default` 的组合
-（`instn-iee-err-dflt-thru-star*`、`instn-named-err-dflt-thru-star*`）、循环里同名导出的歧义
-（`instn-star-iee-{single,multi}-cycle-same-name`）、以及 `export default function(){}` 的
-匿名函数要不要名字（`instn-named-bndng-dflt-{fun,gen}-anon`）。
-先读 `resolve_export_inner` 与 `docs/test262-status.md` 的 namespace 那节——歧义判定已经很细，
-动之前先把三条 `instn-*` 的错误信息抄下来对比。
+### 3.2 明确不要做的两件事
 
-**（b）`eval-code` 的 var 环境（5 条）。** `var-env-func-init-global-update-configurable`
-（direct + indirect）要的是「eval 在全局建的同名函数声明不覆盖不可配置的旧值」；
-`var-env-func-strict-caller` 是严格调用者一侧的对称面；
-`arrow-fn-body-cntns-arguments-lex-bind-…` 与 `parse-failure-5` 是 `arguments` 在参数作用域里
-的边界（v0.17.43 刚动过 `provide_arguments`，先读那里）。
+1. **不要放宽跳过判据去凑 100%。** `unsupported_reason` 里每一条都是**量过**的：把一个
+   我们其实支持的 feature 放进 `MISSING_FEATURES`，会把真实失败藏起来
+   （`docs/test262-status.md` §4.43 记着两次这样的错误：`await-dictionary` 与
+   `uint8array-base64`，共 159 条通过被埋掉）。
+2. **不要为了动数字去改分母。** 这版 `test/language` 的分母从 23745 变成 23740，是因为
+   5 条从 FAIL 移到 SKIP，理由逐条写在 `CHANGELOG` 的 v0.17.44 段。**分母变小 + 通过率
+   变高本身不是证据**；能作证的是逐用例差分（`+59 / −0`，用 `--outcomes` 做集合差分）。
 
-### 3.2 明确不要碰的
+### 3.3 还可以量的东西
 
-- **`literals/regexp/S7.8.5_A*`（4 条）**：断言的是正则**字面量**里 `\` 后跟换行的行为，
-  与 test262 自己后来的修正冲突。先与参考实现在同一文件上对答案再决定。
-- **`statements/class/elements/private-*-visible-to-direct-eval-on-initializer`（4 条）**：
-  要 direct eval 看见类私有名（`EvalSite.private_names` 已经有这个通道），
-  现在是 `TypeError: not a symbol` / `not an object`——是那条通道没接上，不是新功能。
-- **`module-code/source-phase-import`、`import/import-attributes`、`expressions/import.meta`**：
-  提案特性，先看上游参考实现有没有。
+* `test/staging`、`test/intl402`、`test/built-ins/Temporal`（后者现在整体跳过）。
+* `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：这版顺手修掉了上游语料里的
+  三条（`test_closure2`、`test_eval`、`test_function_expr_name`），现在是 **91/97、零
+  known gap**——除了参考实现自己失败的那 6 条之外没有差异。
+* NFR-2（性能）仍是已记录缺口，见 `docs/requirements.md` §4，`bench.sh --assert` 会打出来。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -369,6 +365,31 @@ trap；再加一条纵深防御：标着 `scratch` 但不在本仓库 `target/` 
 3. **`edit_file` 会丢掉文件的可执行位。** `scripts/publish.sh` 改完变成 `100644`，
    `./scripts/publish.sh` 直接 `权限不够`。改脚本后必须 `git diff --summary` 看 mode，
    用 `chmod +x` 补回来——`git ls-tree HEAD` 里是 `100755`。
+
+### 6.5d v0.17.44 新踩的四个
+
+**（1）一个 setter 只该做它名字说的事——第二次。** v0.17.43 已经记过
+`set_home_object` 顺手清 `[[Construct]]`/删 `prototype` 的坑。这版又栽在同一条的**反面**：
+`MakeMethod` 确实会删 `prototype`，但**生成器函数**的 `prototype` 是 §27.3.3 给的，
+`MakeMethod` 不收回。判据要写成「这一种函数有没有 `prototype`」，不能写成「它是不是方法」。
+
+**（2）「隐藏局部」这个名字不足以让它免于 guard。** 编译器自己的局部叫 `<with2>`、
+`<rest_exclude>` 之类，源码写不出来，于是 `with` 的对象永远不可能拥有它们——但
+`visible_with_names` 只豁免了当时登记在 `with_names` 里的那几个，其余照样每次访问都发一条
+`with_has_var`。**对一个 store 来说这不只是浪费**：它会在日志里留下一条假的
+`binding::<with2>`。规则应该是「名字里带 `<…>` ⇒ 编译器自有 ⇒ 永不 guard」。
+
+**（3）依赖「栈上先后」的补丁，写完要立刻看反汇编。** 这版三次踩在同一件事上：
+① 两条分支共用一个 `nip` 会吃掉 `{ [x ??= 1]: 2 }` 的值；② `using_dispose_async` 把
+error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调"标记一起丢了，于是
+`SuppressedError` 的嵌套少一层；③ 解构的 pin 放错位置，`has` 探针跑在属性名求值之前。
+三次都不是逻辑写错，而是**栈的形状与语句的先后不是一回事**。`cargo run --example dump`
+（这版临时加又删掉的工具）比读代码快一个数量级——它该常驻。
+
+**（4）一个函数一个环境、一个模块一个 `import.meta`。** 把 `import.meta` 做成模块体上的
+隐藏绑定是对的，但必须声明在**模块体那一层**（`stack[0]`）。方法是独立编译的
+`CompiledFunction`，在它里面 `declare_module_var` 会得到一份宿主永远不填的闭包变量，
+于是每个方法看到的都是死区。**"声明在哪个帧"和"谁在读"是两个问题。**
 
 ### 6.5c v0.17.43 新踩的三个
 

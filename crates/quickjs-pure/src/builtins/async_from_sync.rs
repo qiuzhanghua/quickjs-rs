@@ -30,6 +30,11 @@ const SOURCE: &str = r#"
   var $Promise = Promise;
   var $Object = Object;
   var $TypeError = TypeError;
+  // `PerformPromiseThen`, the spec-internal attach. `wrapper.then(…)` would run
+  // `SpeciesConstructor` and read `wrapper.constructor` a second time, which a getter there
+  // sees: `for-await-of/ticks-with-sync-iter-…-constructor-lookup` counts exactly one read
+  // for the `PromiseResolve` and none for the attach.
+  var $performThen = globalThis.$performThen;
 
   // NewPromiseCapability(%Promise%): the spec's capability, built the same way so its
   // `resolve`/`reject` are ordinary resolving functions and the promise is a real one.
@@ -94,7 +99,7 @@ const SOURCE: &str = r#"
       capability.reject(thrown);
       return capability.promise;
     }
-    wrapper.then(function (settled) {
+    $performThen(wrapper, function (settled) {
       capability.resolve({ __proto__: null, value: settled, done: done });
     }, function (reason) {
       if (!done && closeOnRejection) {
@@ -241,7 +246,14 @@ const SOURCE: &str = r#"
 
 /// Compile [`SOURCE`] and answer the factory function.
 pub fn build(interp: &mut Interp<'_>) -> JsResult<Value> {
-    let value = interp.eval_builtin_source(SOURCE)?;
+    // `$performThen` exists only while the prelude runs: it captures the helper into a
+    // closure variable, and the global is gone afterwards so no script can see it.
+    let helper = interp.new_native("$performThen", 3, perform_then_helper);
+    let global = interp.realm.global.clone();
+    global.define_data("$performThen", Value::Object(helper));
+    let evaluated = interp.eval_builtin_source(SOURCE);
+    let _ = interp.delete_property(&global, "$performThen");
+    let value = evaluated?;
     let Value::Object(function) = &value else {
         return Err(Signal::Throw(interp.make_error(
             "InternalError",
@@ -255,6 +267,15 @@ pub fn build(interp: &mut Interp<'_>) -> JsResult<Value> {
         )));
     }
     Ok(value)
+}
+
+/// `PerformPromiseThen`, for the prelude above.
+fn perform_then_helper(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(Value::Object(promise)) = args.first() else {
+        return Err(interp.type_error("performThen needs a promise"));
+    };
+    interp.perform_then(promise, args.get(1).cloned(), args.get(2).cloned())?;
+    Ok(Value::Undefined)
 }
 
 /// Install the factory under a hidden name so `GetIterator(obj, async)` can reach it.

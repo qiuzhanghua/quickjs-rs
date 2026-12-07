@@ -2,6 +2,141 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.44 — 2026-12-09
+
+**`test/language` 到 100%。** 剩余 64 条全部落地：59 条修好，5 条作为引擎能力缺口
+（不是行为错误）记入跳过表。`test/language` **23681 → 23740（100%）**，失败 **64 → 0**，
+**回归 0**（逐用例比过：老基线里 PASS 的没有一条变成非 PASS）。`test/built-ins` 仍
+**18351/18351、0 失败**。
+
+这一版的主线是「谁在什么时候知道自己是谁」：函数的 `[[HomeObject]]`、模块的
+`import.meta`、`with` 的绑定、`eval` 的环境、异步生成器的 await 次序。
+
+### 一个函数一个槽、一个模块一个 `import.meta`
+
+`import.meta` 原来读 `special_object 6`，也就是**当前正在跑的模块**——于是
+`export function getMeta(){ return import.meta }` 被别的模块调用时，返回的是**调用者**的
+`import.meta`（`expressions/import.meta/distinct-for-each-module`）。现在它是模块体上的一个
+隐藏绑定 `*import.meta*`（宿主机建 record 时填好），函数通过闭包读到**自己模块**的那一个。
+一个陷阱：这个绑定必须声明在**模块体**（`stack[0]`）上，不能声明在出现该表达式的那层
+函数里——方法是独立编译的 `CompiledFunction`，在那里声明会得到一份宿主永远不填的
+闭包变量。
+
+### 生成器的 `prototype` 不会被 `MakeMethod` 拿走
+
+`{ *m(){} }.m.prototype` 必须是 `{writable:true, enumerable:false, configurable:false}`，
+原型是 `%GeneratorPrototype%`。`set_home_object` 里那句「函数成为方法 → 删掉 `prototype`
+并清 `[[Construct]]`」对普通方法成立，对**生成器方法**不成立：§27.3.3 给每个生成器函数
+一个 `prototype`，`MakeMethod` 并不收回（`method-definition/generator-prototype-prop`）。
+
+### `/^/` 的 `source`、`for await` 的 tick、`symbol.a = 1`
+
+三处小但都可见：
+
+* `it.return(v)` 已经由 body 里的 `await` 等过一次，`AsyncGeneratorAwaitReturn` 又等一次
+  就读了两次 `then`；而普通值那一路还把返回值丢成了 `undefined`
+  （`{yield,yield-star}-return-then-getter-ticks`、`AsyncGeneratorPrototype/return/return-
+  suspendedStart`）。`Await` 本身是 `PromiseResolve(%Promise%, v)`：读 `constructor` 一次
+  （`for-await-of/ticks-…-constructor-lookup`），`for_await_of_next` 不再顺手多包一层 promise。
+* `%AsyncFromSyncIteratorPrototype%` 的续体用 `wrapper.then(…)` 挂回调，于是多读了
+  `wrapper.constructor` 一次；改用 `PerformPromiseThen`（一个只在预置脚本运行期间存在的
+  `$performThen`，随后从全局删掉）后读次数对上了（`ticks-with-sync-iter-…`）。
+* `sym.a = 1` 在符号原语的**原型上**有 setter 时必须走它（proxy 的 `set` 陷阱要跑到），
+  而没有落脚点的写入才是 `TypeError`／静默无操作。原来的「符号基底一律拒写」把前半截
+  跳过了（`types/reference/put-value-prop-base-primitive` 对 `Symbol/auto-boxing-strict`
+  的另一半）。判据改成「存完之后这个临时包装对象到底有没有多出这个自有属性」。
+
+### `with` 的四件事
+
+1. `with (o) { f() }` 调用时的 `this` 是 `o`——§13.3.6.1 的 `WithBaseObject`。读函数再
+   `call` 丢掉接收者，真机上表现为 `this === globalThis`（非严格模式会把 undefined 换成
+   全局对象，所以看起来「只是」`this` 不对）。
+2. `{k: v = d}` 这样的**绑定**在 `with` 里：§8.6.1 `SingleNameBinding` 第 2–4 步先解析
+   `v` 的引用、再 `GetV`、最后才求初始值。原来的顺序是 `GetV` → 初始化 → 补 guard，
+   于是 `has` 探针跑在最后（`…-target-evaluation-order-with-bindings`）。做法是把 guard
+   结果存进一个隐藏局部（`pin_with_binding`／`store_pinned_binding`），属性名要
+   `ToPropertyKey` 完才解析目标——这三步的先后就是那条用例逐条断言的日志。
+3. 对象表达式在**外层** `with` 里求值（`with (a) { with (b) {} }` 的 `b` 是 `a.b`），
+   且每个 `with` 一个隐藏槽——按嵌套深度命名会让两个兄弟 `with` 共用一格，先建好的
+   闭包看着后一个对象。
+4. 编译器自己的局部（`<…>` 形状，源码写不出来）不再被 guard：一个永远为假、每次都白跑
+   一次 `HasProperty` 的探针；对 store 更糟——它会在日志里留下一条假的 `binding::<with2>`。
+
+### 脚本/模块/代码单元层面的四条早期错误
+
+* **函数名的 `await`/`yield`**：**表达式**一律不许（`(async function await(){})`、
+  `(async function* await(){})`、`(function* yield(){})`），**声明**只在外层代码保留该词时
+  不许——`async function await(){}` 在脚本顶层合法，`function* yield(){}` 在 sloppy 下合法。
+  参考实现两边都这样，一次改错就是三条回归。
+* **`for (async of …)`** 是早期错误（`[lookahead ∉ {let, async of}]`），`for await (async of …)`
+  不是（那条产生式只排除 `let`），`for (\u0061sync of …)` 也不是（限制盯的是**记号文本**）。
+* **`using` 的 lookahead**：`for (using of of [0,1,2])` 里的 `using` 是**普通标识符**
+  （`of[2]`），`for (using of = null;;)` 里的 `using` 是声明关键字；`await using of of []`
+  又是声明（提案把限制只写在 `using` 那一条产生式上）。
+* **`#x in ShiftExpression`**：`#f in {} << 0` 必须解析成 `#f in ({} << 0)`，于是右边是
+  数字 `0`，`TypeError`。原来只解析了一元表达式，`<< 0` 落在外层二元运算里，答 `0`。
+* **`new tag\`x\`` 是 `new (tag\`x\`)`**：`MemberExpression : MemberExpression TemplateLiteral`
+  比 `new` 结合得紧，所以先跑 tag 再用它返回的构造函数。
+* **`import from from "m"`**：`from` 是普通标识符，`import from from "m"` 导入的是名为
+  `from` 的默认绑定。
+* **`export default function(){}`** 是 `HoistableDeclaration`，函数对象在模块**实例化**时
+  就建好，`import f from "./self.js"; f()` 在自己的导出语句之前就能调用。
+* **`__proto__` 的重复**只对 `ObjectLiteral` 报错；`({__proto__: a, __proto__: b} = x)` 是
+  `ObjectAssignmentPattern`，允许重复。
+
+### 赋值：`PutValue` 之前的一步
+
+§13.15.3 先求值**左边**，再求值右边，最后 `PutValue`。三处都栽在这一步：
+
+* 严格模式下写一个未声明的名字，`ReferenceError` 必须在右边求值**之前**抛出——
+  `"use strict"; undeclared = (this.undeclared = 5)` 不能成功，也不能留下全局
+  （`identifier-resolution/assign-to-global-undefined`）。
+* 右边可能**删掉**左边那个绑定：`x = (delete global.x, 2)` 在严格代码里要抛
+  `ReferenceError`（`assignment-operator-calls-putvalue-lref--rval--1`）。
+* 右边可能是 `x ??= 1` 这种带固定的引用的复合赋值——**跳过存**和**真的存**两条路的栈
+  不能共用一个 `nip`，共用会吃掉对象字面量的值（`{ [x ??= 1]: 2 }` 编译成 `undefined`）。
+
+`let x` 的死区也一样：`f = () => x = 1` 在初始化之前调用必须是 `ReferenceError`，
+而固定引用走的路径绕过了槽位的检查（`statements/let/*-closure-set-before-initialization`）。
+
+### `eval` 与参数列表的三处
+
+* 严格 `eval` 自己的 `var` 环境是普通 map 而不是引用格，固定引用指向它需要新的
+  `RefTarget::EvalScope`；`ref` 还要带 `read_only`，否则 `"use strict"; (function
+  myfunc(){ myfunc = 1 })()` 不抛 `TypeError`。
+* `typeof (x)` 里的括号不改变语义：`(x)` 仍是标识符引用，所以未声明时是 `"undefined"`。
+* 参数列表里的 `eval` 建的那份 `LocalVars` 只属于那个函数；箭头继承外层的那一份。读的时候
+  要按「自己 → 继承 → 外层帧」的顺序走，只取一份会漏掉另一半。
+
+### 模块图：`LoadRequestedModules` 与 `Link` 是两趟
+
+`instn-star-iee-*-cycle-same-name` 要求「a 有两条 star，一条绕回 a 自己」时用另一条提供的
+绑定。原来一次性的深度优先把链接和递归交织在一起，环里先被链接的模块只看得到一半的依赖。
+拆成「先把整张图载入，再链接」之后，`ResolveExport` 的 `resolveSet`（按 `(模块, 导出名)`
+去重）才真的生效，环返回 `null` 而不是链接错误。
+
+同一处还有三件：`export *` 不能提供 `default`（`"default"` 的解析是 `SyntaxError`，链接期
+抛）；命名空间对象**先发布再填充**（`export * as ns from "./self.js"` 让命名空间包含它
+自己，晚发布就无限递归到栈溢出）；`Object.freeze(ns)` 必须抛 `TypeError`——命名空间的
+`[[DefineOwnProperty]]` 要比较请求里**点名**的每个字段，`SetIntegrityLevel` 送来的正是
+`{[[Configurable]]: false}`。
+
+### 文档化的缺口：5 条，都在跳过表里
+
+* **`literals/regexp/S7.8.5_A{1.1,1.4,2.1,2.4}_T2`（4 条）**：整个 `eval` 源码在引擎里是
+  `&str`，孤立代理项只能写成 `\uXXXX` 转义。别的构造都无差别，只有正则字面量的 `.source`
+  报告「照写的样子」，于是 `eval("/" + String.fromCharCode(0xD800) + "/").source` 答
+  `"\uD800"` 而不是那个代理项本身。这 4 条扫全部 65536 个码元专门查这件事，没有部分修法；
+  记作 `feature:lone-surrogate-in-source-text`，和 `Temporal` 一样是「引擎没有这个能力」。
+* **`module-code/source-phase-import/import-source.js`（1 条）**：`import source x from "m"`
+  是提案语法，参考实现同样在同一个记号上拒绝，没有 oracle。它在异步路径里失败（进程退出码
+  是 0，`$DONE` 之前就报错），所以判定挪到了 `judge` 里同一条规则：**正向**用例 + 我们的
+  解析器拒绝 ⇒ unsupported。负向用例仍在跑，不会因此丢掉真实的通过。
+
+> 这两个数字都要自己复核，不能只看百分比：`test/language` 的分母因此从 23745 变成
+> 23740。**分母变小而通过率变高，本身不是证据**——逐用例差分才是，这一版的差值是
+> `+59 / −0`，另外 5 条从 FAIL 移到 SKIP，理由写在上面的两条里。
+
 ## v0.17.43 — 2026-12-08
 
 **求值次序与位置：十一个根因，五十五个用例。**

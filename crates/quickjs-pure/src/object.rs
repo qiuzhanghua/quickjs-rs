@@ -1982,7 +1982,17 @@ pub enum ObjectKind {
 pub enum RefTarget {
     /// A binding in a reference cell: a captured local, a closure variable, or a declared
     /// global.
-    Cell(Gc<Cell>),
+    ///
+    /// `read_only` is the binding's `const`-ness (and, in strict code, a named function
+    /// expression's own name). A store through the reference has to honour it: the checks
+    /// live in the resolved *slot* forms, and a pinned reference bypasses those, so the flag
+    /// travels with the reference instead.
+    Cell {
+        /// Where the value lives.
+        cell: Gc<Cell>,
+        /// Whether the binding refuses assignment.
+        read_only: bool,
+    },
     /// `base[name]`, resolved through `[[Get]]`/`[[Set]]` when the value is read or stored.
     ///
     /// A `base` of `undefined` is an **unresolvable** reference — a name that is on neither
@@ -1994,6 +2004,18 @@ pub enum RefTarget {
         base: Value,
         /// The property key on that object.
         name: PropertyKey,
+    },
+    /// A binding of the **variable environment of the eval currently running**.
+    ///
+    /// A strict `eval`'s `var`s live in a scope of their own (§19.2.1.3), which is a plain
+    /// name→value map rather than a set of reference cells, so a pinned reference to one
+    /// cannot be a [`RefTarget::Cell`]. `scope` indexes the interpreter's `eval_scope`
+    /// stack, and the name is what the read or the store addresses.
+    EvalScope {
+        /// Which entry of the `eval_scope` stack — `0` is the innermost.
+        depth: usize,
+        /// The binding's name.
+        name: String,
     },
 }
 
@@ -2287,8 +2309,9 @@ impl Trace for ObjectKind {
             }
             ObjectKind::Ordinary => {}
             // The cell is a GC value; a `Property` reference's base may be an object.
-            ObjectKind::Reference(RefTarget::Cell(cell)) => tracer.visit(cell),
+            ObjectKind::Reference(RefTarget::Cell { cell, .. }) => tracer.visit(cell),
             ObjectKind::Reference(RefTarget::Property { base, .. }) => base.trace(tracer),
+            ObjectKind::Reference(RefTarget::EvalScope { .. }) => {}
             ObjectKind::Array { elements, .. } => {
                 for element in elements {
                     element.trace(tracer);
@@ -2846,7 +2869,16 @@ impl JsObject {
     pub fn set_home_object(&self, home: Option<Gc<JsObject>>) {
         let mut data = self.data.borrow_mut();
         data.home_object = home.clone();
-        if home.is_some() {
+        // A **generator** method keeps its `prototype`: §27.3.3 `GeneratorFunctionCreate`
+        // gives every generator function one (`{writable: true, enumerable: false,
+        // configurable: false}`) and `MakeMethod` does not take it away, while an ordinary
+        // method has none. Removing it unconditionally made `{ *m(){} }.m.prototype`
+        // `undefined` (`expressions/object/method-definition/generator-prototype-prop`).
+        let is_generator = match &data.kind {
+            ObjectKind::Function(Callable::Bytecode { code, .. }) => code.code.kind.is_generator(),
+            _ => false,
+        };
+        if home.is_some() && !is_generator {
             data.constructible = false;
             // §15.4 / §10.2.1: a method has **no own `prototype`** — it is created with
             // `OrdinaryFunctionCreate` and no `MakeConstructor` call. The function object is

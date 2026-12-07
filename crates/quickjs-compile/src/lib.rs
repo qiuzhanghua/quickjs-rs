@@ -24,8 +24,9 @@ pub mod serialize;
 
 pub use bytecode::{Function, FunctionKind, LineCol, VarDef, VarKind};
 pub use compiler::{
-    Compiler, compile_eval_with_private, compile_module, compile_module_with_source,
-    compile_script, compile_script_suspensible, compile_script_with_source, disassemble,
+    Compiler, IMPORT_META_BINDING, compile_eval_with_private, compile_module,
+    compile_module_with_source, compile_script, compile_script_suspensible,
+    compile_script_with_source, disassemble,
 };
 pub use number::number_to_string;
 pub use opcode::{OpFormat, OpInfo, Opcode};

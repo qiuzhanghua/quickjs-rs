@@ -743,6 +743,21 @@ impl<'a> Interp<'a> {
             }),
         );
         self.install_import_meta(&record)?;
+        // And the binding `import.meta` actually reads. The object is per *module*, so it
+        // has to reach every function compiled into this body through a closure variable
+        // rather than through the frame of whoever happens to be running
+        // (`expressions/import.meta/distinct-for-each-module`).
+        if let Some(index) = closure_vars
+            .iter()
+            .position(|var| var.name == js_compile::IMPORT_META_BINDING)
+            && let Some(meta) = record.with(|r| r.import_meta.clone())
+        {
+            record.with(|r| {
+                if let Some(cell) = r.cells.get(index) {
+                    cell.set(Value::Object(meta));
+                }
+            });
+        }
         Ok(record)
     }
 
@@ -879,28 +894,51 @@ impl<'a> Interp<'a> {
 
     /// Resolve every import of `module` and validate its exports, depth-first.
     pub fn link_module(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
-        match module.with(|r| r.status) {
-            // Already linked, or being linked right now — the latter is a cycle, and it is
-            // exactly why the status is set *before* recursing: a cycle stops here rather
-            // than recursing forever.
-            ModuleStatus::Linking
-            | ModuleStatus::Linked
-            | ModuleStatus::Evaluating
-            | ModuleStatus::EvaluatingAsync
-            | ModuleStatus::Evaluated => {
-                return Ok(());
-            }
-            ModuleStatus::Unlinked => {}
-        }
-        module.with_mut(|r| r.status = ModuleStatus::Linking);
+        // §16.2.1.5.1 has two separate passes: `LoadRequestedModules` loads the whole
+        // graph, and only then does `Link` wire *every* module in it. Doing both in one
+        // walk is wrong as soon as the graph has a cycle: `a` reaches `b` before `a`'s
+        // second request has been recorded, so a resolution that runs while `b` links sees
+        // only half of `a`'s dependencies — and a star export it has not seen yet is a name
+        // it cannot find (`instn-star-iee-*-cycle-same-name`). Two passes, in this order.
+        self.load_requested_modules(module)?;
+        self.link_loaded_module(module)
+    }
 
+    /// `LoadRequestedModules`: load the whole graph, without linking anything.
+    fn load_requested_modules(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
         let requests = module.with(|r| r.meta.requests.clone());
         for (index, request) in requests.iter().enumerate() {
             let referrer = module.with(|r| r.name.clone());
             let dependency =
                 self.load_module(&request.specifier, &request.attributes, &referrer)?;
+            let seen = module.with(|r| {
+                r.dependencies
+                    .get(index)
+                    .and_then(|slot| slot.as_ref())
+                    .is_some_and(|existing| Gc::ptr_eq(existing, &dependency))
+            });
             module.with_mut(|r| r.dependencies[index] = Some(dependency.clone()));
-            self.link_module(&dependency)?;
+            if !seen {
+                self.load_requested_modules(&dependency)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Link`: wire and validate one module, recursing into its dependencies.
+    fn link_loaded_module(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()> {
+        match module.with(|r| r.status) {
+            ModuleStatus::Linking
+            | ModuleStatus::Linked
+            | ModuleStatus::Evaluating
+            | ModuleStatus::EvaluatingAsync
+            | ModuleStatus::Evaluated => return Ok(()),
+            ModuleStatus::Unlinked => {}
+        }
+        module.with_mut(|r| r.status = ModuleStatus::Linking);
+        let dependencies: Vec<_> = module.with(|r| r.dependencies.clone());
+        for dependency in dependencies.into_iter().flatten() {
+            self.link_loaded_module(&dependency)?;
         }
 
         // Wire the cells. `import { x } from "m"` makes this module's cell *be* `m`'s, so
@@ -1005,7 +1043,8 @@ impl<'a> Interp<'a> {
 
     /// The cell behind `name` in `module`, following re-exports.
     pub fn resolve_export(&mut self, module: &Gc<ModuleRecord>, name: &str) -> JsResult<Gc<Cell>> {
-        match self.resolve_export_inner(module, name, 0)? {
+        let mut resolve_set = Vec::new();
+        match self.resolve_export_inner(module, name, 0, &mut resolve_set)? {
             Resolution::Cell { cell, .. } => Ok(cell),
             Resolution::NotFound => Err(self.missing_export(module, name)),
             Resolution::Ambiguous => Err(self.ambiguous_export(module, name)),
@@ -1070,6 +1109,7 @@ impl<'a> Interp<'a> {
         module: &Gc<ModuleRecord>,
         name: &str,
         depth: usize,
+        resolve_set: &mut Vec<(Gc<ModuleRecord>, String)>,
     ) -> JsResult<Resolution> {
         // A pathological chain (`a` exports from `b`, `b` from `a`) would otherwise
         // recurse until the Rust stack gives out.
@@ -1078,7 +1118,64 @@ impl<'a> Interp<'a> {
                 self.make_error("SyntaxError", "circular re-export chain"),
             ));
         }
+        // §16.2.1.16.3 step 2: a `(module, exportName)` pair already under resolution is a
+        // **cycle**, and the answer is `null` — not an error. That is what makes
+        // `a: export * from b, export * from c;  b: export { foo } from a;  c: export let
+        // foo = 42` resolve to `c`'s binding: the path through `b` comes back to `a` and
+        // stops, so it contributes nothing and `c` is the only candidate
+        // (`instn-star-iee-{single,multi}-cycle-same-name`). Reporting it as a link error
+        // made a perfectly loadable graph unloadable.
+        if resolve_set
+            .iter()
+            .any(|(seen, seen_name)| seen_name == name && Gc::ptr_eq(seen, module))
+        {
+            return Ok(Resolution::NotFound);
+        }
+        resolve_set.push((module.clone(), name.to_string()));
+        let answer = self.resolve_export_body(module, name, depth, resolve_set);
+        resolve_set.pop();
+        answer
+    }
+
+    /// [`Interp::resolve_export_inner`] without the cycle bookkeeping.
+    fn resolve_export_body(
+        &mut self,
+        module: &Gc<ModuleRecord>,
+        name: &str,
+        depth: usize,
+        resolve_set: &mut Vec<(Gc<ModuleRecord>, String)>,
+    ) -> JsResult<Resolution> {
         let exports = module.with(|r| r.meta.exports.clone());
+        // §16.2.1.16.3 step 6: `"default"` cannot be forwarded by an `export *`. If this
+        // module did not *explicitly* export a default — as a `Local` of `*default*` or as
+        // an `Indirect` of `export { default } from …` — the resolution is a `SyntaxError`
+        // rather than "not found", and it happens while linking
+        // (`instn-{iee,named}-err-dflt-thru-star*`).
+        if name == "default"
+            && !exports.iter().any(|entry| {
+                matches!(
+                    entry,
+                    js_compile::bytecode::ExportEntry::Local { export_name, .. }
+                        | js_compile::bytecode::ExportEntry::Indirect { export_name, .. }
+                        | js_compile::bytecode::ExportEntry::StarAs { export_name, .. }
+                        if export_name == "default"
+                )
+            })
+        {
+            // Only a module that forwards `*` is a violation: `ResolveExport` is called on
+            // this module for a name it does not claim, and a plain "not found" is the right
+            // answer when there is nothing a star could have contributed. `export * as
+            // default from "m"` *is* an explicit default (`export-star-as-dflt`).
+            let has_star = exports
+                .iter()
+                .any(|entry| matches!(entry, js_compile::bytecode::ExportEntry::Star { .. }));
+            if has_star {
+                return Err(Signal::Throw(self.make_error(
+                    "SyntaxError",
+                    "a default export cannot be provided by an 'export *'",
+                )));
+            }
+        }
         // An explicit export wins over any `export *`.
         for entry in &exports {
             match entry {
@@ -1126,7 +1223,12 @@ impl<'a> Interp<'a> {
                             binding: "*namespace*".to_string(),
                         });
                     }
-                    return self.resolve_export_inner(&dependency, import_name, depth + 1);
+                    return self.resolve_export_inner(
+                        &dependency,
+                        import_name,
+                        depth + 1,
+                        resolve_set,
+                    );
                 }
                 js_compile::bytecode::ExportEntry::StarAs { export_name, .. }
                     if export_name == name =>
@@ -1186,7 +1288,7 @@ impl<'a> Interp<'a> {
                 let Some(dependency) = dependency else {
                     continue;
                 };
-                match self.resolve_export_inner(&dependency, name, depth + 1)? {
+                match self.resolve_export_inner(&dependency, name, depth + 1, resolve_set)? {
                     resolution @ Resolution::Cell { .. } => match &found {
                         None => found = Some(resolution),
                         Some(previous) if !previous.same_binding(&resolution) => {
@@ -1316,13 +1418,27 @@ impl<'a> Interp<'a> {
         // member into the namespace, so `ns.hasOwnProperty` answered a function.
         let namespace = self.new_object(None);
         namespace.set_module_namespace();
+        // The object is published **before** it is filled, because its own contents can name
+        // it: `export * as ns from "./this-very-module.js"` makes the namespace contain
+        // itself, and resolving `ns` builds this module's namespace again. With the cache
+        // written at the end that recursion never terminated — the process ran out of
+        // stack (`eval-self-once`, `instn-once`). §16.2.1.5.2 sets `[[Namespace]]` first for
+        // exactly this reason, so a cycle sees the same object rather than a new one.
+        module.with_mut(|r| {
+            if deferred {
+                r.deferred_namespace = Some(namespace.clone());
+            } else {
+                r.namespace = Some(namespace.clone());
+            }
+        });
         for name in &names {
             // §16.2.1.5.2 `GetModuleNamespace` keeps only the **unambiguous** names: a name
             // that two `export *` provide is left out of the namespace rather than making
             // the module unloadable. Importing it is still an error, which is why
             // `resolve_export` reports ambiguity — but a namespace is a menu, and a dish two
             // suppliers disagree about is simply not on it (`omitted-from-namespace`).
-            let cell = match self.resolve_export_inner(module, name, 0)? {
+            let mut resolve_set = Vec::new();
+            let cell = match self.resolve_export_inner(module, name, 0, &mut resolve_set)? {
                 Resolution::Cell { cell, .. } => cell,
                 Resolution::NotFound | Resolution::Ambiguous => continue,
             };
@@ -1358,13 +1474,6 @@ impl<'a> Interp<'a> {
         if deferred {
             namespace.set_deferred_namespace_module(module.clone());
         }
-        module.with_mut(|r| {
-            if deferred {
-                r.deferred_namespace = Some(namespace.clone());
-            } else {
-                r.namespace = Some(namespace.clone());
-            }
-        });
         Ok(Value::Object(namespace))
     }
 
@@ -2086,20 +2195,23 @@ impl<'a> Interp<'a> {
         };
         // §13.3.10.1 steps 9–10: the import-attributes bag.
         //
-        // This loader applies no attributes — `with: { type: 'json' }` parses and is then
-        // ignored — but the *validation* is not optional, and neither are the observable
-        // reads it performs. Every abrupt completion below rejects the promise rather than
-        // throwing, and the order (options is an object, then `with`, then its keys, then
-        // each value) is what the tests instrument:
+        // The bag is not decoration: `import('./m.json', { with: { type: 'text' } })` is a
+        // *string* module while the same file without the attribute is a JSON one, and the
+        // attributes are part of the module cache key. The reads are observable too, and
+        // their order (options is an object, then `with`, then its keys, then each value) is
+        // what the tests instrument; every abrupt completion rejects rather than throws:
         //
         //     `import(x, null)`            → TypeError rejection (step 10.a)
         //     `get with() { throw e }`     → rejection with `e` (step 10.c)
         //     `with: 'string'`            → TypeError rejection (step 10.d.i)
         //     `with: { type: 23 }`        → TypeError rejection (step 10.d.v.3)
-        if let Some(rejection) = self.import_attribute_error(&options) {
-            self.reject_promise(&promise, rejection);
-            return Ok(Value::Object(promise));
-        }
+        let attributes = match self.import_attributes(&options) {
+            Ok(attributes) => attributes,
+            Err(rejection) => {
+                self.reject_promise(&promise, rejection);
+                return Ok(Value::Object(promise));
+            }
+        };
         // Resolved relative to whatever is running the import — the reference asks
         // `JS_GetScriptOrModuleName(ctx, 0)`, which is the innermost frame's file name and
         // does not care whether that frame came from a module or a plain script.
@@ -2115,42 +2227,41 @@ impl<'a> Interp<'a> {
             referrer,
             promise: promise.clone(),
             phase,
+            attributes,
         });
         Ok(Value::Object(promise))
     }
 
-    /// Validate `import(x, options)`'s second argument, answering the reason to reject with.
+    /// `import(x, options)`'s second argument, as the attribute list it names.
     ///
-    /// Returns `None` when the bag is acceptable — including when it is absent, which is the
-    /// overwhelmingly common case and the only one this loader ever acts on.
+    /// `Err` is the value to reject with. `Ok(vec![])` is the common case — an absent bag.
     ///
-    /// The reads are performed even though their results are discarded, because §13.3.10.1
-    /// makes them observable: a `with` getter or a `Proxy` that logs is the entire content of
-    /// the `2nd-param-*` tests. Nothing here throws; every failure becomes a rejection, which
-    /// is `IfAbruptRejectPromise` spelled out.
-    fn import_attribute_error(&mut self, options: &Value) -> Option<Value> {
+    /// The reads are observable, which is the entire content of the `2nd-param-*` tests: a
+    /// `with` getter or a `Proxy` that logs sees every step. Nothing here throws; every
+    /// failure becomes a rejection, which is `IfAbruptRejectPromise` spelled out.
+    fn import_attributes(&mut self, options: &Value) -> Result<Vec<(String, String)>, Value> {
         // Step 10: an absent bag is fine, and `undefined` is how "absent" arrives here —
         // `import(x)` compiles a literal `undefined` into the slot.
         if matches!(options, Value::Undefined) {
-            return None;
+            return Ok(Vec::new());
         }
         // 10.a: any other non-object is a TypeError.
         let Value::Object(options) = options else {
-            return Some(self.type_error_value("import options must be an object"));
+            return Err(self.type_error_value("import options must be an object"));
         };
         let options = options.clone();
         // 10.b–c: `Get(options, "with")`.
         let with = match self.read_field(&Value::Object(options), "with") {
             Ok(with) => with,
-            Err(Signal::Throw(reason)) => return Some(reason),
-            Err(_) => return None,
+            Err(Signal::Throw(reason)) => return Err(reason),
+            Err(_) => return Ok(Vec::new()),
         };
         if matches!(with, Value::Undefined) {
-            return None;
+            return Ok(Vec::new());
         }
         // 10.d.i: `with` has to be an object too.
         let Value::Object(with_object) = &with else {
-            return Some(self.type_error_value("import attributes must be an object"));
+            return Err(self.type_error_value("import attributes must be an object"));
         };
         let with_object = with_object.clone();
         // 10.d.ii–iii: `EnumerableOwnPropertyNames`, which can throw from a `Proxy` trap —
@@ -2158,21 +2269,23 @@ impl<'a> Interp<'a> {
         // than reading the object's own table.
         let keys = match self.import_attribute_keys(&with) {
             Ok(keys) => keys,
-            Err(Signal::Throw(reason)) => return Some(reason),
-            Err(_) => return None,
+            Err(Signal::Throw(reason)) => return Err(reason),
+            Err(_) => return Ok(Vec::new()),
         };
         // 10.d.v: each value is read (observably) and has to be a string.
+        let mut attributes = Vec::with_capacity(keys.len());
         for key in keys {
             let value = match self.read_field(&Value::Object(with_object.clone()), &key) {
                 Ok(value) => value,
-                Err(Signal::Throw(reason)) => return Some(reason),
+                Err(Signal::Throw(reason)) => return Err(reason),
                 Err(_) => continue,
             };
-            if !matches!(value, Value::String(_)) {
-                return Some(self.type_error_value("import attribute values must be strings"));
-            }
+            let Value::String(text) = &value else {
+                return Err(self.type_error_value("import attribute values must be strings"));
+            };
+            attributes.push((key, text.to_string_lossy().into_owned()));
         }
-        None
+        Ok(attributes)
     }
 
     /// A `TypeError` as a value, for the reject paths above.
@@ -2230,11 +2343,12 @@ impl<'a> Interp<'a> {
         referrer: &str,
         promise: &Gc<JsObject>,
         phase: ImportPhase,
+        attributes: &[(String, String)],
     ) {
         // Load and link. `import.defer` and `import.source` answer here; only the ordinary
         // phase goes on to evaluate, and that one cannot answer yet.
         let module = match self
-            .load_module(specifier, &[], referrer)
+            .load_module(specifier, attributes, referrer)
             .and_then(|module| self.link_module(&module).map(|()| module))
         {
             Ok(module) => module,
