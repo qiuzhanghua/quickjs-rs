@@ -3281,7 +3281,7 @@ impl<'a> Interp<'a> {
         let named = property.descriptor_fields.unwrap_or_default();
         let whole = property.descriptor_fields.is_none();
         if let Some(value) = &property.value
-            && (whole || named.value)
+            && (whole || named.has_value())
         {
             let current_value = current.value.as_ref().unwrap_or(&Value::Undefined);
             if !self.same_value(value, current_value)? {
@@ -3289,14 +3289,18 @@ impl<'a> Interp<'a> {
             }
         }
         for (is_named, want, have) in [
-            (whole || named.writable, property.writable, current.writable),
             (
-                whole || named.enumerable,
+                whole || named.has_writable(),
+                property.writable,
+                current.writable,
+            ),
+            (
+                whole || named.has_enumerable(),
                 property.enumerable,
                 current.enumerable,
             ),
             (
-                whole || named.configurable,
+                whole || named.has_configurable(),
                 property.configurable,
                 current.configurable,
             ),
@@ -3306,7 +3310,7 @@ impl<'a> Interp<'a> {
             }
         }
         // An accessor descriptor can never describe a namespace binding.
-        Ok(!((whole && property.is_accessor()) || named.get || named.set))
+        Ok(!((whole && property.is_accessor()) || named.has_get() || named.has_set()))
     }
 
     /// `[[DefineOwnProperty]]` for a namespace, driven by the *descriptor object*.
@@ -3603,8 +3607,8 @@ impl<'a> Interp<'a> {
                 // descriptor names, and switching kind discards the other half —
                 // `{set: f}` on a data property is an accessor with no getter, not a data
                 // property whose `get` happens to be absent.
-                let wants_accessor = fields.get || fields.set;
-                let wants_data = fields.value || fields.writable;
+                let wants_accessor = fields.has_get() || fields.has_set();
+                let wants_data = fields.has_value() || fields.has_writable();
                 if wants_accessor {
                     merged.value = None;
                     merged.writable = false;
@@ -3613,17 +3617,17 @@ impl<'a> Interp<'a> {
                 } else if wants_data {
                     merged.getter = None;
                     merged.setter = None;
-                    if fields.value {
+                    if fields.has_value() {
                         merged.value = property.value.clone();
                     }
-                    if fields.writable {
+                    if fields.has_writable() {
                         merged.writable = property.writable;
                     }
                 }
-                if fields.enumerable {
+                if fields.has_enumerable() {
                     merged.enumerable = property.enumerable;
                 }
-                if fields.configurable {
+                if fields.has_configurable() {
                     merged.configurable = property.configurable;
                 }
                 merged.descriptor_fields = None;
@@ -3739,7 +3743,7 @@ impl<'a> Interp<'a> {
                 // (`defineProperties/15.2.3.7-6-a-164`).
                 if property
                     .descriptor_fields
-                    .is_some_and(|fields| fields.writable)
+                    .is_some_and(|fields| fields.has_writable())
                     && !property.writable
                     && object.length_writable()
                 {
@@ -8080,17 +8084,8 @@ impl<'a> Interp<'a> {
         // and treating them alike made four cases pass a descriptor the target contradicts.
         let target_desc = self.object_get_own_property(&target, key)?;
         let extensible = self.object_is_extensible(&target)?;
-        let named = property
-            .descriptor_fields
-            .unwrap_or(crate::object::DescriptorFields {
-                value: false,
-                writable: false,
-                enumerable: false,
-                configurable: false,
-                get: false,
-                set: false,
-            });
-        if named.configurable && !property.configurable {
+        let named = property.descriptor_fields.unwrap_or_default();
+        if named.has_configurable() && !property.configurable {
             let Some(target_desc) = &target_desc else {
                 return Err(self.type_error(format!(
                     "proxy 'defineProperty' invented the non-configurable '{key}'"
@@ -8107,7 +8102,7 @@ impl<'a> Interp<'a> {
         // {value: 1, configurable: true})` claimed success over a non-configurable `foo`
         // and changed nothing (`targetdesc-not-compatible-descriptor-not-configurable-
         // target`).
-        if named.configurable
+        if named.has_configurable()
             && property.configurable
             && let Some(target_desc) = &target_desc
             && !target_desc.configurable
@@ -8121,7 +8116,7 @@ impl<'a> Interp<'a> {
         // the trap is allowed to claim a definition it did not perform, as long as the
         // target can still grow (`{value: 2, writable: true}` on an empty proxy target is
         // legal, and refusing it broke the commonest way to seed a proxy).
-        if named.writable
+        if named.has_writable()
             && property.writable
             && let Some(target_desc) = &target_desc
             && !target_desc.writable
@@ -8131,7 +8126,7 @@ impl<'a> Interp<'a> {
             )));
         }
         // Step 13: making a property read-only needs an existing read-only property.
-        if named.writable
+        if named.has_writable()
             && !property.writable
             && let Some(target_desc) = &target_desc
             && !target_desc.is_accessor()
@@ -8140,7 +8135,7 @@ impl<'a> Interp<'a> {
             return Err(self.type_error(format!("proxy 'defineProperty' made '{key}' read-only")));
         }
         // Step 14: a non-writable, non-configurable property's value is fixed.
-        if named.value
+        if named.has_value()
             && let Some(target_desc) = &target_desc
             && !target_desc.is_accessor()
             && !target_desc.writable
@@ -8526,18 +8521,18 @@ impl<'a> Interp<'a> {
             object.define_data("get", getter);
             object.define_data("set", setter);
         } else {
-            if names(|fields| fields.value) {
+            if names(|fields| fields.has_value()) {
                 let value = property.value.clone().unwrap_or(Value::Undefined);
                 object.define_data("value", value);
             }
-            if names(|fields| fields.writable) {
+            if names(|fields| fields.has_writable()) {
                 object.define_data("writable", Value::Bool(property.writable));
             }
         }
-        if names(|fields| fields.enumerable) {
+        if names(|fields| fields.has_enumerable()) {
             object.define_data("enumerable", Value::Bool(property.enumerable));
         }
-        if names(|fields| fields.configurable) {
+        if names(|fields| fields.has_configurable()) {
             object.define_data("configurable", Value::Bool(property.configurable));
         }
         Value::Object(object)
@@ -14825,6 +14820,19 @@ impl<'a> Interp<'a> {
     /// true. Not `[[Set]]`, which walks the prototype chain and may run a setter there.
     fn define_field(&mut self, object: &Value, key: &PropertyKey, value: Value) -> JsResult<()> {
         if let Some(target) = object.as_object() {
+            // The fast path, and it is the common one: every `{a: 1, b: 2}` field on a fresh
+            // literal, and every class field on a plain `this`. For an **extensible ordinary
+            // object**, `[[DefineOwnProperty]]` of a key it does not have is exactly "insert a
+            // writable, enumerable, configurable data property" — no trap to run, no `length`
+            // to maintain, nothing to merge — so the general machinery below is pure overhead.
+            //
+            // It was not free: v0.17.0 moved class-field semantics into this shared helper,
+            // which made every object literal pay a `[[GetOwnProperty]]` plus a full
+            // `[[DefineOwnProperty]]` per field. `{a:1,b:2}` in a loop measured 271 → 409 ms
+            // per million (v0.14.2 → v0.17.45, `object:allocate` 0.19x → 0.12x).
+            if target.try_create_data_key(key, value.clone()) {
+                return Ok(());
+            }
             // `CreateDataProperty` cannot reshape a non-configurable own property: its
             // descriptor asks for `writable` and `configurable`, and a non-configurable
             // property may become neither (`class C { static ['prototype'] = 1 }` is a

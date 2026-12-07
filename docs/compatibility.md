@@ -32,8 +32,9 @@ decision someone has to make rather than work someone has to do; the third is a 
    `scripts/check.sh` so the surface cannot move silently. That last one is not optional —
    the 93.1% this file used to publish went unnoticed for eight releases precisely because
    nothing checked it (it does now).
-2. **NFR-2 ① and ② are not met**: `call:recursion` runs at 0.12× against a 0.15× requirement,
-   and the dispersion rule fails as a consequence. The measurement, and the argument that no
+2. **NFR-2 ① and ② are not met**: `call:recursion` runs at 0.09× against a 0.15× requirement
+   (five of fourteen cases are under the floor, not one), and the dispersion rule fails as a
+   consequence. The measurement, and the argument that no
    further micro-optimisation closes the gap, are in [`requirements.md`](requirements.md) §4 —
    the dispatch loop alone is 39.5% of that case's self cost, and Rust has no computed goto.
    Either the dispatch is re-architected or the requirement is formally amended. The document

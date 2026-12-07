@@ -440,6 +440,12 @@ def main():
     # publish a "0.04×–0.58×" that no single machine ever measured.
     baseline = plan.rsplit("<!-- nfr2-baseline -->", 1)
     if len(baseline) == 2:
+        # Stop at the next baseline marker: the document now carries one table per machine
+        # (`<!-- nfr2-baseline Linux-x86_64 -->` and friends), and the block this page quotes
+        # is only the untagged one. Without the cut, `rsplit`'s tail would contain a *second*
+        # machine's numbers and the published range would be a mix of two machines — which is
+        # exactly what the comment above says must not happen.
+        baseline[1] = baseline[1].split("<!-- nfr2-baseline", 1)[0]
         ratios = [
             float(m.group(1))
             for m in re.finditer(

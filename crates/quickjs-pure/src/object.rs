@@ -240,14 +240,34 @@ impl JsObject {
     /// (`S15.4.4.8_A4_T1`).
     pub fn has_indexed_own_property(&self) -> bool {
         let data = self.data.borrow();
-        let in_table = data.props.iter().any(|(key, _)| match key {
-            PropertyKey::String(text) => text
-                .as_str()
-                .is_some_and(|text| array_index(text).is_some()),
-            PropertyKey::Symbol(_) => false,
-        });
-        // An array prototype keeps its indices in the dense vector instead.
-        in_table || matches!(&data.kind, ObjectKind::Array { length, .. } if *length > 0)
+        // An array prototype keeps its indices in the dense vector instead, and that answer
+        // is O(1) — so it is computed every time rather than memoized. Memoizing it would
+        // mean bumping an epoch on every dense store, which is the one thing this whole
+        // fast path exists to keep cheap.
+        if matches!(&data.kind, ObjectKind::Array { length, .. } if *length > 0) {
+            return true;
+        }
+        // The table scan below is what `Array.prototype.push` used to pay **per element**,
+        // because §10.4.4.3's `Set` asks this of every object on the chain before writing
+        // an index that is a hole, and `push` always writes at `length`. On
+        // `Array.prototype` and `Object.prototype` that is a scan of every builtin plus an
+        // `array_index` parse per key, twice per push: measured at 2× the whole case
+        // (`array:push` 160 → 314 ms between v0.14.2 and v0.17.45).
+        //
+        // A prototype's table changes almost never, so the answer is memoized against a
+        // per-object epoch that every mutation of the table bumps. Getting this wrong is a
+        // silent wrong answer (a setter on `Array.prototype[0]` would not fire), so the
+        // debug build re-scans and compares: `cargo test` therefore exercises both.
+        let epoch = data.props_epoch.get();
+        let memo = data.indexed_memo.get();
+        if memo != 0 && memo >> 1 == epoch {
+            let answer = memo & 1 != 0;
+            debug_assert_eq!(answer, data.scan_indexed_own_property());
+            return answer;
+        }
+        let answer = data.scan_indexed_own_property();
+        data.indexed_memo.set((epoch << 1) | u32::from(answer));
+        answer
     }
 
     /// Whether this function's body is **strict**, which decides what `caller` and
@@ -709,26 +729,122 @@ pub struct Property {
 }
 
 /// Which fields of a [`Property`] a descriptor names.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct DescriptorFields {
+///
+/// **Packed into one byte, on purpose.** It was six `bool`s, which made
+/// `Option<DescriptorFields>` six bytes and pushed [`Property`](#) from 56 to 64 — and a
+/// property is what every object literal, every array element write and every class field
+/// copies. `{a:1,b:2}` in a loop measured 271 → 409 ms per million for that alone
+/// (`object:allocate` 0.19x → 0.12x against the reference).
+///
+/// The `NonZeroU8` inner type is what keeps `Option` at one byte: a packed value always has
+/// the "partial" bit set, so zero is not a valid `DescriptorFields` and the compiler can use
+/// it as the `None` niche. Reading is `has_value()` and friends — named that way because the
+/// setters are builders, and `value(true)`/`value()` cannot share a name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorFields(std::num::NonZeroU8);
+
+impl DescriptorFields {
     /// `[[Value]]` is named.
-    pub value: bool,
+    const VALUE: u8 = 1 << 0;
     /// `[[Writable]]` is named.
-    pub writable: bool,
+    const WRITABLE: u8 = 1 << 1;
     /// `[[Enumerable]]` is named.
-    pub enumerable: bool,
+    const ENUMERABLE: u8 = 1 << 2;
     /// `[[Configurable]]` is named.
-    pub configurable: bool,
-    /// `[[Get]]` is named.
-    ///
-    /// Needed to know that the descriptor is an *accessor* one. Without it, forwarding a
-    /// partial `{set: f}` to a target that owns a data property merged the generic fields
-    /// and dropped the accessor half entirely, so `Object.defineProperty(new
-    /// Proxy(function(){}, {}), "prototype", {set: f})` reported success where the same
-    /// call on the function itself refuses — and the proxy is required to refuse too.
-    pub get: bool,
-    /// `[[Set]]` is named. See [`DescriptorFields::get`].
-    pub set: bool,
+    const CONFIGURABLE: u8 = 1 << 3;
+    /// `[[Get]]` is named. Needed to know that the descriptor is an *accessor* one: without
+    /// it, forwarding a partial `{set: f}` to a target that owns a data property merged the
+    /// generic fields and dropped the accessor half, so `Object.defineProperty(new
+    /// Proxy(function(){}, {}), "prototype", {set: f})` reported success where the same call
+    /// on the function refuses — and the proxy is required to refuse too.
+    const GET: u8 = 1 << 4;
+    /// `[[Set]]` is named. See [`DescriptorFields::GET`].
+    const SET: u8 = 1 << 5;
+    /// Set on every value; it is what makes the byte non-zero, and therefore what gives
+    /// `Option<DescriptorFields>` its one-byte niche.
+    const PARTIAL: u8 = 1 << 7;
+
+    /// A partial descriptor that names nothing yet.
+    pub fn new() -> DescriptorFields {
+        DescriptorFields(std::num::NonZeroU8::new(Self::PARTIAL).expect("PARTIAL is non-zero"))
+    }
+
+    fn with(self, bit: u8, named: bool) -> DescriptorFields {
+        let bits = if named {
+            self.0.get() | bit
+        } else {
+            self.0.get() & !bit
+        };
+        DescriptorFields(std::num::NonZeroU8::new(bits).expect("the PARTIAL bit is never cleared"))
+    }
+
+    /// `[[Value]]` is (or is not) named.
+    pub fn value(self, named: bool) -> DescriptorFields {
+        self.with(Self::VALUE, named)
+    }
+
+    /// `[[Writable]]` is (or is not) named.
+    pub fn writable(self, named: bool) -> DescriptorFields {
+        self.with(Self::WRITABLE, named)
+    }
+
+    /// `[[Enumerable]]` is (or is not) named.
+    pub fn enumerable(self, named: bool) -> DescriptorFields {
+        self.with(Self::ENUMERABLE, named)
+    }
+
+    /// `[[Configurable]]` is (or is not) named.
+    pub fn configurable(self, named: bool) -> DescriptorFields {
+        self.with(Self::CONFIGURABLE, named)
+    }
+
+    /// `[[Get]]` is (or is not) named.
+    pub fn get(self, named: bool) -> DescriptorFields {
+        self.with(Self::GET, named)
+    }
+
+    /// `[[Set]]` is (or is not) named.
+    pub fn set(self, named: bool) -> DescriptorFields {
+        self.with(Self::SET, named)
+    }
+
+    /// Whether `[[Value]]` is named.
+    pub fn has_value(self) -> bool {
+        self.0.get() & Self::VALUE != 0
+    }
+
+    /// Whether `[[Writable]]` is named.
+    pub fn has_writable(self) -> bool {
+        self.0.get() & Self::WRITABLE != 0
+    }
+
+    /// Whether `[[Enumerable]]` is named.
+    pub fn has_enumerable(self) -> bool {
+        self.0.get() & Self::ENUMERABLE != 0
+    }
+
+    /// Whether `[[Configurable]]` is named.
+    pub fn has_configurable(self) -> bool {
+        self.0.get() & Self::CONFIGURABLE != 0
+    }
+
+    /// Whether `[[Get]]` is named.
+    pub fn has_get(self) -> bool {
+        self.0.get() & Self::GET != 0
+    }
+
+    /// Whether `[[Set]]` is named.
+    pub fn has_set(self) -> bool {
+        self.0.get() & Self::SET != 0
+    }
+}
+
+impl Default for DescriptorFields {
+    /// A partial descriptor that names nothing — which is what the caller wants when the
+    /// `Option` was `None` and the code only ever asks `whole || named.has_…()`.
+    fn default() -> DescriptorFields {
+        DescriptorFields::new()
+    }
 }
 
 impl Property {
@@ -2557,6 +2673,41 @@ pub struct ObjectData {
     /// §15.3.1). Deriving it from `is_callable` made `new (Array.prototype.map)` succeed,
     /// which test262 checks for every built-in (`not-a-constructor.js`, 515 files).
     pub constructible: bool,
+    /// Bumped on every change to the property table, to invalidate [`ObjectData::indexed_memo`].
+    ///
+    /// Only [`JsObject::has_indexed_own_property`] reads it. It is bumped by the three
+    /// places that mutate `props` — insert, remove, and the sparse-index drop that shrinking
+    /// an array's `length` performs — and by nothing else, because a needless bump only
+    /// costs a re-scan while a missed one would be a wrong answer.
+    /// Packed as `epoch << 1 | answer`, with `0` meaning "nothing memoized yet" — which is
+    /// why the epoch starts at 1 and never wraps onto 0. Two `u32`s rather than a `u64` and an
+    /// `Option<(u64, bool)>` because this struct is allocated once per JavaScript object, and
+    /// 24 extra bytes per object was itself measurable.
+    pub props_epoch: std::cell::Cell<u32>,
+    /// The memoized answer, as described on [`ObjectData::props_epoch`].
+    pub indexed_memo: std::cell::Cell<u32>,
+}
+
+impl ObjectData {
+    /// Does any own property of this object have an array index as its key?
+    ///
+    /// The `props` scan that [`JsObject::has_indexed_own_property`] memoizes. Kept as its own
+    /// method so the debug assertion there can compare the memo against the truth.
+    fn scan_indexed_own_property(&self) -> bool {
+        self.props.iter().any(|(key, _)| match key {
+            PropertyKey::String(text) => text
+                .as_str()
+                .is_some_and(|text| array_index(text).is_some()),
+            PropertyKey::Symbol(_) => false,
+        })
+    }
+
+    /// Invalidate the memoized answer; call after any change to `props`.
+    fn bump_props(&mut self) {
+        // Skip 0 on the way round: it is the "no memo" marker.
+        let next = self.props_epoch.get().wrapping_add(1);
+        self.props_epoch.set(if next == 0 { 1 } else { next });
+    }
 }
 
 impl Trace for ObjectData {
@@ -2618,6 +2769,8 @@ impl JsObject {
                 mapped_arguments: None,
                 module_namespace: false,
                 deferred_namespace_module: None,
+                props_epoch: std::cell::Cell::new(1),
+                indexed_memo: std::cell::Cell::new(0),
             }),
         }
     }
@@ -3176,26 +3329,33 @@ impl JsObject {
     /// instead of a 62 GB allocation.
     pub fn array_set_length(&self, heap: &js_gc::Heap, new_length: usize) -> bool {
         let mut data = self.data.borrow_mut();
-        let ObjectData { kind, props, .. } = &mut *data;
-        match kind {
-            ObjectKind::Array { elements, length } => {
-                let before = elements.capacity();
-                if new_length < *length {
-                    // Shrinking really does drop the trailing elements.
-                    elements.truncate(new_length);
-                    // …and the sparse ones, which live in the property table: §10.4.2.4
-                    // deletes *every* index at or above the new length, not only the dense
-                    // prefix. An index past the dense limit is an ordinary property (see
-                    // [`Self::array_set`]), so without this `x[4294967294] = 1; x.length = 2`
-                    // left the value readable — `S15.4.5.2_A3_T4` is that case.
-                    drop_sparse_indices(props, new_length);
+        let (is_array, dropped) = {
+            let ObjectData { kind, props, .. } = &mut *data;
+            match kind {
+                ObjectKind::Array { elements, length } => {
+                    let before = elements.capacity();
+                    let mut dropped = false;
+                    if new_length < *length {
+                        // Shrinking really does drop the trailing elements.
+                        elements.truncate(new_length);
+                        // …and the sparse ones, which live in the property table: §10.4.2.4
+                        // deletes *every* index at or above the new length, not only the dense
+                        // prefix. An index past the dense limit is an ordinary property (see
+                        // [`Self::array_set`]), so without this `x[4294967294] = 1; x.length = 2`
+                        // left the value readable — `S15.4.5.2_A3_T4` is that case.
+                        dropped = drop_sparse_indices(props, new_length);
+                    }
+                    *length = new_length;
+                    charge_capacity::<Value>(heap, before, elements.capacity());
+                    (true, dropped)
                 }
-                *length = new_length;
-                charge_capacity::<Value>(heap, before, elements.capacity());
-                true
+                _ => (false, false),
             }
-            _ => false,
+        };
+        if dropped {
+            data.bump_props();
         }
+        is_array
     }
 
     /// Truncate an array to `length` elements without extending it.
@@ -3206,22 +3366,29 @@ impl JsObject {
     /// here.
     pub fn array_truncate(&self, heap: &js_gc::Heap, new_length: usize) -> bool {
         let mut data = self.data.borrow_mut();
-        let ObjectData { kind, props, .. } = &mut *data;
-        match kind {
-            ObjectKind::Array { elements, length } => {
-                let before = elements.capacity();
-                if new_length < elements.len() {
-                    elements.truncate(new_length);
+        let (is_array, dropped) = {
+            let ObjectData { kind, props, .. } = &mut *data;
+            match kind {
+                ObjectKind::Array { elements, length } => {
+                    let before = elements.capacity();
+                    let mut dropped = false;
+                    if new_length < elements.len() {
+                        elements.truncate(new_length);
+                    }
+                    if new_length < *length {
+                        *length = new_length;
+                        dropped = drop_sparse_indices(props, new_length);
+                    }
+                    charge_capacity::<Value>(heap, before, elements.capacity());
+                    (true, dropped)
                 }
-                if new_length < *length {
-                    *length = new_length;
-                    drop_sparse_indices(props, new_length);
-                }
-                charge_capacity::<Value>(heap, before, elements.capacity());
-                true
+                _ => (false, false),
             }
-            _ => false,
+        };
+        if dropped {
+            data.bump_props();
         }
+        is_array
     }
 
     /// The own data property `key`, if there is one.
@@ -3480,14 +3647,43 @@ impl JsObject {
         true
     }
 
+    /// `CreateDataProperty` for the case that dominates object-literal evaluation: an
+    /// extensible ordinary object that does not have `key` yet.
+    ///
+    /// Answers `false` — with nothing touched — for every other shape, and the caller then
+    /// takes the general `[[DefineOwnProperty]]` path. One `RefCell` borrow does all three
+    /// questions (`is this a plain insert?`, `is the key absent?`, `push it`) because the
+    /// three separate calls cost three borrow/unborrow pairs per literal field, which is
+    /// measurable at a million literals.
+    pub fn try_create_data_key(&self, key: &PropertyKey, value: Value) -> bool {
+        let mut data = self.data.borrow_mut();
+        if !data.extensible || !matches!(data.kind, ObjectKind::Ordinary) {
+            return false;
+        }
+        if data.props.iter().any(|(existing, _)| existing == key) {
+            return false;
+        }
+        data.props.push((key.clone(), Property::data(value)));
+        data.bump_props();
+        true
+    }
+
     /// Define or replace an own property under an arbitrary key — `[[DefineOwnProperty]]`
     /// with no validation. Use [`Self::create_data_property_key`] where the spec asks for
     /// `CreateDataProperty` and can fail.
     pub fn define_key(&self, key: &PropertyKey, property: Property) {
         let mut data = self.data.borrow_mut();
         match data.props.iter_mut().find(|(existing, _)| existing == key) {
-            Some((_, slot)) => *slot = property,
-            None => data.props.push((key.clone(), property)),
+            // Replacing the value cannot change the *answer* (the key is the same), but
+            // bumping anyway keeps one rule instead of two: every table mutation bumps.
+            Some((_, slot)) => {
+                *slot = property;
+                data.bump_props();
+            }
+            None => {
+                data.props.push((key.clone(), property));
+                data.bump_props();
+            }
         }
     }
 
@@ -3545,6 +3741,7 @@ impl JsObject {
             Some(index) => {
                 if data.props[index].1.configurable {
                     data.props.remove(index);
+                    data.bump_props();
                     true
                 } else {
                     false
@@ -3992,11 +4189,15 @@ impl Trace for JsObject {
 /// An index past the dense limit is kept as an ordinary property, so shrinking `length` has
 /// to look there as well as in the element vector — the spec deletes every index at or above
 /// the new length, wherever it was stored.
-fn drop_sparse_indices(props: &mut Vec<(PropertyKey, Property)>, length: usize) {
+/// Returns whether anything was dropped, which is what tells the caller to invalidate the
+/// memoized [`JsObject::has_indexed_own_property`].
+fn drop_sparse_indices(props: &mut Vec<(PropertyKey, Property)>, length: usize) -> bool {
+    let before = props.len();
     props.retain(|(key, _)| match key.as_str().and_then(array_index) {
         Some(index) => (index as usize) < length,
         None => true,
     });
+    props.len() != before
 }
 
 /// Tell the heap that a container's payload changed in place.

@@ -503,14 +503,13 @@ fn define_accessor(
         // `Property` skips that check by design (internal callers mean "just write it"), and
         // with `None` here `__defineGetter__` silently reshaped a non-configurable data
         // property (`define-non-configurable`).
-        descriptor_fields: Some(crate::object::DescriptorFields {
-            value: false,
-            writable: false,
-            enumerable: true,
-            configurable: true,
-            get: is_getter,
-            set: !is_getter,
-        }),
+        descriptor_fields: Some(
+            crate::object::DescriptorFields::new()
+                .enumerable(true)
+                .configurable(true)
+                .get(is_getter)
+                .set(!is_getter),
+        ),
     };
     if let Some(existing) = &existing
         && existing.is_accessor()
@@ -996,14 +995,13 @@ pub fn define_property_on(
     // named; `object_define_own_property` merges it against whatever object it lands on
     // (the target, when there is no trap).
     if object.proxy_state().is_some() {
-        let named = crate::object::DescriptorFields {
-            value: interp.get_property(&descriptor, "value")?.is_some(),
-            writable: interp.get_property(&descriptor, "writable")?.is_some(),
-            enumerable: interp.get_property(&descriptor, "enumerable")?.is_some(),
-            configurable: interp.get_property(&descriptor, "configurable")?.is_some(),
-            get: has_get,
-            set: has_set,
-        };
+        let named = crate::object::DescriptorFields::new()
+            .value(interp.get_property(&descriptor, "value")?.is_some())
+            .writable(interp.get_property(&descriptor, "writable")?.is_some())
+            .enumerable(interp.get_property(&descriptor, "enumerable")?.is_some())
+            .configurable(interp.get_property(&descriptor, "configurable")?.is_some())
+            .get(has_get)
+            .set(has_set);
         let property = if has_accessor {
             Property {
                 getter,
@@ -1504,14 +1502,11 @@ fn set_integrity_level(
         // `Object.freeze({a: 1}).a` read back as `undefined`.
         let mut descriptor = Property {
             configurable: false,
-            descriptor_fields: Some(crate::object::DescriptorFields {
-                value: false,
-                writable: level == IntegrityLevel::Frozen && !property.is_accessor(),
-                enumerable: false,
-                configurable: true,
-                get: false,
-                set: false,
-            }),
+            descriptor_fields: Some(
+                crate::object::DescriptorFields::new()
+                    .writable(level == IntegrityLevel::Frozen && !property.is_accessor())
+                    .configurable(true),
+            ),
             ..Property::default()
         };
         descriptor.writable = false;

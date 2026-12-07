@@ -53,9 +53,41 @@ FLOOR_HUNDREDTHS="${BENCH_FLOOR:-15}"
 # drift from the first, and the one in the document is the one a reader sees. The table's
 # last column holds the ratio as `0.04 → **0.29**`, so the recorded value is the last
 # `**n.nn**` on the row.
+#
+# **Which table is read depends on the machine.** The document's own warning is that another
+# machine's numbers must not be reused ("同一份代码在本机快 10–25%，沿用会让 --assert 永远
+# 通过"), and the converse is just as bad: judged against a *faster* machine's table every
+# case looks regressed. That happened — on Linux/x86-64 against the Apple M1 Max table,
+# `array:push` and `object:allocate` were reported REGRESSED by 15% when they had not moved.
+# So a table may be tagged with the machine it was measured on:
+#
+#     <!-- nfr2-baseline Linux-x86_64 -->
+#
+# and this machine's tag is preferred over the untagged (canonical) one. The tag is
+# `uname -s`-`uname -m`, which distinguishes the two machines the project is developed on and
+# needs no dependencies; a third machine appends its own tag and its own table.
+machine_key() {
+    printf '%s-%s' "$(uname -s)" "$(uname -m)"
+}
+
+# The marker of the table to read: this machine's, when the document has one.
+baseline_marker() {
+    keyed="<!-- nfr2-baseline $(machine_key) -->"
+    if grep -qxF "$keyed" docs/m12-plan.md; then
+        printf '%s\n%s' "$keyed" keyed
+    else
+        printf '%s\n%s' "<!-- nfr2-baseline -->" fallback
+    fi
+}
+
 recorded_hundredths() {
-    awk -F'|' -v name="$1" '
-        /<!-- nfr2-baseline -->/ { live = 1 }
+    awk -F'|' -v name="$1" -v marker="$BASELINE" '
+        /<!-- nfr2-baseline/ {
+            # A block ends at the next marker, so a tagged table below the canonical one
+            # cannot bleed into it (and the "last row wins" rule below stays per block).
+            live = (index($0, marker) > 0)
+            next
+        }
         !live { next }
         {
             row = $2
@@ -157,12 +189,29 @@ case_iterations() {
     awk -v name="$1" '$1 == name { print $2 }' "$scratch/defaults"
 }
 
+# Which table NFR-2 ③ judges against. Named on screen because the answer is *not* the same
+# on every machine, and a silent switch between two sets of numbers is how a green run on one
+# box turns into a red one on another with no explanation.
+BASELINE_TABLE=$(baseline_marker | tail -1)
+BASELINE=$(baseline_marker | head -1)
+[ "$BASELINE_TABLE" = "" ] && BASELINE_TABLE=canonical
+
 echo "== microbench (ours: $OURS)"
 echo "==            (reference: $ORACLE)"
+echo "==            (NFR-2 3 baseline: $BASELINE_TABLE, $(machine_key))"
 echo
 
 check_mode=0
 [ "${BENCH_MODE:-timing}" = "check" ] && check_mode=1
+
+if [ "$BASELINE_TABLE" = "fallback" ] && [ "$check_mode" != 1 ]; then
+    # Not fatal, and not silent either: the recorded numbers belong to whichever machine the
+    # document's canonical table describes, so on a different box they are a hint, not a gate.
+    echo "note: no baseline recorded for $(machine_key); NFR-2 ③ compares against the"
+    echo "      untagged table, which was measured elsewhere. Append a tagged table to"
+    echo "      docs/m12-plan.md to make this machine's ③ authoritative."
+    echo
+fi
 checked=0
 
 if [ "$check_mode" -eq 0 ]; then

@@ -24,6 +24,20 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.46**（patch）—— **NFR-2 的闸门一直在报警，而报警是真的。**
+  `array:push` 比 v0.14.2 慢 **2.0 倍**、`object:allocate` 慢 **1.5 倍**，都是 v0.17.x 的
+  「修正确性」顺手放进热路径的开销：① §10.4.4.3 的 `Set` 写洞前要查原型链，于是**每次 push
+  都扫两遍 `Array.prototype`/`Object.prototype` 的整张属性表**——原型对象几乎不变，改成按
+  每对象 epoch 记忆化（debug 构建每次命中重扫比对，所以两条路都被测到）；② 类字段语义被搬进
+  和对象字面量共用的 `define_field`，每个字段多一次 `[[GetOwnProperty]]` + 一次完整
+  `[[DefineOwnProperty]]`——可扩展普通对象 + 键不存在时走 `CreateDataProperty` 直插；
+  ③ `push` 收尾那次 `Set(O,"length")` 在快路成立时跳过（`array_set` 已维护 length，唯一不能
+  跳的是 length 只读）。结果 `array:push` 0.09× → **0.18×**、`object:allocate` 0.12× → **0.16×**。
+  顺带 `Property` 64 → 56 字节（`DescriptorFields` 收进一个 `NonZeroU8`，**这条没测出收益**）。
+  `bench.sh` 的基线标记现在可带机器键（`uname -s`-`uname -m`），本机表优先；记录值取
+  「旧记录」与「今天实测」较高者，所以一次重测不会把曾经达到的高度抹掉。`object:allocate`
+  仍差 13%，症状已缩到「造完再读一个字段」，写进了 `m12-plan.md` 指纹 D。
+  `test/language` 23740/23740、`test/built-ins` 18351/18351 不变。
 - 📌 **v0.17.45**（patch）—— **`-T`/`--trace` 真的开始跟踪分配了。**
   这个选项从第一天起就被解析、存下、再没读过：`qjs -T` 什么都不打印。现在
   `Heap::set_trace` 逐次上报 `AllocEvent`，CLI 按参考的 `A <size> -> H<offset>.<size>` /

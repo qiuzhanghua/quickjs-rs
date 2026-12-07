@@ -577,11 +577,15 @@ fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         && !array.has_element_descriptors()
         && array.is_extensible()
         && !interp.prototype_chain_has_indexed_property(&array);
+    // Whether every element went through the dense path, in which case step 7 is a store of
+    // the value `length` already holds.
+    let mut all_dense = dense;
     for value in args {
         if dense && array.array_set(interp.heap, length, value.clone()) {
             length += 1;
             continue;
         }
+        all_dense = false;
         // `Set(O, key, value, true)`: a non-extensible receiver refuses the new index, and
         // a length that cannot be represented is a `TypeError` rather than a wrapped number.
         write_element(interp, &array, length, value.clone())?;
@@ -590,9 +594,19 @@ fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     }
     // §23.1.3.24 step 7: `Set(O, "length", len, true)` runs even with no arguments, and
     // it is observable. `push.call({length: 2**53})` must *clamp* the stored `length` to
-    // `2^53 - 1` — without this step the property kept its old value and the method
+    // `2**53 - 1` — without this step the property kept its old value and the method
     // answered a length it never wrote (`Array/prototype/push/clamps-to-integer-limit`).
-    interp.set_property(&array, "length", crate::object::length_value(length))?;
+    //
+    // **Skipped when `array_set` maintained it**, which is the whole dense case: the store
+    // builds a `PropertyKey` from the string `"length"` and walks the property table, per
+    // *call* — measured 85 ns per call, and v0.14.2 had no such store at all, so
+    // `a.push()` in a loop went 129 → 214 ms per million (v0.17.45 → v0.17.46).
+    //
+    // The one case that must keep it is a read-only `length`: that is precisely the store
+    // §23.1.3.24 step 7 has to fail, so `dense` alone is not enough to skip it.
+    if !(all_dense && array.length_writable()) {
+        interp.set_property(&array, "length", crate::object::length_value(length))?;
+    }
     Ok(crate::object::length_value(length))
 }
 
