@@ -2,6 +2,54 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.48 — 2026-12-08
+
+**NFR-9 的最后一项：`qjs --dump-bytecode`；它当天就抓到一条真 bug。**
+
+`quickjs-compile::disassemble` 从 M2 起就在（`crates/quickjs-compile/tests/disasm_diff.rs` 拿它
+和 `-DDUMP_BYTECODE=1` 的参考编译器逐字节比），但只有 Rust 测试用得到它：想看一眼某个脚本编译
+成什么，得写一个 `#[test]`。handoff 里记着那个临时 example 工具被写了又删、删了又写两次。
+
+### 开关
+
+```
+qjs --dump-bytecode file.js     # 或 -e '…'，或 -I pre.js file.js
+```
+
+- **不执行**：编译完就打印。`-I` 的文件先打印（与求值顺序一致），然后 `-e` 或主文件。
+- **语法模式与运行时一致**：`-m`/`--script` 强制，否则按 `is_module_source` 自动判定。模块的
+  dump 以 `mode: strict` 开头、以 `return_async` 结尾，一眼能看出用的是哪套文法。
+- **在 `Runtime::new` 之前**：dump 是关于编译器的问题，不需要堆、不需要 realm。所以
+  `--dump-bytecode --memory-limit 1` 照样能 dump——引擎本身是被调试对象时，这条很关键。
+- **不进 `--help`**：那段文本与参考逐字节一致（`tests/conformance.rs`），而参考没有这个开关。
+  与 `--module-name` 同一个规矩，文档在 `docs/compatibility.md`。
+- `quickjs::disassemble_source(source, name, as_module, strict)` 是引擎侧的入口，host 也能用。
+
+### 它抓到的 bug
+
+**进入 `catch` 块时，隐藏的完成值槽要重置为 `undefined`。** 参考编译器在那里多两条指令
+（`undefined; put_loc0 <ret>`，`set_eval_ret_undefined`），我们只在 `try` 块上有、`catch` 块上
+没有。于是：
+
+```js
+eval("try { 1; throw 2 } catch (e) { }")   // 参考: undefined   我们(v0.17.47): 1
+```
+
+`try` 块抛之前留下的完成值泄漏到了整个语句上。**test262 的两个套件都是 100% 却没有覆盖它**，
+逐用例差分也不会发现——只有把我们的反汇编和参考的摆在一起看才看得见。修好后这个用例进了
+`disasm_diff.rs`（连同 5 条顶层 `try/catch` 形态），`crates/quickjs-pure/tests/run.rs` 里另有
+一组完成值断言。
+
+已知的两处**故意**不一致（都不是错误答案，写在 `docs/compatibility.md` 末尾）：方法的 `this`
+我们走 `push_this` 而参考物化成局部变量；顶层 `finally` 保存完成值的隐藏局部我们叫
+`<finally.ret>`、参考叫 `<ret>`。
+
+### 数字
+
+`test/language` **23740/23740**、`test/built-ins` **18351/18351**，两个套件的逐用例
+`--outcomes` 在修 bug 前后**完全一致**（编译器改的是完成值，不是通过/失败）。`check.sh`
+退码 0。
+
 ## v0.17.47 — 2026-12-10
 
 **`object:allocate` 剩下的 13% 找到了：不是"读太慢"，是"读从不命中"。**

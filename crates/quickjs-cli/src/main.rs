@@ -47,6 +47,13 @@ struct Options {
     /// imports *itself* by its original name, and without the name the entry is a different
     /// module record from the one the self-import loads.
     module_name: Option<String>,
+    /// `--dump-bytecode`: compile the script and print the bytecode instead of running it.
+    ///
+    /// Also absent from `--help`, and for the same reason (`--module-name` above). The
+    /// reference's `qjs` has no such switch — bytecode is dumped by a `qjsc` built with
+    /// `-DDUMP_BYTECODE=1` — so this is our half of NFR-9's debug surface rather than a
+    /// compatibility feature. See `docs/compatibility.md`.
+    dump_bytecode: bool,
 }
 
 /// `-T`/`--trace`: the writer behind the allocation trace, and the handle that flushes it.
@@ -287,6 +294,73 @@ fn run(ctx: &mut quickjs::Context<'_>, source: &str, filename: &str, strict: boo
     }
 }
 
+/// `--dump-bytecode`: print the bytecode of every unit a run would have compiled, in the
+/// order it would have compiled them, and evaluate nothing.
+///
+/// The order is the same one a run has: `-I` files first, then `-e` or the main file. A dump
+/// that started with the main file would answer a different question than "what will this
+/// program run".
+///
+/// Nothing is evaluated, so `-T` and `-d` have nothing to report; `--dump-bytecode` is the
+/// whole job. That is not a silent no-op: those flags describe a *run*, and this switch's
+/// contract is that the run does not happen.
+fn dump_bytecode(opts: &Options) -> ExitCode {
+    for path in &opts.includes {
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) => {
+                let _ = writeln!(std::io::stderr(), "{path}: {}", os_error(&error));
+                return ExitCode::from(1);
+            }
+        };
+        // `-I` files are evaluated as global scripts, never as modules — see the include loop
+        // in `main`.
+        let code = dump_one(&source, path, false, opts.strict);
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+    }
+    if let Some(expr) = &opts.eval {
+        return dump_one(expr, "<cmdline>", false, opts.strict);
+    }
+    let Some(path) = &opts.file else {
+        return die("qjs: --dump-bytecode needs a script or -e", 2);
+    };
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "{path}: {}", os_error(&error));
+            return ExitCode::from(1);
+        }
+    };
+    // The same autodetection a run uses: `-m`/`--script` force it, and otherwise a file with
+    // `import`/`export` is a module. Dumping the wrong grammar would print the wrong opcodes
+    // for the one construct the two grammars disagree about.
+    let as_module = match opts.module {
+        Some(explicit) => explicit,
+        None => quickjs::is_module_source(&source),
+    };
+    dump_one(&source, path, as_module, opts.strict)
+}
+
+/// Compile one unit and print its dump, or report the compile error the way a run would.
+fn dump_one(source: &str, name: &str, as_module: bool, strict: bool) -> ExitCode {
+    let text = match quickjs::disassemble_source(source, name, as_module, strict) {
+        Ok(text) => text,
+        // The same rendered `SyntaxError` a run prints, from the same `Error::syntax`, and
+        // exit 1 like any other script that does not compile.
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "{error}");
+            return ExitCode::from(1);
+        }
+    };
+    // `write_all`, not `print!`: that panics on `EPIPE`, and paging a long dump through
+    // `head` is how this gets used.
+    let _ = std::io::stdout().write_all(text.as_bytes());
+    let _ = std::io::stdout().flush();
+    ExitCode::SUCCESS
+}
+
 /// Parse the command line the way `qjs.c` does.
 ///
 /// `Err` carries the exit status to return immediately (`--help` and usage
@@ -330,6 +404,7 @@ fn parse_args(args: &[String]) -> Result<Options, ExitCode> {
                             die_raw("expecting module name", 1)
                         })?);
                     }
+                    "dump-bytecode" => opts.dump_bytecode = true,
                     "experimental" => opts.experimental = true,
                     "quit" => opts.quit_only = true,
                     "strip-source" => opts.strip_source = true,
@@ -433,6 +508,16 @@ fn main() -> ExitCode {
         Ok(opts) => opts,
         Err(code) => return code,
     };
+
+    // `--dump-bytecode`: compile and print, then stop. Deliberately *before* the runtime is
+    // built, because dumping needs neither a heap nor a realm — and the case this exists for
+    // is "what does the compiler make of this?", which is a question about the compiler. A
+    // runtime would add a memory limit, host modules and a realm to build, none of which can
+    // change the answer, and `--memory-limit 1` turning a dump into `out of memory` would be
+    // exactly the kind of surprise this file refuses to have.
+    if opts.dump_bytecode {
+        return dump_bytecode(&opts);
+    }
 
     let mut rt = quickjs::Runtime::new();
     // `-T`/`--trace`: every allocation and release, in the reference's format.

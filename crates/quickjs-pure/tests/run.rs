@@ -369,6 +369,42 @@ fn a_script_reports_its_completion_value() {
     assert_eq!(value("'text'"), "text");
 }
 
+#[test]
+fn a_catch_block_starts_from_an_empty_completion() {
+    // §14.15.3: a `catch` block's completion is its own, so a `try` block that threw after
+    // producing a value must not leave that value behind. Every expectation below is what
+    // `oracle/quickjs-master/qjs` prints for the same source.
+    //
+    // This was a silent wrong answer until v0.17.48: the compiler emitted the
+    // `set_eval_ret_undefined` reset for the `try` block but not for the `catch` block, so
+    // the hidden `<ret>` local still held the `try` block's last value. test262 does not
+    // cover it, and nothing else looked at the completion value of a throwing `try` — the
+    // bytecode dump in the CLI is what made the difference visible (the reference has two
+    // instructions there that we did not).
+    assert_eq!(value("try { 1; throw 2 } catch (e) { }"), "undefined");
+    assert_eq!(value("try { 1 } catch (e) { }"), "1");
+    assert_eq!(value("try { throw 2 } catch (e) { 3 }"), "3");
+    assert_eq!(
+        value("try { 1; throw 2 } catch (e) { } finally { }"),
+        "undefined"
+    );
+    assert_eq!(value("try { 1; throw 2 } catch (e) { 3; }"), "3");
+    // `eval` shares the rule, and the value it answers is what a caller sees.
+    assert_eq!(
+        eval("print(eval('try { 1; throw 2 } catch (e) { }'))"),
+        "undefined\n"
+    );
+    assert_eq!(
+        eval("function f(){ return eval('try { 1; throw 2 } catch (e) { }'); } print(f());"),
+        "undefined\n"
+    );
+    // A `catch` that rethrows still reports the new exception, not the old value.
+    assert_eq!(
+        eval("try { eval('try { 1; throw 2 } catch (e) { throw e; }') } catch (e) { print(e); }"),
+        "2\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Silent-wrong-answer regressions
 //

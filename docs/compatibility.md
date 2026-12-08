@@ -39,9 +39,14 @@ decision someone has to make rather than work someone has to do; the third is a 
    the dispatch loop alone is 39.5% of that case's self cost, and Rust has no computed goto.
    Either the dispatch is re-architected or the requirement is formally amended. The document
    says the threshold is not to be lowered, so the decision is the former.
-3. **NFR-9's debug surface is one switch short**: the CLI exposes no bytecode disassembly,
-   even though `quickjs-compile::disassemble` exists and is what the differential tests use
-   (`-T`/`--trace` was the other half of this item until v0.17.45 wired it to the heap).
+3. ~~**NFR-9's debug surface is one switch short**~~ — closed: `-T`/`--trace` was wired to
+   the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.
+   It prints the reference compiler's own text, and
+   `crates/quickjs-cli/tests/dump_bytecode.rs` compares it against `qjsc-dump` byte for byte.
+   It is **absent from `--help`** (that text is asserted identical to the reference, which has
+   no such flag — same rule as `--module-name`, see below), and it is not byte-identical to
+   the reference everywhere: see "what the bytecode dump disagrees about" at the end of this
+   file.
 
 ## The crates, and what each one is for
 
@@ -178,3 +183,28 @@ It is deliberately **absent from `--help`**, because that text is asserted byte-
 the reference's (`crates/quickjs-cli/tests/conformance.rs`) and documentation output is part
 of a CLI's compatibility surface. A tool that needs it knows where to look; that is this
 section.
+
+## What the bytecode dump disagrees about
+
+`qjs --dump-bytecode` prints the reference's own `js_dump_function_bytecode` format, and
+`crates/quickjs-compile/tests/disasm_diff.rs` compares our compiler's output against a
+`-DDUMP_BYTECODE=1` build over ~450 programs. Two differences are known and deliberate, so
+that a reader who diffs a dump by hand knows which ones are old news:
+
+1. **A method whose body uses `this`.** The reference materialises `this` into a local at
+   function entry (`locals: 0: var this` / `push_this` / `put_loc0 this` / `get_loc0 this`),
+   because in its model `this` must be a binding that a closure or an `eval` can capture. Ours
+   reads it straight from the frame (`push_this` at the use site), which is this engine's own
+   frame design and not a semantic difference: `test/language` is 100%, including the
+   method/`this`/closure cases.
+2. **A hidden local's name.** Where a top-level `finally` saves the completion value, we park
+   it in a local named `<finally.ret>`; the reference uses a second local also called `<ret>`.
+   The instructions are identical, and the name stays because `completion_slot()` finds the
+   real `<ret>` *by name* — two locals with that name would make the lookup ambiguous.
+
+Neither is a wrong answer. A difference that **is** a wrong answer is not on this list;
+`try`/`catch` was on it for one afternoon in v0.17.48 — the reference resets the hidden
+completion slot when entering a `catch` block, we did not, and
+`eval("try { 1; throw 2 } catch (e) { }")` therefore answered `1`. Comparing a dump against
+the reference is what found it, and the case is now in `disasm_diff.rs` so it cannot come
+back quietly.

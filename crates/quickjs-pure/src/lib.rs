@@ -198,6 +198,47 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// get it.
 pub use js_parse::is_module_source;
 
+/// The bytecode [`Context::eval`] (or a module's compile step) would run, as text.
+///
+/// This is NFR-9's "bytecode disassembly" surface. It is a *free function* rather than a
+/// method because it needs nothing from a runtime: no heap, no realm, no globals. That is a
+/// property worth keeping — a dump of a file that does not run is a thing you want when the
+/// engine itself is what you are debugging, and requiring a runtime (with its memory limit
+/// and its host modules) to print a function's instructions would make the tool useless in
+/// exactly that case.
+///
+/// The text is the reference's own `js_dump_function_bytecode` format, byte for byte:
+/// `crates/quickjs-compile/tests/disasm_diff.rs` compares our dump against a
+/// `-DDUMP_BYTECODE=1` build over several hundred programs, so what a reader sees here is
+/// what `qjsc-dump` would print for the same source. `as_module` picks the module grammar
+/// (`import`/`export`, top-level `await`, `import.meta`); `strict` is `qjs --strict`, which
+/// is a *parse* mode, not a prepended `"use strict"` (that would move every column).
+pub fn disassemble_source(
+    source: &str,
+    name: &str,
+    as_module: bool,
+    strict: bool,
+) -> Result<String> {
+    let program = if as_module {
+        js_parse::parse_module(source)
+    } else if strict {
+        js_parse::parse_script_strict(source)
+    } else {
+        js_parse::parse_script(source)
+    }
+    .map_err(|error| Error::syntax(&error, name))?;
+    let mut code = if as_module {
+        js_compile::compile_module_with_source(&program, source)
+    } else {
+        js_compile::compile_script_with_source(&program, source)
+    }
+    .map_err(|error| Error::syntax(&error, name))?;
+    // The dump prints positions, and the file name is the host's to supply — the parser
+    // never sees it. Same call the two eval paths make for the same reason.
+    code.set_filename(name);
+    Ok(js_compile::disassemble(&code))
+}
+
 /// A JavaScript runtime: one heap, one memory limit, one set of host hooks.
 ///
 /// Mirrors the role of `JSRuntime` in the QuickJS C API.

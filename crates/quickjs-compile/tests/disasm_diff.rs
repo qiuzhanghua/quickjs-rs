@@ -828,6 +828,26 @@ fn try_catch_finally_matches_the_reference() {
         // `break` out of a `finally` has to drop both its slots.
         // `return` inside a `finally`.
         "function f(){ try { a(); } finally { return 1; } }",
+        // At the **top level** a body has a hidden `<ret>` completion slot, so each block
+        // that can complete starts with `undefined; put_loc0 <ret>` — the reference's
+        // `set_eval_ret_undefined`, for the `try` block *and* for the `catch` block.
+        //
+        // The catch one was missing until v0.17.48, and it was a wrong answer rather than a
+        // different layout: `eval("try { 1; throw 2 } catch (e) { }")` answered `1`, because
+        // the hidden slot still held the `try` block's last value. Nothing noticed for
+        // several releases; the CLI's `--dump-bytecode` did, on its first afternoon.
+        //
+        // Only `finally` is left out below, and only because of a *name*: when a top-level
+        // `finally` has to save the completion value, the reference parks it in a second
+        // local also called `<ret>` while ours calls its hidden one `<finally.ret>`. The
+        // instructions are identical; the dump prints names. Naming ours `<ret>` too would
+        // make `completion_slot`'s "find the local called `<ret>`" ambiguous, so the name
+        // stays and the case stays out.
+        "try { a(); } catch(e) { b(e); }",
+        "try { a(); throw 1; } catch(e) { }",
+        "try { a(); } catch(e) { }",
+        "try { a(); } catch { }",
+        "try { let x = 1; a(x); } catch(e) { let y = 2; b(e, y); }",
     ];
     assert_cases("try_catch_finally_matches_the_reference", &cases);
 }

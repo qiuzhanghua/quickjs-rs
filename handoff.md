@@ -6,7 +6,7 @@
 - 上一台是 macOS（写作 `/Users/q/...`），那台的分母与这台一致，见 §3.3。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **HEAD：v0.17.47**（`test/language` **23740/23740，0 失败**；`test/built-ins` 18351/18351）
+- **HEAD：v0.17.48**（`test/language` **23740/23740，0 失败**；`test/built-ins` 18351/18351）
 - 工作树：干净
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
@@ -54,6 +54,7 @@
 | v0.17.45 | 23740 | ±0 | 不是语义：`-T`/`--trace` 从"解析了从来没读过"变成真的跟踪分配 |
 | v0.17.46 | 23740 | ±0 | 不是语义：NFR-2 ③ 报的两条回归（`array:push` 2×、`object:allocate` 1.5×） |
 | v0.17.47 | 23740 | ±0 | 不是语义：`object:allocate` 剩下的 13% —— 属性内联缓存的 own 候选不再需要接收者身份（0.16× → 0.30×） |
+| v0.17.48 | 23740 | ±0 | **是语义**：`qjs --dump-bytecode`（NFR-9 收尾）；它当天抓到 `catch` 块没重置完成值——`eval("try{1;throw 2}catch(e){}")` 答 1 |
 
 **`test/language` 已经没有失败用例了**（v0.17.44 起；v0.17.45–47 三轮都是性能/工具，
 语义一行没动，两个套件的数字与逐用例结论都没变）。剩下的 92 条跳过都各有理由（见
@@ -164,7 +165,7 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 ```sh
 git clone git@github.com:qiuzhanghua/quickjs-rs.git
 cd quickjs-rs
-git log --oneline -1              # 应当是 v0.17.47
+git log --oneline -1              # 应当是 v0.17.48
 
 # test262：Linux 上要自己 clone（macOS 那台在 /tmp/test262-380d42b7）
 git clone --depth 1 --filter=blob:none --sparse \
@@ -368,6 +369,31 @@ trap；再加一条纵深防御：标着 `scratch` 但不在本仓库 `target/` 
    `./scripts/publish.sh` 直接 `权限不够`。改脚本后必须 `git diff --summary` 看 mode，
    用 `chmod +x` 补回来——`git ls-tree HEAD` 里是 `100755`。
 
+### 6.5f v0.17.48：工具当天就还本了
+
+**一个"只是调试用"的开关，接完第一个下午就抓到一条真 bug。** 有了 `--dump-bytecode` 之后做的
+第一件事是拿它和 `qjsc-dump` 比同一份源码，于是看见参考实现在**进入 `catch` 块时**多两条指令
+（`undefined; put_loc0 <ret>`）：`set_eval_ret_undefined` 对 `try` 块和 `catch` 块都调，我们只
+在 `try` 块上调。后果不是一个不一样的布局，是一个**答错**：`eval("try { 1; throw 2 } catch (e)
+{ }")` 答 `1`，参考答 `undefined` —— `try` 块抛之前留下的完成值泄漏到了整个语句上。
+
+**为什么两个套件 100% 也没发现**：test262 没有这条；而"和参考逐用例比 PASS/FAIL"这种差分，
+对一个**答错但不抛**的用例毫无办法（两边都 PASS）。能发现的只有"把中间产物摆在一起看"。
+这条经历过三次同类（§6.5 的表里"语义类的坑：都是答错而不是崩溃"），这是第四次，**而这次是
+工具发现的，不是人想到的** —— 所以工具不是锦上添花。
+
+**踩到的两个坑**：
+
+1. **`Interp::execute` 之外，另一处"体积预算"是隐藏局部变量的名字**。参考把顶层 `finally` 保存
+   完成值的局部也叫 `<ret>`，我们的叫 `<finally.ret>`；指令一模一样，dump 里就是一行差异。
+   想"对齐"就得让两个局部同名，而 `completion_slot()` 是**按名字**找 `<ret>` 的——改名会让它
+   找到错的那个。**判断一条差异该不该修，看它是不是可观察的**：名字不可观察（dump 之外没人
+   看得见），所以记进 `docs/compatibility.md` 就够了，不进代码。
+2. **给 `bench.sh` 之外的脚本加断言，先看它会不会让 SKIPPED 变成静默通过**。这一轮新写的 CLI
+   测试里有一条要与 `qjsc-dump` 逐字节比：`qjsc-dump` 不在时它 `eprintln!("skipping…")` 然后
+   返回——和其它差分测试一致，但**这意味着"dump 与参考一致"这句话在没有 oracle 的机器上
+   无人验证**。要么装 oracle，要么知道自己在看一条 SKIPPED。
+
 ### 6.5e v0.17.47 新踩的三个（都是性能类的"答对但慢"，最难发现）
 
 **（1）"这个缓存项会不会被校验"和"这个缓存项还准不准"是两个问题。** 属性缓存改成
@@ -565,6 +591,8 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
 - [x] ~~**`docs/m12-plan.md` 需要一张 Linux 的性能基线表**~~ —— v0.17.46 补上（带机器键
   `<!-- nfr2-baseline Linux-x86_64 -->`），v0.17.47 按新口径重记一次。`bench.sh` 优先读这张，
   没有标记时回退到 canonical 并在屏幕上说明
+- [x] ~~**NFR-9 的字节码反汇编**~~ —— v0.17.48：`qjs --dump-bytecode`，并在同一天抓到
+  `catch` 块不重置完成值的 bug（§6.5f）。**NFR-9 四项齐了**
 - [ ] **`object:allocate` 之后的下一个性能目标**：`call:recursion` 0.10×（地板 0.15×），
   自耗在帧架构上，不是内联缓存能救的；`property:method-call` 0.13–0.14× 与
   `global:write` 0.12× 也压线。判据不下调，见 `docs/requirements.md` §4

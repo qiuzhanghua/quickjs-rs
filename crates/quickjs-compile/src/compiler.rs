@@ -4351,14 +4351,17 @@ impl Compiler {
         handler: &Option<CatchClause>,
         finalizer: Option<&[Stmt]>,
     ) -> Result<(), SyntaxError> {
-        self.reset_value();
-
         let catch_label = self.new_label();
         let catch2_label = self.new_label();
         let finally_label = self.new_label();
         let end_label = self.new_label();
 
         self.emit_jump(Opcode::Catch, catch_label, &[]);
+        // `set_eval_ret_undefined` in the reference, and in the reference's *order*: after
+        // the handler edge, before the body. Both forms are unobservable here (`undefined`
+        // cannot throw), but the dump is compared byte for byte against `qjsc-dump`, so the
+        // order is part of the contract (`crates/quickjs-compile/tests/disasm_diff.rs`).
+        self.reset_value();
 
         // The guarded block. `break` may not target it, so its entry exists purely
         // to unwind: a jump out has to discard the catch offset and run the
@@ -4413,6 +4416,17 @@ impl Compiler {
                 None => self.emit(Opcode::Drop, &[]),
             }
             self.emit_jump(Opcode::Catch, catch2_label, &[]);
+            // §14.15.3: the catch block's completion starts from **empty**, so an exception
+            // thrown by the `try` block must not leave its own completion behind. Without
+            // this reset `eval("try { 1; throw 2 } catch (e) { }")` answered `1` where the
+            // spec — and the reference — answer `undefined`, and the same leak made
+            // `f(){ return eval("try { 1; throw 2 } catch (e) { }") }` answer `1`.
+            //
+            // The reference's `set_eval_ret_undefined` for the catch block, in its place:
+            // after the catch-block handler edge, before the body. Its bytecode has these
+            // two instructions and ours did not, which is how the bug was noticed — the
+            // dump tool that ships with this CLI compared the two.
+            self.reset_value();
 
             self.push_jump_target(JumpTarget {
                 names: Vec::new(),

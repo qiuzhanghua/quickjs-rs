@@ -24,6 +24,17 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.48**（patch）—— **NFR-9 的最后一项：`qjs --dump-bytecode`。**
+  `quickjs-compile::disassemble` 从 M2 起就存在，但只有 Rust 测试用得到它——想看一眼某个脚本编译
+  成什么，只能写一个 `#[test]`。现在 `qjs --dump-bytecode file.js`（或 `-e '…'`）编译并打印，
+  **不执行**；文本就是参考实现 `js_dump_function_bytecode` 的格式，`qjs --dump-bytecode` 与
+  `qjsc-dump` 对同一文件逐字节相同（CLI 测试直接比）。dump 在**建 runtime 之前**做：它是对
+  编译器的问题，不需要堆也不需要 realm，所以 `--memory-limit 1` 也能 dump。与 `--module-name`
+  一样**不写进 `--help`**（那段文本与参考逐字节一致），文档在 `docs/compatibility.md`。
+  工具当天就抓到一条真 bug：参考实现在进入 `catch` 块时会把隐藏的完成值槽重置为 `undefined`，
+  我们没有——`eval("try { 1; throw 2 } catch (e) { }")` 因此答 **1** 而不是 `undefined`
+  （test262 没覆盖这条，100% 也没发现）。修好后该用例进了 `disasm_diff.rs`。
+  `test/language` 23740/23740、`test/built-ins` 18351/18351 不变（逐用例差分一致）。
 - 📌 **v0.17.47**（patch）—— **`object:allocate` 剩下的 13% 是「读的命中率」，不是「读太慢」。**
   上一版把症状缩到「造一个三字段字面量再读一个字段，比 v0.14.2 慢 39 ms/百万」。这一版量出来
   真因：属性内联缓存的槽由 `(接收者地址, 名字, site)` 混出来，而字面量每轮都是**新对象**、
@@ -809,11 +820,11 @@ cargo run -p qjs -- --help    # 与上游 qjs --help 逐字节一致
 | 声明冲突 | 同上 | **55** 条作用域冲突用例一致（27 拒绝 + 28 接受，标签本身也被校验） |
 | 重复声明/重复参数 | 同上 + `SyntaxError` 的位置 | **41** 条重复声明用例一致（脚本 + 模块各一遍，共 82 项检查，消息与位置全对）+ **24** 条重复参数用例一致（同样比消息与位置） |
 | 上游语料 | 同上 | `tests/` 的 **8** 个文件 + `examples/` 的 **1** 个一致（见下） |
-| 字节码 | `qjsc-dump`（`-DDUMP_BYTECODE=1`）逐 opcode 反汇编 | **422** 条用例逐字节比较，0 差异 |
+| 字节码 | `qjsc-dump`（`-DDUMP_BYTECODE=1`）逐 opcode 反汇编 | **427** 条用例逐字节比较，0 差异 |
 | TDZ/作用域 | 同上 + **27** 条不变量测试 | 作用域链、check 操作码、捕获与关闭全部对齐 |
 | break/continue/标签 | 同上 | **20** 条用例一致；跳转目标栈、多层标签、do-while 的 test 与 for 的 update 全对 |
 | switch | 同上 | 18 条用例一致；fallthrough、`default` 任意位置、空 `case` 链全对 |
-| try/catch/finally | 同上 | 25 条用例一致；异常链、三个作用域、空 finally 消除、跨 try 的 return/break/continue 全对 |
+| try/catch/finally | 同上 | 30 条用例一致；异常链、三个作用域、空 finally 消除、跨 try 的 return/break/continue 全对，以及顶层 `catch` 块重置完成值那两条 |
 | for-in / for-of | 同上 | **24** 条用例一致；迭代器关闭、穿越循环时的记录释放、跨层 break/continue 全对 |
 | 对象与数组字面量 | 同上 | **55** 条用例一致；方法/取值器/计算键/`__proto__`/spread、数组三阶段与索引原子全对 |
 | 赋值 | 同上 | 36 条用例一致；标识符/成员/计算键 × 普通/复合/逻辑三类，含"值是否被丢弃"的 `insert2` 差异 |
