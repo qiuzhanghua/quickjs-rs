@@ -36,24 +36,49 @@
 
 use core::ffi::c_void;
 
-pub mod alloc;
-pub mod atoms;
-pub mod bjson;
-pub mod buffers;
-pub mod builtins_typed;
-pub mod calls;
+// Two modules are the promise, and the rest are the code behind it.
+//
+// `cdefs` is the C structs whose *byte offsets* a caller's compiler bakes into its own object
+// code (`JSClassDef`, `JSCFunctionListEntry`), and `jsvalue` is the NaN-boxed 8-byte layout
+// that `quickjs.h`'s `static inline` functions decode in the caller's translation unit. Both
+// are frozen by the header rather than by this crate. Everything else exists to implement
+// those two and is free to change.
 pub mod cdefs;
-pub mod conversions;
-pub mod convert;
-pub mod host;
-pub mod intrinsics;
 pub mod jsvalue;
+
+#[doc(hidden)]
+pub mod alloc;
+#[doc(hidden)]
+pub mod atoms;
+#[doc(hidden)]
+pub mod bjson;
+#[doc(hidden)]
+pub mod buffers;
+#[doc(hidden)]
+pub mod builtins_typed;
+#[doc(hidden)]
+pub mod calls;
+#[doc(hidden)]
+pub mod conversions;
+#[doc(hidden)]
+pub mod convert;
+#[doc(hidden)]
+pub mod host;
+#[doc(hidden)]
+pub mod intrinsics;
+#[doc(hidden)]
 pub mod module_api;
+#[doc(hidden)]
 pub mod modules;
+#[doc(hidden)]
 pub mod objects;
+#[doc(hidden)]
 pub mod properties;
+#[doc(hidden)]
 pub mod runtime;
+#[doc(hidden)]
 pub mod state;
+#[doc(hidden)]
 pub mod value_helpers;
 
 pub use jsvalue::JsValue;

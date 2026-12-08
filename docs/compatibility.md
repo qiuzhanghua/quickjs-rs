@@ -35,11 +35,31 @@ decision someone has to make rather than work someone has to do; the third is a 
    **package** and moves each JSON out immediately, so that cannot recur, and `--check` fails
    when the snapshot and the code disagree in either direction.
 
-   What is left of the item is the two decisions: **curate the promise** (an item is
-   `internal` when it or any ancestor is `#[doc(hidden)]`; the engine's mechanics —
-   `Job`, `SuspendKind`, `ResumeKind`, `Fused`, `VarSlot`… — are reachable but not promised),
-   and **mark the mechanical enums** so that adding a variant stops being a major change.
-   Neither can be done safely before the gate exists, which is why the gate came first.
+   The two decisions are now made, and the snapshot is what records them:
+
+   | crate | promised | internal |
+   |---|---|---|
+   | `quickjs-pure` | 1524 | 67 |
+   | `quickjs-compile` | 579 | 336 |
+   | `quickjs-capi` | 282 | 373 |
+   | `quickjs-parse` | 240 | 333 |
+   | `quickjs-regexp` | 98 | 0 |
+   | `quickjs-gc` | 45 | 0 |
+   | **total** | **2768** | **1109** |
+
+   The `internal` half is the engine's mechanics: the AST (`js_parse::ast`, 311 items — a
+   frozen AST would mean "this language will never gain syntax"), the instruction set
+   (`js_compile::opcode`), the compiler's state machine, the VM's `Insn`/`Fused`, and in
+   `quickjs-capi` everything that is not the C layout itself — `cdefs` (struct offsets the
+   caller's compiler bakes in) and `jsvalue` (the NaN-boxed 8-byte encoding) stay promised;
+   the sixteen modules implementing them do not.
+
+   The mechanism is `#[doc(hidden)]`, and it is deliberately *not* `pub(crate)`: these types
+   appear in signatures the promise needs (`Context::eval_bytecode` takes `js_compile::bytecode`'s
+   output, `JsObject::reference` answers a `RefTarget`), so making them private would have
+   turned those methods private too — a real break. Hidden modules keep the code compiling and
+   withdraw only the promise. Roots that must stay nameable were re-exported at the crate root
+   first, which is what the `pub use` lines in each `lib.rs` now do.
 2. **NFR-2 ① and ② are not met**: `call:recursion` runs at 0.09× against a 0.15× requirement
    (five of fourteen cases are under the floor, not one), and the dispersion rule fails as a
    consequence. The measurement, and the argument that no

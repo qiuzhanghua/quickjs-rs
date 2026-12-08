@@ -1282,6 +1282,12 @@ impl fmt::Debug for ClassDef {
 /// Boxed inside [`ObjectKind`] because every `ObjectKind` is stored inline in the object
 /// header: an unboxed `Rc` plus a pointer plus an id would widen *every* object in the
 /// realm to no purpose.
+/// The implementation behind an opaque host value.
+///
+/// Internal: no caller outside this workspace names it, and nothing in a *promised*
+/// signature requires it to be nameable. `pub` only because the engine is split across
+/// crates. See `docs/api-surface.txt`.
+#[doc(hidden)]
 pub struct HostData {
     /// Which class this is an instance of.
     pub class_id: ClassId,
@@ -1778,6 +1784,12 @@ fn atom_key_of(atom: &js_compile::bytecode::Atom) -> PropertyKey {
 }
 
 /// The reference cells a closure captured from enclosing scopes.
+/// The closure environment a function captures; the engine builds it, a caller only passes one along.
+///
+/// Internal: no caller outside this workspace names it, and nothing in a *promised*
+/// signature requires it to be nameable. `pub` only because the engine is split across
+/// crates. See `docs/api-surface.txt`.
+#[doc(hidden)]
 pub struct ClosureEnv {
     /// Indexed the way the bytecode's closure-variable table indexes them.
     pub cells: Vec<Gc<Cell>>,
@@ -1810,6 +1822,12 @@ pub struct ClosureEnv {
 /// global object: `function f() { eval("var x = 1") } f(); x` is a `ReferenceError`, and
 /// two calls to `f` get two `x`s. Each entry therefore records the phase it was declared
 /// in, so a lookup from the parameter list cannot see a body declaration.
+/// The per-activation local slots.
+///
+/// Internal: no caller outside this workspace names it, and nothing in a *promised*
+/// signature requires it to be nameable. `pub` only because the engine is split across
+/// crates. See `docs/api-surface.txt`.
+#[doc(hidden)]
 pub struct LocalVars {
     names: std::cell::RefCell<Vec<LocalVar>>,
 }
@@ -1928,6 +1946,12 @@ impl Trace for ClosureEnv {
 /// the same variable, and a copy would not. The compiler puts every binding of a
 /// function that contains a direct `eval` into a cell, so in practice that is all of
 /// them.
+/// The `eval` scope chain a closure carries.
+///
+/// Internal: no caller outside this workspace names it, and nothing in a *promised*
+/// signature requires it to be nameable. `pub` only because the engine is split across
+/// crates. See `docs/api-surface.txt`.
+#[doc(hidden)]
 pub struct EvalScope {
     /// In lookup order: the innermost binding for a name first.
     pub names: Vec<(String, Gc<Cell>)>,
@@ -2174,6 +2198,12 @@ impl ObjectKind {
 /// Boxed inside the [`ObjectKind`] variant because it holds a vector plus a value, and every
 /// `ObjectKind` is stored inline in the object header — an unboxed field this wide would
 /// make *every* object in the realm that much larger.
+/// A `FinalizationRegistry` cell’s bookkeeping.
+///
+/// Internal: no caller outside this workspace names it, and nothing in a *promised*
+/// signature requires it to be nameable. `pub` only because the engine is split across
+/// crates. See `docs/api-surface.txt`.
+#[doc(hidden)]
 pub struct FinalizationState {
     /// One entry per successful `register` call.
     pub registrations: Vec<Registration>,
@@ -2273,6 +2303,12 @@ pub struct Registration {
 /// the target and handler are no longer reachable — which is the whole point of
 /// `Proxy.revocable`.
 #[derive(Default)]
+/// A proxy’s target/handler pair.
+///
+/// Internal: no caller outside this workspace names it, and nothing in a *promised*
+/// signature requires it to be nameable. `pub` only because the engine is split across
+/// crates. See `docs/api-surface.txt`.
+#[doc(hidden)]
 pub struct ProxyState {
     /// The object the traps receive, or `None` once revoked.
     pub target: Option<Gc<JsObject>>,
@@ -2298,6 +2334,12 @@ pub struct ProxyState {
 /// Behind an `Rc` for the same reason a proxy's slots are: the `resolve` and `reject`
 /// functions handed to an executor have to settle *this* promise later, from a call site
 /// that only has the function.
+/// A promise’s internal state cell.
+///
+/// Internal: no caller outside this workspace names it, and nothing in a *promised*
+/// signature requires it to be nameable. `pub` only because the engine is split across
+/// crates. See `docs/api-surface.txt`.
+#[doc(hidden)]
 pub struct PromiseState {
     /// Pending, or the value it settled with.
     pub status: PromiseStatus,
@@ -2329,6 +2371,12 @@ impl Default for PromiseState {
 
 /// What a `Promise` combinator does when its elements settle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which `Promise` combinator is running.
+///
+/// Internal: no caller outside this workspace names it, and nothing in a *promised*
+/// signature requires it to be nameable. `pub` only because the engine is split across
+/// crates. See `docs/api-surface.txt`.
+#[doc(hidden)]
 pub enum CombinatorKind {
     /// The first rejection wins, otherwise an array in input order.
     All,
