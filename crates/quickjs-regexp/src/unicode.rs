@@ -30,6 +30,7 @@ use crate::unicode_tables as tables;
 
 /// A resolved property, ready to answer membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Property {
     /// A `General_Category` value, including the group values `L`, `LC`, `C`, …
     GeneralCategory(GeneralCategory),
@@ -43,6 +44,7 @@ pub enum Property {
 
 /// The `General_Category` tables the generated module exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GeneralCategory {
     /// `Cc`, `Cf`, `Cn`, `Co`, `Cs` and the `C` group.
     C,

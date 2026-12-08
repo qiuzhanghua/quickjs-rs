@@ -40,6 +40,7 @@ pub use js_parse::normalize_specifier;
 /// terminate. A cycle is not an error — it is a graph that must be *linked* depth-first
 /// and then *evaluated* in post-order, and the two-phase split is the mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ModuleStatus {
     /// Loaded and compiled; imports not yet resolved.
     Unlinked,
@@ -74,6 +75,7 @@ pub enum ModuleStatus {
 /// A JSON or text module is not code at all — it is one value exported as `default` — so
 /// it has no body and no imports, which is why this is a flag rather than a second type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ModuleKind {
     /// JavaScript: has a compiled body.
     JavaScript,

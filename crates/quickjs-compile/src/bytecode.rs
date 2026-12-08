@@ -142,6 +142,7 @@ impl FunctionKind {
 /// What a declared name is used for, which decides how it is displayed and how
 /// the function prologue initialises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VarKind {
     /// An ordinary binding.
     Normal,
@@ -297,6 +298,7 @@ impl VarDef {
 /// Where a captured variable actually lives, and therefore how a closure
 /// reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClosureType {
     /// A local of the parent function (`[loc<n>]`).
     Local,
@@ -358,6 +360,7 @@ pub struct ClosureVar {
 
 /// A constant in the pool.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Constant {
     /// A number.
     Number(f64),
@@ -467,6 +470,7 @@ fn escape_js_string(text: &str) -> String {
 
 /// An operand of an instruction during compilation, before addresses are known.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Operand {
     /// No operand.
     None,
@@ -525,6 +529,7 @@ impl Instruction {
 
 /// Where a variable lives in the resolved function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Storage {
     /// Argument slot.
     Arg(u32),
@@ -787,6 +792,7 @@ pub struct EvalPrivate {
 
 /// What a private binding holds — the shape [`EvalPrivate`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvalPrivateKind {
     /// `#x = 1`: a property key.
     Field,

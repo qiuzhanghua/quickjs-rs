@@ -113,6 +113,35 @@ and each has its own promise.
   ECMAScript; when the engine disagrees with the specification, the engine changes. A program
   that depended on the wrong answer is the thing that was broken.
 
+#### Which enums are `#[non_exhaustive]`, and why the rest are not
+
+Thirty-two of the promised enums carry it; the snapshot records which
+(`[non_exhaustive]` in `api-surface.txt`). The split is not "mechanical versus important" —
+it is **whether a caller can act on a variant it has never heard of**:
+
+- **Marked: the variant is a report.** `js_parse::TokenKind`, `Punct`, `Keyword`,
+  `js_compile::Opcode`, `js_compile::bytecode::Constant`, `quickjs::Error`,
+  `quickjs::interp::Job`… A caller switches on these to describe or classify what the engine
+  did, and an unrecognised case has an honest default (`_ => "unknown"`, `_ => return Err`).
+  The project grows these routinely, so promising their closure would make every new token
+  kind a major version.
+- **Not marked: the variant is an instruction.** `quickjs::Turn` is the host's event-loop
+  contract — `Ran`, `Done`, `Wait(delay)`, `Poll(timeout)` — and the host has to *do*
+  something different for each; a `_` arm there would silently drop a scheduling decision.
+  Same for `EvalError` (the C API must decide what to throw), `Signal` (`Throw` or
+  `OutOfMemory` become different exceptions), `PromiseStatus` and `PropertyKey` (mapped to C
+  enum codes and property tables), `ElementType` (mapped to `JS_TYPED_ARRAY_*`),
+  `AllocEvent` (the `-T` trace prints every event), and `js_compile::OpFormat`/`Atom`/
+  `FunctionKind`/`ExportEntry`, which the engine's bytecode decoder matches exhaustively —
+  a new format there must fail to compile, not fall through. `cdefs::CFunctionEnum` is
+  `#[repr(i32)]` and its discriminant *is* the C ABI, and `Value`/`ObjectKind` are excluded
+  for the opposite reason: their variant set is ECMAScript's own semantics, so a new one
+  should be a major version.
+
+That last group is why this could not be done by adding the attribute everywhere: the
+compiler rejected six exhaustive matches inside the workspace, and each rejection was the
+question "should a new variant be handled here?" with the answer *yes*.
+
 ### The C ABI
 
 The ABI is the reference interpreter's, not ours, which changes what "stable" means:

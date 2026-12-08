@@ -57,6 +57,7 @@ enum Step {
 
 /// Why a frame parked, which decides how the resumption is delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SuspendKind {
     /// `initial_yield`: the body has not started. The first `next()` resumes *after* it
     /// without passing a value, because there is no `yield` expression to receive one.
@@ -565,6 +566,7 @@ const RESUME_THROW: i32 = 2;
 /// The queue holds *data* rather than closures because its contents are GC values: a
 /// closure would be invisible to the collector, and a pending reaction is exactly the
 /// kind of thing that must keep its handlers and its promise alive.
+#[non_exhaustive]
 pub enum Job {
     /// A `then` reaction about to run.
     Reaction {
@@ -635,6 +637,7 @@ pub enum Job {
 /// reference counting even though nothing else references it — the same rule the `HostFn`
 /// documentation states from the other side (a host closure must not hold a `Gc`, so the
 /// `Gc` lives here instead).
+#[non_exhaustive]
 pub enum Task {
     /// A `setTimeout` that is due at `due_at`.
     ///
@@ -915,6 +918,7 @@ impl js_gc::Trace for Job {
 
 /// Which of `%GeneratorPrototype%`'s three methods resumed a generator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResumeKind {
     /// The generator was just created and is being run to its first suspension.
     Start,
@@ -1043,6 +1047,7 @@ pub struct WellKnownSymbols {
 /// A typed accessor beats passing a name around: a typo is a compile error rather than
 /// an `undefined` key that quietly matches nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WellKnown {
     /// `Symbol.toPrimitive`.
     ToPrimitive,
@@ -17287,6 +17292,7 @@ enum NativeCall {
 
 /// What a store does when the object refuses the write.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DeleteFailure {
     /// Raise a `TypeError`, which is what strict mode and every built-in does.
     Throw,
@@ -17306,6 +17312,7 @@ fn is_date_object(interp: &Interp<'_>, object: &Gc<JsObject>) -> bool {
 
 /// Which type `ToPrimitive` prefers when it converts an object.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Hint {
     /// The default hint, which behaves like [`Hint::Number`].
     Default,

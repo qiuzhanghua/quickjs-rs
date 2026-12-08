@@ -62,6 +62,7 @@ impl Span {
 /// `get`, `set`, `from`, `as`, `target`, …) are *not* keywords here: they are
 /// identifiers whose meaning the parser decides, exactly like an engine does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Keyword {
     /// `break`
     Break,
@@ -252,6 +253,7 @@ impl fmt::Display for Keyword {
 /// Every punctuator in ECMAScript 2025, longest-first where it matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs)]
+#[non_exhaustive]
 pub enum Punct {
     LBrace,
     RBrace,
@@ -388,6 +390,7 @@ impl Punct {
 
 /// The value of a numeric literal.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum NumberLiteral {
     /// Integer that fits in `i32` (and in 53 bits of precision): kept exact.
     Int(i32),
@@ -407,6 +410,7 @@ pub struct BigIntLiteral {
 
 /// Which part of a template literal a token is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TemplateKind {
     /// `` `text` `` — no substitution.
     NoSubstitution,
@@ -432,6 +436,7 @@ pub struct TemplateToken {
 
 /// A lexical token.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TokenKind {
     /// End of input.
     Eof,

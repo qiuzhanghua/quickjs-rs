@@ -137,6 +137,7 @@ pub enum EvalError {
 
 /// Error raised by the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The source did not parse, or did not compile.
     Syntax(String),
