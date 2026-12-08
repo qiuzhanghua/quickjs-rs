@@ -172,8 +172,13 @@ say "   crates.io       : $([[ $on_registry -eq 1 ]] && echo "quickjs-capi $vers
 # The one state that cannot be resumed safely: the local tag exists but points somewhere
 # other than HEAD, while the release does not exist yet. That means the bump was committed
 # after the tag, and pushing would publish the wrong tree under the right number.
+#
+# `^{commit}` matters: `create_tag` makes an **annotated** tag, so `git rev-parse v0.17.49`
+# answers the tag *object*'s SHA and comparing it to HEAD's commit SHA fails every time.
+# The first run of this check after v0.17.49 did exactly that — refused to publish a tag
+# that did point at HEAD — which is why the dereference is spelled out here.
 if [[ -n "$local_tag" && $has_release -eq 0 ]]; then
-    [[ "$(git rev-parse "$tag")" == "$(git rev-parse HEAD)" ]] \
+    [[ "$(git rev-parse "$tag^{commit}")" == "$(git rev-parse HEAD)" ]] \
         || die "tag $tag exists but does not point at HEAD, and no release was made from it.
        Move it (git tag -f) only if you are sure nothing was published from it."
 fi
