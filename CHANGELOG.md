@@ -2,6 +2,46 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.17.49 — 2026-12-09
+
+**建 realm 的开销：realm 里那两段 JS 改成 build 时预编译，`qjs -e '1+1'` 从 32.8M 条指令降到 8.0M。**
+
+上一版记下的发现是：`qjs -e '1+1'` 要 32.8M 条指令，参考 3.2M；可 `qjs -q`（不建 realm）我们
+反而更快（2.3M 对 3.2M）。也就是说差距全在**建 realm**，而其中最大的一块是：两个内建是**用
+JavaScript 写的**（`Array.fromAsync`、async-from-sync 包装器，各一两百行），每次建 realm 都
+现跑一遍词法、解析、编译。一个只算 `1+1` 的进程在跑词法器。
+
+### 改法
+
+源码搬到 `crates/quickjs-pure/src/builtins/from_async.js` 与 `async_from_sync.js`，
+`scripts/gen-builtin-bytecode.py` 用 `quickjs-aot` 的 `compile_script_source`（也就是 `qjsc`
+自己那条路，不另写一份编译器）把它们编成 `js_compile::serialize` 的字节码，写进签入的
+`builtins/builtin_bytecode.rs`。启动时只 `deserialize` 并执行，走新加的
+`Interp::eval_builtin_bytecode`。
+
+参考实现也是这么干的（`repl.c: $(QJSC) repl.js`）：**JavaScript 内建在 build 时编译一次**。
+
+- `scripts/check.sh` 新增 `gen-builtin-bytecode.py --check`。字节码格式带版本号，编译器一改签入
+  的 blob 就过期；过期的 blob 在运行时是响亮的 `InternalError`，这条检查把它提前成 build 错误。
+- 行为不变：`name`/`length`、`Function.prototype.toString` 的 `[native code]` 形式、栈里的
+  `<builtin>` 帧、两个 `await` 点与 `IfAbruptCloseAsyncIterator` 的次序，全部照旧
+  （`tests/builtins.rs` 那组用例钉的就是这些）。两个套件仍是 23740/23740 与 18351/18351。
+
+| `qjs -e '1+1'`（`taskset -c 2 perf stat`） | 改前 | 改后 | 参考 |
+|---|---|---|---|
+| 指令数 | 32.8M | **8.0M** | 3.2M |
+| 墙钟（200 次取最小） | 6.5 ms | **1.47 ms** | 0.76 ms |
+| `malloc` 次数 | 42 000 | **9 663** | 62 |
+
+### 顺手否掉一条：属性缓存按需分配没有收益
+
+profile 里 `Interp::new` 的 `resize_with`（4096 项、328 KB）占启动的 11% 样本，看起来是"白
+写"。改成第一次未命中再分配，三组对照下来**反而多 1% 指令**、墙钟在噪声内——因为任何读属性的
+程序第一次未命中就会把表填满（`property:monomorphic` 的命中率实测 **100.0%**），省下的写只
+发生在"一个属性都不读"的程序上，而代价是快路每次多一个判断。已回退，教训写在
+`docs/m12-plan.md` 指纹 D 续 3：**1.4 ms 进程里"11% 的 profile"只有几十微秒，占比会把一切
+放成可操作的样子**。
+
 ## v0.17.48 — 2026-12-08
 
 **NFR-9 的最后一项：`qjs --dump-bytecode`；它当天就抓到一条真 bug。**

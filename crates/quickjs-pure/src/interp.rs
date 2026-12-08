@@ -1258,6 +1258,14 @@ pub struct Interp<'a> {
     /// The object is held weakly: a cache that held it strongly would keep up to
     /// `FIELD_CACHE_SLOTS` objects alive for the life of the interpreter, which is a leak a
     /// program cannot see and cannot work around.
+    ///
+    /// **Filled eagerly, and that was measured.** A profile of `qjs -e '1+1'` put the
+    /// `resize_with` at 11% of samples, which looked like 328 KB of free startup cost; making
+    /// it lazy measured *the same* wall clock (1.45 ms vs 1.47 ms, inside noise) and 1% *more*
+    /// instructions, because the table is filled on the first property read anyway and the
+    /// fast path pays an `Option` per lookup. A share of samples during a 1.4 ms start is a
+    /// few tens of microseconds, which is what "11%" meant here
+    /// (docs/m12-plan.md, 指纹 D 续 3).
     pub field_cache: Vec<Option<FieldCache>>,
     /// Global lookups, by binding slot. See [`GlobalCache`].
     global_cache: Vec<Option<GlobalCache>>,
@@ -4096,6 +4104,42 @@ impl<'a> Interp<'a> {
         // The frame has to name something, and `<builtin>` is what a stack trace through
         // this code should say.
         code.set_filename("<builtin>");
+        let compiled = Gc::new(self.heap, CompiledCode::new(code));
+        let closure_vars = compiled.code.closure_vars.clone();
+        let env = self.global_env(&closure_vars)?;
+        let this = Value::Object(self.realm.global.clone());
+        self.execute(compiled, env, this, Vec::new(), Value::Undefined)
+    }
+
+    /// Run a builtin whose source was compiled at build time.
+    ///
+    /// This is [`Self::eval_builtin_source`] with the parse and the compile already done by
+    /// `scripts/gen-builtin-bytecode.py`. Those two steps used to run on *every process
+    /// start*: the JavaScript builtins are ~19 KB of source, and compiling them was 79% of
+    /// `qjs -e '1+1'`'s instructions (docs/m12-plan.md, 指纹 D 续 2).
+    ///
+    /// The blob is versioned bytecode, so a blob from another compiler version is a loud
+    /// internal error rather than a misread instruction stream. That can only happen if the
+    /// checked-in blob is stale, which `scripts/gen-builtin-bytecode.py --check` catches
+    /// first — but a build step is not a law, so it is reported here too.
+    ///
+    /// Everything else is identical to the source path: `<builtin>` as the file name (a
+    /// stack trace through the code says it, and `Function.prototype.toString` answers
+    /// `[native code]`), no microtask drain, and the completion value returned.
+    pub fn eval_builtin_bytecode(&mut self, bytes: &[u8]) -> JsResult<Value> {
+        let code = match js_compile::serialize::deserialize(bytes) {
+            Ok(code) => code,
+            Err(error) => {
+                let message = format!("builtin bytecode is unusable: {error}");
+                return Err(Signal::Throw(self.make_error("InternalError", &message)));
+            }
+        };
+        debug_assert_eq!(
+            code.filename.as_deref(),
+            Some("<builtin>"),
+            "a builtin blob must name `<builtin>`: a stack trace and \
+             `Function.prototype.toString` both read it"
+        );
         let compiled = Gc::new(self.heap, CompiledCode::new(code));
         let closure_vars = compiled.code.closure_vars.clone();
         let env = self.global_env(&closure_vars)?;

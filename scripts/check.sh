@@ -155,6 +155,16 @@ python3 ./scripts/verify-claims.py
 echo "== scripts/gen-capability-report.py --check (crate README numbers vs the measurement)"
 python3 ./scripts/gen-capability-report.py --check
 
+# The two JavaScript builtins are compiled at *build* time into checked-in blobs
+# (`builtins/builtin_bytecode.rs`). Compiling them during `install` cost every process start
+# the parse and compile of ~19 KB of source — 79% of `qjs -e '1+1'`'s instructions
+# (docs/m12-plan.md, 指纹 D 续 2). A stale blob is not a silent failure: the bytecode format
+# is versioned, so a mismatch is a loud internal error at run time. This check is what makes
+# it a *build* error instead, and what keeps the `.js` sources and the blobs describing the
+# same program.
+echo "== scripts/gen-builtin-bytecode.py --check (precompiled builtin blobs are current)"
+python3 ./scripts/gen-builtin-bytecode.py --check
+
 # Every internal dependency names the version this tree publishes. A stale `^0.16.1` pin
 # is satisfied by the already-published 0.16.2, so `cargo publish` verifies the tarball
 # against the registry copy instead of this tree — and the failure lands in a crate whose

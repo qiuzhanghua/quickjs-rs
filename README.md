@@ -24,6 +24,18 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.17.49**（patch）—— **建 realm 的开销：两个 JavaScript 内建改成 build 时预编译。**
+  `qjs -e '1+1'` 要 32.8M 条指令（参考 3.2M），可 `qjs -q`（不建 realm）我们反而更快（2.3M 对
+  3.2M）——差距全在建 realm，其中最大一块是：`Array.fromAsync` 和 async-from-sync 包装器是
+  **用 JavaScript 写的**，每次启动都现跑一遍词法、解析、编译，一个只算 `1+1` 的进程在跑词法器。
+  现在源码在 `builtins/*.js`，`scripts/gen-builtin-bytecode.py` 用 `qjsc` 那条路在 build 时编成
+  字节码签入，启动只 `deserialize`；`scripts/check.sh` 用 `--check` 保证签入的 blob 不过期
+  （字节码带格式版本，过期是响亮的运行时错误）。`-e '1+1'`：**32.8M → 8.0M** 条指令、
+  **6.5 → 1.47 ms**、**42K → 9.7K** 次 `malloc`（参考 3.2M / 0.76 ms / 62 次）。
+  同时否掉一条顺路想改的：属性缓存 4096 项改按需分配**反而多 1% 指令**——任何读属性的程序第一
+  次未命中就会填满它（`property:monomorphic` 命中率实测 100.0%），已回退，教训写在
+  `docs/m12-plan.md` 指纹 D 续 3。
+  `test/language` 23740/23740、`test/built-ins` 18351/18351 不变（逐用例差分一致）。
 - 📌 **v0.17.48**（patch）—— **NFR-9 的最后一项：`qjs --dump-bytecode`。**
   `quickjs-compile::disassemble` 从 M2 起就存在，但只有 Rust 测试用得到它——想看一眼某个脚本编译
   成什么，只能写一个 `#[test]`。现在 `qjs --dump-bytecode file.js`（或 `-e '…'`）编译并打印，

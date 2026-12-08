@@ -4643,7 +4643,8 @@ print(JSON.stringify(makeGenerator().next()));
 
 #[test]
 fn array_from_async_is_a_real_async_function() {
-    // `fromAsync` is written in JavaScript and compiled at install time, because it is
+    // `fromAsync` is written in JavaScript and compiled at *build* time (see
+    // `scripts/gen-builtin-bytecode.py`), because it is
     // specified as an *async* function: it must answer a promise even when `mapfn` is not
     // callable, and each mapped value is awaited exactly once per iteration.
     assert_eq!(

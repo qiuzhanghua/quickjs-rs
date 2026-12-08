@@ -1185,3 +1185,56 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 **这三条都不进 NFR-2 的 14 个用例**（`bench.sh` 在进程内计时，启动被排除），所以 ① ② 的
 红与它们是两件事。记在这里是为了下一个接手的人知道：**`qjs` 启动慢 3.8 倍这事是真的，
 量过，而且和性能闸门无关。**
+
+#### 指纹 D 续 3：v0.17.49 —— 建 realm 的成本，两条里一条真、一条假
+
+在上一条的建议顺序上做完了前两条。结论不一样，所以分开记。
+
+**第 1 条是真的，也是最大的一块。** `from_async.rs` 与 `async_from_sync.rs` 的那两段
+`const SOURCE: &str`（约 700 行 JS）每次建 realm 都跑一遍词法/解析/编译。改法是把源码搬到
+`builtins/from_async.js` / `async_from_sync.js`，用 `scripts/gen-builtin-bytecode.py` 在
+**build 时**编成 `js_compile::serialize` 的字节码，存进签入的 `builtins/builtin_bytecode.rs`，
+启动只 `deserialize`。`Interp::eval_builtin_bytecode` 是这条路，和 `eval_builtin_source` 的
+差别只有"谁来解析"。
+
+`scripts/check.sh` 里加了 `gen-builtin-bytecode.py --check`：字节码格式带版本号，编译器一改
+签入的 blob 就过期，而**过期的 blob 是运行时的响亮错误**——这条检查把那个运行时错误提前成
+build 错误。
+
+| `qjs -e '1+1'`（`taskset -c 2 perf stat -e instructions`） | 改前 | 改后 |
+|---|---|---|
+| 指令数 | 32.8M | **8.0M** |
+| 墙钟（200 次取最小） | 6.5 ms | **1.47 ms** |
+| `malloc`（LD_PRELOAD 计数） | 42 000 | **9 663** |
+
+参考实现是 3.2M / 0.76 ms，所以差距从 10× 降到 1.9×。两个套件仍是 23740/23740 与
+18351/18351：`Array.fromAsync` 与 async-from-sync 包装器的行为、`name`/`length`、
+`Function.prototype.toString` 的 `[native code]` 形式、栈里的 `<builtin>` 帧都没有变，
+`builtins.rs` 里那组用例就是钉这个的。
+
+**第 2 条是假的：属性缓存改成按需分配，测不出收益。**
+
+那张 4096 项的表现在在 `Interp::new` 里 `resize_with` 一次。profile 里它是 `qjs -e '1+1'`
+的 **11%** 样本，看起来是"328 KB 白写"，于是改成第一次未命中再分配（快路 `get`、慢路
+`resize`）。三组对照（每组 9 次取最小指令数，或 12×150 次取墙钟）：
+
+| 形态 | 指令数 | 墙钟中位数 |
+|---|---|---|
+| 预先分配（原） | **7.94M** | 1.471 ms |
+| 按需分配 | 8.01M | 1.474 ms |
+
+按需分配**反而多 1% 指令**、墙钟在噪声内。原因：任何读属性的程序第一次未命中就会把表填满
+（`property:monomorphic` 的命中率是 **100.0%**——1999998 次命中 / 1999999 次查表，见下），
+所以省下的那次写只发生在"一个属性都不读"的程序上，而代价是快路每次多一个 `Option` 判断。
+1.4 ms 的启动里 11% 样本只有几十微秒，**"11% 的 profile"和"11% 的启动时间"在这个尺度上不是
+一回事**——这条教训值得单独写下来：短进程的 `perf` 占比会把一切放成可操作的样子。
+
+顺带量了第 2 条动手前的前置问题（`property:monomorphic` 命中率），结论是**缓存本身没有
+可捡的命中率**：一百万次 `shape.x + shape.y` 是 1999998/1999999 命中，多态用例也是 100%
+（`cached_hit` 的 `own` 候选对同布局的任何接收者成立之后，两个形状共用的是两个不同的
+site）。所以属性缓存剩下来的成本在**命中之后的那几步**，不在"命中率"。
+
+**还剩什么**：启动 8.0M 对 3.2M。`qjs -q`（不建 realm）2.3M 对 3.2M 说明那 2.3M 是解释器
+加 CLI，比参考便宜；剩下的 5.7M 是 realm 里逐项 `Gc::new` 与名字的 `Rc<[u8]>`（第 3 条），
+profile 里已经是长尾（单个符号都在 3% 以下），**没有一处像第 1 条那样值一整块**。
+

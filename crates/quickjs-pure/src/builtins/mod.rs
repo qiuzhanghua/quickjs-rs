@@ -15,6 +15,7 @@ pub(crate) mod array;
 mod async_from_sync;
 mod base64;
 pub mod bigint;
+pub(crate) mod builtin_bytecode;
 pub(crate) mod date;
 pub mod disposable;
 mod error;

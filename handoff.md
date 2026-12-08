@@ -597,12 +597,14 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
   空调用 1276 条对参考 246、`add(s,1)` 1863 对 320、`fib` 每步 2397 对 419（5.7×），
   IPC 3.35 对 4.85。**结论不变**：要动架构（分派或不建帧），不是这一层。数字与量法
   （混合核心必须 `taskset`）在 `docs/m12-plan.md` 指纹 D 续 2、`requirements.md` §4
-- [ ] **下一个真目标：`qjs` 的启动**（`-e '1+1'` 32.8M 条指令对参考 3.2M，墙钟 6.5 ms 对
-  1.7 ms；`-q` 不建 realm 时我们是 2.3M 对 3.2M，更快）。三条来源都量过了，见
-  `m12-plan.md` 指纹 D 续 2：**realm 里 700 行 JS 每次启动现编译**（`from_async.rs` /
-  `async_from_sync.rs` 的 `SOURCE`，`serialize` 现成）、属性缓存 4096 entry 每次 `Interp::new`
-  写一遍（启动自耗 8.45%）、其余是内建函数/属性的逐项分配。**这一块不进 NFR-2 的 14 个用例**
-  （bench 在进程内计时），所以别指望它让 ① ② 变绿
+- [x] ~~**下一个真目标：`qjs` 的启动**~~ —— v0.17.49 做完第一条：realm 里那两段 JS 搬到
+  `builtins/*.js`，`scripts/gen-builtin-bytecode.py` 在 build 时编成字节码签入，启动只
+  `deserialize`。`-e '1+1'` 的 32.8M → **8.0M** 条指令、6.5 → **1.47 ms**、42K → **9.7K** 次
+  `malloc`（参考 3.2M / 0.76 ms）。**第二条是假的**：属性缓存的 4096 项改成按需分配反而多
+  1% 指令（`property:monomorphic` 命中率本来就是 100.0%），已回退，数字与教训在
+  `m12-plan.md` 指纹 D 续 3。剩下的 8.0M 对 3.2M 是第 3 条（realm 里逐项 `Gc::new`），
+  profile 里已是长尾，没有再值一整块的
+
 - [ ] **`call:recursion` 0.10×（地板 0.15×）**：自耗在帧架构与分派上，已按"已知缺口"归档，
   判据不下调；`property:method-call` 0.13–0.14×、`global:write` 0.12× 也压线。
   见 `docs/requirements.md` §4
