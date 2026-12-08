@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 2915 promised, 0 internal, 2915 reachable.
+// Totals: 2768 promised, 1109 internal, 3877 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -77,9 +77,9 @@ js_gc::WeakGc::upgrade() | fn(&self) -> Option<Gc<T>>
 ## internal (0 items)
 
 
-# quickjs-regexp (lib `quickjs_regexp`) — 91 promised, 0 internal
+# quickjs-regexp (lib `quickjs_regexp`) — 98 promised, 0 internal
 
-## promised (91 items)
+## promised (98 items)
 
 quickjs_regexp::Anchoring | enum
 quickjs_regexp::Anchoring::At | variant
@@ -134,6 +134,13 @@ quickjs_regexp::Node::Set | variant
 quickjs_regexp::Node::Start | variant
 quickjs_regexp::Node::WordBoundary | variant
 quickjs_regexp::Node::nullable() | fn(&self) -> bool
+quickjs_regexp::Property | enum
+quickjs_regexp::Property::Binary | variant
+quickjs_regexp::Property::GeneralCategory | variant
+quickjs_regexp::Property::Script | variant
+quickjs_regexp::Property::ScriptExtensions | variant
+quickjs_regexp::Property::holds() | fn(self, cp: u32) -> bool
+quickjs_regexp::Property::is_any() | fn(self) -> bool
 quickjs_regexp::PropertyKind | enum
 quickjs_regexp::Regex | struct
 quickjs_regexp::Regex.flags | field Flags
@@ -176,14 +183,19 @@ quickjs_regexp::unicode::string_property | fn(name: &str) -> Option<&[&[u32]]>
 ## internal (0 items)
 
 
-# quickjs-parse (lib `js_parse`) — 542 promised, 0 internal
+# quickjs-parse (lib `js_parse`) — 240 promised, 333 internal
 
-## promised (542 items)
+## promised (240 items)
 
 js_parse::BigIntLiteral | struct
 js_parse::BigIntLiteral.digits | field String
 js_parse::BigIntLiteral.radix | field u32
 js_parse::EvalContext | struct
+js_parse::EvalContext.arguments_allowed | field bool
+js_parse::EvalContext.in_derived_constructor | field bool
+js_parse::EvalContext.in_method | field bool
+js_parse::EvalContext.new_target_allowed | field bool
+js_parse::EvalContext.private_names | field Vec<String>
 js_parse::Keyword | enum
 js_parse::Keyword::Break | variant
 js_parse::Keyword::Case | variant
@@ -243,6 +255,10 @@ js_parse::NumberLiteral::Float | variant
 js_parse::NumberLiteral::Int | variant
 js_parse::ParseError | type SyntaxError
 js_parse::Parser | struct
+js_parse::Parser::new() | fn(src: &str, module: bool) -> Result<Parser<'a>>
+js_parse::Parser::new_suspensible() | fn(src: &str) -> Result<Parser<'a>>
+js_parse::Parser::parse_program() | fn(&mut self) -> Result<Program>
+js_parse::Parser::set_max_depth() | fn(&mut self, depth: u32)
 js_parse::Position | struct
 js_parse::Position.column | field u32
 js_parse::Position.line | field u32
@@ -353,6 +369,67 @@ js_parse::TokenKind::as_punct() | fn(&self) -> Option<Punct>
 js_parse::TokenKind::describe() | fn(&self) -> String
 js_parse::TokenKind::is_identifier() | fn(&self) -> bool
 js_parse::Wtf8 | struct
+js_parse::Wtf8::allocated_bytes() | fn(&self) -> usize
+js_parse::Wtf8::append_in_place() | fn(&mut self, other: &Wtf8) -> Option<usize>
+js_parse::Wtf8::as_bytes() | fn(&self) -> &[u8]
+js_parse::Wtf8::as_str() | fn(&self) -> Option<&str>
+js_parse::Wtf8::code_point_values() | fn(&self) -> Vec<u32>
+js_parse::Wtf8::code_points() | fn(&self) -> Vec<Wtf8>
+js_parse::Wtf8::code_unit_at() | fn(&self, index: usize) -> Option<u16>
+js_parse::Wtf8::concat() | fn(&self, other: &Wtf8) -> Wtf8
+js_parse::Wtf8::from_code_points() | fn(points: &[u32]) -> Wtf8
+js_parse::Wtf8::from_parts() | fn(bytes: Vec<u8>, valid: bool) -> Wtf8
+js_parse::Wtf8::from_rc_str() | fn(text: &str) -> Wtf8
+js_parse::Wtf8::from_units() | fn(units: &[u16]) -> Wtf8
+js_parse::Wtf8::from_wtf8_bytes() | fn(bytes: &[u8]) -> Option<Wtf8>
+js_parse::Wtf8::is_empty() | fn(&self) -> bool
+js_parse::Wtf8::is_valid() | fn(&self) -> bool
+js_parse::Wtf8::new() | fn(text: impl Into<String>) -> Wtf8
+js_parse::Wtf8::slice_units() | fn(&self, start: usize, end: usize) -> Wtf8
+js_parse::Wtf8::to_source_text() | fn(&self) -> std::borrow::Cow<'_, str>
+js_parse::Wtf8::to_string_lossy() | fn(&self) -> std::borrow::Cow<'_, str>
+js_parse::Wtf8::to_units() | fn(&self) -> Vec<u16>
+js_parse::Wtf8::unit_at() | fn(&self, index: usize) -> Option<Wtf8>
+js_parse::Wtf8::utf16_len() | fn(&self) -> usize
+js_parse::is_module_source | fn(source: &str) -> bool
+js_parse::normalize_specifier | fn(base: &str, specifier: &str) -> String
+js_parse::parse_eval_script | fn(src: &str, strict: bool) -> crate::error::Result<Program>
+js_parse::parse_eval_script_in | fn(src: &str, strict: bool, context: EvalContext) -> crate::error::Result<Program>
+js_parse::parse_expression | fn(src: &str) -> crate::error::Result<Expr>
+js_parse::parse_module | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parse_script | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parse_script_strict | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parse_suspensible_global_eval | fn(src: &str, strict: bool) -> crate::error::Result<Program>
+js_parse::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parser_limits | mod
+js_parse::parser_limits::DEFAULT_MAX_DEPTH | const u32
+js_parse::wtf8 | mod
+js_parse::wtf8::Wtf8 | struct
+js_parse::wtf8::Wtf8::allocated_bytes() | fn(&self) -> usize
+js_parse::wtf8::Wtf8::append_in_place() | fn(&mut self, other: &Wtf8) -> Option<usize>
+js_parse::wtf8::Wtf8::as_bytes() | fn(&self) -> &[u8]
+js_parse::wtf8::Wtf8::as_str() | fn(&self) -> Option<&str>
+js_parse::wtf8::Wtf8::code_point_values() | fn(&self) -> Vec<u32>
+js_parse::wtf8::Wtf8::code_points() | fn(&self) -> Vec<Wtf8>
+js_parse::wtf8::Wtf8::code_unit_at() | fn(&self, index: usize) -> Option<u16>
+js_parse::wtf8::Wtf8::concat() | fn(&self, other: &Wtf8) -> Wtf8
+js_parse::wtf8::Wtf8::from_code_points() | fn(points: &[u32]) -> Wtf8
+js_parse::wtf8::Wtf8::from_parts() | fn(bytes: Vec<u8>, valid: bool) -> Wtf8
+js_parse::wtf8::Wtf8::from_rc_str() | fn(text: &str) -> Wtf8
+js_parse::wtf8::Wtf8::from_units() | fn(units: &[u16]) -> Wtf8
+js_parse::wtf8::Wtf8::from_wtf8_bytes() | fn(bytes: &[u8]) -> Option<Wtf8>
+js_parse::wtf8::Wtf8::is_empty() | fn(&self) -> bool
+js_parse::wtf8::Wtf8::is_valid() | fn(&self) -> bool
+js_parse::wtf8::Wtf8::new() | fn(text: impl Into<String>) -> Wtf8
+js_parse::wtf8::Wtf8::slice_units() | fn(&self, start: usize, end: usize) -> Wtf8
+js_parse::wtf8::Wtf8::to_source_text() | fn(&self) -> std::borrow::Cow<'_, str>
+js_parse::wtf8::Wtf8::to_string_lossy() | fn(&self) -> std::borrow::Cow<'_, str>
+js_parse::wtf8::Wtf8::to_units() | fn(&self) -> Vec<u16>
+js_parse::wtf8::Wtf8::unit_at() | fn(&self, index: usize) -> Option<Wtf8>
+js_parse::wtf8::Wtf8::utf16_len() | fn(&self) -> usize
+
+## internal (333 items)
+
 js_parse::ast | mod
 js_parse::ast::ArrayElement | enum
 js_parse::ast::ArrayElement::Expr | variant
@@ -665,16 +742,6 @@ js_parse::ast::VarDeclKind::is_await_using() | fn(self) -> bool
 js_parse::ast::VarDeclKind::is_lexical() | fn(self) -> bool
 js_parse::ast::VarDeclKind::is_using() | fn(self) -> bool
 js_parse::ast::computed_field_binding | fn(index: usize, is_static: bool) -> String
-js_parse::is_module_source | fn(source: &str) -> bool
-js_parse::normalize_specifier | fn(base: &str, specifier: &str) -> String
-js_parse::parse_eval_script | fn(src: &str, strict: bool) -> crate::error::Result<Program>
-js_parse::parse_eval_script_in | fn(src: &str, strict: bool, context: EvalContext) -> crate::error::Result<Program>
-js_parse::parse_expression | fn(src: &str) -> crate::error::Result<Expr>
-js_parse::parse_module | fn(src: &str) -> crate::error::Result<Program>
-js_parse::parse_script | fn(src: &str) -> crate::error::Result<Program>
-js_parse::parse_script_strict | fn(src: &str) -> crate::error::Result<Program>
-js_parse::parse_suspensible_global_eval | fn(src: &str, strict: bool) -> crate::error::Result<Program>
-js_parse::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
 js_parse::parser | mod
 js_parse::parser::DEFAULT_MAX_DEPTH | const u32
 js_parse::parser::EvalContext | struct
@@ -696,50 +763,387 @@ js_parse::parser::parse_script | fn(src: &str) -> crate::error::Result<Program>
 js_parse::parser::parse_script_strict | fn(src: &str) -> crate::error::Result<Program>
 js_parse::parser::parse_suspensible_global_eval | fn(src: &str, strict: bool) -> crate::error::Result<Program>
 js_parse::parser::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
-js_parse::parser_limits | mod
-js_parse::parser_limits::DEFAULT_MAX_DEPTH | const u32
-js_parse::wtf8 | mod
-js_parse::wtf8::Wtf8 | struct
-js_parse::wtf8::Wtf8::allocated_bytes() | fn(&self) -> usize
-js_parse::wtf8::Wtf8::append_in_place() | fn(&mut self, other: &Wtf8) -> Option<usize>
-js_parse::wtf8::Wtf8::as_bytes() | fn(&self) -> &[u8]
-js_parse::wtf8::Wtf8::as_str() | fn(&self) -> Option<&str>
-js_parse::wtf8::Wtf8::code_point_values() | fn(&self) -> Vec<u32>
-js_parse::wtf8::Wtf8::code_points() | fn(&self) -> Vec<Wtf8>
-js_parse::wtf8::Wtf8::code_unit_at() | fn(&self, index: usize) -> Option<u16>
-js_parse::wtf8::Wtf8::concat() | fn(&self, other: &Wtf8) -> Wtf8
-js_parse::wtf8::Wtf8::from_code_points() | fn(points: &[u32]) -> Wtf8
-js_parse::wtf8::Wtf8::from_parts() | fn(bytes: Vec<u8>, valid: bool) -> Wtf8
-js_parse::wtf8::Wtf8::from_rc_str() | fn(text: &str) -> Wtf8
-js_parse::wtf8::Wtf8::from_units() | fn(units: &[u16]) -> Wtf8
-js_parse::wtf8::Wtf8::from_wtf8_bytes() | fn(bytes: &[u8]) -> Option<Wtf8>
-js_parse::wtf8::Wtf8::is_empty() | fn(&self) -> bool
-js_parse::wtf8::Wtf8::is_valid() | fn(&self) -> bool
-js_parse::wtf8::Wtf8::new() | fn(text: impl Into<String>) -> Wtf8
-js_parse::wtf8::Wtf8::slice_units() | fn(&self, start: usize, end: usize) -> Wtf8
-js_parse::wtf8::Wtf8::to_source_text() | fn(&self) -> std::borrow::Cow<'_, str>
-js_parse::wtf8::Wtf8::to_string_lossy() | fn(&self) -> std::borrow::Cow<'_, str>
-js_parse::wtf8::Wtf8::to_units() | fn(&self) -> Vec<u16>
-js_parse::wtf8::Wtf8::unit_at() | fn(&self, index: usize) -> Option<Wtf8>
-js_parse::wtf8::Wtf8::utf16_len() | fn(&self) -> usize
 
-## internal (0 items)
+# quickjs-compile (lib `js_compile`) — 579 promised, 336 internal
 
-
-# quickjs-compile (lib `js_compile`) — 549 promised, 0 internal
-
-## promised (549 items)
+## promised (579 items)
 
 js_compile::Compiler | struct
+js_compile::Compiler::compile() | fn(self, program: &Program) -> Result<CompiledFunction, SyntaxError>
+js_compile::Compiler::new() | fn(module: bool) -> Compiler
 js_compile::Function | struct
+js_compile::Function.args | field Vec<VarDef>
+js_compile::Function.atoms | field Vec<Atom>
+js_compile::Function.body_start | field (u32, u32)
+js_compile::Function.closure_vars | field Vec<ClosureVar>
+js_compile::Function.code | field Vec<u8>
+js_compile::Function.column | field u32
+js_compile::Function.cpool | field Vec<Constant>
+js_compile::Function.defined_args | field u32
+js_compile::Function.eval_sites | field Vec<EvalSite>
+js_compile::Function.filename | field Option<String>
+js_compile::Function.has_parameter_expressions | field bool
+js_compile::Function.is_arrow | field bool
+js_compile::Function.is_derived_constructor | field bool
+js_compile::Function.is_script_body | field bool
+js_compile::Function.kind | field FunctionKind
+js_compile::Function.line | field u32
+js_compile::Function.module | field Option<Box<ModuleMeta>>
+js_compile::Function.name | field String
+js_compile::Function.positions | field Vec<LineCol>
+js_compile::Function.simple_parameter_list | field bool
+js_compile::Function.source | field Option<String>
+js_compile::Function.stack_size | field u32
+js_compile::Function.strict | field bool
+js_compile::Function.var_ref_count | field u32
+js_compile::Function.vars | field Vec<VarDef>
+js_compile::Function::instructions() | fn(&self) -> Vec<(usize, Instruction)>
+js_compile::Function::jump_targets() | fn(&self) -> Vec<usize>
+js_compile::Function::position_at() | fn(&self, pc: u32) -> Option<(u32, u32)>
+js_compile::Function::set_filename() | fn(&mut self, name: &str)
+js_compile::Function::slot_count() | fn(&self) -> u32
 js_compile::FunctionKind | enum
+js_compile::FunctionKind::Async | variant
+js_compile::FunctionKind::AsyncGenerator | variant
+js_compile::FunctionKind::Generator | variant
+js_compile::FunctionKind::Normal | variant
+js_compile::FunctionKind::is_async() | fn(self) -> bool
+js_compile::FunctionKind::is_generator() | fn(self) -> bool
 js_compile::IMPORT_META_BINDING | const &str
 js_compile::LineCol | struct
+js_compile::LineCol.column | field u32
+js_compile::LineCol.line | field u32
+js_compile::LineCol.pc | field u32
 js_compile::OpFormat | enum
+js_compile::OpFormat::Arg | variant
+js_compile::OpFormat::Atom | variant
+js_compile::OpFormat::AtomLabelU16 | variant
+js_compile::OpFormat::AtomLabelU8 | variant
+js_compile::OpFormat::AtomU16 | variant
+js_compile::OpFormat::AtomU8 | variant
+js_compile::OpFormat::Const | variant
+js_compile::OpFormat::Const8 | variant
+js_compile::OpFormat::I16 | variant
+js_compile::OpFormat::I32 | variant
+js_compile::OpFormat::I8 | variant
+js_compile::OpFormat::Label | variant
+js_compile::OpFormat::Label16 | variant
+js_compile::OpFormat::Label8 | variant
+js_compile::OpFormat::LabelU16 | variant
+js_compile::OpFormat::Loc | variant
+js_compile::OpFormat::Loc8 | variant
+js_compile::OpFormat::None | variant
+js_compile::OpFormat::NoneArg | variant
+js_compile::OpFormat::NoneInt | variant
+js_compile::OpFormat::NoneLoc | variant
+js_compile::OpFormat::NoneVarRef | variant
+js_compile::OpFormat::Npop | variant
+js_compile::OpFormat::NpopU16 | variant
+js_compile::OpFormat::Npopx | variant
+js_compile::OpFormat::U16 | variant
+js_compile::OpFormat::U32 | variant
+js_compile::OpFormat::U8 | variant
+js_compile::OpFormat::VarRef | variant
+js_compile::OpFormat::as_str() | fn(self) -> &str
+js_compile::OpFormat::is_label() | fn(self) -> bool
 js_compile::OpInfo | struct
+js_compile::OpInfo.format | field OpFormat
+js_compile::OpInfo.n_pop | field u8
+js_compile::OpInfo.n_push | field u8
+js_compile::OpInfo.name | field &str
+js_compile::OpInfo.size | field u8
 js_compile::Opcode | enum
+js_compile::Opcode::Add | variant
+js_compile::Opcode::AddBrand | variant
+js_compile::Opcode::AddLoc | variant
+js_compile::Opcode::And | variant
+js_compile::Opcode::Append | variant
+js_compile::Opcode::Apply | variant
+js_compile::Opcode::ApplyEval | variant
+js_compile::Opcode::ArrayFrom | variant
+js_compile::Opcode::AsyncYieldStar | variant
+js_compile::Opcode::Await | variant
+js_compile::Opcode::Call | variant
+js_compile::Opcode::Call0 | variant
+js_compile::Opcode::Call1 | variant
+js_compile::Opcode::Call2 | variant
+js_compile::Opcode::Call3 | variant
+js_compile::Opcode::CallConstructor | variant
+js_compile::Opcode::CallMethod | variant
+js_compile::Opcode::Catch | variant
+js_compile::Opcode::CheckBrand | variant
+js_compile::Opcode::CheckCtor | variant
+js_compile::Opcode::CheckCtorReturn | variant
+js_compile::Opcode::CloseLoc | variant
+js_compile::Opcode::CopyDataProperties | variant
+js_compile::Opcode::Dec | variant
+js_compile::Opcode::DecLoc | variant
+js_compile::Opcode::DefineArrayEl | variant
+js_compile::Opcode::DefineClass | variant
+js_compile::Opcode::DefineClassComputed | variant
+js_compile::Opcode::DefineField | variant
+js_compile::Opcode::DefineMethod | variant
+js_compile::Opcode::DefineMethodComputed | variant
+js_compile::Opcode::DefinePrivateField | variant
+js_compile::Opcode::Delete | variant
+js_compile::Opcode::DeleteVar | variant
+js_compile::Opcode::Div | variant
+js_compile::Opcode::Drop | variant
+js_compile::Opcode::Dup | variant
+js_compile::Opcode::Dup1 | variant
+js_compile::Opcode::Dup2 | variant
+js_compile::Opcode::Dup3 | variant
+js_compile::Opcode::Eq | variant
+js_compile::Opcode::Eval | variant
+js_compile::Opcode::Fclosure | variant
+js_compile::Opcode::Fclosure8 | variant
+js_compile::Opcode::ForAwaitOfNext | variant
+js_compile::Opcode::ForAwaitOfStart | variant
+js_compile::Opcode::ForInNext | variant
+js_compile::Opcode::ForInStart | variant
+js_compile::Opcode::ForOfNext | variant
+js_compile::Opcode::ForOfStart | variant
+js_compile::Opcode::GetArg | variant
+js_compile::Opcode::GetArg0 | variant
+js_compile::Opcode::GetArg1 | variant
+js_compile::Opcode::GetArg2 | variant
+js_compile::Opcode::GetArg3 | variant
+js_compile::Opcode::GetArrayEl | variant
+js_compile::Opcode::GetArrayEl2 | variant
+js_compile::Opcode::GetArrayEl3 | variant
+js_compile::Opcode::GetField | variant
+js_compile::Opcode::GetField2 | variant
+js_compile::Opcode::GetLength | variant
+js_compile::Opcode::GetLoc | variant
+js_compile::Opcode::GetLoc0 | variant
+js_compile::Opcode::GetLoc1 | variant
+js_compile::Opcode::GetLoc2 | variant
+js_compile::Opcode::GetLoc3 | variant
+js_compile::Opcode::GetLoc8 | variant
+js_compile::Opcode::GetLocCheck | variant
+js_compile::Opcode::GetLocCheckthis | variant
+js_compile::Opcode::GetPrivateField | variant
+js_compile::Opcode::GetRefValue | variant
+js_compile::Opcode::GetSuper | variant
+js_compile::Opcode::GetSuperValue | variant
+js_compile::Opcode::GetVar | variant
+js_compile::Opcode::GetVarRef | variant
+js_compile::Opcode::GetVarRef0 | variant
+js_compile::Opcode::GetVarRef1 | variant
+js_compile::Opcode::GetVarRef2 | variant
+js_compile::Opcode::GetVarRef3 | variant
+js_compile::Opcode::GetVarRefCheck | variant
+js_compile::Opcode::GetVarUndef | variant
+js_compile::Opcode::Gosub | variant
+js_compile::Opcode::Goto | variant
+js_compile::Opcode::Goto16 | variant
+js_compile::Opcode::Goto8 | variant
+js_compile::Opcode::Gt | variant
+js_compile::Opcode::Gte | variant
+js_compile::Opcode::IfFalse | variant
+js_compile::Opcode::IfFalse8 | variant
+js_compile::Opcode::IfTrue | variant
+js_compile::Opcode::IfTrue8 | variant
+js_compile::Opcode::Import | variant
+js_compile::Opcode::ImportDefer | variant
+js_compile::Opcode::ImportSource | variant
+js_compile::Opcode::In | variant
+js_compile::Opcode::Inc | variant
+js_compile::Opcode::IncLoc | variant
+js_compile::Opcode::InitCtor | variant
+js_compile::Opcode::InitialYield | variant
+js_compile::Opcode::Insert2 | variant
+js_compile::Opcode::Insert3 | variant
+js_compile::Opcode::Insert4 | variant
+js_compile::Opcode::Instanceof | variant
+js_compile::Opcode::Invalid | variant
+js_compile::Opcode::IsNull | variant
+js_compile::Opcode::IsUndefined | variant
+js_compile::Opcode::IsUndefinedOrNull | variant
+js_compile::Opcode::IteratorCall | variant
+js_compile::Opcode::IteratorCheckObject | variant
+js_compile::Opcode::IteratorClose | variant
+js_compile::Opcode::IteratorGetValueDone | variant
+js_compile::Opcode::IteratorNext | variant
+js_compile::Opcode::Lnot | variant
+js_compile::Opcode::Lt | variant
+js_compile::Opcode::Lte | variant
+js_compile::Opcode::MakeArgRef | variant
+js_compile::Opcode::MakeLocRef | variant
+js_compile::Opcode::MakeVarRef | variant
+js_compile::Opcode::MakeVarRefRef | variant
+js_compile::Opcode::Mod | variant
+js_compile::Opcode::Mul | variant
+js_compile::Opcode::Neg | variant
+js_compile::Opcode::Neq | variant
+js_compile::Opcode::Nip | variant
+js_compile::Opcode::Nip1 | variant
+js_compile::Opcode::NipCatch | variant
+js_compile::Opcode::Nop | variant
+js_compile::Opcode::Not | variant
+js_compile::Opcode::Null | variant
+js_compile::Opcode::Object | variant
+js_compile::Opcode::Or | variant
+js_compile::Opcode::Perm3 | variant
+js_compile::Opcode::Perm4 | variant
+js_compile::Opcode::Perm5 | variant
+js_compile::Opcode::Plus | variant
+js_compile::Opcode::PostDec | variant
+js_compile::Opcode::PostInc | variant
+js_compile::Opcode::Pow | variant
+js_compile::Opcode::PrivateIn | variant
+js_compile::Opcode::PrivateSymbol | variant
+js_compile::Opcode::Push0 | variant
+js_compile::Opcode::Push1 | variant
+js_compile::Opcode::Push2 | variant
+js_compile::Opcode::Push3 | variant
+js_compile::Opcode::Push4 | variant
+js_compile::Opcode::Push5 | variant
+js_compile::Opcode::Push6 | variant
+js_compile::Opcode::Push7 | variant
+js_compile::Opcode::PushAtomValue | variant
+js_compile::Opcode::PushBigintI32 | variant
+js_compile::Opcode::PushConst | variant
+js_compile::Opcode::PushConst8 | variant
+js_compile::Opcode::PushEmptyString | variant
+js_compile::Opcode::PushFalse | variant
+js_compile::Opcode::PushI16 | variant
+js_compile::Opcode::PushI32 | variant
+js_compile::Opcode::PushI8 | variant
+js_compile::Opcode::PushMinus1 | variant
+js_compile::Opcode::PushThis | variant
+js_compile::Opcode::PushTrue | variant
+js_compile::Opcode::PutArg | variant
+js_compile::Opcode::PutArg0 | variant
+js_compile::Opcode::PutArg1 | variant
+js_compile::Opcode::PutArg2 | variant
+js_compile::Opcode::PutArg3 | variant
+js_compile::Opcode::PutArrayEl | variant
+js_compile::Opcode::PutField | variant
+js_compile::Opcode::PutLoc | variant
+js_compile::Opcode::PutLoc0 | variant
+js_compile::Opcode::PutLoc1 | variant
+js_compile::Opcode::PutLoc2 | variant
+js_compile::Opcode::PutLoc3 | variant
+js_compile::Opcode::PutLoc8 | variant
+js_compile::Opcode::PutLocCheck | variant
+js_compile::Opcode::PutLocCheckInit | variant
+js_compile::Opcode::PutPrivateField | variant
+js_compile::Opcode::PutRefValue | variant
+js_compile::Opcode::PutSuperValue | variant
+js_compile::Opcode::PutVar | variant
+js_compile::Opcode::PutVarInit | variant
+js_compile::Opcode::PutVarRef | variant
+js_compile::Opcode::PutVarRef0 | variant
+js_compile::Opcode::PutVarRef1 | variant
+js_compile::Opcode::PutVarRef2 | variant
+js_compile::Opcode::PutVarRef3 | variant
+js_compile::Opcode::PutVarRefCheck | variant
+js_compile::Opcode::PutVarRefCheckInit | variant
+js_compile::Opcode::Regexp | variant
+js_compile::Opcode::Rest | variant
+js_compile::Opcode::Ret | variant
+js_compile::Opcode::Return | variant
+js_compile::Opcode::ReturnAsync | variant
+js_compile::Opcode::ReturnUndef | variant
+js_compile::Opcode::Rot3l | variant
+js_compile::Opcode::Rot3r | variant
+js_compile::Opcode::Rot4l | variant
+js_compile::Opcode::Rot5l | variant
+js_compile::Opcode::Sar | variant
+js_compile::Opcode::SetArg | variant
+js_compile::Opcode::SetArg0 | variant
+js_compile::Opcode::SetArg1 | variant
+js_compile::Opcode::SetArg2 | variant
+js_compile::Opcode::SetArg3 | variant
+js_compile::Opcode::SetHomeObject | variant
+js_compile::Opcode::SetLoc | variant
+js_compile::Opcode::SetLoc0 | variant
+js_compile::Opcode::SetLoc1 | variant
+js_compile::Opcode::SetLoc2 | variant
+js_compile::Opcode::SetLoc3 | variant
+js_compile::Opcode::SetLoc8 | variant
+js_compile::Opcode::SetLocCheck | variant
+js_compile::Opcode::SetLocUninitialized | variant
+js_compile::Opcode::SetName | variant
+js_compile::Opcode::SetNameComputed | variant
+js_compile::Opcode::SetProto | variant
+js_compile::Opcode::SetVarRef | variant
+js_compile::Opcode::SetVarRef0 | variant
+js_compile::Opcode::SetVarRef1 | variant
+js_compile::Opcode::SetVarRef2 | variant
+js_compile::Opcode::SetVarRef3 | variant
+js_compile::Opcode::Shl | variant
+js_compile::Opcode::Shr | variant
+js_compile::Opcode::SpecialObject | variant
+js_compile::Opcode::StrictEq | variant
+js_compile::Opcode::StrictNeq | variant
+js_compile::Opcode::Sub | variant
+js_compile::Opcode::Swap | variant
+js_compile::Opcode::Swap2 | variant
+js_compile::Opcode::TailCall | variant
+js_compile::Opcode::TailCallMethod | variant
+js_compile::Opcode::Throw | variant
+js_compile::Opcode::ThrowError | variant
+js_compile::Opcode::ToObject | variant
+js_compile::Opcode::ToPropkey | variant
+js_compile::Opcode::Typeof | variant
+js_compile::Opcode::TypeofIsFunction | variant
+js_compile::Opcode::TypeofIsUndefined | variant
+js_compile::Opcode::Undefined | variant
+js_compile::Opcode::UsingCheck | variant
+js_compile::Opcode::UsingDispose | variant
+js_compile::Opcode::UsingDisposeAsync | variant
+js_compile::Opcode::UsingDisposeEnd | variant
+js_compile::Opcode::UsingDisposeInit | variant
+js_compile::Opcode::UsingDisposeMerge | variant
+js_compile::Opcode::WithDeleteVar | variant
+js_compile::Opcode::WithGetRef | variant
+js_compile::Opcode::WithGetVar | variant
+js_compile::Opcode::WithHasVar | variant
+js_compile::Opcode::WithMakeRef | variant
+js_compile::Opcode::WithPutVar | variant
+js_compile::Opcode::Xor | variant
+js_compile::Opcode::Yield | variant
+js_compile::Opcode::YieldStar | variant
+js_compile::Opcode::by_name() | fn(name: &str) -> Option<Opcode>
+js_compile::Opcode::from_u8() | fn(byte: u8) -> Option<Opcode>
+js_compile::Opcode::info() | fn(self) -> OpInfo
+js_compile::Opcode::name() | fn(self) -> &str
+js_compile::Opcode::short_form() | fn(self, index: u32) -> Option<Opcode>
+js_compile::Opcode::size() | fn(self) -> u8
+js_compile::Opcode::specialised_index() | fn(self) -> Option<i32>
 js_compile::VarDef | struct
+js_compile::VarDef.is_captured | field bool
+js_compile::VarDef.is_const | field bool
+js_compile::VarDef.is_lexical | field bool
+js_compile::VarDef.kind | field VarKind
+js_compile::VarDef.name | field String
+js_compile::VarDef.scope_level | field u32
+js_compile::VarDef.scope_next | field Option<i32>
+js_compile::VarDef::constant() | fn(name: impl Into<String>) -> VarDef
+js_compile::VarDef::label() | fn(&self) -> &str
+js_compile::VarDef::lexical() | fn(name: impl Into<String>) -> VarDef
+js_compile::VarDef::needs_check() | fn(&self) -> bool
+js_compile::VarDef::var() | fn(name: impl Into<String>) -> VarDef
 js_compile::VarKind | enum
+js_compile::VarKind::Catch | variant
+js_compile::VarKind::FunctionDecl | variant
+js_compile::VarKind::FunctionName | variant
+js_compile::VarKind::GlobalFunctionDecl | variant
+js_compile::VarKind::LexicalCatch | variant
+js_compile::VarKind::NewFunctionDecl | variant
+js_compile::VarKind::Normal | variant
+js_compile::VarKind::PrivateField | variant
+js_compile::VarKind::PrivateGetter | variant
+js_compile::VarKind::PrivateGetterSetter | variant
+js_compile::VarKind::PrivateMethod | variant
+js_compile::VarKind::PrivateSetter | variant
+js_compile::VarKind::Using | variant
+js_compile::VarKind::UsingMethod | variant
+js_compile::VarKind::With | variant
+js_compile::VarKind::is_hoisted_declaration() | fn(self) -> bool
+js_compile::VarKind::label() | fn(self) -> &str
 js_compile::bytecode | mod
 js_compile::bytecode::ANONYMOUS_BINDING | const &str
 js_compile::bytecode::Atom | enum
@@ -918,6 +1322,34 @@ js_compile::compile_module_with_source | fn(program: &Program, source: &str) -> 
 js_compile::compile_script | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compile_script_suspensible | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compile_script_with_source | fn(program: &Program, source: &str) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::disasm | mod
+js_compile::disasm::decode_operands | fn(format: crate::opcode::OpFormat, payload: &[u8], out: &mut Vec<crate::bytecode::Operand>)
+js_compile::disasm::disassemble_code | fn(out: &mut String, function: &crate::bytecode::Function)
+js_compile::disasm::disassemble_function | fn(out: &mut String, function: &crate::bytecode::Function)
+js_compile::disasm::disassemble_program | fn(function: &crate::bytecode::Function) -> String
+js_compile::disasm::long_to_short | fn(op: crate::opcode::Opcode) -> Option<crate::opcode::Opcode>
+js_compile::disasm::print_atom | fn(atom: &crate::bytecode::Atom) -> String
+js_compile::disassemble | fn(function: &crate::bytecode::Function) -> String
+js_compile::number | mod
+js_compile::number::number_to_string | fn(value: f64) -> String
+js_compile::number_to_string | fn(value: f64) -> String
+js_compile::serialize | mod
+js_compile::serialize::DecodeError | enum
+js_compile::serialize::DecodeError::BadAtomTag | variant
+js_compile::serialize::DecodeError::BadMagic | variant
+js_compile::serialize::DecodeError::BadTag | variant
+js_compile::serialize::DecodeError::BadVersion | variant
+js_compile::serialize::DecodeError::Truncated | variant
+js_compile::serialize::MAGIC | const [u8; 4]
+js_compile::serialize::Options | struct
+js_compile::serialize::Options.keep_source | field bool
+js_compile::serialize::VERSION | const u16
+js_compile::serialize::deserialize | fn(bytes: &[u8]) -> Result<crate::bytecode::Function, DecodeError>
+js_compile::serialize::serialize | fn(function: &crate::bytecode::Function) -> Vec<u8>
+js_compile::serialize::serialize_with | fn(function: &crate::bytecode::Function, options: Options) -> Vec<u8>
+
+## internal (336 items)
+
 js_compile::compiler | mod
 js_compile::compiler::Compiler | struct
 js_compile::compiler::Compiler::compile() | fn(self, program: &Program) -> Result<CompiledFunction, SyntaxError>
@@ -931,17 +1363,6 @@ js_compile::compiler::compile_script | fn(program: &Program) -> Result<crate::by
 js_compile::compiler::compile_script_suspensible | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compiler::compile_script_with_source | fn(program: &Program, source: &str) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compiler::disassemble | fn(function: &crate::bytecode::Function) -> String
-js_compile::disasm | mod
-js_compile::disasm::decode_operands | fn(format: crate::opcode::OpFormat, payload: &[u8], out: &mut Vec<crate::bytecode::Operand>)
-js_compile::disasm::disassemble_code | fn(out: &mut String, function: &crate::bytecode::Function)
-js_compile::disasm::disassemble_function | fn(out: &mut String, function: &crate::bytecode::Function)
-js_compile::disasm::disassemble_program | fn(function: &crate::bytecode::Function) -> String
-js_compile::disasm::long_to_short | fn(op: crate::opcode::Opcode) -> Option<crate::opcode::Opcode>
-js_compile::disasm::print_atom | fn(atom: &crate::bytecode::Atom) -> String
-js_compile::disassemble | fn(function: &crate::bytecode::Function) -> String
-js_compile::number | mod
-js_compile::number::number_to_string | fn(value: f64) -> String
-js_compile::number_to_string | fn(value: f64) -> String
 js_compile::opcode | mod
 js_compile::opcode::OP_COUNT | const u8
 js_compile::opcode::OpFormat | enum
@@ -1265,36 +1686,58 @@ js_compile::opcode::TempOpcode::ScopePutVarInit | variant
 js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
-js_compile::serialize | mod
-js_compile::serialize::DecodeError | enum
-js_compile::serialize::DecodeError::BadAtomTag | variant
-js_compile::serialize::DecodeError::BadMagic | variant
-js_compile::serialize::DecodeError::BadTag | variant
-js_compile::serialize::DecodeError::BadVersion | variant
-js_compile::serialize::DecodeError::Truncated | variant
-js_compile::serialize::MAGIC | const [u8; 4]
-js_compile::serialize::Options | struct
-js_compile::serialize::Options.keep_source | field bool
-js_compile::serialize::VERSION | const u16
-js_compile::serialize::deserialize | fn(bytes: &[u8]) -> Result<crate::bytecode::Function, DecodeError>
-js_compile::serialize::serialize | fn(function: &crate::bytecode::Function) -> Vec<u8>
-js_compile::serialize::serialize_with | fn(function: &crate::bytecode::Function, options: Options) -> Vec<u8>
 
-## internal (0 items)
+# quickjs-pure (lib `quickjs`) — 1524 promised, 67 internal
 
-
-# quickjs-pure (lib `quickjs`) — 1097 promised, 0 internal
-
-## promised (1097 items)
+## promised (1524 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
 quickjs::COMPAT_VERSION | const &str
 quickjs::Callable | enum
+quickjs::Callable::AwaitResume | variant
+quickjs::Callable::Bound | variant
+quickjs::Callable::Bytecode | variant
+quickjs::Callable::CapabilityExecutor | variant
+quickjs::Callable::CombinatorSettle | variant
+quickjs::Callable::CompletedReturn | variant
+quickjs::Callable::DisposeStep | variant
+quickjs::Callable::FinallyShim | variant
+quickjs::Callable::GeneratorResume | variant
+quickjs::Callable::Host | variant
+quickjs::Callable::ModuleBinding | variant
+quickjs::Callable::ModuleEvaluationFulfilled | variant
+quickjs::Callable::ModuleEvaluationRejected | variant
+quickjs::Callable::ModuleNamespaceForImport | variant
+quickjs::Callable::Native | variant
+quickjs::Callable::PromiseReject | variant
+quickjs::Callable::PromiseResolve | variant
+quickjs::Callable::ReturnValue | variant
+quickjs::Callable::Revoker | variant
+quickjs::Callable::SettlePromise | variant
+quickjs::Callable::ThenShim | variant
+quickjs::Callable::ThrowValue | variant
+quickjs::Callable::YieldResult | variant
 quickjs::Cell | struct
+quickjs::Cell::get() | fn(&self) -> Value
+quickjs::Cell::new() | fn(value: Value) -> Cell
+quickjs::Cell::set() | fn(&self, value: Value)
 quickjs::ClassCensus | struct
+quickjs::ClassCensus::entries() | fn(&self) -> &[(String, usize)]
 quickjs::ClassDef | struct
+quickjs::ClassDef.exotic | field Option<std::rc::Rc<dyn Exotic>>
+quickjs::ClassDef.finalizer | field Option<HostFinalizer>
+quickjs::ClassDef.gc_mark | field Option<HostGcMark>
+quickjs::ClassDef.name | field String
+quickjs::ClassDef::new() | fn(name: impl Into<String>) -> ClassDef
+quickjs::ClassDef::with_exotic() | fn(self, exotic: Rc<dyn Exotic>) -> ClassDef
+quickjs::ClassDef::with_finalizer() | fn(self, finalizer: impl Fn(ClassId, Opaque) + 'static) -> ClassDef
+quickjs::ClassDef::with_gc_mark() | fn(self, mark: impl Fn(Opaque, &mut Tracer<'_>) + 'static) -> ClassDef
 quickjs::ClassId | tuple struct
+quickjs::ClassId::INVALID() | assoc const ClassId
+quickjs::ClassId::from_raw() | fn(raw: u32) -> ClassId
+quickjs::ClassId::get() | fn(self) -> u32
+quickjs::ClassId::is_valid() | fn(self) -> bool
 quickjs::CollectStats | re-export of js_gc::CollectStats
 quickjs::Context | struct
 quickjs::Context::call() | fn(&mut self, function: Value, this: Value, args: Vec<Value>) -> Result<Value>
@@ -1361,7 +1804,20 @@ quickjs::EvalError::OutOfMemory | variant
 quickjs::EvalError::Syntax | variant
 quickjs::EvalError::Throw | variant
 quickjs::Exotic | trait
+quickjs::Exotic::define_own_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey, _property: &Property) -> crate::interp::JsResult<Option<bool>>
+quickjs::Exotic::delete_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey) -> crate::interp::JsResult<Option<bool>>
+quickjs::Exotic::get_own_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey) -> crate::interp::JsResult<Option<Option<Property>>>
+quickjs::Exotic::get_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey, _receiver: &Value) -> crate::interp::JsResult<Option<Value>>
+quickjs::Exotic::get_prototype() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>) -> crate::interp::JsResult<Option<Option<Gc<JsObject>>>>
+quickjs::Exotic::has_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey) -> crate::interp::JsResult<Option<bool>>
+quickjs::Exotic::is_extensible() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>) -> crate::interp::JsResult<Option<bool>>
+quickjs::Exotic::prevent_extensions() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>) -> crate::interp::JsResult<Option<bool>>
+quickjs::Exotic::set_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey, _value: &Value, _receiver: &Value) -> crate::interp::JsResult<Option<bool>>
+quickjs::Exotic::set_prototype() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _proto: Option<Gc<JsObject>>) -> crate::interp::JsResult<Option<bool>>
 quickjs::FdInterest | struct
+quickjs::FdInterest.fd | field i32
+quickjs::FdInterest.read | field bool
+quickjs::FdInterest.write | field bool
 quickjs::Gc | re-export of js_gc::Gc
 quickjs::Heap | re-export of js_gc::Heap
 quickjs::HostSurface | trait
@@ -1374,13 +1830,417 @@ quickjs::HostSurface::new_plain_object() | fn(&mut self) -> Value
 quickjs::HostSurface::new_string() | fn(&mut self, text: &str) -> Value
 quickjs::HostSurface::set_property() | fn(&mut self, object: &Value, name: &str, value: Value) -> Result<()>
 quickjs::Interp | struct
+quickjs::Interp.entry_module_name | field Option<String>
+quickjs::Interp.field_cache | field Vec<Option<FieldCache>>
+quickjs::Interp.heap | field &js_gc::Heap
+quickjs::Interp.interrupt | field Option<Box<dyn FnMut() -> bool>>
+quickjs::Interp.interrupt_counter | field u32
+quickjs::Interp.main_module_name | field Option<String>
+quickjs::Interp.max_frames | field usize
+quickjs::Interp.module_loader | field Option<Box<dyn crate::module::ModuleLoader>>
+quickjs::Interp.module_stack | field Vec<String>
+quickjs::Interp.modules | field std::collections::BTreeMap<String, js_gc::Gc<crate::module::ModuleRecord>>
+quickjs::Interp.next_module_async_evaluation_order | field u64
+quickjs::Interp.oom_reported_at | field usize
+quickjs::Interp.output | field String
+quickjs::Interp.output_sink | field Option<Box<dyn std::io::Write>>
+quickjs::Interp.realm | field Realm
+quickjs::Interp.stack_limit | field usize
+quickjs::Interp.uncatchable | field bool
+quickjs::Interp.uncatchable_next | field bool
+quickjs::Interp::add_stack() | fn(&self, object: &Gc<JsObject>)
+quickjs::Interp::add_stack_skipping() | fn(&self, object: &Gc<JsObject>, skip: usize)
+quickjs::Interp::aggregate_error() | fn(&mut self, errors: Vec<Value>, message: &str) -> Value
+quickjs::Interp::array_length_of() | fn(&mut self, value: &Value) -> JsResult<u32>
+quickjs::Interp::array_like_to_args() | fn(&mut self, value: &Value) -> JsResult<Vec<Value>>
+quickjs::Interp::array_species_create() | fn(&mut self, original: &Value, length: usize) -> JsResult<Gc<JsObject>>
+quickjs::Interp::async_module_execution_fulfilled() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()>
+quickjs::Interp::bigint() | fn(&self, value: crate::bigint::BigInt) -> Value
+quickjs::Interp::builtin_function() | fn(&self, name: &str, length: u32, callable: Callable) -> Gc<JsObject>
+quickjs::Interp::call_value() | fn(&mut self, callee: Value, this: Value, args: Vec<Value>) -> JsResult<Value>
+quickjs::Interp::cancel_timer() | fn(&mut self, id: i32) -> bool
+quickjs::Interp::checked_to_string() | fn(&mut self, value: &Value) -> JsResult<String>
+quickjs::Interp::checked_to_wtf8() | fn(&mut self, value: &Value) -> JsResult<crate::value::Wtf8>
+quickjs::Interp::claim_resolution() | fn(&mut self, promise: &Gc<JsObject>) -> bool
+quickjs::Interp::coerce_array_length_twice() | fn(&mut self, value: &Value) -> JsResult<u32>
+quickjs::Interp::collect_iterable() | fn(&mut self, value: &Value) -> JsResult<Vec<Value>>
+quickjs::Interp::construct() | fn(&mut self, callee: Value, new_target: Value, args: Vec<Value>) -> JsResult<Value>
+quickjs::Interp::create_data_property_or_throw() | fn(&mut self, object: &Gc<JsObject>, index: usize, value: Value) -> JsResult<()>
+quickjs::Interp::create_named_data_property_or_throw() | fn(&mut self, object: &Gc<JsObject>, key: &str, value: Value) -> JsResult<()>
+quickjs::Interp::current_callee() | fn(&self) -> Option<Gc<JsObject>>
+quickjs::Interp::current_native() | fn(&self) -> Option<Gc<JsObject>>
+quickjs::Interp::current_new_target() | fn(&self) -> Value
+quickjs::Interp::current_strict() | fn(&self) -> bool
+quickjs::Interp::declare_global() | fn(&mut self, name: &str, is_const: bool) -> JsResult<()>
+quickjs::Interp::declare_var_global() | fn(&mut self, name: &str, is_function: bool)
+quickjs::Interp::define_host_class() | fn(&mut self, id: ClassId, def: ClassDef) -> bool
+quickjs::Interp::delete_property() | fn(&mut self, object: &Gc<JsObject>, key: &str) -> JsResult<bool>
+quickjs::Interp::delete_property_key() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool>
+quickjs::Interp::describe_exception() | fn(&mut self, value: &Value) -> String
+quickjs::Interp::dispose_async_all() | fn(&mut self, resources: Vec<(Value, Value)>) -> JsResult<Value>
+quickjs::Interp::drain_jobs() | fn(&mut self) -> JsResult<()>
+quickjs::Interp::dynamic_import() | fn(&mut self, specifier: Value, options: Value, phase: ImportPhase) -> JsResult<Value>
+quickjs::Interp::enqueue_job_function() | fn(&mut self, function: Value) -> JsResult<()>
+quickjs::Interp::eval_builtin_bytecode() | fn(&mut self, bytes: &[u8]) -> JsResult<Value>
+quickjs::Interp::eval_builtin_source() | fn(&mut self, source: &str) -> JsResult<Value>
+quickjs::Interp::eval_in_global() | fn(&mut self, source: &str) -> JsResult<Value>
+quickjs::Interp::eval_in_global_async() | fn(&mut self, source: &str, barrier: bool) -> JsResult<Value>
+quickjs::Interp::eval_in_global_named() | fn(&mut self, source: &str, file: &str, barrier: bool, is_eval: bool) -> JsResult<Value>
+quickjs::Interp::eval_script_in_global() | fn(&mut self, source: &str, barrier: bool) -> JsResult<Value>
+quickjs::Interp::eval_script_with_this() | fn(&mut self, source: &str, file: &str, this: Value) -> JsResult<Value>
+quickjs::Interp::evaluate_module() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Gc<JsObject>>
+quickjs::Interp::evaluate_module_and_wait() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()>
+quickjs::Interp::fill_wrapper() | fn(&mut self, object: &Gc<JsObject>, value: &Value) -> JsResult<()>
+quickjs::Interp::fire_fd() | fn(&mut self, fd: i32, readable: bool, writable: bool) -> JsResult<bool>
+quickjs::Interp::fire_signal() | fn(&mut self, signal: i32) -> JsResult<bool>
+quickjs::Interp::fulfill_promise() | fn(&mut self, promise: &Gc<JsObject>, value: Value)
+quickjs::Interp::get_property() | fn(&mut self, object: &Gc<JsObject>, key: &str) -> JsResult<Option<Value>>
+quickjs::Interp::get_property_key() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<Option<Value>>
+quickjs::Interp::get_property_key_for() | fn(&mut self, object: &Gc<JsObject>, receiver: Option<&Value>, key: &PropertyKey) -> JsResult<Option<Value>>
+quickjs::Interp::has_iterator() | fn(&mut self, value: &Value) -> JsResult<bool>
+quickjs::Interp::has_pending_timers_or_jobs() | fn(&self) -> bool
+quickjs::Interp::has_pending_work() | fn(&self) -> bool
+quickjs::Interp::has_property_key() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool>
+quickjs::Interp::host_class_proto() | fn(&self, id: ClassId) -> Option<Gc<JsObject>>
+quickjs::Interp::host_opaque() | fn(&self, value: &Value, class_id: ClassId) -> Option<Opaque>
+quickjs::Interp::instance_of_operator() | fn(&mut self, object: &Value, constructor: &Value) -> JsResult<bool>
+quickjs::Interp::internal_get() | fn(&self, object: &Gc<JsObject>, name: &str) -> Option<Value>
+quickjs::Interp::internal_set() | fn(&self, object: &Gc<JsObject>, name: &str, value: Value)
+quickjs::Interp::internal_slot() | fn(&self, name: &str) -> PropertyKey
+quickjs::Interp::invoke_then() | fn(&mut self, thenable: Value, on_fulfilled: Value, on_rejected: Value) -> JsResult<()>
+quickjs::Interp::is_array_value() | fn(&self, value: &Value) -> bool
+quickjs::Interp::is_constructing() | fn(&self) -> bool
+quickjs::Interp::is_module_namespace() | fn(&self, object: &Gc<JsObject>) -> bool
+quickjs::Interp::iterator_result() | fn(&mut self, value: Value, done: bool) -> JsResult<Value>
+quickjs::Interp::key_value() | fn(&self, key: &PropertyKey) -> Value
+quickjs::Interp::link_module() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()>
+quickjs::Interp::live_registries() | fn(&mut self) -> Vec<(Gc<JsObject>, crate::object::FinalizationState)>
+quickjs::Interp::load_module() | fn(&mut self, specifier: &str, attributes: &[(String, String)], referrer: &str) -> JsResult<Gc<ModuleRecord>>
+quickjs::Interp::make_error() | fn(&self, name: &str, message: &str) -> Value
+quickjs::Interp::make_promise_object() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Gc<JsObject>
+quickjs::Interp::merge_dispose_error() | fn(&mut self, new_error: Value, error_state: Value) -> Value
+quickjs::Interp::module_deferred_namespace() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Value>
+quickjs::Interp::module_export_names() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Vec<String>>
+quickjs::Interp::module_namespace() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<Value>
+quickjs::Interp::module_registry() | fn(&self) -> &BTreeMap<String, Gc<ModuleRecord>>
+quickjs::Interp::namespace_define_from_descriptor() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey, descriptor: &Gc<JsObject>) -> JsResult<bool>
+quickjs::Interp::namespace_own_property() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<Option<Property>>
+quickjs::Interp::new() | fn(heap: &Heap) -> Interp<'a>
+quickjs::Interp::new_array() | fn(&self, elements: Vec<Value>) -> Gc<JsObject>
+quickjs::Interp::new_array_of_length() | fn(&self, length: usize) -> Gc<JsObject>
+quickjs::Interp::new_async_function() | fn(&mut self, function: Value, this: Value, args: Vec<Value>) -> JsResult<Value>
+quickjs::Interp::new_bound() | fn(&self, target: Value, this: Value, args: Vec<Value>) -> Gc<JsObject>
+quickjs::Interp::new_cell() | fn(&self, value: Value) -> Gc<Cell>
+quickjs::Interp::new_ctor_array() | fn(&mut self) -> JsResult<Gc<JsObject>>
+quickjs::Interp::new_ctor_instance() | fn(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>>
+quickjs::Interp::new_generator() | fn(&mut self, function: Value, this: Value, args: Vec<Value>) -> JsResult<Value>
+quickjs::Interp::new_host_ctor() | fn(&self, name: impl Into<String>, length: u32, func: crate::object::HostFn) -> Gc<JsObject>
+quickjs::Interp::new_host_function() | fn(&self, name: impl Into<String>, length: u32, func: crate::object::HostFn) -> Gc<JsObject>
+quickjs::Interp::new_host_object() | fn(&mut self, proto: Option<Gc<JsObject>>, class_id: ClassId) -> Option<Gc<JsObject>>
+quickjs::Interp::new_iterator_prototype() | fn(&mut self, tag: &str, next: crate::object::NativeFn) -> Gc<JsObject>
+quickjs::Interp::new_native() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Gc<JsObject>
+quickjs::Interp::new_native_constructor() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Gc<JsObject>
+quickjs::Interp::new_native_ctor() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Gc<JsObject>
+quickjs::Interp::new_object() | fn(&self, proto: Option<Gc<JsObject>>) -> Gc<JsObject>
+quickjs::Interp::new_promise() | fn(&mut self) -> Gc<JsObject>
+quickjs::Interp::new_promise_capability() | fn(&mut self) -> (Gc<JsObject>, Value, Value)
+quickjs::Interp::new_promise_capability_for() | fn(&mut self, constructor: &Value) -> JsResult<(Value, Value, Value)>
+quickjs::Interp::new_proxy() | fn(&self, target: Gc<JsObject>, handler: Value) -> Gc<JsObject>
+quickjs::Interp::new_revoker() | fn(&self, slots: crate::object::ProxyRef) -> Gc<JsObject>
+quickjs::Interp::new_suppressed_error() | fn(&mut self, error: Value, suppressed: Value) -> Value
+quickjs::Interp::new_target_is_custom() | fn(&mut self, callee: &Gc<JsObject>) -> bool
+quickjs::Interp::next_timeout() | fn(&self) -> Option<std::time::Duration>
+quickjs::Interp::not_a_constructor_error() | fn(&mut self) -> Signal
+quickjs::Interp::not_a_constructor_error_for() | fn(&mut self, target: Value) -> Signal
+quickjs::Interp::object_define_own_property() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey, property: Property) -> JsResult<bool>
+quickjs::Interp::object_from() | fn(&mut self, value: &Value) -> JsResult<Gc<JsObject>>
+quickjs::Interp::object_get_own_property() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<Option<Property>>
+quickjs::Interp::object_is_extensible() | fn(&mut self, object: &Gc<JsObject>) -> JsResult<bool>
+quickjs::Interp::object_own_property_keys() | fn(&mut self, object: &Gc<JsObject>) -> JsResult<Vec<PropertyKey>>
+quickjs::Interp::object_prevent_extensions() | fn(&mut self, object: &Gc<JsObject>) -> JsResult<bool>
+quickjs::Interp::object_prototype_of() | fn(&mut self, object: &Gc<JsObject>) -> JsResult<Option<Gc<JsObject>>>
+quickjs::Interp::object_set_prototype_of() | fn(&mut self, object: &Gc<JsObject>, proto: Option<Gc<JsObject>>) -> JsResult<bool>
+quickjs::Interp::ordinary_instance_of() | fn(&mut self, object: &Value, constructor: &Value) -> JsResult<bool>
+quickjs::Interp::parse_ext_json() | fn(&mut self, text: &str) -> JsResult<Value>
+quickjs::Interp::pending_fds() | fn(&self) -> Vec<FdInterest>
+quickjs::Interp::perform_then() | fn(&mut self, promise: &Gc<JsObject>, on_fulfilled: Option<Value>, on_rejected: Option<Value>) -> JsResult<Value>
+quickjs::Interp::promise_resolve_for() | fn(&mut self, constructor: &Value, value: Value) -> JsResult<Value>
+quickjs::Interp::promise_resolve_intrinsic() | fn(&mut self, value: Value) -> JsResult<Value>
+quickjs::Interp::promise_resolve_value() | fn(&mut self, value: Value) -> JsResult<Value>
+quickjs::Interp::promise_state() | fn(&self, object: &Gc<JsObject>) -> Option<crate::object::PromiseRef>
+quickjs::Interp::property_key() | fn(&mut self, value: &Value) -> JsResult<PropertyKey>
+quickjs::Interp::propkey() | fn(&mut self, value: &Value) -> JsResult<PropertyKey>
+quickjs::Interp::prototype_chain_has_indexed_property() | fn(&self, object: &Gc<JsObject>) -> bool
+quickjs::Interp::prototype_of() | fn(&self, constructor: &Gc<JsObject>) -> Gc<JsObject>
+quickjs::Interp::proxy_seal_property() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey, frozen: bool, current: &Property) -> JsResult<bool>
+quickjs::Interp::range_error() | fn(&self, message: impl AsRef<str>) -> Signal
+quickjs::Interp::read_field() | fn(&mut self, object: &Value, key: &str) -> JsResult<Value>
+quickjs::Interp::read_field_cached() | fn(&mut self, object: &Value, key: &PropertyKey, slot: usize) -> JsResult<Value>
+quickjs::Interp::read_field_key() | fn(&mut self, object: &Value, key: &PropertyKey) -> JsResult<Value>
+quickjs::Interp::reference_error() | fn(&self, message: impl AsRef<str>) -> Signal
+quickjs::Interp::register_data_module() | fn(&mut self, name: &str, source: Vec<u8>, attributes: &[(String, String)]) -> JsResult<()>
+quickjs::Interp::register_host_class() | fn(&mut self, def: ClassDef) -> ClassId
+quickjs::Interp::register_module() | fn(&mut self, code: CompiledFunction) -> JsResult<String>
+quickjs::Interp::register_native_module() | fn(&mut self, name: &str, exports: Vec<(String, Value)>) -> Gc<ModuleRecord>
+quickjs::Interp::reject_promise() | fn(&mut self, promise: &Gc<JsObject>, reason: Value)
+quickjs::Interp::reserve() | fn(&mut self, payload: usize) -> JsResult<()>
+quickjs::Interp::resolve_export() | fn(&mut self, module: &Gc<ModuleRecord>, name: &str) -> JsResult<Gc<Cell>>
+quickjs::Interp::resolve_promise_with() | fn(&mut self, promise: &Gc<JsObject>, value: Value) -> JsResult<()>
+quickjs::Interp::resume_async_generator() | fn(&mut self, generator: &Gc<JsObject>, kind: ResumeKind, value: Value) -> JsResult<Value>
+quickjs::Interp::resume_generator() | fn(&mut self, generator: &Gc<JsObject>, kind: ResumeKind, value: Value) -> JsResult<Value>
+quickjs::Interp::run_async_body() | fn(&mut self, code: Gc<CompiledCode>, env: Gc<ClosureEnv>, this: Value) -> JsResult<Value>
+quickjs::Interp::run_dynamic_import() | fn(&mut self, specifier: &str, referrer: &str, promise: &Gc<JsObject>, phase: ImportPhase, attributes: &[(String, String)])
+quickjs::Interp::run_function_source() | fn(&mut self, code: CompiledFunction) -> JsResult<Value>
+quickjs::Interp::run_main_module() | fn(&mut self, specifier: &str) -> JsResult<Value>
+quickjs::Interp::run_one_turn() | fn(&mut self) -> JsResult<Turn>
+quickjs::Interp::run_precompiled_module() | fn(&mut self, code: CompiledFunction) -> JsResult<Value>
+quickjs::Interp::run_script() | fn(&mut self, code: CompiledFunction) -> JsResult<Value>
+quickjs::Interp::run_script_with_this() | fn(&mut self, code: CompiledFunction, this: Value) -> JsResult<Value>
+quickjs::Interp::same_value() | fn(&mut self, a: &Value, b: &Value) -> JsResult<bool>
+quickjs::Interp::schedule_timer() | fn(&mut self, callback: Value, delay_ms: f64) -> i32
+quickjs::Interp::script_or_module_file_name() | fn(&self) -> Option<String>
+quickjs::Interp::script_or_module_name() | fn(&self) -> Option<String>
+quickjs::Interp::script_or_module_name_at() | fn(&self, level: usize) -> Option<String>
+quickjs::Interp::set_fd_handler() | fn(&mut self, fd: i32, readable: bool, callback: Option<Value>)
+quickjs::Interp::set_host_class_proto() | fn(&mut self, id: ClassId, proto: Gc<JsObject>)
+quickjs::Interp::set_host_opaque() | fn(&self, value: &Value, opaque: Opaque) -> bool
+quickjs::Interp::set_property() | fn(&mut self, object: &Gc<JsObject>, key: &str, value: Value) -> JsResult<()>
+quickjs::Interp::set_property_with() | fn(&mut self, object: &Gc<JsObject>, key: &str, value: Value, on_failure: DeleteFailure) -> JsResult<()>
+quickjs::Interp::set_property_with_key() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey, value: Value, on_failure: DeleteFailure) -> JsResult<()>
+quickjs::Interp::set_property_with_key_receiver() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey, value: Value, receiver: Option<&Value>, on_failure: DeleteFailure) -> JsResult<bool>
+quickjs::Interp::set_signal_handler() | fn(&mut self, signal: i32, handler: Option<Value>)
+quickjs::Interp::setter_that_ignores_prototype_properties() | fn(&mut self, this_value: Value, home: &Gc<JsObject>, property_key: &str, args: &[Value]) -> JsResult<Value>
+quickjs::Interp::setter_that_ignores_prototype_properties_key() | fn(&mut self, this_value: Value, home: &Gc<JsObject>, key: &PropertyKey, args: &[Value]) -> JsResult<Value>
+quickjs::Interp::sleep_async() | fn(&mut self, delay_ms: f64) -> JsResult<Value>
+quickjs::Interp::species_constructor() | fn(&mut self, object: &Gc<JsObject>, default: Value) -> JsResult<Value>
+quickjs::Interp::stack_trace() | fn(&self) -> String
+quickjs::Interp::stack_used() | fn(&self) -> usize
+quickjs::Interp::string() | fn(&self, text: impl Into<String>) -> Value
+quickjs::Interp::string_wtf8() | fn(&self, text: crate::value::Wtf8) -> Value
+quickjs::Interp::symbol_for() | fn(&mut self, key: &str) -> Value
+quickjs::Interp::take_timer_errors() | fn(&mut self) -> Vec<String>
+quickjs::Interp::take_unhandled_rejections() | fn(&mut self) -> Vec<String>
+quickjs::Interp::to_index() | fn(&mut self, value: &Value) -> JsResult<usize>
+quickjs::Interp::to_js_number() | fn(&mut self, value: &Value) -> JsResult<f64>
+quickjs::Interp::to_js_string() | fn(&mut self, value: &Value) -> JsResult<String>
+quickjs::Interp::to_primitive() | fn(&mut self, value: Value, hint: Hint) -> JsResult<Value>
+quickjs::Interp::to_string_strict() | fn(&mut self, value: &Value) -> JsResult<String>
+quickjs::Interp::type_error() | fn(&self, message: impl AsRef<str>) -> Signal
+quickjs::Interp::using_method_for() | fn(&mut self, value: &Value, await_form: bool) -> JsResult<Value>
 quickjs::JsObject | struct
+quickjs::JsObject::add_brand() | fn(&self, symbol: Gc<crate::value::JsSymbol>)
+quickjs::JsObject::address() | fn(&self) -> usize
+quickjs::JsObject::array() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, capacity: usize) -> Gc<JsObject>
+quickjs::JsObject::array_allocated() | fn(&self) -> usize
+quickjs::JsObject::array_buffer_storage() | fn(&self) -> Option<Rc<RefCell<BufferStorage>>>
+quickjs::JsObject::array_elements() | fn(&self) -> Option<Vec<Value>>
+quickjs::JsObject::array_get() | fn(&self, index: usize) -> Option<Value>
+quickjs::JsObject::array_length() | fn(&self) -> Option<usize>
+quickjs::JsObject::array_push() | fn(&self, heap: &js_gc::Heap, value: Value) -> usize
+quickjs::JsObject::array_push_hole() | fn(&self, heap: &js_gc::Heap) -> bool
+quickjs::JsObject::array_set() | fn(&self, heap: &js_gc::Heap, index: usize, value: Value) -> bool
+quickjs::JsObject::array_set_length() | fn(&self, heap: &js_gc::Heap, new_length: usize) -> bool
+quickjs::JsObject::array_store() | fn(&self, heap: &js_gc::Heap, index: usize, value: Value) -> bool
+quickjs::JsObject::array_truncate() | fn(&self, heap: &js_gc::Heap, new_length: usize) -> bool
+quickjs::JsObject::bound_target_and_this() | fn(&self) -> Option<(Value, Value)>
+quickjs::JsObject::cached_data_property() | fn(&self, index: usize, key: &PropertyKey) -> Option<Value>
+quickjs::JsObject::carries_brand() | fn(&self, symbol: &Gc<crate::value::JsSymbol>) -> bool
+quickjs::JsObject::chain() | fn(&self) -> Vec<Gc<JsObject>>
+quickjs::JsObject::collection_entries() | fn(&self) -> Option<Vec<(Value, Value)>>
+quickjs::JsObject::collection_is_set() | fn(&self) -> Option<bool>
+quickjs::JsObject::collection_slots() | fn(&self) -> Option<Vec<Option<(Value, Value)>>>
+quickjs::JsObject::create_data_property_key() | fn(&self, key: &PropertyKey, property: Property) -> bool
+quickjs::JsObject::data_property_at() | fn(&self, index: usize, name: &str) -> Option<Value>
+quickjs::JsObject::data_view_geometry() | fn(&self) -> Option<(Gc<JsObject>, usize, usize, bool)>
+quickjs::JsObject::data_view_parts() | fn(&self) -> Option<(Gc<JsObject>, usize, usize)>
+quickjs::JsObject::data_view_tracks_length() | fn(&self) -> bool
+quickjs::JsObject::deferred_namespace_module() | fn(&self) -> Option<Gc<crate::module::ModuleRecord>>
+quickjs::JsObject::define() | fn(&self, name: &str, property: Property)
+quickjs::JsObject::define_data() | fn(&self, name: &str, value: Value)
+quickjs::JsObject::define_data_key() | fn(&self, key: &PropertyKey, value: Value)
+quickjs::JsObject::define_key() | fn(&self, key: &PropertyKey, property: Property)
+quickjs::JsObject::delete() | fn(&self, name: &str) -> bool
+quickjs::JsObject::delete_key() | fn(&self, key: &PropertyKey) -> bool
+quickjs::JsObject::disposable_stack() | fn(&self) -> Option<crate::builtins::disposable::StackState>
+quickjs::JsObject::drop_mapped_argument() | fn(&self, index: usize)
+quickjs::JsObject::element_attributes() | fn(&self, index: u32) -> Option<Property>
+quickjs::JsObject::element_is_locked() | fn(&self, index: u32) -> bool
+quickjs::JsObject::element_is_undeletable() | fn(&self, index: u32) -> bool
+quickjs::JsObject::elements_writable() | fn(&self) -> bool
+quickjs::JsObject::exotic() | fn(&self) -> Option<Rc<dyn Exotic>>
+quickjs::JsObject::finalization_state() | fn(&self) -> Option<Box<FinalizationState>>
+quickjs::JsObject::first_undeletable_at_or_above() | fn(&self, from: usize) -> Option<usize>
+quickjs::JsObject::function() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, callable: Callable) -> Gc<JsObject>
+quickjs::JsObject::function_is_strict() | fn(&self) -> bool
+quickjs::JsObject::has_element_descriptors() | fn(&self) -> bool
+quickjs::JsObject::has_indexed_own_property() | fn(&self) -> bool
+quickjs::JsObject::has_own() | fn(&self, name: &str) -> bool
+quickjs::JsObject::has_own_key() | fn(&self, key: &PropertyKey) -> bool
+quickjs::JsObject::home_object() | fn(&self) -> Option<Gc<JsObject>>
+quickjs::JsObject::host_class() | fn(&self) -> Option<Rc<ClassDef>>
+quickjs::JsObject::host_class_id() | fn(&self) -> Option<ClassId>
+quickjs::JsObject::host_object() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, class_id: ClassId, class: Rc<ClassDef>) -> Gc<JsObject>
+quickjs::JsObject::host_opaque() | fn(&self) -> Option<Opaque>
+quickjs::JsObject::is_array() | fn(&self) -> bool
+quickjs::JsObject::is_array_buffer_view() | fn(&self) -> bool
+quickjs::JsObject::is_bound_function() | fn(&self) -> bool
+quickjs::JsObject::is_callable() | fn(&self) -> bool
+quickjs::JsObject::is_class_constructor() | fn(&self) -> bool
+quickjs::JsObject::is_constructor() | fn(&self) -> bool
+quickjs::JsObject::is_extensible() | fn(&self) -> bool
+quickjs::JsObject::is_host_class() | fn(&self) -> bool
+quickjs::JsObject::is_native_function() | fn(&self) -> bool
+quickjs::JsObject::is_regexp() | fn(&self) -> bool
+quickjs::JsObject::last_undeletable_at_or_above() | fn(&self, from: usize, below: usize) -> Option<usize>
+quickjs::JsObject::length_writable() | fn(&self) -> bool
+quickjs::JsObject::mapped_argument_cell() | fn(&self, index: usize) -> Option<Gc<crate::value::Cell>>
+quickjs::JsObject::module_namespace_marker() | fn(&self) -> bool
+quickjs::JsObject::native_creates_own_instance() | fn(&self) -> bool
+quickjs::JsObject::note_element_descriptor() | fn(&self)
+quickjs::JsObject::ordinary() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Gc<JsObject>
+quickjs::JsObject::own_data_index() | fn(&self, name: &str) -> Option<usize>
+quickjs::JsObject::own_enumerable_keys() | fn(&self) -> Vec<crate::value::Wtf8>
+quickjs::JsObject::own_keys() | fn(&self) -> Vec<crate::value::Wtf8>
+quickjs::JsObject::own_property() | fn(&self, name: &str) -> Option<Property>
+quickjs::JsObject::own_property_index() | fn(&self, key: &PropertyKey) -> Option<(usize, Value)>
+quickjs::JsObject::own_property_key() | fn(&self, key: &PropertyKey) -> Option<Property>
+quickjs::JsObject::own_property_keys() | fn(&self) -> Vec<PropertyKey>
+quickjs::JsObject::own_property_keys_in_definition_order() | fn(&self) -> Vec<PropertyKey>
+quickjs::JsObject::own_symbol_keys() | fn(&self) -> Vec<Gc<JsSymbol>>
+quickjs::JsObject::private_brand() | fn(&self) -> Option<Gc<crate::value::JsSymbol>>
+quickjs::JsObject::property_entries() | fn(&self) -> Vec<(PropertyKey, Property)>
+quickjs::JsObject::props_capacity() | fn(&self) -> usize
+quickjs::JsObject::props_len() | fn(&self) -> usize
+quickjs::JsObject::proto() | fn(&self) -> Option<Gc<JsObject>>
+quickjs::JsObject::proxy() | fn(heap: &js_gc::Heap, target: Gc<JsObject>, handler: Value) -> Gc<JsObject>
+quickjs::JsObject::proxy_state() | fn(&self) -> Option<ProxyRef>
+quickjs::JsObject::reference() | fn(&self) -> Option<RefTarget>
+quickjs::JsObject::regexp() | fn(&self) -> Option<crate::builtins::regexp::RegExpData>
+quickjs::JsObject::set_array_buffer() | fn(&self, storage: Rc<RefCell<BufferStorage>>)
+quickjs::JsObject::set_class_constructor() | fn(&self, yes: bool)
+quickjs::JsObject::set_collection() | fn(&self, heap: &js_gc::Heap, entries: Vec<(Value, Value)>, is_set: bool)
+quickjs::JsObject::set_collection_slots() | fn(&self, heap: &js_gc::Heap, entries: Vec<Option<(Value, Value)>>, is_set: bool)
+quickjs::JsObject::set_constructible() | fn(&self, yes: bool)
+quickjs::JsObject::set_constructor_home_object() | fn(&self, home: Gc<JsObject>)
+quickjs::JsObject::set_data_view() | fn(&self, buffer: Gc<JsObject>, offset: usize, length: ViewLength)
+quickjs::JsObject::set_deferred_namespace_module() | fn(&self, module: Gc<crate::module::ModuleRecord>)
+quickjs::JsObject::set_disposable_stack() | fn(&self, state: crate::builtins::disposable::StackState)
+quickjs::JsObject::set_elements_writable() | fn(&self, writable: bool)
+quickjs::JsObject::set_extensible() | fn(&self, extensible: bool)
+quickjs::JsObject::set_finalization_state() | fn(&self, state: FinalizationState)
+quickjs::JsObject::set_home_object() | fn(&self, home: Option<Gc<JsObject>>)
+quickjs::JsObject::set_host_opaque() | fn(&self, opaque: Opaque) -> bool
+quickjs::JsObject::set_length_writable() | fn(&self, writable: bool)
+quickjs::JsObject::set_mapped_arguments() | fn(&self, mapped: Vec<Option<Gc<crate::value::Cell>>>)
+quickjs::JsObject::set_module_namespace() | fn(&self)
+quickjs::JsObject::set_private_brand() | fn(&self, symbol: Gc<crate::value::JsSymbol>)
+quickjs::JsObject::set_proto() | fn(&self, proto: Option<Gc<JsObject>>)
+quickjs::JsObject::set_reference() | fn(&self, target: RefTarget)
+quickjs::JsObject::set_regexp() | fn(&self, data: crate::builtins::regexp::RegExpData)
+quickjs::JsObject::set_typed_array() | fn(&self, buffer: Gc<JsObject>, element: crate::builtins::typedarray::ElementType, offset: usize, length: ViewLength)
+quickjs::JsObject::set_weak_collection() | fn(&self, heap: &js_gc::Heap, entries: Vec<(WeakKey, Value)>, is_set: bool)
+quickjs::JsObject::set_weak_ref() | fn(&self, target: WeakKey)
+quickjs::JsObject::try_create_data_key() | fn(&self, key: &PropertyKey, value: Value) -> bool
+quickjs::JsObject::typed_array_element() | fn(&self, index: usize) -> Option<Value>
+quickjs::JsObject::typed_array_element_type() | fn(&self) -> Option<crate::builtins::typedarray::ElementType>
+quickjs::JsObject::typed_array_geometry() | fn(&self) -> Option<(Gc<JsObject>, crate::builtins::typedarray::ElementType, usize, usize, bool)>
+quickjs::JsObject::typed_array_length() | fn(&self) -> Option<usize>
+quickjs::JsObject::typed_array_parts() | fn(&self) -> Option<(Gc<JsObject>, crate::builtins::typedarray::ElementType, usize, usize)>
+quickjs::JsObject::typed_array_set() | fn(&self, index: usize, value: Value) -> Option<Result<(), &str>>
+quickjs::JsObject::typed_array_stored() | fn(&self) -> Option<(Gc<JsObject>, crate::builtins::typedarray::ElementType, usize, ViewLength)>
+quickjs::JsObject::typed_array_tracks_length() | fn(&self) -> bool
+quickjs::JsObject::weak_delete() | fn(&self, key: &Value) -> bool
+quickjs::JsObject::weak_entries() | fn(&self) -> Option<Vec<(Value, Value)>>
+quickjs::JsObject::weak_is_set() | fn(&self) -> Option<bool>
+quickjs::JsObject::weak_ref_target() | fn(&self) -> Option<WeakKey>
+quickjs::JsObject::weak_set() | fn(&self, key: WeakKey, value: Value)
+quickjs::JsObject::with() | fn(&self, f: impl FnOnce(&ObjectData) -> R) -> R
+quickjs::JsObject::with_kind() | fn(&self, f: impl FnOnce(&ObjectKind) -> R) -> R
+quickjs::JsObject::with_mut() | fn(&self, f: impl FnOnce(&mut ObjectData) -> R) -> R
+quickjs::JsObject::write_data_at() | fn(&self, index: usize, name: &str, value: Value) -> bool
+quickjs::JsObject::write_value() | fn(&self, name: &str, value: Value) -> bool
+quickjs::JsObject::write_value_key() | fn(&self, key: &PropertyKey, value: Value) -> bool
 quickjs::JsResult | type std::result::Result<T, Signal>
 quickjs::JsString | struct
+quickjs::JsString::append_in_place() | fn(&mut self, right: &JsString) -> Option<usize>
+quickjs::JsString::as_str() | fn(&self) -> Option<&str>
+quickjs::JsString::byte_len() | fn(&self) -> usize
+quickjs::JsString::code_unit_at() | fn(&self, index: usize) -> Option<u16>
+quickjs::JsString::concat() | fn(heap: &js_gc::Heap, left: &Gc<JsString>, right: &Gc<JsString>) -> Option<JsString>
+quickjs::JsString::from_wtf8() | fn(text: Wtf8) -> JsString
+quickjs::JsString::new() | fn(text: impl Into<String>) -> JsString
+quickjs::JsString::to_source_text() | fn(&self) -> std::borrow::Cow<'_, str>
+quickjs::JsString::to_string_lossy() | fn(&self) -> std::borrow::Cow<'_, str>
+quickjs::JsString::to_units() | fn(&self) -> Vec<u16>
+quickjs::JsString::units_cached() | fn(&self) -> std::rc::Rc<Vec<u16>>
+quickjs::JsString::utf16_len() | fn(&self) -> usize
+quickjs::JsString::wtf8() | fn(&self) -> &Wtf8
 quickjs::MemoryUsage | struct
+quickjs::MemoryUsage.array_count | field i64
+quickjs::MemoryUsage.binary_object_count | field i64
+quickjs::MemoryUsage.binary_object_size | field i64
+quickjs::MemoryUsage.c_func_count | field i64
+quickjs::MemoryUsage.fast_array_count | field i64
+quickjs::MemoryUsage.fast_array_elements | field i64
+quickjs::MemoryUsage.js_func_code_size | field i64
+quickjs::MemoryUsage.js_func_count | field i64
+quickjs::MemoryUsage.js_func_pc2line_count | field i64
+quickjs::MemoryUsage.js_func_pc2line_size | field i64
+quickjs::MemoryUsage.js_func_size | field i64
+quickjs::MemoryUsage.malloc_count | field i64
+quickjs::MemoryUsage.malloc_limit | field i64
+quickjs::MemoryUsage.malloc_size | field i64
+quickjs::MemoryUsage.memory_used_count | field i64
+quickjs::MemoryUsage.memory_used_size | field i64
+quickjs::MemoryUsage.obj_count | field i64
+quickjs::MemoryUsage.obj_size | field i64
+quickjs::MemoryUsage.prop_count | field i64
+quickjs::MemoryUsage.prop_size | field i64
+quickjs::MemoryUsage.shape_count | field i64
+quickjs::MemoryUsage.shape_size | field i64
+quickjs::MemoryUsage.str_count | field i64
+quickjs::MemoryUsage.str_size | field i64
 quickjs::ObjectKind | enum
+quickjs::ObjectKind::Array | variant
+quickjs::ObjectKind::ArrayBuffer | variant
+quickjs::ObjectKind::Collection | variant
+quickjs::ObjectKind::DataView | variant
+quickjs::ObjectKind::DisposableStack | variant
+quickjs::ObjectKind::Finalization | variant
+quickjs::ObjectKind::Function | variant
+quickjs::ObjectKind::Generator | variant
+quickjs::ObjectKind::HostClass | variant
+quickjs::ObjectKind::Ordinary | variant
+quickjs::ObjectKind::Promise | variant
+quickjs::ObjectKind::Proxy | variant
+quickjs::ObjectKind::Reference | variant
+quickjs::ObjectKind::RegExp | variant
+quickjs::ObjectKind::TypedArray | variant
+quickjs::ObjectKind::WeakCollection | variant
+quickjs::ObjectKind::WeakRef | variant
+quickjs::ObjectKind::variant_name() | fn(&self) -> &str
 quickjs::Opaque | tuple struct
+quickjs::Opaque::NULL() | assoc const Opaque
+quickjs::Opaque::as_ptr() | fn(self) -> *mut ()
+quickjs::Opaque::is_null() | fn(self) -> bool
+quickjs::Opaque::new() | fn(pointer: *mut ()) -> Opaque
 quickjs::Property | struct
+quickjs::Property.configurable | field bool
+quickjs::Property.descriptor_fields | field Option<DescriptorFields>
+quickjs::Property.enumerable | field bool
+quickjs::Property.getter | field Option<crate::value::Value>
+quickjs::Property.setter | field Option<crate::value::Value>
+quickjs::Property.value | field Option<crate::value::Value>
+quickjs::Property.writable | field bool
+quickjs::Property::accessor() | fn(getter: Option<Value>, setter: Option<Value>) -> Property
+quickjs::Property::accessor_with() | fn(getter: Option<Value>, setter: Option<Value>, enumerable: bool) -> Property
+quickjs::Property::configurable_only() | fn(value: Value) -> Property
+quickjs::Property::data() | fn(value: Value) -> Property
+quickjs::Property::frozen() | fn(value: Value) -> Property
+quickjs::Property::is_accessor() | fn(&self) -> bool
+quickjs::Property::name_or_length() | fn(value: Value) -> Property
+quickjs::Property::prototype_of() | fn(value: Value, writable: bool) -> Property
+quickjs::Property::with_attributes() | fn(value: Value, writable: bool, enumerable: bool) -> Property
 quickjs::Result | type std::result::Result<T, Error>
 quickjs::Runtime | struct
 quickjs::Runtime::heap() | fn(&self) -> &Heap
@@ -1391,11 +2251,49 @@ quickjs::Runtime::set_memory_limit() | fn(&mut self, limit: Option<usize>)
 quickjs::Runtime::set_stack_size() | fn(&mut self, limit: Option<usize>)
 quickjs::Runtime::stack_size() | fn(&self) -> Option<usize>
 quickjs::Signal | enum
+quickjs::Signal::OutOfMemory | variant
+quickjs::Signal::Throw | variant
 quickjs::Task | enum
+quickjs::Task::Timer | variant
 quickjs::Trace | re-export of js_gc::Trace
 quickjs::Tracer | re-export of js_gc::Tracer
 quickjs::Turn | enum
+quickjs::Turn::Done | variant
+quickjs::Turn::Poll | variant
+quickjs::Turn::Ran | variant
+quickjs::Turn::Wait | variant
 quickjs::Value | enum
+quickjs::Value::BigInt | variant
+quickjs::Value::Bool | variant
+quickjs::Value::CatchOffset | variant
+quickjs::Value::Float | variant
+quickjs::Value::Hole | variant
+quickjs::Value::Int | variant
+quickjs::Value::Null | variant
+quickjs::Value::Object | variant
+quickjs::Value::ReturnAddress | variant
+quickjs::Value::String | variant
+quickjs::Value::Symbol | variant
+quickjs::Value::Undefined | variant
+quickjs::Value::Uninitialized | variant
+quickjs::Value::as_f64() | fn(&self) -> Option<f64>
+quickjs::Value::as_object() | fn(&self) -> Option<&Gc<JsObject>>
+quickjs::Value::as_str() | fn(&self) -> Option<&str>
+quickjs::Value::as_symbol() | fn(&self) -> Option<&Gc<JsSymbol>>
+quickjs::Value::as_wtf8() | fn(&self) -> Option<&Wtf8>
+quickjs::Value::is_nullish() | fn(&self) -> bool
+quickjs::Value::loose_equals() | fn(&self, other: &Value) -> bool
+quickjs::Value::same_value() | fn(&self, other: &Value) -> bool
+quickjs::Value::same_value_zero() | fn(&self, other: &Value) -> bool
+quickjs::Value::strict_equals() | fn(&self, other: &Value) -> bool
+quickjs::Value::string() | fn(heap: &js_gc::Heap, text: impl Into<String>) -> Value
+quickjs::Value::string_wtf8() | fn(heap: &js_gc::Heap, text: Wtf8) -> Value
+quickjs::Value::to_boolean() | fn(&self) -> bool
+quickjs::Value::to_int32() | fn(&self) -> i32
+quickjs::Value::to_js_string() | fn(&self) -> String
+quickjs::Value::to_number() | fn(&self) -> f64
+quickjs::Value::to_uint32() | fn(&self) -> u32
+quickjs::Value::type_of() | fn(&self) -> &str
 quickjs::WeakGc | re-export of js_gc::WeakGc
 quickjs::bigint | mod
 quickjs::bigint::BigInt | struct
@@ -1510,26 +2408,6 @@ quickjs::builtins::weak | mod
 quickjs::builtins::weak::drain_finalizers | fn(interp: &mut crate::interp::Interp<'_>) -> crate::interp::JsResult<()>
 quickjs::builtins::weak::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::disassemble_source | fn(source: &str, name: &str, as_module: bool, strict: bool) -> Result<String>
-quickjs::insn | mod
-quickjs::insn::Fused | enum
-quickjs::insn::Fused::AddArgLoc | variant
-quickjs::insn::Fused::AddAtomLoc | variant
-quickjs::insn::Fused::AddImmLoc | variant
-quickjs::insn::Fused::AddLocLoc | variant
-quickjs::insn::Fused::LtLocArgJump | variant
-quickjs::insn::Fused::LtLocImmJump | variant
-quickjs::insn::Fused::None | variant
-quickjs::insn::Fused::PostIncLoc | variant
-quickjs::insn::Fused::StoreImm | variant
-quickjs::insn::Insn | struct
-quickjs::insn::Insn.a | field u32
-quickjs::insn::Insn.b | field u32
-quickjs::insn::Insn.fused | field Fused
-quickjs::insn::Insn.imm | field u32
-quickjs::insn::Insn.offset | field u32
-quickjs::insn::Insn.op | field js_compile::Opcode
-quickjs::insn::Insn::width() | fn(&self) -> usize
-quickjs::insn::predecode | fn(code: &[u8]) -> Vec<Insn>
 quickjs::interp | mod
 quickjs::interp::AsyncRequest | struct
 quickjs::interp::DEFAULT_STACK_SIZE | const usize
@@ -1938,14 +2816,6 @@ quickjs::module::ModuleStatus::Linked | variant
 quickjs::module::ModuleStatus::Linking | variant
 quickjs::module::ModuleStatus::Unlinked | variant
 quickjs::module::normalize_specifier | re-export of js_parse::normalize_specifier
-quickjs::normalize | mod
-quickjs::normalize::Form | enum
-quickjs::normalize::Form::Nfc | variant
-quickjs::normalize::Form::Nfd | variant
-quickjs::normalize::Form::Nfkc | variant
-quickjs::normalize::Form::Nfkd | variant
-quickjs::normalize::Form::parse() | fn(name: &str) -> Option<Form>
-quickjs::normalize::normalize | fn(text: &crate::value::Wtf8, form: Form) -> crate::value::Wtf8
 quickjs::object | mod
 quickjs::object::ARRAY_ELEMENT_LIMIT | const usize
 quickjs::object::BufferStorage | struct
@@ -1996,18 +2866,6 @@ quickjs::object::ClassId::INVALID() | assoc const ClassId
 quickjs::object::ClassId::from_raw() | fn(raw: u32) -> ClassId
 quickjs::object::ClassId::get() | fn(self) -> u32
 quickjs::object::ClassId::is_valid() | fn(self) -> bool
-quickjs::object::ClosureEnv | struct
-quickjs::object::ClosureEnv.cells | field Vec<js_gc::Gc<crate::value::Cell>>
-quickjs::object::ClosureEnv.eval_scope | field Option<js_gc::Gc<EvalScope>>
-quickjs::object::ClosureEnv.local_phase | field u8
-quickjs::object::ClosureEnv.local_vars | field Option<js_gc::Gc<LocalVars>>
-quickjs::object::CombinatorKind | enum
-quickjs::object::CombinatorKind::All | variant
-quickjs::object::CombinatorKind::AllKeyed | variant
-quickjs::object::CombinatorKind::AllSettled | variant
-quickjs::object::CombinatorKind::AllSettledKeyed | variant
-quickjs::object::CombinatorKind::Any | variant
-quickjs::object::CombinatorKind::Race | variant
 quickjs::object::CompiledCode | struct
 quickjs::object::CompiledCode.arg_cell | field Vec<i32>
 quickjs::object::CompiledCode.atom_keys | field Vec<PropertyKey>
@@ -2029,9 +2887,6 @@ quickjs::object::DescriptorFields::new() | fn() -> DescriptorFields
 quickjs::object::DescriptorFields::set() | fn(self, named: bool) -> DescriptorFields
 quickjs::object::DescriptorFields::value() | fn(self, named: bool) -> DescriptorFields
 quickjs::object::DescriptorFields::writable() | fn(self, named: bool) -> DescriptorFields
-quickjs::object::EvalScope | struct
-quickjs::object::EvalScope.names | field Vec<(String, js_gc::Gc<crate::value::Cell>)>
-quickjs::object::EvalScope::get() | fn(&self, name: &str) -> Option<&Gc<Cell>>
 quickjs::object::Exotic | trait
 quickjs::object::Exotic::define_own_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey, _property: &Property) -> crate::interp::JsResult<Option<bool>>
 quickjs::object::Exotic::delete_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey) -> crate::interp::JsResult<Option<bool>>
@@ -2043,13 +2898,6 @@ quickjs::object::Exotic::is_extensible() | fn(&self, _interp: &mut crate::interp
 quickjs::object::Exotic::prevent_extensions() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>) -> crate::interp::JsResult<Option<bool>>
 quickjs::object::Exotic::set_property() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _key: &PropertyKey, _value: &Value, _receiver: &Value) -> crate::interp::JsResult<Option<bool>>
 quickjs::object::Exotic::set_prototype() | fn(&self, _interp: &mut crate::interp::Interp<'_>, _object: &Gc<JsObject>, _proto: Option<Gc<JsObject>>) -> crate::interp::JsResult<Option<bool>>
-quickjs::object::FinalizationState | struct
-quickjs::object::FinalizationState.cleanup | field crate::value::Value
-quickjs::object::FinalizationState.registrations | field Vec<Registration>
-quickjs::object::HostData | struct
-quickjs::object::HostData.class | field std::rc::Rc<ClassDef>
-quickjs::object::HostData.class_id | field ClassId
-quickjs::object::HostData.opaque | field Opaque
 quickjs::object::HostFinalizer | type Box<dyn Fn(ClassId, Opaque)>
 quickjs::object::HostFn | type Box<dyn FnMut(&mut crate::interp::Interp<'i>, crate::value::Value, &[crate::value::Value]) -> crate::interp::JsResult<crate::value::Value>>
 quickjs::object::HostGcMark | type Box<dyn Fn(Opaque, &mut js_gc::Tracer<'_>)>
@@ -2186,13 +3034,6 @@ quickjs::object::JsObject::with_mut() | fn(&self, f: impl FnOnce(&mut ObjectData
 quickjs::object::JsObject::write_data_at() | fn(&self, index: usize, name: &str, value: Value) -> bool
 quickjs::object::JsObject::write_value() | fn(&self, name: &str, value: Value) -> bool
 quickjs::object::JsObject::write_value_key() | fn(&self, key: &PropertyKey, value: Value) -> bool
-quickjs::object::LocalVars | struct
-quickjs::object::LocalVars::contains() | fn(&self, name: &str) -> bool
-quickjs::object::LocalVars::declare() | fn(&self, name: &str, phase: u8, cell: Gc<Cell>) -> Gc<Cell>
-quickjs::object::LocalVars::declare_deletable() | fn(&self, name: &str, phase: u8, cell: Gc<Cell>) -> Gc<Cell>
-quickjs::object::LocalVars::delete() | fn(&self, name: &str) -> Option<bool>
-quickjs::object::LocalVars::get() | fn(&self, name: &str, phase: u8) -> Option<Gc<Cell>>
-quickjs::object::LocalVars::new() | fn() -> LocalVars
 quickjs::object::NativeFn | type fn(..)
 quickjs::object::ObjectData | struct
 quickjs::object::ObjectData.brands | field Vec<js_gc::Gc<crate::value::JsSymbol>>
@@ -2241,11 +3082,6 @@ quickjs::object::PromiseReaction.on_fulfilled | field Option<crate::value::Value
 quickjs::object::PromiseReaction.on_rejected | field Option<crate::value::Value>
 quickjs::object::PromiseReaction.promise | field js_gc::Gc<JsObject>
 quickjs::object::PromiseRef | type std::rc::Rc<std::cell::RefCell<PromiseState>>
-quickjs::object::PromiseState | struct
-quickjs::object::PromiseState.handled | field bool
-quickjs::object::PromiseState.reactions | field Vec<PromiseReaction>
-quickjs::object::PromiseState.resolved | field bool
-quickjs::object::PromiseState.status | field PromiseStatus
 quickjs::object::PromiseStatus | enum
 quickjs::object::PromiseStatus::Fulfilled | variant
 quickjs::object::PromiseStatus::Pending | variant
@@ -2275,11 +3111,6 @@ quickjs::object::PropertyKey::as_wtf8() | fn(&self) -> Option<&crate::value::Wtf
 quickjs::object::PropertyKey::hash_code() | fn(&self) -> usize
 quickjs::object::PropertyKey::is_symbol() | fn(&self) -> bool
 quickjs::object::ProxyRef | type std::rc::Rc<std::cell::RefCell<ProxyState>>
-quickjs::object::ProxyState | struct
-quickjs::object::ProxyState.callable | field bool
-quickjs::object::ProxyState.constructible | field bool
-quickjs::object::ProxyState.handler | field Option<crate::value::Value>
-quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 quickjs::object::RefTarget | enum
 quickjs::object::RefTarget::Cell | variant
 quickjs::object::RefTarget::EvalScope | variant
@@ -2385,136 +3216,150 @@ quickjs::value::number_to_string_for_print | fn(value: f64) -> String
 quickjs::value::string_to_number | fn(text: &str) -> f64
 quickjs::value::to_int32 | fn(value: f64) -> i32
 
-## internal (0 items)
+## internal (67 items)
 
+quickjs::insn | mod
+quickjs::insn::Fused | enum
+quickjs::insn::Fused::AddArgLoc | variant
+quickjs::insn::Fused::AddAtomLoc | variant
+quickjs::insn::Fused::AddImmLoc | variant
+quickjs::insn::Fused::AddLocLoc | variant
+quickjs::insn::Fused::LtLocArgJump | variant
+quickjs::insn::Fused::LtLocImmJump | variant
+quickjs::insn::Fused::None | variant
+quickjs::insn::Fused::PostIncLoc | variant
+quickjs::insn::Fused::StoreImm | variant
+quickjs::insn::Insn | struct
+quickjs::insn::Insn.a | field u32
+quickjs::insn::Insn.b | field u32
+quickjs::insn::Insn.fused | field Fused
+quickjs::insn::Insn.imm | field u32
+quickjs::insn::Insn.offset | field u32
+quickjs::insn::Insn.op | field js_compile::Opcode
+quickjs::insn::Insn::width() | fn(&self) -> usize
+quickjs::insn::predecode | fn(code: &[u8]) -> Vec<Insn>
+quickjs::normalize | mod
+quickjs::normalize::Form | enum
+quickjs::normalize::Form::Nfc | variant
+quickjs::normalize::Form::Nfd | variant
+quickjs::normalize::Form::Nfkc | variant
+quickjs::normalize::Form::Nfkd | variant
+quickjs::normalize::Form::parse() | fn(name: &str) -> Option<Form>
+quickjs::normalize::normalize | fn(text: &crate::value::Wtf8, form: Form) -> crate::value::Wtf8
+quickjs::object::ClosureEnv | struct
+quickjs::object::ClosureEnv.cells | field Vec<js_gc::Gc<crate::value::Cell>>
+quickjs::object::ClosureEnv.eval_scope | field Option<js_gc::Gc<EvalScope>>
+quickjs::object::ClosureEnv.local_phase | field u8
+quickjs::object::ClosureEnv.local_vars | field Option<js_gc::Gc<LocalVars>>
+quickjs::object::CombinatorKind | enum
+quickjs::object::CombinatorKind::All | variant
+quickjs::object::CombinatorKind::AllKeyed | variant
+quickjs::object::CombinatorKind::AllSettled | variant
+quickjs::object::CombinatorKind::AllSettledKeyed | variant
+quickjs::object::CombinatorKind::Any | variant
+quickjs::object::CombinatorKind::Race | variant
+quickjs::object::EvalScope | struct
+quickjs::object::EvalScope.names | field Vec<(String, js_gc::Gc<crate::value::Cell>)>
+quickjs::object::EvalScope::get() | fn(&self, name: &str) -> Option<&Gc<Cell>>
+quickjs::object::FinalizationState | struct
+quickjs::object::FinalizationState.cleanup | field crate::value::Value
+quickjs::object::FinalizationState.registrations | field Vec<Registration>
+quickjs::object::HostData | struct
+quickjs::object::HostData.class | field std::rc::Rc<ClassDef>
+quickjs::object::HostData.class_id | field ClassId
+quickjs::object::HostData.opaque | field Opaque
+quickjs::object::LocalVars | struct
+quickjs::object::LocalVars::contains() | fn(&self, name: &str) -> bool
+quickjs::object::LocalVars::declare() | fn(&self, name: &str, phase: u8, cell: Gc<Cell>) -> Gc<Cell>
+quickjs::object::LocalVars::declare_deletable() | fn(&self, name: &str, phase: u8, cell: Gc<Cell>) -> Gc<Cell>
+quickjs::object::LocalVars::delete() | fn(&self, name: &str) -> Option<bool>
+quickjs::object::LocalVars::get() | fn(&self, name: &str, phase: u8) -> Option<Gc<Cell>>
+quickjs::object::LocalVars::new() | fn() -> LocalVars
+quickjs::object::PromiseState | struct
+quickjs::object::PromiseState.handled | field bool
+quickjs::object::PromiseState.reactions | field Vec<PromiseReaction>
+quickjs::object::PromiseState.resolved | field bool
+quickjs::object::PromiseState.status | field PromiseStatus
+quickjs::object::ProxyState | struct
+quickjs::object::ProxyState.callable | field bool
+quickjs::object::ProxyState.constructible | field bool
+quickjs::object::ProxyState.handler | field Option<crate::value::Value>
+quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-capi (lib `quickjs`) — 591 promised, 0 internal
+# quickjs-capi (lib `quickjs`) — 282 promised, 373 internal
 
-## promised (591 items)
+## promised (282 items)
 
 quickjs::JsContext | struct
+quickjs::JsContext::attached() | fn(runtime: *mut JsRuntime) -> JsContext
+quickjs::JsContext::has_pending() | fn(&self) -> bool
+quickjs::JsContext::install_interrupt_hook() | fn(&self)
+quickjs::JsContext::module_table() | fn(&self) -> &RefCell<Vec<*mut crate::cdefs::JsModuleDef>>
+quickjs::JsContext::new() | unsafe fn(runtime: *mut JsRuntime) -> *mut JsContext
+quickjs::JsContext::opaque() | fn(&self) -> *mut core::ffi::c_void
+quickjs::JsContext::raise_refs() | fn(&self)
+quickjs::JsContext::runtime() | fn(&self) -> *mut JsRuntime
+quickjs::JsContext::set_opaque() | fn(&self, opaque: *mut core::ffi::c_void)
+quickjs::JsContext::set_pending() | fn(&self, value: Value)
+quickjs::JsContext::set_stack_limit() | fn(&self, limit: usize)
+quickjs::JsContext::set_value() | fn(&self, idx: core::ffi::c_int, value: Value)
+quickjs::JsContext::take_pending() | fn(&self) -> Option<Value>
+quickjs::JsContext::throw_out_of_memory() | fn(&self) -> Value
+quickjs::JsContext::value() | fn(&self, idx: core::ffi::c_int) -> Option<Value>
+quickjs::JsContext::with_context() | fn(&self, f: impl FnOnce(&mut engine::Context<'static>) -> R) -> R
+quickjs::JsContext::with_current_interp() | fn(&self, f: impl FnOnce(&mut Interp<'static>) -> R) -> R
+quickjs::JsContext::with_interp() | fn(&self, f: impl FnOnce(&mut Interp<'static>) -> R) -> R
 quickjs::JsRuntime | struct
+quickjs::JsRuntime::adopt_for_session() | unsafe fn(&self, context: *mut JsContext)
+quickjs::JsRuntime::can_block() | fn(&self) -> bool
+quickjs::JsRuntime::class() | fn(&self, id: ClassId) -> Option<Rc<ClassDecl>>
+quickjs::JsRuntime::define_class() | fn(&self, id: ClassId, decl: ClassDecl) -> bool
+quickjs::JsRuntime::disown() | unsafe fn(&self, context: *mut JsContext)
+quickjs::JsRuntime::engine_ptr() | fn(&self) -> *const engine::Runtime
+quickjs::JsRuntime::free() | unsafe fn(runtime: *mut JsRuntime)
+quickjs::JsRuntime::gc_threshold() | fn(&self) -> usize
+quickjs::JsRuntime::has_class() | fn(&self, id: ClassId) -> bool
+quickjs::JsRuntime::info() | fn(&self) -> *const core::ffi::c_char
+quickjs::JsRuntime::interrupt_handler() | fn(&self) -> Option<(fn(..), *mut core::ffi::c_void)>
+quickjs::JsRuntime::live_contexts() | fn(&self) -> Vec<*mut JsContext>
+quickjs::JsRuntime::module_loader_hooks() | fn(&self) -> Option<ModuleLoaderHooks>
+quickjs::JsRuntime::new() | fn() -> Box<JsRuntime>
+quickjs::JsRuntime::opaque() | fn(&self) -> *mut core::ffi::c_void
+quickjs::JsRuntime::set_can_block() | fn(&self, can_block: bool)
+quickjs::JsRuntime::set_gc_threshold() | fn(&self, threshold: usize)
+quickjs::JsRuntime::set_info() | fn(&self, info: *const core::ffi::c_char)
+quickjs::JsRuntime::set_interrupt_handler() | fn(&self, callback: crate::cdefs::InterruptHandler, opaque: *mut core::ffi::c_void)
+quickjs::JsRuntime::set_module_loader_hooks() | fn(&self, hooks: ModuleLoaderHooks)
+quickjs::JsRuntime::set_opaque() | fn(&self, opaque: *mut core::ffi::c_void)
+quickjs::JsRuntime::set_strip_info() | fn(&self, flags: core::ffi::c_int)
+quickjs::JsRuntime::strip_info() | fn(&self) -> core::ffi::c_int
 quickjs::JsValue | tuple struct
+quickjs::JsValue::as_float() | const fn(self) -> Option<f64>
+quickjs::JsValue::as_ptr() | fn(self) -> Option<*mut ()>
+quickjs::JsValue::bits() | const fn(self) -> u64
+quickjs::JsValue::has_ref_count() | const fn(self) -> bool
+quickjs::JsValue::is_bool() | const fn(self) -> bool
+quickjs::JsValue::is_exception() | const fn(self) -> bool
+quickjs::JsValue::is_float() | const fn(self) -> bool
+quickjs::JsValue::is_nan() | const fn(self) -> bool
+quickjs::JsValue::is_null() | const fn(self) -> bool
+quickjs::JsValue::is_number() | const fn(self) -> bool
+quickjs::JsValue::is_object() | const fn(self) -> bool
+quickjs::JsValue::is_string() | const fn(self) -> bool
+quickjs::JsValue::is_undefined() | const fn(self) -> bool
+quickjs::JsValue::mkptr() | fn(tag: i32, ptr: *mut ()) -> JsValue
+quickjs::JsValue::mkval() | const fn(tag: i32, val: u32) -> JsValue
+quickjs::JsValue::new() | const fn(bits: u64) -> JsValue
+quickjs::JsValue::norm_tag() | const fn(self) -> i32
+quickjs::JsValue::payload() | const fn(self) -> u64
+quickjs::JsValue::tag() | const fn(self) -> i32
+quickjs::JsValue::tag_is_float() | const fn(tag: i32) -> bool
+quickjs::JsValue::to_bool() | const fn(self) -> bool
+quickjs::JsValue::to_float() | const fn(self) -> f64
+quickjs::JsValue::to_int() | const fn(self) -> i32
 quickjs::__JS_FreeValue | unsafe fn(_ctx: *mut JsContext, value: JsValue)
 quickjs::__JS_FreeValueRT | unsafe fn(_rt: *mut JsRuntime, value: JsValue)
-quickjs::alloc | mod
-quickjs::alloc::ALIGN | const usize
-quickjs::alloc::HEADER_SIZE | const usize
-quickjs::alloc::Kind | enum
-quickjs::alloc::Kind::Bytes | variant
-quickjs::alloc::Kind::Value | variant
-quickjs::alloc::MAX_PAYLOAD | const usize
-quickjs::alloc::PAYLOAD_OFFSET | const usize
-quickjs::alloc::REF_COUNT_OFFSET | const usize
-quickjs::alloc::ValueBox | struct
-quickjs::alloc::ValueBox::ref_count() | unsafe fn(payload: *mut ()) -> i32
-quickjs::alloc::ValueBox::set_ref_count() | unsafe fn(payload: *mut (), count: i32)
-quickjs::alloc::alloc_raw | unsafe fn(size: usize) -> *mut u8
-quickjs::alloc::alloc_raw_zeroed | unsafe fn(size: usize) -> *mut u8
-quickjs::alloc::box_value | fn(value: engine::Value) -> crate::jsvalue::JsValue
-quickjs::alloc::free_raw | unsafe fn(payload: *mut u8)
-quickjs::alloc::free_value | unsafe fn(payload: *mut ())
-quickjs::alloc::payload_size | unsafe fn(payload: *mut u8) -> usize
-quickjs::alloc::realloc_raw | unsafe fn(payload: *mut u8, old_size: usize, new_size: usize) -> *mut u8
-quickjs::alloc::value_of | unsafe fn(payload: *mut ()) -> engine::Value
 quickjs::argument | unsafe fn(value: crate::jsvalue::JsValue) -> Option<engine::Value>
-quickjs::atoms | mod
-quickjs::atoms::ATOM_END | const Atom
-quickjs::atoms::ATOM_NULL | const Atom
-quickjs::atoms::Atom | type u32
-quickjs::atoms::AtomTable | struct
-quickjs::atoms::AtomTable::intern() | fn(&mut self, text: &str) -> Atom
-quickjs::atoms::AtomTable::is_empty() | fn(&self) -> bool
-quickjs::atoms::AtomTable::len() | fn(&self) -> usize
-quickjs::atoms::AtomTable::new() | fn() -> AtomTable
-quickjs::atoms::AtomTable::text() | fn(&self, atom: Atom) -> Option<&str>
-quickjs::atoms::PINNED | const [&str; 251]
-quickjs::bjson | mod
-quickjs::bjson::JS_GetArrayBuffer | unsafe fn(ctx: *mut crate::runtime::JsContext, psize: *mut usize, obj: crate::jsvalue::JsValue) -> *mut u8
-quickjs::bjson::JS_NewArrayBufferCopy | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const u8, len: usize) -> crate::jsvalue::JsValue
-quickjs::bjson::JS_ReadObject | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const u8, buf_len: usize, flags: i32) -> crate::jsvalue::JsValue
-quickjs::bjson::JS_WriteObject | unsafe fn(ctx: *mut crate::runtime::JsContext, psize: *mut usize, obj: crate::jsvalue::JsValue, flags: i32) -> *mut u8
-quickjs::bjson::READ_OBJ_BYTECODE | const i32
-quickjs::bjson::READ_OBJ_REFERENCE | const i32
-quickjs::bjson::READ_OBJ_SAB | const i32
-quickjs::bjson::WRITE_OBJ_BSWAP | const i32
-quickjs::bjson::WRITE_OBJ_BYTECODE | const i32
-quickjs::bjson::WRITE_OBJ_REFERENCE | const i32
-quickjs::bjson::WRITE_OBJ_SAB | const i32
-quickjs::bjson::read | fn(interp: &mut engine::Interp<'h>, input: &[u8], flags: i32) -> Result<engine::Value, String>
-quickjs::bjson::write | fn(interp: &engine::Interp<'_>, value: &engine::Value, flags: i32) -> Result<Vec<u8>, String>
-quickjs::buffers | mod
-quickjs::buffers::FreeArrayBufferDataFunc | type Option<fn(..)>
-quickjs::buffers::JS_AtomicsPollWaiters | unsafe fn(_ctx: *mut crate::runtime::JsContext) -> i64
-quickjs::buffers::JS_AtomicsSetAsyncWaker | unsafe fn(_cb: *const core::ffi::c_void, _opaque: *mut core::ffi::c_void)
-quickjs::buffers::JS_DetachArrayBuffer | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue)
-quickjs::buffers::JS_GetTypedArrayBuffer | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue, pbyte_offset: *mut usize, pbyte_length: *mut usize, pbytes_per_element: *mut usize) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_GetTypedArrayType | unsafe fn(obj: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::buffers::JS_JSONStringify | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue, replacer: crate::jsvalue::JsValue, space0: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_NewArrayBuffer | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *mut u8, len: usize, free_func: FreeArrayBufferDataFunc, opaque: *mut core::ffi::c_void, is_shared: crate::cdefs::Bool) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_NewTypedArray | unsafe fn(ctx: *mut crate::runtime::JsContext, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue, array_type: core::ffi::c_int) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_NewUint8Array | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *mut u8, len: usize, free_func: FreeArrayBufferDataFunc, opaque: *mut core::ffi::c_void, is_shared: crate::cdefs::Bool) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_NewUint8ArrayCopy | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const u8, len: usize) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_NewUint8ArrayCopy2 | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const u8, len: usize, is_immutable: crate::cdefs::Bool) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_ParseJSON | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const core::ffi::c_char, buf_len: usize, filename: *const core::ffi::c_char) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_ParseJSON2 | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const core::ffi::c_char, buf_len: usize, _filename: *const core::ffi::c_char, flags: core::ffi::c_int) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_ParseJSON3 | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const core::ffi::c_char, buf_len: usize, filename: *const core::ffi::c_char, flags: core::ffi::c_int, _pr: *mut core::ffi::c_void) -> crate::jsvalue::JsValue
-quickjs::buffers::JS_SameValue | unsafe fn(_ctx: *mut crate::runtime::JsContext, op1: crate::jsvalue::JsValue, op2: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::buffers::JS_SameValueZero | unsafe fn(_ctx: *mut crate::runtime::JsContext, op1: crate::jsvalue::JsValue, op2: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::buffers::JS_SetSharedArrayBufferFunctions | unsafe fn(_rt: *mut runtime::JsRuntime, _sf: *const core::ffi::c_void)
-quickjs::buffers::JS_StrictEq | unsafe fn(_ctx: *mut crate::runtime::JsContext, op1: crate::jsvalue::JsValue, op2: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::buffers::typed_array_kind | mod
-quickjs::buffers::typed_array_kind::BIG_INT64 | const i32
-quickjs::buffers::typed_array_kind::BIG_UINT64 | const i32
-quickjs::buffers::typed_array_kind::FLOAT16 | const i32
-quickjs::buffers::typed_array_kind::FLOAT32 | const i32
-quickjs::buffers::typed_array_kind::FLOAT64 | const i32
-quickjs::buffers::typed_array_kind::INT16 | const i32
-quickjs::buffers::typed_array_kind::INT32 | const i32
-quickjs::buffers::typed_array_kind::INT8 | const i32
-quickjs::buffers::typed_array_kind::UINT16 | const i32
-quickjs::buffers::typed_array_kind::UINT32 | const i32
-quickjs::buffers::typed_array_kind::UINT8 | const i32
-quickjs::buffers::typed_array_kind::UINT8C | const i32
-quickjs::builtins_typed | mod
-quickjs::builtins_typed::UINT8 | const engine::builtins::typedarray::ElementType
-quickjs::builtins_typed::construct_typed_array | fn(interp: &mut engine::interp::Interp<'static>, element: engine::builtins::typedarray::ElementType, args: Vec<engine::Value>) -> engine::interp::JsResult<engine::Value>
-quickjs::builtins_typed::element_from_kind | fn(kind: i32) -> Option<engine::builtins::typedarray::ElementType>
-quickjs::builtins_typed::kind_from_element | fn(element: engine::builtins::typedarray::ElementType) -> i32
-quickjs::builtins_typed::new_array_buffer | fn(interp: &mut engine::interp::Interp<'static>, bytes: Vec<u8>) -> js_gc::Gc<engine::object::JsObject>
-quickjs::builtins_typed::new_array_buffer_with_release | fn(interp: &mut engine::interp::Interp<'static>, bytes: Vec<u8>, release: Box<dyn FnOnce()>) -> js_gc::Gc<engine::object::JsObject>
-quickjs::builtins_typed::new_view | fn(interp: &mut engine::interp::Interp<'static>, buffer: &js_gc::Gc<engine::object::JsObject>, element: engine::builtins::typedarray::ElementType, offset: usize, length: usize) -> js_gc::Gc<engine::object::JsObject>
-quickjs::calls | mod
-quickjs::calls::JS_Call | unsafe fn(ctx: *mut crate::runtime::JsContext, func_obj: crate::jsvalue::JsValue, this_obj: crate::jsvalue::JsValue, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::calls::JS_CallConstructor | unsafe fn(ctx: *mut crate::runtime::JsContext, func_obj: crate::jsvalue::JsValue, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::calls::JS_CallConstructor2 | unsafe fn(ctx: *mut crate::runtime::JsContext, func_obj: crate::jsvalue::JsValue, new_target: crate::jsvalue::JsValue, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::calls::JS_CreateFromConstructor | unsafe fn(ctx: *mut crate::runtime::JsContext, ctor: crate::jsvalue::JsValue, _class_id: core::ffi::c_int) -> crate::jsvalue::JsValue
-quickjs::calls::JS_EnqueueJob | unsafe fn(ctx: *mut crate::runtime::JsContext, job_func: crate::cdefs::JobFunc, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::calls::JS_EvalFunction | unsafe fn(ctx: *mut crate::runtime::JsContext, fun_obj: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::calls::JS_ExecutePendingJob | unsafe fn(rt: *mut crate::runtime::JsRuntime, pctx: *mut *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::calls::JS_GetAnyOpaque | unsafe fn(obj: crate::jsvalue::JsValue, class_id: *mut u32) -> *mut core::ffi::c_void
-quickjs::calls::JS_GetIterator | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue, is_async: crate::cdefs::Bool) -> crate::jsvalue::JsValue
-quickjs::calls::JS_Invoke | unsafe fn(ctx: *mut crate::runtime::JsContext, this_val: crate::jsvalue::JsValue, atom: crate::atoms::Atom, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::calls::JS_IsArray | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::calls::JS_IsArrayBuffer | unsafe fn(obj: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::calls::JS_IsCFunction | unsafe fn(_ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, func: *const core::ffi::c_void, magic: core::ffi::c_int) -> crate::cdefs::Bool
-quickjs::calls::JS_IsConstructor | unsafe fn(_ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::calls::JS_IsError | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::calls::JS_IsFunction | unsafe fn(_ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::calls::JS_IsImmutableArrayBuffer | unsafe fn(_obj: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::calls::JS_IsInstanceOf | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, obj: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::calls::JS_IsJobPending | unsafe fn(rt: *mut crate::runtime::JsRuntime) -> crate::cdefs::Bool
-quickjs::calls::JS_IsLiveObject | unsafe fn(_rt: *mut crate::runtime::JsRuntime, obj: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::calls::JS_IteratorClose | unsafe fn(ctx: *mut crate::runtime::JsContext, enum_obj: crate::jsvalue::JsValue, is_exception_pending: crate::cdefs::Bool) -> core::ffi::c_int
-quickjs::calls::JS_IteratorNext | unsafe fn(ctx: *mut crate::runtime::JsContext, enum_obj: crate::jsvalue::JsValue, method: crate::jsvalue::JsValue, pdone: *mut crate::cdefs::Bool) -> crate::jsvalue::JsValue
-quickjs::calls::JS_NewCConstructor | unsafe fn(ctx: *mut crate::runtime::JsContext, class_id: core::ffi::c_int, name: *const core::ffi::c_char, func: crate::cdefs::RawFunction, length: core::ffi::c_int, cproto: core::ffi::c_int, magic: core::ffi::c_int, parent_ctor: crate::jsvalue::JsValue, ctor_fields: *const crate::cdefs::JSCFunctionListEntry, n_ctor_fields: core::ffi::c_int, proto_fields: *const crate::cdefs::JSCFunctionListEntry, n_proto_fields: core::ffi::c_int, _flags: core::ffi::c_int) -> crate::jsvalue::JsValue
-quickjs::calls::JS_NewCFunctionData | unsafe fn(ctx: *mut crate::runtime::JsContext, func: crate::cdefs::CFunctionData, length: core::ffi::c_int, magic: core::ffi::c_int, data_len: core::ffi::c_int, data: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::calls::JS_NewPromiseCapability | unsafe fn(ctx: *mut crate::runtime::JsContext, resolving_funcs: *mut crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::calls::JS_OrdinaryIsInstanceOf | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, obj: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::calls::JS_PromiseResult | unsafe fn(ctx: *mut crate::runtime::JsContext, promise: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::calls::JS_PromiseState | unsafe fn(ctx: *mut crate::runtime::JsContext, promise: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::calls::JS_SetHostPromiseRejectionTracker | unsafe fn(_rt: *mut crate::runtime::JsRuntime, _cb: *const core::ffi::c_void, _opaque: *mut core::ffi::c_void)
-quickjs::calls::JS_SetImmutableArrayBuffer | unsafe fn(_obj: crate::jsvalue::JsValue, _immutable: crate::cdefs::Bool) -> core::ffi::c_int
 quickjs::cdefs | mod
 quickjs::cdefs::Bool | type core::ffi::c_int
 quickjs::cdefs::CFunctionData | type Option<fn(..)>
@@ -2656,58 +3501,6 @@ quickjs::cdefs::prop::ENUMERABLE | const u8
 quickjs::cdefs::prop::HAS_GET | const u8
 quickjs::cdefs::prop::HAS_SET | const u8
 quickjs::cdefs::prop::WRITABLE | const u8
-quickjs::conversions | mod
-quickjs::conversions::JS_MarkValue | unsafe fn(_rt: *mut runtime::JsRuntime, _val: crate::jsvalue::JsValue, _mark_func: *mut core::ffi::c_void)
-quickjs::conversions::JS_NewArray | unsafe fn(ctx: *mut crate::runtime::JsContext) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewAtomString | unsafe fn(ctx: *mut crate::runtime::JsContext, str1: *const core::ffi::c_char) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewBigInt128 | unsafe fn(ctx: *mut crate::runtime::JsContext, low: u64, high: u64) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewBigInt64 | unsafe fn(ctx: *mut crate::runtime::JsContext, value: i64) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewBigUint64 | unsafe fn(ctx: *mut crate::runtime::JsContext, value: u64) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewDate | unsafe fn(ctx: *mut crate::runtime::JsContext, epoch_ms: f64) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewError | unsafe fn(ctx: *mut crate::runtime::JsContext) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewObjectProto | unsafe fn(ctx: *mut crate::runtime::JsContext, proto: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewStringLen | unsafe fn(ctx: *mut crate::runtime::JsContext, str1: *const core::ffi::c_char, len1: usize) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_NewSymbol | unsafe fn(ctx: *mut crate::runtime::JsContext, description: *const core::ffi::c_char, is_global: crate::cdefs::Bool) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_ThisDateValue | unsafe fn(ctx: *mut crate::runtime::JsContext, valp: *mut f64, this_val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToBigInt128 | unsafe fn(ctx: *mut crate::runtime::JsContext, plow: *mut u64, phigh: *mut u64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToBigInt128Sat | unsafe fn(ctx: *mut crate::runtime::JsContext, plow: *mut u64, phigh: *mut u64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToBigInt64 | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToCStringNZ | unsafe fn(ctx: *mut crate::runtime::JsContext, val1: crate::jsvalue::JsValue) -> *const core::ffi::c_char
-quickjs::conversions::JS_ToInt32 | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i32, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToInt32Sat | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut core::ffi::c_int, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToInt64 | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToInt64Clamp | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue, min: i64, max: i64, neg_offset: i64) -> core::ffi::c_int
-quickjs::conversions::JS_ToInt64Ext | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToInt64Sat | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::conversions::JS_ToObject | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_ToPrimitive | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, hint: core::ffi::c_int) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_ToPropertyKey | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_ToString | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
-quickjs::conversions::JS_ToUTF32String | unsafe fn(ctx: *mut crate::runtime::JsContext, pbuf: *mut *mut u32, val: crate::jsvalue::JsValue) -> core::ffi::c_int
-quickjs::convert | mod
-quickjs::convert::decode | unsafe fn(value: crate::jsvalue::JsValue) -> Option<engine::Value>
-quickjs::convert::encode | fn(value: &engine::Value) -> crate::jsvalue::JsValue
-quickjs::convert::is_ours | fn(value: crate::jsvalue::JsValue) -> bool
-quickjs::host | mod
-quickjs::host::SessionGuard | struct
-quickjs::host::runtime_ptr | fn() -> *mut crate::runtime::JsRuntime
-quickjs::host::session | fn(context: &mut engine::Context<'_>) -> SessionGuard
-quickjs::intrinsics | mod
-quickjs::intrinsics::JS_AddIntrinsicBaseObjects | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicDate | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicEval | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicIntl | fn(_ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicJSON | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicMapSet | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicPromise | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicProxy | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicRegExp | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicRegExpCompiler | fn(_ctx: *mut crate::runtime::JsContext)
-quickjs::intrinsics::JS_AddIntrinsicStringNormalize | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicTemporal | fn(_ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicTypedArrays | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicWeakRef | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_SetLocaleCallbacks | unsafe fn(_ctx: *mut crate::runtime::JsContext, _callbacks: *const core::ffi::c_void)
 quickjs::js_free | unsafe fn(_ctx: *mut JsContext, ptr: *mut core::ffi::c_void)
 quickjs::js_free_rt | unsafe fn(_rt: *mut JsRuntime, ptr: *mut core::ffi::c_void)
 quickjs::js_malloc | unsafe fn(_ctx: *mut JsContext, size: usize) -> *mut core::ffi::c_void
@@ -2778,6 +3571,179 @@ quickjs::jsvalue::is_engine_tag | fn(tag: i32) -> bool
 quickjs::jsvalue::new_bool | const fn(value: bool) -> JsValue
 quickjs::jsvalue::new_float64 | fn(value: f64) -> JsValue
 quickjs::jsvalue::new_int32 | const fn(value: i32) -> JsValue
+quickjs::release | unsafe fn(value: crate::jsvalue::JsValue)
+
+## internal (373 items)
+
+quickjs::alloc | mod
+quickjs::alloc::ALIGN | const usize
+quickjs::alloc::HEADER_SIZE | const usize
+quickjs::alloc::Kind | enum
+quickjs::alloc::Kind::Bytes | variant
+quickjs::alloc::Kind::Value | variant
+quickjs::alloc::MAX_PAYLOAD | const usize
+quickjs::alloc::PAYLOAD_OFFSET | const usize
+quickjs::alloc::REF_COUNT_OFFSET | const usize
+quickjs::alloc::ValueBox | struct
+quickjs::alloc::ValueBox::ref_count() | unsafe fn(payload: *mut ()) -> i32
+quickjs::alloc::ValueBox::set_ref_count() | unsafe fn(payload: *mut (), count: i32)
+quickjs::alloc::alloc_raw | unsafe fn(size: usize) -> *mut u8
+quickjs::alloc::alloc_raw_zeroed | unsafe fn(size: usize) -> *mut u8
+quickjs::alloc::box_value | fn(value: engine::Value) -> crate::jsvalue::JsValue
+quickjs::alloc::free_raw | unsafe fn(payload: *mut u8)
+quickjs::alloc::free_value | unsafe fn(payload: *mut ())
+quickjs::alloc::payload_size | unsafe fn(payload: *mut u8) -> usize
+quickjs::alloc::realloc_raw | unsafe fn(payload: *mut u8, old_size: usize, new_size: usize) -> *mut u8
+quickjs::alloc::value_of | unsafe fn(payload: *mut ()) -> engine::Value
+quickjs::atoms | mod
+quickjs::atoms::ATOM_END | const Atom
+quickjs::atoms::ATOM_NULL | const Atom
+quickjs::atoms::Atom | type u32
+quickjs::atoms::AtomTable | struct
+quickjs::atoms::AtomTable::intern() | fn(&mut self, text: &str) -> Atom
+quickjs::atoms::AtomTable::is_empty() | fn(&self) -> bool
+quickjs::atoms::AtomTable::len() | fn(&self) -> usize
+quickjs::atoms::AtomTable::new() | fn() -> AtomTable
+quickjs::atoms::AtomTable::text() | fn(&self, atom: Atom) -> Option<&str>
+quickjs::atoms::PINNED | const [&str; 251]
+quickjs::bjson | mod
+quickjs::bjson::JS_GetArrayBuffer | unsafe fn(ctx: *mut crate::runtime::JsContext, psize: *mut usize, obj: crate::jsvalue::JsValue) -> *mut u8
+quickjs::bjson::JS_NewArrayBufferCopy | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const u8, len: usize) -> crate::jsvalue::JsValue
+quickjs::bjson::JS_ReadObject | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const u8, buf_len: usize, flags: i32) -> crate::jsvalue::JsValue
+quickjs::bjson::JS_WriteObject | unsafe fn(ctx: *mut crate::runtime::JsContext, psize: *mut usize, obj: crate::jsvalue::JsValue, flags: i32) -> *mut u8
+quickjs::bjson::READ_OBJ_BYTECODE | const i32
+quickjs::bjson::READ_OBJ_REFERENCE | const i32
+quickjs::bjson::READ_OBJ_SAB | const i32
+quickjs::bjson::WRITE_OBJ_BSWAP | const i32
+quickjs::bjson::WRITE_OBJ_BYTECODE | const i32
+quickjs::bjson::WRITE_OBJ_REFERENCE | const i32
+quickjs::bjson::WRITE_OBJ_SAB | const i32
+quickjs::bjson::read | fn(interp: &mut engine::Interp<'h>, input: &[u8], flags: i32) -> Result<engine::Value, String>
+quickjs::bjson::write | fn(interp: &engine::Interp<'_>, value: &engine::Value, flags: i32) -> Result<Vec<u8>, String>
+quickjs::buffers | mod
+quickjs::buffers::FreeArrayBufferDataFunc | type Option<fn(..)>
+quickjs::buffers::JS_AtomicsPollWaiters | unsafe fn(_ctx: *mut crate::runtime::JsContext) -> i64
+quickjs::buffers::JS_AtomicsSetAsyncWaker | unsafe fn(_cb: *const core::ffi::c_void, _opaque: *mut core::ffi::c_void)
+quickjs::buffers::JS_DetachArrayBuffer | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue)
+quickjs::buffers::JS_GetTypedArrayBuffer | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue, pbyte_offset: *mut usize, pbyte_length: *mut usize, pbytes_per_element: *mut usize) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_GetTypedArrayType | unsafe fn(obj: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::buffers::JS_JSONStringify | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue, replacer: crate::jsvalue::JsValue, space0: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_NewArrayBuffer | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *mut u8, len: usize, free_func: FreeArrayBufferDataFunc, opaque: *mut core::ffi::c_void, is_shared: crate::cdefs::Bool) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_NewTypedArray | unsafe fn(ctx: *mut crate::runtime::JsContext, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue, array_type: core::ffi::c_int) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_NewUint8Array | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *mut u8, len: usize, free_func: FreeArrayBufferDataFunc, opaque: *mut core::ffi::c_void, is_shared: crate::cdefs::Bool) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_NewUint8ArrayCopy | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const u8, len: usize) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_NewUint8ArrayCopy2 | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const u8, len: usize, is_immutable: crate::cdefs::Bool) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_ParseJSON | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const core::ffi::c_char, buf_len: usize, filename: *const core::ffi::c_char) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_ParseJSON2 | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const core::ffi::c_char, buf_len: usize, _filename: *const core::ffi::c_char, flags: core::ffi::c_int) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_ParseJSON3 | unsafe fn(ctx: *mut crate::runtime::JsContext, buf: *const core::ffi::c_char, buf_len: usize, filename: *const core::ffi::c_char, flags: core::ffi::c_int, _pr: *mut core::ffi::c_void) -> crate::jsvalue::JsValue
+quickjs::buffers::JS_SameValue | unsafe fn(_ctx: *mut crate::runtime::JsContext, op1: crate::jsvalue::JsValue, op2: crate::jsvalue::JsValue) -> crate::cdefs::Bool
+quickjs::buffers::JS_SameValueZero | unsafe fn(_ctx: *mut crate::runtime::JsContext, op1: crate::jsvalue::JsValue, op2: crate::jsvalue::JsValue) -> crate::cdefs::Bool
+quickjs::buffers::JS_SetSharedArrayBufferFunctions | unsafe fn(_rt: *mut runtime::JsRuntime, _sf: *const core::ffi::c_void)
+quickjs::buffers::JS_StrictEq | unsafe fn(_ctx: *mut crate::runtime::JsContext, op1: crate::jsvalue::JsValue, op2: crate::jsvalue::JsValue) -> crate::cdefs::Bool
+quickjs::buffers::typed_array_kind | mod
+quickjs::buffers::typed_array_kind::BIG_INT64 | const i32
+quickjs::buffers::typed_array_kind::BIG_UINT64 | const i32
+quickjs::buffers::typed_array_kind::FLOAT16 | const i32
+quickjs::buffers::typed_array_kind::FLOAT32 | const i32
+quickjs::buffers::typed_array_kind::FLOAT64 | const i32
+quickjs::buffers::typed_array_kind::INT16 | const i32
+quickjs::buffers::typed_array_kind::INT32 | const i32
+quickjs::buffers::typed_array_kind::INT8 | const i32
+quickjs::buffers::typed_array_kind::UINT16 | const i32
+quickjs::buffers::typed_array_kind::UINT32 | const i32
+quickjs::buffers::typed_array_kind::UINT8 | const i32
+quickjs::buffers::typed_array_kind::UINT8C | const i32
+quickjs::builtins_typed | mod
+quickjs::builtins_typed::UINT8 | const engine::builtins::typedarray::ElementType
+quickjs::builtins_typed::construct_typed_array | fn(interp: &mut engine::interp::Interp<'static>, element: engine::builtins::typedarray::ElementType, args: Vec<engine::Value>) -> engine::interp::JsResult<engine::Value>
+quickjs::builtins_typed::element_from_kind | fn(kind: i32) -> Option<engine::builtins::typedarray::ElementType>
+quickjs::builtins_typed::kind_from_element | fn(element: engine::builtins::typedarray::ElementType) -> i32
+quickjs::builtins_typed::new_array_buffer | fn(interp: &mut engine::interp::Interp<'static>, bytes: Vec<u8>) -> js_gc::Gc<engine::object::JsObject>
+quickjs::builtins_typed::new_array_buffer_with_release | fn(interp: &mut engine::interp::Interp<'static>, bytes: Vec<u8>, release: Box<dyn FnOnce()>) -> js_gc::Gc<engine::object::JsObject>
+quickjs::builtins_typed::new_view | fn(interp: &mut engine::interp::Interp<'static>, buffer: &js_gc::Gc<engine::object::JsObject>, element: engine::builtins::typedarray::ElementType, offset: usize, length: usize) -> js_gc::Gc<engine::object::JsObject>
+quickjs::calls | mod
+quickjs::calls::JS_Call | unsafe fn(ctx: *mut crate::runtime::JsContext, func_obj: crate::jsvalue::JsValue, this_obj: crate::jsvalue::JsValue, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::calls::JS_CallConstructor | unsafe fn(ctx: *mut crate::runtime::JsContext, func_obj: crate::jsvalue::JsValue, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::calls::JS_CallConstructor2 | unsafe fn(ctx: *mut crate::runtime::JsContext, func_obj: crate::jsvalue::JsValue, new_target: crate::jsvalue::JsValue, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::calls::JS_CreateFromConstructor | unsafe fn(ctx: *mut crate::runtime::JsContext, ctor: crate::jsvalue::JsValue, _class_id: core::ffi::c_int) -> crate::jsvalue::JsValue
+quickjs::calls::JS_EnqueueJob | unsafe fn(ctx: *mut crate::runtime::JsContext, job_func: crate::cdefs::JobFunc, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::calls::JS_EvalFunction | unsafe fn(ctx: *mut crate::runtime::JsContext, fun_obj: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::calls::JS_ExecutePendingJob | unsafe fn(rt: *mut crate::runtime::JsRuntime, pctx: *mut *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::calls::JS_GetAnyOpaque | unsafe fn(obj: crate::jsvalue::JsValue, class_id: *mut u32) -> *mut core::ffi::c_void
+quickjs::calls::JS_GetIterator | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue, is_async: crate::cdefs::Bool) -> crate::jsvalue::JsValue
+quickjs::calls::JS_Invoke | unsafe fn(ctx: *mut crate::runtime::JsContext, this_val: crate::jsvalue::JsValue, atom: crate::atoms::Atom, argc: core::ffi::c_int, argv: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::calls::JS_IsArray | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::calls::JS_IsArrayBuffer | unsafe fn(obj: crate::jsvalue::JsValue) -> crate::cdefs::Bool
+quickjs::calls::JS_IsCFunction | unsafe fn(_ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, func: *const core::ffi::c_void, magic: core::ffi::c_int) -> crate::cdefs::Bool
+quickjs::calls::JS_IsConstructor | unsafe fn(_ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
+quickjs::calls::JS_IsError | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
+quickjs::calls::JS_IsFunction | unsafe fn(_ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
+quickjs::calls::JS_IsImmutableArrayBuffer | unsafe fn(_obj: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::calls::JS_IsInstanceOf | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, obj: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::calls::JS_IsJobPending | unsafe fn(rt: *mut crate::runtime::JsRuntime) -> crate::cdefs::Bool
+quickjs::calls::JS_IsLiveObject | unsafe fn(_rt: *mut crate::runtime::JsRuntime, obj: crate::jsvalue::JsValue) -> crate::cdefs::Bool
+quickjs::calls::JS_IteratorClose | unsafe fn(ctx: *mut crate::runtime::JsContext, enum_obj: crate::jsvalue::JsValue, is_exception_pending: crate::cdefs::Bool) -> core::ffi::c_int
+quickjs::calls::JS_IteratorNext | unsafe fn(ctx: *mut crate::runtime::JsContext, enum_obj: crate::jsvalue::JsValue, method: crate::jsvalue::JsValue, pdone: *mut crate::cdefs::Bool) -> crate::jsvalue::JsValue
+quickjs::calls::JS_NewCConstructor | unsafe fn(ctx: *mut crate::runtime::JsContext, class_id: core::ffi::c_int, name: *const core::ffi::c_char, func: crate::cdefs::RawFunction, length: core::ffi::c_int, cproto: core::ffi::c_int, magic: core::ffi::c_int, parent_ctor: crate::jsvalue::JsValue, ctor_fields: *const crate::cdefs::JSCFunctionListEntry, n_ctor_fields: core::ffi::c_int, proto_fields: *const crate::cdefs::JSCFunctionListEntry, n_proto_fields: core::ffi::c_int, _flags: core::ffi::c_int) -> crate::jsvalue::JsValue
+quickjs::calls::JS_NewCFunctionData | unsafe fn(ctx: *mut crate::runtime::JsContext, func: crate::cdefs::CFunctionData, length: core::ffi::c_int, magic: core::ffi::c_int, data_len: core::ffi::c_int, data: *const crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::calls::JS_NewPromiseCapability | unsafe fn(ctx: *mut crate::runtime::JsContext, resolving_funcs: *mut crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::calls::JS_OrdinaryIsInstanceOf | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, obj: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::calls::JS_PromiseResult | unsafe fn(ctx: *mut crate::runtime::JsContext, promise: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::calls::JS_PromiseState | unsafe fn(ctx: *mut crate::runtime::JsContext, promise: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::calls::JS_SetHostPromiseRejectionTracker | unsafe fn(_rt: *mut crate::runtime::JsRuntime, _cb: *const core::ffi::c_void, _opaque: *mut core::ffi::c_void)
+quickjs::calls::JS_SetImmutableArrayBuffer | unsafe fn(_obj: crate::jsvalue::JsValue, _immutable: crate::cdefs::Bool) -> core::ffi::c_int
+quickjs::conversions | mod
+quickjs::conversions::JS_MarkValue | unsafe fn(_rt: *mut runtime::JsRuntime, _val: crate::jsvalue::JsValue, _mark_func: *mut core::ffi::c_void)
+quickjs::conversions::JS_NewArray | unsafe fn(ctx: *mut crate::runtime::JsContext) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewAtomString | unsafe fn(ctx: *mut crate::runtime::JsContext, str1: *const core::ffi::c_char) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewBigInt128 | unsafe fn(ctx: *mut crate::runtime::JsContext, low: u64, high: u64) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewBigInt64 | unsafe fn(ctx: *mut crate::runtime::JsContext, value: i64) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewBigUint64 | unsafe fn(ctx: *mut crate::runtime::JsContext, value: u64) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewDate | unsafe fn(ctx: *mut crate::runtime::JsContext, epoch_ms: f64) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewError | unsafe fn(ctx: *mut crate::runtime::JsContext) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewObjectProto | unsafe fn(ctx: *mut crate::runtime::JsContext, proto: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewStringLen | unsafe fn(ctx: *mut crate::runtime::JsContext, str1: *const core::ffi::c_char, len1: usize) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_NewSymbol | unsafe fn(ctx: *mut crate::runtime::JsContext, description: *const core::ffi::c_char, is_global: crate::cdefs::Bool) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_ThisDateValue | unsafe fn(ctx: *mut crate::runtime::JsContext, valp: *mut f64, this_val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToBigInt128 | unsafe fn(ctx: *mut crate::runtime::JsContext, plow: *mut u64, phigh: *mut u64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToBigInt128Sat | unsafe fn(ctx: *mut crate::runtime::JsContext, plow: *mut u64, phigh: *mut u64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToBigInt64 | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToCStringNZ | unsafe fn(ctx: *mut crate::runtime::JsContext, val1: crate::jsvalue::JsValue) -> *const core::ffi::c_char
+quickjs::conversions::JS_ToInt32 | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i32, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToInt32Sat | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut core::ffi::c_int, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToInt64 | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToInt64Clamp | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue, min: i64, max: i64, neg_offset: i64) -> core::ffi::c_int
+quickjs::conversions::JS_ToInt64Ext | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToInt64Sat | unsafe fn(ctx: *mut crate::runtime::JsContext, pres: *mut i64, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::conversions::JS_ToObject | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_ToPrimitive | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, hint: core::ffi::c_int) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_ToPropertyKey | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_ToString | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
+quickjs::conversions::JS_ToUTF32String | unsafe fn(ctx: *mut crate::runtime::JsContext, pbuf: *mut *mut u32, val: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::convert | mod
+quickjs::convert::decode | unsafe fn(value: crate::jsvalue::JsValue) -> Option<engine::Value>
+quickjs::convert::encode | fn(value: &engine::Value) -> crate::jsvalue::JsValue
+quickjs::convert::is_ours | fn(value: crate::jsvalue::JsValue) -> bool
+quickjs::host | mod
+quickjs::host::SessionGuard | struct
+quickjs::host::runtime_ptr | fn() -> *mut crate::runtime::JsRuntime
+quickjs::host::session | fn(context: &mut engine::Context<'_>) -> SessionGuard
+quickjs::intrinsics | mod
+quickjs::intrinsics::JS_AddIntrinsicBaseObjects | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicDate | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicEval | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicIntl | fn(_ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicJSON | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicMapSet | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicPromise | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicProxy | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicRegExp | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicRegExpCompiler | fn(_ctx: *mut crate::runtime::JsContext)
+quickjs::intrinsics::JS_AddIntrinsicStringNormalize | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicTemporal | fn(_ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicTypedArrays | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicWeakRef | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_SetLocaleCallbacks | unsafe fn(_ctx: *mut crate::runtime::JsContext, _callbacks: *const core::ffi::c_void)
 quickjs::module_api | mod
 quickjs::module_api::JS_DetectModule | unsafe fn(input: *const core::ffi::c_char, input_len: usize) -> crate::cdefs::Bool
 quickjs::module_api::JS_EvalThis | unsafe fn(ctx: *mut crate::runtime::JsContext, this_obj: crate::jsvalue::JsValue, input: *const core::ffi::c_char, input_len: usize, filename: *const core::ffi::c_char, eval_flags: core::ffi::c_int) -> crate::jsvalue::JsValue
@@ -2869,7 +3835,6 @@ quickjs::properties::JS_SetPropertyUint32 | unsafe fn(ctx: *mut crate::runtime::
 quickjs::properties::JS_SetPrototype | unsafe fn(ctx: *mut crate::runtime::JsContext, obj: crate::jsvalue::JsValue, proto_val: crate::jsvalue::JsValue) -> core::ffi::c_int
 quickjs::properties::JS_SetUncatchableException | unsafe fn(ctx: *mut crate::runtime::JsContext, flag: crate::cdefs::Bool)
 quickjs::properties::JS_ValueToAtom | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::atoms::Atom
-quickjs::release | unsafe fn(value: crate::jsvalue::JsValue)
 quickjs::runtime | mod
 quickjs::runtime::ClassDecl | struct
 quickjs::runtime::ClassDecl.exotic | field *const crate::cdefs::JSClassExoticMethods
@@ -2983,5 +3948,3 @@ quickjs::state::JS_UpdateStackTop | unsafe fn(_rt: *mut crate::runtime::JsRuntim
 quickjs::value_helpers | mod
 quickjs::value_helpers::jsvalue_of | fn(value: engine::Value) -> crate::jsvalue::JsValue
 quickjs::value_helpers::value_of | unsafe fn(value: crate::jsvalue::JsValue) -> Option<engine::Value>
-
-## internal (0 items)

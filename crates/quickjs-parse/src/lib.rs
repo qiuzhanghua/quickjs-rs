@@ -31,6 +31,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+/// The syntax tree. `pub` because `quickjs-compile` turns one into bytecode and that is a
+/// separate crate; not part of the promise, because ECMAScript keeps growing node kinds and
+/// "we froze the AST" would mean "this language will never gain syntax".
+#[doc(hidden)]
 pub mod ast;
 pub mod wtf8;
 
@@ -162,6 +166,10 @@ pub fn is_module_source(source: &str) -> bool {
 
 mod error;
 mod lexer;
+/// The parser's own configuration. The *entry points* (`parse_script` and friends) are
+/// re-exported at the crate root and are the promise; this module is the machinery behind
+/// them.
+#[doc(hidden)]
 pub mod parser;
 mod token;
 mod unicode_id;

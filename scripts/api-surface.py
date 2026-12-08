@@ -361,14 +361,34 @@ def walk(data):
     promised, at any depth.
     """
     index = data["index"]
-    lines = set()
+    # `path -> (description, hidden)`. Last writer wins, and a path written twice (once via
+    # its definition, once via a re-export) must produce the same description or the snapshot
+    # would flap between runs; `add` asserts that.
+    lines = {}
+
+    def add(path, desc, hidden):
+        previous = lines.get(path)
+        if previous is not None:
+            if previous != (desc, hidden):
+                raise SystemExit(
+                    f"api-surface: {path} described two ways: {previous} vs {(desc, hidden)}"
+                )
+            return
+        lines[path] = (desc, hidden)
+    # Keyed by (item, path) rather than by item: a type that is re-exported at the crate root
+    # and also reachable at its definition path is written by callers under *both* names, and
+    # its methods have to appear under both, or the root alias reads as a type with no API.
+    # The path-set guard below is what keeps a re-export cycle from recursing.
     seen = set()
 
     def visit(item_id, parent_path, hidden):
-        key = str(item_id)
+        if parent_path.count("::") > 8:
+            return
+        key = (str(item_id), parent_path)
         if key in seen:
             return
-        item = index.get(key)
+        seen.add(key)
+        item = index.get(str(item_id))
         if item is None:
             return
         inner = item["inner"]
@@ -378,25 +398,29 @@ def walk(data):
         # (`quickjs::Value` and `quickjs::value::Value` are both writable, and renaming only
         # the re-export would break callers who wrote the short one).
         if "use" in inner:
-            seen.add(key)
             target = inner["use"].get("id")
             name = inner["use"].get("name")
             source = inner["use"].get("source", "")
             if target is not None and name:
+                # The alias inherits `hidden` from where *this* `use` sits, and the target
+                # was already visited with its own ancestors' state. So hiding the module a
+                # type is defined in moves both the type and every alias of it, which is the
+                # behaviour a curated facade needs: `#[doc(hidden)] pub mod object` should
+                # make `quickjs::object::JsObject` internal *and* the root `quickjs::JsObject`
+                # re-export that sits next to it — unless that re-export is the promise.
                 visit(target, parent_path, hidden)
                 path = f"{parent_path}::{name}" if parent_path else name
                 target_item = index.get(str(target))
                 if target_item is not None:
-                    lines.add((path, describe(target_item), hidden))
+                    add(path, describe(target_item), hidden)
                 else:
                     # The name points at an item in *another* crate. That item is
                     # snapshotted under its own crate, so this line only has to record that
                     # the alias exists and where it points — which is exactly what a caller
                     # depended on. (Rendering it as "external" alone lost the source.)
-                    lines.add((path, f"re-export of {source}", hidden))
+                    add(path, f"re-export of {source}", hidden)
             return
 
-        seen.add(key)
         name = item.get("name")
         if not name:
             return
@@ -406,14 +430,14 @@ def walk(data):
             # The crate root module is named after the lib target; it is not a path segment
             # a caller writes, so it is not recorded.
             if parent_path:
-                lines.add((path, "mod", hidden))
+                add(path, "mod", hidden)
             for child in inner["module"]["items"]:
                 visit(child, path, hidden)
             return
 
         if item.get("visibility") != "public":
             return
-        lines.add((path, describe(item), hidden))
+        add(path, describe(item), hidden)
 
         # Public children are part of the promise: a field's name is API (renaming it breaks
         # callers that use it), and an enum variant is API by construction.
@@ -424,46 +448,30 @@ def walk(data):
                     continue
                 vname = variant["name"]
                 vpath = f"{path}::{vname}"
-                lines.add((vpath, "variant" + render_markers(variant), hidden))
+                add(vpath, "variant" + render_markers(variant), hidden)
                 kind = variant["inner"]["variant"]["kind"]
                 if "struct" in kind:
                     for field_id in kind["struct"]["fields"]:
                         field = index.get(str(field_id))
                         if field is not None and field.get("visibility") == "public":
-                            lines.add((
-                                f"{vpath}::{field['name']}",
-                                "field " + render_ty(field["inner"]["struct_field"]),
-                                hidden,
-                            ))
+                            add(f"{vpath}::{field['name']}", "field " + render_ty(field["inner"]["struct_field"]), hidden)
                 elif "tuple" in kind:
                     for n, field_id in enumerate(kind["tuple"]):
                         field = index.get(str(field_id))
                         if field is not None and field.get("visibility") == "public":
-                            lines.add((
-                                f"{vpath}.{n}",
-                                "field " + render_ty(field["inner"]["struct_field"]),
-                                hidden,
-                            ))
+                            add(f"{vpath}.{n}", "field " + render_ty(field["inner"]["struct_field"]), hidden)
         if "struct" in inner:
             kind = inner["struct"]["kind"]
             if "plain" in kind:
                 for field_id in kind["plain"]["fields"]:
                     field = index.get(str(field_id))
                     if field is not None and field.get("visibility") == "public":
-                        lines.add((
-                            f"{path}.{field['name']}",
-                            "field " + render_ty(field["inner"]["struct_field"]),
-                            hidden,
-                        ))
+                        add(f"{path}.{field['name']}", "field " + render_ty(field["inner"]["struct_field"]), hidden)
             elif "tuple" in kind:
                 for n, field_id in enumerate(kind["tuple"]):
                     field = index.get(str(field_id))
                     if field is not None and field.get("visibility") == "public":
-                        lines.add((
-                            f"{path}.{n}",
-                            "field " + render_ty(field["inner"]["struct_field"]),
-                            hidden,
-                        ))
+                        add(f"{path}.{n}", "field " + render_ty(field["inner"]["struct_field"]), hidden)
         # Inherent methods live in an impl, not in the type's item list. They are the bulk of
         # what a caller writes (`heap.alloc(..)`, `context.eval(..)`), so a snapshot without
         # them would miss almost every signature change that matters.
@@ -502,7 +510,7 @@ def walk(data):
                 # `()` and `.field` keep a method and a same-named field apart: rust allows
                 # both on one type, and two identical paths in a snapshot are two lines a
                 # reader cannot tell apart.
-                lines.add((f"{path}::{mname}()", mdesc, hidden))
+                add(f"{path}::{mname}()", mdesc, hidden)
 
         if "trait" in inner:
             for assoc_id in inner["trait"]["items"]:
@@ -513,11 +521,11 @@ def walk(data):
                 if not aname:
                     continue
                 kind = ",".join(sorted(assoc["inner"]))
-                lines.add((f"{path}::{aname}()", describe(assoc), hidden))
+                add(f"{path}::{aname}()", describe(assoc), hidden)
                 del kind
 
     visit(data["root"], "", False)
-    return lines
+    return {(p, d, h) for p, (d, h) in lines.items()}
 
 
 def render(crates):

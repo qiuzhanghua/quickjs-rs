@@ -91,10 +91,12 @@ mod bignum;
 
 pub mod bigint;
 pub mod builtins;
+#[doc(hidden)]
 pub mod insn;
 pub mod interp;
 pub mod memory;
 pub mod module;
+#[doc(hidden)]
 pub mod normalize;
 mod normalize_tables;
 pub mod object;

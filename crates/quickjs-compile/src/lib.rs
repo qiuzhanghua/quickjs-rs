@@ -15,13 +15,25 @@
 //! compared against the reference's pass-1 dump, and step 2 against its pass-3
 //! dump.
 
+/// The compiled representation. `bytecode::Function` is the type the engine embeds
+/// (`CompiledCode::code`), so this one is part of the promise by necessity rather than by
+/// intent — see the `internal` section of `docs/api-surface.txt` for what is not.
 pub mod bytecode;
-pub mod compiler;
 pub mod disasm;
 pub mod number;
-pub mod opcode;
 pub mod serialize;
 
+/// The instruction set and the compiler's own state machine. `pub` because the engine
+/// dispatches on `Opcode` and evaluates `Compiler`'s output; not promised, because a new
+/// opcode is a new variant on an enum nobody outside this workspace names.
+#[doc(hidden)]
+pub mod compiler;
+#[doc(hidden)]
+pub mod opcode;
+
+// The names a caller actually writes. These stay promised even though the modules holding
+// them are hidden: a `pub use` does not inherit `#[doc(hidden)]`, which is exactly the
+// mechanism a curated facade needs.
 pub use bytecode::{Function, FunctionKind, LineCol, VarDef, VarKind};
 pub use compiler::{
     Compiler, IMPORT_META_BINDING, compile_eval_with_private, compile_module,
