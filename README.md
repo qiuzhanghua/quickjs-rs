@@ -24,6 +24,21 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
 > v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.18.0**（minor）—— **发布面第一次被量出来，并且被闸门守住。**
+  `docs/compatibility.md` 曾写着「六个 1.0 crate 共一千三百多个 pub 项」，而那个数恰好是
+  **另外五个**之和：`quickjs-pure` 整个不在里面——它与 `quickjs-capi` 的 lib 都叫 `quickjs`（C ABI 要
+  `libquickjs.so`），`cargo rustdoc` 后一次把前一次的输出盖掉了。一个没有东西去算它的数字，
+  一次就错，错法还正好指向最该被数到的那个 crate。
+  新增 `scripts/api-surface.py` + `docs/api-surface.txt`：按**包名**逐 crate 导出 rustdoc
+  JSON、沿 `use` 走 re-export（记「调用者真能写出的路径」），并由 `check.sh` 的 `--check` 双向
+  拦（实测加一个 `pub fn` 会立刻 stale，撤掉后逐字节还原）。随后把承诺面策展成
+  **2768 promised / 1109 internal**：机制用 `#[doc(hidden)]` 收回承诺而**不是** `pub(crate)`
+  ——它们出现在必须保留的签名里，降私有会把那些方法一起逼成私有。再给 32 个 enum 加
+  `#[non_exhaustive]`，14 个故意不加：变体是**报告**就加，是**指令**（`Turn` 是宿主事件循环
+  契约、`Signal`/`EvalError` 变成不同异常、`CFunctionEnum` 的判别值就是 C ABI、
+  `OpFormat`/`Atom` 被字节码解码器穷尽匹配）就不加——把属性铺满 43 个定义后编译器报了 6 处
+  穷尽匹配，判据是它逼出来的。`js_parse::ast`（311 项）进 internal：算进 semver 等于承诺
+  ECMAScript 不再增加语法。两个套件仍是 23740/23740 与 18351/18351。
 - 📌 **v0.17.49**（patch）—— **建 realm 的开销：两个 JavaScript 内建改成 build 时预编译。**
   `qjs -e '1+1'` 要 32.8M 条指令（参考 3.2M），可 `qjs -q`（不建 realm）我们反而更快（2.3M 对
   3.2M）——差距全在建 realm，其中最大一块是：`Array.fromAsync` 和 async-from-sync 包装器是

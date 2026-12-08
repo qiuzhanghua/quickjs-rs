@@ -604,6 +604,14 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
   1% 指令（`property:monomorphic` 命中率本来就是 100.0%），已回退，数字与教训在
   `m12-plan.md` 指纹 D 续 3。剩下的 8.0M 对 3.2M 是第 3 条（realm 里逐项 `Gc::new`），
   profile 里已是长尾，没有再值一整块的
+- [x] ~~**发布面比 API 大，而且没有闸门**~~ —— v0.18.0 三步做完：① `scripts/api-surface.py`
+  + `docs/api-surface.txt` + `check.sh` 的 `--check`（按**包名**逐 crate 导出 rustdoc
+  JSON，沿 `use` 走 re-export，双向拦）；② 机制用 `#[doc(hidden)]` 收回承诺，**不是**
+  `pub(crate)`（它们出现在必须保留的签名里），快照从 3877 reachable 切成 **2768 promised /
+  1109 internal**；③ 32 个 enum 加 `#[non_exhaustive]`、14 个故意不加，判据是"调用者拿到
+  没见过的变体能不能做事"，由编译器的 6 处穷尽匹配逼出来。
+  **顺手抓到的老 bug**：`compatibility.md` 的"1323 个 pub 项"是另外五个 crate 之和，
+  `quickjs-pure` 整个不在里面（两个 crate 的 lib 都叫 `quickjs`，rustdoc 输出互相覆盖）。
 
 - [ ] **`call:recursion` 0.10×（地板 0.15×）**：自耗在帧架构与分派上，已按"已知缺口"归档，
   判据不下调；`property:method-call` 0.13–0.14×、`global:write` 0.12× 也压线。

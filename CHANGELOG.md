@@ -2,6 +2,61 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.18.0 — 2026-12-09
+
+**发布面第一次被量出来，并且被闸门守住：1323 这个数字一直是错的，漏掉的正是 `quickjs-pure`。**
+
+`docs/compatibility.md` 从写下来那天起就写着"六个 1.0 crate 共 1323 个 pub 项、75 个 pub
+enum"。这一版数了一遍，发现 1323 恰好是**另外五个**之和 —— `quickjs-pure`（几乎所有人真正
+嵌入的那个 crate）整个不在里面。
+
+原因是 `quickjs-pure` 与 `quickjs-capi` 都声明 `[lib] name = "quickjs"`（C ABI 要
+`libquickjs.so`），`cargo rustdoc` 两次都写 `target/doc/quickjs.json`，后一次把前一次盖掉。
+一个没有东西去算它的数字，一次就错，而且错法正好指向最该被数到的那个 crate。这和
+`docs/compatibility.md` 里那个漂了八版的 93.1% 是同一个病。
+
+### 三件事，按这个顺序
+
+1. **闸门先做**（`scripts/api-surface.py` + `docs/api-surface.txt` + `check.sh` 里的
+   `--check`）。按**包名**逐 crate 导出 rustdoc JSON（每次立刻搬走文件，文件名不再参与识
+   别），从 crate 根沿 `use` 走 re-export —— 记的是"调用者真能写出的路径"，不是一个模块里
+   的 `pub` 关键字。双向都拦：实测往 `quickjs-gc` 加一个 `pub fn` 会立刻 stale，撤掉后逐字
+   节还原。
+2. **承诺面策展出来**：2915 reachable → **2768 promised / 1109 internal**。机制用
+   `#[doc(hidden)]` 收回承诺（**不用 `pub(crate)`**：这些类型出现在承诺必须保留的签名里，
+   降私有会把那些方法一起逼成私有，那才是真 break），需要被调用者命名的类型先
+   re-export 到 crate 根 —— `pub use` 不继承 `doc(hidden)`，这正是 facade 需要的性质。
+3. **32 个 enum 加 `#[non_exhaustive]`，14 个故意不加**。判据是"调用者拿到没见过的变体能
+   不能做事"：变体是**报告**（`TokenKind`、`Opcode`、`Error`…）就加，是**指令**（`Turn` 是
+   宿主事件循环契约、`Signal`/`EvalError` 变成不同异常、`CFunctionEnum` 的判别值就是 C
+   ABI、`OpFormat`/`Atom` 被字节码解码器穷尽匹配）就不加。把属性一次铺满 43 个定义后，编
+   译器报了 6 处穷尽匹配，每一处都是"新变体到这里该不该被处理？"——答案都是"该"，于是这
+   6 处所在的 enum 全部退回不加。**判据是编译器逼出来的，不是我定的。**
+
+| crate | promised | internal |
+|---|---|---|
+| `quickjs-pure` | 1524 | 67 |
+| `quickjs-compile` | 579 | 336 |
+| `quickjs-capi` | 282 | 373 |
+| `quickjs-parse` | 240 | 333 |
+| `quickjs-regexp` | 98 | 0 |
+| `quickjs-gc` | 45 | 0 |
+
+`js_parse::ast`（311 项）进 internal 是个明确的判断：把它算进 semver，等于承诺 ECMAScript
+不再增加语法。`quickjs-capi` 的承诺是 C ABI 而不是 Rust 模块，所以 `cdefs`（调用者编译器把
+偏移量编进自己目标文件）与 `jsvalue`（8 字节 NaN box，`quickjs.h` 的 `static inline` 在调用
+者翻译单元里解码）留作承诺、另外十六个实现模块收回。
+
+### 破坏性变更（0.x minor 允许）
+
+- `quickjs::insn`、`quickjs::normalize`、`js_compile::opcode`、`js_compile::compiler`、
+  `js_parse::ast`、`js_parse::parser`、`quickjs-capi` 的十六个实现模块：仍 `pub`、仍可
+  `use`，但不再承诺。
+- 32 个 enum 现在要求下游 `match` 带 `_`。这是 `#[non_exhaustive]` 的定义。
+
+其余不变：`test/language` **23740/23740**、`test/built-ins` **18351/18351**；
+`cargo test --workspace` 全绿；`./scripts/check.sh` 退码 0。
+
 ## v0.17.49 — 2026-12-09
 
 **建 realm 的开销：realm 里那两段 JS 改成 build 时预编译，`qjs -e '1+1'` 从 32.8M 条指令降到 8.0M。**
