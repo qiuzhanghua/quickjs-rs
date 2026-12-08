@@ -156,6 +156,7 @@ impl Modifiers {
 
 /// One node of the pattern's syntax tree.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Node {
     /// Matches nothing: the identity of a concatenation.
     Empty,
@@ -263,6 +264,7 @@ impl Node {
 /// [`Node::Class`]: a member of a set may be two characters long, so matching it consumes a
 /// variable number of them.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ClassSet {
     /// One character.
     Char(u32),

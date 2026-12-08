@@ -154,6 +154,7 @@ pub struct OpInfo {
 /// lookup and lets a disassembly diff against `qjsc` point at a byte offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum Opcode {
     /// `invalid` — 1 byte(s), pops 0, pushes 0
     Invalid = 0,

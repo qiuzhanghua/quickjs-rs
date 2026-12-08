@@ -69,6 +69,7 @@ pub const VERSION: u16 = 10;
 
 /// Why a blob could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DecodeError {
     /// The magic number is wrong; this is not our bytecode.
     BadMagic,

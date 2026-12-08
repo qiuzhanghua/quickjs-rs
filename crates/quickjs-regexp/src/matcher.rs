@@ -24,6 +24,7 @@ pub struct Match {
 
 /// Where a match may begin.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Anchoring {
     /// Try every starting position, as `exec` does.
     Search,

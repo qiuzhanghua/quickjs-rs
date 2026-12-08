@@ -124,6 +124,7 @@ impl Drop for BufferStorage {
 /// detaching anything. An explicit length — or a view of a fixed-length buffer — is the
 /// other case, and its length stays put while the buffer may not fit it any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ViewLength {
     /// The length the view was created with, in its own units.
     Fixed(usize),
@@ -1357,6 +1358,7 @@ pub type NativeFn =
     fn(&mut crate::interp::Interp<'_>, Value, &[Value]) -> crate::interp::JsResult<Value>;
 
 /// The body of a callable object.
+#[non_exhaustive]
 pub enum Callable {
     /// A function compiled from JavaScript source.
     Bytecode {
@@ -2119,6 +2121,7 @@ pub enum ObjectKind {
 
 /// What a [`ObjectKind::Reference`] points at.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum RefTarget {
     /// A binding in a reference cell: a captured local, a closure variable, or a declared
     /// global.
@@ -2217,6 +2220,7 @@ pub struct FinalizationState {
 /// `WeakGc` holds either one just as well. Symbols became valid keys with the
 /// `symbols-as-weakmap-keys` proposal, which is what test262 already tests.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum WeakKey {
     /// An object target.
     Object(WeakGc<JsObject>),

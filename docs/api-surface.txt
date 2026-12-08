@@ -81,11 +81,11 @@ js_gc::WeakGc::upgrade() | fn(&self) -> Option<Gc<T>>
 
 ## promised (98 items)
 
-quickjs_regexp::Anchoring | enum
+quickjs_regexp::Anchoring | enum [non_exhaustive]
 quickjs_regexp::Anchoring::At | variant
 quickjs_regexp::Anchoring::Search | variant
 quickjs_regexp::Captures | type Vec<Option<(usize, usize)>>
-quickjs_regexp::ClassSet | enum
+quickjs_regexp::ClassSet | enum [non_exhaustive]
 quickjs_regexp::ClassSet::Char | variant
 quickjs_regexp::ClassSet::Difference | variant
 quickjs_regexp::ClassSet::Intersection | variant
@@ -117,7 +117,7 @@ quickjs_regexp::Modifiers.ignore_case | field Option<bool>
 quickjs_regexp::Modifiers.multiline | field Option<bool>
 quickjs_regexp::Modifiers::apply() | fn(self, flags: Flags) -> Flags
 quickjs_regexp::Modifiers::is_empty() | fn(self) -> bool
-quickjs_regexp::Node | enum
+quickjs_regexp::Node | enum [non_exhaustive]
 quickjs_regexp::Node::Alt | variant
 quickjs_regexp::Node::Any | variant
 quickjs_regexp::Node::Backref | variant
@@ -134,14 +134,14 @@ quickjs_regexp::Node::Set | variant
 quickjs_regexp::Node::Start | variant
 quickjs_regexp::Node::WordBoundary | variant
 quickjs_regexp::Node::nullable() | fn(&self) -> bool
-quickjs_regexp::Property | enum
+quickjs_regexp::Property | enum [non_exhaustive]
 quickjs_regexp::Property::Binary | variant
 quickjs_regexp::Property::GeneralCategory | variant
 quickjs_regexp::Property::Script | variant
 quickjs_regexp::Property::ScriptExtensions | variant
 quickjs_regexp::Property::holds() | fn(self, cp: u32) -> bool
 quickjs_regexp::Property::is_any() | fn(self) -> bool
-quickjs_regexp::PropertyKind | enum
+quickjs_regexp::PropertyKind | enum [non_exhaustive]
 quickjs_regexp::Regex | struct
 quickjs_regexp::Regex.flags | field Flags
 quickjs_regexp::Regex.groups | field usize
@@ -156,7 +156,7 @@ quickjs_regexp::is_space | fn(cp: u32) -> bool
 quickjs_regexp::parse | fn(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError>
 quickjs_regexp::unicode | mod
 quickjs_regexp::unicode::Binary | tuple struct
-quickjs_regexp::unicode::GeneralCategory | enum
+quickjs_regexp::unicode::GeneralCategory | enum [non_exhaustive]
 quickjs_regexp::unicode::GeneralCategory::C | variant
 quickjs_regexp::unicode::GeneralCategory::L | variant
 quickjs_regexp::unicode::GeneralCategory::LC | variant
@@ -166,7 +166,7 @@ quickjs_regexp::unicode::GeneralCategory::P | variant
 quickjs_regexp::unicode::GeneralCategory::S | variant
 quickjs_regexp::unicode::GeneralCategory::Value | variant
 quickjs_regexp::unicode::GeneralCategory::Z | variant
-quickjs_regexp::unicode::Property | enum
+quickjs_regexp::unicode::Property | enum [non_exhaustive]
 quickjs_regexp::unicode::Property::Binary | variant
 quickjs_regexp::unicode::Property::GeneralCategory | variant
 quickjs_regexp::unicode::Property::Script | variant
@@ -196,7 +196,7 @@ js_parse::EvalContext.in_derived_constructor | field bool
 js_parse::EvalContext.in_method | field bool
 js_parse::EvalContext.new_target_allowed | field bool
 js_parse::EvalContext.private_names | field Vec<String>
-js_parse::Keyword | enum
+js_parse::Keyword | enum [non_exhaustive]
 js_parse::Keyword::Break | variant
 js_parse::Keyword::Case | variant
 js_parse::Keyword::Catch | variant
@@ -250,7 +250,7 @@ js_parse::Lexer::reset_legacy_octal_count() | fn(&mut self)
 js_parse::Lexer::set_strict() | fn(&mut self, strict: bool)
 js_parse::Lexer::source() | fn(&self) -> &str
 js_parse::Lexer::tokenize() | fn(self) -> Result<Vec<Token>>
-js_parse::NumberLiteral | enum
+js_parse::NumberLiteral | enum [non_exhaustive]
 js_parse::NumberLiteral::Float | variant
 js_parse::NumberLiteral::Int | variant
 js_parse::ParseError | type SyntaxError
@@ -264,7 +264,7 @@ js_parse::Position.column | field u32
 js_parse::Position.line | field u32
 js_parse::Position.offset | field u32
 js_parse::Position::START() | assoc const Position
-js_parse::Punct | enum
+js_parse::Punct | enum [non_exhaustive]
 js_parse::Punct::Amp | variant
 js_parse::Punct::AmpAmp | variant
 js_parse::Punct::AmpAmpEq | variant
@@ -339,7 +339,7 @@ js_parse::SyntaxError::column() | fn(&self) -> u32
 js_parse::SyntaxError::line() | fn(&self) -> u32
 js_parse::SyntaxError::new() | fn(message: impl Into<String>, span: Span) -> LexError
 js_parse::SyntaxError::positionless() | fn(self) -> LexError
-js_parse::TemplateKind | enum
+js_parse::TemplateKind | enum [non_exhaustive]
 js_parse::TemplateKind::Head | variant
 js_parse::TemplateKind::Middle | variant
 js_parse::TemplateKind::NoSubstitution | variant
@@ -354,7 +354,7 @@ js_parse::Token.kind | field TokenKind
 js_parse::Token.newline_before | field bool
 js_parse::Token.span | field Span
 js_parse::Token::is_eof() | fn(&self) -> bool
-js_parse::TokenKind | enum
+js_parse::TokenKind | enum [non_exhaustive]
 js_parse::TokenKind::BigInt | variant
 js_parse::TokenKind::Eof | variant
 js_parse::TokenKind::Ident | variant
@@ -852,7 +852,7 @@ js_compile::OpInfo.n_pop | field u8
 js_compile::OpInfo.n_push | field u8
 js_compile::OpInfo.name | field &str
 js_compile::OpInfo.size | field u8
-js_compile::Opcode | enum
+js_compile::Opcode | enum [non_exhaustive]
 js_compile::Opcode::Add | variant
 js_compile::Opcode::AddBrand | variant
 js_compile::Opcode::AddLoc | variant
@@ -1126,7 +1126,7 @@ js_compile::VarDef::label() | fn(&self) -> &str
 js_compile::VarDef::lexical() | fn(name: impl Into<String>) -> VarDef
 js_compile::VarDef::needs_check() | fn(&self) -> bool
 js_compile::VarDef::var() | fn(name: impl Into<String>) -> VarDef
-js_compile::VarKind | enum
+js_compile::VarKind | enum [non_exhaustive]
 js_compile::VarKind::Catch | variant
 js_compile::VarKind::FunctionDecl | variant
 js_compile::VarKind::FunctionName | variant
@@ -1154,7 +1154,7 @@ js_compile::bytecode::Atom::as_str() | fn(&self) -> Option<&str>
 js_compile::bytecode::Atom::as_wtf8() | fn(&self) -> Option<&Wtf8>
 js_compile::bytecode::Atom::from_text() | fn(text: &str) -> Atom
 js_compile::bytecode::Atom::from_wtf8() | fn(text: &Wtf8) -> Atom
-js_compile::bytecode::ClosureType | enum
+js_compile::bytecode::ClosureType | enum [non_exhaustive]
 js_compile::bytecode::ClosureType::Arg | variant
 js_compile::bytecode::ClosureType::Global | variant
 js_compile::bytecode::ClosureType::GlobalDecl | variant
@@ -1171,7 +1171,7 @@ js_compile::bytecode::ClosureVar.is_function_decl | field bool
 js_compile::bytecode::ClosureVar.is_lexical | field bool
 js_compile::bytecode::ClosureVar.name | field String
 js_compile::bytecode::ClosureVar.var_idx | field u16
-js_compile::bytecode::Constant | enum
+js_compile::bytecode::Constant | enum [non_exhaustive]
 js_compile::bytecode::Constant::BigInt | variant
 js_compile::bytecode::Constant::Function | variant
 js_compile::bytecode::Constant::Number | variant
@@ -1182,7 +1182,7 @@ js_compile::bytecode::EvalPrivate | struct
 js_compile::bytecode::EvalPrivate.kind | field EvalPrivateKind
 js_compile::bytecode::EvalPrivate.name | field String
 js_compile::bytecode::EvalPrivate.setter | field Option<String>
-js_compile::bytecode::EvalPrivateKind | enum
+js_compile::bytecode::EvalPrivateKind | enum [non_exhaustive]
 js_compile::bytecode::EvalPrivateKind::Field | variant
 js_compile::bytecode::EvalPrivateKind::Getter | variant
 js_compile::bytecode::EvalPrivateKind::Method | variant
@@ -1266,7 +1266,7 @@ js_compile::bytecode::ModuleRequest | struct
 js_compile::bytecode::ModuleRequest.attributes | field Vec<(String, String)>
 js_compile::bytecode::ModuleRequest.phase | field js_parse::ast::ImportPhase
 js_compile::bytecode::ModuleRequest.specifier | field String
-js_compile::bytecode::Operand | enum
+js_compile::bytecode::Operand | enum [non_exhaustive]
 js_compile::bytecode::Operand::Arg | variant
 js_compile::bytecode::Operand::Atom | variant
 js_compile::bytecode::Operand::Const | variant
@@ -1280,7 +1280,7 @@ js_compile::bytecode::Operand::U16 | variant
 js_compile::bytecode::Operand::U32 | variant
 js_compile::bytecode::Operand::U8 | variant
 js_compile::bytecode::Operand::VarRef | variant
-js_compile::bytecode::Storage | enum
+js_compile::bytecode::Storage | enum [non_exhaustive]
 js_compile::bytecode::Storage::Arg | variant
 js_compile::bytecode::Storage::Global | variant
 js_compile::bytecode::Storage::Loc | variant
@@ -1298,7 +1298,7 @@ js_compile::bytecode::VarDef::label() | fn(&self) -> &str
 js_compile::bytecode::VarDef::lexical() | fn(name: impl Into<String>) -> VarDef
 js_compile::bytecode::VarDef::needs_check() | fn(&self) -> bool
 js_compile::bytecode::VarDef::var() | fn(name: impl Into<String>) -> VarDef
-js_compile::bytecode::VarKind | enum
+js_compile::bytecode::VarKind | enum [non_exhaustive]
 js_compile::bytecode::VarKind::Catch | variant
 js_compile::bytecode::VarKind::FunctionDecl | variant
 js_compile::bytecode::VarKind::FunctionName | variant
@@ -1334,7 +1334,7 @@ js_compile::number | mod
 js_compile::number::number_to_string | fn(value: f64) -> String
 js_compile::number_to_string | fn(value: f64) -> String
 js_compile::serialize | mod
-js_compile::serialize::DecodeError | enum
+js_compile::serialize::DecodeError | enum [non_exhaustive]
 js_compile::serialize::DecodeError::BadAtomTag | variant
 js_compile::serialize::DecodeError::BadMagic | variant
 js_compile::serialize::DecodeError::BadTag | variant
@@ -1403,7 +1403,7 @@ js_compile::opcode::OpInfo.n_pop | field u8
 js_compile::opcode::OpInfo.n_push | field u8
 js_compile::opcode::OpInfo.name | field &str
 js_compile::opcode::OpInfo.size | field u8
-js_compile::opcode::Opcode | enum
+js_compile::opcode::Opcode | enum [non_exhaustive]
 js_compile::opcode::Opcode::Add | variant
 js_compile::opcode::Opcode::AddBrand | variant
 js_compile::opcode::Opcode::AddLoc | variant
@@ -1694,7 +1694,7 @@ js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
 quickjs::COMPAT_VERSION | const &str
-quickjs::Callable | enum
+quickjs::Callable | enum [non_exhaustive]
 quickjs::Callable::AwaitResume | variant
 quickjs::Callable::Bound | variant
 quickjs::Callable::Bytecode | variant
@@ -1793,7 +1793,7 @@ quickjs::Context::take_output() | fn(&mut self) -> String
 quickjs::Context::take_timer_errors() | fn(&mut self) -> Vec<String>
 quickjs::Context::take_unhandled_rejections() | fn(&mut self) -> Vec<String>
 quickjs::Context::tracks_unhandled_rejection() | fn(&self) -> bool
-quickjs::Error | enum
+quickjs::Error | enum [non_exhaustive]
 quickjs::Error::Exception | variant
 quickjs::Error::NotImplemented | variant
 quickjs::Error::OutOfMemory | variant
@@ -2253,7 +2253,7 @@ quickjs::Runtime::stack_size() | fn(&self) -> Option<usize>
 quickjs::Signal | enum
 quickjs::Signal::OutOfMemory | variant
 quickjs::Signal::Throw | variant
-quickjs::Task | enum
+quickjs::Task | enum [non_exhaustive]
 quickjs::Task::Timer | variant
 quickjs::Trace | re-export of js_gc::Trace
 quickjs::Tracer | re-export of js_gc::Tracer
@@ -2411,7 +2411,7 @@ quickjs::disassemble_source | fn(source: &str, name: &str, as_module: bool, stri
 quickjs::interp | mod
 quickjs::interp::AsyncRequest | struct
 quickjs::interp::DEFAULT_STACK_SIZE | const usize
-quickjs::interp::DeleteFailure | enum
+quickjs::interp::DeleteFailure | enum [non_exhaustive]
 quickjs::interp::DeleteFailure::Ignore | variant
 quickjs::interp::DeleteFailure::Throw | variant
 quickjs::interp::FdInterest | struct
@@ -2422,7 +2422,7 @@ quickjs::interp::FieldCache | struct
 quickjs::interp::GeneratorState | struct
 quickjs::interp::GeneratorState.is_async | field bool
 quickjs::interp::GlobalCache | struct
-quickjs::interp::Hint | enum
+quickjs::interp::Hint | enum [non_exhaustive]
 quickjs::interp::Hint::Default | variant
 quickjs::interp::Hint::Number | variant
 quickjs::interp::Hint::String | variant
@@ -2633,7 +2633,7 @@ quickjs::interp::Interp::to_primitive() | fn(&mut self, value: Value, hint: Hint
 quickjs::interp::Interp::to_string_strict() | fn(&mut self, value: &Value) -> JsResult<String>
 quickjs::interp::Interp::type_error() | fn(&self, message: impl AsRef<str>) -> Signal
 quickjs::interp::Interp::using_method_for() | fn(&mut self, value: &Value, await_form: bool) -> JsResult<Value>
-quickjs::interp::Job | enum
+quickjs::interp::Job | enum [non_exhaustive]
 quickjs::interp::Job::GeneratorResume | variant
 quickjs::interp::Job::Import | variant
 quickjs::interp::Job::Reaction | variant
@@ -2692,7 +2692,7 @@ quickjs::interp::Realm.typed_array_protos | field Vec<js_gc::Gc<crate::object::J
 quickjs::interp::Realm::set_well_known_symbols() | fn(&mut self, symbols: Vec<Value>)
 quickjs::interp::Realm::well_known() | fn(&self, which: WellKnown) -> Value
 quickjs::interp::Realm::well_known_key() | fn(&self, which: WellKnown) -> PropertyKey
-quickjs::interp::ResumeKind | enum
+quickjs::interp::ResumeKind | enum [non_exhaustive]
 quickjs::interp::ResumeKind::Next | variant
 quickjs::interp::ResumeKind::Return | variant
 quickjs::interp::ResumeKind::Start | variant
@@ -2700,20 +2700,20 @@ quickjs::interp::ResumeKind::Throw | variant
 quickjs::interp::Signal | enum
 quickjs::interp::Signal::OutOfMemory | variant
 quickjs::interp::Signal::Throw | variant
-quickjs::interp::SuspendKind | enum
+quickjs::interp::SuspendKind | enum [non_exhaustive]
 quickjs::interp::SuspendKind::AsyncYieldStar | variant
 quickjs::interp::SuspendKind::Await | variant
 quickjs::interp::SuspendKind::Initial | variant
 quickjs::interp::SuspendKind::Yield | variant
 quickjs::interp::SuspendKind::YieldStar | variant
-quickjs::interp::Task | enum
+quickjs::interp::Task | enum [non_exhaustive]
 quickjs::interp::Task::Timer | variant
 quickjs::interp::Turn | enum
 quickjs::interp::Turn::Done | variant
 quickjs::interp::Turn::Poll | variant
 quickjs::interp::Turn::Ran | variant
 quickjs::interp::Turn::Wait | variant
-quickjs::interp::WellKnown | enum
+quickjs::interp::WellKnown | enum [non_exhaustive]
 quickjs::interp::WellKnown::AsyncDisposable | variant
 quickjs::interp::WellKnown::AsyncIterator | variant
 quickjs::interp::WellKnown::Disposable | variant
@@ -2793,7 +2793,7 @@ quickjs::module::ModuleInner.star_cells | field std::collections::BTreeMap<Strin
 quickjs::module::ModuleInner.status | field ModuleStatus
 quickjs::module::ModuleInner.top_level_capability | field Option<(js_gc::Gc<crate::object::JsObject>, crate::value::Value, crate::value::Value)>
 quickjs::module::ModuleInner.url | field String
-quickjs::module::ModuleKind | enum
+quickjs::module::ModuleKind | enum [non_exhaustive]
 quickjs::module::ModuleKind::Bytes | variant
 quickjs::module::ModuleKind::JavaScript | variant
 quickjs::module::ModuleKind::Json | variant
@@ -2808,7 +2808,7 @@ quickjs::module::ModuleRecord::has_tla() | fn(&self) -> bool
 quickjs::module::ModuleRecord::new() | fn(inner: ModuleInner) -> ModuleRecord
 quickjs::module::ModuleRecord::with() | fn(&self, f: impl FnOnce(&ModuleInner) -> R) -> R
 quickjs::module::ModuleRecord::with_mut() | fn(&self, f: impl FnOnce(&mut ModuleInner) -> R) -> R
-quickjs::module::ModuleStatus | enum
+quickjs::module::ModuleStatus | enum [non_exhaustive]
 quickjs::module::ModuleStatus::Evaluated | variant
 quickjs::module::ModuleStatus::Evaluating | variant
 quickjs::module::ModuleStatus::EvaluatingAsync | variant
@@ -2828,7 +2828,7 @@ quickjs::object::BufferStorage::fixed_with_release() | fn(bytes: Vec<u8>, releas
 quickjs::object::BufferStorage::is_resizable() | fn(&self) -> bool
 quickjs::object::BufferStorage::max_byte_length() | fn(&self) -> usize
 quickjs::object::BufferStorage::resizable() | fn(bytes: Vec<u8>, max: usize) -> BufferStorage
-quickjs::object::Callable | enum
+quickjs::object::Callable | enum [non_exhaustive]
 quickjs::object::Callable::AwaitResume | variant
 quickjs::object::Callable::Bound | variant
 quickjs::object::Callable::Bytecode | variant
@@ -3111,7 +3111,7 @@ quickjs::object::PropertyKey::as_wtf8() | fn(&self) -> Option<&crate::value::Wtf
 quickjs::object::PropertyKey::hash_code() | fn(&self) -> usize
 quickjs::object::PropertyKey::is_symbol() | fn(&self) -> bool
 quickjs::object::ProxyRef | type std::rc::Rc<std::cell::RefCell<ProxyState>>
-quickjs::object::RefTarget | enum
+quickjs::object::RefTarget | enum [non_exhaustive]
 quickjs::object::RefTarget::Cell | variant
 quickjs::object::RefTarget::EvalScope | variant
 quickjs::object::RefTarget::Property | variant
@@ -3119,12 +3119,12 @@ quickjs::object::Registration | struct
 quickjs::object::Registration.held_value | field crate::value::Value
 quickjs::object::Registration.target | field WeakKey
 quickjs::object::Registration.token | field Option<crate::value::Value>
-quickjs::object::ViewLength | enum
+quickjs::object::ViewLength | enum [non_exhaustive]
 quickjs::object::ViewLength::Fixed | variant
 quickjs::object::ViewLength::Tracking | variant
 quickjs::object::ViewLength::is_tracking() | fn(self) -> bool
 quickjs::object::ViewLength::stored() | fn(self) -> usize
-quickjs::object::WeakKey | enum
+quickjs::object::WeakKey | enum [non_exhaustive]
 quickjs::object::WeakKey::Object | variant
 quickjs::object::WeakKey::Symbol | variant
 quickjs::object::WeakKey::is_expired() | fn(&self) -> bool
