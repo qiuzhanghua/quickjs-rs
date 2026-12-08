@@ -21,17 +21,25 @@ than implied by whatever happened to be published last.
 Three items, in the order they should be closed. The first is the blocker; the second is a
 decision someone has to make rather than work someone has to do; the third is a small gap.
 
-1. **The `pub` surface is bigger than the API, and nothing gates it.** 1323 `pub` items across
-   the six 1.0 crates, of which 75 are `pub` enums and **none** carries `#[non_exhaustive]` —
-   so adding a variant, which this project does routinely (v0.17.44 added
-   `RefTarget::EvalScope`), is a *major* change under the rules below. Many of those items are
-   the engine's internal mechanics made `pub` only because the workspace splits the engine
-   across crates (`Job`, `SuspendKind`, `ResumeKind`, `DeleteFailure`, `Fused`, `VarSlot`…).
-   Closing this means three things: mark the mechanical enums `#[non_exhaustive]` or make them
-   `pub(crate)`; pick a curated facade for the intended API; and add a public-API snapshot to
-   `scripts/check.sh` so the surface cannot move silently. That last one is not optional —
-   the 93.1% this file used to publish went unnoticed for eight releases precisely because
-   nothing checked it (it does now).
+1. **The `pub` surface is bigger than the API — but it is now measured, and gated.**
+   [`api-surface.txt`](api-surface.txt) is the surface, computed by
+   `scripts/api-surface.py` from rustdoc's JSON and checked by `scripts/check.sh`. Whatever a
+   number here says, that file is the truth.
+
+   **The numbers this item used to carry were wrong**, and the way they were wrong is the
+   argument for the gate: it said "1323 `pub` items, 75 `pub` enums across the six 1.0 crates",
+   and 1323 is exactly the sum of the *other five* — `quickjs-pure`, the crate almost everyone
+   embeds, was missing entirely. `quickjs-pure` and `quickjs-capi` both declare
+   `[lib] name = "quickjs"` (the C ABI needs `libquickjs.so`), so `cargo rustdoc` wrote both to
+   `target/doc/quickjs.json` and the second run overwrote the first. The script now exports per
+   **package** and moves each JSON out immediately, so that cannot recur, and `--check` fails
+   when the snapshot and the code disagree in either direction.
+
+   What is left of the item is the two decisions: **curate the promise** (an item is
+   `internal` when it or any ancestor is `#[doc(hidden)]`; the engine's mechanics —
+   `Job`, `SuspendKind`, `ResumeKind`, `Fused`, `VarSlot`… — are reachable but not promised),
+   and **mark the mechanical enums** so that adding a variant stops being a major change.
+   Neither can be done safely before the gate exists, which is why the gate came first.
 2. **NFR-2 ① and ② are not met**: `call:recursion` runs at 0.09× against a 0.15× requirement
    (five of fourteen cases are under the floor, not one), and the dispersion rule fails as a
    consequence. The measurement, and the argument that no

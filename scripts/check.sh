@@ -165,6 +165,18 @@ python3 ./scripts/gen-capability-report.py --check
 echo "== scripts/gen-builtin-bytecode.py --check (precompiled builtin blobs are current)"
 python3 ./scripts/gen-builtin-bytecode.py --check
 
+# What each published crate actually promises. `docs/compatibility.md` published
+# "1323 pub items, 75 pub enums" for eight releases, and 1323 was the sum of five crates:
+# `quickjs-pure` was missing, because its lib target is named `quickjs` too and
+# `quickjs-capi`'s rustdoc output had overwritten it. A number in prose that nothing
+# computes drifts; this one is computed, and `--check` fails when the code and the snapshot
+# disagree in either direction. A `-` line in the `promised` section is a promise being
+# withdrawn — a question for a reviewer, not a mechanical edit.
+#
+# Needs rustdoc's JSON output, which is nightly-only; the script sets `RUSTC_BOOTSTRAP=1`.
+echo "== scripts/api-surface.py --check (published API surface: promised vs internal)"
+python3 ./scripts/api-surface.py --check
+
 # Every internal dependency names the version this tree publishes. A stale `^0.16.1` pin
 # is satisfied by the already-published 0.16.2, so `cargo publish` verifies the tarball
 # against the registry copy instead of this tree — and the failure lands in a crate whose
