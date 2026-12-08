@@ -1146,3 +1146,42 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 `array:push` 仍是 0.18 而记录值是 0.20：那是上一轮就记下的缺口，本轮没修，也**没有**下调
 记录值去凑绿。`call:recursion` 从 0.09 到 0.10 与 `call:loop` 0.14 → 0.15 都不是代码变快，
 而是这两个用例现在按「重复到 50 ms 再相加」口径测量，量化噪声小了；口径变了就要写出来。
+
+#### 指纹 D 续 2：v0.17.48 —— `call:recursion` 每次调用 1863 条指令，和一处新发现
+
+**量法**（可复现）：`taskset -c 2 perf stat -e instructions`，用同一个函数里的两个循环相减，
+把启动成本抵消掉；一边 `s = 1`、一边 `s = add(s, 1)`，差值除以 100 万就是一次调用的指令数。
+
+| 形态 | 我们 | 参考 | 倍数 |
+|---|---|---|---|
+| 一次空调用（无参、`return 1`） | **1276** 条 | 246 条 | 5.2× |
+| 一次 `add(s,1)` 调用 | **1863** 条 | 320 条 | 5.8× |
+| `fib` 每步 | **2397** 条 | 419 条 | 5.7× |
+| 循环本身每次迭代（`s = 1`） | 255 条 | 138 条 | 1.9× |
+
+`perf stat` 在混合核心的 CPU 上**必须 `taskset` 钉核**，否则 `cpu_core` 与 `cpu_atom` 两组
+计数器会按调度分裂，同一条命令两次能差 50%（这一条骗了我半小时）。
+
+**指令数 5.7 倍、墙钟 10 倍**，所以还有 IPC 的一半：我们 3.35、参考 4.85。用 LD_PRELOAD 数
+`malloc`（`/tmp/mcount.c`，20 行）确认**不是每次调用都在分配**：空调用 100 万次只多 166 次
+`malloc`（池是有效的），`fib` 每次调用 0.56 次——剩下的分配在 `Vec` 的 `clear`+`resize` 与
+`Gc` 的 drop 上。**所以"再攒几个小改动"确实不成立**：① 要 `call:recursion` 再快 30%，而分派
+地板本身是 1.9×，每次调用的固定成本（`push_frame`/`pop_frame`/`take_values`/`dec_strong`）
+≈1500 条指令。结论不变：要动的是架构（分派或不建帧），不是这一层。
+
+**顺带发现（下一块应该做的，不是 NFR-2 的 ① ②）**：`qjs -e '1+1'` 要 32.8M 条指令，参考 3.2M
+——而 `qjs -q`（不建 realm）我们是 2.3M、参考 3.2M，**我们是快的**。也就是说差距全在
+**建 realm** 这一步。42K 次 `malloc`（参考 68 次），墙钟 6.5 ms 对 1.7 ms。三个来源：
+
+1. **realm 里有约 700 行 JS 是每次启动现编译的**（`builtins/from_async.rs`、
+   `async_from_sync.rs` 的 `SOURCE`）。profiling 里 `Lexer::next_token` 8.9%、
+   `Parser::bump`、`Compiler::block_chain`、`Vec<Op>::clone` 全在启动路径上——一台 `-e '1+1'`
+   的进程竟然在跑词法器。`quickjs-compile` 已经有 `serialize`/`deserialize`（AOT 用的就是它），
+   把这两段在 build 时编成字节码嵌进去是现成的路。
+2. **属性缓存的 4096 个 entry 每次 `Interp::new` 都写一遍**（`resize_with`，占启动自耗 8.45%）：
+   328 KB 的写。按需分配或缩小都行，但要**先量 `property:monomorphic` 的命中率**再动。
+3. 其余是 realm 里每个内建函数/属性各自的分配（`Gc::new`、名字的 `Rc<[u8]>`）。
+
+**这三条都不进 NFR-2 的 14 个用例**（`bench.sh` 在进程内计时，启动被排除），所以 ① ② 的
+红与它们是两件事。记在这里是为了下一个接手的人知道：**`qjs` 启动慢 3.8 倍这事是真的，
+量过，而且和性能闸门无关。**

@@ -593,9 +593,19 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
   没有标记时回退到 canonical 并在屏幕上说明
 - [x] ~~**NFR-9 的字节码反汇编**~~ —— v0.17.48：`qjs --dump-bytecode`，并在同一天抓到
   `catch` 块不重置完成值的 bug（§6.5f）。**NFR-9 四项齐了**
-- [ ] **`object:allocate` 之后的下一个性能目标**：`call:recursion` 0.10×（地板 0.15×），
-  自耗在帧架构上，不是内联缓存能救的；`property:method-call` 0.13–0.14× 与
-  `global:write` 0.12× 也压线。判据不下调，见 `docs/requirements.md` §4
+- [x] ~~**在 Linux 上量 `call:recursion` 的每次调用指令数**~~ —— v0.17.48 量完：
+  空调用 1276 条对参考 246、`add(s,1)` 1863 对 320、`fib` 每步 2397 对 419（5.7×），
+  IPC 3.35 对 4.85。**结论不变**：要动架构（分派或不建帧），不是这一层。数字与量法
+  （混合核心必须 `taskset`）在 `docs/m12-plan.md` 指纹 D 续 2、`requirements.md` §4
+- [ ] **下一个真目标：`qjs` 的启动**（`-e '1+1'` 32.8M 条指令对参考 3.2M，墙钟 6.5 ms 对
+  1.7 ms；`-q` 不建 realm 时我们是 2.3M 对 3.2M，更快）。三条来源都量过了，见
+  `m12-plan.md` 指纹 D 续 2：**realm 里 700 行 JS 每次启动现编译**（`from_async.rs` /
+  `async_from_sync.rs` 的 `SOURCE`，`serialize` 现成）、属性缓存 4096 entry 每次 `Interp::new`
+  写一遍（启动自耗 8.45%）、其余是内建函数/属性的逐项分配。**这一块不进 NFR-2 的 14 个用例**
+  （bench 在进程内计时），所以别指望它让 ① ② 变绿
+- [ ] **`call:recursion` 0.10×（地板 0.15×）**：自耗在帧架构与分派上，已按"已知缺口"归档，
+  判据不下调；`property:method-call` 0.13–0.14×、`global:write` 0.12× 也压线。
+  见 `docs/requirements.md` §4
 - [ ] **`Interp::execute` 的体积预算**（§6.5e（2））：它没有测试守着。往循环体里加东西
   之后，`--assert` 里"不相干的用例慢 5%"是唯一的信号，而它要被单独跑
 - [ ] **凡按元素个数循环的 builtin 都缺 `check_memory_limit()`** —— v0.17.41 只给
