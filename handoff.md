@@ -6,7 +6,7 @@
 - 上一台是 macOS（写作 `/Users/q/...`），那台的分母与这台一致，见 §3.3。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **HEAD：v0.17.44**（`test/language` **23740/23740，0 失败**；`test/built-ins` 18351/18351）
+- **HEAD：v0.17.47**（`test/language` **23740/23740，0 失败**；`test/built-ins` 18351/18351）
 - 工作树：干净
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
@@ -50,13 +50,15 @@
 
 | 版本 | `test/language` | 逐用例 | 病根 |
 |---|---|---|---|
-| v0.17.41 | 23604（99.4%） | +16 / −0 | 两次 `ToNumeric` 的次序；`**` 与 `Math.pow` 共用一个 `js_pow` |
-| v0.17.42 | 23626（99.5%） | +28 / −0 | 严格模式块级函数声明、Annex B 的 `var` 提升只管普通函数、间接 eval 的全局环境记录 |
-| v0.17.43 | 23681（99.7%） | +55 / −0 | 构造函数的 `[[HomeObject]]`、私有名提前、解构目标引用先于取值、参数 `eval` 的变量环境 |
 | v0.17.44 | **23740（100%）** | +59 / −0 | `import.meta` 每模块一个、生成器方法保留 `prototype`、`with` 的绑定与 `this`、`PutValue` 之前的一步、模块图两趟 |
+| v0.17.45 | 23740 | ±0 | 不是语义：`-T`/`--trace` 从"解析了从来没读过"变成真的跟踪分配 |
+| v0.17.46 | 23740 | ±0 | 不是语义：NFR-2 ③ 报的两条回归（`array:push` 2×、`object:allocate` 1.5×） |
+| v0.17.47 | 23740 | ±0 | 不是语义：`object:allocate` 剩下的 13% —— 属性内联缓存的 own 候选不再需要接收者身份（0.16× → 0.30×） |
 
-**`test/language` 已经没有失败用例了。** 剩下的 92 条跳过都各有理由（见 `CHANGELOG` 的
-v0.17.44 段和 `docs/test262-status.md` 的跳过表），其中 5 条是这一版新记进去的：4 条正则
+**`test/language` 已经没有失败用例了**（v0.17.44 起；v0.17.45–47 三轮都是性能/工具，
+语义一行没动，两个套件的数字与逐用例结论都没变）。剩下的 92 条跳过都各有理由（见
+`CHANGELOG` 的 v0.17.44 段和 `docs/test262-status.md` 的跳过表），其中 5 条是 v0.17.44
+新记进去的：4 条正则
 字面量里的孤立代理项（源码在引擎里是 `&str`）、1 条 `import source` 提案语法（参考实现
 同样拒绝，没有 oracle）。
 
@@ -162,7 +164,7 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 ```sh
 git clone git@github.com:qiuzhanghua/quickjs-rs.git
 cd quickjs-rs
-git log --oneline -1              # 应当是 v0.17.41
+git log --oneline -1              # 应当是 v0.17.47
 
 # test262：Linux 上要自己 clone（macOS 那台在 /tmp/test262-380d42b7）
 git clone --depth 1 --filter=blob:none --sparse \
@@ -366,6 +368,30 @@ trap；再加一条纵深防御：标着 `scratch` 但不在本仓库 `target/` 
    `./scripts/publish.sh` 直接 `权限不够`。改脚本后必须 `git diff --summary` 看 mode，
    用 `chmod +x` 补回来——`git ls-tree HEAD` 里是 `100755`。
 
+### 6.5e v0.17.47 新踩的三个（都是性能类的"答对但慢"，最难发现）
+
+**（1）"这个缓存项会不会被校验"和"这个缓存项还准不准"是两个问题。** 属性缓存改成
+own/inherited 两种候选后，重记时"旧候选存在就留着"看起来无懈可击——两个候选都会被校验，
+留着只可能把未命中变成命中。但 inherited 候选绑的是**某一次接收者**：
+`for (k…){ var a = []; for(…) a.push(1) }` 里每轮换一个数组，候选永远指向上一轮的数组，
+于是既命中不了、也永远不重记 → 6M 次 push 走 6M 次链，指令数 +35%。判据必须是
+「候选指向的**是不是这个**接收者」。**单数组的 `array:push` 完全正常**——探针里必须有
+"多轮新建接收者"这一维，否则这个 bug 一生都看不见。
+
+**（2）`Interp::execute` 的体积是共享预算，不是某个用例的私事。** `fast_field_get` 内联进
+那个巨型 `match` 后，`array:push` 185 ms、`global:write` 508 ms；`#[inline(never)]` 后
+174 / 490 ——而 `global:write` **一次属性读都不做**。指令数不变、周期数变，是前端/布局。
+所以：**看到"某个不相干的用例也慢了 3–6%"，先怀疑循环体变大**，量指令数（`perf stat -e
+instructions`）来区分"多做了事"和"排得不好"。反过来说，`#[inline(never)]` 这类标注要有
+测量支撑，别凭感觉加。
+
+**（3）1 ms 的时钟不是只影响小数字，它会让闸门自己发疯。** `string:concat` 17 ms 对参考
+9–11，一次 tick 就是 6%，比值在 0.50–0.68 之间摆，`--assert` 的 ③ 于是报过它 REGRESSED。
+`bench.sh` 现在把**同一个 run 重复到较快那台也过 50 ms** 再相加。**不要改成加大迭代数**：
+`string:concat` 迭代数 ×16 变成 10 MB 字符串的内存测试，读数 0.93 ——那是另一种测法，而且
+是偏袒我们的那种。"测量方法变了"和"代码变快了"必须分开写（`call:recursion` 0.09 → 0.10 就是
+前者）。
+
 ### 6.5d v0.17.44 新踩的四个
 
 **（1）一个 setter 只该做它名字说的事——第二次。** v0.17.43 已经记过
@@ -536,9 +562,14 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
 - [x] ~~**Linux 首次接手**~~ —— v0.17.41 在这台机器上做的：test262 重新 clone 并钉在
   `380d42b7`（`/tmp/tc39-test262`），`m15-capi.sh` 四个模式**真跑**并抓到一条 stop-ship
   （§3.3 第 2 条），两个套件全量重测。**还没做**：`bench.sh` 的 Linux 基线（见下）
-- [ ] **`docs/m12-plan.md` 需要一张 Linux 的性能基线表** —— 现在最后一张仍是 macOS 的，
-  这台机器上 `bench.sh --assert` 还不可信。按 §5.0 重测并追加（`<!-- nfr2-baseline -->`
-  标记之后），然后才能相信 `--assert` 的绿
+- [x] ~~**`docs/m12-plan.md` 需要一张 Linux 的性能基线表**~~ —— v0.17.46 补上（带机器键
+  `<!-- nfr2-baseline Linux-x86_64 -->`），v0.17.47 按新口径重记一次。`bench.sh` 优先读这张，
+  没有标记时回退到 canonical 并在屏幕上说明
+- [ ] **`object:allocate` 之后的下一个性能目标**：`call:recursion` 0.10×（地板 0.15×），
+  自耗在帧架构上，不是内联缓存能救的；`property:method-call` 0.13–0.14× 与
+  `global:write` 0.12× 也压线。判据不下调，见 `docs/requirements.md` §4
+- [ ] **`Interp::execute` 的体积预算**（§6.5e（2））：它没有测试守着。往循环体里加东西
+  之后，`--assert` 里"不相干的用例慢 5%"是唯一的信号，而它要被单独跑
 - [ ] **凡按元素个数循环的 builtin 都缺 `check_memory_limit()`** —— v0.17.41 只给
   `Array.prototype.fill` 补了。`copyWithin`、`push` 的批量路径、`TypedArray` 的
   `fill`/`set`/`sort` 写回、`String.prototype.repeat` 等都在同一个形状里（纯 Rust 循环
@@ -553,15 +584,16 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
   `docs/requirements.md` §4。
 - **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
   （v0.17.41 起这台机器上已验证）。
-- **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C），这台 Linux 还没有表。
+- **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C/D）。这台 Linux 的表是带机器键
+  的那张（v0.17.47 口径），换机器必须重测并追加，别沿用。
 - **稠密数组仍是 O(index) 的存储代价**：越过 `ARRAY_ELEMENT_LIMIT`（`2^24`）的索引
   存成普通属性（正确，但属性表是线性扫描，成批写入会退化成 O(n²)）。参考实现用哈希表。
   这是已登记的表示层缺口（`docs/test262-status.md` 4.22 末尾）。
 - **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— 仍然没有兜底，
   任何真正的 OOM（超出 `ARRAY_ELEMENT_LIMIT` 的守卫范围、也不在 `check_memory_limit`
   覆盖的路径上）仍会核心转储。v0.17.41 缩小了这个窗口，没有关掉它。
-- **`test/language` 还剩 141 条**，聚类见 §3。其中块级函数声明（11 条）与间接 eval 的
-  全局环境记录（7 条）是"一处改动一族用例"的类型，性价比最高。
+- **`test/language` 已无失败用例**（23740/23740，v0.17.44 起）。还剩 92 条跳过，逐条理由在
+  `docs/test262-status.md` 的跳过表；**不要**为了让数字好看去放宽跳过判据（§3.2）。
 - **`source-phase-imports`（静态 `import source x from`）仍未实现**：243 条继续走"正向 +
   解析器拒绝 = 不支持"的判定，不计入失败。动态 `import.source()` 已收下语法（按
   §16.2.1.7.2 一律抛 `SyntaxError`）。

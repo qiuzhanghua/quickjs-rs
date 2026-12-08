@@ -694,26 +694,50 @@ const BRAND_DESCRIPTION: &str = "brand";
 /// that is true — but it is checkable. What it costs is `array:push`: `a.push` lives on
 /// `Array.prototype`, so `get_field2 push` walked the chain and string-compared ~40 property
 /// names on every iteration (measured: 100 ns per call over an empty loop).
+///
+/// **One entry holds both kinds**, and that is what makes it work for both shapes of code:
+///
+/// * [`Self::own`] — "this table has `key` at `index` as a plain data property". That
+///   sentence names the same property on *any* object with the same layout, so it is checked
+///   against the table alone, with **no receiver identity**. Literal-heavy code creates a
+///   fresh receiver per iteration, and an entry keyed on the receiver's address never hits
+///   there — which is why `{a:i, b:i, c:i}; r.a` walked the chain every time.
+/// * [`Self::inherited`] — "`key` came from the prototype chain of *this* receiver", which
+///   cannot be shared, so it carries the identity and table length of every link it walked.
+///
+/// Both live in one entry because they are one *site*: `o.x` where one `o` owns `x` and
+/// another inherits it must not evict either answer. Giving each kind its own slot does
+/// exactly that, and probing two slots per read cost `array:push` 5%.
 pub struct FieldCache {
-    /// The name, so two different properties of one object do not collide.
+    /// The name, so two different properties of one site do not collide.
     key: PropertyKey,
-    /// Where the value was found, relative to the chain below.
-    index: usize,
-    /// Which level of [`Self::chain`] held it: 0 is the receiver, 1 its prototype, and so on.
+    /// The property was found in the receiver's own table, at this index.
+    own: Option<u32>,
+    /// The property was found above the receiver, through this chain.
+    inherited: Option<InheritedProperty>,
+}
+
+/// The prototype-hit half of a [`FieldCache`]: which link answered, where in its table the
+/// property sits, and what the chain looked like when the answer was recorded.
+struct InheritedProperty {
+    /// Index of the property in the answering link's table.
+    index: u32,
+    /// Which level of [`Self::chain`] held it: 1 is the receiver's prototype, 2 the one above
+    /// that, and so on. (Level 0 — the receiver itself — is [`FieldCache::own`], which needs
+    /// none of this.)
     level: u8,
     /// The receiver and every prototype down to (and including) the level that answered,
     /// each with the length of its property table at the time.
     ///
-    /// That length is the whole guard, and it is sufficient for the ways the answer can
-    /// change without a lookup: adding or deleting any property moves it, and a
-    /// same-length rewrite is caught by `cached_data_property` re-checking the key and
-    /// refusing an accessor. Storing the *whole* chain — not just the object that answered
-    /// — is what catches a property appearing on an *intermediate* prototype and shadowing
-    /// the one that was cached.
+    /// That length is the whole guard for the links that did *not* answer: adding any
+    /// property moves it, and a same-length rewrite is caught by `cached_data_property`
+    /// re-checking the key and refusing an accessor at the level that did. Storing the
+    /// *whole* chain — not just the object that answered — is what catches a property
+    /// appearing on an *intermediate* prototype and shadowing the one that was cached.
     ///
     /// Fixed size because a chain longer than this (a deep `extends` hierarchy) simply does
     /// not get cached: a miss costs a walk, which is what the uncached code did anyway.
-    chain: [Option<(js_gc::WeakGc<JsObject>, usize)>; MAX_CACHED_CHAIN],
+    chain: [Option<(js_gc::WeakGc<JsObject>, u32)>; MAX_CACHED_CHAIN],
 }
 
 /// How many links of a prototype chain a [`FieldCache`] remembers.
@@ -747,7 +771,18 @@ const GLOBAL_CACHE_SLOTS: usize = 1024;
 /// that `property:monomorphic` is dominated by the loop around the lookup rather than by the
 /// lookup itself. Making it bigger stops helping: the working set of a real program's
 /// property sites is bounded by its code size.
+///
+/// **An entry describes a `(name, site)` pair, not an object**: the own half is shared by
+/// every receiver with the same layout, so the table's width is the number of property sites
+/// a program has executed, not the number of objects. See [`Interp::read_field_cached`].
 const FIELD_CACHE_SLOTS: usize = 4096;
+
+/// The odd multiplier the property-cache slot hashes use.
+///
+/// Any good odd constant spreads the low bits of a name's hash across the table; this is the
+/// one already in the tree (`0x9e3779b97f4a7c15`, the golden-ratio odd number) so a reader
+/// meets one constant rather than two.
+const GOLDEN_RATIO: usize = 0x9e37_79b9_7f4a_7c15;
 
 /// How much the heap may grow past the last `out of memory` before saying it again.
 ///
@@ -11539,6 +11574,15 @@ impl<'a> Interp<'a> {
     /// about to do exactly that and recording it twice would rebuild the chain for every
     /// first access. The hit test is the same one [`Self::read_field_cached`] makes — same
     /// slot, same key, same [`Self::cached_hit`] guard — so a hit here is that answer.
+    ///
+    /// **Kept out of line deliberately.** This is a handful of instructions that every
+    /// `get_field` in the dispatch loop would otherwise carry, and `Interp::execute` is one
+    /// enormous `match`: growing it pushes the whole loop past what the front end keeps hot,
+    /// which shows up as *other* cases slowing down with the instruction count unchanged.
+    /// Measured when this body grew to carry two candidates instead of one: out of line
+    /// `174 ms` vs inlined `185 ms` on `array:push`, and `490` vs `508` on `global:write` —
+    /// a case that does not read a property at all.
+    #[inline(never)]
     fn fast_field_get(&self, atom: usize, site: usize) -> Option<Value> {
         // Borrowed straight out of the operand stack: `peek` clones a `Value`, which for
         // an object receiver is a reference-count bump that the answer never needs.
@@ -11552,7 +11596,7 @@ impl<'a> Interp<'a> {
             return None;
         }
         let key = frame.code.atom_keys.get(atom)?;
-        let cached = self.field_cache[Self::field_cache_slot(object, key, site)].as_ref()?;
+        let cached = self.field_cache[Self::field_cache_slot(key, site)].as_ref()?;
         if cached.key != *key {
             return None;
         }
@@ -14488,9 +14532,16 @@ impl<'a> Interp<'a> {
     /// missing property. Those answers depend on running code or on state the guard below
     /// does not cover, and a wrong answer here is far more expensive than a lookup.
     ///
-    /// A hit is re-validated against the *whole* walked chain, not just the level that
-    /// answered: the receiver and every prototype down to that level must still be the same
-    /// object (weakly, so a collected and reallocated object is a miss) with unchanged
+    /// An **own** hit needs no identity: `(index, key)` names the same property on any object
+    /// that has `key` at `index` as a plain data property, so a fresh literal's field hits
+    /// the entry an earlier literal recorded. That is what keeps `object:allocate`'s
+    /// `{a:i,b:i+1,c:i+2}; r.a` from paying a full walk per iteration — the receiver's
+    /// address differs every time, and keying the slot on it left the cache useless for
+    /// exactly the shape literal-heavy code has.
+    ///
+    /// An **inherited** hit is re-validated against the *whole* walked chain: the receiver
+    /// and every prototype down to the level that answered must still be the same object
+    /// (weakly, so a collected and reallocated object is a miss) with unchanged
     /// property-table *lengths* — which is what catches a property appearing on an
     /// intermediate prototype and shadowing the cached one.
     pub fn read_field_cached(
@@ -14499,21 +14550,27 @@ impl<'a> Interp<'a> {
         key: &PropertyKey,
         slot: usize,
     ) -> JsResult<Value> {
-        let index = Self::field_cache_slot(object, key, slot);
         let Value::Object(target) = object else {
             return self.read_field_key(object, key);
         };
         if target.proxy_state().is_some() {
             return self.read_field_key(object, key);
         }
+        let index = Self::field_cache_slot(key, slot);
         if let Some(cached) = &self.field_cache[index]
             && cached.key == *key
             && let Some(value) = Self::cached_hit(target, cached)
         {
             return Ok(value);
         }
+        // The old entry is taken, not borrowed: the slow path needs `&mut self`, and a
+        // candidate it holds for *this* name is worth keeping — a site that alternates
+        // between a receiver that owns the property and one that inherits it would otherwise
+        // overwrite one half with the other on every iteration.
+        let previous = self.field_cache[index].take();
         let value = self.read_field_key(object, key)?;
-        self.field_cache[index] = Self::record_field_lookup(target, key, value.clone());
+        let previous = previous.filter(|previous| previous.key == *key);
+        self.field_cache[index] = Self::record_field_lookup(target, key, previous);
         Ok(value)
     }
 
@@ -14523,31 +14580,34 @@ impl<'a> Interp<'a> {
     /// every level walked. Re-checked per level rather than once at the receiving end,
     /// because a shadowing property can appear anywhere along the chain.
     fn cached_hit(target: &Gc<JsObject>, cached: &FieldCache) -> Option<Value> {
-        // Level 0 — the receiver itself answered — without the `Gc` clone this loop
-        // starts with: a clone is a reference-count bump and a drop, and for
-        // `property:monomorphic` every single hit takes only this arm.
-        let (weak, len) = cached.chain[0].as_ref()?;
-        if !target.upgrades_to(weak) {
-            return None;
+        if let Some(index) = cached.own
+            // The receiver's own table has `key` at `index` as a plain data property, or it
+            // does not: nothing else can change this answer. Not the table's *length* either
+            // — a property somewhere else cannot disturb this one — and that is what lets
+            // `{a, b, c}` and `{a, x, y}` share the entry for `a`.
+            && let Some(value) = target.cached_data_property(index as usize, &cached.key)
+        {
+            return Some(value);
         }
-        if cached.level == 0 {
-            // Length and key and accessor-ness in one borrow: see `cached_property_at`.
-            return target.cached_property_at(cached.index, &cached.key, *len);
-        }
-        if target.props_len() != *len {
+        let inherited = cached.inherited.as_ref()?;
+        // From here down the receiver only has to prove it has not grown a property that
+        // would shadow the one that answered: identity plus length, no key check — the key is
+        // re-checked at the level that answered, below.
+        let (weak, len) = inherited.chain[0].as_ref()?;
+        if !target.upgrades_to(weak) || target.props_len() != *len as usize {
             return None;
         }
         let mut level = 1;
         let mut current = target.proto()?;
         loop {
-            let (weak, len) = cached.chain[level].as_ref()?;
-            if !current.upgrades_to(weak) || current.props_len() != *len {
+            let (weak, len) = inherited.chain[level].as_ref()?;
+            if !current.upgrades_to(weak) || current.props_len() != *len as usize {
                 return None;
             }
-            if level == cached.level as usize {
+            if level == inherited.level as usize {
                 // The level that answered: the value is only reusable while the key is
                 // still there and still a plain data property.
-                return current.cached_data_property(cached.index, &cached.key);
+                return current.cached_data_property(inherited.index as usize, &cached.key);
             }
             current = current.proto()?;
             level += 1;
@@ -14556,25 +14616,66 @@ impl<'a> Interp<'a> {
 
     /// Build a cache entry for a lookup that just went through the slow path.
     ///
-    /// Records the chain only when the answer came from a plain data property at a level
-    /// the fixed-size array can hold; everything else simply leaves the slot empty, which
+    /// Records a candidate only when the answer came from a plain data property at a level
+    /// the fixed-size chain can hold; everything else leaves that candidate empty, which
     /// costs the next lookup the walk it would have cost anyway.
     fn record_field_lookup(
         target: &Gc<JsObject>,
         key: &PropertyKey,
-        _value: Value,
+        previous: Option<FieldCache>,
     ) -> Option<FieldCache> {
-        let mut chain: [Option<(js_gc::WeakGc<JsObject>, usize)>; MAX_CACHED_CHAIN] =
+        let mut entry = match previous {
+            Some(previous) => previous,
+            None => FieldCache {
+                key: key.clone(),
+                own: None,
+                inherited: None,
+            },
+        };
+        if let Some((index, _)) = target.own_property_index(key) {
+            // `own_property_index` declines an accessor and a hole, which is exactly the set
+            // that must not be cached. Kept even when the previous entry had one: it is
+            // validated against the table alone, so it can only ever turn a miss into a hit.
+            entry.own = Some(index as u32);
+            return Some(entry);
+        }
+        // An inherited candidate belongs to *one* receiver, so the previous entry's is kept
+        // only while it is this receiver's. Keeping a dead one is not a stale answer — the
+        // identity check refuses it — it is worse: the entry still *looks* recorded, so this
+        // site would never record the one it needs and would walk on every iteration
+        // (`for (k…) { var a = []; for (…) a.push(1) }` did exactly that: 6M pushes, 6M
+        // walks, +35% instructions, with the entry pointing at the previous round's array).
+        let carries_this_receiver = entry
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.chain[0].as_ref())
+            .is_some_and(|(weak, _)| target.upgrades_to(weak));
+        if !carries_this_receiver {
+            entry.inherited = Self::record_inherited_lookup(target, key);
+        }
+        if entry.own.is_some() || entry.inherited.is_some() {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    /// The prototype-walk half of [`Interp::record_field_lookup`].
+    fn record_inherited_lookup(
+        target: &Gc<JsObject>,
+        key: &PropertyKey,
+    ) -> Option<InheritedProperty> {
+        let mut chain: [Option<(js_gc::WeakGc<JsObject>, u32)>; MAX_CACHED_CHAIN] =
             [None, None, None];
         let mut current = target.clone();
         for level in 0..MAX_CACHED_CHAIN {
-            chain[level] = Some((current.downgrade(), current.props_len()));
-            if let Some((found, _)) = current.own_property_index(key) {
-                // `own_property_index` declines an accessor and a hole, which is exactly
-                // the set that must not be cached.
-                return Some(FieldCache {
-                    key: key.clone(),
-                    index: found,
+            chain[level] = Some((current.downgrade(), current.props_len() as u32));
+            // Level 0 is the receiver, which the caller has already answered "no" for.
+            if level > 0
+                && let Some((found, _)) = current.own_property_index(key)
+            {
+                return Some(InheritedProperty {
+                    index: found as u32,
                     level: level as u8,
                     chain,
                 });
@@ -14586,22 +14687,23 @@ impl<'a> Interp<'a> {
 
     /// Which cache slot a lookup uses.
     ///
-    /// Mixes the object's address, the name and the site, so that two properties of one
-    /// object, and one property of two objects, land in different slots — which is what lets
-    /// a *polymorphic* site hold both of its shapes at once instead of evicting itself every
-    /// other iteration.
-    fn field_cache_slot(object: &Value, key: &PropertyKey, site: usize) -> usize {
-        let mut hash = match object {
-            Value::Object(object) => object.address(),
-            _ => 0,
-        };
-        hash = hash
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            .rotate_left(17)
-            .wrapping_add(key.hash_code());
-        hash = hash.wrapping_add(site.wrapping_mul(31));
-        // The table is a power of two, so the low bits are the slot.
-        hash & (FIELD_CACHE_SLOTS - 1)
+    /// The name and the site, and **not** the receiver — the whole point of
+    /// [`FieldCache::own`] is that an entry outlives the object it was recorded on. An
+    /// inherited entry is still pinned to one receiver by its own guard, so a site that
+    /// alternates between two receivers' chains keeps only the last one; that is a miss and a
+    /// walk per iteration, not a wrong answer.
+    fn field_cache_slot(key: &PropertyKey, site: usize) -> usize {
+        // Multiplying by the golden ratio spreads both the name's own hash (which is small
+        // and shares low bits between similar names) and the site across the whole word, so
+        // the slot is taken from the *upper* half: the low bits are still mostly the name's
+        // hash, and two names that differ in one character would land on neighbouring slots.
+        // `usize::BITS / 2` rather than a literal 32 so a 32-bit target shifts by 16 instead
+        // of overflowing.
+        let hash = key
+            .hash_code()
+            .wrapping_add(site.wrapping_mul(31))
+            .wrapping_mul(GOLDEN_RATIO);
+        (hash >> (usize::BITS / 2)) & (FIELD_CACHE_SLOTS - 1)
     }
 
     /// Read `key` from `object`, without the inline cache.

@@ -11,13 +11,20 @@
 //!
 //! ## Why the shape of these tests matters
 //!
-//! The cache slot is derived from the object's address, the key **and the bytecode site**
+//! The cache slot is derived from the key **and the bytecode site**
 //! (`Interp::field_cache_slot`). Two syntactically separate `o.x` expressions are two
 //! sites and two slots, so priming one and reading the other would pass even with the
 //! invalidation guard removed entirely — the second read would simply miss. Each test
 //! therefore reads through *one* function, called many times, which is the only shape
 //! that can observe a stale hit. (Verified by breaking the guard on purpose: with a
 //! one-level-only check and separate sites, all of these still passed.)
+//!
+//! The slot deliberately does **not** include the receiver. An own-property entry is
+//! `(index, key)` — "this table has `key` at `index` as a plain data property" — and that
+//! sentence is true of every object laid out that way, so one entry serves every receiver
+//! one site sees. That is what makes `{a:i, b:i+1}; r.a` in a loop fast, and it is also
+//! why `a_fresh_receiver_...` below reads through one site with *several* receivers: a
+//! cache that only ever answered within one object would look correct and be useless.
 
 fn eval(source: &str) -> String {
     let rt = quickjs::Runtime::new();
@@ -278,6 +285,63 @@ fn the_fast_loop_and_the_slow_arm_agree_on_every_lookup() {
             "case: {setup} {mutate} {read}"
         );
     }
+}
+
+#[test]
+fn a_fresh_receiver_hits_the_entry_another_object_recorded() {
+    // The shape `object:allocate` is made of: a site reads `a` from a literal that is built
+    // and thrown away inside the loop, so the receiver is a different object on every
+    // iteration and its address is no use as part of the slot. Each answer has to come from
+    // *that* literal's table, at whatever index `a` happens to sit — including after a
+    // `delete` has shifted the entries.
+    //
+    // Expected values from `oracle/quickjs-master/qjs`.
+    let source = "function read(o) { return o.a; }\n\
+         var seen = [];\n\
+         for (var i = 0; i < 50; i++) {\n\
+             var r = { a: i, b: i + 1 };\n\
+             seen.push(read(r));\n\
+         }\n\
+         print(seen[0], seen[49]);\n\
+         print(read({ a: 1, b: 2 }));        /* index 0 */\n\
+         print(read({ b: 2, a: 3 }));        /* index 1 */\n\
+         print(read({ b: 2, c: 3, a: 4 }));  /* index 2 */\n\
+         print(read({ a: 5 }));              /* index 0 again */\n\
+         var proto = { a: 'p' };\n\
+         print(read(Object.create(proto)));  /* inherited, not own */\n\
+         print(read({ a: 'own' }));          /* own again after an inherited answer */\n\
+         var o = { a: 9, b: 8 };\n\
+         print(read(o));\n\
+         delete o.a;                         /* the table shifts under the entry */\n\
+         print(read(o));\n\
+         o.a = 10;                           /* and `a` comes back at the end */\n\
+         print(read(o));\n\
+         var bare = Object.create(proto);\n\
+         Object.setPrototypeOf(bare, null);\n\
+         print(read(bare));";
+    assert_eq!(
+        eval(source),
+        "0 49\n1\n3\n4\n5\np\nown\n9\nundefined\n10\nundefined\n"
+    );
+}
+
+#[test]
+fn an_own_entry_never_answers_for_a_receiver_that_lost_the_property() {
+    // The identity-free hit is validated against the table, so the two cases that can
+    // invalidate it are "the entry moved" and "the property became an accessor". Both are
+    // checked here through one site primed on a literal that is then mutated in place —
+    // and a *different* second receiver, which is what a receiver identity would have
+    // separated.
+    let source = "function read(o) { return o.a; }\n\
+         for (var i = 0; i < 50; i++) read({ a: 1, b: 2 });\n\
+         var o = { a: 1, b: 2 };\n\
+         print(read(o));\n\
+         Object.defineProperty(o, 'a', { get: function () { return 42; } });\n\
+         print(read(o));\n\
+         print(read({ a: 3, b: 4 }));\n\
+         var s = { z: 0, a: 'second' };\n\
+         print(read(s));";
+    assert_eq!(eval(source), "1\n42\n3\nsecond\n");
 }
 
 #[test]

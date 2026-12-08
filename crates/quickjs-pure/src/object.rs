@@ -3466,39 +3466,16 @@ impl JsObject {
     /// The data property at `index`, if the table still has `key` there as a plain value.
     ///
     /// This is the read half of an inline cache: the caller remembers *where* a property was
-    /// found on a particular object, and this re-checks the two things that could have
-    /// changed — the entry moving (the table is a `Vec`, so a delete shifts it) and the
-    /// property becoming an accessor. Re-checking is what makes the cache safe without
-    /// shape/hidden-class machinery: there is no pointer arithmetic on a remembered index,
-    /// only a bounds-checked lookup followed by an equality test.
-    /// The value at `index` if the table still has the shape the entry recorded.
+    /// found, and this re-checks the two things that could have changed — the entry moving
+    /// (the table is a `Vec`, so a delete shifts it) and the property becoming an accessor.
+    /// Re-checking is what makes the cache safe without shape/hidden-class machinery: there
+    /// is no pointer arithmetic on a remembered index, only a bounds-checked lookup followed
+    /// by an equality test.
     ///
-    /// One borrow for what [`Self::props_len`] followed by [`Self::cached_data_property`]
-    /// does with two, and it answers from a single lookup instead of two. That pair is the
-    /// whole body of a monomorphic cache hit, so the extra `RefCell` borrow was per
-    /// property read in every loop there is.
-    pub fn cached_property_at(
-        &self,
-        index: usize,
-        key: &PropertyKey,
-        expected_len: usize,
-    ) -> Option<Value> {
-        let data = self.data.borrow();
-        if data.props.len() != expected_len {
-            return None;
-        }
-        let (existing, property) = data.props.get(index)?;
-        if existing != key || property.is_accessor() {
-            return None;
-        }
-        property.value.clone()
-    }
-
-    /// The data property at `index`, if the table still has `key` there as a plain value.
-    ///
-    /// The two-check form, for callers that have not already validated the table length.
-    /// A cache hit on level 0 should use [`Self::cached_property_at`], which folds the
-    /// length check into the same borrow.
+    /// Deliberately **not** checking the table's length: a caller that needs "and nothing was
+    /// added that could shadow this" (a prototype hit) checks that per level itself, and an
+    /// own hit does not need it — the entry it names cannot be disturbed by a property
+    /// somewhere else in the table.
     pub fn cached_data_property(&self, index: usize, key: &PropertyKey) -> Option<Value> {
         let data = self.data.borrow();
         let (existing, property) = data.props.get(index)?;

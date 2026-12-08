@@ -156,6 +156,65 @@ one_run() {
     echo "$4 $3"
 }
 
+# How many milliseconds a case has to measure before its ratio is worth anything.
+#
+# The clock is `Date.now()` inside the engine: 1 ms. `string:concat` is the case this bites
+# — 17 ms against the reference's 9–11 — and one tick is 6% of it while `ref/ours` is a
+# *difference* of two such numbers, so the ratio swung between 0.50 and 0.64 between runs.
+# That is enough for the "did not regress" check below to fire on a code path that only
+# concatenates strings, and a gate that fires on its own clock is the flaky gate this file's
+# header warns about.
+MIN_MS=50
+
+# The cap on those repetitions: a case slow enough to need more than this is one whose 1 ms
+# resolution never mattered.
+MAX_RUNS=64
+
+# `runs` runs of the case, summed: `ms checksum`.
+#
+# The *same* run repeated, not a bigger iteration count: raising the count would measure
+# something else — `string:concat` at 16x is a 10 MB string and a memory benchmark, and it
+# reads 0.93 instead of 0.58, which is flattering and wrong.
+sum_of() {
+    engine="$1"
+    case_name="$2"
+    iterations="$3"
+    runs="$4"
+    total=0
+    sum=""
+    i=0
+    while [ "$i" -lt "$runs" ]; do
+        result=$(one_run "$engine" "$case_name" "$iterations") || return 1
+        total=$((total + ${result%% *}))
+        sum=${result##* }
+        i=$((i + 1))
+    done
+    echo "$total $sum"
+}
+
+# Best of `REPEAT` summed measurements: the same statistic as `best_of`, over runs that were
+# themselves repeated to clear `MIN_MS`.
+best_sum_of() {
+    engine="$1"
+    case_name="$2"
+    iterations="$3"
+    runs="$4"
+    best_ms=""
+    best_sum=""
+    i=0
+    while [ "$i" -lt "$REPEAT" ]; do
+        result=$(sum_of "$engine" "$case_name" "$iterations" "$runs") || return 1
+        ms=${result%% *}
+        sum=${result##* }
+        if [ -z "$best_ms" ] || [ "$ms" -lt "$best_ms" ]; then
+            best_ms="$ms"
+            best_sum="$sum"
+        fi
+        i=$((i + 1))
+    done
+    echo "$best_ms $best_sum"
+}
+
 # Best of `REPEAT` runs: `ms checksum`. The minimum is the right statistic — a scheduler
 # hiccup can only add time, so the fastest run is the closest to what the code costs.
 best_of() {
@@ -264,6 +323,37 @@ while read -r case_name; do
     ref=$(best_of "$ORACLE" "$case_name" "$iterations") || exit 1
     ref_ms=${ref%% *}
     ref_sum=${ref##* }
+
+    # Long enough to measure? `string:concat` at its default count is 17 ms against 9–11, so
+    # the 1 ms clock alone moves the ratio by ±6%. Repeat the run until the *faster* engine
+    # clears `MIN_MS` and compare the sums: same work per iteration, same checksum, and a
+    # number that belongs to the code rather than to the clock.
+    #
+    # Not in `check` mode: there the counts are capped at 200 iterations, so every case would
+    # need the maximum number of repetitions and the checksum gate would take minutes.
+    runs=1
+    if [ "$check_mode" -eq 0 ]; then
+        shortest=$ours_ms
+        if [ "$ref_ms" -lt "$shortest" ] || [ "$shortest" -eq 0 ]; then
+            shortest=$ref_ms
+        fi
+        if [ "$shortest" -eq 0 ]; then
+            shortest=1
+        fi
+        runs=$((MIN_MS / shortest + 1))
+        if [ "$runs" -gt "$MAX_RUNS" ]; then
+            runs="$MAX_RUNS"
+        fi
+    fi
+    if [ "$runs" -gt 1 ]; then
+        ours=$(best_sum_of "$OURS" "$case_name" "$iterations" "$runs") || exit 1
+        ours_ms=${ours%% *}
+        ours_sum=${ours##* }
+        ref=$(best_sum_of "$ORACLE" "$case_name" "$iterations" "$runs") || exit 1
+        ref_ms=${ref%% *}
+        ref_sum=${ref##* }
+        iterations=$((iterations * runs))
+    fi
 
     if [ "$ours_sum" != "$ref_sum" ]; then
         printf '%-26s %10s %10s %10s %8s %s\n' \
