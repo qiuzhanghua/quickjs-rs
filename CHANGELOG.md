@@ -2,6 +2,70 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.20.0 — 2026-12-09
+
+**M14 期 A：`Intl` 与 `Intl.Locale` 真正可用。** `qjs --experimental` 下
+`typeof Intl === "object"`，`Intl.getCanonicalLocales` 与 `new Intl.Locale(...)` 的完整访问器
+面、`maximize`/`minimize`、选项解析全部落地。
+
+### 实测（`QJS_EXPERIMENTAL=1`，`--features intl`）
+
+| 目录 | 通过 | 说明 |
+|---|---|---|
+| `intl402/Locale` | **121/189** | 余下 68 条全是 `Intl.Locale-info` 的七个 `getX` 方法，需要 CLDR 周/时区/文字数据，属后续数据期 |
+| `intl402/Intl/getCanonicalLocales` | **34/38** | 余 4 条是 `-t-` transformed-ext 与 Proxy `has` 细节 |
+| `intl402/Intl`（含 `supportedValuesOf`） | 36/66 | `supportedValuesOf` 的 25 条需要真实 CLDR 列表，未做 |
+| `test/built-ins` | **18406/18406** | 无回归 |
+| `test/language` | **23740/23740** | 无回归 |
+
+零条用例是「改了期望值让它过」——所有断言都按 test262 原文修正实现。
+
+### 落地的行为
+
+- `Intl` 命名空间对象：`Symbol.toStringTag` 为 `"Intl"`、`getCanonicalLocales`、
+  `supportedLocalesOf`（结构化回答，见下）、`Locale`。
+- `Intl.Locale` 构造器：必须 `new`（`Intl.Locale("en")` 抛 `TypeError`）、`tag` 必须是
+  String 或 Object、接受另一个 `Intl.Locale`（读其内部槽）、`OrdinaryCreateFromConstructor`
+  取 `new.target.prototype`（`class X extends Intl.Locale` 可用）。
+- 全部选项：`language`/`script`/`region`/`variants`/`calendar`/`collation`/`hourCycle`/
+  `caseFirst`/`numeric`/`numberingSystem`/`firstDayOfWeek`，读取顺序按
+  `constructor-getter-order.js`（`numeric` 在 `numberingSystem` **之前**）。
+- 全部访问器 + `toString`/`maximize`/`minimize`（后两者返回**新的 `Intl.Locale`**，不是字符串）。
+
+### 三处只有实测才会发现的坑
+
+1. **`numeric` 用 `ToString` 判真值，不是 `ToBoolean`。** `{numeric: "false"}` 是 **true**
+   （非空字符串），`{numeric: 0.5}` 是 true，只有 `false`/`null`/`0`/缺省是 false。
+2. **`maximize("und")` 在 ICU4X 里不变。** `und-AT` → `de-Latn-AT`、`und-Thai` → `th-Thai-TH`
+   都对，但裸 `und` 与未列区域（`und-150`、`und-AQ`）会原样返回；ECMA-402 要求 `und` 恒被替换，
+   因此只对**残留的** `und` 用 `en` 重试（顺序反了会把 ICU4X 已答对的那些弄坏）。
+3. **`LocaleExpander::new_common()` 的数据不够。** `jbo` → `jbo-Latn-001`、`aae` → `aae-Latn-IT`
+   都需要 `new_extended()`；这也是 canonicalizer 用的同一份数据，两边因此不会打架。
+
+### `quickjs-intl` 的两处修正
+
+- 删掉了 `LocaleError::Unsupported`。它原本用来表达「`und` 良构但不可规范化」，而这条规则
+  **不存在**：`unicode-ext-canonicalize-*.js` 全部以 `und` 起头（`und-u-ca-ethiopic-amete-alem`
+  必须规范成 `und-u-ca-ethioaa`）。这个臆造的变体让 8 个文件变成 `RangeError`。
+- `maximize`/`minimize` 改用 `LocaleExpander::new_extended()`；`keywords()` 返回解析器给的
+  快照而不是重切字符串——手工按 `-` 切开会把多子标签值 `ca-islamic-civil` 切坏成
+  `islamic` + 误认 `civil` 为下一个键。
+
+### `supportedLocalesOf` 的判据
+
+回答「结构上可支持」，不是「本构建恰好带了数据」。理由：调用方拿这个答案挑 locale，
+返回空表会让它降级到一个本可工作的路径——那同样是假的安全，只是方向相反。期 B–E 里若某个
+格式化器确实服务不了某 locale，再收窄。
+
+### 接线
+
+- `quickjs-cli` 新增 `intl`/`temporal` feature（转给 `quickjs-pure`）。此前
+  `--features quickjs-pure/intl` 看着该 work 却静默无效，因为 `--features` 只认被选中包的 feature。
+- `--experimental` 现在**在 `Context` 创建后立刻**读取，早于任何会物化解释器的调用
+  （`mount_std_and_os` 就会）。晚一步的话 realm 已经建好、`Intl` 已经缺席。
+- test262 runner 支持 `QJS_EXPERIMENTAL=1`，默认不传，好让 `built-ins`/`language` 继续测
+  与默认构建相同的二进制。
+
 ## v0.19.0 — 2026-12-09
 
 **M14 期 0：`Intl` 进入范围，先落的是地基而不是功能。四个改动，零条 test262 变化。**

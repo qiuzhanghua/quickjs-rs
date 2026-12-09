@@ -551,6 +551,21 @@ fn main() -> ExitCode {
     }
 
     let mut ctx = quickjs::Context::new(&rt);
+    // `--experimental` (`qjs.c`'s `JS_AddIntrinsicIntl` / `JS_AddIntrinsicTemporal`). Parsed
+    // and stored since the CLI was written, and never read — so the flag printed nothing and
+    // changed nothing, which is the one kind of option this file refuses to have (see the
+    // module doc, and the same story on `-T` above).
+    //
+    // Set **before** anything can materialise the interpreter. `Context::interp()` builds the
+    // realm lazily on first use, and `mount_std_and_os` below uses it — so setting the flag
+    // where the other options are set (after the std/os mount) meant the realm already existed
+    // without `Intl`, and the flag arrived to find it absent. The namespace cannot be added
+    // afterwards: it is installed while the realm is constructed.
+    //
+    // It stays a *no-op on a build without the features* on purpose, matching a reference
+    // build with `CONFIG_TEMPORAL_INTL=n`: there is nothing to switch on, so the namespaces
+    // stay `undefined` rather than becoming an error.
+    ctx.set_experimental(opts.experimental);
     // Build the realm now and check it, the way `qjs.c` checks `JS_NewCustomContext`:
     // `if (!ctx) { cannot allocate JS context; exit 2 }`. The realm is built lazily here, so
     // without forcing it a limit too small to hold one would surface later as a script that
@@ -594,15 +609,6 @@ fn main() -> ExitCode {
     // only by the event loop would come too late. It was parsed and never read for the
     // whole life of the CLI, which made the option a silent no-op.
     ctx.set_track_unhandled_rejection(opts.track_unhandled_rejection);
-    // `--experimental` (`qjs.c`'s `JS_AddIntrinsicIntl` / `JS_AddIntrinsicTemporal`). Parsed
-    // and stored since the CLI was written, and never read — so the flag printed nothing and
-    // changed nothing, which is the one kind of option this file refuses to have (see the
-    // module doc, and the same story on `-T` above).
-    //
-    // It stays a *no-op on a build without the features* on purpose, matching a reference
-    // build with `CONFIG_TEMPORAL_INTL=n`: there is nothing to switch on, so the namespaces
-    // stay `undefined` rather than becoming an error.
-    ctx.set_experimental(opts.experimental);
 
     // `-I`/`--include` (the reference's `include_list`): each file is evaluated as a
     // *global script* in this same realm, in the order given, before `-e` or the main file.

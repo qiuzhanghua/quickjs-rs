@@ -481,8 +481,11 @@ impl<'rt> Context<'rt> {
         let script_args = self.script_args.take();
         let memory_limit = self.runtime.memory_limit;
         let stack_size = self.runtime.stack_size;
+        let experimental = self.experimental;
         self.interp.get_or_insert_with(|| {
-            let mut interp = Interp::new(heap);
+            // The switch goes in at construction: `Intl` is installed while the realm is
+            // built, so setting it afterwards would find the namespace already absent.
+            let mut interp = Interp::with_intl(heap, experimental);
             interp.module_loader = loader;
             // The limits are the runtime's, and the interpreter is created lazily on first
             // use — so they have to be handed over here rather than in `Runtime`. `None`

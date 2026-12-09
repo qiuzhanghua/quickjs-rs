@@ -32,6 +32,19 @@ quickjs-host = { path = "../quickjs-host" }
 # name do not compile. The rename changes the *extern* name only, not the file names.
 capi = { package = "quickjs-capi", path = "../quickjs-capi" }
 
+[features]
+default = []
+# `Intl` / `Temporal` in the *binary*, i.e. passing the engine's own features through. Off by
+# default so `cargo build` keeps producing today's 6.5 MB `qjs`; `--experimental` alone is not
+# enough, because a flag cannot add tables that were not linked.
+#
+# Note the spelling: `quickjs-pure/intl` (dependency feature), not a re-export. Without this
+# there is no way to build a `qjs` that has `Intl` at all — `cargo build -p quickjs-cli
+# --features quickjs-pure/intl` looks like it should work and silently does nothing, because
+# package-level `--features` only names features of the *selected* package.
+intl = ["quickjs-pure/intl"]
+temporal = ["quickjs-pure/temporal"]
+
 [dev-dependencies]
 quickjs-conformance = { path = "../quickjs-conformance" }
 # The AOT tool is a dev-dependency because the end-to-end test builds a product *through*

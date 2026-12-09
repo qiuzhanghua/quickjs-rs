@@ -23,6 +23,10 @@ mod from_async;
 mod function;
 mod generator;
 mod global;
+/// `Intl` / ECMA-402. Only compiled in with the `intl` feature — `quickjs-intl` is an
+/// optional dependency, so the module cannot exist without it.
+#[cfg(feature = "intl")]
+pub mod intl;
 pub mod iterator;
 pub mod json;
 pub mod map;
@@ -117,6 +121,14 @@ pub fn install(interp: &mut Interp<'_>) {
     // The stacks need `Symbol.dispose` (installed by `symbol`) and the error prototypes,
     // and nothing else depends on them.
     disposable::install(interp, &object_proto);
+    // `Intl` last: nothing else can reference it, and it is the one optional surface — behind
+    // the `intl` feature *and* the `--experimental` runtime flag (see `Realm::intl_enabled`). Installing
+    // it unconditionally would make `typeof Intl` depend on the feature alone, which is not what
+    // the flag is for.
+    #[cfg(feature = "intl")]
+    if interp.realm.intl_enabled {
+        intl::install(interp, &object_proto);
+    }
     // The typed arrays need `Array.prototype`-style helpers (`join`) and `Symbol.toStringTag`,
     // both of which are installed by now.
     typedarray::install(interp, &object_proto);
