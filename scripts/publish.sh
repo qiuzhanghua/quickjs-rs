@@ -38,10 +38,16 @@ cd "$(dirname "$0")/.."
 # on the registry. Leaving it out of this list is not a cosmetic omission — the preflight
 # still passes (it tolerates "not published yet") while the upload fails on
 # `quickjs-compile`.
+# `quickjs-intl` comes **before** `quickjs-pure`, because `quickjs-pure`'s manifest declares
+# it as an optional dependency. That it is optional and unused makes no difference to
+# `cargo publish`: the dependency is in the published manifest, so the registry has to be able
+# to resolve it before `quickjs-pure` can be packaged. Getting this backwards fails with
+# "no matching package named `quickjs-intl`", *after* the earlier crates in the list have
+# already been uploaded — which is what v0.19.0 hit.
 # `quickjs-capi` is last because it depends on both `quickjs-pure` and `quickjs-gc` — and
 # because it is the crate a consumer wants: publishing it before its engine would advertise a
 # `libquickjs` whose dependencies are not on the registry yet.
-ORDER=(quickjs-gc quickjs-parse quickjs-regexp quickjs-compile quickjs-pure quickjs-capi)
+ORDER=(quickjs-gc quickjs-parse quickjs-regexp quickjs-compile quickjs-intl quickjs-pure quickjs-capi)
 
 # Whether a cargo failure is the "my dependency is not on the registry yet" case,
 # which is *expected* on a first release of a version and must not be reported as a
@@ -63,8 +69,18 @@ dependency_not_published() {
 # a `pub` item another crate now uses cannot re-verify its own already-released version.
 # The failure then reads like `no is_module_source in the root`, which sends the reader
 # looking for a typo instead of at `workspace.package.version`.
+#
+# Takes the text on stdin *or* as a file name, because the two call sites differ: the
+# preflight passes `/tmp/preflight.log`, and the upload loop already has the log in a
+# variable and pipes it. It used to require `$1`, which under `set -u` made the upload
+# loop die with "unbound variable" *after* the first crates were already published —
+# the worst possible moment for a script bug, since the recovery is another manual run.
 already_released() {
-    grep -qE "already exists on crates\.io index" "$1"
+    if [ "$#" -gt 0 ]; then
+        grep -qE "already exists on crates\.io index" "$1"
+    else
+        grep -qE "already exists on crates\.io index"
+    fi
 }
 
 # A CARGO_HOME whose `config.toml` has no `[source.crates-io]` replacement, so cargo
