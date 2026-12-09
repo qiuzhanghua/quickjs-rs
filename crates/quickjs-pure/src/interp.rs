@@ -3113,6 +3113,20 @@ impl<'a> Interp<'a> {
             && (numeric as usize) < object.typed_array_length().unwrap_or(0)
         {
             let value = object.typed_array_element(numeric as usize)?;
+            // §10.4.5.2 step 1.c.iii–v: an **immutable** buffer's indices are the same
+            // value with `[[Writable]]` and `[[Configurable]]` false, which is what makes
+            // `Object.getOwnPropertyDescriptor(ta, "0")` describe a frozen element and what
+            // `Object.defineProperty` then has to accept or refuse on those terms
+            // (`TypedArrayConstructors/internals/GetOwnProperty/immutable-buffer`). The
+            // check is inside the element branch rather than beside it so that `length`,
+            // `byteOffset` and every other property of the view stay ordinary.
+            if object.typed_array_is_immutable() {
+                return Some(Property {
+                    writable: false,
+                    configurable: false,
+                    ..Property::data(value)
+                });
+            }
             return Some(Property::data(value));
         }
         // An array's elements live in their own vector rather than the property table, so
@@ -3557,6 +3571,20 @@ impl<'a> Interp<'a> {
         }
         // Steps 7–9: a typed-array index is writable, enumerable and configurable, so a
         // definition that asks for anything else cannot be honoured.
+        //
+        // §10.4.5.1 step 1.b.ii is the exception, and it comes *before* those three
+        // checks: on an immutable buffer the index's own descriptor is already
+        // `{[[Writable]]: false, [[Configurable]]: false}`, so the definition is
+        // `ValidateAndApplyPropertyDescriptor` against *that* and a descriptor naming the
+        // attributes it already has is a successful no-op rather than a refusal. Reading
+        // the three checks literally made `{writable: false}` — the value the descriptor
+        // already has — report `false`
+        // (`TypedArrayConstructors/internals/DefineOwnProperty/immutable-buffer`, whose
+        // first loop tries all sixteen subsets of the existing attributes and expects
+        // every one of them to succeed).
+        if object.typed_array_is_immutable() {
+            return Ok(immutable_index_accepts(object, numeric, property));
+        }
         if !property.writable || !property.enumerable || !property.configurable {
             return Ok(false);
         }
@@ -7082,6 +7110,16 @@ impl<'a> Interp<'a> {
         if let Some(element) = object.typed_array_element_type()
             && let Some(numeric) = canonical_numeric_index(key)
         {
+            // §10.4.5.5 step 1.b.ii again, on the storing path: an immutable buffer refuses
+            // *before* `V` is converted, so `ta[0] = {valueOf(){...}}` never runs the
+            // `valueOf` at all. Letting it reach `typed_array_set` would convert first and
+            // only then answer the `&'static str` refusal, which is one step too late.
+            if object.typed_array_is_immutable() {
+                return match on_failure {
+                    DeleteFailure::Ignore => Ok(()),
+                    DeleteFailure::Throw => Err(self.type_error("ArrayBuffer is immutable")),
+                };
+            }
             // A BigInt view refuses a Number and a numeric one refuses a Symbol; the spec
             // makes both a `TypeError` rather than a silent skip. The conversion runs here,
             // in `Interp`, because it is script-observable and the storage borrow inside
@@ -7422,6 +7460,15 @@ impl<'a> Interp<'a> {
         if object.typed_array_element_type().is_some()
             && let Some(numeric) = canonical_numeric_index(key)
         {
+            // §10.4.5.5 step 1.b.ii, on the *dispatch* path: an immutable buffer's canonical
+            // index refuses for every receiver, and the refusal comes before the validity
+            // test and before `V` is converted —
+            // `immutable-buffer-key-is-canonical-prototype-chain-strict` assigns to a
+            // shadowing receiver with `"10"`, `"-0"` and `"NaN"` alike and expects a
+            // `TypeError` from each without a `valueOf` call.
+            if object.typed_array_is_immutable() {
+                return Ok(false);
+            }
             if matches!(receiver, Value::Object(other) if other.ptr_eq(object)) {
                 self.set_property_with_key_receiver_aware(object, key, value, on_failure)?;
                 return Ok(true);
@@ -15726,6 +15773,15 @@ impl<'a> Interp<'a> {
         if object.typed_array_element_type().is_some()
             && let Some(numeric) = canonical_numeric_index(key)
         {
+            // §10.4.5.5 step 1.b.ii: an immutable buffer's canonical index is a **refusal**
+            // for every receiver — the view itself, a receiver shadowing it, and an invalid
+            // index alike — and it comes *before* the index validity check and before `V`
+            // is converted (`immutable-buffer-key-is-canonical-*` records only the two
+            // `key.toString` calls). `true` here would be `OrdinarySet` reporting success
+            // for a store it never performed.
+            if object.typed_array_is_immutable() {
+                return Ok(false);
+            }
             let same = matches!(&receiver, Value::Object(other) if other.ptr_eq(object));
             if same {
                 self.set_property_with_key_receiver_aware(object, key, value, on_failure)?;
@@ -16135,17 +16191,28 @@ impl<'a> Interp<'a> {
     /// Callers that must choose between the iterable and the array-like protocol — the
     /// typed-array constructor is the main one — need to ask *before* committing to one.
     pub fn has_iterator(&mut self, value: &Value) -> JsResult<bool> {
+        Ok(self.iterator_method(value)?.is_some())
+    }
+
+    /// `GetMethod(value, %Symbol.iterator%)`: the method, or `None` when the value is not
+    /// iterable.
+    ///
+    /// Split out from [`Interp::has_iterator`] because a caller that then *walks* the
+    /// iterator would read `@@iterator` twice — once to ask whether it is there and once
+    /// inside `GetIteratorFromMethod`. That is observable through a getter, and
+    /// `%TypedArray%.from` is asserted to read it exactly once
+    /// (`TypedArrayConstructors/from/custom-ctor-returns-immutable-arraybuffer`, whose
+    /// expected log starts with a single `get source[Symbol.iterator]`).
+    pub fn iterator_method(&mut self, value: &Value) -> JsResult<Option<Value>> {
         let key = self.realm.well_known_key(WellKnown::Iterator);
         let method = self.read_field_key(value, &key)?;
         if matches!(method, Value::Undefined | Value::Null) {
-            return Ok(false);
+            return Ok(None);
         }
         if !matches!(&method, Value::Object(object) if object.is_callable()) {
-            return Err(Signal::Throw(
-                self.make_error("TypeError", "Symbol.iterator is not callable"),
-            ));
+            return Err(self.type_error("Symbol.iterator is not callable"));
         }
-        Ok(true)
+        Ok(Some(method))
     }
 
     /// Collect everything an iterable yields.
@@ -16155,8 +16222,24 @@ impl<'a> Interp<'a> {
     /// so exceeding it is a `RangeError` — a deliberate resource limit, the same shape as
     /// `MAX_ARRAY_LIKE` in the `Array` builtins.
     pub fn collect_iterable(&mut self, value: &Value) -> JsResult<Vec<Value>> {
+        let method = self
+            .iterator_method(value)?
+            .ok_or_else(|| self.type_error("value is not iterable"))?;
+        self.collect_with_method(value, method)
+    }
+
+    /// As [`Interp::collect_iterable`], but with `@@iterator` already in hand.
+    ///
+    /// `%TypedArray%.from` gets the method here rather than letting `collect_iterable` look
+    /// it up again: a getter on `Symbol.iterator` must run exactly once.
+    pub fn collect_with_method(&mut self, value: &Value, method: Value) -> JsResult<Vec<Value>> {
+        let iterator = self.get_iterator_from_method(value, method)?;
+        self.collect_from(iterator)
+    }
+
+    /// The walking half of [`Interp::collect_iterable`], from an iterator already started.
+    fn collect_from(&mut self, iterator: crate::interp::Iterator) -> JsResult<Vec<Value>> {
         const MAX_ITEMS: usize = 1 << 24;
-        let iterator = self.get_iterator(value)?;
         let mut out = Vec::new();
         loop {
             let (element, done) = self.iterator_step(&iterator)?;
@@ -16680,6 +16763,18 @@ impl<'a> Interp<'a> {
     pub(crate) fn get_iterator(&mut self, value: &Value) -> JsResult<Iterator> {
         let key = self.realm.well_known_key(WellKnown::Iterator);
         let method = self.read_field_key(value, &key)?;
+        self.get_iterator_from_method(value, method)
+    }
+
+    /// `GetIteratorFromMethod(obj, method)`: call an `@@iterator` already in hand.
+    ///
+    /// Separate from [`Interp::get_iterator`] so a caller that had to read the method to
+    /// decide *whether* to iterate does not read it a second time.
+    pub(crate) fn get_iterator_from_method(
+        &mut self,
+        value: &Value,
+        method: Value,
+    ) -> JsResult<Iterator> {
         let Value::Object(function) = &method else {
             return Err(Signal::Throw(self.make_error(
                 "TypeError",
@@ -18032,11 +18127,14 @@ fn string_to_bigint(text: &str) -> Option<crate::bigint::BigInt> {
 /// `-0`, which is *not* a valid typed-array index, so callers have to reject it explicitly
 /// rather than treating it as `0`.
 fn canonical_numeric_index(key: &PropertyKey) -> Option<f64> {
-    let PropertyKey::String(text) = key else {
-        // A symbol is never an index.
-        return None;
-    };
-    let text = text.to_string_lossy();
+    // A symbol is never an index.
+    let text = key.as_str()?;
+    canonical_numeric(text)
+}
+
+/// [`canonical_numeric_index`] for a `&str`, which is what a builtin holding a key as text
+/// has.
+pub(crate) fn canonical_numeric(text: &str) -> Option<f64> {
     if text == "-0" {
         return Some(-0.0);
     }
@@ -18067,6 +18165,61 @@ fn typed_array_index_is_valid(object: &Gc<JsObject>, numeric: f64) -> bool {
         && object
             .typed_array_length()
             .is_some_and(|length| (numeric as usize) < length)
+}
+
+/// `ValidateAndApplyPropertyDescriptor` for an index of an **immutable** buffer.
+///
+/// The element's own descriptor is §10.4.5.2's frozen shape — `{[[Value]]: v, [[Writable]]:
+/// false, [[Enumerable]]: true, [[Configurable]]: false}` — and the definition is applied
+/// against it rather than against a writable index. So a descriptor that names only
+/// attributes the property already has succeeds and changes nothing, while any of the four
+/// things that would contradict it fails:
+///
+/// * `[[Writable]]: true` — the property is not writable;
+/// * `[[Configurable]]: true` — the property is not configurable;
+/// * `[[Enumerable]]: false` — `[[Enumerable]]` *is* configurable... but the spec's
+///   `[[Configurable]]: false` freezes it too, so this fails;
+/// * a `[[Value]]` that is not `SameValue` the current element — and note that the
+///   comparison happens **after** `ToNumber`, so `{value: "0"}` on a `Float64Array` holding
+///   `0` is accepted and `{value: -0}` is not (`badValues = ["0", -0]` in the test).
+///
+/// A descriptor that names nothing at all is a no-op success, which is the `{}` case.
+fn immutable_index_accepts(object: &Gc<JsObject>, numeric: f64, property: &Property) -> bool {
+    // Step 1.b.ii.1: `Let current be ! O.[[GetOwnProperty]](P)`, and step 1.b.ii.2 asserts
+    // it is non-writable and non-configurable — which is exactly the shape
+    // `ordinary_own_property` synthesizes for an immutable index.
+    let Some(current) = object.typed_array_element(numeric as usize) else {
+        return false;
+    };
+    if property.is_accessor() {
+        return false;
+    }
+    // A `Property` with no `descriptor_fields` is a whole descriptor, so every field is
+    // named; a partial one names only the fields its packed bits carry. Collapsing the two
+    // here is what keeps the four tests below from each repeating the distinction.
+    let whole = property.descriptor_fields.is_none();
+    let named = property.descriptor_fields.unwrap_or_default();
+    // Step 1.b.ii.4: `ValidateAndApplyPropertyDescriptor(O, P, false, Desc, current)` — the
+    // `false` is `extensible`, and `current` is non-configurable, so every change is
+    // refused and every repeat of an existing attribute is a no-op success.
+    if (whole || named.has_writable()) && property.writable {
+        return false;
+    }
+    if (whole || named.has_enumerable()) && !property.enumerable {
+        return false;
+    }
+    if (whole || named.has_configurable()) && property.configurable {
+        return false;
+    }
+    match &property.value {
+        // Only a descriptor that **names** `[[Value]]` compares one: `{}` names nothing, and
+        // reading its `Some(Value::Undefined)` as a value made `Reflect.defineProperty(ta,
+        // "0", {})` answer `false` where the test's first loop expects every subset —
+        // including the empty one — to succeed
+        // (`DefineOwnProperty/immutable-buffer`, `Reflect.defineProperty {}`).
+        Some(value) if whole || named.has_value() => current.same_value(value),
+        _ => true,
+    }
 }
 
 /// `ArrayCreate`'s length bound, `2**32 - 1`.

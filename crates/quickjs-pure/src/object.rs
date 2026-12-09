@@ -38,6 +38,14 @@ pub struct BufferStorage {
     /// answers `true`, `maxByteLength` answers `max`, and `resize` may move the length
     /// anywhere up to it. A fixed-length buffer answers `false`/the byte length.
     pub max_byte_length: Option<usize>,
+    /// Whether the bytes are immutable — the `immutable` ArrayBuffer proposal's flag.
+    ///
+    /// An immutable buffer may be read from but never written through: every element store,
+    /// every `fill`/`set`/`sort`/`copyWithin`, every DataView setter and every base64/hex
+    /// decode into it is a `TypeError`. It is also fixed-length and cannot be detached, so
+    /// `resize`, `transfer` and `transferToFixedLength` reject it rather than merely having
+    /// nothing to do.
+    pub immutable: bool,
     /// A host's "release this block" callback, run when the storage dies.
     ///
     /// This is what lets the C API's `JS_NewArrayBuffer` honour its `free_func` contract: the
@@ -59,6 +67,7 @@ impl BufferStorage {
             bytes,
             detached: false,
             max_byte_length: None,
+            immutable: false,
             release: None,
         }
     }
@@ -74,6 +83,7 @@ impl BufferStorage {
             bytes,
             detached: false,
             max_byte_length: None,
+            immutable: false,
             release: Some(release),
         }
     }
@@ -84,6 +94,7 @@ impl BufferStorage {
             bytes,
             detached: false,
             max_byte_length: Some(max),
+            immutable: false,
             release: None,
         }
     }
@@ -91,6 +102,21 @@ impl BufferStorage {
     /// Whether `resize` can change this buffer's length.
     pub fn is_resizable(&self) -> bool {
         self.max_byte_length.is_some()
+    }
+
+    /// Storage for a fixed-length buffer that script may not write through.
+    ///
+    /// What `sliceToImmutable` and `transferToImmutable` build. `max_byte_length` stays
+    /// `None` but is unreachable through `resize`, which rejects on `immutable` first: an
+    /// immutable buffer is fixed-length by construction, not by coincidence.
+    pub fn immutable(bytes: Vec<u8>) -> BufferStorage {
+        BufferStorage {
+            bytes,
+            detached: false,
+            max_byte_length: None,
+            immutable: true,
+            release: None,
+        }
     }
 
     /// What `maxByteLength` reports: the ceiling for a resizable buffer, and the current
@@ -678,6 +704,21 @@ impl JsObject {
         ))
     }
 
+    /// Whether this view's buffer is immutable — the `immutable` ArrayBuffer proposal's
+    /// flag, as seen through the view.
+    ///
+    /// Three internal methods consult it and nothing else does, which is why it is a
+    /// question asked of the *buffer* rather than a field on the view: `[[GetOwnProperty]]`
+    /// (a fixed index is non-writable and non-configurable), `[[DefineOwnProperty]]` (only
+    /// a no-change descriptor is accepted) and `[[Set]]` (a store is *refused*, not
+    /// performed), each with its own test262 directory under
+    /// `TypedArrayConstructors/internals/`.
+    pub fn typed_array_is_immutable(&self) -> bool {
+        self.typed_array_parts()
+            .and_then(|(buffer, _, _, _)| buffer.array_buffer_storage())
+            .is_some_and(|storage| storage.borrow().immutable)
+    }
+
     /// Store one view element, applying the type's wrap or clamp.
     ///
     /// `Some(Ok(()))` stored, `Some(Err(()))` refused the *value* — a Number into a BigInt
@@ -692,6 +733,15 @@ impl JsObject {
         let mut storage = storage.borrow_mut();
         if storage.detached {
             return Some(Ok(()));
+        }
+        // `[[Set]]` on an immutable buffer is a **refusal**, not a silent no-op — that is
+        // the whole difference from a detached buffer, and it is what makes a strict-mode
+        // assignment throw and `Reflect.set` answer `false`
+        // (`TypedArrayConstructors/internals/Set/immutable-buffer-key-is-canonical-strict`).
+        // The reasons are `&'static str`s like the element-write failures, so the caller
+        // decides whether to turn this into an exception.
+        if storage.immutable {
+            return Some(Err("ArrayBuffer is immutable"));
         }
         let stored = element.write(&mut storage.bytes, offset + index * element.size(), &value);
         Some(stored)

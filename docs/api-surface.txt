@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 2768 promised, 1109 internal, 3877 reachable.
+// Totals: 2777 promised, 1109 internal, 3886 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1524 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1533 promised, 67 internal
 
-## promised (1524 items)
+## promised (1533 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -1864,6 +1864,7 @@ quickjs::Interp::checked_to_wtf8() | fn(&mut self, value: &Value) -> JsResult<cr
 quickjs::Interp::claim_resolution() | fn(&mut self, promise: &Gc<JsObject>) -> bool
 quickjs::Interp::coerce_array_length_twice() | fn(&mut self, value: &Value) -> JsResult<u32>
 quickjs::Interp::collect_iterable() | fn(&mut self, value: &Value) -> JsResult<Vec<Value>>
+quickjs::Interp::collect_with_method() | fn(&mut self, value: &Value, method: Value) -> JsResult<Vec<Value>>
 quickjs::Interp::construct() | fn(&mut self, callee: Value, new_target: Value, args: Vec<Value>) -> JsResult<Value>
 quickjs::Interp::create_data_property_or_throw() | fn(&mut self, object: &Gc<JsObject>, index: usize, value: Value) -> JsResult<()>
 quickjs::Interp::create_named_data_property_or_throw() | fn(&mut self, object: &Gc<JsObject>, key: &str, value: Value) -> JsResult<()>
@@ -1911,6 +1912,7 @@ quickjs::Interp::invoke_then() | fn(&mut self, thenable: Value, on_fulfilled: Va
 quickjs::Interp::is_array_value() | fn(&self, value: &Value) -> bool
 quickjs::Interp::is_constructing() | fn(&self) -> bool
 quickjs::Interp::is_module_namespace() | fn(&self, object: &Gc<JsObject>) -> bool
+quickjs::Interp::iterator_method() | fn(&mut self, value: &Value) -> JsResult<Option<Value>>
 quickjs::Interp::iterator_result() | fn(&mut self, value: Value, done: bool) -> JsResult<Value>
 quickjs::Interp::key_value() | fn(&self, key: &PropertyKey) -> Value
 quickjs::Interp::link_module() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()>
@@ -2144,6 +2146,7 @@ quickjs::JsObject::try_create_data_key() | fn(&self, key: &PropertyKey, value: V
 quickjs::JsObject::typed_array_element() | fn(&self, index: usize) -> Option<Value>
 quickjs::JsObject::typed_array_element_type() | fn(&self) -> Option<crate::builtins::typedarray::ElementType>
 quickjs::JsObject::typed_array_geometry() | fn(&self) -> Option<(Gc<JsObject>, crate::builtins::typedarray::ElementType, usize, usize, bool)>
+quickjs::JsObject::typed_array_is_immutable() | fn(&self) -> bool
 quickjs::JsObject::typed_array_length() | fn(&self) -> Option<usize>
 quickjs::JsObject::typed_array_parts() | fn(&self) -> Option<(Gc<JsObject>, crate::builtins::typedarray::ElementType, usize, usize)>
 quickjs::JsObject::typed_array_set() | fn(&self, index: usize, value: Value) -> Option<Result<(), &str>>
@@ -2470,6 +2473,7 @@ quickjs::interp::Interp::checked_to_wtf8() | fn(&mut self, value: &Value) -> JsR
 quickjs::interp::Interp::claim_resolution() | fn(&mut self, promise: &Gc<JsObject>) -> bool
 quickjs::interp::Interp::coerce_array_length_twice() | fn(&mut self, value: &Value) -> JsResult<u32>
 quickjs::interp::Interp::collect_iterable() | fn(&mut self, value: &Value) -> JsResult<Vec<Value>>
+quickjs::interp::Interp::collect_with_method() | fn(&mut self, value: &Value, method: Value) -> JsResult<Vec<Value>>
 quickjs::interp::Interp::construct() | fn(&mut self, callee: Value, new_target: Value, args: Vec<Value>) -> JsResult<Value>
 quickjs::interp::Interp::create_data_property_or_throw() | fn(&mut self, object: &Gc<JsObject>, index: usize, value: Value) -> JsResult<()>
 quickjs::interp::Interp::create_named_data_property_or_throw() | fn(&mut self, object: &Gc<JsObject>, key: &str, value: Value) -> JsResult<()>
@@ -2517,6 +2521,7 @@ quickjs::interp::Interp::invoke_then() | fn(&mut self, thenable: Value, on_fulfi
 quickjs::interp::Interp::is_array_value() | fn(&self, value: &Value) -> bool
 quickjs::interp::Interp::is_constructing() | fn(&self) -> bool
 quickjs::interp::Interp::is_module_namespace() | fn(&self, object: &Gc<JsObject>) -> bool
+quickjs::interp::Interp::iterator_method() | fn(&mut self, value: &Value) -> JsResult<Option<Value>>
 quickjs::interp::Interp::iterator_result() | fn(&mut self, value: Value, done: bool) -> JsResult<Value>
 quickjs::interp::Interp::key_value() | fn(&self, key: &PropertyKey) -> Value
 quickjs::interp::Interp::link_module() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()>
@@ -2821,10 +2826,12 @@ quickjs::object::ARRAY_ELEMENT_LIMIT | const usize
 quickjs::object::BufferStorage | struct
 quickjs::object::BufferStorage.bytes | field Vec<u8>
 quickjs::object::BufferStorage.detached | field bool
+quickjs::object::BufferStorage.immutable | field bool
 quickjs::object::BufferStorage.max_byte_length | field Option<usize>
 quickjs::object::BufferStorage.release | field Option<Box<dyn FnOnce()>>
 quickjs::object::BufferStorage::fixed() | fn(bytes: Vec<u8>) -> BufferStorage
 quickjs::object::BufferStorage::fixed_with_release() | fn(bytes: Vec<u8>, release: Box<dyn FnOnce()>) -> BufferStorage
+quickjs::object::BufferStorage::immutable() | fn(bytes: Vec<u8>) -> BufferStorage
 quickjs::object::BufferStorage::is_resizable() | fn(&self) -> bool
 quickjs::object::BufferStorage::max_byte_length() | fn(&self) -> usize
 quickjs::object::BufferStorage::resizable() | fn(bytes: Vec<u8>, max: usize) -> BufferStorage
@@ -3018,6 +3025,7 @@ quickjs::object::JsObject::try_create_data_key() | fn(&self, key: &PropertyKey, 
 quickjs::object::JsObject::typed_array_element() | fn(&self, index: usize) -> Option<Value>
 quickjs::object::JsObject::typed_array_element_type() | fn(&self) -> Option<crate::builtins::typedarray::ElementType>
 quickjs::object::JsObject::typed_array_geometry() | fn(&self) -> Option<(Gc<JsObject>, crate::builtins::typedarray::ElementType, usize, usize, bool)>
+quickjs::object::JsObject::typed_array_is_immutable() | fn(&self) -> bool
 quickjs::object::JsObject::typed_array_length() | fn(&self) -> Option<usize>
 quickjs::object::JsObject::typed_array_parts() | fn(&self) -> Option<(Gc<JsObject>, crate::builtins::typedarray::ElementType, usize, usize)>
 quickjs::object::JsObject::typed_array_set() | fn(&self, index: usize, value: Value) -> Option<Result<(), &str>>
@@ -3211,6 +3219,7 @@ quickjs::value::Value::to_number() | fn(&self) -> f64
 quickjs::value::Value::to_uint32() | fn(&self) -> u32
 quickjs::value::Value::type_of() | fn(&self) -> &str
 quickjs::value::Wtf8 | re-export of js_parse::Wtf8
+quickjs::value::is_js_whitespace | fn(c: char) -> bool
 quickjs::value::number_to_string | re-export of js_compile::number_to_string
 quickjs::value::number_to_string_for_print | fn(value: f64) -> String
 quickjs::value::string_to_number | fn(text: &str) -> f64
@@ -3678,7 +3687,7 @@ quickjs::calls::JS_IsCFunction | unsafe fn(_ctx: *mut crate::runtime::JsContext,
 quickjs::calls::JS_IsConstructor | unsafe fn(_ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
 quickjs::calls::JS_IsError | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
 quickjs::calls::JS_IsFunction | unsafe fn(_ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue) -> crate::cdefs::Bool
-quickjs::calls::JS_IsImmutableArrayBuffer | unsafe fn(_obj: crate::jsvalue::JsValue) -> core::ffi::c_int
+quickjs::calls::JS_IsImmutableArrayBuffer | unsafe fn(obj: crate::jsvalue::JsValue) -> core::ffi::c_int
 quickjs::calls::JS_IsInstanceOf | unsafe fn(ctx: *mut crate::runtime::JsContext, val: crate::jsvalue::JsValue, obj: crate::jsvalue::JsValue) -> core::ffi::c_int
 quickjs::calls::JS_IsJobPending | unsafe fn(rt: *mut crate::runtime::JsRuntime) -> crate::cdefs::Bool
 quickjs::calls::JS_IsLiveObject | unsafe fn(_rt: *mut crate::runtime::JsRuntime, obj: crate::jsvalue::JsValue) -> crate::cdefs::Bool
@@ -3691,7 +3700,7 @@ quickjs::calls::JS_OrdinaryIsInstanceOf | unsafe fn(ctx: *mut crate::runtime::Js
 quickjs::calls::JS_PromiseResult | unsafe fn(ctx: *mut crate::runtime::JsContext, promise: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
 quickjs::calls::JS_PromiseState | unsafe fn(ctx: *mut crate::runtime::JsContext, promise: crate::jsvalue::JsValue) -> core::ffi::c_int
 quickjs::calls::JS_SetHostPromiseRejectionTracker | unsafe fn(_rt: *mut crate::runtime::JsRuntime, _cb: *const core::ffi::c_void, _opaque: *mut core::ffi::c_void)
-quickjs::calls::JS_SetImmutableArrayBuffer | unsafe fn(_obj: crate::jsvalue::JsValue, _immutable: crate::cdefs::Bool) -> core::ffi::c_int
+quickjs::calls::JS_SetImmutableArrayBuffer | unsafe fn(obj: crate::jsvalue::JsValue, immutable: crate::cdefs::Bool) -> core::ffi::c_int
 quickjs::conversions | mod
 quickjs::conversions::JS_MarkValue | unsafe fn(_rt: *mut runtime::JsRuntime, _val: crate::jsvalue::JsValue, _mark_func: *mut core::ffi::c_void)
 quickjs::conversions::JS_NewArray | unsafe fn(ctx: *mut crate::runtime::JsContext) -> crate::jsvalue::JsValue

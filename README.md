@@ -16,14 +16,27 @@
 >
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
-> | `test/built-ins` | 标准库 | **18351/18351（100%）** |
+> | `test/built-ins` | 标准库 | **18406/18406（100%）** |
 > | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23740/23740（100%）** |
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
-> 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1% ——
-> v0.17.18 之后是 94.9%，剩余 1208 条失败就是下一阶段的工作面。两张表都由
+> 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
+> v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.18.1**（patch）—— **不可变 `ArrayBuffer` 提案整族实现，`test/built-ins` 到 18406/18406。**
+  `ArrayBuffer.prototype.immutable`、`sliceToImmutable`、`transferToImmutable` 三个属性补上，
+  `IsImmutableBuffer` 的拒绝补到**每一条写入路径**：TypedArray 元素存储、view 的
+  `[[Set]]`/`[[DefineOwnProperty]]`/`[[GetOwnProperty]]`、`DataView` setter、
+  `setFromBase64`/`setFromHex`、`TypedArraySpeciesCreate` 与 `from`/`of` 的目标校验。
+  难的不是加拒绝，是**每个拒绝点相对 `ToIndex`/`ToNumber` 的位置**——`resize` 与
+  `DataView.setInt8` 要在参数转换**之前**拒绝（用例断言日志是 `[]`），`transfer` 一族要在
+  转换**之后**（`valueOf` 里 detach 源仍然要跑）。顺带修出四条真缺陷：`from` 的 array-like
+  路径把元素读在了构造**之前**、`@@iterator` 被读两次、`ToNumber` 与 `String.prototype.trim`
+  各用一份空白集（`U+FEFF` 没被裁掉，`"\ufeff 1 "` 解析成 `0`）、C ABI 的
+  `JS_IsImmutableArrayBuffer`/`JS_SetImmutableArrayBuffer` 是恒答 `0`/`-1` 的占位。
+  跳过表里删掉 `feature:immutable-arraybuffer`（55 条从"不支持"变成"通过"），
+  同时把被它顺带挡住的 `import-bytes` 单列——那是另一个提案。`test/language` 仍 23740/23740。
 - 📌 **v0.18.0**（minor）—— **发布面第一次被量出来，并且被闸门守住。**
   `docs/compatibility.md` 曾写着「六个 1.0 crate 共一千三百多个 pub 项」，而那个数恰好是
   **另外五个**之和：`quickjs-pure` 整个不在里面——它与 `quickjs-capi` 的 lib 都叫 `quickjs`（C ABI 要

@@ -2,6 +2,96 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.18.1 — 2026-12-09
+
+**不可变 `ArrayBuffer` 提案整族实现：`test/built-ins` 18351 → 18406，`test/language` 不动。**
+
+跳过表里那一行 `feature:immutable-arraybuffer` 一直挡着 55 条用例，而它挡着的是**两件事**：
+三个属性不存在（`ArrayBuffer.prototype.immutable`、`sliceToImmutable`、`transferToImmutable`），
+以及 `IsImmutableBuffer` 的九处拒绝全不存在。一行 feature 让 55 条既不算通过也不算失败，
+读起来像"一个我们不做提案"——和 `uint8array-base64`、`await-dictionary` 是同一种错法。
+
+### 三个属性
+
+`BufferStorage` 多一个 `immutable` 标志（以及 `BufferStorage::immutable(bytes)`，它把
+`max_byte_length` 钉成 `None`：不可变的 buffer 是构造上定长的，不是碰巧）。
+`transferToImmutable` 走的是已有的 `ArrayBufferCopyAndDetach`，只是第三个参数是
+`~immutable~` 而不是 `preserveResizability` —— 这就是 `TransferMode` 为什么是枚举而不是
+布尔。`sliceToImmutable` 则**故意不是** `buffer_slice` 加一个 flag：它没有
+`SpeciesConstructor`，而且长度要读**两次**（转换前定界、转换后再读一次，缩小了就
+`RangeError`）。
+
+### 九个拒绝点：位置就是语义
+
+难的从来不是加拒绝，是**每个拒绝相对 `ToIndex`/`ToNumber` 的位置**，而这个位置可观察：
+
+| 路径 | 拒绝在 | 用例怎么看见 |
+|---|---|---|
+| `DataView.prototype.set*` | `ToIndex(offset)` **之前** | 参数读取日志必须是 `[]` |
+| `resize(newLength)` | `ToIndex(newLength)` **之前** | 同上 |
+| `transfer`/`transferToImmutable` | 转换**之后** | `valueOf` 里 detach 源仍然要跑 |
+| `sliceToImmutable` | 转换**之前**（先查槽） | 日志 `[]` |
+| `TypedArray.prototype.set`/`fill`/`copyWithin`/`sort` | 参数转换之前 | `valueOf` 不跑 |
+| `setFromBase64`/`setFromHex` | 参数读取之前 | 空串与非空串两条都要求 |
+
+`resize` 那条最窄：检查放在 `ToIndex` 后面，`this-is-immutable-arraybuffer-object` 报
+`Actual [newLength.valueOf]`；放到前面，`coerced-new-length-detach` 又要求**已 detach** 的
+buffer 也先跑 `valueOf`——两条在同一个函数里，所以那里有且只有一个检查在前。
+
+`[[Set]]` 上还要区分两件事：detach 的 buffer 上 `ta[0]=v` 是 no-op，immutable 的上面必须是
+**失败**（strict 抛、`Reflect.set` 答 `false`、sloppy 什么都不做）。`typed_array_set` 早就会
+返回 `Some(Err(_))`，但 `Reflect.set` 走的**分派**分支提前 `Ok(true)` 了，于是
+`immutable-buffer-key-is-canonical-prototype-chain-strict` 见不到异常——两处都要加。
+
+`[[DefineOwnProperty]]` 这一处修得最有意思：immutable 上索引自身的描述符是
+`{value, writable: false, enumerable: true, configurable: false}`，§10.4.5.1 让 `Desc` 对它做
+`ValidateAndApplyPropertyDescriptor`，所以 `{}` 和 `{writable: false}` 都是成功的空操作。
+实现先把 `define_property_on` 合并好的**完整**描述符交下去，合并补上了 `writable`，`{}` 就
+变成了自相矛盾的完整描述符而答 `false`。修法是复用代理那条已有通道——`descriptor_fields`
+记的就是"`Desc` 命名了哪些字段"，代理需要它因为 §10.5.4 的不变量这么写，typed array 需要它
+因为 §10.4.5.1 引用的是同一个 `Desc`。
+
+### 顺带修出的四条，都不是本提案的
+
+1. **`%TypedArray%.from` 的 array-like 路径把元素读在了构造之前。** §23.2.1.2.1 是
+   `ToObject` → `LengthOfArrayLike` → **构造** → 循环里逐个 `Get`。实现先把所有元素读进
+   `Vec` 再构造，日志里 `get source[0]` 就排在 `construct(1)` 前面。
+2. **`@@iterator` 被读两次。** `has_iterator` 读一次，`collect_iterable` 里的 `get_iterator`
+   又读一次。`GetMethod` 的结果必须传下去（`Interp::iterator_method` + `collect_with_method`
+   + `get_iterator_from_method`）。
+3. **两份空白集。** `String.prototype.trim` 有一份写得很细的（`U+0085`/`U+FEFF` 两个方向的
+   差异都记着），`ToNumber` 用的却是 `str::trim`（Unicode `White_Space`）。于是
+   `transferToImmutable("\ufeff 1 ")` 的 `U+FEFF` 没被裁掉，字面量检查失败答 `NaN`，
+   `ToIntegerOrInfinity(NaN)` 就是 `0`。现在只有一份，在 `value::is_js_whitespace`。
+4. **C ABI 的两个函数是占位。** `JS_IsImmutableArrayBuffer` 恒答 `0`、`JS_SetImmutableArrayBuffer`
+   恒答 `-1`，注释理由是"本引擎没有这个扩展"。扩展现在有了，那个理由就变成了**谎**：调用方
+   看到 `0` 会以为可写，写进去才被拒。现在按头文件的三态契约答（`-1` = 不是 ArrayBuffer）、
+   冻结后答 `1`、解冻答 `-1`（提案里没有解冻），并且清掉 `max_byte_length` 让两个槽一致。
+
+### 删掉一个 feature 会露出它挡着的其他 feature
+
+`test/language/import/import-bytes/*` 那 5 条同时带 `immutable-arraybuffer` 与 `import-bytes`，
+此前被前者挡住。它们要的是 `CreateBytesModule`，是另一个提案，所以现在按自己的名字进跳过表。
+**一个 feature 挡住的用例，只有在删掉它的时候才知道自己还挡着什么。**
+
+### 数字
+
+| 套件 | 之前 | 之后 |
+|---|---|---|
+| `test/built-ins` | 18351/18351（100%） | **18406/18406（100%）** |
+| `test/language` | 23740/23740（100%） | **23740/23740（100%）** |
+
+逐用例 **+55 / −0**；`built-ins` 的引擎侧跳过从 5257 降到 5202。`cargo test --workspace`
+全绿，`./scripts/check.sh` 退码 0（`api-surface` 新增 9 项承诺、无撤回）。
+内置表面 **802/802**，记录缺口 **0**：`ArrayBuffer.prototype.immutable`、
+`sliceToImmutable`、`transferToImmutable` 和 Annex B 的 `RegExp.prototype.compile` 全部从
+`KNOWN` 表里消失。
+
+> 同一版里补上的还有 Annex B 的 **`RegExp.prototype.compile(pattern, flags)`**：它把
+> 已有的正则对象**原地**重新指向另一个模式和标志（`[[OriginalSource]]`/`[[OriginalFlags]]`
+> 重新初始化、`lastIndex` 归零），失败时不留半改状态。test262 里它**一条用例都没有**，
+> 所以数字上看不出来——但参考实现有它，而它是"把一个已存在的正则对象换掉"的唯一手段。
+
 ## v0.18.0 — 2026-12-09
 
 **发布面第一次被量出来，并且被闸门守住：1323 这个数字一直是错的，漏掉的正是 `quickjs-pure`。**

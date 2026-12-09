@@ -994,7 +994,24 @@ pub fn define_property_on(
     // So the proxy gets the descriptor as written, plus the record of which fields were
     // named; `object_define_own_property` merges it against whatever object it lands on
     // (the target, when there is no trap).
-    if object.proxy_state().is_some() {
+    //
+    // A **typed array index** needs the same thing for the same reason: on an immutable
+    // buffer the index's descriptor is `{[[Value]]: v, [[Writable]]: false, [[Enumerable]]:
+    // true, [[Configurable]]: false}`, and §10.4.5.1 step 1.b.ii applies `Desc` against
+    // *that* — which means `{writable: false}` must stay distinguishable from `{}`. Handing
+    // over the merge below instead made `Reflect.defineProperty(ta, "0", {})` answer
+    // `false`, because the merge had already filled `writable` in from `previous` and the
+    // empty descriptor looked like `{writable: false, enumerable: true, configurable: false,
+    // value: <current>}` — refused against a target whose `[[Enumerable]]` is `true` but
+    // whose `[[Writable]]`/`[[Configurable]]` are `false`
+    // (`TypedArrayConstructors/internals/DefineOwnProperty/immutable-buffer`).
+    let partial = object.proxy_state().is_some()
+        || (object.typed_array_is_immutable()
+            && key
+                .as_str()
+                .and_then(crate::interp::canonical_numeric)
+                .is_some());
+    if partial {
         let named = crate::object::DescriptorFields::new()
             .value(interp.get_property(&descriptor, "value")?.is_some())
             .writable(interp.get_property(&descriptor, "writable")?.is_some())

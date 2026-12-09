@@ -169,8 +169,18 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
 - **`Temporal`.** Out of scope. The reference does not build it by default either.
 - **`Atomics` and `SharedArrayBuffer`.** This engine is single-threaded; there is nothing to
   wait on. These are the two real losses against the reference and they are permanent.
-- **`ShadowRealm`**, the immutable-`ArrayBuffer` proposal, `regexp-duplicate-named-groups`, and
+- **`ShadowRealm`**, `regexp-duplicate-named-groups`, `import-bytes`, and
   the source-phase-imports proposal: outside the target.
+
+  The **immutable-`ArrayBuffer` proposal** is *not* in that list any more
+  (v0.18.1). `ArrayBuffer.prototype.immutable`, `sliceToImmutable` and `transferToImmutable`
+  exist, `IsImmutableBuffer` is enforced on every write path — `TypedArray` element stores,
+  `[[Set]]`/`[[DefineOwnProperty]]`/`[[GetOwnProperty]]` on an index, `DataView` setters, and
+  `setFromBase64`/`setFromHex` — and the C ABI exposes `JS_IsImmutableArrayBuffer` /
+  `JS_SetImmutableArrayBuffer` for real rather than as a stub that always said "no". All 55
+  of the proposal's test262 cases pass. `import-bytes` is listed separately because its five
+  tests are only readable once the proposal's immutable buffers exist, but `CreateBytesModule`
+  itself is a different proposal and is still absent.
 
   `import defer` is *not* in that list any more, and neither is the module ordering it depends
   on. The phase, the deferred namespace object and the evaluation trigger are implemented, and

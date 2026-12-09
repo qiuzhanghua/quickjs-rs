@@ -11,7 +11,7 @@ behaviour matches.
 
 ```toml
 [dependencies]
-quickjs-compile = "0.18.0"
+quickjs-compile = "0.18.1"
 ```
 
 The package is `quickjs-compile` but the library is `js_compile`:
@@ -65,7 +65,7 @@ scope-chain walk that finds lexical bindings.
 |---|---|---|
 | opcodes in the instruction set | counted from `src/opcode.rs` | **253** |
 | test262 `test/language` (what the compiler emits) | runnable | **23740/23740** (100.0%) |
-| test262 `test/built-ins` | runnable | **18351/18351** (100.0%) |
+| test262 `test/built-ins` | runnable | **18406/18406** (100.0%) |
 | bytecode vs the reference, instruction for instruction | needs the oracle built | `cargo test -p quickjs-compile` |
 <!-- /generated:capability -->
 

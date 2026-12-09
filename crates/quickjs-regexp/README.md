@@ -11,7 +11,7 @@ interpreter's code; both reach this crate instead.
 
 ```toml
 [dependencies]
-quickjs-regexp = "0.18.0"
+quickjs-regexp = "0.18.1"
 ```
 
 ## How much of `RegExp` works
@@ -20,7 +20,7 @@ quickjs-regexp = "0.18.0"
 | | measured | value |
 |---|---|---|
 | test262 `RegExp` | runnable | **1854/1854** (100.0%) |
-| intrinsic surface | properties the reference has, engine-wide | **798/802** in scope |
+| intrinsic surface | properties the reference has, engine-wide | **802/802** in scope |
 
 The one `RegExp` feature the suite skips, and why it is skipped rather than
 counted as a failure:
