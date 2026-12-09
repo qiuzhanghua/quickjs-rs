@@ -29,7 +29,7 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         Property::with_attributes(Value::Object(constructor.clone()), true, false),
     );
     define_method(&proto, "toString", 0, to_string, interp);
-    define_method(&proto, "toLocaleString", 0, to_string, interp);
+    define_method(&proto, "toLocaleString", 0, to_locale_string, interp);
     define_method(&proto, "valueOf", 0, value_of, interp);
     // §21.2.3.3. Two things hang off it: the prototype's own tag, and — through the
     // `_value` fallback in `Object.prototype.toString` — the boxed form, which was
@@ -126,6 +126,17 @@ fn to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
         }
     };
     Ok(interp.string(big.to_radix_string(radix)))
+}
+
+/// `BigInt.prototype.toLocaleString`, which is `toString(10)` when there is no `Intl`.
+///
+/// It took `to_string` directly, so the first argument was read as a **radix**:
+/// `(123n).toLocaleString("de-DE")` became `RangeError: radix must be between 2 and 36`
+/// instead of a localized number. It is a separate operation even in the no-`Intl` build —
+/// its arguments are `locales`/`options`, never a radix.
+fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let big = this_bigint(interp, &this)?;
+    Ok(interp.string(big.to_radix_string(10)))
 }
 
 /// `bigint.valueOf()`.

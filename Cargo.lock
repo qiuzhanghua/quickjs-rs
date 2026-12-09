@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-aot"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "quickjs-compile",
  "quickjs-parse",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-capi"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "libc",
  "quickjs-gc",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-cli"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "quickjs-aot",
  "quickjs-capi",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-compile"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "quickjs-conformance",
  "quickjs-parse",
@@ -765,15 +765,15 @@ dependencies = [
 
 [[package]]
 name = "quickjs-conformance"
-version = "0.20.0"
+version = "0.20.1"
 
 [[package]]
 name = "quickjs-gc"
-version = "0.20.0"
+version = "0.20.1"
 
 [[package]]
 name = "quickjs-host"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "libc",
  "quickjs-pure",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-intl"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "icu",
  "temporal_rs",
@@ -791,14 +791,14 @@ dependencies = [
 
 [[package]]
 name = "quickjs-parse"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "quickjs-conformance",
 ]
 
 [[package]]
 name = "quickjs-pure"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "quickjs-compile",
  "quickjs-gc",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "quickjs-regexp"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "regress",
 ]
