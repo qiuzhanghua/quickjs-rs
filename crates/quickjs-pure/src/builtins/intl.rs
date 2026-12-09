@@ -199,10 +199,10 @@ pub fn canonicalize_locale_list(interp: &mut Interp<'_>, locales: Value) -> JsRe
 
     // A `Locale` instance answers its own slot instead of being stringified.
     // `getCanonicalLocales/Locale-object.js` is that assertion.
-    if let Value::Object(object) = &locales {
-        if let Some(slot) = interp.internal_get(object, SLOT_LOCALE) {
-            return Ok(vec![slot.to_js_string()]);
-        }
+    if let Value::Object(object) = &locales
+        && let Some(slot) = interp.internal_get(object, SLOT_LOCALE)
+    {
+        return Ok(vec![slot.to_js_string()]);
     }
 
     // A lone string is wrapped, not iterated — otherwise `"en"` would become `["e", "n"]`.
