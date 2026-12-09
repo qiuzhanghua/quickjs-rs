@@ -24,7 +24,27 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v0.18.1**（patch）—— **不可变 `ArrayBuffer` 提案整族实现，`test/built-ins` 到 18406/18406。**
+- 📌 **v0.19.0**（minor）—— **M14 期 0：`Intl` 进入范围，落的是地基。MSRV 1.85→1.100。**
+  零条 test262 变化（`typeof Intl` 在两个构建里仍是 `undefined`），四个改动都是为后面
+  五个期铺路：① **MSRV 升到 1.100**（`icu` 2.4 要求 ≥1.88，是下限；再按项目统一口径抬到
+  1.100，与作者其它项目一致，只维护一个 MSRV），连带 30+ 处嵌套 `if`、`chunks_exact`、
+  `NonNull::new_unchecked(Box::into_raw(..))` 因 clippy 判断基准随 MSRV 上移而变成 lint
+  错误——其中最后一条换 `Box::into_non_null` 顺带**少了一个 `unsafe` 块**；
+  ② 新建 [`crates/quickjs-intl`](crates/quickjs-intl) 骨架，`intl`（ICU4X）/`temporal`
+  （`temporal_rs`）两个 feature **默认关**，无 feature 时是空 rlib、空依赖树。里面先落了
+  两个**真实**操作而不是空模块：`CanonicalizeUnicodeLocaleId`（ECMA-402 每个入口的第一步，
+  `de-de`→`de-DE`、`und` 是良构但不可规范化）与 `Instant` 的纳秒/毫秒转换与 IXDTF 输出
+  （`Temporal` 的纯 UTC 算术，M13 A 期 533 条的地基）；
+  ③ **NFR-7 改判据**——「引擎零依赖」换成分别可验的三条，其中「引擎侧传递闭包里不得出现
+  `cc`/`bindgen`/`*-sys`/`libc`」**比原规则更强**（原规则只看顶层），并做了反证；
+  ④ **`--experimental` 从死代码接线**（它被解析、被写进 `--help`、被存进 `Opts`，然后
+  没有任何人读它），拆成「编译进来了吗」与「打开了吗」两个问题——正是参考实现的形状
+  （`CONFIG_TEMPORAL_INTL=y` 编进去，运行时开关才让它可见）。
+  顺带更正一条**事实错误**：过去「不做 Intl」的理由是「C 版默认也没有」，实际
+  `Makefile:47` 是 `CONFIG_TEMPORAL_INTL=y`，参考实现完整带 Intl，`--experimental` 只是
+  运行期开关。`test/built-ins` 仍 18406/18406，`test/language` 仍 23740/23740。
+  计划见 [`docs/m14-plan.md`](docs/m14-plan.md) / [`docs/m13-plan.md`](docs/m13-plan.md)。
+- **v0.18.1**（patch）—— **不可变 `ArrayBuffer` 提案整族实现，`test/built-ins` 到 18406/18406。**
   `ArrayBuffer.prototype.immutable`、`sliceToImmutable`、`transferToImmutable` 三个属性补上，
   `IsImmutableBuffer` 的拒绝补到**每一条写入路径**：TypedArray 元素存储、view 的
   `[[Set]]`/`[[DefineOwnProperty]]`/`[[GetOwnProperty]]`、`DataView` setter、
@@ -723,12 +743,12 @@
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
 | M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.10×–0.58×**（指纹 C；换机器前的指纹 B 记的是 0.12×–0.47×）（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.10× 是唯一破 0.15× 地板的用例（指纹 C 上 `property:method-call` 0.14 也压线失效），它的自耗 39.5% 是 `match` 分派本身——Rust 表达不了 computed goto。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
-| M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——194 个行为一致、17 个部分实现、12 个在位但拒绝（`Intl`/`Temporal`/SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是已取消的 Temporal/Intl，不复用） |
+| M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——194 个行为一致、17 个部分实现、12 个在位但拒绝（`Intl`/`Temporal`/SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是当时已取消、现在已重新排期的 Temporal/Intl；M15 不依赖它们，编号不复用） |
 | **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-03 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
-| ~~M13~~ | ~~`Temporal`~~ | ❌ **不做**（见下） |
-| ~~M14~~ | ~~`Intl`~~ | ❌ **不做**（见下） |
+| **M13** | **`Temporal`** | 🟡 **已排期**：推翻 2026-11-28 的「不做」，计划见 [`docs/m13-plan.md`](docs/m13-plan.md)。接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做绑定层。规模 6677 条（`built-ins` 4626 + `intl402` 2051），参考过 6664。**M14 先做，M13 后做**（`intl402/Temporal` 的 2051 条要 Intl） |
+| **M14** | **`Intl`**（ECMA-402） | 🟡 **期 0 已完成（2026-12-09）**，计划见 [`docs/m14-plan.md`](docs/m14-plan.md)。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl) 骨架（`intl`/`temporal` 两个 feature **默认关**）、NFR-7 改判据并加断言、`--experimental` 从死代码接线。规模 1354 条（参考过 1332）。A–F 期见计划 |
 
-**三项明确不做，理由不是"难"，而是"做了也不是真的"。**
+**两项明确不做，理由不是"难"，而是"做了也不是真的"。**
 
 - **`Atomics` / `SharedArrayBuffer`**：本引擎单线程，没有 Worker。`Atomics.wait` 无法真的
   阻塞，`Atomics.notify` 没有等待者——实现出来的会是一个永不执行其语义的 API 外壳。这正是
@@ -738,11 +758,27 @@
   「`Runtime` 单线程 + Worker 隔离 + SAB 显式共享」这套模型要在引擎外再开一层线程与共享内存，
   与「零依赖、可嵌入」冲突；而 C 版自己在 Windows 上也是靠 MinGW 的 winpthreads 才编得过
   （`quickjs-libc.c:69` 无条件 `#include <pthread.h>`），MSVC 上编不过。
-- **`Temporal`**（4624 条）：独立于引擎核心的巨型 API，对"qjs 能不能跑真实程序"几乎无影响
-  ——真实程序极少用。它与 M9 争夺同一段时间，而 M9 决定这个引擎能不能被嵌入使用。
-- **`Intl`**：需要 CLDR 数据与 ICU 级别的区域设置支持，纯 Rust 零依赖的前提不成立。不过要注意
-  C 版默认构建里 `Intl`/`Temporal` 也是 `undefined`（要 `--experimental`），所以这两项本来
-  就不构成与默认 `qjs` 的差距。
+- ~~**`Temporal`**~~ / ~~**`Intl`**~~：**2026-12-09 推翻，改为要做**，见 M13/M14 两行。
+
+  **推翻的是一条事实错误，不是一个判断。** 原来的理由是「C 版默认构建里 `Intl`/`Temporal` 也是
+  `undefined`，所以不构成与默认 `qjs` 的差距」。这句当年没跑过：`Makefile:47` 是
+  `CONFIG_TEMPORAL_INTL=y`，`intl/` 目录 51515 行 C，**参考实现是完整带 Intl 的**，
+  `--experimental` 只是运行期开关。实测：
+
+  ```
+  $ qjs -e 'print(typeof Intl)'
+  undefined
+  $ qjs --experimental -e 'print(new Intl.NumberFormat("de-DE").format(1234.5))'
+  1.234,5
+  ```
+
+  于是「差距」不但存在，而且一直被算错了——`test/intl402` 的 3405 条从来没进过基线
+  （本地 checkout 是 sparse 的，只拉了 `test/built-ins` 与 `test/language`）。
+
+  **代价也没有原来估的那么大。** 「纯 Rust 零依赖」确实不成立，但只对**一个** crate 不成立：
+  `quickjs-intl`（`icu` + `temporal_rs`，都是纯 Rust），且 **feature 默认关**、另有
+  `--experimental` 运行期开关。NFR-7 因此从「引擎零依赖」改判成三条可分别验证的规则，其中
+  「引擎侧传递闭包里不得出现 `cc`/`bindgen`/`*-sys`/`libc`」**比原规则更强**（原规则只看顶层）。
 
 **fd 多路复用（`os.setReadHandler`/`setWriteHandler`）改为要做**，但依赖分层：引擎
 （`quickjs-pure` 及其闭包）仍然零第三方依赖，`rustix` + `libc` 只进宿主层

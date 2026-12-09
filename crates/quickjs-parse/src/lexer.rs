@@ -997,10 +997,10 @@ impl<'a> Lexer<'a> {
                             // scan has to continue after it.
                             self.reset_to(before);
                             self.bump(); // the backslash
-                            if let Some(next) = self.peek_char() {
-                                if !is_line_terminator(next) {
-                                    self.bump();
-                                }
+                            if let Some(next) = self.peek_char()
+                                && !is_line_terminator(next)
+                            {
+                                self.bump();
                             }
                         }
                     }
@@ -1136,12 +1136,11 @@ fn is_line_terminator(c: char) -> bool {
 /// and exponent, separators already removed).
 fn number_from_decimal(text: &str) -> NumberLiteral {
     let is_integer = !text.contains(['.', 'e', 'E']);
-    if is_integer {
-        if let Ok(value) = text.parse::<i64>() {
-            if let Ok(value) = i32::try_from(value) {
-                return NumberLiteral::Int(value);
-            }
-        }
+    if is_integer
+        && let Ok(value) = text.parse::<i64>()
+        && let Ok(value) = i32::try_from(value)
+    {
+        return NumberLiteral::Int(value);
     }
     // Rust's `f64` parser is correctly rounded, which is exactly what
     // `StringNumericLiteral` requires for decimal literals.

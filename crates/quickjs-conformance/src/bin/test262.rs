@@ -1137,7 +1137,7 @@ fn main() {
                     let Some(path) = files.get(index) else {
                         break;
                     };
-                    if progress && index % 500 == 0 {
+                    if progress && index.is_multiple_of(500) {
                         eprintln!("[{index}/{total}] {}", path.display());
                     }
                     let Some(test) = runner.load(path) else {

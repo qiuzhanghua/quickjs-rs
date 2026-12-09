@@ -318,14 +318,14 @@ impl Printer<'_, '_> {
             );
             return Ok(());
         }
-        if class == "Date" {
-            if let Some(value) = self.interp.internal_get(object, "_date_value") {
-                // An invalid Date makes `toISOString` throw in the reference, which drops it
-                // to the default object form: `Date {  }`.
-                if value.to_number().is_finite() {
-                    let _ = write!(self.out, "{}", iso_date(value.to_number()));
-                    return Ok(());
-                }
+        if class == "Date"
+            && let Some(value) = self.interp.internal_get(object, "_date_value")
+        {
+            // An invalid Date makes `toISOString` throw in the reference, which drops it
+            // to the default object form: `Date {  }`.
+            if value.to_number().is_finite() {
+                let _ = write!(self.out, "{}", iso_date(value.to_number()));
+                return Ok(());
             }
         }
         if class.ends_with("Error") || class == "Error" {

@@ -841,8 +841,10 @@ impl<T: Trace + 'static> Gc<T> {
             },
             value: UnsafeCell::new(Some(value)),
         });
-        // SAFETY: `Box::into_raw` never returns null.
-        let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(boxed)) };
+        // `Box::into_non_null` instead of `NonNull::new_unchecked(Box::into_raw(..))`: the
+        // non-null claim is the compiler's rather than a `// SAFETY:` comment, and this is
+        // one fewer `unsafe` block in a crate that is on NFR-6's whitelist.
+        let ptr = Box::into_non_null(boxed);
         let gc = Gc { ptr };
         heap.register(gc.header());
         if heap.live_count() > heap.threshold() {

@@ -6,6 +6,7 @@ members = [
     "crates/quickjs-regexp",
     "crates/quickjs-compile",
     "crates/quickjs-pure",
+    "crates/quickjs-intl",
     "crates/quickjs-host",
     "crates/quickjs-aot",
     "crates/quickjs-cli",
@@ -14,9 +15,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.18.1"
+version = "0.19.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/qiuzhanghua/quickjs-rs"
 # 每个 crate 自己声明 readme：相对 crate 目录，指向它自己的 README.md。
@@ -41,10 +42,13 @@ categories = ["development-tools"]
 # `crates/quickjs-capi/Cargo.toml` 也得跟着改：它把依赖改了名
 # （`engine = { package = "quickjs-pure" … }`），没法用 `workspace = true`。漏改的后果
 # 一样——capi 的 tarball 拉回旧的 pure，报 `no ViewLength in object`。
-quickjs-gc = { path = "crates/quickjs-gc", version = "0.18.1" }
-quickjs-parse = { path = "crates/quickjs-parse", version = "0.18.1" }
-quickjs-regexp = { path = "crates/quickjs-regexp", version = "0.18.1" }
-quickjs-compile = { path = "crates/quickjs-compile", version = "0.18.1" }
-quickjs-pure = { path = "crates/quickjs-pure", version = "0.18.1" }
+quickjs-gc = { path = "crates/quickjs-gc", version = "0.19.0" }
+quickjs-parse = { path = "crates/quickjs-parse", version = "0.19.0" }
+quickjs-regexp = { path = "crates/quickjs-regexp", version = "0.19.0" }
+quickjs-compile = { path = "crates/quickjs-compile", version = "0.19.0" }
+quickjs-pure = { path = "crates/quickjs-pure", version = "0.19.0" }
+# `quickjs-pure` 通过可选 feature 引用；本版尚未接线，但版本约束先钉好，免得接线时
+# 忘了和 `workspace.package.version` 一起改。
+quickjs-intl = { path = "crates/quickjs-intl", version = "0.19.0" }
 # 仅 dev 使用，不上传，因此不需要版本约束。
 quickjs-conformance = { path = "crates/quickjs-conformance" }

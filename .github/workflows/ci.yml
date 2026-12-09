@@ -4,7 +4,16 @@
 # Windows branch of the host layer is 40 compile errors deep
 # (`docs/test262-status.md` §4.38) and nobody could have known from the repository.
 #
-# Three jobs, deliberately not one:
+# Four jobs, deliberately not one:
+#
+#   msrv        builds the workspace with exactly the toolchain NFR-12 promises.
+#               Without it the promise is unchecked: `@stable` is a moving label, and it
+#               happened to equal the MSRV the day the MSRV was raised — so a later
+#               `@stable` bump would widen the gap silently, and the first sign of
+#               trouble would be a user on the promised version. Pinned, not `stable`.
+#   engine      the seven portable crates, on all three platforms. These are genuinely
+#               portable (no C in the closure, NFR-7), so this job is expected to be
+#               green everywhere — if it is not, that is news.
 #
 #   engine      the six crates with no host layer, on all three platforms. These are
 #               genuinely portable (zero third-party dependencies, NFR-7), so this job
@@ -38,6 +47,40 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  msrv:
+    name: msrv (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      # Pinned on purpose: NFR-12 says the workspace builds on 1.100, and that claim is
+      # only checked if some job builds on exactly 1.100. `@stable` would check "some
+      # recent compiler", which is a different and weaker statement.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Keep in step with `rust-version` in Cargo.toml and NFR-12. Nothing checks that
+          # these three agree, so the mismatch is noted here where it can be seen.
+          toolchain: "1.100"
+      - uses: Swatinem/rust-cache@v2
+      - name: rustc version
+        run: rustc --version
+      # `--all-targets` so tests and examples are checked too: an integer literal suffix or
+      # a `let` chain that only appears in a test still has to compile on the MSRV.
+      - name: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets
+      # The engine crates with every optional feature on: `quickjs-intl` is where a
+      # dependency could raise the effective MSRV above the one NFR-12 promises, and a
+      # default-off feature would hide that until a user enabled it.
+      - name: cargo check --all-features (engine)
+        run: >
+          cargo check
+          -p quickjs-gc -p quickjs-parse -p quickjs-regexp -p quickjs-compile
+          -p quickjs-pure -p quickjs-intl -p quickjs-aot -p quickjs-conformance
+          --all-features --all-targets
+
   engine:
     name: engine (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

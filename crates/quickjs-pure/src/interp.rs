@@ -10386,12 +10386,12 @@ impl<'a> Interp<'a> {
         self.frames.push(frame);
         // A `throw` unwinds from where the frame parked, exactly as if the exception had
         // happened at the `yield`.
-        if let Some(mut exception) = raised {
-            if self.catch_here(&mut exception).is_none() {
-                self.pop_frame();
-                state.phase = GeneratorPhase::Completed;
-                return Err(Signal::Throw(exception));
-            }
+        if let Some(mut exception) = raised
+            && self.catch_here(&mut exception).is_none()
+        {
+            self.pop_frame();
+            state.phase = GeneratorPhase::Completed;
+            return Err(Signal::Throw(exception));
         }
 
         // Only the generator's *own* frame ends the generator. The body may call ordinary

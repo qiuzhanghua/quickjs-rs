@@ -285,7 +285,7 @@ fn hangul_compose(first: u32, second: u32) -> Option<u32> {
     // `LV` + trailing consonant. The index is a multiple of `TCount` exactly when the
     // syllable has no tail yet.
     if (HANGUL_SBASE..HANGUL_SBASE + HANGUL_SCOUNT).contains(&first)
-        && (first - HANGUL_SBASE) % HANGUL_TCOUNT == 0
+        && (first - HANGUL_SBASE).is_multiple_of(HANGUL_TCOUNT)
         && (HANGUL_TBASE + 1..HANGUL_TBASE + HANGUL_TCOUNT).contains(&second)
     {
         return Some(first + (second - HANGUL_TBASE));

@@ -297,15 +297,18 @@ fn from_base64(src: &[u8], dst: &mut [u8], alphabet: Alphabet, last_chunk: LastC
 fn encode(src: &[u8], alphabet: Alphabet) -> String {
     let table = alphabet.encode_table();
     let mut out = String::with_capacity(src.len().div_ceil(3) * 4);
-    let mut chunk = src.chunks_exact(3);
-    for triple in &mut chunk {
+    // `as_chunks` rather than `chunks_exact`: the triples are then `&[u8; 3]`, so the three
+    // indices are statically in bounds and the remainder comes back as one slice instead of
+    // being asked for afterwards.
+    let (triples, rest) = src.as_chunks::<3>();
+    for triple in triples {
         let v = (u32::from(triple[0]) << 16) | (u32::from(triple[1]) << 8) | u32::from(triple[2]);
         out.push(table[(v >> 18) as usize & 63] as char);
         out.push(table[(v >> 12) as usize & 63] as char);
         out.push(table[(v >> 6) as usize & 63] as char);
         out.push(table[v as usize & 63] as char);
     }
-    match chunk.remainder() {
+    match rest {
         [a] => {
             let v = u32::from(*a) << 16;
             out.push(table[(v >> 18) as usize & 63] as char);
@@ -339,7 +342,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// byte is written — `throws-when-string-length-is-odd.js` checks that the target is left
 /// alone, unlike an illegal character halfway through.
 fn from_hex(src: &[u8], dst: &mut [u8]) -> Decoded {
-    if src.len() % 2 != 0 {
+    if !src.len().is_multiple_of(2) {
         return Decoded::fail();
     }
     let mut written = 0usize;
