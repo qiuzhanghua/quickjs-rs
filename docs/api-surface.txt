@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 2876 promised, 1109 internal, 3985 reachable.
+// Totals: 2881 promised, 1109 internal, 3990 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -3308,9 +3308,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 86 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 91 promised, 0 internal
 
-## promised (86 items)
+## promised (91 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3343,6 +3343,9 @@ quickjs_intl::intl::OptionError::Invalid | variant
 quickjs_intl::intl::OptionError::OutOfRange | variant
 quickjs_intl::intl::OptionError::Type | variant
 quickjs_intl::intl::canonicalize_unicode_extension_value | fn(key: &str, value: &str) -> String
+quickjs_intl::intl::casemap | mod
+quickjs_intl::intl::casemap::lowercase | fn(text: &str, language: Option<&str>) -> String
+quickjs_intl::intl::casemap::uppercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::intl::locale | mod
 quickjs_intl::intl::locale::LocaleError | enum
 quickjs_intl::intl::locale::LocaleError::Invalid | variant
@@ -3374,6 +3377,7 @@ quickjs_intl::intl::locale::is_variant_subtag | fn(s: &str) -> bool
 quickjs_intl::intl::locale::lowercase_subtag | fn(s: &str) -> String
 quickjs_intl::intl::locale::titlecase_script | fn(s: &str) -> String
 quickjs_intl::intl::locale::uppercase_region | fn(s: &str) -> String
+quickjs_intl::intl::lowercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::intl::options | mod
 quickjs_intl::intl::options::OptionError | enum
 quickjs_intl::intl::options::OptionError::Invalid | variant
@@ -3382,6 +3386,7 @@ quickjs_intl::intl::options::OptionError::Type | variant
 quickjs_intl::intl::options::canonicalize_unicode_extension_value | fn(key: &str, value: &str) -> String
 quickjs_intl::intl::options::get_number_option | fn(value: Option<f64>, minimum: f64, maximum: f64, fallback: f64) -> Result<f64, OptionError>
 quickjs_intl::intl::options::lookup | fn(choices: &[(&str, &str)], value: &str) -> Option<&str>
+quickjs_intl::intl::uppercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::temporal | mod
 quickjs_intl::temporal::Instant | struct
 quickjs_intl::temporal::Instant::MAX_EPOCH_MILLISECONDS() | assoc const i64

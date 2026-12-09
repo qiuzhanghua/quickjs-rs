@@ -24,7 +24,18 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v0.20.0**（minor）—— **M14 期 A：`Intl` 与 `Intl.Locale` 真正可用。**
+- 📌 **v0.20.1**（patch）—— **A 期清单里漏掉的两项补上，外加两个真 bug。**
+  ① **`BigInt.prototype.toLocaleString` 把第一个参数当 `radix`**——它直接复用了
+  `to_string`，于是 `(123n).toLocaleString("de-DE")` 抛 `RangeError`。`toLocaleString`
+  的参数是 `locales`/`options`，即便在没有 `Intl` 的构建里也不是 radix。
+  ② **`toLocaleLowerCase`/`toLocaleUpperCase` 被当成 locale 无关**，别名到了
+  `toLowerCase`/`toUpperCase`。那两条是 locale *无关*的（§22.1.3.24），而 `toLocale*` 走
+  `DefaultCaseConversion`，要读 `SpecialCasing.txt` 的**条件映射**：`tr`/`az` 的
+  `I`→`ı`、`İ`→`i`，`lt` 的组合点插入。改接 `icu::casemap` 的
+  `CaseMapper`（文档写明 context and language sensitive），三个单测逐条对上 test262。
+  `intl402/String` **8/19 → 16/19**，余下 3 条都要真 `Intl.Collator`。两个主套件仍
+  `18406/18406` 与 `23740/23740`。
+- **v0.20.0**（minor）—— **M14 期 A：`Intl` 与 `Intl.Locale` 真正可用。**
   `qjs --experimental` 下 `typeof Intl === "object"`；`Intl.getCanonicalLocales`、
   `new Intl.Locale(...)` 的全部访问器、`maximize`/`minimize`、选项解析落地。实测
   `intl402/Locale` **121/189**（余 68 条全是 `Intl.Locale-info` 的七个 `getX` 方法，

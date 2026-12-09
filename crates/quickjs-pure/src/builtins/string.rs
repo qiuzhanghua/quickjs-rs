@@ -56,16 +56,15 @@ pub fn install(interp: &mut Interp<'_>, string_proto: &Gc<JsObject>) {
         ("replace", 2, replace),
         ("replaceAll", 2, replace_all),
         ("localeCompare", 1, locale_compare),
-        // Locale-insensitive by specification: §22.1.3.24 says the result "must be derived
-        // according to the locale-insensitive case mappings in the Unicode Character
-        // Database", which is exactly what `toLowerCase`/`toUpperCase` do here. Taking the
-        // locale argument and ignoring it is the required behaviour, not a shortcut — the
-        // reference ignores it too (`"I".toLocaleLowerCase("tr")` is `"i"` there).
-        //
-        // These two were missing outright, which turned 52 test262 cases into
-        // `TypeError: undefined is not a function`. Found by `scripts/builtin-surface.py`.
-        ("toLocaleLowerCase", 0, to_lower_case),
-        ("toLocaleUpperCase", 0, to_upper_case),
+        // **Not** the same functions as `toLowerCase`/`toUpperCase`. §22.1.3.26 goes through
+        // `DefaultCaseConversion`, which reads `SpecialCasing.txt`'s *conditional* mappings
+        // keyed by language: `tr`/`az` turn `I` into dotless `ı` and `İ` into `i`; `lt`
+        // inserts a combining dot above. An earlier version aliased these two to the
+        // unconditional pair with a comment claiming the spec required ignoring the locale —
+        // `special_casing_Turkish.js` and its two siblings show that was wrong, and they are
+        // the only three files in `intl402/String` that were still failing for a real reason.
+        ("toLocaleLowerCase", 0, to_locale_lower_case),
+        ("toLocaleUpperCase", 0, to_locale_upper_case),
         // Annex B §B.2.3.2 — no test262 coverage at all, so they are here for parity with
         // the reference's surface rather than to move a number.
         ("anchor", 1, anchor),
@@ -1251,6 +1250,54 @@ fn sup(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value>
 fn to_upper_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?.to_uppercase();
     Ok(interp.string(text))
+}
+
+/// The language subtag of the first requested locale, canonicalized — `None` when the call
+/// named no locale, which selects the unconditional mapping.
+///
+/// `validates-all-locale-identifiers.js` requires the *whole* list to be validated even
+/// though only the first entry is used, so this goes through the same
+/// `CanonicalizeLocaleList` every other `Intl` entry point uses: a bad tag anywhere in the
+/// list is a `RangeError`.
+#[cfg(feature = "intl")]
+fn case_language(interp: &mut Interp<'_>, args: &[Value]) -> JsResult<Option<String>> {
+    let locales = crate::builtins::intl::canonicalize_locale_list(interp, arg(args, 0))?;
+    let Some(first) = locales.first() else {
+        return Ok(None);
+    };
+    let end = first.find('-').unwrap_or(first.len());
+    Ok(Some(first[..end].to_string()))
+}
+
+#[cfg(not(feature = "intl"))]
+fn case_language(_interp: &mut Interp<'_>, _args: &[Value]) -> JsResult<Option<String>> {
+    Ok(None)
+}
+
+fn to_locale_lower_case(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let text = text_of(interp, &this)?;
+    let language = case_language(interp, args)?;
+    #[cfg(feature = "intl")]
+    let mapped = quickjs_intl::intl::casemap::lowercase(&text, language.as_deref());
+    #[cfg(not(feature = "intl"))]
+    let mapped = {
+        let _ = language;
+        text.to_lowercase()
+    };
+    Ok(interp.string(mapped))
+}
+
+fn to_locale_upper_case(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let text = text_of(interp, &this)?;
+    let language = case_language(interp, args)?;
+    #[cfg(feature = "intl")]
+    let mapped = quickjs_intl::intl::casemap::uppercase(&text, language.as_deref());
+    #[cfg(not(feature = "intl"))]
+    let mapped = {
+        let _ = language;
+        text.to_uppercase()
+    };
+    Ok(interp.string(mapped))
 }
 
 fn to_lower_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

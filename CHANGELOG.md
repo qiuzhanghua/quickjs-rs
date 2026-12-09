@@ -2,6 +2,49 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.20.1 — 2026-12-09
+
+**A 期清单里漏掉的两项补上，外加两个真 bug。** 无新增格式化器，`intl402` 的其余失败项
+仍全部指向 `NumberFormat`/`DateTimeFormat`/`Collator`（B/C/D 期）。
+
+### 两个 bug
+
+1. **`BigInt.prototype.toLocaleString` 把第一个参数当成 `radix`。** 它直接复用了
+   `to_string`，于是 `(123n).toLocaleString("de-DE")` 抛
+   `RangeError: radix must be between 2 and 36`。`toLocaleString` 的参数是
+   `locales`/`options`，即便在没有 `Intl` 的构建里也**不是** radix——`Number` 侧早就是对的，
+   `BigInt` 侧一直是错的。
+2. **`toLocaleLowerCase`/`toLocaleUpperCase` 被当成 locale 无关。** 它们被别名到
+   `toLowerCase`/`toUpperCase`，注释还说「§22.1.3.24 要求按 locale 无关映射」——那一条是
+   **`toLowerCase` 的**。`toLocale*` 走 `DefaultCaseConversion`，要读 `SpecialCasing.txt` 的
+   **条件映射**，按语言键控：
+   - `tr`/`az`：`I`→`ı`（U+0131）、`İ`→`i`，且 `I` 后的组合点被**删掉**；
+   - `lt`：小写 `I`/`J`/`Į` 时在后面**插入**组合点（U+0307）；
+   - 还有希腊语词尾 sigma 的上下文规则。
+
+   三条 `special_casing_{Turkish,Azeri,Lithuanian}.js` 就是因为这个全红。
+
+### 新增 `quickjs-intl/src/intl/casemap.rs`
+
+薄适配层，不是第二张 SpecialCasing 表——ICU4X 的 `CaseMapper::lowercase(src, langid)` 文档
+写明「context and language sensitive」，条件映射它全有。三个单测逐条对上 test262 那三个文件
+的断言，另有一个「无语言 == 无条件映射」的不变量测试。
+
+`icu::casemap` 的数据本来就被 `icu` 元 crate 拉着（`compiled_data` 全量编译），所以**体积
+零增长**，不需要重新算 §5 的预算。
+
+### 实测变化
+
+| 套件 | 之前 | 现在 |
+|---|---|---|
+| `intl402/String` | 8/19 | **16/19** |
+| `intl402/BigInt` | 6/11 | 6/11（余 5 条都要 `NumberFormat` 的分组） |
+| `test/built-ins` | 18406/18406 | 18406/18406 |
+| `test/language` | 23740/23740 | 23740/23740 |
+
+`intl402/String` 余下 3 条全部是 `localeCompare` 要真 `Intl.Collator`；`Date`/`Number`/
+`FallbackSymbol`/`Array` 的余项同理。A 期能做的都做完了。
+
 ## v0.20.0 — 2026-12-09
 
 **M14 期 A：`Intl` 与 `Intl.Locale` 真正可用。** `qjs --experimental` 下
