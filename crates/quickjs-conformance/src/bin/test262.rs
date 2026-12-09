@@ -830,6 +830,14 @@ impl Runner {
             // `$262.evalScript` needs a real global-script evaluation, which the host
             // `std` module provides (`std.evalScript`). See `HOST_OBJECT`.
             .arg("--std");
+        // `Intl` / `Temporal` are behind a *runtime* flag as well as a compile-time feature, so
+        // a runner measuring them has to pass it. Opt-in through the environment rather than
+        // always on: the default suite (`built-ins`, `language`) must keep measuring the same
+        // binary the default build produces, and `typeof Intl === "undefined"` is part of what
+        // it measures.
+        if std::env::var_os("QJS_EXPERIMENTAL").is_some() {
+            command.arg("--experimental");
+        }
         if is_module {
             command.arg("-m");
         }

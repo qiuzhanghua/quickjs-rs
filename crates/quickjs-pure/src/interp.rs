@@ -208,6 +208,18 @@ pub struct Realm {
     pub finalization_registries: Vec<WeakGc<JsObject>>,
     /// `ArrayBuffer.prototype`.
     pub array_buffer_proto: Option<Gc<JsObject>>,
+    /// Whether `Intl` is installed, i.e. the `--experimental` flag was passed to a build that
+    /// has the `intl` feature.
+    ///
+    /// Two switches rather than one, deliberately: the feature decides whether the code and
+    /// its ~92 KB of tables are *linked*, and this decides whether a given realm *exposes*
+    /// them. The C reference makes the same split (`CONFIG_TEMPORAL_INTL=y` plus a runtime
+    /// flag), and the reason is that a build with the tables is still expected to behave like
+    /// a build without them until the script asks for them — `typeof Intl` is the observable.
+    pub intl_enabled: bool,
+    /// `%Locale.prototype%`, so `Intl.Locale`'s `[[Construct]]` has a default prototype
+    /// without looking itself up through the global object.
+    pub locale_proto: Option<Gc<JsObject>>,
     /// `%TypedArray%.prototype`, the prototype every view type inherits from.
     pub typed_array_proto: Option<Gc<JsObject>>,
     /// One prototype per view type, in [`builtins::typedarray::ELEMENT_TYPES`] order.
@@ -1414,6 +1426,21 @@ pub struct Interp<'a> {
 impl<'a> Interp<'a> {
     /// Build an interpreter over `heap`, with a fresh realm.
     pub fn new(heap: &'a Heap) -> Interp<'a> {
+        Self::with_intl(heap, false)
+    }
+
+    /// [`Interp::new`] with the `Intl` / `Temporal` namespaces switched on.
+    ///
+    /// Separate from `new` because the switch has to be known *before* the intrinsics are
+    /// installed: `Intl` is created during realm construction, so a flag set afterwards
+    /// would arrive to find the namespace already missing. This is also why it is a
+    /// constructor parameter rather than a field a caller assigns — the ordering is the
+    /// whole contract, and a parameter cannot be forgotten in the wrong order.
+    ///
+    /// `intl` is only honoured for a build that compiled the feature in; asking for it in a
+    /// build without it installs nothing and leaves `typeof Intl === "undefined"`, which is
+    /// the same answer the reference gives with `CONFIG_TEMPORAL_INTL=n`.
+    pub fn with_intl(heap: &'a Heap, intl: bool) -> Interp<'a> {
         let object_proto = JsObject::ordinary(heap, None);
         let function_proto = JsObject::function(
             heap,
@@ -1461,6 +1488,8 @@ impl<'a> Interp<'a> {
                 set_proto: None,
                 finalization_registries: Vec::new(),
                 array_buffer_proto: None,
+                intl_enabled: intl && crate::intl_support::has_intl(),
+                locale_proto: None,
                 typed_array_proto: None,
                 typed_array_protos: Vec::new(),
                 data_view_proto: None,

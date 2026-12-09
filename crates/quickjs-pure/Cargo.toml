@@ -35,14 +35,3 @@ default = []
 # `typeof Intl === "undefined"` unless the flag is passed.
 intl = ["dep:quickjs-intl", "quickjs-intl/intl"]
 temporal = ["dep:quickjs-intl", "quickjs-intl/temporal"]
-
-# Nothing in this crate names `quickjs_intl` yet: phase 0 is the crate boundary, and the
-# binding layer that uses it lands with `docs/m14-plan.md` phase A. That makes cargo's
-# `unused_dependencies` warning fire under `--all-features`, and it is *correct* — the
-# dependency really is unused right now. Suppressed rather than removed, because the
-# feature wiring above is what makes it reachable and is worth having reviewed before the
-# code that uses it exists.
-#
-# Removal condition: when phase A adds the first `use quickjs_intl::…`, delete this table.
-[lints.cargo]
-unused_dependencies = { level = "allow", priority = 1 }

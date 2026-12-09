@@ -24,7 +24,21 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v0.19.0**（minor）—— **M14 期 0：`Intl` 进入范围，落的是地基。MSRV 1.85→1.100。**
+- 📌 **v0.20.0**（minor）—— **M14 期 A：`Intl` 与 `Intl.Locale` 真正可用。**
+  `qjs --experimental` 下 `typeof Intl === "object"`；`Intl.getCanonicalLocales`、
+  `new Intl.Locale(...)` 的全部访问器、`maximize`/`minimize`、选项解析落地。实测
+  `intl402/Locale` **121/189**（余 68 条全是 `Intl.Locale-info` 的七个 `getX` 方法，
+  需 CLDR 周/时区/文字数据）、`intl402/Intl/getCanonicalLocales` **34/38**；两个主套件
+  仍 `18406/18406` 与 `23740/23740`，零回归。
+  三处只有实测才会发现的坑：① **`numeric` 用 `ToString` 判真值不是 `ToBoolean`**
+  （`{numeric: "false"}` 与 `{numeric: 0.5}` 都是 **true**）；② **ICU4X 的
+  `maximize("und")` 不变**，而 ECMA-402 要求 `und` 恒被替换——只对残留的 `und` 用 `en` 重试，
+  顺序反了会把 ICU4X 已答对的 `und-AT`→`de-Latn-AT` 弄坏；③ `LocaleExpander::new_common()`
+  的数据不够，`jbo`→`jbo-Latn-001` 需要 `new_extended()`（也是 canonicalizer 的同一份数据）。
+  另外删掉了 `LocaleError::Unsupported`——它表达的「`und` 良构但不可规范化」这条规则
+  **不存在**，而 `unicode-ext-canonicalize-*.js` 全部以 `und` 起头。
+  计划见 [`docs/m14-plan.md`](docs/m14-plan.md)。
+- **v0.19.0**（minor）—— **M14 期 0：`Intl` 进入范围，落的是地基。MSRV 1.85→1.100。**
   零条 test262 变化（`typeof Intl` 在两个构建里仍是 `undefined`），四个改动都是为后面
   五个期铺路：① **MSRV 升到 1.100**（`icu` 2.4 要求 ≥1.88，是下限；再按项目统一口径抬到
   1.100，与作者其它项目一致，只维护一个 MSRV），连带 30+ 处嵌套 `if`、`chunks_exact`、
@@ -746,7 +760,7 @@
 | M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——194 个行为一致、17 个部分实现、12 个在位但拒绝（`Intl`/`Temporal`/SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是当时已取消、现在已重新排期的 Temporal/Intl；M15 不依赖它们，编号不复用） |
 | **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-03 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
 | **M13** | **`Temporal`** | 🟡 **已排期**：推翻 2026-11-28 的「不做」，计划见 [`docs/m13-plan.md`](docs/m13-plan.md)。接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做绑定层。规模 6677 条（`built-ins` 4626 + `intl402` 2051），参考过 6664。**M14 先做，M13 后做**（`intl402/Temporal` 的 2051 条要 Intl） |
-| **M14** | **`Intl`**（ECMA-402） | 🟡 **期 0 已完成（2026-12-09）**，计划见 [`docs/m14-plan.md`](docs/m14-plan.md)。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl) 骨架（`intl`/`temporal` 两个 feature **默认关**）、NFR-7 改判据并加断言、`--experimental` 从死代码接线。规模 1354 条（参考过 1332）。A–F 期见计划 |
+| **M14** | **`Intl`**（ECMA-402） | 🟡 **期 A 已完成（v0.20.0）**：`Intl`/`Intl.Locale` 可用，`intl402/Locale` 121/189、`getCanonicalLocales` 34/38。期 0，计划见 [`docs/m14-plan.md`](docs/m14-plan.md)。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl) 骨架（`intl`/`temporal` 两个 feature **默认关**）、NFR-7 改判据并加断言、`--experimental` 从死代码接线。规模 1354 条（参考过 1332）。A–F 期见计划 |
 
 **两项明确不做，理由不是"难"，而是"做了也不是真的"。**
 

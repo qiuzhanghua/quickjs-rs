@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 2819 promised, 1109 internal, 3928 reachable.
+// Totals: 2876 promised, 1109 internal, 3985 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1539 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1546 promised, 67 internal
 
-## promised (1539 items)
+## promised (1546 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2031,6 +2031,7 @@ quickjs::Interp::to_primitive() | fn(&mut self, value: Value, hint: Hint) -> JsR
 quickjs::Interp::to_string_strict() | fn(&mut self, value: &Value) -> JsResult<String>
 quickjs::Interp::type_error() | fn(&self, message: impl AsRef<str>) -> Signal
 quickjs::Interp::using_method_for() | fn(&mut self, value: &Value, await_form: bool) -> JsResult<Value>
+quickjs::Interp::with_intl() | fn(heap: &Heap, intl: bool) -> Interp<'a>
 quickjs::JsObject | struct
 quickjs::JsObject::add_brand() | fn(&self, symbol: Gc<crate::value::JsSymbol>)
 quickjs::JsObject::address() | fn(&self) -> usize
@@ -2358,6 +2359,9 @@ quickjs::builtins::has_arg | fn(args: &[crate::value::Value], index: usize) -> b
 quickjs::builtins::install | fn(interp: &mut crate::interp::Interp<'_>)
 quickjs::builtins::install_species_accessor | fn(constructor: &js_gc::Gc<crate::object::JsObject>, interp: &crate::interp::Interp<'_>)
 quickjs::builtins::install_tag | fn(object: &js_gc::Gc<crate::object::JsObject>, tag: &str, interp: &crate::interp::Interp<'_>)
+quickjs::builtins::intl | mod
+quickjs::builtins::intl::canonicalize_locale_list | fn(interp: &mut crate::interp::Interp<'_>, locales: crate::value::Value) -> crate::interp::JsResult<Vec<String>>
+quickjs::builtins::intl::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::iterator | mod
 quickjs::builtins::iterator::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::json | mod
@@ -2640,6 +2644,7 @@ quickjs::interp::Interp::to_primitive() | fn(&mut self, value: Value, hint: Hint
 quickjs::interp::Interp::to_string_strict() | fn(&mut self, value: &Value) -> JsResult<String>
 quickjs::interp::Interp::type_error() | fn(&self, message: impl AsRef<str>) -> Signal
 quickjs::interp::Interp::using_method_for() | fn(&mut self, value: &Value, await_form: bool) -> JsResult<Value>
+quickjs::interp::Interp::with_intl() | fn(heap: &Heap, intl: bool) -> Interp<'a>
 quickjs::interp::Job | enum [non_exhaustive]
 quickjs::interp::Job::GeneratorResume | variant
 quickjs::interp::Job::Import | variant
@@ -2674,12 +2679,14 @@ quickjs::interp::Realm.global | field js_gc::Gc<crate::object::JsObject>
 quickjs::interp::Realm.globals | field std::collections::BTreeMap<String, js_gc::Gc<crate::value::Cell>>
 quickjs::interp::Realm.host_classes | field HostClasses
 quickjs::interp::Realm.internal_slots | field std::cell::RefCell<std::collections::BTreeMap<&str, crate::value::Value>>
+quickjs::interp::Realm.intl_enabled | field bool
 quickjs::interp::Realm.iterator_ctor | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.iterator_helper_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.iterator_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.iterator_protos | field std::collections::BTreeMap<String, js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.iterator_wrap_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.lexical_consts | field std::collections::BTreeSet<String>
+quickjs::interp::Realm.locale_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.map_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.number_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.object_proto | field js_gc::Gc<crate::object::JsObject>
@@ -3301,9 +3308,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 36 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 86 promised, 0 internal
 
-## promised (36 items)
+## promised (86 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3313,18 +3320,68 @@ quickjs_intl::Enabled::is_empty() | const fn(self) -> bool
 quickjs_intl::intl | mod
 quickjs_intl::intl::LocaleError | enum
 quickjs_intl::intl::LocaleError::Invalid | variant
-quickjs_intl::intl::LocaleError::Unsupported | variant
 quickjs_intl::intl::LocaleId | struct
 quickjs_intl::intl::LocaleId::as_str() | fn(&self) -> &str
+quickjs_intl::intl::LocaleId::base_name() | fn(&self) -> &str
+quickjs_intl::intl::LocaleId::keyword() | fn(&self, key: &str) -> Option<&str>
+quickjs_intl::intl::LocaleId::keywords() | fn(&self) -> Vec<(String, String)>
 quickjs_intl::intl::LocaleId::language() | fn(&self) -> &str
+quickjs_intl::intl::LocaleId::maximized() | fn(&self) -> LocaleId
+quickjs_intl::intl::LocaleId::minimized() | fn(&self) -> LocaleId
+quickjs_intl::intl::LocaleId::region() | fn(&self) -> Option<&str>
+quickjs_intl::intl::LocaleId::script() | fn(&self) -> Option<&str>
+quickjs_intl::intl::LocaleId::variants() | fn(&self) -> Option<String>
+quickjs_intl::intl::LocaleParts | struct
+quickjs_intl::intl::LocaleParts.keywords | field Vec<(String, String)>
+quickjs_intl::intl::LocaleParts.language | field Option<String>
+quickjs_intl::intl::LocaleParts.region | field Option<String>
+quickjs_intl::intl::LocaleParts.script | field Option<String>
+quickjs_intl::intl::LocaleParts.variants | field Option<String>
+quickjs_intl::intl::LocaleParts::to_locale_id() | fn(&self) -> Result<LocaleId, LocaleError>
+quickjs_intl::intl::OptionError | enum
+quickjs_intl::intl::OptionError::Invalid | variant
+quickjs_intl::intl::OptionError::OutOfRange | variant
+quickjs_intl::intl::OptionError::Type | variant
+quickjs_intl::intl::canonicalize_unicode_extension_value | fn(key: &str, value: &str) -> String
 quickjs_intl::intl::locale | mod
 quickjs_intl::intl::locale::LocaleError | enum
 quickjs_intl::intl::locale::LocaleError::Invalid | variant
-quickjs_intl::intl::locale::LocaleError::Unsupported | variant
 quickjs_intl::intl::locale::LocaleId | struct
 quickjs_intl::intl::locale::LocaleId::as_str() | fn(&self) -> &str
+quickjs_intl::intl::locale::LocaleId::base_name() | fn(&self) -> &str
+quickjs_intl::intl::locale::LocaleId::keyword() | fn(&self, key: &str) -> Option<&str>
+quickjs_intl::intl::locale::LocaleId::keywords() | fn(&self) -> Vec<(String, String)>
 quickjs_intl::intl::locale::LocaleId::language() | fn(&self) -> &str
-quickjs_intl::intl::locale::canonicalize | fn(id: &LocaleId) -> LocaleId
+quickjs_intl::intl::locale::LocaleId::maximized() | fn(&self) -> LocaleId
+quickjs_intl::intl::locale::LocaleId::minimized() | fn(&self) -> LocaleId
+quickjs_intl::intl::locale::LocaleId::region() | fn(&self) -> Option<&str>
+quickjs_intl::intl::locale::LocaleId::script() | fn(&self) -> Option<&str>
+quickjs_intl::intl::locale::LocaleId::variants() | fn(&self) -> Option<String>
+quickjs_intl::intl::locale::LocaleParts | struct
+quickjs_intl::intl::locale::LocaleParts.keywords | field Vec<(String, String)>
+quickjs_intl::intl::locale::LocaleParts.language | field Option<String>
+quickjs_intl::intl::locale::LocaleParts.region | field Option<String>
+quickjs_intl::intl::locale::LocaleParts.script | field Option<String>
+quickjs_intl::intl::locale::LocaleParts.variants | field Option<String>
+quickjs_intl::intl::locale::LocaleParts::to_locale_id() | fn(&self) -> Result<LocaleId, LocaleError>
+quickjs_intl::intl::locale::RELEVANT_EXTENSION_KEYS | const [&str; 6]
+quickjs_intl::intl::locale::canonicalize_unicode_type | fn(key: &str, value: &str) -> Option<&str>
+quickjs_intl::intl::locale::is_language_subtag | fn(s: &str) -> bool
+quickjs_intl::intl::locale::is_region_subtag | fn(s: &str) -> bool
+quickjs_intl::intl::locale::is_script_subtag | fn(s: &str) -> bool
+quickjs_intl::intl::locale::is_unicode_key | fn(s: &str) -> bool
+quickjs_intl::intl::locale::is_variant_subtag | fn(s: &str) -> bool
+quickjs_intl::intl::locale::lowercase_subtag | fn(s: &str) -> String
+quickjs_intl::intl::locale::titlecase_script | fn(s: &str) -> String
+quickjs_intl::intl::locale::uppercase_region | fn(s: &str) -> String
+quickjs_intl::intl::options | mod
+quickjs_intl::intl::options::OptionError | enum
+quickjs_intl::intl::options::OptionError::Invalid | variant
+quickjs_intl::intl::options::OptionError::OutOfRange | variant
+quickjs_intl::intl::options::OptionError::Type | variant
+quickjs_intl::intl::options::canonicalize_unicode_extension_value | fn(key: &str, value: &str) -> String
+quickjs_intl::intl::options::get_number_option | fn(value: Option<f64>, minimum: f64, maximum: f64, fallback: f64) -> Result<f64, OptionError>
+quickjs_intl::intl::options::lookup | fn(choices: &[(&str, &str)], value: &str) -> Option<&str>
 quickjs_intl::temporal | mod
 quickjs_intl::temporal::Instant | struct
 quickjs_intl::temporal::Instant::MAX_EPOCH_MILLISECONDS() | assoc const i64
