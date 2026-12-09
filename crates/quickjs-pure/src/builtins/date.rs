@@ -296,10 +296,9 @@ fn is_date(interp: &Interp<'_>, object: &Gc<JsObject>) -> bool {
 fn this_date_value(interp: &Interp<'_>, this: &Value) -> Result<f64, Signal> {
     if let Value::Object(object) = this
         && is_date(interp, object)
+        && let Some(value) = interp.internal_get(object, VALUE).map(|v| v.to_number())
     {
-        if let Some(value) = interp.internal_get(object, VALUE).map(|v| v.to_number()) {
-            return Ok(value);
-        }
+        return Ok(value);
     }
     Err(interp.type_error("not a Date object"))
 }
@@ -1400,10 +1399,10 @@ pub fn install(interp: &mut Interp<'_>) {
         Property::configurable_only(Value::Object(to_primitive_fn)),
     );
     // `toGMTString` is the legacy alias, the same function object.
-    if let Some(utc) = date_proto.own_property("toUTCString") {
-        if let Some(value) = utc.value {
-            date_proto.define("toGMTString", Property::with_attributes(value, true, false));
-        }
+    if let Some(utc) = date_proto.own_property("toUTCString")
+        && let Some(value) = utc.value
+    {
+        date_proto.define("toGMTString", Property::with_attributes(value, true, false));
     }
 
     let constructor = interp.new_native_constructor("Date", 7, constructor);

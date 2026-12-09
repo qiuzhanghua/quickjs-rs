@@ -94,6 +94,9 @@ pub mod builtins;
 #[doc(hidden)]
 pub mod insn;
 pub mod interp;
+/// Which ECMA-402 / `Temporal` support this build contains. See the module docs for why
+/// "compiled in" and "switched on" are separate questions.
+pub mod intl_support;
 pub mod memory;
 pub mod module;
 #[doc(hidden)]
@@ -330,6 +333,19 @@ pub struct Context<'rt> {
     /// It has to be that way round: `eval` reports an unhandled rejection as an error the
     /// moment the script returns, long before any event loop sees it.
     track_unhandled_rejection: bool,
+    /// Whether `Intl` and `Temporal` get installed into the realm.
+    ///
+    /// `qjs --experimental`, and the reference's `JS_AddIntrinsicIntl` +
+    /// `JS_AddIntrinsicTemporal`. Off by default: the C reference has
+    /// `CONFIG_TEMPORAL_INTL=y` — the code is compiled in — but `qjs` still answers
+    /// `typeof Intl === "undefined"` until the flag is passed, and this has to match.
+    ///
+    /// This is a *runtime* switch on top of the compile-time one. A build without the
+    /// `intl` / `temporal` features has nothing to install, so setting this is a no-op
+    /// rather than an error — asking for a namespace the binary does not contain is a
+    /// build configuration question, and this crate has no opinion about the host's
+    /// command line.
+    experimental: bool,
 }
 
 impl<'rt> Context<'rt> {
@@ -343,7 +359,33 @@ impl<'rt> Context<'rt> {
             script_name: None,
             script_args: None,
             track_unhandled_rejection: true,
+            experimental: false,
         }
+    }
+
+    /// `qjs --experimental`: make `Intl` and `Temporal` visible in the realm.
+    ///
+    /// The flag exists in the reference because `CONFIG_TEMPORAL_INTL` compiles the code in
+    /// unconditionally while the namespaces stay hidden: `qjs -e 'typeof Intl'` prints
+    /// `undefined`, `qjs --experimental -e 'typeof Intl'` prints `object`. This mirrors it
+    /// exactly, including for a build where the features are off — there the realm simply
+    /// has nothing to install and the namespaces stay `undefined`, which is the same answer
+    /// a reference build with `CONFIG_TEMPORAL_INTL=n` gives.
+    ///
+    /// It was parsed by the CLI and never read for the whole life of the option, so
+    /// `--experimental` was a silent no-op. Wiring it here is what makes the flag mean
+    /// something; the realm side lands with `docs/m14-plan.md` phase A.
+    pub fn set_experimental(&mut self, experimental: bool) {
+        self.experimental = experimental;
+    }
+
+    /// Whether `Intl` / `Temporal` will be installed. See [`Context::set_experimental`].
+    ///
+    /// A build with neither feature reports `false` regardless of the flag, because the
+    /// namespaces genuinely cannot be installed — and reporting the flag instead would make
+    /// `qjs --experimental -e 'typeof Intl'` print `object` while the realm has no `Intl`.
+    pub fn is_experimental(&self) -> bool {
+        self.experimental && crate::intl_support::any_compiled_in()
     }
 
     /// `qjs --no-unhandled-rejection`: forget unhandled rejections instead of failing.

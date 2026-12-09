@@ -2089,11 +2089,12 @@ impl<'a> Parser<'a> {
                         self.span_from(decl_start),
                     ));
                 }
-                if let Some(declarator) = decl.declarators.first() {
-                    if declarator.init.is_some() {
-                        // `for (var x = 1 in y)` is legacy in sloppy mode only.
-                        if is_of || kind.is_lexical() || self.strict {
-                            return Err(self.error_at(
+                if let Some(declarator) = decl.declarators.first()
+                    && declarator.init.is_some()
+                {
+                    // `for (var x = 1 in y)` is legacy in sloppy mode only.
+                    if is_of || kind.is_lexical() || self.strict {
+                        return Err(self.error_at(
                                 if is_of {
                                     // The reference formats `%s` with the loop kind.
                                     "a declaration in the head of a for-of loop can't have an initializer"
@@ -2102,7 +2103,6 @@ impl<'a> Parser<'a> {
                                 },
                                 declarator.span,
                             ));
-                        }
                     }
                 }
                 if is_await && !is_of {
@@ -3437,17 +3437,16 @@ impl<'a> Parser<'a> {
         }
 
         // Private names must be registered (duplicates are early errors).
-        if let PropName::Private(ident) = &key {
-            if let Some(env) = self.private.last_mut() {
-                if !env.declare(&ident.name, accessor, is_static) {
-                    return Err(self.error_at(
-                        // The reference words this without the name:
-                        // `js_parse_error(s, "private class field is already defined")`.
-                        "private class field is already defined".to_string(),
-                        ident.span,
-                    ));
-                }
-            }
+        if let PropName::Private(ident) = &key
+            && let Some(env) = self.private.last_mut()
+            && !env.declare(&ident.name, accessor, is_static)
+        {
+            return Err(self.error_at(
+                // The reference words this without the name:
+                // `js_parse_error(s, "private class field is already defined")`.
+                "private class field is already defined".to_string(),
+                ident.span,
+            ));
         }
 
         if self.at_punct(Punct::LParen) {
@@ -3511,12 +3510,11 @@ impl<'a> Parser<'a> {
             self.top_level = saved_top;
             let mut func = result?;
             func.has_direct_eval = has_direct_eval;
-            if is_static {
-                if let PropName::Literal(PropKey::Str(name)) = &key {
-                    if name == "prototype" {
-                        return Err(self.error_at("invalid method name", func.span));
-                    }
-                }
+            if is_static
+                && let PropName::Literal(PropKey::Str(name)) = &key
+                && name == "prototype"
+            {
+                return Err(self.error_at("invalid method name", func.span));
             }
             if kind == MethodKind::Get && !func.params.is_empty() {
                 return Err(self.error_at(
@@ -4770,13 +4768,14 @@ impl<'a> Parser<'a> {
             let op_pos = self.current.span.start;
             self.bump()?;
             let argument = self.parse_unary()?;
-            if op == UnaryOp::Delete && self.strict {
-                if let ExprKind::Ident(ident) = &argument.unparen().kind {
-                    return Err(self.error_at(
-                        "cannot delete a direct reference in strict mode",
-                        ident.span,
-                    ));
-                }
+            if op == UnaryOp::Delete
+                && self.strict
+                && let ExprKind::Ident(ident) = &argument.unparen().kind
+            {
+                return Err(self.error_at(
+                    "cannot delete a direct reference in strict mode",
+                    ident.span,
+                ));
             }
             // `delete obj.#x` is an early error in *any* mode, and so is the "covered" form:
             // the spec rule applies to the derived expression through any number of

@@ -22,3 +22,27 @@ quickjs-gc.workspace = true
 quickjs-parse.workspace = true
 quickjs-compile.workspace = true
 quickjs-regexp.workspace = true
+# Optional, and **off by default**: without a feature this dependency does not exist, so
+# the engine's dependency closure stays empty and `scripts/check-no-engine-deps.sh` keeps
+# asserting exactly what it asserted before. See NFR-7.
+quickjs-intl = { workspace = true, optional = true }
+
+[features]
+default = []
+# `Intl` (ECMA-402) and `Temporal`. Both reach the engine only through these, and both are
+# additionally gated at *run time* by `--experimental`, which is what the C reference does
+# (`CONFIG_TEMPORAL_INTL=y` plus a runtime flag) — so a build with the feature still shows
+# `typeof Intl === "undefined"` unless the flag is passed.
+intl = ["dep:quickjs-intl", "quickjs-intl/intl"]
+temporal = ["dep:quickjs-intl", "quickjs-intl/temporal"]
+
+# Nothing in this crate names `quickjs_intl` yet: phase 0 is the crate boundary, and the
+# binding layer that uses it lands with `docs/m14-plan.md` phase A. That makes cargo's
+# `unused_dependencies` warning fire under `--all-features`, and it is *correct* — the
+# dependency really is unused right now. Suppressed rather than removed, because the
+# feature wiring above is what makes it reachable and is worth having reviewed before the
+# code that uses it exists.
+#
+# Removal condition: when phase A adds the first `use quickjs_intl::…`, delete this table.
+[lints.cargo]
+unused_dependencies = { level = "allow", priority = 1 }

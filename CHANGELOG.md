@@ -2,6 +2,145 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.19.0 — 2026-12-09
+
+**M14 期 0：`Intl` 进入范围，先落的是地基而不是功能。四个改动，零条 test262 变化。**
+
+这一版没有新增任何 ECMA-402 行为——`typeof Intl` 在两个构建里都还是 `undefined`。它落的是
+`docs/m14-plan.md` 的期 0：让后面五个期有地方落、有断言守、有开关可开。版本号从 0.18 到
+0.19 是因为 **MSRV 变了**（1.85 → 1.100），那是一个面向使用者的边界。
+
+### 更正：参考实现是有 `Intl` 的
+
+README 与 `requirements.md` 里「`Intl` 不做」这条结论，理由写的是「C 版默认构建里
+`Intl`/`Temporal` 也是 `undefined`」。**这句话没跑过**：`Makefile:47` 是
+`CONFIG_TEMPORAL_INTL=y`，`intl/` 目录 51515 行 C，`--experimental` 只是运行期开关。
+
+```
+$ oracle/quickjs-master/qjs -e 'print(typeof Intl)'
+undefined
+$ oracle/quickjs-master/qjs --experimental -e 'print(new Intl.NumberFormat("de-DE").format(1234.5))'
+1.234,5
+```
+
+于是「差距」一直存在而且被算错了：`test/intl402` 的 3405 条（Intl 本体 1354、Temporal 2051）
+从来没进过基线——本地 checkout 是 sparse 的，只拉了 `test/built-ins` 与 `test/language`。
+改判依据与两个上限（Intl ≥1343、Temporal 6675）逐年逐条列在
+[`docs/m14-plan.md`](docs/m14-plan.md) 与 [`docs/m13-plan.md`](docs/m13-plan.md)。
+
+### 1. `MSRV 1.85 → 1.100`
+
+**两步，两个不同的理由。**
+
+第一步是**下限**：`icu` 2.4 与 `temporal_rs` 都是 edition 2024 / rustc ≥ 1.88，所以 M14
+一进范围，1.85 就守不住了。第二步是**项目口径**：按作者其它项目统一抬到 **1.100**，只维护
+一个 MSRV。第二步高于依赖要求，是选择不是约束——代价写进 NFR-12：低于 1.100 的工具链不再
+能构建。`Cargo.toml` 的 `rust-version`、NFR-12、CHANGELOG 三处一致。
+
+CI 里加了 `msrv` job（ubuntu + windows），用 `toolchain: "1.100"` **钉死**而不是 `@stable`：
+`@stable` 是个会动的标签，而它恰好等于 MSRV 这件事只在抬 MSRV 当天成立。没有这个 job，
+NFR-12 就是想验证却没有验证的那类承诺。
+
+**连带的、不显眼但必须做的事**：clippy 的**判断基准随 `rust-version` 上移**，于是新稳定
+语法的 lint 会让既有代码变成错误——这不是噪声，是抬 MSRV 的真实成本：
+
+| lint | 数量 | 处理 |
+|---|---|---|
+| `collapsible_if`（`if let … && …` 在 1.88 稳定） | 30 处 | 机械合并，逐个看过 diff；`cargo clippy --fix` 之后 `cargo fmt` |
+| `chunks_exact_to_as_chunks`（`as_chunks` 在 1.88 稳定） | 1 处 | `base64::encode` 换 `as_chunks::<3>()`，三个下标顺带静态可证不越界 |
+| `nonnull_unchecked_on_box_ptr`（`Box::into_non_null` 在 1.89 稳定） | 1 处 | **去掉一个 `unsafe` 块**：`NonNull::new_unchecked(Box::into_raw(..))` 的非空断言从 `// SAFETY:` 注释变成编译器的保证，`quickjs-gc` 在 NFR-6 白名单上，少一个块是净收益 |
+| `manual_pattern_char_comparison` | 1 处 | 新代码，`find(['-','_'])` |
+
+全部语义不变；`cargo test --workspace` 938 条与改前相同。
+
+### 2. 新 crate `quickjs-intl`（骨架 + 两个真实操作，**依赖默认关**）
+
+```
+crates/quickjs-intl   --features intl      → icu 2.4 (ICU4X, compiled_data)
+                      --features temporal  → temporal_rs 0.2
+                      (无 feature)         → 空 rlib，空依赖树
+```
+
+这是全工作区**唯一**允许引第三方非宿主代码的地方，因此两条约束都写在
+`scripts/check-no-engine-deps.sh` 里而不只是注释里。
+
+`intl` 与 `temporal` 是**独立**的 feature，不是一个大开关：`built-ins/Temporal` 的 4626 条
+只要 `temporal`，而 `intl402/Temporal` 里 `toLocaleString` 那批要两者同时开。
+`temporal_rs` 内部依赖同一版 6 个 `icu_*`，两者同 crate 声明时 `Cargo.lock` 里
+`icu_calendar` 只有一份，不重复编译。
+
+**两个 crate 是分层，不是二选一**：`temporal_rs` 管语义（历法换算、时区、舍入、差值），
+`icu` 管 locale 数据与格式化。实测体积 `baseline 332 KB → icu 全量 2.89 MB → 再加
+temporal_rs 3.30 MB`，重叠只省 41,784 字节——所以接了 Intl 之后 Temporal 的边际成本仍是
+**+458 KB**。`Temporal` 的 `toLocaleString` 就是两者的接缝。细节在
+[`docs/m14-plan.md`](docs/m14-plan.md) §6.5。
+
+模块里先落的是**两个真实操作**，不是空壳。空壳看着无害，但对任何 locale 都答
+`"1,234.5"` 的桩，通过的用例会比它应得的多，而失败的会被它挡住：
+
+* **`intl::locale` — `CanonicalizeUnicodeLocaleId`。** ECMA-402 每个入口的第一步
+  （`Intl.getCanonicalLocales`、`resolvedOptions().locale`、`Locale.prototype.toString`、
+  `supportedLocalesOf`），所以它是一处而不是五处。ICU4X 做 BCP 47 解析与大小写规范化
+  （`de-de`→`de-DE`、`zh-hant-tw`→`zh-Hant-TW`），但它有两件事**故意不管**，而两件都是
+  ECMA-402 而非 BCP 47 的要求：`language == "und"` 必须抛（ICU4X 照收照还），祖父标签
+  如 `i-klingon` 的规范形是 `tlh` 而我们不需要那张表——ICU4X 直接拒绝，答案等价。
+  错误因此是**枚举**而不是 `()`：`Intl.getCanonicalLocales` 对两种都抛 `RangeError`，
+  但 `new Intl.NumberFormat(locale)` 要区分「良构但不支持」（回落）与「畸形」（抛）。
+* **`temporal::instant` — `Instant`。** `Temporal` 里唯一纯 UTC 算术的类型，所以是
+  `temporal_rs` 能独立接线的最小一块，也是 M13 A 期 533 条的地基。常量 `MAX_EPOCH_MILLISECONDS`
+  是 `8.64e15`（±10^8 天，与 `Date` 同界，所以 `Date.prototype.toTemporalInstant` 不会失败）；
+  `epochMilliseconds` 按规范**截断**而不是四舍五入；`toString` 恒 UTC 带 `Z`，小数秒按
+  `precision: "auto"` 只在非零时出现。越界是 `Err` 不是 panic（NFR-5）。
+
+两者都**不是** JS 可见面：构造函数、原型、参数强制转换是绑定层，需要引擎的 `Value`，
+在依赖边界的另一侧。这也是为什么 `quickjs-pure` 里目前没有一个 `use quickjs_intl::…`
+——cargo 的 `unused_dependencies` 因此会响，而它响得对。抑制用的是
+`[lints.cargo] unused_dependencies = "allow"`，带一句写死的移除条件（A 期加上第一处
+`use quickjs_intl::…` 时就删掉这张表），而不是删依赖：feature 接线本身值得先被评审。
+
+### 3. NFR-7 改判据：从「引擎零依赖」到三条可分别验证的规则
+
+「引擎 crate 零第三方依赖」在 ECMA-402 进入范围后不再成立——`Intl` 要 CLDR 数据，
+`Temporal` 要 tzdata，参考实现自己也是 vendor 1.13 MB 生成数据。与其删掉需求，换成三条：
+
+| | 规则 | 怎么验 |
+|---|---|---|
+| ① | 核心四 crate（`gc`/`parse`/`compile`/`regexp`）闭包仍为空 | `cargo tree` |
+| ② | **引擎侧传递闭包里不得出现** `cc`/`bindgen`/`*-sys`/`libc` | 对 `quickjs-pure` 的**每种 feature 组合**各查一遍 |
+| ③ | 可选 feature 默认关：`quickjs-intl` 无 feature 时闭包为空 | `cargo tree` |
+
+②**比原规则更强**，不是放宽：原规则只看顶层 `Cargo.toml`，一个自己拉 `libc` 的 `-sys`
+在闭包里是隐形的。**做过反证**：把 `quickjs-intl` 的 `default` 改成 `["intl"]`，脚本以
+exit 1 失败并指出是哪条规则。
+
+### 4. `--experimental` 从死代码接线
+
+这个选项**被解析、被写进 `--help`、被存进 `Opts`，然后没有任何人读它**——和
+`-T`（v0.17.45 前）、`--no-unhandled-rejection`（v0.17.47 前）是同一种错法。
+
+现在它经 `Context::set_experimental` 到达引擎。被拆成两个问题：
+**「编译进来了吗」**（`quickjs_pure::intl_support`，编译期已知）与**「打开了吗」**
+（运行期开关）。这正是参考实现的形状：`CONFIG_TEMPORAL_INTL=y` 把代码编进去，
+`--experimental` 才让它可见。合成一个 `cfg!` 会让 `--experimental` 看起来什么也没做。
+
+无 feature 的构建里它是**空操作而不是错误**，与 `CONFIG_TEMPORAL_INTL=n` 的参考构建一致。
+
+`crates/quickjs-cli/tests/experimental.rs` 8 条用例：开关被接受、`--help` 那行还在、两个
+namespace 默认 `undefined`、带开关也仍 `undefined`（期 0 没有可装的东西，这条会随 A 期翻转）、
+与参考在不带开关时逐字一致、开关不改变普通脚本行为、重复传两次结果不变、`-x` 不被当作它。
+
+### test262：一行没变
+
+`test/built-ins` **18406/18406**（100.0%），5490 unsupported，与 v0.18.1 相同。这是对的：
+期 0 不暴露任何新行为。`cargo test --workspace` 938 条全绿，`scripts/check.sh` exit 0。
+
+### 还没做
+
+`Intl` / `Temporal` 的**任何** JS 可见面。A–F 期见
+[`docs/m14-plan.md`](docs/m14-plan.md) §5。`JS_AddIntrinsicIntl` / `JS_AddIntrinsicTemporal`
+仍答 `-1`（那是 M14 F 期与 M13 的事，`crates/quickjs-capi/tests/symbols.rs` 里那两行断言
+继续有效）。
+
 ## v0.18.1 — 2026-12-09
 
 **不可变 `ArrayBuffer` 提案整族实现：`test/built-ins` 18351 → 18406，`test/language` 不动。**

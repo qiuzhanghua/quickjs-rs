@@ -65,6 +65,7 @@ PACKAGES = [
     "quickjs-parse",
     "quickjs-compile",
     "quickjs-pure",
+    "quickjs-intl",
     "quickjs-capi",
 ]
 
@@ -84,6 +85,11 @@ def export_package(package, workdir):
     for stale in os.listdir(doc):
         if stale.endswith(".json"):
             os.remove(os.path.join(doc, stale))
+    # `--all-features` because a feature-gated item is still a promise: `quickjs-intl`'s
+    # entire public surface sits behind `intl` / `temporal` (both off by default), so a
+    # default-features rustdoc would record 5 items and silently omit the rest. The two
+    # features are additive and both pure Rust, so turning them all on cannot change what
+    # the other crates promise.
     subprocess.run(
         [
             "cargo",
@@ -91,6 +97,7 @@ def export_package(package, workdir):
             "-p",
             package,
             "--lib",
+            "--all-features",
             "--",
             "-Zunstable-options",
             "--output-format",

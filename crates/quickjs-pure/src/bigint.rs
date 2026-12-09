@@ -585,10 +585,11 @@ impl BigInt {
         let negative = words
             .last()
             .is_some_and(|word| word & (1 << ((bits - 1) % 32)) != 0);
-        if negative && spare > 0 {
-            if let Some(last) = words.last_mut() {
-                *last |= u32::MAX << (32 - spare);
-            }
+        if negative
+            && spare > 0
+            && let Some(last) = words.last_mut()
+        {
+            *last |= u32::MAX << (32 - spare);
         }
         BigInt::from_twos_complement(words)
     }

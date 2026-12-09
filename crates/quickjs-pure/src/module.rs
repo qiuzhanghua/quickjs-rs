@@ -577,10 +577,10 @@ impl<'a> Interp<'a> {
             Some(loader) => loader.resolve(specifier, referrer),
             None => Some(js_parse::normalize_specifier(referrer, specifier)),
         };
-        if let Some(resolved) = &resolved {
-            if let Some(existing) = self.modules.get(&cache_key(resolved, attributes)) {
-                return Ok(existing.clone());
-            }
+        if let Some(resolved) = &resolved
+            && let Some(existing) = self.modules.get(&cache_key(resolved, attributes))
+        {
+            return Ok(existing.clone());
         }
         let Some(loader) = self.module_loader.take() else {
             // Not in memory and nothing to read it from. Report it as the missing *file* it

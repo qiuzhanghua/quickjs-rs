@@ -574,10 +574,10 @@ fn main() -> ExitCode {
     // them rather than silently getting `undefined`.
     // The REPL always has `std` and `os` — the reference's `repl.js` imports both, and its
     // `qjs -i` does not require `--std`.
-    if opts.load_std || opts.interactive || args.is_empty() {
-        if let Err(message) = mount_std_and_os(&mut ctx, &fds) {
-            return die(&message, 1);
-        }
+    if (opts.load_std || opts.interactive || args.is_empty())
+        && let Err(message) = mount_std_and_os(&mut ctx, &fds)
+    {
+        return die(&message, 1);
     }
     // `print` writes straight to stdout, flushed per line, the way the reference does with
     // `fputs` + `fflush`. Without it a script's output would only appear once it finished,
@@ -594,6 +594,15 @@ fn main() -> ExitCode {
     // only by the event loop would come too late. It was parsed and never read for the
     // whole life of the CLI, which made the option a silent no-op.
     ctx.set_track_unhandled_rejection(opts.track_unhandled_rejection);
+    // `--experimental` (`qjs.c`'s `JS_AddIntrinsicIntl` / `JS_AddIntrinsicTemporal`). Parsed
+    // and stored since the CLI was written, and never read — so the flag printed nothing and
+    // changed nothing, which is the one kind of option this file refuses to have (see the
+    // module doc, and the same story on `-T` above).
+    //
+    // It stays a *no-op on a build without the features* on purpose, matching a reference
+    // build with `CONFIG_TEMPORAL_INTL=n`: there is nothing to switch on, so the namespaces
+    // stay `undefined` rather than becoming an error.
+    ctx.set_experimental(opts.experimental);
 
     // `-I`/`--include` (the reference's `include_list`): each file is evaluated as a
     // *global script* in this same realm, in the order given, before `-e` or the main file.

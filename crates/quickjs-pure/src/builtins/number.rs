@@ -291,7 +291,7 @@ fn scaled_round(mantissa: u64, exponent: i32, radix: u32, place: i32) -> Big {
 /// only when the mantissa is even.
 fn round_trips(scaled: &Big, place: i32, radix: u32, mantissa: u64, exponent: i32) -> bool {
     let (value_num, value_den) = scaled_exact(scaled, 0, radix, place);
-    let inclusive = mantissa % 2 == 0;
+    let inclusive = mantissa.is_multiple_of(2);
     // Upper: `(mantissa * 2 + 1) * 2^(exponent - 1)`; lower, past a power of two:
     // `(mantissa * 4 - 1) * 2^(exponent - 2)`.
     let lower_half_bits = if mantissa == 1 << 52 { 2 } else { 1 };

@@ -1,0 +1,41 @@
+[package]
+name = "quickjs-intl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# 相对本 crate 目录；继承 workspace 的 "README.md" 会被解析成
+# ../../README.md（包外路径），cargo 因此警告 readme 指向包外。
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Locale data and Temporal semantics for the pure-Rust QuickJS port (ECMA-402 / proposal-temporal)"
+
+[lib]
+name = "quickjs_intl"
+
+# 这个 crate 是 NFR-7 里唯一允许引第三方非宿主依赖的地方。两条约束把它钉住：
+#
+#   1. **默认关**。`cargo build -p quickjs-intl` 不带 feature 时零依赖，与今天逐包一致；
+#      `scripts/check-no-engine-deps.sh` 据此断言「无 feature 的依赖闭包为空」。
+#   2. **只允许 pure Rust**。同一脚本断言依赖树里没有 `cc` / `bindgen` / `*-sys` /
+#      `libc`——这条比原来「引擎零依赖」更强，因为它连传递依赖都管。
+#
+# 数据用 `compiled_data`：CLDR 与 IANA tzdata 静态编进二进制，零运行期文件。
+# `temporal_rs` 内部依赖同一版 6 个 `icu_*`，两者同 crate 声明时 Cargo.lock 里
+# `icu_calendar` 只有一份，不重复编译（docs/m14-plan.md §6.5）。
+[features]
+default = []
+# `Intl` 命名空间本体：locale、数字、日期、排序、切分、复数、列表、相对时间。
+intl = ["dep:icu"]
+# `Temporal` 命名空间。与 `intl` 独立：`intl402/Temporal` 里 `toLocaleString` 那一批
+# 要两者同时开，但 `built-ins/Temporal` 的 4626 条只要 `temporal`。
+temporal = ["dep:temporal_rs"]
+
+[dependencies]
+icu = { version = "2.4", features = ["compiled_data"], optional = true }
+temporal_rs = { version = "0.2", features = ["compiled_data"], optional = true }
+
+[dev-dependencies]
+# 骨架期没有可测的算法；这里保持空，免得 dev-deps 混进上面的依赖断言。

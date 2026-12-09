@@ -1,0 +1,419 @@
+# M14 计划：Intl / ECMA-402
+
+> 状态：**计划中**。写下 2026-12-09。本文所有「现状」与「上限」数字都是当天实测的，命令附在
+> 各节里，可复现。前置阅读：[`requirements.md`](requirements.md) FR-9 / §8 决策 2、
+> [`m13-plan.md`](m13-plan.md)（同一轮的 Temporal）、[`test262-status.md`](test262-status.md)。
+>
+> **本文推翻 2026-11-28 的「M14 不做」决定**，理由见 §1。
+
+## 0. 一句话结论
+
+**M14 = 用 [`icu`](https://crates.io/crates/icu) 2.4 元 crate（`compiled_data`）做数据与算法，
+自己只写 ECMA-402 的绑定层与选项验证。**
+
+数据不再需要自己生成 CLDR 子集——`compiled_data` 把数据静态编进二进制，
+**零运行期文件、零 C 依赖**（已实测：全部 pure Rust）。
+
+**依赖单位是 [`icu`](https://crates.io/crates/icu) 这一个元 crate，不是一群 `icu_*`。**
+元 crate 把 `icu::decimal` / `icu::datetime` / `icu::collator` / `icu::segmenter` /
+`icu::plurals` / `icu::list` / `icu::locale` / `icu::calendar` 都作为 `pub mod` 再导出，
+`compiled_data` 一个 feature 全开。体积上也**没有代价**——DCE 按实际调用的 API 裁数据，
+实测两者几乎逐字节相同：只调 decimal 时元 crate **424584** 字节、逐 crate **424440**；
+全量时元 crate **2887800**、逐 crate **2889984**（元 crate 反而略小）。
+
+## 1. 为什么推翻「不做」
+
+2026-11-28 不做的理由有两条，**一条是事实错误，一条已被 ICU4X（发布为 `icu` crate）消解**：
+
+| 当年写的理由 | 实测 |
+|---|---|
+| 「C 版默认构建里 `Intl`/`Temporal` 也是 `undefined`（要 `--experimental`），所以不构成与默认 `qjs` 的差距」 | **错**。`Makefile:47` 是 `CONFIG_TEMPORAL_INTL=y`，x86_64 默认开；`qjs --experimental` 就有完整 Intl（`intl/` 目录 51515 行 C）。参考实现**有** Intl，所以它在差距里 |
+| 「需要 CLDR 数据与 ICU 级别的区域设置支持，纯 Rust 零依赖的前提不成立」 | **已被消解**。ICU4X 在 crates.io 上就是 `icu` 元 crate：纯 Rust、无 C 依赖、`compiled_data` 静态编入。用户已明确「可以加外部 crate，只要是 pure Rust」 |
+
+第一条当年只是没跑过：
+
+```sh
+$ ./oracle/quickjs-master/qjs --experimental -e 'print(new Intl.NumberFormat("de-DE").format(1234.5))'
+1.234,5
+```
+
+## 2. 规模：1354 条，参考过 1332（98.4%），`icu` 能补掉剩下的 11 条
+
+`test/intl402` 共 3405 条，其中 **Temporal 2051 条属于 M13**，Intl 本体 **1354 条**：
+
+| 部件 | 条数 | | 部件 | 条数 |
+|---|---|---|---|---|
+| NumberFormat | 251 | | ListFormat | 81 |
+| DateTimeFormat | 246 | | RelativeTimeFormat | 80 |
+| Locale | 190 | | Segmenter | 79 |
+| DurationFormat | 110 | | Intl（root） | 66+22 |
+| Collator | 65 | | DisplayNames | 57 |
+| PluralRules | 53 | | String/Date/Number/BigInt | 49 |
+| 其它（Array/TypedArray/FallbackSymbol） | 5 | | | |
+
+### 2.1 参考实现的 1332 是下限，不是上限
+
+按 test262 harness 规则（`sta.js` + `assert.js` + 用例的 `includes`）逐条跑参考：
+
+```
+1354 files
+{'pass': 1332, '$262': 11, 'fail': 11}
+```
+
+- **11 条 `$262`**：`proto-from-ctor-realm.js` 一族，要 `$262.createRealm`，是 runner 能力
+  不是引擎能力（与 `test/language` 里那批同源）。
+- **11 条真失败，全在 `DateTimeFormat`**，都是**参考实现的 locale 数据不够**：
+
+| 用例 | 参考答的 | 应该 |
+|---|---|---|
+| `dayPeriod-{long,narrow,short}-en.js`（3 条） | 没有 `in the morning` 一族 | `dayPeriod` 支持 |
+| `german-weekday-no-year.js` | 没有 `Sa.,` | `MD`+weekday 场 |
+| `numbering-system.js` | 缺 `fractionalSecondDigits` | 选项面 |
+| `formatRange/en-US.js`、`formatRangeToParts/en-US.js` | 不支持 `formatRange` 的完整面 | — |
+| `argument-tonumber-throws.js`（2 条）、`return-abrupt-tonumber-date.js` | 转换顺序 | — |
+| `timezone-case-insensitive.js` | 时区名大小写不敏感 | — |
+
+**`icu` 逐条能补。** 已实测（下面的输出全部来自 `icu` 元 crate）：
+
+```
+de YMD long : 24. Dezember 2022
+de MD  long : 24. Dezember          ← german-weekday 那类需要 MD 场，`icu::datetime` 有
+en MD  long : December 24
+de: 1.234,567,89 / fr: 1 234 567,89 / en-IN: 12,34,567.89 / ar-EG: ١٬٢٣٤٬٥٦٧٫٨٩
+list de: a, b und c
+plural de 1: One
+```
+
+所以 **M14 的天花板是 1354 − 11（`$262`）= 1343**，比参考高 11 条。
+
+### 2.2 只有 13 条真的需要「硬编码 locale 期望值」
+
+我扫了全部 `assert.sameValue(…, "字面量")`，期望值是**特定 locale 格式**的只有 **13 个文件**，
+全在 `NumberFormat`，只涉及 **6 个 locale**（`en-US de-DE ja-JP zh-TW ko-KR pt-PT`）：
+
+```
+NumberFormat/prototype/format/{signDisplay-negative-*,notation-compact-*,unit-de-DE,formatRange/*}.js
+```
+
+其余 1341 条的断言是**结构性**的：`resolvedOptions()` 字段、异常类型、`options` 读取顺序、
+`@@toStringTag`、`supportedLocalesOf` 形状、以及 `formatToParts` 的分段拼回来等于 `format`
+（不依赖 locale 的判据）。
+
+**这决定了 M14 不是「先买一份 CLDR 才能开工」**：`icu` 一接上，那 13 条也自动对——
+实测 `de: 1.234,5`、`en-IN: 12,34,567.89`、`ja: 1,234.5` 与参考逐字符相同。
+
+## 3. `icu` 实测：数据、算法、体积、依赖
+
+### 3.1 全部 pure Rust，零 C 依赖
+
+`icu` 元 crate 的依赖树（39 个包，与 `temporal_rs` 那棵高度重合）：
+
+```
+$ grep -E "^(cc|bindgen|libc)" deps.txt
+(空)
+```
+
+没有 `cc`、`bindgen`、`libc`、`*-sys`。**引擎侧「零 C 依赖」这条能保持。**
+
+### 3.2 体积必须按部件分期（这是唯一真实成本）
+
+实测各部件 strip 后的二进制增量（空 baseline 332 KB）。**行名是 `icu` 元 crate 里的 `pub mod`**，
+依赖声明只有一行 `icu = { version = "2.4", features = ["compiled_data"] }`：
+
+| 实际调用的模块 | strip 后 | **增量** |
+|---|---|---|
+| 空 baseline | 332 KB | — |
+| `icu::decimal` + `icu::locale` | 424 KB | **+92 KB** |
+| + `icu::datetime` + `icu::calendar` | 1.52 MB | **+1.19 MB** |
+| + `icu::collator` | 2.77 MB | **+2.43 MB** |
+| + `icu::segmenter`/`plurals`/`list`（全量） | 2.89 MB | **+2.56 MB** |
+| `temporal_rs`（M13 用，独立 crate） | 790 KB | **+458 KB** |
+
+`icu::datetime` 一步就 +1.19 MB，因为它把日历、时区、模式、`dayPeriod` 全带进来了。
+`icu::collator` 再 +1.24 MB（UCA 表）。
+
+**这是体积上限，不是必然值**：因为 `compiled_data` 是按「实际被引用到的构造函数」裁数据的。
+所以分期的意义不只是排期，**还是体积控制**——A 期只调 decimal/locale 就只付 92 KB。
+
+**结论：`qjs` 现在 strip 后 6.5 MB，全量 Intl+Temporal 后约 10 MB**——与参考
+（未 strip 9.6 MB）同量级，可接受，但**默认关**（`--experimental` + feature）。
+
+### 3.3 grapheme 切分实测正确
+
+`Segmenter` 需要的 grapheme 边界，`icu::segmenter` 直接给：
+
+```
+"e\u{301}x"              -> 2 clusters  ← e+组合符是一个
+"abc"                    -> 3 clusters
+"👨‍👩‍👧‍👦"                  -> 1 cluster   ← ZWJ 家庭 emoji
+```
+
+我们自己不必写 UAX #29。**注意**：我们已有的 `unicode_tables.rs`（697 KB）是正则的
+script/property 表，与 UAX #29 的 `Grapheme_Cluster_Break` 不是同一张表，**不要复用**。
+
+## 4. 与既有约束的关系
+
+### 4.1 MSRV 必须抬：1.85 → 1.88
+
+实测：
+
+```
+icu 2.4（元 crate）      rust-version = "1.88"   edition 2024
+icu_datetime 2.4        rust-version = "1.88"
+icu_decimal  2.4        rust-version = "1.88"
+temporal_rs  0.2        rust-version = "1.86.0"
+我们的 Cargo.toml        rust-version = "1.85"
+```
+
+`icu` 2.4 是 **edition 2024 + rustc 1.88**。NFR-12 的 1.85 是我们自己定的，抬到 **1.88**
+即可（本机 stable 1.100、另外装了 1.96）。
+
+**这是 M14 的第一个动作，不是最后一件事**：`cargo +1.88 check --workspace` 先过，
+再谈接了谁。否则做完发现 MSRV 不成立，返工的是整个 feature 设计。
+
+### 4.2 NFR-7 必须改（与 M13 同一处改动）
+
+见 [`m13-plan.md`](m13-plan.md) §4.1。判据从「引擎零依赖」换成三条可分别验证的规则：
+
+1. `quickjs-gc`/`parse`/`compile`/`regexp` 依赖树为空（**不变**）；
+2. **新**：引擎侧任何依赖树里不得出现 `cc`/`bindgen`/`*-sys`/`libc`（比原来更强）；
+3. 可选 feature **默认关**，无 feature 构建的依赖树与今天逐包一致。
+
+### 4.3 新增 crate：`quickjs-intl`
+
+M14 与 M13 共用一个数据/算法层 crate，`quickjs-pure` 通过 feature 引用它：
+
+```
+crates/quickjs-intl/         ← 新的；唯一允许 icu / temporal_rs 的地方
+  Cargo.toml                 icu = { version = "2.4", features = ["compiled_data"] }
+                             temporal_rs = { version = "0.2", features = ["compiled_data"] }
+  src/locale.rs              BCP-47（CanonicalizeUnicodeLocaleId）、Locale 记录
+  src/number.rs              NumberFormat 的 pattern/rounding/notation 算法
+  src/datetime.rs            DateTimeFormat 的 pattern/skeleton 算法
+  src/collate.rs             Collator
+  src/segment.rs             Segmenter
+  src/plural.rs / list.rs / reltime.rs / displaynames.rs / durationfmt.rs
+```
+
+`quickjs-pure` 里新增 `crates/quickjs-pure/src/builtins/intl/*.rs`，那些文件只做
+**ECMA-402 的绑定**（参数转换、`options` 读取顺序、`resolvedOptions`、`formatToParts` 分段），
+**不碰算法**。
+
+### 4.4 绑定层的核心映射：ECMA `options` → ICU fieldset
+
+`DateTimeFormat` 的整个 `options` 面（`{year, month, day, weekday, hour, minute, …}`）在
+`icu` 里对应 `FieldSetBuilder` 的**六个 `pub` 字段**，这是绑定层唯一需要设计的映射：
+
+```rust
+use icu::datetime::fieldsets::builder::{FieldSetBuilder, DateFields};
+use icu::datetime::options::Length;
+
+let mut b = FieldSetBuilder::new();
+b.date_fields     = Some(DateFields::YMD);   // 由 {year,month,day} 的取值组合决定
+b.length          = Some(Length::Long);      // dateStyle/timeStyle
+b.time_precision  = Some(TimePrecision::Minute);
+b.zone_style      = Some(ZoneStyle::…);
+b.year_style      = Some(…);                 // era
+let fs = b.build_date().unwrap();            // 不合法的组合在这里给出 BuilderError
+let f  = DateTimeFormatter::try_new(locale.into(), fs).unwrap();
+```
+
+实测（同一段代码换 locale，`TextStyle`/字段组合不变）：
+
+```
+en YMD long: March 15, 2024
+de YMD long: 15. März 2024
+ja YMD long: 2024年3月15日
+en MDE long: Friday, March 15
+```
+
+`formatToParts` 也在这里：`icu` 的输出是 `FormattedPart` 序列，需要一次到规范
+`Intl.DateTimeFormatPart` 类型枚举（`"year"`/`"month"`/`"literal"`/…）的映射。
+**C 期开工前先打样这一段**，它是整个 M14 里唯一「ICU 的输出模型与规范不完全同构」的地方。
+
+同理，`NumberFormat` 的 `notation`/`compactDisplay`/`unit`/`currency` 对应
+`icu::decimal::options::{Notation, RoundingMode, GroupingStrategy, SignDisplay}`。
+
+## 5. 分期
+
+| 期 | 内容 | 覆盖（估） | 体积增量 |
+|---|---|---|---|
+| **0** | MSRV → 1.88；`quickjs-intl` 骨架；NFR-7 三条断言；`--experimental` 接线 | 0 | 0 |
+| **A** | `Intl` 命名空间 + `Locale` + `getCanonicalLocales` + `supportedLocalesOf` + `Intl.@@toStringTag` + `FallbackSymbol` + `String/Date/Number/BigInt` 的 `toLocale*`/`localeCompare` 转接 | ~330 | +92 KB |
+| **B** | `NumberFormat` 全量（notation/compact/unit/currency/roundingMode/signDisplay/`formatToParts`/`formatRange`） | +251 | 0（已含） |
+| **C** | `DateTimeFormat`（dateStyle/timeStyle/字段组合/`dayPeriod`/`formatRange`/`timeZone`） | +246 | +1.19 MB |
+| **D** | `Collator` + `PluralRules` + `ListFormat` + `RelativeTimeFormat` | +279 | +1.24 MB（collator） |
+| **E** | `Segmenter` + `DisplayNames` + `DurationFormat` | +246 | +0.13 MB |
+| **F** | 收口：13 条参考失败的用例（`icu` 白拿）、C ABI `JS_AddIntrinsicIntl` 答 `0` | +11 | 0 |
+
+### 5.1 A 期就有 330 条门禁
+
+`Locale`（190）+ `Intl` root（66+22）+ `String/Date/Number/BigInt`（49）+ `FallbackSymbol`（2）
+= **329 条**，且**只需要 `+92 KB`**（实际只调 `icu::decimal` + `icu::locale`）。
+
+**A 期跑不到 90% 就停**，说明绑定层设计有问题——这是本项目在 `test/built-ins` 上验过
+两百遍的形状（`docs/test262-status.md` §4.53），不是新工作。
+
+### 5.2 `DurationFormat` 放最后
+
+110 条，要 `icu` 的 `unstable` feature（`icu::experimental`，内部依赖 `icu_experimental 0.7`）。
+放 E 期，若 API 不稳就整块记成
+「已知缺口」——不做假承诺。
+
+### 5.3 顺带省下的两件事（元 crate 里有，不用自己做）
+
+| 我们现有的 | `icu` 里的对应 | 用在哪 |
+|---|---|---|
+| `crates/quickjs-pure/src/normalize.rs` + `normalize_tables.rs`（201 KB，UCD 生成） | `icu::normalizer`（`Compose`/`Decompose`） | `String.prototype.normalize` 与 `localeCompare` 的规范等价 |
+| `crates/quickjs-regexp/src/casefolding_tables.rs`（35 KB） | `icu::casemap` | `\p{…}` 的 case folding |
+
+**这两项 M14 不换掉**——它们是 `test/built-ins` 100% 的既有基础设施，换掉是拿 18406 条
+去赌一个等价性证明，收益是 236 KB 体积。**记在这里是为了将来体积真的成为问题时知道
+有一条现成的路**，而不是现在动。
+
+真实能省的是 `localeCompare`：`string.rs:587` 现在只做 NFC 再比码元，注释里写明
+「no locale data, because there is no locale here to have data for」。M14 之后这句注释
+不成立了，**A 期就把 `localeCompare` 接到 `icu::collator`**（它本来就在 A 期的转接清单里）。
+
+### 5.4 `Collator`：参考实现完全没有 locale tailoring，`icu` 有
+
+参考的 `Collator` 按**裸码点**比较，与 locale **完全无关**——六个 locale 给同一个答案：
+
+```js
+["sv","de","cs","en","tr","lt"].forEach(l => {
+  const c = new Intl.Collator(l);
+  print(l, c.compare("ä","z"), c.compare("ch","h"));   // 全部 -25 -5
+});
+```
+
+`icu::collator` 则真的按 locale 定制：
+
+| locale | 输入 | 参考 | `icu::collator` | 谁对 |
+|---|---|---|---|---|
+| `sv` | `ä` vs `z` | `-25`（`<`） | `1`（`>`） | **`icu`**——瑞典语 `ä` 排在 `z` 之后 |
+| `de` | `ä` vs `z` | `-25` | `-1` | 一致 |
+| `cs` | `ch` vs `h` | `-5` | `1` | **`icu`**——捷克语 `ch` 是独立字母，在 `h` 之后 |
+| `de` primary | `ö` vs `o` | `1` | `0` | **`icu`**——`sensitivity:"base"` 下必须相等 |
+
+（最后一行是 `icu` 按 `Strength::Primary` 建的 collator；参考的 `resolvedOptions().sensitivity`
+报 `"base"` 但答案没变，即**报告的选项与实际行为不一致**。）
+
+**test262 测不出来**：`Collator` 那 65 条里没有一条断言具体 locale 的排序结果。相关的两条是
+`canonically-equivalent-strings.js`（只要求规范等价对得 `0`）与 `bound-to-collator-instance.js`
+（**自相对**：`.sort` 用绑定函数的顺序必须等于直接用 `collator.compare` 的顺序）。
+所以这块是**「参考错、我们对，分数一样」**——但用户拿它排瑞典语名字时能看出区别。
+
+记在这里有三个用途：
+1. §2.1 的「参考的 1332 是下限」在 `Collator` 上同样成立；
+2. **不要**拿「和参考比排序结果」当验收判据——`scripts/lang-diff.py` 那种对拍在这里会
+   把我们的正确答案报成 diff；
+3. 这是 M14 里唯一一处**引擎行为会超过参考**的地方，值得写进 README 而不只是 CHANGELOG。
+
+## 6. 不做清单（**写死，免得被当成"待做"**）
+
+| 不做 | 理由 |
+|---|---|
+| 自己生成 CLDR 子集（`gen-locale-data.py` 那条路） | `icu` 的 `compiled_data` 免掉；生成表是参考实现当年的权宜 |
+| 自己实现 UCA / grapheme | `icu::collator` / `icu::segmenter` 有；我们已有的正则 Unicode 表**不是** UAX #29 的那张 |
+| `Intl` 默认开启 | 与参考一致：`--experimental` 才有 |
+| 全 locale 的 `supportedLocalesOf` 造假 | `icu::locale` 的数据是诚实的；报什么就是什么 |
+| `icu` 元 crate `unstable` feature 之外的不稳定 API | 只用 `2.4` 稳定面；`unstable` 只在 `DurationFormat` 一处开 |
+
+## 6.5 `temporal_rs` 与 `icu` 的关系：**分层，不是竞争**
+
+这是 M13/M14 分家时最容易搞错的一点，单独记一节。
+
+### 结论
+
+**`temporal_rs` 是「日期/时间的语义层」，`icu` 是「locale 数据与格式化层」。两者互为上下游，
+不是二选一。**
+
+| | `icu` | `temporal_rs` |
+|---|---|---|
+| 管什么 | locale 数据、格式化、排序、切分 | Temporal 的**语义**：历法换算、时区转换、舍入、差值 |
+| 版本 | 2.4 | 0.2.6（内部依赖 **同一版** `icu_calendar` / `icu_locale_core` 等 6 个 `icu_*`） |
+| 体积增量 | +2.56 MB（全量） | **+458 KB**（因为 ICU 那部分**已经算过了**） |
+| 需要的 feature | `compiled_data` | `compiled_data`（`tzdb` 走 `jiff-tzdb`） |
+
+### 证据一：`temporal_rs` 自己就站在 `icu` 上
+
+```
+$ cargo tree -e normal | grep '^icu'    # temporal_rs 的树
+icu_calendar v2.4.0      icu_locale_core v2.4.0     icu_locale_fallback v2.4.0
+icu_calendar_data v2.4.0 icu_locale_fallback_data v2.4.0  icu_provider v2.4.0
+```
+
+两者一起声明时 **`Cargo.lock` 里 `icu_calendar` 只出现一次**（2.4.0），不重复编译。
+
+### 证据二：体积是「相加减重叠」，几乎不重复付费
+
+| | strip 后 | 增量 |
+|---|---|---|
+| 空 baseline | 332,408 | — |
+| 只 `temporal_rs` | 790,784 | +458,376 |
+| 只 `icu` 全量 | 2,887,800 | +2,555,392 |
+| 朴素相加 | 3,346,176 | |
+| **两者同时用** | **3,304,392** | 重叠只省 **41,784** |
+
+重叠只有 42 KB——说明 **`temporal_rs` 那 458 KB 里绝大部分是它自己的代码，不是 ICU 的重复**。
+换句话说：**接了 Intl 之后，Temporal 的边际成本仍然是 ~458 KB，不是 0**。
+
+### 证据三：能力不重叠，各缺一块
+
+| 能力 | `icu` 有 | `temporal_rs` 有 | 谁做 |
+|---|---|---|---|
+| 历法换算（ISO ⇄ Japanese 等） | ✅ `icu::calendar` | ✅ 封装好的 `PlainDate::with_calendar` | **`temporal_rs`**（Temporal 的历法语义是规范行为，不是数据） |
+| 时区转换 + 完整 IANA | ❌ | ✅ `tzdb` | **`temporal_rs`** |
+| `Duration`/`until`/`since`/舍入 | ❌ | ✅ | **`temporal_rs`** |
+| `toLocaleString` 的数字/日期格式化 | ✅ | ❌（源码里零 `toLocale`、零 `icu_datetime` 引用） | **`icu`** |
+| `DurationFormat`/数字格式化 | ✅ | ❌ | **`icu`** |
+
+实测同一个能力在两边的形状：
+
+```rust
+// icu::calendar —— 数据层，给你 era/year
+iso.to_calendar(Japanese::new()).era_year()
+// EraYear { year: 6, extended_year: 2024, era: "reiwa", era_index: Some(6), ambiguity: CenturyRequired }
+
+// temporal_rs —— 语义层，已经是 Temporal 需要的形状
+PlainDate::from_str("2024-03-15")?.with_calendar(Calendar::JAPANESE)
+// era_year() = Some(6), era() = Some("reiwa"), month() = 3
+```
+
+**Temporal 的 `toLocaleString` 就是两者的接缝**：`temporal_rs` 算出「2024-03-15 是令和 6 年 3 月」，
+`icu::datetime` 把它按 locale 排版成 `"令和6年3月15日"`。`intl402/Temporal` 那 2051 条里
+`toLocaleString` 相关的部分，**正是这条接缝**——所以 M13 的 E 期必须等 M14 的 C 期。
+
+### 由此得到的两条排期约束
+
+1. **M14 先做不只是「依赖方向」，还是体积上的次序**：先接 `icu`（+2.56 MB），再叠
+   `temporal_rs`（**+458 KB**）。反过来先接 Temporal 也不亏，但 `toLocaleString` 会缺角。
+2. **两者必须在同一个 crate（`quickjs-intl`）里声明**，否则 `icu_calendar` 的
+   `compiled_data` 会被两份 feature 解析拉进两份数据。已实测同一 crate 内声明时
+   `Cargo.lock` 只有一个 `icu_calendar`。
+
+## 7. 顺序：M14 先，M13 后
+
+理由见 [`m13-plan.md`](m13-plan.md) §7：`intl402/Temporal` 的 2051 条里有一批 `toLocaleString`
+**必须有 Intl**；反过来 Intl 一条都不需要 Temporal。顺序反了要在 M13 留尾巴。
+
+## 8. 验收口径
+
+| 项 | 判据 |
+|---|---|
+| `test/intl402`（不含 Temporal） | 1354 条，目标 **≥ 1343**（`$262` 那 11 条除外） |
+| **原有套件** | `test/built-ins` 18406/18406 与 `test/language` 23740/23740 **一条都不能掉** |
+| 差分 | 每个 `--outcomes` 集合差分 `+N / −0` |
+| 体积 | 默认构建（无 `--experimental`）**字节数不变**；`--features intl` 的增量写进 README |
+| 依赖 | §4.2 三条断言全过；`cargo +1.88 check --workspace` 过 |
+| C ABI | `JS_AddIntrinsicIntl` 答 `0`，`symbols.rs` 对应那行从「在位但拒绝」改为「行为一致」 |
+
+## 9. 风险
+
+| 风险 | 缓解 |
+|---|---|
+| **MSRV 1.85 → 1.88 是公开承诺的变更** | 放在期 0，CHANGELOG 明写；这是 NFR-12 我们自己定的数，不是外部约束 |
+| `icu` 体积失控 | §3.2 已按实际调用的模块量过；`compiled_data` 按引用裁剪，默认关 |
+| `icu` 2.4 → 3.0 破坏性变更 | 写死精确版本（本项目已有此习惯）；升级是显式行为 |
+| `formatToParts` 的分段与 `icu` 的输出模型不一致 | 这是绑定层的主要设计点。`Intl.NumberFormat`/`DateTimeFormat` 的 part 类型是规范枚举，`icu::decimal`/`icu::datetime` 给的是 `FormattedPart`，需要一次映射——**A 期就要打样，不要留到 B/C** |
+| `--experimental` 开关在 CLI 里已解析但**从未使用**（`crates/quickjs-cli/src/main.rs:408` 赋值后无人读） | 期 0 顺手接线：这个开关现在是死代码，接了 Intl 才有意义 |

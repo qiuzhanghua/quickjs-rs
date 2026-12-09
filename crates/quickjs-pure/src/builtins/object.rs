@@ -1632,10 +1632,10 @@ fn is_sealed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
 
 fn prevent_extensions(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let target = arg(args, 0);
-    if let Some(object) = target.as_object() {
-        if !interp.object_prevent_extensions(object)? {
-            return Err(interp.type_error("proxy refused to become non-extensible"));
-        }
+    if let Some(object) = target.as_object()
+        && !interp.object_prevent_extensions(object)?
+    {
+        return Err(interp.type_error("proxy refused to become non-extensible"));
     }
     Ok(target)
 }

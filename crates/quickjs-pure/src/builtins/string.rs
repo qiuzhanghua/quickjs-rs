@@ -1181,14 +1181,14 @@ fn create_html(
 ) -> JsResult<Value> {
     let text = text_of(interp, this)?;
     let mut result = format!("<{tag}");
-    if let (Some(attribute), Some(value)) = (attribute, value) {
-        if !matches!(value, Value::Undefined) {
-            let value = interp.to_js_string(value)?;
-            result.push_str(&format!(
-                " {attribute}=\"{}\"",
-                value.replace('"', "&quot;")
-            ));
-        }
+    if let (Some(attribute), Some(value)) = (attribute, value)
+        && !matches!(value, Value::Undefined)
+    {
+        let value = interp.to_js_string(value)?;
+        result.push_str(&format!(
+            " {attribute}=\"{}\"",
+            value.replace('"', "&quot;")
+        ));
     }
     result.push('>');
     result.push_str(&text);

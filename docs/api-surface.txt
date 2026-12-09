@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 2777 promised, 1109 internal, 3886 reachable.
+// Totals: 2819 promised, 1109 internal, 3928 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1533 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1539 promised, 67 internal
 
-## promised (1533 items)
+## promised (1539 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -1756,6 +1756,7 @@ quickjs::Context::global() | fn(&mut self) -> Value
 quickjs::Context::has_pending_timers_or_jobs() | fn(&self) -> bool
 quickjs::Context::has_pending_work() | fn(&self) -> bool
 quickjs::Context::interp_mut() | fn(&mut self) -> &mut Interp<'rt>
+quickjs::Context::is_experimental() | fn(&self) -> bool
 quickjs::Context::last_value() | fn(&self) -> &Value
 quickjs::Context::memory_usage() | fn(&mut self) -> (MemoryUsage, ClassCensus)
 quickjs::Context::new() | fn(runtime: &Runtime) -> Context<'rt>
@@ -1777,6 +1778,7 @@ quickjs::Context::runtime() | fn(&self) -> &Runtime
 quickjs::Context::schedule_timer() | fn(&mut self, callback: Value, delay_ms: f64) -> i32
 quickjs::Context::set_class_opaque() | fn(&mut self, value: &Value, opaque: crate::object::Opaque) -> bool
 quickjs::Context::set_class_proto() | fn(&mut self, id: crate::object::ClassId, proto: &Value) -> Result<()>
+quickjs::Context::set_experimental() | fn(&mut self, experimental: bool)
 quickjs::Context::set_fd_handler() | fn(&mut self, fd: i32, readable: bool, callback: Option<Value>)
 quickjs::Context::set_global() | fn(&mut self, name: &str, value: Value) -> Result<()>
 quickjs::Context::set_global_constructor() | fn(&mut self, name: &str, length: u32, f: crate::object::HostFn) -> Result<Value>
@@ -2738,6 +2740,10 @@ quickjs::interp::WellKnownSymbols | struct
 quickjs::interp::debug_display | fn(interp: &Interp<'_>, value: &crate::value::Value) -> String
 quickjs::interp::display | fn(value: &crate::value::Value) -> String
 quickjs::interp::js_pow | fn(base: f64, exponent: f64) -> f64
+quickjs::intl_support | mod
+quickjs::intl_support::any_compiled_in | fn() -> bool
+quickjs::intl_support::has_intl | fn() -> bool
+quickjs::intl_support::has_temporal | fn() -> bool
 quickjs::is_module_source | re-export of js_parse::is_module_source
 quickjs::js_compile | re-export of js_compile
 quickjs::js_parse | re-export of js_parse
@@ -3294,6 +3300,50 @@ quickjs::object::ProxyState.callable | field bool
 quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
+
+# quickjs-intl (lib `quickjs_intl`) — 36 promised, 0 internal
+
+## promised (36 items)
+
+quickjs_intl::Enabled | struct
+quickjs_intl::Enabled.intl | field bool
+quickjs_intl::Enabled.temporal | field bool
+quickjs_intl::Enabled::current() | const fn() -> Self
+quickjs_intl::Enabled::is_empty() | const fn(self) -> bool
+quickjs_intl::intl | mod
+quickjs_intl::intl::LocaleError | enum
+quickjs_intl::intl::LocaleError::Invalid | variant
+quickjs_intl::intl::LocaleError::Unsupported | variant
+quickjs_intl::intl::LocaleId | struct
+quickjs_intl::intl::LocaleId::as_str() | fn(&self) -> &str
+quickjs_intl::intl::LocaleId::language() | fn(&self) -> &str
+quickjs_intl::intl::locale | mod
+quickjs_intl::intl::locale::LocaleError | enum
+quickjs_intl::intl::locale::LocaleError::Invalid | variant
+quickjs_intl::intl::locale::LocaleError::Unsupported | variant
+quickjs_intl::intl::locale::LocaleId | struct
+quickjs_intl::intl::locale::LocaleId::as_str() | fn(&self) -> &str
+quickjs_intl::intl::locale::LocaleId::language() | fn(&self) -> &str
+quickjs_intl::intl::locale::canonicalize | fn(id: &LocaleId) -> LocaleId
+quickjs_intl::temporal | mod
+quickjs_intl::temporal::Instant | struct
+quickjs_intl::temporal::Instant::MAX_EPOCH_MILLISECONDS() | assoc const i64
+quickjs_intl::temporal::Instant::epoch_milliseconds() | fn(&self) -> i64
+quickjs_intl::temporal::Instant::from_epoch_milliseconds() | fn(milliseconds: i64) -> Result<Self, InstantRangeError>
+quickjs_intl::temporal::Instant::from_epoch_nanoseconds() | fn(nanoseconds: i128) -> Result<Self, InstantRangeError>
+quickjs_intl::temporal::Instant::to_iso_string() | fn(&self) -> Result<String, InstantRangeError>
+quickjs_intl::temporal::InstantRangeError | unit struct
+quickjs_intl::temporal::instant | mod
+quickjs_intl::temporal::instant::Instant | struct
+quickjs_intl::temporal::instant::Instant::MAX_EPOCH_MILLISECONDS() | assoc const i64
+quickjs_intl::temporal::instant::Instant::epoch_milliseconds() | fn(&self) -> i64
+quickjs_intl::temporal::instant::Instant::from_epoch_milliseconds() | fn(milliseconds: i64) -> Result<Self, InstantRangeError>
+quickjs_intl::temporal::instant::Instant::from_epoch_nanoseconds() | fn(nanoseconds: i128) -> Result<Self, InstantRangeError>
+quickjs_intl::temporal::instant::Instant::to_iso_string() | fn(&self) -> Result<String, InstantRangeError>
+quickjs_intl::temporal::instant::InstantRangeError | unit struct
+
+## internal (0 items)
+
 
 # quickjs-capi (lib `quickjs`) — 282 promised, 373 internal
 

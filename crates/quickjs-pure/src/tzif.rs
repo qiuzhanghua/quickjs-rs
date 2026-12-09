@@ -54,10 +54,10 @@ fn zone() -> Option<&'static Zone> {
     let (key, path) = source();
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((cached_key, zone)) = cache.as_ref() {
-            if *cached_key == key {
-                return *zone;
-            }
+        if let Some((cached_key, zone)) = cache.as_ref()
+            && *cached_key == key
+        {
+            return *zone;
         }
         // Leaked deliberately: the zone lives as long as the process, which is what
         // lets the cache hand out a `&'static Zone` without an arena.

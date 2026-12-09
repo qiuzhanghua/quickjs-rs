@@ -541,10 +541,10 @@ impl Parser {
         if self.eat('?') {
             // `(?ims-ims:…)` — the ES2025 "regexp-modifiers" group. Recognised before the
             // other `(?` forms because it *starts* with a letter, and none of them do.
-            if matches!(self.peek(), Some('i' | 'm' | 's' | '-')) {
-                if let Some(node) = self.modifier_group(depth)? {
-                    return Ok(node);
-                }
+            if matches!(self.peek(), Some('i' | 'm' | 's' | '-'))
+                && let Some(node) = self.modifier_group(depth)?
+            {
+                return Ok(node);
             }
             match self.peek() {
                 Some(':') => {

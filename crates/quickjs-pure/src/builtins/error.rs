@@ -330,10 +330,10 @@ pub fn install(interp: &mut Interp<'_>) {
         // constructor half holds. Ours hung them all off `Function.prototype`, which made
         // every `Error/*/proto.js` test fail (49 cases) and `Error.isError`'s subclass
         // cases look like they needed special handling.
-        if class != "Error" {
-            if let Some(base) = interp.realm.errors.get("Error").cloned() {
-                constructor.set_proto(Some(base));
-            }
+        if class != "Error"
+            && let Some(base) = interp.realm.errors.get("Error").cloned()
+        {
+            constructor.set_proto(Some(base));
         }
         interp
             .realm

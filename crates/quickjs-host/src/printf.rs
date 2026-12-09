@@ -316,10 +316,10 @@ fn integer(spec: &Spec, argument: &Value, signed: bool) -> Rendered {
 
 /// Numeric precision is a *minimum* digit count, not a maximum.
 fn apply_precision(spec: &Spec, digits: &mut String) {
-    if let Some(precision) = spec.precision {
-        if digits.len() < precision {
-            *digits = format!("{}{digits}", "0".repeat(precision - digits.len()));
-        }
+    if let Some(precision) = spec.precision
+        && digits.len() < precision
+    {
+        *digits = format!("{}{digits}", "0".repeat(precision - digits.len()));
     }
 }
 

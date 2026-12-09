@@ -1163,21 +1163,21 @@ fn os_exec(
     // `build_envp` does in the reference.
     if let Some(env) = options.as_object() {
         let key = quickjs::object::PropertyKey::String(quickjs::value::Wtf8::new("env"));
-        if let Some(value) = interp.get_property_key(env, &key)? {
-            if !matches!(value, Value::Undefined) {
-                let Some(entries) = value.as_object() else {
-                    return Err(interp.type_error("env is not an object"));
+        if let Some(value) = interp.get_property_key(env, &key)?
+            && !matches!(value, Value::Undefined)
+        {
+            let Some(entries) = value.as_object() else {
+                return Err(interp.type_error("env is not an object"));
+            };
+            command.env_clear();
+            for key in entries.own_keys() {
+                let name = key.to_string_lossy().into_owned();
+                let property =
+                    quickjs::object::PropertyKey::String(quickjs::value::Wtf8::new(&name));
+                let Some(field) = interp.get_property_key(entries, &property)? else {
+                    continue;
                 };
-                command.env_clear();
-                for key in entries.own_keys() {
-                    let name = key.to_string_lossy().into_owned();
-                    let property =
-                        quickjs::object::PropertyKey::String(quickjs::value::Wtf8::new(&name));
-                    let Some(field) = interp.get_property_key(entries, &property)? else {
-                        continue;
-                    };
-                    command.env(&name, interp.to_js_string(&field)?);
-                }
+                command.env(&name, interp.to_js_string(&field)?);
             }
         }
     }

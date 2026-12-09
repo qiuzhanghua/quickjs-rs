@@ -980,10 +980,10 @@ pub unsafe extern "C" fn JS_FreeContext(ctx: *mut JsContext) {
     }
     // A duplicated context is not freed until every `JS_DupContext` has been paired with a
     // release, which is the reference's contract and the whole point of the function.
-    if let Some(context) = unsafe { ctx.as_ref() } {
-        if !context.release_ref() {
-            return;
-        }
+    if let Some(context) = unsafe { ctx.as_ref() }
+        && !context.release_ref()
+    {
+        return;
     }
     // SAFETY: the caller's contract.
     let context = unsafe { Box::from_raw(ctx) };

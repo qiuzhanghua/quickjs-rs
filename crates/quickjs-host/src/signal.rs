@@ -48,10 +48,10 @@ extern "C" fn mark_pending(signal: i32) {
     // `Relaxed` is all this needs: the bit is a one-way flag and the reader swaps the whole
     // word. A stronger order would cost an instruction in the one place where the cost is
     // least affordable.
-    if let Ok(bit) = u32::try_from(signal) {
-        if bit < 64 {
-            PENDING.fetch_or(1 << bit, Ordering::Relaxed);
-        }
+    if let Ok(bit) = u32::try_from(signal)
+        && bit < 64
+    {
+        PENDING.fetch_or(1 << bit, Ordering::Relaxed);
     }
 }
 
