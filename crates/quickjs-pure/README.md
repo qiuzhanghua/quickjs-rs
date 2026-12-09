@@ -10,7 +10,7 @@ which the original cannot do, and it is why the C ABI is a separate crate
 
 ```toml
 [dependencies]
-quickjs-pure = "0.18.0"
+quickjs-pure = "0.18.1"
 ```
 
 The package is `quickjs-pure` but the library is `quickjs` (the plain name is taken on
@@ -35,9 +35,9 @@ Not a feature list — two measurements, both reproducible on your machine:
 <!-- generated:capability -->
 | | measured | value |
 |---|---|---|
-| conformance | test262 `test/built-ins` (the standard library) | **18351/18351** (100.0%) |
+| conformance | test262 `test/built-ins` (the standard library) | **18406/18406** (100.0%) |
 | conformance | test262 `test/language` (the language) | **23740/23740** (100.0%) |
-| surface | properties of intrinsics the reference has | **798/802** in scope |
+| surface | properties of intrinsics the reference has | **802/802** in scope |
 
 Both conformance rows are test262, and they are deliberately separate. `test/built-ins`
 is the standard library; `test/language` is the language itself — parsing, scoping,
@@ -53,10 +53,6 @@ engines, so it cannot say a feature is missing after it starts existing:
 
 | | why |
 |---|---|
-| `ArrayBuffer.prototype.immutable` | immutable ArrayBuffer proposal; outside requirements.md FR-11 |
-| `ArrayBuffer.prototype.sliceToImmutable` | immutable ArrayBuffer proposal; outside requirements.md FR-11 |
-| `ArrayBuffer.prototype.transferToImmutable` | immutable ArrayBuffer proposal; outside requirements.md FR-11 |
-| `RegExp.prototype.compile` | Annex B `compile` |
 | `globalThis.Atomics` | M8.5: no threads, so no Atomics (requirements.md FR-11) |
 | `globalThis.SharedArrayBuffer` | M8.5: no threads, so no SharedArrayBuffer |
 | `globalThis.__loadScript` | host global of the reference CLI, not an engine intrinsic |

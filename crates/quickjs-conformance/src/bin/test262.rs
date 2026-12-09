@@ -254,13 +254,19 @@ impl Test {
             // missing proposal, and 70 cases went uncounted instead of red.
             // A duplicate group name across alternatives is rejected; the proposal allows it.
             "regexp-duplicate-named-groups",
-            // `ArrayBuffer.prototype.immutable`/`sliceToImmutable`/`transferToImmutable` do
-            // not exist, so the two `uint8array-base64` tests whose *target* is an immutable
-            // buffer have no way to build one — test262's own arg factory throws
-            // "no arg factories match include immutable" and the case cannot be judged.
-            // Skipped on the feature we lack rather than on `uint8array-base64`, which we
-            // have; the surface gate records the same three properties as gaps.
-            "immutable-arraybuffer",
+            // `immutable-arraybuffer` was here until v0.18.1: `ArrayBuffer.prototype.immutable`,
+            // `sliceToImmutable` and `transferToImmutable` all exist now, along with the
+            // `IsImmutableBuffer` refusal on every write path. The skip was standing in for
+            // three missing properties *and* nine missing refusals, and — like
+            // `uint8array-base64` above — it read as "a proposal we do not implement" while
+            // 55 cases went uncounted instead of red.
+            //
+            // Removing it also un-hid `import-bytes`, whose modules are read through an
+            // immutable buffer: those five tests were only ever skipped because they name
+            // the feature. `CreateBytesModule` is a separate proposal the engine does not
+            // implement, so it belongs in this list under its own name rather than behind
+            // someone else's.
+            "import-bytes",
             // A module-syntax proposal neither engine has — measured, because the answer
             // decides whether to skip it and the answer was "no".
             //
@@ -408,7 +414,14 @@ var $262 = {
   detachArrayBuffer: function (buffer) {
     // `ArrayBuffer.prototype.transfer` performs DetachArrayBuffer on its receiver as a
     // side effect, which is exactly the operation wanted here.
-    buffer.transfer();
+    //
+    // Guarded, because `DetachArrayBuffer` has "Assert: IsDetachedBuffer is false" as a
+    // precondition and the tests do call the host function on a buffer that is already
+    // gone: `ArrayBuffer/prototype/immutable/return-immutable` runs `transferToImmutable`
+    // (which detaches the source) and *then* detaches that same source. An unguarded
+    // `transfer` throws "already detached" there, which reads as an engine failure for a
+    // step the spec calls a no-op.
+    if (!buffer.detached) buffer.transfer();
   },
   // The engine reclaims by reference counting, so this only has to break cycles and give
   // `FinalizationRegistry` its safe point. `__gc` is the engine's non-standard hook for it.

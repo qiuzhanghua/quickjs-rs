@@ -356,8 +356,35 @@ fn install_array_buffer(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         interp,
     );
     define_method(&proto, "slice", 2, buffer_slice, interp);
+    define_method(
+        &proto,
+        "sliceToImmutable",
+        2,
+        buffer_slice_to_immutable,
+        interp,
+    );
+    define_method(
+        &proto,
+        "transferToImmutable",
+        0,
+        buffer_transfer_to_immutable,
+        interp,
+    );
     define_method(&proto, "resize", 1, buffer_resize, interp);
     define_method(&constructor, "isView", 1, buffer_is_view, interp);
+    // `immutable` is an accessor for the reason `byteLength` is: it answers a slot, and a
+    // detached buffer still has the slot — `transferToImmutable` leaves its source detached
+    // and reports `false` for it afterwards.
+    let immutable_getter = interp.new_native("get immutable", 0, buffer_immutable);
+    proto.define(
+        "immutable",
+        Property {
+            getter: Some(Value::Object(immutable_getter)),
+            enumerable: false,
+            configurable: true,
+            ..Property::default()
+        },
+    );
     // `maxByteLength` and `resizable` are accessors for the same reason `byteLength` is: a
     // detached buffer answers `0`/`false` rather than a stale number.
     let max_getter = interp.new_native("get maxByteLength", 0, buffer_max_byte_length_getter);
@@ -613,6 +640,7 @@ fn buffer_constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> 
         bytes,
         detached: false,
         max_byte_length,
+        immutable: false,
         release: None,
     })));
     Ok(Value::Object(object))
@@ -701,6 +729,16 @@ fn buffer_detached(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsR
 /// behaviours the spec asks for and the reason the old bytes are kept intact across a grow.
 fn buffer_resize(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let storage = buffer_storage_of(interp, &this)?;
+    // `resize`'s step order puts `IsImmutableBuffer` before **everything else**, including
+    // `ToIndex(newLength)` — `this-is-immutable-arraybuffer-object` asserts that by
+    // comparing the `newLength.valueOf` log against `[]`. Every other refusal in this
+    // function comes *after* the conversion: `coerced-new-length-detach` needs the
+    // `valueOf` of an already-detached buffer to run, and
+    // `this-is-not-resizable-arraybuffer-object` only ever passes a primitive. So there is
+    // exactly one check up here, and it is this one.
+    if storage.borrow().immutable {
+        return Err(interp.type_error("ArrayBuffer is immutable"));
+    }
     let requested = to_integer_or_infinity(interp, &arg(args, 0))?;
     let mut storage = storage.borrow_mut();
     if storage.detached {
@@ -745,21 +783,43 @@ fn buffer_byte_length(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> 
     }))
 }
 
-/// `ArrayBuffer.prototype.transfer(newLength?)` and `transferToFixedLength(newLength?)`,
-/// which differ in one step of `ArrayBufferCopyAndDetach`: whether the new buffer keeps the
-/// old one's `[[ArrayBufferMaxByteLength]]`.
+/// What a `transfer`-family call does with the *destination* buffer, which is the only
+/// thing the three of them disagree about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferMode {
+    /// `transfer`: keep the source's `[[ArrayBufferMaxByteLength]]`.
+    KeepResizable,
+    /// `transferToFixedLength`: the destination cannot be resized, whatever the source could
+    /// do.
+    ToFixedLength,
+    /// `transferToImmutable`: `~immutable~` in `ArrayBufferCopyAndDetach`'s third
+    /// parameter. The destination is immutable, and an immutable buffer is not resizable, so
+    /// this also drops `[[ArrayBufferMaxByteLength]]` — `preserveResizability` is a *mode*,
+    /// not a boolean, precisely so these two cannot be confused.
+    ToImmutable,
+}
+
+/// `ArrayBuffer.prototype.transfer(newLength?)`, `transferToFixedLength(newLength?)` and
+/// `transferToImmutable(newLength?)`, which differ in one step of `ArrayBufferCopyAndDetach`:
+/// what the destination buffer may do afterwards.
 ///
 /// Two things are easy to get wrong and are pinned by test262 one case at a time:
 ///
-/// * the new buffer is **resizable if the source was**, with the same `maxByteLength`,
-///   even when `newLength` is smaller — `transfer` is not "copy into a fixed buffer";
+/// * for `transfer`, the new buffer is **resizable if the source was**, with the same
+///   `maxByteLength`, even when `newLength` is smaller — `transfer` is not "copy into a
+///   fixed buffer";
 /// * `newLength` above that maximum is a `RangeError`, because a resizable buffer whose
 ///   length exceeds its own maximum cannot exist.
+///
+/// Step order matters and is asserted: `ToIndex(newLength)` runs **before** the detached and
+/// immutable checks (so a `valueOf` that detaches the source still runs, and
+/// `transferToImmutable` on a detached buffer still reads its argument first),
+/// which is what `transferToImmutable/this-is-not-detachable` compares against `calls`.
 fn buffer_transfer(
     interp: &mut Interp<'_>,
     this: Value,
     args: &[Value],
-    preserve_resizability: bool,
+    mode: TransferMode,
 ) -> JsResult<Value> {
     let storage = buffer_storage_of(interp, &this)?;
     // `ToIndex` runs before the detach check in the spec's step order, so a `valueOf` that
@@ -769,31 +829,43 @@ fn buffer_transfer(
     } else {
         Some(to_index(interp, &arg(args, 0), "new length")?)
     };
-    let (bytes, max) = {
+    let (bytes, max, immutable) = {
         let mut storage = storage.borrow_mut();
+        // §25.1.5.2 steps 5–6: detached first, then immutable — the opposite of what
+        // `sliceToImmutable` does with the same two slots.
         if storage.detached {
             return Err(interp.type_error("ArrayBuffer has already been detached"));
         }
+        if storage.immutable {
+            return Err(interp.type_error("ArrayBuffer is immutable"));
+        }
         let length = requested.unwrap_or(storage.bytes.len());
-        let max = match (preserve_resizability, storage.max_byte_length) {
-            (true, Some(max)) => {
-                if length > max {
-                    return Err(interp.range_error("invalid array buffer length"));
+        let max = match mode {
+            TransferMode::KeepResizable => match storage.max_byte_length {
+                Some(max) => {
+                    if length > max {
+                        return Err(interp.range_error("invalid array buffer length"));
+                    }
+                    Some(max)
                 }
-                Some(max)
-            }
-            // A fixed-length source, or `transferToFixedLength`: the new buffer cannot grow.
-            _ => None,
+                None => None,
+            },
+            // A fixed-length destination: `transferToFixedLength`, and `transferToImmutable`
+            // for the reason in `TransferMode::ToImmutable`.
+            TransferMode::ToFixedLength | TransferMode::ToImmutable => None,
         };
         storage.detached = true;
         let mut bytes = std::mem::take(&mut storage.bytes);
         bytes.resize(length, 0);
         bytes.truncate(length);
-        (bytes, max)
+        (bytes, max, mode == TransferMode::ToImmutable)
     };
-    let fresh_storage = Rc::new(RefCell::new(match max {
-        Some(max) => BufferStorage::resizable(bytes, max),
-        None => BufferStorage::fixed(bytes),
+    let fresh_storage = Rc::new(RefCell::new(match (immutable, max) {
+        // `BufferStorage::immutable` implies `max_byte_length: None`, so the two arms cannot
+        // both apply.
+        (true, _) => BufferStorage::immutable(bytes),
+        (false, Some(max)) => BufferStorage::resizable(bytes, max),
+        (false, None) => BufferStorage::fixed(bytes),
     }));
     let proto = interp
         .realm
@@ -807,7 +879,7 @@ fn buffer_transfer(
 
 /// `ArrayBuffer.prototype.transfer(newLength?)`: move the bytes, keeping resizability.
 fn buffer_transfer_keep(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    buffer_transfer(interp, this, args, true)
+    buffer_transfer(interp, this, args, TransferMode::KeepResizable)
 }
 
 /// `ArrayBuffer.prototype.transferToFixedLength(newLength?)`: move the bytes into a buffer
@@ -817,7 +889,95 @@ fn buffer_transfer_to_fixed_length(
     this: Value,
     args: &[Value],
 ) -> JsResult<Value> {
-    buffer_transfer(interp, this, args, false)
+    buffer_transfer(interp, this, args, TransferMode::ToFixedLength)
+}
+
+/// `ArrayBuffer.prototype.transferToImmutable(newLength?)`: move the bytes into a buffer
+/// script cannot write through, and leave the source detached.
+fn buffer_transfer_to_immutable(
+    interp: &mut Interp<'_>,
+    this: Value,
+    args: &[Value],
+) -> JsResult<Value> {
+    buffer_transfer(interp, this, args, TransferMode::ToImmutable)
+}
+
+/// `ArrayBuffer.prototype.sliceToImmutable(start, end)`.
+///
+/// Deliberately **not** `buffer_slice` with a flag. Two of the steps differ in ways a flag
+/// could not express:
+///
+/// * there is no `SpeciesConstructor` here — §B? The destination is always the intrinsic
+///   `%ArrayBuffer%`, which is why `not-a-constructor` can assert that no user code runs and
+///   `species-returns-immutable-arraybuffer` has no analogue in this method. That also keeps
+///   the copy from having to re-check a user-supplied buffer for being detached, identical
+///   or too small;
+/// * the length is read **twice**. `start`/`end` are converted against the length from
+///   before the conversions (step 5), and then step 13 reads the length *again* and throws
+///   `RangeError` if the buffer shrank past `final` during the conversions. A `start` whose
+///   `valueOf` grows the buffer is therefore fine (`this-grows`), and one whose `valueOf`
+///   shrinks it past `end` is a `RangeError` rather than a truncated copy. Reusing
+///   `buffer_slice` would silently allow the first and silently copy short on the second —
+///   and `set_regexp`-style, a `RangeError` is a different branch in the test.
+fn buffer_slice_to_immutable(
+    interp: &mut Interp<'_>,
+    this: Value,
+    args: &[Value],
+) -> JsResult<Value> {
+    let storage = buffer_storage_of(interp, &this)?;
+    // §B steps 2–4: the receiver check runs *before* the arguments are read, which
+    // `this-is-not-detached` asserts by comparing the `valueOf` log against `[]`.
+    let length = {
+        let storage = storage.borrow();
+        if storage.detached {
+            return Err(interp.type_error("ArrayBuffer has already been detached"));
+        }
+        if storage.immutable {
+            return Err(interp.type_error("ArrayBuffer is immutable"));
+        }
+        storage.bytes.len()
+    };
+    let length_i = length as i64;
+    // §B step 6: `ResolveBounds(len, start, end)`, against the *original* length.
+    let first = clamp_index(to_integer_or_infinity(interp, &arg(args, 0))?, length_i, 0);
+    let last = match args.get(1) {
+        None | Some(Value::Undefined) => length_i,
+        Some(value) => clamp_index(to_integer_or_infinity(interp, value)?, length_i, length_i),
+    };
+    let new_length = (last - first).max(0) as usize;
+    // §B steps 13–16: re-read after the argument conversions, because a `valueOf` may have
+    // resized or detached the receiver.
+    let bytes = {
+        let storage = storage.borrow();
+        if storage.detached {
+            return Err(interp.type_error("ArrayBuffer has already been detached"));
+        }
+        if (storage.bytes.len() as i64) < last {
+            // Not `TypeError`: the *source* is fine, the range the caller asked for no
+            // longer exists. This is the one branch `buffer_slice` has no equivalent for.
+            return Err(interp.range_error("invalid array buffer length"));
+        }
+        storage.bytes[first as usize..first as usize + new_length].to_vec()
+    };
+    let proto = interp
+        .realm
+        .array_buffer_proto
+        .clone()
+        .unwrap_or_else(|| interp.realm.object_proto.clone());
+    let object = interp.new_object(Some(proto));
+    object.set_array_buffer(Rc::new(RefCell::new(BufferStorage::immutable(bytes))));
+    Ok(Value::Object(object))
+}
+
+/// `ArrayBuffer.prototype.immutable`.
+///
+/// Answers the `[[ArrayBufferIsImmutable]]` slot, so a *detached* buffer still reports what
+/// it was — `transferToImmutable` leaves its source detached and non-immutable, and the test
+/// reads `.immutable` off that source after `$DETACHBUFFER`.
+fn buffer_immutable(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let storage = buffer_storage_of(interp, &this)?;
+    let immutable = storage.borrow().immutable;
+    Ok(Value::Bool(immutable))
 }
 
 /// §25.1.5.3 `ArrayBuffer.prototype.slice ( start, end )`.
@@ -838,6 +998,9 @@ fn buffer_slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         if storage.detached {
             return Err(interp.type_error("ArrayBuffer has already been detached"));
         }
+        // `slice` itself works on an immutable source — the copy is writable, which is the
+        // difference from `sliceToImmutable`. The check that matters is below, on the
+        // *destination* the species constructor produced.
         storage.bytes.len()
     };
     let length_i = length as i64;
@@ -878,6 +1041,11 @@ fn buffer_slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     let Some(destination) = produced_object.array_buffer_storage() else {
         return Err(interp.type_error("species constructor did not answer an ArrayBuffer"));
     };
+    // Step 12.a: a species constructor may answer an *immutable* buffer, and `slice` would
+    // then have to write into it. `species-returns-immutable-arraybuffer` covers this one.
+    if destination.borrow().immutable {
+        return Err(interp.type_error("the new ArrayBuffer is immutable"));
+    }
     if destination.borrow().detached {
         return Err(interp.type_error("the new ArrayBuffer is detached"));
     }
@@ -1222,7 +1390,7 @@ fn elements_of(interp: &Interp<'_>, this: &Value) -> JsResult<Elements> {
     let object = this
         .as_object()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (_, _, _, length) = validate_view(interp, object)?;
+    let (_, _, _, length) = validate_view(interp, object, Access::Read)?;
     Ok(Elements {
         object: object.clone(),
         length,
@@ -1279,7 +1447,7 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (_, _, _, target_length) = validate_view(interp, &target)?;
+    let (_, _, _, target_length) = validate_view(interp, &target, Access::Write)?;
     // Steps 3–4. `ToIntegerOrInfinity(offset)` runs script, and a `valueOf` may detach or
     // resize the target's buffer — hence the detachment check right after.
     let offset = match args.get(1) {
@@ -1308,7 +1476,8 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
             );
         }
         // 5.b–c: and so does the target's, *after* the offset conversion ran.
-        let (target_buffer, target_element, target_base, _) = validate_view(interp, &target)?;
+        let (target_buffer, target_element, target_base, _) =
+            validate_view(interp, &target, Access::Write)?;
         // 5.f–g.
         if offset.saturating_add(source_length) > target_length {
             return Err(interp.range_error("source is too large"));
@@ -1397,6 +1566,14 @@ fn set_element(
         return Ok(());
     };
     let mut storage = storage.borrow_mut();
+    // `set_element` reaches this point only from `set`, which already ran
+    // `ValidateTypedArray(…, ~write~)`, so an immutable buffer is unreachable here. The guard
+    // is a `debug_assert` rather than a `TypeError` for that reason: turning it into an
+    // error would make `set_element` disagree with its callers about what it may return.
+    debug_assert!(
+        !storage.immutable,
+        "set_element reached an immutable buffer, so a caller skipped Access::Write"
+    );
     if storage.detached {
         return Ok(());
     }
@@ -1432,7 +1609,7 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .as_object()
         .ok_or_else(|| interp.type_error("not a typed array"))?
         .clone();
-    let (buffer, element, base, length) = validate_view(interp, &object)?;
+    let (buffer, element, base, length) = validate_view(interp, &object, Access::Write)?;
     // §23.2.3.9 steps 2–4: the *value* is converted first, then `start`, then `end`, and
     // every one of the three can run script. All three used `Value::to_number`, which
     // answers `NaN` for an object without calling `valueOf` — so none of them ran, and
@@ -1530,32 +1707,38 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     };
     let this_arg = arg(args, 2);
     // The source is read either through `Symbol.iterator` or as an array-like, the same
-    // choice the constructor makes.
-    let values = if interp.has_iterator(&source)? {
-        interp.collect_iterable(&source)?
-    } else {
+    // choice the constructor makes. The two differ in **when** the result is constructed,
+    // and `from/custom-ctor-returns-immutable-arraybuffer` compares both logs against
+    // exact arrays:
+    //
+    // * an iterable is drained first (steps 6.a–6.b) and the target built from the count, so
+    //   every `next`/`done`/`value` read comes before `construct`;
+    // * an array-like only has its `length` read first (steps 8–9). The target is then built
+    //   *before* any element is fetched (step 10), and only afterwards does the loop `Get`
+    //   each index (step 12). Reading the elements up front — which is what this used to do —
+    //   made `source[0]` appear in the log ahead of `construct(1)`.
+    let mut items = Vec::new();
+    // `GetMethod(source, %Symbol.iterator%)` is read **once** and the same method is then
+    // called: reading it again inside `collect_iterable` ran a getter twice, which
+    // `from/custom-ctor-returns-immutable-arraybuffer` reports as a duplicate
+    // `get source[Symbol.iterator]` in its log.
+    let method = interp.iterator_method(&source)?;
+    let mut arraylike: Option<(Gc<JsObject>, usize)> = None;
+    if let Some(method) = method {
+        items = interp.collect_with_method(&source, method)?;
+    } else if let Some(object) = source.as_object().cloned() {
         // `ToIndex(Get(items, "length"))` — a throwing `valueOf` there must propagate
         // (`from/arylk-to-length-error`), and a Symbol is a `TypeError`. `ToLength` swallowed
         // both by answering `0`.
-        match source.as_object().cloned() {
-            Some(object) => {
-                let raw_length = interp.get_property(&object, "length")?;
-                let count = match &raw_length {
-                    Some(value) => interp.to_index(value)?,
-                    None => 0,
-                };
-                let mut items = Vec::with_capacity(count.min(1024));
-                for index in 0..count {
-                    items.push(
-                        interp
-                            .get_property(&object, &index.to_string())?
-                            .unwrap_or(Value::Undefined),
-                    );
-                }
-                items
-            }
-            None => Vec::new(),
-        }
+        let count = match interp.get_property(&object, "length")? {
+            Some(value) => interp.to_index(&value)?,
+            None => 0,
+        };
+        arraylike = Some((object, count));
+    }
+    let count = match &arraylike {
+        Some((_, count)) => *count,
+        None => items.len(),
     };
     // The result is created *before* the mapper runs, and each mapped value is written as
     // soon as it comes back (§23.2.1.2.1 steps 8–10). Both halves are observable: the
@@ -1563,9 +1746,16 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // is a view of makes the remaining writes land out of bounds and be dropped — not throw
     // (`from/from-array-mapper-makes-result-out-of-bounds`, which expects the result to keep
     // the one element that still fit).
-    let (created, buffer, element, base) =
-        typed_array_construct_target(interp, &this, values.len())?;
-    for (index, value) in values.into_iter().enumerate() {
+    let (created, buffer, element, base) = typed_array_construct_target(interp, &this, count)?;
+    let mut source_items = items.into_iter();
+    for index in 0..count {
+        let value = match &arraylike {
+            // Step 12.b: the `Get` happens here, in the loop, not before the constructor.
+            Some((object, _)) => interp
+                .get_property(object, &index.to_string())?
+                .unwrap_or(Value::Undefined),
+            None => source_items.next().unwrap_or(Value::Undefined),
+        };
         let mapped = match &mapper {
             Some(mapper) => interp.call_value(
                 mapper.clone(),
@@ -1621,6 +1811,14 @@ fn typed_array_construct_target(
     let Some(element) = object.typed_array_element_type() else {
         return Err(interp.type_error("constructor did not answer a typed array"));
     };
+    // `%TypedArray%.from`/`of` reach `TypedArrayCreateFromConstructor(C, « len », ~write~)`
+    // too, so an immutable destination is refused **after** the constructor returns and
+    // before any element is stored. Both `from/` and `of/`
+    // `custom-ctor-returns-immutable-arraybuffer` assert that the constructor call is the
+    // last thing in their log.
+    if object.typed_array_is_immutable() {
+        return Err(interp.type_error("ArrayBuffer is immutable"));
+    }
     // The constructor is arbitrary script: it may answer a shorter view than asked for,
     // which the spec refuses rather than writing past the end.
     let available = object.typed_array_length().unwrap_or(0);
@@ -1794,6 +1992,15 @@ fn species_create_view(
     let Some(actual_element) = object.typed_array_element_type() else {
         return Err(interp.type_error("species constructor did not answer a typed array"));
     };
+    // `TypedArrayCreateFromConstructor`'s last step is `ValidateTypedArray(newTypedArray,
+    // seq-cst, ~write~)`, whose fourth step refuses an immutable buffer — so a species
+    // constructor answering a view over one is a `TypeError`, not a destination to write
+    // into. `filter`/`map`/`slice`'s `speciesctor-destination-backed-by-immutable-buffer`
+    // each assert exactly this, and their call log pins the order: every element is visited,
+    // the species constructor has run, and only then is the refusal reported.
+    if object.typed_array_is_immutable() {
+        return Err(interp.type_error("ArrayBuffer is immutable"));
+    }
     // A species is allowed to answer a *longer* view but not a shorter one: the spec
     // checks `srcLength <= targetLength`.
     let available = object.typed_array_length().unwrap_or(0);
@@ -1801,6 +2008,22 @@ fn species_create_view(
         return Err(interp.type_error("derived typed array has an insufficient length"));
     }
     Ok((object, actual_element))
+}
+
+/// Which side of `ValidateTypedArray`'s optional `accessMode` a method is on.
+///
+/// The spec's third parameter is `~write~` for anything about to store, and the step it adds
+/// is the immutable-buffer refusal — *before* any argument is converted, which is what
+/// `TypedArray/prototype/set/immutable-buffer` asserts by comparing the `valueOf` log against
+/// `[]`. Making it a parameter of the funnel rather than a check inside each method is the
+/// difference between "nine methods each remember" and "the funnel enforces it": every write
+/// path already calls `validate_view`, so a new one cannot forget.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// `IsImmutableBuffer` is not consulted; reading is always allowed.
+    Read,
+    /// A store is about to happen, so an immutable buffer is a `TypeError`.
+    Write,
 }
 
 /// The receiver as `(buffer, element, byte offset, element count)` after
@@ -1815,6 +2038,7 @@ fn species_create_view(
 fn validate_view(
     interp: &Interp<'_>,
     object: &Gc<JsObject>,
+    access: Access,
 ) -> JsResult<(Gc<JsObject>, ElementType, usize, usize)> {
     let Some((buffer, element, offset, length, out_of_bounds)) = object.typed_array_geometry()
     else {
@@ -1823,6 +2047,15 @@ fn validate_view(
     if out_of_bounds {
         return Err(interp.type_error("the buffer was detached or resized out of bounds"));
     }
+    // Step 4 of `ValidateTypedArray`: the immutable refusal. It comes *after* the
+    // out-of-bounds test, so a view whose buffer is both reports the detached wording.
+    if access == Access::Write
+        && buffer
+            .array_buffer_storage()
+            .is_some_and(|storage| storage.borrow().immutable)
+    {
+        return Err(interp.type_error("ArrayBuffer is immutable"));
+    }
     Ok((buffer, element, offset, length))
 }
 
@@ -1830,11 +2063,15 @@ fn validate_view(
 ///
 /// A typed array is never a plain object: unlike `Array.prototype`'s methods, these do not
 /// run `ToObject` on anything, they refuse a receiver that is not a view.
-fn view_parts(interp: &mut Interp<'_>, this: &Value) -> JsResult<(Elements, ElementType)> {
+fn view_parts(
+    interp: &mut Interp<'_>,
+    this: &Value,
+    access: Access,
+) -> JsResult<(Elements, ElementType)> {
     let Some(object) = this.as_object() else {
         return Err(interp.type_error("not a typed array"));
     };
-    let (_, element, _, _) = validate_view(interp, object)?;
+    let (_, element, _, _) = validate_view(interp, object, access)?;
     Ok((elements_of(interp, this)?, element))
 }
 
@@ -1888,7 +2125,7 @@ fn call_typed(
 
 /// `a.at(index)`: negative counts from the end, out of range is `undefined`.
 fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (elements, _) = view_parts(interp, &this)?;
+    let (elements, _) = view_parts(interp, &this, Access::Read)?;
     // `len` is the one the record gave at validation; the *read* below happens after
     // `ToIntegerOrInfinity` has run, so a `valueOf` that shrinks the buffer makes this
     // answer `undefined` even though the index is inside the original length.
@@ -1922,7 +2159,7 @@ fn quantify(
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, _) = view_parts(interp, &this)?;
+    let (elements, _) = view_parts(interp, &this, Access::Read)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
     for (index, value) in elements.iter() {
@@ -1940,7 +2177,7 @@ fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, _) = view_parts(interp, &this)?;
+    let (elements, _) = view_parts(interp, &this, Access::Read)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
     for (index, value) in elements.iter() {
@@ -1954,7 +2191,7 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this, Access::Read)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
     // §23.2.3.19 creates the result *before* the loop, so a species constructor that
@@ -1979,7 +2216,7 @@ fn filter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this, Access::Read)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
     let mut out = Vec::new();
@@ -2022,7 +2259,7 @@ fn reduce_with(
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, _) = view_parts(interp, &this)?;
+    let (elements, _) = view_parts(interp, &this, Access::Read)?;
     let callback = typed_callback(interp, args)?;
     let mut indices: Vec<usize> = (0..elements.len()).collect();
     if right_to_left {
@@ -2089,7 +2326,7 @@ fn find_with(
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, _) = view_parts(interp, &this)?;
+    let (elements, _) = view_parts(interp, &this, Access::Read)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
     let mut indices: Vec<usize> = (0..elements.len()).collect();
@@ -2146,7 +2383,7 @@ fn search(
     kind: SearchKind,
     from_end: bool,
 ) -> JsResult<Value> {
-    let (elements, _) = view_parts(interp, &this)?;
+    let (elements, _) = view_parts(interp, &this, Access::Read)?;
     let needle = arg(args, 0);
     let length = elements.len();
     // §23.2.3.13 step 5 / §23.2.3.15 step 5 / §23.2.3.16 step 5: an empty view answers
@@ -2243,7 +2480,7 @@ fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this, Access::Write)?;
     let mut items = elements.to_vec();
     items.reverse();
     let elements = items;
@@ -2256,7 +2493,7 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this, Access::Write)?;
     let mut elements = elements.to_vec();
     // The buffer the comparator's run has to watch: §23.2.3.29 step 2.b checks it after
     // every `ToNumber`, so a `transfer()` inside the comparator is reported there.
@@ -2377,7 +2614,7 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this, Access::Write)?;
     // The conversions run one at a time and each may resize the buffer, so the length they
     // are clamped against is the one from *before* each of them — which is what
     // `copyWithin/coerced-target-start-end-shrink` pins: `copyWithin(0, evil)` on a
@@ -2471,7 +2708,7 @@ fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (_, element_type, _, len) = validate_view(interp, &object)?;
+    let (_, element_type, _, len) = validate_view(interp, &object, Access::Read)?;
     // §23.2.3.35, in this order (§23.2.3.35 steps 3–9): the length from the record, then
     // the index conversion, then the value conversion, and only then the validity check —
     // so a `valueOf` that resizes decides whether `index` is legal *now*, while a negative
@@ -2504,7 +2741,7 @@ fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 }
 
 fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let (elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this, Access::Read)?;
     let mut items = elements.to_vec();
     items.reverse();
     // §23.2.3.29 step 3 is `TypedArrayCreateSameType`, **not** `TypedArraySpeciesCreate`: the
@@ -2515,7 +2752,7 @@ fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
 }
 
 fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let (elements, element_type) = view_parts(interp, &this)?;
+    let (elements, element_type) = view_parts(interp, &this, Access::Read)?;
     // Reuse `sort` by handing it a fresh view of the same contents.
     let copy = new_view(interp, element_type, &elements.to_vec())?;
     sort(interp, Value::Object(copy.clone()), args)?;
@@ -2530,7 +2767,7 @@ fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
 fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     // `%TypedArray%.prototype.values` runs `ValidateTypedArray` before building the
     // iterator, so a detached view throws here rather than on the first `next`.
-    view_parts(interp, &this)?;
+    view_parts(interp, &this, Access::Read)?;
     crate::builtins::array::iterator(
         interp,
         this,
@@ -2540,7 +2777,7 @@ fn values(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
 }
 
 fn keys(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    view_parts(interp, &this)?;
+    view_parts(interp, &this, Access::Read)?;
     crate::builtins::array::iterator(
         interp,
         this,
@@ -2550,7 +2787,7 @@ fn keys(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value
 }
 
 fn entries(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    view_parts(interp, &this)?;
+    view_parts(interp, &this, Access::Read)?;
     crate::builtins::array::iterator(
         interp,
         this,
@@ -2565,7 +2802,7 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (_, element_type, _, src_len) = validate_view(interp, &receiver)?;
+    let (_, element_type, _, src_len) = validate_view(interp, &receiver, Access::Read)?;
     // §23.2.3.27: `srcLength` comes from the record, so both bounds are clamped against the
     // length the view had *before* either conversion ran — which is what makes
     // `lengthTracking.slice(evil)` with a growing buffer answer 4 elements and not 6.
@@ -2881,6 +3118,27 @@ fn data_view_witness(
     Ok((buffer, offset, length))
 }
 
+/// `SetViewValue` steps 1–3: the receiver has the slot, and its buffer is not immutable.
+///
+/// Steps 1–3 run **before** `ToIndex(requestIndex)`, unlike the bounds check, so this has to
+/// be its own call at the top of `data_view_set` rather than part of `data_view_witness` —
+/// `DataView/prototype/setInt8/immutable-buffer` asserts the argument log is `[]`.
+fn data_view_writable(interp: &Interp<'_>, this: &Value) -> JsResult<()> {
+    let Some(object) = this.as_object() else {
+        return Err(interp.type_error("not a DataView"));
+    };
+    let Some((buffer, _, _, _)) = object.data_view_geometry() else {
+        return Err(interp.type_error("not a DataView"));
+    };
+    if buffer
+        .array_buffer_storage()
+        .is_some_and(|storage| storage.borrow().immutable)
+    {
+        return Err(interp.type_error("ArrayBuffer is immutable"));
+    }
+    Ok(())
+}
+
 /// Whether this view's buffer has been detached.
 fn data_view_is_detached(object: &Gc<JsObject>) -> bool {
     object
@@ -2965,6 +3223,9 @@ fn data_view_set(
     // even when the offset is out of range (`range-check-after-value-conversion`), and a
     // `valueOf` that detaches the buffer must make the *detached* `TypeError` win over the
     // `RangeError` (`detached-buffer-after-*-value`).
+    // Steps 1–3 above all of the numbered steps below: the immutable refusal comes before
+    // the offset conversion, so a `valueOf` in it never runs.
+    data_view_writable(interp, this)?;
     let byte_offset = to_index(interp, &arg(args, 0), "byte offset")?;
     // The value is converted first, while the view may still be valid.
     let stored = interp.element_value(element, arg(args, 1))?;

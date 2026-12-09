@@ -122,10 +122,6 @@ EXCLUDED = {
 # Reference surface entries this tree does not have (yet). Emptying this table is the point
 # of the script; a `STALE` report is what makes someone do it.
 KNOWN = {
-    # ArrayBuffer.prototype
-    'ArrayBuffer.prototype\timmutable': 'immutable ArrayBuffer proposal; outside requirements.md FR-11',
-    'ArrayBuffer.prototype\tsliceToImmutable': 'immutable ArrayBuffer proposal; outside requirements.md FR-11',
-    'ArrayBuffer.prototype\ttransferToImmutable': 'immutable ArrayBuffer proposal; outside requirements.md FR-11',
     # Error
     # `Error.prototype.stack` was here until v0.16.1, as an accessor rather than a data
     # property. The accessor is what the reference has, and 33 test262 cases assert its
@@ -142,7 +138,9 @@ KNOWN = {
     # them down to 65504), which `Float16Array([65504])` had been getting wrong too.
     # Number
     # RegExp.prototype
-    'RegExp.prototype\tcompile': 'Annex B `compile`',
+    # `compile` was here until v0.19.0. It is Annex B rather than part of the numbered
+    # standard, but it is the only way to re-point an existing regexp object at a different
+    # pattern, and the reference ships it — so the surface should list it.
     # Set
     # `groupBy` was here until v0.16.1: it is the `Map.groupBy` twin, defined by the same
     # algorithm in the proposal, and was missing only on this constructor.

@@ -16,10 +16,10 @@ aggregate would let the stronger half carry the weaker one — which is what a p
 
 | | count |
 |---|---|
-| passing | **18351** |
+| passing | **18406** |
 | failing | **0** |
-| runnable (the denominator) | **18351** |
-| skipped — engine feature absent | 5257 |
+| runnable (the denominator) | **18406** |
+| skipped — engine feature absent | 5202 |
 | skipped — runner capability absent | 287 |
 | skipped — test contradicts its own spec citation | 1 |
 | total | 23896 |
@@ -54,7 +54,6 @@ reference interpreter's default build, or deliberately out of scope:
 | `Atomics` | 224 |
 | `SharedArrayBuffer` | 215 |
 | `ShadowRealm` | 61 |
-| `immutable-arraybuffer` | 55 |
 | `Atomics.waitAsync` | 48 |
 | `regexp-duplicate-named-groups` | 15 |
 | `Atomics.pause` | 5 |
@@ -73,9 +72,9 @@ evidence, in `KNOWN_TEST262_DEFECTS` in `crates/quickjs-conformance/src/bin/test
 ## Intrinsic surface
 
 The reference interpreter owns **806** properties across its intrinsic
-objects. This tree has **798** of the 802 that are in
+objects. This tree has **802** of the 802 that are in
 scope (4 excluded as host-only or deliberately out of scope), with
-**4** recorded gap(s) and **0** kind mismatch(es).
+**0** recorded gap(s) and **0** kind mismatch(es).
 
 Measured by `scripts/builtin-surface.py`, which enumerates both engines rather than
 comparing against a transcription.
@@ -94,10 +93,6 @@ is allowed to be missing. Generated from `scripts/builtin-surface.py`'s `KNOWN` 
 
 | | why |
 |---|---|
-| `ArrayBuffer.prototype.immutable` | immutable ArrayBuffer proposal; outside requirements.md FR-11 |
-| `ArrayBuffer.prototype.sliceToImmutable` | immutable ArrayBuffer proposal; outside requirements.md FR-11 |
-| `ArrayBuffer.prototype.transferToImmutable` | immutable ArrayBuffer proposal; outside requirements.md FR-11 |
-| `RegExp.prototype.compile` | Annex B `compile` |
 | `globalThis.Atomics` | M8.5: no threads, so no Atomics (requirements.md FR-11) |
 | `globalThis.SharedArrayBuffer` | M8.5: no threads, so no SharedArrayBuffer |
 | `globalThis.__loadScript` | host global of the reference CLI, not an engine intrinsic |

@@ -453,6 +453,28 @@ fn uint8_view(interp: &Interp<'_>, this: &Value) -> JsResult<Gc<JsObject>> {
     Ok(object.clone())
 }
 
+/// `uint8_view` for a method about to store: the same receiver test, then the immutable
+/// refusal.
+///
+/// Separated rather than folded into [`uint8_view`] because only `setFromBase64` and
+/// `setFromHex` write — `toBase64`, `toHex` and the statics all read a buffer that may well
+/// be immutable (`new Uint8Array((new ArrayBuffer(4)).transferToImmutable()).toHex()` is
+/// specified to work). The refusal comes before any argument is touched, which is what the
+/// test asserts by comparing the `options` getter log against `[]` for *both* a non-empty and
+/// an empty input — an implementation that only noticed when it had bytes to write would
+/// pass the first and fail the second.
+fn writable_uint8_view(interp: &Interp<'_>, this: &Value) -> JsResult<Gc<JsObject>> {
+    let object = uint8_view(interp, this)?;
+    if object
+        .typed_array_parts()
+        .and_then(|(buffer, _, _, _)| buffer.array_buffer_storage())
+        .is_some_and(|storage| storage.borrow().immutable)
+    {
+        return Err(interp.type_error("ArrayBuffer is immutable"));
+    }
+    Ok(object)
+}
+
 /// The view's `(byteOffset, byteLength)` **after** the detached check.
 ///
 /// Deliberately a separate call from [`uint8_view`]: the reference's
@@ -619,7 +641,7 @@ fn to_hex_method(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
 
 /// `u8.setFromBase64(string[, options])` → `{read, written}`.
 fn set_from_base64(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let object = uint8_view(interp, &this)?;
+    let object = writable_uint8_view(interp, &this)?;
     if !matches!(arg(args, 0), Value::String(_)) {
         return Err(interp.type_error("expected string"));
     }
@@ -643,7 +665,7 @@ fn set_from_base64(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
 
 /// `u8.setFromHex(string)` → `{read, written}`.
 fn set_from_hex(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let object = uint8_view(interp, &this)?;
+    let object = writable_uint8_view(interp, &this)?;
     if !matches!(arg(args, 0), Value::String(_)) {
         return Err(interp.type_error("expected string"));
     }

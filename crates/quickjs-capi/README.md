@@ -33,7 +33,7 @@ outlives its symbol. The gaps are named and reasoned below.
 | exported symbols | reference's own list | **223** |
 | verdicts | exact / partial / refusing | **194 / 17 / 12** |
 | header | `include/quickjs.h` in this package | **shipped** |
-| engine behind the ABI, `test/built-ins` | test262 runnable | **18351/18351** (100.0%) |
+| engine behind the ABI, `test/built-ins` | test262 runnable | **18406/18406** (100.0%) |
 | engine behind the ABI, `test/language` | test262 runnable | **23740/23740** (100.0%) |
 <!-- /generated:capability -->
 

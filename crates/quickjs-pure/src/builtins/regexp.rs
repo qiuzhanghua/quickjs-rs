@@ -50,6 +50,11 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsObj
     define_method(&prototype, "exec", 1, exec, interp);
     define_method(&prototype, "test", 1, test, interp);
     define_method(&prototype, "toString", 0, to_string, interp);
+    // Annex B B.2.4. `compile` is legacy, but it is not decorative: it is the only way to
+    // re-point an *existing* regexp object at another pattern, which matters because the
+    // object's identity (and every reference to it) survives. The reference interpreter
+    // ships it, and `Script`-era code calls it on a regexp it has already handed out.
+    define_method(&prototype, "compile", 2, compile, interp);
     for (name, getter) in [
         (
             "source",
@@ -303,6 +308,91 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     };
     let object = allocate(interp)?;
     Ok(Value::Object(initialise(interp, object, &source, &flags)?))
+}
+
+/// Annex B B.2.4.1 `RegExp.prototype.compile(pattern, flags)`.
+///
+/// The legacy spelling of `re.compile(p, f)` differs from building a fresh regexp in
+/// exactly one way callers depend on: **the object is not replaced**. Every reference the
+/// program already holds keeps pointing at the same object, whose `[[RegExpMatcher]]` now
+/// matches something else. So the whole function is "compile into temporaries, then swap".
+///
+/// Three details come from the reference's `js_regexp_compile` and are not obvious from the
+/// Annex B text:
+///
+/// * A **RegExp pattern** is copied wholesale — its compiled matcher included, so the
+///   pattern is not re-parsed — and its flags come from *it*, which is why passing flags
+///   alongside a RegExp pattern is a `TypeError` rather than an override.
+/// * A non-RegExp pattern is `ToString`'d, so `re.compile({toString(){return "a"}})`
+///   works, and an **undefined** pattern means the empty pattern, not the text
+///   `"undefined"` (same rule as `RegExpCreate`, where `/undefined/` would be wrong).
+/// * `lastIndex` is **assigned** 0 at the end, not defined.
+///
+/// The failure rule is the interesting one. A bad pattern raises `SyntaxError` *and leaves
+/// the regexp matching what it matched before*. The reference does that by compiling into
+/// locals and only then freeing the old pair. We compile into locals and call `set_regexp`
+/// last, so a throw at any point before the swap returns with the object untouched —
+/// mutating first and validating after would still "work" and would be wrong in a way
+/// nothing notices until a script catches the error and reads `.source`.
+fn compile(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    // §B.2.4.1 step 2 is `RequireInternalSlot(pattern, [[RegExpMatcher]])`: the internal
+    // slot, not `IsRegExp`. A `{ [Symbol.match]: true }` is rejected here, which is exactly
+    // where `compile` and the `RegExp` constructor part company.
+    let Some(object) = this.as_object().filter(|object| object.is_regexp()) else {
+        // The same wording `data_of` uses for every other prototype method: the receiver
+        // test is `RequireInternalSlot`, and what it rejects is "not a RegExp".
+        return Err(interp.type_error("method called on a non-RegExp"));
+    };
+    let pattern = arg(args, 0);
+    let flags = arg(args, 1);
+
+    // Everything below fills these two; `set_regexp` happens only once both are known good.
+    let (regex, source, flags) = if let Some(other) =
+        pattern.as_object().filter(|object| object.is_regexp())
+    {
+        // Step 4: the pattern is itself a RegExp — keep its matcher (shared by `Rc`, so this
+        // is a copy, not a reparse) and its already-canonical flag string with it. Passing
+        // flags too is a `TypeError` rather than an override, because a caller supplying
+        // both has made a mistake the spec refuses to guess about.
+        if !matches!(flags, Value::Undefined) {
+            return Err(interp.type_error("flags must be undefined when the pattern is a RegExp"));
+        }
+        let Some(data) = other.regexp() else {
+            return Err(interp.type_error("method called on a non-RegExp"));
+        };
+        (data.regex, data.source.clone(), data.flags.clone())
+    } else {
+        // Step 5.a: `undefined` is the *empty* pattern. `ToString(undefined)` would give the
+        // text "undefined", which is what `new RegExp()` must not match.
+        let source = match &pattern {
+            Value::Undefined => crate::value::Wtf8::new(""),
+            other => interp.checked_to_wtf8(other)?,
+        };
+        let Some(parsed) = Flags::parse(&if matches!(flags, Value::Undefined) {
+            String::new()
+        } else {
+            interp.checked_to_string(&flags)?
+        }) else {
+            return Err(invalid_pattern(interp, String::new(), "flags"));
+        };
+        let regex = match Regex::compile(&compile_text(&source), parsed) {
+            Ok(regex) => std::rc::Rc::new(regex),
+            // The reference reports the engine's own message, not a generic one.
+            Err(error) => return Err(invalid_pattern(interp, error.message, "")),
+        };
+        (regex, source, parsed.as_flag_string())
+    };
+
+    object.set_regexp(RegExpData {
+        regex,
+        source,
+        flags,
+    });
+    // Step 6: an ordinary assignment, not a `define`. `lastIndex` is writable by default but
+    // a script may have made it non-writable, and the assignment then has to fail like any
+    // other `Set` rather than silently writing the slot.
+    interp.set_property(object, "lastIndex", Value::Int(0))?;
+    Ok(this)
 }
 
 /// `RegExp.prototype.exec(string)`.

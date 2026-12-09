@@ -431,27 +431,66 @@ pub unsafe extern "C" fn JS_OrdinaryIsInstanceOf(
 
 /// `JS_IsImmutableArrayBuffer`: whether the buffer is frozen against writes.
 ///
-/// No engine here has the immutable-buffer extension (`docs/m15-plan.md` §5 rejects it), so
-/// every buffer answers `0`. Answering "yes" would make a caller skip a copy it needs.
+/// `1`/`0` for an `ArrayBuffer`, `-1` for anything else — the tri-state the header
+/// documents, because "not a buffer" and "a writable buffer" have to be distinguishable.
+///
+/// This used to answer a flat `0` with the note that no engine had the immutable-buffer
+/// extension. Both halves of that note have expired: the extension exists
+/// (`ArrayBuffer.prototype.immutable` and friends, v0.18.1), and a caller that saw `0` for a
+/// buffer the script had frozen would happily write through it and be refused at store time
+/// instead of copying first — which is exactly what this predicate exists to let it avoid.
 ///
 /// # Safety
 ///
 /// `obj` must be a live `JSValue`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn JS_IsImmutableArrayBuffer(_obj: JsValue) -> c_int {
-    0
+pub unsafe extern "C" fn JS_IsImmutableArrayBuffer(obj: JsValue) -> c_int {
+    let Some(Value::Object(object)) = (unsafe { arg(obj) }) else {
+        return -1;
+    };
+    let Some(storage) = object.array_buffer_storage() else {
+        return -1;
+    };
+    c_int::from(storage.borrow().immutable)
 }
 
-/// `JS_SetImmutableArrayBuffer`: accepted and ignored, for the reason above.
+/// `JS_SetImmutableArrayBuffer`: freeze a buffer, or report that `obj` is not one.
+///
+/// `0` on success and `-1` for a non-`ArrayBuffer` or one that is already detached — the byte
+/// block is gone in that case, so there is nothing left to freeze.
+///
+/// Thawing is not part of the proposal's model here: `immutable` is a one-way transition in
+/// the engine (the flag is set by `AllocateImmutableArrayBuffer` and cleared only by
+/// detaching), so a caller asking for `JS_FALSE` is refused rather than quietly ignored.
+/// Answering `0` and doing nothing is what the previous stub's comment described as a trap,
+/// and the header's own contract puts the failure on the return value.
 ///
 /// # Safety
 ///
 /// `obj` must be a live `JSValue`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn JS_SetImmutableArrayBuffer(_obj: JsValue, _immutable: Bool) -> c_int {
-    // `-1` because the reference answers non-zero when it *cannot* set the flag, and this
-    // engine cannot: a caller that checks gets a truthful refusal instead of a silent no-op.
-    -1
+pub unsafe extern "C" fn JS_SetImmutableArrayBuffer(obj: JsValue, immutable: Bool) -> c_int {
+    let Some(Value::Object(object)) = (unsafe { arg(obj) }) else {
+        return -1;
+    };
+    let Some(storage) = object.array_buffer_storage() else {
+        return -1;
+    };
+    let mut storage = storage.borrow_mut();
+    if storage.detached {
+        return -1;
+    }
+    // `1` is `JS_TRUE`; anything else asks for a thaw, which the proposal has no notion of.
+    if immutable == 0 {
+        return -1;
+    }
+    storage.immutable = true;
+    // An immutable buffer is fixed-length by construction — `BufferStorage::immutable` pins
+    // `max_byte_length` to `None` — and a resizable one that froze would leave `resize` to
+    // fight the flag. Clearing it here keeps the two slots consistent instead of relying on
+    // every reader to check the flag first.
+    storage.max_byte_length = None;
+    0
 }
 
 /// `JS_IsLiveObject`: whether `obj` is still reachable.

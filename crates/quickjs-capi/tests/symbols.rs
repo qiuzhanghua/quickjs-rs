@@ -1493,9 +1493,18 @@ fn predicates_answer_the_same_question_as_the_language() {
         let buffer = engine.eval("new ArrayBuffer(4)");
         assert_ne!(quickjs::calls::JS_IsArrayBuffer(buffer), 0);
         assert_eq!(quickjs::calls::JS_IsArrayBuffer(object), 0);
-        // Immutable buffers do not exist here, and the answer says so twice.
+        // A fresh buffer is writable, and the flag can be set from C — the tri-state answer
+        // is what lets a caller tell "not a buffer" (`-1`) from "a writable one" (`0`).
         assert_eq!(quickjs::calls::JS_IsImmutableArrayBuffer(buffer), 0);
-        assert_eq!(quickjs::calls::JS_SetImmutableArrayBuffer(buffer, 1), -1);
+        assert_eq!(quickjs::calls::JS_IsImmutableArrayBuffer(object), -1);
+        assert_eq!(quickjs::calls::JS_SetImmutableArrayBuffer(buffer, 1), 0);
+        assert_eq!(quickjs::calls::JS_IsImmutableArrayBuffer(buffer), 1);
+        // Freezing is one-way: the proposal has no thaw, so the refusal is on the answer.
+        assert_eq!(quickjs::calls::JS_SetImmutableArrayBuffer(buffer, 0), -1);
+        assert_eq!(quickjs::calls::JS_IsImmutableArrayBuffer(buffer), 1);
+        // A buffer the script froze through `transferToImmutable` reports the same flag.
+        let frozen = engine.eval("new ArrayBuffer(1).transferToImmutable()");
+        assert_eq!(quickjs::calls::JS_IsImmutableArrayBuffer(frozen), 1);
 
         // `instanceof` honours `Symbol.hasInstance`; the ordinary form does not.
         let target = engine.eval("class C {}; C");

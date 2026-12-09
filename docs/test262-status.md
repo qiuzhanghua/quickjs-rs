@@ -66,9 +66,9 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23740（100%）** |
+| **可运行中通过** | **18406（100%）** | **23740（100%）** |
 | 可运行中失败 | **0** | **0** |
-| 跳过——引擎没这个功能 | 5257 | 70 |
+| 跳过——引擎没这个功能 | 5202 | 70 |
 | 跳过——runner 没这个能力 | 287 | 22 |
 | 跳过——用例与它自己引的规范矛盾 | 1 | 0 |
 
@@ -142,15 +142,14 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 按部件（仅可运行，取自 `docs/test262-baseline.txt.gz`，与第 2 节同一份测量）：
 
-| 部件 | 失败数 | 可运行 |
-|---|---|---|
-| TypedArray | 1 | 1438 |
+**没有失败面。** `test/built-ins` 的可运行集 18406 条全过，64 个部件各自 0 失败
+（最大的五个是 Object 3409、Array 3067、RegExp 1854、TypedArray 1445、String 1218）。
+`test/language` 的 23740 条同样全过。
 
-其余部件（Object、Array、Function、Proxy、Map、Set、Error、JSON、Math、Number、Reflect、
-Symbol、BigInt、Date、TypedArrayConstructors、DataView、DisposableStack、SuppressedError…）
-**全是 0**。
+下面两张表是**历史记录**，写的是失败面曾经的样子；它们在 v0.18.1 归零之后就只作参照，
+不再描述当前状态。要判断某个形态是否还在，重跑 `TEST262_SIGNATURES=1`。
 
-合计 1 条，对上第 2 节的「可运行中失败」。
+合计当时 1 条，对上那时的「可运行中失败」。现在是 0。
 
 **这张表曾经整整落后两轮**，而且落后得很难看：它写着 `Promise` 372、`Array` 276、
 `TypedArray` 210，实际是 46、147、74。原因正是它上面那句话——表是手抄的，没有机制逼它
@@ -161,8 +160,8 @@ Symbol、BigInt、Date、TypedArrayConstructors、DataView、DisposableStack、S
 是 4.21/4.23/4.36 三轮之和；`TypedArray` 从 210 降到 74 是 4.34–4.36；`String` 从 222 降到
 120 是 4.42 的 `toLocale*` 一族（52 条）；`Math` 整组出榜（58 → 16，8 个超越函数补上），
 `Map` 从 67 到 31 是 `getOrInsert*`（23 条）加 `-0` 归一化。
-`RegExp` 现在是最大的一簇（132 条），集中在 `v` 模式的语法边角（`unicodeSets` 29 条）与
-`Object` 的 `toString`/`valueOf` 一族（129 条）。
+`RegExp` 那时是最大的一簇（132 条），集中在 `v` 模式的语法边角（`unicodeSets` 29 条）与
+`Object` 的 `toString`/`valueOf` 一族（129 条）。两簇现在都是 0。
 
 按失败形态（同一缺陷会聚成一类；`TEST262_SIGNATURES=1` 的实测输出）：
 
@@ -3584,6 +3583,93 @@ nullish 而不整体装箱，是为了不扔掉字符串索引的快路径。
 `TypedArray.prototype.sort` 的默认比较是 `SortCompare`：`NaN` 排最后、`-0` 在 `+0` 前、比较器
 返回值要 `ToNumber`；`reduce(fn, undefined)` 的初始值是「**传了**」；`join` 的 separator 走
 `ToString`（Symbol → `TypeError`）。
+
+### 4.71 不可变 `ArrayBuffer` 提案：三个属性、九个拒绝点（✅ 已修，+55 例）
+
+全量 `test/built-ins` **18351 → 18406（100%）**，`test/language` 仍 **23740/23740**，
+逐用例 **+55 / −0**，无回归。跳过表里的 `immutable-arraybuffer` 随之删除；同时把
+`import-bytes` 单独列进跳过表——它此前只是被这条 feature 顺带挡住，见末尾。
+
+#### （a）提案缺失被记成了一整条「未实现的提案」
+
+`ArrayBuffer.prototype.immutable`、`sliceToImmutable`、`transferToImmutable` 三个属性
+不存在，`IsImmutableBuffer` 的九处拒绝也全不存在，但跳过表里只有一行
+`feature:immutable-arraybuffer`。于是 55 条用例既不算通过也不算失败，读起来像"一个我们
+不做的提案"。这和 `uint8array-base64`（§4.43）、`await-dictionary` 是同一种错：
+**一个缺失的属性被记成一条缺失的提案，通过率就永远看不见它。**
+
+#### （b）「检查在转换之前」和「检查在转换之后」是两件事，必须逐条对规范
+
+这一族里最难的不是加拒绝，而是**每个拒绝点相对 `ToIndex`/`ToNumber` 的位置**，而位置
+本身可观察：
+
+| 调用 | 拒绝必须在 | 用例怎么看见 |
+|---|---|---|
+| `DataView.prototype.setInt8` | `ToIndex(offset)` **之前** | 断言参数读取日志是 `[]` |
+| `resize(newLength)` | `ToIndex(newLength)` **之前** | 同上，`calls` 必须是 `[]` |
+| `transfer`/`transferToImmutable` | 转换**之后** | `valueOf` 里 detach 源仍然要跑 |
+| `sliceToImmutable(start,end)` | 转换**之前**（先查槽） | `this-is-not-detached` 的日志为 `[]` |
+| `TypedArray.prototype.set` | 参数转换之前 | `valueOf` 不跑 |
+| `setFromBase64`/`setFromHex` | 参数读取之前 | 空串与非空串两个用例都要求 |
+
+把 `resize` 的检查放在 `ToIndex` 后面，`this-is-immutable-arraybuffer-object` 就报
+`Actual [newLength.valueOf]`；放在前面，`coerced-new-length-detach` 仍然要求**已 detach**
+的 buffer 也先跑 `valueOf`。两条都在同一个函数里，所以那个函数里有且只有一个检查在前。
+
+#### （c）`[[Set]]` 的「拒绝」不是「静默跳过」
+
+`ta[0] = v` 在 detach 的 buffer 上是 no-op，在 immutable 的 buffer 上必须是**失败**：
+strict 抛 `TypeError`、`Reflect.set` 答 `false`、sloppy 什么都不发生但也不创建属性。
+实现里 `typed_array_set` 返回 `Some(Err(reason))` 正是这个区分，但 `Reflect.set` 走的是
+`set_property_with_key_receiver` 的**分派**分支，那条分支早退成 `Ok(true)`，于是
+`immutable-buffer-key-is-canonical-prototype-chain-strict` 见到"没有异常"。两处都要加。
+
+#### （d）`[[DefineOwnProperty]]` 与代理共享一个「部分描述符」通道
+
+immutable buffer 上索引自身的描述符是
+`{[[Value]]: v, [[Writable]]: false, [[Enumerable]]: true, [[Configurable]]: false}`，
+§10.4.5.1 让 `Desc` **对它**做 `ValidateAndApplyPropertyDescriptor`。所以
+`{writable: false}` 是成功的空操作，`{}` 也是。第一版把 `define_property_on` 合并后的
+完整描述符交下去，合并把 `writable` 补成了 `previous` 的值，`{}` 于是被当成
+`{writable: false, value: <当前值>}`——而目标上的 `[[Writable]]` 是 `false`、
+`[[Configurable]]` 也是 `false`，那个"完整"描述符就自相矛盾地返回了 `false`。
+
+修法不是再写一套合并，而是复用代理那条已有的通道：`descriptor_fields` 记的是
+「`Desc` **命名了**哪些字段」，代理需要它是因为 §10.5.4 的不变量就是这么写的，typed
+array 需要它是因为 §10.4.5.1 引用的是同一个 `Desc`。
+
+#### （e）`%TypedArray%.from` 的 array-like：构造在取元素**之前**
+
+`from/custom-ctor-returns-immutable-arraybuffer` 拿 array-like 做源，期望日志是
+`[get @@iterator, get length, construct(1)]`。实现里先把所有元素读进 `Vec` 再构造，
+于是 `get source[0]` 出现在 `construct(1)` 前面。§23.2.1.2.1 的步骤 8–12 是
+「`ToObject` → `LengthOfArrayLike` → **构造** → 循环里逐个 `Get`」，数组元素不能提前取。
+
+同一条用例的 iterable 那一半暴露了第二个错：`has_iterator` 读一次 `@@iterator`，
+`collect_iterable` 里 `get_iterator` 又读一次，日志里就有两个 `get @@iterator`。
+`GetMethod` 的结果必须传下去（`Interp::iterator_method` + `collect_with_method`）。
+
+#### （f）`String.prototype.trim` 的空白集与 `ToNumber` 共用一份
+
+`transferToImmutable("\ufeff 1 ")` 得到 0 个字节。`string_to_number` 用的是
+`str::trim`，它按 Unicode `White_Space` 裁——`U+FEFF` 不在里面，于是
+`"\ufeff 1 "` 没被裁干净，数字字面量检查失败答 `NaN`，`ToIntegerOrInfinity(NaN)` 就是 `0`。
+空白集的定义原本在 `builtins/string.rs` 里（而且写得很细，`U+0085`/`U+FEFF` 两个方向的差异
+都记着），但 `ToNumber` 用的是另一份。现在只有一份，在 `value::is_js_whitespace`。
+
+#### （g）删掉 `immutable-arraybuffer` 会露出 `import-bytes`
+
+那 5 条 `test/language/import/import-bytes/*` 同时带 `immutable-arraybuffer` 和
+`import-bytes` 两个 feature，此前被前者挡住。它们要的是 `CreateBytesModule`，是另一个
+提案，所以现在按自己的名字进跳过表——**一个 feature 挡住的用例，只有在删掉它的时候才
+知道自己还挡着什么。**
+
+#### （h）C ABI 的两个函数从占位变成真的
+
+`JS_IsImmutableArrayBuffer` 原来恒答 `0`，`JS_SetImmutableArrayBuffer` 恒答 `-1`，注释的
+理由是"本引擎没有这个扩展"。扩展现在有了，占位就成了**谎**：调用方看到 `0` 会以为 buffer
+可写，写进去才被拒。现在按头文件的三态契约答（`-1` 表示不是 ArrayBuffer）、冻结后答
+`1`、解冻答 `-1`（提案里没有解冻）。
 
 ### 4.70 作用域与声明：六个根因，二十八个用例（✅ 已修，+28 例）
 

@@ -2040,6 +2040,90 @@ fn regexp_constructor_reads_the_flags_even_without_a_pattern() {
     );
 }
 
+/// The `Name: message` a throw produces, without the stack — for assertions about *which*
+/// error happened rather than how the trace reads.
+fn thrown(source: &str) -> String {
+    eval(&format!(
+        "try {{ {source} }} catch (e) {{ print(e.name + ': ' + e.message) }}"
+    ))
+    .trim_end()
+    .to_string()
+}
+
+#[test]
+fn regexp_compile_repoints_the_object_in_place_and_leaves_it_intact_on_failure() {
+    // Annex B B.2.4. `compile` is the only way to change what an *existing* regexp matches,
+    // so the object identity has to survive — that is the whole reason it exists rather than
+    // the program assigning a fresh regexp.
+    assert_eq!(
+        eval(
+            "var re = /a/g, same = re, ret = re.compile('b+', 'gi');\n\
+             print([ret === same, re === same, re.source, re.flags].join(' '))"
+        ),
+        "true true b+ gi\n"
+    );
+    assert_eq!(
+        eval("var r = /a/g; r.compile('b'); print(r.test('b'))"),
+        "true\n"
+    );
+    // Step 6 resets `lastIndex`, which is otherwise untouched by the recompile.
+    assert_eq!(
+        eval("var r = /a/g; r.lastIndex = 7; r.compile('c'); print(r.lastIndex)"),
+        "0\n"
+    );
+    // A RegExp *pattern* is copied with its matcher and its own flags; passing flags beside
+    // it is a `TypeError` rather than an override.
+    assert_eq!(
+        eval("var r = /a/; r.compile(/x/y); print(r.source + '|' + r.flags)"),
+        "x|y\n"
+    );
+    assert_eq!(
+        thrown("var r = /a/; r.compile(/x/y, 'g')"),
+        "TypeError: flags must be undefined when the pattern is a RegExp"
+    );
+    // `undefined` is the empty pattern, not the text "undefined".
+    assert_eq!(
+        eval("var r = /a/; r.compile(undefined); print(r.source, r.flags === '')"),
+        "(?:) true\n"
+    );
+    // A non-RegExp pattern goes through `ToString`, so the conversion runs script.
+    assert_eq!(
+        eval("var r = /a/; r.compile({toString(){return 'z'}}); print(r.source)"),
+        "z\n"
+    );
+    // **The failure rule**: a pattern that does not compile throws and leaves the object
+    // matching exactly what it matched before. Mutating the fields first and validating
+    // after would pass every assertion above and fail only this one.
+    assert_eq!(
+        eval(
+            "var r = /keep/;\n\
+             try { r.compile('('); } catch (e) {}\n\
+             print(r.source, r.flags === '', r.test('keep'))"
+        ),
+        "keep true true\n"
+    );
+    assert_eq!(
+        thrown("var r = /a/; r.compile('a', 'zz')"),
+        "SyntaxError: invalid regular expression flags"
+    );
+    // `RequireInternalSlot`, not `IsRegExp`: a `@@match`-only object is rejected, which is
+    // where this part company with the constructor.
+    assert_eq!(
+        thrown("RegExp.prototype.compile.call({}, 'a')"),
+        "TypeError: method called on a non-RegExp"
+    );
+    // The tail is an ordinary `Set`, so a `lastIndex` a script made non-writable makes the
+    // call throw — after the pattern has already been swapped, as in the reference.
+    assert_eq!(
+        thrown(
+            "var r = /q/;\n\
+             Object.defineProperty(r, 'lastIndex', {value: 5, writable: false});\n\
+             r.compile('w')"
+        ),
+        "TypeError: 'lastIndex' is read-only"
+    );
+}
+
 #[test]
 fn a_regexp_subclass_gets_its_own_prototype() {
     // `RegExpAlloc(new.target)` reads the prototype from `new.target`, so the `super()` of

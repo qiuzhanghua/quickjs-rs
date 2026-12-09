@@ -947,13 +947,54 @@ pub fn to_int32(value: f64) -> i32 {
     wrapped as i32
 }
 
+/// Whether `c` is in ECMAScript's `WhiteSpace ∪ LineTerminator` (§11.2, §11.3).
+///
+/// **Deliberately not `char::is_whitespace`**, which is Unicode `White_Space`. The two sets
+/// differ in both directions and each difference is a test262 case:
+///
+/// * `U+FEFF` (ZWNBSP) is ECMAScript WhiteSpace (it is in the *Other* category there) but
+///   not `White_Space`, so `char::is_whitespace` left it in place where `trim` must remove it;
+/// * `U+0085` (NEL) *is* `White_Space` but is not ECMAScript whitespace, so the standard
+///   library removed it where `trim` must keep it.
+///
+/// `U+180E` (Mongolian vowel separator) left the set in Unicode 6.3 and both agree on
+/// excluding it today.
+///
+/// It lives here rather than in `builtins::string` because `ToNumber` is the other half of
+/// the same set: `String.prototype.trim` and `Number("…")` have to agree on exactly which
+/// characters to strip, and when they did not —
+/// `ArrayBuffer/prototype/transferToImmutable/new-length-coercion` converts
+/// `"\u{feff} 1 "` through `ToNumber` — the whitespace survived into the numeric literal and
+/// the parse answered `NaN`, which `ToIntegerOrInfinity` then turned into `0`.
+pub fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'            // TAB
+        | '\u{000A}'          // LF
+        | '\u{000B}'          // VT
+        | '\u{000C}'          // FF
+        | '\u{000D}'          // CR
+        | '\u{0020}'          // SP
+        | '\u{00A0}'          // NBSP
+        | '\u{1680}'          // OGHAM SPACE MARK
+        | '\u{2000}'
+            ..='\u{200A}' // EN QUAD .. HAIR SPACE
+        | '\u{2028}'          // LS
+        | '\u{2029}'          // PS
+        | '\u{202F}'          // NARROW NBSP
+        | '\u{205F}'          // MEDIUM MATHEMATICAL SPACE
+        | '\u{3000}'          // IDEOGRAPHIC SPACE
+        | '\u{FEFF}' // ZWNBSP
+    )
+}
+
 /// `ToNumber` applied to a string.
 ///
 /// Leading and trailing whitespace is allowed; anything else must be a valid
 /// numeric literal, because a failed parse is `NaN` rather than a prefix match.
 /// The empty string is `0`, which is a common source of surprise.
 pub fn string_to_number(text: &str) -> f64 {
-    let trimmed = text.trim();
+    let trimmed = text.trim_matches(is_js_whitespace);
     if trimmed.is_empty() {
         return 0.0;
     }
