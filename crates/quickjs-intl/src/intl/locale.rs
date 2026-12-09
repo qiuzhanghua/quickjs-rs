@@ -236,7 +236,7 @@ impl LocaleId {
         for (index, _) in self.canonical.match_indices('-') {
             // A singleton is a single-character subtag: `-u-`, `-t-`, `-x-`.
             let after = index + 1;
-            if after + 1 <= bytes.len() && bytes[after] != b'-' {
+            if after < bytes.len() && bytes[after] != b'-' {
                 let rest = &self.canonical[after..];
                 if rest.len() == 1 || rest.as_bytes()[1] == b'-' {
                     return (&self.canonical[..index], &self.canonical[index..]);
@@ -455,8 +455,7 @@ fn has_no_duplicate_variants(extension: &str) -> bool {
 /// unusual: an empty extension, a repeated singleton, and a subtag that is itself a singleton.
 fn is_well_formed_extension(extension: &str) -> bool {
     let mut seen: Vec<char> = Vec::new();
-    let mut subtags = extension.split('-').filter(|s| !s.is_empty());
-    while let Some(subtag) = subtags.next() {
+    for subtag in extension.split('-').filter(|s| !s.is_empty()) {
         if subtag.len() == 1 {
             let singleton = subtag.chars().next().expect("length checked");
             if seen.contains(&singleton) {
@@ -740,15 +739,13 @@ impl LocaleParts {
         if let Some(language) = &self.language {
             tag.push_str(language);
         }
-        for part in [&self.script, &self.region, &self.variants] {
-            if let Some(part) = part {
-                for subtag in part.split('-') {
-                    if subtag.is_empty() {
-                        continue;
-                    }
-                    tag.push('-');
-                    tag.push_str(subtag);
-                }
+        for part in [&self.script, &self.region, &self.variants]
+            .into_iter()
+            .flatten()
+        {
+            for subtag in part.split('-').filter(|subtag| !subtag.is_empty()) {
+                tag.push('-');
+                tag.push_str(subtag);
             }
         }
         if !self.keywords.is_empty() {
