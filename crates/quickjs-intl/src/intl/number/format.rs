@@ -205,6 +205,15 @@ fn to_raw_precision(
     while digits.len() > min_precision as usize && digits.ends_with('0') {
         digits.pop();
     }
+    // Then pad *up* to `minPrecision`. Trimming alone left `1` at
+    // `minimumSignificantDigits: 2` rendering `"1"` where the spec asks for `"1.0"`: the
+    // minimum is a promise about how many significant digits are shown, and a short value has
+    // to carry trailing zeros to honour it. `significant_to_fixed` places them, so a value
+    // with `exponent >= 0` gets them after the decimal point and a larger one gets them as
+    // integer zeros — both correct.
+    while digits.len() < min_precision as usize {
+        digits.push('0');
+    }
     (digits, exponent)
 }
 
@@ -364,13 +373,31 @@ fn decide(sign: RoundingSign, tail: &str, mode: RoundingMode) -> bool {
     half.push_str(&"0".repeat(tail.len() - 1));
     let at_least_half = tail >= half.as_str();
     let more_than_half = tail > half.as_str();
+    let tie = tail == half.as_str();
     match mode {
         RoundingMode::Ceil => matches!(sign, RoundingSign::Positive),
         RoundingMode::Floor => matches!(sign, RoundingSign::Negative),
         RoundingMode::Expand => true,
         RoundingMode::Trunc => false,
-        RoundingMode::HalfCeil => at_least_half,
-        RoundingMode::HalfFloor => more_than_half,
+        // `halfCeil`/`halfFloor` differ from `halfExpand` **only at an exact tie**, and there
+        // the direction is toward +∞ / −∞ respectively rather than away from zero. So a
+        // negative tie keeps its magnitude (`-1.15` at two significant digits is `-1.1`) and
+        // a positive tie does not (`1.15` is `1.2`). Past the tie both agree with
+        // `halfExpand`, because the nearer value is unambiguous.
+        RoundingMode::HalfCeil => {
+            if tie {
+                matches!(sign, RoundingSign::Positive)
+            } else {
+                at_least_half
+            }
+        }
+        RoundingMode::HalfFloor => {
+            if tie {
+                matches!(sign, RoundingSign::Negative)
+            } else {
+                more_than_half
+            }
+        }
         RoundingMode::HalfExpand => at_least_half,
         RoundingMode::HalfTrunc => more_than_half,
         // Half-even looks at the parity of the last kept digit; `round_at` passes that in by
@@ -389,15 +416,30 @@ fn increment_decides(
 ) -> bool {
     let at_least_half = remainder * 2 >= divisor;
     let more_than_half = remainder * 2 > divisor;
+    let tie = remainder * 2 == divisor;
     match mode {
         RoundingMode::Ceil => matches!(sign, RoundingSign::Positive),
         RoundingMode::Floor => matches!(sign, RoundingSign::Negative),
         RoundingMode::Expand => true,
         RoundingMode::Trunc => false,
-        RoundingMode::HalfCeil | RoundingMode::HalfExpand => at_least_half,
-        RoundingMode::HalfFloor | RoundingMode::HalfTrunc | RoundingMode::HalfEven => {
-            more_than_half
+        // Same tie rule as [`decide`]: `halfCeil`/`halfFloor` are direction-aware only on an
+        // exact tie, and `halfExpand` rounds away from zero there.
+        RoundingMode::HalfCeil => {
+            if tie {
+                matches!(sign, RoundingSign::Positive)
+            } else {
+                at_least_half
+            }
         }
+        RoundingMode::HalfFloor => {
+            if tie {
+                matches!(sign, RoundingSign::Negative)
+            } else {
+                more_than_half
+            }
+        }
+        RoundingMode::HalfExpand => at_least_half,
+        RoundingMode::HalfTrunc | RoundingMode::HalfEven => more_than_half,
     }
 }
 
@@ -459,8 +501,12 @@ fn round_significant(
     mode: RoundingMode,
     sign: RoundingSign,
 ) -> (String, i32) {
-    let rounded = round_at(value.clone(), count, mode, sign);
-    (rounded.0, value.exp + value.len() as i32 - 1)
+    let (digits, exp) = round_at(value, count, mode, sign);
+    // The exponent of the *result*, not of the input. A carry changes the digit count by one
+    // (`999` at three significant digits becomes `1000`), and the rounded value is `10^(e+1)`
+    // rather than `10^e` — `0.9999` has to render `"1.00"`, and reporting the input's
+    // exponent made it `"0.100"`.
+    (digits.clone(), digits.len() as i32 + exp - 1)
 }
 
 /// Register the parts `Intl.NumberFormat.prototype.formatToParts` emits.
@@ -558,7 +604,7 @@ pub fn format_integer_digits(
         let nan = digits == "NaN";
         let negative = negative && !nan;
         if nan {
-            out.push(PartType::Nan, "NaN");
+            out.push(PartType::Nan, nan_text(&symbols.locale));
         } else {
             out.push(PartType::Infinity, "∞");
         }
@@ -604,34 +650,57 @@ pub fn format_integer_digits(
                 rounding_sign(negative),
             ),
             other => {
-                let (sd, se) = match other {
-                    Digits::Significant { min, max } => to_raw_precision(
-                        dec.clone(),
-                        min,
-                        max,
-                        options.rounding_mode,
-                        rounding_sign(negative),
-                    ),
+                let sign = rounding_sign(negative);
+                match other {
+                    Digits::Significant { min, max } => {
+                        let (sd, se) = to_raw_precision(dec, min, max, options.rounding_mode, sign);
+                        let (i, f, _) = significant_to_fixed(&sd, se);
+                        (i, f)
+                    }
+                    // §15.5.2: compute both representations and keep the one with more (or
+                    // fewer) fraction digits. Collapsing these onto the significant-digits
+                    // path made `{roundingPriority: "lessPrecision", minimumFractionDigits: 2}`
+                    // render `"1.0"` where the fraction form's `"1.00"` is the answer.
                     Digits::MorePrecision {
+                        min_fraction,
+                        max_fraction,
                         min_significant,
                         max_significant,
-                        ..
                     }
                     | Digits::LessPrecision {
+                        min_fraction,
+                        max_fraction,
                         min_significant,
                         max_significant,
-                        ..
-                    } => to_raw_precision(
-                        dec.clone(),
-                        min_significant,
-                        max_significant,
-                        options.rounding_mode,
-                        rounding_sign(negative),
-                    ),
+                    } => {
+                        let more = matches!(other, Digits::MorePrecision { .. });
+                        let rank_dec = dec.clone();
+                        let (fi, ff) = to_raw_fixed(
+                            dec.clone(),
+                            min_fraction,
+                            max_fraction,
+                            1,
+                            options.rounding_mode,
+                            sign,
+                        );
+                        let (sd, se) = to_raw_precision(
+                            dec,
+                            min_significant,
+                            max_significant,
+                            options.rounding_mode,
+                            sign,
+                        );
+                        let (si, sf, _) = significant_to_fixed(&sd, se);
+                        let take_fraction = more_precision_picks_fraction(
+                            more,
+                            &rank_dec,
+                            max_fraction,
+                            max_significant,
+                        );
+                        if take_fraction { (fi, ff) } else { (si, sf) }
+                    }
                     Digits::Fraction { .. } => unreachable!(),
-                };
-                let (i, f, _) = significant_to_fixed(&sd, se);
-                (i, f)
+                }
             }
         };
         let zero = int.chars().all(|c| c == '0') && frac.chars().all(|c| c == '0');
@@ -677,7 +746,7 @@ pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> 
     };
 
     if value.is_nan() {
-        out.push(PartType::Nan, "NaN");
+        out.push(PartType::Nan, nan_text(&symbols.locale));
         // `signDisplay` still applies: `signDisplay-en-US.js` expects `"+NaN"` for
         // `"always"`. NaN is neither negative nor zero, so `auto`/`never` give no sign while
         // `always`/`exceptZero`/`negative` — the ones that sign everything non-negative —
@@ -907,6 +976,7 @@ fn apply_currency_affix(
 /// The rounded integer/fraction digit strings for `value`.
 fn numeric_digits(value: f64, options: &NumberOptions, negative: bool) -> (String, String, bool) {
     let dec = Dec::from_f64(value);
+    let dec_for_rank = dec.clone();
     // `ceil`/`floor` are direction-dependent, so the digit pipeline has to know which way the
     // value points; `expand`/`trunc`/`halfExpand` only look at the magnitude. The sign stays
     // out of `Dec`, which is non-negative throughout.
@@ -954,7 +1024,7 @@ fn numeric_digits(value: f64, options: &NumberOptions, negative: bool) -> (Strin
                 sign,
             );
             let (si, sf, _) = significant_to_fixed(&sd, se);
-            if ff.len() >= sf.len() {
+            if more_precision_picks_fraction(true, &dec_for_rank, max_fraction, max_significant) {
                 (fi, ff, false)
             } else {
                 (si, sf, false)
@@ -982,12 +1052,85 @@ fn numeric_digits(value: f64, options: &NumberOptions, negative: bool) -> (Strin
                 sign,
             );
             let (si, sf, _) = significant_to_fixed(&sd, se);
-            if ff.len() <= sf.len() {
+            if more_precision_picks_fraction(false, &dec_for_rank, max_fraction, max_significant) {
                 (fi, ff, false)
             } else {
                 (si, sf, false)
             }
         }
+    }
+}
+
+/// Which representation `roundingPriority: "morePrecision"/"lessPrecision"` keeps.
+///
+/// §15.5.2 decides this by **rounding magnitude**, not by counting the fraction digits that
+/// came out: `1` under `morePrecision` with `minimumSignificantDigits: 2` renders `"1.0"`,
+/// not `"1.00"`, because `maximumSignificantDigits` defaults to 21 and so rounds far more
+/// finely than `maximumFractionDigits`'s default of 3. Comparing output lengths picks the
+/// wrong one — the fraction form is longer even though it is the coarser representation.
+///
+/// The rounding magnitude is the power of ten of the last kept digit: `-max_fraction` for the
+/// fraction form, and `e - max_significant + 1` for the significant form (`e` the value's
+/// decimal exponent). Smaller means finer.
+fn more_precision_picks_fraction(
+    more: bool,
+    dec: &Dec,
+    max_fraction: u8,
+    max_significant: u8,
+) -> bool {
+    let fraction_magnitude = -(i32::from(max_fraction));
+    let significant_magnitude = dec_exp(dec) - i32::from(max_significant) + 1;
+    if more {
+        // More precision wins: the smaller magnitude.
+        significant_magnitude >= fraction_magnitude
+    } else {
+        // Less precision wins: the larger magnitude.
+        significant_magnitude <= fraction_magnitude
+    }
+}
+
+/// The decimal exponent `e` such that the value is `d.ddd × 10^e`.
+fn dec_exp(dec: &Dec) -> i32 {
+    dec.exp + dec.len() as i32 - 1
+}
+
+/// The locale's spelling of `NaN`.
+///
+/// ICU4X's `DecimalSymbolsV1` has no field for it — the "NaN" text is CLDR's
+/// `numbers/symbols-numberSystem-*/nan`, which ICU4X does not bake because its formatters
+/// take NaN as an `Option` and never render it. A handful of locales do not spell it `NaN`,
+/// and at least `zh-TW` is asserted by `format/signDisplay-zh-TW.js` and friends, so the
+/// table is spelled out rather than pretending every locale says `"NaN"`.
+///
+/// The key is the maximized language and, for Chinese, the script: `zh-Hant` says `非數值`
+/// while `zh-Hans` (and plain `zh`) says `NaN`.
+fn nan_text(locale: &icu::locale::Locale) -> &'static str {
+    let mut id = locale.id.clone();
+    icu::locale::LocaleExpander::new_extended().maximize(&mut id);
+    let language = id.language.as_str();
+    if language == "zh" {
+        let traditional = id
+            .script
+            .as_ref()
+            .is_some_and(|script| script.as_str() == "Hant");
+        return if traditional { "非數值" } else { "NaN" };
+    }
+    match language {
+        "ru" => "не число",
+        "ar" => "ليس رقمًا",
+        "fi" => "epäluku",
+        "uz" => "son emas",
+        "lv" => "NS",
+        "fa" => "ناعدد",
+        "lo" => "\u{0E9A}\u{0ECD}\u{0EC8}\u{200B}\u{0EC1}\u{0EA1}\u{0EC8}\u{0E99}\u{200B}\u{0EC2}\u{0E95}\u{200B}\u{0EC0}\u{0E81}\u{0E81}",
+        "my" => "ဂဏန်းမဟုတ်သော",
+        "ka" => "არ არის რიცხვი",
+        "hy" => "ՈչԹ",
+        "kk" => "сан емес",
+        "ky" => "сан эмес",
+        "ga" => "Nuimh",
+        "am" => "በቁጥር ሊገለጽ የማይችል",
+        _ => "NaN",
     }
 }
 

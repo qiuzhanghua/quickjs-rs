@@ -214,6 +214,25 @@ fn get_canonical_locales(interp: &mut Interp<'_>, _this: Value, args: &[Value]) 
 /// every well-formed tag. Phases B–E narrow this when a formatter genuinely cannot serve a
 /// locale; until then, reporting the tag as supported is accurate for what exists.
 fn supported_locales_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    filter_locales(interp, args, |_tag| true)
+}
+
+/// `FilterLocales` with an explicit "has data" predicate.
+///
+/// `Intl.supportedLocalesOf` answers for the namespace as a whole and accepts every
+/// well-formed tag; a specific constructor passes [`number_format::is_supported_locale`]-style
+/// knowledge instead, because `Intl.NumberFormat.supportedLocalesOf(["zxx"])` must be `[]` —
+/// `supportedLocalesOf/basic.js` and `supportedLocalesOf-default-locale-and-zxx-locale.js`
+/// both require "no linguistic content" to be filtered out.
+///
+/// The tag is reported **with its extensions**, unchanged: `-u-nu-invalid` does not affect
+/// whether a locale is supported, and `supportedLocalesOf-unicode-extensions-ignored.js`
+/// compares the returned strings verbatim.
+fn filter_locales(
+    interp: &mut Interp<'_>,
+    args: &[Value],
+    has_data: impl Fn(&str) -> bool,
+) -> JsResult<Value> {
     let requested = canonicalize_locale_list(interp, arg(args, 0))?;
     // Step 2: `options` is read for its `localeMatcher` only, and this implementation has one
     // matcher, so the value is validated and then has no effect. Validated rather than ignored
@@ -224,7 +243,7 @@ fn supported_locales_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -
         if let Some(value) = interp.get_property(&options, "localeMatcher")?
             && !matches!(value, Value::Undefined)
         {
-            let text = interp.to_js_string(&value)?;
+            let text = interp.to_string_strict(&value)?;
             if text != "lookup" && text != "best fit" {
                 return Err(interp.range_error(format!("\"{text}\" is not a localeMatcher")));
             }
@@ -232,6 +251,7 @@ fn supported_locales_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -
     }
     let elements = requested
         .into_iter()
+        .filter(|tag| has_data(tag))
         .map(|text| interp.string(text))
         .collect();
     Ok(Value::Object(interp.new_array(elements)))
@@ -255,15 +275,37 @@ pub fn canonicalize_locale_list(interp: &mut Interp<'_>, locales: Value) -> JsRe
     }
 
     // A lone string is wrapped, not iterated — otherwise `"en"` would become `["e", "n"]`.
-    let items: Vec<Value> = match &locales {
-        Value::String(text) => vec![Value::String(text.clone())],
+    match &locales {
+        Value::String(text) => {
+            let items = vec![Value::String(text.clone())];
+            canonicalize_items(items, interp)
+        }
         Value::Object(object) => {
             let object = object.clone();
             // `Array.prototype.push` is read once (`overriden-push.js`) and the length is
-            // read before iterating, so a poisoned `push` cannot change the result. The
-            // engine's `array_from_iterable`-style loop is not used here because a *string*
-            // iteratee would split into code points; ECMA-402 wants one element per entry.
-            array_like_values(interp, &object)?
+            // read before iterating, so a poisoned `push` cannot change the result.
+            let length = array_like_length(interp, &object)?;
+            // §9.2.1 step 7 is a *loop*, not a snapshot: `to-string.js` has the element at
+            // index 0 write `locales[1]` from its `toString`, and the new element must be
+            // picked up when the loop reaches index 1. So the array-like is read lazily,
+            // index by index, interleaved with the canonicalization below.
+            let mut result: Vec<String> = Vec::new();
+            for index in 0..length {
+                // Step 7.b/7.c: `HasProperty` first, and a missing index is *skipped* rather
+                // than read as `undefined`. Both halves are observable through a `Proxy`:
+                // `constructor-locales-hasproperty.js` counts one `has` trap per index, and
+                // `constructor-locales-get-tostring.js` asserts that only the present indices
+                // reach the `get` trap.
+                let key = interp.property_key(&crate::object::index_value(index))?;
+                if !interp.has_property_key(&object, &key)? {
+                    continue;
+                }
+                let item = interp
+                    .get_property_key(&object, &key)?
+                    .unwrap_or(Value::Undefined);
+                push_canonical(interp, &mut result, item)?;
+            }
+            Ok(result)
         }
         // §9.2.1 step 2 runs `ToObject` on anything else — including `false`, `1` and
         // `NaN` — and then reads `length` off the wrapper. A number or boolean has no
@@ -272,74 +314,78 @@ pub fn canonicalize_locale_list(interp: &mut Interp<'_>, locales: Value) -> JsRe
         // `Number.prototype[0]`/`length` planted on the wrapper make it `["en-US"]`.
         // `null` cannot be wrapped and is a `TypeError`; every other primitive can, and then
         // has no `length` so the list is empty.
-        Value::Null => {
-            return Err(interp.type_error("Intl locales must not be null"));
-        }
+        Value::Null => Err(interp.type_error("Intl locales must not be null")),
         _ => {
             let wrapper = interp.object_from(&locales)?;
-            array_like_values(interp, &wrapper)?
+            let length = array_like_length(interp, &wrapper)?;
+            let mut items = Vec::new();
+            for index in 0..length {
+                let key = interp.property_key(&crate::object::index_value(index))?;
+                if !interp.has_property_key(&wrapper, &key)? {
+                    continue;
+                }
+                items.push(
+                    interp
+                        .get_property_key(&wrapper, &key)?
+                        .unwrap_or(Value::Undefined),
+                );
+            }
+            canonicalize_items(items, interp)
+        }
+    }
+}
+
+/// Canonicalize one already-read element and append it if it is a new tag.
+///
+/// §9.2.1 step 7.c.ii/iii: each element must be a String or an Object. Anything else —
+/// `null`, `undefined`, `true`, a number, a symbol — is a `TypeError`, *not* a `RangeError`
+/// from the parsed result. `error-cases.js` separates the two classes precisely on that
+/// boundary: `[null]`/`[undefined]`/`[true]`/`[NaN]`/`[2]`/`[Symbol()]` are all
+/// `TypeError`s, while `""` and `"en-us-"` are `RangeError`s.
+fn push_canonical(interp: &mut Interp<'_>, result: &mut Vec<String>, item: Value) -> JsResult<()> {
+    let text = match &item {
+        Value::Object(object) => match interp.internal_get(object, SLOT_LOCALE) {
+            Some(slot) => slot.to_js_string(),
+            None => interp.to_js_string(&item)?,
+        },
+        Value::String(text) => text.to_string_lossy().into_owned(),
+        _ => {
+            return Err(interp.type_error("Intl locales elements must be strings or objects"));
         }
     };
+    let canonical = parse_locale_or_throw(interp, &text)?;
+    if !result.contains(&canonical) {
+        result.push(canonical);
+    }
+    Ok(())
+}
 
+/// The `[String]` / primitive-wrapper paths of [`canonicalize_locale_list`], which have no
+/// observable per-index reads to interleave with.
+fn canonicalize_items(items: Vec<Value>, interp: &mut Interp<'_>) -> JsResult<Vec<String>> {
     let mut result: Vec<String> = Vec::new();
     for item in items {
-        // §9.2.1 step 4: each element must be a String or an Object. Anything else — `null`,
-        // `undefined`, `true`, a number, a symbol — is a `TypeError`, *not* a `RangeError` from
-        // the parsed result. `error-cases.js` separates the two classes precisely on that
-        // boundary: `[null]`/`[undefined]`/`[true]`/`[NaN]`/`[2]`/`[Symbol()]` are all
-        // `TypeError`s, while `""` and `"en-us-"` are `RangeError`s.
-        let text = match &item {
-            Value::Object(object) => match interp.internal_get(object, SLOT_LOCALE) {
-                Some(slot) => slot.to_js_string(),
-                None => interp.to_js_string(&item)?,
-            },
-            Value::String(text) => text.to_string_lossy().into_owned(),
-            _ => {
-                return Err(interp.type_error("Intl locales elements must be strings or objects"));
-            }
-        };
-        let canonical = parse_locale_or_throw(interp, &text)?;
-        if !result.contains(&canonical) {
-            result.push(canonical);
-        }
+        push_canonical(interp, &mut result, item)?;
     }
     Ok(result)
 }
 
-/// Read an array-like's elements in index order, exactly as `CanonicalizeLocaleList` does.
-///
-/// Deliberately *not* the iterator protocol: ECMA-402 says "for each element of
-/// `locales`", and `Intl.getCanonicalLocales("en")` must be one element, not two. It also
-/// must not consult `Array.prototype.push` (`overriden-push.js`) or a custom
-/// `Symbol.iterator` (`locales-is-not-a-string.js` covers the string case).
-fn array_like_values(
-    interp: &mut Interp<'_>,
-    object: &Gc<JsObject>,
-) -> crate::interp::JsResult<Vec<Value>> {
+/// §9.2.1 step 5: `ToLength(Get(O, "length"))`, clamped the way `Array.from` clamps it.
+fn array_like_length(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<usize> {
     let length = interp
         .get_property(object, "length")?
         .map(|value| interp.to_js_number(&value))
         .transpose()?
         .unwrap_or(0.0);
-    // `ToLength`: negative and NaN clamp to 0, and a hostile `2**53` would attempt an
-    // allocation that cannot succeed, so it is bounded the same way `Array.from` is.
-    let length = if length.is_nan() || length <= 0.0 {
+    // Negative and NaN clamp to 0, and a hostile `2**53` would attempt an allocation that
+    // cannot succeed.
+    Ok(if length.is_nan() || length <= 0.0 {
         0
     } else if length > 9_007_199_254_740_991.0 {
         9_007_199_254_740_991
     } else {
         length as usize
-    };
-    let mut out = Vec::new();
-    for index in 0..length {
-        let key = interp.property_key(&crate::object::index_value(index))?;
-        out.push(
-            interp
-                .get_property_key(object, &key)?
-                .unwrap_or(Value::Undefined),
-        );
-    }
-    Ok(out)
+    })
 }
 
 /// Canonicalize one identifier, mapping the error kinds to what JavaScript sees.
@@ -679,7 +725,7 @@ fn is_uvalue(s: &str) -> bool {
 /// The multi-subtag form is not decoration: `constructor-options-calendar-valid.js` asserts
 /// `calendar: "1234abcd-abc123"` produces `en-u-ca-1234abcd-abc123`, so a validator that
 /// only accepted a single subtag rejected a legal value.
-fn is_unicode_type(s: &str) -> bool {
+pub(super) fn is_unicode_type(s: &str) -> bool {
     !s.is_empty()
         && s.split('-').all(|subtag| {
             (3..=8).contains(&subtag.len()) && subtag.bytes().all(|b| b.is_ascii_alphanumeric())

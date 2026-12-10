@@ -63,12 +63,14 @@ pub fn install(interp: &mut Interp<'_>, intl: &Gc<JsObject>, object_proto: &Gc<J
     );
     crate::builtins::define_method(&proto, "resolvedOptions", 0, resolved_options, interp);
 
-    // `supportedLocalesOf` hangs off the constructor, not the prototype.
+    // `supportedLocalesOf` hangs off the constructor, not the prototype, and unlike the
+    // namespace-wide `Intl.supportedLocalesOf` it filters by *data* availability:
+    // `supportedLocalesOf/basic.js` requires `zxx` to be absent from the answer.
     crate::builtins::define_method(
         &constructor,
         "supportedLocalesOf",
         1,
-        super::supported_locales_of,
+        supported_locales_of,
         interp,
     );
 
@@ -176,10 +178,18 @@ fn split_decimal(text: &str) -> Option<(bool, String)> {
     Some((negative, rest.to_string()))
 }
 
+/// `§15.3.2` — `Intl.NumberFormat.supportedLocalesOf`.
+fn supported_locales_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    super::filter_locales(interp, args, |tag| {
+        // The extensions do not decide support (`-u-nu-invalid` is still `en`), so the test
+        // is on the base name.
+        quickjs_intl::intl::number::is_supported_locale(split_extensions(tag).0.as_str())
+    })
+}
+
 /// `§15.3.1` — the constructor, called with or without `new`.
 fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let tag = resolve_locale(interp, arg(args, 0))?;
-    let options = read_options(interp, arg(args, 1))?;
+    let (tag, options) = read_options(interp, arg(args, 0), arg(args, 1))?;
 
     let object = interp.new_object(interp.realm.number_format_proto.clone());
     interp.internal_set(&object, SLOT_LOCALE, interp.string(tag));
@@ -187,24 +197,85 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     Ok(Value::Object(object))
 }
 
-/// `InitializeNumberFormat`'s locale step: `CanonicalizeLocaleList` then `ResolveLocale`.
-fn resolve_locale(interp: &mut Interp<'_>, locales: Value) -> JsResult<String> {
-    let list = canonicalize_locale_list(interp, locales)?;
+/// `ResolveLocale` for `%NumberFormat%`, whose only relevant extension key is `nu`.
+///
+/// The two halves are the same rule applied twice: `-u-nu-` survives only when it is
+/// *supported*, and the option wins over the tag only when *it* is supported — otherwise the
+/// tag's value is kept, and if there is no tag value either, the locale's default is used.
+/// Everything else in the `-u-` extension is dropped, because `%NumberFormat%` has no say in
+/// it (`ju-cu-USD` resolves to `ja`, not `ja-JP-u-cu-usd`).
+fn resolve_locale(
+    interp: &mut Interp<'_>,
+    requested: &[String],
+    numbered: Option<String>,
+) -> JsResult<(String, String)> {
     // §15.3.1 answers the **canonicalized** tag, not the maximized one: `new
-    // Intl.NumberFormat("en").resolvedOptions().locale` is `"en"`, and
-    // `resolvedOptions/basic.js` runs the answer through
-    // `isCanonicalizedStructurallyValidLanguageTag`, which rejects `"en-Latn-US"`'s added
-    // script. (Maximizing is what `Intl.Locale.prototype.maximize` is for; the locale
-    // *matcher* uses the maximized form internally and reports the original.)
-    Ok(list
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "en-US".to_string()))
+    // Intl.NumberFormat("en").resolvedOptions().locale` is `"en"`. (Maximizing is what
+    // `Intl.Locale.prototype.maximize` is for; the locale *matcher* uses the maximized form
+    // internally and reports the original.)
+    let base = requested
+        .first()
+        .map(String::as_str)
+        .unwrap_or("en-US")
+        .to_string();
+    let (base_name, keywords) = split_extensions(&base);
+
+    let tag_nu = keywords
+        .iter()
+        .find(|(key, _)| key == "nu")
+        .map(|(_, value)| value.clone())
+        .filter(|value| supported_numbering_system(value));
+
+    let option_nu = numbered
+        .map(|value| value.to_ascii_lowercase())
+        .filter(|value| supported_numbering_system(value));
+
+    // Supported `nu` values are a Unicode type, so they are lower case on both sides.
+    let chosen = match (&option_nu, &tag_nu) {
+        (Some(option), _) => option.clone(),
+        (None, Some(tag)) => tag.clone(),
+        (None, None) => default_numbering_system(&base_name),
+    };
+    // The option wins outright, so the tag must not mention `nu` unless it agrees with the
+    // option; when it does agree, the extension is kept, which is what
+    // `resolved-numbering-system-unicode-extensions-and-options.js` asserts for
+    // `{locale: "en-u-nu-arab", numberingSystem: "arab"}` → `"en-u-nu-arab"`.
+    let keep_extension = match (&option_nu, &tag_nu) {
+        (Some(option), Some(tag)) => option == tag,
+        (Some(_), None) => false,
+        _ => true,
+    };
+    let tag = if keep_extension && tag_nu.is_some() {
+        format!("{base_name}-u-nu-{chosen}")
+    } else {
+        base_name
+    };
+    let _ = interp;
+    Ok((tag, chosen))
+}
+
+/// Split a tag into its base name and its `-u-` keywords.
+fn split_extensions(tag: &str) -> (String, Vec<(String, String)>) {
+    let Ok(id) = tag.parse::<quickjs_intl::intl::locale::LocaleId>() else {
+        return (tag.to_string(), Vec::new());
+    };
+    (id.base_name().to_string(), id.keywords())
+}
+
+/// `isSupportedNumberingSystem`: does this build have digits for `nu`?
+fn supported_numbering_system(name: &str) -> bool {
+    quickjs_intl::intl::number::is_supported_numbering_system(name)
+}
+
+/// The numbering system a locale uses when nothing overrides it (`"latn"` for `en`).
+fn default_numbering_system(tag: &str) -> String {
+    quickjs_intl::intl::number::default_numbering_system(tag)
 }
 
 /// The option names in §15.3.1's read order, verbatim from `constructor-option-read-order.js`.
 ///
-/// Grouped by the abstract operation that reads them: `SetNumberFormatUnitOptions` first
+/// Grouped by the abstract operation that reads them: `ResolveOptions` first
+/// (`localeMatcher`, `numberingSystem`), then `SetNumberFormatUnitOptions`
 /// (style/currency/unit), then `notation`, then `SetNumberFormatDigitOptions`, then the rest.
 const OPTION_ORDER: &[&str] = &[
     "localeMatcher",
@@ -230,131 +301,365 @@ const OPTION_ORDER: &[&str] = &[
     "signDisplay",
 ];
 
-/// Read the options bag once, in [`OPTION_ORDER`], storing each converted value.
-fn read_options(interp: &mut Interp<'_>, options: Value) -> JsResult<Gc<JsObject>> {
-    let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
-    if matches!(options, Value::Undefined) {
-        return Ok(bag);
+/// The bag slot recording which `[[RoundingType]]` the specification settled on.
+///
+/// The three digit shapes are not interchangeable: which `resolvedOptions` keys exist, and
+/// whether the formatter rounds by fraction digits, by significant digits, or by comparing
+/// both, all follow from this one string. It is computed once, at construction, because
+/// computing it lazily would mean validating the same options twice and reporting a
+/// `RangeError` from `format()` instead of from `new Intl.NumberFormat()`.
+pub(super) const SLOT_ROUNDING_TYPE: &str = "_nf_rounding_type";
+
+/// `isValidUnicodeNumberSystemType`: `(3*8alphanum) *("-" (3*8alphanum))`.
+///
+/// A numbering system is a Unicode *type* value, so it is validated with the same grammar the
+/// `-u-nu-` tag keyword uses — `""`, `"a"`, `"latn-"`, `"latn--"` and `"latné"` are all
+/// `RangeError`s (`constructor-options-numberingSystem-invalid.js`), while a supported-but
+/// unknown name such as `"wxyz"` is not.
+fn is_numbering_system_type(text: &str) -> bool {
+    super::is_unicode_type(text)
+}
+
+/// The numeric value of an already-`ToNumber`ed option, or `None` when absent.
+fn number_value(value: Value) -> Option<f64> {
+    match value {
+        Value::Float(f) => Some(f),
+        Value::Int(i) => Some(f64::from(i)),
+        _ => None,
     }
+}
+
+/// `Get(options, name)`, answering `undefined` when the bag was omitted entirely.
+fn option_value(
+    interp: &mut Interp<'_>,
+    holder: &Option<Gc<JsObject>>,
+    name: &str,
+) -> JsResult<Value> {
+    match holder {
+        None => Ok(Value::Undefined),
+        Some(holder) => Ok(interp
+            .get_property(holder, name)?
+            .unwrap_or(Value::Undefined)),
+    }
+}
+
+/// `Get` one option and convert it per its spec type — the two halves, in that order.
+fn read_option(
+    interp: &mut Interp<'_>,
+    holder: &Option<Gc<JsObject>>,
+    name: &str,
+) -> JsResult<Value> {
+    let raw = option_value(interp, holder, name)?;
+    read_one(interp, name, raw)
+}
+
+/// Read the whole options bag in [`OPTION_ORDER`], validate it, and resolve the locale.
+///
+/// Returns the resolved tag and the bag of *resolved* values. The locale is resolved in the
+/// middle of the read loop rather than before it because `numberingSystem` is read second and
+/// feeds the resolution — `ResolveOptions` reads `localeMatcher` and the extension keys
+/// before it touches anything else.
+pub(super) fn read_options(
+    interp: &mut Interp<'_>,
+    locales: Value,
+    options: Value,
+) -> JsResult<(String, Gc<JsObject>)> {
+    // §9.2.1: `CanonicalizeLocaleList` runs before the options bag is touched at all.
+    let requested = canonicalize_locale_list(interp, locales)?;
+    let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
     let holder = match &options {
-        Value::Object(object) => object.clone(),
+        Value::Undefined => None,
+        Value::Object(object) => Some(object.clone()),
         Value::Null => return Err(interp.type_error("options must not be null")),
-        _ => interp.object_from(&options)?,
+        _ => Some(interp.object_from(&options)?),
     };
 
-    for &name in OPTION_ORDER {
-        let raw = interp
-            .get_property(&holder, name)?
-            .unwrap_or(Value::Undefined);
-        let value = read_one(interp, name, raw)?;
-        if !matches!(value, Value::Undefined) {
-            bag.define(name, Property::with_attributes(value, true, true));
-        }
-    }
-    // §15.5.1 `SetNumberFormatUnitOptions`. The order inside it is observable: `currency`
-    // is read and validated *before* `unit`, so `{style: "unit", currency: "test"}` is a
+    // `ResolveOptions` step 3: `localeMatcher`, then the extension key `nu`.
+    read_option(interp, &holder, "localeMatcher")?;
+    let numbering_system = read_option(interp, &holder, "numberingSystem")?;
+    let requested_nu = match &numbering_system {
+        Value::String(text) => Some(text.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    let (tag, numbering_system) = resolve_locale(interp, &requested, requested_nu)?;
+    bag.define(
+        "numberingSystem",
+        Property::with_attributes(interp.string(numbering_system), true, true),
+    );
+
+    // §15.5.1 `SetNumberFormatUnitOptions`. The order inside it is observable: `currency` is
+    // read and validated *before* `unit`, so `{style: "unit", currency: "test"}` is a
     // `RangeError` (the currency is malformed) while `{style: "currency", unit: "test"}` is
     // the `TypeError` for having no currency at all — `constructor-order.js` pins both.
-    if let Some(currency) = read_option_text(interp, &holder, "currency")? {
-        // `IsWellFormedCurrencyCode`: exactly three ASCII letters, upper-cased. `"ßP"` is
-        // two code points but three UTF-8 bytes and a non-ASCII letter, so it is rejected.
-        if currency.chars().count() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
-            return Err(
-                interp.range_error(format!("{currency:?} is not a well-formed currency code"))
-            );
+    let style = read_option(interp, &holder, "style")?;
+    bag_define(&bag, "style", style);
+    let style_name = bag_text(&bag, "style").unwrap_or_default();
+
+    let currency = read_option(interp, &holder, "currency")?;
+    if let Value::String(text) = &currency {
+        let text = text.to_string_lossy().into_owned();
+        // `IsWellFormedCurrencyCode`: exactly three ASCII letters, upper-cased. `"ßP"` is two
+        // code points but three UTF-8 bytes and a non-ASCII letter, so it is rejected.
+        if text.chars().count() != 3 || !text.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err(interp.range_error(format!("{text:?} is not a well-formed currency code")));
         }
         bag.define(
             "currency",
-            Property::with_attributes(interp.string(currency.to_ascii_uppercase()), true, true),
+            Property::with_attributes(interp.string(text.to_ascii_uppercase()), true, true),
         );
     }
-    let style = match bag.own_property("style").and_then(|p| p.value) {
-        Some(Value::String(s)) => s.to_string_lossy().into_owned(),
-        _ => String::new(),
-    };
-    if style == "currency" && bag.own_property("currency").is_none() {
+    if style_name == "currency" && bag.own_property("currency").is_none() {
         return Err(interp.type_error("currency is required with style \"currency\""));
     }
-    if let Some(unit) = read_option_text(interp, &holder, "unit")? {
-        // `IsWellFormedUnitIdentifier`: sanctioned identifiers, read straight from
-        // `icu::measure::MeasureUnit`, are the ones the formatter can name.
-        if !crate::builtins::intl::unit_is_well_formed(&unit) {
-            return Err(interp.range_error(format!("{unit:?} is not a well-formed unit")));
+    bag_define(
+        &bag,
+        "currencyDisplay",
+        read_option(interp, &holder, "currencyDisplay")?,
+    );
+    bag_define(
+        &bag,
+        "currencySign",
+        read_option(interp, &holder, "currencySign")?,
+    );
+
+    let unit = read_option(interp, &holder, "unit")?;
+    if let Value::String(text) = &unit {
+        let text = text.to_string_lossy().into_owned();
+        // `IsWellFormedUnitIdentifier`: membership in the sanctioned simple units (or two of
+        // them joined by `-per-`).
+        if !crate::builtins::intl::unit_is_well_formed(&text) {
+            return Err(interp.range_error(format!("{text:?} is not a well-formed unit")));
         }
         bag.define(
             "unit",
-            Property::with_attributes(interp.string(unit), true, true),
+            Property::with_attributes(interp.string(text), true, true),
         );
     }
-    if style == "unit" && bag.own_property("unit").is_none() {
+    if style_name == "unit" && bag.own_property("unit").is_none() {
         return Err(interp.type_error("unit is required with style \"unit\""));
     }
+    bag_define(
+        &bag,
+        "unitDisplay",
+        read_option(interp, &holder, "unitDisplay")?,
+    );
 
-    // §15.5.1 `SetNumberFormatDigitOptions`, steps 6–11: `roundingIncrement` is only legal
-    // when the rounding type is a fraction-digit one, and it must divide `10^max` so that the
-    // increment coincides with a digit position. `constructor-roundingIncrement-invalid.js`
-    // walks every rejection.
+    // Back to the constructor: `notation`, then §15.5.2's digit options.
+    bag_define(&bag, "notation", read_option(interp, &holder, "notation")?);
+    for &name in &OPTION_ORDER[9..] {
+        let value = read_option(interp, &holder, name)?;
+        bag_define(&bag, name, value);
+    }
+
+    // §15.5.2 steps 6–7: `roundingIncrement` must be one of the fifteen values whose decimal
+    // scaling lands on a digit boundary. The whitelist has to come before the digit
+    // resolution because a non-1 increment changes `maxFDDefault`.
     let increment = bag
         .own_property("roundingIncrement")
         .and_then(|p| p.value)
-        .and_then(|value| match value {
-            Value::Float(f) => Some(f),
-            Value::Int(i) => Some(f64::from(i)),
-            _ => None,
-        });
+        .and_then(number_value);
     if let Some(increment) = increment {
-        if !(increment.fract() == 0.0 && (1.0..=5000.0).contains(&increment)) {
+        const ALLOWED_INCREMENT: [f64; 15] = [
+            1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0,
+            2500.0, 5000.0,
+        ];
+        // Step 6 already bounded this to `1..=5000` as an integer; step 7 adds the whitelist.
+        // Both are needed: `3` is in range but not in the list, and `5000.1` is in neither.
+        if !(increment.fract() == 0.0 && (1.0..=5000.0).contains(&increment))
+            || !ALLOWED_INCREMENT.contains(&increment)
+        {
             return Err(interp.range_error(format!(
-                "roundingIncrement must be an integer between 1 and 5000, not {increment}"
+                "roundingIncrement must be one of 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, \
+                 1000, 2000, 2500, 5000, not {increment}"
             )));
         }
-        if matches!(
-            bag.own_property("roundingPriority")
-                .and_then(|p| p.value)
-                .as_ref(),
-            Some(Value::String(s)) if s.to_string_lossy() != "auto"
-        ) || bag.own_property("minimumSignificantDigits").is_some()
-            || bag.own_property("maximumSignificantDigits").is_some()
-        {
-            return Err(interp.type_error(
-                "roundingIncrement requires roundingPriority \"auto\" and no significant digits",
-            ));
+    }
+
+    // The defaults `SetNumberFormatDigitOptions` was handed. `notation` is already resolved,
+    // and a currency only gets its minor-unit count in *standard* notation
+    // (`currency-digits-nonstandard-notation.js`).
+    let notation = bag_text(&bag, "notation").unwrap_or_else(|| "standard".into());
+    let compact = notation == "compact";
+    let (min_fd_default, mut max_fd_default) = match style_name.as_str() {
+        "currency" if notation == "standard" => {
+            let digits = bag_text(&bag, "currency")
+                .map(|code| currency_digits(&tag, &code))
+                .unwrap_or_default();
+            (f64::from(digits.minimum), f64::from(digits.maximum))
         }
-        let min_frac = bag
-            .own_property("minimumFractionDigits")
-            .and_then(|p| p.value)
-            .and_then(|value| match value {
-                Value::Float(f) => Some(f),
-                Value::Int(i) => Some(f64::from(i)),
-                _ => None,
-            });
-        let max_frac = bag
-            .own_property("maximumFractionDigits")
-            .and_then(|p| p.value)
-            .and_then(|value| match value {
-                Value::Float(f) => Some(f),
-                Value::Int(i) => Some(f64::from(i)),
-                _ => None,
-            });
-        let max = max_frac.unwrap_or(3.0);
-        if max < 0.0 || max > 100.0 {
-            return Err(interp.range_error("maximumFractionDigits must be between 0 and 100"));
+        "percent" => (0.0, 0.0),
+        _ => (0.0, 3.0),
+    };
+    // Step 11: with a rounding grid, the maximum defaults to the minimum rather than to the
+    // style's own bound — that is what makes `{roundingIncrement: 2, minimumFractionDigits: 3}`
+    // legal and `{roundingIncrement: 2, minimumFractionDigits: 2}` a `RangeError`.
+    if increment.is_some_and(|value| value != 1.0) {
+        max_fd_default = min_fd_default;
+    }
+    resolve_digit_options(interp, &bag, min_fd_default, max_fd_default, compact)?;
+    Ok((tag, bag))
+}
+
+/// Define a converted option on the bag, skipping `undefined` so `resolvedOptions` can tell
+/// "absent" from "present and undefined".
+fn bag_define(bag: &Gc<JsObject>, name: &str, value: Value) {
+    if matches!(value, Value::Undefined) {
+        return;
+    }
+    bag.define(name, Property::with_attributes(value, true, true));
+}
+
+/// A string-valued option already stored on the bag.
+fn bag_text(bag: &Gc<JsObject>, name: &str) -> Option<String> {
+    match bag.own_property(name).and_then(|p| p.value) {
+        Some(Value::String(text)) => Some(text.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// A numeric option already stored on the bag.
+fn bag_number(bag: &Gc<JsObject>, name: &str) -> Option<f64> {
+    bag.own_property(name)
+        .and_then(|p| p.value)
+        .and_then(number_value)
+}
+
+/// §15.5.2 `SetNumberFormatDigitOptions` steps 12–25.
+///
+/// Everything here is decided from the values already read — no option is touched again —
+/// and the outcome is written back onto the bag as the *resolved* slots: which significant
+/// and fraction bounds exist, and which `[[RoundingType]]` they belong to. `resolvedOptions`
+/// and the formatter both read that single answer, so they cannot disagree.
+fn resolve_digit_options(
+    interp: &mut Interp<'_>,
+    bag: &Gc<JsObject>,
+    min_fd_default: f64,
+    max_fd_default: f64,
+    compact: bool,
+) -> JsResult<()> {
+    let min_fd = bag_number(bag, "minimumFractionDigits");
+    let max_fd = bag_number(bag, "maximumFractionDigits");
+    let min_sd = bag_number(bag, "minimumSignificantDigits");
+    let max_sd = bag_number(bag, "maximumSignificantDigits");
+    let has_fd = min_fd.is_some() || max_fd.is_some();
+    let has_sd = min_sd.is_some() || max_sd.is_some();
+    let priority = bag_text(bag, "roundingPriority").unwrap_or_else(|| "auto".into());
+    let increment = bag_number(bag, "roundingIncrement").unwrap_or(1.0);
+
+    let (need_sd, need_fd) = if priority == "auto" {
+        if has_sd {
+            (true, false)
+        } else if !has_fd && compact {
+            // The `notation: "compact"` shortcut: with nothing asked for, compact notation
+            // wants *both* representations and picks the more precise, so that `1` renders
+            // `"1"` and `1234` renders `"1.2K"`.
+            (false, false)
+        } else {
+            (false, true)
         }
-        if let Some(min) = min_frac
-            && (min != max)
-        {
+    } else {
+        // A non-`auto` priority always resolves both digit sets, whether or not the caller
+        // supplied either: `{roundingPriority: "morePrecision"}` reports `0/3` and `1/21`.
+        (true, true)
+    };
+
+    if need_sd {
+        let min = min_sd.unwrap_or(1.0);
+        let max = match max_sd {
+            Some(value) => {
+                if value < min {
+                    return Err(interp.range_error(
+                        "maximumSignificantDigits must not be less than minimumSignificantDigits",
+                    ));
+                }
+                value
+            }
+            None => 21.0,
+        };
+        bag.define(
+            "minimumSignificantDigits",
+            Property::with_attributes(Value::Float(min), true, true),
+        );
+        bag.define(
+            "maximumSignificantDigits",
+            Property::with_attributes(Value::Float(max), true, true),
+        );
+    }
+    if need_fd {
+        let (min, max) = match (min_fd, max_fd) {
+            (Some(min), Some(max)) => {
+                if min > max {
+                    return Err(interp.range_error(
+                        "maximumFractionDigits must not be less than minimumFractionDigits",
+                    ));
+                }
+                (min, max)
+            }
+            // Each missing half takes its default clamped against the other: `minFD: 5` gives
+            // `max(maxFDDefault, 5)`, and `maxFD: 1` gives `min(minFDDefault, 1)` — which is
+            // why `{style: "currency", currency: "USD", maximumFractionDigits: 1}` reports
+            // `minimumFractionDigits: 1` and not the currency's `2`.
+            (Some(min), None) => (min, max_fd_default.max(min)),
+            (None, Some(max)) => (min_fd_default.min(max), max),
+            (None, None) => (min_fd_default, max_fd_default),
+        };
+        bag.define(
+            "minimumFractionDigits",
+            Property::with_attributes(Value::Float(min), true, true),
+        );
+        bag.define(
+            "maximumFractionDigits",
+            Property::with_attributes(Value::Float(max), true, true),
+        );
+    }
+
+    let rounding_type = if !need_sd && !need_fd {
+        // Compact notation with nothing specified: both sets, at their narrowest.
+        bag.define(
+            "minimumFractionDigits",
+            Property::with_attributes(Value::Float(0.0), true, true),
+        );
+        bag.define(
+            "maximumFractionDigits",
+            Property::with_attributes(Value::Float(0.0), true, true),
+        );
+        bag.define(
+            "minimumSignificantDigits",
+            Property::with_attributes(Value::Float(1.0), true, true),
+        );
+        bag.define(
+            "maximumSignificantDigits",
+            Property::with_attributes(Value::Float(2.0), true, true),
+        );
+        "morePrecision"
+    } else if priority == "morePrecision" {
+        "morePrecision"
+    } else if priority == "lessPrecision" {
+        "lessPrecision"
+    } else if has_sd {
+        "significant"
+    } else {
+        "fraction"
+    };
+
+    if increment != 1.0 {
+        if rounding_type != "fraction" {
+            return Err(interp.type_error("roundingIncrement requires fraction-digit rounding"));
+        }
+        let min = bag_number(bag, "minimumFractionDigits").unwrap_or(0.0);
+        let max = bag_number(bag, "maximumFractionDigits").unwrap_or(0.0);
+        if min != max {
             return Err(interp.range_error(
                 "roundingIncrement requires minimumFractionDigits === maximumFractionDigits",
             ));
         }
-        let scale = 10f64.powi(max as i32);
-        if (scale / increment).fract() != 0.0 {
-            return Err(interp.range_error(format!(
-                "roundingIncrement {increment} does not divide 10^{max}"
-            )));
-        }
     }
-    Ok(bag)
+
+    bag.define(
+        SLOT_ROUNDING_TYPE,
+        Property::with_attributes(interp.string(rounding_type), true, true),
+    );
+    Ok(())
 }
 
 /// The fixed string sets each option accepts; anything outside is a `RangeError`.
@@ -411,8 +716,11 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
             // the suite's first block: `GetOption` compares against the enum, misses, and
             // `"auto"` is the declared default — not an error.
             let normalised = match text.as_str() {
-                "auto" | "always" | "never" | "min2" => text,
-                "true" | "false" => "auto".to_string(),
+                "auto" | "always" | "never" | "min2" => Some(text),
+                // The two lower-case spellings are *valid* input that resolve to the
+                // notation-dependent default, so they are kept verbatim and mapped later
+                // (in `resolvedOptions` / `to_intl_options`) where the notation is known.
+                "true" | "false" => return Ok(interp.string(text)),
                 // An empty string is the falsy-string case, not a bad enum value.
                 "" => return Ok(Value::Bool(false)),
                 _ => {
@@ -421,23 +729,26 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
                     )));
                 }
             };
-            return Ok(interp.string(normalised));
+            return Ok(interp.string(normalised.unwrap_or_default()));
         }
-        // `0`, `null` and `""` are the suite's falsy non-booleans; they mean "no grouping"
-        // rather than an error.
-        let falsy = matches!(value, Value::Int(0) | Value::Null | Value::Undefined)
-            || matches!(&value, Value::Float(f) if *f == 0.0)
-            || matches!(&value, Value::String(s) if s.to_string_lossy().is_empty());
-        if falsy {
+        // `ToBoolean` is the next test, and it is what makes `0`/`null`/`""` mean "no
+        // grouping" rather than an error.
+        if !value.to_boolean() {
             return Ok(Value::Bool(false));
         }
-        return Err(interp.type_error(
-            "useGrouping must be a boolean or one of \"auto\", \"always\", \"never\", \"min2\"",
-        ));
+        // Anything else truthy — `1`, `42`, `{}` — is `ToString`ed and then fails the enum
+        // check, which is a **`RangeError`**, not a `TypeError`. `test-option-useGrouping.js`
+        // asserts that for `42`.
+        let text = interp.to_js_string(&value)?;
+        return Err(interp.range_error(format!(
+            "useGrouping must be one of \"min2\", \"auto\", \"always\", \"true\", \"false\", not {text:?}"
+        )));
     }
 
     if let Some(allowed) = allowed_values(name) {
-        let text = interp.to_js_string(&value)?;
+        // `GetOption`'s `"string"` type is `ToString`, and `ToString` refuses a Symbol — a
+        // `RangeError` for the *converted* text would be the wrong error class entirely.
+        let text = interp.to_string_strict(&value)?;
         if !allowed.contains(&text.as_str()) {
             return Err(interp.range_error(format!(
                 "{name} must be one of {}, not {text:?}",
@@ -448,22 +759,34 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
     }
 
     match name {
-        // `IsWellFormedCurrencyCode`: exactly three ASCII letters, upper-cased. `"ßP"` is
-        // two code points but three UTF-8 bytes and a non-ASCII letter, so it has to be
-        // rejected — `throws-same-exceptions-as-NumberFormat.js` expects a `TypeError`.
+        // `IsWellFormedCurrencyCode`: exactly three ASCII letters. `"ßP"` is two code points
+        // but three UTF-8 bytes and a non-ASCII letter, so it has to be rejected — §16.1.3
+        // step 6a makes that a **`RangeError`** (`currency-code-invalid.js`,
+        // `test-option-currency.js`), not the `TypeError` a type mismatch would give.
         "currency" => {
-            let text = interp.to_js_string(&value)?;
+            let text = interp.to_string_strict(&value)?;
             if text.chars().count() != 3 || !text.chars().all(|c| c.is_ascii_alphabetic()) {
                 return Err(
-                    interp.type_error(format!("{text:?} is not a well-formed currency code"))
+                    interp.range_error(format!("{text:?} is not a well-formed currency code"))
                 );
             }
             Ok(interp.string(text.to_ascii_uppercase()))
         }
-        // Free strings: `numberingSystem` and `unit`. Both go through `ToString`, so a Symbol
-        // is a `TypeError` and an object runs `toString`.
-        "numberingSystem" | "unit" => {
-            let text = interp.to_js_string(&value)?;
+        // `numberingSystem` and `unit` are `GetOption(…, "string", empty, undefined)`: the
+        // *type* is unchecked but the *value* is not. `unit`'s grammar check needs the value
+        // in the middle of the read loop, so it happens there; `numberingSystem` is a Unicode
+        // type value and has to be `(3*8alphanum) *("-" (3*8alphanum))`.
+        "numberingSystem" => {
+            let text = interp.to_string_strict(&value)?;
+            if !is_numbering_system_type(&text) {
+                return Err(interp.range_error(format!(
+                    "{text:?} is not a valid Unicode numbering system type"
+                )));
+            }
+            Ok(interp.string(text))
+        }
+        "unit" => {
+            let text = interp.to_string_strict(&value)?;
             Ok(interp.string(text))
         }
         // The numeric digit options, each with its own bounds. `SetNumberFormatDigitOptions`
@@ -489,22 +812,6 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
             Ok(Value::Float(number))
         }
     }
-}
-
-/// `GetOption(options, name, "string", undefined, undefined)`: the string, or `None` when the
-/// property is absent.
-fn read_option_text(
-    interp: &mut Interp<'_>,
-    holder: &Gc<JsObject>,
-    name: &str,
-) -> JsResult<Option<String>> {
-    let raw = interp
-        .get_property(holder, name)?
-        .unwrap_or(Value::Undefined);
-    if matches!(raw, Value::Undefined) {
-        return Ok(None);
-    }
-    Ok(Some(interp.to_js_string(&raw)?))
 }
 
 /// `GetNumberOption`'s bounds check, applied after `ToNumber`.
@@ -549,7 +856,6 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     }
 
     let number_options = to_intl_options(&locale, &options);
-    let symbols = symbols_for(&locale, &options);
     let data = |name: &str| -> Option<Value> {
         match &options {
             Value::Object(bag) => bag.own_property(name).and_then(|p| p.value),
@@ -586,7 +892,13 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     };
 
     put_text("locale", &locale);
-    put_text("numberingSystem", &symbols.numbering_system);
+    // The resolved numbering system, not the symbol table's: `ResolveLocale` is what the spec
+    // reports, and a locale whose default is `latn` must answer `latn` even if the symbols
+    // came from elsewhere.
+    put_text(
+        "numberingSystem",
+        &text("numberingSystem").unwrap_or_else(|| "latn".into()),
+    );
     put_text("style", style_name(&number_options));
 
     // Style-specific keys, in §15.3.4's order (currency before unit).
@@ -616,49 +928,55 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
         number("minimumIntegerDigits").unwrap_or(1.0),
     );
 
-    // `SetNumberFormatDigitOptions`: significant-digit keys appear only when that is the
-    // rounding type, fraction-digit keys only when it is not. `basic.js` asserts
-    // `minimumSignificantDigits` is `undefined` for the default, and `order.js` needs the
-    // fraction keys present for a `significantDigits` configuration too — ECMA-402 says the
-    // formatter always has both sets resolved, so they are always emitted.
-    // Read the **resolved** digits, not the bag: a currency without explicit fraction
-    // options has its minor-unit count filled in during `to_intl_options`, and
-    // `resolvedOptions` must report `2` for USD, not the generic `3`.
-    let (min_fraction, max_fraction) = match number_options.digits {
-        quickjs_intl::intl::number::options::Digits::Fraction { min, max } => (min, max),
-        quickjs_intl::intl::number::options::Digits::Significant { .. } => (
-            number("minimumFractionDigits").unwrap_or(0.0) as u8,
-            number("maximumFractionDigits").unwrap_or(3.0) as u8,
-        ),
-        quickjs_intl::intl::number::options::Digits::MorePrecision {
-            min_fraction,
-            max_fraction,
-            ..
-        }
-        | quickjs_intl::intl::number::options::Digits::LessPrecision {
-            min_fraction,
-            max_fraction,
-            ..
-        } => (min_fraction, max_fraction),
-    };
-    put_number("minimumFractionDigits", f64::from(min_fraction));
-    put_number("maximumFractionDigits", f64::from(max_fraction));
-    if let Some(min) = number("minimumSignificantDigits") {
-        put_number("minimumSignificantDigits", min);
+    // §15.5.2 step 25: the reported keys follow `[[RoundingType]]`. `fraction-digits` reports
+    // both fraction bounds and no significant ones (`basic.js` asserts
+    // `minimumSignificantDigits === undefined` for a default formatter); `significant-digits`
+    // reports only the significant pair; more/less-precision reports all four. Every bound
+    // here is already *resolved*, so `{minimumSignificantDigits: 2}` reports
+    // `maximumSignificantDigits: 21` rather than nothing.
+    let rounding_type = text(SLOT_ROUNDING_TYPE).unwrap_or_else(|| "fraction".into());
+    if rounding_type != "significant" {
+        put_number(
+            "minimumFractionDigits",
+            number("minimumFractionDigits").unwrap_or(0.0),
+        );
+        put_number(
+            "maximumFractionDigits",
+            number("maximumFractionDigits").unwrap_or(3.0),
+        );
     }
-    if let Some(max) = number("maximumSignificantDigits") {
-        put_number("maximumSignificantDigits", max);
+    if rounding_type != "fraction" {
+        put_number(
+            "minimumSignificantDigits",
+            number("minimumSignificantDigits").unwrap_or(1.0),
+        );
+        put_number(
+            "maximumSignificantDigits",
+            number("maximumSignificantDigits").unwrap_or(21.0),
+        );
     }
 
     // `useGrouping` answers the *string* form now, and the mapping is not an echo
-    // (`test-option-useGrouping.js` pins every row): the three strings round-trip, `true`
-    // becomes `"always"`, `false` stays `false`, and anything unrecognised — including an
-    // absent option — answers `"auto"`.
+    // (`test-option-useGrouping*.js` pin every row): the three strings round-trip, `true`
+    // becomes `"always"`, `false` stays `false`, and an absent option answers the
+    // **notation-dependent default** — `"min2"` under compact notation, `"auto"` otherwise.
+    // `"true"`/`"false"` (the lower-case strings) also land on that default rather than on
+    // `"auto"`, because §16.1.1 step 52 maps them to `_defaultUseGrouping_` explicitly.
+    let default_grouping = match number_options.notation {
+        quickjs_intl::intl::number::options::Notation::Compact => "min2",
+        _ => "auto",
+    };
     match data("useGrouping") {
         Some(Value::Bool(false)) => put("useGrouping", Value::Bool(false)),
         Some(Value::Bool(true)) => put_text("useGrouping", "always"),
-        Some(Value::String(s)) => put_text("useGrouping", &s.to_string_lossy()),
-        _ => put_text("useGrouping", "auto"),
+        Some(Value::String(s)) => {
+            let text = s.to_string_lossy().into_owned();
+            match text.as_str() {
+                "true" | "false" => put_text("useGrouping", default_grouping),
+                _ => put_text("useGrouping", &text),
+            }
+        }
+        _ => put_text("useGrouping", default_grouping),
     }
     put_text(
         "notation",
@@ -710,7 +1028,11 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     );
     put_text(
         "roundingPriority",
-        &text("roundingPriority").unwrap_or_else(|| "auto".into()),
+        match rounding_type.as_str() {
+            "morePrecision" => "morePrecision",
+            "lessPrecision" => "lessPrecision",
+            _ => "auto",
+        },
     );
     put_text(
         "trailingZeroDisplay",
@@ -995,7 +1317,7 @@ fn part_kind(kind: quickjs_intl::intl::number::format::PartType) -> &'static str
 
 /// Turn the stored options bag into the crate's resolved `NumberOptions`.
 #[cfg(feature = "intl")]
-fn to_intl_options(locale: &str, options: &Value) -> NumberOptionsAlias {
+fn to_intl_options(_locale: &str, options: &Value) -> NumberOptionsAlias {
     use quickjs_intl::intl::number::NumberOptions;
     use quickjs_intl::intl::number::options::{
         CurrencyDisplay, CurrencySign, Digits, Notation, RoundingMode, SignDisplay, Style,
@@ -1057,77 +1379,34 @@ fn to_intl_options(locale: &str, options: &Value) -> NumberOptionsAlias {
         _ => Notation::Standard,
     };
 
-    // `SetNumberFormatDigitOptions`: significant digits win when either bound is present,
-    // unless `roundingPriority` says otherwise.
-    let min_sig = number("minimumSignificantDigits");
-    let max_sig = number("maximumSignificantDigits");
-    let min_frac = number("minimumFractionDigits");
-    let max_frac = number("maximumFractionDigits");
-    let priority = text("roundingPriority").unwrap_or_else(|| "auto".into());
-    let significant = NumberOptions {
-        digits: Digits::Significant {
-            min: min_sig.unwrap_or(1.0) as u8,
-            max: max_sig.unwrap_or(21.0) as u8,
+    // The digit shape was decided at construction time, and stored as `[[RoundingType]]`;
+    // every bound on the bag is already resolved, so this is a pure translation.
+    let min_sig = number("minimumSignificantDigits").unwrap_or(1.0) as u8;
+    let max_sig = number("maximumSignificantDigits").unwrap_or(21.0) as u8;
+    let min_frac = number("minimumFractionDigits").unwrap_or(0.0) as u8;
+    let max_frac = number("maximumFractionDigits").unwrap_or(3.0) as u8;
+    resolved.digits = match text(SLOT_ROUNDING_TYPE).as_deref() {
+        Some("significant") => Digits::Significant {
+            min: min_sig,
+            max: max_sig,
         },
-        ..resolved.clone()
+        Some("morePrecision") => Digits::MorePrecision {
+            min_fraction: min_frac,
+            max_fraction: max_frac,
+            min_significant: min_sig,
+            max_significant: max_sig,
+        },
+        Some("lessPrecision") => Digits::LessPrecision {
+            min_fraction: min_frac,
+            max_fraction: max_frac,
+            min_significant: min_sig,
+            max_significant: max_sig,
+        },
+        _ => Digits::Fraction {
+            min: min_frac,
+            max: max_frac,
+        },
     };
-    resolved.digits = if priority != "auto" && (min_sig.is_some() || min_frac.is_some()) {
-        let fraction = Digits::Fraction {
-            min: min_frac.unwrap_or(0.0) as u8,
-            max: max_frac.unwrap_or(3.0) as u8,
-        };
-        if priority == "morePrecision" {
-            Digits::MorePrecision {
-                min_fraction: match fraction {
-                    Digits::Fraction { min, .. } => min,
-                    _ => 0,
-                },
-                max_fraction: match fraction {
-                    Digits::Fraction { max, .. } => max,
-                    _ => 3,
-                },
-                min_significant: min_sig.unwrap_or(1.0) as u8,
-                max_significant: max_sig.unwrap_or(21.0) as u8,
-            }
-        } else {
-            Digits::LessPrecision {
-                min_fraction: match fraction {
-                    Digits::Fraction { min, .. } => min,
-                    _ => 0,
-                },
-                max_fraction: match fraction {
-                    Digits::Fraction { max, .. } => max,
-                    _ => 3,
-                },
-                min_significant: min_sig.unwrap_or(1.0) as u8,
-                max_significant: max_sig.unwrap_or(21.0) as u8,
-            }
-        }
-    } else if min_sig.is_some() || max_sig.is_some() {
-        significant.digits
-    } else {
-        Digits::Fraction {
-            min: min_frac.unwrap_or(0.0) as u8,
-            max: max_frac.unwrap_or(3.0) as u8,
-        }
-    };
-
-    // `SetNumberFormatDigitOptions`'s currency default: when no fraction-digit option was
-    // given, a currency uses its own minor-unit count — 2 for USD, **0 for JPY**, 3 for BHD.
-    // `currency-digits.js` asserts that, and applying a blanket `{0, 3}` would render `$1.2345`
-    // and `￥1,234.0`.
-    if let Style::Currency { code, .. } = &resolved.style
-        && min_frac.is_none()
-        && max_frac.is_none()
-        && min_sig.is_none()
-        && max_sig.is_none()
-    {
-        let digits = currency_digits(locale, code);
-        resolved.digits = Digits::Fraction {
-            min: digits.minimum,
-            max: digits.maximum,
-        };
-    }
 
     resolved.rounding_increment = number("roundingIncrement").unwrap_or(1.0) as u32;
     resolved.rounding_mode = match text("roundingMode").as_deref() {
@@ -1150,13 +1429,31 @@ fn to_intl_options(locale: &str, options: &Value) -> NumberOptionsAlias {
         _ => SignDisplay::Auto,
     };
     resolved.min_integer_digits = number("minimumIntegerDigits").map_or(1, |n| n as u8);
-    resolved.use_grouping = match fetch("useGrouping") {
-        Some(Value::Bool(false)) => false,
-        Some(Value::String(s)) => s.to_string_lossy() != "never",
-        _ => true,
+    // §16.1.1 step 52: an absent (or `"true"`/`"false"`) `useGrouping` takes the
+    // notation-dependent default, so compact notation groups from two digits out even when
+    // the caller said nothing.
+    let compact = matches!(resolved.notation, Notation::Compact);
+    let grouping = match fetch("useGrouping") {
+        Some(Value::Bool(false)) => Some("never".to_string()),
+        Some(Value::Bool(true)) => Some("always".to_string()),
+        Some(Value::String(s)) => {
+            let text = s.to_string_lossy().into_owned();
+            match text.as_str() {
+                "true" | "false" => None,
+                _ => Some(text),
+            }
+        }
+        _ => None,
     };
-    resolved.grouping_min2 =
-        matches!(fetch("useGrouping"), Some(Value::String(s)) if s.to_string_lossy() == "min2");
+    let grouping = grouping.unwrap_or_else(|| {
+        if compact {
+            "min2".to_string()
+        } else {
+            "auto".to_string()
+        }
+    });
+    resolved.use_grouping = grouping != "never";
+    resolved.grouping_min2 = grouping == "min2";
     resolved
 }
 
@@ -1179,6 +1476,9 @@ fn bridge(
     quickjs_intl::intl::number::Symbols,
 ) {
     let resolved = to_intl_options(locale, options);
+    // The numbering system `ResolveLocale` settled on, so the digits, the reported value and
+    // the tag cannot disagree. `options` is the bag built by `read_options`, whose
+    // `numberingSystem` slot is that resolved answer.
     let numbering_system = match options {
         Value::Object(bag) => bag
             .own_property("numberingSystem")
@@ -1191,11 +1491,6 @@ fn bridge(
     };
     let symbols = quickjs_intl::intl::number::symbols_for_tag(locale, numbering_system.as_deref());
     (resolved, symbols)
-}
-
-#[cfg(feature = "intl")]
-fn symbols_for(locale: &str, options: &Value) -> quickjs_intl::intl::number::Symbols {
-    bridge(locale, options).1
 }
 
 /// The formatting half of `Number.prototype.toLocaleString` / `BigInt.prototype.toLocaleString`
@@ -1215,8 +1510,7 @@ pub fn format_for_to_locale_string(
     locales: Value,
     options: Value,
 ) -> JsResult<String> {
-    let tag = resolve_locale(interp, locales)?;
-    let bag = read_options(interp, options)?;
+    let (tag, bag) = read_options(interp, locales, options)?;
     let value = Value::Object(bag);
     if !cfg!(feature = "intl") {
         return Ok(format!("{number}"));
@@ -1244,8 +1538,7 @@ pub fn format_bigint_digits_to_locale_string(
     locales: Value,
     options: Value,
 ) -> JsResult<String> {
-    let tag = resolve_locale(interp, locales)?;
-    let bag = read_options(interp, options)?;
+    let (tag, bag) = read_options(interp, locales, options)?;
     let value = Value::Object(bag);
     if !cfg!(feature = "intl") {
         return Ok(digits.to_string());
