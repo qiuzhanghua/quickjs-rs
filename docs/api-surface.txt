@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3043 promised, 1109 internal, 4152 reachable.
+// Totals: 3057 promised, 1109 internal, 4166 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1551 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1552 promised, 67 internal
 
-## promised (1551 items)
+## promised (1552 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2365,6 +2365,7 @@ quickjs::builtins::intl::canonicalize_locale_list | fn(interp: &mut crate::inter
 quickjs::builtins::intl::format_bigint_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, digits: &str, negative: bool, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_number_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, number: f64, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
+quickjs::builtins::intl::unit_is_well_formed | fn(unit: &str) -> bool
 quickjs::builtins::iterator | mod
 quickjs::builtins::iterator::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::json | mod
@@ -3313,9 +3314,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 248 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 261 promised, 0 internal
 
-## promised (248 items)
+## promised (261 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3472,6 +3473,7 @@ quickjs_intl::intl::number::format::PartType::MinusSign | variant
 quickjs_intl::intl::number::format::PartType::Nan | variant
 quickjs_intl::intl::number::format::PartType::PercentSign | variant
 quickjs_intl::intl::number::format::PartType::PlusSign | variant
+quickjs_intl::intl::number::format::PartType::Unit | variant
 quickjs_intl::intl::number::format::format_integer_digits | fn(digits: &str, negative: bool, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::format::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::format_integer_digits | fn(digits: &str, negative: bool, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
@@ -3540,6 +3542,18 @@ quickjs_intl::intl::number::percent::PercentAffix.sign | field String
 quickjs_intl::intl::number::percent::resolve | fn(locale: &icu::locale::Locale) -> PercentAffix
 quickjs_intl::intl::number::symbols_for | fn(locale: &icu::locale::Locale, numbering_system: Option<&str>) -> Symbols
 quickjs_intl::intl::number::symbols_for_tag | fn(tag: &str, numbering_system: Option<&str>) -> Symbols
+quickjs_intl::intl::number::unit | mod
+quickjs_intl::intl::number::unit::SANCTIONED_SIMPLE_UNITS | const &[&str]
+quickjs_intl::intl::number::unit::UnitAffix | struct
+quickjs_intl::intl::number::unit::UnitAffix.prefix | field bool
+quickjs_intl::intl::number::unit::UnitAffix.separator | field String
+quickjs_intl::intl::number::unit::UnitAffix.text | field String
+quickjs_intl::intl::number::unit::UnitWidth | enum
+quickjs_intl::intl::number::unit::UnitWidth::Long | variant
+quickjs_intl::intl::number::unit::UnitWidth::Narrow | variant
+quickjs_intl::intl::number::unit::UnitWidth::Short | variant
+quickjs_intl::intl::number::unit::is_well_formed | fn(unit: &str) -> bool
+quickjs_intl::intl::number::unit::resolve | fn(locale: &icu::locale::Locale, unit: &str, width: UnitWidth) -> Option<UnitAffix>
 quickjs_intl::intl::options | mod
 quickjs_intl::intl::options::OptionError | enum
 quickjs_intl::intl::options::OptionError::Invalid | variant

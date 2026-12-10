@@ -271,23 +271,50 @@ fn round_increment(
     }
     // Scaled = value × 10^max_fraction. The result's fraction digits are the remainder modulo
     // `increment`, so an exact-integer path works whenever the scaled value fits `i128`.
-    let scaled = scaled_integer(&value, max_fraction);
-    if let Some(scaled) = scaled {
-        let inc = increment as i128;
-        let quotient = scaled / inc;
-        let remainder = scaled % inc;
-        let rounded = if remainder == 0 {
-            quotient
-        } else if increment_decides(sign, remainder, inc, mode) {
-            quotient + 1
-        } else {
-            quotient
-        } * inc;
-        return fixed_from_scaled(rounded, max_fraction);
-    }
-    // Values too large for `i128`: the increment is below the precision the value carries, so
-    // rounding it changes nothing observable that `i128` could express either.
-    round_fraction(value, max_fraction, mode, sign)
+    //
+    // A value carrying digits *below* `max_fraction` (`1.025` with one fraction digit kept)
+    // cannot be scaled onto that grid at all. Those extra digits are not discardable: they
+    // decide the tie, and `format-rounding-increment-*.js` pins exactly that
+    // (`1.025` → `1.02`, `1.030` → `1.04` with increment 2 at one fraction digit). So the
+    // value is scaled to the increment's own grid instead, which moves the whole problem to
+    // an integer and leaves the tail as a string for [`decide`].
+    // `scaled` is `value × 10^max_fraction`; `step` is the increment in those same units.
+    // The digits below `max_fraction` have to be carried, not dropped: they are what decides
+    // `1.25` (one fraction digit, increment 2) as `1.2` rather than `1.4`. Both numbers are
+    // therefore taken at `10^-extra` finer resolution, which leaves the *ratio* — and hence
+    // the tie — untouched.
+    let extra = extra_decimals(&value, max_fraction);
+    let (scaled, step) = match (
+        scaled_integer(&value, max_fraction + extra),
+        Some(i128::from(increment)).and_then(|inc| {
+            let scale = 10i128.checked_pow(u32::try_from(extra).ok()?)?;
+            inc.checked_mul(scale)
+        }),
+    ) {
+        (Some(scaled), Some(step)) => (scaled, step),
+        // Too large to express as integers: the increment sits below the precision the value
+        // carries, so rounding it changes nothing observable.
+        _ => return round_fraction(value, max_fraction, mode, sign),
+    };
+    let quotient = scaled / step;
+    let remainder = scaled % step;
+    let rounded = if remainder != 0 && increment_decides(sign, remainder, step, mode) {
+        quotient + 1
+    } else {
+        quotient
+    } * step;
+    // `rounded` is in `10^-(max_fraction + extra)` units; the last `extra` digits are the
+    // padding that took them there, and dropping them is exact because `rounded` is a multiple
+    // of `step`, hence of `10^extra`.
+    fixed_from_scaled(rounded / 10i128.pow(extra as u32), max_fraction)
+}
+
+/// How many decimal places `value` carries beyond `max_fraction`.
+///
+/// `value` is `digits × 10^exp`, so it has `-exp` fraction digits; anything past the rounding
+/// position has to be preserved to see the tie.
+fn extra_decimals(value: &Dec, max_fraction: i32) -> i32 {
+    (-value.exp - max_fraction).max(0)
 }
 
 /// `value × 10^places` as an integer, when that is exact and fits.
@@ -461,6 +488,8 @@ pub enum PartType {
     /// `literal`: `formatToParts/signDisplay-currency-*.js` expects `currency` where `de`
     /// puts `"€"` after the number.
     Currency,
+    /// The unit name (`"km/h"`, `"kilometers per hour"`).
+    Unit,
     /// A compact-notation magnitude word (`"M"`, `"million"`).
     Compact,
     /// The `"E"` between a mantissa and its exponent.
@@ -533,12 +562,7 @@ pub fn format_integer_digits(
         } else {
             out.push(PartType::Infinity, "∞");
         }
-        if matches!(options.style, Style::Percent) {
-            apply_percent_affix(&mut out, symbols);
-        }
-        if let Style::Currency { code, display, .. } = &options.style {
-            apply_currency_affix(&mut out, code, *display, symbols);
-        }
+        apply_style_affixes(&mut out, options, symbols);
         apply_sign(&mut out, negative, nan, options, symbols);
         return out;
     }
@@ -621,6 +645,13 @@ pub fn format_integer_digits(
         // keeps BigInt's precision; multiplying in `f64` would not.
         apply_percent_affix(&mut out, symbols);
     }
+    if let Style::Unit {
+        identifier,
+        display,
+    } = &options.style
+    {
+        apply_unit_affix(&mut out, identifier, *display, symbols);
+    }
     if let Style::Currency { code, display, .. } = &options.style {
         apply_currency_affix(&mut out, code, *display, symbols);
     }
@@ -660,12 +691,7 @@ pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> 
         // pattern, and `Number/toLocaleString/returns-same-results-as-NumberFormat.js`
         // compares the two entry points, so leaving this bare here made `format(NaN)` and
         // `NaN.toLocaleString(...)` disagree the moment a style was set.
-        if matches!(options.style, Style::Percent) {
-            apply_percent_affix(&mut out, symbols);
-        }
-        if let Style::Currency { code, display, .. } = &options.style {
-            apply_currency_affix(&mut out, code, *display, symbols);
-        }
+        apply_style_affixes(&mut out, options, symbols);
         apply_sign(&mut out, false, true, options, symbols);
         return out;
     }
@@ -710,6 +736,13 @@ pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> 
     if percent {
         apply_percent_affix(&mut out, symbols);
     }
+    if let Style::Unit {
+        identifier,
+        display,
+    } = &options.style
+    {
+        apply_unit_affix(&mut out, identifier, *display, symbols);
+    }
     if let Style::Currency { code, display, .. } = &options.style {
         apply_currency_affix(&mut out, code, *display, symbols);
     }
@@ -724,6 +757,70 @@ pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> 
     let magnitude_is_zero = value == 0.0 || rounds_to_zero;
     apply_sign(&mut out, negative, magnitude_is_zero, options, symbols);
     out
+}
+
+/// Attach whatever the style puts around the digits: `%`, a currency symbol, or a unit name.
+///
+/// One helper rather than three calls at each of the four return points in this file, because
+/// missing one of those points is a silent wrong answer that only shows up for that style —
+/// `NaN` and `Infinity` originally skipped the currency affix exactly that way.
+fn apply_style_affixes(out: &mut FormattedNumber, options: &NumberOptions, symbols: &Symbols) {
+    match &options.style {
+        Style::Percent => apply_percent_affix(out, symbols),
+        Style::Currency { code, display, .. } => apply_currency_affix(out, code, *display, symbols),
+        Style::Unit {
+            identifier,
+            display,
+        } => apply_unit_affix(out, identifier, *display, symbols),
+        Style::Decimal => {}
+    }
+}
+
+/// Wrap `out` in the unit name on the side and with the separator CLDR dictates.
+///
+/// The name is CLDR data, not a concatenation: `en` writes `"987 km/h"` and
+/// `"987 kilometers per hour"`, `zh-TW` writes `"987公里/小時"`. A unit with no data falls
+/// back to the identifier itself, which is what §15.5.1 asks for.
+fn apply_unit_affix(
+    out: &mut FormattedNumber,
+    identifier: &str,
+    display: super::options::UnitStyle,
+    symbols: &Symbols,
+) {
+    let width = match display {
+        super::options::UnitStyle::Narrow => super::unit::UnitWidth::Narrow,
+        super::options::UnitStyle::Long => super::unit::UnitWidth::Long,
+        _ => super::unit::UnitWidth::Short,
+    };
+    let Some(affix) = super::unit::resolve(&symbols.locale, identifier, width) else {
+        return;
+    };
+    let part = NumberPart {
+        kind: PartType::Unit,
+        value: affix.text.clone(),
+    };
+    if affix.prefix {
+        out.text = format!("{}{}{}", affix.text, affix.separator, out.text);
+        out.parts.insert(0, part);
+        if !affix.separator.is_empty() {
+            out.parts.insert(
+                1,
+                NumberPart {
+                    kind: PartType::Literal,
+                    value: affix.separator.clone(),
+                },
+            );
+        }
+    } else {
+        out.text = format!("{}{}{}", out.text, affix.separator, affix.text);
+        if !affix.separator.is_empty() {
+            out.parts.push(NumberPart {
+                kind: PartType::Literal,
+                value: affix.separator.clone(),
+            });
+        }
+        out.parts.push(part);
+    }
 }
 
 /// Attach the percent sign on the side and with the separator CLDR dictates.

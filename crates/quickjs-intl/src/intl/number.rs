@@ -22,6 +22,7 @@ pub mod currency;
 pub mod format;
 pub mod options;
 pub mod percent;
+pub mod unit;
 
 pub use format::{FormattedNumber, NumberPart, format_integer_digits, format_number};
 pub use options::{NumberOptions, SignDisplay, Style};

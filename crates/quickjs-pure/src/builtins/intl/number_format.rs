@@ -251,16 +251,108 @@ fn read_options(interp: &mut Interp<'_>, options: Value) -> JsResult<Gc<JsObject
             bag.define(name, Property::with_attributes(value, true, true));
         }
     }
-    // §15.5.1 `SetNumberFormatUnitOptions` step 1: a `currency` style with no `currency`
-    // *option* is a `TypeError`. Reading it later and defaulting to `"XXX"` made
-    // `{style: "currency"}` format a placeholder instead of throwing, which
-    // `throws-same-exceptions-as-NumberFormat.js` checks from both entry points.
-    let style_is_currency = matches!(
-        bag.own_property("style").and_then(|p| p.value),
-        Some(Value::String(s)) if s.to_string_lossy() == "currency"
-    );
-    if style_is_currency && bag.own_property("currency").and_then(|p| p.value).is_none() {
+    // §15.5.1 `SetNumberFormatUnitOptions`. The order inside it is observable: `currency`
+    // is read and validated *before* `unit`, so `{style: "unit", currency: "test"}` is a
+    // `RangeError` (the currency is malformed) while `{style: "currency", unit: "test"}` is
+    // the `TypeError` for having no currency at all — `constructor-order.js` pins both.
+    if let Some(currency) = read_option_text(interp, &holder, "currency")? {
+        // `IsWellFormedCurrencyCode`: exactly three ASCII letters, upper-cased. `"ßP"` is
+        // two code points but three UTF-8 bytes and a non-ASCII letter, so it is rejected.
+        if currency.chars().count() != 3 || !currency.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Err(
+                interp.range_error(format!("{currency:?} is not a well-formed currency code"))
+            );
+        }
+        bag.define(
+            "currency",
+            Property::with_attributes(interp.string(currency.to_ascii_uppercase()), true, true),
+        );
+    }
+    let style = match bag.own_property("style").and_then(|p| p.value) {
+        Some(Value::String(s)) => s.to_string_lossy().into_owned(),
+        _ => String::new(),
+    };
+    if style == "currency" && bag.own_property("currency").is_none() {
         return Err(interp.type_error("currency is required with style \"currency\""));
+    }
+    if let Some(unit) = read_option_text(interp, &holder, "unit")? {
+        // `IsWellFormedUnitIdentifier`: sanctioned identifiers, read straight from
+        // `icu::measure::MeasureUnit`, are the ones the formatter can name.
+        if !crate::builtins::intl::unit_is_well_formed(&unit) {
+            return Err(interp.range_error(format!("{unit:?} is not a well-formed unit")));
+        }
+        bag.define(
+            "unit",
+            Property::with_attributes(interp.string(unit), true, true),
+        );
+    }
+    if style == "unit" && bag.own_property("unit").is_none() {
+        return Err(interp.type_error("unit is required with style \"unit\""));
+    }
+
+    // §15.5.1 `SetNumberFormatDigitOptions`, steps 6–11: `roundingIncrement` is only legal
+    // when the rounding type is a fraction-digit one, and it must divide `10^max` so that the
+    // increment coincides with a digit position. `constructor-roundingIncrement-invalid.js`
+    // walks every rejection.
+    let increment = bag
+        .own_property("roundingIncrement")
+        .and_then(|p| p.value)
+        .and_then(|value| match value {
+            Value::Float(f) => Some(f),
+            Value::Int(i) => Some(f64::from(i)),
+            _ => None,
+        });
+    if let Some(increment) = increment {
+        if !(increment.fract() == 0.0 && (1.0..=5000.0).contains(&increment)) {
+            return Err(interp.range_error(format!(
+                "roundingIncrement must be an integer between 1 and 5000, not {increment}"
+            )));
+        }
+        if matches!(
+            bag.own_property("roundingPriority")
+                .and_then(|p| p.value)
+                .as_ref(),
+            Some(Value::String(s)) if s.to_string_lossy() != "auto"
+        ) || bag.own_property("minimumSignificantDigits").is_some()
+            || bag.own_property("maximumSignificantDigits").is_some()
+        {
+            return Err(interp.type_error(
+                "roundingIncrement requires roundingPriority \"auto\" and no significant digits",
+            ));
+        }
+        let min_frac = bag
+            .own_property("minimumFractionDigits")
+            .and_then(|p| p.value)
+            .and_then(|value| match value {
+                Value::Float(f) => Some(f),
+                Value::Int(i) => Some(f64::from(i)),
+                _ => None,
+            });
+        let max_frac = bag
+            .own_property("maximumFractionDigits")
+            .and_then(|p| p.value)
+            .and_then(|value| match value {
+                Value::Float(f) => Some(f),
+                Value::Int(i) => Some(f64::from(i)),
+                _ => None,
+            });
+        let max = max_frac.unwrap_or(3.0);
+        if max < 0.0 || max > 100.0 {
+            return Err(interp.range_error("maximumFractionDigits must be between 0 and 100"));
+        }
+        if let Some(min) = min_frac
+            && (min != max)
+        {
+            return Err(interp.range_error(
+                "roundingIncrement requires minimumFractionDigits === maximumFractionDigits",
+            ));
+        }
+        let scale = 10f64.powi(max as i32);
+        if (scale / increment).fract() != 0.0 {
+            return Err(interp.range_error(format!(
+                "roundingIncrement {increment} does not divide 10^{max}"
+            )));
+        }
     }
     Ok(bag)
 }
@@ -386,12 +478,33 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
         "minimumSignificantDigits" | "maximumSignificantDigits" => {
             bounded(interp, name, value, 1.0, 21.0)
         }
-        "roundingIncrement" => bounded(interp, name, value, 1.0, f64::INFINITY),
+        // Bounds and the coupling with the rounding type are checked in `read_options`,
+        // where the other digit options are visible.
+        "roundingIncrement" => {
+            let number = interp.to_js_number(&value)?;
+            Ok(Value::Float(number))
+        }
         _ => {
             let number = interp.to_js_number(&value)?;
             Ok(Value::Float(number))
         }
     }
+}
+
+/// `GetOption(options, name, "string", undefined, undefined)`: the string, or `None` when the
+/// property is absent.
+fn read_option_text(
+    interp: &mut Interp<'_>,
+    holder: &Gc<JsObject>,
+    name: &str,
+) -> JsResult<Option<String>> {
+    let raw = interp
+        .get_property(holder, name)?
+        .unwrap_or(Value::Undefined);
+    if matches!(raw, Value::Undefined) {
+        return Ok(None);
+    }
+    Ok(Some(interp.to_js_string(&raw)?))
 }
 
 /// `GetNumberOption`'s bounds check, applied after `ToNumber`.
@@ -871,6 +984,7 @@ fn part_kind(kind: quickjs_intl::intl::number::format::PartType) -> &'static str
         PartType::Infinity => "infinity",
         PartType::PercentSign => "percentSign",
         PartType::Currency => "currency",
+        PartType::Unit => "unit",
         PartType::Compact => "compact",
         PartType::ExponentSeparator => "exponentSeparator",
         PartType::ExponentMinusSign => "exponentMinusSign",
