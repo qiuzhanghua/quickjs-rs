@@ -19,6 +19,7 @@ use icu_provider::DataProvider;
 use icu_provider::prelude::*;
 
 pub mod currency;
+pub mod digits;
 pub mod format;
 pub mod options;
 pub mod percent;
@@ -195,16 +196,53 @@ fn load_symbols(
 }
 
 /// Load `decimal/digits/v1` for a numbering system (stored under `und` with the numbering
-/// system as the marker attribute).
+/// system as the marker attribute), falling back to the static table for the systems whose
+/// data ICU4X does not ship.
 fn load_digits(numbering_system: &str) -> Option<[char; 10]> {
     let attributes = DataMarkerAttributes::try_from_string(numbering_system.to_owned()).ok()?;
     let request = DataRequest {
         id: DataIdentifierBorrowed::for_marker_attributes(&attributes),
         ..Default::default()
     };
-    let response = icu::decimal::provider::Baked.load(request).ok()?;
-    let payload: DataPayload<DecimalDigitsV1> = response.payload;
-    Some(*payload.get())
+    if let Ok(response) = icu::decimal::provider::Baked.load(request) {
+        let payload: DataPayload<DecimalDigitsV1> = response.payload;
+        return Some(*payload.get());
+    }
+    digits::digits_for(numbering_system)
+}
+
+/// Is `name` a numbering system this build can render?
+///
+/// `ResolveLocale` needs this to decide whether a `-u-nu-` extension value or a
+/// `numberingSystem` option is usable at all: ECMA-402 says an unsupported value is *not* an
+/// error, it just loses the resolution to the next source. `native`/`traditio`/`finance` are
+/// the CLDR aliases the spec explicitly forbids in `[[LocaleData]]`, and ICU4X has no digits
+/// for them either, so they fall out of the same check.
+pub fn is_supported_numbering_system(name: &str) -> bool {
+    let lowered = name.to_ascii_lowercase();
+    if matches!(lowered.as_str(), "native" | "traditio" | "finance") {
+        return false;
+    }
+    load_digits(&lowered).is_some()
+}
+
+/// The numbering system `tag` uses when nothing overrides it (`"latn"` for `en`, `"arab"`
+/// for `ar`).
+pub fn default_numbering_system(tag: &str) -> String {
+    symbols_for_tag(tag, None).numbering_system
+}
+
+/// Does this build have number-formatting data for `tag`?
+///
+/// `supportedLocalesOf` has to answer "no data" for *something*, and the honest test is
+/// whether the locale names a language at all: `zxx` ("no linguistic content") and a bare
+/// `und` both resolve to the root locale, which is not a locale anyone speaks.
+pub fn is_supported_locale(tag: &str) -> bool {
+    let Ok(mut locale) = tag.parse::<icu::locale::Locale>() else {
+        return false;
+    };
+    icu::locale::LocaleExpander::new_extended().maximize(&mut locale.id);
+    !matches!(locale.id.language.as_str(), "und" | "zxx")
 }
 
 /// `resolvedOptions().numberingSystem` is a **Unicode type value**, so it stays lower case
