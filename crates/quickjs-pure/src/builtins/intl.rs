@@ -28,6 +28,36 @@ use crate::value::Value;
 ///
 /// A symbol-keyed own property, which is what [`Interp::internal_set`] allocates. Named so
 /// that a failure message can say which brand check failed.
+mod number_format;
+
+/// `BigInt.prototype.toLocaleString`'s formatting half, re-exported so `bigint.rs` does not
+/// have to reach into the `Intl` module's internals.
+#[cfg(feature = "intl")]
+pub fn format_bigint_to_locale_string(
+    interp: &mut Interp<'_>,
+    digits: &str,
+    negative: bool,
+    locales: Value,
+    options: Value,
+) -> JsResult<String> {
+    number_format::format_bigint_digits_to_locale_string(interp, digits, negative, locales, options)
+}
+
+/// `Number.prototype.toLocaleString`'s formatting half.
+///
+/// Takes the `f64` itself rather than its text: `format_number` expands a double to its exact
+/// decimal expansion, and `Number/…/returns-same-results-as-NumberFormat.js` compares against
+/// that (`12344501000000000000000000000000000` becomes `…486, 815, 444, 678, 311, 936`).
+#[cfg(feature = "intl")]
+pub fn format_number_to_locale_string(
+    interp: &mut Interp<'_>,
+    number: f64,
+    locales: Value,
+    options: Value,
+) -> JsResult<String> {
+    number_format::format_for_to_locale_string(interp, number, locales, options)
+}
+
 const SLOT_LOCALE: &str = "_intl_locale";
 
 /// Install `Intl` and `Intl.Locale`.
@@ -54,6 +84,10 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         interp,
     );
     define_method(&intl, "supportedLocalesOf", 1, supported_locales_of, interp);
+
+    // `Intl.NumberFormat` (§15). Installed after `Locale` because the options bag and
+    // `supportedLocalesOf` it hangs off are already in place.
+    number_format::install(interp, &intl, object_proto);
 
     let global = interp.realm.global.clone();
     global.define(

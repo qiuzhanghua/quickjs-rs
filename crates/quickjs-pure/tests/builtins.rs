@@ -5589,11 +5589,22 @@ fn the_transcendental_family_is_present_and_exact_where_it_can_be() {
 }
 
 #[test]
-fn to_locale_case_mapping_is_locale_insensitive_and_ignores_its_argument() {
-    // §22.1.3.24 requires the *locale-insensitive* mapping, so Turkish `I` maps to `i` and
-    // not to `ı` — not a shortcut, the specified behaviour, and the reference agrees.
+#[cfg_attr(
+    not(feature = "intl"),
+    ignore = "without `intl` there is no CLDR case data, so the mapping is unconditional"
+)]
+fn to_locale_case_mapping_is_locale_sensitive() {
+    // §22.1.3.26 sends `toLocaleLowerCase` through `DefaultCaseConversion`, which reads
+    // `SpecialCasing.txt`'s **conditional** mappings keyed by language: `"tr"` gives dotless
+    // `ı` (U+0131) for `I` and `İ` (U+0130) for `i`. This test used to assert the opposite,
+    // citing §22.1.3.24 — which is `toLowerCase`'s rule. `special_casing_Turkish.js` caught it.
     assert_eq!(
         value(r#""I".toLocaleLowerCase("tr") + "i".toLocaleUpperCase("tr")"#),
+        "\u{131}\u{130}"
+    );
+    // The locale-free spelling still gets the unconditional mapping.
+    assert_eq!(
+        value(r#""I".toLocaleLowerCase() + "i".toLocaleUpperCase()"#),
         "iI"
     );
     // The full SpecialCasing conditional: Greek capital sigma at the end of a word.

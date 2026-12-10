@@ -106,15 +106,22 @@ fn namespaces_stay_undefined_without_the_flag() {
     assert_eq!(temporal, "undefined", "Temporal must be hidden by default");
 }
 
+/// The flip this file was written to wait for.
+///
+/// Phase 0's version of this test asserted both namespaces stayed `undefined` under
+/// `--experimental`, with a comment saying the assertion would invert when phase A landed.
+/// Phase A is in, so `Intl` is now an object — but only when the `intl` cargo feature is
+/// compiled in, which is the default for this test binary. `Temporal` is still absent
+/// (M13), so it keeps the old expectation and will flip in the same way later.
 #[test]
-fn namespaces_stay_undefined_with_the_flag_in_phase_0() {
-    // Phase 0 exposes no ECMA-402 or `Temporal` surface, so the flag has nothing to switch
-    // on and the honest answer is the same `undefined`. When phase A lands this test flips —
-    // and that flip is the signal that the wiring is complete, which is why it is written
-    // as an explicit expectation rather than skipped.
+fn the_flag_switches_on_what_is_implemented() {
     let (intl, temporal) = namespaces(&["--experimental"]);
-    assert_eq!(intl, "undefined", "phase 0 installs no Intl");
-    assert_eq!(temporal, "undefined", "phase 0 installs no Temporal");
+    if cfg!(feature = "intl") {
+        assert_eq!(intl, "object", "phase A installs Intl under the flag");
+    } else {
+        assert_eq!(intl, "undefined", "built without the intl feature");
+    }
+    assert_eq!(temporal, "undefined", "Temporal waits for M13");
 }
 
 #[test]
@@ -158,11 +165,13 @@ fn the_flag_is_idempotent() {
     // Passing it twice must not install anything twice or change the answer — an option that
     // is a `bool` rather than a counter behaves that way by construction, and this is the
     // test that says so.
+    // Same answer as a single flag: repeating it must not double-install or change the
+    // namespace's identity. `Temporal` is still `undefined` because M13 has not landed.
     let (intl, temporal) = namespaces(&["--experimental", "--experimental"]);
-    assert_eq!(
-        (intl.as_str(), temporal.as_str()),
-        ("undefined", "undefined")
-    );
+    let once = namespaces(&["--experimental"]);
+    assert_eq!(intl, once.0, "repeating the flag is idempotent");
+    assert_eq!(temporal, once.1);
+    assert_eq!(temporal, "undefined", "Temporal waits for M13");
 }
 
 #[test]

@@ -105,9 +105,31 @@ fn number_of(interp: &Interp<'_>, this: &Value) -> Result<f64, crate::interp::Si
 }
 
 /// `Number.prototype.toLocaleString`, which is `toString` when there is no `Intl`.
-fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let value = number_of(interp, &this)?;
-    Ok(interp.string(number_to_string(value)))
+    // §21.1.3.4: `Number.prototype.toLocaleString` is `NumberFormat` with the given
+    // `locales`/`options`. It shares this path with BigInt so that
+    // `throws-same-exceptions-as-NumberFormat.js` sees identical errors from both.
+    #[cfg(feature = "intl")]
+    {
+        // `±Infinity` and `NaN` go through the formatter too: they are localized (`∞`, `NaN`)
+        // and still carry the currency/percent affixes, so `NumberFormat.format` and
+        // `toLocaleString` agree on them (`returns-same-results-as-NumberFormat.js` covers
+        // all three).
+        let formatted = crate::builtins::intl::format_number_to_locale_string(
+            interp,
+            value,
+            arg(args, 0),
+            arg(args, 1),
+        )?;
+        Ok(interp.string(formatted))
+    }
+    // No `Intl`: §21.1.3.4 falls back to `ToString(value)`, whose arguments are never a radix.
+    #[cfg(not(feature = "intl"))]
+    {
+        let _ = args;
+        Ok(interp.string(number_to_string(value)))
+    }
 }
 
 fn to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {

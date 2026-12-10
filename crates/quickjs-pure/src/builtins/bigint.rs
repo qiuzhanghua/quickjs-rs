@@ -134,9 +134,32 @@ fn to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
 /// `(123n).toLocaleString("de-DE")` became `RangeError: radix must be between 2 and 36`
 /// instead of a localized number. It is a separate operation even in the no-`Intl` build —
 /// its arguments are `locales`/`options`, never a radix.
-fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let big = this_bigint(interp, &this)?;
-    Ok(interp.string(big.to_radix_string(10)))
+    // §21.2.3.4 delegates to `NumberFormat`, passing the BigInt through
+    // `ToIntlMathematicalValue`. The digits go across as text so a value above 2^53 keeps
+    // its precision (`en-US.js` formats `90071992547409910n` exactly).
+    #[cfg(feature = "intl")]
+    {
+        let text = big.to_radix_string(10);
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest.to_string()),
+            None => (false, text),
+        };
+        let formatted = crate::builtins::intl::format_bigint_to_locale_string(
+            interp,
+            &digits,
+            negative,
+            arg(args, 0),
+            arg(args, 1),
+        )?;
+        Ok(interp.string(formatted))
+    }
+    #[cfg(not(feature = "intl"))]
+    {
+        let _ = args;
+        Ok(interp.string(big.to_radix_string(10)))
+    }
 }
 
 /// `bigint.valueOf()`.

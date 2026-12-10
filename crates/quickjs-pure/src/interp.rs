@@ -220,6 +220,9 @@ pub struct Realm {
     /// `%Locale.prototype%`, so `Intl.Locale`'s `[[Construct]]` has a default prototype
     /// without looking itself up through the global object.
     pub locale_proto: Option<Gc<JsObject>>,
+    /// `%Intl.NumberFormat.prototype%`. Needed so `format` can be a bound function over an
+    /// instance whose prototype is checked by `instanceof`.
+    pub number_format_proto: Option<Gc<JsObject>>,
     /// `%TypedArray%.prototype`, the prototype every view type inherits from.
     pub typed_array_proto: Option<Gc<JsObject>>,
     /// One prototype per view type, in [`builtins::typedarray::ELEMENT_TYPES`] order.
@@ -1490,6 +1493,7 @@ impl<'a> Interp<'a> {
                 array_buffer_proto: None,
                 intl_enabled: intl && crate::intl_support::has_intl(),
                 locale_proto: None,
+                number_format_proto: None,
                 typed_array_proto: None,
                 typed_array_protos: Vec::new(),
                 data_view_proto: None,

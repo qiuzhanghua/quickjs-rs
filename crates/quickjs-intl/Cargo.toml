@@ -28,13 +28,17 @@ name = "quickjs_intl"
 [features]
 default = []
 # `Intl` 命名空间本体：locale、数字、日期、排序、切分、复数、列表、相对时间。
-intl = ["dep:icu"]
+intl = ["dep:icu", "dep:icu_provider"]
 # `Temporal` 命名空间。与 `intl` 独立：`intl402/Temporal` 里 `toLocaleString` 那一批
 # 要两者同时开，但 `built-ins/Temporal` 的 4626 条只要 `temporal`。
 temporal = ["dep:temporal_rs"]
 
 [dependencies]
-icu = { version = "2.4", features = ["compiled_data"], optional = true }
+icu = { version = "2.4", features = ["compiled_data", "unstable"], optional = true }
+# `icu` 不重导出 provider，而 `Intl.NumberFormat` 要**数据**不只要算法：`DecimalFormatter`
+# 的 `GroupingStrategy` 之外没有 `roundingMode`/`signDisplay` 这些旋钮，所以符号表、数字表、
+# 分组大小得自己从 provider 里读。纯 Rust、零 C 依赖，NFR-7 那条断言不受影响。
+icu_provider = { version = "2.4", optional = true }
 temporal_rs = { version = "0.2", features = ["compiled_data"], optional = true }
 
 [dev-dependencies]
