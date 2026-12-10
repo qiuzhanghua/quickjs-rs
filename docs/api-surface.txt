@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 2881 promised, 1109 internal, 3990 reachable.
+// Totals: 3043 promised, 1109 internal, 4152 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1546 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1551 promised, 67 internal
 
-## promised (1546 items)
+## promised (1551 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2086,6 +2086,7 @@ quickjs::JsObject::host_class() | fn(&self) -> Option<Rc<ClassDef>>
 quickjs::JsObject::host_class_id() | fn(&self) -> Option<ClassId>
 quickjs::JsObject::host_object() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, class_id: ClassId, class: Rc<ClassDef>) -> Gc<JsObject>
 quickjs::JsObject::host_opaque() | fn(&self) -> Option<Opaque>
+quickjs::JsObject::indexed_data_snapshot() | fn(&self, count: usize) -> Option<Vec<Value>>
 quickjs::JsObject::is_array() | fn(&self) -> bool
 quickjs::JsObject::is_array_buffer_view() | fn(&self) -> bool
 quickjs::JsObject::is_bound_function() | fn(&self) -> bool
@@ -2361,6 +2362,8 @@ quickjs::builtins::install_species_accessor | fn(constructor: &js_gc::Gc<crate::
 quickjs::builtins::install_tag | fn(object: &js_gc::Gc<crate::object::JsObject>, tag: &str, interp: &crate::interp::Interp<'_>)
 quickjs::builtins::intl | mod
 quickjs::builtins::intl::canonicalize_locale_list | fn(interp: &mut crate::interp::Interp<'_>, locales: crate::value::Value) -> crate::interp::JsResult<Vec<String>>
+quickjs::builtins::intl::format_bigint_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, digits: &str, negative: bool, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_number_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, number: f64, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::iterator | mod
 quickjs::builtins::iterator::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
@@ -2688,6 +2691,7 @@ quickjs::interp::Realm.iterator_wrap_proto | field Option<js_gc::Gc<crate::objec
 quickjs::interp::Realm.lexical_consts | field std::collections::BTreeSet<String>
 quickjs::interp::Realm.locale_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.map_proto | field Option<js_gc::Gc<crate::object::JsObject>>
+quickjs::interp::Realm.number_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.number_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.object_proto | field js_gc::Gc<crate::object::JsObject>
 quickjs::interp::Realm.object_proto_to_string | field Option<js_gc::Gc<crate::object::JsObject>>
@@ -2975,6 +2979,7 @@ quickjs::object::JsObject::host_class() | fn(&self) -> Option<Rc<ClassDef>>
 quickjs::object::JsObject::host_class_id() | fn(&self) -> Option<ClassId>
 quickjs::object::JsObject::host_object() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, class_id: ClassId, class: Rc<ClassDef>) -> Gc<JsObject>
 quickjs::object::JsObject::host_opaque() | fn(&self) -> Option<Opaque>
+quickjs::object::JsObject::indexed_data_snapshot() | fn(&self, count: usize) -> Option<Vec<Value>>
 quickjs::object::JsObject::is_array() | fn(&self) -> bool
 quickjs::object::JsObject::is_array_buffer_view() | fn(&self) -> bool
 quickjs::object::JsObject::is_bound_function() | fn(&self) -> bool
@@ -3308,9 +3313,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 91 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 248 promised, 0 internal
 
-## promised (91 items)
+## promised (248 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3378,6 +3383,163 @@ quickjs_intl::intl::locale::lowercase_subtag | fn(s: &str) -> String
 quickjs_intl::intl::locale::titlecase_script | fn(s: &str) -> String
 quickjs_intl::intl::locale::uppercase_region | fn(s: &str) -> String
 quickjs_intl::intl::lowercase | fn(text: &str, language: Option<&str>) -> String
+quickjs_intl::intl::number | mod
+quickjs_intl::intl::number::FormattedNumber | struct
+quickjs_intl::intl::number::FormattedNumber.parts | field Vec<NumberPart>
+quickjs_intl::intl::number::FormattedNumber.text | field String
+quickjs_intl::intl::number::Grouping | struct
+quickjs_intl::intl::number::Grouping.min_grouping | field u8
+quickjs_intl::intl::number::Grouping.primary | field u8
+quickjs_intl::intl::number::Grouping.secondary | field u8
+quickjs_intl::intl::number::NumberOptions | struct
+quickjs_intl::intl::number::NumberOptions.compact_display | field bool
+quickjs_intl::intl::number::NumberOptions.digits | field Digits
+quickjs_intl::intl::number::NumberOptions.grouping_min2 | field bool
+quickjs_intl::intl::number::NumberOptions.min_integer_digits | field u8
+quickjs_intl::intl::number::NumberOptions.notation | field Notation
+quickjs_intl::intl::number::NumberOptions.rounding_increment | field u32
+quickjs_intl::intl::number::NumberOptions.rounding_mode | field RoundingMode
+quickjs_intl::intl::number::NumberOptions.sign_display | field SignDisplay
+quickjs_intl::intl::number::NumberOptions.strip_if_integer | field bool
+quickjs_intl::intl::number::NumberOptions.style | field Style
+quickjs_intl::intl::number::NumberOptions.use_grouping | field bool
+quickjs_intl::intl::number::NumberPart | struct
+quickjs_intl::intl::number::NumberPart.kind | field PartType
+quickjs_intl::intl::number::NumberPart.value | field String
+quickjs_intl::intl::number::SignDisplay | enum
+quickjs_intl::intl::number::SignDisplay::Always | variant
+quickjs_intl::intl::number::SignDisplay::Auto | variant
+quickjs_intl::intl::number::SignDisplay::ExceptZero | variant
+quickjs_intl::intl::number::SignDisplay::Negative | variant
+quickjs_intl::intl::number::SignDisplay::Never | variant
+quickjs_intl::intl::number::Style | enum
+quickjs_intl::intl::number::Style::Currency | variant
+quickjs_intl::intl::number::Style::Decimal | variant
+quickjs_intl::intl::number::Style::Percent | variant
+quickjs_intl::intl::number::Style::Unit | variant
+quickjs_intl::intl::number::Symbols | struct
+quickjs_intl::intl::number::Symbols.decimal_separator | field String
+quickjs_intl::intl::number::Symbols.digits | field [char; 10]
+quickjs_intl::intl::number::Symbols.grouping | field Grouping
+quickjs_intl::intl::number::Symbols.grouping_separator | field String
+quickjs_intl::intl::number::Symbols.locale | field icu::locale::Locale
+quickjs_intl::intl::number::Symbols.minus_prefix | field String
+quickjs_intl::intl::number::Symbols.minus_suffix | field String
+quickjs_intl::intl::number::Symbols.numbering_system | field String
+quickjs_intl::intl::number::Symbols.plus_prefix | field String
+quickjs_intl::intl::number::Symbols.plus_suffix | field String
+quickjs_intl::intl::number::currency | mod
+quickjs_intl::intl::number::currency::CurrencyAffix | struct
+quickjs_intl::intl::number::currency::CurrencyAffix.prefix | field bool
+quickjs_intl::intl::number::currency::CurrencyAffix.separator | field String
+quickjs_intl::intl::number::currency::CurrencyAffix.symbol | field String
+quickjs_intl::intl::number::currency::CurrencyDigits | struct
+quickjs_intl::intl::number::currency::CurrencyDigits.maximum | field u8
+quickjs_intl::intl::number::currency::CurrencyDigits.minimum | field u8
+quickjs_intl::intl::number::currency::CurrencyDisplayKind | enum
+quickjs_intl::intl::number::currency::CurrencyDisplayKind::Code | variant
+quickjs_intl::intl::number::currency::CurrencyDisplayKind::Name | variant
+quickjs_intl::intl::number::currency::CurrencyDisplayKind::NarrowSymbol | variant
+quickjs_intl::intl::number::currency::CurrencyDisplayKind::Symbol | variant
+quickjs_intl::intl::number::currency::accounting_affixes | fn(locale: &icu::locale::Locale, currency: &str, symbol: &str) -> Option<(String, String)>
+quickjs_intl::intl::number::currency::digits_for_tag | fn(locale: &str, code: &str) -> CurrencyDigits
+quickjs_intl::intl::number::currency::resolve | fn(locale: &icu::locale::Locale, currency: &str, display: CurrencyDisplayKind) -> (CurrencyAffix, CurrencyDigits)
+quickjs_intl::intl::number::format | mod
+quickjs_intl::intl::number::format::Dec | struct
+quickjs_intl::intl::number::format::Dec::from_decimal_str() | fn(text: &str) -> Self
+quickjs_intl::intl::number::format::Dec::from_digits() | fn(text: &str) -> Self
+quickjs_intl::intl::number::format::Dec::from_f64() | fn(value: f64) -> Self
+quickjs_intl::intl::number::format::Dec::zero() | fn() -> Self
+quickjs_intl::intl::number::format::FormattedNumber | struct
+quickjs_intl::intl::number::format::FormattedNumber.parts | field Vec<NumberPart>
+quickjs_intl::intl::number::format::FormattedNumber.text | field String
+quickjs_intl::intl::number::format::NumberPart | struct
+quickjs_intl::intl::number::format::NumberPart.kind | field PartType
+quickjs_intl::intl::number::format::NumberPart.value | field String
+quickjs_intl::intl::number::format::PartType | enum
+quickjs_intl::intl::number::format::PartType::Compact | variant
+quickjs_intl::intl::number::format::PartType::Currency | variant
+quickjs_intl::intl::number::format::PartType::Decimal | variant
+quickjs_intl::intl::number::format::PartType::ExponentInteger | variant
+quickjs_intl::intl::number::format::PartType::ExponentMinusSign | variant
+quickjs_intl::intl::number::format::PartType::ExponentSeparator | variant
+quickjs_intl::intl::number::format::PartType::Fraction | variant
+quickjs_intl::intl::number::format::PartType::Group | variant
+quickjs_intl::intl::number::format::PartType::Infinity | variant
+quickjs_intl::intl::number::format::PartType::Integer | variant
+quickjs_intl::intl::number::format::PartType::Literal | variant
+quickjs_intl::intl::number::format::PartType::MinusSign | variant
+quickjs_intl::intl::number::format::PartType::Nan | variant
+quickjs_intl::intl::number::format::PartType::PercentSign | variant
+quickjs_intl::intl::number::format::PartType::PlusSign | variant
+quickjs_intl::intl::number::format::format_integer_digits | fn(digits: &str, negative: bool, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
+quickjs_intl::intl::number::format::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
+quickjs_intl::intl::number::format_integer_digits | fn(digits: &str, negative: bool, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
+quickjs_intl::intl::number::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
+quickjs_intl::intl::number::options | mod
+quickjs_intl::intl::number::options::CurrencyDisplay | enum
+quickjs_intl::intl::number::options::CurrencyDisplay::Code | variant
+quickjs_intl::intl::number::options::CurrencyDisplay::Name | variant
+quickjs_intl::intl::number::options::CurrencyDisplay::NarrowSymbol | variant
+quickjs_intl::intl::number::options::CurrencyDisplay::Symbol | variant
+quickjs_intl::intl::number::options::CurrencySign | enum
+quickjs_intl::intl::number::options::CurrencySign::Accounting | variant
+quickjs_intl::intl::number::options::CurrencySign::Standard | variant
+quickjs_intl::intl::number::options::Digits | enum
+quickjs_intl::intl::number::options::Digits::Fraction | variant
+quickjs_intl::intl::number::options::Digits::LessPrecision | variant
+quickjs_intl::intl::number::options::Digits::MorePrecision | variant
+quickjs_intl::intl::number::options::Digits::Significant | variant
+quickjs_intl::intl::number::options::Notation | enum
+quickjs_intl::intl::number::options::Notation::Compact | variant
+quickjs_intl::intl::number::options::Notation::Engineering | variant
+quickjs_intl::intl::number::options::Notation::Scientific | variant
+quickjs_intl::intl::number::options::Notation::Standard | variant
+quickjs_intl::intl::number::options::NumberOptions | struct
+quickjs_intl::intl::number::options::NumberOptions.compact_display | field bool
+quickjs_intl::intl::number::options::NumberOptions.digits | field Digits
+quickjs_intl::intl::number::options::NumberOptions.grouping_min2 | field bool
+quickjs_intl::intl::number::options::NumberOptions.min_integer_digits | field u8
+quickjs_intl::intl::number::options::NumberOptions.notation | field Notation
+quickjs_intl::intl::number::options::NumberOptions.rounding_increment | field u32
+quickjs_intl::intl::number::options::NumberOptions.rounding_mode | field RoundingMode
+quickjs_intl::intl::number::options::NumberOptions.sign_display | field SignDisplay
+quickjs_intl::intl::number::options::NumberOptions.strip_if_integer | field bool
+quickjs_intl::intl::number::options::NumberOptions.style | field Style
+quickjs_intl::intl::number::options::NumberOptions.use_grouping | field bool
+quickjs_intl::intl::number::options::RoundingMode | enum
+quickjs_intl::intl::number::options::RoundingMode::Ceil | variant
+quickjs_intl::intl::number::options::RoundingMode::Expand | variant
+quickjs_intl::intl::number::options::RoundingMode::Floor | variant
+quickjs_intl::intl::number::options::RoundingMode::HalfCeil | variant
+quickjs_intl::intl::number::options::RoundingMode::HalfEven | variant
+quickjs_intl::intl::number::options::RoundingMode::HalfExpand | variant
+quickjs_intl::intl::number::options::RoundingMode::HalfFloor | variant
+quickjs_intl::intl::number::options::RoundingMode::HalfTrunc | variant
+quickjs_intl::intl::number::options::RoundingMode::Trunc | variant
+quickjs_intl::intl::number::options::SignDisplay | enum
+quickjs_intl::intl::number::options::SignDisplay::Always | variant
+quickjs_intl::intl::number::options::SignDisplay::Auto | variant
+quickjs_intl::intl::number::options::SignDisplay::ExceptZero | variant
+quickjs_intl::intl::number::options::SignDisplay::Negative | variant
+quickjs_intl::intl::number::options::SignDisplay::Never | variant
+quickjs_intl::intl::number::options::Style | enum
+quickjs_intl::intl::number::options::Style::Currency | variant
+quickjs_intl::intl::number::options::Style::Decimal | variant
+quickjs_intl::intl::number::options::Style::Percent | variant
+quickjs_intl::intl::number::options::Style::Unit | variant
+quickjs_intl::intl::number::options::UnitStyle | enum
+quickjs_intl::intl::number::options::UnitStyle::Long | variant
+quickjs_intl::intl::number::options::UnitStyle::Narrow | variant
+quickjs_intl::intl::number::options::UnitStyle::Short | variant
+quickjs_intl::intl::number::percent | mod
+quickjs_intl::intl::number::percent::PercentAffix | struct
+quickjs_intl::intl::number::percent::PercentAffix.prefix | field bool
+quickjs_intl::intl::number::percent::PercentAffix.separator | field String
+quickjs_intl::intl::number::percent::PercentAffix.sign | field String
+quickjs_intl::intl::number::percent::resolve | fn(locale: &icu::locale::Locale) -> PercentAffix
+quickjs_intl::intl::number::symbols_for | fn(locale: &icu::locale::Locale, numbering_system: Option<&str>) -> Symbols
+quickjs_intl::intl::number::symbols_for_tag | fn(tag: &str, numbering_system: Option<&str>) -> Symbols
 quickjs_intl::intl::options | mod
 quickjs_intl::intl::options::OptionError | enum
 quickjs_intl::intl::options::OptionError::Invalid | variant

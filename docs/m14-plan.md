@@ -260,6 +260,11 @@ en MDE long: Friday, March 15
 放 E 期，若 API 不稳就整块记成
 「已知缺口」——不做假承诺。
 
+> **B 期更新**：`unstable` 实际上在 B 期就为 **compact notation** 打开了——compact 的除数和后缀
+> 是 CLDR 数据而不是算法，自己按 `icu_decimal` 的 symbols 重推会成为第二份会漂移的数据。
+> 已验证它只拉入 `icu_experimental`，**不会**带入 `cc`/`bindgen`/`libc`/`*-sys`，NFR-7 的三条
+> 断言照旧通过，所以 `DurationFormat` 到时不必再单独开一次。
+
 ### 5.3 顺带省下的两件事（元 crate 里有，不用自己做）
 
 | 我们现有的 | `icu` 里的对应 | 用在哪 |
@@ -317,7 +322,7 @@ en MDE long: Friday, March 15
 | 自己实现 UCA / grapheme | `icu::collator` / `icu::segmenter` 有；我们已有的正则 Unicode 表**不是** UAX #29 的那张 |
 | `Intl` 默认开启 | 与参考一致：`--experimental` 才有 |
 | 全 locale 的 `supportedLocalesOf` 造假 | `icu::locale` 的数据是诚实的；报什么就是什么 |
-| `icu` 元 crate `unstable` feature 之外的不稳定 API | 只用 `2.4` 稳定面；`unstable` 只在 `DurationFormat` 一处开 |
+| `icu` 元 crate `unstable` feature 之外的不稳定 API | 只用 `2.4` 稳定面；`unstable` 在 B 期因 **compact notation**（`icu_experimental` 的 `CompactDecimalFormatter`）与 **measure unit** 打开，`DurationFormat` 复用同一开关 |
 
 ## 6.5 `temporal_rs` 与 `icu` 的关系：**分层，不是竞争**
 

@@ -11,6 +11,7 @@
 
 pub mod casemap;
 pub mod locale;
+pub mod number;
 pub mod options;
 
 pub use casemap::{lowercase, uppercase};

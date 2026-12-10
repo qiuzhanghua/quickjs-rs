@@ -4198,6 +4198,56 @@ pub fn index_value(index: usize) -> Value {
 /// A key is an index when it is the canonical decimal spelling of an integer below
 /// `2^32 - 1` — the same rule the atom table uses to decide whether a key is a
 /// tagged index. `"01"` and `"-1"` are ordinary string keys.
+impl JsObject {
+    /// Every index in `0..count`, read in one pass over the property table.
+    ///
+    /// `None` when the object cannot be read that way — it is not a plain object (an
+    /// exotic one may synthesize indices), or some index is missing or is an accessor.
+    /// The caller falls back to per-index `get_property`, which is observable through a
+    /// getter and is what a missing index (`undefined`) needs.
+    ///
+    /// This exists because the table is a `Vec` scanned linearly per lookup: reading
+    /// `count` indices one at a time is quadratic, and the TypedArray constructor from an
+    /// array-like (`{length: 10000, 0: …}`) does exactly that.
+    pub fn indexed_data_snapshot(&self, count: usize) -> Option<Vec<Value>> {
+        if !matches!(self.data.borrow().kind, ObjectKind::Ordinary) {
+            return None;
+        }
+        // Placeholder keeps the slot assignment below honest: a duplicate index or a hole
+        // leaves one behind, and the result is then `None`.
+        let missing = Value::Hole;
+        let mut out = vec![missing.clone(); count];
+        let data = self.data.borrow();
+        for (key, property) in &data.props {
+            let PropertyKey::String(text) = key else {
+                continue;
+            };
+            let Some(index) = array_index(&text.to_string_lossy()) else {
+                continue;
+            };
+            let index = index as usize;
+            if index >= count {
+                continue;
+            }
+            // An accessor has to run through `get_property`; a `Hole` value means the
+            // table has no real value to hand over.
+            if property.getter.is_some() || property.setter.is_some() {
+                return None;
+            }
+            let value = property.value.clone()?;
+            if matches!(value, Value::Hole) {
+                return None;
+            }
+            out[index] = value;
+        }
+        out.iter()
+            .any(|value| matches!(value, Value::Hole))
+            .then_some(())
+            .map_or(Some(out), |_| None)
+    }
+}
+
+/// Whether `key` is a canonical array index, per §7.1.21.
 pub fn array_index(key: &str) -> Option<u32> {
     if key.is_empty() || key.len() > 10 {
         return None;

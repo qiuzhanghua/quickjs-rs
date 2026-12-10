@@ -1244,8 +1244,54 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             // The array-like branch takes its count with `ToIndex`, **not** `ToLength`:
             // `{length: Symbol()}` is a `TypeError` and `{length: 2**53}` a `RangeError`
             // (`ctors/object-arg/length-is-symbol-throws`, `…/length-excessive-throws`).
-            let values = if interp.has_iterator(&first)? {
-                interp.collect_iterable(&first)?
+            // `GetMethod(source, @@iterator)` is read **once** here rather than through
+            // `has_iterator` + `collect_iterable`, which looked the key up twice. §23.2.5.1
+            // step 6.a reads it once, and `ctors/object-arg/iterator-throws` observes the
+            // count.
+            let iterator = interp.iterator_method(&first)?;
+            // A real array whose `@@iterator` is still the intrinsic `Array.prototype.values`
+            // — i.e. no own or inherited override — iterates its dense elements exactly.
+            // Walking the generic iterator protocol instead costs ~0.5 µs per element
+            // (~8 ms for 10 000), and `testTypedArray.js` builds 108 such sources per
+            // test, which put two `copyWithin` tests over the 10 s deadline.
+            //
+            // Both halves of the intrinsic iteration have to be untouched: a script may
+            // replace `Array.prototype.values` itself, or — as
+            // `ctors/object-arg/iterated-array-with-modified-array-iterator` does — leave
+            // `@@iterator` alone and patch `%ArrayIteratorPrototype%.next` instead, which
+            // this shortcut would skip entirely.
+            let intrinsic_values = interp
+                .realm
+                .array_proto
+                .own_property("values")
+                .and_then(|property| property.value);
+            let iterator_next_is_intrinsic = interp
+                .realm
+                .iterator_protos
+                .get(crate::builtins::array::ARRAY_ITERATOR_TAG)
+                .and_then(|proto| proto.own_property("next"))
+                .and_then(|property| property.value)
+                .is_some_and(|next| {
+                    matches!(&next, Value::Object(function) if function.is_native_function())
+                });
+            let dense = match (&iterator, first.as_object()) {
+                (Some(Value::Object(method)), Some(object))
+                    if iterator_next_is_intrinsic
+                        && intrinsic_values
+                            .as_ref()
+                            .is_some_and(|values| matches!(values, Value::Object(values) if values.ptr_eq(method))) =>
+                {
+                    object.array_elements().filter(|elements| {
+                        object.array_length() == Some(elements.len())
+                            && !elements.iter().any(|v| matches!(v, Value::Hole))
+                    })
+                }
+                _ => None,
+            };
+            let values = if let Some(items) = dense {
+                items
+            } else if let Some(method) = iterator {
+                interp.collect_with_method(&first, method)?
             } else {
                 match first.as_object().cloned() {
                     Some(object) => {
@@ -1254,13 +1300,32 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                             Some(value) => interp.to_index(value)?,
                             None => 0,
                         };
+                        // An array-like source — the harness's `makeArrayLike` builds
+                        // `{length: 10000, 0: …, 1: …}` — lives in the ordinary property
+                        // table, which is a `Vec` scanned linearly per lookup. Reading
+                        // 10 000 indices one `get_property` at a time was therefore
+                        // quadratic: ~6 s for one `new Float64Array(arrayLike)`, and
+                        // `testTypedArray.js` builds 108 sources per test, which put two
+                        // `copyWithin` tests past the 10 s deadline.
+                        //
+                        // One snapshot of the table turns it back into a single pass. The
+                        // snapshot is only usable when every index is a plain data
+                        // property: an accessor has to run through `get_property`, which
+                        // is what invokes its getter, so a table carrying one falls back
+                        // to the per-index loop below.
+                        let dense = object.indexed_data_snapshot(count);
                         let mut items = Vec::with_capacity(count.min(1024));
-                        for index in 0..count {
-                            items.push(
-                                interp
-                                    .get_property(&object, &index.to_string())?
-                                    .unwrap_or(Value::Undefined),
-                            );
+                        match dense {
+                            Some(values) => items.extend(values),
+                            None => {
+                                for index in 0..count {
+                                    items.push(
+                                        interp
+                                            .get_property(&object, &index.to_string())?
+                                            .unwrap_or(Value::Undefined),
+                                    );
+                                }
+                            }
                         }
                         items
                     }

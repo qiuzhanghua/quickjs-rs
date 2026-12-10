@@ -2,6 +2,78 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## 未发布 — B 期：`Intl.NumberFormat`
+
+**`NumberFormat` 从占位变成可用。** `intl402/NumberFormat` 2/250 → **188/250**，
+`intl402/Number` 5/7 → **7/7**，`intl402/BigInt` 6/11 → **11/11**。
+
+### 一把尺子：`Dec`
+
+`quickjs-intl/src/intl/number/format.rs` 的 `Dec` 是精确十进制：`from_f64` 展开一个 double
+的**精确**二进制值，`from_decimal_str` 直读数字串。整条舍入管线（`to_raw_fixed`、
+`to_raw_precision`、`round_increment`、`significant_to_fixed`）都在它上面，没有一步经过
+浮点。这让同一个数值在三条入口上给出同一个答案：
+
+| 入口 | 取数 | 为什么必须这样 |
+|---|---|---|
+| `format(number)` | `f64` 的精确展开 | `12344501000000000000000000000000000` 作为 double 是 `…487815444678311936`，`Number/…/returns-same-results-as-NumberFormat.js` 就此比对 |
+| `format(bigint)` / `BigInt.toLocaleString` | BigInt 的十进制串 | 超过 2^53 仍须精确，`90071992547409910n` 不能是 `…904` |
+| `format(string)` | 数字串直读 | `ToIntlMathematicalValue` 把 String 解析成数学值，`"123.44501"` 就是 `123.44501` |
+
+第三条一次拿下 13 条：`format-fraction-digits*.js` 全套输入都是字符串。
+
+### 三处 `CLDR` 数据，不是三处硬编码
+
+- **percent**：`%` 贴不贴数字、用哪种空格都由 CLDR 的 percent pattern 决定。`de` 是
+  `"50\u{00A0}%"`，`ar` 还带 bidi 标记。新增 `number/percent.rs` 读 `DecimalPercentV1`。
+- **currencySign: "accounting"**：读 accounting pattern。`en` 是 `($987.00)`；**`de` 没有
+  accounting pattern**，UTS #35 要求回退到标准负数形式，于是是 `-987,00 €`。硬编码括号会让
+  `signDisplay-currency-de-DE.js` 全红。
+- **compact notation**：除数和后缀都是数据（`en` 是 `988M`，`de` 是 `988 Mio.`，`ja` 是
+  `9.9万`），委托给 ICU4X 的 `CompactDecimalFormatter`。为此在 `Cargo.toml` 开了 `unstable`
+  ——它拉入 `icu_experimental`，但**没有任何 C 依赖**（`cc`/`bindgen`/`libc`/`*-sys` 全部
+  缺席），NFR-7 不受影响。
+
+### 选项校验
+
+`Intl.NumberFormat` 之前对一批非法输入静默通过，现在按 §15.5.1 抛：
+
+- `{style: "currency"}` 缺 `currency` → `TypeError`；`currency: "ßP"` 不是
+  `IsWellFormedCurrencyCode`（三个 ASCII 字母）→ `TypeError`；
+- 数字类选项越界（`maximumSignificantDigits: 0`、`maximumFractionDigits: 99`、
+  `minimumIntegerDigits: 22`）→ `RangeError`；`null` 经 `ToNumber` 变 `0`，同样是 `RangeError`；
+- `useGrouping` 的完整语义：三个字符串回显、`true`→`"always"`、`false`/`0`/`""`/`null`→`false`、
+  小写 `"true"`/`"false"`→`"auto"`、其余字符串→`RangeError`。
+
+`throws-same-exceptions-as-NumberFormat.js` 要求 `toLocaleString` 与构造器抛**同类**异常，
+所以 `Number`/`BigInt` 的 `toLocaleString` 现在共用同一条选项读取路径。
+
+### 其它
+
+- `signDisplay` 五种模式逐条对上；`minimumIntegerDigits` 的补零发生在分组**之前**
+  （`705` 最少 5 位是 `"00,705"`）；`formatToParts` 的 `currency`/`compact`/
+  `exponentSeparator`/`exponentMinusSign`/`exponentInteger` 是独立 part 类型。
+- `±Infinity`/`NaN` 也走格式化器（带 affix、按 locale 本地化）。
+- `resolvedOptions().useGrouping` 不再回显原值，货币本位小数位读已解析的 `digits`。
+
+### 顺带修掉两处二次复杂度
+
+`test/built-ins` 的两条 `TypedArray/copyWithin/*-detached.js` 一直在 10 s deadline 附近抖动
+（两次连跑得到 18404 和 18403）。不是 flake，是**真的超时**：
+
+1. `new TypedArray(数组)` 走 `@@iterator`，逐个元素跑 JS 迭代器协议，≈0.5 µs/元素。
+   `testTypedArray.js` 每个用例建 108 个 10000 元素源，于是单条用例 8 s、两条（严格 +
+   非严格各一遍）16 s。现在，当 `@@iterator` 仍是内建 `Array.prototype.values` **且**
+   `%ArrayIteratorPrototype%.next` 未被改动时，dense 数组直接取元素——两个条件都必须查，
+   因为 `ctors/object-arg/iterated-array-with-modified-array-iterator` 正是只改 `next`。
+2. 普通对象的属性表是 `Vec`，每次查找线性扫描。`makeArrayLike` 造的
+   `{length: 10000, 0: …}` 逐索引 `get_property` 是 O(n²)，一次 6 s。新增
+   `JsObject::indexed_data_snapshot`，一次遍历取出全部整数键；访问器或缺失的索引返回
+   `None`，回退到逐索引 `get_property`（getter 必须真的被调用）。
+
+结果：`test/built-ins` **18406/18406**、`test/language` **23740/23740**，两条超时用例
+变成正常通过。
+
 ## v0.20.1 — 2026-12-09
 
 **A 期清单里漏掉的两项补上，外加两个真 bug。** 无新增格式化器，`intl402` 的其余失败项
