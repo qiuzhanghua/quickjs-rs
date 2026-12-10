@@ -58,6 +58,21 @@ pub fn format_number_to_locale_string(
     number_format::format_for_to_locale_string(interp, number, locales, options)
 }
 
+/// `IsWellFormedUnitIdentifier` (§15.5.1).
+///
+/// The spec's table lists sanctioned identifiers, so the check is membership rather than
+/// grammar: `"acre-foot"` parses but is not sanctioned (it is the *plural*-free imperial
+/// acre-foot), and `units-invalid.js` requires it to be rejected.
+#[cfg(feature = "intl")]
+pub fn unit_is_well_formed(unit: &str) -> bool {
+    quickjs_intl::intl::number::unit::is_well_formed(unit)
+}
+
+#[cfg(not(feature = "intl"))]
+pub fn unit_is_well_formed(_unit: &str) -> bool {
+    true
+}
+
 const SLOT_LOCALE: &str = "_intl_locale";
 
 /// Install `Intl` and `Intl.Locale`.

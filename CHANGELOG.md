@@ -4,7 +4,7 @@
 
 ## 未发布 — B 期：`Intl.NumberFormat`
 
-**`NumberFormat` 从占位变成可用。** `intl402/NumberFormat` 2/250 → **188/250**，
+**`NumberFormat` 从占位变成可用。** `intl402/NumberFormat` 2/250 → **195/250**，
 `intl402/Number` 5/7 → **7/7**，`intl402/BigInt` 6/11 → **11/11**。
 
 ### 一把尺子：`Dec`
@@ -34,12 +34,39 @@
   ——它拉入 `icu_experimental`，但**没有任何 C 依赖**（`cc`/`bindgen`/`libc`/`*-sys` 全部
   缺席），NFR-7 不受影响。
 
+### `style: "unit"`
+
+`unit` 选项与 `unitDisplay` 接上 `icu` 的 measure 数据：名字是 CLDR 的，不是拼的
+(`en` 的 `"km/h"` / `"kilometers per hour"`，`zh-TW` 的 `"公里/小時"`，`de` 的
+`"km pro Stunde"`)。复合单位用 CLDR 自己的 `per` 模式组装（`"{0}/{1}"` short、
+`"{0} per {1}"` long、`zh-TW` 的 `"每{1} {0}"`），分子取复数名、分母取单数名。
+
+`IsWellFormedUnitIdentifier` 按规范的 sanctioned 表做**成员判定**而不是语法判定：
+`icu` 的解析器接受 `"acre-foot"`，规范不 sanction 它，`units-invalid.js` 要求 `RangeError`。
+44 个 sanctioned 简单单位与 `-per-` 组合全部覆盖。
+
+残余偏差来自 `icu` 数据的宽度：`long-kilometer` 给的是 `"km"` 而不是 `"kilometers"`，
+所以 `en-US long` 输出 `"km per hour"`；short 下 `hour` 是 `"hr"` 而 CLDR 的复合单位写
+`"h"`。这两处是上游数据的精度，不是拼装逻辑能补的。
+
+### `roundingIncrement` 的格点
+
+`roundingIncrement` 之前只在不越格时生效：值的小数位超过 `maximumFractionDigits` 时
+(`1.025` 对上 `max: 1`)，舍入整个退回普通小数舍入，增量被忽略。现在按增量自己的格点
+取整——把值和增量按同一 `10^k` 放大，再走同一个 quotient/remainder 判定。
+`format-rounding-increment-*.js` 六条转绿（`1.25`@2 → `1.2`，`1.035`@2 → `1.04`）。
+
 ### 选项校验
 
 `Intl.NumberFormat` 之前对一批非法输入静默通过，现在按 §15.5.1 抛：
 
 - `{style: "currency"}` 缺 `currency` → `TypeError`；`currency: "ßP"` 不是
   `IsWellFormedCurrencyCode`（三个 ASCII 字母）→ `TypeError`；
+- `roundingIncrement` 必须是 `1..=5000` 的整数、整除 `10^maximumFractionDigits`、
+  且只能与 `roundingPriority: "auto"` 加分数位舍入搭配（与有效位舍入搭配是 `TypeError`）；
+- `SetNumberFormatUnitOptions` 的读取顺序是**可观察的**：`currency` 先于 `unit` 读并校验，
+  所以 `{style: "unit", currency: "test"}` 是 `RangeError`（币种格式非法），
+  而 `{style: "currency", unit: "test"}` 是 `TypeError`（没给币种）；
 - 数字类选项越界（`maximumSignificantDigits: 0`、`maximumFractionDigits: 99`、
   `minimumIntegerDigits: 22`）→ `RangeError`；`null` 经 `ToNumber` 变 `0`，同样是 `RangeError`；
 - `useGrouping` 的完整语义：三个字符串回显、`true`→`"always"`、`false`/`0`/`""`/`null`→`false`、
