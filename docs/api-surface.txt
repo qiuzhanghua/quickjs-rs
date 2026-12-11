@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3057 promised, 1109 internal, 4166 reachable.
+// Totals: 3068 promised, 1109 internal, 4177 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1552 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1555 promised, 67 internal
 
-## promised (1552 items)
+## promised (1555 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -1904,6 +1904,7 @@ quickjs::Interp::has_iterator() | fn(&mut self, value: &Value) -> JsResult<bool>
 quickjs::Interp::has_pending_timers_or_jobs() | fn(&self) -> bool
 quickjs::Interp::has_pending_work() | fn(&self) -> bool
 quickjs::Interp::has_property_key() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool>
+quickjs::Interp::has_prototype_in_chain() | fn(&mut self, object: &Value, prototype: &Gc<JsObject>) -> JsResult<bool>
 quickjs::Interp::host_class_proto() | fn(&self, id: ClassId) -> Option<Gc<JsObject>>
 quickjs::Interp::host_opaque() | fn(&self, value: &Value, class_id: ClassId) -> Option<Opaque>
 quickjs::Interp::instance_of_operator() | fn(&mut self, object: &Value, constructor: &Value) -> JsResult<bool>
@@ -2521,6 +2522,7 @@ quickjs::interp::Interp::has_iterator() | fn(&mut self, value: &Value) -> JsResu
 quickjs::interp::Interp::has_pending_timers_or_jobs() | fn(&self) -> bool
 quickjs::interp::Interp::has_pending_work() | fn(&self) -> bool
 quickjs::interp::Interp::has_property_key() | fn(&mut self, object: &Gc<JsObject>, key: &PropertyKey) -> JsResult<bool>
+quickjs::interp::Interp::has_prototype_in_chain() | fn(&mut self, object: &Value, prototype: &Gc<JsObject>) -> JsResult<bool>
 quickjs::interp::Interp::host_class_proto() | fn(&self, id: ClassId) -> Option<Gc<JsObject>>
 quickjs::interp::Interp::host_opaque() | fn(&self, value: &Value, class_id: ClassId) -> Option<Opaque>
 quickjs::interp::Interp::instance_of_operator() | fn(&mut self, object: &Value, constructor: &Value) -> JsResult<bool>
@@ -2684,6 +2686,7 @@ quickjs::interp::Realm.globals | field std::collections::BTreeMap<String, js_gc:
 quickjs::interp::Realm.host_classes | field HostClasses
 quickjs::interp::Realm.internal_slots | field std::cell::RefCell<std::collections::BTreeMap<&str, crate::value::Value>>
 quickjs::interp::Realm.intl_enabled | field bool
+quickjs::interp::Realm.intl_fallback_symbol | field Option<crate::value::Value>
 quickjs::interp::Realm.iterator_ctor | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.iterator_helper_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.iterator_proto | field Option<js_gc::Gc<crate::object::JsObject>>
@@ -3314,9 +3317,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 261 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 269 promised, 0 internal
 
-## promised (261 items)
+## promised (269 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3445,6 +3448,10 @@ quickjs_intl::intl::number::currency::CurrencyDisplayKind::Symbol | variant
 quickjs_intl::intl::number::currency::accounting_affixes | fn(locale: &icu::locale::Locale, currency: &str, symbol: &str) -> Option<(String, String)>
 quickjs_intl::intl::number::currency::digits_for_tag | fn(locale: &str, code: &str) -> CurrencyDigits
 quickjs_intl::intl::number::currency::resolve | fn(locale: &icu::locale::Locale, currency: &str, display: CurrencyDisplayKind) -> (CurrencyAffix, CurrencyDigits)
+quickjs_intl::intl::number::default_numbering_system | fn(tag: &str) -> String
+quickjs_intl::intl::number::digits | mod
+quickjs_intl::intl::number::digits::SIMPLE_DIGITS | const &[(&str, [char; 10])]
+quickjs_intl::intl::number::digits::digits_for | fn(numbering_system: &str) -> Option<[char; 10]>
 quickjs_intl::intl::number::format | mod
 quickjs_intl::intl::number::format::Dec | struct
 quickjs_intl::intl::number::format::Dec::from_decimal_str() | fn(text: &str) -> Self
@@ -3478,6 +3485,8 @@ quickjs_intl::intl::number::format::format_integer_digits | fn(digits: &str, neg
 quickjs_intl::intl::number::format::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::format_integer_digits | fn(digits: &str, negative: bool, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
+quickjs_intl::intl::number::is_supported_locale | fn(tag: &str) -> bool
+quickjs_intl::intl::number::is_supported_numbering_system | fn(name: &str) -> bool
 quickjs_intl::intl::number::options | mod
 quickjs_intl::intl::number::options::CurrencyDisplay | enum
 quickjs_intl::intl::number::options::CurrencyDisplay::Code | variant
@@ -3545,9 +3554,11 @@ quickjs_intl::intl::number::symbols_for_tag | fn(tag: &str, numbering_system: Op
 quickjs_intl::intl::number::unit | mod
 quickjs_intl::intl::number::unit::SANCTIONED_SIMPLE_UNITS | const &[&str]
 quickjs_intl::intl::number::unit::UnitAffix | struct
-quickjs_intl::intl::number::unit::UnitAffix.prefix | field bool
-quickjs_intl::intl::number::unit::UnitAffix.separator | field String
-quickjs_intl::intl::number::unit::UnitAffix.text | field String
+quickjs_intl::intl::number::unit::UnitAffix.prefix | field Option<UnitPiece>
+quickjs_intl::intl::number::unit::UnitAffix.suffix | field Option<UnitPiece>
+quickjs_intl::intl::number::unit::UnitPiece | struct
+quickjs_intl::intl::number::unit::UnitPiece.separator | field String
+quickjs_intl::intl::number::unit::UnitPiece.text | field String
 quickjs_intl::intl::number::unit::UnitWidth | enum
 quickjs_intl::intl::number::unit::UnitWidth::Long | variant
 quickjs_intl::intl::number::unit::UnitWidth::Narrow | variant

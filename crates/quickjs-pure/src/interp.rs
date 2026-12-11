@@ -223,6 +223,15 @@ pub struct Realm {
     /// `%Intl.NumberFormat.prototype%`. Needed so `format` can be a bound function over an
     /// instance whose prototype is checked by `instanceof`.
     pub number_format_proto: Option<Gc<JsObject>>,
+    /// `%Intl%.[[FallbackSymbol]]`, the key `Intl.NumberFormat.call(obj)` uses to hang the
+    /// real instance off a receiver that is already an `%Intl.NumberFormat.prototype%`
+    /// instance (§15.3.1's `ChainNumberFormat`).
+    ///
+    /// One symbol per realm, created on first use. It is an **ordinary** symbol, not a hidden
+    /// one: `intl-legacy-constructed-symbol.js` finds it with `Object.getOwnPropertySymbols`
+    /// and reads its `description`, so it has to be visible to the script. Its description
+    /// `"IntlLegacyConstructedSymbol"` is asserted by all three `intl-legacy-*` tests.
+    pub intl_fallback_symbol: Option<Value>,
     /// `%TypedArray%.prototype`, the prototype every view type inherits from.
     pub typed_array_proto: Option<Gc<JsObject>>,
     /// One prototype per view type, in [`builtins::typedarray::ELEMENT_TYPES`] order.
@@ -1494,6 +1503,7 @@ impl<'a> Interp<'a> {
                 intl_enabled: intl && crate::intl_support::has_intl(),
                 locale_proto: None,
                 number_format_proto: None,
+                intl_fallback_symbol: None,
                 typed_array_proto: None,
                 typed_array_protos: Vec::new(),
                 data_view_proto: None,
@@ -15576,6 +15586,31 @@ impl<'a> Interp<'a> {
     /// `OrdinaryHasInstance`: the prototype walk on its own.
     pub fn ordinary_instance_of(&mut self, object: &Value, constructor: &Value) -> JsResult<bool> {
         self.instance_of(object, constructor)
+    }
+
+    /// Whether `prototype` is in `object`'s prototype chain.
+    ///
+    /// This is `OrdinaryHasInstance` with the `C.prototype` lookup already done — the shape
+    /// ECMA-402's `ChainNumberFormat` needs, because it asks `? OrdinaryHasInstance(%Intl.
+    /// NumberFormat%, this)` about an intrinsic prototype the runtime holds directly. A
+    /// non-object answers `false`, and each step goes through `[[GetPrototypeOf]]`, so a
+    /// proxy receiver walks its own chain (its target's).
+    pub fn has_prototype_in_chain(
+        &mut self,
+        object: &Value,
+        prototype: &Gc<JsObject>,
+    ) -> JsResult<bool> {
+        let Value::Object(object) = object else {
+            return Ok(false);
+        };
+        let mut current = Some(object.clone());
+        while let Some(object) = current {
+            if object.ptr_eq(prototype) {
+                return Ok(true);
+            }
+            current = self.object_prototype_of(&object)?;
+        }
+        Ok(false)
     }
 
     /// `IsArray`: an array, or a proxy whose target is one.

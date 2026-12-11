@@ -575,6 +575,23 @@ impl FormattedNumber {
         self.text.push_str(&value);
         self.parts.push(NumberPart { kind, value });
     }
+
+    /// The same, but at `index` in the parts rather than at the end, and spliced into the text
+    /// at the corresponding character offset.
+    ///
+    /// Needed because the sign is not always a prefix: a unit's own prefix goes *before* it
+    /// (`ja` `"時速 -987 キロメートル"`). Rebuilding the text from the parts keeps the two
+    /// views consistent — the parts are what `formatToParts` reports, and any drift between
+    /// them shows up as a separately reported bug.
+    fn insert_at(&mut self, index: usize, kind: PartType, value: impl Into<String>) {
+        let value = value.into();
+        if value.is_empty() {
+            return;
+        }
+        let offset = self.parts.iter().take(index).map(|p| p.value.len()).sum();
+        self.text.insert_str(offset, &value);
+        self.parts.insert(index, NumberPart { kind, value });
+    }
 }
 
 /// Format an exact non-negative decimal integer, given as ASCII digits.
@@ -861,34 +878,51 @@ fn apply_unit_affix(
         super::options::UnitStyle::Long => super::unit::UnitWidth::Long,
         _ => super::unit::UnitWidth::Short,
     };
-    let Some(affix) = super::unit::resolve(&symbols.locale, identifier, width) else {
-        return;
+    // No data at all (the digital units — `bit`, `kilobyte`, … — have no measure category in
+    // the shipped ICU4X data): §15.5.1 says to fall back to the identifier itself, so
+    // `format(123)` is at least distinct from a plain number. `format/units.js` checks exactly
+    // that inequality for every sanctioned unit and every `-per-` pair.
+    let fallback = super::unit::UnitAffix {
+        prefix: None,
+        suffix: Some(super::unit::UnitPiece {
+            text: identifier.to_string(),
+            separator: " ".to_string(),
+        }),
     };
-    let part = NumberPart {
-        kind: PartType::Unit,
-        value: affix.text.clone(),
-    };
-    if affix.prefix {
-        out.text = format!("{}{}{}", affix.text, affix.separator, out.text);
-        out.parts.insert(0, part);
-        if !affix.separator.is_empty() {
+    let affix = super::unit::resolve(&symbols.locale, identifier, width).unwrap_or(fallback);
+    // Both sides are possible at once: `ja` long writes `"時速 987 キロメートル"` and `zh-TW`
+    // `"每小時 987 公里"`, i.e. a prefix *and* a suffix around the same digits.
+    if let Some(prefix) = &affix.prefix {
+        out.text = format!("{}{}{}", prefix.text, prefix.separator, out.text);
+        out.parts.insert(
+            0,
+            NumberPart {
+                kind: PartType::Unit,
+                value: prefix.text.clone(),
+            },
+        );
+        if !prefix.separator.is_empty() {
             out.parts.insert(
                 1,
                 NumberPart {
                     kind: PartType::Literal,
-                    value: affix.separator.clone(),
+                    value: prefix.separator.clone(),
                 },
             );
         }
-    } else {
-        out.text = format!("{}{}{}", out.text, affix.separator, affix.text);
-        if !affix.separator.is_empty() {
+    }
+    if let Some(suffix) = &affix.suffix {
+        out.text = format!("{}{}{}", out.text, suffix.separator, suffix.text);
+        if !suffix.separator.is_empty() {
             out.parts.push(NumberPart {
                 kind: PartType::Literal,
-                value: affix.separator.clone(),
+                value: suffix.separator.clone(),
             });
         }
-        out.parts.push(part);
+        out.parts.push(NumberPart {
+            kind: PartType::Unit,
+            value: suffix.text.clone(),
+        });
     }
 }
 
@@ -1122,7 +1156,9 @@ fn nan_text(locale: &icu::locale::Locale) -> &'static str {
         "uz" => "son emas",
         "lv" => "NS",
         "fa" => "ناعدد",
-        "lo" => "\u{0E9A}\u{0ECD}\u{0EC8}\u{200B}\u{0EC1}\u{0EA1}\u{0EC8}\u{0E99}\u{200B}\u{0EC2}\u{0E95}\u{200B}\u{0EC0}\u{0E81}\u{0E81}",
+        "lo" => {
+            "\u{0E9A}\u{0ECD}\u{0EC8}\u{200B}\u{0EC1}\u{0EA1}\u{0EC8}\u{0E99}\u{200B}\u{0EC2}\u{0E95}\u{200B}\u{0EC0}\u{0E81}\u{0E81}"
+        }
         "my" => "ဂဏန်းမဟုတ်သော",
         "ka" => "არ არის რიცხვი",
         "hy" => "ՈչԹ",
@@ -1182,16 +1218,21 @@ fn write_compact(
     let (number, suffix) = rendered.split_at(split);
     emit_compact_number(out, number, symbols);
     if !suffix.is_empty() {
-        // A single space before an alphabetic suffix is a `literal`, not part of the word;
-        // CLDR writes `"988 million"` and `"988M"` differently and the parts differ too.
-        let (space, word) = match suffix.strip_prefix(' ') {
-            Some(rest) => (" ", rest),
-            None => ("", suffix),
-        };
+        // The whitespace before the word is a `literal`, not part of it: `en` writes
+        // `"988 million"` and `de` `"988\u{00A0}Mio."`, and the parts split there. Any
+        // whitespace counts — `de` uses a no-break space, `de` long a plain one.
+        let split = suffix
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map(|(i, _)| i)
+            .unwrap_or(suffix.len());
+        let (space, word) = suffix.split_at(split);
         if !space.is_empty() {
             out.push(PartType::Literal, space);
         }
-        out.push(PartType::Compact, word);
+        if !word.is_empty() {
+            out.push(PartType::Compact, word);
+        }
     }
 }
 
@@ -1478,6 +1519,11 @@ fn apply_sign(
             _ => false,
         };
 
+    // Where the sign goes is not always the front: a unit with a *prefix* (`ja`/`ko`/`zh-TW`
+    // long `"時速 -987 キロメートル"`) puts the sign between that prefix and the digits, while
+    // a currency symbol keeps it outside (`"-$3.00"`). Only the unit style moves it.
+    let slot = sign_slot(out, options);
+
     // Accounting form wraps the whole number in parentheses instead of a minus sign.
     if show_negative {
         if let Style::Currency {
@@ -1517,39 +1563,39 @@ fn apply_sign(
             }
             // No accounting pattern: fall through to the ordinary minus sign.
         }
-        out.text = format!(
-            "{}{}{}",
-            symbols.minus_prefix, out.text, symbols.minus_suffix
-        );
-        out.parts.insert(
-            0,
-            NumberPart {
-                kind: PartType::MinusSign,
-                value: symbols.minus_prefix.clone(),
-            },
-        );
+        out.insert_at(slot, PartType::MinusSign, symbols.minus_prefix.clone());
         if !symbols.minus_suffix.is_empty() {
-            out.parts.push(NumberPart {
-                kind: PartType::Literal,
-                value: symbols.minus_suffix.clone(),
-            });
+            out.push(PartType::Literal, symbols.minus_suffix.clone());
         }
     } else if show_positive {
-        out.text = format!("{}{}{}", symbols.plus_prefix, out.text, symbols.plus_suffix);
-        out.parts.insert(
-            0,
-            NumberPart {
-                kind: PartType::PlusSign,
-                value: symbols.plus_prefix.clone(),
-            },
-        );
+        out.insert_at(slot, PartType::PlusSign, symbols.plus_prefix.clone());
         if !symbols.plus_suffix.is_empty() {
-            out.parts.push(NumberPart {
-                kind: PartType::Literal,
-                value: symbols.plus_suffix.clone(),
-            });
+            out.push(PartType::Literal, symbols.plus_suffix.clone());
         }
     }
+}
+
+/// Where `apply_sign` inserts the sign: 0 (in front of everything) normally, or — when a unit
+/// writes text *before* the digits — right after that text.
+///
+/// `ja`/`zh-TW` long write `"時速 987 キロメートル"`, and the negative form is
+/// `"時速 -987 キロメートル"`, with the sign between the two unit halves. A currency symbol
+/// keeps the sign outside (`"-$3.00"`), so only the unit style consults this.
+fn sign_slot(out: &FormattedNumber, options: &NumberOptions) -> usize {
+    if !matches!(options.style, Style::Unit { .. }) {
+        return 0;
+    }
+    // The unit affix has already been applied, so a leading `unit` part means the name is in
+    // front of the digits; its separator, when CLDR has one, follows as a `literal`.
+    let mut slot = 0;
+    for part in &out.parts {
+        match part.kind {
+            PartType::Unit => slot += 1,
+            PartType::Literal if slot == 1 => slot += 1,
+            _ => break,
+        }
+    }
+    slot
 }
 
 #[cfg(test)]

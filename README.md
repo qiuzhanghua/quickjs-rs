@@ -24,7 +24,16 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v0.20.1**（patch）—— **A 期清单里漏掉的两项补上，外加两个真 bug。**
+- 📌 **v0.21.0**（minor）—— **M14 期 B：`Intl.NumberFormat` 从占位变成可用。**
+  `intl402/NumberFormat` **195/250 → 246/250**，`intl402/Number` 7/7、`intl402/BigInt` 11/11，
+  整个 `intl402` 通过数 412 → **464**。单位名按 CLDR 的 `Core`/`Extended`/`Outlier` 三套
+  marker 选宽度（`en` long 因此从 `km per hour` 变成 `kilometers per hour`），复合单位取
+  分子所请求宽度 + 分母同宽度，affix 拆成**两侧各一个**（`ja` 的 `时速 -987 キロメートル`，
+  符号落在前缀之后）；没有数据的数字单位回退到 unit identifier；`formatToParts` 的空格与
+  符号槽按 CLDR 分段；`Intl` 遗留构造器的 `[[FallbackSymbol]]` 链与 `UnwrapNumberFormat`
+  也接上了。余 4 条：3 条 `formatRange`（真算法）与 1 条要 `Intl.Collator`。
+  `test/built-ins`/`test/language` 无回归。
+- **v0.20.1**（patch）—— **A 期清单里漏掉的两项补上，外加两个真 bug。**
   ① **`BigInt.prototype.toLocaleString` 把第一个参数当 `radix`**——它直接复用了
   `to_string`，于是 `(123n).toLocaleString("de-DE")` 抛 `RangeError`。`toLocaleString`
   的参数是 `locales`/`options`，即便在没有 `Intl` 的构建里也不是 radix。

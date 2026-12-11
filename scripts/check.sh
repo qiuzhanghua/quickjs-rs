@@ -17,6 +17,14 @@ fi
 echo "== cargo test"
 cargo test --offline
 
+# `Intl` sits behind a feature flag, so the run above compiles none of it: `quickjs-intl`'s 46
+# unit tests — CLDR composition, the `Dec` rounding pipeline, the casemap conditions — were
+# invisible to the gate and only ever ran when someone typed `--features intl` by hand. The
+# three tests that pin composite-unit wording (`3分/km`, `時速 … キロメートル`, `percent` long)
+# are the reason this line exists.
+echo "== cargo test --features intl"
+cargo test --offline --features intl -p quickjs-intl -p quickjs-pure
+
 # NFR-7: the engine has no third-party crates, the host layer has only the agreed ones.
 # A requirement nobody checks is a requirement nobody has, and this one decides whether the
 # interpreter can be embedded without dragging an async runtime along.
