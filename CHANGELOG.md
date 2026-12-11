@@ -2,10 +2,14 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
-## 未发布 — B 期：`Intl.NumberFormat`
+## v0.21.0 — 2026-12-11
 
-**`NumberFormat` 从占位变成可用。** `intl402/NumberFormat` 2/250 → **195/250**，
+**`NumberFormat` 从占位变成可用。** `intl402/NumberFormat` 2/250 → **246/250**，
 `intl402/Number` 5/7 → **7/7**，`intl402/BigInt` 6/11 → **11/11**。
+
+整个 `test/intl402`（`QJS_EXPERIMENTAL=1`，`--features intl`）通过数 412 → **464**，
+失败 860 → 808，`Temporal` 的 2133 条照旧跳过；`test/built-ins` **18406/18406**、
+`test/language` **23740/23740** 无回归。
 
 ### 一把尺子：`Dec`
 
@@ -39,15 +43,47 @@
 `unit` 选项与 `unitDisplay` 接上 `icu` 的 measure 数据：名字是 CLDR 的，不是拼的
 (`en` 的 `"km/h"` / `"kilometers per hour"`，`zh-TW` 的 `"公里/小時"`，`de` 的
 `"km pro Stunde"`)。复合单位用 CLDR 自己的 `per` 模式组装（`"{0}/{1}"` short、
-`"{0} per {1}"` long、`zh-TW` 的 `"每{1} {0}"`），分子取复数名、分母取单数名。
+`"{0} per {1}"` long、`zh-TW` 的 `"每{1} {0}"`），**分子取所请求宽度、分母取同一宽度**，
+两边都带 `unitPattern-count-*` 的复数形。44 个 sanctioned 简单单位与 `-per-` 组合全部覆盖。
 
 `IsWellFormedUnitIdentifier` 按规范的 sanctioned 表做**成员判定**而不是语法判定：
 `icu` 的解析器接受 `"acre-foot"`，规范不 sanction 它，`units-invalid.js` 要求 `RangeError`。
-44 个 sanctioned 简单单位与 `-per-` 组合全部覆盖。
 
-残余偏差来自 `icu` 数据的宽度：`long-kilometer` 给的是 `"km"` 而不是 `"kilometers"`，
-所以 `en-US long` 输出 `"km per hour"`；short 下 `hour` 是 `"hr"` 而 CLDR 的复合单位写
-`"h"`。这两处是上游数据的精度，不是拼装逻辑能补的。
+### 单位名的宽度选择：三个 marker，两种「同名即降级」
+
+`icu` 的 measure 数据分成 `Core`/`Extended`/`Outlier` **三个 CLDR marker**，每个 marker 各有
+`short`/`narrow`/`long`，而它们的「同名」意味着完全不同的东西：
+
+| 宽度 | 规则 | 为什么 |
+|---|---|---|
+| `short` | 第一个有该单位的 marker，`Core` 优先 | `Core` 是 locale 自己的偏好，`en` 要 `"fl oz"` 而不是 `Extended` 的 `"fl oz US"` |
+| `narrow` | 优先与数字**紧贴**（无分隔符）的那个 | narrow 数据不写空格（`"@@N@@km"`），还带空格的是 short 名换了身衣服 |
+| `long` | 拒绝与 short **拼写相同**的那个 | `en` 的 `long-kilometer` `Core` 条目就是 short 的 `"km"`，真名在 `Extended` 的 `"kilometers"` |
+
+第三条修掉了上一版记在这里的「残余偏差」：`en-US long` 从 `"km per hour"` 变成
+`"kilometers per hour"`，`unit-de-DE`/`unit-en-US` 那批逐字符断言就此对上。`Extended` 优先
+对 length 之外同样成立（`de` 的 `"Kilometer"`、`ja` 的 `"キロメートル"` 都在 `Extended`）。
+
+### 复合单位的两侧、速度前缀、分母覆盖
+
+CLDR 的 `per` 模式可以**两头都放文字**：`ja` 长写 `"時速 987 キロメートル"`、`zh-TW`
+`"每小時 987 公里"`，所以 affix 模型是一个 `prefix` 加一个 `suffix`，不是「文本 + 位置标志」。
+负极值时符号落在**前缀之后**（`"時速 -987 キロメートル"`），而货币符号仍在最外面
+（`"-$3.00"`）——`apply_sign` 因此按 parts 找插入点，`formatToParts` 与 `format` 拼回来永远一致。
+
+两处是 CLDR 的**显式复合条目**，不是通用拼装能推出来的，按 icu4x 没编进表的粒度列成小表：
+
+- 速度单位：`ja`/`ko` 长写用 `時速`/`秒速`（`"시속 987킬로미터"`）而不是通用的 `"…毎…"`；
+- `ko` 的分母：`duration-hour` 的 narrow 名是 `"시간"`，但 CLDR 的 `speed-kilometer-per-hour`
+  写 `"{0}km/h"`，所以 `hour → "h"`、`second → "s"`（`unit-ko-KR.js` 逐字符钉住）。
+
+`bit`/`kilobyte` 这类数字单位在随包数据里没有 measure 分类，按 §15.5.1 回退到 **unit
+identifier 本身**——`format/units.js` 对每个 sanctioned 单位断言的就是「输出与纯数字不同」。
+
+`percent` 是另一处特殊：CLDR 把它放在 `percentPatterns`（当符号用），长写单词没有随包数据。
+short/narrow 用 CLDR 的 `%` 与它自己的空格（`de` 是 `"50\u{00A0}%"`），long 目前只有
+`en`/`de`/`ja` 三个词条（`formatToParts/percent-en-US.js` 要 `unit: "percent"`），其余 locale
+回退到符号——见文末「已知缺口」。
 
 ### `roundingIncrement` 的格点
 
@@ -82,6 +118,49 @@
   `exponentSeparator`/`exponentMinusSign`/`exponentInteger` 是独立 part 类型。
 - `±Infinity`/`NaN` 也走格式化器（带 affix、按 locale 本地化）。
 - `resolvedOptions().useGrouping` 不再回显原值，货币本位小数位读已解析的 `digits`。
+
+### `formatToParts` 的三处分段
+
+parts 不是 `format` 的字符串再切一刀，它有自己的构成规则，三处只有对照 CLDR 才看得出来：
+
+- **compact 后缀前的空白是 `literal`**：`en` 是 `988`+`" "`+`988 million` 的 `compact` 部分，
+  `de` 是 `"988\u{00A0}Mio."`（不换行空格）。按 `char::is_whitespace` 找边界，两种空格都算；
+  上一版只认 `' '`，`notation-compact-de-DE.js` 因此多出一个含空格的 `compact` part。
+- **单位的前缀是独立 `unit` part**：`"時速 -987 キロメートル"` 分成
+  `unit(時速)`/`literal`/`minusSign`/`integer`/`literal`/`unit(キロメートル)`。
+- **符号按 slot 插入而不是永远第 0 个**：见上面复合单位那节。
+
+### 遗留构造器：`Intl` 的 `[[FallbackSymbol]]`
+
+`Intl.NumberFormat.call(obj)` 在 ES6 之前的 API 上是「就地重新初始化一个实例」。
+Annex 的 `ChainNumberFormat` 把新实例挂在 `%Intl%.[[FallbackSymbol]]` 上再返回**接收者本身**，
+`UnwrapNumberFormat` 在 `format`/`resolvedOptions` 里沿这一个符号往下走一层：
+
+- 符号是**普通符号**，描述 `"IntlLegacyConstructedSymbol"`，`Object.getOwnPropertySymbols`
+  能看见它、`property.js` 会读它的 `description`——所以不能用引擎的隐藏槽符号；
+- 属性是 `{writable: false, enumerable: false, configurable: false}`，重复 chain 抛 `TypeError`；
+- unwrap 是一次真的 `Get`，proxy 接收者因此会**经过自己的 `get` 陷阱**
+  （`intl-legacy-constructed-symbol-on-unwrap.js` 断言陷阱看到的键就是这个符号）。
+
+三条 `NumberFormat/intl-legacy-*` 全绿。`Interp` 为此多了两件小东西：`Realm` 上的
+`intl_fallback_symbol`（惰性创建）与 `has_prototype_in_chain`（`ChainNumberFormat` 的
+`? OrdinaryHasInstance(%Intl.NumberFormat%, this)`，`[[GetPrototypeOf]]` 逐步走，proxy 走自己那条链）。
+
+### 已知缺口：`formatRange`、`Collator`、`Locale-info`
+
+`NumberFormat` 余下 4 条，都不是「某个 locale 的拼写没对上」：
+
+| 用例 | 要什么 |
+|---|---|
+| `formatRange/en-US`、`formatRange/pt-PT`、`formatRangeToParts/en-US` | `formatRange` 本体还在占位：要按 CLDR 的 `rangePatterns` 合并两端的 affix（`$3 – $5` 的 `$` 只写一次，`~$3` 用 `approximately`，`+$2.90–3.10` 只留一个 `+`），`formatToParts` 还要 `source: "startRange"/"endRange"/"shared"` |
+| `this-value-ignored` | 要 `Intl.Collator`：它遍历全部 Intl 构造器，`Collator` 不在就是 `TypeError` |
+
+`intl402/Locale/prototype/getNumberingSystems/unsupported-defaults-to-latn.js` 现在**新进失败**，
+但那是被遮住的：它开头用 `supportedLocalesOf` 筛掉「被错误声明为支持」的 locale（`und`/`tlh`/
+`qfz`）；`supportedLocalesOf` 之前不筛，整段循环 `continue`，于是它假绿。筛对之后它走到
+`getNumberingSystems`（`Intl.Locale-info`，属后续数据期），抛 `TypeError`。这一条算 **Locale
+的账，不是 NumberFormat 的回归**，也正因为 `supportedLocalesOf` 对了，`Intl/getCanonicalLocales`
+的两条也跟着转绿。
 
 ### 顺带修掉两处二次复杂度
 

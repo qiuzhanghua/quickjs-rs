@@ -17,7 +17,7 @@
 
 use super::{arg, canonicalize_locale_list};
 use crate::interp::{Interp, JsResult, Signal};
-use crate::object::{JsObject, Property};
+use crate::object::{JsObject, Property, PropertyKey};
 use crate::value::Value;
 use js_gc::Gc;
 
@@ -188,13 +188,79 @@ fn supported_locales_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -
 }
 
 /// `§15.3.1` — the constructor, called with or without `new`.
-fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+///
+/// The plain-call form is the `Intl` **legacy constructor** pattern (Annex, "normative
+/// optional"): `Intl.NumberFormat.call(obj)` on a receiver that already inherits from
+/// `%NumberFormat.prototype%` is how the pre-ES6 API re-initialised an instance in place. The
+/// spec's `ChainNumberFormat` hangs the new instance off that receiver under
+/// `%Intl%.[[FallbackSymbol]]` and answers the receiver itself, so `obj.format(1)` keeps
+/// working while `[[InitializedNumberFormat]]` lives on the hidden value.
+fn construct(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (tag, options) = read_options(interp, arg(args, 0), arg(args, 1))?;
 
     let object = interp.new_object(interp.realm.number_format_proto.clone());
     interp.internal_set(&object, SLOT_LOCALE, interp.string(tag));
     interp.internal_set(&object, SLOT_OPTIONS, Value::Object(options));
-    Ok(Value::Object(object))
+    chain_number_format(interp, object, this)
+}
+
+/// `ChainNumberFormat(numberFormat, newTarget, this)` — the legacy-constructor wrapper.
+///
+/// `NewTarget` is `undefined` exactly when the constructor ran as a plain call; `this` then
+/// has to already be an `%NumberFormat%` instance for the chain to happen at all, which is the
+/// `? OrdinaryHasInstance(%Intl.NumberFormat%, this)` test below.
+///
+/// The `define` is `DefinePropertyOrThrow`, so a receiver that was *already* chained throws a
+/// `TypeError` instead of silently replacing the (non-configurable) fallback property.
+fn chain_number_format(
+    interp: &mut Interp<'_>,
+    object: Gc<JsObject>,
+    this: Value,
+) -> JsResult<Value> {
+    // `Date`'s trick: a native constructor sees its `new.target` through the interpreter,
+    // because `new` hands it `this = undefined` (see `Interp::construct`).
+    if matches!(interp.current_new_target(), Value::Object(_)) {
+        return Ok(Value::Object(object));
+    }
+    let Value::Object(receiver) = &this else {
+        return Ok(Value::Object(object));
+    };
+    let Some(proto) = interp.realm.number_format_proto.clone() else {
+        return Ok(Value::Object(object));
+    };
+    if !interp.has_prototype_in_chain(&this, &proto)? {
+        return Ok(Value::Object(object));
+    }
+    let symbol = fallback_symbol(interp);
+    let key = PropertyKey::Symbol(symbol);
+    // `{ [[Value]]: numberFormat, [[Writable]]: false, [[Enumerable]]: false,
+    // [[Configurable]]: false }` — `with_attributes` ties `configurable` to `writable`, so the
+    // two `false`s give exactly that descriptor.
+    let defined = interp.object_define_own_property(
+        receiver,
+        &key,
+        Property::with_attributes(Value::Object(object), false, false),
+    )?;
+    if !defined {
+        return Err(interp.type_error("cannot redefine the Intl legacy constructed symbol"));
+    }
+    Ok(this)
+}
+
+/// `%Intl%.[[FallbackSymbol]]`, created on first use.
+///
+/// An ordinary symbol with the description the suite pins; it has to be visible through
+/// `Object.getOwnPropertySymbols`, so it cannot be one of the engine's hidden slot symbols.
+fn fallback_symbol(interp: &mut Interp<'_>) -> Gc<crate::value::JsSymbol> {
+    if let Some(Value::Symbol(symbol)) = &interp.realm.intl_fallback_symbol {
+        return symbol.clone();
+    }
+    let symbol = Gc::new(
+        interp.heap,
+        crate::value::JsSymbol::new(Some("IntlLegacyConstructedSymbol".to_string())),
+    );
+    interp.realm.intl_fallback_symbol = Some(Value::Symbol(symbol.clone()));
+    symbol
 }
 
 /// `ResolveLocale` for `%NumberFormat%`, whose only relevant extension key is `nu`.
@@ -1087,12 +1153,33 @@ fn unit_display_name(display: quickjs_intl::intl::number::options::UnitStyle) ->
 type NumberOptionsAlias = quickjs_intl::intl::number::NumberOptions;
 
 /// Pull `(locale, options)` out of a `NumberFormat` instance *or* a bound `format` function.
+///
+/// `UnwrapNumberFormat`: a receiver with no `[[InitializedNumberFormat]]` slot of its own is
+/// followed one step through `%Intl%.[[FallbackSymbol]]`, which is what makes a legacy
+/// chained receiver (`Intl.NumberFormat.call(obj)`) behave like the instance it carries. The
+/// read is a real `Get`, so a **proxy** receiver answers through its `get` trap — that is the
+/// whole point of `intl-legacy-constructed-symbol-on-unwrap.js`, which asserts the trap saw a
+/// symbol key with description `"IntlLegacyConstructedSymbol"`.
 fn this_number_format(interp: &mut Interp<'_>, this: &Value) -> JsResult<(String, Value)> {
     let Value::Object(object) = this else {
         return Err(interp.type_error("not an Intl.NumberFormat"));
     };
     let Some(locale) = interp.internal_get(object, SLOT_LOCALE) else {
-        return Err(interp.type_error("not an Intl.NumberFormat"));
+        // Step 1.b: `? Get(value, %Intl%.[[FallbackSymbol]])`. A real `Get`, not an internal
+        // slot read, so a **proxy** receiver answers through its `get` trap — which is what
+        // `intl-legacy-constructed-symbol-on-unwrap.js` looks at.
+        let symbol = fallback_symbol(interp);
+        let fallback = interp.get_property_key(object, &PropertyKey::Symbol(symbol))?;
+        let Some(Value::Object(inner)) = fallback else {
+            return Err(interp.type_error("not an Intl.NumberFormat"));
+        };
+        let Some(locale) = interp.internal_get(&inner, SLOT_LOCALE) else {
+            return Err(interp.type_error("not an Intl.NumberFormat"));
+        };
+        let options = interp
+            .internal_get(&inner, SLOT_OPTIONS)
+            .unwrap_or(Value::Undefined);
+        return Ok((locale.to_js_string(), options));
     };
     let options = interp
         .internal_get(object, SLOT_OPTIONS)

@@ -314,6 +314,63 @@ en MDE long: Friday, March 15
    把我们的正确答案报成 diff；
 3. 这是 M14 里唯一一处**引擎行为会超过参考**的地方，值得写进 README 而不只是 CHANGELOG。
 
+### 5.5 B 期实测：`intl402/NumberFormat` 246/250，以及「哪几条规则必须问数据」
+
+`QJS_EXPERIMENTAL=1`、`--features intl`、test262 `380d42b7` 上逐个目录跑出来的：
+
+| 目录 | 通过 | 余下 |
+|---|---|---|
+| `intl402/NumberFormat` | **246/250** | 3 条 `formatRange*` + 1 条要 `Collator` |
+| `intl402/Number` | 7/7 | — |
+| `intl402/BigInt` | 11/11 | — |
+| 整个 `intl402` | **464** 通过 / 808 失败 / 2133 跳过 | `Temporal` 2051 条属 M13 |
+| `test/built-ins` | **18406/18406** | 无回归 |
+| `test/language` | **23740/23740** | 无回归 |
+
+#### 三条规则数据里有、算法里推不出
+
+§2.2 说过「只有 13 条要 locale 期望值」。B 期走完发现真正要问数据的是**宽度选择**，而
+`icu` 的 measure 数据把它拆成了 `Core`/`Extended`/`Outlier` 三套 marker：
+
+| 宽度 | 规则 |
+|---|---|
+| `short` | 第一个有该单位的 marker（`Core` 优先）。`en` 要 `"fl oz"` 而不是 `Extended` 的 `"fl oz US"` |
+| `narrow` | 优先与数字紧贴（无分隔符）的那个：narrow 数据不写空格，还带空格的是 short 名 |
+| `long` | **拒绝**与 short 拼写相同的那个：`en` 的 `long-kilometer` `Core` 就是 `"km"`，真名 `"kilometers"` 在 `Extended` |
+
+第三条修掉了 B 期第一轮记的「`en-US long` 输出 `km per hour`」，也说明「上游数据不全」这个
+结论下得太早：`Extended` 里那一份一直是完整的，只是没被读。
+
+复合单位同样是数据对齐问题而不是拼装问题：**分子取所请求宽度、分母取同一宽度**
+（`short`/`narrow` 是 `"km/h"`，`long` 是 `"kilometers per hour"`），且 affix 是
+**两侧各一个**（`ja` `"時速 987 キロメートル"`、`zh-TW` `"每小時 987 公里"`），不是
+「文本 + 前后标志」——后者写不出这种形态，也解释不了负数时符号插在前缀**之后**。
+
+#### 三处确实得写表（都是「数据没编进表」而不是「算法不会」）
+
+| 位置 | 表 | 依据 |
+|---|---|---|
+| 速度长写前缀 | `ja`/`ko` 的 `時速`/`秒速`、`시속`/`초속` | CLDR 有 `speed-*` 显式条目，`icu` 没有 `per` 组合的语序数据 |
+| `ko` 复合分母 | `hour → "h"`、`second → "s"` | `speed-kilometer-per-hour` 显式写 `"{0}km/h"`，而 `duration-hour` 的 narrow 名是 `"시간"` |
+| `percent` 长写 | `en`/`de`/`ja` 三个词 | CLDR 把它放 `percentPatterns`（当符号）；长写单词没有随包数据 |
+
+第二、三行都是**已知缺口**而非完备实现：`percent` 的其它 locale 会回退到符号（`fr` 长写应为
+`"pour cent"`），而 sanctioned 单位里只有 ja/ko 的速度条目需要覆盖语序。判定标准是
+`test/intl402/NumberFormat/prototype/format/unit-*.js` 那批逐字符断言——它们点名了具体
+wording，其余 1341 条是结构性的（§2.2 的老结论依然成立）。
+
+#### 站在 B 期门口的三件事
+
+1. **`formatRange`（3 条）**：不是 locale 数据问题，是要按 CLDR `rangePatterns` 合并两端
+   affix（`$3 – $5` 的 `$` 只写一次、`~$3`、`+$2.90–3.10`），`formatToParts` 还要
+   `source: "startRange"/"endRange"/"shared"`。这是 `NumberFormat` 里最后一块真算法。
+2. **`this-value-ignored`（1 条）**：遍历全部 Intl 构造器，`Collator` 不在就是 `TypeError`。
+   它随 D 期自动转绿，不是 `NumberFormat` 的欠账。
+3. **`Intl.Locale-info`**：`supportedLocalesOf` 修对之后，
+   `Locale/prototype/getNumberingSystems/unsupported-defaults-to-latn.js` 从「假绿」变成
+   真失败（它靠 `supportedLocalesOf` 筛 locale，筛不动就整段跳过）。这条记在 Locale 上，
+   与 D 期的 `Collator`/`Locale-info` 数据同批。
+
 ## 6. 不做清单（**写死，免得被当成"待做"**）
 
 | 不做 | 理由 |
