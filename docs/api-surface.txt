@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3315 promised, 1109 internal, 4424 reachable.
+// Totals: 3345 promised, 1109 internal, 4454 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1565 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1566 promised, 67 internal
 
-## promised (1565 items)
+## promised (1566 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2680,6 +2680,7 @@ quickjs::interp::Realm.async_generator_proto | field Option<js_gc::Gc<crate::obj
 quickjs::interp::Realm.async_iterator_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.bigint_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.boolean_proto | field Option<js_gc::Gc<crate::object::JsObject>>
+quickjs::interp::Realm.collator_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.data_view_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.date_proto | field js_gc::Gc<crate::object::JsObject>
 quickjs::interp::Realm.date_time_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
@@ -3327,9 +3328,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 506 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 535 promised, 0 internal
 
-## promised (506 items)
+## promised (535 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3370,6 +3371,35 @@ quickjs_intl::intl::canonicalize_unicode_extension_value | fn(key: &str, value: 
 quickjs_intl::intl::casemap | mod
 quickjs_intl::intl::casemap::lowercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::intl::casemap::uppercase | fn(text: &str, language: Option<&str>) -> String
+quickjs_intl::intl::collator | mod
+quickjs_intl::intl::collator::AVAILABLE_COLLATION_TYPES | const [&str; 11]
+quickjs_intl::intl::collator::CaseFirst | enum
+quickjs_intl::intl::collator::CaseFirst::False | variant
+quickjs_intl::intl::collator::CaseFirst::Lower | variant
+quickjs_intl::intl::collator::CaseFirst::Upper | variant
+quickjs_intl::intl::collator::CaseFirst::as_str() | fn(self) -> &str
+quickjs_intl::intl::collator::CaseFirst::from_str() | fn(value: &str) -> Option<Self>
+quickjs_intl::intl::collator::CollatorKey | struct
+quickjs_intl::intl::collator::CollatorKey.case_first | field CaseFirst
+quickjs_intl::intl::collator::CollatorKey.collation | field Option<String>
+quickjs_intl::intl::collator::CollatorKey.ignore_punctuation | field bool
+quickjs_intl::intl::collator::CollatorKey.locale | field String
+quickjs_intl::intl::collator::CollatorKey.numeric | field bool
+quickjs_intl::intl::collator::CollatorKey.search | field bool
+quickjs_intl::intl::collator::CollatorKey.sensitivity | field Sensitivity
+quickjs_intl::intl::collator::CollatorKey::compare() | fn(&self, left: &str, right: &str) -> i32
+quickjs_intl::intl::collator::Sensitivity | enum
+quickjs_intl::intl::collator::Sensitivity::Accent | variant
+quickjs_intl::intl::collator::Sensitivity::Base | variant
+quickjs_intl::intl::collator::Sensitivity::Case | variant
+quickjs_intl::intl::collator::Sensitivity::Variant | variant
+quickjs_intl::intl::collator::Sensitivity::as_str() | fn(self) -> &str
+quickjs_intl::intl::collator::Sensitivity::from_str() | fn(value: &str) -> Option<Self>
+quickjs_intl::intl::collator::canonical_collation | fn(value: &str) -> Option<String>
+quickjs_intl::intl::collator::has_collation_data | fn(tag: &str, collation: &str) -> bool
+quickjs_intl::intl::collator::locale_case_first | fn(tag: &str) -> CaseFirst
+quickjs_intl::intl::collator::locale_ignore_punctuation | fn(tag: &str) -> bool
+quickjs_intl::intl::collator::search_collation | fn(tag: &str) -> Option<&str>
 quickjs_intl::intl::datetime | mod
 quickjs_intl::intl::datetime::AvailableZones | unit struct
 quickjs_intl::intl::datetime::AvailableZones::to_vec() | fn() -> Vec<String>

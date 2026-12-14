@@ -11,6 +11,7 @@
 
 pub mod available;
 pub mod casemap;
+pub mod collator;
 pub mod datetime;
 pub mod locale;
 pub mod number;

@@ -28,6 +28,7 @@ use crate::value::Value;
 ///
 /// A symbol-keyed own property, which is what [`Interp::internal_set`] allocates. Named so
 /// that a failure message can say which brand check failed.
+mod collator;
 mod date_time_format;
 mod number_format;
 
@@ -115,6 +116,9 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     // `Intl.DateTimeFormat` (§11), which reuses `NumberFormat`'s fallback symbol and locale
     // canonicalization but has its own option order and its own time-zone resolution.
     date_time_format::install(interp, &intl, object_proto);
+    // `Intl.Collator` (§10), which shares `NumberFormat`'s locale canonicalization but has
+    // its own read order and its own "the receiver is ignored" rule.
+    collator::install(interp, &intl, object_proto);
 
     let global = interp.realm.global.clone();
     global.define(
