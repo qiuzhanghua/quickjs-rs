@@ -24,7 +24,19 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v0.21.0**（minor）—— **M14 期 B：`Intl.NumberFormat` 从占位变成可用。**
+- 📌 **v0.22.0**（minor）—— **M14 期 C：`Intl.DateTimeFormat` 从占位变成可用。**
+  `intl402/DateTimeFormat` **138/180 → 179/180**（65 条 Temporal 用例依 M13 跳过，1 条要
+  `$262.createRealm`），`intl402/Intl/supportedValuesOf` **0/25 → 21/25**，整个 `intl402`
+  通过数 464 → **664**。弹性日段（`dayPeriod:"long"` 的 `in the morning`/`noon`/`at night`）
+  按 CLDR 的规则表与名字表宽度算出来（`en` 无规则数据，用内置表，先例同 `digits.rs`）；
+  `de` 的 `{weekday:"short", month:"long"}` 改回 `Sa.`；`dateStyle:"short"` 的 `en-US` 收成
+  `5/1/86`；`formatRangeToParts` 的 `source` 按 §11.5.8 逐字段比较改成真
+  `shared`/`startRange`/`endRange`（判别最大差模式与回退模式用整串文本，两者只有这一条
+  能分开），农历 `relatedYear` 的 part 类型按历法而非模式定；CLDR 44 的 `U+202F` 在
+  literal 里换成 `U+0020`。`Intl.supportedValuesOf` 六个键里三个读真数据、三个写表
+  （货币/单位 provider 按模式与量纲索引，迭代不出标识符）。两个主套件仍
+  `18406/18406` 与 `23740/23740`。
+- **v0.21.0**（minor）—— **M14 期 B：`Intl.NumberFormat` 从占位变成可用。**
   `intl402/NumberFormat` **195/250 → 246/250**，`intl402/Number` 7/7、`intl402/BigInt` 11/11，
   整个 `intl402` 通过数 412 → **464**。单位名按 CLDR 的 `Core`/`Extended`/`Outlier` 三套
   marker 选宽度（`en` long 因此从 `km per hour` 变成 `kilometers per hour`），复合单位取

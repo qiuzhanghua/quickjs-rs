@@ -106,3 +106,21 @@ pub fn digits_for(numbering_system: &str) -> Option<[char; 10]> {
         .find(|(name, _)| *name == lowered)
         .map(|(_, digits)| *digits)
 }
+
+/// The radix point `numbering_system` writes, when it is not the locale's own.
+///
+/// ECMA-402's `DateTimeFormat` formats the fractional second through `NumberFormat` with the
+/// instance's `[[NumberingSystem]]`, so `en-US-u-nu-arab` writes `٢:٣٥:٠٦٫٧٨٩` with U+066B ARABIC
+/// DECIMAL SEPARATOR even though English's *locale* separator is `"."`. ICU4X keeps the locale's
+/// `latn` separator when it swaps in foreign digits, hence this table.
+///
+/// `None` means "leave the separator the pattern produced alone": `en-u-nu-deva` really does
+/// write `२:३५:०६.७८९` with an ASCII point (`numbering-system.js` pins it), and `de`'s comma
+/// must survive as well.
+#[must_use]
+pub fn decimal_separator_for(numbering_system: &str) -> Option<&'static str> {
+    Some(match numbering_system.to_ascii_lowercase().as_str() {
+        "arab" | "arabext" => "\u{066B}",
+        _ => return None,
+    })
+}

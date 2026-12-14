@@ -2,6 +2,59 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.22.0 — 2026-12-12
+
+**M14 期 C：`Intl.DateTimeFormat` 从占位变成可用。** `intl402/DateTimeFormat`
+138/180 → **179/180**（65 条 Temporal 用例依 M13 跳过，1 条要 `$262.createRealm`）；
+`intl402/Intl/supportedValuesOf` 0/25 → **21/25**，余下 4 条要 `Collator`/`DisplayNames`/
+`RelativeTimeFormat`。整个 `intl402` 通过数 464 → **664**，`test/built-ins`
+**18406/18406**、`test/language` **23740/23740** 无回归。
+
+### 五处「ICU4X 不做、规范要求」的改写
+
+每一个都是实测出来的差，不是风格偏好，且**全部在 parts 层**做，`format` 与
+`formatToParts` 因此不会给出不同的答案：
+
+| 位置 | ICU4X 的回答 | ECMA-402 要的 |
+|---|---|---|
+| 弹性日段（`dayPeriod: "long"`） | `AM`/`PM`（`B` 骨架退化成 `a`） | `in the morning` / `noon` / `at night` |
+| `de` `{weekday:"short", month:"long"}` | `Samstag`（整骨架被拉成列宽） | `Sa.` |
+| `dateStyle: "short"` 的 `en-US` | `5/1/1886` | `5/1/86` |
+| `rangeToParts` 的 `source` | 整侧都算该侧 | 两端相同的字段是 `shared` |
+| `U+202F` | CLDR 44 在 `AM` 前写窄不换行空格 | 规范测试写 `U+0020` |
+
+前两项读 `DayPeriodNamesV1`/`WeekdayNamesV1` 的**宽度属性**（3/4/5）；`en` 的弹性日段
+ICU4X **没有规则数据**（`de`/`ja` 有），所以只有 `en` 用内置表——和 `digits.rs` 里
+`SIMPLE_DIGITS` 同一个先例，理由写在 `names.rs` 的头注释里。
+
+### `rangeToParts` 的 `shared` 不是「值相等」
+
+§11.5.8 把两个时刻**逐字段**比较，相同的字段只输出一次、`source: "shared"`。ICU4X 的
+`DateRangeFormatter` 做同样的选择，但把每一侧的所有 part 都标成该侧。于是
+`Jan 3 – 5, 2019` 里的 `Jan` 与 `, 2019` 都成了 `startRange`/`endRange`。
+
+判定「这是最大差模式还是回退模式」用的是**整串文本**：回退模式两侧各自打印完整的
+`formatToParts`，最大差模式只打印不同的字段。判错的代价是 `1/3/2019 – 1/5/2019`
+（回退：`month` 明明相同却必须报 `startRange`）与 `Jan 3 – 5, 2019`（最大差：`month`
+必须报 `shared`）互斥——只有整串相等这一个判别式能分开它们。
+
+农历还要一步：`en-u-ca-chinese` 的 range 骨架是公历 `M/d/y`，ICU4X 因此给 `year`，
+而单时刻骨架给 `relatedYear`。part **类型**属于历法而非模式，所以按单时刻那一侧改回。
+
+### `TimeZoneSpec` 与大小写
+
+`resolvedOptions().timeZone` 报**规范化**后的写法而不是主标识符（`Asia/Calcutta` 保持
+原样，`Etc/UTC`/`GMT` 也保持），但格式化必须用 ICU4X 的 CLDR 身份，否则两个别名会打印出
+不同的时区名。`Intl.supportedValuesOf("timeZone")` 走 `IanaParserExtended` 的迭代，
+要去掉 `Etc/GMT`——它是 UTC 的另一种拼法，`CanonicalizeTimeZoneName` 会把它折成 `UTC`，
+而规范测试对**每一个**返回值跑 `isCanonicalizedStructurallyValidTimeZoneName`。
+
+### `Intl.supportedValuesOf`
+
+六个键里三个能真读数据（历法、数字系统、时区），三个必须写表（货币、单位、collation）：
+ICU4X 的货币/单位 provider 按**模式**和**量纲类别**索引，不是按标识符，「哪些有数据」
+迭代不出来。表在 `intl/available.rs`，注释写明了每张表的出处与它为什么是表。
+
 ## v0.21.0 — 2026-12-11
 
 **`NumberFormat` 从占位变成可用。** `intl402/NumberFormat` 2/250 → **246/250**，

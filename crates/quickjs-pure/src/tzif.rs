@@ -43,6 +43,29 @@ pub fn local_offset(time: i64) -> Option<i32> {
     zone().map(|zone| zone.offset_at(time))
 }
 
+/// Offset in seconds east of UTC at `time` in the **named** zone `name`, or `None` when the
+/// database has no such zone.
+///
+/// `Intl.DateTimeFormat` needs this: `timeZone: "America/New_York"` has to use New York's
+/// offset even when the process runs in Shanghai, and the zone's directory plus its `TZif`
+/// file is the whole of what "America/New_York" means. `UTC` and `Etc/*` are files too, so
+/// there is no special case here.
+#[cfg(feature = "intl")]
+pub fn named_offset(name: &str, time: i64) -> Option<i32> {
+    if matches!(name, "UTC" | "Etc/UTC" | "Etc/GMT") {
+        return Some(0);
+    }
+    // A zone name is a relative path with at least one `/`; anything else (a bare `UTC`, a
+    // Windows name) has no file and is answered by the caller's fallback.
+    if !name.contains('/') || name.contains("..") {
+        return None;
+    }
+    let path = zone_dir().join(name);
+    let data = std::fs::read(path).ok()?;
+    let zone = parse(&data)?;
+    Some(zone.offset_at(time))
+}
+
 // The zone cannot change during a call but can between calls (`TZ=… qjs`), so the
 // name is part of the cache key. Re-reading the file on every `Date` method would
 // be correct too, just needlessly slow.

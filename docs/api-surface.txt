@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3068 promised, 1109 internal, 4177 reachable.
+// Totals: 3315 promised, 1109 internal, 4424 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1555 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1565 promised, 67 internal
 
-## promised (1555 items)
+## promised (1565 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2362,8 +2362,17 @@ quickjs::builtins::install | fn(interp: &mut crate::interp::Interp<'_>)
 quickjs::builtins::install_species_accessor | fn(constructor: &js_gc::Gc<crate::object::JsObject>, interp: &crate::interp::Interp<'_>)
 quickjs::builtins::install_tag | fn(object: &js_gc::Gc<crate::object::JsObject>, tag: &str, interp: &crate::interp::Interp<'_>)
 quickjs::builtins::intl | mod
+quickjs::builtins::intl::Defaults | enum
+quickjs::builtins::intl::Defaults::All | variant
+quickjs::builtins::intl::Defaults::Date | variant
+quickjs::builtins::intl::Defaults::Time | variant
+quickjs::builtins::intl::Required | enum
+quickjs::builtins::intl::Required::Any | variant
+quickjs::builtins::intl::Required::Date | variant
+quickjs::builtins::intl::Required::Time | variant
 quickjs::builtins::intl::canonicalize_locale_list | fn(interp: &mut crate::interp::Interp<'_>, locales: crate::value::Value) -> crate::interp::JsResult<Vec<String>>
 quickjs::builtins::intl::format_bigint_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, digits: &str, negative: bool, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, epoch_ms: f64, locales: crate::value::Value, options: crate::value::Value, required: Required, defaults: Defaults) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_number_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, number: f64, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::intl::unit_is_well_formed | fn(unit: &str) -> bool
@@ -2673,6 +2682,7 @@ quickjs::interp::Realm.bigint_proto | field Option<js_gc::Gc<crate::object::JsOb
 quickjs::interp::Realm.boolean_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.data_view_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.date_proto | field js_gc::Gc<crate::object::JsObject>
+quickjs::interp::Realm.date_time_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.declared | field Vec<String>
 quickjs::interp::Realm.disposable_stack_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.error_proto | field js_gc::Gc<crate::object::JsObject>
@@ -3317,9 +3327,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 269 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 506 promised, 0 internal
 
-## promised (269 items)
+## promised (506 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3351,10 +3361,244 @@ quickjs_intl::intl::OptionError | enum
 quickjs_intl::intl::OptionError::Invalid | variant
 quickjs_intl::intl::OptionError::OutOfRange | variant
 quickjs_intl::intl::OptionError::Type | variant
+quickjs_intl::intl::available | mod
+quickjs_intl::intl::available::AVAILABLE_COLLATIONS | const [&str; 12]
+quickjs_intl::intl::available::AVAILABLE_CURRENCIES | const [&str; 162]
+quickjs_intl::intl::available::AVAILABLE_UNITS | const [&str; 45]
+quickjs_intl::intl::available::supported_values | fn(key: &str) -> Option<Vec<String>>
 quickjs_intl::intl::canonicalize_unicode_extension_value | fn(key: &str, value: &str) -> String
 quickjs_intl::intl::casemap | mod
 quickjs_intl::intl::casemap::lowercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::intl::casemap::uppercase | fn(text: &str, language: Option<&str>) -> String
+quickjs_intl::intl::datetime | mod
+quickjs_intl::intl::datetime::AvailableZones | unit struct
+quickjs_intl::intl::datetime::AvailableZones::to_vec() | fn() -> Vec<String>
+quickjs_intl::intl::datetime::DateTimeError | enum
+quickjs_intl::intl::datetime::DateTimeError::DataMissing | variant
+quickjs_intl::intl::datetime::DateTimeError::InvalidLocale | variant
+quickjs_intl::intl::datetime::DateTimeError::InvalidTimeZone | variant
+quickjs_intl::intl::datetime::DateTimeError::NoSkeleton | variant
+quickjs_intl::intl::datetime::DateTimeFormatterBundle | struct
+quickjs_intl::intl::datetime::DateTimeFormatterBundle::format() | fn(&self, zone: &TimeZoneSpec, offset_seconds: i32, epoch_ms: f64) -> Result<FormattedDateTime, DateTimeError>
+quickjs_intl::intl::datetime::DateTimeFormatterBundle::format_range() | fn(&self, zone: &TimeZoneSpec, offset1: i32, start_ms: f64, offset2: i32, end_ms: f64) -> Result<FormattedDateTime, DateTimeError>
+quickjs_intl::intl::datetime::DateTimeFormatterBundle::has_hour() | fn(&self) -> bool
+quickjs_intl::intl::datetime::DateTimeFormatterBundle::new() | fn(tag: &str, options: DateTimeOptions) -> Result<Self, DateTimeError>
+quickjs_intl::intl::datetime::DateTimeFormatterBundle::options() | fn(&self) -> &DateTimeOptions
+quickjs_intl::intl::datetime::DateTimeFormatterBundle::resolved() | fn(&self) -> ResolvedFields
+quickjs_intl::intl::datetime::DateTimeOptions | struct
+quickjs_intl::intl::datetime::DateTimeOptions.calendar | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.date_style | field Option<DateTimeStyle>
+quickjs_intl::intl::datetime::DateTimeOptions.day | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.day_period | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.era | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.fractional_second_digits | field Option<u8>
+quickjs_intl::intl::datetime::DateTimeOptions.hour | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.hour12 | field Option<bool>
+quickjs_intl::intl::datetime::DateTimeOptions.hour_cycle | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.minute | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.month | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.numbering_system | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.second | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.time_style | field Option<DateTimeStyle>
+quickjs_intl::intl::datetime::DateTimeOptions.time_zone_name | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.weekday | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions.year | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions::day_period_only() | fn(&self) -> bool
+quickjs_intl::intl::datetime::DateTimeOptions::field_set() | fn(&self) -> Result<icu::datetime::fieldsets::enums::CompositeFieldSet, DateTimeError>
+quickjs_intl::intl::datetime::DateTimeOptions::has_explicit_fields() | fn(&self) -> bool
+quickjs_intl::intl::datetime::DateTimeOptions::hour12_hint() | fn(&self) -> Option<bool>
+quickjs_intl::intl::datetime::DateTimeOptions::mode() | fn(&self) -> Mode
+quickjs_intl::intl::datetime::DateTimePart | struct
+quickjs_intl::intl::datetime::DateTimePart.kind | field PartType
+quickjs_intl::intl::datetime::DateTimePart.source | field RangeSource
+quickjs_intl::intl::datetime::DateTimePart.value | field String
+quickjs_intl::intl::datetime::DateTimeStyle | enum
+quickjs_intl::intl::datetime::DateTimeStyle::Full | variant
+quickjs_intl::intl::datetime::DateTimeStyle::Long | variant
+quickjs_intl::intl::datetime::DateTimeStyle::Medium | variant
+quickjs_intl::intl::datetime::DateTimeStyle::Short | variant
+quickjs_intl::intl::datetime::DateTimeStyle::as_str() | fn(self) -> &str
+quickjs_intl::intl::datetime::DateTimeStyle::parse() | fn(text: &str) -> Option<Self>
+quickjs_intl::intl::datetime::FormattedDateTime | struct
+quickjs_intl::intl::datetime::FormattedDateTime.parts | field Vec<super::parts::DateTimePart>
+quickjs_intl::intl::datetime::FormattedDateTime.text | field String
+quickjs_intl::intl::datetime::Mode | enum
+quickjs_intl::intl::datetime::Mode::Default | variant
+quickjs_intl::intl::datetime::Mode::Explicit | variant
+quickjs_intl::intl::datetime::Mode::Styles | variant
+quickjs_intl::intl::datetime::PartType | enum
+quickjs_intl::intl::datetime::PartType::Day | variant
+quickjs_intl::intl::datetime::PartType::DayPeriod | variant
+quickjs_intl::intl::datetime::PartType::Era | variant
+quickjs_intl::intl::datetime::PartType::FractionalSecond | variant
+quickjs_intl::intl::datetime::PartType::Hour | variant
+quickjs_intl::intl::datetime::PartType::Literal | variant
+quickjs_intl::intl::datetime::PartType::Minute | variant
+quickjs_intl::intl::datetime::PartType::Month | variant
+quickjs_intl::intl::datetime::PartType::RelatedYear | variant
+quickjs_intl::intl::datetime::PartType::Second | variant
+quickjs_intl::intl::datetime::PartType::TimeZoneName | variant
+quickjs_intl::intl::datetime::PartType::Unknown | variant
+quickjs_intl::intl::datetime::PartType::Weekday | variant
+quickjs_intl::intl::datetime::PartType::Year | variant
+quickjs_intl::intl::datetime::PartType::YearName | variant
+quickjs_intl::intl::datetime::PartType::as_str() | fn(self) -> &str
+quickjs_intl::intl::datetime::RangeSource | enum
+quickjs_intl::intl::datetime::RangeSource::End | variant
+quickjs_intl::intl::datetime::RangeSource::Shared | variant
+quickjs_intl::intl::datetime::RangeSource::Start | variant
+quickjs_intl::intl::datetime::RangeSource::as_str() | fn(self) -> &str
+quickjs_intl::intl::datetime::ResolvedFields | struct
+quickjs_intl::intl::datetime::ResolvedFields.day | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.day_period | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.era | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.fractional_second_digits | field Option<u8>
+quickjs_intl::intl::datetime::ResolvedFields.hour | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.hour_cycle | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.minute | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.month | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.second | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.time_zone_name | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.weekday | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields.year | field Option<&str>
+quickjs_intl::intl::datetime::ResolvedFields::hour12() | fn(&self) -> Option<bool>
+quickjs_intl::intl::datetime::TimeZoneSpec | struct
+quickjs_intl::intl::datetime::TimeZoneSpec.canonical | field String
+quickjs_intl::intl::datetime::TimeZoneSpec.fixed_offset | field Option<i32>
+quickjs_intl::intl::datetime::TimeZoneSpec.id | field String
+quickjs_intl::intl::datetime::TimeZoneSpec::icu_id() | fn(&self) -> &str
+quickjs_intl::intl::datetime::TimeZoneSpec::resolve() | fn(text: &str) -> Option<Self>
+quickjs_intl::intl::datetime::TimeZoneSpec::utc() | fn() -> Self
+quickjs_intl::intl::datetime::calendar | mod
+quickjs_intl::intl::datetime::calendar::AVAILABLE_CALENDARS | const [&str; 16]
+quickjs_intl::intl::datetime::calendar::calendar_name | fn(kind: icu::calendar::AnyCalendarKind) -> &str
+quickjs_intl::intl::datetime::calendar::canonical_calendar | fn(value: &str) -> Option<String>
+quickjs_intl::intl::datetime::calendar::default_calendar | fn(tag: &str) -> String
+quickjs_intl::intl::datetime::calendar::intern_calendar | fn(name: &str) -> Option<&str>
+quickjs_intl::intl::datetime::calendar::is_available_calendar | fn(name: &str) -> bool
+quickjs_intl::intl::datetime::calendar_name | fn(kind: icu::calendar::AnyCalendarKind) -> &str
+quickjs_intl::intl::datetime::canonical_calendar | fn(value: &str) -> Option<String>
+quickjs_intl::intl::datetime::default_calendar | fn(tag: &str) -> String
+quickjs_intl::intl::datetime::format | mod
+quickjs_intl::intl::datetime::format::DateTimeFormatterBundle | struct
+quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::format() | fn(&self, zone: &TimeZoneSpec, offset_seconds: i32, epoch_ms: f64) -> Result<FormattedDateTime, DateTimeError>
+quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::format_range() | fn(&self, zone: &TimeZoneSpec, offset1: i32, start_ms: f64, offset2: i32, end_ms: f64) -> Result<FormattedDateTime, DateTimeError>
+quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::has_hour() | fn(&self) -> bool
+quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::new() | fn(tag: &str, options: DateTimeOptions) -> Result<Self, DateTimeError>
+quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::options() | fn(&self) -> &DateTimeOptions
+quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::resolved() | fn(&self) -> ResolvedFields
+quickjs_intl::intl::datetime::format::FormattedDateTime | struct
+quickjs_intl::intl::datetime::format::FormattedDateTime.parts | field Vec<super::parts::DateTimePart>
+quickjs_intl::intl::datetime::format::FormattedDateTime.text | field String
+quickjs_intl::intl::datetime::format::ResolvedFields | struct
+quickjs_intl::intl::datetime::format::ResolvedFields.day | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.day_period | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.era | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.fractional_second_digits | field Option<u8>
+quickjs_intl::intl::datetime::format::ResolvedFields.hour | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.hour_cycle | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.minute | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.month | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.second | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.time_zone_name | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.weekday | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields.year | field Option<&str>
+quickjs_intl::intl::datetime::format::ResolvedFields::hour12() | fn(&self) -> Option<bool>
+quickjs_intl::intl::datetime::format::day_period_only_part | fn() -> super::parts::PartType
+quickjs_intl::intl::datetime::format::locale_hour_cycle | fn(tag: &str, hour12: Option<bool>) -> String
+quickjs_intl::intl::datetime::is_supported_locale | fn(tag: &str) -> bool
+quickjs_intl::intl::datetime::names | mod
+quickjs_intl::intl::datetime::names::flexible_day_periods | fn(tag: &str, width: &str) -> Option<[String; 24]>
+quickjs_intl::intl::datetime::names::weekday_name | fn(tag: &str, width: &str, weekday: icu::calendar::types::Weekday) -> Option<String>
+quickjs_intl::intl::datetime::options | mod
+quickjs_intl::intl::datetime::options::DateTimeOptions | struct
+quickjs_intl::intl::datetime::options::DateTimeOptions.calendar | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.date_style | field Option<DateTimeStyle>
+quickjs_intl::intl::datetime::options::DateTimeOptions.day | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.day_period | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.era | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.fractional_second_digits | field Option<u8>
+quickjs_intl::intl::datetime::options::DateTimeOptions.hour | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.hour12 | field Option<bool>
+quickjs_intl::intl::datetime::options::DateTimeOptions.hour_cycle | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.minute | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.month | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.numbering_system | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.second | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.time_style | field Option<DateTimeStyle>
+quickjs_intl::intl::datetime::options::DateTimeOptions.time_zone_name | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.weekday | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions.year | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions::day_period_only() | fn(&self) -> bool
+quickjs_intl::intl::datetime::options::DateTimeOptions::field_set() | fn(&self) -> Result<icu::datetime::fieldsets::enums::CompositeFieldSet, DateTimeError>
+quickjs_intl::intl::datetime::options::DateTimeOptions::has_explicit_fields() | fn(&self) -> bool
+quickjs_intl::intl::datetime::options::DateTimeOptions::hour12_hint() | fn(&self) -> Option<bool>
+quickjs_intl::intl::datetime::options::DateTimeOptions::mode() | fn(&self) -> Mode
+quickjs_intl::intl::datetime::options::DateTimeStyle | enum
+quickjs_intl::intl::datetime::options::DateTimeStyle::Full | variant
+quickjs_intl::intl::datetime::options::DateTimeStyle::Long | variant
+quickjs_intl::intl::datetime::options::DateTimeStyle::Medium | variant
+quickjs_intl::intl::datetime::options::DateTimeStyle::Short | variant
+quickjs_intl::intl::datetime::options::DateTimeStyle::as_str() | fn(self) -> &str
+quickjs_intl::intl::datetime::options::DateTimeStyle::parse() | fn(text: &str) -> Option<Self>
+quickjs_intl::intl::datetime::options::Mode | enum
+quickjs_intl::intl::datetime::options::Mode::Default | variant
+quickjs_intl::intl::datetime::options::Mode::Explicit | variant
+quickjs_intl::intl::datetime::options::Mode::Styles | variant
+quickjs_intl::intl::datetime::options::subsecond_digits | fn(digits: u8) -> icu::datetime::options::SubsecondDigits
+quickjs_intl::intl::datetime::parts | mod
+quickjs_intl::intl::datetime::parts::DateTimePart | struct
+quickjs_intl::intl::datetime::parts::DateTimePart.kind | field PartType
+quickjs_intl::intl::datetime::parts::DateTimePart.source | field RangeSource
+quickjs_intl::intl::datetime::parts::DateTimePart.value | field String
+quickjs_intl::intl::datetime::parts::PartType | enum
+quickjs_intl::intl::datetime::parts::PartType::Day | variant
+quickjs_intl::intl::datetime::parts::PartType::DayPeriod | variant
+quickjs_intl::intl::datetime::parts::PartType::Era | variant
+quickjs_intl::intl::datetime::parts::PartType::FractionalSecond | variant
+quickjs_intl::intl::datetime::parts::PartType::Hour | variant
+quickjs_intl::intl::datetime::parts::PartType::Literal | variant
+quickjs_intl::intl::datetime::parts::PartType::Minute | variant
+quickjs_intl::intl::datetime::parts::PartType::Month | variant
+quickjs_intl::intl::datetime::parts::PartType::RelatedYear | variant
+quickjs_intl::intl::datetime::parts::PartType::Second | variant
+quickjs_intl::intl::datetime::parts::PartType::TimeZoneName | variant
+quickjs_intl::intl::datetime::parts::PartType::Unknown | variant
+quickjs_intl::intl::datetime::parts::PartType::Weekday | variant
+quickjs_intl::intl::datetime::parts::PartType::Year | variant
+quickjs_intl::intl::datetime::parts::PartType::YearName | variant
+quickjs_intl::intl::datetime::parts::PartType::as_str() | fn(self) -> &str
+quickjs_intl::intl::datetime::parts::RangeSource | enum
+quickjs_intl::intl::datetime::parts::RangeSource::End | variant
+quickjs_intl::intl::datetime::parts::RangeSource::Shared | variant
+quickjs_intl::intl::datetime::parts::RangeSource::Start | variant
+quickjs_intl::intl::datetime::parts::RangeSource::as_str() | fn(self) -> &str
+quickjs_intl::intl::datetime::parts::SpanSink | struct
+quickjs_intl::intl::datetime::parts::SpanSink.spans | field Vec<(usize, usize, writeable::Part)>
+quickjs_intl::intl::datetime::parts::SpanSink.text | field String
+quickjs_intl::intl::datetime::parts::SpanSink::new() | fn() -> Self
+quickjs_intl::intl::datetime::parts::Suppress | struct
+quickjs_intl::intl::datetime::parts::Suppress.day_period | field bool
+quickjs_intl::intl::datetime::parts::Suppress.hour | field bool
+quickjs_intl::intl::datetime::parts::Suppress.literals | field bool
+quickjs_intl::intl::datetime::parts::collapse_shared | fn(parts: Vec<DateTimePart>, start: &[DateTimePart], end: &[DateTimePart]) -> Vec<DateTimePart>
+quickjs_intl::intl::datetime::parts::join | fn(parts: &[DateTimePart]) -> String
+quickjs_intl::intl::datetime::parts::localize | fn(parts: &mut [DateTimePart], digits: [char; 10], decimal: Option<&str>)
+quickjs_intl::intl::datetime::parts::partition | fn(text: &str, spans: &[(usize, usize, writeable::Part)], suppress: Suppress) -> Vec<DateTimePart>
+quickjs_intl::intl::datetime::system_zone | fn() -> TimeZoneSpec
+quickjs_intl::intl::datetime::timezone | mod
+quickjs_intl::intl::datetime::timezone::AvailableZones | unit struct
+quickjs_intl::intl::datetime::timezone::AvailableZones::to_vec() | fn() -> Vec<String>
+quickjs_intl::intl::datetime::timezone::TimeZoneSpec | struct
+quickjs_intl::intl::datetime::timezone::TimeZoneSpec.canonical | field String
+quickjs_intl::intl::datetime::timezone::TimeZoneSpec.fixed_offset | field Option<i32>
+quickjs_intl::intl::datetime::timezone::TimeZoneSpec.id | field String
+quickjs_intl::intl::datetime::timezone::TimeZoneSpec::icu_id() | fn(&self) -> &str
+quickjs_intl::intl::datetime::timezone::TimeZoneSpec::resolve() | fn(text: &str) -> Option<Self>
+quickjs_intl::intl::datetime::timezone::TimeZoneSpec::utc() | fn() -> Self
+quickjs_intl::intl::datetime::timezone::format_offset | fn(minutes: i32) -> String
+quickjs_intl::intl::datetime::timezone::parse_offset | fn(text: &str) -> Option<i32>
+quickjs_intl::intl::datetime::timezone::system_zone | fn() -> TimeZoneSpec
 quickjs_intl::intl::locale | mod
 quickjs_intl::intl::locale::LocaleError | enum
 quickjs_intl::intl::locale::LocaleError::Invalid | variant
@@ -3451,6 +3695,7 @@ quickjs_intl::intl::number::currency::resolve | fn(locale: &icu::locale::Locale,
 quickjs_intl::intl::number::default_numbering_system | fn(tag: &str) -> String
 quickjs_intl::intl::number::digits | mod
 quickjs_intl::intl::number::digits::SIMPLE_DIGITS | const &[(&str, [char; 10])]
+quickjs_intl::intl::number::digits::decimal_separator_for | fn(numbering_system: &str) -> Option<&str>
 quickjs_intl::intl::number::digits::digits_for | fn(numbering_system: &str) -> Option<[char; 10]>
 quickjs_intl::intl::number::format | mod
 quickjs_intl::intl::number::format::Dec | struct
@@ -3485,6 +3730,7 @@ quickjs_intl::intl::number::format::format_integer_digits | fn(digits: &str, neg
 quickjs_intl::intl::number::format::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::format_integer_digits | fn(digits: &str, negative: bool, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
+quickjs_intl::intl::number::intern | fn(name: &str) -> &str
 quickjs_intl::intl::number::is_supported_locale | fn(tag: &str) -> bool
 quickjs_intl::intl::number::is_supported_numbering_system | fn(name: &str) -> bool
 quickjs_intl::intl::number::options | mod
@@ -3573,6 +3819,7 @@ quickjs_intl::intl::options::OptionError::Type | variant
 quickjs_intl::intl::options::canonicalize_unicode_extension_value | fn(key: &str, value: &str) -> String
 quickjs_intl::intl::options::get_number_option | fn(value: Option<f64>, minimum: f64, maximum: f64, fallback: f64) -> Result<f64, OptionError>
 quickjs_intl::intl::options::lookup | fn(choices: &[(&str, &str)], value: &str) -> Option<&str>
+quickjs_intl::intl::supported_values | fn(key: &str) -> Option<Vec<String>>
 quickjs_intl::intl::uppercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::temporal | mod
 quickjs_intl::temporal::Instant | struct

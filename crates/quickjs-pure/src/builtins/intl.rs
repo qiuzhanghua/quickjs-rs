@@ -28,7 +28,15 @@ use crate::value::Value;
 ///
 /// A symbol-keyed own property, which is what [`Interp::internal_set`] allocates. Named so
 /// that a failure message can say which brand check failed.
+mod date_time_format;
 mod number_format;
+
+/// `Date.prototype.toLocaleString`'s formatting half, re-exported so `date.rs` does not have
+/// to reach into the `Intl` module's internals.
+#[cfg(feature = "intl")]
+pub use date_time_format::format_for_to_locale_string;
+#[cfg(feature = "intl")]
+pub use date_time_format::{Defaults, Required};
 
 /// `BigInt.prototype.toLocaleString`'s formatting half, re-exported so `bigint.rs` does not
 /// have to reach into the `Intl` module's internals.
@@ -99,10 +107,14 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         interp,
     );
     define_method(&intl, "supportedLocalesOf", 1, supported_locales_of, interp);
+    define_method(&intl, "supportedValuesOf", 1, supported_values_of, interp);
 
     // `Intl.NumberFormat` (§15). Installed after `Locale` because the options bag and
     // `supportedLocalesOf` it hangs off are already in place.
     number_format::install(interp, &intl, object_proto);
+    // `Intl.DateTimeFormat` (§11), which reuses `NumberFormat`'s fallback symbol and locale
+    // canonicalization but has its own option order and its own time-zone resolution.
+    date_time_format::install(interp, &intl, object_proto);
 
     let global = interp.realm.global.clone();
     global.define(
@@ -215,6 +227,20 @@ fn get_canonical_locales(interp: &mut Interp<'_>, _this: Value, args: &[Value]) 
 /// locale; until then, reporting the tag as supported is accurate for what exists.
 fn supported_locales_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     filter_locales(interp, args, |_tag| true)
+}
+
+/// `Intl.supportedValuesOf(key)` — §8.3.2.
+///
+/// The list itself lives in [`quickjs_intl::intl::available`], which is the only place that
+/// knows which identifiers this build can use; this function is just the `ToString`, the
+/// `RangeError` for an unknown key, and the array construction.
+fn supported_values_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let key = interp.to_string_strict(&arg(args, 0))?;
+    let Some(values) = quickjs_intl::intl::available::supported_values(&key) else {
+        return Err(interp.range_error(format!("{key:?} is not a supportedValuesOf key")));
+    };
+    let elements = values.into_iter().map(|text| interp.string(text)).collect();
+    Ok(Value::Object(interp.new_array(elements)))
 }
 
 /// `FilterLocales` with an explicit "has data" predicate.

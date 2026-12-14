@@ -9,11 +9,14 @@
 //! at +92 KB because it only touches `icu::locale` and `icu::decimal`, and the heavy tables
 //! (`datetime`, `calendar`, `collator`) are not linked until something references them.
 
+pub mod available;
 pub mod casemap;
+pub mod datetime;
 pub mod locale;
 pub mod number;
 pub mod options;
 
+pub use available::supported_values;
 pub use casemap::{lowercase, uppercase};
 pub use locale::{LocaleError, LocaleId, LocaleParts};
 pub use options::{OptionError, canonicalize_unicode_extension_value};

@@ -92,8 +92,9 @@ fn tz_minutes_east(ms: i64) -> i64 {
     }
 }
 
-/// `TimeClip`.
-fn time_clip(t: f64) -> f64 {
+/// `TimeClip` — §20.3.1.15. Shared with `Intl.DateTimeFormat`, whose
+/// `PartitionDateTimePattern` applies the same clipping.
+pub(crate) fn time_clip(t: f64) -> f64 {
     if (-MAX_TIME..=MAX_TIME).contains(&t) {
         // `+ 0.0` turns -0 into +0, which the spec requires.
         t.trunc() + 0.0
@@ -338,7 +339,10 @@ fn install_value(interp: &mut Interp<'_>, this: &Value, value: f64) -> JsResult<
 }
 
 /// Milliseconds since the epoch, truncated, like the reference's `date_now`.
-fn date_now() -> f64 {
+///
+/// `pub(crate)` because `Intl.DateTimeFormat`'s `format`/`formatToParts` default to "now" when
+/// handed `undefined` (§11.3.3 step 1.a), and that must be the same clock `Date.now` reads.
+pub(crate) fn date_now() -> f64 {
     match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
         Ok(duration) => duration.as_millis() as f64,
         // A clock before 1970 is not worth supporting precisely, but must not panic.
@@ -1230,9 +1234,58 @@ date_formatter!(to_utc_string, 0, 3);
 date_formatter!(to_iso_string, 2, 3);
 date_formatter!(to_date_string, 1, 1);
 date_formatter!(to_time_string, 1, 2);
-date_formatter!(to_locale_string, 3, 3);
-date_formatter!(to_locale_date_string, 3, 1);
-date_formatter!(to_locale_time_string, 3, 2);
+
+/// A `Date.prototype.toLocale*` method — §21.4.4.38–.40.
+///
+/// All three are `ToDateTimeOptions` + `CreateDateTimeFormat` + `FormatDateTime`, so they share
+/// one implementation and differ only in the `required`/`defaults` pair the spec gives them.
+/// The date is read **before** the options are touched (`thisTimeValue` is step 1), which is why
+/// `toLocaleString` throws `TypeError` on a non-Date receiver even with a throwing options bag.
+macro_rules! date_locale_formatter {
+    ($fname:ident, $required:expr, $defaults:expr) => {
+        fn $fname(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+            // Read unconditionally: the `TypeError` for a non-Date receiver has to come before
+            // the options bag is touched, and `thisTimeValue` is step 1 in all three.
+            #[allow(unused_variables)]
+            let value = this_date_value(interp, &this)?;
+            #[cfg(feature = "intl")]
+            {
+                let text = crate::builtins::intl::format_for_to_locale_string(
+                    interp,
+                    value,
+                    arg(args, 0),
+                    arg(args, 1),
+                    $required,
+                    $defaults,
+                )?;
+                Ok(interp.string(text))
+            }
+            // No `Intl`: §21.4.4.38 falls back to `toString`, which is what the local-time
+            // formatter already produces.
+            #[cfg(not(feature = "intl"))]
+            {
+                let _ = args;
+                format_date(interp, &this, &Fmt { format: 3, part: 3 })
+            }
+        }
+    };
+}
+
+date_locale_formatter!(
+    to_locale_string,
+    crate::builtins::intl::Required::Any,
+    crate::builtins::intl::Defaults::All
+);
+date_locale_formatter!(
+    to_locale_date_string,
+    crate::builtins::intl::Required::Date,
+    crate::builtins::intl::Defaults::Date
+);
+date_locale_formatter!(
+    to_locale_time_string,
+    crate::builtins::intl::Required::Time,
+    crate::builtins::intl::Defaults::Time
+);
 
 /// `toJSON`: `null` for a non-finite time value, otherwise `toISOString()`.
 /// A year with **four** digits, the sign not counted towards the width.

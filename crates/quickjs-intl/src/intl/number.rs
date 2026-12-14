@@ -232,6 +232,26 @@ pub fn default_numbering_system(tag: &str) -> String {
     symbols_for_tag(tag, None).numbering_system
 }
 
+/// A `'static` copy of a numbering-system name, for the option bags that have to stay `Copy`.
+///
+/// The set of names is tiny and fixed (CLDR's list plus whatever a caller passes before
+/// validation), so the leak is bounded — the same trade the builtin source blobs make.
+pub fn intern(name: &str) -> &'static str {
+    static INTERNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<&'static str>>,
+    > = std::sync::OnceLock::new();
+    let mut interned = INTERNED
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .expect("numbering-system intern lock");
+    if let Some(existing) = interned.get(name) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    interned.insert(leaked);
+    leaked
+}
+
 /// Does this build have number-formatting data for `tag`?
 ///
 /// `supportedLocalesOf` has to answer "no data" for *something*, and the honest test is

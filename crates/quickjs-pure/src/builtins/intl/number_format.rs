@@ -251,7 +251,7 @@ fn chain_number_format(
 ///
 /// An ordinary symbol with the description the suite pins; it has to be visible through
 /// `Object.getOwnPropertySymbols`, so it cannot be one of the engine's hidden slot symbols.
-fn fallback_symbol(interp: &mut Interp<'_>) -> Gc<crate::value::JsSymbol> {
+pub(super) fn fallback_symbol(interp: &mut Interp<'_>) -> Gc<crate::value::JsSymbol> {
     if let Some(Value::Symbol(symbol)) = &interp.realm.intl_fallback_symbol {
         return symbol.clone();
     }
@@ -334,7 +334,7 @@ fn supported_numbering_system(name: &str) -> bool {
 }
 
 /// The numbering system a locale uses when nothing overrides it (`"latn"` for `en`).
-fn default_numbering_system(tag: &str) -> String {
+pub(super) fn default_numbering_system(tag: &str) -> String {
     quickjs_intl::intl::number::default_numbering_system(tag)
 }
 
