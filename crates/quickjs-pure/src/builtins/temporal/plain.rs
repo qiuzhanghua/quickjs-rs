@@ -25,6 +25,7 @@
 //! where the reference throws `TypeError: missing required property`.
 
 use js_gc::Gc;
+use quickjs_intl::temporal::IsoFields;
 use quickjs_intl::temporal::plain::{
     self, PlainDate as IntlPlainDate, PlainDateTime as IntlPlainDateTime,
     PlainMonthDay as IntlPlainMonthDay, PlainTime as IntlPlainTime,
@@ -34,11 +35,9 @@ use quickjs_intl::temporal::types::{
     Calendar, CalendarFields, DifferenceSettings, Disambiguation, MonthCode, Overflow, PartialTime,
     Unit,
 };
-use quickjs_intl::temporal::IsoFields;
 
 use super::{
-    arg, define_method, get_option, get_options_object, install_tag, prototype_for,
-    throw,
+    arg, define_method, get_option, get_options_object, install_tag, prototype_for, throw,
 };
 use crate::builtins::Property;
 use crate::interp::{Hint, Interp, JsResult};
@@ -219,7 +218,11 @@ fn parts(interp: &Interp<'_>, this: &Value) -> JsResult<Parts> {
         Some(Value::String(text)) => text.to_string_lossy().into_owned(),
         _ => String::from("iso8601"),
     };
-    Ok(Parts { kind, iso, calendar })
+    Ok(Parts {
+        kind,
+        iso,
+        calendar,
+    })
 }
 
 /// Take a receiver apart, insisting it is `kind`.
@@ -270,7 +273,11 @@ pub(super) fn new_plain(
 }
 
 /// A `Plain*` instance for `Temporal.Now`, whose fields are always ISO-calendar ones.
-pub(super) fn new_for_now(interp: &mut Interp<'_>, kind: Kind, fields: IsoFields) -> JsResult<Value> {
+pub(super) fn new_for_now(
+    interp: &mut Interp<'_>,
+    kind: Kind,
+    fields: IsoFields,
+) -> JsResult<Value> {
     new_plain(interp, kind, fields, "iso8601")
 }
 
@@ -325,7 +332,11 @@ fn to_positive(interp: &mut Interp<'_>, value: &Value) -> JsResult<u8> {
     if truncated < 1.0 {
         return Err(interp.range_error("value must be a finite positive number"));
     }
-    Ok(if truncated > 255.0 { 255 } else { truncated as u8 })
+    Ok(if truncated > 255.0 {
+        255
+    } else {
+        truncated as u8
+    })
 }
 
 /// A clock field of a **property bag**: any integer is accepted, `0` and negatives included,
@@ -382,7 +393,10 @@ fn to_bag_calendar(interp: &mut Interp<'_>, value: &Value) -> JsResult<String> {
             // A `ZonedDateTime` carries no calendar slot in phase A — every one it can produce
             // is ISO — but it *is* one of the five types
             // `checkToTemporalCalendarFastPath` passes as a `calendar` field.
-            if interp.internal_get(object, super::SLOT_ISO_FIELDS).is_some() {
+            if interp
+                .internal_get(object, super::SLOT_ISO_FIELDS)
+                .is_some()
+            {
                 return Ok(String::from("iso8601"));
             }
             Err(interp.type_error("invalid calendar"))
@@ -812,9 +826,8 @@ fn clock_argument(interp: &mut Interp<'_>, value: &Value) -> JsResult<i64> {
 
 /// The calendar identifier behind a constructor argument, already validated as text.
 fn calendar_for(text: &str) -> JsResult<Calendar> {
-    plain::calendar_id(text).map_err(|_| {
-        crate::interp::Signal::Throw(crate::value::Value::Undefined)
-    })
+    plain::calendar_id(text)
+        .map_err(|_| crate::interp::Signal::Throw(crate::value::Value::Undefined))
 }
 
 /// Which type the running native constructor installs.
@@ -1016,9 +1029,7 @@ fn fast_path(interp: &mut Interp<'_>, kind: Kind, item: &Value) -> JsResult<Opti
     // (`PlainDateTime/from/argument-plaindate.js`).
     let projections = matches!(
         (found, kind),
-        (Kind::DateTime, Kind::Date)
-            | (Kind::DateTime, Kind::Time)
-            | (Kind::Date, Kind::DateTime)
+        (Kind::DateTime, Kind::Date) | (Kind::DateTime, Kind::Time) | (Kind::Date, Kind::DateTime)
     );
     if found != kind && !projections {
         return Ok(None);
@@ -1042,9 +1053,8 @@ fn project(interp: &mut Interp<'_>, kind: Kind, taken: &Parts) -> JsResult<Value
             new_plain(interp, kind, time.iso_fields(), "iso8601")
         }
         Kind::DateTime => {
-            let date_time =
-                IntlPlainDateTime::from_iso_fields(fields, taken.calendar(interp)?)
-                    .map_err(|error| throw(interp, error))?;
+            let date_time = IntlPlainDateTime::from_iso_fields(fields, taken.calendar(interp)?)
+                .map_err(|error| throw(interp, error))?;
             let iso = date_time.iso_fields();
             new_plain(interp, kind, iso, date_time.calendar_id())
         }
@@ -1175,9 +1185,8 @@ fn read_bag(
                     .get_property(object, name)?
                     .unwrap_or(Value::Undefined);
                 if !matches!(value, Value::Undefined) {
-                    return Err(interp.type_error(format!(
-                        "{name} is not allowed in the argument to with()"
-                    )));
+                    return Err(interp
+                        .type_error(format!("{name} is not allowed in the argument to with()")));
                 }
             }
             let calendar = calendar.unwrap_or_else(|| String::from("iso8601"));
@@ -1307,7 +1316,8 @@ fn build_from_bag(
         if !any {
             return Err(interp.type_error("invalid PlainTime"));
         }
-        let time = IntlPlainTime::from_partial(time, overflow).map_err(|error| throw(interp, error))?;
+        let time =
+            IntlPlainTime::from_partial(time, overflow).map_err(|error| throw(interp, error))?;
         return new_plain(interp, kind, time.iso_fields(), "iso8601");
     }
 
@@ -1767,7 +1777,9 @@ fn with_impl(interp: &mut Interp<'_>, kind: Kind, this: Value, args: &[Value]) -
     // **without** reading `calendar` or `timeZone` from it — `plaindatelike-invalid.js`
     // defines both as throwing getters to prove the slot check comes first.
     if kind_of(interp, object).is_some()
-        || interp.internal_get(object, super::SLOT_ISO_FIELDS).is_some()
+        || interp
+            .internal_get(object, super::SLOT_ISO_FIELDS)
+            .is_some()
     {
         return Err(interp.type_error("with() needs a plain object, not a Temporal value"));
     }
@@ -1785,7 +1797,11 @@ fn with_impl(interp: &mut Interp<'_>, kind: Kind, this: Value, args: &[Value]) -
         Kind::DateTime => {
             let date_time = taken.date_time(interp)?;
             date_time
-                .with(bag.calendar_fields(interp)?, bag.partial_time(interp, overflow)?, overflow)
+                .with(
+                    bag.calendar_fields(interp)?,
+                    bag.partial_time(interp, overflow)?,
+                    overflow,
+                )
                 .map_err(|error| throw(interp, error))?
                 .iso_fields()
         }
@@ -1935,7 +1951,9 @@ fn to_zoned_date_time(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> J
     // `toZonedDateTime/order-of-operations.js` records.
     let (time_zone, plain_time) = match &raw {
         Value::Object(object)
-            if interp.internal_get(object, super::SLOT_ISO_FIELDS).is_none()
+            if interp
+                .internal_get(object, super::SLOT_ISO_FIELDS)
+                .is_none()
                 && kind_of(interp, object).is_none() =>
         {
             let zone_value = interp
@@ -1965,14 +1983,16 @@ fn to_zoned_date_time(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> J
 }
 
 /// `GetTemporalDisambiguationOption`.
-fn read_disambiguation(interp: &mut Interp<'_>, options: &Option<Gc<JsObject>>) -> JsResult<Disambiguation> {
+fn read_disambiguation(
+    interp: &mut Interp<'_>,
+    options: &Option<Gc<JsObject>>,
+) -> JsResult<Disambiguation> {
     match get_option(interp, options, "disambiguation")? {
         Value::Undefined => Ok(Disambiguation::Compatible),
         value => {
             let text = interp.to_string_strict(&value)?;
-            text.parse().map_err(|_| {
-                interp.range_error(format!("{text:?} is not a valid disambiguation"))
-            })
+            text.parse()
+                .map_err(|_| interp.range_error(format!("{text:?} is not a valid disambiguation")))
         }
     }
 }
@@ -2306,7 +2326,11 @@ fn get_reference_iso_day(interp: &mut Interp<'_>, this: Value, _args: &[Value]) 
 }
 
 /// `Temporal.PlainMonthDay.prototype.referenceISOYear`: the year in the slot.
-fn get_reference_iso_year(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+fn get_reference_iso_year(
+    interp: &mut Interp<'_>,
+    this: Value,
+    _args: &[Value],
+) -> JsResult<Value> {
     let taken = parts_as(interp, &this, Kind::MonthDay)?;
     let _ = taken.month_day(interp)?;
     Ok(Value::Int(taken.iso[0] as i32))
@@ -2374,7 +2398,9 @@ fn render(
         Kind::DateTime => {
             let display = read_calendar_name(interp, &holder)?;
             let rounding = super::read_to_string_rounding(interp, &holder, "PlainDateTime")?;
-            let text = taken.date_time(interp)?.to_iso_string(rounding.to_rs(), display);
+            let text = taken
+                .date_time(interp)?
+                .to_iso_string(rounding.to_rs(), display);
             let text = text.map_err(|error| throw(interp, error))?;
             Ok(interp.string(text))
         }
@@ -2393,6 +2419,200 @@ fn read_calendar_name(
             plain::parse_display_calendar(&text).map_err(|error| throw(interp, error))
         }
     }
+}
+
+/// The clock fields a `PlainTime`/`PlainDateTime` carries, or `None` for the date-only types.
+///
+/// `Intl.DateTimeFormat` needs this because the date-only types format at **noon** while a
+/// `PlainDateTime` formats at its own clock (`temporal-objects-format-with-era.js`).
+pub fn clock_of_value(
+    interp: &Interp<'_>,
+    value: &Value,
+) -> Option<quickjs_intl::temporal::TimeFields> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let kind = kind_of(interp, object)?;
+    if !matches!(kind, Kind::Time | Kind::DateTime) {
+        return None;
+    }
+    let taken = parts(interp, value).ok()?;
+    Some(TimeFields {
+        hour: taken.iso[3],
+        minute: taken.iso[4],
+        second: taken.iso[5],
+        millisecond: taken.iso[6],
+        microsecond: taken.iso[7],
+        nanosecond: taken.iso[8],
+    })
+}
+
+/// The nine ISO fields of a `Temporal` value, for `Intl.DateTimeFormat`'s
+/// `ToDateTimeFormattable`.
+///
+/// `None` for anything that is not a `Temporal` plain type. A `ZonedDateTime` is a separate
+/// question — `format()` refuses it — so it answers [`Formattable::ZonedDateTime`] instead of
+/// its fields: it *has* ISO fields, but formatting it as a wall clock would be wrong.
+pub fn formattable_of(
+    interp: &Interp<'_>,
+    value: &Value,
+) -> Option<quickjs_intl::temporal::IsoFields> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let mut fields = None;
+    for kind in [
+        Kind::Date,
+        Kind::Time,
+        Kind::DateTime,
+        Kind::YearMonth,
+        Kind::MonthDay,
+    ] {
+        if let Some(Value::Object(array)) = interp.internal_get(object, kind.slot())
+            && let Some(elements) = array.array_elements()
+        {
+            let mut iso = [0i64; 9];
+            for (slot, element) in iso.iter_mut().zip(elements) {
+                *slot = match element {
+                    Value::Int(small) => i64::from(small),
+                    Value::Float(large) => large as i64,
+                    _ => 0,
+                };
+            }
+            fields = Some(IsoFields {
+                year: iso[0] as i32,
+                month: iso[1] as u8,
+                day: iso[2] as u8,
+                hour: iso[3] as u8,
+                minute: iso[4] as u8,
+                second: iso[5] as u8,
+                millisecond: iso[6] as u16,
+                microsecond: iso[7] as u16,
+                nanosecond: iso[8] as u16,
+            });
+            break;
+        }
+    }
+    fields
+}
+
+/// Whether a value is a `Temporal.ZonedDateTime`, which `DateTimeFormat.prototype.format`
+/// refuses (it is not a wall-clock value) while `toLocaleString` accepts it.
+pub fn is_zoned_date_time(interp: &Interp<'_>, value: &Value) -> bool {
+    let Value::Object(object) = value else {
+        return false;
+    };
+    // A `ZonedDateTime` is the one `Temporal` object with an ISO-field slot and no plain kind
+    // tag; the plain types all carry `SLOT_KIND`.
+    interp
+        .internal_get(object, super::SLOT_ISO_FIELDS)
+        .is_some()
+        && kind_of(interp, object).is_none()
+}
+
+/// One side of a `formatRange`, as the two things the check needs plus its wall clock.
+pub(crate) struct RangeFormattable {
+    /// Which of the five kinds it is, so two *different* kinds are a `RangeError`.
+    pub(crate) kind: Kind,
+    /// Its calendar identifier, so two *different* calendars are a `RangeError`.
+    pub(crate) calendar: String,
+    /// The epoch milliseconds its wall clock reads as.
+    pub(crate) millis: f64,
+}
+
+/// [`RangeFormattable`] for a `Temporal` plain value, `None` for anything else.
+///
+/// # Errors
+///
+/// Never today; the signature leaves room for a future refused shape.
+pub(crate) fn range_formattable(
+    interp: &Interp<'_>,
+    value: &Value,
+) -> JsResult<Option<RangeFormattable>> {
+    let Some((millis, _fields)) = plain_millis(interp, value) else {
+        return Ok(None);
+    };
+    let Value::Object(object) = value else {
+        return Ok(None);
+    };
+    let Some(kind) = kind_of(interp, object) else {
+        return Ok(None);
+    };
+    let calendar = match interp.internal_get(object, SLOT_CALENDAR) {
+        Some(Value::String(text)) => text.to_string_lossy().into_owned(),
+        _ => String::from("iso8601"),
+    };
+    Ok(Some(RangeFormattable {
+        kind,
+        calendar,
+        millis,
+    }))
+}
+
+/// Whether a value is one of the five `Temporal` plain types.
+pub fn is_temporal_plain(interp: &Interp<'_>, value: &Value) -> bool {
+    let Value::Object(object) = value else {
+        return false;
+    };
+    kind_of(interp, object).is_some()
+}
+
+/// The epoch milliseconds a `Temporal` plain value formats as, with `isPlain` implied.
+///
+/// `HandleDateTimeTemporalDate`/`YearMonth`/`MonthDay` substitute **noon** for the absent
+/// clock fields, which is observable as soon as `hour` is in the options; a
+/// `PlainDateTime`/`PlainTime` supplies its own.
+///
+/// `None` when the value is not a plain `Temporal` value.
+pub fn plain_millis(
+    interp: &Interp<'_>,
+    value: &Value,
+) -> Option<(f64, quickjs_intl::temporal::IsoFields)> {
+    let mut fields = formattable_of(interp, value)?;
+    fields.hour = 12;
+    fields.minute = 0;
+    fields.second = 0;
+    fields.millisecond = 0;
+    fields.microsecond = 0;
+    fields.nanosecond = 0;
+    // A `PlainDateTime`/`PlainTime` keeps its own clock; the date-only types take noon.
+    if let Some(own) = clock_of_value(interp, value) {
+        fields.hour = own.hour as u8;
+        fields.minute = own.minute as u8;
+        fields.second = own.second as u8;
+        fields.millisecond = own.millisecond as u16;
+        fields.microsecond = own.microsecond as u16;
+        fields.nanosecond = own.nanosecond as u16;
+    }
+    Some((iso_fields_millis(fields), fields))
+}
+
+/// Days since the epoch for a proleptic Gregorian triple, by Howard Hinnant's
+/// `days_from_civil`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The epoch milliseconds of nine ISO fields read as UTC.
+#[allow(clippy::cast_precision_loss)]
+pub fn iso_fields_millis(fields: quickjs_intl::temporal::IsoFields) -> f64 {
+    let days = days_from_civil(
+        i64::from(fields.year),
+        i64::from(fields.month),
+        i64::from(fields.day),
+    );
+    let millis = days * 86_400_000
+        + i64::from(fields.hour) * 3_600_000
+        + i64::from(fields.minute) * 60_000
+        + i64::from(fields.second) * 1_000
+        + i64::from(fields.millisecond);
+    millis as f64
 }
 
 /// `Temporal.Plain*.prototype.toLocaleString`.
@@ -2423,10 +2643,18 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 options,
             )?,
             Kind::YearMonth => crate::builtins::intl::format_year_month_for_to_locale_string(
-                interp, fields.year, fields.month, locales, options,
+                interp,
+                fields.year,
+                fields.month,
+                locales,
+                options,
             )?,
             Kind::MonthDay => crate::builtins::intl::format_month_day_for_to_locale_string(
-                interp, fields.month, fields.day, locales, options,
+                interp,
+                fields.month,
+                fields.day,
+                locales,
+                options,
             )?,
             Kind::Date | Kind::DateTime => crate::builtins::intl::format_iso_for_to_locale_string(
                 interp,
@@ -2442,8 +2670,9 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
     #[cfg(not(feature = "intl"))]
     {
         let _ = args;
-        Err(interp
-            .type_error("Temporal values need Intl for toLocaleString, which this build does not install"))
+        Err(interp.type_error(
+            "Temporal values need Intl for toLocaleString, which this build does not install",
+        ))
     }
 }
 
@@ -2462,7 +2691,10 @@ fn with_calendar(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
         Value::Object(object) => {
             if let Some(Value::String(text)) = interp.internal_get(object, SLOT_CALENDAR) {
                 text.to_string_lossy().into_owned()
-            } else if interp.internal_get(object, super::SLOT_ISO_FIELDS).is_some() {
+            } else if interp
+                .internal_get(object, super::SLOT_ISO_FIELDS)
+                .is_some()
+            {
                 String::from("iso8601")
             } else {
                 return Err(interp.type_error("invalid calendar"));
@@ -2471,8 +2703,7 @@ fn with_calendar(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
         _ => return Err(interp.type_error("invalid calendar")),
     };
     let fields = taken.fields();
-    let calendar_value =
-        plain::calendar_like(&calendar).map_err(|error| throw(interp, error))?;
+    let calendar_value = plain::calendar_like(&calendar).map_err(|error| throw(interp, error))?;
     match taken.kind {
         Kind::Date => {
             let date = IntlPlainDate::from_iso_fields(fields, calendar_value)
@@ -2494,7 +2725,9 @@ fn with_calendar(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
 fn to_plain_year_month(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let taken = parts_as(interp, &this, Kind::Date)?;
     let date = taken.date(interp)?;
-    let year_month = date.to_plain_year_month().map_err(|error| throw(interp, error))?;
+    let year_month = date
+        .to_plain_year_month()
+        .map_err(|error| throw(interp, error))?;
     let iso = year_month.iso_fields();
     new_plain(interp, Kind::YearMonth, iso, year_month.calendar_id())
 }
@@ -2503,7 +2736,9 @@ fn to_plain_year_month(interp: &mut Interp<'_>, this: Value, _args: &[Value]) ->
 fn to_plain_month_day(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let taken = parts_as(interp, &this, Kind::Date)?;
     let date = taken.date(interp)?;
-    let month_day = date.to_plain_month_day().map_err(|error| throw(interp, error))?;
+    let month_day = date
+        .to_plain_month_day()
+        .map_err(|error| throw(interp, error))?;
     let iso = month_day.iso_fields();
     new_plain(interp, Kind::MonthDay, iso, month_day.calendar_id())
 }

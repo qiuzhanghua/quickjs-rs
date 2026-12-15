@@ -38,13 +38,19 @@ mod relative_time_format;
 /// `Date.prototype.toLocaleString`'s formatting half, re-exported so `date.rs` does not have
 /// to reach into the `Intl` module's internals.
 #[cfg(feature = "intl")]
-pub use date_time_format::{
-    format_for_to_locale_string, format_iso_for_to_locale_string,
-    format_month_day_for_to_locale_string, format_time_for_to_locale_string,
-    format_year_month_for_to_locale_string,
-};
+pub use date_time_format::format_for_to_locale_string;
 #[cfg(feature = "intl")]
 pub use date_time_format::{Defaults, Required};
+/// `Temporal.Plain*#toLocaleString`'s formatting half.
+///
+/// Gated on `temporal` as well as `intl`, because the four `IsoFields`-taking entry points
+/// name `quickjs_intl::temporal` types — which only exist when the `temporal` feature is on.
+/// An `intl`-only build has no `Temporal` to format.
+#[cfg(all(feature = "intl", feature = "temporal"))]
+pub use date_time_format::{
+    format_iso_for_to_locale_string, format_month_day_for_to_locale_string,
+    format_time_for_to_locale_string, format_year_month_for_to_locale_string,
+};
 
 /// `BigInt.prototype.toLocaleString`'s formatting half, re-exported so `bigint.rs` does not
 /// have to reach into the `Intl` module's internals.

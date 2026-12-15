@@ -153,6 +153,9 @@ fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
 fn format_call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     // §11.3.3 step 1.a: `date === undefined` means "now".
     let date = arg(args, 0);
+    if let Some(text) = format_temporal(interp, &this, &date)? {
+        return Ok(interp.string(text));
+    }
     let value = if matches!(date, Value::Undefined) {
         crate::builtins::date::date_now()
     } else {
@@ -161,6 +164,52 @@ fn format_call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     let value = time_clip(interp, value)?;
     let text = format_value(interp, &this, value)?;
     Ok(interp.string(text))
+}
+
+/// `ToDateTimeFormattable`'s `Temporal` branch, for the three plain-taking entry points.
+///
+/// `Ok(None)` means "not a `Temporal` value, convert it as a `Date` instead";
+/// `Ok(Some(text))` is the finished answer, formatted at noon for the date-only types and at
+/// its own clock for `PlainDateTime`/`PlainTime`, with the formatter's time zone **ignored**
+/// (a wall clock has no instant to put in one).
+///
+/// Two whole functions rather than one with a `cfg` block inside: a `#[cfg]` on a *block*
+/// does not suppress name resolution for what follows it, so an `intl`-only build would still
+/// look for `builtins::temporal` — which the feature gate removes.
+#[cfg(not(feature = "temporal"))]
+fn format_temporal(
+    interp: &mut Interp<'_>,
+    this: &Value,
+    value: &Value,
+) -> JsResult<Option<String>> {
+    let _ = (interp, this, value);
+    Ok(None)
+}
+
+#[cfg(feature = "temporal")]
+fn format_temporal(
+    interp: &mut Interp<'_>,
+    this: &Value,
+    value: &Value,
+) -> JsResult<Option<String>> {
+    // A `ZonedDateTime` is refused rather than formatted: `temporal-zoneddatetime-not-
+    // supported.js` wants a `TypeError` from `format()`, and a `ZonedDateTime` has ISO fields
+    // which would otherwise look formattable.
+    if crate::builtins::temporal::plain::is_zoned_date_time(interp, value) {
+        return Err(interp.type_error("Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime"));
+    }
+    let Some((millis, _fields)) = crate::builtins::temporal::plain::plain_millis(interp, value)
+    else {
+        return Ok(None);
+    };
+    let (locale, options, zone) = this_date_time_format(interp, this)?;
+    let Some(bundle) = bundle_of(&locale, &options) else {
+        return Ok(Some(String::new()));
+    };
+    match bundle.format(&zone, 0, millis) {
+        Ok(formatted) => Ok(Some(formatted.text)),
+        Err(_) => Err(interp.range_error("cannot format this Temporal value")),
+    }
 }
 
 /// ECMA-262's `TimeClip` — every `DateTimeFormat` operation runs its date through it.
@@ -1039,6 +1088,7 @@ fn bundle_of(
     quickjs_intl::intl::datetime::DateTimeFormatterBundle::new(locale, intl_options).ok()
 }
 
+#[cfg(feature = "temporal")]
 /// `Temporal.Plain*#toLocaleString` — `ToDateTimeFormattable` + `FormatDateTime`.
 ///
 /// A `Plain*` value has no instant, so the nine ISO fields are handed to the formatter as
@@ -1091,6 +1141,7 @@ pub fn format_iso_for_to_locale_string(
     }
 }
 
+#[cfg(feature = "temporal")]
 /// `Temporal.PlainTime.prototype.toLocaleString`.
 ///
 /// # Errors
@@ -1122,6 +1173,7 @@ pub fn format_time_for_to_locale_string(
     )
 }
 
+#[cfg(feature = "temporal")]
 /// `Temporal.PlainYearMonth.prototype.toLocaleString`.
 ///
 /// # Errors
@@ -1154,6 +1206,7 @@ pub fn format_year_month_for_to_locale_string(
     )
 }
 
+#[cfg(feature = "temporal")]
 /// `Temporal.PlainMonthDay.prototype.toLocaleString`.
 ///
 /// # Errors
@@ -1206,6 +1259,9 @@ fn format_value(interp: &mut Interp<'_>, this: &Value, epoch_ms: f64) -> JsResul
 fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (locale, options, zone) = this_date_time_format(interp, &this)?;
     let date = arg(args, 0);
+    if let Some(formatted) = temporal_parts(interp, &date, &locale, &options, &zone)? {
+        return Ok(parts_array(interp, &formatted, false));
+    }
     let epoch_ms = if matches!(date, Value::Undefined) {
         crate::builtins::date::date_now()
     } else {
@@ -1220,6 +1276,52 @@ fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
         return Err(interp.range_error("cannot format this date"));
     };
     Ok(parts_array(interp, &formatted, false))
+}
+
+/// The `Temporal` branch of `formatToParts`/`formatRange`, as a formatted record.
+///
+/// `Ok(None)` means "not a `Temporal` value, convert it as a `Date`". Sharing this with
+/// `format_temporal` keeps `format()` and `formatToParts()` from disagreeing about which
+/// values are plain and what clock they format at.
+#[cfg(not(feature = "temporal"))]
+fn temporal_parts(
+    interp: &mut Interp<'_>,
+    value: &Value,
+    locale: &str,
+    options: &Value,
+    zone: &quickjs_intl::intl::datetime::TimeZoneSpec,
+) -> JsResult<Option<quickjs_intl::intl::datetime::FormattedDateTime>> {
+    let _ = (interp, value, locale, options, zone);
+    Ok(None)
+}
+
+#[cfg(feature = "temporal")]
+fn temporal_parts(
+    interp: &mut Interp<'_>,
+    value: &Value,
+    locale: &str,
+    options: &Value,
+    zone: &quickjs_intl::intl::datetime::TimeZoneSpec,
+) -> JsResult<Option<quickjs_intl::intl::datetime::FormattedDateTime>> {
+    if crate::builtins::temporal::plain::is_zoned_date_time(interp, value) {
+        return Err(interp.type_error("Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime"));
+    }
+    let Some((millis, _fields)) = crate::builtins::temporal::plain::plain_millis(interp, value)
+    else {
+        return Ok(None);
+    };
+    let Some(bundle) = bundle_of(locale, options) else {
+        return Ok(Some(quickjs_intl::intl::datetime::FormattedDateTime {
+            text: String::new(),
+            parts: Vec::new(),
+        }));
+    };
+    // Offset 0 and the formatter's own zone: `isPlain` means the wall clock is what gets
+    // formatted, so no conversion happens.
+    match bundle.format(zone, 0, millis) {
+        Ok(formatted) => Ok(Some(formatted)),
+        Err(_) => Err(interp.range_error("cannot format this Temporal value")),
+    }
 }
 
 fn format_range(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1252,6 +1354,13 @@ fn range_parts(
             return Err(interp.type_error("formatRange requires two dates"));
         }
     }
+    // Two `Temporal` plain values format as a range of wall clocks; anything else that is
+    // `Temporal` is a `TypeError`. Both halves live in [`temporal_range`] so the `intl`-only
+    // build does not need to name `builtins::temporal` at all.
+    #[cfg(feature = "temporal")]
+    if let Some(range) = temporal_range(interp, args, &locale, &options, &zone)? {
+        return Ok(range);
+    }
     let start = interp.to_js_number(&arg(args, 0))?;
     let end = interp.to_js_number(&arg(args, 1))?;
     let start = time_clip(interp, start)?;
@@ -1265,6 +1374,69 @@ fn range_parts(
         .format_range(&zone, start_offset, start, end_offset, end)
         .map_err(|_| interp.range_error("cannot format this range"))?;
     Ok((formatted, bundle))
+}
+
+/// `PartitionDateTimeRangePattern`'s `Temporal` branch.
+///
+/// `Ok(None)` means "neither argument is `Temporal`" — format the two as `Date`s instead.
+/// Two plain values of the same kind format as a range of wall clocks; two of *different*
+/// kinds, or a mixed `Temporal`/`Date` pair, are the `TypeError` the (now removed)
+/// `SameTemporalType`-first ordering implies: `fails-on-distinct-temporal-types.js` wants
+/// `TypeError` for every mismatched pair, and `to-datetime-formattable-with-different-arg-kinds.js`
+/// wants the second argument converted *before* the comparison.
+///
+/// # Errors
+///
+/// `TypeError` for a mismatched pair, `RangeError` for two values whose calendars differ
+/// (`temporal-objects-throws-with-different-calendars.js`).
+#[cfg(feature = "temporal")]
+fn temporal_range(
+    interp: &mut Interp<'_>,
+    args: &[Value],
+    locale: &str,
+    options: &Value,
+    zone: &quickjs_intl::intl::datetime::TimeZoneSpec,
+) -> JsResult<
+    Option<(
+        quickjs_intl::intl::datetime::FormattedDateTime,
+        quickjs_intl::intl::datetime::DateTimeFormatterBundle,
+    )>,
+> {
+    use crate::builtins::temporal::plain;
+    // `ToDateTimeFormattable` runs on **both** arguments before either is inspected for its
+    // kind, which is why the `valueOf` observer in
+    // `to-datetime-formattable-with-different-arg-kinds.js` counts two calls per iteration.
+    let first = arg(args, 0);
+    let second = arg(args, 1);
+    let temporal_first = plain::is_temporal_plain(interp, &first);
+    let temporal_second = plain::is_temporal_plain(interp, &second);
+    if !temporal_first && !temporal_second {
+        return Ok(None);
+    }
+    // A `ZonedDateTime` is not a wall clock and is refused outright
+    // (`formatRange/temporal-zoneddatetime-not-supported.js`).
+    if plain::is_zoned_date_time(interp, &first) || plain::is_zoned_date_time(interp, &second) {
+        return Err(interp.type_error("Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime"));
+    }
+    let (Some(start), Some(end)) = (
+        plain::range_formattable(interp, &first)?,
+        plain::range_formattable(interp, &second)?,
+    ) else {
+        return Err(interp.type_error("formatRange needs two dates of the same kind"));
+    };
+    if start.calendar != end.calendar {
+        return Err(interp.range_error("formatRange needs two Temporal values of one calendar"));
+    }
+    if start.kind != end.kind {
+        return Err(interp.type_error("formatRange needs two dates of the same kind"));
+    }
+    let Some(bundle) = bundle_of(locale, options) else {
+        return Err(interp.range_error("cannot build a formatter"));
+    };
+    let formatted = bundle
+        .format_range(zone, 0, start.millis, 0, end.millis)
+        .map_err(|_| interp.range_error("cannot format this range"))?;
+    Ok(Some((formatted, bundle)))
 }
 
 fn formatted_text(formatted: &quickjs_intl::intl::datetime::FormattedDateTime) -> String {

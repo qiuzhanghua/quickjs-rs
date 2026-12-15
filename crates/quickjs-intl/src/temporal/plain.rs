@@ -35,6 +35,43 @@ use super::types::{
     PartialTime, PartialYearMonth, YearMonthCalendarFields,
 };
 
+/// The ISO date a UTC epoch-nanosecond instant falls on.
+///
+/// The `temporal_rs` getters are **calendar** getters — `PlainDate::year()` on
+/// `2050-01-01[u-ca=buddhist]` is `2593` — so they cannot be used to fill the ISO-field slot.
+/// `epoch_ns_for_utc` is the ISO date as an instant, and turning it back into a civil triple is
+/// the only way across; `civil_from_days` is Howard Hinnant's algorithm, the same one
+/// `Temporal.Now` uses in the other direction.
+fn iso_date_of(epoch_ns: i128) -> (i32, u8, u8) {
+    let days = (epoch_ns.div_euclid(86_400_000_000_000)) as i64;
+    let (year, month, day) = civil_from_days(days);
+    #[allow(clippy::cast_possible_truncation)]
+    (
+        year as i32,
+        u8::try_from(month).unwrap_or(1),
+        u8::try_from(day).unwrap_or(1),
+    )
+}
+
+/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 → a proleptic Gregorian triple.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 /// A calendar identifier, as a constructor argument spells one.
 ///
 /// Case-insensitive (`"iSo8601"` is accepted) but nothing else: an ISO **date** string is not
@@ -303,12 +340,17 @@ impl PlainDate {
     }
 
     /// The nine ISO fields for the internal slot; a date's clock fields are all zero.
+    ///
+    /// Read through [`iso_date_of`], because the `temporal_rs` getters answer **calendar**
+    /// fields: `PlainDate::year()` on `2050-01-01[u-ca=buddhist]` is `2593`, and putting that
+    /// in the slot would apply the era offset again on the way back out.
     #[must_use]
     pub fn iso_fields(&self) -> IsoFields {
+        let (year, month, day) = iso_date_of(self.inner.epoch_ns_for_utc().0);
         IsoFields {
-            year: self.inner.year(),
-            month: self.inner.month(),
-            day: self.inner.day(),
+            year,
+            month,
+            day,
             hour: 0,
             minute: 0,
             second: 0,
@@ -321,7 +363,20 @@ impl PlainDate {
     /// The ISO year, month and day, as `[i32, u8, u8]` — what `compare` and `equals` need.
     #[must_use]
     pub fn iso_date(&self) -> (i32, u8, u8) {
-        (self.inner.year(), self.inner.month(), self.inner.day())
+        iso_date_of(self.inner.epoch_ns_for_utc().0)
+    }
+
+    /// The `temporal_rs` value behind this wrapper.
+    ///
+    /// Public-in-crate: `Duration::total`'s `relativeTo` is the only caller, and it needs the
+    /// unwrapped value because `temporal_rs`'s own `RelativeTo` enum stores one.
+    pub(crate) fn into_rs(self) -> temporal_rs::PlainDate {
+        self.inner
+    }
+
+    /// Wrap a `temporal_rs` date. See [`Self::into_rs`].
+    pub(crate) fn from_rs(inner: temporal_rs::PlainDate) -> Self {
+        Self { inner }
     }
 
     /// `calendarId`.
@@ -788,10 +843,7 @@ impl PlainTime {
         &self,
         options: temporal_rs::options::RoundingOptions,
     ) -> Result<Self, TemporalError> {
-        self.inner
-            .round(options)
-            .map(|inner| Self { inner })
-            .ours()
+        self.inner.round(options).map(|inner| Self { inner }).ours()
     }
 
     /// `Temporal.PlainTime.prototype.with`: `ToTemporalTimeRecord` merged over this clock, so a
@@ -921,10 +973,11 @@ impl PlainDateTime {
     /// The nine ISO fields for the slot.
     #[must_use]
     pub fn iso_fields(&self) -> IsoFields {
+        let (year, month, day) = iso_date_of(self.inner.epoch_ns_for_utc().0);
         IsoFields {
-            year: self.inner.year(),
-            month: self.inner.month(),
-            day: self.inner.day(),
+            year,
+            month,
+            day,
             hour: self.inner.hour(),
             minute: self.inner.minute(),
             second: self.inner.second(),
@@ -1311,10 +1364,11 @@ impl PlainYearMonth {
     /// The slot's ISO fields: the year, the month, and the reference **day** in `day`.
     #[must_use]
     pub fn iso_fields(&self) -> IsoFields {
+        let (year, month, day) = iso_date_of(self.inner.epoch_ns_for_utc().0);
         IsoFields {
-            year: self.inner.year(),
-            month: self.inner.month(),
-            day: self.inner.reference_day(),
+            year,
+            month,
+            day,
             hour: 0,
             minute: 0,
             second: 0,
@@ -1585,10 +1639,11 @@ impl PlainMonthDay {
     /// The slot's ISO fields: the reference **year** in `year`, then the month and day.
     #[must_use]
     pub fn iso_fields(&self) -> IsoFields {
+        let (year, month, day) = iso_date_of(self.inner.epoch_ns_for_utc().0);
         IsoFields {
-            year: self.inner.reference_year(),
-            month: self.inner.month_code().to_month_integer(),
-            day: self.inner.day(),
+            year,
+            month,
+            day,
             hour: 0,
             minute: 0,
             second: 0,
@@ -1680,12 +1735,15 @@ mod tests {
     fn month_code_and_iso_fields_agree() {
         let date = PlainDate::from_str("2021-07-15").unwrap();
         assert_eq!(date.month_code().as_str(), "M07");
-        assert_eq!(date.iso_fields(), IsoFields {
-            year: 2021,
-            month: 7,
-            day: 15,
-            ..date.iso_fields()
-        });
+        assert_eq!(
+            date.iso_fields(),
+            IsoFields {
+                year: 2021,
+                month: 7,
+                day: 15,
+                ..date.iso_fields()
+            }
+        );
     }
 
     #[test]
@@ -1700,7 +1758,11 @@ mod tests {
     #[test]
     fn month_day_keeps_its_reference_year() {
         let leap = PlainMonthDay::from_str("02-29").unwrap();
-        assert_eq!(leap.iso_fields().year, 1972, "1972 is the default reference year");
+        assert_eq!(
+            leap.iso_fields().year,
+            1972,
+            "1972 is the default reference year"
+        );
         let explicit = PlainMonthDay::new(2, 29, Calendar::ISO, Some(2000)).unwrap();
         assert_eq!(explicit.iso_fields().year, 2000);
     }

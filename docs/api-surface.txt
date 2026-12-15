@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3583 promised, 1109 internal, 4692 reachable.
+// Totals: 3926 promised, 1109 internal, 5035 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1576 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1587 promised, 67 internal
 
-## promised (1576 items)
+## promised (1587 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2376,7 +2376,11 @@ quickjs::builtins::intl::Required::Time | variant
 quickjs::builtins::intl::canonicalize_locale_list | fn(interp: &mut crate::interp::Interp<'_>, locales: crate::value::Value) -> crate::interp::JsResult<Vec<String>>
 quickjs::builtins::intl::format_bigint_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, digits: &str, negative: bool, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, epoch_ms: f64, locales: crate::value::Value, options: crate::value::Value, required: Required, defaults: Defaults) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_iso_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, fields: quickjs_intl::temporal::IsoFields, locales: crate::value::Value, options: crate::value::Value, required: Required, defaults: Defaults) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_month_day_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, month: u8, day: u8, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_number_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, number: f64, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_time_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, time: quickjs_intl::temporal::TimeFields, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_year_month_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, year: i32, month: u8, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::intl::unit_is_well_formed | fn(unit: &str) -> bool
 quickjs::builtins::iterator | mod
@@ -2405,6 +2409,13 @@ quickjs::builtins::symbol::install | fn(interp: &mut crate::interp::Interp<'_>)
 quickjs::builtins::symbol::symbol_value | fn(interp: &crate::interp::Interp<'_>, symbol: crate::value::JsSymbol) -> crate::value::Value
 quickjs::builtins::temporal | mod
 quickjs::builtins::temporal::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
+quickjs::builtins::temporal::plain | mod
+quickjs::builtins::temporal::plain::clock_of_value | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<quickjs_intl::temporal::TimeFields>
+quickjs::builtins::temporal::plain::formattable_of | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<quickjs_intl::temporal::IsoFields>
+quickjs::builtins::temporal::plain::is_temporal_plain | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
+quickjs::builtins::temporal::plain::is_zoned_date_time | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
+quickjs::builtins::temporal::plain::iso_fields_millis | fn(fields: quickjs_intl::temporal::IsoFields) -> f64
+quickjs::builtins::temporal::plain::plain_millis | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<(f64, quickjs_intl::temporal::IsoFields)>
 quickjs::builtins::this_object | fn(interp: &mut crate::interp::Interp<'_>, this: &crate::value::Value) -> crate::interp::JsResult<js_gc::Gc<crate::object::JsObject>>
 quickjs::builtins::this_string | fn(interp: &crate::interp::Interp<'_>, this: &crate::value::Value) -> Option<String>
 quickjs::builtins::to_string_wtf8 | fn(interp: &mut crate::interp::Interp<'_>, value: &crate::value::Value) -> crate::interp::JsResult<crate::value::Wtf8>
@@ -3338,9 +3349,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 763 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 1095 promised, 0 internal
 
-## promised (763 items)
+## promised (1095 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3443,11 +3454,16 @@ quickjs_intl::intl::datetime::DateTimeOptions.time_style | field Option<DateTime
 quickjs_intl::intl::datetime::DateTimeOptions.time_zone_name | field Option<&str>
 quickjs_intl::intl::datetime::DateTimeOptions.weekday | field Option<&str>
 quickjs_intl::intl::datetime::DateTimeOptions.year | field Option<&str>
+quickjs_intl::intl::datetime::DateTimeOptions::adjusted_style() | fn(&self, kind: TemporalKind) -> Self
 quickjs_intl::intl::datetime::DateTimeOptions::day_period_only() | fn(&self) -> bool
 quickjs_intl::intl::datetime::DateTimeOptions::field_set() | fn(&self) -> Result<icu::datetime::fieldsets::enums::CompositeFieldSet, DateTimeError>
 quickjs_intl::intl::datetime::DateTimeOptions::has_explicit_fields() | fn(&self) -> bool
 quickjs_intl::intl::datetime::DateTimeOptions::hour12_hint() | fn(&self) -> Option<bool>
 quickjs_intl::intl::datetime::DateTimeOptions::mode() | fn(&self) -> Mode
+quickjs_intl::intl::datetime::DateTimeOptions::narrowed() | fn(&self, kind: TemporalKind) -> Option<Self>
+quickjs_intl::intl::datetime::DateTimeOptions::present() | fn(&self, name: &str) -> bool
+quickjs_intl::intl::datetime::DateTimeOptions::set_width() | fn(&mut self, name: &str, value: &str)
+quickjs_intl::intl::datetime::DateTimeOptions::width() | fn(&self, name: &str) -> Option<&str>
 quickjs_intl::intl::datetime::DateTimePart | struct
 quickjs_intl::intl::datetime::DateTimePart.kind | field PartType
 quickjs_intl::intl::datetime::DateTimePart.source | field RangeSource
@@ -3569,11 +3585,16 @@ quickjs_intl::intl::datetime::options::DateTimeOptions.time_style | field Option
 quickjs_intl::intl::datetime::options::DateTimeOptions.time_zone_name | field Option<&str>
 quickjs_intl::intl::datetime::options::DateTimeOptions.weekday | field Option<&str>
 quickjs_intl::intl::datetime::options::DateTimeOptions.year | field Option<&str>
+quickjs_intl::intl::datetime::options::DateTimeOptions::adjusted_style() | fn(&self, kind: TemporalKind) -> Self
 quickjs_intl::intl::datetime::options::DateTimeOptions::day_period_only() | fn(&self) -> bool
 quickjs_intl::intl::datetime::options::DateTimeOptions::field_set() | fn(&self) -> Result<icu::datetime::fieldsets::enums::CompositeFieldSet, DateTimeError>
 quickjs_intl::intl::datetime::options::DateTimeOptions::has_explicit_fields() | fn(&self) -> bool
 quickjs_intl::intl::datetime::options::DateTimeOptions::hour12_hint() | fn(&self) -> Option<bool>
 quickjs_intl::intl::datetime::options::DateTimeOptions::mode() | fn(&self) -> Mode
+quickjs_intl::intl::datetime::options::DateTimeOptions::narrowed() | fn(&self, kind: TemporalKind) -> Option<Self>
+quickjs_intl::intl::datetime::options::DateTimeOptions::present() | fn(&self, name: &str) -> bool
+quickjs_intl::intl::datetime::options::DateTimeOptions::set_width() | fn(&mut self, name: &str, value: &str)
+quickjs_intl::intl::datetime::options::DateTimeOptions::width() | fn(&self, name: &str) -> Option<&str>
 quickjs_intl::intl::datetime::options::DateTimeStyle | enum
 quickjs_intl::intl::datetime::options::DateTimeStyle::Full | variant
 quickjs_intl::intl::datetime::options::DateTimeStyle::Long | variant
@@ -3585,6 +3606,15 @@ quickjs_intl::intl::datetime::options::Mode | enum
 quickjs_intl::intl::datetime::options::Mode::Default | variant
 quickjs_intl::intl::datetime::options::Mode::Explicit | variant
 quickjs_intl::intl::datetime::options::Mode::Styles | variant
+quickjs_intl::intl::datetime::options::TemporalKind | enum
+quickjs_intl::intl::datetime::options::TemporalKind::Date | variant
+quickjs_intl::intl::datetime::options::TemporalKind::DateTime | variant
+quickjs_intl::intl::datetime::options::TemporalKind::MonthDay | variant
+quickjs_intl::intl::datetime::options::TemporalKind::Time | variant
+quickjs_intl::intl::datetime::options::TemporalKind::YearMonth | variant
+quickjs_intl::intl::datetime::options::TemporalKind::allowed() | const fn(self) -> &[&str]
+quickjs_intl::intl::datetime::options::TemporalKind::defaults() | const fn(self) -> &[&str]
+quickjs_intl::intl::datetime::options::TemporalKind::required() | const fn(self) -> &[&str]
 quickjs_intl::intl::datetime::options::subsecond_digits | fn(digits: u8) -> icu::datetime::options::SubsecondDigits
 quickjs_intl::intl::datetime::parts | mod
 quickjs_intl::intl::datetime::parts::DateTimePart | struct
@@ -3960,6 +3990,7 @@ quickjs_intl::temporal::Duration::sign() | fn(&self) -> i32
 quickjs_intl::temporal::Duration::subtract() | fn(&self, other: &Self) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Duration::to_iso_string() | fn(&self) -> Result<String, TemporalError>
 quickjs_intl::temporal::Duration::total() | fn(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError>
+quickjs_intl::temporal::Duration::total_relative_to() | fn(&self, unit: temporal_rs::options::Unit, relative_to: Option<super::RelativeTo>) -> Result<f64, TemporalError>
 quickjs_intl::temporal::ErrorKind | enum
 quickjs_intl::temporal::ErrorKind::Range | variant
 quickjs_intl::temporal::ErrorKind::Syntax | variant
@@ -4001,12 +4032,158 @@ quickjs_intl::temporal::Now::instant() | fn() -> Result<super::Instant, Temporal
 quickjs_intl::temporal::Now::iso_fields() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<IsoFields, TemporalError>
 quickjs_intl::temporal::Now::time_zone_id() | fn() -> String
 quickjs_intl::temporal::Now::zoned_iso() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<ZonedFields, TemporalError>
+quickjs_intl::temporal::PlainDate | struct
+quickjs_intl::temporal::PlainDate::add() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::calendar() | fn(&self) -> Calendar
+quickjs_intl::temporal::PlainDate::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::PlainDate::compare() | fn(&self, other: &Self) -> Ordering
+quickjs_intl::temporal::PlainDate::day() | fn(&self) -> u8
+quickjs_intl::temporal::PlainDate::day_of_week() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDate::day_of_year() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDate::days_in_month() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDate::days_in_week() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDate::days_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDate::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::PlainDate::era() | fn(&self) -> Option<String>
+quickjs_intl::temporal::PlainDate::era_year() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::PlainDate::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::from_iso_fields_constrain() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::from_partial() | fn(fields: CalendarFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::in_leap_year() | fn(&self) -> bool
+quickjs_intl::temporal::PlainDate::iso_date() | fn(&self) -> (i32, u8, u8)
+quickjs_intl::temporal::PlainDate::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::PlainDate::month() | fn(&self) -> u8
+quickjs_intl::temporal::PlainDate::month_code() | fn(&self) -> MonthCode
+quickjs_intl::temporal::PlainDate::months_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDate::new() | fn(year: i32, month: i64, day: i64, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::PlainDate::subtract() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::to_iso_string() | fn(&self, display: DisplayCalendar) -> String
+quickjs_intl::temporal::PlainDate::to_plain_month_day() | fn(&self) -> Result<PlainMonthDay, TemporalError>
+quickjs_intl::temporal::PlainDate::to_plain_year_month() | fn(&self) -> Result<PlainYearMonth, TemporalError>
+quickjs_intl::temporal::PlainDate::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, time: Option<PlainTime>) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::PlainDate::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::PlainDate::week_of_year() | fn(&self) -> Option<u8>
+quickjs_intl::temporal::PlainDate::with() | fn(&self, fields: CalendarFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::with_calendar() | fn(&self, calendar: Calendar) -> Self
+quickjs_intl::temporal::PlainDate::year() | fn(&self) -> i32
+quickjs_intl::temporal::PlainDate::year_of_week() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::PlainDateTime | struct
+quickjs_intl::temporal::PlainDateTime::add() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::calendar() | fn(&self) -> Calendar
+quickjs_intl::temporal::PlainDateTime::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::PlainDateTime::compare() | fn(&self, other: &Self) -> Ordering
+quickjs_intl::temporal::PlainDateTime::day() | fn(&self) -> u8
+quickjs_intl::temporal::PlainDateTime::day_of_week() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::day_of_year() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::days_in_month() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::days_in_week() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::days_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::PlainDateTime::era() | fn(&self) -> Option<String>
+quickjs_intl::temporal::PlainDateTime::era_year() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::PlainDateTime::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::from_partial() | fn(fields: CalendarFields, time: TimeFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::hour() | fn(&self) -> u8
+quickjs_intl::temporal::PlainDateTime::in_leap_year() | fn(&self) -> bool
+quickjs_intl::temporal::PlainDateTime::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::PlainDateTime::microsecond() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::millisecond() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::minute() | fn(&self) -> u8
+quickjs_intl::temporal::PlainDateTime::month() | fn(&self) -> u8
+quickjs_intl::temporal::PlainDateTime::month_code() | fn(&self) -> MonthCode
+quickjs_intl::temporal::PlainDateTime::months_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::nanosecond() | fn(&self) -> u16
+quickjs_intl::temporal::PlainDateTime::new() | fn(date: (i32, i64, i64), time: TimeFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::round() | fn(&self, options: temporal_rs::options::RoundingOptions) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::second() | fn(&self) -> u8
+quickjs_intl::temporal::PlainDateTime::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::PlainDateTime::subtract() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::to_iso_string() | fn(&self, options: temporal_rs::options::ToStringRoundingOptions, display: DisplayCalendar) -> Result<String, TemporalError>
+quickjs_intl::temporal::PlainDateTime::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, disambiguation: temporal_rs::options::Disambiguation) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::PlainDateTime::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::PlainDateTime::week_of_year() | fn(&self) -> Option<u8>
+quickjs_intl::temporal::PlainDateTime::with() | fn(&self, fields: CalendarFields, time: PartialTime, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::with_calendar() | fn(&self, calendar: Calendar) -> Self
+quickjs_intl::temporal::PlainDateTime::year() | fn(&self) -> i32
+quickjs_intl::temporal::PlainDateTime::year_of_week() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::PlainMonthDay | struct
+quickjs_intl::temporal::PlainMonthDay::calendar() | fn(&self) -> Calendar
+quickjs_intl::temporal::PlainMonthDay::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::PlainMonthDay::day() | fn(&self) -> u8
+quickjs_intl::temporal::PlainMonthDay::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::PlainMonthDay::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainMonthDay::from_partial() | fn(fields: CalendarFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainMonthDay::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainMonthDay::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::PlainMonthDay::month_code() | fn(&self) -> MonthCode
+quickjs_intl::temporal::PlainMonthDay::new() | fn(month: i64, day: i64, calendar: Calendar, reference_year: Option<i32>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainMonthDay::to_iso_string() | fn(&self, display: DisplayCalendar) -> String
+quickjs_intl::temporal::PlainMonthDay::with() | fn(&self, fields: CalendarFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime | struct
+quickjs_intl::temporal::PlainTime::add() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime::compare() | fn(&self, other: &Self) -> Ordering
+quickjs_intl::temporal::PlainTime::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::PlainTime::from_iso_fields() | fn(fields: IsoFields) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime::from_partial() | fn(fields: TimeFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime::hour() | fn(&self) -> u8
+quickjs_intl::temporal::PlainTime::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::PlainTime::microsecond() | fn(&self) -> u16
+quickjs_intl::temporal::PlainTime::millisecond() | fn(&self) -> u16
+quickjs_intl::temporal::PlainTime::minute() | fn(&self) -> u8
+quickjs_intl::temporal::PlainTime::nanosecond() | fn(&self) -> u16
+quickjs_intl::temporal::PlainTime::new() | fn(fields: TimeFields) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime::round() | fn(&self, options: temporal_rs::options::RoundingOptions) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime::second() | fn(&self) -> u8
+quickjs_intl::temporal::PlainTime::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::PlainTime::subtract() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime::to_iso_string() | fn(&self, options: temporal_rs::options::ToStringRoundingOptions) -> Result<String, TemporalError>
+quickjs_intl::temporal::PlainTime::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::PlainTime::with() | fn(&self, time: PartialTime, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainYearMonth | struct
+quickjs_intl::temporal::PlainYearMonth::add() | fn(&self, duration: &super::Duration, overflow: Overflow) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::calendar() | fn(&self) -> Calendar
+quickjs_intl::temporal::PlainYearMonth::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::PlainYearMonth::compare() | fn(&self, other: &Self) -> Ordering
+quickjs_intl::temporal::PlainYearMonth::days_in_month() | fn(&self) -> u16
+quickjs_intl::temporal::PlainYearMonth::days_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::PlainYearMonth::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::PlainYearMonth::era() | fn(&self) -> Option<String>
+quickjs_intl::temporal::PlainYearMonth::era_year() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::PlainYearMonth::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::from_partial() | fn(fields: super::types::YearMonthCalendarFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::in_leap_year() | fn(&self) -> bool
+quickjs_intl::temporal::PlainYearMonth::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::PlainYearMonth::month() | fn(&self) -> u8
+quickjs_intl::temporal::PlainYearMonth::month_code() | fn(&self) -> MonthCode
+quickjs_intl::temporal::PlainYearMonth::months_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::PlainYearMonth::new() | fn(year: i32, month: i64, calendar: Calendar, reference_day: Option<i64>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::subtract() | fn(&self, duration: &super::Duration, overflow: Overflow) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::to_iso_string() | fn(&self, display: DisplayCalendar) -> String
+quickjs_intl::temporal::PlainYearMonth::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::with() | fn(&self, fields: YearMonthCalendarFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainYearMonth::year() | fn(&self) -> i32
+quickjs_intl::temporal::RelativeTo | enum
+quickjs_intl::temporal::RelativeTo::PlainDate | variant
+quickjs_intl::temporal::RelativeTo::ZonedDateTime | variant
 quickjs_intl::temporal::TemporalError | struct
 quickjs_intl::temporal::TemporalError::kind() | const fn(self) -> ErrorKind
 quickjs_intl::temporal::TemporalError::kind_name() | const fn(self) -> &str
 quickjs_intl::temporal::TemporalError::message() | const fn(self) -> &str
 quickjs_intl::temporal::TemporalError::range_error() | const fn(message: &str) -> Self
 quickjs_intl::temporal::TemporalError::type_error() | const fn(message: &str) -> Self
+quickjs_intl::temporal::TimeFields | struct
+quickjs_intl::temporal::TimeFields.hour | field i64
+quickjs_intl::temporal::TimeFields.microsecond | field i64
+quickjs_intl::temporal::TimeFields.millisecond | field i64
+quickjs_intl::temporal::TimeFields.minute | field i64
+quickjs_intl::temporal::TimeFields.nanosecond | field i64
+quickjs_intl::temporal::TimeFields.second | field i64
 quickjs_intl::temporal::ToStringOptions | struct
 quickjs_intl::temporal::ToStringOptions.fractional_second_digits | field Option<FractionalSecondDigits>
 quickjs_intl::temporal::ToStringOptions.rounding_mode | field Option<temporal_rs::options::RoundingMode>
@@ -4033,6 +4210,7 @@ quickjs_intl::temporal::duration::Duration::sign() | fn(&self) -> i32
 quickjs_intl::temporal::duration::Duration::subtract() | fn(&self, other: &Self) -> Result<Self, TemporalError>
 quickjs_intl::temporal::duration::Duration::to_iso_string() | fn(&self) -> Result<String, TemporalError>
 quickjs_intl::temporal::duration::Duration::total() | fn(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError>
+quickjs_intl::temporal::duration::Duration::total_relative_to() | fn(&self, unit: temporal_rs::options::Unit, relative_to: Option<super::RelativeTo>) -> Result<f64, TemporalError>
 quickjs_intl::temporal::error | mod
 quickjs_intl::temporal::error::ErrorKind | enum
 quickjs_intl::temporal::error::ErrorKind::Range | variant
@@ -4084,6 +4262,7 @@ quickjs_intl::temporal::now::ZonedFields.epoch_nanoseconds | field i128
 quickjs_intl::temporal::now::ZonedFields.fields | field IsoFields
 quickjs_intl::temporal::now::ZonedFields.offset_nanoseconds | field i64
 quickjs_intl::temporal::now::ZonedFields.time_zone | field String
+quickjs_intl::temporal::now::zoned_fields_of | fn(zoned: &temporal_rs::ZonedDateTime) -> ZonedFields
 quickjs_intl::temporal::options | mod
 quickjs_intl::temporal::options::FractionalSecondDigits | enum
 quickjs_intl::temporal::options::FractionalSecondDigits::Auto | variant
@@ -4097,14 +4276,178 @@ quickjs_intl::temporal::options::ToStringOptions::to_rs() | fn(self) -> temporal
 quickjs_intl::temporal::options::is_time_unit | fn(unit: temporal_rs::options::Unit) -> bool
 quickjs_intl::temporal::options::parse_rounding_mode | fn(text: &str) -> Option<temporal_rs::options::RoundingMode>
 quickjs_intl::temporal::options::parse_unit | fn(text: &str) -> Option<temporal_rs::options::Unit>
+quickjs_intl::temporal::plain | mod
+quickjs_intl::temporal::plain::PlainDate | struct
+quickjs_intl::temporal::plain::PlainDate::add() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::calendar() | fn(&self) -> Calendar
+quickjs_intl::temporal::plain::PlainDate::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::plain::PlainDate::compare() | fn(&self, other: &Self) -> Ordering
+quickjs_intl::temporal::plain::PlainDate::day() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainDate::day_of_week() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDate::day_of_year() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDate::days_in_month() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDate::days_in_week() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDate::days_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDate::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::plain::PlainDate::era() | fn(&self) -> Option<String>
+quickjs_intl::temporal::plain::PlainDate::era_year() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::plain::PlainDate::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::from_iso_fields_constrain() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::from_partial() | fn(fields: CalendarFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::in_leap_year() | fn(&self) -> bool
+quickjs_intl::temporal::plain::PlainDate::iso_date() | fn(&self) -> (i32, u8, u8)
+quickjs_intl::temporal::plain::PlainDate::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::plain::PlainDate::month() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainDate::month_code() | fn(&self) -> MonthCode
+quickjs_intl::temporal::plain::PlainDate::months_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDate::new() | fn(year: i32, month: i64, day: i64, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::subtract() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::to_iso_string() | fn(&self, display: DisplayCalendar) -> String
+quickjs_intl::temporal::plain::PlainDate::to_plain_month_day() | fn(&self) -> Result<PlainMonthDay, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::to_plain_year_month() | fn(&self) -> Result<PlainYearMonth, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, time: Option<PlainTime>) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::week_of_year() | fn(&self) -> Option<u8>
+quickjs_intl::temporal::plain::PlainDate::with() | fn(&self, fields: CalendarFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::with_calendar() | fn(&self, calendar: Calendar) -> Self
+quickjs_intl::temporal::plain::PlainDate::year() | fn(&self) -> i32
+quickjs_intl::temporal::plain::PlainDate::year_of_week() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::plain::PlainDateTime | struct
+quickjs_intl::temporal::plain::PlainDateTime::add() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::calendar() | fn(&self) -> Calendar
+quickjs_intl::temporal::plain::PlainDateTime::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::plain::PlainDateTime::compare() | fn(&self, other: &Self) -> Ordering
+quickjs_intl::temporal::plain::PlainDateTime::day() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainDateTime::day_of_week() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::day_of_year() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::days_in_month() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::days_in_week() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::days_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::plain::PlainDateTime::era() | fn(&self) -> Option<String>
+quickjs_intl::temporal::plain::PlainDateTime::era_year() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::plain::PlainDateTime::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::from_partial() | fn(fields: CalendarFields, time: TimeFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::hour() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainDateTime::in_leap_year() | fn(&self) -> bool
+quickjs_intl::temporal::plain::PlainDateTime::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::plain::PlainDateTime::microsecond() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::millisecond() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::minute() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainDateTime::month() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainDateTime::month_code() | fn(&self) -> MonthCode
+quickjs_intl::temporal::plain::PlainDateTime::months_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::nanosecond() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainDateTime::new() | fn(date: (i32, i64, i64), time: TimeFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::round() | fn(&self, options: temporal_rs::options::RoundingOptions) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::second() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainDateTime::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::subtract() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::to_iso_string() | fn(&self, options: temporal_rs::options::ToStringRoundingOptions, display: DisplayCalendar) -> Result<String, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, disambiguation: temporal_rs::options::Disambiguation) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::week_of_year() | fn(&self) -> Option<u8>
+quickjs_intl::temporal::plain::PlainDateTime::with() | fn(&self, fields: CalendarFields, time: PartialTime, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::with_calendar() | fn(&self, calendar: Calendar) -> Self
+quickjs_intl::temporal::plain::PlainDateTime::year() | fn(&self) -> i32
+quickjs_intl::temporal::plain::PlainDateTime::year_of_week() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::plain::PlainMonthDay | struct
+quickjs_intl::temporal::plain::PlainMonthDay::calendar() | fn(&self) -> Calendar
+quickjs_intl::temporal::plain::PlainMonthDay::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::plain::PlainMonthDay::day() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainMonthDay::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::plain::PlainMonthDay::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainMonthDay::from_partial() | fn(fields: CalendarFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainMonthDay::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainMonthDay::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::plain::PlainMonthDay::month_code() | fn(&self) -> MonthCode
+quickjs_intl::temporal::plain::PlainMonthDay::new() | fn(month: i64, day: i64, calendar: Calendar, reference_year: Option<i32>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainMonthDay::to_iso_string() | fn(&self, display: DisplayCalendar) -> String
+quickjs_intl::temporal::plain::PlainMonthDay::with() | fn(&self, fields: CalendarFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime | struct
+quickjs_intl::temporal::plain::PlainTime::add() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::compare() | fn(&self, other: &Self) -> Ordering
+quickjs_intl::temporal::plain::PlainTime::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::plain::PlainTime::from_iso_fields() | fn(fields: IsoFields) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::from_partial() | fn(fields: TimeFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::hour() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainTime::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::plain::PlainTime::microsecond() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainTime::millisecond() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainTime::minute() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainTime::nanosecond() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainTime::new() | fn(fields: TimeFields) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::round() | fn(&self, options: temporal_rs::options::RoundingOptions) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::second() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainTime::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::subtract() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::to_iso_string() | fn(&self, options: temporal_rs::options::ToStringRoundingOptions) -> Result<String, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::with() | fn(&self, time: PartialTime, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth | struct
+quickjs_intl::temporal::plain::PlainYearMonth::add() | fn(&self, duration: &super::Duration, overflow: Overflow) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::calendar() | fn(&self) -> Calendar
+quickjs_intl::temporal::plain::PlainYearMonth::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::plain::PlainYearMonth::compare() | fn(&self, other: &Self) -> Ordering
+quickjs_intl::temporal::plain::PlainYearMonth::days_in_month() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainYearMonth::days_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainYearMonth::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::plain::PlainYearMonth::era() | fn(&self) -> Option<String>
+quickjs_intl::temporal::plain::PlainYearMonth::era_year() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::plain::PlainYearMonth::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::from_partial() | fn(fields: super::types::YearMonthCalendarFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::in_leap_year() | fn(&self) -> bool
+quickjs_intl::temporal::plain::PlainYearMonth::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::plain::PlainYearMonth::month() | fn(&self) -> u8
+quickjs_intl::temporal::plain::PlainYearMonth::month_code() | fn(&self) -> MonthCode
+quickjs_intl::temporal::plain::PlainYearMonth::months_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::plain::PlainYearMonth::new() | fn(year: i32, month: i64, calendar: Calendar, reference_day: Option<i64>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::subtract() | fn(&self, duration: &super::Duration, overflow: Overflow) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::to_iso_string() | fn(&self, display: DisplayCalendar) -> String
+quickjs_intl::temporal::plain::PlainYearMonth::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::with() | fn(&self, fields: YearMonthCalendarFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainYearMonth::year() | fn(&self) -> i32
+quickjs_intl::temporal::plain::TimeFields | struct
+quickjs_intl::temporal::plain::TimeFields.hour | field i64
+quickjs_intl::temporal::plain::TimeFields.microsecond | field i64
+quickjs_intl::temporal::plain::TimeFields.millisecond | field i64
+quickjs_intl::temporal::plain::TimeFields.minute | field i64
+quickjs_intl::temporal::plain::TimeFields.nanosecond | field i64
+quickjs_intl::temporal::plain::TimeFields.second | field i64
+quickjs_intl::temporal::plain::calendar_fields | fn(year: Option<i32>, month: Option<u8>, month_code: Option<super::types::MonthCode>, day: Option<u8>, era: Option<&str>, era_year: Option<i32>) -> Result<super::types::CalendarFields, super::error::TemporalError>
+quickjs_intl::temporal::plain::calendar_from_text | fn(text: &str) -> Result<super::types::Calendar, super::error::TemporalError>
+quickjs_intl::temporal::plain::calendar_id | fn(text: &str) -> Result<super::types::Calendar, super::error::TemporalError>
+quickjs_intl::temporal::plain::calendar_like | fn(text: &str) -> Result<super::types::Calendar, super::error::TemporalError>
+quickjs_intl::temporal::plain::parse_display_calendar | fn(text: &str) -> Result<temporal_rs::options::DisplayCalendar, super::error::TemporalError>
+quickjs_intl::temporal::plain::parse_overflow | fn(text: &str) -> Result<temporal_rs::options::Overflow, super::error::TemporalError>
+quickjs_intl::temporal::relative_to_from_str | fn(text: &str) -> Result<RelativeTo, TemporalError>
 quickjs_intl::temporal::types | mod
+quickjs_intl::temporal::types::Calendar | re-export of temporal_rs::Calendar
+quickjs_intl::temporal::types::CalendarFields | re-export of temporal_rs::fields::CalendarFields
+quickjs_intl::temporal::types::DateTimeFields | re-export of temporal_rs::fields::DateTimeFields
 quickjs_intl::temporal::types::DifferenceSettings | re-export of temporal_rs::options::DifferenceSettings
+quickjs_intl::temporal::types::Disambiguation | re-export of temporal_rs::options::Disambiguation
+quickjs_intl::temporal::types::DisplayCalendar | re-export of temporal_rs::options::DisplayCalendar
+quickjs_intl::temporal::types::MonthCode | re-export of temporal_rs::MonthCode
+quickjs_intl::temporal::types::Overflow | re-export of temporal_rs::options::Overflow
+quickjs_intl::temporal::types::PartialDate | re-export of temporal_rs::partial::PartialDate
+quickjs_intl::temporal::types::PartialDateTime | re-export of temporal_rs::partial::PartialDateTime
 quickjs_intl::temporal::types::PartialDuration | re-export of temporal_rs::partial::PartialDuration
+quickjs_intl::temporal::types::PartialTime | re-export of temporal_rs::partial::PartialTime
+quickjs_intl::temporal::types::PartialYearMonth | re-export of temporal_rs::partial::PartialYearMonth
 quickjs_intl::temporal::types::RoundingIncrement | re-export of temporal_rs::options::RoundingIncrement
 quickjs_intl::temporal::types::RoundingMode | re-export of temporal_rs::options::RoundingMode
 quickjs_intl::temporal::types::RoundingOptions | re-export of temporal_rs::options::RoundingOptions
 quickjs_intl::temporal::types::TimeZone | re-export of temporal_rs::TimeZone
+quickjs_intl::temporal::types::ToStringRoundingOptions | re-export of temporal_rs::options::ToStringRoundingOptions
 quickjs_intl::temporal::types::Unit | re-export of temporal_rs::options::Unit
+quickjs_intl::temporal::types::YearMonthCalendarFields | re-export of temporal_rs::fields::YearMonthCalendarFields
 
 ## internal (0 items)
 

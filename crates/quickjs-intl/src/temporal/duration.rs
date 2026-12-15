@@ -264,21 +264,39 @@ mod round_trip_tests {
 }
 
 impl Duration {
-    /// `Temporal.Duration.prototype.total({ unit })`.
+    /// `Temporal.Duration.prototype.total({ unit })`, with no start point.
     ///
-    /// `relative_to` is `None` for every caller phase A has: `Instant.since`/`until` produce
+    /// `relative_to` is `None` for every caller phase A had: `Instant.since`/`until` produce
     /// durations with no calendar fields, and `total` on one of those is pure arithmetic.
-    /// A duration that *does* have calendar fields needs a start point, which is phase B.
     ///
     /// # Errors
     ///
     /// `RangeError` for a missing or invalid unit, or when the duration has calendar fields.
     pub fn total(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError> {
+        self.total_relative_to(unit, None)
+    }
+
+    /// `Temporal.Duration.prototype.total({ unit, relativeTo })`.
+    ///
+    /// The `relativeTo` is what makes a calendar-bearing duration answerable at all: `P1M` has
+    /// no length until a start date says which month
+    /// (`PlainDate/prototype/until/roundingmode-half-boundary.js` passes
+    /// `{unit: "years", relativeTo: earlier}`).
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a missing or invalid unit, or when the duration has calendar fields and
+    /// no `relativeTo` was given.
+    pub fn total_relative_to(
+        &self,
+        unit: temporal_rs::options::Unit,
+        relative_to: Option<super::RelativeTo>,
+    ) -> Result<f64, TemporalError> {
         // The `compiled_data` wrapper, not the `_with_provider` form: `TZ_PROVIDER` is
         // private to `temporal_rs`, and these two methods are exactly what the public
         // wrapper exists for.
         self.inner
-            .total(unit, None)
+            .total(unit, relative_to.map(super::RelativeTo::into_rs))
             .map(|finite| finite.as_inner())
             .ours()
     }

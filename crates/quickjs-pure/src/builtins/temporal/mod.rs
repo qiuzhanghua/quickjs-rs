@@ -468,7 +468,10 @@ fn to_rs_instant(interp: &Interp<'_>, nanoseconds: i128) -> JsResult<Instant> {
 ///
 /// `options-wrong-type.js` in every `toString`/`round`/`add` directory asserts exactly this,
 /// and `options-may-be-function.js` asserts that a *function* is accepted (it is an object).
-pub(crate) fn get_options_object(interp: &mut Interp<'_>, value: &Value) -> JsResult<Option<Gc<JsObject>>> {
+pub(crate) fn get_options_object(
+    interp: &mut Interp<'_>,
+    value: &Value,
+) -> JsResult<Option<Gc<JsObject>>> {
     match value {
         Value::Undefined => Ok(None),
         Value::Object(object) => Ok(Some(object.clone())),
@@ -660,7 +663,8 @@ pub(crate) fn read_to_string_rounding(
 
 /// `ToTemporalTimeZoneIdentifier` for the subset an `Instant.toString` needs: `undefined`
 /// means "UTC", and anything else is a string naming a zone or an offset.
-fn read_time_zone(    interp: &mut Interp<'_>,
+fn read_time_zone(
+    interp: &mut Interp<'_>,
     value: Option<Value>,
 ) -> JsResult<Option<temporal::types::TimeZone>> {
     let Some(value) = value else {
@@ -677,7 +681,10 @@ fn read_time_zone(    interp: &mut Interp<'_>,
 /// accept `1` as `"+01:00"`… except it does not — `"1"` is not an offset either — but it
 /// *would* accept `"UTC"`-shaped objects and the difference shows up on
 /// `timezone-wrong-type.js`'s number cases.
-pub(crate) fn to_time_zone(interp: &mut Interp<'_>, value: &Value) -> JsResult<temporal::types::TimeZone> {
+pub(crate) fn to_time_zone(
+    interp: &mut Interp<'_>,
+    value: &Value,
+) -> JsResult<temporal::types::TimeZone> {
     // A **String**, and nothing else: the reference answers `TypeError: timeZone must be a
     // string` for `null`, `true`, `1`, `1n` and for a plain object or a `Duration`. (A
     // `ZonedDateTime` is the one object form, and that is phase D.) The spec's `ToString`
@@ -1336,7 +1343,7 @@ fn duration_subtract(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
     new_duration(interp, &difference)
 }
 
-/// `Temporal.Duration.prototype.total({ unit })`.
+/// `Temporal.Duration.prototype.total({ unit, relativeTo })`.
 fn duration_total(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let duration = this_duration(interp, &this)?;
     let raw = arg(args, 0);
@@ -1359,8 +1366,32 @@ fn duration_total(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     if matches!(unit, temporal::types::Unit::Auto) {
         return Err(interp.range_error("unit is required for Temporal.Duration.prototype.total"));
     }
-    let total = duration.total(unit).map_err(|error| throw(interp, error))?;
+    let relative_to = read_relative_to(interp, &options)?;
+    let total = duration
+        .total_relative_to(unit, relative_to)
+        .map_err(|error| throw(interp, error))?;
     Ok(Value::Float(total))
+}
+
+/// `GetTemporalRelativeToOption` (§`ToRelativeTemporalObject`): the `relativeTo` option, as the
+/// start point a calendar-bearing duration needs.
+///
+/// The accepted shapes are the ones the reference takes: a `PlainDate`/`PlainDateTime`/
+/// `ZonedDateTime` value, a property bag with a `calendar`/`timeZone`, or an ISO string. All
+/// three stringify to something
+/// [`RelativeTo::try_from_str`](quickjs_intl::temporal::total_relative_to) parses.
+fn read_relative_to(
+    interp: &mut Interp<'_>,
+    options: &Option<Gc<JsObject>>,
+) -> JsResult<Option<quickjs_intl::temporal::RelativeTo>> {
+    let value = get_option(interp, options, "relativeTo")?;
+    if matches!(value, Value::Undefined) {
+        return Ok(None);
+    }
+    let text = interp.to_string_strict(&value)?;
+    quickjs_intl::temporal::relative_to_from_str(&text)
+        .map(Some)
+        .map_err(|error| throw(interp, error))
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,9 +1516,11 @@ fn install_zoned(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsO
     for (name, getter_name, index) in ZONED_FIELDS {
         let getter = interp.new_host_function(getter_name, 0, {
             let index = index;
-            Box::new(move |interp: &mut Interp<'_>, this: Value, _args: &[Value]| {
-                zoned_field(interp, &this, index)
-            })
+            Box::new(
+                move |interp: &mut Interp<'_>, this: Value, _args: &[Value]| {
+                    zoned_field(interp, &this, index)
+                },
+            )
         });
         proto.define(
             name,

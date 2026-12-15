@@ -80,6 +80,122 @@ pub enum Mode {
     Default,
 }
 
+/// The five `Temporal` plain types, as `GetDateTimeFormat`'s `required`/`defaults` pairs.
+///
+/// `Intl.DateTimeFormat` does not format a `Temporal` value with the format it resolved for a
+/// `Date`: `CreateDateTimeFormat` computes a **separate format per Temporal type**
+/// (`[[TemporalPlainDateFormat]]` … `[[TemporalPlainDateTimeFormat]]`), each one narrowed to
+/// the fields that type actually carries. That is why
+/// `new Intl.DateTimeFormat("en").format(new Temporal.PlainMonthDay(11, 4))` prints `11/4`
+/// rather than `11/4/1972`, and why a formatter with only `{year: "numeric"}` throws a
+/// `TypeError` for a `PlainTime` (there is no overlap between the request and the type).
+///
+/// `Temporal.Instant` is deliberately absent: it formats with the *whole* format record, like
+/// a `Date`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemporalKind {
+    /// `Temporal.PlainDate` — `required: date`, `defaults: date`.
+    Date,
+    /// `Temporal.PlainYearMonth` — `required: year-month`, `defaults: year-month`.
+    YearMonth,
+    /// `Temporal.PlainMonthDay` — `required: month-day`, `defaults: month-day`.
+    MonthDay,
+    /// `Temporal.PlainTime` — `required: time`, `defaults: time`.
+    Time,
+    /// `Temporal.PlainDateTime` — `required: any`, `defaults: all`.
+    DateTime,
+}
+
+impl TemporalKind {
+    /// `GetDateTimeFormat`'s `requiredOptions`: the fields the type must be able to show.
+    #[must_use]
+    pub const fn required(self) -> &'static [&'static str] {
+        match self {
+            Self::Date => &["weekday", "year", "month", "day"],
+            Self::YearMonth => &["year", "month"],
+            Self::MonthDay => &["month", "day"],
+            Self::Time => &[
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+            ],
+            Self::DateTime => &[
+                "weekday",
+                "year",
+                "month",
+                "day",
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+            ],
+        }
+    }
+
+    /// `GetDateTimeFormat`'s `defaultOptions`: what a request with no relevant field gets.
+    #[must_use]
+    pub const fn defaults(self) -> &'static [&'static str] {
+        match self {
+            Self::Date => &["year", "month", "day"],
+            Self::YearMonth => &["year", "month"],
+            Self::MonthDay => &["month", "day"],
+            Self::Time => &["hour", "minute", "second"],
+            // `defaults: all` — a `PlainDateTime` with nothing asked for is a whole date and
+            // time (`formatToParts/temporal-objects-resolved-time-zone.js`).
+            Self::DateTime => &["year", "month", "day", "hour", "minute", "second"],
+        }
+    }
+
+    /// The fields a `dateStyle`/`timeStyle` format may keep (`AdjustDateTimeStyleFormat`'s
+    /// `allowedOptions`).
+    ///
+    /// `timeStyle` implies a zone name in `full`/`long`, and a `Plain*` value has no instant to
+    /// put in a zone — dropping `timeZoneName` here is what keeps
+    /// `temporal-plaindate-formatting-timezonename.js` from printing one.
+    #[must_use]
+    pub const fn allowed(self) -> &'static [&'static str] {
+        match self {
+            Self::Date => &["weekday", "era", "year", "month", "day"],
+            Self::YearMonth => &["era", "year", "month"],
+            Self::MonthDay => &["month", "day"],
+            Self::Time => &[
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+            ],
+            Self::DateTime => &[
+                "weekday",
+                "era",
+                "year",
+                "month",
+                "day",
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+            ],
+        }
+    }
+
+    /// Whether `GetDateTimeFormat`'s `inherit: relevant` copies `era` — the spec's
+    /// "`required` is one of date, year-month, or any".
+    const fn inherits_era(self) -> bool {
+        matches!(self, Self::Date | Self::YearMonth | Self::DateTime)
+    }
+
+    /// Whether `GetDateTimeFormat`'s `inherit: relevant` copies `hourCycle` — the spec's
+    /// "`required` is either time or any".
+    const fn inherits_hour_cycle(self) -> bool {
+        matches!(self, Self::Time | Self::DateTime)
+    }
+}
+
 /// Everything `CreateDateTimeFormat` decides that is not the locale, the calendar, the
 /// numbering system or the time zone.
 ///
@@ -165,6 +281,161 @@ impl DateTimeOptions {
             || self.second.is_some()
             || self.fractional_second_digits.is_some()
             || self.time_zone_name.is_some()
+    }
+
+    /// One field's requested width, addressed by the ECMA-402 option name (`Table 16`).
+    ///
+    /// `fractionalSecondDigits` is a count rather than a width and answers `None` here; see
+    /// [`Self::present`].
+    #[must_use]
+    pub fn width(&self, name: &str) -> Option<&'static str> {
+        match name {
+            "weekday" => self.weekday,
+            "era" => self.era,
+            "year" => self.year,
+            "month" => self.month,
+            "day" => self.day,
+            "dayPeriod" => self.day_period,
+            "hour" => self.hour,
+            "minute" => self.minute,
+            "second" => self.second,
+            "timeZoneName" => self.time_zone_name,
+            _ => None,
+        }
+    }
+
+    /// Set one field's width by option name; unknown names (and `fractionalSecondDigits`) are
+    /// ignored.
+    pub fn set_width(&mut self, name: &str, value: &'static str) {
+        let slot = match name {
+            "weekday" => &mut self.weekday,
+            "era" => &mut self.era,
+            "year" => &mut self.year,
+            "month" => &mut self.month,
+            "day" => &mut self.day,
+            "dayPeriod" => &mut self.day_period,
+            "hour" => &mut self.hour,
+            "minute" => &mut self.minute,
+            "second" => &mut self.second,
+            "timeZoneName" => &mut self.time_zone_name,
+            _ => return,
+        };
+        *slot = Some(value);
+    }
+
+    /// Whether a field was requested at all, including `fractionalSecondDigits`.
+    #[must_use]
+    pub fn present(&self, name: &str) -> bool {
+        if name == "fractionalSecondDigits" {
+            return self.fractional_second_digits.is_some();
+        }
+        self.width(name).is_some()
+    }
+
+    /// `GetDateTimeFormat` (§15.6.1) with `inherit: relevant`: the format a `Temporal` plain
+    /// value of this kind gets, or `None` when the request has no field in common with the
+    /// type (`HandleDateTimeTemporal*` turns that `None` into a `TypeError`).
+    ///
+    /// The `None` branch is the whole point of the operation: `{year: "numeric"}` cannot be
+    /// formatted as a `PlainTime`, and `{hour: "numeric"}` cannot be formatted as a
+    /// `PlainDate`, even though both are legal formatters.
+    #[must_use]
+    pub fn narrowed(&self, kind: TemporalKind) -> Option<Self> {
+        let mut format_options = Self::default();
+        // `inherit: relevant` copies exactly two fields, and which two depends on the type.
+        if kind.inherits_era() {
+            format_options.era = self.era;
+        }
+        if kind.inherits_hour_cycle() {
+            format_options.hour_cycle = self.hour_cycle;
+            format_options.hour12 = self.hour12;
+        }
+        let any_present = [
+            "weekday",
+            "year",
+            "month",
+            "day",
+            "dayPeriod",
+            "hour",
+            "minute",
+            "second",
+            "fractionalSecondDigits",
+        ]
+        .iter()
+        .any(|name| self.present(name));
+        let mut need_defaults = true;
+        for name in kind.required() {
+            if *name == "fractionalSecondDigits" {
+                if let Some(digits) = self.fractional_second_digits {
+                    format_options.fractional_second_digits = Some(digits);
+                    need_defaults = false;
+                }
+                continue;
+            }
+            if let Some(width) = self.width(name) {
+                format_options.set_width(name, width);
+                need_defaults = false;
+            }
+        }
+        if need_defaults {
+            if any_present {
+                return None;
+            }
+            for name in kind.defaults() {
+                if *name == "fractionalSecondDigits" {
+                    continue;
+                }
+                format_options.set_width(name, "numeric");
+            }
+        }
+        // The calendar and the numbering system are slots on the instance, not part of the
+        // request, but ICU4X needs them or the value would be formatted with the wrong one.
+        format_options.calendar = self.calendar;
+        format_options.numbering_system = self.numbering_system;
+        Some(format_options)
+    }
+
+    /// `AdjustDateTimeStyleFormat` (§15.6.2): the closest format to the resolved
+    /// `dateStyle`/`timeStyle` one that only carries fields this `Temporal` type has.
+    ///
+    /// A `PlainDate` must not show a time and a `PlainTime` must not show a date, and neither
+    /// may show a zone name — so `{timeStyle: "full"}` on a `PlainTime` is the same clock
+    /// without `GMT+8`.
+    ///
+    /// The result is rebuilt from the style's own field widths rather than by reusing its
+    /// skeleton, because ICU4X's skeleton builder cannot express "this style minus one field":
+    /// dropping a field from the builder would leave the pattern's separators behind.
+    #[must_use]
+    pub fn adjusted_style(&self, kind: TemporalKind) -> Self {
+        let allowed = kind.allowed();
+        let mut out = Self {
+            calendar: self.calendar,
+            numbering_system: self.numbering_system,
+            hour_cycle: self.hour_cycle,
+            hour12: self.hour12,
+            ..Self::default()
+        };
+        for name in [
+            "weekday",
+            "era",
+            "year",
+            "month",
+            "day",
+            "dayPeriod",
+            "hour",
+            "minute",
+            "second",
+        ] {
+            if allowed.contains(&name)
+                && let Some(width) = self.width(name)
+            {
+                out.set_width(name, width);
+            }
+        }
+        if allowed.contains(&"fractionalSecondDigits") {
+            out.fractional_second_digits = self.fractional_second_digits;
+        }
+        out
     }
 
     /// `true` when *only* `dayPeriod` was asked for, which the spec answers with a single
