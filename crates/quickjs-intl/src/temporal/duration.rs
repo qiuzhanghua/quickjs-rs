@@ -172,6 +172,23 @@ impl Duration {
     pub fn to_iso_string(&self) -> Result<String, TemporalError> {
         self.inner.as_temporal_string(Default::default()).ours()
     }
+
+    /// `Temporal.Duration.prototype.toString(options)`.
+    ///
+    /// `temporal_rs`'s `as_temporal_string` takes the same rounding options the `Instant`
+    /// `toString` uses, so the binding layer's [`ToStringOptions`] goes straight through —
+    /// including the rounding it implies, which is why `toString({smallestUnit: "second"})`
+    /// on `PT1.5S` prints `PT1S` and not `PT1.5S`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the options do not resolve or the rounding pushes it out of range.
+    pub fn to_iso_string_with(
+        &self,
+        options: super::ToStringOptions,
+    ) -> Result<String, TemporalError> {
+        self.inner.as_temporal_string(options.to_rs()).ours()
+    }
 }
 
 #[cfg(test)]
@@ -308,13 +325,45 @@ impl Duration {
     ///
     /// `RangeError` when either duration has a calendar field and no `relativeTo` was given.
     pub fn compare(&self, other: &Self) -> Result<i32, TemporalError> {
+        self.compare_relative_to(other, None)
+    }
+
+    /// `Temporal.Duration.compare` with the `relativeTo` a calendar-bearing duration needs.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the comparison is not representable, or when either duration has a
+    /// calendar field and `relative_to` is `None`.
+    pub fn compare_relative_to(
+        &self,
+        other: &Self,
+        relative_to: Option<super::RelativeTo>,
+    ) -> Result<i32, TemporalError> {
         self.inner
-            .compare(other.as_rs(), None)
+            .compare(other.as_rs(), relative_to.map(super::RelativeTo::into_rs))
             .map(|ordering| match ordering {
                 core::cmp::Ordering::Less => -1,
                 core::cmp::Ordering::Equal => 0,
                 core::cmp::Ordering::Greater => 1,
             })
+            .ours()
+    }
+
+    /// `Temporal.Duration.prototype.round(roundTo)`: round and balance, with the start point
+    /// a calendar-bearing duration needs.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when neither `largestUnit` nor `smallestUnit` was given, when the unit
+    /// pair contradicts, or when a calendar unit needs a `relativeTo` that is missing.
+    pub fn round(
+        &self,
+        options: temporal_rs::options::RoundingOptions,
+        relative_to: Option<super::RelativeTo>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .round(options, relative_to.map(super::RelativeTo::into_rs))
+            .map(Self::from_rs)
             .ours()
     }
 }

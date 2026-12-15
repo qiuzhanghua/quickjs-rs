@@ -94,7 +94,7 @@ impl Parts {
 }
 
 /// `ZonedDateTime` from its three slots, for the methods that need the algorithm.
-fn zoned_of(interp: &Interp<'_>, this: &Value) -> JsResult<IntlZoned> {
+pub(super) fn zoned_of(interp: &Interp<'_>, this: &Value) -> JsResult<IntlZoned> {
     parts(interp, this)?.value(interp)
 }
 
@@ -428,7 +428,7 @@ fn from_bag(
 /// How a bag is being read: `from` takes the bag's `calendar` and `timeZone` fields, `with`
 /// rejects either and takes the receiver's zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BagMode {
+pub(super) enum BagMode {
     /// `Temporal.ZonedDateTime.from(bag)`.
     From,
     /// `prototype.with(bag)`.
@@ -437,32 +437,32 @@ enum BagMode {
 
 /// The fields a `ZonedDateTime` bag carries, already converted.
 #[derive(Default)]
-struct Bag {
+pub(super) struct Bag {
     /// `None` for `with`, where `timeZone` is never read.
-    time_zone: Option<quickjs_intl::temporal::types::TimeZone>,
+    pub(super) time_zone: Option<quickjs_intl::temporal::types::TimeZone>,
     /// The offset as a `UtcOffset`, already parsed — `with` and `from` both convert it at
     /// its own read position, which is what `argument-propertybag-invalid-offset-string.js`
     /// observes.
-    offset: Option<UtcOffset>,
+    pub(super) offset: Option<UtcOffset>,
     /// The calendar-ish fields and the raw clock values, indexed by [`CLOCK_FIELDS`].
-    fields: BagFields,
+    pub(super) fields: BagFields,
 }
 
 /// The raw date fields, as `to_integer`/`to_positive` produced them.
 #[derive(Default)]
-struct BagFields {
+pub(super) struct BagFields {
     year: Option<f64>,
     month: Option<u8>,
     month_code: Option<quickjs_intl::temporal::types::MonthCode>,
     day: Option<u8>,
     era: Option<String>,
     era_year: Option<i32>,
-    time: [Option<i64>; 6],
+    pub(super) time: [Option<i64>; 6],
 }
 
 impl BagFields {
     /// Convert into the record `temporal_rs` takes.
-    fn calendar_fields(
+    pub(super) fn calendar_fields(
         &self,
         interp: &mut Interp<'_>,
     ) -> JsResult<quickjs_intl::temporal::types::CalendarFields> {
@@ -510,7 +510,7 @@ const CLOCK_FIELDS: [&str; 6] = [
 /// operations.js` shows a bad zone losing to a throwing `second`, so the conversion cannot
 /// happen inside the field loop. `offset` is the opposite — its parse happens at its own
 /// position, before the later fields are touched.
-fn read_zoned_bag(
+pub(super) fn read_zoned_bag(
     interp: &mut Interp<'_>,
     object: &Gc<JsObject>,
     calendar: &str,
@@ -591,7 +591,9 @@ fn read_zoned_bag(
 }
 
 /// The clock half of a bag as the `PartialTime` `temporal_rs` takes.
-fn partial_time_of(time: &[Option<i64>; 6]) -> quickjs_intl::temporal::types::PartialTime {
+pub(super) fn partial_time_of(
+    time: &[Option<i64>; 6],
+) -> quickjs_intl::temporal::types::PartialTime {
     let mut out = quickjs_intl::temporal::types::PartialTime::default();
     // Indices are [`CLOCK_FIELDS`]' alphabetical positions, not clock order.
     let small = |index: usize| time[index].and_then(|value| u8::try_from(value).ok());

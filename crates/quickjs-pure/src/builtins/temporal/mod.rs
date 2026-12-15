@@ -845,7 +845,7 @@ pub(crate) fn read_rounding_options(
 
 fn instant_add(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let nanoseconds = this_instant(interp, &this)?;
-    let duration = to_temporal_duration(interp, &arg(args, 0))?;
+    let duration = to_temporal_duration_with(interp, &arg(args, 0), false)?;
     let instant = to_rs_instant(interp, nanoseconds)?;
     let result = instant
         .add(&duration)
@@ -855,7 +855,7 @@ fn instant_add(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
 
 fn instant_subtract(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let nanoseconds = this_instant(interp, &this)?;
-    let duration = to_temporal_duration(interp, &arg(args, 0))?;
+    let duration = to_temporal_duration_with(interp, &arg(args, 0), false)?;
     let instant = to_rs_instant(interp, nanoseconds)?;
     let result = instant
         .subtract(&duration)
@@ -1034,8 +1034,17 @@ fn install_duration(
     define_method(&proto, "add", 1, duration_add, interp);
     define_method(&proto, "subtract", 1, duration_subtract, interp);
     define_method(&proto, "total", 1, duration_total, interp);
+    define_method(&proto, "round", 1, duration_round, interp);
+    define_method(&proto, "with", 1, duration_with, interp);
+    define_method(
+        &proto,
+        "toLocaleString",
+        0,
+        duration_to_locale_string,
+        interp,
+    );
     define_method(&proto, "toString", 0, duration_to_string, interp);
-    define_method(&proto, "toJSON", 0, duration_to_string, interp);
+    define_method(&proto, "toJSON", 0, duration_to_json, interp);
     define_method(&proto, "valueOf", 0, duration_value_of, interp);
     define_method(&constructor, "from", 1, duration_from, interp);
     define_method(&constructor, "compare", 2, duration_compare, interp);
@@ -1168,9 +1177,12 @@ fn new_duration_from_fields(interp: &mut Interp<'_>, fields: [i128; 10]) -> JsRe
         })
         .collect();
     let array = interp.new_array(elements);
+    // `new_ctor_instance` honours `new.target.prototype`, which is what makes
+    // `class CustomDuration extends Temporal.Duration` an instance of its own class
+    // (`subclass.js`); outside a construction it is the intrinsic prototype.
     let proto = prototype_for(interp, SLOT_REALM_DURATION_PROTO);
     let object = match proto {
-        Some(proto) => interp.new_object(Some(proto)),
+        Some(proto) => interp.new_ctor_instance(proto)?,
         None => interp.new_object(None),
     };
     interp.internal_set(&object, SLOT_DURATION_FIELDS, Value::Object(array));
@@ -1245,7 +1257,7 @@ pub(crate) fn to_integer_or_zero(interp: &mut Interp<'_>, value: &Value) -> JsRe
 /// treated as a fields bag. `argument-object-tostring.js` asserts that a bag with a
 /// `toString` is never sent through it.
 pub(crate) fn to_temporal_duration(interp: &mut Interp<'_>, value: &Value) -> JsResult<Duration> {
-    to_temporal_duration_with(interp, value, false)
+    to_temporal_duration_with(interp, value, true)
 }
 
 /// `ToTemporalDuration`, with the calendar field questions spelled out.
@@ -1254,7 +1266,8 @@ pub(crate) fn to_temporal_duration(interp: &mut Interp<'_>, value: &Value) -> Js
 /// `PlainDate.prototype.add`: `ToTemporalDurationRecord` `Get`s the four date fields in both,
 /// but `Instant`'s arithmetic has no calendar to convert them in, so their `valueOf` is never
 /// called (`Instant/prototype/add/order-of-operations.js` records exactly that asymmetry) —
-/// while `PlainDate`'s does convert all ten.
+/// while `PlainDate`'s does convert all ten, and so does `Duration.from`
+/// (`from/infinity-throws-rangeerror.js` runs all ten fields through `Infinity`).
 pub(crate) fn to_temporal_duration_with(
     interp: &mut Interp<'_>,
     value: &Value,
@@ -1338,12 +1351,102 @@ fn duration_from(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsRes
     new_duration(interp, &duration)
 }
 
-fn duration_to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+fn duration_to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let duration = this_duration(interp, &this)?;
+    let options = read_duration_to_string(interp, &arg(args, 0))?;
+    let text = duration
+        .to_iso_string_with(options)
+        .map_err(|error| throw(interp, error))?;
+    Ok(interp.string(text))
+}
+
+/// `Temporal.Duration.prototype.toString(options)`: `fractionalSecondDigits`, `roundingMode`,
+/// `smallestUnit`, in that order, with the unit group being the sub-second units plus
+/// `second` — `smallestunit-invalid-string.js` lists `hour` and `minute` among the
+/// `RangeError`s, and `smallestunit-valid-units.js` the four that are accepted.
+fn read_duration_to_string(interp: &mut Interp<'_>, raw: &Value) -> JsResult<ToStringOptions> {
+    let holder = get_options_object(interp, raw)?;
+    let fractional = get_option(interp, &holder, "fractionalSecondDigits")?;
+    let fractional_second_digits = match &fractional {
+        Value::Undefined => None,
+        Value::Int(_) | Value::Float(_) => {
+            let number = interp.to_js_number(&fractional)?;
+            Some(
+                FractionalSecondDigits::from_number(number)
+                    .map_err(|error| throw(interp, error))?,
+            )
+        }
+        _ => {
+            let text = interp.to_string_strict(&fractional)?;
+            if text == "auto" {
+                Some(FractionalSecondDigits::Auto)
+            } else {
+                return Err(interp.range_error("invalid fractionalSecondDigits"));
+            }
+        }
+    };
+    let rounding_mode = match get_option(interp, &holder, "roundingMode")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                temporal::options::parse_rounding_mode(&text).ok_or_else(|| {
+                    interp.range_error(format!("{text:?} is not a valid rounding mode"))
+                })?,
+            )
+        }
+    };
+    // Read, then validated after — `order-of-operations.js` records the `get` even when the
+    // unit is one this method refuses.
+    let smallest = match get_option(interp, &holder, "smallestUnit")? {
+        Value::Undefined => None,
+        value => Some((interp.to_string_strict(&value)?, ())),
+    };
+    let smallest_unit = match smallest {
+        None => None,
+        Some((text, ())) => {
+            let unit = temporal::options::parse_unit(&text)
+                .ok_or_else(|| interp.range_error(format!("{text:?} is not a valid unit")))?;
+            if !matches!(
+                unit,
+                temporal::types::Unit::Second
+                    | temporal::types::Unit::Millisecond
+                    | temporal::types::Unit::Microsecond
+                    | temporal::types::Unit::Nanosecond
+            ) {
+                return Err(interp.range_error(format!(
+                    "{text:?} is not a valid smallestUnit for Temporal.Duration"
+                )));
+            }
+            Some(unit)
+        }
+    };
+    Ok(ToStringOptions {
+        fractional_second_digits,
+        rounding_mode,
+        smallest_unit,
+    })
+}
+
+/// `toJSON` is `toString()` with no options, so it ignores its argument entirely.
+fn duration_to_json(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let duration = this_duration(interp, &this)?;
     let text = duration
         .to_iso_string()
         .map_err(|error| throw(interp, error))?;
     Ok(interp.string(text))
+}
+
+/// `Temporal.Duration.prototype.toLocaleString`.
+///
+/// `Intl.DurationFormat` is not implemented, so the reference's answer is `toString()`'s:
+/// the spec's `toLocaleString` for `Duration` falls back to an ISO string.
+fn duration_to_locale_string(
+    interp: &mut Interp<'_>,
+    this: Value,
+    _args: &[Value],
+) -> JsResult<Value> {
+    duration_to_json(interp, this, &[])
 }
 
 fn duration_value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -1354,10 +1457,143 @@ fn duration_value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> J
 fn duration_compare(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let one = to_temporal_duration(interp, &arg(args, 0))?;
     let two = to_temporal_duration(interp, &arg(args, 1))?;
-    // `relativeTo` (the third argument) is read by `temporal_rs` only when a duration has
-    // calendar fields; phase A's callers never do, and phase B passes it through.
-    let ordering = one.compare(&two).map_err(|error| throw(interp, error))?;
+    // Both durations are converted **before** the options object is looked at:
+    // `compare/order-of-operations.js` asserts that a `null` options argument is a
+    // `TypeError` raised after the ten fields of each side have been `get`/`valueOf`ed.
+    let options = get_options_object(interp, &arg(args, 2))?;
+    let relative_to = read_relative_to(interp, &options)?;
+    let ordering = one
+        .compare_relative_to(&two, relative_to)
+        .map_err(|error| throw(interp, error))?;
     Ok(Value::Int(ordering))
+}
+
+/// `Temporal.Duration.prototype.round(roundTo)`.
+///
+/// `roundTo` is required, a string is the `smallestUnit` shorthand, and the read order is
+/// alphabetical: `largestUnit`, `relativeTo`, `roundingIncrement`, `roundingMode`,
+/// `smallestUnit` (`round/order-of-operations.js`).
+fn duration_round(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let duration = this_duration(interp, &this)?;
+    let raw = arg(args, 0);
+    let holder = match &raw {
+        Value::Undefined => return Err(interp.type_error("round() needs an argument")),
+        Value::String(text) => {
+            let options = interp.new_object(None);
+            let unit = interp.string(text.to_string_lossy().into_owned());
+            options.define("smallestUnit", Property::with_attributes(unit, true, true));
+            Some(options)
+        }
+        other => get_options_object(interp, other)?,
+    };
+    let largest_unit = match get_option(interp, &holder, "largestUnit")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                temporal::options::parse_unit(&text)
+                    .ok_or_else(|| interp.range_error(format!("{text:?} is not a valid unit")))?,
+            )
+        }
+    };
+    let relative_to = read_relative_to(interp, &holder)?;
+    let increment = match get_option(interp, &holder, "roundingIncrement")? {
+        Value::Undefined => None,
+        value => {
+            let number = interp.to_js_number(&value)?;
+            Some(
+                temporal::types::RoundingIncrement::try_from(number)
+                    .map_err(|error| throw(interp, error.into()))?,
+            )
+        }
+    };
+    let rounding_mode = match get_option(interp, &holder, "roundingMode")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                temporal::options::parse_rounding_mode(&text).ok_or_else(|| {
+                    interp.range_error(format!("{text:?} is not a valid rounding mode"))
+                })?,
+            )
+        }
+    };
+    let smallest_unit = match get_option(interp, &holder, "smallestUnit")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                temporal::options::parse_unit(&text)
+                    .ok_or_else(|| interp.range_error(format!("{text:?} is not a valid unit")))?,
+            )
+        }
+    };
+    let mut options = temporal::types::RoundingOptions::default();
+    options.largest_unit = largest_unit;
+    options.smallest_unit = smallest_unit;
+    options.rounding_mode = rounding_mode;
+    options.increment = increment;
+    let rounded = duration
+        .round(options, relative_to)
+        .map_err(|error| throw(interp, error))?;
+    new_duration(interp, &rounded)
+}
+
+/// `Temporal.Duration.prototype.with(temporalDurationLike)`: the bag's defined fields
+/// replace the receiver's, and the result must still be a valid duration.
+fn duration_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let duration = this_duration(interp, &this)?;
+    let raw = arg(args, 0);
+    let Value::Object(object) = &raw else {
+        return Err(interp.type_error("with() needs a fields object"));
+    };
+    // The ten fields in alphabetical order, each `get`-then-`valueOf`, with the receiver's
+    // value standing in for a field that is absent or `undefined`
+    // (`with/copy-properties-not-undefined.js`).
+    let mut fields = duration.fields();
+    let order: [(&str, usize); 10] = [
+        ("days", 3),
+        ("hours", 4),
+        ("microseconds", 8),
+        ("milliseconds", 7),
+        ("minutes", 5),
+        ("months", 1),
+        ("nanoseconds", 9),
+        ("seconds", 6),
+        ("weeks", 2),
+        ("years", 0),
+    ];
+    let mut any = false;
+    for (name, index) in order {
+        let value = interp
+            .get_property(object, name)?
+            .unwrap_or(Value::Undefined);
+        if matches!(value, Value::Undefined) {
+            continue;
+        }
+        any = true;
+        fields[index] = to_integer_or_zero(interp, &value)?;
+    }
+    if !any {
+        return Err(interp.type_error("with() needs at least one field"));
+    }
+    let narrow = |value: i128| -> JsResult<i64> {
+        i64::try_from(value).map_err(|_| interp.range_error("duration field out of range"))
+    };
+    let merged = Duration::new(
+        narrow(fields[0])?,
+        narrow(fields[1])?,
+        narrow(fields[2])?,
+        narrow(fields[3])?,
+        narrow(fields[4])?,
+        narrow(fields[5])?,
+        narrow(fields[6])?,
+        narrow(fields[7])?,
+        fields[8],
+        fields[9],
+    )
+    .map_err(|error| throw(interp, error))?;
+    new_duration(interp, &merged)
 }
 
 /// `Temporal.Duration.prototype.add`.
@@ -1385,10 +1621,21 @@ fn duration_subtract(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
 fn duration_total(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let duration = this_duration(interp, &this)?;
     let raw = arg(args, 0);
-    if matches!(raw, Value::Undefined) {
-        return Err(interp.type_error("options is required for total()"));
-    }
-    let options = get_options_object(interp, &raw)?;
+    // `total` takes a **string** as the `unit` shorthand (`max.js` calls `d.total("seconds")`),
+    // and `undefined` is a `TypeError` (`total/options-undefined.js`).
+    let options = match &raw {
+        Value::Undefined => return Err(interp.type_error("options is required for total()")),
+        Value::String(text) => {
+            let object = interp.new_object(None);
+            let unit = interp.string(text.to_string_lossy().into_owned());
+            object.define("unit", Property::with_attributes(unit, true, true));
+            Some(object)
+        }
+        other => get_options_object(interp, other)?,
+    };
+    // `relativeTo` is read before `unit` — alphabetical, and `total/order-of-operations.js`
+    // records exactly that pair.
+    let relative_to = read_relative_to(interp, &options)?;
     let unit = match get_option(interp, &options, "unit")? {
         Value::Undefined => {
             return Err(
@@ -1404,32 +1651,91 @@ fn duration_total(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     if matches!(unit, temporal::types::Unit::Auto) {
         return Err(interp.range_error("unit is required for Temporal.Duration.prototype.total"));
     }
-    let relative_to = read_relative_to(interp, &options)?;
     let total = duration
         .total_relative_to(unit, relative_to)
         .map_err(|error| throw(interp, error))?;
     Ok(Value::Float(total))
 }
 
-/// `GetTemporalRelativeToOption` (§`ToRelativeTemporalObject`): the `relativeTo` option, as the
-/// start point a calendar-bearing duration needs.
+/// `GetTemporalRelativeToOption` (§`ToRelativeTemporalObject`): the start point a
+/// calendar-bearing duration needs.
 ///
-/// The accepted shapes are the ones the reference takes: a `PlainDate`/`PlainDateTime`/
-/// `ZonedDateTime` value, a property bag with a `calendar`/`timeZone`, or an ISO string. All
-/// three stringify to something
-/// [`RelativeTo::try_from_str`](quickjs_intl::temporal::total_relative_to) parses.
+/// Three shapes, in the reference's order:
+///
+/// - a `Temporal` value: `PlainDate` and `PlainDateTime` are a **plain** relative-to (the
+///   date part of the latter), `ZonedDateTime` a zoned one — read from the slots, never
+///   through a getter (`total/order-of-operations.js` defines ten throwing getters on a
+///   `PlainDate` to prove it);
+/// - a property bag: the same fields a `ZonedDateTime` bag has, with `timeZone` *optional* —
+///   present means zoned, absent means plain. It is `constrain`ed either way, so
+///   `{year: 2020, month: 2, day: 30}` is the 29th;
+/// - a **string**: a bracketed zone makes it zoned, a bare offset does not
+///   (`relativeto-string.js` calls `2019-11-01T00:00-07:00` a "plain relativeTo").
 fn read_relative_to(
     interp: &mut Interp<'_>,
     options: &Option<Gc<JsObject>>,
 ) -> JsResult<Option<quickjs_intl::temporal::RelativeTo>> {
+    use quickjs_intl::temporal::RelativeTo;
     let value = get_option(interp, options, "relativeTo")?;
     if matches!(value, Value::Undefined) {
         return Ok(None);
     }
-    let text = interp.to_string_strict(&value)?;
-    quickjs_intl::temporal::relative_to_from_str(&text)
-        .map(Some)
-        .map_err(|error| throw(interp, error))
+    if let Value::Object(object) = &value {
+        // A `ZonedDateTime` first: it is the one type whose own slots are the answer.
+        if zoned::is_zoned(interp, &value) {
+            return Ok(Some(RelativeTo::ZonedDateTime(zoned::zoned_of(
+                interp, &value,
+            )?)));
+        }
+        // `PlainDate` / `PlainDateTime`: the date part, calendar preserved.
+        if let Some((fields, name)) = plain::relative_parts(interp, &value)? {
+            let calendar = quickjs_intl::temporal::plain::calendar_like(&name)
+                .map_err(|error| throw(interp, error))?;
+            let date = quickjs_intl::temporal::PlainDate::from_iso_fields(fields, calendar)
+                .map_err(|error| throw(interp, error))?;
+            return Ok(Some(RelativeTo::PlainDate(date)));
+        }
+        // Otherwise a property bag.
+        let calendar_value = interp
+            .get_property(object, "calendar")?
+            .unwrap_or(Value::Undefined);
+        let calendar = plain::to_bag_calendar(interp, &calendar_value)?;
+        let bag = zoned::read_zoned_bag(interp, object, &calendar, zoned::BagMode::From)?;
+        let calendar_value = quickjs_intl::temporal::plain::calendar_like(&calendar)
+            .map_err(|error| throw(interp, error))?;
+        let fields = quickjs_intl::temporal::zoned::ZonedFieldsInput {
+            calendar_fields: bag.fields.calendar_fields(interp)?,
+            time: zoned::partial_time_of(&bag.fields.time),
+            offset: bag.offset,
+        };
+        let Some(time_zone) = bag.time_zone else {
+            // Plain: `CalendarDateFromFields(calendar, fields, constrain)`.
+            let date = quickjs_intl::temporal::PlainDate::from_partial(
+                fields.calendar_fields,
+                calendar_value,
+                Some(temporal::types::Overflow::Constrain),
+            )
+            .map_err(|error| throw(interp, error))?;
+            return Ok(Some(RelativeTo::PlainDate(date)));
+        };
+        let zoned = quickjs_intl::temporal::ZonedDateTime::from_partial(
+            calendar_value,
+            Some(time_zone),
+            fields,
+            Some(temporal::types::Overflow::Constrain),
+            Some(quickjs_intl::temporal::types::Disambiguation::Compatible),
+            Some(quickjs_intl::temporal::types::OffsetDisambiguation::Reject),
+        )
+        .map_err(|error| throw(interp, error))?;
+        return Ok(Some(RelativeTo::ZonedDateTime(zoned)));
+    }
+    if let Value::String(text) = &value {
+        let text = text.to_string_lossy().into_owned();
+        return quickjs_intl::temporal::relative_to_from_str(&text)
+            .map(Some)
+            .map_err(|error| throw(interp, error));
+    }
+    Err(interp.type_error("relativeTo must be a string, a Temporal value or an object"))
 }
 
 // ---------------------------------------------------------------------------

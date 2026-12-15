@@ -44,7 +44,7 @@ pub enum RelativeTo {
     /// A wall-clock date, i.e. `Temporal.PlainDate`/`PlainDateTime` read as one.
     PlainDate(PlainDate),
     /// A date in a time zone, i.e. a `Temporal.ZonedDateTime` or an offset string.
-    ZonedDateTime(temporal_rs::ZonedDateTime),
+    ZonedDateTime(ZonedDateTime),
 }
 
 impl RelativeTo {
@@ -52,7 +52,9 @@ impl RelativeTo {
     pub(crate) fn into_rs(self) -> temporal_rs::options::RelativeTo {
         match self {
             Self::PlainDate(date) => temporal_rs::options::RelativeTo::PlainDate(date.into_rs()),
-            Self::ZonedDateTime(zoned) => temporal_rs::options::RelativeTo::ZonedDateTime(zoned),
+            Self::ZonedDateTime(zoned) => {
+                temporal_rs::options::RelativeTo::ZonedDateTime(zoned.into_rs())
+            }
         }
     }
 }
@@ -76,6 +78,8 @@ pub fn relative_to_from_str(text: &str) -> Result<RelativeTo, TemporalError> {
         temporal_rs::options::RelativeTo::PlainDate(date) => {
             RelativeTo::PlainDate(PlainDate::from_rs(date))
         }
-        temporal_rs::options::RelativeTo::ZonedDateTime(zoned) => RelativeTo::ZonedDateTime(zoned),
+        temporal_rs::options::RelativeTo::ZonedDateTime(zoned) => {
+            RelativeTo::ZonedDateTime(ZonedDateTime::from_rs(zoned))
+        }
     })
 }

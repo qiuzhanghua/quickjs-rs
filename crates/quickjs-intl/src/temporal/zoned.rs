@@ -139,6 +139,12 @@ impl ZonedDateTime {
         Self { inner }
     }
 
+    /// The unwrapped value, for `RelativeTo` and the `temporal_rs` algorithms that take one.
+    #[must_use]
+    pub(crate) fn into_rs(self) -> temporal_rs::ZonedDateTime {
+        self.inner
+    }
+
     /// `Temporal.ZonedDateTime.from(string)`.
     ///
     /// The text carries a wall clock **and** an offset **and** a bracketed zone, and the

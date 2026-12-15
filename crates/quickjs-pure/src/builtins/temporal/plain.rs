@@ -124,6 +124,23 @@ pub(super) fn calendar_slot_of(interp: &Interp<'_>, object: &Gc<JsObject>) -> Op
     }
 }
 
+/// The ISO fields and the calendar identifier of a plain `Temporal` value, for
+/// `ToRelativeTemporalObject` — a `PlainDateTime` is its date part there and a `PlainDate`
+/// is itself, and neither may go through a getter.
+pub(super) fn relative_parts(
+    interp: &Interp<'_>,
+    value: &Value,
+) -> JsResult<Option<(IsoFields, String)>> {
+    let Value::Object(object) = value else {
+        return Ok(None);
+    };
+    if kind_of(interp, object).is_none() {
+        return Ok(None);
+    }
+    let taken = parts(interp, value)?;
+    Ok(Some((taken.fields(), taken.calendar)))
+}
+
 /// `ToTemporalTime(value)` as a value rather than as [`Parts`]: `ZonedDateTime.prototype.
 /// withPlainTime` is the only caller that needs it in that form.
 pub(super) fn to_temporal_time_value(
