@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3939 promised, 1109 internal, 5048 reachable.
+// Totals: 3941 promised, 1109 internal, 5050 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1588 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1590 promised, 67 internal
 
-## promised (1588 items)
+## promised (1590 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2413,9 +2413,11 @@ quickjs::builtins::temporal::instant_nanoseconds_of | fn(interp: &crate::interp:
 quickjs::builtins::temporal::plain | mod
 quickjs::builtins::temporal::plain::clock_of_value | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<quickjs_intl::temporal::TimeFields>
 quickjs::builtins::temporal::plain::formattable_of | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<quickjs_intl::temporal::IsoFields>
+quickjs::builtins::temporal::plain::is_temporal_object | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
 quickjs::builtins::temporal::plain::is_temporal_plain | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
 quickjs::builtins::temporal::plain::is_zoned_date_time | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
 quickjs::builtins::temporal::plain::iso_fields_millis | fn(fields: quickjs_intl::temporal::IsoFields) -> f64
+quickjs::builtins::temporal::plain::kind_of_value | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<Kind>
 quickjs::builtins::temporal::plain::plain_millis | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<(f64, quickjs_intl::intl::datetime::TemporalKind)>
 quickjs::builtins::this_object | fn(interp: &mut crate::interp::Interp<'_>, this: &crate::value::Value) -> crate::interp::JsResult<js_gc::Gc<crate::object::JsObject>>
 quickjs::builtins::this_string | fn(interp: &crate::interp::Interp<'_>, this: &crate::value::Value) -> Option<String>

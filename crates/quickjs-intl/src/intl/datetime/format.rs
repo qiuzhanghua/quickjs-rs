@@ -184,6 +184,22 @@ impl DateTimeFormatterBundle {
         kind: TemporalKind,
     ) -> Result<Option<Self>, DateTimeError> {
         let narrowed = if options.mode() == super::options::Mode::Styles {
+            // `CreateDateTimeFormat` step 4 of the style branch: the three date formats are
+            // set **only** when `dateStyle` is present (else `null`), the time format only
+            // when `timeStyle` is present, and the date-time format always. That is why
+            // `{dateStyle: "short"}` on a `PlainTime` is a `TypeError` while
+            // `{dateStyle, timeStyle}` is fine
+            // (`format/temporal-plaintime-formatting-datetime-style.js`).
+            let available = match kind {
+                TemporalKind::Date | TemporalKind::YearMonth | TemporalKind::MonthDay => {
+                    options.date_style.is_some()
+                }
+                TemporalKind::Time => options.time_style.is_some(),
+                TemporalKind::DateTime => true,
+            };
+            if !available {
+                return Ok(None);
+            }
             // `AdjustDateTimeStyleFormat`: the style's *resolved* widths, filtered down to the
             // fields this type has. Reading them back off the built pattern is what the
             // operation describes — the style skeleton itself cannot be narrowed field by

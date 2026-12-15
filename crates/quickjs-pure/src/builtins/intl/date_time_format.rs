@@ -1470,21 +1470,65 @@ fn temporal_range(
         quickjs_intl::intl::datetime::DateTimeFormatterBundle,
     )>,
 > {
-    use crate::builtins::temporal::plain;
+    use crate::builtins::temporal::{instant_nanoseconds_of, plain};
     // `ToDateTimeFormattable` runs on **both** arguments before either is inspected for its
     // kind, which is why the `valueOf` observer in
     // `to-datetime-formattable-with-different-arg-kinds.js` counts two calls per iteration.
     let first = arg(args, 0);
     let second = arg(args, 1);
-    let temporal_first = plain::is_temporal_plain(interp, &first);
-    let temporal_second = plain::is_temporal_plain(interp, &second);
+    let instant_first = instant_nanoseconds_of(interp, &first);
+    let instant_second = instant_nanoseconds_of(interp, &second);
+    // `IsTemporalObject` (§15.6.12) covers seven types — the five plain ones, plus
+    // `ZonedDateTime` and `Instant`. Leaving the last two out is what turned
+    // `formatRange(date, zonedDateTime)` into a `RangeError` from `ToNumber` instead of the
+    // `TypeError` `SameTemporalType` owes it.
+    let temporal_first = instant_first.is_some() || plain::is_temporal_object(interp, &first);
+    let temporal_second = instant_second.is_some() || plain::is_temporal_object(interp, &second);
     if !temporal_first && !temporal_second {
         return Ok(None);
     }
-    // A `ZonedDateTime` is not a wall clock and is refused outright
-    // (`formatRange/temporal-zoneddatetime-not-supported.js`).
-    if plain::is_zoned_date_time(interp, &first) || plain::is_zoned_date_time(interp, &second) {
+    // `SameTemporalType` (§15.6.13) runs *before* anything is formatted, and it is the whole
+    // difference between the two error classes here: two `ZonedDateTime`s are the *same* type,
+    // so they reach `HandleDateTimeValue` and get its `TypeError`; a `ZonedDateTime` next to a
+    // `PlainDate` is a different type, so it is `SameTemporalType`'s `TypeError` — either way
+    // a `TypeError`, never the `RangeError` the calendar check below produces.
+    let kind_key = |value: &Value| -> u8 {
+        if instant_nanoseconds_of(interp, value).is_some() {
+            7 // `[[InitializedTemporalInstant]]`
+        } else if plain::is_zoned_date_time(interp, value) {
+            6 // `[[InitializedTemporalZonedDateTime]]`
+        } else {
+            match plain::kind_of_value(interp, value) {
+                Some(plain::Kind::Date) => 1,
+                Some(plain::Kind::Time) => 2,
+                Some(plain::Kind::DateTime) => 3,
+                Some(plain::Kind::YearMonth) => 4,
+                Some(plain::Kind::MonthDay) => 5,
+                None => 0,
+            }
+        }
+    };
+    if kind_key(&first) != kind_key(&second) {
+        return Err(interp.type_error("formatRange needs two dates of the same kind"));
+    }
+    // Now that the types match, `HandleDateTimeValue` decides: a `ZonedDateTime` has no
+    // format record at all (`formatRange/temporal-zoneddatetime-not-supported.js`).
+    if plain::is_zoned_date_time(interp, &first) {
         return Err(interp.type_error("Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime"));
+    }
+    // An `Instant` pair formats like a `Date` pair, in the formatter's own zone.
+    if let (Some(start_ns), Some(end_ns)) = (instant_first, instant_second) {
+        let Some(bundle) = bundle_of(locale, options) else {
+            return Err(interp.range_error("cannot build a formatter"));
+        };
+        let start = instant_millis(start_ns);
+        let end = instant_millis(end_ns);
+        let start_offset = offset_at(zone, start);
+        let end_offset = offset_at(zone, end);
+        let formatted = bundle
+            .format_range(zone, start_offset, start, end_offset, end)
+            .map_err(|_| interp.range_error("cannot format this range"))?;
+        return Ok(Some((formatted, bundle)));
     }
     let (Some(start), Some(end)) = (
         plain::range_formattable(interp, &first)?,
@@ -1495,11 +1539,10 @@ fn temporal_range(
     if start.calendar != end.calendar {
         return Err(interp.range_error("formatRange needs two Temporal values of one calendar"));
     }
-    if start.kind != end.kind {
-        return Err(interp.type_error("formatRange needs two dates of the same kind"));
-    }
-    let Some(bundle) = bundle_of(locale, options) else {
-        return Err(interp.range_error("cannot build a formatter"));
+    let Some(bundle) = temporal_bundle_of(interp, locale, options, start.kind)? else {
+        return Err(
+            interp.type_error("no overlap between the requested fields and this Temporal type")
+        );
     };
     let formatted = bundle
         .format_range(zone, 0, start.millis, 0, end.millis)

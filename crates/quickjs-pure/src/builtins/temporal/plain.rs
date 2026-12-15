@@ -2547,6 +2547,23 @@ pub(crate) fn range_formattable(
     }))
 }
 
+/// Which of the five plain types a value is, or `None` for anything else.
+///
+/// `Intl.DateTimeFormat`'s `SameTemporalType` needs to *name* the type (not just agree that it
+/// is one), and a `ZonedDateTime` is deliberately not one of the five.
+pub fn kind_of_value(interp: &Interp<'_>, value: &Value) -> Option<Kind> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    kind_of(interp, object)
+}
+
+/// `IsTemporalObject`: whether a value is any of the seven `Temporal` types `Intl` formats —
+/// the five plain ones here, plus `ZonedDateTime` and `Instant`.
+pub fn is_temporal_object(interp: &Interp<'_>, value: &Value) -> bool {
+    is_temporal_plain(interp, value) || is_zoned_date_time(interp, value)
+}
+
 /// Whether a value is one of the five `Temporal` plain types.
 pub fn is_temporal_plain(interp: &Interp<'_>, value: &Value) -> bool {
     let Value::Object(object) = value else {
