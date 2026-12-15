@@ -39,13 +39,18 @@ decision someone has to make rather than work someone has to do; the third is a 
 
    | crate | promised | internal |
    |---|---|---|
-   | `quickjs-pure` | 1524 | 67 |
+   | `quickjs-pure` | 1590 | 67 |
+   | `quickjs-intl` | 1107 | 0 |
    | `quickjs-compile` | 579 | 336 |
    | `quickjs-capi` | 282 | 373 |
    | `quickjs-parse` | 240 | 333 |
    | `quickjs-regexp` | 98 | 0 |
    | `quickjs-gc` | 45 | 0 |
-   | **total** | **2768** | **1109** |
+   | **total** | **3941** | **1109** |
+
+   `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
+   (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1107
+   promised items are a surface an embedder opts into, not something the engine now pulls in.
 
    The `internal` half is the engine's mechanics: the AST (`js_parse::ast`, 311 items — a
    frozen AST would mean "this language will never gain syntax"), the instruction set
@@ -86,13 +91,14 @@ decision someone has to make rather than work someone has to do; the third is a 
 | [`quickjs-parse`](https://crates.io/crates/quickjs-parse) | **yes** | lexer, AST and parser |
 | [`quickjs-compile`](https://crates.io/crates/quickjs-compile) | **yes** | AST to bytecode |
 | [`quickjs-gc`](https://crates.io/crates/quickjs-gc) | **yes** | reference counting with cycle collection |
+| [`quickjs-intl`](https://crates.io/crates/quickjs-intl) | **yes** | the locale and `Temporal` data layer; the one crate allowed a third-party dependency, and **both features are off by default** |
 | `quickjs-host` | no — not published | the `std`/`os` module layer of the CLI |
 | `quickjs-aot` | no — not published | ahead-of-time bytecode, unfinished |
 | `quickjs-cli` | no — not published | the `qjs` stand-in |
 | `quickjs-conformance` | no — not published | the test262 runner and the differential harnesses |
 
-The six published crates are the ones the promise covers. The four unpublished ones are in the
-workspace and are free to change.
+The seven published crates are the ones the promise covers. The four unpublished ones are in
+the workspace and are free to change.
 
 ## What each kind of stability means here
 
@@ -115,7 +121,8 @@ and each has its own promise.
 
 #### Which enums are `#[non_exhaustive]`, and why the rest are not
 
-Thirty-two of the promised enums carry it; the snapshot records which
+Thirty-seven of the promised enums carry it (32 when the snapshot was first cut; five more
+since); the snapshot records which
 (`[non_exhaustive]` in `api-surface.txt`). The split is not "mechanical versus important" —
 it is **whether a caller can act on a variant it has never heard of**:
 
@@ -164,9 +171,26 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
 
 ### What is not promised
 
-- **`Intl` and locale data.** No database is shipped; `toLocaleString` is `toString`. That is
-  visible, and it is not going to be fixed by a patch.
-- **`Temporal`.** Out of scope. The reference does not build it by default either.
+- **`Intl` and locale data — in a default build.** `intl` is a compile-time feature and it is
+  off by default, and a build that has it still answers `typeof Intl === "undefined"` until
+  `--experimental` is passed. That two-switch shape is copied from the reference, which is
+  `CONFIG_TEMPORAL_INTL=y` plus a runtime flag for the same reason. So a plain `cargo build`
+  has no database and `toLocaleString` is `toString`, and no patch will change that — turning
+  the feature on is the only way to get it. **With `--features intl` the six constructors are
+  real** (v0.20.0–v0.22.0): `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`,
+  `ListFormat`, `RelativeTimeFormat`, plus `Intl.Locale` and `Intl.supportedValuesOf`. The
+  locale data is ICU4X `compiled_data` — statically linked, no runtime files, no C. What is
+  *still* not promised is the four `intl402` areas outside M14's scope: `DurationFormat` (104),
+  `Segmenter` (77), `Locale-info` (67), `DisplayNames` (52).
+- **`Temporal` — the same two switches.** `temporal` is a compile-time feature, off by
+  default, and the namespace needs `--experimental` at run time; the reference does not build
+  it by default either. With both on it is implemented rather than stubbed — the `Temporal`
+  namespace, `Instant`, `Now` and the five `Plain*` types' methods (M13 A/B/C, on `main` and
+  unreleased as of this writing), with `test/built-ins/Temporal` at **2614/2637**. Because it
+  is a feature, the default-build test262 numbers still skip all **4626** `Temporal` cases,
+  which is one of the reasons [`test262-status.md`](test262-status.md) §2.1 reports those two
+  suites per area instead of as a percentage: unlocking a feature moves the denominator, not
+  the engine.
 - **`Atomics` and `SharedArrayBuffer`.** This engine is single-threaded; there is nothing to
   wait on. These are the two real losses against the reference and they are permanent.
 - **`ShadowRealm`**, `regexp-duplicate-named-groups`, `import-bytes`, and

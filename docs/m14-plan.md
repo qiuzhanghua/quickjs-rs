@@ -115,6 +115,10 @@ $ grep -E "^(cc|bindgen|libc)" deps.txt
 
 没有 `cc`、`bindgen`、`libc`、`*-sys`。**引擎侧「零 C 依赖」这条能保持。**
 
+> 这是 **Linux 上**量到的树。macOS 上 `temporal_rs` 默认的 `sys-local` 会经 `iana-time-zone`
+> 拉进 `core-foundation-sys`（apple 专属的 FFI 声明，不编 C、不 vendor）；linux 与 windows
+> 目标的闭包里仍然什么都没有。NFR-7 ② 因此按目标平台判，见 §4.2。
+
 ### 3.2 体积必须按部件分期（这是唯一真实成本）
 
 实测各部件 strip 后的二进制增量（空 baseline 332 KB）。**行名是 `icu` 元 crate 里的 `pub mod`**，
@@ -176,7 +180,11 @@ temporal_rs  0.2        rust-version = "1.86.0"
 见 [`m13-plan.md`](m13-plan.md) §4.1。判据从「引擎零依赖」换成三条可分别验证的规则：
 
 1. `quickjs-gc`/`parse`/`compile`/`regexp` 依赖树为空（**不变**）；
-2. **新**：引擎侧任何依赖树里不得出现 `cc`/`bindgen`/`*-sys`/`libc`（比原来更强）；
+2. **新**：引擎侧任何依赖树里不得出现 `cc`/`bindgen`/`libc`；`*-sys` 按目标平台判——跨**多于一个**
+   目标跟随引擎的算违规，只在一个目标出现的（`core-foundation-sys ← iana-time-zone ←
+   temporal_rs`，apple 专属）是平台自己的 FFI 声明，**报 note 不报错**。这处收窄是
+   v0.22.0 之后在 macOS 上撞出来的：同几棵树在 Linux 上绿、macOS 上红（见
+   `handoff.md` §6.5g 与 `docs/requirements.md` NFR-7 ②）；
 3. 可选 feature **默认关**，无 feature 构建的依赖树与今天逐包一致。
 
 ### 4.3 新增 crate：`quickjs-intl`
