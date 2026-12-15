@@ -44,6 +44,11 @@ pub mod regexp;
 mod string;
 mod substitution;
 pub mod symbol;
+/// `Temporal`, only compiled in with the `temporal` feature. Sits next to `intl` and is
+/// behind the same `--experimental` flag, but is a separate feature: `built-ins/Temporal`'s
+/// cases need no CLDR data.
+#[cfg(feature = "temporal")]
+pub mod temporal;
 pub mod typedarray;
 pub mod weak;
 
@@ -128,6 +133,13 @@ pub fn install(interp: &mut Interp<'_>) {
     #[cfg(feature = "intl")]
     if interp.realm.intl_enabled {
         intl::install(interp, &object_proto);
+    }
+    // `Temporal` is a separate feature and a separate namespace: a build with only
+    // `--features temporal` installs this and leaves `typeof Intl === "undefined"`. The two
+    // `if`s are independent on purpose (docs/m13-plan.md §10.3).
+    #[cfg(feature = "temporal")]
+    if interp.realm.temporal_enabled {
+        temporal::install(interp, &object_proto);
     }
     // The typed arrays need `Array.prototype`-style helpers (`join`) and `Symbol.toStringTag`,
     // both of which are installed by now.

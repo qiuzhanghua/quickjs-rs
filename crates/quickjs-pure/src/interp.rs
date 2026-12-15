@@ -217,6 +217,20 @@ pub struct Realm {
     /// flag), and the reason is that a build with the tables is still expected to behave like
     /// a build without them until the script asks for them — `typeof Intl` is the observable.
     pub intl_enabled: bool,
+    /// Whether `Temporal` is installed, i.e. the `--experimental` flag was passed to a
+    /// build that has the `temporal` feature.
+    ///
+    /// A field of its own rather than a second reading of `intl_enabled`, because the two
+    /// features are independent (`quickjs-pure`'s `Cargo.toml` declares them separately):
+    /// `cargo build --features temporal` has a `Temporal` and no `Intl`, and
+    /// `typeof Temporal` has to answer `object` there while `typeof Intl` stays
+    /// `undefined`. Collapsing the two would make `built-ins/Temporal`'s 4,626 cases
+    /// unmeasurable in a build that did not also link the ~2.6 MB of CLDR tables they do
+    /// not need.
+    ///
+    /// Both are still gated on the same `--experimental` flag, which is what the
+    /// reference does (`qjs -e 'typeof Temporal'` is `undefined`).
+    pub temporal_enabled: bool,
     /// `%Locale.prototype%`, so `Intl.Locale`'s `[[Construct]]` has a default prototype
     /// without looking itself up through the global object.
     pub locale_proto: Option<Gc<JsObject>>,
@@ -1511,6 +1525,7 @@ impl<'a> Interp<'a> {
                 finalization_registries: Vec::new(),
                 array_buffer_proto: None,
                 intl_enabled: intl && crate::intl_support::has_intl(),
+                temporal_enabled: intl && crate::intl_support::has_temporal(),
                 locale_proto: None,
                 number_format_proto: None,
                 date_time_format_proto: None,
@@ -1597,6 +1612,15 @@ impl<'a> Interp<'a> {
     /// A `BigInt` value from a computed big integer.
     pub fn bigint(&self, value: crate::bigint::BigInt) -> Value {
         Value::BigInt(Gc::new(self.heap, value))
+    }
+
+    /// A `BigInt` value from an `i128`, which is what `Temporal`'s epoch nanoseconds are.
+    ///
+    /// A named helper rather than `bigint(BigInt::from_i128(…))` at each site because
+    /// `Temporal` produces one on nearly every call — every `Instant` getter, every
+    /// `Duration` field — and the two-step form reads like a conversion that might lose.
+    pub fn bigint_from_i128(&self, value: i128) -> Value {
+        self.bigint(crate::bigint::BigInt::from_i128(value))
     }
 
     /// A string value from bytes that are already WTF-8, which is how a string with an

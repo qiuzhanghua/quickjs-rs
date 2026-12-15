@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3431 promised, 1109 internal, 4540 reachable.
+// Totals: 3583 promised, 1109 internal, 4692 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1569 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1576 promised, 67 internal
 
-## promised (1569 items)
+## promised (1576 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -1858,6 +1858,7 @@ quickjs::Interp::array_like_to_args() | fn(&mut self, value: &Value) -> JsResult
 quickjs::Interp::array_species_create() | fn(&mut self, original: &Value, length: usize) -> JsResult<Gc<JsObject>>
 quickjs::Interp::async_module_execution_fulfilled() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()>
 quickjs::Interp::bigint() | fn(&self, value: crate::bigint::BigInt) -> Value
+quickjs::Interp::bigint_from_i128() | fn(&self, value: i128) -> Value
 quickjs::Interp::builtin_function() | fn(&self, name: &str, length: u32, callable: Callable) -> Gc<JsObject>
 quickjs::Interp::call_value() | fn(&mut self, callee: Value, this: Value, args: Vec<Value>) -> JsResult<Value>
 quickjs::Interp::cancel_timer() | fn(&mut self, id: i32) -> bool
@@ -2316,6 +2317,7 @@ quickjs::bigint::BigInt::bitor() | fn(&self, other: &BigInt) -> BigInt
 quickjs::bigint::BigInt::bitxor() | fn(&self, other: &BigInt) -> BigInt
 quickjs::bigint::BigInt::div_rem() | fn(&self, other: &BigInt) -> Option<(BigInt, BigInt)>
 quickjs::bigint::BigInt::from_f64_truncated() | fn(value: f64) -> BigInt
+quickjs::bigint::BigInt::from_i128() | fn(value: i128) -> BigInt
 quickjs::bigint::BigInt::from_i64() | fn(value: i64) -> BigInt
 quickjs::bigint::BigInt::from_radix() | fn(text: &str, radix: u32) -> Option<BigInt>
 quickjs::bigint::BigInt::from_string() | fn(text: &str) -> Option<BigInt>
@@ -2333,6 +2335,7 @@ quickjs::bigint::BigInt::shr() | fn(&self, bits: u64) -> BigInt
 quickjs::bigint::BigInt::sub() | fn(&self, other: &BigInt) -> BigInt
 quickjs::bigint::BigInt::to_decimal_string() | fn(&self) -> String
 quickjs::bigint::BigInt::to_f64() | fn(&self) -> f64
+quickjs::bigint::BigInt::to_i128() | fn(&self) -> Option<i128>
 quickjs::bigint::BigInt::to_i64() | fn(&self) -> Option<i64>
 quickjs::bigint::BigInt::to_i64_wrapping() | fn(&self) -> i64
 quickjs::bigint::BigInt::to_radix_string() | fn(&self, radix: u32) -> String
@@ -2400,6 +2403,8 @@ quickjs::builtins::regexp::new_regexp | fn(interp: &mut crate::interp::Interp<'_
 quickjs::builtins::symbol | mod
 quickjs::builtins::symbol::install | fn(interp: &mut crate::interp::Interp<'_>)
 quickjs::builtins::symbol::symbol_value | fn(interp: &crate::interp::Interp<'_>, symbol: crate::value::JsSymbol) -> crate::value::Value
+quickjs::builtins::temporal | mod
+quickjs::builtins::temporal::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::this_object | fn(interp: &mut crate::interp::Interp<'_>, this: &crate::value::Value) -> crate::interp::JsResult<js_gc::Gc<crate::object::JsObject>>
 quickjs::builtins::this_string | fn(interp: &crate::interp::Interp<'_>, this: &crate::value::Value) -> Option<String>
 quickjs::builtins::to_string_wtf8 | fn(interp: &mut crate::interp::Interp<'_>, value: &crate::value::Value) -> crate::interp::JsResult<crate::value::Wtf8>
@@ -2485,6 +2490,7 @@ quickjs::interp::Interp::array_like_to_args() | fn(&mut self, value: &Value) -> 
 quickjs::interp::Interp::array_species_create() | fn(&mut self, original: &Value, length: usize) -> JsResult<Gc<JsObject>>
 quickjs::interp::Interp::async_module_execution_fulfilled() | fn(&mut self, module: &Gc<ModuleRecord>) -> JsResult<()>
 quickjs::interp::Interp::bigint() | fn(&self, value: crate::bigint::BigInt) -> Value
+quickjs::interp::Interp::bigint_from_i128() | fn(&self, value: i128) -> Value
 quickjs::interp::Interp::builtin_function() | fn(&self, name: &str, length: u32, callable: Callable) -> Gc<JsObject>
 quickjs::interp::Interp::call_value() | fn(&mut self, callee: Value, this: Value, args: Vec<Value>) -> JsResult<Value>
 quickjs::interp::Interp::cancel_timer() | fn(&mut self, id: i32) -> bool
@@ -2722,6 +2728,7 @@ quickjs::interp::Realm.string_proto | field Option<js_gc::Gc<crate::object::JsOb
 quickjs::interp::Realm.suppressed_error_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.symbol_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.symbol_registry | field std::collections::BTreeMap<String, crate::value::Value>
+quickjs::interp::Realm.temporal_enabled | field bool
 quickjs::interp::Realm.throw_type_error | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.typed_array_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.typed_array_protos | field Vec<js_gc::Gc<crate::object::JsObject>>
@@ -3331,9 +3338,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 618 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 763 promised, 0 internal
 
-## promised (618 items)
+## promised (763 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3938,21 +3945,166 @@ quickjs_intl::intl::relative::round_value | fn(value: f64) -> Option<icu::decima
 quickjs_intl::intl::supported_values | fn(key: &str) -> Option<Vec<String>>
 quickjs_intl::intl::uppercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::temporal | mod
+quickjs_intl::temporal::Duration | struct
+quickjs_intl::temporal::Duration::abs() | fn(&self) -> Self
+quickjs_intl::temporal::Duration::add() | fn(&self, other: &Self) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Duration::blank() | fn() -> Result<Self, TemporalError>
+quickjs_intl::temporal::Duration::compare() | fn(&self, other: &Self) -> Result<i32, TemporalError>
+quickjs_intl::temporal::Duration::fields() | fn(&self) -> [i128; 10]
+quickjs_intl::temporal::Duration::from_partial() | fn(partial: PartialDuration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Duration::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Duration::is_zero() | fn(&self) -> bool
+quickjs_intl::temporal::Duration::negated() | fn(&self) -> Self
+quickjs_intl::temporal::Duration::new() | fn(years: i64, months: i64, weeks: i64, days: i64, hours: i64, minutes: i64, seconds: i64, milliseconds: i64, microseconds: i128, nanoseconds: i128) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Duration::sign() | fn(&self) -> i32
+quickjs_intl::temporal::Duration::subtract() | fn(&self, other: &Self) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Duration::to_iso_string() | fn(&self) -> Result<String, TemporalError>
+quickjs_intl::temporal::Duration::total() | fn(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError>
+quickjs_intl::temporal::ErrorKind | enum
+quickjs_intl::temporal::ErrorKind::Range | variant
+quickjs_intl::temporal::ErrorKind::Syntax | variant
+quickjs_intl::temporal::ErrorKind::Type | variant
+quickjs_intl::temporal::FractionalSecondDigits | enum
+quickjs_intl::temporal::FractionalSecondDigits::Auto | variant
+quickjs_intl::temporal::FractionalSecondDigits::Fixed | variant
+quickjs_intl::temporal::FractionalSecondDigits::from_number() | fn(number: f64) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Instant | struct
 quickjs_intl::temporal::Instant::MAX_EPOCH_MILLISECONDS() | assoc const i64
+quickjs_intl::temporal::Instant::add() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Instant::default_largest_unit() | fn(smallest_unit: Option<Unit>) -> Unit
 quickjs_intl::temporal::Instant::epoch_milliseconds() | fn(&self) -> i64
-quickjs_intl::temporal::Instant::from_epoch_milliseconds() | fn(milliseconds: i64) -> Result<Self, InstantRangeError>
-quickjs_intl::temporal::Instant::from_epoch_nanoseconds() | fn(nanoseconds: i128) -> Result<Self, InstantRangeError>
-quickjs_intl::temporal::Instant::to_iso_string() | fn(&self) -> Result<String, InstantRangeError>
-quickjs_intl::temporal::InstantRangeError | unit struct
+quickjs_intl::temporal::Instant::epoch_nanoseconds() | fn(&self) -> i128
+quickjs_intl::temporal::Instant::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::Instant::from_epoch_milliseconds() | fn(milliseconds: i64) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Instant::from_epoch_nanoseconds() | fn(nanoseconds: i128) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Instant::from_zoned_epoch_nanoseconds() | fn(nanoseconds: i128) -> Option<Self>
+quickjs_intl::temporal::Instant::round() | fn(&self, options: RoundingOptions) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Instant::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::Instant::subtract() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Instant::to_iso_string() | fn(&self, time_zone: Option<temporal_rs::TimeZone>, options: ToStringOptions) -> Result<String, TemporalError>
+quickjs_intl::temporal::Instant::to_json() | fn(&self) -> Result<String, TemporalError>
+quickjs_intl::temporal::Instant::to_zoned_iso() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::Instant::to_zoned_iso_with_epoch() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::Instant::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::IsoFields | struct
+quickjs_intl::temporal::IsoFields.day | field u8
+quickjs_intl::temporal::IsoFields.hour | field u8
+quickjs_intl::temporal::IsoFields.microsecond | field u16
+quickjs_intl::temporal::IsoFields.millisecond | field u16
+quickjs_intl::temporal::IsoFields.minute | field u8
+quickjs_intl::temporal::IsoFields.month | field u8
+quickjs_intl::temporal::IsoFields.nanosecond | field u16
+quickjs_intl::temporal::IsoFields.second | field u8
+quickjs_intl::temporal::IsoFields.year | field i32
+quickjs_intl::temporal::Now | unit struct
+quickjs_intl::temporal::Now::instant() | fn() -> Result<super::Instant, TemporalError>
+quickjs_intl::temporal::Now::iso_fields() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<IsoFields, TemporalError>
+quickjs_intl::temporal::Now::time_zone_id() | fn() -> String
+quickjs_intl::temporal::Now::zoned_iso() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<ZonedFields, TemporalError>
+quickjs_intl::temporal::TemporalError | struct
+quickjs_intl::temporal::TemporalError::kind() | const fn(self) -> ErrorKind
+quickjs_intl::temporal::TemporalError::kind_name() | const fn(self) -> &str
+quickjs_intl::temporal::TemporalError::message() | const fn(self) -> &str
+quickjs_intl::temporal::TemporalError::range_error() | const fn(message: &str) -> Self
+quickjs_intl::temporal::TemporalError::type_error() | const fn(message: &str) -> Self
+quickjs_intl::temporal::ToStringOptions | struct
+quickjs_intl::temporal::ToStringOptions.fractional_second_digits | field Option<FractionalSecondDigits>
+quickjs_intl::temporal::ToStringOptions.rounding_mode | field Option<temporal_rs::options::RoundingMode>
+quickjs_intl::temporal::ToStringOptions.smallest_unit | field Option<temporal_rs::options::Unit>
+quickjs_intl::temporal::ToStringOptions::to_rs() | fn(self) -> temporal_rs::options::ToStringRoundingOptions
+quickjs_intl::temporal::ZonedFields | struct
+quickjs_intl::temporal::ZonedFields.epoch_nanoseconds | field i128
+quickjs_intl::temporal::ZonedFields.fields | field IsoFields
+quickjs_intl::temporal::ZonedFields.offset_nanoseconds | field i64
+quickjs_intl::temporal::ZonedFields.time_zone | field String
+quickjs_intl::temporal::duration | mod
+quickjs_intl::temporal::duration::Duration | struct
+quickjs_intl::temporal::duration::Duration::abs() | fn(&self) -> Self
+quickjs_intl::temporal::duration::Duration::add() | fn(&self, other: &Self) -> Result<Self, TemporalError>
+quickjs_intl::temporal::duration::Duration::blank() | fn() -> Result<Self, TemporalError>
+quickjs_intl::temporal::duration::Duration::compare() | fn(&self, other: &Self) -> Result<i32, TemporalError>
+quickjs_intl::temporal::duration::Duration::fields() | fn(&self) -> [i128; 10]
+quickjs_intl::temporal::duration::Duration::from_partial() | fn(partial: PartialDuration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::duration::Duration::from_str() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::duration::Duration::is_zero() | fn(&self) -> bool
+quickjs_intl::temporal::duration::Duration::negated() | fn(&self) -> Self
+quickjs_intl::temporal::duration::Duration::new() | fn(years: i64, months: i64, weeks: i64, days: i64, hours: i64, minutes: i64, seconds: i64, milliseconds: i64, microseconds: i128, nanoseconds: i128) -> Result<Self, TemporalError>
+quickjs_intl::temporal::duration::Duration::sign() | fn(&self) -> i32
+quickjs_intl::temporal::duration::Duration::subtract() | fn(&self, other: &Self) -> Result<Self, TemporalError>
+quickjs_intl::temporal::duration::Duration::to_iso_string() | fn(&self) -> Result<String, TemporalError>
+quickjs_intl::temporal::duration::Duration::total() | fn(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError>
+quickjs_intl::temporal::error | mod
+quickjs_intl::temporal::error::ErrorKind | enum
+quickjs_intl::temporal::error::ErrorKind::Range | variant
+quickjs_intl::temporal::error::ErrorKind::Syntax | variant
+quickjs_intl::temporal::error::ErrorKind::Type | variant
+quickjs_intl::temporal::error::TemporalError | struct
+quickjs_intl::temporal::error::TemporalError::kind() | const fn(self) -> ErrorKind
+quickjs_intl::temporal::error::TemporalError::kind_name() | const fn(self) -> &str
+quickjs_intl::temporal::error::TemporalError::message() | const fn(self) -> &str
+quickjs_intl::temporal::error::TemporalError::range_error() | const fn(message: &str) -> Self
+quickjs_intl::temporal::error::TemporalError::type_error() | const fn(message: &str) -> Self
 quickjs_intl::temporal::instant | mod
 quickjs_intl::temporal::instant::Instant | struct
 quickjs_intl::temporal::instant::Instant::MAX_EPOCH_MILLISECONDS() | assoc const i64
+quickjs_intl::temporal::instant::Instant::add() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::instant::Instant::default_largest_unit() | fn(smallest_unit: Option<Unit>) -> Unit
 quickjs_intl::temporal::instant::Instant::epoch_milliseconds() | fn(&self) -> i64
-quickjs_intl::temporal::instant::Instant::from_epoch_milliseconds() | fn(milliseconds: i64) -> Result<Self, InstantRangeError>
-quickjs_intl::temporal::instant::Instant::from_epoch_nanoseconds() | fn(nanoseconds: i128) -> Result<Self, InstantRangeError>
-quickjs_intl::temporal::instant::Instant::to_iso_string() | fn(&self) -> Result<String, InstantRangeError>
-quickjs_intl::temporal::instant::InstantRangeError | unit struct
+quickjs_intl::temporal::instant::Instant::epoch_nanoseconds() | fn(&self) -> i128
+quickjs_intl::temporal::instant::Instant::equals() | fn(&self, other: &Self) -> bool
+quickjs_intl::temporal::instant::Instant::from_epoch_milliseconds() | fn(milliseconds: i64) -> Result<Self, TemporalError>
+quickjs_intl::temporal::instant::Instant::from_epoch_nanoseconds() | fn(nanoseconds: i128) -> Result<Self, TemporalError>
+quickjs_intl::temporal::instant::Instant::from_zoned_epoch_nanoseconds() | fn(nanoseconds: i128) -> Option<Self>
+quickjs_intl::temporal::instant::Instant::round() | fn(&self, options: RoundingOptions) -> Result<Self, TemporalError>
+quickjs_intl::temporal::instant::Instant::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::instant::Instant::subtract() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
+quickjs_intl::temporal::instant::Instant::to_iso_string() | fn(&self, time_zone: Option<temporal_rs::TimeZone>, options: ToStringOptions) -> Result<String, TemporalError>
+quickjs_intl::temporal::instant::Instant::to_json() | fn(&self) -> Result<String, TemporalError>
+quickjs_intl::temporal::instant::Instant::to_zoned_iso() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::instant::Instant::to_zoned_iso_with_epoch() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::instant::Instant::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::now | mod
+quickjs_intl::temporal::now::IsoFields | struct
+quickjs_intl::temporal::now::IsoFields.day | field u8
+quickjs_intl::temporal::now::IsoFields.hour | field u8
+quickjs_intl::temporal::now::IsoFields.microsecond | field u16
+quickjs_intl::temporal::now::IsoFields.millisecond | field u16
+quickjs_intl::temporal::now::IsoFields.minute | field u8
+quickjs_intl::temporal::now::IsoFields.month | field u8
+quickjs_intl::temporal::now::IsoFields.nanosecond | field u16
+quickjs_intl::temporal::now::IsoFields.second | field u8
+quickjs_intl::temporal::now::IsoFields.year | field i32
+quickjs_intl::temporal::now::Now | unit struct
+quickjs_intl::temporal::now::Now::instant() | fn() -> Result<super::Instant, TemporalError>
+quickjs_intl::temporal::now::Now::iso_fields() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<IsoFields, TemporalError>
+quickjs_intl::temporal::now::Now::time_zone_id() | fn() -> String
+quickjs_intl::temporal::now::Now::zoned_iso() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<ZonedFields, TemporalError>
+quickjs_intl::temporal::now::ZonedFields | struct
+quickjs_intl::temporal::now::ZonedFields.epoch_nanoseconds | field i128
+quickjs_intl::temporal::now::ZonedFields.fields | field IsoFields
+quickjs_intl::temporal::now::ZonedFields.offset_nanoseconds | field i64
+quickjs_intl::temporal::now::ZonedFields.time_zone | field String
+quickjs_intl::temporal::options | mod
+quickjs_intl::temporal::options::FractionalSecondDigits | enum
+quickjs_intl::temporal::options::FractionalSecondDigits::Auto | variant
+quickjs_intl::temporal::options::FractionalSecondDigits::Fixed | variant
+quickjs_intl::temporal::options::FractionalSecondDigits::from_number() | fn(number: f64) -> Result<Self, TemporalError>
+quickjs_intl::temporal::options::ToStringOptions | struct
+quickjs_intl::temporal::options::ToStringOptions.fractional_second_digits | field Option<FractionalSecondDigits>
+quickjs_intl::temporal::options::ToStringOptions.rounding_mode | field Option<temporal_rs::options::RoundingMode>
+quickjs_intl::temporal::options::ToStringOptions.smallest_unit | field Option<temporal_rs::options::Unit>
+quickjs_intl::temporal::options::ToStringOptions::to_rs() | fn(self) -> temporal_rs::options::ToStringRoundingOptions
+quickjs_intl::temporal::options::is_time_unit | fn(unit: temporal_rs::options::Unit) -> bool
+quickjs_intl::temporal::options::parse_rounding_mode | fn(text: &str) -> Option<temporal_rs::options::RoundingMode>
+quickjs_intl::temporal::options::parse_unit | fn(text: &str) -> Option<temporal_rs::options::Unit>
+quickjs_intl::temporal::types | mod
+quickjs_intl::temporal::types::DifferenceSettings | re-export of temporal_rs::options::DifferenceSettings
+quickjs_intl::temporal::types::PartialDuration | re-export of temporal_rs::partial::PartialDuration
+quickjs_intl::temporal::types::RoundingIncrement | re-export of temporal_rs::options::RoundingIncrement
+quickjs_intl::temporal::types::RoundingMode | re-export of temporal_rs::options::RoundingMode
+quickjs_intl::temporal::types::RoundingOptions | re-export of temporal_rs::options::RoundingOptions
+quickjs_intl::temporal::types::TimeZone | re-export of temporal_rs::TimeZone
+quickjs_intl::temporal::types::Unit | re-export of temporal_rs::options::Unit
 
 ## internal (0 items)
 

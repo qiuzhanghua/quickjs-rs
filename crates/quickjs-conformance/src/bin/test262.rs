@@ -216,8 +216,16 @@ impl Test {
             "Atomics.pause",
             "Atomics.waitAsync",
             "SharedArrayBuffer",
-            "Temporal",
-            "Intl",
+            // `Temporal` and `Intl` are deliberately *not* listed any more. They are behind
+            // `--experimental` and a compile-time feature, and the skip was hiding that:
+            // `built-ins/Temporal` read as 4,626 unsupported cases instead of as a number,
+            // so nothing said which parts of the namespace existed. The two are now measured
+            // like everything else, in a build that has them (`QJS_EXPERIMENTAL=1`), and a
+            // run without the feature fails on `typeof Temporal` rather than skipping —
+            // which is the honest answer, since a test that needs `Temporal` cannot pass
+            // in a build that has none.
+            // "Temporal",
+            // "Intl",
             "tail-call-optimization",
             "decorators",
             // `resizable-arraybuffer` is deliberately *not* listed any more. It was skipped
@@ -282,6 +290,30 @@ impl Test {
         for feature in &self.features {
             if MISSING_FEATURES.contains(&feature.as_str()) {
                 return Some(format!("feature:{feature}"));
+            }
+        }
+        // `Temporal` and `Intl` are conditional on how the run was configured, not on the
+        // engine's capability: they exist only behind `--experimental` **and** a
+        // compile-time feature, and `scripts/test262.sh` sets `QJS_EXPERIMENTAL=1` when it
+        // builds a binary that has them. Two answers, both honest:
+        //
+        //   * `QJS_EXPERIMENTAL` unset — the binary has no `Intl`/`Temporal` at all, so a
+        //     test that names either cannot pass. Skipping keeps `built-ins`/`language`'s
+        //     denominators comparable with the default build's, which is what those runs
+        //     measure.
+        //   * `QJS_EXPERIMENTAL` set — the namespaces exist and the tests are *runnable*.
+        //     Reporting a failure here is the useful answer: it says which case the binding
+        //     layer gets wrong.
+        //
+        // Before this, `"Temporal"` and `"Intl"` were in `MISSING_FEATURES`, and that made
+        // `built-ins/Temporal` read as "4,626 unsupported" no matter how much of the
+        // namespace existed — the same mistake `await-dictionary` and `uint8array-base64`
+        // made, in the place where it costs the most.
+        if std::env::var_os("QJS_EXPERIMENTAL").is_none() {
+            for feature in &self.features {
+                if feature == "Temporal" || feature == "Intl" {
+                    return Some(format!("feature:{feature}"));
+                }
             }
         }
         // Source text is `&str` throughout the lexer, so a **lone surrogate** cannot appear

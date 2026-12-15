@@ -1,8 +1,9 @@
 # M13 计划：Temporal
 
-> 状态：**计划中**。写下 2026-12-09。本文所有「现状」与「上限」数字都是当天实测的，命令附在
-> 各节里，可复现。前置阅读：[`requirements.md`](requirements.md) FR-9 / §8 决策 2、
-> [`m14-plan.md`](m14-plan.md)（同一轮的 Intl）、[`test262-status.md`](test262-status.md)。
+> 状态：**进行中（A 期）**，2026-12-15 开工。写下 2026-12-09。本文所有「现状」与「上限」
+> 数字都是当天实测的，命令附在各节里，可复现。前置阅读：[`requirements.md`](requirements.md)
+> FR-9 / §8 决策 2、[`m14-plan.md`](m14-plan.md)（同一轮的 Intl）、[`test262-status.md`](test262-status.md)。
+> A 期开工时的四项决策见 §10，其中「`Now` 的时间来源」是本轮唯一新增的事实。
 >
 > **本文推翻 2026-11-28 的「M13 不做」决定**，理由见 §1。
 
@@ -258,3 +259,104 @@ A 期结束必须能跑：
 | 绑定层比估计大 | §5.1 的 A 期 533 条门禁：**达不到就停** |
 | `temporal_rs` 拉进一整棵 ICU 树 | 已实测 39 个依赖全 pure Rust；ICU 数据走 `compiled_data`，无运行期文件 |
 | MSRV 不兼容 | 探针未用 MSRV 编译。**A 期第一件事是 `cargo +1.85 check`**；不行就抬 MSRV 并在 NFR-12 写清楚 |
+
+## 10. A 期开工记录（2026-12-15）
+
+四项决策，都是动手前必须先定、定错要重做的，按「影响面」排序。
+
+### 10.1 `Now` 的时间来源：`temporal_rs` 的 `sys-local`，不是自己接 `HostHooks`
+
+`temporal_rs` 0.2.6 的 `default = ["sys-local"]` 已经带了 `web-time` 与
+`iana-time-zone`，`Temporal::local_now()` 读系统时钟、系统时区，**全是纯 Rust**：
+
+```sh
+$ cargo tree -p quickjs-intl --features temporal -e normal --prefix none \
+    | grep -E "iana-time-zone|web-time|libc|winapi|core-foundation"
+iana-time-zone
+web-time
+$ sh scripts/check-no-engine-deps.sh | tail -5
+NFR-7 ok: no cc/bindgen/*-sys/libc in quickjs-pure (any feature set)
+NFR-7 ok: quickjs-intl is pure Rust with intl/temporal on
+```
+
+所以**不需要**自己实现 `HostHooks`。曾经设想的「接 `quickjs-host` 的两个函数」
+是多余的一层：`quickjs-pure` 自己的 `Date.now`（`builtins/date.rs:346`）就是直接读
+`std::time::SystemTime`，`Temporal.Now` 走 `temporal_rs` 的同一条路，两者对
+`Date.now()` 与 `Temporal.Now.instant()` 的一致性没有额外成本。
+
+这一条同时也是 §4.1 第 2 条断言的证据：`iana-time-zone` 在 Linux 上读
+`/etc/localtime` 与 `TZ`，不链 `libc`。
+
+**代价**：`--features temporal` 的依赖闭包从 39 个多两个（`web-time`、
+`iana-time-zone`）。两者都已在 `Cargo.lock` 里，无新增下载。
+
+### 10.2 `temporal_enabled` 与 `intl_enabled` 分开，`any_compiled_in` 不变
+
+`Realm` 现在只有 `intl_enabled`（`interp.rs:219`），由 `intl && has_intl()` 赋值。
+加一个 `temporal_enabled: bool`，由 `intl && has_temporal()` 赋值——**共用一个
+`--experimental` 开关**，两个 feature 各自决定自己有东西可开。理由是参考实现的行为：
+
+```sh
+$ ./oracle/quickjs-master/qjs -e 'print(typeof Temporal)'
+undefined
+$ ./oracle/quickjs-master/qjs --experimental -e 'print(typeof Temporal)'
+object
+```
+
+一个运行期开关、两个编译期 feature，正好对上 §10.3 的「只开 `intl` 不装 `Temporal`」。
+
+`crates/quickjs-pure/src/lib.rs:388` 的 `experimental && any_compiled_in()` 不变：
+它问的是「这个 build 有没有东西可开」，不是「开的是哪一个」。
+
+### 10.3 只编译 `intl` 时，`Temporal` 必须是 `undefined`（不是空对象）
+
+`quickjs-pure` 的两个 feature 独立（`Cargo.toml:36-37`），四种组合都要正确：
+
+| `intl` | `temporal` | `typeof Intl` | `typeof Temporal` |
+|---|---|---|---|
+| 关 | 关 | `undefined` | `undefined` |
+| 开 | 关 | `object` | `undefined` ← 这一格最容易写错 |
+| 关 | 开 | `undefined` | `object` |
+| 开 | 开 | `object` | `object` |
+
+第三、四行是 `built-ins/Temporal` 的 4626 条要的：它们只要 `temporal`，不装 `Intl`。
+所以 `builtins/mod.rs` 的安装块要拆成两个独立的 `if`，不是一个 `if` 里套两个 `install`。
+
+### 10.4 A 期的顺序：命名空间壳先于 `Now`，`Duration` 先于 `Instant.prototype`
+
+三处依赖是硬的，顺序不能换：
+
+1. **`Temporal` 命名空间壳 + 9 个属性**先做。它让 root 的 5 条（`prop-desc`、
+   `keys`、`getOwnPropertyNames`、`toStringTag` 两条）立即可测，也是后面每一个
+   构造器的安置点。
+2. **`Now` 的 6 个方法**（实测参考导出的 `getOwnPropertyNames(Temporal.Now)` 是
+   `instant,plainDateISO,plainDateTimeISO,plainTimeISO,zonedDateTimeISO,timeZoneId`，
+   6 个不是 7 —— §5 表里的 66 条含 2 条 `toStringTag` 与若干 `prop-desc`）在
+   `Instant` 之前做：`Now.instant()` 是 `Instant` 的第一个真实生产者，
+   写它的时候 `Instant` 的内部槽格式才第一次被确定下来。
+3. **`Duration` 的最小可构造面**在 `Instant.prototype.add/subtract/since/until`
+   之前。这四个方法（28+27+71+70 = 196 条，占 `Instant` 的 42%）的签名里有
+   `Duration`，先做 `Instant` 的 `toString`/`epochMilliseconds` 那一批（`round`/
+   `equals`/`toZonedDateTimeISO`/`toJSON`/`valueOf`），再做 `Duration`，最后回头补
+   这四个。
+
+`toZonedDateTimeISO`（19 条）要 `ZonedDateTime`，那是 D 期。A 期先让它抛
+`TypeError`（`"not implemented"`）还是先做一个最小 `ZonedDateTime`？**先不做**：
+19 条里 12 条测的是参数校验（时区字符串能不能解析），这些可以用
+`temporal_rs::TimeZone` 单独验；剩下的本来就要等 D 期，不占 A 期的 533 分母预算。
+
+### 10.5 门禁怎么算
+
+§5.1 说 533 条、95%。开工时按文件数重算一遍（`find … -name '*.js' | wc -l`）：
+
+| 目录 | 条数 |
+|---|---|---|
+| `Temporal/Instant` | 467 |
+| `Temporal/Now` | 66 |
+| `Temporal` root（`prop-desc`/`keys`/`getOwnPropertyNames`） | 3 |
+| `Temporal/toStringTag` | 2 |
+| **合计** | **538** |
+
+95% 即 **511 条**。其中 19 条 `toZonedDateTimeISO` 与 2 条 `toLocaleString`（要
+`Intl` 的 `toLocaleString`，`intl402/Temporal` 那批）按 §10.4 排除后，分母
+517、目标 491。

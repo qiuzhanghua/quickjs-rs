@@ -163,6 +163,51 @@ impl BigInt {
         BigInt::from_u64_magnitude(value)
     }
 
+    /// The value of an `i128`, which is what `Temporal`'s epoch nanoseconds need.
+    ///
+    /// A separate constructor rather than a widening of `from_i64` because the magnitude is
+    /// four words and `from_u64_magnitude` builds two — going up first and then shifting
+    /// would be the same arithmetic with an extra step to get wrong.
+    pub fn from_i128(value: i128) -> BigInt {
+        let negative = value < 0;
+        let magnitude = value.unsigned_abs();
+        let mut mag = vec![
+            magnitude as u32,
+            (magnitude >> 32) as u32,
+            (magnitude >> 64) as u32,
+            (magnitude >> 96) as u32,
+        ];
+        bigint_trim(&mut mag);
+        BigInt {
+            negative: negative && !mag.is_empty(),
+            mag,
+        }
+    }
+
+    /// The value as an `i128` when it fits, or `None`.
+    ///
+    /// `Temporal.Instant`'s `[[EpochNanoseconds]]` is an `i128` in every engine that has one,
+    /// and its bound (±8.64e21) leaves 35 bits of headroom, so the conversion is exact in
+    /// practice and total in principle: a value outside it is not an instant.
+    pub fn to_i128(&self) -> Option<i128> {
+        if self.mag.len() > 4 {
+            return None;
+        }
+        let mut magnitude: u128 = 0;
+        for (index, word) in self.mag.iter().enumerate() {
+            magnitude |= u128::from(*word) << (32 * index);
+        }
+        if self.negative {
+            // `-(i128::MIN as u128)` overflows, so the bound is checked on the magnitude.
+            if magnitude > i128::MIN.unsigned_abs() {
+                return None;
+            }
+            Some((magnitude as i128).wrapping_neg())
+        } else {
+            i128::try_from(magnitude).ok()
+        }
+    }
+
     /// The low 64 bits, as the two's-complement bit pattern.
     ///
     /// `BigInt::asIntN(64, v)` / `asUintN(64, v)`: a typed array stores the value modulo
