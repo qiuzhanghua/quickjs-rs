@@ -769,7 +769,12 @@ impl Value {
                 let (a, b) = (self.to_number(), other.to_number());
                 a == b
             }
-            (Value::String(a), Value::String(b)) => a.as_str() == b.as_str(),
+            // WTF-8 bytes, which the canonical encoding makes equal to code-unit equality.
+            // `as_str()` would be wrong here: it is `None` for a string with an unpaired
+            // surrogate, and `None == None` made `"\ud800" === "\udc00"` **true** — two
+            // different strings added together (`"\ud800" + "x"`) are a different string from
+            // `"\udc00" + "x"` but compared equal, and so did `"\ud800" === "\ud800 "`.
+            (Value::String(a), Value::String(b)) => a.wtf8() == b.wtf8(),
             // Two bigints compare by value, because the representation is canonical —
             // `2n ** 1000n` computed twice is one value, not two handles.
             (Value::BigInt(a), Value::BigInt(b)) => **a == **b,
@@ -829,7 +834,7 @@ impl Value {
         match (self, other) {
             (Value::Undefined | Value::Null, Value::Undefined | Value::Null) => true,
             (Value::Undefined | Value::Null, _) | (_, Value::Undefined | Value::Null) => false,
-            (Value::String(a), Value::String(b)) => a.as_str() == b.as_str(),
+            (Value::String(a), Value::String(b)) => a.wtf8() == b.wtf8(),
             (Value::Symbol(a), Value::Symbol(b)) => a.ptr_eq(b),
             (Value::Bool(a), Value::Bool(b)) => a == b,
             // A bigint equals another bigint by value, a string that spells it exactly, or a

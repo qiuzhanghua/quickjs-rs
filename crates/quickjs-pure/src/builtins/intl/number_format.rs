@@ -270,7 +270,7 @@ pub(super) fn fallback_symbol(interp: &mut Interp<'_>) -> Gc<crate::value::JsSym
 /// tag's value is kept, and if there is no tag value either, the locale's default is used.
 /// Everything else in the `-u-` extension is dropped, because `%NumberFormat%` has no say in
 /// it (`ju-cu-USD` resolves to `ja`, not `ja-JP-u-cu-usd`).
-fn resolve_locale(
+pub(super) fn resolve_locale(
     interp: &mut Interp<'_>,
     requested: &[String],
     numbered: Option<String>,
@@ -1188,10 +1188,38 @@ fn this_number_format(interp: &mut Interp<'_>, this: &Value) -> JsResult<(String
 }
 
 /// `§15.3.6` — `formatToParts`.
+///
+/// `ToIntlMathematicalValue` is the same conversion `format` does, so a **string** or
+/// **BigInt** argument has to keep its exact digits here too. `format` has had that path
+/// since `format-fraction-digits*`; without it here, `NumberFormat.formatToParts("0.000001")`
+/// answered `0.000000999` while `format` answered `0.000001` — and `Intl.DurationFormat`'s
+/// own test oracle reads the parts, so the two views of the same number disagreed.
 fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (locale, options) = this_number_format(interp, &this)?;
+    if let Some((negative, digits)) = exact_digits(&arg(args, 0)) {
+        return format_parts_from_decimal(interp, &locale, &options, negative, &digits);
+    }
     let number = interp.to_js_number(&arg(args, 0))?;
     format_parts(interp, &locale, &options, number)
+}
+
+/// The exact decimal digits of an argument, when it has any: a `BigInt`, or a `String` that
+/// spells a plain decimal number.
+///
+/// `None` for everything else, including `"Infinity"` and `"NaN"` — those go down the ordinary
+/// `ToNumber` path, which is where they are rendered.
+fn exact_digits(value: &Value) -> Option<(bool, String)> {
+    match value {
+        Value::BigInt(big) => {
+            let text = big.to_radix_string(10);
+            Some(match text.strip_prefix('-') {
+                Some(rest) => (true, rest.to_string()),
+                None => (false, text),
+            })
+        }
+        Value::String(text) => split_decimal(&text.to_string_lossy()),
+        _ => None,
+    }
 }
 
 /// `§15.3.7` — `formatRange`.
@@ -1297,7 +1325,7 @@ fn format_value(
 }
 
 #[cfg(feature = "intl")]
-fn format_parts(
+pub(super) fn format_parts(
     interp: &mut Interp<'_>,
     locale: &str,
     options: &Value,
@@ -1311,6 +1339,48 @@ fn format_parts(
         .map(|part| part_object(interp, part_kind(part.kind), &part.value))
         .collect();
     Ok(Value::Object(interp.new_array(elements)))
+}
+
+/// `formatToParts` for a number given as an **exact decimal string**.
+///
+/// `Intl.DurationFormat` needs this: it folds seconds with the sub-second units in integer
+/// nanoseconds and hands the result over as digits, and converting through `f64` first would
+/// print `444.055005999` for `444.055006`. The string path of `format` has had the same
+/// treatment since `format-fraction-digits*`; this is the parts half of it.
+#[cfg(feature = "intl")]
+pub(super) fn format_parts_from_decimal(
+    interp: &mut Interp<'_>,
+    locale: &str,
+    options: &Value,
+    negative: bool,
+    digits: &str,
+) -> JsResult<Value> {
+    let (intl_options, symbols) = bridge(locale, options);
+    let formatted = quickjs_intl::intl::number::format_integer_digits(
+        digits,
+        negative,
+        &intl_options,
+        &symbols,
+    );
+    let elements = formatted
+        .parts
+        .iter()
+        .map(|part| part_object(interp, part_kind(part.kind), &part.value))
+        .collect();
+    Ok(Value::Object(interp.new_array(elements)))
+}
+
+#[cfg(not(feature = "intl"))]
+fn format_parts_from_decimal(
+    interp: &mut Interp<'_>,
+    _locale: &str,
+    _options: &Value,
+    _negative: bool,
+    digits: &str,
+) -> JsResult<Value> {
+    Ok(Value::Object(
+        interp.new_array(vec![part_object(interp, "integer", digits)]),
+    ))
 }
 
 #[cfg(not(feature = "intl"))]

@@ -1469,14 +1469,30 @@ fn duration_to_json(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
 
 /// `Temporal.Duration.prototype.toLocaleString`.
 ///
-/// `Intl.DurationFormat` is not implemented, so the reference's answer is `toString()`'s:
-/// the spec's `toLocaleString` for `Duration` falls back to an ISO string.
+/// The Temporal proposal routes it through `Intl.DurationFormat` with the same arguments, so
+/// `returns-same-results-as-DurationFormat.js` compares the two entry points directly. With
+/// the `intl` feature off there is no `DurationFormat` to build, and the answer falls back to
+/// `toString()`'s ISO string.
 fn duration_to_locale_string(
     interp: &mut Interp<'_>,
     this: Value,
-    _args: &[Value],
+    args: &[Value],
 ) -> JsResult<Value> {
-    duration_to_json(interp, this, &[])
+    let _ = this_duration(interp, &this)?;
+    #[cfg(feature = "intl")]
+    {
+        return crate::builtins::intl::format_duration_for_to_locale_string(
+            interp,
+            this,
+            arg(args, 0),
+            arg(args, 1),
+        );
+    }
+    #[cfg(not(feature = "intl"))]
+    {
+        let _ = args;
+        duration_to_json(interp, this, &[])
+    }
 }
 
 fn duration_value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

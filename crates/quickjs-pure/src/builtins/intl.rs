@@ -30,10 +30,13 @@ use crate::value::Value;
 /// that a failure message can say which brand check failed.
 mod collator;
 mod date_time_format;
+mod display_names;
+mod duration_format;
 mod list_format;
 mod number_format;
 mod plural_rules;
 mod relative_time_format;
+mod segmenter;
 
 /// `Date.prototype.toLocaleString`'s formatting half, re-exported so `date.rs` does not have
 /// to reach into the `Intl` module's internals.
@@ -52,6 +55,10 @@ pub use date_time_format::{
     format_temporal_for_to_locale_string, format_time_for_to_locale_string,
     format_year_month_for_to_locale_string, format_zoned_for_to_locale_string,
 };
+
+/// `Temporal.Duration.prototype.toLocaleString`'s formatting half.
+#[cfg(all(feature = "intl", feature = "temporal"))]
+pub use duration_format::format_duration_for_to_locale_string;
 
 /// `BigInt.prototype.toLocaleString`'s formatting half, re-exported so `bigint.rs` does not
 /// have to reach into the `Intl` module's internals.
@@ -140,6 +147,15 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     list_format::install(interp, &intl, object_proto);
     // `Intl.RelativeTimeFormat` (§17), whose patterns are CLDR's plural-sensitive ones.
     relative_time_format::install(interp, &intl, object_proto);
+    // `Intl.Segmenter` (§18), the one constructor whose answer is UAX #29 break
+    // opportunities rather than formatted text.
+    segmenter::install(interp, &intl, object_proto);
+    // `Intl.DisplayNames` (§12), the one constructor whose output is a single name rather
+    // than a formatted value.
+    display_names::install(interp, &intl, object_proto);
+    // `Intl.DurationFormat`, which formats through `NumberFormat` and `ListFormat` rather
+    // than a pattern of its own.
+    duration_format::install(interp, &intl, object_proto);
 
     let global = interp.realm.global.clone();
     global.define(

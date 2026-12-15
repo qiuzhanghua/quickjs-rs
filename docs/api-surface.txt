@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4097 promised, 1111 internal, 5208 reachable.
+// Totals: 4157 promised, 1111 internal, 5268 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1603 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1609 promised, 67 internal
 
-## promised (1603 items)
+## promised (1609 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2383,6 +2383,7 @@ quickjs::builtins::intl::Required::Date | variant
 quickjs::builtins::intl::Required::Time | variant
 quickjs::builtins::intl::canonicalize_locale_list | fn(interp: &mut crate::interp::Interp<'_>, locales: crate::value::Value) -> crate::interp::JsResult<Vec<String>>
 quickjs::builtins::intl::format_bigint_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, digits: &str, negative: bool, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_duration_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, duration: crate::value::Value, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<crate::value::Value>
 quickjs::builtins::intl::format_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, epoch_ms: f64, locales: crate::value::Value, options: crate::value::Value, required: Required, defaults: Defaults) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_iso_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, fields: quickjs_intl::temporal::IsoFields, locales: crate::value::Value, options: crate::value::Value, required: Required, defaults: Defaults) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_month_day_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, month: u8, day: u8, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
@@ -2718,7 +2719,9 @@ quickjs::interp::Realm.data_view_proto | field Option<js_gc::Gc<crate::object::J
 quickjs::interp::Realm.date_proto | field js_gc::Gc<crate::object::JsObject>
 quickjs::interp::Realm.date_time_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.declared | field Vec<String>
+quickjs::interp::Realm.display_names_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.disposable_stack_proto | field Option<js_gc::Gc<crate::object::JsObject>>
+quickjs::interp::Realm.duration_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.error_proto | field js_gc::Gc<crate::object::JsObject>
 quickjs::interp::Realm.errors | field std::collections::BTreeMap<&str, js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.finalization_registries | field Vec<js_gc::WeakGc<crate::object::JsObject>>
@@ -2750,6 +2753,9 @@ quickjs::interp::Realm.promise_proto | field Option<js_gc::Gc<crate::object::JsO
 quickjs::interp::Realm.regexp_ctor | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.regexp_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.relative_time_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
+quickjs::interp::Realm.segment_iterator_proto | field Option<js_gc::Gc<crate::object::JsObject>>
+quickjs::interp::Realm.segmenter_proto | field Option<js_gc::Gc<crate::object::JsObject>>
+quickjs::interp::Realm.segments_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.set_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.string_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.suppressed_error_proto | field Option<js_gc::Gc<crate::object::JsObject>>
@@ -3365,9 +3371,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 1248 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 1302 promised, 0 internal
 
-## promised (1248 items)
+## promised (1302 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3699,6 +3705,42 @@ quickjs_intl::intl::datetime::timezone::TimeZoneSpec::utc() | fn() -> Self
 quickjs_intl::intl::datetime::timezone::format_offset | fn(minutes: i32) -> String
 quickjs_intl::intl::datetime::timezone::parse_offset | fn(text: &str) -> Option<i32>
 quickjs_intl::intl::datetime::timezone::system_zone | fn() -> TimeZoneSpec
+quickjs_intl::intl::displaynames | mod
+quickjs_intl::intl::displaynames::DisplayNames | struct
+quickjs_intl::intl::displaynames::DisplayNames::of() | fn(&self, code: &str) -> Result<Option<String>, InvalidCode>
+quickjs_intl::intl::displaynames::DisplayNames::options() | fn(&self) -> Options
+quickjs_intl::intl::displaynames::DisplayNames::try_new() | fn(locale: &str, options: Options) -> Result<Self, ()>
+quickjs_intl::intl::displaynames::Fallback | enum
+quickjs_intl::intl::displaynames::Fallback::Code | variant
+quickjs_intl::intl::displaynames::Fallback::None | variant
+quickjs_intl::intl::displaynames::Fallback::as_str() | const fn(self) -> &str
+quickjs_intl::intl::displaynames::Fallback::from_str() | fn(text: &str) -> Option<Fallback>
+quickjs_intl::intl::displaynames::InvalidCode | unit struct
+quickjs_intl::intl::displaynames::LanguageDisplay | enum
+quickjs_intl::intl::displaynames::LanguageDisplay::Dialect | variant
+quickjs_intl::intl::displaynames::LanguageDisplay::Standard | variant
+quickjs_intl::intl::displaynames::LanguageDisplay::as_str() | const fn(self) -> &str
+quickjs_intl::intl::displaynames::LanguageDisplay::from_str() | fn(text: &str) -> Option<LanguageDisplay>
+quickjs_intl::intl::displaynames::Options | struct
+quickjs_intl::intl::displaynames::Options.fallback | field Fallback
+quickjs_intl::intl::displaynames::Options.language_display | field LanguageDisplay
+quickjs_intl::intl::displaynames::Options.style | field Style
+quickjs_intl::intl::displaynames::Options.type_ | field Type
+quickjs_intl::intl::displaynames::Style | enum
+quickjs_intl::intl::displaynames::Style::Long | variant
+quickjs_intl::intl::displaynames::Style::Narrow | variant
+quickjs_intl::intl::displaynames::Style::Short | variant
+quickjs_intl::intl::displaynames::Style::as_str() | const fn(self) -> &str
+quickjs_intl::intl::displaynames::Style::from_str() | fn(text: &str) -> Option<Style>
+quickjs_intl::intl::displaynames::Type | enum
+quickjs_intl::intl::displaynames::Type::Calendar | variant
+quickjs_intl::intl::displaynames::Type::Currency | variant
+quickjs_intl::intl::displaynames::Type::DateTimeField | variant
+quickjs_intl::intl::displaynames::Type::Language | variant
+quickjs_intl::intl::displaynames::Type::Region | variant
+quickjs_intl::intl::displaynames::Type::Script | variant
+quickjs_intl::intl::displaynames::Type::as_str() | const fn(self) -> &str
+quickjs_intl::intl::displaynames::Type::from_str() | fn(text: &str) -> Option<Type>
 quickjs_intl::intl::list | mod
 quickjs_intl::intl::list::ListPart | struct
 quickjs_intl::intl::list::ListPart.element | field bool
@@ -3740,6 +3782,7 @@ quickjs_intl::intl::locale::LocaleParts.variants | field Option<String>
 quickjs_intl::intl::locale::LocaleParts::to_locale_id() | fn(&self) -> Result<LocaleId, LocaleError>
 quickjs_intl::intl::locale::RELEVANT_EXTENSION_KEYS | const [&str; 6]
 quickjs_intl::intl::locale::canonicalize_unicode_type | fn(key: &str, value: &str) -> Option<&str>
+quickjs_intl::intl::locale::has_language_data | fn(tag: &str) -> bool
 quickjs_intl::intl::locale::is_language_subtag | fn(s: &str) -> bool
 quickjs_intl::intl::locale::is_region_subtag | fn(s: &str) -> bool
 quickjs_intl::intl::locale::is_script_subtag | fn(s: &str) -> bool
@@ -3919,6 +3962,9 @@ quickjs_intl::intl::number::percent::resolve | fn(locale: &icu::locale::Locale) 
 quickjs_intl::intl::number::symbols_for | fn(locale: &icu::locale::Locale, numbering_system: Option<&str>) -> Symbols
 quickjs_intl::intl::number::symbols_for_tag | fn(tag: &str, numbering_system: Option<&str>) -> Symbols
 quickjs_intl::intl::number::unit | mod
+quickjs_intl::intl::number::unit::Plural | enum
+quickjs_intl::intl::number::unit::Plural::One | variant
+quickjs_intl::intl::number::unit::Plural::Other | variant
 quickjs_intl::intl::number::unit::SANCTIONED_SIMPLE_UNITS | const &[&str]
 quickjs_intl::intl::number::unit::UnitAffix | struct
 quickjs_intl::intl::number::unit::UnitAffix.prefix | field Option<UnitPiece>
@@ -3931,7 +3977,8 @@ quickjs_intl::intl::number::unit::UnitWidth::Long | variant
 quickjs_intl::intl::number::unit::UnitWidth::Narrow | variant
 quickjs_intl::intl::number::unit::UnitWidth::Short | variant
 quickjs_intl::intl::number::unit::is_well_formed | fn(unit: &str) -> bool
-quickjs_intl::intl::number::unit::resolve | fn(locale: &icu::locale::Locale, unit: &str, width: UnitWidth) -> Option<UnitAffix>
+quickjs_intl::intl::number::unit::plural_for | fn(locale: &icu::locale::Locale, value: f64) -> Plural
+quickjs_intl::intl::number::unit::resolve | fn(locale: &icu::locale::Locale, unit: &str, width: UnitWidth, plural: Plural) -> Option<UnitAffix>
 quickjs_intl::intl::options | mod
 quickjs_intl::intl::options::OptionError | enum
 quickjs_intl::intl::options::OptionError::Invalid | variant
@@ -4002,6 +4049,19 @@ quickjs_intl::intl::relative::Unit::from_str() | fn(value: &str) -> Option<Self>
 quickjs_intl::intl::relative::format | fn(tag: &str, style: Style, numeric: Numeric, unit: Unit, value: f64) -> Vec<RelativePart>
 quickjs_intl::intl::relative::format_to_string | fn(tag: &str, style: Style, numeric: Numeric, unit: Unit, value: f64) -> String
 quickjs_intl::intl::relative::round_value | fn(value: f64) -> Option<icu::decimal::input::Decimal>
+quickjs_intl::intl::segmenter | mod
+quickjs_intl::intl::segmenter::Granularity | enum
+quickjs_intl::intl::segmenter::Granularity::Grapheme | variant
+quickjs_intl::intl::segmenter::Granularity::Sentence | variant
+quickjs_intl::intl::segmenter::Granularity::Word | variant
+quickjs_intl::intl::segmenter::Granularity::as_str() | const fn(self) -> &str
+quickjs_intl::intl::segmenter::Granularity::from_str() | fn(text: &str) -> Option<Granularity>
+quickjs_intl::intl::segmenter::Segment | struct
+quickjs_intl::intl::segmenter::Segment.end | field usize
+quickjs_intl::intl::segmenter::Segment.index | field usize
+quickjs_intl::intl::segmenter::Segment.word_like | field Option<bool>
+quickjs_intl::intl::segmenter::containing | fn(granularity: Granularity, text: &str, index: usize) -> Option<Segment>
+quickjs_intl::intl::segmenter::segments | fn(granularity: Granularity, text: &str) -> Vec<Segment>
 quickjs_intl::intl::supported_values | fn(key: &str) -> Option<Vec<String>>
 quickjs_intl::intl::uppercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::temporal | mod

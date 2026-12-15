@@ -144,7 +144,12 @@ pub struct UnitAffix {
 /// The two halves are not the same width: CLDR's `per` units take the numerator at the
 /// requested width but always the denominator's **narrow** name for short/narrow
 /// (`en` writes `"km/h"`, never `"km/hr"`) and its long name for long.
-pub fn resolve(locale: &icu::locale::Locale, unit: &str, width: UnitWidth) -> Option<UnitAffix> {
+pub fn resolve(
+    locale: &icu::locale::Locale,
+    unit: &str,
+    width: UnitWidth,
+    plural: Plural,
+) -> Option<UnitAffix> {
     let mut locale = locale.clone();
     icu::locale::LocaleExpander::new_extended().maximize(&mut locale.id);
 
@@ -159,8 +164,8 @@ pub fn resolve(locale: &icu::locale::Locale, unit: &str, width: UnitWidth) -> Op
     // `meter-per-second-squared` is rejected by `IsWellFormedUnitIdentifier` long before this
     // point, so at most one `-per-` can appear.
     match unit.split_once("-per-") {
-        Some((numerator, denominator)) => composite(&locale, numerator, denominator, width),
-        None => simple(&locale, unit, width),
+        Some((numerator, denominator)) => composite(&locale, numerator, denominator, width, plural),
+        None => simple(&locale, unit, width, plural),
     }
 }
 
@@ -207,8 +212,13 @@ fn percent_affix(locale: &icu::locale::Locale, width: UnitWidth) -> UnitAffix {
 }
 
 /// A simple unit's affix: whatever the category marker holds for `"{width}-{unit}"`.
-fn simple(locale: &icu::locale::Locale, unit: &str, width: UnitWidth) -> Option<UnitAffix> {
-    let rendered = simple_pattern(locale, unit, width, Plural::Other)?;
+fn simple(
+    locale: &icu::locale::Locale,
+    unit: &str,
+    width: UnitWidth,
+    plural: Plural,
+) -> Option<UnitAffix> {
+    let rendered = simple_pattern(locale, unit, width, plural)?;
     affix_from_pattern(&rendered)
 }
 
@@ -219,6 +229,7 @@ fn composite(
     numerator: &str,
     denominator: &str,
     width: UnitWidth,
+    plural: Plural,
 ) -> Option<UnitAffix> {
     // Speed is its own CLDR category, not a `per` composition: `ja` writes `"時速 987
     // キロメートル"` and `ko` `"시속 987킬로미터"` rather than the generic `"…毎…"`/`"…당 …"`
@@ -229,7 +240,7 @@ fn composite(
         return Some(affix);
     }
 
-    let numerator_pattern = simple_pattern(locale, numerator, width, Plural::Other)?;
+    let numerator_pattern = simple_pattern(locale, numerator, width, plural)?;
     let denominator_text = denominator_name(locale, denominator, width)?;
     let pattern = per_pattern(locale, width)?;
     if !pattern.contains("{0}") || !pattern.contains("{1}") {
@@ -624,11 +635,74 @@ fn simple_text(candidates: [Option<String>; 3]) -> Option<String> {
 
 /// Which CLDR plural category a unit name is taken from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Plural {
+pub enum Plural {
     /// `"hour"` — the form that follows `per`.
     One,
     /// `"hours"` — the form the number itself selects by default.
     Other,
+}
+
+/// The plural category `value` selects in `locale`, reduced to the two forms every unit
+/// name has data for.
+///
+/// Until this existed the unit affixes were always taken from the `other` category, so
+/// `new Intl.NumberFormat("en", {style: "unit", unit: "day"}).format(1)` answered
+/// `"1 days"` — and `DurationFormat`, which formats every unit through `NumberFormat`,
+/// printed `"1 days, 01:02"` for `{days: 1, minutes: 1, seconds: 2}`.
+#[must_use]
+pub fn plural_for(locale: &icu::locale::Locale, value: f64) -> Plural {
+    let mut parsed = locale.clone();
+    icu::locale::LocaleExpander::new_extended().maximize(&mut parsed.id);
+    let Some(rules) = plural_rules(&parsed) else {
+        return Plural::Other;
+    };
+    let magnitude = value.abs();
+    let operands = if magnitude.fract() == 0.0 && magnitude < 1e15 {
+        icu::plurals::PluralOperands::from(magnitude as u64)
+    } else {
+        match decimal_operands(&format!("{magnitude}")) {
+            Some(operands) => operands,
+            None => return Plural::Other,
+        }
+    };
+    match rules.category_for(operands) {
+        icu::plurals::PluralCategory::One => Plural::One,
+        _ => Plural::Other,
+    }
+}
+
+/// `PluralOperands` for a plain decimal string — `"1.5"` is `i=1, v=1, f=5`.
+///
+/// `PluralOperands::from_str` exists but is behind `datagen`, so the six fields are filled in
+/// here; `RawPluralOperands` is the public constructor for them.
+fn decimal_operands(text: &str) -> Option<icu::plurals::PluralOperands> {
+    let (integer, fraction) = match text.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (text, ""),
+    };
+    let i: u64 = integer.parse().ok()?;
+    let trimmed = fraction.trim_end_matches('0');
+    let f: u64 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().ok()?
+    };
+    let t: u64 = if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.parse().ok()?
+    };
+    Some(
+        icu::plurals::RawPluralOperands {
+            i,
+            v: fraction.len(),
+            w: trimmed.len(),
+            f,
+            t,
+            c: 0,
+        }
+        .into(),
+    )
 }
 
 /// CLDR's `per` pattern for `locale` at `width`.
@@ -718,31 +792,67 @@ mod tests {
     #[test]
     fn en_composites_use_the_narrow_denominator() {
         // `"km/h"`, not `"km/hr"`: the denominator takes its narrow name.
-        let affix = resolve(&locale("en-US"), "kilometer-per-hour", UnitWidth::Short).unwrap();
+        let affix = resolve(
+            &locale("en-US"),
+            "kilometer-per-hour",
+            UnitWidth::Short,
+            Plural::Other,
+        )
+        .unwrap();
         assert_eq!(
             pieces(&affix),
             (String::new(), String::new(), "km/h".into(), " ".into())
         );
-        let affix = resolve(&locale("en-US"), "kilometer-per-hour", UnitWidth::Narrow).unwrap();
+        let affix = resolve(
+            &locale("en-US"),
+            "kilometer-per-hour",
+            UnitWidth::Narrow,
+            Plural::Other,
+        )
+        .unwrap();
         assert_eq!(pieces(&affix).2, "km/h");
         assert_eq!(pieces(&affix).3, "");
-        let affix = resolve(&locale("en-US"), "kilometer-per-hour", UnitWidth::Long).unwrap();
+        let affix = resolve(
+            &locale("en-US"),
+            "kilometer-per-hour",
+            UnitWidth::Long,
+            Plural::Other,
+        )
+        .unwrap();
         assert_eq!(pieces(&affix).2, "kilometers per hour");
     }
 
     #[test]
     fn ja_and_zh_put_the_unit_on_both_sides() {
-        let affix = resolve(&locale("ja-JP"), "kilometer-per-hour", UnitWidth::Long).unwrap();
+        let affix = resolve(
+            &locale("ja-JP"),
+            "kilometer-per-hour",
+            UnitWidth::Long,
+            Plural::Other,
+        )
+        .unwrap();
         assert_eq!(
             pieces(&affix),
             ("時速".into(), " ".into(), "キロメートル".into(), " ".into())
         );
-        let affix = resolve(&locale("zh-TW"), "kilometer-per-hour", UnitWidth::Long).unwrap();
+        let affix = resolve(
+            &locale("zh-TW"),
+            "kilometer-per-hour",
+            UnitWidth::Long,
+            Plural::Other,
+        )
+        .unwrap();
         assert_eq!(
             pieces(&affix),
             ("每小時".into(), " ".into(), "公里".into(), " ".into())
         );
-        let affix = resolve(&locale("ko-KR"), "kilometer-per-hour", UnitWidth::Long).unwrap();
+        let affix = resolve(
+            &locale("ko-KR"),
+            "kilometer-per-hour",
+            UnitWidth::Long,
+            Plural::Other,
+        )
+        .unwrap();
         assert_eq!(
             pieces(&affix),
             ("시속".into(), " ".into(), "킬로미터".into(), "".into())
@@ -751,9 +861,9 @@ mod tests {
 
     #[test]
     fn percent_unit_uses_the_sign_short_and_the_word_long() {
-        let affix = resolve(&locale("en-US"), "percent", UnitWidth::Short).unwrap();
+        let affix = resolve(&locale("en-US"), "percent", UnitWidth::Short, Plural::Other).unwrap();
         assert_eq!(pieces(&affix).2, "%");
-        let affix = resolve(&locale("en-US"), "percent", UnitWidth::Long).unwrap();
+        let affix = resolve(&locale("en-US"), "percent", UnitWidth::Long, Plural::Other).unwrap();
         assert_eq!(
             pieces(&affix),
             (String::new(), String::new(), "percent".into(), " ".into())

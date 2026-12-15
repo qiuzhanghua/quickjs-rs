@@ -39,17 +39,17 @@ decision someone has to make rather than work someone has to do; the third is a 
 
    | crate | promised | internal |
    |---|---|---|
-   | `quickjs-pure` | 1603 | 67 |
-   | `quickjs-intl` | 1248 | 0 |
+   | `quickjs-pure` | 1609 | 67 |
+   | `quickjs-intl` | 1302 | 0 |
    | `quickjs-compile` | 579 | 336 |
    | `quickjs-capi` | 284 | 375 |
    | `quickjs-parse` | 240 | 333 |
    | `quickjs-regexp` | 98 | 0 |
    | `quickjs-gc` | 45 | 0 |
-   | **total** | **4097** | **1111** |
+   | **total** | **4157** | **1111** |
 
    `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
-   (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1248
+   (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1302
    promised items are a surface an embedder opts into, not something the engine now pulls in.
 
    The `internal` half is the engine's mechanics: the AST (`js_parse::ast`, 311 items — a

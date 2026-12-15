@@ -13,12 +13,14 @@ pub mod available;
 pub mod casemap;
 pub mod collator;
 pub mod datetime;
+pub mod displaynames;
 pub mod list;
 pub mod locale;
 pub mod number;
 pub mod options;
 pub mod plural;
 pub mod relative;
+pub mod segmenter;
 
 pub use available::supported_values;
 pub use casemap::{lowercase, uppercase};

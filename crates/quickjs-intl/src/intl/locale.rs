@@ -841,6 +841,38 @@ pub fn lowercase_subtag(s: &str) -> String {
     s.to_ascii_lowercase()
 }
 
+/// Whether this build has locale data for a tag — `ResolveLocale`'s "is this locale
+/// available" question.
+///
+/// A **well-formed** tag is not the same thing as a locale with data:
+/// `["xyz", "ar"]` is a legal `locales` argument (three alpha letters is a
+/// `unicode_language_subtag`) but `xyz` names no language, so `ResolveLocale` skips it and
+/// `resolvedOptions().locale` answers `"ar"` — that is
+/// `Segmenter/constructor/constructor/locales-valid.js`'s "Two-element array with unknown
+/// code" case.
+///
+/// The test is what `Intl.Locale.prototype.maximize` tells us: after likely-subtags
+/// expansion a real language always has a script **and** a region (`en` becomes `en-Latn-US`),
+/// while an invented one is left bare (`xyz` stays `xyz`). `und` and `zxx` are excluded
+/// outright for the same reason — `zxx` is "no linguistic content" and every
+/// `supportedLocalesOf` test requires it to be filtered out.
+///
+/// This is a proxy, and it is the honest one for this implementation: the alternative is a
+/// 7,900-entry language table (CLDR's `validity/language`), which is data we would then have
+/// to keep in sync with the likely-subtags table we already ship. The two agree for every
+/// language CLDR knows, which is the set that has data.
+#[must_use]
+pub fn has_language_data(tag: &str) -> bool {
+    let Ok(mut locale) = tag.parse::<icu::locale::Locale>() else {
+        return false;
+    };
+    if matches!(locale.id.language.as_str(), "und" | "zxx") {
+        return false;
+    }
+    icu::locale::LocaleExpander::new_extended().maximize(&mut locale.id);
+    locale.id.script.is_some() && locale.id.region.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

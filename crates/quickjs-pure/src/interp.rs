@@ -247,6 +247,19 @@ pub struct Realm {
     pub list_format_proto: Option<Gc<JsObject>>,
     /// `%Intl.RelativeTimeFormat.prototype%`.
     pub relative_time_format_proto: Option<Gc<JsObject>>,
+    /// `%Intl.Segmenter.prototype%`.
+    pub segmenter_proto: Option<Gc<JsObject>>,
+    /// `%SegmentsPrototype%`, the prototype every `segment()` result shares.
+    ///
+    /// Kept per realm rather than rebuilt per call because `instance/prototype.js` compares
+    /// two `segment()` results' prototypes by identity.
+    pub segments_proto: Option<Gc<JsObject>>,
+    /// `%SegmentIteratorPrototype%`, the prototype of every `%Segments%` iterator.
+    pub segment_iterator_proto: Option<Gc<JsObject>>,
+    /// `%Intl.DisplayNames.prototype%`.
+    pub display_names_proto: Option<Gc<JsObject>>,
+    /// `%Intl.DurationFormat.prototype%`.
+    pub duration_format_proto: Option<Gc<JsObject>>,
     /// `%Intl%.[[FallbackSymbol]]`, the key `Intl.NumberFormat.call(obj)` uses to hang the
     /// real instance off a receiver that is already an `%Intl.NumberFormat.prototype%`
     /// instance (§15.3.1's `ChainNumberFormat`).
@@ -1543,6 +1556,11 @@ impl<'a> Interp<'a> {
                 plural_rules_proto: None,
                 list_format_proto: None,
                 relative_time_format_proto: None,
+                segmenter_proto: None,
+                segments_proto: None,
+                segment_iterator_proto: None,
+                display_names_proto: None,
+                duration_format_proto: None,
                 intl_fallback_symbol: None,
                 typed_array_proto: None,
                 typed_array_protos: Vec::new(),

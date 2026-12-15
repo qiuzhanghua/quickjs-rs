@@ -625,7 +625,7 @@ pub fn format_integer_digits(
         } else {
             out.push(PartType::Infinity, "∞");
         }
-        apply_style_affixes(&mut out, options, symbols);
+        apply_style_affixes(&mut out, options, symbols, super::unit::Plural::Other);
         apply_sign(&mut out, negative, nan, options, symbols);
         return out;
     }
@@ -725,6 +725,10 @@ pub fn format_integer_digits(
         zero
     };
 
+    // The unit name's plural form follows the value: `1 day` but `2 days`. The digits are
+    // exact, so the double is only used to pick the CLDR category.
+    let plural =
+        super::unit::plural_for(&symbols.locale, digits.parse::<f64>().unwrap_or(f64::NAN));
     if matches!(options.style, Style::Percent) {
         // `percent` scales by 100 before rounding, which for an exact integer is another
         // power of ten — `88776655n` with `percent` is `8877665500%`. Scaling the *digits*
@@ -736,7 +740,7 @@ pub fn format_integer_digits(
         display,
     } = &options.style
     {
-        apply_unit_affix(&mut out, identifier, *display, symbols);
+        apply_unit_affix(&mut out, identifier, *display, symbols, plural);
     }
     if let Style::Currency { code, display, .. } = &options.style {
         apply_currency_affix(&mut out, code, *display, symbols);
@@ -921,7 +925,7 @@ pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> 
         // pattern, and `Number/toLocaleString/returns-same-results-as-NumberFormat.js`
         // compares the two entry points, so leaving this bare here made `format(NaN)` and
         // `NaN.toLocaleString(...)` disagree the moment a style was set.
-        apply_style_affixes(&mut out, options, symbols);
+        apply_style_affixes(&mut out, options, symbols, super::unit::Plural::Other);
         apply_sign(&mut out, false, true, options, symbols);
         return out;
     }
@@ -963,6 +967,7 @@ pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> 
         zero
     };
 
+    let plural = super::unit::plural_for(&symbols.locale, value);
     if percent {
         apply_percent_affix(&mut out, symbols);
     }
@@ -971,7 +976,7 @@ pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> 
         display,
     } = &options.style
     {
-        apply_unit_affix(&mut out, identifier, *display, symbols);
+        apply_unit_affix(&mut out, identifier, *display, symbols, plural);
     }
     if let Style::Currency { code, display, .. } = &options.style {
         apply_currency_affix(&mut out, code, *display, symbols);
@@ -994,14 +999,19 @@ pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> 
 /// One helper rather than three calls at each of the four return points in this file, because
 /// missing one of those points is a silent wrong answer that only shows up for that style —
 /// `NaN` and `Infinity` originally skipped the currency affix exactly that way.
-fn apply_style_affixes(out: &mut FormattedNumber, options: &NumberOptions, symbols: &Symbols) {
+fn apply_style_affixes(
+    out: &mut FormattedNumber,
+    options: &NumberOptions,
+    symbols: &Symbols,
+    plural: super::unit::Plural,
+) {
     match &options.style {
         Style::Percent => apply_percent_affix(out, symbols),
         Style::Currency { code, display, .. } => apply_currency_affix(out, code, *display, symbols),
         Style::Unit {
             identifier,
             display,
-        } => apply_unit_affix(out, identifier, *display, symbols),
+        } => apply_unit_affix(out, identifier, *display, symbols, plural),
         Style::Decimal => {}
     }
 }
@@ -1016,6 +1026,7 @@ fn apply_unit_affix(
     identifier: &str,
     display: super::options::UnitStyle,
     symbols: &Symbols,
+    plural: super::unit::Plural,
 ) {
     let width = match display {
         super::options::UnitStyle::Narrow => super::unit::UnitWidth::Narrow,
@@ -1033,7 +1044,8 @@ fn apply_unit_affix(
             separator: " ".to_string(),
         }),
     };
-    let affix = super::unit::resolve(&symbols.locale, identifier, width).unwrap_or(fallback);
+    let affix =
+        super::unit::resolve(&symbols.locale, identifier, width, plural).unwrap_or(fallback);
     // Both sides are possible at once: `ja` long writes `"時速 987 キロメートル"` and `zh-TW`
     // `"每小時 987 公里"`, i.e. a prefix *and* a suffix around the same digits.
     if let Some(prefix) = &affix.prefix {
