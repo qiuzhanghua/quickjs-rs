@@ -151,17 +151,21 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | | 可运行 | 通过 | 失败 |
 |---|---|---|---|
-| 整个 `intl402` | 3394 | **3071** | 323 |
-| `intl402/Temporal/` 目录（M13 的范围） | 2051 | **2050** | 1 |
-| 目录外（M14 的范围） | 1343 | **1021** | 322 |
+| 整个 `intl402` | 3394 | **3310** | 84 |
+| `intl402/Temporal/` 目录（M13 的范围） | 2051 | **2051** | 0 |
+| 目录外（M14 的范围） | 1343 | **1259** | 84 |
 
-**M13 在 v0.23.0 收口**（A–F 六期，`test/built-ins/Temporal` **4626/4626**）：这一目录
-从 A 期前的 32/2051 走到 **2050/2051**，唯一剩下的 `Duration.prototype.toLocaleString/
-returns-same-results-as-DurationFormat.js` 要 `Intl.DurationFormat`，属 M14 E 期。
-目录外的 384 → **322** 条也是 M13 E 期顺带做掉的（`toLocaleString` 的 Temporal 分支、
-`formatRange` 的 `IsTemporalObject` 七种类型、`h24`、`supportedValuesOf("timeZone")`
-去掉四个 tzdb link）。余下 322 条：`DurationFormat` 110、`Segmenter` 75、`Locale-info` 67、
-`DisplayNames` 52（**E 期 237**），其余 18——逐条归属见 [`m14-plan.md`](m14-plan.md) §5.6。
+**M14 E 期在 v0.24.0 收口**：`Intl.Segmenter` **77/77**、`Intl.DisplayNames` **56/56**、
+`Intl.DurationFormat` **110/110**，`intl402` 逐用例差分 **+239 / −0**（3071 → 3310）。
+`DurationFormat` 落地之后 M13 的最后一条也跟着绿了——`Temporal.Duration.prototype.
+toLocaleString` 走它——于是 **`intl402/Temporal` 2051/2051**，两个 Temporal 套件合起来
+**6677/6677**，与 test262 的用例总数相等（参考实现是 6664）。
+
+余下 **84** 条：`Locale-info` 的七个 `getX` **67**（`getCollations` 13、`getWeekInfo` 11、
+`getTextInfo` 11、`getHourCycles` 10、`getNumberingSystems` 8、`getCalendars` 8、
+`getTimeZones` 6——要 CLDR 的周/时区/文字数据，M14 A 期就留下的账），其余 **17**
+（`supportedValuesOf` 的两条交叉校验、`formatRange` 3 条、`localeCompare` 3 条、
+`getCanonicalLocales` 2 条、`toLocaleString` 3 条、`Date`/`language-tags` 各 1）。
 
 **分母在 M13 A 期前后跳变过一次，读历史数字时要当心。** v0.22.0 记的是「958/1272」，
 那是 `Temporal` 还按 feature 跳过时的数；A 期接上 `temporal` feature 之后那 2051 条立刻

@@ -2,6 +2,84 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.24.0 — 2026-12-15
+
+**M14 E 期收口：`Intl.Segmenter` / `Intl.DisplayNames` / `Intl.DurationFormat` 三个构造器
+一次落地。** `intl402` 逐用例差分 **+239 / −0**（3071 → **3310/3394**，97.5%）：
+`intl402/Segmenter` **77/77**、`intl402/DisplayNames` **56/56**、
+`intl402/DurationFormat` **110/110**。`DurationFormat` 到位之后 M13 的最后一条也兑现了
+——`Temporal.Duration.prototype.toLocaleString` 走它——于是 **`intl402/Temporal`
+2051/2051**、`test/built-ins/Temporal` 4626/4626，两个 Temporal 套件合起来
+**6677/6677**，与 test262 的用例总数相等（参考实现 6664）。两个主套件
+`test/built-ins` **18406/18406**、`test/language` **23740/23740**，逐用例差分 +0 / −0；
+`scripts/check.sh` exit 0。
+
+### `Intl.Segmenter`（§18，77/77）
+
+`quickjs_intl::intl::segmenter` 把 ICU4X 的字节偏移换成 **UTF-16 码元偏移**（一个 astral
+字符 ICU4X 走 4 字节、JS 走 2 个码元），并给出 `isWordLike`（ICU4X 的 `WordType::is_word_like`）。
+
+- `%SegmentsPrototype%` 与 `%SegmentIteratorPrototype%` 每 realm 一份；
+  `containing` 与 `@@iterator` **互相独立**（`next-mix-with-containing.js`、
+  `nested-next.js` 考的就是这个）——两者都从字符串重算，没有共享游标。
+- 字符串按原始 `Wtf8` 的**码元**切片：`" \ud800"` 的 segment 仍是它自己。交给 ICU4X 的是
+  一份 U+FFFD 替换过的副本，一个未配对代理项换一个 U+FFFD，长度恰好一对一，所以偏移不用重算。
+- `"xyz"` 这样的**合式但无数据的语言**要跳过（`locales-valid.js`：`["xyz","ar"]` 解出
+  `"ar"`）。新增 `quickjs_intl::intl::locale::has_language_data`：maximize 之后同时有
+  script 和 region 的才是真语言；`und`/`zxx` 直接排除。
+
+### `Intl.DisplayNames`（§12，56/56）
+
+语言/区域/文字走 `icu::experimental::displaynames`，另收 `calendar` / `dateTimeField`
+（`Intl.DisplayNames-v2`）。分量在**校验**：`of()` 按各自类型的生产式判 `RangeError`
+（区域 `2alpha|3digit`、文字 4 alpha、货币 3 alpha、calendar 是 locale type 的
+`3-8alphanum` 连招、`dateTimeField` 是十二个具名值），且 `language` 分支**不收扩展**
+（`en-u-hebrew` 要抛，`Intl.Locale` 却收——两者不是同一个语法）。
+
+`fallback: "none"` 由我们实现：ICU4X 的 `of()` 源码里写着 `TODO: Respect
+options.fallback`。`currency`/`calendar`/`dateTimeField` 三类 ICU4X 2.4 没有显示名数据
+（`CurrencyDisplaynameV1` 是数词格式用的复数串，不是单数名；日历与字段名根本没有），
+按 `fallback: "code"` 回原码——与 `NumberFormat` 的 `currencyDisplay: "name"` 同一处
+已知缺口。ICU4X 的 `Locale` 解析不了 5–8 字母的语言（`zzzzzzzz`），那种代码回原码。
+
+### `Intl.DurationFormat`（110/110）
+
+按 §1.1.14 的 `PartitionDurationFormatPattern` 实现——它**不是查 CLDR 的 duration 模式**，
+而是每单位拼一个 `NumberFormat` 选项袋（`style: "unit"` + `unitDisplay` + `roundingMode:
+"trunc"` + 小数位），用 `":"` 串起数值时间单位，最后交给 `Intl.ListFormat(type: "unit",
+style: <digital 时用 short>)`。test262 的参考实现（`testIntl.js` 的
+`partitionDurationFormatPattern`）也是这么算的，两边因此必然同构。
+
+- **`xxxDisplay` 的默认是 `"auto"`，只两处例外**（都是对着 V8 实测出来的）：numeric 的
+  时钟单位永远显示；调用方**显式**给了 long/short/narrow 的那个单位显示
+  （`mixed-non-numeric-styles-es.js` 的 `0 d`，以及 `{style:"short", days:"short"}` 仍是
+  `always`）。`{milliseconds: "numeric"}` 显式却仍是 `auto`。
+- **`ToDurationRecord`** 收三种形状：`Temporal.Duration`（读内部槽，**不调 getter**，
+  `taint-temporal-duration-prototype.js` 把每个 getter 都换成 thrower）、ISO 字符串、
+  属性袋；没有可识别字段的袋子是 `TypeError` 而不是零时长（`{}`、`{years: undefined}`、
+  `{year: 1}`）。`IsValidDurationRecord` 两条界：日期域 < 2^32、整条 < 2^53 **秒**，
+  后一条在整数纳秒里算（`duration-out-of-range-3.js` 从一纳秒外走过来）。
+- 组合小数（seconds + milliseconds + microseconds 合成一个数）用整数纳秒算成**精确十进制
+  串**再交给 `NumberFormat` 的精确路径，`f64` 会把 `444.055006` 变成 `444.055005999`。
+
+### 顺带修掉的三个真缺陷
+
+- **字符串相等把两个不同的串判等**：`Value::strict_equals` / `loose_equals` 比的是
+  `as_str()`，而含未配对代理项的串 `as_str()` 是 `None`，于是 `None == None` 为真——
+  `"\ud800" === "\udc00"` 答 `true`，`"\ud800" === "\ud800 "` 也 `true`。改成比 WTF-8
+  字节（规范编码下即码元相等）。`Segmenter` 的 `containing` 断言就是被它绊倒的。
+- **`NumberFormat.formatToParts` 对字符串参数丢精度**：`format` 早就为字符串（与 BigInt）
+  参数留了精确十进制路径，`formatToParts` 没有，于是 `formatToParts("0.000001")` 答
+  `0.000000999` 而 `format` 答 `0.000001`。新增 `format_parts_from_decimal`，两者共用
+  同一段 `format_integer_digits`。
+- **单位名没有复数**：`NumberFormat(style: "unit").format(1)` 恒取 `other` 类，答
+  `"1 days"`。新增 `unit::plural_for` 走 CLDR 复数规则（`RawPluralOperands`），
+  `1 day` 从此正确；`DurationFormat` 每个单位都过 `NumberFormat`，所以这是它 110 条的前置。
+
+`docs/api-surface.txt` 4097 → **4157** promised（+60：三个新模块与六个 `Realm` 槽位），
+`docs/compatibility.md` 的承诺面表跟上。余 84 条 `intl402`：`Locale-info` 的七个 `getX`
+**67**（要 CLDR 的周/时区/文字数据，M14 A 期遗留）、其余 17。
+
 ## v0.23.0 — 2026-12-15
 
 **M13 收口：`Temporal` 全量落地，`test/built-ins/Temporal` 4626/4626。**

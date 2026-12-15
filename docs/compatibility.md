@@ -189,9 +189,9 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   it by default either. With both on it is implemented rather than stubbed — the whole
   `Temporal` namespace: `Instant`, `Now`, `Duration`, the five `Plain*` types and
   `ZonedDateTime` (**M13 A–F, v0.23.0**), with `test/built-ins/Temporal` at **4626/4626** and
-  `test/intl402/Temporal` at **2050/2051**. That is **6676/6677** — the reference itself only
-  passes 6664, and the 13 cases it fails all pass here. The one we do not pass is
-  `Duration.prototype.toLocaleString`, which needs `Intl.DurationFormat` (M14's E phase).
+  `test/intl402/Temporal` at **2051/2051**. That is **6677/6677 = 100%** — the reference
+  itself only passes 6664, and the 13 cases it fails all pass here. The last one,
+  `Duration.prototype.toLocaleString`, went green with `Intl.DurationFormat` in v0.24.0.
   Because it is a feature, the default-build test262 numbers still skip all **4634** `Temporal`
   cases, which is one of the reasons [`test262-status.md`](test262-status.md) §2.1 reports
   those two suites per area instead of as a percentage: unlocking a feature moves the

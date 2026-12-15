@@ -436,8 +436,29 @@ feature 之后它们立刻变成可运行（`MISSING_FEATURES` 里 `Temporal`/`I
 | 3 | `String.prototype.localeCompare` | 要 `Intl.Collator` 的异常面，A 期遗留 |
 | 5 | `Array`/`TypedArray`/`Date` 的 `toLocaleString` 与 1 条 root | A 期遗留 |
 
-**E 期（`Segmenter` + `DisplayNames` + `DurationFormat`）是 M14 唯一还开着的分期**，
+**E 期（`Segmenter` + `DisplayNames` + `DurationFormat`）是 M14 最后一个分期**，
 不在 C/D 的验收里，所以 v0.22.0 的「六个构造器全部可用」不带它。
+
+#### E 期实测（v0.24.0）：+239 / −0，`intl402` 3310/3394
+
+`Intl.Segmenter` **77/77**、`Intl.DisplayNames` **56/56**、`Intl.DurationFormat`
+**110/110**（计划估 246，实际 239 是这三个目录的可运行数）。逐用例差分 **+239 / −0**。
+`DurationFormat` 落地后 `Duration.prototype.toLocaleString` 也能走它了，于是
+`intl402/Temporal` 2051/2051 —— 两个 Temporal 套件合起来 **6677/6677**。
+
+余下 84 条：`Locale-info` 的七个 `getX` **67**（要 CLDR 的周/时区/文字数据，仍开着），
+其余 17。三条与这三个构造器有关的顺带修复记在 `CHANGELOG` v0.24.0：
+`Value::strict_equals` 把含未配对代理项的串一律判等、`NumberFormat.formatToParts`
+对字符串参数丢精度、单位名没有复数（`1 days`）。
+
+**三处「ICU4X 没有、规范要」的边界**，全部按 spec 的 `fallback: "code"` 语义，
+不是编一个名字出来：
+
+| 位置 | ICU4X 的回答 | 我们的回答 |
+|---|---|---|
+| `DisplayNames` 的 `currency` / `calendar` / `dateTimeField` | 没有显示名数据（`CurrencyDisplaynameV1` 是数词格式用的复数串，不是单数名） | 回原码；`fallback: "none"` 时回 `undefined` |
+| `DisplayNames` 的 `fallback` 选项 | `of()` 源码里是 `TODO: Respect options.fallback` | 我们实现 |
+| `DurationFormat` 的整条算法 | `icu::experimental::duration` 是另一套行文 | 按 §1.1.14 用**自己的** `NumberFormat` + `ListFormat` 组合（test262 的参考实现也是这么算的） |
 
 #### C/D 两期各自的门禁数字
 

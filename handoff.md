@@ -6,13 +6,15 @@
 - 上一台是 Linux（写作 `/home/q/...`），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.23.0**（M13 A–F 期收口）；`main` 与它同一个提交。两个主套件
-  `test/built-ins` **18406/18406**、`test/language` **23740/23740，0 失败**
+- **最后一个发布是 v0.24.0**（M14 E 期：`Segmenter`/`DisplayNames`/`DurationFormat`）；
+  `main` 与它同一个提交。两个主套件 `test/built-ins` **18406/18406**、
+  `test/language` **23740/23740，0 失败**
 - 工作树：干净；`main` 与 `gh/main` 一致
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 macOS 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
-> （pin 在 `380d42b73e`，`harness/` 与 `test/harness/` 都在）——v0.23.0 的数字就是在这里量的。
+> （pin 在 `380d42b73e`，`harness/` 与 `test/harness/` 都在）——v0.23.0 与 v0.24.0 的数字
+> 都是在这里量的。
 > `scripts/verify-claims.py` **47 个数字全对**。新机器照 §5.1 重建。
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
@@ -76,6 +78,7 @@
 | M13 A 期 | `Temporal` 命名空间 + `Instant` + `Now` | `built-ins/Temporal` **537/538**（门禁 95%，过） |
 | M13 B/C 期 | 五个 `Plain*` 的类型方法、`order-of-operations` 重排、`toLocaleString` 接 `Intl.DateTimeFormat` | 五目录 **2614/2637**，D 期开工时全目录 3565/4626 |
 | **v0.23.0** | **M13 D/E/F 期收口**：`ZonedDateTime` 全量（+811/−1）、`Duration` 545/545 与 `relativeTo` 属性袋（+249/−0）、Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 → **2050/2051**）、13 条参考缺陷逐条复跑全过、`JS_AddIntrinsicIntl/Temporal` 按 feature 答 `0`/`−1` | `built-ins/Temporal` **4626/4626**、`intl402/Temporal` **2050/2051**（**6676/6677，参考过 6664**）、整个 `intl402` **3071/3394** |
+| **v0.24.0** | **M14 E 期**：`Intl.Segmenter`（§18，77/77）、`Intl.DisplayNames`（§12，56/56）、`Intl.DurationFormat`（§1.1，110/110）；`Duration.prototype.toLocaleString` 接上 `DurationFormat`；顺带修 **含未配对代理项的串互相判等**、**`formatToParts` 对字符串丢精度**、**单位名没有复数** | `intl402` **+239/−0** → **3310/3394**（97.5%）、`intl402/Temporal` **2051/2051** → 两个 Temporal 套件 **6677/6677** |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -84,11 +87,13 @@
 引擎没变差——这是「解锁跳过条目」第三次以同样方式改变聚合指标。**这两个套件按 area 报，
 不报总百分比**（`docs/test262-status.md` §2.1）。
 
-> **下一轮该做什么**：M13 已收口，`built-ins/Temporal` 4626/4626、`intl402/Temporal`
-> 2050/2051（余 1 条要 `Intl.DurationFormat`）。剩下的是 **M14 的 E 期**——`DurationFormat`
-> 110、`Segmenter` 75、`DisplayNames` 52（`intl402` 里 322 条失败的三分之二），外加
-> `Locale-info` 67。做完 M14 之后那 1 条 `Duration.prototype.toLocaleString` 也会跟着绿。
-> **不要**为了凑数去放宽跳过判据（§3.2）。
+> **下一轮该做什么**：M13 与 M14 的 E 期都已收口——`built-ins/Temporal` 4626/4626、
+> `intl402/Temporal` **2051/2051**、`intl402` **3310/3394**。余下 84 条：`Locale-info`
+> 的七个 `getX` **67**（`getCollations` 13、`getWeekInfo` 11、`getTextInfo` 11、
+> `getHourCycles` 10、`getNumberingSystems` 8、`getCalendars` 8、`getTimeZones` 6 —— 要
+> CLDR 的周/时区/文字数据，M14 A 期就留的账），其余 17 条零散（`supportedValuesOf` 交叉
+> 校验 2、`formatRange` 3、`localeCompare` 3、`getCanonicalLocales` 2、`toLocaleString` 3、
+> `Date`/`language-tags` 各 1）。**不要**为了凑数去放宽跳过判据（§3.2）。
 
 ## 3. 下一块的优先级
 
@@ -101,7 +106,7 @@
 |---|---|---|---|
 | 正则字面量里的孤立代理项 | 4 | eval 源码在引擎里是 `&str`，孤立代理项只能写成 `\uXXXX`；而 `RegExp.source` 报告「照写的样子」 | lexer / `Program` 的源码类型（wtf8 化），影响面大 |
 | `import source x from "m"` | 1 | 提案语法，参考实现同样拒绝 | 等提案，或先实现 source-phase 模块 |
-| `Temporal`（**只在默认构建里**） | 4634 | **不是缺口**：M13 已收口（`built-ins/Temporal` **4626/4626**、`intl402/Temporal` **2050/2051**），只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
+| `Temporal`（**只在默认构建里**） | 4634 | **不是缺口**：M13 已收口（`built-ins/Temporal` **4626/4626**、`intl402/Temporal` **2051/2051**），只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
 | `decorator`（`@`） | 20 | 提案语法，引擎与参考都不支持 | 等提案 |
 | `feature:Atomics` 277 + `feature:SharedArrayBuffer` 215 | 492 | 单线程、无共享内存 | 需要线程模型 |
 | `$262.createRealm` 等 runner 能力 | 22+ | 单 realm | host 层 |
@@ -700,6 +705,11 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
 - [x] ~~**M14 `Intl` 六个构造器**~~ —— v0.20.0/v0.21.0/v0.22.0 做完（`Intl`+`Locale`、
   `NumberFormat`、`DateTimeFormat`、`supportedValuesOf`、`Collator`、`PluralRules`、
   `ListFormat`、`RelativeTimeFormat`）。**`Intl` 这一层到此收口**，余下 314 条失败在 M14 之外
+- [x] ~~**M14 E 期：`Segmenter` / `DisplayNames` / `DurationFormat`**~~ —— **v0.24.0 发完**：
+  `intl402` **+239 / −0**（3071 → 3310/3394），三个 area 全满；`Duration.prototype.
+  toLocaleString` 接上 `DurationFormat`，于是 M13 的最后一条也绿了（`intl402/Temporal`
+  **2051/2051**，两个 Temporal 套件 **6677/6677**）。顺带修三个真缺陷（见 CHANGELOG）。
+  **还开着**：`Locale-info` 67 条
 - [x] ~~**M13 的 D/E/F 期，并把 A–C 一起发版**~~ —— **v0.23.0 发完**：D 期
   `ZonedDateTime` 全量（+811/−1）、C 期收尾 `Duration` 545/545 与 `relativeTo` 属性袋
   （+249/−0）、E 期 Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 →
@@ -755,7 +765,8 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
   `--features intl`（或 `QJS_EXPERIMENTAL=1 ./scripts/test262.sh …`）。
 - **`intl402` 与 `built-ins/Temporal` 不报总百分比**：分母随着 feature 解锁会跳（1272 → 3394），
   按 area 报才有意义（`docs/test262-status.md` §2.1）。v0.23.0 起前者是 **3071/3394**
-  （其中 `intl402/Temporal` **2050/2051**）、后者是 **4626/4626**。
+  （其中 `intl402/Temporal` **2051/2051**）、后者是 **4626/4626**；v0.24.0 起前者是
+  **3310/3394**，余 84 条（`Locale-info` 67 + 其余 17）。
 - **`test/language` 已无失败用例**（23740/23740，v0.17.44 起）。还剩 92 条跳过，逐条理由在
   `docs/test262-status.md` 的跳过表；**不要**为了让数字好看去放宽跳过判据（§3.2）。
 - **`source-phase-imports`（静态 `import source x from`）仍未实现**：243 条继续走"正向 +
