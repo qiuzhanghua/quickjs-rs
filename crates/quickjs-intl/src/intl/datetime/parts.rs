@@ -141,6 +141,13 @@ pub struct Suppress {
     pub day_period: bool,
     /// Drop `literal` parts that only glued a dropped part to the rest.
     pub literals: bool,
+    /// Drop `timeZoneName` parts.
+    ///
+    /// A `Temporal` plain value has no instant, so `FormatDateTimePattern` (§15.6.4 step 6)
+    /// formats it at `+00:00` — and a zone that is not the formatter's must not be named
+    /// (`format/temporal-plaindate-formatting-timezonename.js`). The field stays *resolved*
+    /// (a `timeStyle: "full"` formatter still reports it), it is only never printed.
+    pub time_zone_name: bool,
 }
 
 /// One resolved part: its type, its text and which end of a range it came from.
@@ -255,7 +262,7 @@ pub fn partition(
         byte = end;
     }
 
-    if suppress.hour || suppress.day_period {
+    if suppress.hour || suppress.day_period || suppress.time_zone_name {
         // Drop the promoted fields, then the glue runs that separated them. The glue can
         // chain (`hour`, `":"`, `dayPeriod` is three parts wide), so this iterates to a
         // fixed point instead of looking at neighbours once.
@@ -264,6 +271,7 @@ pub fn partition(
             .map(|part| match part.kind {
                 PartType::Hour => suppress.hour,
                 PartType::DayPeriod => suppress.day_period,
+                PartType::TimeZoneName => suppress.time_zone_name,
                 _ => false,
             })
             .collect();

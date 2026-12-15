@@ -27,6 +27,7 @@ use icu::datetime::fieldsets::builder::ZoneStyle;
 use icu::datetime::options::SubsecondDigits;
 
 use super::DateTimeError;
+use super::format::ResolvedFields;
 
 /// One of the four `dateStyle`/`timeStyle` values.
 ///
@@ -398,15 +399,14 @@ impl DateTimeOptions {
     /// `AdjustDateTimeStyleFormat` (§15.6.2): the closest format to the resolved
     /// `dateStyle`/`timeStyle` one that only carries fields this `Temporal` type has.
     ///
-    /// A `PlainDate` must not show a time and a `PlainTime` must not show a date, and neither
-    /// may show a zone name — so `{timeStyle: "full"}` on a `PlainTime` is the same clock
-    /// without `GMT+8`.
+    /// A `PlainDate` must not show a time and a `PlainTime` must not show a date, and
+    /// `timeStyle: "full"`/`"long"` imply a zone name a plain value cannot have.
     ///
-    /// The result is rebuilt from the style's own field widths rather than by reusing its
-    /// skeleton, because ICU4X's skeleton builder cannot express "this style minus one field":
-    /// dropping a field from the builder would leave the pattern's separators behind.
+    /// `resolved` is the style's own `resolvedOptions()` record, because that is where the
+    /// actual widths live: `{dateStyle: "full"}` does not say `month: "long"`, the en-US
+    /// pattern does.
     #[must_use]
-    pub fn adjusted_style(&self, kind: TemporalKind) -> Self {
+    pub fn adjusted_style(&self, kind: TemporalKind, resolved: &ResolvedFields) -> Self {
         let allowed = kind.allowed();
         let mut out = Self {
             calendar: self.calendar,
@@ -415,25 +415,24 @@ impl DateTimeOptions {
             hour12: self.hour12,
             ..Self::default()
         };
-        for name in [
-            "weekday",
-            "era",
-            "year",
-            "month",
-            "day",
-            "dayPeriod",
-            "hour",
-            "minute",
-            "second",
-        ] {
+        let mut copy = |name: &str, width: Option<&'static str>| {
             if allowed.contains(&name)
-                && let Some(width) = self.width(name)
+                && let Some(width) = width
             {
                 out.set_width(name, width);
             }
-        }
+        };
+        copy("weekday", resolved.weekday);
+        copy("era", resolved.era);
+        copy("year", resolved.year);
+        copy("month", resolved.month);
+        copy("day", resolved.day);
+        copy("dayPeriod", resolved.day_period);
+        copy("hour", resolved.hour);
+        copy("minute", resolved.minute);
+        copy("second", resolved.second);
         if allowed.contains(&"fractionalSecondDigits") {
-            out.fractional_second_digits = self.fractional_second_digits;
+            out.fractional_second_digits = resolved.fractional_second_digits;
         }
         out
     }

@@ -2512,8 +2512,9 @@ pub fn is_zoned_date_time(interp: &Interp<'_>, value: &Value) -> bool {
 
 /// One side of a `formatRange`, as the two things the check needs plus its wall clock.
 pub(crate) struct RangeFormattable {
-    /// Which of the five kinds it is, so two *different* kinds are a `RangeError`.
-    pub(crate) kind: Kind,
+    /// Which of the five kinds it is: two *different* kinds are a `TypeError`
+    /// (`SameTemporalType`), and the kind also picks the per-type format record.
+    pub(crate) kind: quickjs_intl::intl::datetime::TemporalKind,
     /// Its calendar identifier, so two *different* calendars are a `RangeError`.
     pub(crate) calendar: String,
     /// The epoch milliseconds its wall clock reads as.
@@ -2529,13 +2530,10 @@ pub(crate) fn range_formattable(
     interp: &Interp<'_>,
     value: &Value,
 ) -> JsResult<Option<RangeFormattable>> {
-    let Some((millis, _fields)) = plain_millis(interp, value) else {
+    let Some((millis, kind)) = plain_millis(interp, value) else {
         return Ok(None);
     };
     let Value::Object(object) = value else {
-        return Ok(None);
-    };
-    let Some(kind) = kind_of(interp, object) else {
         return Ok(None);
     };
     let calendar = match interp.internal_get(object, SLOT_CALENDAR) {
@@ -2557,17 +2555,25 @@ pub fn is_temporal_plain(interp: &Interp<'_>, value: &Value) -> bool {
     kind_of(interp, object).is_some()
 }
 
-/// The epoch milliseconds a `Temporal` plain value formats as, with `isPlain` implied.
+/// The epoch milliseconds a `Temporal` plain value formats as, with `isPlain` implied, plus
+/// which of the five types it is.
 ///
 /// `HandleDateTimeTemporalDate`/`YearMonth`/`MonthDay` substitute **noon** for the absent
 /// clock fields, which is observable as soon as `hour` is in the options; a
-/// `PlainDateTime`/`PlainTime` supplies its own.
+/// `PlainDateTime`/`PlainTime` supplies its own. The kind is what
+/// `CreateDateTimeFormat`'s per-type format records are keyed by
+/// (`[[TemporalPlainDateFormat]]` …), so `Intl.DateTimeFormat` cannot narrow the format
+/// without it.
 ///
 /// `None` when the value is not a plain `Temporal` value.
 pub fn plain_millis(
     interp: &Interp<'_>,
     value: &Value,
-) -> Option<(f64, quickjs_intl::temporal::IsoFields)> {
+) -> Option<(f64, quickjs_intl::intl::datetime::TemporalKind)> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let kind = kind_of(interp, object)?;
     let mut fields = formattable_of(interp, value)?;
     fields.hour = 12;
     fields.minute = 0;
@@ -2584,7 +2590,22 @@ pub fn plain_millis(
         fields.microsecond = own.microsecond as u16;
         fields.nanosecond = own.nanosecond as u16;
     }
-    Some((iso_fields_millis(fields), fields))
+    Some((iso_fields_millis(fields), temporal_kind(kind)))
+}
+
+/// The crate-side name for one of the five plain kinds.
+///
+/// `quickjs_intl` owns `TemporalKind` because `CreateDateTimeFormat` lives there — see
+/// [`quickjs_intl::intl::datetime::TemporalKind`].
+fn temporal_kind(kind: Kind) -> quickjs_intl::intl::datetime::TemporalKind {
+    use quickjs_intl::intl::datetime::TemporalKind;
+    match kind {
+        Kind::Date => TemporalKind::Date,
+        Kind::Time => TemporalKind::Time,
+        Kind::DateTime => TemporalKind::DateTime,
+        Kind::YearMonth => TemporalKind::YearMonth,
+        Kind::MonthDay => TemporalKind::MonthDay,
+    }
 }
 
 /// Days since the epoch for a proleptic Gregorian triple, by Howard Hinnant's

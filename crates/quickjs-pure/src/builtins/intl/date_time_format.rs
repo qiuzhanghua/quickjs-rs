@@ -198,18 +198,46 @@ fn format_temporal(
     if crate::builtins::temporal::plain::is_zoned_date_time(interp, value) {
         return Err(interp.type_error("Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime"));
     }
-    let Some((millis, _fields)) = crate::builtins::temporal::plain::plain_millis(interp, value)
-    else {
+    // A `Temporal.Instant` is an *instant*, not a wall clock: `HandleDateTimeTemporalInstant`
+    // uses the whole format record and the formatter's own time zone, exactly like a `Date`.
+    if let Some(nanoseconds) = crate::builtins::temporal::instant_nanoseconds_of(interp, value) {
+        let (locale, options, zone) = this_date_time_format(interp, this)?;
+        let Some(bundle) = bundle_of(&locale, &options) else {
+            return Ok(Some(String::new()));
+        };
+        let millis = instant_millis(nanoseconds);
+        let offset = offset_at(&zone, millis);
+        return match bundle.format(&zone, offset, millis) {
+            Ok(formatted) => Ok(Some(formatted.text)),
+            Err(_) => Err(interp.range_error("cannot format this Temporal value")),
+        };
+    }
+    let Some((millis, kind)) = crate::builtins::temporal::plain::plain_millis(interp, value) else {
         return Ok(None);
     };
     let (locale, options, zone) = this_date_time_format(interp, this)?;
-    let Some(bundle) = bundle_of(&locale, &options) else {
-        return Ok(Some(String::new()));
+    let Some(bundle) = temporal_bundle_of(interp, &locale, &options, kind)? else {
+        // `HandleDateTimeTemporal*`: no format for this type means a `TypeError`, not the
+        // empty string `bundle_of`'s `None` would produce.
+        return Err(
+            interp.type_error("no overlap between the requested fields and this Temporal type")
+        );
     };
     match bundle.format(&zone, 0, millis) {
         Ok(formatted) => Ok(Some(formatted.text)),
         Err(_) => Err(interp.range_error("cannot format this Temporal value")),
     }
+}
+
+/// An epoch-nanosecond count as the (possibly fractional) milliseconds ICU4X takes.
+///
+/// Truncated toward `-∞` at the nanosecond level so the sub-millisecond digits a `PlainTime`
+/// carries survive `formatRange`'s comparisons, but rounded to the milliseconds the formatter
+/// actually prints.
+#[cfg(feature = "temporal")]
+#[allow(clippy::cast_precision_loss)]
+fn instant_millis(nanoseconds: i128) -> f64 {
+    (nanoseconds / 1_000_000) as f64
 }
 
 /// ECMA-262's `TimeClip` — every `DateTimeFormat` operation runs its date through it.
@@ -486,6 +514,25 @@ impl FormatFields {
             _ => return,
         };
         *slot = value;
+    }
+
+    /// One field's request, by option name. `fractionalSecondDigits` is a count and is not
+    /// reachable through this.
+    fn by_name(&self, name: &str) -> Option<&str> {
+        let slot = match name {
+            "weekday" => &self.weekday,
+            "era" => &self.era,
+            "year" => &self.year,
+            "month" => &self.month,
+            "day" => &self.day,
+            "dayPeriod" => &self.day_period,
+            "hour" => &self.hour,
+            "minute" => &self.minute,
+            "second" => &self.second,
+            "timeZoneName" => &self.time_zone_name,
+            _ => return None,
+        };
+        slot.as_deref()
     }
 
     /// `hasExplicitFormatComponents`.
@@ -1088,6 +1135,29 @@ fn bundle_of(
     quickjs_intl::intl::datetime::DateTimeFormatterBundle::new(locale, intl_options).ok()
 }
 
+/// [`bundle_of`] for a `Temporal` plain value: the format narrowed to the type's own fields.
+///
+/// `Ok(None)` is `HandleDateTimeTemporal*`'s `TypeError` — the request has no field in common
+/// with the type, e.g. `{year: "numeric"}` on a `PlainTime`
+/// (`format/temporal-objects-not-overlapping-options.js`).
+#[cfg(feature = "temporal")]
+fn temporal_bundle_of(
+    interp: &Interp<'_>,
+    locale: &str,
+    options: &Value,
+    kind: quickjs_intl::intl::datetime::TemporalKind,
+) -> JsResult<Option<quickjs_intl::intl::datetime::DateTimeFormatterBundle>> {
+    let intl_options = to_intl_options(options);
+    match quickjs_intl::intl::datetime::DateTimeFormatterBundle::for_temporal(
+        locale,
+        intl_options,
+        kind,
+    ) {
+        Ok(bundle) => Ok(bundle),
+        Err(_) => Err(interp.range_error("cannot build a formatter for this Temporal value")),
+    }
+}
+
 #[cfg(feature = "temporal")]
 /// `Temporal.Plain*#toLocaleString` — `ToDateTimeFormattable` + `FormatDateTime`.
 ///
@@ -1306,15 +1376,13 @@ fn temporal_parts(
     if crate::builtins::temporal::plain::is_zoned_date_time(interp, value) {
         return Err(interp.type_error("Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime"));
     }
-    let Some((millis, _fields)) = crate::builtins::temporal::plain::plain_millis(interp, value)
-    else {
+    let Some((millis, kind)) = crate::builtins::temporal::plain::plain_millis(interp, value) else {
         return Ok(None);
     };
-    let Some(bundle) = bundle_of(locale, options) else {
-        return Ok(Some(quickjs_intl::intl::datetime::FormattedDateTime {
-            text: String::new(),
-            parts: Vec::new(),
-        }));
+    let Some(bundle) = temporal_bundle_of(interp, locale, options, kind)? else {
+        return Err(
+            interp.type_error("no overlap between the requested fields and this Temporal type")
+        );
     };
     // Offset 0 and the formatter's own zone: `isPlain` means the wall clock is what gets
     // formatted, so no conversion happens.

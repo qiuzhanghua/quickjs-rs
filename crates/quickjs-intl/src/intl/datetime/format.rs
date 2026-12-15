@@ -24,7 +24,7 @@
 //! field.
 
 use super::DateTimeError;
-use super::options::DateTimeOptions;
+use super::options::{DateTimeOptions, TemporalKind};
 use super::parts::{DateTimePart, PartType, RangeSource, SpanSink, partition};
 use super::timezone::TimeZoneSpec;
 use icu::calendar::Date;
@@ -132,6 +132,12 @@ pub struct DateTimeFormatterBundle {
     tag: String,
     /// Whether the year is a two-digit one — see [`Self::rewrite_names`].
     two_digit_year: bool,
+    /// Which `Temporal` plain type this format was narrowed for, or `None` for a `Date`.
+    ///
+    /// The one thing that differs at *format* time rather than at resolution time:
+    /// `FormatDateTimePattern` (§15.6.4 step 6) formats a plain value at `+00:00`, so no zone
+    /// name may be printed even when the format record carries one.
+    temporal: Option<TemporalKind>,
 }
 
 impl std::fmt::Debug for DateTimeFormatterBundle {
@@ -155,6 +161,50 @@ impl DateTimeFormatterBundle {
     /// with the compiled data and the bags [`DateTimeOptions`] produces, but the calls are
     /// fallible so the binding layer needs no `unwrap`.
     pub fn new(tag: &str, options: DateTimeOptions) -> Result<Self, DateTimeError> {
+        Self::build(tag, options, None)
+    }
+
+    /// Build the formatter a `Temporal` plain value of this kind formats with.
+    ///
+    /// `CreateDateTimeFormat` (§15.4.1) computes **six** formats, one per Temporal type, and
+    /// this is the one that applies here: the request narrowed by `GetDateTimeFormat`
+    /// (§15.6.1) or `AdjustDateTimeStyleFormat` (§15.6.2) so that a `PlainTime` never shows a
+    /// date and a `PlainMonthDay` never shows a year.
+    ///
+    /// `Ok(None)` is `HandleDateTimeTemporal*`'s `TypeError`: the request has no field in
+    /// common with the type, so there is no format to build
+    /// (`format/temporal-objects-not-overlapping-options.js`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn for_temporal(
+        tag: &str,
+        options: DateTimeOptions,
+        kind: TemporalKind,
+    ) -> Result<Option<Self>, DateTimeError> {
+        let narrowed = if options.mode() == super::options::Mode::Styles {
+            // `AdjustDateTimeStyleFormat`: the style's *resolved* widths, filtered down to the
+            // fields this type has. Reading them back off the built pattern is what the
+            // operation describes — the style skeleton itself cannot be narrowed field by
+            // field, because ICU4X has no "dateStyle minus the year" length.
+            let base = Self::build(tag, options, Some(kind))?;
+            options.adjusted_style(kind, &base.resolved())
+        } else {
+            let Some(narrowed) = options.narrowed(kind) else {
+                return Ok(None);
+            };
+            narrowed
+        };
+        Self::build(tag, narrowed, Some(kind)).map(Some)
+    }
+
+    /// The shared body of [`Self::new`] and [`Self::for_temporal`].
+    fn build(
+        tag: &str,
+        options: DateTimeOptions,
+        temporal: Option<TemporalKind>,
+    ) -> Result<Self, DateTimeError> {
         let field_set = options.field_set()?;
         let prefs = preferences(tag, &options)?;
         let format =
@@ -167,6 +217,7 @@ impl DateTimeFormatterBundle {
             options,
             tag: tag.to_string(),
             two_digit_year: false,
+            temporal,
         };
         // §11.5.4 renders `yy` with `truncate`; ICU4X picks the *skeleton variant* from the
         // year's ambiguity instead and keeps the century. Which of the two applies is decided
@@ -430,8 +481,15 @@ impl DateTimeFormatterBundle {
     /// Which promoted fields to drop again, see [`Self::parts_of`].
     fn suppress(&self) -> super::parts::Suppress {
         use super::parts::Suppress;
+        // A plain `Temporal` value formats at `+00:00`, so a zone name in the pattern would
+        // name a zone the value is not in. This is unconditional of the mode: a `timeStyle:
+        // "full"` *does* resolve a `timeZoneName`, and the spec still forbids printing it.
+        let time_zone_name = self.temporal.is_some();
         if self.options.mode() != super::options::Mode::Explicit {
-            return Suppress::default();
+            return Suppress {
+                time_zone_name,
+                ..Suppress::default()
+            };
         }
         let hour = self.options.hour.is_none();
         // Without an hour ECMA-402's format list has no period at all (`{minute, second}` is
@@ -442,6 +500,7 @@ impl DateTimeFormatterBundle {
             hour,
             day_period,
             literals: hour || day_period,
+            time_zone_name,
         }
     }
 }

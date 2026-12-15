@@ -39,6 +39,22 @@ use crate::value::Value;
 
 /// `[[InitializedTemporalInstant]]`'s payload: the epoch nanoseconds as a `BigInt`.
 const SLOT_EPOCH_NS: &str = "_temporal_instant_epoch_ns";
+
+/// The epoch nanoseconds behind a `Temporal.Instant`, or `None` for anything else.
+///
+/// `Intl.DateTimeFormat` needs this because `ToDateTimeFormattable`'s `[[InitializedTemporal-
+/// Instant]]` branch formats like a `Date` — through the formatter's own time zone — rather
+/// than like a wall clock. Reading the slot (instead of `valueOf`, which `Instant` refuses)
+/// is what keeps `format(instant)` from throwing.
+pub fn instant_nanoseconds_of(interp: &Interp<'_>, value: &Value) -> Option<i128> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    let Value::BigInt(big) = interp.internal_get(object, SLOT_EPOCH_NS)? else {
+        return None;
+    };
+    big.to_i128()
+}
 /// `[[InitializedTemporalDuration]]`'s payload: the ten fields, as a plain JS array of
 /// `Number`s.
 ///

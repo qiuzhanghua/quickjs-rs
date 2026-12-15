@@ -41,7 +41,7 @@ pub mod timezone;
 
 pub use calendar::{calendar_name, canonical_calendar, default_calendar};
 pub use format::{DateTimeFormatterBundle, FormattedDateTime, ResolvedFields};
-pub use options::{DateTimeOptions, DateTimeStyle, Mode};
+pub use options::{DateTimeOptions, DateTimeStyle, Mode, TemporalKind};
 pub use parts::{DateTimePart, PartType, RangeSource};
 pub use timezone::{AvailableZones, TimeZoneSpec, system_zone};
 

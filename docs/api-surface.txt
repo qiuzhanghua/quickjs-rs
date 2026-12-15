@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3926 promised, 1109 internal, 5035 reachable.
+// Totals: 3939 promised, 1109 internal, 5048 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1587 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1588 promised, 67 internal
 
-## promised (1587 items)
+## promised (1588 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2409,13 +2409,14 @@ quickjs::builtins::symbol::install | fn(interp: &mut crate::interp::Interp<'_>)
 quickjs::builtins::symbol::symbol_value | fn(interp: &crate::interp::Interp<'_>, symbol: crate::value::JsSymbol) -> crate::value::Value
 quickjs::builtins::temporal | mod
 quickjs::builtins::temporal::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
+quickjs::builtins::temporal::instant_nanoseconds_of | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<i128>
 quickjs::builtins::temporal::plain | mod
 quickjs::builtins::temporal::plain::clock_of_value | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<quickjs_intl::temporal::TimeFields>
 quickjs::builtins::temporal::plain::formattable_of | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<quickjs_intl::temporal::IsoFields>
 quickjs::builtins::temporal::plain::is_temporal_plain | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
 quickjs::builtins::temporal::plain::is_zoned_date_time | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
 quickjs::builtins::temporal::plain::iso_fields_millis | fn(fields: quickjs_intl::temporal::IsoFields) -> f64
-quickjs::builtins::temporal::plain::plain_millis | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<(f64, quickjs_intl::temporal::IsoFields)>
+quickjs::builtins::temporal::plain::plain_millis | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<(f64, quickjs_intl::intl::datetime::TemporalKind)>
 quickjs::builtins::this_object | fn(interp: &mut crate::interp::Interp<'_>, this: &crate::value::Value) -> crate::interp::JsResult<js_gc::Gc<crate::object::JsObject>>
 quickjs::builtins::this_string | fn(interp: &crate::interp::Interp<'_>, this: &crate::value::Value) -> Option<String>
 quickjs::builtins::to_string_wtf8 | fn(interp: &mut crate::interp::Interp<'_>, value: &crate::value::Value) -> crate::interp::JsResult<crate::value::Wtf8>
@@ -3349,9 +3350,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 1095 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 1107 promised, 0 internal
 
-## promised (1095 items)
+## promised (1107 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3430,6 +3431,7 @@ quickjs_intl::intl::datetime::DateTimeError::InvalidLocale | variant
 quickjs_intl::intl::datetime::DateTimeError::InvalidTimeZone | variant
 quickjs_intl::intl::datetime::DateTimeError::NoSkeleton | variant
 quickjs_intl::intl::datetime::DateTimeFormatterBundle | struct
+quickjs_intl::intl::datetime::DateTimeFormatterBundle::for_temporal() | fn(tag: &str, options: DateTimeOptions, kind: TemporalKind) -> Result<Option<Self>, DateTimeError>
 quickjs_intl::intl::datetime::DateTimeFormatterBundle::format() | fn(&self, zone: &TimeZoneSpec, offset_seconds: i32, epoch_ms: f64) -> Result<FormattedDateTime, DateTimeError>
 quickjs_intl::intl::datetime::DateTimeFormatterBundle::format_range() | fn(&self, zone: &TimeZoneSpec, offset1: i32, start_ms: f64, offset2: i32, end_ms: f64) -> Result<FormattedDateTime, DateTimeError>
 quickjs_intl::intl::datetime::DateTimeFormatterBundle::has_hour() | fn(&self) -> bool
@@ -3454,7 +3456,7 @@ quickjs_intl::intl::datetime::DateTimeOptions.time_style | field Option<DateTime
 quickjs_intl::intl::datetime::DateTimeOptions.time_zone_name | field Option<&str>
 quickjs_intl::intl::datetime::DateTimeOptions.weekday | field Option<&str>
 quickjs_intl::intl::datetime::DateTimeOptions.year | field Option<&str>
-quickjs_intl::intl::datetime::DateTimeOptions::adjusted_style() | fn(&self, kind: TemporalKind) -> Self
+quickjs_intl::intl::datetime::DateTimeOptions::adjusted_style() | fn(&self, kind: TemporalKind, resolved: &ResolvedFields) -> Self
 quickjs_intl::intl::datetime::DateTimeOptions::day_period_only() | fn(&self) -> bool
 quickjs_intl::intl::datetime::DateTimeOptions::field_set() | fn(&self) -> Result<icu::datetime::fieldsets::enums::CompositeFieldSet, DateTimeError>
 quickjs_intl::intl::datetime::DateTimeOptions::has_explicit_fields() | fn(&self) -> bool
@@ -3518,6 +3520,15 @@ quickjs_intl::intl::datetime::ResolvedFields.time_zone_name | field Option<&str>
 quickjs_intl::intl::datetime::ResolvedFields.weekday | field Option<&str>
 quickjs_intl::intl::datetime::ResolvedFields.year | field Option<&str>
 quickjs_intl::intl::datetime::ResolvedFields::hour12() | fn(&self) -> Option<bool>
+quickjs_intl::intl::datetime::TemporalKind | enum
+quickjs_intl::intl::datetime::TemporalKind::Date | variant
+quickjs_intl::intl::datetime::TemporalKind::DateTime | variant
+quickjs_intl::intl::datetime::TemporalKind::MonthDay | variant
+quickjs_intl::intl::datetime::TemporalKind::Time | variant
+quickjs_intl::intl::datetime::TemporalKind::YearMonth | variant
+quickjs_intl::intl::datetime::TemporalKind::allowed() | const fn(self) -> &[&str]
+quickjs_intl::intl::datetime::TemporalKind::defaults() | const fn(self) -> &[&str]
+quickjs_intl::intl::datetime::TemporalKind::required() | const fn(self) -> &[&str]
 quickjs_intl::intl::datetime::TimeZoneSpec | struct
 quickjs_intl::intl::datetime::TimeZoneSpec.canonical | field String
 quickjs_intl::intl::datetime::TimeZoneSpec.fixed_offset | field Option<i32>
@@ -3537,6 +3548,7 @@ quickjs_intl::intl::datetime::canonical_calendar | fn(value: &str) -> Option<Str
 quickjs_intl::intl::datetime::default_calendar | fn(tag: &str) -> String
 quickjs_intl::intl::datetime::format | mod
 quickjs_intl::intl::datetime::format::DateTimeFormatterBundle | struct
+quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::for_temporal() | fn(tag: &str, options: DateTimeOptions, kind: TemporalKind) -> Result<Option<Self>, DateTimeError>
 quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::format() | fn(&self, zone: &TimeZoneSpec, offset_seconds: i32, epoch_ms: f64) -> Result<FormattedDateTime, DateTimeError>
 quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::format_range() | fn(&self, zone: &TimeZoneSpec, offset1: i32, start_ms: f64, offset2: i32, end_ms: f64) -> Result<FormattedDateTime, DateTimeError>
 quickjs_intl::intl::datetime::format::DateTimeFormatterBundle::has_hour() | fn(&self) -> bool
@@ -3585,7 +3597,7 @@ quickjs_intl::intl::datetime::options::DateTimeOptions.time_style | field Option
 quickjs_intl::intl::datetime::options::DateTimeOptions.time_zone_name | field Option<&str>
 quickjs_intl::intl::datetime::options::DateTimeOptions.weekday | field Option<&str>
 quickjs_intl::intl::datetime::options::DateTimeOptions.year | field Option<&str>
-quickjs_intl::intl::datetime::options::DateTimeOptions::adjusted_style() | fn(&self, kind: TemporalKind) -> Self
+quickjs_intl::intl::datetime::options::DateTimeOptions::adjusted_style() | fn(&self, kind: TemporalKind, resolved: &ResolvedFields) -> Self
 quickjs_intl::intl::datetime::options::DateTimeOptions::day_period_only() | fn(&self) -> bool
 quickjs_intl::intl::datetime::options::DateTimeOptions::field_set() | fn(&self) -> Result<icu::datetime::fieldsets::enums::CompositeFieldSet, DateTimeError>
 quickjs_intl::intl::datetime::options::DateTimeOptions::has_explicit_fields() | fn(&self) -> bool
@@ -3651,6 +3663,7 @@ quickjs_intl::intl::datetime::parts::Suppress | struct
 quickjs_intl::intl::datetime::parts::Suppress.day_period | field bool
 quickjs_intl::intl::datetime::parts::Suppress.hour | field bool
 quickjs_intl::intl::datetime::parts::Suppress.literals | field bool
+quickjs_intl::intl::datetime::parts::Suppress.time_zone_name | field bool
 quickjs_intl::intl::datetime::parts::collapse_shared | fn(parts: Vec<DateTimePart>, start: &[DateTimePart], end: &[DateTimePart]) -> Vec<DateTimePart>
 quickjs_intl::intl::datetime::parts::join | fn(parts: &[DateTimePart]) -> String
 quickjs_intl::intl::datetime::parts::localize | fn(parts: &mut [DateTimePart], digits: [char; 10], decimal: Option<&str>)
