@@ -10,8 +10,12 @@
 //! breaks this file rather than a dozen call sites, and adding a `temporal_rs` import to the
 //! engine remains impossible.
 
-pub use temporal_rs::TimeZone;
+pub use temporal_rs::fields::{CalendarFields, DateTimeFields, YearMonthCalendarFields};
 pub use temporal_rs::options::{
-    DifferenceSettings, RoundingIncrement, RoundingMode, RoundingOptions, Unit,
+    DifferenceSettings, DisplayCalendar, Overflow, RoundingIncrement, RoundingMode,
+    RoundingOptions, Unit,
 };
-pub use temporal_rs::partial::PartialDuration;
+pub use temporal_rs::partial::{
+    PartialDate, PartialDateTime, PartialDuration, PartialTime, PartialYearMonth,
+};
+pub use temporal_rs::{Calendar, MonthCode, TimeZone};

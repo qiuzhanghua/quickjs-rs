@@ -26,8 +26,10 @@
 //! native pointer alive across GC would need a finalizer, and phase A has no reason to pay
 //! for that.
 
+pub mod plain;
+
 use js_gc::Gc;
-use quickjs_intl::temporal::{self, Duration, Instant, IsoFields, Now, TemporalError, ZonedFields};
+use quickjs_intl::temporal::{self, Duration, Instant, Now, TemporalError, ZonedFields};
 use quickjs_intl::temporal::{FractionalSecondDigits, ToStringOptions};
 
 use crate::builtins::{arg, define_method, install_tag};
@@ -53,15 +55,10 @@ const SLOT_REALM_INSTANT_PROTO: &str = "_temporal_instant_proto";
 /// `%Temporal.Duration.prototype%`.
 const SLOT_REALM_DURATION_PROTO: &str = "_temporal_duration_proto";
 /// `%Temporal.PlainDate.prototype%`.
-const SLOT_REALM_PLAIN_DATE_PROTO: &str = "_temporal_plain_date_proto";
 /// `%Temporal.PlainTime.prototype%`.
-const SLOT_REALM_PLAIN_TIME_PROTO: &str = "_temporal_plain_time_proto";
 /// `%Temporal.PlainDateTime.prototype%`.
-const SLOT_REALM_PLAIN_DATE_TIME_PROTO: &str = "_temporal_plain_date_time_proto";
 /// `%Temporal.PlainYearMonth.prototype%`.
-const SLOT_REALM_PLAIN_YEAR_MONTH_PROTO: &str = "_temporal_plain_year_month_proto";
 /// `%Temporal.PlainMonthDay.prototype%`.
-const SLOT_REALM_PLAIN_MONTH_DAY_PROTO: &str = "_temporal_plain_month_day_proto";
 /// A `PlainDate`/`PlainDateTime`'s ISO fields, as a nine-element `Number` array.
 const SLOT_ISO_FIELDS: &str = "_temporal_iso_fields";
 /// `%Temporal.ZonedDateTime.prototype%`.
@@ -96,28 +93,17 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     // reads all three for `Temporal` on the global and `now/prop-desc.js` does the same for
     // `Now`, so the attribute triple is repeated rather than factored into a helper that
     // would hide which of the three each site chose.
-    let plain_date_constructor = install_plain(interp, object_proto, PLAIN_DATE);
-    let plain_time_constructor = install_plain(interp, object_proto, PLAIN_TIME);
-    let plain_date_time_constructor = install_plain(interp, object_proto, PLAIN_DATE_TIME);
+    let plain = plain::install(interp, object_proto);
     let zoned_constructor = install_zoned(interp, object_proto);
-    // `PlainYearMonth` and `PlainMonthDay` are phase B. They are installed as *constructors
-    // that refuse* rather than left out, because `Temporal/getOwnPropertyNames.js` requires
-    // all nine names to be present: a namespace missing two of them is a namespace whose
-    // shape is wrong, which is a different failure from a type whose behaviour is missing.
-    let plain_year_month_constructor = install_plain(interp, object_proto, PLAIN_YEAR_MONTH);
-    let plain_month_day_constructor = install_plain(interp, object_proto, PLAIN_MONTH_DAY);
 
     for (name, value) in [
         ("Instant", Value::Object(instant_constructor)),
         ("Duration", Value::Object(duration_constructor)),
-        ("PlainDate", Value::Object(plain_date_constructor)),
-        ("PlainTime", Value::Object(plain_time_constructor)),
-        ("PlainDateTime", Value::Object(plain_date_time_constructor)),
-        (
-            "PlainYearMonth",
-            Value::Object(plain_year_month_constructor),
-        ),
-        ("PlainMonthDay", Value::Object(plain_month_day_constructor)),
+        ("PlainDate", Value::Object(plain[0].1.clone())),
+        ("PlainTime", Value::Object(plain[1].1.clone())),
+        ("PlainDateTime", Value::Object(plain[2].1.clone())),
+        ("PlainYearMonth", Value::Object(plain[3].1.clone())),
+        ("PlainMonthDay", Value::Object(plain[4].1.clone())),
         ("ZonedDateTime", Value::Object(zoned_constructor)),
         ("Now", Value::Object(now)),
     ] {
@@ -261,7 +247,7 @@ fn to_bigint_i128(interp: &mut Interp<'_>, value: &Value) -> JsResult<i128> {
 }
 
 /// `Object.getPrototypeOf`-free access to a realm-held prototype.
-fn prototype_for(interp: &Interp<'_>, slot: &'static str) -> Option<Gc<JsObject>> {
+pub(crate) fn prototype_for(interp: &Interp<'_>, slot: &'static str) -> Option<Gc<JsObject>> {
     match interp.realm.internal_slots.borrow().get(slot) {
         Some(Value::Object(object)) => Some(object.clone()),
         _ => None,
@@ -482,7 +468,7 @@ fn to_rs_instant(interp: &Interp<'_>, nanoseconds: i128) -> JsResult<Instant> {
 ///
 /// `options-wrong-type.js` in every `toString`/`round`/`add` directory asserts exactly this,
 /// and `options-may-be-function.js` asserts that a *function* is accepted (it is an object).
-fn get_options_object(interp: &mut Interp<'_>, value: &Value) -> JsResult<Option<Gc<JsObject>>> {
+pub(crate) fn get_options_object(interp: &mut Interp<'_>, value: &Value) -> JsResult<Option<Gc<JsObject>>> {
     match value {
         Value::Undefined => Ok(None),
         Value::Object(object) => Ok(Some(object.clone())),
@@ -496,7 +482,7 @@ fn get_options_object(interp: &mut Interp<'_>, value: &Value) -> JsResult<Option
 }
 
 /// `Get(holder, name)`, or `undefined` when absent.
-fn get_option(
+pub(crate) fn get_option(
     interp: &mut Interp<'_>,
     holder: &Option<Gc<JsObject>>,
     name: &str,
@@ -515,7 +501,7 @@ fn get_option(
 /// The order is the test. `order-of-operations.js` records the sequence including the
 /// `toString` calls `GetOption` makes on each value, so a reordering here is a failure even
 /// though every individual answer is right.
-fn read_to_string_options(
+pub(crate) fn read_to_string_options(
     interp: &mut Interp<'_>,
     holder: &Option<Gc<JsObject>>,
 ) -> JsResult<(ToStringOptions, Option<Value>)> {
@@ -593,10 +579,88 @@ fn read_to_string_options(
     ))
 }
 
+/// `GetTemporalShowSettlingPrecisionOption` + `GetTemporalRoundingModeOption` +
+/// `GetTemporalUnitValuedOption("smallestUnit")` for the `PlainTime`/`PlainDateTime`
+/// `toString`, in that order and with the unit group restricted to the time units.
+///
+/// Separate from [`read_to_string_options`] because `PlainTime.toString` has **no**
+/// `timeZone` field: reading one would show up in `order-of-operations.js` as an extra `get`.
+pub(crate) fn read_to_string_rounding(
+    interp: &mut Interp<'_>,
+    holder: &Option<Gc<JsObject>>,
+    type_name: &str,
+) -> JsResult<ToStringOptions> {
+    let raw = get_option(interp, holder, "fractionalSecondDigits")?;
+    let fractional_second_digits = match &raw {
+        Value::Undefined => None,
+        Value::Int(_) | Value::Float(_) => {
+            let number = interp.to_js_number(&raw)?;
+            Some(
+                FractionalSecondDigits::from_number(number)
+                    .map_err(|error| throw(interp, error))?,
+            )
+        }
+        _ => {
+            let text = interp.to_string_strict(&raw)?;
+            if text == "auto" {
+                Some(FractionalSecondDigits::Auto)
+            } else {
+                return Err(interp.range_error("invalid fractionalSecondDigits"));
+            }
+        }
+    };
+
+    let rounding_mode = match get_option(interp, holder, "roundingMode")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                temporal::options::parse_rounding_mode(&text).ok_or_else(|| {
+                    interp.range_error(format!("{text:?} is not a valid rounding mode"))
+                })?,
+            )
+        }
+    };
+
+    let smallest_unit = match get_option(interp, holder, "smallestUnit")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                temporal::options::parse_unit(&text)
+                    .ok_or_else(|| interp.range_error(format!("{text:?} is not a valid unit")))?,
+            )
+        }
+    };
+
+    // The unit group is checked after every option has been read, and `"hour"` counts as
+    // outside it: `smallestunit-valid-units.js` lists `hour`, `day`, `week`, `month`, `year`
+    // and `era` as `RangeError`s for a `PlainTime`.
+    if let Some(unit) = smallest_unit
+        && !matches!(
+            unit,
+            temporal::types::Unit::Minute
+                | temporal::types::Unit::Second
+                | temporal::types::Unit::Millisecond
+                | temporal::types::Unit::Microsecond
+                | temporal::types::Unit::Nanosecond
+        )
+    {
+        return Err(interp.range_error(format!(
+            "smallestUnit must be a time unit for Temporal.{type_name}"
+        )));
+    }
+
+    Ok(ToStringOptions {
+        fractional_second_digits,
+        rounding_mode,
+        smallest_unit,
+    })
+}
+
 /// `ToTemporalTimeZoneIdentifier` for the subset an `Instant.toString` needs: `undefined`
 /// means "UTC", and anything else is a string naming a zone or an offset.
-fn read_time_zone(
-    interp: &mut Interp<'_>,
+fn read_time_zone(    interp: &mut Interp<'_>,
     value: Option<Value>,
 ) -> JsResult<Option<temporal::types::TimeZone>> {
     let Some(value) = value else {
@@ -688,7 +752,7 @@ fn instant_round(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
 
 /// `GetRoundingOptions` for `Instant.prototype.round`: `roundingIncrement`,
 /// `roundingMode`, `smallestUnit` — in that order (§5.3.24 step 8's table).
-fn read_rounding_options(
+pub(crate) fn read_rounding_options(
     interp: &mut Interp<'_>,
     holder: &Option<Gc<JsObject>>,
 ) -> JsResult<temporal::types::RoundingOptions> {
@@ -1112,7 +1176,7 @@ fn duration_construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> 
 /// Truncation would be wrong here: `add({ hours: 1.5 })` is a `RangeError`
 /// (`non-integer-throws-rangeerror.js` runs all ten fields through both signs of it), and
 /// only *rounding options* truncate.
-fn to_integer_or_zero(interp: &mut Interp<'_>, value: &Value) -> JsResult<i128> {
+pub(crate) fn to_integer_or_zero(interp: &mut Interp<'_>, value: &Value) -> JsResult<i128> {
     if matches!(value, Value::Undefined) {
         return Ok(0);
     }
@@ -1330,7 +1394,7 @@ fn now_time_zone_id(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> J
 fn now_plain_date_iso(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let zone = now_time_zone(interp, &arg(args, 0))?;
     let fields = Now::iso_fields(zone).map_err(|error| throw(interp, error))?;
-    new_plain(interp, PLAIN_DATE, fields)
+    plain::new_for_now(interp, plain::Kind::Date, fields)
 }
 
 fn now_plain_date_time_iso(
@@ -1340,13 +1404,13 @@ fn now_plain_date_time_iso(
 ) -> JsResult<Value> {
     let zone = now_time_zone(interp, &arg(args, 0))?;
     let fields = Now::iso_fields(zone).map_err(|error| throw(interp, error))?;
-    new_plain(interp, PLAIN_DATE_TIME, fields)
+    plain::new_for_now(interp, plain::Kind::DateTime, fields)
 }
 
 fn now_plain_time_iso(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let zone = now_time_zone(interp, &arg(args, 0))?;
     let fields = Now::iso_fields(zone).map_err(|error| throw(interp, error))?;
-    new_plain(interp, PLAIN_TIME, fields)
+    plain::new_for_now(interp, plain::Kind::Time, fields)
 }
 
 fn now_zoned_date_time_iso(
@@ -1359,224 +1423,9 @@ fn now_zoned_date_time_iso(
     new_zoned(interp, &zoned)
 }
 
-// The three `Plain*` types are phase B, but `Temporal.Now` has to hand one back or its own
-// 66 cases cannot be measured: `Now/plainDateISO/return-value.js` is `instanceof
-// Temporal.PlainDate` plus `calendarId`, which is the smallest possible surface and is what
-// this section provides. Phase B adds the constructors' argument handling, every arithmetic
-// method, and the rest of the prototype.
-//
-// What is here is deliberately the *minimum*: an instance is its nine ISO fields plus the
-// calendar tag `"iso8601"`, and the prototype carries the accessors those fields imply and
-// nothing else. A stub that threw would make 15 `Now` cases fail for a reason unrelated to
-// `Now`.
-
-/// Which of the three ISO-calendar types a shared helper is building.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PlainKind {
-    /// The constructor's `name` and the `[object …]` tag.
-    name: &'static str,
-    /// The realm slot holding the prototype.
-    proto_slot: &'static str,
-    /// The first and last of the nine fields this type exposes.
-    first_field: usize,
-    last_field: usize,
-}
-
-/// `Temporal.PlainDate`.
-const PLAIN_DATE: PlainKind = PlainKind {
-    name: "PlainDate",
-    proto_slot: SLOT_REALM_PLAIN_DATE_PROTO,
-    first_field: 0,
-    last_field: 2,
-};
-
-/// `Temporal.PlainTime`.
-const PLAIN_TIME: PlainKind = PlainKind {
-    name: "PlainTime",
-    proto_slot: SLOT_REALM_PLAIN_TIME_PROTO,
-    first_field: 3,
-    last_field: 8,
-};
-
-/// `Temporal.PlainYearMonth` — the year and month fields only.
-const PLAIN_YEAR_MONTH: PlainKind = PlainKind {
-    name: "PlainYearMonth",
-    proto_slot: SLOT_REALM_PLAIN_YEAR_MONTH_PROTO,
-    first_field: 0,
-    last_field: 1,
-};
-
-/// `Temporal.PlainMonthDay` — the month and day fields only.
-const PLAIN_MONTH_DAY: PlainKind = PlainKind {
-    name: "PlainMonthDay",
-    proto_slot: SLOT_REALM_PLAIN_MONTH_DAY_PROTO,
-    first_field: 1,
-    last_field: 2,
-};
-
-/// `Temporal.PlainDateTime`.
-const PLAIN_DATE_TIME: PlainKind = PlainKind {
-    name: "PlainDateTime",
-    proto_slot: SLOT_REALM_PLAIN_DATE_TIME_PROTO,
-    first_field: 0,
-    last_field: 8,
-};
-
-/// The nine field names in [`IsoFields`] order, with the accessor that reads each.
-///
-/// The `calendarId` getter is not one of the nine: it is a constant of the ISO calendar and
-/// is installed separately, because a `PlainDate` and a `PlainDateTime` both answer
-/// `"iso8601"` and the string is the whole of what `Now`'s tests check about the calendar.
-const PLAIN_ACCESSORS: [(&str, &str, NativeFn); 9] = [
-    ("year", "get year", plain_year),
-    ("month", "get month", plain_month),
-    ("day", "get day", plain_day),
-    ("hour", "get hour", plain_hour),
-    ("minute", "get minute", plain_minute),
-    ("second", "get second", plain_second),
-    ("millisecond", "get millisecond", plain_millisecond),
-    ("microsecond", "get microsecond", plain_microsecond),
-    ("nanosecond", "get nanosecond", plain_nanosecond),
-];
-
-/// Install one `Plain*` constructor plus its prototype.
-fn install_plain(
-    interp: &mut Interp<'_>,
-    object_proto: &Gc<JsObject>,
-    kind: PlainKind,
-) -> Gc<JsObject> {
-    let proto = interp.new_object(Some(object_proto.clone()));
-    interp
-        .realm
-        .internal_slots
-        .borrow_mut()
-        .insert(kind.proto_slot, Value::Object(proto.clone()));
-
-    // §Temporal.PlainDate's `length` is 3, `PlainTime`'s is 0, `PlainDateTime`'s is 3. Only
-    // the constructor *name* and the `instanceof` identity are asserted by phase A's cases,
-    // so the lengths follow the specification rather than being left at 0.
-    let length = match kind.name {
-        "PlainDateTime" => 3,
-        "PlainDate" => 3,
-        _ => 0,
-    };
-    let constructor = interp.new_native_constructor(kind.name, length, plain_construct);
-    constructor.define(
-        "prototype",
-        Property::with_attributes(Value::Object(proto.clone()), false, false),
-    );
-    proto.define(
-        "constructor",
-        Property::with_attributes(Value::Object(constructor.clone()), true, false),
-    );
-
-    for (name, getter_name, getter_fn) in PLAIN_ACCESSORS {
-        let getter = interp.new_native(getter_name, 0, getter_fn);
-        proto.define(
-            name,
-            Property::accessor_with(Some(Value::Object(getter)), None, false),
-        );
-    }
-    let calendar_getter = interp.new_native("get calendarId", 0, plain_calendar_id);
-    proto.define(
-        "calendarId",
-        Property::accessor_with(Some(Value::Object(calendar_getter)), None, false),
-    );
-
-    install_tag(&proto, &format!("Temporal.{}", kind.name), interp);
-    constructor
-}
-
-/// The shared `[[Construct]]` of all three types. Phase B replaces it.
-fn plain_construct(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    if !interp.is_constructing() {
-        return Err(interp.type_error("this Temporal type is not callable"));
-    }
-    // Building one from arguments is phase B's; `Temporal.Now` is the only producer in phase
-    // A, and a constructor that quietly accepted a partial argument list would be a wrong
-    // answer where an honest refusal is a missing feature.
-    Err(interp.type_error("constructing this Temporal type is phase B; use Temporal.Now"))
-}
-
-/// One `Plain*` instance, from the nine ISO fields and the kind that owns it.
-fn new_plain(interp: &mut Interp<'_>, kind: PlainKind, fields: IsoFields) -> JsResult<Value> {
-    let elements: Vec<Value> = [
-        i32::from(fields.year),
-        i32::from(fields.month),
-        i32::from(fields.day),
-        i32::from(fields.hour),
-        i32::from(fields.minute),
-        i32::from(fields.second),
-        i32::from(fields.millisecond),
-        i32::from(fields.microsecond),
-        i32::from(fields.nanosecond),
-    ]
-    .into_iter()
-    .map(Value::Int)
-    .collect();
-    let array = interp.new_array(elements);
-    let proto = prototype_for(interp, kind.proto_slot);
-    let object = match proto {
-        Some(proto) => interp.new_object(Some(proto)),
-        None => interp.new_object(None),
-    };
-    interp.internal_set(&object, SLOT_ISO_FIELDS, Value::Object(array));
-    Ok(Value::Object(object))
-}
-
-/// Which field of [`IsoFields`] a `Plain*` accessor reads.
-///
-/// Recovered from the running function's `name` for the same reason the `Duration` getters
-/// are ten separate functions — except that here the *field index* is the only difference,
-/// so nine distinct `fn`s are generated by a macro below and each one names its own index.
-fn plain_field(interp: &Interp<'_>, this: &Value, index: usize) -> JsResult<Value> {
-    let Value::Object(object) = this else {
-        return Err(interp.type_error("not a Temporal plain type"));
-    };
-    let Some(Value::Object(array)) = interp.internal_get(object, SLOT_ISO_FIELDS) else {
-        return Err(interp.type_error("not a Temporal plain type"));
-    };
-    let Some(elements) = array.array_elements() else {
-        return Err(interp.type_error("not a Temporal plain type"));
-    };
-    match elements.get(index) {
-        Some(Value::Int(value)) => Ok(Value::Int(*value)),
-        Some(Value::Float(value)) => Ok(Value::Float(*value)),
-        _ => Err(interp.type_error("not a Temporal plain type")),
-    }
-}
-
-macro_rules! plain_getters {
-    ($($fn_name:ident => $index:literal;)*) => {
-        $(
-            fn $fn_name(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-                plain_field(interp, &this, $index)
-            }
-        )*
-    };
-}
-
-plain_getters! {
-    plain_year => 0;
-    plain_month => 1;
-    plain_day => 2;
-    plain_hour => 3;
-    plain_minute => 4;
-    plain_second => 5;
-    plain_millisecond => 6;
-    plain_microsecond => 7;
-    plain_nanosecond => 8;
-}
-
-fn plain_calendar_id(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let Value::Object(object) = &this else {
-        return Err(interp.type_error("not a Temporal plain type"));
-    };
-    if interp.internal_get(object, SLOT_ISO_FIELDS).is_none() {
-        return Err(interp.type_error("not a Temporal plain type"));
-    }
-    Ok(interp.string("iso8601"))
-}
+// The five `Plain*` types live in their own module: phase B is 2,000 cases of argument
+// conversion and field reading, and the phase-A file was already 1,700 lines of `Instant`
+// and `Duration` before it. See `plain.rs`.
 
 // ---------------------------------------------------------------------------
 // Temporal.ZonedDateTime (the minimum `toZonedDateTimeISO` and `Now` need)
@@ -1604,15 +1453,34 @@ fn install_zoned(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsO
         Property::with_attributes(Value::Object(constructor.clone()), true, false),
     );
 
-    for (name, getter_name, getter_fn) in PLAIN_ACCESSORS {
-        let getter = interp.new_native(getter_name, 0, getter_fn);
+    // The nine ISO field accessors, which a `ZonedDateTime` reads from its *own* slot — the
+    // values are the local wall-clock fields `temporal_rs` projected the instant into, so they
+    // are the same nine names a `PlainDateTime` has and a different store behind them.
+    const ZONED_FIELDS: [(&str, &str, usize); 9] = [
+        ("year", "get year", 0),
+        ("month", "get month", 1),
+        ("day", "get day", 2),
+        ("hour", "get hour", 3),
+        ("minute", "get minute", 4),
+        ("second", "get second", 5),
+        ("millisecond", "get millisecond", 6),
+        ("microsecond", "get microsecond", 7),
+        ("nanosecond", "get nanosecond", 8),
+    ];
+    for (name, getter_name, index) in ZONED_FIELDS {
+        let getter = interp.new_host_function(getter_name, 0, {
+            let index = index;
+            Box::new(move |interp: &mut Interp<'_>, this: Value, _args: &[Value]| {
+                zoned_field(interp, &this, index)
+            })
+        });
         proto.define(
             name,
             Property::accessor_with(Some(Value::Object(getter)), None, false),
         );
     }
     const ZONED_ACCESSORS: [(&str, &str, NativeFn); 3] = [
-        ("calendarId", "get calendarId", plain_calendar_id),
+        ("calendarId", "get calendarId", zoned_calendar_id),
         ("timeZoneId", "get timeZoneId", zoned_time_zone_id),
         (
             "epochNanoseconds",
@@ -1703,6 +1571,37 @@ fn new_zoned(interp: &mut Interp<'_>, zoned: &ZonedFields) -> JsResult<Value> {
         interp.bigint_from_i128(zoned.epoch_nanoseconds),
     );
     Ok(Value::Object(object))
+}
+
+/// One of a `ZonedDateTime`'s nine local ISO fields, by index.
+fn zoned_field(interp: &mut Interp<'_>, this: &Value, index: usize) -> JsResult<Value> {
+    let Value::Object(object) = this else {
+        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
+    };
+    let Some(Value::Object(array)) = interp.internal_get(object, SLOT_ISO_FIELDS) else {
+        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
+    };
+    let Some(elements) = array.array_elements() else {
+        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
+    };
+    match elements.get(index) {
+        Some(value @ (Value::Int(_) | Value::Float(_))) => Ok(value.clone()),
+        _ => Err(interp.type_error("not a Temporal.ZonedDateTime")),
+    }
+}
+
+/// `Temporal.ZonedDateTime.prototype.calendarId`.
+///
+/// Phase A has no calendar slot for a `ZonedDateTime`: `new Temporal.ZonedDateTime(ns, tz)`
+/// and every `toZonedDateTimeISO` use the ISO calendar, so the answer is a constant.
+fn zoned_calendar_id(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let Value::Object(object) = &this else {
+        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
+    };
+    if interp.internal_get(object, SLOT_ISO_FIELDS).is_none() {
+        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
+    }
+    Ok(interp.string("iso8601"))
 }
 
 fn zoned_time_zone_id(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

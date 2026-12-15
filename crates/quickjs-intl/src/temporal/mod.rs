@@ -22,6 +22,7 @@ pub mod error;
 pub mod instant;
 pub mod now;
 pub mod options;
+pub mod plain;
 pub mod types;
 
 pub use duration::Duration;
@@ -29,3 +30,4 @@ pub use error::{ErrorKind, TemporalError};
 pub use instant::Instant;
 pub use now::{IsoFields, Now, ZonedFields};
 pub use options::{FractionalSecondDigits, ToStringOptions};
+pub use plain::{PlainDate, PlainDateTime, PlainMonthDay, PlainTime, PlainYearMonth, TimeFields};
