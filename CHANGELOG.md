@@ -2,6 +2,117 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.25.0 — 2026-12-16
+
+**M14 F 期：`Intl.Locale-info` 的七个 `getX` 落地，`intl402` 3310 → 3386/3394（99.8%）。**
+
+`intl402` 逐用例差分 **+76 / −0**：`Locale-info` 的七个方法 **67 → 64 过**（余 3），
+零散的 17 条修掉 **12**（余 5）。两个主套件 **18406/18406**、**23740/23740**，逐用例
+**+0 / −0**（`test/built-ins` 与 `test/language` 的基线一个用例都没动）；`scripts/check.sh`
+exit 0。`docs/api-surface.txt` 4157 → **4169** promised / 1111 internal。
+
+### `Intl.Locale-info`：七个 `getX`（64/67）
+
+`getCalendars`、`getCollations`、`getHourCycles`、`getNumberingSystems`、`getTextInfo`、
+`getTimeZones`、`getWeekInfo`——都是**方法**（不是 getter，`prop-desc.js` 逐条断言
+`{writable: true, enumerable: false, configurable: true}`），查表在
+`quickjs_intl::intl::locale_info`，对象/数组的壳在 `quickjs-pure`。
+
+- **`getWeekInfo`**：`icu::calendar::week::WeekInformation`，`firstDay` 直接用 ICU4X 的
+  `Weekday` 编号（周一 1 … 周日 7，与 ECMA-402 同号），`weekend` 收到的是按周排序的结果、
+  再按数值排一次（`output-object-keys.js` 要求升序）。`-u-fw-` 由 `WeekPreferences` 带进来，
+  所以 `firstDay-by-id.js` 的七种 `fw` 都对。
+- **`getTextInfo`**：`icu::locale::LocaleDirectionality`（`locale/script_direction/v1`）。
+  脚本取自脚本子标签，没有就 Add Likely Subtags（`pa-PK` → `pa-Arab-PK` → `rtl`）；
+  未知/未注册/私用脚本（`Zzzz`、`Zyyy`、`Zinh`、`Brai`、`Aaaa`、`Qaaq`、`True`）答
+  `undefined`，键仍在（`output-object-keys.js` 断言 `Reflect.ownKeys` 恰好是 `['direction']`）。
+- **`getHourCycles`**：`-u-hc-` 优先，否则读 `locale_hour_cycle`（与
+  `DateTimeFormat` 的 `resolvedOptions().hourCycle` 同一个函数）。**区域按 ECMA-402 的
+  五级优先级取**（`rg` > 区域子标签 > `sd` 的区 > likely subtags > `001`），因为
+  `region-priority.js` 逐级比对、每一级都要答出不同的值；`001` 用 `und-001` 的模式
+  （CLDR 的世界条目是 24 小时制；直接问 `hi-001` 会拿到 `hi` 的 12 小时制——ICU4X 的时间
+  模式按**语言**回退，区域插不上话）。
+- **`getNumberingSystems`**：`-u-nu-` 优先（`-u-nu-true` 与裸 `-u-nu` 都是 `[""]`），
+  否则 `decimal/symbols/v1` 给的那个默认系统，小写（`output-array.js` 断言恰好一个元素，
+  `unsupported-defaults-to-latn.js` 把 `und`/`tlh`/`qfz` 钉在 `["latn"]`）。
+- **`getCalendars`**：`calendar/preferred/v1` 的**首选项**——ICU4X 2.4 只运这一个值，
+  所以答案是一元列表。
+- **`getCollations`**：`-u-co-` 优先（无效值与空值也照答，`preferred-from-unicode-extension
+  *.js` 走的就是这两条路），否则「这个 build 的 `Collator` 为该语言真能解出的那些」，
+  一个都没有时回 CLDR 的根（`["emoji","eor"]`，`und-language.js` 要求的就是这两个）。
+- **`getTimeZones`**：永远是 `undefined`。CLDR 的 `supplemental/timezoneData`（区域→时区）
+  ICU4X 2.4 不导出——`icu_time` 有区**名**与**偏移**，都按时区键、从不按区域——自己生成
+  就是 `docs/m14-plan.md` §6 那条「不生成 CLDR 子集」。方法本身在（`branding.js`/`name.js`
+  过），`output-array*.js` 因此还红着。
+
+**顺带修掉一个真缺陷**：`LocaleId` 的结构化路径（ICU4X 解析不了的那些标识符，如
+`abcdefgh-u-co-phonebk`）**从不填 `keywords`**，于是 `loc.collation`/`loc.numberingSystem`
+答 `""`，而标签上明明写着 `phonebk`。两个 `language-subtag-with-more-than-three-letters.js`
+考的就是这一条。
+
+### 零散 17 条修掉 12
+
+- **`Array`/`TypedArray.prototype.toLocaleString` 转发参数（3）**：`Invoke(element,
+  "toLocaleString", « locales, options »)` 是 ECMA-402 的形状，基础规范是无参。所以转发
+  **只在 `Intl` 已安装时**（`Realm::intl_enabled`）做——`built-ins/Array/prototype/
+  toLocaleString/invoke-element-tolocalestring.js` 在 `typeof Intl !== "object"` 时要求
+  **零个参数**，两个套件对同一个方法有两个答案，靠的正是这一句。
+- **`String.prototype.localeCompare` 走 `Intl.Collator`（3）**：之前是 NFC + 码元比，
+  与 `Collator` 的排序不同（`returns-same-results-as-Collator.js` 用两把尺子排同一个
+  列表），异常面也不同（`throws-same-exceptions-as-Collator.js` 逐条比对）。现在复用
+  `Intl.Collator` 的选项读取与 `CollatorKey`。含未配对代理项的串（没有 UTF-8 拼写）
+  退回码元序，但仍先按 `Collator` 的规则校验参数。
+- **`Date.prototype.toLocale*String` 的非有限时间值（1）**：`Invalid Date` 要在读
+  options/locales **之前**（§21.4.4.38 步骤 2）返回，之前是先建格式器再抛
+  `RangeError`。`Intl.DateTimeFormat.prototype.format` 仍然抛——两者本来就不一样。
+- **`Intl.supportedValuesOf` 的两条交叉校验（2）**：`AVAILABLE_COLLATIONS` 不再是第二张
+  表，而是直接引用 `collator::AVAILABLE_COLLATION_TYPES`；`dict`/`phonetic`/`searchjl`
+  三个在 ICU4X 2.4 的 collator 数据里**任何 locale 都没有**（60 个 locale 探过），
+  从两者里一起去掉。`DisplayNames` 的 `currency` 分支改成「只有 `AVAILABLE_CURRENCIES`
+  里的代码有名字」，`fallback: "none"` 时其余的答 `undefined`——
+  `currencies-accepted-by-DisplayNames.js` 两个方向都要一致。
+- **`-t-` 扩展的规范（2）**：补上 BCP 47 的 `transformed_extensions` 语法校验
+  （`tlang` 是 `unicode_language_id`，无 extlang、至多一个脚本/区域、variant 形状），
+  以及 CLDR `bcp47/transform.xml` 里那条 ICU4X 不运的别名 `m0-names` → `m0-prprname`。
+- **重复单例子标签（1）**：`de-DE-u-kn-true-U-kn-true` 之前原样接受（ICU4X 的解析器对此
+  很宽），现在按大小写无关地拒绝。
+
+### 内存上限：循环与分配失败
+
+`--memory-limit` 过去只在一个地方问过（`Array.prototype.fill`）——**按元素个数循环的
+builtin 都不问**，因为 builtin 的 Rust 循环永远不回解释器，每条指令一次的检查看不到它。
+这一版给 `Array` 的 `push`/`unshift`/`slice`/`join`/`map`/`filter`/`some`/`every`/
+`find*`/`reverse`/`copyWithin`/`sort`、`TypedArray` 的 `fill`/`set`/`sort`/`map`/
+`copyWithin`/`join`/`toLocaleString`、以及 `String.prototype.{repeat,padStart,padEnd}`
+补上检查；单笔的大分配（`repeat`、`pad`、`join` 的成品串、`sort` 的元素表）改为先
+`Interp::reserve()` 再分配。
+
+分配**失败**这条路上，`Vec::with_capacity`/`Vec::push`/`str::repeat` 在拿不到内存时是
+`handle_alloc_error`（进程 abort）。新增 `Interp::try_vec_with_capacity` 与
+`Interp::try_push`：先问 `--memory-limit`，再走 `try_reserve`，两者都答
+`InternalError: out of memory`（可 catch）。`Array`/`TypedArray` 的 join 与 `sort` 的
+容量**不按 `length` 预留**——参考实现是一根渐长的缓冲，`a.length = 2e6; a.join()` 在
+`--memory-limit 4M` 下是能让过的（结果是 2 MB 的串），预留 2e6 个 `String` 反而会拒。
+`crates/quickjs-cli/tests/limits.rs` 十个用例（与参考逐字节对比）全过。
+
+### 还红着的 8 条
+
+| 数量 | 位置 | 真因 |
+|---|---|---|
+| 3 | `NumberFormat.prototype.formatRange{,ToParts}` | 要 CLDR 的**数字区间模式**（区间分隔符 `–`/` - `、约等 `~{0}`、前后缀折叠）——ICU4X 2.4 没有 NumberRangeFormatter，也没有这份数据 |
+| 2 | `DateTimeFormat.prototype.formatRange{,ToParts}/temporal-objects-resolved-time-zone.js` | ICU4X 的时间区间模式在「只差小时」时丢掉 `second`（`1:30 AM – 2:30 PM` 而不是 `1:30:45 AM – 2:30:45 AM`，Node/V8 给的是后者） |
+| 1 | `Locale/prototype/getCalendars/region-priority.js` | 要 CLDR `calendarPreferenceData` 的**多项列表**：`fa-IN` 与 `fa-JP` 在 ICU4X 只有首选项、都是一元 `["gregory"]`，五级优先级无法逐级区分 |
+| 2 | `Locale/prototype/getTimeZones/output-array{,-sorted}.js` | 要 CLDR/IANA 的**区域→时区**表，ICU4X 2.4 没有 |
+
+### 数字
+
+`test/intl402` **3386/3394（99.8%）**，逐用例 **+76 / −0**（`intl402/Locale` 121 → 186/189、
+`intl402/Intl` 66/66、`intl402/String/prototype/localeCompare` 10/10、
+`intl402/Array` 2/2、`intl402/TypedArray` 1/1、`intl402/Date` 12/12）。
+`test/built-ins` **18406/18406**、`test/language` **23740/23740**，逐用例 **+0 / −0**。
+`docs/api-surface.txt` **4169** promised（+12：`Locale-info` 的六个公开函数与
+`intl::locale_compare`）／1111 internal。
+
 ## v0.24.0 — 2026-12-15
 
 **M14 E 期收口：`Segmenter` / `DisplayNames` / `DurationFormat` 一次落地。**

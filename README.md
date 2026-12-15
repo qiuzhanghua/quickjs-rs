@@ -24,7 +24,21 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v0.24.0**（minor）—— **M14 E 期：`Intl.Segmenter` / `Intl.DisplayNames` /
+- 📌 **v0.25.0**（minor）—— **M14 F 期：`Intl.Locale-info` 的七个 `getX` 落地，余下的
+  零散 `intl402` 修掉 12 条。** `intl402` 逐用例差分 **+76 / −0**（3310 → **3386/3394**，
+  99.8%）：`Locale-info` 的 `getWeekInfo`/`getTextInfo`/`getHourCycles`/
+  `getNumberingSystems`/`getCalendars`/`getCollations`/`getTimeZones` **67 → 64 过**，
+  `intl402/Locale` **121 → 186/189**；零散 17 条修掉 **12**（`Array`/`TypedArray
+  .toLocaleString` 转发 `locales`/`options` 3 条、`String.prototype.localeCompare` 改走
+  `Intl.Collator` 3 条、`Date.prototype.toLocale*String` 对非有限时间值答 `Invalid Date`
+  1 条、`Intl.supportedValuesOf` 的两条交叉校验 2 条、`-t-` 扩展的 BCP 47 语法与
+  `m0-names`→`m0-prprname` 2 条、重复单例子标签 1 条）。**还红着 8 条**，四条都是 ICU4X
+  2.4 没有的 CLDR 数据（数字区间模式 3、时间区间模式丢秒 2、日历多项列表 1、区域→时区表 2）。
+  顺带补上 `--memory-limit` 在按元素个数循环的 builtin 里的检查（`Array`/`TypedArray`/
+  `String` 十几个方法）与分配失败走 `InternalError`（`try_vec_with_capacity`/`try_push`）。
+  两个主套件仍 **18406/18406** 与 **23740/23740**，逐用例 +0 / −0；`docs/api-surface.txt`
+  4157 → **4169** promised。见 [`CHANGELOG.md`](CHANGELOG.md)。
+- **v0.24.0**（minor）—— **M14 E 期：`Intl.Segmenter` / `Intl.DisplayNames` /
   `Intl.DurationFormat` 三个构造器一次落地。** `intl402` 逐用例差分 **+239 / −0**
   （3071 → **3310/3394**，97.5%）：`Segmenter` **77/77**、`DisplayNames` **56/56**、
   `DurationFormat` **110/110**。`DurationFormat` 到位之后 M13 最后一条也兑现了
@@ -824,7 +838,7 @@
 | M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——196 个行为一致、17 个部分实现、10 个在位但拒绝（SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由；`Intl`/`Temporal` 两条随 M14/M13 转为「行为一致」，要 `intl`/`temporal` feature 编进来才答 `0`）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是当时已取消、现在已重新排期的 Temporal/Intl；M15 不依赖它们，编号不复用） |
 | **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-03 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
 | **M13** | **`Temporal`** | ✅ **完成（v0.23.0 的 A–F 六期 + v0.24.0 补上最后一条）**：接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做绑定层。规模 6677 条（`built-ins` 4626 + `intl402` 2051），参考过 6664；**我们 6677/6677（100%）**——`test/built-ins/Temporal` **4626/4626**、`test/intl402/Temporal` **2051/2051**（最后那条 `Duration.prototype.toLocaleString` 随 v0.24.0 的 `Intl.DurationFormat` 转绿），参考自己不过的那 13 条**全过**。A 期 537/538 → B+C 3565 → **D**（`ZonedDateTime`，+811/−1）4375 → **C 收尾**（`Duration` 545/545、`relativeTo`）4624 → **E**（`toLocaleString` 接 Intl）4626；**F** 逐条复跑参考确认那 13 条，并把 `JS_AddIntrinsicTemporal` 改成按 feature 答 `0`/`−1`。两个主套件 18406/18406 与 23740/23740 无回归。计划与逐期记录见 [`docs/m13-plan.md`](docs/m13-plan.md) §11 |
-| **M14** | **`Intl`**（ECMA-402） | 🟡 **期 0/A/B/C/D/E 全部完成（v0.20.0–v0.24.0）**：`Intl` 九个构造器（`Locale`/`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`/`ListFormat`/`RelativeTimeFormat` + E 期的 `Segmenter`/`DisplayNames`/`DurationFormat`）全部可用。E 期（v0.24.0）把 `intl402` 从 **3071** 推到 **3310/3394（97.5%）**，差分 **+239 / −0**：`Segmenter` **77/77**、`DisplayNames` **56/56**、`DurationFormat` **110/110**；`intl402/Temporal` 因此也满了（2051/2051）。余 **84** 条：`Locale-info` 的七个 `getX` **67**（要 CLDR 的周/时区/文字数据，A 期遗留）、其余 **17**（`supportedValuesOf` 交叉校验 2、`formatRange` 3、`localeCompare` 3、`getCanonicalLocales` 2、`toLocaleString` 3、`Date`/`language-tags` 各 1）。逐条归属见 [`docs/m14-plan.md`](docs/m14-plan.md) §5.6。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl)、NFR-7 改判据并加断言、`--experimental` 从死代码接线。计划见 [`docs/m14-plan.md`](docs/m14-plan.md) |
+| **M14** | **`Intl`**（ECMA-402） | ✅ **期 0/A/B/C/D/E/F 全部完成（v0.20.0–v0.25.0）**：`Intl` 十个构造器（`Locale`/`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`/`ListFormat`/`RelativeTimeFormat` + E 期的 `Segmenter`/`DisplayNames`/`DurationFormat`）全部可用，`Intl.Locale` 的七个 `Locale-info` 方法在 F 期落地。E 期（v0.24.0）把 `intl402` 从 **3071** 推到 **3310/3394**，差分 **+239 / −0**（`Segmenter` **77/77**、`DisplayNames` **56/56**、`DurationFormat` **110/110**）；F 期（v0.25.0）再推到 **3386/3394（99.8%）**，差分 **+76 / −0**：`Locale-info` 的七个 `getX` **67 → 64 过**（`intl402/Locale` 121 → 186/189）、零散 17 条修掉 12（`toLocaleString` 转发 3、`localeCompare` 走 `Collator` 3、`Date` 非有限值 1、`supportedValuesOf` 交叉校验 2、`-t-` 扩展 2、重复单例 1）。余 **8** 条全部是 ICU4X 2.4 没运的 CLDR 数据（数字区间模式 3、时间区间模式丢秒 2、日历多项列表 1、区域→时区表 2），逐条见 [`docs/test262-status.md`](docs/test262-status.md) §2.1。逐期记录见 [`docs/m14-plan.md`](docs/m14-plan.md) §5.6–§5.7。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl)、NFR-7 改判据并加断言、`--experimental` 从死代码接线。计划见 [`docs/m14-plan.md`](docs/m14-plan.md) |
 
 **两项明确不做，理由不是"难"，而是"做了也不是真的"。**
 
