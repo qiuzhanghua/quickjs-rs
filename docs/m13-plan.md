@@ -360,3 +360,56 @@ object
 95% 即 **511 条**。其中 19 条 `toZonedDateTimeISO` 与 2 条 `toLocaleString`（要
 `Intl` 的 `toLocaleString`，`intl402/Temporal` 那批）按 §10.4 排除后，分母
 517、目标 491。
+
+### 10.6 A 期实测：537/538，以及 B–F 期的入口数字
+
+`QJS_EXPERIMENTAL=1 TEST262_OUTCOMES=/tmp/temporal.txt ./scripts/test262.sh Temporal`
+（test262 `380d42b7`）的结果：
+
+| 目录 | 通过 | 计划期 |
+|---|---|---|
+| `Temporal` root（`prop-desc`/`keys`/`getOwnPropertyNames`） | **3/3** | A |
+| `Temporal/Now` | **66/66** | A |
+| `Temporal/toStringTag` | **2/2** | A |
+| `Temporal/Instant` | **466/467** | A |
+| **A 期合计** | **537/538 = 99.8%** | 门禁 95%（§10.5），**过** |
+
+唯一那条 `Instant` 失败是 `prototype/toLocaleString/return-string.js`——`Instant.prototype.toLocaleString`
+在 A 期诚实地抛 `TypeError`（`ToDateTimeFormattable` 对 `Instant` 的分支要 `DateTimeFormat`，
+属 E 期）。**`toZonedDateTimeISO` 的 19 条反而全过了**，与 §10.4 的预判相反：只做参数校验
+（时区字符串能不能解析）就够了，不需要真的构造 `ZonedDateTime`。
+
+整个 `test/built-ins/Temporal` 现在 **1097/4626**，剩下的按目录正好对上 §5 的分期：
+
+| 目录 | 通过 | 余下 | 归到 |
+|---|---|---|---|
+| `Duration` | 273/545 | 272 | **B**（构造/字段）+ **C**（`round`/`total`/`with`/`compare`） |
+| `PlainDate` | 35/656 | 621 | B + C |
+| `PlainTime` | 36/493 | 457 | B + C |
+| `PlainDateTime` | 47/778 | 731 | B + C |
+| `PlainYearMonth` | 33/511 | 478 | B + C |
+| `PlainMonthDay` | 29/199 | 170 | B + C |
+| `ZonedDateTime` | 107/906 | 799 | **D** |
+
+**3528 条失败的分布**（按用例所在子目录归类，实测）：
+
+| 失败数 | 形态 | 归到 |
+|---|---|---|
+| 2619 | `prototype/add`/`subtract`/`until`/`since`/`round`/`with`/`toString`/`equals`/`toPlain*` | **C**（D 期的 `toZonedDateTime`/`withTimeZone` 76+ 条混在里面） |
+| 616 | 各类型的 `from`、`compare` 与根文件（`basic.js`/`limits.js`/`subclass.js`） | **B** |
+| 206 | `prototype/calendarId`/`year`/`month`/`day`/`dayOfWeek`/`daysInMonth`/`weekOfYear`… 字段访问 | **B** |
+| 87 | 其它（`subclass.js`、参数转换） | B |
+
+所以 B 期（构造 + `from` + `compare` + 字段访问）是 **909 条**，C 期是 **约 2400 条**——
+与 §5 的估计（B ~2000、C ~1800）方向相反：**C 期才是大头**，因为每个 `prototype` 方法的
+用例都有 `roundingmode-*`/`smallestunit-*`/`order-of-operations`/`relativeto-*` 一整套矩阵。
+B 期做完能到 `(1097+909)/4626 ≈ 43%`，C 期才把它推到 90% 以上。
+
+前者的失败签名是 `TypeError: constructing this Temporal type is phase B`（`temporal.rs:1498`
+一条 `Err`），后者是「方法存在但算法没接线」。**先做 B 的好处是它一次性消掉 909 条
+里最机械的部分**，且做完之后 `DateTimeFormat` 那 64 条会有一半跟着转绿。
+
+`intl402/DateTimeFormat` 的那 64 条 Temporal 用例（M14 的欠账）会随 B/D 期的
+`PlainDate`/`PlainDateTime`/`PlainTime`/`PlainYearMonth`/`PlainMonthDay`/`ZonedDateTime`
+依次转绿，**不需要单独安排**——它们每一个都只是 `new Temporal.X(...)` 加一次
+`formatToParts` 的比较。

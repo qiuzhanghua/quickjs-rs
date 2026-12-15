@@ -371,6 +371,76 @@ wording，其余 1341 条是结构性的（§2.2 的老结论依然成立）。
    真失败（它靠 `supportedLocalesOf` 筛 locale，筛不动就整段跳过）。这条记在 Locale 上，
    与 D 期的 `Collator`/`Locale-info` 数据同批。
 
+### 5.6 C/D 期实测：`intl402` 991/3394，C 期余下的 64 条**全部**是 Temporal
+
+`QJS_EXPERIMENTAL=1`、test262 `380d42b7` 上逐个目录跑出来的（v0.22.0 之后、M13 A 期
+之后各跑过一次，两次的 C/D 四个 area 数字完全相同）：
+
+| 目录 | 通过 | 余下 |
+|---|---|---|
+| `intl402/Collator` | **64/64** | — |
+| `intl402/PluralRules` | **52/52** | — |
+| `intl402/ListFormat` | **80/80** | — |
+| `intl402/RelativeTimeFormat` | **79/79** | — |
+| **D 期合计** | **275/275** | 0 |
+| `intl402/DateTimeFormat` | **181/245** | 64，**全部带 `features: [Temporal]`** |
+| `intl402/Intl/supportedValuesOf` | 22/25 | 2 条要 `DisplayNames` 的货币/日历数据、1 条要 `Collator` 的 collation 标识符 |
+
+#### 分母为什么从 1272 变成了 3394
+
+v0.22.0 发布时写的是「`intl402` 958/1272」。1272 不是 `intl402` 的规模，是**当时可运行的那部分**：
+`Temporal` 还是「引擎没这个功能」，2051 条按 feature 跳过。M13 A 期接上 `temporal` 编译期
+feature 之后它们立刻变成可运行（`MISSING_FEATURES` 里 `Temporal`/`Intl` 早已改成按本次
+构建是否带该 feature 决定，见 `crates/quickjs-conformance/src/bin/test262.rs:295`）。所以：
+
+| | 可运行 | 通过 | 失败 |
+|---|---|---|---|
+| 整个 `intl402`（现在） | 3394 | **991** | 2403 |
+| 其中 `intl402/Temporal/` 目录 | 2051 | 32 | 2019 |
+| 其中目录外（M14 的范围） | 1343 | **959** | 384 |
+
+**目录分不干净，按用例头部的 `features:` 分才准**：`DateTimeFormat` 的 64 条失败在
+`intl402/DateTimeFormat/` 里，但它们是 Temporal 的用例；反过来 `intl402/Temporal/` 里也有
+不带该 feature 的。按 feature 分是：带 `Temporal` 的 2121 条可运行（33 通过），不带的
+1273 条（958 通过、315 失败）。两种口径的差额全部来自这 64 条，所以**把它们算成 M13
+的欠账还是 M14 的欠账，会直接改变两边的百分比**。判定标准取规范的归属：这 64 条测的是
+`FormatDateTime` 对 `IsTemporalObject` 的分支（`ToDateTimeFormattable` 返回对象本身、
+`SameTemporalType` 不一致要抛、`PlainDate` 不能做 `TimeClip`），要的是**Temporal 的类型**
+而不是 `DateTimeFormat` 的格式化——`temporal-objects-format-with-era.js` 之类在引擎没有
+`Temporal.PlainDate` 之前无法通过，**如实记在 M13 的 B/D 期**，不在这里凑数。
+
+三条「名字里没有 temporal」的失败同样核实过，头部都有 `features: [Temporal]`：
+`formatToParts/dangi-calendar-dates.js`（构造 `new Temporal.PlainDate(1, 1, 1, "dangi")`
+只为读 `dangiYearOffset`）、`formatRange{,ToParts}/to-datetime-formattable-with-different-arg-kinds.js`
+（`SameTemporalType` 的六种对象）。
+
+#### 目录外余下 384 条的归属
+
+| 数量 | 位置 | 归属 |
+|---|---|---|
+| 110 | `DurationFormat` | M14 E 期（计划内，未做） |
+| 75 | `Segmenter` | M14 E 期 |
+| 67 | `Locale` 的七个 `getX`（`Locale-info`） | M14 A 期遗留，要 CLDR 的周/时区/文字数据 |
+| 64 | `DateTimeFormat`（Temporal 用例） | **M13 B/D** |
+| 52 | `DisplayNames` | M14 E 期 |
+| 5 | `Intl`（2 条 `getCanonicalLocales` 的 `t-` 扩展规范化、3 条 `supportedValuesOf`） | A 期/E 期遗留 |
+| 3 | `NumberFormat` 的 `formatRange*` | B 期遗留（真算法） |
+| 3 | `String.prototype.localeCompare` | 要 `Intl.Collator` 的异常面，A 期遗留 |
+| 5 | `Array`/`TypedArray`/`Date` 的 `toLocaleString` 与 1 条 root | A 期遗留 |
+
+**E 期（`Segmenter` + `DisplayNames` + `DurationFormat`）是 M14 唯一还开着的分期**，
+不在 C/D 的验收里，所以 v0.22.0 的「六个构造器全部可用」不带它。
+
+#### C/D 两期各自的门禁数字
+
+| 期 | 计划（§5） | 实测 | 判据 |
+|---|---|---|---|
+| C | +246 | `DateTimeFormat` 138 → **181**（可运行 245），`supportedValuesOf` 0 → 22 | 计划写 +246 是按整个目录算的；245 是本次 test262 的可运行数，1 条 `$262.createRealm` 跳过 |
+| D | +279 | **+275**（64+52+80+79），四个 area 全部 100% | 计划的 279 含 `supportedValuesOf` 与 `NumberFormat` 的连带条目，实际连带修掉 4 条，净 275 |
+
+两个主套件在两次测量里都是 `test/built-ins` **18406/18406**、`test/language`
+**23740/23740**，`scripts/test262-diff.py` 对基线逐用例差分 **+0 / −0**。
+
 ## 6. 不做清单（**写死，免得被当成"待做"**）
 
 | 不做 | 理由 |

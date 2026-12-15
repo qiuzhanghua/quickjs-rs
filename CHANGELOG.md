@@ -2,6 +2,34 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## 未发布 — M13 A 期之后的账目对齐
+
+**没有代码改动**：这一笔只改文档，把 C/D 期与 A 期的数字按实测重记，并把 64 条
+`Intl.DateTimeFormat` 失败的去向写死。
+
+- **`intl402` 的分母从 1272 变成 3394**：M14 收口时 `Temporal` 还按 feature 跳过（2051 条），
+  M13 A 期接上 `temporal` 编译期 feature 之后它们立即进入可运行集。通过数 958 → **991**，
+  失败 314 → 2403，**百分比从 75% 掉到 29% 而引擎没变差**——这是「解锁跳过条目」第三次
+  以同样方式改变聚合指标（前两次是 `flag:async` 与 `explicit-resource-management`）。
+  所以两个套件的数字按 area 报，不报总百分比（`docs/test262-status.md` §2.1）。
+- **C 期余下的 64 条 `DateTimeFormat` 失败逐条核实为 Temporal 用例**：头部全部带
+  `features: [Temporal]`，包括三条名字里没有 "temporal" 的（`dangi-calendar-dates`、
+  两条 `to-datetime-formattable-with-different-arg-kinds`）。它们测的是 `FormatDateTime`
+  的 `IsTemporalObject`/`SameTemporalType` 分支，**记在 M13 的 B/D 期**，不在 M14 凑数
+  （`docs/m14-plan.md` §5.6）。
+- **D 期复验仍是 275/275**：`Collator` 64/64、`PluralRules` 52/52、`ListFormat` 80/80、
+  `RelativeTimeFormat` 79/79，四个 area 都是 100%。
+- **M13 A 期 537/538 = 99.8%**（门禁 95%）：root 3/3、`Now` 66/66、`toStringTag` 2/2、
+  `Instant` 466/467。唯一失败是 `Instant/prototype/toLocaleString/return-string.js`，
+  属 E 期。**`toZonedDateTimeISO` 的 19 条反而全过**，与开工时的预判相反——只做参数校验
+  就够了（`docs/m13-plan.md` §10.6）。
+- **失败的分布修正了 B/C 两期的相对大小**：实测 3528 条里 C 期约 2400 条、B 期 909 条，
+  与计划里「B ~2000、C ~1800」方向相反——每个 `prototype` 方法的
+  `roundingmode-*`/`smallestunit-*`/`relativeto-*` 矩阵才是大头。
+- 两个主套件 `test/built-ins` **18406/18406**、`test/language` **23740/23740**，
+  `scripts/test262-diff.py` 逐用例差分 **+0 / −0**；`scripts/check.sh` 全绿，
+  `scripts/verify-claims.py` 30 个数字全部对得上。
+
 ## v0.22.0 — 2026-12-12
 
 **M14 期 C 与 D：`Intl` 六个构造器全部落地，`Intl` 这一层到此收口。**
