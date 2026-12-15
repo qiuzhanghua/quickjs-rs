@@ -30,7 +30,10 @@ use quickjs_intl::temporal::plain::{
     PlainMonthDay as IntlPlainMonthDay, PlainTime as IntlPlainTime,
     PlainYearMonth as IntlPlainYearMonth, TimeFields,
 };
-use quickjs_intl::temporal::types::{Calendar, MonthCode, Overflow};
+use quickjs_intl::temporal::types::{
+    Calendar, CalendarFields, DifferenceSettings, Disambiguation, MonthCode, Overflow, PartialTime,
+    Unit,
+};
 use quickjs_intl::temporal::IsoFields;
 
 use super::{
@@ -602,26 +605,21 @@ fn accessors(kind: Kind) -> &'static [(&'static str, NativeFn)] {
 }
 
 /// The prototype methods each type has, with their `length`s.
-///
-/// A method whose algorithm is phase C is installed as [`unimplemented`] rather than left
-/// out: `prop-desc.js`, `length.js`, `name.js`, `builtin.js`, `not-a-constructor.js` and
-/// `branding.js` in each directory check the *shape* of the method, and one that is absent
-/// fails all six where one that throws fails only the algorithm cases.
 fn methods(kind: Kind) -> &'static [(&'static str, u32, NativeFn)] {
     const DATE: &[(&str, u32, NativeFn)] = &[
         ("equals", 1, equals),
         ("toString", 0, to_string),
         ("toJSON", 0, to_json),
         ("toLocaleString", 0, to_locale_string),
-        ("add", 1, unimplemented),
-        ("subtract", 1, unimplemented),
-        ("until", 1, unimplemented),
-        ("since", 1, unimplemented),
-        ("toZonedDateTime", 1, unimplemented),
+        ("add", 1, add),
+        ("subtract", 1, subtract),
+        ("until", 1, until),
+        ("since", 1, since),
+        ("toZonedDateTime", 1, to_zoned_date_time),
         ("toPlainDateTime", 0, to_plain_date_time_arg),
         ("toPlainYearMonth", 0, to_plain_year_month),
         ("toPlainMonthDay", 0, to_plain_month_day),
-        ("with", 1, unimplemented),
+        ("with", 1, with),
         ("withCalendar", 1, with_calendar),
         ("valueOf", 0, value_of),
     ];
@@ -630,12 +628,12 @@ fn methods(kind: Kind) -> &'static [(&'static str, u32, NativeFn)] {
         ("toString", 0, to_string),
         ("toJSON", 0, to_json),
         ("toLocaleString", 0, to_locale_string),
-        ("with", 1, unimplemented),
-        ("add", 1, unimplemented),
-        ("subtract", 1, unimplemented),
-        ("round", 1, unimplemented),
-        ("until", 1, unimplemented),
-        ("since", 1, unimplemented),
+        ("with", 1, with),
+        ("add", 1, add),
+        ("subtract", 1, subtract),
+        ("round", 1, round),
+        ("until", 1, until),
+        ("since", 1, since),
         ("valueOf", 0, value_of),
     ];
     const DATE_TIME: &[(&str, u32, NativeFn)] = &[
@@ -643,30 +641,30 @@ fn methods(kind: Kind) -> &'static [(&'static str, u32, NativeFn)] {
         ("toString", 0, to_string),
         ("toJSON", 0, to_json),
         ("toLocaleString", 0, to_locale_string),
-        ("add", 1, unimplemented),
-        ("subtract", 1, unimplemented),
-        ("until", 1, unimplemented),
-        ("since", 1, unimplemented),
-        ("round", 1, unimplemented),
+        ("add", 1, add),
+        ("subtract", 1, subtract),
+        ("until", 1, until),
+        ("since", 1, since),
+        ("round", 1, round),
         ("toPlainDate", 0, to_plain_date),
         ("toPlainTime", 0, to_plain_time),
-        ("toZonedDateTime", 1, unimplemented),
-        ("with", 1, unimplemented),
+        ("toZonedDateTime", 1, date_time_to_zoned),
+        ("with", 1, with),
         ("withCalendar", 1, with_calendar),
         ("withPlainTime", 0, with_plain_time),
         ("valueOf", 0, value_of),
     ];
     const YEAR_MONTH: &[(&str, u32, NativeFn)] = &[
-        ("add", 1, unimplemented),
-        ("subtract", 1, unimplemented),
-        ("until", 1, unimplemented),
-        ("since", 1, unimplemented),
+        ("add", 1, add),
+        ("subtract", 1, subtract),
+        ("until", 1, until),
+        ("since", 1, since),
         ("equals", 1, equals),
         ("toString", 0, to_string),
         ("toJSON", 0, to_json),
         ("toLocaleString", 0, to_locale_string),
         ("toPlainDate", 1, to_plain_date_arg),
-        ("with", 1, unimplemented),
+        ("with", 1, with),
         ("valueOf", 0, value_of),
     ];
     const MONTH_DAY: &[(&str, u32, NativeFn)] = &[
@@ -674,7 +672,7 @@ fn methods(kind: Kind) -> &'static [(&'static str, u32, NativeFn)] {
         ("toString", 0, to_string),
         ("toJSON", 0, to_json),
         ("toLocaleString", 0, to_locale_string),
-        ("with", 1, unimplemented),
+        ("with", 1, with),
         ("toPlainDate", 1, to_plain_date_arg),
         ("valueOf", 0, value_of),
     ];
@@ -685,16 +683,6 @@ fn methods(kind: Kind) -> &'static [(&'static str, u32, NativeFn)] {
         Kind::YearMonth => YEAR_MONTH,
         Kind::MonthDay => MONTH_DAY,
     }
-}
-
-/// A method whose algorithm belongs to a later phase: the brand check first, then a refusal.
-///
-/// The brand check is the point: `branding.js` and `not-a-constructor.js` in every directory
-/// want a `TypeError` from a method called on a wrong receiver, and `prop-desc.js` wants the
-/// descriptor. Only the algorithm cases are lost.
-fn unimplemented(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    parts(interp, &this)?;
-    Err(interp.type_error("this Temporal method is not implemented yet"))
 }
 
 // ---------------------------------------------------------------------------
@@ -982,7 +970,7 @@ fn from_impl(interp: &mut Interp<'_>, kind: Kind, args: &[Value]) -> JsResult<Va
     let Value::Object(object) = &item else {
         return Err(interp.type_error("unsupported argument type for a Temporal plain type"));
     };
-    let bag = read_bag(interp, kind, object)?;
+    let bag = read_bag(interp, kind, object, BagMode::From, None)?;
     let options = get_options_object(interp, &raw)?;
     let overflow = read_overflow(interp, &options)?;
     build_from_bag(interp, kind, bag, overflow)
@@ -1152,23 +1140,59 @@ const fn field_names(kind: Kind) -> &'static [&'static str] {
     }
 }
 
+/// How a bag is being read: by `from` (which takes the bag's own `calendar`) or by `with`
+/// (which rejects a bag that names one — `RejectObjectWithCalendarOrTimeZone`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BagMode {
+    /// `Temporal.PlainDate.from(bag)` and the four siblings.
+    From,
+    /// `prototype.with(bag)`: the receiver's calendar wins, and a bag that carries
+    /// `calendar` or `timeZone` is a `TypeError`.
+    With,
+}
+
 /// `PrepareTemporalFields`: `calendar` first, then every field in alphabetical order.
 ///
 /// `era` and `eraYear` are read only when the calendar is not ISO — for `"iso8601"` they are
 /// not read at all, which `order-of-operations.js` shows by never logging them.
-fn read_bag(interp: &mut Interp<'_>, kind: Kind, object: &Gc<JsObject>) -> JsResult<Bag> {
+fn read_bag(
+    interp: &mut Interp<'_>,
+    kind: Kind,
+    object: &Gc<JsObject>,
+    mode: BagMode,
+    calendar: Option<String>,
+) -> JsResult<Bag> {
     // `PlainTime` has no calendar field and `ToTemporalTimeRecord` never reads one: a bag with
     // `calendar: "bogus"` is still a valid time (`PlainTime.from/order-of-operations.js`
     // passes one and expects no `get calendar`).
-    let (calendar, non_iso) = if kind == Kind::Time {
-        (String::from("iso8601"), false)
-    } else {
-        let calendar_value = interp
-            .get_property(object, "calendar")?
-            .unwrap_or(Value::Undefined);
-        let calendar = to_bag_calendar(interp, &calendar_value)?;
-        let non_iso = calendar != "iso8601";
-        (calendar, non_iso)
+    let (calendar, non_iso) = match mode {
+        // `with` reads *both* names and refuses either, in this order — that pair is
+        // `RejectObjectWithCalendarOrTimeZone`, and every `with/order-of-operations.js`
+        // records it before any field.
+        BagMode::With => {
+            for name in ["calendar", "timeZone"] {
+                let value = interp
+                    .get_property(object, name)?
+                    .unwrap_or(Value::Undefined);
+                if !matches!(value, Value::Undefined) {
+                    return Err(interp.type_error(format!(
+                        "{name} is not allowed in the argument to with()"
+                    )));
+                }
+            }
+            let calendar = calendar.unwrap_or_else(|| String::from("iso8601"));
+            let non_iso = calendar != "iso8601";
+            (calendar, non_iso)
+        }
+        BagMode::From if kind == Kind::Time => (String::from("iso8601"), false),
+        BagMode::From => {
+            let calendar_value = interp
+                .get_property(object, "calendar")?
+                .unwrap_or(Value::Undefined);
+            let calendar = to_bag_calendar(interp, &calendar_value)?;
+            let non_iso = calendar != "iso8601";
+            (calendar, non_iso)
+        }
     };
     let mut bag = Bag {
         calendar,
@@ -1416,9 +1440,557 @@ fn to_temporal(interp: &mut Interp<'_>, kind: Kind, value: &Value) -> JsResult<P
     let Value::Object(object) = value else {
         return Err(interp.type_error("unsupported argument type for a Temporal plain type"));
     };
-    let bag = read_bag(interp, kind, object)?;
+    let bag = read_bag(interp, kind, object, BagMode::From, None)?;
     let converted = build_from_bag(interp, kind, bag, None)?;
     parts(interp, &converted)
+}
+
+/// The receiver's kind, for the phase C methods that one `NativeFn` serves for several types.
+fn kind_for(interp: &mut Interp<'_>, this: &Value) -> JsResult<Kind> {
+    parts(interp, this).map(|taken| taken.kind)
+}
+
+/// `add` for every type that has it.
+fn add(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let kind = kind_for(interp, &this)?;
+    add_impl(interp, kind, this, args, false)
+}
+
+/// `subtract` for every type that has it.
+fn subtract(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let kind = kind_for(interp, &this)?;
+    add_impl(interp, kind, this, args, true)
+}
+
+/// `until` for every type that has it.
+fn until(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let kind = kind_for(interp, &this)?;
+    difference_impl(interp, kind, this, args, false)
+}
+
+/// `since` for every type that has it.
+fn since(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let kind = kind_for(interp, &this)?;
+    difference_impl(interp, kind, this, args, true)
+}
+
+/// `with` for every type that has it.
+fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let kind = kind_for(interp, &this)?;
+    with_impl(interp, kind, this, args)
+}
+
+/// `round` for the two types that have it.
+fn round(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let kind = kind_for(interp, &this)?;
+    round_impl(interp, kind, this, args)
+}
+
+// ---------------------------------------------------------------------------
+// Phase C: arithmetic, difference, `with`, `round`, `toZonedDateTime`
+// ---------------------------------------------------------------------------
+
+/// The `DurationGroup` of a `Temporal` type, i.e. which units its differences may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitKind {
+    /// `PlainDate`, `PlainYearMonth`: date units only (`PlainYearMonth` without `week`/`day`).
+    Date,
+    /// `PlainTime`: time units only.
+    Time,
+    /// `PlainDateTime`: every unit.
+    DateTime,
+}
+
+impl Kind {
+    /// The units the type's `until`/`since` accept.
+    const fn unit_kind(self) -> UnitKind {
+        match self {
+            Self::Date | Self::YearMonth => UnitKind::Date,
+            Self::Time | Self::MonthDay => UnitKind::Time,
+            Self::DateTime => UnitKind::DateTime,
+        }
+    }
+}
+
+/// Whether a unit is a date unit.
+fn is_date_unit(unit: Unit) -> bool {
+    matches!(unit, Unit::Year | Unit::Month | Unit::Week | Unit::Day)
+}
+
+/// `GetDifferenceSettings` (`Phase C`) for the five `Plain*` types.
+///
+/// The read order is the whole point — `largestUnit`, `roundingIncrement`, `roundingMode`,
+/// `smallestUnit` — and every `until/order-of-operations.js` records it verbatim. The unit
+/// group is validated only *after* all four reads
+/// (`options-read-before-algorithmic-validation.js`), and the default `largestUnit` depends on
+/// `smallestUnit`, which is why it is computed last.
+fn read_plain_difference_settings(
+    interp: &mut Interp<'_>,
+    kind: Kind,
+    options: &Value,
+) -> JsResult<DifferenceSettings> {
+    let holder = get_options_object(interp, options)?;
+    let mut largest_unit = match get_option(interp, &holder, "largestUnit")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                quickjs_intl::temporal::options::parse_unit(&text)
+                    .ok_or_else(|| interp.range_error(format!("{text:?} is not a valid unit")))?,
+            )
+        }
+    };
+    let increment = match get_option(interp, &holder, "roundingIncrement")? {
+        Value::Undefined => None,
+        value => {
+            let number = interp.to_js_number(&value)?;
+            Some(
+                quickjs_intl::temporal::types::RoundingIncrement::try_from(number)
+                    .map_err(|error| throw(interp, error.into()))?,
+            )
+        }
+    };
+    let rounding_mode = match get_option(interp, &holder, "roundingMode")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                quickjs_intl::temporal::options::parse_rounding_mode(&text).ok_or_else(|| {
+                    interp.range_error(format!("{text:?} is not a valid rounding mode"))
+                })?,
+            )
+        }
+    };
+    let smallest_unit = match get_option(interp, &holder, "smallestUnit")? {
+        Value::Undefined => None,
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            Some(
+                quickjs_intl::temporal::options::parse_unit(&text)
+                    .ok_or_else(|| interp.range_error(format!("{text:?} is not a valid unit")))?,
+            )
+        }
+    };
+    // Now the unit group, then the default `largestUnit`. `PlainYearMonth` also bans `week`
+    // and `day`, which is a separate check inside `temporal_rs` — doing it here first would
+    // change which `RangeError` is raised for `{largestUnit: "week", smallestUnit: "second"}`.
+    let unit_kind = kind.unit_kind();
+    for (name, unit) in [
+        ("largestUnit", largest_unit),
+        ("smallestUnit", smallest_unit),
+    ] {
+        if let Some(unit) = unit {
+            // `"auto"` is only ever a `largestUnit` value, and it means "the default".
+            if unit == Unit::Auto {
+                if name == "smallestUnit" {
+                    return Err(interp.range_error("smallestUnit cannot be \"auto\""));
+                }
+                continue;
+            }
+            let ok = match unit_kind {
+                UnitKind::Date => is_date_unit(unit),
+                UnitKind::Time => quickjs_intl::temporal::options::is_time_unit(unit),
+                UnitKind::DateTime => true,
+            };
+            if !ok {
+                let group = if unit_kind == UnitKind::Time {
+                    "a time unit"
+                } else {
+                    "a date unit"
+                };
+                return Err(interp.range_error(format!("{name} must be {group}")));
+            }
+        }
+    }
+    if largest_unit.is_none() || largest_unit == Some(Unit::Auto) {
+        largest_unit = Some(default_largest_unit(kind, smallest_unit));
+    }
+    let mut settings = DifferenceSettings::default();
+    settings.largest_unit = largest_unit;
+    settings.smallest_unit = smallest_unit;
+    settings.rounding_mode = rounding_mode;
+    settings.increment = increment;
+    Ok(settings)
+}
+
+/// The `largestUnit` a difference defaults to when the caller left it unset.
+///
+/// `LargerOfTwoUnits(smallestLargestDefaultUnit, smallestUnit)` — for the date types the
+/// default is `"day"`, for the time types `"hour"`, and for `PlainDateTime` `"day"` unless
+/// `smallestUnit` is a *date* unit, in which case that unit wins.
+fn default_largest_unit(kind: Kind, smallest: Option<Unit>) -> Unit {
+    let fallback = match kind {
+        Kind::Time => Unit::Hour,
+        Kind::YearMonth => Unit::Year,
+        Kind::Date | Kind::DateTime => Unit::Day,
+        Kind::MonthDay => Unit::Hour,
+    };
+    // `LargerOfTwoUnits` = the *coarser* one, and the enum is ordered fine-to-coarse.
+    match smallest {
+        Some(unit) if unit > fallback => unit,
+        _ => fallback,
+    }
+}
+
+/// `Temporal.PlainDate.prototype.add` and `.subtract` (and the four siblings).
+///
+/// `ToTemporalDuration` first, **then** `GetOptionsObject`/`GetTemporalOverflowOption` — the
+/// order `add/order-of-operations.js` records, and the reason
+/// `add(fields, null)` reports the duration fields' conversions and not the options type.
+fn add_impl(
+    interp: &mut Interp<'_>,
+    kind: Kind,
+    this: Value,
+    args: &[Value],
+    negate: bool,
+) -> JsResult<Value> {
+    let taken = parts_as(interp, &this, kind)?;
+    let duration = super::to_temporal_duration_with(interp, &arg(args, 0), true)?;
+    // `PlainTime.has no calendar`, so `add`/`subtract` **ignore the options entirely** —
+    // not "accept an empty bag" but "never look": `options-ignored.js` passes `null`, a
+    // `Symbol()` and a bag whose `overflow` getter throws, and all eleven succeed.
+    if kind == Kind::Time {
+        let time = taken.time(interp)?;
+        let result = if negate {
+            time.subtract(&duration)
+        } else {
+            time.add(&duration)
+        }
+        .map_err(|error| throw(interp, error))?;
+        return new_plain(interp, kind, result.iso_fields(), &taken.calendar);
+    }
+    let options = get_options_object(interp, &arg(args, 1))?;
+    let overflow = read_overflow(interp, &options)?;
+    let duration = if negate { duration.negated() } else { duration };
+    let result = match kind {
+        Kind::Date => {
+            let date = taken.date(interp)?;
+            date.add(&duration, overflow)
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+        Kind::DateTime => {
+            let date_time = taken.date_time(interp)?;
+            date_time
+                .add(&duration, overflow)
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+        Kind::YearMonth => {
+            let year_month = taken.year_month(interp)?;
+            year_month
+                .add(&duration, overflow.unwrap_or(Overflow::Constrain))
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+        Kind::Time => {
+            let time = taken.time(interp)?;
+            time.add(&duration)
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+        Kind::MonthDay => {
+            return Err(interp.type_error("Temporal.PlainMonthDay has no add"));
+        }
+    };
+    new_plain(interp, kind, result, &taken.calendar)
+}
+
+/// `Temporal.PlainDate.prototype.until` and `.since` (and the four siblings).
+fn difference_impl(
+    interp: &mut Interp<'_>,
+    kind: Kind,
+    this: Value,
+    args: &[Value],
+    negate: bool,
+) -> JsResult<Value> {
+    let taken = parts_as(interp, &this, kind)?;
+    let other = to_temporal(interp, kind, &arg(args, 0))?;
+    let settings = read_plain_difference_settings(interp, kind, &arg(args, 1))?;
+    let duration = match kind {
+        Kind::Date => {
+            let one = taken.date(interp)?;
+            let two = other.date(interp)?;
+            if negate {
+                one.since(&two, settings)
+            } else {
+                one.until(&two, settings)
+            }
+        }
+        Kind::Time => {
+            let one = taken.time(interp)?;
+            let two = other.time(interp)?;
+            if negate {
+                one.since(&two, settings)
+            } else {
+                one.until(&two, settings)
+            }
+        }
+        Kind::DateTime => {
+            let one = taken.date_time(interp)?;
+            let two = other.date_time(interp)?;
+            if negate {
+                one.since(&two, settings)
+            } else {
+                one.until(&two, settings)
+            }
+        }
+        Kind::YearMonth => {
+            let one = taken.year_month(interp)?;
+            let two = other.year_month(interp)?;
+            if negate {
+                one.since(&two, settings)
+            } else {
+                one.until(&two, settings)
+            }
+        }
+        Kind::MonthDay => {
+            return Err(interp.type_error("Temporal.PlainMonthDay has no until"));
+        }
+    };
+    let duration = duration.map_err(|error| throw(interp, error))?;
+    super::new_duration(interp, &duration)
+}
+
+/// `Temporal.PlainDate.prototype.with` and the four siblings.
+///
+/// The receiver's calendar wins: `with` refuses a bag carrying `calendar` or `timeZone`
+/// (`RejectObjectWithCalendarOrTimeZone`), merges the bag's fields over the receiver's own,
+/// and only then reads `overflow`.
+fn with_impl(interp: &mut Interp<'_>, kind: Kind, this: Value, args: &[Value]) -> JsResult<Value> {
+    let taken = parts_as(interp, &this, kind)?;
+    let raw = arg(args, 0);
+    let Value::Object(object) = &raw else {
+        return Err(interp.type_error("with() needs a fields object"));
+    };
+    // `RejectObjectWithCalendarOrTimeZone` step 1: a Temporal object is refused outright,
+    // **without** reading `calendar` or `timeZone` from it — `plaindatelike-invalid.js`
+    // defines both as throwing getters to prove the slot check comes first.
+    if kind_of(interp, object).is_some()
+        || interp.internal_get(object, super::SLOT_ISO_FIELDS).is_some()
+    {
+        return Err(interp.type_error("with() needs a plain object, not a Temporal value"));
+    }
+    let calendar = Some(taken.calendar.clone());
+    let bag = read_bag(interp, kind, object, BagMode::With, calendar)?;
+    let options = get_options_object(interp, &arg(args, 1))?;
+    let overflow = read_overflow(interp, &options)?;
+    let result = match kind {
+        Kind::Date => {
+            let date = taken.date(interp)?;
+            date.with(bag.calendar_fields(interp)?, overflow)
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+        Kind::DateTime => {
+            let date_time = taken.date_time(interp)?;
+            date_time
+                .with(bag.calendar_fields(interp)?, bag.partial_time(interp, overflow)?, overflow)
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+        Kind::Time => {
+            let time = taken.time(interp)?;
+            time.with(bag.partial_time(interp, overflow)?, overflow)
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+        Kind::YearMonth => {
+            let year_month = taken.year_month(interp)?;
+            let fields = bag.calendar_fields(interp)?;
+            year_month
+                .with(
+                    quickjs_intl::temporal::types::YearMonthCalendarFields {
+                        year: fields.year,
+                        month: fields.month,
+                        month_code: fields.month_code,
+                        era: fields.era,
+                        era_year: fields.era_year,
+                    },
+                    overflow,
+                )
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+        Kind::MonthDay => {
+            let month_day = taken.month_day(interp)?;
+            month_day
+                .with(bag.calendar_fields(interp)?, overflow)
+                .map_err(|error| throw(interp, error))?
+                .iso_fields()
+        }
+    };
+    new_plain(interp, kind, result, &taken.calendar)
+}
+
+impl Bag {
+    /// The bag as the `temporal_rs` field struct the calendar algorithms take.
+    fn calendar_fields(&self, interp: &mut Interp<'_>) -> JsResult<CalendarFields> {
+        let _ = interp;
+        plain::calendar_fields(
+            self.year.map(|year| year as i32),
+            self.month,
+            self.month_code,
+            self.day,
+            self.era.as_deref(),
+            self.era_year,
+        )
+        .map_err(|error| throw(interp, error))
+    }
+
+    /// The clock fields as `temporal_rs`'s partial, for `with`.
+    ///
+    /// Only negatives are resolved here, because a partial's `u8`/`u16` cannot carry them and
+    /// the distinction is observable: `{hour: -1}` with `overflow: "reject"` is a
+    /// `RangeError` while with the default it constrains to `0`
+    /// (`with/throws-if-time-is-invalid-when-overflow-is-reject.js`). Everything above each
+    /// field's own range is passed through untouched so the calendar's own overflow check
+    /// sees it.
+    fn partial_time(
+        &self,
+        interp: &Interp<'_>,
+        overflow: Option<Overflow>,
+    ) -> JsResult<PartialTime> {
+        let mut partial = PartialTime::default();
+        let reject = overflow == Some(Overflow::Reject);
+        for (index, value) in self.time.iter().enumerate() {
+            let Some(value) = value else { continue };
+            let raw = clock_of(value);
+            if raw < 0 {
+                if reject {
+                    return Err(interp.range_error("time field out of range"));
+                }
+            }
+            let clock = raw.max(0);
+            let wide = || Some(clock.min(i64::from(u16::MAX)) as u16);
+            match TIME_FIELDS[index] {
+                "hour" => partial.hour = Some(clock.min(i64::from(u8::MAX)) as u8),
+                "minute" => partial.minute = Some(clock.min(i64::from(u8::MAX)) as u8),
+                "second" => partial.second = Some(clock.min(i64::from(u8::MAX)) as u8),
+                "millisecond" => partial.millisecond = wide(),
+                "microsecond" => partial.microsecond = wide(),
+                _ => partial.nanosecond = wide(),
+            }
+        }
+        Ok(partial)
+    }
+}
+
+/// The options of `round()`: a string shorthand becomes `{smallestUnit}`, then the three
+/// options are read in order.
+fn read_round_options(
+    interp: &mut Interp<'_>,
+    raw: &Value,
+) -> JsResult<quickjs_intl::temporal::types::RoundingOptions> {
+    let raw = raw.clone();
+    if matches!(raw, Value::Undefined) {
+        return Err(interp.type_error("an options argument is required for round()"));
+    }
+    let options = match &raw {
+        Value::String(_) => {
+            let text = interp.to_string_strict(&raw)?;
+            quickjs_intl::temporal::options::parse_unit(&text)
+                .ok_or_else(|| interp.range_error(format!("{text:?} is not a valid unit")))?;
+            // A *fresh* object with only `smallestUnit` on it, so a polluted
+            // `Object.prototype` cannot contribute `roundingIncrement`
+            // (`string-shorthand-no-object-prototype-pollution.js`).
+            let bag = interp.new_object(None);
+            bag.define(
+                "smallestUnit",
+                Property::with_attributes(interp.string(text), true, true),
+            );
+            Some(bag)
+        }
+        _ => get_options_object(interp, &raw)?,
+    };
+    super::read_rounding_options(interp, &options)
+}
+
+/// `Temporal.PlainTime.prototype.round` / `PlainDateTime`'s.
+fn round_impl(interp: &mut Interp<'_>, kind: Kind, this: Value, args: &[Value]) -> JsResult<Value> {
+    let taken = parts_as(interp, &this, kind)?;
+    let options = read_round_options(interp, &arg(args, 0))?;
+    let result = match kind {
+        Kind::Time => taken
+            .time(interp)?
+            .round(options)
+            .map_err(|error| throw(interp, error))?
+            .iso_fields(),
+        Kind::DateTime => taken
+            .date_time(interp)?
+            .round(options)
+            .map_err(|error| throw(interp, error))?
+            .iso_fields(),
+        _ => return Err(interp.type_error("this type has no round")),
+    };
+    new_plain(interp, kind, result, &taken.calendar)
+}
+
+/// `Temporal.PlainDate.prototype.toZonedDateTime`.
+fn to_zoned_date_time(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let taken = parts_as(interp, &this, Kind::Date)?;
+    let raw = arg(args, 0);
+    // Two shapes: a bare time-zone argument, or `{ timeZone, plainTime }`. Both read
+    // `timeZone` first, then `plainTime`, then convert the time — which is what
+    // `toZonedDateTime/order-of-operations.js` records.
+    let (time_zone, plain_time) = match &raw {
+        Value::Object(object)
+            if interp.internal_get(object, super::SLOT_ISO_FIELDS).is_none()
+                && kind_of(interp, object).is_none() =>
+        {
+            let zone_value = interp
+                .get_property(object, "timeZone")?
+                .unwrap_or(Value::Undefined);
+            let zone = super::to_time_zone(interp, &zone_value)?;
+            let time_value = interp
+                .get_property(object, "plainTime")?
+                .unwrap_or(Value::Undefined);
+            let time = match &time_value {
+                Value::Undefined => None,
+                value => {
+                    let converted = to_temporal_time(interp, value)?;
+                    Some(converted.time(interp)?)
+                }
+            };
+            (zone, time)
+        }
+        Value::String(_) => (super::to_time_zone(interp, &raw)?, None),
+        _ => return Err(interp.type_error("toZonedDateTime needs a time zone")),
+    };
+    let date = taken.date(interp)?;
+    let zoned = date
+        .to_zoned_date_time(time_zone, plain_time)
+        .map_err(|error| throw(interp, error))?;
+    super::new_zoned(interp, &zoned)
+}
+
+/// `GetTemporalDisambiguationOption`.
+fn read_disambiguation(interp: &mut Interp<'_>, options: &Option<Gc<JsObject>>) -> JsResult<Disambiguation> {
+    match get_option(interp, options, "disambiguation")? {
+        Value::Undefined => Ok(Disambiguation::Compatible),
+        value => {
+            let text = interp.to_string_strict(&value)?;
+            text.parse().map_err(|_| {
+                interp.range_error(format!("{text:?} is not a valid disambiguation"))
+            })
+        }
+    }
+}
+
+/// `Temporal.PlainDateTime.prototype.toZonedDateTime`.
+fn date_time_to_zoned(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let taken = parts_as(interp, &this, Kind::DateTime)?;
+    let zone = super::to_time_zone(interp, &arg(args, 0))?;
+    // The options follow the zone, not the other way round:
+    // `PlainDateTime/prototype/toZonedDateTime/order-of-operations.js` logs `disambiguation`
+    // alone, and a wrong-type zone must fail before an options bag is touched.
+    let options = get_options_object(interp, &arg(args, 1))?;
+    let disambiguation = read_disambiguation(interp, &options)?;
+    let date_time = taken.date_time(interp)?;
+    let zoned = date_time
+        .to_zoned_date_time(zone, disambiguation)
+        .map_err(|error| throw(interp, error))?;
+    super::new_zoned(interp, &zoned)
 }
 
 // ---------------------------------------------------------------------------
@@ -2004,7 +2576,7 @@ fn to_temporal_time(interp: &mut Interp<'_>, value: &Value) -> JsResult<Parts> {
     let Value::Object(object) = value else {
         return Err(interp.type_error("unsupported argument type for Temporal.PlainTime"));
     };
-    let bag = read_bag(interp, Kind::Time, object)?;
+    let bag = read_bag(interp, Kind::Time, object, BagMode::From, None)?;
     if bag.time.iter().all(Option::is_none) {
         return Err(interp.type_error("invalid PlainTime"));
     }

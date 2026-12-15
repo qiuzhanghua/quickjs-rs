@@ -677,7 +677,7 @@ fn read_time_zone(    interp: &mut Interp<'_>,
 /// accept `1` as `"+01:00"`… except it does not — `"1"` is not an offset either — but it
 /// *would* accept `"UTC"`-shaped objects and the difference shows up on
 /// `timezone-wrong-type.js`'s number cases.
-fn to_time_zone(interp: &mut Interp<'_>, value: &Value) -> JsResult<temporal::types::TimeZone> {
+pub(crate) fn to_time_zone(interp: &mut Interp<'_>, value: &Value) -> JsResult<temporal::types::TimeZone> {
     // A **String**, and nothing else: the reference answers `TypeError: timeZone must be a
     // string` for `null`, `true`, `1`, `1n` and for a plain object or a `Duration`. (A
     // `ZonedDateTime` is the one object form, and that is phase D.) The spec's `ToString`
@@ -1105,7 +1105,7 @@ fn this_duration(interp: &Interp<'_>, this: &Value) -> JsResult<Duration> {
     .map_err(|error| interp.type_error(error.message()))
 }
 
-fn new_duration(interp: &mut Interp<'_>, duration: &Duration) -> JsResult<Value> {
+pub(crate) fn new_duration(interp: &mut Interp<'_>, duration: &Duration) -> JsResult<Value> {
     new_duration_from_fields(interp, duration.fields())
 }
 
@@ -1199,7 +1199,22 @@ pub(crate) fn to_integer_or_zero(interp: &mut Interp<'_>, value: &Value) -> JsRe
 /// The order matters: an object that *is* a `Duration` is taken as-is, and only then is it
 /// treated as a fields bag. `argument-object-tostring.js` asserts that a bag with a
 /// `toString` is never sent through it.
-fn to_temporal_duration(interp: &mut Interp<'_>, value: &Value) -> JsResult<Duration> {
+pub(crate) fn to_temporal_duration(interp: &mut Interp<'_>, value: &Value) -> JsResult<Duration> {
+    to_temporal_duration_with(interp, value, false)
+}
+
+/// `ToTemporalDuration`, with the calendar field questions spelled out.
+///
+/// `convert_date_fields` is the difference between `Instant.prototype.add` and
+/// `PlainDate.prototype.add`: `ToTemporalDurationRecord` `Get`s the four date fields in both,
+/// but `Instant`'s arithmetic has no calendar to convert them in, so their `valueOf` is never
+/// called (`Instant/prototype/add/order-of-operations.js` records exactly that asymmetry) —
+/// while `PlainDate`'s does convert all ten.
+pub(crate) fn to_temporal_duration_with(
+    interp: &mut Interp<'_>,
+    value: &Value,
+    convert_date_fields: bool,
+) -> JsResult<Duration> {
     if let Value::Object(object) = value
         && interp.internal_get(object, SLOT_DURATION_FIELDS).is_some()
     {
@@ -1240,9 +1255,9 @@ fn to_temporal_duration(interp: &mut Interp<'_>, value: &Value) -> JsResult<Dura
             continue;
         }
         any = true;
-        // A date field is `Get` only: converting it would call `valueOf`, and the test
-        // records that it is not called.
-        let number = if is_time {
+        // A date field is `Get` only on the `Instant` path: converting it would call
+        // `valueOf`, and the test records that it is not called.
+        let number = if is_time || convert_date_fields {
             to_integer_or_zero(interp, &value)?
         } else {
             match value {
@@ -1533,7 +1548,7 @@ fn zoned_construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsR
     new_zoned(interp, &zoned)
 }
 
-fn new_zoned(interp: &mut Interp<'_>, zoned: &ZonedFields) -> JsResult<Value> {
+pub(crate) fn new_zoned(interp: &mut Interp<'_>, zoned: &ZonedFields) -> JsResult<Value> {
     let elements: Vec<Value> = [
         i32::from(zoned.fields.year),
         i32::from(zoned.fields.month),

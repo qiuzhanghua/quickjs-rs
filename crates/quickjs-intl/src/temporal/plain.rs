@@ -31,8 +31,8 @@ use temporal_rs::options::{DisplayCalendar, Overflow};
 use super::error::{IntoOurResult, TemporalError};
 use super::now::IsoFields;
 use super::types::{
-    Calendar, CalendarFields, MonthCode, PartialDate, PartialDateTime, PartialTime,
-    PartialYearMonth,
+    Calendar, CalendarFields, DifferenceSettings, MonthCode, PartialDate, PartialDateTime,
+    PartialTime, PartialYearMonth, YearMonthCalendarFields,
 };
 
 /// A calendar identifier, as a constructor argument spells one.
@@ -479,6 +479,105 @@ impl PlainDate {
             .map(|inner| PlainMonthDay { inner })
             .ours()
     }
+
+    /// `Temporal.PlainDate.prototype.add` — `CalendarDateAdd`, i.e. add the calendar parts
+    /// first and the time parts second (a `Duration`'s time fields move a date by whole days).
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the result leaves the representable range.
+    pub fn add(
+        &self,
+        duration: &super::Duration,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .add(duration.as_rs(), overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainDate.prototype.subtract`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the result leaves the representable range.
+    pub fn subtract(
+        &self,
+        duration: &super::Duration,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .subtract(duration.as_rs(), overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainDate.prototype.until`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a mismatched calendar or a disallowed unit.
+    pub fn until(
+        &self,
+        other: &Self,
+        settings: DifferenceSettings,
+    ) -> Result<super::Duration, TemporalError> {
+        self.inner
+            .until(&other.inner, settings)
+            .map(super::Duration::from_rs)
+            .ours()
+    }
+
+    /// `Temporal.PlainDate.prototype.since`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a mismatched calendar or a disallowed unit.
+    pub fn since(
+        &self,
+        other: &Self,
+        settings: DifferenceSettings,
+    ) -> Result<super::Duration, TemporalError> {
+        self.inner
+            .since(&other.inner, settings)
+            .map(super::Duration::from_rs)
+            .ours()
+    }
+
+    /// `Temporal.PlainDate.prototype.with`: `CalendarMergeFields` of the receiver's own fields
+    /// and the bag's, then `CalendarDateFromFields`.
+    ///
+    /// # Errors
+    ///
+    /// `TypeError` for an empty bag, `RangeError` for an invalid result.
+    pub fn with(
+        &self,
+        fields: CalendarFields,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .with(fields, overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainDate.prototype.toZonedDateTime`: midnight (or the given time) in a zone.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the zone cannot resolve the moment.
+    pub fn to_zoned_date_time(
+        &self,
+        time_zone: temporal_rs::TimeZone,
+        time: Option<PlainTime>,
+    ) -> Result<super::now::ZonedFields, TemporalError> {
+        let zoned = self
+            .inner
+            .to_zoned_date_time(time_zone, time.map(|time| time.inner))
+            .ours()?;
+        Ok(super::now::zoned_fields_of(&zoned))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -622,6 +721,94 @@ impl PlainTime {
         options: temporal_rs::options::ToStringRoundingOptions,
     ) -> Result<String, TemporalError> {
         self.inner.to_ixdtf_string(options).ours()
+    }
+
+    /// `Temporal.PlainTime.prototype.add`: the clock plus a duration, wrapped at 24 h.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the result is not representable.
+    pub fn add(&self, duration: &super::Duration) -> Result<Self, TemporalError> {
+        self.inner
+            .add(duration.as_rs())
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainTime.prototype.subtract`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the result is not representable.
+    pub fn subtract(&self, duration: &super::Duration) -> Result<Self, TemporalError> {
+        self.inner
+            .subtract(duration.as_rs())
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainTime.prototype.until`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a disallowed unit.
+    pub fn until(
+        &self,
+        other: &Self,
+        settings: DifferenceSettings,
+    ) -> Result<super::Duration, TemporalError> {
+        self.inner
+            .until(&other.inner, settings)
+            .map(super::Duration::from_rs)
+            .ours()
+    }
+
+    /// `Temporal.PlainTime.prototype.since`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a disallowed unit.
+    pub fn since(
+        &self,
+        other: &Self,
+        settings: DifferenceSettings,
+    ) -> Result<super::Duration, TemporalError> {
+        self.inner
+            .since(&other.inner, settings)
+            .map(super::Duration::from_rs)
+            .ours()
+    }
+
+    /// `Temporal.PlainTime.prototype.round`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a missing or disallowed unit, or an invalid increment.
+    pub fn round(
+        &self,
+        options: temporal_rs::options::RoundingOptions,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .round(options)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainTime.prototype.with`: `ToTemporalTimeRecord` merged over this clock, so a
+    /// partial record is enough.
+    ///
+    /// # Errors
+    ///
+    /// `TypeError` for an empty bag, `RangeError` for an invalid result.
+    pub fn with(
+        &self,
+        time: PartialTime,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .with(time, overflow)
+            .map(|inner| Self { inner })
+            .ours()
     }
 }
 
@@ -917,10 +1104,122 @@ impl PlainDateTime {
             inner: self.inner.with_calendar(calendar),
         }
     }
-}
 
-// ---------------------------------------------------------------------------
-// Temporal.PlainYearMonth
+    /// `Temporal.PlainDateTime.prototype.add`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the result leaves the representable range.
+    pub fn add(
+        &self,
+        duration: &super::Duration,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .add(duration.as_rs(), overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainDateTime.prototype.subtract`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the result leaves the representable range.
+    pub fn subtract(
+        &self,
+        duration: &super::Duration,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .subtract(duration.as_rs(), overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainDateTime.prototype.until`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a mismatched calendar or a disallowed unit.
+    pub fn until(
+        &self,
+        other: &Self,
+        settings: DifferenceSettings,
+    ) -> Result<super::Duration, TemporalError> {
+        self.inner
+            .until(&other.inner, settings)
+            .map(super::Duration::from_rs)
+            .ours()
+    }
+
+    /// `Temporal.PlainDateTime.prototype.since`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a mismatched calendar or a disallowed unit.
+    pub fn since(
+        &self,
+        other: &Self,
+        settings: DifferenceSettings,
+    ) -> Result<super::Duration, TemporalError> {
+        self.inner
+            .since(&other.inner, settings)
+            .map(super::Duration::from_rs)
+            .ours()
+    }
+
+    /// `Temporal.PlainDateTime.prototype.round`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a missing or disallowed unit, or an invalid increment.
+    pub fn round(
+        &self,
+        options: temporal_rs::options::RoundingOptions,
+    ) -> Result<Self, TemporalError> {
+        self.inner.round(options).map(|inner| Self { inner }).ours()
+    }
+
+    /// `Temporal.PlainDateTime.prototype.with`: date fields and clock fields merged over this
+    /// value's own.
+    ///
+    /// # Errors
+    ///
+    /// `TypeError` for an empty bag, `RangeError` for an invalid result.
+    pub fn with(
+        &self,
+        fields: CalendarFields,
+        time: PartialTime,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        let date_time = super::types::DateTimeFields {
+            calendar_fields: fields,
+            time,
+        };
+        self.inner
+            .with(date_time, overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainDateTime.prototype.toZonedDateTime`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the zone cannot resolve the moment.
+    pub fn to_zoned_date_time(
+        &self,
+        time_zone: temporal_rs::TimeZone,
+        disambiguation: temporal_rs::options::Disambiguation,
+    ) -> Result<super::now::ZonedFields, TemporalError> {
+        let zoned = self
+            .inner
+            .to_zoned_date_time(time_zone, disambiguation)
+            .ours()?;
+        Ok(super::now::zoned_fields_of(&zoned))
+    }
+}
 // ---------------------------------------------------------------------------
 
 /// `Temporal.PlainYearMonth`: a year and a month, plus a **reference day** that is part of the
@@ -1108,6 +1407,86 @@ impl PlainYearMonth {
     pub fn to_iso_string(&self, display: DisplayCalendar) -> String {
         self.inner.to_ixdtf_string(display)
     }
+
+    /// `Temporal.PlainYearMonth.prototype.add`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the result leaves the representable range.
+    pub fn add(
+        &self,
+        duration: &super::Duration,
+        overflow: Overflow,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .add(duration.as_rs(), overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainYearMonth.prototype.subtract`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the result leaves the representable range.
+    pub fn subtract(
+        &self,
+        duration: &super::Duration,
+        overflow: Overflow,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .subtract(duration.as_rs(), overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
+
+    /// `Temporal.PlainYearMonth.prototype.until`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a mismatched calendar, or for `week`/`day`.
+    pub fn until(
+        &self,
+        other: &Self,
+        settings: DifferenceSettings,
+    ) -> Result<super::Duration, TemporalError> {
+        self.inner
+            .until(&other.inner, settings)
+            .map(super::Duration::from_rs)
+            .ours()
+    }
+
+    /// `Temporal.PlainYearMonth.prototype.since`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a mismatched calendar, or for `week`/`day`.
+    pub fn since(
+        &self,
+        other: &Self,
+        settings: DifferenceSettings,
+    ) -> Result<super::Duration, TemporalError> {
+        self.inner
+            .since(&other.inner, settings)
+            .map(super::Duration::from_rs)
+            .ours()
+    }
+
+    /// `Temporal.PlainYearMonth.prototype.with`.
+    ///
+    /// # Errors
+    ///
+    /// `TypeError` for an empty bag, `RangeError` for an invalid result.
+    pub fn with(
+        &self,
+        fields: YearMonthCalendarFields,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .with(fields, overflow)
+            .map(|inner| Self { inner })
+            .ours()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,6 +1632,24 @@ impl PlainMonthDay {
     #[must_use]
     pub fn to_iso_string(&self, display: DisplayCalendar) -> String {
         self.inner.to_ixdtf_string(display)
+    }
+
+    /// `Temporal.PlainMonthDay.prototype.with`: the bag's month/month-code/day merged over this
+    /// month-day's own, and the reference year deliberately **not** merged — `with({month: 12})`
+    /// keeps `M01`'s day and takes 1972 as the new reference year.
+    ///
+    /// # Errors
+    ///
+    /// `TypeError` for an empty bag, `RangeError` for an invalid result.
+    pub fn with(
+        &self,
+        fields: CalendarFields,
+        overflow: Option<Overflow>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .with(fields, overflow)
+            .map(|inner| Self { inner })
+            .ours()
     }
 }
 

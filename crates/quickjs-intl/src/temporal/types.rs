@@ -12,8 +12,8 @@
 
 pub use temporal_rs::fields::{CalendarFields, DateTimeFields, YearMonthCalendarFields};
 pub use temporal_rs::options::{
-    DifferenceSettings, DisplayCalendar, Overflow, RoundingIncrement, RoundingMode,
-    RoundingOptions, Unit,
+    DifferenceSettings, Disambiguation, DisplayCalendar, Overflow, RoundingIncrement, RoundingMode,
+    RoundingOptions, ToStringRoundingOptions, Unit,
 };
 pub use temporal_rs::partial::{
     PartialDate, PartialDateTime, PartialDuration, PartialTime, PartialYearMonth,

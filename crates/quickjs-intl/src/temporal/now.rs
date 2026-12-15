@@ -103,25 +103,7 @@ impl Now {
     ) -> Result<ZonedFields, TemporalError> {
         let now = Temporal::local_now();
         let zoned = now.zoned_date_time_iso(time_zone).ours()?;
-        Ok(ZonedFields {
-            fields: IsoFields {
-                year: zoned.year(),
-                month: zoned.month(),
-                day: zoned.day(),
-                hour: zoned.hour(),
-                minute: zoned.minute(),
-                second: zoned.second(),
-                millisecond: zoned.millisecond(),
-                microsecond: zoned.microsecond(),
-                nanosecond: zoned.nanosecond(),
-            },
-            time_zone: zoned
-                .time_zone()
-                .identifier()
-                .unwrap_or_else(|_| "UTC".to_string()),
-            offset_nanoseconds: zoned.offset_nanoseconds(),
-            epoch_nanoseconds: zoned.epoch_nanoseconds().as_i128(),
-        })
+        Ok(zoned_fields_of(&zoned))
     }
 }
 
@@ -141,6 +123,33 @@ pub struct ZonedFields {
     pub offset_nanoseconds: i64,
     /// The instant itself.
     pub epoch_nanoseconds: i128,
+}
+
+/// One moment seen in a time zone, projected onto the fields the binding layer stores.
+///
+/// Shared by `Now.zonedDateTimeISO`, `Instant.prototype.toZonedDateTimeISO` and the two
+/// `toZonedDateTime` conversions, so all four agree on what a `ZonedDateTime` slot holds.
+#[must_use]
+pub fn zoned_fields_of(zoned: &temporal_rs::ZonedDateTime) -> ZonedFields {
+    ZonedFields {
+        fields: IsoFields {
+            year: zoned.year(),
+            month: zoned.month(),
+            day: zoned.day(),
+            hour: zoned.hour(),
+            minute: zoned.minute(),
+            second: zoned.second(),
+            millisecond: zoned.millisecond(),
+            microsecond: zoned.microsecond(),
+            nanosecond: zoned.nanosecond(),
+        },
+        time_zone: zoned
+            .time_zone()
+            .identifier()
+            .unwrap_or_else(|_| "UTC".to_string()),
+        offset_nanoseconds: zoned.offset_nanoseconds(),
+        epoch_nanoseconds: zoned.epoch_nanoseconds().as_i128(),
+    }
 }
 
 /// The nine ISO calendar/clock fields of one moment.
