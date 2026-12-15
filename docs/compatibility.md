@@ -163,9 +163,11 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   it will not be.
 - **The 223 exported symbols will not be removed or renamed.** Adding is allowed; subtracting
   is not.
-- **Per-symbol behaviour is pinned in `crates/quickjs-capi/tests/symbols.rs`** — 194 exact, 17
-  partial, 12 present and refusing. The three counts are in that table, and a test fails when
-  a symbol lacks a row or a row outlives its symbol.
+- **Per-symbol behaviour is pinned in `crates/quickjs-capi/tests/symbols.rs`** — 196 exact, 17
+  partial, 10 present and refusing. The three counts are in that table, and a test fails when
+  a symbol lacks a row or a row outlives its symbol. `JS_AddIntrinsicIntl` /
+  `JS_AddIntrinsicTemporal` are in the *exact* group since v0.23.0: they answer `0` and open
+  the namespace when the `intl` / `temporal` feature is compiled in, `−1` when it is not.
 - **A `partly` or `no` verdict may improve** — a partial implementation becoming exact is not a
   breaking change for a host, because the host was already handling the subset.
 
@@ -180,17 +182,20 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   real** (v0.20.0–v0.22.0): `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`,
   `ListFormat`, `RelativeTimeFormat`, plus `Intl.Locale` and `Intl.supportedValuesOf`. The
   locale data is ICU4X `compiled_data` — statically linked, no runtime files, no C. What is
-  *still* not promised is the four `intl402` areas outside M14's scope: `DurationFormat` (104),
-  `Segmenter` (77), `Locale-info` (67), `DisplayNames` (52).
+  *still* not promised is the four `intl402` areas outside M14's scope: `DurationFormat` (110),
+  `Segmenter` (75), `Locale-info` (67), `DisplayNames` (52) — the 237 cases of M14's E phase.
 - **`Temporal` — the same two switches.** `temporal` is a compile-time feature, off by
   default, and the namespace needs `--experimental` at run time; the reference does not build
-  it by default either. With both on it is implemented rather than stubbed — the `Temporal`
-  namespace, `Instant`, `Now` and the five `Plain*` types' methods (M13 A/B/C, on `main` and
-  unreleased as of this writing), with `test/built-ins/Temporal` at **2614/2637**. Because it
-  is a feature, the default-build test262 numbers still skip all **4626** `Temporal` cases,
-  which is one of the reasons [`test262-status.md`](test262-status.md) §2.1 reports those two
-  suites per area instead of as a percentage: unlocking a feature moves the denominator, not
-  the engine.
+  it by default either. With both on it is implemented rather than stubbed — the whole
+  `Temporal` namespace: `Instant`, `Now`, `Duration`, the five `Plain*` types and
+  `ZonedDateTime` (**M13 A–F, v0.23.0**), with `test/built-ins/Temporal` at **4626/4626** and
+  `test/intl402/Temporal` at **2050/2051**. That is **6676/6677** — the reference itself only
+  passes 6664, and the 13 cases it fails all pass here. The one we do not pass is
+  `Duration.prototype.toLocaleString`, which needs `Intl.DurationFormat` (M14's E phase).
+  Because it is a feature, the default-build test262 numbers still skip all **4634** `Temporal`
+  cases, which is one of the reasons [`test262-status.md`](test262-status.md) §2.1 reports
+  those two suites per area instead of as a percentage: unlocking a feature moves the
+  denominator, not the engine.
 - **`Atomics` and `SharedArrayBuffer`.** This engine is single-threaded; there is nothing to
   wait on. These are the two real losses against the reference and they are permanent.
 - **`ShadowRealm`**, `regexp-duplicate-named-groups`, `import-bytes`, and

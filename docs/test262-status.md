@@ -115,14 +115,17 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | 原因 | 数量 |
 |---|---|
-| `feature:Temporal` | 4624 |
-| `feature:Atomics` | 242 |
-| `feature:SharedArrayBuffer` | 245 |
+| `feature:Temporal` | 4634 |
+| `feature:SharedArrayBuffer` | 215 |
 | `runner: $262.createRealm` 未实现 | 167 |
 | `runner: $262.agent` 未实现 | 112 |
-| `runner: $262` 在模块用例中不可用 | 8 |
+| `feature:ShadowRealm` | 61 |
+| `feature:Atomics`（含 `.waitAsync` 48、`.pause` 5） | 277 |
+| `feature:regexp-duplicate-named-groups` | 15 |
+| `runner: $262` 在模块用例中不可用（`AbstractModuleSource`） | 8 |
+| 用例与它自己引的规范矛盾（`test262-defect`，§4.69） | 1 |
 
-`runner:` 那 287 条是**本 runner 的缺口，不是引擎的**。Temporal（4624）占了跳过的 86%，
+`runner:` 那 287 条是**本 runner 的缺口，不是引擎的**。Temporal（4634）占了跳过的 84%，
 它不在 `requirements.md` 的范围内，这只是把"没打算做"与"做了但坏了"分开。
 
 **跳过表曾经过期，代价是 822 条用例从未被测量。** 两张表原先还各有一条：
@@ -148,9 +151,17 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | | 可运行 | 通过 | 失败 |
 |---|---|---|---|
-| 整个 `intl402` | 3394 | **991** | 2403 |
-| `intl402/Temporal/` 目录（M13 的范围） | 2051 | 32 | 2019 |
-| 目录外（M14 的范围） | 1343 | **959** | 384 |
+| 整个 `intl402` | 3394 | **3071** | 323 |
+| `intl402/Temporal/` 目录（M13 的范围） | 2051 | **2050** | 1 |
+| 目录外（M14 的范围） | 1343 | **1021** | 322 |
+
+**M13 在 v0.23.0 收口**（A–F 六期，`test/built-ins/Temporal` **4626/4626**）：这一目录
+从 A 期前的 32/2051 走到 **2050/2051**，唯一剩下的 `Duration.prototype.toLocaleString/
+returns-same-results-as-DurationFormat.js` 要 `Intl.DurationFormat`，属 M14 E 期。
+目录外的 384 → **322** 条也是 M13 E 期顺带做掉的（`toLocaleString` 的 Temporal 分支、
+`formatRange` 的 `IsTemporalObject` 七种类型、`h24`、`supportedValuesOf("timeZone")`
+去掉四个 tzdb link）。余下 322 条：`DurationFormat` 110、`Segmenter` 75、`Locale-info` 67、
+`DisplayNames` 52（**E 期 237**），其余 18——逐条归属见 [`m14-plan.md`](m14-plan.md) §5.6。
 
 **分母在 M13 A 期前后跳变过一次，读历史数字时要当心。** v0.22.0 记的是「958/1272」，
 那是 `Temporal` 还按 feature 跳过时的数；A 期接上 `temporal` feature 之后那 2051 条立刻
@@ -159,11 +170,14 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 29%，而引擎没变差。这是「解锁跳过条目」第三次以这种方式改变聚合指标（前两次见下面的
 跳过表段），所以这两个套件的数字**按 area 报，不报总百分比**。
 
+**基线文件不动**：它记的是**默认构建**（没有 `intl`/`temporal` feature）的 `test/built-ins`
+与 `test/language`，Temporal 那 4634 条在那边仍然是 `feature:Temporal` 跳过。所以
+`docs/test262-baseline.txt.gz` 与上面这张表**不同源**，`scripts/verify-claims.py` 只把
+§2 那两行和基线互校。
+
 M14 的四个 D 期 area 都是 100%（`Collator` 64/64、`PluralRules` 52/52、`ListFormat` 80/80、
-`RelativeTimeFormat` 79/79），C 期的 `DateTimeFormat` 是 181/245，余下 64 条**每一条**头部
-都有 `features: [Temporal]`。逐条归属与判别方法见
-[`m14-plan.md`](m14-plan.md) §5.6——**只看目录名会分错**，因为那 64 条住在
-`intl402/DateTimeFormat/` 里却属于 M13。
+`RelativeTimeFormat` 79/79）；`DateTimeFormat` 已经是 243/245（那 64 条带
+`features: [Temporal]` 的用例随 M13 B/D/E 期转绿了）。
 
 
 ## 3. 失败面在哪

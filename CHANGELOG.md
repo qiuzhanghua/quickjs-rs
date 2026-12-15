@@ -2,7 +2,118 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
-## 未发布 — M13 A 期之后的账目对齐
+## v0.23.0 — 2026-12-15
+
+**M13（Temporal）A–F 期收口：`test/built-ins/Temporal` 4626/4626、`test/intl402/Temporal`
+2050/2051。** 两个套件合起来 **6676/6677**——**比参考的 6664/6677 多 12 条**：参考实现自己
+不过的那 13 条（`docs/m13-plan.md` §2.1）我们全部通过，自己只差
+`Duration.prototype.toLocaleString/returns-same-results-as-DurationFormat.js` 一条，它要
+`Intl.DurationFormat`，属 [`docs/m14-plan.md`](docs/m14-plan.md) E 期，不在 M13 的范围里。
+两个既有套件 `test/built-ins` **18406/18406**、`test/language` **23740/23740**，逐用例差分
+**+0 / −0**；`scripts/check.sh` 全绿。
+
+| 期 | 做完时的 `test/built-ins/Temporal` | 这一期的差分 |
+|---|---|---|
+| A（命名空间 + `Now` + `Instant`） | 1097/4626 | +537（门禁 537/538，99.8%） |
+| B + C 前段（五个 `Plain*`、`Duration` 构造/`from`/`compare`/字段） | 3565/4626 | — |
+| **D**（`ZonedDateTime` 全量） | 4375/4626 | **+811 / −1** |
+| **C 收尾**（`Duration` 545/545、`relativeTo` 属性袋） | 4624/4626 | **+249 / −0** |
+| **E**（`toLocaleString` 接 Intl） | **4626/4626** | +2；`intl402/Temporal` 1304 → **2050/2051**（+746） |
+
+整个 `intl402`：991/3394 → **3071/3394**。逐期记录（读序、坑、每个缺陷的修法）见
+[`docs/m13-plan.md`](docs/m13-plan.md) §11。
+
+### 期 F：13 条参考缺陷全过 + C ABI 的 `JS_AddIntrinsicTemporal` 开关
+
+- **13 条参考缺陷逐条复跑确认**：按 harness 规则跑参考 `qjs --experimental`，6677 条里
+  13 条 error。完整名单（含全路径）记在 `docs/m13-plan.md` §11.4——其中
+  `timezone-case-insensitive` 与 `etc-timezone` 各有两条同名用例，之前只写了短名。
+  **这 13 条在我们的实现里全过**：`temporal_rs` 的 tzdb 是全量 IANA、时区 id 走规范化，
+  两条 `lone-options-accepted` 是 E 期的 `toLocaleString` 顺带兑现的。
+- **`JS_AddIntrinsicIntl` / `JS_AddIntrinsicTemporal` 不再恒答 −1。** 参考是两段开关
+  （编译期 `CONFIG_TEMPORAL_INTL=y` + 运行期 `--experimental`），这两个函数是「把这个
+  命名空间在本 context 上打开」，不是「这个引擎有没有」——之前把它们记成「在位但拒绝」
+  是**把构建配置当成了能力缺口**。
+  - `quickjs-capi` 新增 `intl` / `temporal` 两个 feature（转给 engine），默认关；
+  - 编进来了答 `0` 并把该命名空间在这个 context 上打开，没编进来答 `−1`；已经 eval 过的
+    context 答 `−1`——realm 建好之后无法追装，与参考同；
+  - 引擎侧把 `Context` 的单个 `experimental` 拆成 `intl`/`temporal` 两个开关
+    （`set_intl`/`set_temporal`/`is_intl_enabled`/`is_temporal_enabled`，
+    `Interp::with_namespaces(heap, intl, temporal)`），`--experimental` 仍两个一起开；
+  - 顺带修好 `--features temporal` **单开编不过**：`plain.rs` 里三个 Intl 专用的条目
+    （`RangeFormattable`/`range_formattable`/`plain_millis`/`temporal_kind`）缺 `intl` gate；
+  - `symbols.rs` 两行从「在位但拒绝」改成「行为一致」，223 个符号的分布
+    **194/17/12 → 196/17/10**，README、`docs/capability-report.md` 与
+    `crates/quickjs-capi/README.md` 一起跟上；新增
+    `the_feature_intrinsics_switch_the_namespace_on` 覆盖开/关/追装三种情形；
+  - `api-surface` 3941 → **4097 promised**（`quickjs-intl` 的 `temporal::zoned` 与
+    `ZonedDateTime` 的公开面），1111 internal。
+
+### 期 E：`toLocaleString` 接上 Intl（`intl402/Temporal` 1304 → 2050/2051）
+
+- `Instant` 等于 `Date.prototype.toLocaleString`（`ToDateTimeOptions` + `FormatDateTime`）。
+- `ZonedDateTime` 用实例自己的时区；`timeZone` 选项是 `TypeError`（`HasProperty`，所以
+  `{timeZone: undefined}` 也抛）；`timeZoneName` 属**默认值**（`"short"`）而不是附加。
+- 五个 `Plain*` 走各自的 `TemporalKind` 记录（Date/Time/DateTime/YearMonth/MonthDay），
+  没有交集的请求是 `TypeError`；未覆盖时 `to_date_time_options` 的默认值按类型区分。
+- 日历不匹配（值自己的日历既不是 `iso8601` 又和格式器不同）→ `RangeError`；
+  YearMonth/MonthDay **没有 `iso8601` 豁免**。
+- `toLocaleString` 的 `dateStyle`/`timeStyle` 组合按类型互斥，而 `format()` 仍按老样子收窄。
+- 同批修掉的 Intl 欠账：`DTF.format(instant)` 的默认**含时间**、`formatRange` 把
+  `ZonedDateTime`/`Instant` 当 Temporal（`IsTemporalObject` 是**七种**类型）、`h24` 的午夜
+  改写成 `24`、`Intl.supportedValuesOf("timeZone")` 去掉四个 tzdb **link**
+  （`CST6CDT`/`EST5EDT`/`MST7MDT`/`PST8PDT`——CLDR 当独立 zone、`temporal_rs` 当 link，
+  `ZonedDateTime.equals` 因此把 `America/Chicago` 与 `CST6CDT` 判成同一个）。
+- 其它：`ToTemporalCalendarIdentifier` 拒绝 `"islamic"`；`chinese`/`dangi` 没有 era；
+  `ZonedDateTime.with` 的 `offset` 选项默认 `"prefer"`；
+  `PlainYearMonth`/`PlainMonthDay.toPlainDate` 按**日历字段**合并。
+
+### 期 D：`Temporal.ZonedDateTime` 全量绑定（+811 / −1）
+
+905/906，唯一剩下的 `toLocaleString` 属 E 期。**那条 −1 也是它**——它此前被
+`Object.prototype.toLocaleString` 顺带答对，装上真的方法就必须做完。
+
+`quickjs-intl` 新增 `temporal::zoned`（628 行：构造、解析、`from_partial`、`with`、`round`、
+`until`/`since`、`startOfDay`、`getTimeZoneTransition`、`toString`、`toInstant`/`toPlain*`、
+全部访问器，以及解析与解释拆开的 `ParsedZoned`），绑定层 `builtins/temporal/zoned.rs`
+**1312 行**（构造、`from`/`compare`、28 个访问器、20 个方法）。
+
+三个槽：`epochNanoseconds`（BigInt，也是字牌）、`timeZoneId`（**参数怎么拼就存什么**）、
+`calendarId`，外加九个本地 ISO 字段的缓存数组。`year` 是**日历年**，所以日历访问器一律走
+重建的值，ISO 槽只喂 `toPlainDate` 与 `Intl.DateTimeFormat`。被测试钉死的读序：
+`from(bag)` 是 calendar → 字段（`offset` 在它自己的读位上就解析，`timeZone` 只读不解析）
+→ options；`from(string)` 是先解析、读 options、再解释；`toString` 的六个选项按字母序，
+`smallestUnit` 的单位组校验在 `timeZoneName` 读完**之后**；`round` 参数必填、字符串是
+`smallestUnit` 简写；`getTimeZoneTransition` 的 `undefined` 是 `TypeError`。
+`offset` 字段 `ToPrimitive` 后**要求是字符串**（数字/布尔/null/BigInt/Symbol 是 `TypeError`）。
+
+### 期 C 收尾：`Duration` 545/545、`to_string` 选项、`relativeTo` 属性袋
+
+- `Duration`（249 失败 → 0）：`round`/`with`/`toString` 选项（字母序、参数必填、字符串是
+  `smallestUnit` 简写、`with` 里未定义的字段不覆盖）、`total` 的字符串简写与「先
+  `relativeTo` 后 `unit`」、`compare` 的 `options`；`Duration.from`/`add`/`subtract` 的
+  十个字段全部 `ToIntegerIfIntegral`（只有 `Instant.prototype.add`/`subtract` 保留
+  「日期字段只 `Get` 不转换」那条）；`new_duration` 用 `new_ctor_instance`（`subclass.js`）。
+- **`ToRelativeTemporalObject` 重写（71 → 0 条 `relativeTo` 失败）**：三种对象走槽位、不调
+  getter；属性袋在 `calendar` 之后按字母序读字段，`timeZone` 可选、`constrain`、`offset`
+  要与 zone 一致；字符串里**带方括号 zone 的才是 zoned**。
+- `Duration.prototype.toLocaleString` 此时回 `toString()`，是 E 期唯一那条遗留失败。
+
+### 期 A/B/C：`Temporal` 落地（`built-ins/Temporal` 1097 → 3565）
+
+接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做
+绑定层：`quickjs-intl` 做算术（语义、错误类别、选项类型），`quickjs-pure` 做脚本能观察到的
+一切（参数转换、读序、描述符）。A 期 537/538 = 99.8%（`Instant` 466/467、`Now` 66/66、
+root 与 `toStringTag` 5/5）；B 期是六个类型的构造/`from`/`compare`/字段访问，C 期是
+`add`/`subtract`/`until`/`since`/`with`/`round` 的矩阵，做完时五个 `Plain*` 目录
+2614/2637、`Duration` 545/545。同批修掉 B 期的 `iso_fields()` 误用日历 getter
+（`2050-01-01[u-ca=buddhist]` 的 ISO 槽位存成 2593，纪元偏移被加第二遍），
+`Plain*.toLocaleString` 接上 `Intl.DateTimeFormat`，以及 `Intl.DateTimeFormat` 按 Temporal
+类型收窄格式记录（`GetDateTimeFormat`/`AdjustDateTimeStyleFormat`）与 `formatRange` 的
+Temporal 语义。计划的四期划分与实测分布（C 期才是大头：约 2400 条 vs B 期 909 条）见
+[`docs/m13-plan.md`](docs/m13-plan.md) §10.6。
+
+### 账目对齐：M13 A 期之后的数字重记
 
 **没有代码改动**：这一笔只改文档，把 C/D 期与 A 期的数字按实测重记，并把 64 条
 `Intl.DateTimeFormat` 失败的去向写死。
@@ -30,7 +141,7 @@
   `scripts/test262-diff.py` 逐用例差分 **+0 / −0**；`scripts/check.sh` 全绿，
   `scripts/verify-claims.py` 30 个数字全部对得上。
 
-### 未发布 — 交接文档与门禁：macOS 上 `check.sh` 第一次能绿
+### 交接文档与门禁：macOS 上 `check.sh` 第一次能绿
 
 **没有引擎代码改动。** 一台从没编过 `intl` 的 macOS 机器上跑 `scripts/check.sh` 会红两次，
 两次都是**环境在冒充 bug**；另外 `handoff.md` 停在 v0.17.48、`docs/compatibility.md` 还写着

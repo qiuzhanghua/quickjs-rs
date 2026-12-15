@@ -24,7 +24,19 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v0.22.0**（minor）—— **M14 期 C 与 D：`Intl` 六个构造器全部落地。**
+- 📌 **v0.23.0**（minor）—— **M13 收口：`Temporal` 全量落地（A–F 六期）。**
+  `test/built-ins/Temporal` **4626/4626**、`test/intl402/Temporal` **2050/2051**；两个套件合起来
+  **6676/6677**——参考实现自己不过的那 13 条我们**全部通过**，自己只差
+  `Duration.prototype.toLocaleString` 一条（要 `Intl.DurationFormat`，属 M14 E 期）。
+  期 D 是 `ZonedDateTime` 全量绑定（`+811 / −1`，906 条里 905）；期 C 收尾把 `Duration`
+  推到 **545/545** 并重写 `ToRelativeTemporalObject`（71 → 0 条 `relativeTo` 失败）；
+  期 E 把 `Instant`/`ZonedDateTime`/五个 `Plain*` 的 `toLocaleString` 接上
+  `Intl.DateTimeFormat`（`intl402/Temporal` 1304 → 2050，整个 `intl402` 991 → **3071/3394**）；
+  期 F 逐条复跑参考确认那 13 条缺陷，并把 `JS_AddIntrinsicTemporal`/`JS_AddIntrinsicIntl`
+  从「恒答 −1」改成按 `temporal`/`intl` feature 答 `0`/`−1`（223 个 C ABI 符号
+  **196 行为一致 / 17 部分 / 10 在位但拒绝**）。计划与逐期记录见
+  [`docs/m13-plan.md`](docs/m13-plan.md) §11。两个主套件仍 **18406/18406** 与 **23740/23740**。
+- **v0.22.0**（minor）—— **M14 期 C 与 D：`Intl` 六个构造器全部落地。**
   期 C：`intl402/DateTimeFormat` **138/180 → 179/180**（65 条 Temporal 用例依 M13 跳过，
   1 条要 `$262.createRealm`），`intl402/Intl/supportedValuesOf` **0/25 → 21/25**。期 D：
   `Collator` **64/64**、`PluralRules` 49/52 → **52/52**、`ListFormat` 1/80 → **80/80**、
@@ -797,8 +809,8 @@
 | M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.10×–0.58×**（指纹 C；换机器前的指纹 B 记的是 0.12×–0.47×）（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.10× 是唯一破 0.15× 地板的用例（指纹 C 上 `property:method-call` 0.14 也压线失效），它的自耗 39.5% 是 `match` 分派本身——Rust 表达不了 computed goto。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
 | M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——196 个行为一致、17 个部分实现、10 个在位但拒绝（SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由；`Intl`/`Temporal` 两条随 M14/M13 转为「行为一致」，要 `intl`/`temporal` feature 编进来才答 `0`）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是当时已取消、现在已重新排期的 Temporal/Intl；M15 不依赖它们，编号不复用） |
 | **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-03 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
-| **M13** | **`Temporal`** | 🟡 **A 期完成，B–F 期进行中**：接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做绑定层。规模 6677 条（`built-ins` 4626 + `intl402` 2051），参考过 6664。A 期（命名空间 + `Now` + `Instant`）**537/538 = 99.8%**，整个 `test/built-ins/Temporal` 现在 **1097/4626**；B 期（六个 `Plain*`/`Duration` 的构造、`from`、`compare` 与字段访问器）909 条、C 期约 2400 条、D 期 799 条（`ZonedDateTime`）、E 期 2019 条、F 期收口。M14 已完成，E 期**没有「等 Intl」的尾巴**。计划与实测见 [`docs/m13-plan.md`](docs/m13-plan.md) §10.6 |
-| **M14** | **`Intl`**（ECMA-402） | 🟡 **期 0/A/B/C/D 已完成（v0.22.0）**：`Intl` 六个构造器（`Locale`/`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`/`ListFormat`/`RelativeTimeFormat`）全部可用，`intl402/Temporal/` 目录之外 **959/1343**（发布时写的「958/1272」是当时可运行集的分母，含 1 条 3 个月里换了状态的跳过）。余 384 条：**E 期 237**（`DurationFormat` 110、`Segmenter` 75、`DisplayNames` 52）、`Locale-info` 67、**64 条 `DateTimeFormat` 用例带 `features: [Temporal]`（记在 M13 的 B/D 期）**、其余 16。M13 A 期接上 `temporal` feature 后那 2051 条进入可运行集，所以整个 `intl402` 是 **991/3394** 而不是 958/1272——**百分比掉了而引擎没变差**。逐条归属见 [`docs/m14-plan.md`](docs/m14-plan.md) §5.6。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl)、NFR-7 改判据并加断言、`--experimental` 从死代码接线。计划见 [`docs/m14-plan.md`](docs/m14-plan.md) |
+| **M13** | **`Temporal`** | ✅ **完成（v0.23.0，A–F 六期）**：接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做绑定层。规模 6677 条（`built-ins` 4626 + `intl402` 2051），参考过 6664；**我们 6676/6677**——`test/built-ins/Temporal` **4626/4626**、`test/intl402/Temporal` **2050/2051**，参考自己不过的那 13 条**全过**，唯一差的一条是 `Duration.prototype.toLocaleString`（要 `Intl.DurationFormat`，属 M14 E 期）。A 期 537/538 → B+C 3565 → **D**（`ZonedDateTime`，+811/−1）4375 → **C 收尾**（`Duration` 545/545、`relativeTo`）4624 → **E**（`toLocaleString` 接 Intl，`intl402/Temporal` 1304 → 2050）4626；**F** 逐条复跑参考确认那 13 条，并把 `JS_AddIntrinsicTemporal` 改成按 feature 答 `0`/`−1`。两个主套件 18406/18406 与 23740/23740 无回归。计划与逐期记录见 [`docs/m13-plan.md`](docs/m13-plan.md) §11 |
+| **M14** | **`Intl`**（ECMA-402） | 🟡 **期 0/A/B/C/D 已完成（v0.22.0）；余下的是期 E**：`Intl` 六个构造器（`Locale`/`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`/`ListFormat`/`RelativeTimeFormat`）全部可用。M13 E 期把 64 条带 `features: [Temporal]` 的 `DateTimeFormat` 用例与 Temporal 的 `toLocaleString` 一并做掉之后，`intl402/Temporal/` 目录之外 **1021/1343**、整个 `intl402` **3071/3394**（上一次记的 991/3394 是 M13 E 期之前）。余 **322** 条：**E 期 237**（`DurationFormat` 110、`Segmenter` 75、`DisplayNames` 52）、`Locale-info` 67、其余 18。逐条归属见 [`docs/m14-plan.md`](docs/m14-plan.md) §5.6。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl)、NFR-7 改判据并加断言、`--experimental` 从死代码接线。计划见 [`docs/m14-plan.md`](docs/m14-plan.md) |
 
 **两项明确不做，理由不是"难"，而是"做了也不是真的"。**
 

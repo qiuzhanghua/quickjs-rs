@@ -6,16 +6,14 @@
 - 上一台是 Linux（写作 `/home/q/...`），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.22.0**；`main` 在它前面还有 8 个提交（M13 A/B/C 期，未发版，`CHANGELOG`
-  里有「未发布」段）。两个主套件 `test/built-ins` **18406/18406**、
-  `test/language` **23740/23740，0 失败**
+- **最后一个发布是 v0.23.0**（M13 A–F 期收口）；`main` 与它同一个提交。两个主套件
+  `test/built-ins` **18406/18406**、`test/language` **23740/23740，0 失败**
 - 工作树：干净；`main` 与 `gh/main` 一致
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
-> **这台 macOS 上现在既没有 `target/release` 也没有 test262 checkout**（`/tmp/test262-380d42b7`
-> 只剩空目录，`test/language` 与 `harness` 都不在）。要重测先照 §5.1 建；本文档里的数字最后一次
-> 是在 Linux 上、test262 `380d42b7` 上量的，与两个 `docs/*.gz` 基线一致（`verify-claims.py`
-> 30 个数字全对）。
+> **这台 macOS 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
+> （pin 在 `380d42b73e`，`harness/` 与 `test/harness/` 都在）——v0.23.0 的数字就是在这里量的。
+> `scripts/verify-claims.py` **47 个数字全对**。新机器照 §5.1 重建。
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
 > 两份并存本身就是坑——接手者按 README 的指引读到的是**旧的那份**，在里面找一个根本不
@@ -35,9 +33,9 @@
 可聚了。现在的目标是**按 `docs/m13-plan.md` / `docs/m14-plan.md` 的分期门禁推进 `Temporal`
 与 `Intl`**（分期的通过率门禁写在计划里，达到才进下一期），数字也不再看总百分比（§2）。
 
-**每轮都必须真的发布**（push + tag + GitHub release + crates.io 六个 crate）。曾经有过
-"提交了但忘了发"的情况，用户会问。**当前就有 8 个提交（M13 A/B/C 期）压在 `main` 上没发版**，
-`CHANGELOG` 里挂着「未发布」段——接手先看 §10 第 2 条。
+**每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。曾经有过
+"提交了但忘了发"的情况，用户会问。**M13 已经发成 v0.23.0**，`main` 上没有压着的提交；
+`CHANGELOG` 顶部就是 `## v0.23.0` 段。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -75,8 +73,9 @@
 | v0.20.0 / v0.20.1 | M14 A 期：`Intl` + `Intl.Locale` 可用；补 locale 敏感大小写与两个真 bug | — |
 | v0.21.0 | M14 B 期：`Intl.NumberFormat` 2/250 → **246/250** | `intl402` 412 → 464 |
 | v0.22.0 | M14 C+D 期：`DateTimeFormat` 138/180 → **179/180**、`supportedValuesOf` 0/25 → **21/25**、`Collator` **64/64**、`PluralRules` **52/52**、`ListFormat` **80/80**、`RelativeTimeFormat` **79/79** | `intl402` → **958**（当时的分母 1272） |
-| M13 A 期（**未发版**） | `Temporal` 命名空间 + `Instant` + `Now` | `built-ins/Temporal` **537/538**（门禁 95%，过） |
-| M13 B/C 期（**未发版**） | 五个 `Plain*` 的类型方法、`order-of-operations` 重排、`toLocaleString` 接 `Intl.DateTimeFormat` | 五目录 **2614/2637** |
+| M13 A 期 | `Temporal` 命名空间 + `Instant` + `Now` | `built-ins/Temporal` **537/538**（门禁 95%，过） |
+| M13 B/C 期 | 五个 `Plain*` 的类型方法、`order-of-operations` 重排、`toLocaleString` 接 `Intl.DateTimeFormat` | 五目录 **2614/2637**，D 期开工时全目录 3565/4626 |
+| **v0.23.0** | **M13 D/E/F 期收口**：`ZonedDateTime` 全量（+811/−1）、`Duration` 545/545 与 `relativeTo` 属性袋（+249/−0）、Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 → **2050/2051**）、13 条参考缺陷逐条复跑全过、`JS_AddIntrinsicIntl/Temporal` 按 feature 答 `0`/`−1` | `built-ins/Temporal` **4626/4626**、`intl402/Temporal` **2050/2051**（**6676/6677，参考过 6664**）、整个 `intl402` **3071/3394** |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -85,8 +84,10 @@
 引擎没变差——这是「解锁跳过条目」第三次以同样方式改变聚合指标。**这两个套件按 area 报，
 不报总百分比**（`docs/test262-status.md` §2.1）。
 
-> **下一轮该做什么**：M13 的 D/E 期（`docs/m13-plan.md`），或者 `intl402` 里剩下的
-> `DurationFormat` 104、`Segmenter` 77、`Locale-info` 67、`DisplayNames` 52（M14 之外）。
+> **下一轮该做什么**：M13 已收口，`built-ins/Temporal` 4626/4626、`intl402/Temporal`
+> 2050/2051（余 1 条要 `Intl.DurationFormat`）。剩下的是 **M14 的 E 期**——`DurationFormat`
+> 110、`Segmenter` 75、`DisplayNames` 52（`intl402` 里 322 条失败的三分之二），外加
+> `Locale-info` 67。做完 M14 之后那 1 条 `Duration.prototype.toLocaleString` 也会跟着绿。
 > **不要**为了凑数去放宽跳过判据（§3.2）。
 
 ## 3. 下一块的优先级
@@ -100,13 +101,13 @@
 |---|---|---|---|
 | 正则字面量里的孤立代理项 | 4 | eval 源码在引擎里是 `&str`，孤立代理项只能写成 `\uXXXX`；而 `RegExp.source` 报告「照写的样子」 | lexer / `Program` 的源码类型（wtf8 化），影响面大 |
 | `import source x from "m"` | 1 | 提案语法，参考实现同样拒绝 | 等提案，或先实现 source-phase 模块 |
-| `Temporal`（**只在默认构建里**） | 4626 | **不是缺口**：M13 已经实现了，只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过。带 feature 时是 2614/2637 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
+| `Temporal`（**只在默认构建里**） | 4634 | **不是缺口**：M13 已收口（`built-ins/Temporal` **4626/4626**、`intl402/Temporal` **2050/2051**），只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
 | `decorator`（`@`） | 20 | 提案语法，引擎与参考都不支持 | 等提案 |
-| `feature:Atomics` 242 + `feature:SharedArrayBuffer` 245 | 487 | 单线程、无共享内存 | 需要线程模型 |
+| `feature:Atomics` 277 + `feature:SharedArrayBuffer` 215 | 492 | 单线程、无共享内存 | 需要线程模型 |
 | `$262.createRealm` 等 runner 能力 | 22+ | 单 realm | host 层 |
 
 > **跳过条数按 feature 报，不按路径报**：同名路径匹配会多算（例如 `Atomics` 出现在 389 条
-> 跳过用例的路径里，但 `feature:Atomics` 只有 242 条）。要新数字就去 `docs/test262-status.md`
+> 跳过用例的路径里，但 `feature:Atomics` 只有 277 条）。要新数字就去 `docs/test262-status.md`
 > 的跳过表拿，别现算。
 
 > 这张表**只列引擎侧的**。`runner:` 那 287 条（`$262.createRealm` 167、`$262.agent` 112、
@@ -196,7 +197,7 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 ```sh
 git clone git@github.com:qiuzhanghua/quickjs-rs.git
 cd quickjs-rs
-git log --oneline -1              # 本文档写作时是 b93ab04（M13 C 期，v0.22.0 之后）
+git log --oneline -1              # 本文档写作时是 v0.23.0 的提交（M13 A–F 收口）
 
 # test262：**两台机器现在都要自己 clone**。/tmp 会被清空，而且清空之后可能留下一个只剩
 # 空目录的壳（本机 macOS 上的 /tmp/test262-380d42b7 就是这样：没有 .git、没有 harness）。
@@ -229,7 +230,7 @@ QJS_EXPERIMENTAL=1 ./scripts/test262.sh built-ins/Temporal
 bench checksum + `verify-claims`，**退出码 0 且最后一行是**：
 
 ```
-all 30 published numbers match what the suites measure
+all 47 published numbers match what the suites measure
 ```
 
 **但"退码 0"里有一部分是 SKIPPED，而且它在不同的机器上是不同的四步。** `m15-capi.sh` 的
@@ -569,9 +570,9 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 
 ## 8. 常用命令
 
-`T262` 是 test262 的根。**这台 macOS 上现在没有可用的 checkout**（`/tmp/test262-380d42b7`
-是个空壳，没有 `.git`、没有 `harness`、没有 `test/language`），先按 §5.1 clone 并
-`checkout 380d42b7`，再 `export T262=/tmp/test262`。
+`T262` 是 test262 的根。**这台 macOS 上现在有完整 checkout**：仓库里的 `tc39/test262`
+（完整克隆，pin 在 `380d42b73e`，`harness/` 与 `test/harness/` 都在），
+`export T262=$PWD/tc39/test262` 即可。换机器就按 §5.1 clone 并 `checkout 380d42b7`。
 
 ```bash
 export T262=/tmp/test262          # ← 换机器第一件事
@@ -612,9 +613,9 @@ git push gh main && ./scripts/release.sh
 ./scripts/release.sh --dry-run         # 只打印计划，不动任何东西
 ```
 
-macOS 那台的 `/tmp/test262-380d42b7` 是早先 clone 的位置（不是文档里常见的 `/tmp/tc39-test262`）；
-`/tmp/tc39-test262` 在那台机器上 clone 会 `curl 56 Recv failure`，别重试。**它现在只剩空目录**，
-按 §5.1 重新 clone 到 `/tmp/test262`（或别处）并 `checkout 380d42b7`。
+`/tmp/test262-380d42b7` 与 `/tmp/tc39-test262` 都是早先的位置，现在都没了（`/tmp` 会被清）。
+**现在的位置是仓库里的 `tc39/test262`**（完整克隆，已在 `.gitignore` 里），§5.1 的
+`git rev-parse --short HEAD` 判据照旧适用。
 
 ## 9. 提交约定（照做即可）
 
@@ -636,7 +637,7 @@ macOS 那台的 `/tmp/test262-380d42b7` 是早先 clone 的位置（不是文档
      `docs/test262-status.md` **§2.1**（那两个套件不进基线，**按 area 报，不报总百分比**）
 5. `Cargo.toml` + `crates/quickjs-capi/Cargo.toml` 一起升版本（`check-versions.py` 会验）；
    五个 `crates/*/README.md` 里的版本串一起改
-6. 再跑一次 `check.sh`（`verify-claims.py` 会核对 README 里的 **30** 个数字）
+6. 再跑一次 `check.sh`（`verify-claims.py` 会核对 README 里的 **47** 个数字）
 7. `git commit` → **`git push gh main`** → `./scripts/release.sh`
    （这一条做 tag、push tag、GitHub release、crates.io 六次上传；**只 commit 不发版 = 没做完**，
    见 §6.5b（1）。`release.sh` 可重跑）
@@ -699,10 +700,12 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
 - [x] ~~**M14 `Intl` 六个构造器**~~ —— v0.20.0/v0.21.0/v0.22.0 做完（`Intl`+`Locale`、
   `NumberFormat`、`DateTimeFormat`、`supportedValuesOf`、`Collator`、`PluralRules`、
   `ListFormat`、`RelativeTimeFormat`）。**`Intl` 这一层到此收口**，余下 314 条失败在 M14 之外
-- [ ] **M13 的 D/E 期没做完，而且 A/B/C 三期都还没发版**：`CHANGELOG` 里是「未发布」段，
-  `main` 比 `v0.22.0` 多 8 个提交，`Cargo.toml` 还是 `0.22.0`。照 §9 走一次发布
-  （版本号建议 `0.23.0`，因为 `Temporal` 是一个新的可用性边界）。数字：`built-ins/Temporal`
-  **2614/2637**、`intl402` 991/3394。**先把 `intl/temporal` 相关目录重测再写 changelog**
+- [x] ~~**M13 的 D/E/F 期，并把 A–C 一起发版**~~ —— **v0.23.0 发完**：D 期
+  `ZonedDateTime` 全量（+811/−1）、C 期收尾 `Duration` 545/545 与 `relativeTo` 属性袋
+  （+249/−0）、E 期 Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 →
+  **2050/2051**）、F 期 13 条参考缺陷逐条复跑全过 + `JS_AddIntrinsicIntl/Temporal` 按
+  feature 答 `0`/`−1`。这是**第一次做到参考没做到的事**：6676/6677 对参考的 6664/6677。
+  余 1 条 `Duration.prototype.toLocaleString` 要 `Intl.DurationFormat`（M14 E 期）
 - [x] ~~**macOS 上 `check.sh` 的两条红灯**（§6.5g）~~ —— 两条都修了：
   ① `verify-claims.py` 的 `bytecode_counts()` 现在回 `(counts, why)`，把"cargo 没跑起来"
   （引 cargo 自己的 `error:` 行，并提示 `cargo fetch`）与"跑了但没记数"分开报；
@@ -751,7 +754,8 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
   ——**这不是"没实现"，是没打开**。任何"Intl 没做"的结论都要先确认命令里带了
   `--features intl`（或 `QJS_EXPERIMENTAL=1 ./scripts/test262.sh …`）。
 - **`intl402` 与 `built-ins/Temporal` 不报总百分比**：分母随着 feature 解锁会跳（1272 → 3394），
-  按 area 报才有意义（`docs/test262-status.md` §2.1）。
+  按 area 报才有意义（`docs/test262-status.md` §2.1）。v0.23.0 起前者是 **3071/3394**
+  （其中 `intl402/Temporal` **2050/2051**）、后者是 **4626/4626**。
 - **`test/language` 已无失败用例**（23740/23740，v0.17.44 起）。还剩 92 条跳过，逐条理由在
   `docs/test262-status.md` 的跳过表；**不要**为了让数字好看去放宽跳过判据（§3.2）。
 - **`source-phase-imports`（静态 `import source x from`）仍未实现**：243 条继续走"正向 +
