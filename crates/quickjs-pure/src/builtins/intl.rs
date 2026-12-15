@@ -38,7 +38,11 @@ mod relative_time_format;
 /// `Date.prototype.toLocaleString`'s formatting half, re-exported so `date.rs` does not have
 /// to reach into the `Intl` module's internals.
 #[cfg(feature = "intl")]
-pub use date_time_format::format_for_to_locale_string;
+pub use date_time_format::{
+    format_for_to_locale_string, format_iso_for_to_locale_string,
+    format_month_day_for_to_locale_string, format_time_for_to_locale_string,
+    format_year_month_for_to_locale_string,
+};
 #[cfg(feature = "intl")]
 pub use date_time_format::{Defaults, Required};
 

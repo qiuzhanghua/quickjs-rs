@@ -2395,11 +2395,56 @@ fn read_calendar_name(
     }
 }
 
-fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    parts(interp, &this)?;
-    Err(interp.type_error(
-        "Temporal values need Intl for toLocaleString, which this build does not install",
-    ))
+/// `Temporal.Plain*.prototype.toLocaleString`.
+///
+/// §`ToDateTimeFormattable` + `FormatDateTime`: a `Plain*` value formats as its own ISO
+/// fields, with the formatter's time zone *not* applied (a wall-clock time has no instant to
+/// put in a zone). With the `intl` feature off there is nothing to format with, so the
+/// `TypeError` the reference would never raise is the honest answer.
+fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let taken = parts(interp, &this)?;
+    let fields = taken.fields();
+    #[cfg(feature = "intl")]
+    {
+        let locales = arg(args, 0);
+        let options = arg(args, 1);
+        let text = match taken.kind {
+            Kind::Time => crate::builtins::intl::format_time_for_to_locale_string(
+                interp,
+                TimeFields {
+                    hour: i64::from(fields.hour),
+                    minute: i64::from(fields.minute),
+                    second: i64::from(fields.second),
+                    millisecond: i64::from(fields.millisecond),
+                    microsecond: i64::from(fields.microsecond),
+                    nanosecond: i64::from(fields.nanosecond),
+                },
+                locales,
+                options,
+            )?,
+            Kind::YearMonth => crate::builtins::intl::format_year_month_for_to_locale_string(
+                interp, fields.year, fields.month, locales, options,
+            )?,
+            Kind::MonthDay => crate::builtins::intl::format_month_day_for_to_locale_string(
+                interp, fields.month, fields.day, locales, options,
+            )?,
+            Kind::Date | Kind::DateTime => crate::builtins::intl::format_iso_for_to_locale_string(
+                interp,
+                fields,
+                locales,
+                options,
+                crate::builtins::intl::Required::Any,
+                crate::builtins::intl::Defaults::All,
+            )?,
+        };
+        Ok(interp.string(text))
+    }
+    #[cfg(not(feature = "intl"))]
+    {
+        let _ = args;
+        Err(interp
+            .type_error("Temporal values need Intl for toLocaleString, which this build does not install"))
+    }
 }
 
 /// `Temporal.PlainDate.prototype.withCalendar` / `PlainDateTime`'s.

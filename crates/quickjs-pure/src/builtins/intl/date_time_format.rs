@@ -940,6 +940,13 @@ fn to_date_time_options(
     // suppresses the defaults — `toLocaleString([], {year, month})` must not grow a `day`.
     let date_present = matches!(required, Required::Date | Required::Any);
     let time_present = matches!(required, Required::Time | Required::Any);
+    // `dateStyle`/`timeStyle` are mutually exclusive with explicit components, and
+    // `CreateDateTimeFormat` throws when both appear. The defaults this function invents are
+    // components too, so a `dateStyle` bag must **not** get them added —
+    // `new Date().toLocaleString("en", { dateStyle: "short" })` is legal in every engine.
+    if present(interp, &["dateStyle", "timeStyle"])? {
+        need_defaults = false;
+    }
     if date_present && present(interp, &["weekday", "year", "month", "day"])? {
         need_defaults = false;
     }
@@ -1030,6 +1037,153 @@ fn bundle_of(
 ) -> Option<quickjs_intl::intl::datetime::DateTimeFormatterBundle> {
     let intl_options = to_intl_options(options);
     quickjs_intl::intl::datetime::DateTimeFormatterBundle::new(locale, intl_options).ok()
+}
+
+/// `Temporal.Plain*#toLocaleString` — `ToDateTimeFormattable` + `FormatDateTime`.
+///
+/// A `Plain*` value has no instant, so the nine ISO fields are handed to the formatter as
+/// *wall-clock* time in the formatter's own zone (which is what
+/// `intl402/DateTimeFormat/prototype/format/temporal-objects-ignore-timezone.js` means by
+/// "the time zone option is not applied"). Passing `offset = 0` is exactly that: ICU4X's
+/// `zoned` only adds the offset to reach the local clock, so no shifting happens.
+///
+/// # Errors
+///
+/// `RangeError` when the locale/calendar has no pattern for these fields.
+#[allow(clippy::too_many_arguments)]
+pub fn format_iso_for_to_locale_string(
+    interp: &mut Interp<'_>,
+    fields: quickjs_intl::temporal::IsoFields,
+    locales: Value,
+    options: Value,
+    required: Required,
+    defaults: Defaults,
+) -> JsResult<String> {
+    let bag = to_date_time_options(interp, options, required, defaults)?;
+    let object = create_date_time_format(interp, locales, Value::Object(bag))?;
+    let (locale, options, zone) = this_date_time_format(interp, &object)?;
+    let Some(bundle) = bundle_of(&locale, &options) else {
+        return Ok(String::new());
+    };
+    // Days since the epoch for the proleptic Gregorian triple, by Howard Hinnant's
+    // `days_from_civil` — the same inverse `Temporal.Now`'s tests use, kept local because
+    // the crate does not expose one.
+    let (mut year, month) = (i64::from(fields.year), i64::from(fields.month));
+    if month <= 2 {
+        year -= 1;
+    }
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_index + 2) / 5 + i64::from(fields.day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let millis = days * 86_400_000
+        + i64::from(fields.hour) * 3_600_000
+        + i64::from(fields.minute) * 60_000
+        + i64::from(fields.second) * 1_000
+        + i64::from(fields.millisecond);
+    #[allow(clippy::cast_precision_loss)]
+    let millis = millis as f64;
+    match bundle.format(&zone, 0, millis) {
+        Ok(formatted) => Ok(formatted.text),
+        Err(_) => Err(interp.range_error("cannot format this Temporal value")),
+    }
+}
+
+/// `Temporal.PlainTime.prototype.toLocaleString`.
+///
+/// # Errors
+///
+/// `RangeError` when the locale has no pattern for a time.
+pub fn format_time_for_to_locale_string(
+    interp: &mut Interp<'_>,
+    time: quickjs_intl::temporal::TimeFields,
+    locales: Value,
+    options: Value,
+) -> JsResult<String> {
+    format_iso_for_to_locale_string(
+        interp,
+        quickjs_intl::temporal::IsoFields {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: time.hour as u8,
+            minute: time.minute as u8,
+            second: time.second as u8,
+            millisecond: time.millisecond as u16,
+            microsecond: time.microsecond as u16,
+            nanosecond: time.nanosecond as u16,
+        },
+        locales,
+        options,
+        Required::Time,
+        Defaults::Time,
+    )
+}
+
+/// `Temporal.PlainYearMonth.prototype.toLocaleString`.
+///
+/// # Errors
+///
+/// `RangeError` when the locale has no pattern for these fields.
+pub fn format_year_month_for_to_locale_string(
+    interp: &mut Interp<'_>,
+    year: i32,
+    month: u8,
+    locales: Value,
+    options: Value,
+) -> JsResult<String> {
+    format_iso_for_to_locale_string(
+        interp,
+        quickjs_intl::temporal::IsoFields {
+            year,
+            month,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+            microsecond: 0,
+            nanosecond: 0,
+        },
+        locales,
+        options,
+        Required::Date,
+        Defaults::Date,
+    )
+}
+
+/// `Temporal.PlainMonthDay.prototype.toLocaleString`.
+///
+/// # Errors
+///
+/// `RangeError` when the locale has no pattern for these fields.
+pub fn format_month_day_for_to_locale_string(
+    interp: &mut Interp<'_>,
+    month: u8,
+    day: u8,
+    locales: Value,
+    options: Value,
+) -> JsResult<String> {
+    format_iso_for_to_locale_string(
+        interp,
+        quickjs_intl::temporal::IsoFields {
+            year: 1972,
+            month,
+            day,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+            microsecond: 0,
+            nanosecond: 0,
+        },
+        locales,
+        options,
+        Required::Date,
+        Defaults::Date,
+    )
 }
 
 /// `FormatDateTime` — §11.5.6.
