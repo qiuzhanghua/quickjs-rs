@@ -83,7 +83,25 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 ///
 /// `RangeError` for anything that is not a known calendar identifier.
 pub fn calendar_id(text: &str) -> Result<Calendar, TemporalError> {
+    reject_intl_only_alias(text)?;
     Calendar::try_from_utf8(text.as_bytes()).ours()
+}
+
+/// `"islamic"` is an `Intl.DateTimeFormat` **fallback alias** — `islamic-civil` spelled short —
+/// and `Temporal` does not accept it (`PlainDate/from/islamic.js`: "fallback for calendar ID
+/// 'islamic' only supported in Intl.DateTimeFormat constructor, not Temporal").
+///
+/// `temporal_rs`'s parser resolves it to `islamic-civil` the way ICU does, so the refusal has
+/// to happen here, before the parse.
+///
+/// # Errors
+///
+/// `RangeError` for that one spelling.
+fn reject_intl_only_alias(text: &str) -> Result<(), TemporalError> {
+    if text.eq_ignore_ascii_case("islamic") {
+        return Err(TemporalError::range_error("invalid calendar ID"));
+    }
+    Ok(())
 }
 
 /// A calendar, from anything the *property bag* or an annotation accepts: an identifier, or an
@@ -93,6 +111,17 @@ pub fn calendar_id(text: &str) -> Result<Calendar, TemporalError> {
 ///
 /// `RangeError` when neither grammar accepts the text.
 pub fn calendar_like(text: &str) -> Result<Calendar, TemporalError> {
+    reject_intl_only_alias(text)?;
+    // An ISO string may carry the alias in its annotation: `[u-ca=islamic]`.
+    if text.contains("[") {
+        for part in text.split('[').skip(1) {
+            if let Some(rest) = part.strip_prefix("u-ca=")
+                && let Some(name) = rest.split(']').next()
+            {
+                reject_intl_only_alias(name)?;
+            }
+        }
+    }
     Calendar::from_str(text).ours()
 }
 

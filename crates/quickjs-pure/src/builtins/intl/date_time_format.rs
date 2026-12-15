@@ -199,10 +199,17 @@ fn format_temporal(
         return Err(interp.type_error("Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime"));
     }
     // A `Temporal.Instant` is an *instant*, not a wall clock: `HandleDateTimeTemporalInstant`
-    // uses the whole format record and the formatter's own time zone, exactly like a `Date`.
+    // uses `[[TemporalInstantFormat]]` — a record whose defaults include the **time** — and
+    // the formatter's own time zone.
     if let Some(nanoseconds) = crate::builtins::temporal::instant_nanoseconds_of(interp, value) {
         let (locale, options, zone) = this_date_time_format(interp, this)?;
-        let Some(bundle) = bundle_of(&locale, &options) else {
+        let Some(bundle) = temporal_bundle_of(
+            interp,
+            &locale,
+            &options,
+            quickjs_intl::intl::datetime::TemporalKind::Instant,
+        )?
+        else {
             return Ok(Some(String::new()));
         };
         let millis = instant_millis(nanoseconds);
@@ -216,6 +223,17 @@ fn format_temporal(
         return Ok(None);
     };
     let (locale, options, zone) = this_date_time_format(interp, this)?;
+    if let Some(calendar) = crate::builtins::temporal::plain::calendar_of_value(interp, value) {
+        // A year-month or a month-day has no year/month-day of its own to convert: for those
+        // two the ISO calendar is **not** exempt (`PlainYearMonth/prototype/toLocaleString/
+        // calendar-mismatch.js` requires the `RangeError` even for an ISO value).
+        let iso_exempt = !matches!(
+            kind,
+            quickjs_intl::intl::datetime::TemporalKind::YearMonth
+                | quickjs_intl::intl::datetime::TemporalKind::MonthDay
+        );
+        check_temporal_calendar(interp, &options, &calendar, iso_exempt)?;
+    }
     let Some(bundle) = temporal_bundle_of(interp, &locale, &options, kind)? else {
         // `HandleDateTimeTemporal*`: no format for this type means a `TypeError`, not the
         // empty string `bundle_of`'s `None` would produce.
@@ -1076,6 +1094,29 @@ fn to_date_time_options(
                 fill(interp, &bag, &["year", "month", "day"]);
                 fill(interp, &bag, &["hour", "minute", "second"]);
             }
+            // `Temporal.PlainYearMonth` / `PlainMonthDay`: a year-month has no day to print
+            // and a month-day has no year — `default-does-not-include-{day,year}` both say
+            // so, and the reference-day `26` of a `PlainYearMonth` must not leak into the
+            // default format.
+            Defaults::YearMonth => fill(interp, &bag, &["year", "month"]),
+            Defaults::MonthDay => fill(interp, &bag, &["month", "day"]),
+            // `Temporal.ZonedDateTime`: the same six fields as `all`, plus the zone name —
+            // and the zone name is part of the *defaults*, not an addition, so a lone
+            // component (`{year: "numeric"}`) prints no zone at all
+            // (`toLocaleString/lone-options-accepted.js` compares against a `Date`).
+            Defaults::Zoned => {
+                fill(interp, &bag, &["year", "month", "day"]);
+                fill(interp, &bag, &["hour", "minute", "second"]);
+                // Only when the caller did not ask for a width: an own property here would
+                // shadow the inherited `timeZoneName: "long"`
+                // (`options-timeZoneName-affects-instance-time-zone.js`).
+                if !present(interp, &["timeZoneName"])? {
+                    bag.define(
+                        "timeZoneName",
+                        Property::with_attributes(interp.string("short"), true, true),
+                    );
+                }
+            }
         }
     }
     Ok(bag)
@@ -1101,6 +1142,12 @@ pub enum Defaults {
     Time,
     /// `"all"`.
     All,
+    /// `year` + `month`: `Temporal.PlainYearMonth.prototype.toLocaleString`.
+    YearMonth,
+    /// `month` + `day`: `Temporal.PlainMonthDay.prototype.toLocaleString`.
+    MonthDay,
+    /// date + time + `timeZoneName: "short"`: `Temporal.ZonedDateTime.prototype.toLocaleString`.
+    Zoned,
 }
 
 /// `Date.prototype.toLocaleString` and friends: `ToDateTimeOptions` + `CreateDateTimeFormat` +
@@ -1156,6 +1203,151 @@ fn temporal_bundle_of(
         Ok(bundle) => Ok(bundle),
         Err(_) => Err(interp.range_error("cannot build a formatter for this Temporal value")),
     }
+}
+
+#[cfg(feature = "temporal")]
+/// `HandleDateTimeValue`'s calendar check: a `Temporal` value's own calendar must be ISO or
+/// equal to the formatter's resolved one — `toLocaleString/calendar-mismatch.js` walks a
+/// value in the locale's calendar, an ISO value (both fine) and one in a third calendar
+/// (`RangeError`).
+fn check_temporal_calendar(
+    interp: &mut Interp<'_>,
+    options: &Value,
+    calendar: &str,
+    iso_exempt: bool,
+) -> JsResult<()> {
+    if calendar == "iso8601" && iso_exempt {
+        return Ok(());
+    }
+    let Value::Object(bag) = options else {
+        return Ok(());
+    };
+    let format_calendar = match interp.get_property(bag, "calendar")? {
+        Some(Value::String(text)) => text.to_string_lossy().into_owned(),
+        _ => String::from("gregory"),
+    };
+    if format_calendar == calendar {
+        Ok(())
+    } else {
+        Err(interp.range_error("calendar mismatch between the Temporal value and the formatter"))
+    }
+}
+
+#[cfg(feature = "temporal")]
+/// `Temporal.Plain*#toLocaleString`, with the type's own narrowing.
+///
+/// The whole point is that this is `format()`'s path — `TemporalKind`'s record decides what
+/// a request with no component options prints (`PlainDate` a date, `PlainTime` a time, …)
+/// and, crucially, that a request with **no overlap** with the type is a `TypeError`:
+/// `PlainTime/prototype/toLocaleString/datestyle-and-timestyle.js` wants `{dateStyle: "short"}`
+/// on a `PlainTime` to throw, which a plain `Date` bundle would happily print.
+///
+/// # Errors
+///
+/// `TypeError` for a request that does not overlap the type, `RangeError` for a calendar
+/// mismatch or a locale with no such pattern.
+#[cfg(feature = "temporal")]
+pub fn format_temporal_for_to_locale_string(
+    interp: &mut Interp<'_>,
+    fields: quickjs_intl::temporal::IsoFields,
+    calendar: &str,
+    kind: quickjs_intl::intl::datetime::TemporalKind,
+    locales: Value,
+    options: Value,
+) -> JsResult<String> {
+    use quickjs_intl::intl::datetime::TemporalKind;
+    let (required, defaults) = match kind {
+        TemporalKind::Date => (Required::Date, Defaults::Date),
+        TemporalKind::YearMonth => (Required::Date, Defaults::YearMonth),
+        TemporalKind::MonthDay => (Required::Date, Defaults::MonthDay),
+        TemporalKind::Time => (Required::Time, Defaults::Time),
+        _ => (Required::Any, Defaults::All),
+    };
+    // A style half the type has no field for is a `TypeError` here — unlike
+    // `DateTimeFormat.prototype.format`, which narrows it:
+    // `PlainDate/prototype/toLocaleString/datestyle-and-timestyle.js` asks for
+    // `{dateStyle: "full", timeStyle: "full"}` on a `PlainDate` and requires the throw, and
+    // the `PlainTime` counterpart requires the same for the reverse pair.
+    if let Value::Object(object) = &options {
+        let present = |interp: &mut Interp<'_>, name: &str| -> JsResult<bool> {
+            Ok(!matches!(
+                interp
+                    .get_property(object, name)?
+                    .unwrap_or(Value::Undefined),
+                Value::Undefined
+            ))
+        };
+        let forbidden = match kind {
+            TemporalKind::Date | TemporalKind::YearMonth | TemporalKind::MonthDay => "timeStyle",
+            TemporalKind::Time => "dateStyle",
+            _ => "",
+        };
+        if !forbidden.is_empty() && present(interp, forbidden)? {
+            return Err(interp.type_error(format!(
+                "{forbidden} cannot be used with this Temporal type"
+            )));
+        }
+    }
+    let bag = to_date_time_options(interp, options, required, defaults)?;
+    let object = create_date_time_format(interp, locales, Value::Object(bag))?;
+    let (locale, options, zone) = this_date_time_format(interp, &object)?;
+    let iso_exempt = !matches!(
+        kind,
+        quickjs_intl::intl::datetime::TemporalKind::YearMonth
+            | quickjs_intl::intl::datetime::TemporalKind::MonthDay
+    );
+    check_temporal_calendar(interp, &options, calendar, iso_exempt)?;
+    let Some(bundle) = temporal_bundle_of(interp, &locale, &options, kind)? else {
+        return Err(
+            interp.type_error("no overlap between the requested fields and this Temporal type")
+        );
+    };
+    let millis = crate::builtins::temporal::plain::iso_fields_millis(fields);
+    match bundle.format(&zone, 0, millis) {
+        Ok(formatted) => Ok(formatted.text),
+        Err(_) => Err(interp.range_error("cannot format this Temporal value")),
+    }
+}
+
+#[cfg(feature = "temporal")]
+/// `Temporal.ZonedDateTime.prototype.toLocaleString`.
+///
+/// Three differences from `Date.prototype.toLocaleString`: the instance's own zone is the
+/// formatter's zone, a `timeZone` option is a `TypeError` even when it agrees
+/// (`options-timeZone.js` — `HasProperty`, so `{ timeZone: undefined }` throws too), and
+/// `timeZoneName` defaults to `"short"` unless `dateStyle`/`timeStyle` chose a whole format
+/// (`default-includes-time-and-time-zone-name.js`).
+///
+/// # Errors
+///
+/// `TypeError` when the options carry `timeZone`, `RangeError` when the locale has a pattern
+/// that cannot format these options.
+#[cfg(feature = "temporal")]
+#[allow(clippy::too_many_arguments)]
+pub fn format_zoned_for_to_locale_string(
+    interp: &mut Interp<'_>,
+    epoch_ms: f64,
+    time_zone: &str,
+    calendar: &str,
+    locales: Value,
+    options: Value,
+) -> JsResult<String> {
+    if let Value::Object(object) = &options
+        && interp.has_property_key(object, &crate::object::PropertyKey::from("timeZone"))?
+    {
+        return Err(interp.type_error(
+            "timeZone option is not allowed for Temporal.ZonedDateTime.prototype.toLocaleString",
+        ));
+    }
+    let bag = to_date_time_options(interp, options, Required::Any, Defaults::Zoned)?;
+    bag.define(
+        "timeZone",
+        Property::with_attributes(interp.string(time_zone), true, true),
+    );
+    let object = create_date_time_format(interp, locales, Value::Object(bag))?;
+    let (_, resolved, _) = this_date_time_format(interp, &object)?;
+    check_temporal_calendar(interp, &resolved, calendar, true)?;
+    format_value(interp, &object, epoch_ms)
 }
 
 #[cfg(feature = "temporal")]
@@ -1305,7 +1497,7 @@ pub fn format_month_day_for_to_locale_string(
         locales,
         options,
         Required::Date,
-        Defaults::Date,
+        Defaults::MonthDay,
     )
 }
 
@@ -1376,9 +1568,36 @@ fn temporal_parts(
     if crate::builtins::temporal::plain::is_zoned_date_time(interp, value) {
         return Err(interp.type_error("Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime"));
     }
+    // An `Instant` has an instant and no wall clock: `[[TemporalInstantFormat]]` and the
+    // formatter's own zone, the same path `format()` takes.
+    if let Some(nanoseconds) = crate::builtins::temporal::instant_nanoseconds_of(interp, value) {
+        let Some(bundle) = temporal_bundle_of(
+            interp,
+            locale,
+            options,
+            quickjs_intl::intl::datetime::TemporalKind::Instant,
+        )?
+        else {
+            return Ok(None);
+        };
+        let millis = instant_millis(nanoseconds);
+        let offset = offset_at(zone, millis);
+        return match bundle.format(zone, offset, millis) {
+            Ok(formatted) => Ok(Some(formatted)),
+            Err(_) => Err(interp.range_error("cannot format this Temporal value")),
+        };
+    }
     let Some((millis, kind)) = crate::builtins::temporal::plain::plain_millis(interp, value) else {
         return Ok(None);
     };
+    if let Some(calendar) = crate::builtins::temporal::plain::calendar_of_value(interp, value) {
+        let iso_exempt = !matches!(
+            kind,
+            quickjs_intl::intl::datetime::TemporalKind::YearMonth
+                | quickjs_intl::intl::datetime::TemporalKind::MonthDay
+        );
+        check_temporal_calendar(interp, options, &calendar, iso_exempt)?;
+    }
     let Some(bundle) = temporal_bundle_of(interp, locale, options, kind)? else {
         return Err(
             interp.type_error("no overlap between the requested fields and this Temporal type")
@@ -1486,6 +1705,15 @@ fn temporal_range(
     let temporal_second = instant_second.is_some() || plain::is_temporal_object(interp, &second);
     if !temporal_first && !temporal_second {
         return Ok(None);
+    }
+    // `ToDateTimeFormattable` has already run on both arguments, so the *numeric* one has had
+    // its `ToNumber` — the observable `valueOf` call — even though the kind check is about to
+    // refuse the pair (`to-datetime-formattable-with-different-arg-kinds.js` counts it, and
+    // requires it to happen before the `TypeError`).
+    if temporal_first != temporal_second {
+        let other = if temporal_first { &second } else { &first };
+        let _ = interp.to_js_number(other)?;
+        return Err(interp.type_error("formatRange needs two dates of the same kind"));
     }
     // `SameTemporalType` (§15.6.13) runs *before* anything is formatted, and it is the whole
     // difference between the two error classes here: two `ZonedDateTime`s are the *same* type,

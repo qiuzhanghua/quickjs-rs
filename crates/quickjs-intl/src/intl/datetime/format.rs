@@ -190,12 +190,16 @@ impl DateTimeFormatterBundle {
             // `{dateStyle: "short"}` on a `PlainTime` is a `TypeError` while
             // `{dateStyle, timeStyle}` is fine
             // (`format/temporal-plaintime-formatting-datetime-style.js`).
+            // `DateTimeFormat.prototype.format` narrows a style the type cannot express
+            // (`{dateStyle, timeStyle}` on a `PlainDate` prints the date), while the
+            // *`toLocaleString`* of a plain type throws — that difference is checked in the
+            // engine's `toLocaleString` path, not here.
             let available = match kind {
                 TemporalKind::Date | TemporalKind::YearMonth | TemporalKind::MonthDay => {
                     options.date_style.is_some()
                 }
                 TemporalKind::Time => options.time_style.is_some(),
-                TemporalKind::DateTime => true,
+                TemporalKind::DateTime | TemporalKind::Instant => true,
             };
             if !available {
                 return Ok(None);
@@ -485,6 +489,24 @@ impl DateTimeFormatterBundle {
                 }
             }
         }
+        // `h24`: ICU4X has no such cycle and formats midnight as `00`, but ECMA-402's `h24`
+        // names the first hour of the day `24` — `{hourCycle: "h24"}` at 00:00 prints
+        // `24:00:00` (`PlainTime/prototype/toLocaleString/hourcycle.js`).
+        if self.options.hour_cycle == Some("h24") {
+            for part in parts.iter_mut() {
+                if part.kind != PartType::Hour {
+                    continue;
+                }
+                let input = if part.source == RangeSource::End {
+                    end
+                } else {
+                    start
+                };
+                if usize::from(input.time.hour) == 0 {
+                    part.value = String::from("24");
+                }
+            }
+        }
         // `U+202F` only ever separates a time from its day period, and ECMA-402 spells that
         // separator `U+0020`.
         for part in parts.iter_mut() {
@@ -500,7 +522,11 @@ impl DateTimeFormatterBundle {
         // A plain `Temporal` value formats at `+00:00`, so a zone name in the pattern would
         // name a zone the value is not in. This is unconditional of the mode: a `timeStyle:
         // "full"` *does* resolve a `timeZoneName`, and the spec still forbids printing it.
-        let time_zone_name = self.temporal.is_some();
+        // An `Instant` is the exception — it is an instant in the formatter's zone, and
+        // `timeStyle: "long"` really does print `PDT`
+        // (`temporal-objects-not-overlapping-options.js`).
+        let time_zone_name =
+            matches!(self.temporal, Some(kind) if kind != super::options::TemporalKind::Instant);
         if self.options.mode() != super::options::Mode::Explicit {
             return Suppress {
                 time_zone_name,

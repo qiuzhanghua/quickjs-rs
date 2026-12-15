@@ -141,6 +141,15 @@ pub(super) fn relative_parts(
     Ok(Some((taken.fields(), taken.calendar)))
 }
 
+/// The calendar identifier a plain `Temporal` value carries, for `Intl`'s calendar check.
+pub fn calendar_of_value(interp: &Interp<'_>, value: &Value) -> Option<String> {
+    let Value::Object(object) = value else {
+        return None;
+    };
+    kind_of(interp, object)?;
+    calendar_slot_of(interp, object)
+}
+
 /// `ToTemporalTime(value)` as a value rather than as [`Parts`]: `ZonedDateTime.prototype.
 /// withPlainTime` is the only caller that needs it in that form.
 pub(super) fn to_temporal_time_value(
@@ -1187,6 +1196,12 @@ const fn field_names(kind: Kind) -> &'static [&'static str] {
     }
 }
 
+/// Whether a calendar has `era`/`eraYear` to read: not ISO, and not `chinese`/`dangi`,
+/// which are non-ISO but have no eras at all (`calendar-not-supporting-eras.js`).
+pub(super) fn has_eras(calendar: &str) -> bool {
+    !matches!(calendar, "iso8601" | "chinese" | "dangi")
+}
+
 /// How a bag is being read: by `from` (which takes the bag's own `calendar`) or by `with`
 /// (which rejects a bag that names one — `RejectObjectWithCalendarOrTimeZone`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1227,8 +1242,8 @@ fn read_bag(
                 }
             }
             let calendar = calendar.unwrap_or_else(|| String::from("iso8601"));
-            let non_iso = calendar != "iso8601";
-            (calendar, non_iso)
+            let has_eras = has_eras(&calendar);
+            (calendar, has_eras)
         }
         BagMode::From if kind == Kind::Time => (String::from("iso8601"), false),
         BagMode::From => {
@@ -1236,8 +1251,8 @@ fn read_bag(
                 .get_property(object, "calendar")?
                 .unwrap_or(Value::Undefined);
             let calendar = to_bag_calendar(interp, &calendar_value)?;
-            let non_iso = calendar != "iso8601";
-            (calendar, non_iso)
+            let has_eras = has_eras(&calendar);
+            (calendar, has_eras)
         }
     };
     let mut bag = Bag {
@@ -2703,43 +2718,24 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
     {
         let locales = arg(args, 0);
         let options = arg(args, 1);
-        let text = match taken.kind {
-            Kind::Time => crate::builtins::intl::format_time_for_to_locale_string(
-                interp,
-                TimeFields {
-                    hour: i64::from(fields.hour),
-                    minute: i64::from(fields.minute),
-                    second: i64::from(fields.second),
-                    millisecond: i64::from(fields.millisecond),
-                    microsecond: i64::from(fields.microsecond),
-                    nanosecond: i64::from(fields.nanosecond),
-                },
-                locales,
-                options,
-            )?,
-            Kind::YearMonth => crate::builtins::intl::format_year_month_for_to_locale_string(
-                interp,
-                fields.year,
-                fields.month,
-                locales,
-                options,
-            )?,
-            Kind::MonthDay => crate::builtins::intl::format_month_day_for_to_locale_string(
-                interp,
-                fields.month,
-                fields.day,
-                locales,
-                options,
-            )?,
-            Kind::Date | Kind::DateTime => crate::builtins::intl::format_iso_for_to_locale_string(
-                interp,
-                fields,
-                locales,
-                options,
-                crate::builtins::intl::Required::Any,
-                crate::builtins::intl::Defaults::All,
-            )?,
+        // One entry point per type is a `TemporalKind`: the narrowing that a `format()` call
+        // does (and its `TypeError` when the request does not overlap the type) lives in the
+        // bundle, so a `PlainTime` with `{dateStyle: "short"}` throws here too.
+        let kind = match taken.kind {
+            Kind::Date => quickjs_intl::intl::datetime::TemporalKind::Date,
+            Kind::Time => quickjs_intl::intl::datetime::TemporalKind::Time,
+            Kind::DateTime => quickjs_intl::intl::datetime::TemporalKind::DateTime,
+            Kind::YearMonth => quickjs_intl::intl::datetime::TemporalKind::YearMonth,
+            Kind::MonthDay => quickjs_intl::intl::datetime::TemporalKind::MonthDay,
         };
+        let text = crate::builtins::intl::format_temporal_for_to_locale_string(
+            interp,
+            fields,
+            &taken.calendar,
+            kind,
+            locales,
+            options,
+        )?;
         Ok(interp.string(text))
     }
     #[cfg(not(feature = "intl"))]
@@ -2965,6 +2961,13 @@ const TIME_FIELDS: [&str; 6] = [
 
 /// `Temporal.PlainYearMonth.prototype.toPlainDate` and `PlainMonthDay`'s: a fields bag that
 /// supplies the missing component.
+///
+/// The merge is in **calendar** fields, not ISO ones: `CalendarMergeFields` of a year-month's
+/// `{year, month, monthCode}` with `{day}` and then `CalendarDateFromFields`. Doing it in ISO
+/// — which this did — made `hebrew 5783-M01.toPlainDate({day: 1})` answer `2022-09-01` (the
+/// first of *September*) instead of the first of Tishri, `2022-09-26`, and every
+/// `referenceISODay` assertion in `intl402/Temporal/PlainYearMonth/**` reads that back
+/// through `toString()`.
 fn to_plain_date_arg(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let taken = parts(interp, &this)?;
     let raw = arg(args, 0);
@@ -2978,24 +2981,62 @@ fn to_plain_date_arg(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
     };
     // `Get` then *require*: `basic.js` answers `TypeError` for `{something: 'nothing'}`, so the
     // missing field is a type error, not the range error a `0` would raise.
+    // `era`/`eraYear` come first alphabetically, but only for a calendar that has eras:
+    // `PlainMonthDay/prototype/toPlainDate/order-of-operations.js` logs a bare `year` for an
+    // ISO value, while `infinity-throws-rangeerror.js` needs an `eraYear: Infinity` to be
+    // converted (and refused) for a Gregorian one.
+    let (era, era_year) = if has_eras(&taken.calendar) {
+        let era = read_era(interp, object)?;
+        let era_year = match read_field(interp, object, "eraYear")? {
+            Some(value) => {
+                let year = to_integer(interp, &value)?;
+                Some(to_year_of(interp, year)?)
+            }
+            None => None,
+        };
+        (era, era_year)
+    } else {
+        (None, None)
+    };
     let Some(field) = read_field(interp, object, name)? else {
         return Err(interp.type_error("toPlainDate needs a complete date"));
     };
-    let mut fields = taken.fields();
-    match taken.kind {
+    let calendar = taken.calendar(interp)?;
+    // `ISODateToFields(calendar, isoDate, type)` is `{year, month, monthCode}` for a
+    // year-month and `{month, monthCode, day}` for a month-day; the bag's one field is merged
+    // over it.
+    let fields = match taken.kind {
         Kind::YearMonth => {
-            fields.day = to_positive(interp, &field)?;
+            let year_month = taken.year_month(interp)?;
+            let day = to_positive(interp, &field)?;
+            plain::calendar_fields(
+                Some(year_month.year()),
+                None,
+                Some(year_month.month_code()),
+                Some(day),
+                era.as_deref(),
+                era_year,
+            )
         }
         Kind::MonthDay => {
-            // The month-day's slot already carries the month and day; only the year changes.
-            fields.year = to_year(interp, &field)?;
+            let month_day = taken.month_day(interp)?;
+            let year = to_year(interp, &field)?;
+            plain::calendar_fields(
+                Some(year),
+                None,
+                Some(month_day.month_code()),
+                Some(month_day.day()),
+                era.as_deref(),
+                era_year,
+            )
         }
         _ => return Err(interp.type_error("this type has no toPlainDate")),
     }
+    .map_err(|error| throw(interp, error))?;
     // Always **constrain**, and neither call reads an `overflow` option: the specification has
     // no options parameter here, so `--02-29.toPlainDate({year: 2023})` is 2023-02-28 and
     // `2005-02.toPlainDate({day: 29})` is 2005-02-28 (`default-overflow-behaviour.js`).
-    let date = IntlPlainDate::from_iso_fields_constrain(fields, taken.calendar(interp)?)
+    let date = IntlPlainDate::from_partial(fields, calendar, Some(Overflow::Constrain))
         .map_err(|error| throw(interp, error))?;
     new_plain(interp, Kind::Date, date.iso_fields(), date.calendar_id())
 }

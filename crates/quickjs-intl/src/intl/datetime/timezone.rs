@@ -82,10 +82,14 @@ impl TimeZoneSpec {
     /// format as `Etc/Unknown`, whose names fall back to the localized offset.
     #[must_use]
     pub fn icu_id(&self) -> &str {
-        if self.fixed_offset.is_some() {
-            "Etc/Unknown"
-        } else {
-            &self.canonical
+        match self.fixed_offset {
+            // `+00:00` prints as `GMT`, not `GMT+0`: ICU4X's `Etc/Unknown` fallback spells the
+            // zero offset with its sign, while the `GMT` zone of the same name does not
+            // (`ZonedDateTime/prototype/toLocaleString/offset-time-zones.js` asserts the
+            // output contains `GMT` and no `+`).
+            Some(0) => "Etc/GMT",
+            Some(_) => "Etc/Unknown",
+            None => &self.canonical,
         }
     }
 }
@@ -210,6 +214,14 @@ impl AvailableZones {
         // `isCanonicalizedStructurallyValidTimeZoneName` over every entry, and that rejects
         // `Etc/UTC`/`Etc/GMT` explicitly. `UTC` above is the one surviving spelling.
         zones.retain(|zone| zone != "Etc/GMT");
+        // The four System V spellings are tzdb **links** (`backward`: `Link America/Chicago
+        // CST6CDT`, `EST5EDT`, `MST7MDT`, `PST8PDT`) that CLDR still carries as zones of
+        // their own. `Intl.supportedValuesOf("timeZone")` lists primary identifiers, and
+        // `ZonedDateTime/prototype/equals/canonical-not-equal.js` walks every pair of them:
+        // leaving these in makes `America/Chicago` equal `CST6CDT`, which is true of the
+        // *zone* and false of the list.
+        zones
+            .retain(|zone| !matches!(zone.as_str(), "CST6CDT" | "EST5EDT" | "MST7MDT" | "PST8PDT"));
         zones
     }
 }

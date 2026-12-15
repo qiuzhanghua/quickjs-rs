@@ -91,8 +91,13 @@ pub enum Mode {
 /// rather than `11/4/1972`, and why a formatter with only `{year: "numeric"}` throws a
 /// `TypeError` for a `PlainTime` (there is no overlap between the request and the type).
 ///
-/// `Temporal.Instant` is deliberately absent: it formats with the *whole* format record, like
-/// a `Date`.
+/// `Temporal.Instant` formats with its own record: unlike a `Date`, a request with no
+/// component options prints the **time** as well — `new Intl.DateTimeFormat("en").format(instant)`
+/// is `11/18/1976, 9:23:30 AM` where `.format(new Date(...))` is `11/18/1976`
+/// (`Instant/prototype/toLocaleString/basic.js` compares the two results).
+///
+/// `Temporal.ZonedDateTime` is deliberately absent: `format()` refuses it with a `TypeError`
+/// (`temporal-zoneddatetime-not-supported.js`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemporalKind {
     /// `Temporal.PlainDate` — `required: date`, `defaults: date`.
@@ -105,6 +110,8 @@ pub enum TemporalKind {
     Time,
     /// `Temporal.PlainDateTime` — `required: any`, `defaults: all`.
     DateTime,
+    /// `Temporal.Instant` — `required: any`, `defaults: all`, and the formatter's own zone.
+    Instant,
 }
 
 impl TemporalKind {
@@ -133,6 +140,20 @@ impl TemporalKind {
                 "second",
                 "fractionalSecondDigits",
             ],
+            // An `Instant` has a zone — the formatter's — so `timeZoneName` is a field it can
+            // show and one an explicit request may keep.
+            Self::Instant => &[
+                "weekday",
+                "year",
+                "month",
+                "day",
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+                "timeZoneName",
+            ],
         }
     }
 
@@ -145,8 +166,9 @@ impl TemporalKind {
             Self::MonthDay => &["month", "day"],
             Self::Time => &["hour", "minute", "second"],
             // `defaults: all` — a `PlainDateTime` with nothing asked for is a whole date and
-            // time (`formatToParts/temporal-objects-resolved-time-zone.js`).
-            Self::DateTime => &["year", "month", "day", "hour", "minute", "second"],
+            // time (`formatToParts/temporal-objects-resolved-time-zone.js`), and so is an
+            // `Instant`.
+            Self::DateTime | Self::Instant => &["year", "month", "day", "hour", "minute", "second"],
         }
     }
 
@@ -181,19 +203,37 @@ impl TemporalKind {
                 "second",
                 "fractionalSecondDigits",
             ],
+            // An `Instant` *does* have a zone (the formatter's), so a `dateStyle`/`timeStyle`
+            // that names one keeps it.
+            Self::Instant => &[
+                "weekday",
+                "era",
+                "year",
+                "month",
+                "day",
+                "dayPeriod",
+                "hour",
+                "minute",
+                "second",
+                "fractionalSecondDigits",
+                "timeZoneName",
+            ],
         }
     }
 
     /// Whether `GetDateTimeFormat`'s `inherit: relevant` copies `era` — the spec's
     /// "`required` is one of date, year-month, or any".
     const fn inherits_era(self) -> bool {
-        matches!(self, Self::Date | Self::YearMonth | Self::DateTime)
+        matches!(
+            self,
+            Self::Date | Self::YearMonth | Self::DateTime | Self::Instant
+        )
     }
 
     /// Whether `GetDateTimeFormat`'s `inherit: relevant` copies `hourCycle` — the spec's
     /// "`required` is either time or any".
     const fn inherits_hour_cycle(self) -> bool {
-        matches!(self, Self::Time | Self::DateTime)
+        matches!(self, Self::Time | Self::DateTime | Self::Instant)
     }
 }
 
@@ -433,6 +473,12 @@ impl DateTimeOptions {
         copy("second", resolved.second);
         if allowed.contains(&"fractionalSecondDigits") {
             out.fractional_second_digits = resolved.fractional_second_digits;
+        }
+        // Only a type that has a zone keeps the style's zone name: `timeStyle: "long"` on an
+        // `Instant` prints `… PM PDT` while the same request on a `PlainDateTime` must not
+        // (`temporal-objects-not-overlapping-options.js` checks both sides).
+        if allowed.contains(&"timeZoneName") {
+            out.time_zone_name = resolved.time_zone_name;
         }
         out
     }

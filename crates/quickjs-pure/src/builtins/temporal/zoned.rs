@@ -324,9 +324,10 @@ fn read_disambiguation(
 fn read_offset_option(
     interp: &mut Interp<'_>,
     options: &Option<Gc<JsObject>>,
+    default: OffsetDisambiguation,
 ) -> JsResult<OffsetDisambiguation> {
     match get_option(interp, options, "offset")? {
-        Value::Undefined => Ok(OffsetDisambiguation::Reject),
+        Value::Undefined => Ok(default),
         value => {
             let text = interp.to_string_strict(&value)?;
             Ok(match text.as_str() {
@@ -345,10 +346,11 @@ fn read_offset_option(
 fn read_zoned_options(
     interp: &mut Interp<'_>,
     raw: &Value,
+    offset_default: OffsetDisambiguation,
 ) -> JsResult<(Disambiguation, OffsetDisambiguation, Option<Overflow>)> {
     let options = get_options_object(interp, raw)?;
     let disambiguation = read_disambiguation(interp, &options)?;
-    let offset = read_offset_option(interp, &options)?;
+    let offset = read_offset_option(interp, &options, offset_default)?;
     let overflow = super::plain::read_overflow(interp, &options)?;
     Ok((disambiguation, offset, overflow))
 }
@@ -374,7 +376,7 @@ fn to_temporal_zoned(
             let taken = parts(interp, item)?;
             // The options are still read, and still validated: `from(zdt, {offset: 1})` is a
             // `RangeError` about the option, not a silent copy.
-            read_zoned_options(interp, options)?;
+            read_zoned_options(interp, options, OffsetDisambiguation::Reject)?;
             return taken.value(interp);
         }
         return from_bag(interp, object, options);
@@ -382,7 +384,8 @@ fn to_temporal_zoned(
     if let Value::String(text) = item {
         let text = text.to_string_lossy().into_owned();
         let parsed = ParsedZoned::parse(&text).map_err(|error| throw(interp, error))?;
-        let (disambiguation, offset, _) = read_zoned_options(interp, options)?;
+        let (disambiguation, offset, _) =
+            read_zoned_options(interp, options, OffsetDisambiguation::Reject)?;
         return parsed
             .resolve(disambiguation, offset)
             .map_err(|error| throw(interp, error));
@@ -403,7 +406,8 @@ fn from_bag(
         .unwrap_or(Value::Undefined);
     let calendar = super::plain::to_bag_calendar(interp, &calendar_value)?;
     let bag = read_zoned_bag(interp, object, &calendar, BagMode::From)?;
-    let (disambiguation, offset_option, overflow) = read_zoned_options(interp, options)?;
+    let (disambiguation, offset_option, overflow) =
+        read_zoned_options(interp, options, OffsetDisambiguation::Reject)?;
     let Some(time_zone) = bag.time_zone else {
         return Err(interp.type_error("missing timeZone"));
     };
@@ -516,7 +520,8 @@ pub(super) fn read_zoned_bag(
     calendar: &str,
     mode: BagMode,
 ) -> JsResult<Bag> {
-    let non_iso = calendar != "iso8601";
+    // Only `era`/`eraYear` follow this flag, and `chinese`/`dangi` have no eras to read.
+    let non_iso = super::plain::has_eras(calendar);
     let mut bag = Bag::default();
     let mut era_done = false;
     let fields_list: &[&str] = &[
@@ -1047,7 +1052,11 @@ fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         }
     }
     let bag = read_zoned_bag(interp, object, &taken.calendar, BagMode::With)?;
-    let (disambiguation, offset_option, overflow) = read_zoned_options(interp, &arg(args, 1))?;
+    // `with`'s `offset` option defaults to `"prefer"`, not `"reject"`: it is the one
+    // caller that keeps the receiver's own offset when the wall clock it was given
+    // matches it (`with/dst-defaults.js`).
+    let (disambiguation, offset_option, overflow) =
+        read_zoned_options(interp, &arg(args, 1), OffsetDisambiguation::Prefer)?;
     let fields = ZonedFieldsInput {
         calendar_fields: bag.fields.calendar_fields(interp)?,
         time: partial_time_of(&bag.fields.time),
@@ -1272,9 +1281,16 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
     let zoned = zoned_of(interp, &this)?;
     #[cfg(feature = "intl")]
     {
-        let _ = (&zoned, args);
-        Err(interp
-            .type_error("Temporal.ZonedDateTime.prototype.toLocaleString is not available yet"))
+        let millis = (zoned.epoch_nanoseconds() / 1_000_000) as f64;
+        let text = crate::builtins::intl::format_zoned_for_to_locale_string(
+            interp,
+            millis,
+            &zoned.time_zone_id(),
+            zoned.calendar_id(),
+            arg(args, 0),
+            arg(args, 1),
+        )?;
+        Ok(interp.string(text))
     }
     #[cfg(not(feature = "intl"))]
     {

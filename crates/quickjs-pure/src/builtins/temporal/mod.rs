@@ -353,14 +353,44 @@ fn instant_to_json(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsR
     Ok(interp.string(text))
 }
 
+/// `Temporal.Instant.prototype.toLocaleString(locales, options)`.
+///
+/// Exactly `Date.prototype.toLocaleString`: `ToDateTimeOptions(options, "any", "all")` and
+/// then `FormatDateTime` — `lone-options-accepted.js` compares the two results for every
+/// lone component, and the default includes the time but not the zone name.
 fn instant_to_locale_string(
     interp: &mut Interp<'_>,
-    _this: Value,
-    _args: &[Value],
+    this: Value,
+    args: &[Value],
 ) -> JsResult<Value> {
-    let _ = interp;
-    Err(interp
-        .type_error("Temporal.Instant.prototype.toLocaleString needs Intl, which is not installed"))
+    let nanoseconds = this_instant(interp, &this)?;
+    #[cfg(feature = "intl")]
+    {
+        let millis = instant_millis(nanoseconds);
+        let text = crate::builtins::intl::format_for_to_locale_string(
+            interp,
+            millis,
+            arg(args, 0),
+            arg(args, 1),
+            crate::builtins::intl::Required::Any,
+            crate::builtins::intl::Defaults::All,
+        )?;
+        Ok(interp.string(text))
+    }
+    #[cfg(not(feature = "intl"))]
+    {
+        let _ = args;
+        Err(interp.type_error(
+            "Temporal.Instant.prototype.toLocaleString needs Intl, which is not installed",
+        ))
+    }
+}
+
+/// Truncating epoch-nanoseconds to epoch-milliseconds, the `Number` a formatter takes.
+fn instant_millis(nanoseconds: i128) -> f64 {
+    // `Instant` truncates toward the epoch, which for a negative value is a floor of the
+    // scaled division — `div_euclid` is the wrong one there.
+    (nanoseconds / 1_000_000) as f64
 }
 
 fn instant_to_zoned_date_time_iso(

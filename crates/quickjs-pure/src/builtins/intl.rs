@@ -49,7 +49,8 @@ pub use date_time_format::{Defaults, Required};
 #[cfg(all(feature = "intl", feature = "temporal"))]
 pub use date_time_format::{
     format_iso_for_to_locale_string, format_month_day_for_to_locale_string,
-    format_time_for_to_locale_string, format_year_month_for_to_locale_string,
+    format_temporal_for_to_locale_string, format_time_for_to_locale_string,
+    format_year_month_for_to_locale_string, format_zoned_for_to_locale_string,
 };
 
 /// `BigInt.prototype.toLocaleString`'s formatting half, re-exported so `bigint.rs` does not
