@@ -2,13 +2,20 @@
 
 交接文档。**读完这一页应当能直接接着做，不需要翻会话记录，也不需要翻别的文档。**
 
-- 仓库：**`/home/q/space/research/quickjs-rs`**（Linux 这台就是当前开发机）
-- 上一台是 macOS（写作 `/Users/q/...`），那台的分母与这台一致，见 §3.3。
+- 仓库：**`/Users/q/space/research/quickjs-rs`**（当前这台是 macOS / Darwin arm64）
+- 上一台是 Linux（写作 `/home/q/...`），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **HEAD：v0.17.48**（`test/language` **23740/23740，0 失败**；`test/built-ins` 18351/18351）
-- 工作树：干净
+- **最后一个发布是 v0.22.0**；`main` 在它前面还有 8 个提交（M13 A/B/C 期，未发版，`CHANGELOG`
+  里有「未发布」段）。两个主套件 `test/built-ins` **18406/18406**、
+  `test/language` **23740/23740，0 失败**
+- 工作树：干净；`main` 与 `gh/main` 一致
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
+
+> **这台 macOS 上现在既没有 `target/release` 也没有 test262 checkout**（`/tmp/test262-380d42b7`
+> 只剩空目录，`test/language` 与 `harness` 都不在）。要重测先照 §5.1 建；本文档里的数字最后一次
+> 是在 Linux 上、test262 `380d42b7` 上量的，与两个 `docs/*.gz` 基线一致（`verify-claims.py`
+> 30 个数字全对）。
 
 > 这份文档曾经有两份：根目录这份（当前状态）和 `docs/handoff.md`（停在 v0.14 的历史版）。
 > 两份并存本身就是坑——接手者按 README 的指引读到的是**旧的那份**，在里面找一个根本不
@@ -18,13 +25,19 @@
 
 ## 1. 项目与本轮目标
 
-纯 Rust 重写的 QuickJS。工作区六个 crate，主 crate 是 `crates/quickjs-pure`（lib 名 `quickjs`）。
+纯 Rust 重写的 QuickJS。工作区六个 crate，主 crate 是 `crates/quickjs-pure`（lib 名 `quickjs`），
+另有一个 `crates/quickjs-intl`（locale/Temporal 数据，**唯一的第三方依赖入口，两个 feature 都默认关**）。
 
 本轮的目标一直是同一句话：**按失败签名聚类持续修 test262 失败用例**，每轮修完 → 全量实测 →
 `./scripts/check.sh` → CHANGELOG + 版本号 → 发布。用户明确说过"不用问，继续做"。
 
+**这句话在 v0.17.44 之后需要改口径**：`test/language` 已经是 23740/23740，主套件里没有失败
+可聚了。现在的目标是**按 `docs/m13-plan.md` / `docs/m14-plan.md` 的分期门禁推进 `Temporal`
+与 `Intl`**（分期的通过率门禁写在计划里，达到才进下一期），数字也不再看总百分比（§2）。
+
 **每轮都必须真的发布**（push + tag + GitHub release + crates.io 六个 crate）。曾经有过
-"提交了但忘了发"的情况，用户会问。
+"提交了但忘了发"的情况，用户会问。**当前就有 8 个提交（M13 A/B/C 期）压在 `main` 上没发版**，
+`CHANGELOG` 里挂着「未发布」段——接手先看 §10 第 2 条。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -33,9 +46,9 @@
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
 | 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18351（100%）** | **23740（100%）** |
+| **可运行中通过** | **18406（100%）** | **23740（100%）** |
 | 可运行中失败 | **0** | **0** |
-| 跳过 | 5545 | 92 |
+| 跳过 | 5490 | 92 |
 
 ```bash
 # 两个数字的来源（都要跑，别只跑一个）
@@ -46,27 +59,35 @@
 `test/built-ins` 从 v0.17.15 起一直是 100%，**任何一轮都不能把它弄红**。真值校验器是
 `scripts/verify-claims.py`，它拿 README 里发布的数字与这两个 gz 基线对账。
 
-### 最近四轮
+### 从 v0.17.44 到 `main`：语言套件收口之后，范围扩到 `Intl` 与 `Temporal`
 
-| 版本 | `test/language` | 逐用例 | 病根 |
-|---|---|---|---|
-| v0.17.44 | **23740（100%）** | +59 / −0 | `import.meta` 每模块一个、生成器方法保留 `prototype`、`with` 的绑定与 `this`、`PutValue` 之前的一步、模块图两趟 |
-| v0.17.45 | 23740 | ±0 | 不是语义：`-T`/`--trace` 从"解析了从来没读过"变成真的跟踪分配 |
-| v0.17.46 | 23740 | ±0 | 不是语义：NFR-2 ③ 报的两条回归（`array:push` 2×、`object:allocate` 1.5×） |
-| v0.17.47 | 23740 | ±0 | 不是语义：`object:allocate` 剩下的 13% —— 属性内联缓存的 own 候选不再需要接收者身份（0.16× → 0.30×） |
-| v0.17.48 | 23740 | ±0 | **是语义**：`qjs --dump-bytecode`（NFR-9 收尾）；它当天抓到 `catch` 块没重置完成值——`eval("try{1;throw 2}catch(e){}")` 答 1 |
+`test/language` 在 v0.17.44 就到了 **23740/23740**，此后再没有失败用例可修。之后的 38 个
+提交一个失败都没修（因为分母里没有），做的是三件事：把承诺面量出来、把 `Intl` 接上、
+把 `Temporal` 接上。
 
-**`test/language` 已经没有失败用例了**（v0.17.44 起；v0.17.45–47 三轮都是性能/工具，
-语义一行没动，两个套件的数字与逐用例结论都没变）。剩下的 92 条跳过都各有理由（见
-`CHANGELOG` 的 v0.17.44 段和 `docs/test262-status.md` 的跳过表），其中 5 条是 v0.17.44
-新记进去的：4 条正则
-字面量里的孤立代理项（源码在引擎里是 `&str`）、1 条 `import source` 提案语法（参考实现
-同样拒绝，没有 oracle）。
+| 版本 | 是什么 | 数字 |
+|---|---|---|
+| v0.17.44 | **语义**：`import.meta` 每模块一个、生成器方法保留 `prototype`、`with` 的绑定与 `this`、`PutValue` 之前的一步、模块图两趟 | `language` +59 / −0 → **23740（100%）** |
+| v0.17.45–v0.17.49 | 工具与性能，语义一行没动：`-T` 从"解析了从来没读过"变成真的跟踪；NFR-2 两处回归；`object:allocate` 剩下的 13%；`qjs --dump-bytecode`（NFR-9 收尾，当天抓到 `catch` 块没重置完成值）；realm 里两段 JS 改成 build 时预编译字节码（`-e '1+1'` 32.8M → **8.0M** 条指令） | 两个套件不动 |
+| v0.18.0 | **承诺面第一次被量出来**：`scripts/api-surface.py` + `docs/api-surface.txt` + `check.sh --check`，快照切成 **2768 promised / 1109 internal**，32 个 enum 加 `#[non_exhaustive]`（14 个故意不加） | — |
+| v0.18.1 | **不可变 `ArrayBuffer` 提案整族**：三个属性 + `IsImmutableBuffer` 的九处拒绝 + C ABI 两个入口 | `built-ins` 18351 → **18406** |
+| v0.19.0 | M14 期 0：`Intl` 进范围。**这一版没有任何 ECMA-402 行为**，落的是地基与开关；版本号跳 0.19 是因为 **MSRV 1.85 → 1.100** | — |
+| v0.20.0 / v0.20.1 | M14 A 期：`Intl` + `Intl.Locale` 可用；补 locale 敏感大小写与两个真 bug | — |
+| v0.21.0 | M14 B 期：`Intl.NumberFormat` 2/250 → **246/250** | `intl402` 412 → 464 |
+| v0.22.0 | M14 C+D 期：`DateTimeFormat` 138/180 → **179/180**、`supportedValuesOf` 0/25 → **21/25**、`Collator` **64/64**、`PluralRules` **52/52**、`ListFormat` **80/80**、`RelativeTimeFormat` **79/79** | `intl402` → **958**（当时的分母 1272） |
+| M13 A 期（**未发版**） | `Temporal` 命名空间 + `Instant` + `Now` | `built-ins/Temporal` **537/538**（门禁 95%，过） |
+| M13 B/C 期（**未发版**） | 五个 `Plain*` 的类型方法、`order-of-operations` 重排、`toLocaleString` 接 `Intl.DateTimeFormat` | 五目录 **2614/2637** |
 
-> **下一轮该做什么，不再是"按失败签名聚类"了** —— 分母里没有失败可聚。可选的方向：
-> ① 把那 5 条跳过变成真通过（前者要动整个 lexer 的字符串表示，后者要等提案）；
-> ② 转向 `test/staging`、`test/intl402` 或真实语料；③ `docs/requirements.md` 的 NFR-2
-> （性能）仍是已记录缺口，`bench.sh --assert` 会打出来。**不要**为了凑数去放宽跳过判据。
+**多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
+`QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
+`undefined`。注意 `intl402` 的分母在 M13 A 期前后从 1272 跳到 **3394**：Temporal 那 2051 条
+原来按 feature 跳过，接上编译期 feature 后立刻进入可运行集，于是百分比从 75% 掉到 29% 而
+引擎没变差——这是「解锁跳过条目」第三次以同样方式改变聚合指标。**这两个套件按 area 报，
+不报总百分比**（`docs/test262-status.md` §2.1）。
+
+> **下一轮该做什么**：M13 的 D/E 期（`docs/m13-plan.md`），或者 `intl402` 里剩下的
+> `DurationFormat` 104、`Segmenter` 77、`Locale-info` 67、`DisplayNames` 52（M14 之外）。
+> **不要**为了凑数去放宽跳过判据（§3.2）。
 
 ## 3. 下一块的优先级
 
@@ -79,9 +100,17 @@
 |---|---|---|---|
 | 正则字面量里的孤立代理项 | 4 | eval 源码在引擎里是 `&str`，孤立代理项只能写成 `\uXXXX`；而 `RegExp.source` 报告「照写的样子」 | lexer / `Program` 的源码类型（wtf8 化），影响面大 |
 | `import source x from "m"` | 1 | 提案语法，参考实现同样拒绝 | 等提案，或先实现 source-phase 模块 |
-| `Temporal` | 4624 | 整个命名空间没有 | 单独的大工程 |
-| `Atomics` / `SharedArrayBuffer` | 487 | 单线程、无共享内存 | 需要线程模型 |
+| `Temporal`（**只在默认构建里**） | 4626 | **不是缺口**：M13 已经实现了，只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过。带 feature 时是 2614/2637 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
+| `decorator`（`@`） | 20 | 提案语法，引擎与参考都不支持 | 等提案 |
+| `feature:Atomics` 242 + `feature:SharedArrayBuffer` 245 | 487 | 单线程、无共享内存 | 需要线程模型 |
 | `$262.createRealm` 等 runner 能力 | 22+ | 单 realm | host 层 |
+
+> **跳过条数按 feature 报，不按路径报**：同名路径匹配会多算（例如 `Atomics` 出现在 389 条
+> 跳过用例的路径里，但 `feature:Atomics` 只有 242 条）。要新数字就去 `docs/test262-status.md`
+> 的跳过表拿，别现算。
+
+> 这张表**只列引擎侧的**。`runner:` 那 287 条（`$262.createRealm` 167、`$262.agent` 112、
+> 模块用例里没有 `$262` 8）是本 runner 的缺口，不是引擎的。
 
 ### 3.2 明确不要做的两件事
 
@@ -95,10 +124,12 @@
 
 ### 3.3 还可以量的东西
 
-* `test/staging`、`test/intl402`、`test/built-ins/Temporal`（后者现在整体跳过）。
-* `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：这版顺手修掉了上游语料里的
-  三条（`test_closure2`、`test_eval`、`test_function_expr_name`），现在是 **91/97、零
-  known gap**——除了参考实现自己失败的那 6 条之外没有差异。
+* **`test/intl402` 与 `test/built-ins/Temporal`**：从 M14/M13 起已经在量了（§2 的两套数字），
+  命令是 `QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402`。它们**不进基线**，因为门禁构建
+  不带 `intl`/`temporal` feature。
+* `test/staging` ——仍然没量。
+* `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——
+  除了参考实现自己失败的那 6 条之外没有差异。
 * NFR-2（性能）仍是已记录缺口，见 `docs/requirements.md` §4，`bench.sh --assert` 会打出来。
 
 ## 4. 方法：本轮真正有效的两件事
@@ -165,13 +196,17 @@ oracle 是**参考实现的构建产物**，不是 vendored 源码，所以 `.gi
 ```sh
 git clone git@github.com:qiuzhanghua/quickjs-rs.git
 cd quickjs-rs
-git log --oneline -1              # 应当是 v0.17.48
+git log --oneline -1              # 本文档写作时是 b93ab04（M13 C 期，v0.22.0 之后）
 
-# test262：Linux 上要自己 clone（macOS 那台在 /tmp/test262-380d42b7）
+# test262：**两台机器现在都要自己 clone**。/tmp 会被清空，而且清空之后可能留下一个只剩
+# 空目录的壳（本机 macOS 上的 /tmp/test262-380d42b7 就是这样：没有 .git、没有 harness）。
+# 判据不是"目录在不在"，是下面这条 rev-parse 答不答得出 380d42b7。
 git clone --depth 1 --filter=blob:none --sparse \
     https://github.com/tc39/test262 /tmp/test262
 git -C /tmp/test262 sparse-checkout set harness test/built-ins test/language
-git -C /tmp/test262 checkout 380d42b7     # 基线钉在这个提交上，否则分母会漂
+git -C /tmp/test262 checkout 380d42b7        # 基线钉在这个提交上，否则分母会漂
+git -C /tmp/test262 rev-parse --short HEAD   # 必须答 380d42b7
+ls /tmp/test262/harness                      # 空壳在这里现形
 
 ./scripts/setup-oracle.sh         # 必需，且需要网络一次 + C 工具链
 cargo build --release             # 全工作区，不只是 -p quickjs-cli
@@ -182,6 +217,10 @@ cargo build --release             # 全工作区，不只是 -p quickjs-cli
 
 ./scripts/check.sh                # 提交前的门禁，全绿就说明接手正确
 ./scripts/bench.sh --assert       # NFR-2 ③；换了机器先按 §5.0 重测基线
+
+# 两个不进基线的套件（要 feature，会编一次带 intl+temporal 的 qjs）
+QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402
+QJS_EXPERIMENTAL=1 ./scripts/test262.sh built-ins/Temporal
 ```
 
 `T262=/tmp/test262` 之后所有 test262 命令用它作 `--root`。全套跑一遍约 10 分钟。
@@ -325,6 +364,38 @@ crates.io 一步都没做，用户直接问"v0.17.38 又没发？"。**每轮的
 要 1 GiB"上移开了。真因是守卫常量比它保护的进程上限还大。两个 bug（守卫太大、
 限制没生效）互相掩盖，看起来就像一条无害的平台差异。**任何"平台差异"的记录，都要配一句
 "这为什么不是 bug"，否则它就是一张写好的免死金牌。**
+
+### 6.5g v0.22.0 之后：macOS 上 `check.sh` 有两条专属红灯（都已修，但先认识它们的形状）
+
+M14 把 ICU 拉进来之后，**换到 macOS 第一次跑 `check.sh` 会红两次**，两次都是环境，不是代码。
+两条现在都修了，但它们都属于同一类：**环境在冒充 bug**。
+
+1. **冷 cargo 缓存 + `--offline`。** `check.sh` 里每条命令都带 `--offline`，而 `intl`
+   feature 的依赖树（`icu_*` / `fixed_decimal` / `temporal_rs` / `iana-time-zone` …）
+   **只有真编过 `intl`/`temporal` 的机器上才有缓存**。新机器上会死在
+   `failed to download 'fixed_decimal v0.7.3' … --offline was specified`。
+   **先 `cargo fetch` 一次**（要网络），再跑门禁。
+
+   这条曾**顺带伪造一个假结论**：`scripts/verify-claims.py` 的 `bytecode_counts()` 把
+   "`cargo test` 没跑起来"和"跑了但计数文件没写出来"读成同一种结果，于是报
+   `bytecode counts: the reference build is present but the disassembly tests recorded
+   nothing — the counting in disasm_diff.rs is broken`。**坏的是 cargo 缓存，不是计数器。**
+   现在 `bytecode_counts()` 回 `(counts, why)`，`why` 直接引用 cargo 自己的第一行 `error:`，
+   并在看到 `offline` / `failed to download` 时补一句「先 `cargo fetch`」。
+   **看到"计数器坏了"这种话，先确认测试到底有没有跑起来。**
+
+2. **NFR-7 的 `*-sys` 断言在 macOS 上误报。**
+   ```
+   NFR-7 FAILED: quickjs-intl --features temporal pulls in 'core-foundation-sys'
+   ```
+   链是 `core-foundation-sys ← iana-time-zone ← temporal_rs`，而那条依赖是
+   **`cfg(target_vendor = "apple")`**——linux 与 windows 目标的闭包里**没有任何** C 味道的
+   依赖（`cargo tree --target …` 可验）。同一棵树在 Linux 上绿、macOS 上红。
+   `check-no-engine-deps.sh` 现在**按目标平台**判（native + linux + windows + apple，与宿主
+   相同的那个 triple 只算一次）：`cc`/`bindgen`/`libc` 在哪个目标出现都算违规；`*-sys`
+   跨**多于一个**目标跟随引擎才算，只在一个目标出现的**打印成 note，不失败**。
+   判据的这处收窄写在 `docs/requirements.md` NFR-7 ② 与 `m14-plan` §4.2——
+   **收窄的是判据，不是把检查关掉**：note 每次运行都打出来。
 
 ### 6.6 事故：`scripts/publish.sh` 删掉了 Rust 工具链（2026-12-02）
 
@@ -473,7 +544,10 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 |---|---|
 | 目标与非功能需求（NFR-1…12） | [`docs/requirements.md`](docs/requirements.md) |
 | **test262 现在多少、差距在哪、每条修了什么** | [`docs/test262-status.md`](docs/test262-status.md)（§2 数字、§3 失败面、§4.NN 每个根因一节、§4.52 生成器、§4.53 内部槽） |
-| 下一轮修什么、为什么这么排 | [`docs/plan-next.md`](docs/plan-next.md) |
+| 下一轮修什么、为什么这么排 | [`docs/plan-next.md`](docs/plan-next.md)（**已标为历史排期表**，当前的排期看 `docs/m13-plan.md` / `docs/m14-plan.md`） |
+| **M13 的 `Temporal` 工期与门禁** | [`docs/m13-plan.md`](docs/m13-plan.md)（A 期 537/538、门禁 95%；§10.6 是工期实测与估计相反的那一段） |
+| **M14 的 `Intl` 工期、分期门禁、area 归属** | [`docs/m14-plan.md`](docs/m14-plan.md)（§5.6 写明"只看目录名会分错"——64 条 `DateTimeFormat` 失败属于 M13） |
+| **承诺面（哪些 pub 项算 API）** | [`docs/api-surface.txt`](docs/api-surface.txt)（2768 promised / 1109 internal），生成与校验是 `scripts/api-surface.py --check` |
 | Windows 方案的每一步与验收口径 | [`docs/m16-plan.md`](docs/m16-plan.md)（方案 C；§6 第 3 条与 §9.1 是口径） |
 | 宿主层缺口（`std`/`os`） | [`docs/test262-status.md`](docs/test262-status.md) §4.37 / §4.38；测试头注释见 `crates/quickjs-host/tests/` |
 | `std`/`os` 怎么设计的、fd 多路为什么分层 | [`docs/m9-plan.md`](docs/m9-plan.md) |
@@ -486,6 +560,7 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 | 字符串/值表示 | `crates/quickjs-pure/src/value.rs`（`Wtf8`、`Bytes`、`JsString`） |
 | GC 与 `Gc::get_mut` | `crates/quickjs-gc/src/lib.rs` |
 | 宿主层（`std`/`os`/事件循环） | `crates/quickjs-host/src/` |
+| **`Intl` / `Temporal` 的实现**（locale 数据、CLDR 表、日历与 tz） | `crates/quickjs-intl/src/`——**两个 feature `intl` / `temporal`，默认都关**；关着时依赖闭包为空（NFR-7 断言） |
 | **模块系统**（加载/link/求值/延迟命名空间/异步 TLA） | `crates/quickjs-pure/src/module.rs`——`InnerModuleEvaluation` 在文件中部，`import defer` 的触发点搜 `trigger_deferred_namespace` |
 | **作用域解析**（`let` 可见性、类作用域、闭包转发） | `crates/quickjs-compile/src/compiler.rs` 的 `resolve_slot` / `declare_var`——**改作用域前先读 §6.5b（3）** |
 | 模块解析 / 内建模块名 | `crates/quickjs-pure/src/module.rs`（`load_native` 钩子）、`crates/quickjs-cli/src/modules.rs` |
@@ -494,7 +569,9 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 
 ## 8. 常用命令
 
-`T262` 是 test262 的根：macOS 上是 `/tmp/test262-380d42b7`，Linux 上新 clone 的按 §5 写。
+`T262` 是 test262 的根。**这台 macOS 上现在没有可用的 checkout**（`/tmp/test262-380d42b7`
+是个空壳，没有 `.git`、没有 `harness`、没有 `test/language`），先按 §5.1 clone 并
+`checkout 380d42b7`，再 `export T262=/tmp/test262`。
 
 ```bash
 export T262=/tmp/test262          # ← 换机器第一件事
@@ -511,7 +588,11 @@ grep '^FAIL' /tmp/la.txt | sed 's|.*test/language/||'
 ./target/release/test262 --root $T262 --dir test/built-ins --show-failures 0 --outcomes /tmp/bi.txt
 ./target/release/test262 --root $T262 --dir test/language   --show-failures 0 --outcomes /tmp/la.txt
 
-# 逐用例差分（**唯一正确的比较方式**，别比通过总数——macOS 与 Linux 差 1 条）
+# 另外两个套件：要 feature，脚本会自己编一个带 intl+temporal 的 qjs（约一次全量构建）
+QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402
+QJS_EXPERIMENTAL=1 ./scripts/test262.sh built-ins/Temporal
+
+# 逐用例差分（**唯一正确的比较方式**，别比通过总数）
 python3 - <<'EOF'
 def load(p): return {r[1]:r[0] for r in (l.rstrip('\n').split('\t') for l in open(p) if l.strip())}
 old, new = load('/tmp/la_prev.txt'), load('/tmp/la.txt')
@@ -531,16 +612,17 @@ git push gh main && ./scripts/release.sh
 ./scripts/release.sh --dry-run         # 只打印计划，不动任何东西
 ```
 
-macOS 那台的 checkout 在 `/tmp/test262-380d42b7`（不是文档里常见的 `/tmp/tc39-test262`）；
-`/tmp/tc39-test262` 在那台机器上 clone 会 `curl 56 Recv failure`，别重试。Linux 上按 §5 自己
-clone 并 `checkout 380d42b7`。
+macOS 那台的 `/tmp/test262-380d42b7` 是早先 clone 的位置（不是文档里常见的 `/tmp/tc39-test262`）；
+`/tmp/tc39-test262` 在那台机器上 clone 会 `curl 56 Recv failure`，别重试。**它现在只剩空目录**，
+按 §5.1 重新 clone 到 `/tmp/test262`（或别处）并 `checkout 380d42b7`。
 
 ## 9. 提交约定（照做即可）
 
 1. 改代码 → `cargo fmt --all`
 2. 全量两个套件 → `python3 scripts/test262-diff.py /tmp/la.txt` 确认 **−0 回归**
-   （有回归先修，不要带着发；`built-ins` 必须仍是 18351/18351）
-3. `./scripts/check.sh` → exit 0
+   （有回归先修，不要带着发；`built-ins` 必须仍是 18406/18406）
+3. `./scripts/check.sh` → exit 0（**换了机器第一次之前先 `cargo fetch`**，否则 `intl` 那棵树
+   会以 `--offline` 失败，见 §6.5g；macOS 上还会多一条 NFR-7 的 `core-foundation-sys` 误报）
 4. 更新**五份**文档，数字**必须来自实测**：
    - `docs/test262-baseline.txt.gz` 与 `docs/test262-language-baseline.txt.gz`
      ← 两个 outcomes 文件 gzip 一遍（`mtime=0`，见下面的 `conv` 片段）
@@ -550,9 +632,11 @@ clone 并 `checkout 380d42b7`。
    - `README.md` 顶部加一条 bullet，上一条保持不动（历史条目从不下移）
    - `CHANGELOG.md` 新增版本条目
    - **`handoff.md` 的 §2 / §3 / §10 / §11**（数字、失败聚类、待办、已知遗留）
+   - 动到 `Intl`/`Temporal` 时**另外**重测 `intl402` 与 `built-ins/Temporal`，数字写进
+     `docs/test262-status.md` **§2.1**（那两个套件不进基线，**按 area 报，不报总百分比**）
 5. `Cargo.toml` + `crates/quickjs-capi/Cargo.toml` 一起升版本（`check-versions.py` 会验）；
    五个 `crates/*/README.md` 里的版本串一起改
-6. 再跑一次 `check.sh`（`verify-claims.py` 会核对 README 里的 **28** 个数字）
+6. 再跑一次 `check.sh`（`verify-claims.py` 会核对 README 里的 **30** 个数字）
 7. `git commit` → **`git push gh main`** → `./scripts/release.sh`
    （这一条做 tag、push tag、GitHub release、crates.io 六次上传；**只 commit 不发版 = 没做完**，
    见 §6.5b（1）。`release.sh` 可重跑）
@@ -612,6 +696,26 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
   没见过的变体能不能做事"，由编译器的 6 处穷尽匹配逼出来。
   **顺手抓到的老 bug**：`compatibility.md` 的"1323 个 pub 项"是另外五个 crate 之和，
   `quickjs-pure` 整个不在里面（两个 crate 的 lib 都叫 `quickjs`，rustdoc 输出互相覆盖）。
+- [x] ~~**M14 `Intl` 六个构造器**~~ —— v0.20.0/v0.21.0/v0.22.0 做完（`Intl`+`Locale`、
+  `NumberFormat`、`DateTimeFormat`、`supportedValuesOf`、`Collator`、`PluralRules`、
+  `ListFormat`、`RelativeTimeFormat`）。**`Intl` 这一层到此收口**，余下 314 条失败在 M14 之外
+- [ ] **M13 的 D/E 期没做完，而且 A/B/C 三期都还没发版**：`CHANGELOG` 里是「未发布」段，
+  `main` 比 `v0.22.0` 多 8 个提交，`Cargo.toml` 还是 `0.22.0`。照 §9 走一次发布
+  （版本号建议 `0.23.0`，因为 `Temporal` 是一个新的可用性边界）。数字：`built-ins/Temporal`
+  **2614/2637**、`intl402` 991/3394。**先把 `intl/temporal` 相关目录重测再写 changelog**
+- [x] ~~**macOS 上 `check.sh` 的两条红灯**（§6.5g）~~ —— 两条都修了：
+  ① `verify-claims.py` 的 `bytecode_counts()` 现在回 `(counts, why)`，把"cargo 没跑起来"
+  （引 cargo 自己的 `error:` 行，并提示 `cargo fetch`）与"跑了但没记数"分开报；
+  ② `check-no-engine-deps.sh` 按**目标平台**判 `*-sys`（native + linux + windows + apple，
+  与宿主相同的 triple 只算一次），`cc`/`bindgen`/`libc` 仍然无条件拦。判据写进
+  `docs/requirements.md` NFR-7 ② 与 `m14-plan` §4.2
+- [x] ~~**`docs/compatibility.md` 的"不承诺"清单里 `Intl` 与 `Temporal` 两条已过期**~~ ——
+  改成"默认构建下成立"并写清两个开关（feature + `--experimental`）。
+  **顺手抓到的同一类漂移**（都不在 `verify-claims` 的覆盖里，所以没人发现）：
+  承诺面表还停在 v0.18.0 的 **2768 promised / 1109 internal** 与六个 crate（现在
+  **3941 / 1109**、七个，`quickjs-intl` 整行缺失），`quickjs-pure` 那行 1524 → **1590**，
+  `#[non_exhaustive]` 32 → **37**。三处都改了，并给 `verify-claims.py` 加了读回
+  `docs/api-surface.txt` 的断言（现在共 47 个数字），已反证会红
 
 - [ ] **`call:recursion` 0.10×（地板 0.15×）**：自耗在帧架构与分派上，已按"已知缺口"归档，
   判据不下调；`property:method-call` 0.13–0.14×、`global:write` 0.12× 也压线。
@@ -632,14 +736,22 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
   `docs/requirements.md` §4。
 - **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
   （v0.17.41 起这台机器上已验证）。
-- **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C/D）。这台 Linux 的表是带机器键
-  的那张（v0.17.47 口径），换机器必须重测并追加，别沿用。
+- **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C/D）。带机器键的那张是
+  `<!-- nfr2-baseline Linux-x86_64 -->`（v0.17.47 口径），换机器必须重测并追加，别沿用。
+  **当前这台 macOS arm64 上没有它自己的表**——`bench.sh --assert` 会回退到 Linux 那张，
+  两个平台的数字不可比，要当真就得重测一张。
 - **稠密数组仍是 O(index) 的存储代价**：越过 `ARRAY_ELEMENT_LIMIT`（`2^24`）的索引
   存成普通属性（正确，但属性表是线性扫描，成批写入会退化成 O(n²)）。参考实现用哈希表。
   这是已登记的表示层缺口（`docs/test262-status.md` 4.22 末尾）。
 - **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— 仍然没有兜底，
   任何真正的 OOM（超出 `ARRAY_ELEMENT_LIMIT` 的守卫范围、也不在 `check_memory_limit`
   覆盖的路径上）仍会核心转储。v0.17.41 缩小了这个窗口，没有关掉它。
+- **`Intl` / `Temporal` 是编译期 feature + 运行期 `--experimental` 双开关**（照参考实现：
+  `CONFIG_TEMPORAL_INTL=y` 加一个运行期标志）。默认构建里 `typeof Intl === "undefined"`
+  ——**这不是"没实现"，是没打开**。任何"Intl 没做"的结论都要先确认命令里带了
+  `--features intl`（或 `QJS_EXPERIMENTAL=1 ./scripts/test262.sh …`）。
+- **`intl402` 与 `built-ins/Temporal` 不报总百分比**：分母随着 feature 解锁会跳（1272 → 3394），
+  按 area 报才有意义（`docs/test262-status.md` §2.1）。
 - **`test/language` 已无失败用例**（23740/23740，v0.17.44 起）。还剩 92 条跳过，逐条理由在
   `docs/test262-status.md` 的跳过表；**不要**为了让数字好看去放宽跳过判据（§3.2）。
 - **`source-phase-imports`（静态 `import source x from`）仍未实现**：243 条继续走"正向 +
