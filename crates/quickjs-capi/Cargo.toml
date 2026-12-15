@@ -21,6 +21,15 @@ description = "C ABI compatibility layer: the QuickJS C API on top of the pure-R
 name = "quickjs"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[features]
+default = []
+# `Intl` / `Temporal` in the library, i.e. passing the engine's own features through.
+# Off by default, so the default `libquickjs` keeps its size and `JS_AddIntrinsicIntl` /
+# `JS_AddIntrinsicTemporal` answer `-1` — which is what a host that has not asked for them
+# should be told, rather than a success followed by `'Temporal' is not defined`.
+intl = ["engine/intl"]
+temporal = ["engine/temporal"]
+
 [dependencies]
 # 重命名成 `engine` 是必要的，不是风格选择：`quickjs-pure` 的 lib 名也是
 # `quickjs`（见 crates/quickjs-pure/Cargo.toml），而本 crate 的 lib 名同样是

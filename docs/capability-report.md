@@ -81,7 +81,7 @@ comparing against a transcription.
 
 ## C ABI
 
-**223** exported symbols: **194** behave as the reference's do, **17** implement a documented subset, **12** are present and refuse.
+**223** exported symbols: **196** behave as the reference's do, **17** implement a documented subset, **10** are present and refuse.
 The per-symbol verdict is a literal row in `crates/quickjs-capi/tests/symbols.rs`, and a
 test fails when the reference exports a symbol that table does not name.
 

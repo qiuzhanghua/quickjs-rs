@@ -2563,6 +2563,10 @@ pub fn is_zoned_date_time(interp: &Interp<'_>, value: &Value) -> bool {
 }
 
 /// One side of a `formatRange`, as the two things the check needs plus its wall clock.
+///
+/// `Intl`-only: the kind it carries is `quickjs-intl`'s `TemporalKind`, which is part of the
+/// `intl` module — a `temporal`-only build has no formatter to give it to.
+#[cfg(feature = "intl")]
 pub(crate) struct RangeFormattable {
     /// Which of the five kinds it is: two *different* kinds are a `TypeError`
     /// (`SameTemporalType`), and the kind also picks the per-type format record.
@@ -2578,6 +2582,7 @@ pub(crate) struct RangeFormattable {
 /// # Errors
 ///
 /// Never today; the signature leaves room for a future refused shape.
+#[cfg(feature = "intl")]
 pub(crate) fn range_formattable(
     interp: &Interp<'_>,
     value: &Value,
@@ -2635,6 +2640,7 @@ pub fn is_temporal_plain(interp: &Interp<'_>, value: &Value) -> bool {
 /// without it.
 ///
 /// `None` when the value is not a plain `Temporal` value.
+#[cfg(feature = "intl")]
 pub fn plain_millis(
     interp: &Interp<'_>,
     value: &Value,
@@ -2666,6 +2672,7 @@ pub fn plain_millis(
 ///
 /// `quickjs_intl` owns `TemporalKind` because `CreateDateTimeFormat` lives there — see
 /// [`quickjs_intl::intl::datetime::TemporalKind`].
+#[cfg(feature = "intl")]
 fn temporal_kind(kind: Kind) -> quickjs_intl::intl::datetime::TemporalKind {
     use quickjs_intl::intl::datetime::TemporalKind;
     match kind {

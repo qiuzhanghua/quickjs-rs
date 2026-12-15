@@ -1462,7 +1462,7 @@ pub struct Interp<'a> {
 impl<'a> Interp<'a> {
     /// Build an interpreter over `heap`, with a fresh realm.
     pub fn new(heap: &'a Heap) -> Interp<'a> {
-        Self::with_intl(heap, false)
+        Self::with_namespaces(heap, false, false)
     }
 
     /// [`Interp::new`] with the `Intl` / `Temporal` namespaces switched on.
@@ -1477,6 +1477,16 @@ impl<'a> Interp<'a> {
     /// build without it installs nothing and leaves `typeof Intl === "undefined"`, which is
     /// the same answer the reference gives with `CONFIG_TEMPORAL_INTL=n`.
     pub fn with_intl(heap: &'a Heap, intl: bool) -> Interp<'a> {
+        Self::with_namespaces(heap, intl, intl)
+    }
+
+    /// [`Interp::new`] with each namespace switched on **separately**.
+    ///
+    /// The two features are independent, and so are the reference's two C entry points:
+    /// `JS_AddIntrinsicIntl` adds `Intl` and `JS_AddIntrinsicTemporal` adds `Temporal`, and
+    /// a host that called one has not asked for the other. `qjs --experimental` passes
+    /// `true` to both.
+    pub fn with_namespaces(heap: &'a Heap, intl: bool, temporal: bool) -> Interp<'a> {
         let object_proto = JsObject::ordinary(heap, None);
         let function_proto = JsObject::function(
             heap,
@@ -1525,7 +1535,7 @@ impl<'a> Interp<'a> {
                 finalization_registries: Vec::new(),
                 array_buffer_proto: None,
                 intl_enabled: intl && crate::intl_support::has_intl(),
-                temporal_enabled: intl && crate::intl_support::has_temporal(),
+                temporal_enabled: temporal && crate::intl_support::has_temporal(),
                 locale_proto: None,
                 number_format_proto: None,
                 date_time_format_proto: None,

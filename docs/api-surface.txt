@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3941 promised, 1109 internal, 5050 reachable.
+// Totals: 4097 promised, 1111 internal, 5208 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1590 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1603 promised, 67 internal
 
-## promised (1590 items)
+## promised (1603 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -1757,6 +1757,8 @@ quickjs::Context::has_pending_timers_or_jobs() | fn(&self) -> bool
 quickjs::Context::has_pending_work() | fn(&self) -> bool
 quickjs::Context::interp_mut() | fn(&mut self) -> &mut Interp<'rt>
 quickjs::Context::is_experimental() | fn(&self) -> bool
+quickjs::Context::is_intl_enabled() | fn(&self) -> bool
+quickjs::Context::is_temporal_enabled() | fn(&self) -> bool
 quickjs::Context::last_value() | fn(&self) -> &Value
 quickjs::Context::memory_usage() | fn(&mut self) -> (MemoryUsage, ClassCensus)
 quickjs::Context::new() | fn(runtime: &Runtime) -> Context<'rt>
@@ -1783,12 +1785,14 @@ quickjs::Context::set_fd_handler() | fn(&mut self, fd: i32, readable: bool, call
 quickjs::Context::set_global() | fn(&mut self, name: &str, value: Value) -> Result<()>
 quickjs::Context::set_global_constructor() | fn(&mut self, name: &str, length: u32, f: crate::object::HostFn) -> Result<Value>
 quickjs::Context::set_global_function() | fn(&mut self, name: &str, length: u32, f: crate::object::HostFn) -> Result<()>
+quickjs::Context::set_intl() | fn(&mut self, on: bool) -> bool
 quickjs::Context::set_module_loader() | fn(&mut self, loader: Box<dyn module::ModuleLoader>)
 quickjs::Context::set_output_sink() | fn(&mut self, sink: Box<dyn std::io::Write>)
 quickjs::Context::set_property() | fn(&mut self, object: &Value, name: &str, value: Value) -> Result<()>
 quickjs::Context::set_script_args() | fn(&mut self, args: Vec<String>)
 quickjs::Context::set_script_name() | fn(&mut self, name: impl Into<String>)
 quickjs::Context::set_signal_handler() | fn(&mut self, signal: i32, handler: Option<Value>)
+quickjs::Context::set_temporal() | fn(&mut self, on: bool) -> bool
 quickjs::Context::set_track_unhandled_rejection() | fn(&mut self, track: bool)
 quickjs::Context::sleep_async() | fn(&mut self, delay_ms: f64) -> Result<Value>
 quickjs::Context::take_output() | fn(&mut self) -> String
@@ -2034,6 +2038,7 @@ quickjs::Interp::to_string_strict() | fn(&mut self, value: &Value) -> JsResult<S
 quickjs::Interp::type_error() | fn(&self, message: impl AsRef<str>) -> Signal
 quickjs::Interp::using_method_for() | fn(&mut self, value: &Value, await_form: bool) -> JsResult<Value>
 quickjs::Interp::with_intl() | fn(heap: &Heap, intl: bool) -> Interp<'a>
+quickjs::Interp::with_namespaces() | fn(heap: &Heap, intl: bool, temporal: bool) -> Interp<'a>
 quickjs::JsObject | struct
 quickjs::JsObject::add_brand() | fn(&self, symbol: Gc<crate::value::JsSymbol>)
 quickjs::JsObject::address() | fn(&self) -> usize
@@ -2368,7 +2373,10 @@ quickjs::builtins::intl | mod
 quickjs::builtins::intl::Defaults | enum
 quickjs::builtins::intl::Defaults::All | variant
 quickjs::builtins::intl::Defaults::Date | variant
+quickjs::builtins::intl::Defaults::MonthDay | variant
 quickjs::builtins::intl::Defaults::Time | variant
+quickjs::builtins::intl::Defaults::YearMonth | variant
+quickjs::builtins::intl::Defaults::Zoned | variant
 quickjs::builtins::intl::Required | enum
 quickjs::builtins::intl::Required::Any | variant
 quickjs::builtins::intl::Required::Date | variant
@@ -2379,8 +2387,10 @@ quickjs::builtins::intl::format_for_to_locale_string | fn(interp: &mut crate::in
 quickjs::builtins::intl::format_iso_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, fields: quickjs_intl::temporal::IsoFields, locales: crate::value::Value, options: crate::value::Value, required: Required, defaults: Defaults) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_month_day_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, month: u8, day: u8, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_number_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, number: f64, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_temporal_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, fields: quickjs_intl::temporal::IsoFields, calendar: &str, kind: quickjs_intl::intl::datetime::TemporalKind, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_time_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, time: quickjs_intl::temporal::TimeFields, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_year_month_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, year: i32, month: u8, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
+quickjs::builtins::intl::format_zoned_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, epoch_ms: f64, time_zone: &str, calendar: &str, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::intl::unit_is_well_formed | fn(unit: &str) -> bool
 quickjs::builtins::iterator | mod
@@ -2411,6 +2421,7 @@ quickjs::builtins::temporal | mod
 quickjs::builtins::temporal::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
 quickjs::builtins::temporal::instant_nanoseconds_of | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<i128>
 quickjs::builtins::temporal::plain | mod
+quickjs::builtins::temporal::plain::calendar_of_value | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<String>
 quickjs::builtins::temporal::plain::clock_of_value | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<quickjs_intl::temporal::TimeFields>
 quickjs::builtins::temporal::plain::formattable_of | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<quickjs_intl::temporal::IsoFields>
 quickjs::builtins::temporal::plain::is_temporal_object | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
@@ -2419,6 +2430,7 @@ quickjs::builtins::temporal::plain::is_zoned_date_time | fn(interp: &crate::inte
 quickjs::builtins::temporal::plain::iso_fields_millis | fn(fields: quickjs_intl::temporal::IsoFields) -> f64
 quickjs::builtins::temporal::plain::kind_of_value | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<Kind>
 quickjs::builtins::temporal::plain::plain_millis | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<(f64, quickjs_intl::intl::datetime::TemporalKind)>
+quickjs::builtins::temporal::zoned | mod
 quickjs::builtins::this_object | fn(interp: &mut crate::interp::Interp<'_>, this: &crate::value::Value) -> crate::interp::JsResult<js_gc::Gc<crate::object::JsObject>>
 quickjs::builtins::this_string | fn(interp: &crate::interp::Interp<'_>, this: &crate::value::Value) -> Option<String>
 quickjs::builtins::to_string_wtf8 | fn(interp: &mut crate::interp::Interp<'_>, value: &crate::value::Value) -> crate::interp::JsResult<crate::value::Wtf8>
@@ -2680,6 +2692,7 @@ quickjs::interp::Interp::to_string_strict() | fn(&mut self, value: &Value) -> Js
 quickjs::interp::Interp::type_error() | fn(&self, message: impl AsRef<str>) -> Signal
 quickjs::interp::Interp::using_method_for() | fn(&mut self, value: &Value, await_form: bool) -> JsResult<Value>
 quickjs::interp::Interp::with_intl() | fn(heap: &Heap, intl: bool) -> Interp<'a>
+quickjs::interp::Interp::with_namespaces() | fn(heap: &Heap, intl: bool, temporal: bool) -> Interp<'a>
 quickjs::interp::Job | enum [non_exhaustive]
 quickjs::interp::Job::GeneratorResume | variant
 quickjs::interp::Job::Import | variant
@@ -3352,9 +3365,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 1107 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 1248 promised, 0 internal
 
-## promised (1107 items)
+## promised (1248 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3525,6 +3538,7 @@ quickjs_intl::intl::datetime::ResolvedFields::hour12() | fn(&self) -> Option<boo
 quickjs_intl::intl::datetime::TemporalKind | enum
 quickjs_intl::intl::datetime::TemporalKind::Date | variant
 quickjs_intl::intl::datetime::TemporalKind::DateTime | variant
+quickjs_intl::intl::datetime::TemporalKind::Instant | variant
 quickjs_intl::intl::datetime::TemporalKind::MonthDay | variant
 quickjs_intl::intl::datetime::TemporalKind::Time | variant
 quickjs_intl::intl::datetime::TemporalKind::YearMonth | variant
@@ -3623,6 +3637,7 @@ quickjs_intl::intl::datetime::options::Mode::Styles | variant
 quickjs_intl::intl::datetime::options::TemporalKind | enum
 quickjs_intl::intl::datetime::options::TemporalKind::Date | variant
 quickjs_intl::intl::datetime::options::TemporalKind::DateTime | variant
+quickjs_intl::intl::datetime::options::TemporalKind::Instant | variant
 quickjs_intl::intl::datetime::options::TemporalKind::MonthDay | variant
 quickjs_intl::intl::datetime::options::TemporalKind::Time | variant
 quickjs_intl::intl::datetime::options::TemporalKind::YearMonth | variant
@@ -3995,15 +4010,18 @@ quickjs_intl::temporal::Duration::abs() | fn(&self) -> Self
 quickjs_intl::temporal::Duration::add() | fn(&self, other: &Self) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Duration::blank() | fn() -> Result<Self, TemporalError>
 quickjs_intl::temporal::Duration::compare() | fn(&self, other: &Self) -> Result<i32, TemporalError>
+quickjs_intl::temporal::Duration::compare_relative_to() | fn(&self, other: &Self, relative_to: Option<super::RelativeTo>) -> Result<i32, TemporalError>
 quickjs_intl::temporal::Duration::fields() | fn(&self) -> [i128; 10]
 quickjs_intl::temporal::Duration::from_partial() | fn(partial: PartialDuration) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Duration::from_str() | fn(text: &str) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Duration::is_zero() | fn(&self) -> bool
 quickjs_intl::temporal::Duration::negated() | fn(&self) -> Self
 quickjs_intl::temporal::Duration::new() | fn(years: i64, months: i64, weeks: i64, days: i64, hours: i64, minutes: i64, seconds: i64, milliseconds: i64, microseconds: i128, nanoseconds: i128) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Duration::round() | fn(&self, options: temporal_rs::options::RoundingOptions, relative_to: Option<super::RelativeTo>) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Duration::sign() | fn(&self) -> i32
 quickjs_intl::temporal::Duration::subtract() | fn(&self, other: &Self) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Duration::to_iso_string() | fn(&self) -> Result<String, TemporalError>
+quickjs_intl::temporal::Duration::to_iso_string_with() | fn(&self, options: super::ToStringOptions) -> Result<String, TemporalError>
 quickjs_intl::temporal::Duration::total() | fn(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError>
 quickjs_intl::temporal::Duration::total_relative_to() | fn(&self, unit: temporal_rs::options::Unit, relative_to: Option<super::RelativeTo>) -> Result<f64, TemporalError>
 quickjs_intl::temporal::ErrorKind | enum
@@ -4023,14 +4041,15 @@ quickjs_intl::temporal::Instant::epoch_nanoseconds() | fn(&self) -> i128
 quickjs_intl::temporal::Instant::equals() | fn(&self, other: &Self) -> bool
 quickjs_intl::temporal::Instant::from_epoch_milliseconds() | fn(milliseconds: i64) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Instant::from_epoch_nanoseconds() | fn(nanoseconds: i128) -> Result<Self, TemporalError>
+quickjs_intl::temporal::Instant::from_rs() | fn(inner: temporal_rs::Instant) -> Self
 quickjs_intl::temporal::Instant::from_zoned_epoch_nanoseconds() | fn(nanoseconds: i128) -> Option<Self>
 quickjs_intl::temporal::Instant::round() | fn(&self, options: RoundingOptions) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Instant::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::Instant::subtract() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
 quickjs_intl::temporal::Instant::to_iso_string() | fn(&self, time_zone: Option<temporal_rs::TimeZone>, options: ToStringOptions) -> Result<String, TemporalError>
 quickjs_intl::temporal::Instant::to_json() | fn(&self) -> Result<String, TemporalError>
-quickjs_intl::temporal::Instant::to_zoned_iso() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::now::ZonedFields, TemporalError>
-quickjs_intl::temporal::Instant::to_zoned_iso_with_epoch() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::Instant::to_zoned_iso() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::ZonedDateTime, TemporalError>
+quickjs_intl::temporal::Instant::to_zoned_iso_with_epoch() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::ZonedDateTime, TemporalError>
 quickjs_intl::temporal::Instant::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::IsoFields | struct
 quickjs_intl::temporal::IsoFields.day | field u8
@@ -4046,7 +4065,7 @@ quickjs_intl::temporal::Now | unit struct
 quickjs_intl::temporal::Now::instant() | fn() -> Result<super::Instant, TemporalError>
 quickjs_intl::temporal::Now::iso_fields() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<IsoFields, TemporalError>
 quickjs_intl::temporal::Now::time_zone_id() | fn() -> String
-quickjs_intl::temporal::Now::zoned_iso() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<ZonedFields, TemporalError>
+quickjs_intl::temporal::Now::zoned_iso() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<super::ZonedDateTime, TemporalError>
 quickjs_intl::temporal::PlainDate | struct
 quickjs_intl::temporal::PlainDate::add() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainDate::calendar() | fn(&self) -> Calendar
@@ -4064,6 +4083,7 @@ quickjs_intl::temporal::PlainDate::era_year() | fn(&self) -> Option<i32>
 quickjs_intl::temporal::PlainDate::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainDate::from_iso_fields_constrain() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainDate::from_partial() | fn(fields: CalendarFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDate::from_rs() | fn(inner: temporal_rs::PlainDate) -> Self
 quickjs_intl::temporal::PlainDate::from_str() | fn(text: &str) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainDate::in_leap_year() | fn(&self) -> bool
 quickjs_intl::temporal::PlainDate::iso_date() | fn(&self) -> (i32, u8, u8)
@@ -4077,7 +4097,7 @@ quickjs_intl::temporal::PlainDate::subtract() | fn(&self, duration: &super::Dura
 quickjs_intl::temporal::PlainDate::to_iso_string() | fn(&self, display: DisplayCalendar) -> String
 quickjs_intl::temporal::PlainDate::to_plain_month_day() | fn(&self) -> Result<PlainMonthDay, TemporalError>
 quickjs_intl::temporal::PlainDate::to_plain_year_month() | fn(&self) -> Result<PlainYearMonth, TemporalError>
-quickjs_intl::temporal::PlainDate::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, time: Option<PlainTime>) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::PlainDate::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, time: Option<PlainTime>) -> Result<super::ZonedDateTime, TemporalError>
 quickjs_intl::temporal::PlainDate::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::PlainDate::week_of_year() | fn(&self) -> Option<u8>
 quickjs_intl::temporal::PlainDate::with() | fn(&self, fields: CalendarFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
@@ -4100,6 +4120,7 @@ quickjs_intl::temporal::PlainDateTime::era() | fn(&self) -> Option<String>
 quickjs_intl::temporal::PlainDateTime::era_year() | fn(&self) -> Option<i32>
 quickjs_intl::temporal::PlainDateTime::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainDateTime::from_partial() | fn(fields: CalendarFields, time: TimeFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainDateTime::from_rs() | fn(inner: temporal_rs::PlainDateTime) -> Self
 quickjs_intl::temporal::PlainDateTime::from_str() | fn(text: &str) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainDateTime::hour() | fn(&self) -> u8
 quickjs_intl::temporal::PlainDateTime::in_leap_year() | fn(&self) -> bool
@@ -4117,7 +4138,7 @@ quickjs_intl::temporal::PlainDateTime::second() | fn(&self) -> u8
 quickjs_intl::temporal::PlainDateTime::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::PlainDateTime::subtract() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainDateTime::to_iso_string() | fn(&self, options: temporal_rs::options::ToStringRoundingOptions, display: DisplayCalendar) -> Result<String, TemporalError>
-quickjs_intl::temporal::PlainDateTime::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, disambiguation: temporal_rs::options::Disambiguation) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::PlainDateTime::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, disambiguation: temporal_rs::options::Disambiguation) -> Result<super::ZonedDateTime, TemporalError>
 quickjs_intl::temporal::PlainDateTime::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::PlainDateTime::week_of_year() | fn(&self) -> Option<u8>
 quickjs_intl::temporal::PlainDateTime::with() | fn(&self, fields: CalendarFields, time: PartialTime, overflow: Option<Overflow>) -> Result<Self, TemporalError>
@@ -4143,6 +4164,7 @@ quickjs_intl::temporal::PlainTime::compare() | fn(&self, other: &Self) -> Orderi
 quickjs_intl::temporal::PlainTime::equals() | fn(&self, other: &Self) -> bool
 quickjs_intl::temporal::PlainTime::from_iso_fields() | fn(fields: IsoFields) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainTime::from_partial() | fn(fields: TimeFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::PlainTime::from_rs() | fn(inner: temporal_rs::PlainTime) -> Self
 quickjs_intl::temporal::PlainTime::from_str() | fn(text: &str) -> Result<Self, TemporalError>
 quickjs_intl::temporal::PlainTime::hour() | fn(&self) -> u8
 quickjs_intl::temporal::PlainTime::iso_fields() | fn(&self) -> IsoFields
@@ -4204,6 +4226,61 @@ quickjs_intl::temporal::ToStringOptions.fractional_second_digits | field Option<
 quickjs_intl::temporal::ToStringOptions.rounding_mode | field Option<temporal_rs::options::RoundingMode>
 quickjs_intl::temporal::ToStringOptions.smallest_unit | field Option<temporal_rs::options::Unit>
 quickjs_intl::temporal::ToStringOptions::to_rs() | fn(self) -> temporal_rs::options::ToStringRoundingOptions
+quickjs_intl::temporal::ZonedDateTime | struct
+quickjs_intl::temporal::ZonedDateTime::add() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::calendar() | fn(&self) -> temporal_rs::Calendar
+quickjs_intl::temporal::ZonedDateTime::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::ZonedDateTime::compare() | fn(&self, other: &Self) -> core::cmp::Ordering
+quickjs_intl::temporal::ZonedDateTime::day() | fn(&self) -> u8
+quickjs_intl::temporal::ZonedDateTime::day_of_week() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::day_of_year() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::days_in_month() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::days_in_week() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::days_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::epoch_milliseconds() | fn(&self) -> i64
+quickjs_intl::temporal::ZonedDateTime::epoch_nanoseconds() | fn(&self) -> i128
+quickjs_intl::temporal::ZonedDateTime::equals() | fn(&self, other: &Self) -> Result<bool, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::era() | fn(&self) -> Option<String>
+quickjs_intl::temporal::ZonedDateTime::era_year() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::ZonedDateTime::from_partial() | fn(calendar: temporal_rs::Calendar, time_zone: Option<temporal_rs::TimeZone>, fields: ZonedFieldsInput, overflow: Option<Overflow>, disambiguation: Option<Disambiguation>, offset_option: Option<OffsetDisambiguation>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::from_rs() | fn(inner: temporal_rs::ZonedDateTime) -> Self
+quickjs_intl::temporal::ZonedDateTime::from_str() | fn(text: &str, disambiguation: Disambiguation, offset_option: OffsetDisambiguation) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::get_time_zone_transition() | fn(&self, direction: TransitionDirection) -> Result<Option<Self>, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::hour() | fn(&self) -> u8
+quickjs_intl::temporal::ZonedDateTime::hours_in_day() | fn(&self) -> Result<f64, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::in_leap_year() | fn(&self) -> bool
+quickjs_intl::temporal::ZonedDateTime::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::ZonedDateTime::microsecond() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::millisecond() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::minute() | fn(&self) -> u8
+quickjs_intl::temporal::ZonedDateTime::month() | fn(&self) -> u8
+quickjs_intl::temporal::ZonedDateTime::month_code() | fn(&self) -> temporal_rs::MonthCode
+quickjs_intl::temporal::ZonedDateTime::months_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::nanosecond() | fn(&self) -> u16
+quickjs_intl::temporal::ZonedDateTime::new() | fn(epoch_nanoseconds: i128, time_zone: temporal_rs::TimeZone, calendar: temporal_rs::Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::offset() | fn(&self) -> String
+quickjs_intl::temporal::ZonedDateTime::offset_nanoseconds() | fn(&self) -> i64
+quickjs_intl::temporal::ZonedDateTime::round() | fn(&self, options: RoundingOptions) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::second() | fn(&self) -> u8
+quickjs_intl::temporal::ZonedDateTime::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::start_of_day() | fn(&self) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::subtract() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::time_zone() | fn(&self) -> temporal_rs::TimeZone
+quickjs_intl::temporal::ZonedDateTime::time_zone_id() | fn(&self) -> String
+quickjs_intl::temporal::ZonedDateTime::to_fields() | fn(&self) -> ZonedFields
+quickjs_intl::temporal::ZonedDateTime::to_instant() | fn(&self) -> super::Instant
+quickjs_intl::temporal::ZonedDateTime::to_iso_string() | fn(&self, display_offset: DisplayOffset, display_time_zone: DisplayTimeZone, display_calendar: DisplayCalendar, options: ToStringRoundingOptions) -> Result<String, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::to_plain_date() | fn(&self) -> super::PlainDate
+quickjs_intl::temporal::ZonedDateTime::to_plain_date_time() | fn(&self) -> super::PlainDateTime
+quickjs_intl::temporal::ZonedDateTime::to_plain_time() | fn(&self) -> super::PlainTime
+quickjs_intl::temporal::ZonedDateTime::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::week_of_year() | fn(&self) -> Option<u8>
+quickjs_intl::temporal::ZonedDateTime::with() | fn(&self, fields: ZonedFieldsInput, disambiguation: Option<Disambiguation>, offset_option: Option<OffsetDisambiguation>, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::with_calendar() | fn(&self, calendar: temporal_rs::Calendar) -> Self
+quickjs_intl::temporal::ZonedDateTime::with_plain_time() | fn(&self, time: Option<super::PlainTime>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::with_time_zone() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<Self, TemporalError>
+quickjs_intl::temporal::ZonedDateTime::year() | fn(&self) -> i32
+quickjs_intl::temporal::ZonedDateTime::year_of_week() | fn(&self) -> Option<i32>
 quickjs_intl::temporal::ZonedFields | struct
 quickjs_intl::temporal::ZonedFields.epoch_nanoseconds | field i128
 quickjs_intl::temporal::ZonedFields.fields | field IsoFields
@@ -4215,15 +4292,18 @@ quickjs_intl::temporal::duration::Duration::abs() | fn(&self) -> Self
 quickjs_intl::temporal::duration::Duration::add() | fn(&self, other: &Self) -> Result<Self, TemporalError>
 quickjs_intl::temporal::duration::Duration::blank() | fn() -> Result<Self, TemporalError>
 quickjs_intl::temporal::duration::Duration::compare() | fn(&self, other: &Self) -> Result<i32, TemporalError>
+quickjs_intl::temporal::duration::Duration::compare_relative_to() | fn(&self, other: &Self, relative_to: Option<super::RelativeTo>) -> Result<i32, TemporalError>
 quickjs_intl::temporal::duration::Duration::fields() | fn(&self) -> [i128; 10]
 quickjs_intl::temporal::duration::Duration::from_partial() | fn(partial: PartialDuration) -> Result<Self, TemporalError>
 quickjs_intl::temporal::duration::Duration::from_str() | fn(text: &str) -> Result<Self, TemporalError>
 quickjs_intl::temporal::duration::Duration::is_zero() | fn(&self) -> bool
 quickjs_intl::temporal::duration::Duration::negated() | fn(&self) -> Self
 quickjs_intl::temporal::duration::Duration::new() | fn(years: i64, months: i64, weeks: i64, days: i64, hours: i64, minutes: i64, seconds: i64, milliseconds: i64, microseconds: i128, nanoseconds: i128) -> Result<Self, TemporalError>
+quickjs_intl::temporal::duration::Duration::round() | fn(&self, options: temporal_rs::options::RoundingOptions, relative_to: Option<super::RelativeTo>) -> Result<Self, TemporalError>
 quickjs_intl::temporal::duration::Duration::sign() | fn(&self) -> i32
 quickjs_intl::temporal::duration::Duration::subtract() | fn(&self, other: &Self) -> Result<Self, TemporalError>
 quickjs_intl::temporal::duration::Duration::to_iso_string() | fn(&self) -> Result<String, TemporalError>
+quickjs_intl::temporal::duration::Duration::to_iso_string_with() | fn(&self, options: super::ToStringOptions) -> Result<String, TemporalError>
 quickjs_intl::temporal::duration::Duration::total() | fn(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError>
 quickjs_intl::temporal::duration::Duration::total_relative_to() | fn(&self, unit: temporal_rs::options::Unit, relative_to: Option<super::RelativeTo>) -> Result<f64, TemporalError>
 quickjs_intl::temporal::error | mod
@@ -4247,14 +4327,15 @@ quickjs_intl::temporal::instant::Instant::epoch_nanoseconds() | fn(&self) -> i12
 quickjs_intl::temporal::instant::Instant::equals() | fn(&self, other: &Self) -> bool
 quickjs_intl::temporal::instant::Instant::from_epoch_milliseconds() | fn(milliseconds: i64) -> Result<Self, TemporalError>
 quickjs_intl::temporal::instant::Instant::from_epoch_nanoseconds() | fn(nanoseconds: i128) -> Result<Self, TemporalError>
+quickjs_intl::temporal::instant::Instant::from_rs() | fn(inner: temporal_rs::Instant) -> Self
 quickjs_intl::temporal::instant::Instant::from_zoned_epoch_nanoseconds() | fn(nanoseconds: i128) -> Option<Self>
 quickjs_intl::temporal::instant::Instant::round() | fn(&self, options: RoundingOptions) -> Result<Self, TemporalError>
 quickjs_intl::temporal::instant::Instant::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::instant::Instant::subtract() | fn(&self, duration: &super::Duration) -> Result<Self, TemporalError>
 quickjs_intl::temporal::instant::Instant::to_iso_string() | fn(&self, time_zone: Option<temporal_rs::TimeZone>, options: ToStringOptions) -> Result<String, TemporalError>
 quickjs_intl::temporal::instant::Instant::to_json() | fn(&self) -> Result<String, TemporalError>
-quickjs_intl::temporal::instant::Instant::to_zoned_iso() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::now::ZonedFields, TemporalError>
-quickjs_intl::temporal::instant::Instant::to_zoned_iso_with_epoch() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::instant::Instant::to_zoned_iso() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::ZonedDateTime, TemporalError>
+quickjs_intl::temporal::instant::Instant::to_zoned_iso_with_epoch() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<super::ZonedDateTime, TemporalError>
 quickjs_intl::temporal::instant::Instant::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::now | mod
 quickjs_intl::temporal::now::IsoFields | struct
@@ -4271,7 +4352,7 @@ quickjs_intl::temporal::now::Now | unit struct
 quickjs_intl::temporal::now::Now::instant() | fn() -> Result<super::Instant, TemporalError>
 quickjs_intl::temporal::now::Now::iso_fields() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<IsoFields, TemporalError>
 quickjs_intl::temporal::now::Now::time_zone_id() | fn() -> String
-quickjs_intl::temporal::now::Now::zoned_iso() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<ZonedFields, TemporalError>
+quickjs_intl::temporal::now::Now::zoned_iso() | fn(time_zone: Option<temporal_rs::TimeZone>) -> Result<super::ZonedDateTime, TemporalError>
 quickjs_intl::temporal::now::ZonedFields | struct
 quickjs_intl::temporal::now::ZonedFields.epoch_nanoseconds | field i128
 quickjs_intl::temporal::now::ZonedFields.fields | field IsoFields
@@ -4309,6 +4390,7 @@ quickjs_intl::temporal::plain::PlainDate::era_year() | fn(&self) -> Option<i32>
 quickjs_intl::temporal::plain::PlainDate::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
 quickjs_intl::temporal::plain::PlainDate::from_iso_fields_constrain() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
 quickjs_intl::temporal::plain::PlainDate::from_partial() | fn(fields: CalendarFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::from_rs() | fn(inner: temporal_rs::PlainDate) -> Self
 quickjs_intl::temporal::plain::PlainDate::from_str() | fn(text: &str) -> Result<Self, TemporalError>
 quickjs_intl::temporal::plain::PlainDate::in_leap_year() | fn(&self) -> bool
 quickjs_intl::temporal::plain::PlainDate::iso_date() | fn(&self) -> (i32, u8, u8)
@@ -4322,7 +4404,7 @@ quickjs_intl::temporal::plain::PlainDate::subtract() | fn(&self, duration: &supe
 quickjs_intl::temporal::plain::PlainDate::to_iso_string() | fn(&self, display: DisplayCalendar) -> String
 quickjs_intl::temporal::plain::PlainDate::to_plain_month_day() | fn(&self) -> Result<PlainMonthDay, TemporalError>
 quickjs_intl::temporal::plain::PlainDate::to_plain_year_month() | fn(&self) -> Result<PlainYearMonth, TemporalError>
-quickjs_intl::temporal::plain::PlainDate::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, time: Option<PlainTime>) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::plain::PlainDate::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, time: Option<PlainTime>) -> Result<super::ZonedDateTime, TemporalError>
 quickjs_intl::temporal::plain::PlainDate::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::plain::PlainDate::week_of_year() | fn(&self) -> Option<u8>
 quickjs_intl::temporal::plain::PlainDate::with() | fn(&self, fields: CalendarFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
@@ -4345,6 +4427,7 @@ quickjs_intl::temporal::plain::PlainDateTime::era() | fn(&self) -> Option<String
 quickjs_intl::temporal::plain::PlainDateTime::era_year() | fn(&self) -> Option<i32>
 quickjs_intl::temporal::plain::PlainDateTime::from_iso_fields() | fn(fields: IsoFields, calendar: Calendar) -> Result<Self, TemporalError>
 quickjs_intl::temporal::plain::PlainDateTime::from_partial() | fn(fields: CalendarFields, time: TimeFields, calendar: Calendar, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::from_rs() | fn(inner: temporal_rs::PlainDateTime) -> Self
 quickjs_intl::temporal::plain::PlainDateTime::from_str() | fn(text: &str) -> Result<Self, TemporalError>
 quickjs_intl::temporal::plain::PlainDateTime::hour() | fn(&self) -> u8
 quickjs_intl::temporal::plain::PlainDateTime::in_leap_year() | fn(&self) -> bool
@@ -4362,7 +4445,7 @@ quickjs_intl::temporal::plain::PlainDateTime::second() | fn(&self) -> u8
 quickjs_intl::temporal::plain::PlainDateTime::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::plain::PlainDateTime::subtract() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
 quickjs_intl::temporal::plain::PlainDateTime::to_iso_string() | fn(&self, options: temporal_rs::options::ToStringRoundingOptions, display: DisplayCalendar) -> Result<String, TemporalError>
-quickjs_intl::temporal::plain::PlainDateTime::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, disambiguation: temporal_rs::options::Disambiguation) -> Result<super::now::ZonedFields, TemporalError>
+quickjs_intl::temporal::plain::PlainDateTime::to_zoned_date_time() | fn(&self, time_zone: temporal_rs::TimeZone, disambiguation: temporal_rs::options::Disambiguation) -> Result<super::ZonedDateTime, TemporalError>
 quickjs_intl::temporal::plain::PlainDateTime::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
 quickjs_intl::temporal::plain::PlainDateTime::week_of_year() | fn(&self) -> Option<u8>
 quickjs_intl::temporal::plain::PlainDateTime::with() | fn(&self, fields: CalendarFields, time: PartialTime, overflow: Option<Overflow>) -> Result<Self, TemporalError>
@@ -4388,6 +4471,7 @@ quickjs_intl::temporal::plain::PlainTime::compare() | fn(&self, other: &Self) ->
 quickjs_intl::temporal::plain::PlainTime::equals() | fn(&self, other: &Self) -> bool
 quickjs_intl::temporal::plain::PlainTime::from_iso_fields() | fn(fields: IsoFields) -> Result<Self, TemporalError>
 quickjs_intl::temporal::plain::PlainTime::from_partial() | fn(fields: TimeFields, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::plain::PlainTime::from_rs() | fn(inner: temporal_rs::PlainTime) -> Self
 quickjs_intl::temporal::plain::PlainTime::from_str() | fn(text: &str) -> Result<Self, TemporalError>
 quickjs_intl::temporal::plain::PlainTime::hour() | fn(&self) -> u8
 quickjs_intl::temporal::plain::PlainTime::iso_fields() | fn(&self) -> IsoFields
@@ -4449,7 +4533,10 @@ quickjs_intl::temporal::types::DateTimeFields | re-export of temporal_rs::fields
 quickjs_intl::temporal::types::DifferenceSettings | re-export of temporal_rs::options::DifferenceSettings
 quickjs_intl::temporal::types::Disambiguation | re-export of temporal_rs::options::Disambiguation
 quickjs_intl::temporal::types::DisplayCalendar | re-export of temporal_rs::options::DisplayCalendar
+quickjs_intl::temporal::types::DisplayOffset | re-export of temporal_rs::options::DisplayOffset
+quickjs_intl::temporal::types::DisplayTimeZone | re-export of temporal_rs::options::DisplayTimeZone
 quickjs_intl::temporal::types::MonthCode | re-export of temporal_rs::MonthCode
+quickjs_intl::temporal::types::OffsetDisambiguation | re-export of temporal_rs::options::OffsetDisambiguation
 quickjs_intl::temporal::types::Overflow | re-export of temporal_rs::options::Overflow
 quickjs_intl::temporal::types::PartialDate | re-export of temporal_rs::partial::PartialDate
 quickjs_intl::temporal::types::PartialDateTime | re-export of temporal_rs::partial::PartialDateTime
@@ -4461,18 +4548,87 @@ quickjs_intl::temporal::types::RoundingMode | re-export of temporal_rs::options:
 quickjs_intl::temporal::types::RoundingOptions | re-export of temporal_rs::options::RoundingOptions
 quickjs_intl::temporal::types::TimeZone | re-export of temporal_rs::TimeZone
 quickjs_intl::temporal::types::ToStringRoundingOptions | re-export of temporal_rs::options::ToStringRoundingOptions
+quickjs_intl::temporal::types::TransitionDirection | re-export of temporal_rs::provider::TransitionDirection
 quickjs_intl::temporal::types::Unit | re-export of temporal_rs::options::Unit
+quickjs_intl::temporal::types::UtcOffset | re-export of temporal_rs::UtcOffset
 quickjs_intl::temporal::types::YearMonthCalendarFields | re-export of temporal_rs::fields::YearMonthCalendarFields
+quickjs_intl::temporal::zoned | mod
+quickjs_intl::temporal::zoned::ParsedZoned | struct
+quickjs_intl::temporal::zoned::ParsedZoned::parse() | fn(text: &str) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ParsedZoned::resolve() | fn(self, disambiguation: Disambiguation, offset_option: OffsetDisambiguation) -> Result<ZonedDateTime, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime | struct
+quickjs_intl::temporal::zoned::ZonedDateTime::add() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::calendar() | fn(&self) -> temporal_rs::Calendar
+quickjs_intl::temporal::zoned::ZonedDateTime::calendar_id() | fn(&self) -> &str
+quickjs_intl::temporal::zoned::ZonedDateTime::compare() | fn(&self, other: &Self) -> core::cmp::Ordering
+quickjs_intl::temporal::zoned::ZonedDateTime::day() | fn(&self) -> u8
+quickjs_intl::temporal::zoned::ZonedDateTime::day_of_week() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::day_of_year() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::days_in_month() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::days_in_week() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::days_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::epoch_milliseconds() | fn(&self) -> i64
+quickjs_intl::temporal::zoned::ZonedDateTime::epoch_nanoseconds() | fn(&self) -> i128
+quickjs_intl::temporal::zoned::ZonedDateTime::equals() | fn(&self, other: &Self) -> Result<bool, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::era() | fn(&self) -> Option<String>
+quickjs_intl::temporal::zoned::ZonedDateTime::era_year() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::zoned::ZonedDateTime::from_partial() | fn(calendar: temporal_rs::Calendar, time_zone: Option<temporal_rs::TimeZone>, fields: ZonedFieldsInput, overflow: Option<Overflow>, disambiguation: Option<Disambiguation>, offset_option: Option<OffsetDisambiguation>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::from_rs() | fn(inner: temporal_rs::ZonedDateTime) -> Self
+quickjs_intl::temporal::zoned::ZonedDateTime::from_str() | fn(text: &str, disambiguation: Disambiguation, offset_option: OffsetDisambiguation) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::get_time_zone_transition() | fn(&self, direction: TransitionDirection) -> Result<Option<Self>, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::hour() | fn(&self) -> u8
+quickjs_intl::temporal::zoned::ZonedDateTime::hours_in_day() | fn(&self) -> Result<f64, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::in_leap_year() | fn(&self) -> bool
+quickjs_intl::temporal::zoned::ZonedDateTime::iso_fields() | fn(&self) -> IsoFields
+quickjs_intl::temporal::zoned::ZonedDateTime::microsecond() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::millisecond() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::minute() | fn(&self) -> u8
+quickjs_intl::temporal::zoned::ZonedDateTime::month() | fn(&self) -> u8
+quickjs_intl::temporal::zoned::ZonedDateTime::month_code() | fn(&self) -> temporal_rs::MonthCode
+quickjs_intl::temporal::zoned::ZonedDateTime::months_in_year() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::nanosecond() | fn(&self) -> u16
+quickjs_intl::temporal::zoned::ZonedDateTime::new() | fn(epoch_nanoseconds: i128, time_zone: temporal_rs::TimeZone, calendar: temporal_rs::Calendar) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::offset() | fn(&self) -> String
+quickjs_intl::temporal::zoned::ZonedDateTime::offset_nanoseconds() | fn(&self) -> i64
+quickjs_intl::temporal::zoned::ZonedDateTime::round() | fn(&self, options: RoundingOptions) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::second() | fn(&self) -> u8
+quickjs_intl::temporal::zoned::ZonedDateTime::since() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::start_of_day() | fn(&self) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::subtract() | fn(&self, duration: &super::Duration, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::time_zone() | fn(&self) -> temporal_rs::TimeZone
+quickjs_intl::temporal::zoned::ZonedDateTime::time_zone_id() | fn(&self) -> String
+quickjs_intl::temporal::zoned::ZonedDateTime::to_fields() | fn(&self) -> ZonedFields
+quickjs_intl::temporal::zoned::ZonedDateTime::to_instant() | fn(&self) -> super::Instant
+quickjs_intl::temporal::zoned::ZonedDateTime::to_iso_string() | fn(&self, display_offset: DisplayOffset, display_time_zone: DisplayTimeZone, display_calendar: DisplayCalendar, options: ToStringRoundingOptions) -> Result<String, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::to_plain_date() | fn(&self) -> super::PlainDate
+quickjs_intl::temporal::zoned::ZonedDateTime::to_plain_date_time() | fn(&self) -> super::PlainDateTime
+quickjs_intl::temporal::zoned::ZonedDateTime::to_plain_time() | fn(&self) -> super::PlainTime
+quickjs_intl::temporal::zoned::ZonedDateTime::until() | fn(&self, other: &Self, settings: DifferenceSettings) -> Result<super::Duration, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::week_of_year() | fn(&self) -> Option<u8>
+quickjs_intl::temporal::zoned::ZonedDateTime::with() | fn(&self, fields: ZonedFieldsInput, disambiguation: Option<Disambiguation>, offset_option: Option<OffsetDisambiguation>, overflow: Option<Overflow>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::with_calendar() | fn(&self, calendar: temporal_rs::Calendar) -> Self
+quickjs_intl::temporal::zoned::ZonedDateTime::with_plain_time() | fn(&self, time: Option<super::PlainTime>) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::with_time_zone() | fn(&self, time_zone: temporal_rs::TimeZone) -> Result<Self, TemporalError>
+quickjs_intl::temporal::zoned::ZonedDateTime::year() | fn(&self) -> i32
+quickjs_intl::temporal::zoned::ZonedDateTime::year_of_week() | fn(&self) -> Option<i32>
+quickjs_intl::temporal::zoned::ZonedFieldsInput | struct
+quickjs_intl::temporal::zoned::ZonedFieldsInput.calendar_fields | field temporal_rs::fields::CalendarFields
+quickjs_intl::temporal::zoned::ZonedFieldsInput.offset | field Option<temporal_rs::UtcOffset>
+quickjs_intl::temporal::zoned::ZonedFieldsInput.time | field temporal_rs::partial::PartialTime
+quickjs_intl::temporal::zoned::parse_offset | fn(text: &str) -> Result<temporal_rs::UtcOffset, super::error::TemporalError>
+quickjs_intl::temporal::zoned::time_zone_from_str | fn(text: &str) -> Result<temporal_rs::TimeZone, super::error::TemporalError>
 
 ## internal (0 items)
 
 
-# quickjs-capi (lib `quickjs`) — 282 promised, 373 internal
+# quickjs-capi (lib `quickjs`) — 284 promised, 375 internal
 
-## promised (282 items)
+## promised (284 items)
 
 quickjs::JsContext | struct
 quickjs::JsContext::attached() | fn(runtime: *mut JsRuntime) -> JsContext
+quickjs::JsContext::enable_intl() | fn(&self) -> bool
+quickjs::JsContext::enable_temporal() | fn(&self) -> bool
 quickjs::JsContext::has_pending() | fn(&self) -> bool
 quickjs::JsContext::install_interrupt_hook() | fn(&self)
 quickjs::JsContext::module_table() | fn(&self) -> &RefCell<Vec<*mut crate::cdefs::JsModuleDef>>
@@ -4754,7 +4910,7 @@ quickjs::jsvalue::new_float64 | fn(value: f64) -> JsValue
 quickjs::jsvalue::new_int32 | const fn(value: i32) -> JsValue
 quickjs::release | unsafe fn(value: crate::jsvalue::JsValue)
 
-## internal (373 items)
+## internal (375 items)
 
 quickjs::alloc | mod
 quickjs::alloc::ALIGN | const usize
@@ -4913,7 +5069,7 @@ quickjs::intrinsics | mod
 quickjs::intrinsics::JS_AddIntrinsicBaseObjects | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_AddIntrinsicDate | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_AddIntrinsicEval | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicIntl | fn(_ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicIntl | unsafe fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_AddIntrinsicJSON | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_AddIntrinsicMapSet | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_AddIntrinsicPromise | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
@@ -4921,7 +5077,7 @@ quickjs::intrinsics::JS_AddIntrinsicProxy | fn(ctx: *mut crate::runtime::JsConte
 quickjs::intrinsics::JS_AddIntrinsicRegExp | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_AddIntrinsicRegExpCompiler | fn(_ctx: *mut crate::runtime::JsContext)
 quickjs::intrinsics::JS_AddIntrinsicStringNormalize | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
-quickjs::intrinsics::JS_AddIntrinsicTemporal | fn(_ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
+quickjs::intrinsics::JS_AddIntrinsicTemporal | unsafe fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_AddIntrinsicTypedArrays | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_AddIntrinsicWeakRef | fn(ctx: *mut crate::runtime::JsContext) -> core::ffi::c_int
 quickjs::intrinsics::JS_SetLocaleCallbacks | unsafe fn(_ctx: *mut crate::runtime::JsContext, _callbacks: *const core::ffi::c_void)
@@ -5037,6 +5193,8 @@ quickjs::runtime::JS_NewRuntime | fn() -> *mut JsRuntime
 quickjs::runtime::JS_Throw | unsafe fn(ctx: *mut JsContext, obj: crate::jsvalue::JsValue) -> crate::jsvalue::JsValue
 quickjs::runtime::JsContext | struct
 quickjs::runtime::JsContext::attached() | fn(runtime: *mut JsRuntime) -> JsContext
+quickjs::runtime::JsContext::enable_intl() | fn(&self) -> bool
+quickjs::runtime::JsContext::enable_temporal() | fn(&self) -> bool
 quickjs::runtime::JsContext::has_pending() | fn(&self) -> bool
 quickjs::runtime::JsContext::install_interrupt_hook() | fn(&self)
 quickjs::runtime::JsContext::module_table() | fn(&self) -> &RefCell<Vec<*mut crate::cdefs::JsModuleDef>>

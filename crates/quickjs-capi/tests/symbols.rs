@@ -51,7 +51,10 @@ pub const SYMBOLS: &[(&str, &str)] = &[
         "JS_AddIntrinsicEval",
         "yes — eval/Function compile at runtime already",
     ),
-    ("JS_AddIntrinsicIntl", "no — answers -1: there is no Intl"),
+    (
+        "JS_AddIntrinsicIntl",
+        "yes — installs Intl; -1 for a build without the intl feature",
+    ),
     ("JS_AddIntrinsicJSON", "yes — JSON is always installed"),
     (
         "JS_AddIntrinsicMapSet",
@@ -76,7 +79,7 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ),
     (
         "JS_AddIntrinsicTemporal",
-        "no — answers -1: Temporal is M13, unstarted",
+        "yes — installs Temporal; -1 for a build without the temporal feature",
     ),
     (
         "JS_AddIntrinsicTypedArrays",
@@ -928,6 +931,62 @@ fn reference_symbols() -> Option<Vec<String>> {
 // Building a context
 // ---------------------------------------------------------------------------
 
+/// `JS_AddIntrinsicTemporal` / `JS_AddIntrinsicIntl` are the two that really *install*
+/// something: the namespaces are features, so a build with them compiles the tables in but a
+/// fresh context still answers `typeof Temporal === "undefined"` — exactly the reference's
+/// `--experimental` split — until the host asks.
+///
+/// The call has to come **before** the context evaluates anything: the namespaces are
+/// installed while the realm is built, so a context that already has an interpreter can only
+/// be told `-1`.
+#[test]
+fn the_feature_intrinsics_switch_the_namespace_on() {
+    // A fresh context has neither namespace, whatever the build.
+    let plain = Engine::new();
+    assert_eq!(plain.text(plain.eval("typeof Temporal")), "undefined");
+    assert_eq!(plain.text(plain.eval("typeof Intl")), "undefined");
+
+    let engine = Engine::new();
+    // SAFETY: the context is live.
+    let answer = unsafe { quickjs::intrinsics::JS_AddIntrinsicTemporal(engine.context) };
+    let after = engine.eval("typeof Temporal");
+    if cfg!(feature = "temporal") {
+        assert_eq!(answer, 0, "a temporal build installs it");
+        assert_eq!(engine.text(after), "object");
+        // And it is a working `Temporal`, not just a name.
+        let year = engine.eval("new Temporal.PlainDate(2024, 2, 29).year");
+        assert_eq!(engine.text(year), "2024");
+    } else {
+        assert_eq!(answer, -1, "a build without the tables refuses");
+        assert_eq!(engine.text(after), "undefined");
+    }
+
+    let intl = Engine::new();
+    // SAFETY: the context is live.
+    let answer = unsafe { quickjs::intrinsics::JS_AddIntrinsicIntl(intl.context) };
+    let kind = intl.eval("typeof Intl");
+    if cfg!(feature = "intl") {
+        assert_eq!(answer, 0);
+        assert_eq!(intl.text(kind), "object");
+    } else {
+        assert_eq!(answer, -1);
+        assert_eq!(intl.text(kind), "undefined");
+    }
+
+    // Asking after the realm exists cannot be honoured, and says so.
+    if cfg!(feature = "temporal") {
+        let late = Engine::new();
+        let _ = late.eval("1");
+        // SAFETY: the context is live.
+        assert_eq!(
+            unsafe { quickjs::intrinsics::JS_AddIntrinsicTemporal(late.context) },
+            -1,
+            "a built realm cannot be retrofitted"
+        );
+        assert_eq!(late.text(late.eval("typeof Temporal")), "undefined");
+    }
+}
+
 #[test]
 fn intrinsics_are_either_installed_or_refused() {
     let engine = Engine::new();
@@ -949,12 +1008,18 @@ fn intrinsics_are_either_installed_or_refused() {
         ] {
             assert_eq!(call(engine.context), 0);
         }
-        // The two the engine does not have refuse, so a host learns now rather than at the
-        // first `new Intl.NumberFormat`.
-        assert_eq!(quickjs::intrinsics::JS_AddIntrinsicIntl(engine.context), -1);
+        // `Intl` / `Temporal` are features: a build without them refuses, so a host learns
+        // now rather than at the first `new Intl.NumberFormat`, and a build with them
+        // switches the namespace on and answers `0`.
+        // SAFETY: the context is live.
         assert_eq!(
-            quickjs::intrinsics::JS_AddIntrinsicTemporal(engine.context),
-            -1
+            unsafe { quickjs::intrinsics::JS_AddIntrinsicIntl(engine.context) },
+            if cfg!(feature = "intl") { 0 } else { -1 }
+        );
+        // SAFETY: the context is live.
+        assert_eq!(
+            unsafe { quickjs::intrinsics::JS_AddIntrinsicTemporal(engine.context) },
+            if cfg!(feature = "temporal") { 0 } else { -1 }
         );
         // The void one, called for its effect on the linker only.
         quickjs::intrinsics::JS_AddIntrinsicRegExpCompiler(engine.context);

@@ -615,6 +615,39 @@ impl JsContext {
         result
     }
 
+    /// `JS_AddIntrinsicIntl`: switch `Intl` on for this context, answering whether it is now
+    /// on.
+    ///
+    /// An *attached* context (the one a native module's `js_init_module` runs against) has
+    /// no engine of its own — its namespaces are the host's — so the honest answer there is
+    /// whether the interpreter that is already running has `Intl`.
+    pub fn enable_intl(&self) -> bool {
+        match &self.source {
+            ContextSource::Owned(engine) => {
+                let mut engine = engine.borrow_mut();
+                let engine: &mut engine::Context<'static> = &mut engine;
+                engine.set_intl(true)
+            }
+            ContextSource::Attached => current_interp()
+                .map(|interp| interp.realm.intl_enabled)
+                .unwrap_or(false),
+        }
+    }
+
+    /// `JS_AddIntrinsicTemporal`. See [`JsContext::enable_intl`].
+    pub fn enable_temporal(&self) -> bool {
+        match &self.source {
+            ContextSource::Owned(engine) => {
+                let mut engine = engine.borrow_mut();
+                let engine: &mut engine::Context<'static> = &mut engine;
+                engine.set_temporal(true)
+            }
+            ContextSource::Attached => current_interp()
+                .map(|interp| interp.realm.temporal_enabled)
+                .unwrap_or(false),
+        }
+    }
+
     /// Set the interpreter's stack budget, for a limit set after the context was created.
     pub fn set_stack_limit(&self, limit: usize) {
         if matches!(self.source, ContextSource::Attached) {

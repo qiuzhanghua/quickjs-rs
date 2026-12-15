@@ -31,7 +31,7 @@ outlives its symbol. The gaps are named and reasoned below.
 | | measured | value |
 |---|---|---|
 | exported symbols | reference's own list | **223** |
-| verdicts | exact / partial / refusing | **194 / 17 / 12** |
+| verdicts | exact / partial / refusing | **196 / 17 / 10** |
 | header | `include/quickjs.h` in this package | **shipped** |
 | engine behind the ABI, `test/built-ins` | test262 runnable | **18406/18406** (100.0%) |
 | engine behind the ABI, `test/language` | test262 runnable | **23740/23740** (100.0%) |
@@ -91,8 +91,11 @@ have to be bit-compatible:
 * `src/buffers.rs`, `src/builtins_typed.rs` — `ArrayBuffer`, the views, `JSON`,
   `SameValue`/`StrictEq`, and the `JSTypedArrayEnum` translation.
 * `src/intrinsics.rs` — the sixteen `JS_AddIntrinsic*` calls. A context here is born with
-  every intrinsic installed, so they answer `0`; `Intl` and `Temporal` are the two the engine
-  does not have and they answer `-1` rather than lying.
+  every intrinsic installed, so they answer `0`. `Intl` and `Temporal` are the two that are
+  *features*: with the `intl` / `temporal` cargo feature on they switch the namespace on for
+  that context and answer `0`, and without it they answer `-1` rather than lying. The call
+  has to come before the context evaluates anything — the namespaces are installed while the
+  realm is built — so a context that already ran code answers `-1`.
 * `src/module_api.rs` — `JS_LoadModule`, the loader hooks, module private values and names,
   `JS_DetectModule`, `JS_EvalThis`, `JS_WriteObject2`.
 * `src/state.rs` — limits (`JS_SetMemoryLimit`/`JS_SetMaxStackSize`/`JS_SetGCThreshold`), GC,
@@ -118,14 +121,17 @@ exception with no message, because there is no current context to describe it.
 
 ## Limitations
 
-Twenty-nine symbols are exported so a binding links, and either refuse or do a documented
+Twenty-seven symbols are exported so a binding links, and either refuse or do a documented
 subset rather than pretend. Grouped by why:
 
-* **Not in the engine at all** — `JS_AddIntrinsicIntl`, `JS_SetLocaleCallbacks` (no `Intl`,
-  no locale database; `toLocaleString` is `toString`), `JS_AddIntrinsicTemporal` (M13,
-  unstarted), `JS_SetSharedArrayBufferFunctions`, `JS_AtomicsSetAsyncWaker` (no threads, so
-  nothing waits), `JS_SetHostPromiseRejectionTracker` (the engine reports unhandled
-  rejections itself), `JS_SetIsHTMLDDA`.
+* **Not in the engine at all** — `JS_SetLocaleCallbacks` (no locale-callback channel: `Intl`
+  formats from its own tables and `toLocaleString` falls back to `toString`),
+  `JS_SetSharedArrayBufferFunctions`, `JS_AtomicsSetAsyncWaker` (no threads, so nothing
+  waits), `JS_SetHostPromiseRejectionTracker` (the engine reports unhandled rejections
+  itself), `JS_SetIsHTMLDDA`.
+* **A feature, so build-dependent** — `JS_AddIntrinsicIntl` and `JS_AddIntrinsicTemporal`:
+  `0` for a build with the `intl` / `temporal` cargo feature (and a realm that has not been
+  built yet), `-1` otherwise, which is the default.
 * **A representation this engine does not have** — `JS_IsImmutableArrayBuffer` (always `0`)
   and `JS_SetImmutableArrayBuffer` (`-1`), `JS_NewUint8ArrayCopy2` (refuses `is_immutable`),
   `JS_NewRuntime2` (a per-runtime C allocator would have to be threaded through the GC, so

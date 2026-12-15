@@ -12,12 +12,17 @@
 //! lazily-filled realm that can be half-installed — would add a state to the engine that no
 //! script can observe and that every builtin would have to check.
 //!
-//! # `JS_AddIntrinsicIntl` and `JS_AddIntrinsicTemporal` answer `-1`
+//! # `JS_AddIntrinsicIntl` and `JS_AddIntrinsicTemporal` are the two real ones
 //!
-//! Those are the two the engine genuinely does not have: `Intl` needs a locale database and a
-//! collator, and `Temporal` is M13 (unstarted). Answering success would let a host believe a
-//! script can use `Intl.NumberFormat`, and the script's `TypeError` would then look like a
-//! bug in the host rather than a missing feature in the library.
+//! Everything else is installed with the realm, but `Intl` and `Temporal` are *features*
+//! (M14 and M13) and are on only when the library was built with them **and** the host asked:
+//! the reference splits it the same way, with `CONFIG_TEMPORAL_INTL=y` and a runtime call.
+//!
+//! So these two answer `-1` for a build that has no such tables — a host is told now rather
+//! than at the first `new Intl.NumberFormat`, whose `TypeError` would look like a bug in the
+//! host — and `0` otherwise, having switched the namespace on for that context. A context
+//! whose realm has already been built cannot be retrofitted (the namespace is installed while
+//! the realm is constructed), and that is also `-1`: the honest answer to "is it on now".
 
 use crate::runtime::JsContext;
 
@@ -99,18 +104,44 @@ pub extern "C" fn JS_AddIntrinsicWeakRef(ctx: *mut JsContext) -> core::ffi::c_in
     installed(ctx)
 }
 
-/// `JS_AddIntrinsicIntl`: `Intl`, which this engine does not have.
+/// `JS_AddIntrinsicIntl`: `Intl` — `NumberFormat`, `DateTimeFormat`, `Collator`, …
 ///
-/// `-1` is the reference's failure answer, and the context is left untouched.
+/// `0` when this library was built with the `intl` feature (and the realm has not been built
+/// yet without it), `-1` otherwise.
+///
+/// # Safety
+///
+/// `ctx` must be a live context from [`crate::runtime::JS_NewContext`], or null.
 #[unsafe(no_mangle)]
-pub extern "C" fn JS_AddIntrinsicIntl(_ctx: *mut JsContext) -> core::ffi::c_int {
-    -1
+pub unsafe extern "C" fn JS_AddIntrinsicIntl(ctx: *mut JsContext) -> core::ffi::c_int {
+    // SAFETY: the caller's contract is that `ctx` is live or null; a null one has nothing to
+    // install into, which is the same answer as a build without the tables.
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        return -1;
+    };
+    c_int_of(context.enable_intl())
 }
 
-/// `JS_AddIntrinsicTemporal`: `Temporal`, which is M13 and unstarted.
+/// `JS_AddIntrinsicTemporal`: `Temporal` — `Instant`, `PlainDate`, `ZonedDateTime`, …
+///
+/// `0` when this library was built with the `temporal` feature, `-1` otherwise.
+///
+/// # Safety
+///
+/// As [`JS_AddIntrinsicIntl`].
 #[unsafe(no_mangle)]
-pub extern "C" fn JS_AddIntrinsicTemporal(_ctx: *mut JsContext) -> core::ffi::c_int {
-    -1
+pub unsafe extern "C" fn JS_AddIntrinsicTemporal(ctx: *mut JsContext) -> core::ffi::c_int {
+    // SAFETY: as [`JS_AddIntrinsicIntl`].
+    let Some(context) = (unsafe { ctx.as_ref() }) else {
+        return -1;
+    };
+    c_int_of(context.enable_temporal())
+}
+
+/// `0` for "installed", `-1` for "this build/context does not have it" — the reference's
+/// success and failure answers.
+fn c_int_of(installed: bool) -> core::ffi::c_int {
+    if installed { 0 } else { -1 }
 }
 
 /// `JS_SetLocaleCallbacks`: install a locale implementation.

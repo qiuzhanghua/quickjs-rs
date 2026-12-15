@@ -345,7 +345,12 @@ pub struct Context<'rt> {
     /// rather than an error — asking for a namespace the binary does not contain is a
     /// build configuration question, and this crate has no opinion about the host's
     /// command line.
-    experimental: bool,
+    ///
+    /// Two flags rather than one because the C API's `JS_AddIntrinsicIntl` and
+    /// `JS_AddIntrinsicTemporal` are two entry points: a host that asked for `Temporal` has
+    /// not asked for `Intl`. `--experimental` sets both.
+    intl: bool,
+    temporal: bool,
 }
 
 impl<'rt> Context<'rt> {
@@ -359,7 +364,8 @@ impl<'rt> Context<'rt> {
             script_name: None,
             script_args: None,
             track_unhandled_rejection: true,
-            experimental: false,
+            intl: false,
+            temporal: false,
         }
     }
 
@@ -376,7 +382,36 @@ impl<'rt> Context<'rt> {
     /// `--experimental` was a silent no-op. Wiring it here is what makes the flag mean
     /// something; the realm side lands with `docs/m14-plan.md` phase A.
     pub fn set_experimental(&mut self, experimental: bool) {
-        self.experimental = experimental;
+        self.intl = experimental;
+        self.temporal = experimental;
+    }
+
+    /// The C API's `JS_AddIntrinsicIntl`: make `Intl` visible in this realm.
+    ///
+    /// Answers whether it now is — `false` for a build without the `intl` feature, and
+    /// `false` for a realm that has already been built without it (the namespace is
+    /// installed during realm construction, so there is nothing to retrofit).
+    #[must_use]
+    pub fn set_intl(&mut self, on: bool) -> bool {
+        if !crate::intl_support::has_intl() {
+            return false;
+        }
+        if self.interp.is_none() {
+            self.intl = on;
+        }
+        self.intl
+    }
+
+    /// The C API's `JS_AddIntrinsicTemporal`. See [`Context::set_intl`].
+    #[must_use]
+    pub fn set_temporal(&mut self, on: bool) -> bool {
+        if !crate::intl_support::has_temporal() {
+            return false;
+        }
+        if self.interp.is_none() {
+            self.temporal = on;
+        }
+        self.temporal
     }
 
     /// Whether `Intl` / `Temporal` will be installed. See [`Context::set_experimental`].
@@ -385,7 +420,17 @@ impl<'rt> Context<'rt> {
     /// namespaces genuinely cannot be installed — and reporting the flag instead would make
     /// `qjs --experimental -e 'typeof Intl'` print `object` while the realm has no `Intl`.
     pub fn is_experimental(&self) -> bool {
-        self.experimental && crate::intl_support::any_compiled_in()
+        (self.intl || self.temporal) && crate::intl_support::any_compiled_in()
+    }
+
+    /// Whether `Intl` will be installed. See [`Context::set_intl`].
+    pub fn is_intl_enabled(&self) -> bool {
+        self.intl && crate::intl_support::has_intl()
+    }
+
+    /// Whether `Temporal` will be installed. See [`Context::set_temporal`].
+    pub fn is_temporal_enabled(&self) -> bool {
+        self.temporal && crate::intl_support::has_temporal()
     }
 
     /// `qjs --no-unhandled-rejection`: forget unhandled rejections instead of failing.
@@ -481,11 +526,12 @@ impl<'rt> Context<'rt> {
         let script_args = self.script_args.take();
         let memory_limit = self.runtime.memory_limit;
         let stack_size = self.runtime.stack_size;
-        let experimental = self.experimental;
+        let intl = self.intl;
+        let temporal = self.temporal;
         self.interp.get_or_insert_with(|| {
             // The switch goes in at construction: `Intl` is installed while the realm is
             // built, so setting it afterwards would find the namespace already absent.
-            let mut interp = Interp::with_intl(heap, experimental);
+            let mut interp = Interp::with_namespaces(heap, intl, temporal);
             interp.module_loader = loader;
             // The limits are the runtime's, and the interpreter is created lazily on first
             // use — so they have to be handed over here rather than in `Runtime`. `None`
