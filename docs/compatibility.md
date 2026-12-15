@@ -69,8 +69,10 @@ decision someone has to make rather than work someone has to do; the third is a 
    (five of fourteen cases are under the floor, not one), and the dispersion rule fails as a
    consequence. The measurement, and the argument that no
    further micro-optimisation closes the gap, are in [`requirements.md`](requirements.md) §4 —
-   the dispatch loop alone is 39.5% of that case's self cost, and Rust has no computed goto.
-   Either the dispatch is re-architected or the requirement is formally amended. The document
+   `execute` is 39.5% of that case's self cost — the whole symbol, arms included (a 2026-12-16
+   spike pair, [`spikes/`](spikes/README.md), put four "change the dispatch shape" hypotheses
+   to the test and all four came out zero; what is left unattributed is 2.3× per record).
+   Either the interpreter core is re-architected or the requirement is formally amended. The document
    says the threshold is not to be lowered, so the decision is the former.
 3. ~~**NFR-9's debug surface is one switch short**~~ — closed: `-T`/`--trace` was wired to
    the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.

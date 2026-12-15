@@ -911,6 +911,10 @@ spread: slowest call:recursion at 0.12x, fastest string:concat at 0.52x (NFR-2 2
 它们全加起来也不到 5%。**剩下的 39.5% 是 `match` 分派本身**，那是 Rust 无法表达"computed goto"
 的地方——不是免检能解决的，也不是这一轮能解决的。
 
+（**2026-12-16 重算**：`execute` 的 39.5% 是整个符号、含内联的臂体，不是裸的 `match`；两个
+spike 把「换分派/取指形状」的四条假设全试了、全是 0 或负收益，留下每条记录 **2.3×** 未归因。
+见 `docs/spikes/` 与本文指纹 D 续 4、`nfr-6-discussion.md` §27。）
+
 ### 进 check.sh 的是什么
 
 `BENCH_MODE=check`：把每个用例压到 ≤200 次迭代，只比 checksum，0.4 秒。**速度不进 check.sh**
@@ -1238,3 +1242,37 @@ site）。所以属性缓存剩下来的成本在**命中之后的那几步**，
 加 CLI，比参考便宜；剩下的 5.7M 是 realm 里逐项 `Gc::new` 与名字的 `Rc<[u8]>`（第 3 条），
 profile 里已经是长尾（单个符号都在 3% 以下），**没有一处像第 1 条那样值一整块**。
 
+
+#### 指纹 D 续 4（**换 Linux 后的第一件事，未做**）：把每条记录的 2.3× 拆成指令数与 IPC
+
+2026-12-16 在 macOS arm64 上做了两个 **模型**（不是引擎，代码与全部数字在
+[`docs/spikes/`](../docs/spikes/README.md)）。结论记在这里，因为下一步要在这台（指纹 D）
+机器上做：
+
+- **平帧**（一条共享值栈 + `{pc, base}` 帧）：模型里每次调用 **−46.4 ns/call**
+  （108.8 → 62.4，−43%）。两个方向不同的消融（一处多池化、一处少池化）各自复现了历史实测
+  （参数走缓冲池 **+40%** 对历史 +36%、`stack` 不走缓冲池 **+41%** 对历史 +35%），所以模型
+  内的差值可以拿去投影。投影到 `call:recursion`（174 ns/call，0.124×）：**0.17×–0.22×**
+  —— **① 的 0.15 地板过、② 不过**。
+- **取指/分派形状**：四条假设全是 0 或负收益（单一密集 op 空间 3.90 对 engine 1.94，更慢；
+  免检取指 + 帧指针 hoist 3.90 → 3.84，噪声内；match 1→97 条臂 1.00–1.01×；`Frame`
+  96→224 字节 0）。唯一确认的收益：`Insn::width()` 的 match 换成记录里的字段，**−0.8 ns/记录**。
+- **未归因的 2.3×**：同一条 `dispatch:empty-loop` 循环 —— 真引擎 **4.54 ns/记录**
+  （363 ms ÷ 20e6 次 ÷ 4 条记录）、模型 **1.94**、参考实现 **1.56**。模型里没有任何一条
+  取指/分派改动能补上这个差，所以它要么在**臂体**（内联进 `execute` 的逐记录工作），要么在
+  **模型没建模的那部分逐记录工作**里。**`execute` 的 39.5% 是「分派 + 臂体」，不是裸的
+  `match`**（见 `nfr-6-discussion.md` §27）。
+
+**这台机器上的一次测量**（两行）：
+
+```bash
+# 同一条循环；看 instructions 与 cycles
+perf stat -e instructions,cycles taskset -c 2 ./target/release/qjs docs/spikes/empty-loop.js
+perf stat -e instructions,cycles taskset -c 2 /tmp/spike-b 2000000
+```
+
+- **指令数差** → 「做的事多」（臂体工作 / 溢出）
+- **IPC 差** → 「做得慢」（缓存、分支预测）
+
+（`taskset -c 2` 不能省——混合核心上两组计数器会按调度分裂，同一条命令能差 50%，理由见
+指纹 D 续 2。`docs/spikes/empty-loop.js` 就是 `dispatch:empty-loop` 的函数体、`n = 20000000`。）

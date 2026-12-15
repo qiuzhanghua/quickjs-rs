@@ -139,6 +139,10 @@
 * `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——
   除了参考实现自己失败的那 6 条之外没有差异。
 * NFR-2（性能）仍是已记录缺口，见 `docs/requirements.md` §4，`bench.sh --assert` 会打出来。
+  2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)）把它从「行不行」收窄成
+  「哪一块」：**平帧**（模型里 −46.4 ns/call，投影 `call:recursion` 0.17–0.22×，够 ① 不够 ②）、
+  **换分派/取指形状四条假设全是零**、以及未定位的**每条记录 2.3×**。下一步（换 Linux 后的
+  第一件事）是 `perf stat -e instructions,cycles`，把它拆成「指令多」还是「IPC 低」。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -186,6 +190,12 @@
 | **`ulimit -v`** | macOS 上**静默失效**，所以 `Array/S15.4_A1.1_T10` 那条一直 PASS；Linux 上真的生效 | v0.17.41 起两个平台不再有差（那条用例的真因已修，见 §3.3）。但差分仍请**逐用例**比对，别直接比通过数 |
 | **性能基线** | `bench.sh --assert` 读的是 `docs/m12-plan.md` 里**最后一个** `<!-- nfr2-baseline -->` 表 | 换了机器必须重测并在 `docs/m12-plan.md` 追加一张新表。沿用 macOS 的记录值 → 闸门永远红或永远绿 |
 | **test262 checkout** | `/tmp` 会被清空（这台 Linux 上曾经整块消失，clone 回来时大了 3 条） | 重新 clone 后 `git rev-parse --short HEAD` 必须仍是 `380d42b7`，否则数字不可比。`test262.sh` 会打印这句 |
+
+**这次（换 Linux）除了下表，第一件事是 §10 里那条 NFR-2 的测量**：2026-12-16 的两个 spike
+（[`docs/spikes/`](docs/spikes/README.md)）已经把范围收窄到「每条记录的 2.3× 在臂体里、不在
+分派形状上」（平帧那一块有量过的证据：−46.4 ns/call）。要在指纹 D 那台上用
+`perf stat -e instructions,cycles` 把那 2.3× 拆成「指令多」还是「IPC 低」，
+命令在 `docs/m12-plan.md` 指纹 D 续 4。
 
 ### 5.1 不在 git 里、必须重建的东西
 
@@ -560,7 +570,8 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 | 宿主层缺口（`std`/`os`） | [`docs/test262-status.md`](docs/test262-status.md) §4.37 / §4.38；测试头注释见 `crates/quickjs-host/tests/` |
 | `std`/`os` 怎么设计的、fd 多路为什么分层 | [`docs/m9-plan.md`](docs/m9-plan.md) |
 | M12b 每一轮的账、为什么这么排 | [`docs/m12-plan.md`](docs/m12-plan.md)（§4 末是真·指纹 C 表） |
-| NFR-6 该不该放开、0.5× 的障碍是什么 | [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) |
+| NFR-6 该不该放开、0.5× 的障碍是什么 | [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md)（§27 = 2026-12-16 的重算：`execute` 的 39.5% 里含臂体） |
+| **NFR-2 能不能靠一次架构改动关掉（两个 spike 的模型、数字、怎么跑）** | [`docs/spikes/README.md`](docs/spikes/README.md)——平帧 −46.4 ns/call、换分派形状四条假设全零、每条记录 2.3× 未归因 |
 | C ABI 层为什么必须位兼容 | [`docs/m15-plan.md`](docs/m15-plan.md) |
 | 这轮改了什么 | [`CHANGELOG.md`](CHANGELOG.md) |
 | 解释器 | `crates/quickjs-pure/src/interp.rs`（`run_fast` 快路、`execute_fused` 融合、`step` 慢路）。MOP 的命名空间入口搜 `trigger_deferred_namespace_for_key` |
@@ -750,9 +761,22 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `#[non_exhaustive]` 32 → **37**。三处都改了，并给 `verify-claims.py` 加了读回
   `docs/api-surface.txt` 的断言（现在共 47 个数字），已反证会红
 
-- [ ] **`call:recursion` 0.10×（地板 0.15×）**：自耗在帧架构与分派上，已按"已知缺口"归档，
-  判据不下调；`property:method-call` 0.13–0.14×、`global:write` 0.12× 也压线。
-  见 `docs/requirements.md` §4
+- [ ] **NFR-2 的下一刀：在 Linux（指纹 D）上把「每条记录 2.3×」拆成指令数与 IPC** ——
+  2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)，macOS arm64）把 NFR-2 从
+  「行不行」变成了「哪一块」：**平帧**（一条共享值栈 + `{pc, base}` 帧）在模型里每次调用
+  **−46.4 ns**（108.8 → 62.4，−43%），投影 `call:recursion`（174 ns/call、0.124×）→
+  **0.17–0.22×**（**① 的 0.15 地板过、② 仍不过**）；**换分派/取指形状四条假设全是 0 或负
+  收益**（单一密集 op 空间更慢、免检取指 + 帧 hoist 噪声内、match 1→97 臂 1.00×、`Frame`
+  尺寸 0），唯一确认的收益是 `width` 存字段（0.8 ns/记录）；同一条 `dispatch:empty-loop`
+  循环**真引擎 4.54、模型 1.94、参考 1.56 ns/记录**——模型里没有任何取指/分派改动能补上这
+  **2.3×**，所以它在**臂体**（或模型没建模的逐记录工作）里：**`execute` 的 39.5% 是「分派 +
+  臂体」，不是裸的 `match`**（`nfr-6-discussion.md` §27）。**要做的一次测量**：这台 Linux
+  上 `perf stat -e instructions,cycles` 对真引擎与 `docs/spikes/b-dispatch-cost.rs` 的同一
+  条循环（两行命令在 `docs/m12-plan.md` 指纹 D 续 4），指令数差 = 「做的事多」、IPC 差 =
+  「做得慢」，然后决定立不立那一次架构改动（平帧是唯一有证据的一块；「换分派」不该立项）
+- [ ] **`call:recursion` 0.10×（地板 0.15×，Linux 基线口径；macOS 上量到 0.12×）**：自耗在帧
+  架构与臂体上，已按"已知缺口"归档，判据不下调；`property:method-call` 0.13–0.14×、
+  `global:write` 0.12× 也压线。见 `docs/requirements.md` §4 与上面的 spike 待办
 - [ ] **`Interp::execute` 的体积预算**（§6.5e（2））：它没有测试守着。往循环体里加东西
   之后，`--assert` 里"不相干的用例慢 5%"是唯一的信号，而它要被单独跑
 - [x] ~~**凡按元素个数循环的 builtin 都缺 `check_memory_limit()`**~~ —— v0.25.0 补完
@@ -766,7 +790,12 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 ## 11. 已知遗留
 
 - **NFR-2 未达标**（每用例 ≥0.15×）：记为已知缺口，判据不下调，见
-  `docs/requirements.md` §4。
+  `docs/requirements.md` §4。**2026-12-16 两个 spike（[`docs/spikes/`](docs/spikes/README.md)）
+  的结果**：平帧在模型里 −46.4 ns/call，投影 `call:recursion` 从 0.12× 到 **0.17–0.22×**
+  （① 的 0.15 门槛过、② 的最慢/最快之比仍不过——② 要 0.31–0.35）；换分派/取指形状的四条
+  假设全是 0 或负收益；「每条记录 2.3×」（真引擎 4.54、模型 1.94、参考 1.56 ns/记录）还没
+  定位，它在臂体里而不是分派形状里（`nfr-6-discussion.md` §27 重算过 `execute` 的 39.5%）。
+  **下一步是 Linux 上的一次 `perf stat`**，见 §10 第一条与 `docs/m12-plan.md` 指纹 D 续 4。
 - **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
   （v0.17.41 起这台机器上已验证）。
 - **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C/D）。带机器键的那张是
