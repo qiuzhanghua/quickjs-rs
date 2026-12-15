@@ -4,8 +4,9 @@
 
 ## v0.24.0 — 2026-12-15
 
-**M14 E 期收口：`Intl.Segmenter` / `Intl.DisplayNames` / `Intl.DurationFormat` 三个构造器
-一次落地。** `intl402` 逐用例差分 **+239 / −0**（3071 → **3310/3394**，97.5%）：
+**M14 E 期收口：`Segmenter` / `DisplayNames` / `DurationFormat` 一次落地。**
+
+`intl402` 逐用例差分 **+239 / −0**（3071 → **3310/3394**，97.5%）：
 `intl402/Segmenter` **77/77**、`intl402/DisplayNames` **56/56**、
 `intl402/DurationFormat` **110/110**。`DurationFormat` 到位之后 M13 的最后一条也兑现了
 ——`Temporal.Duration.prototype.toLocaleString` 走它——于是 **`intl402/Temporal`
