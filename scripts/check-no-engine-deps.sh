@@ -35,8 +35,14 @@ fail=0
 # means. Workspace crates are dropped by the `quickjs-` prefix; versions, `(*)` dedup marks
 # and `(proc-macro)` annotations are stripped so the output is one bare name per line.
 third_party() {
-    cargo tree "$@" -e normal --prefix none 2>/dev/null \
-        | grep -v '^quickjs-' \
+    cargo tree "$@" -e normal --prefix none 2>/dev/null | third_party_from
+}
+
+# The same filtering, applied to a tree that was already captured. Section 2 needs the raw
+# output too: an empty *filtered* list is the goal there, so "did cargo tree succeed" has to
+# be asked of the command itself rather than of its output.
+third_party_from() {
+    grep -v '^quickjs-' \
         | sed 's/ v[0-9].*//' \
         | sed 's/ (\*)//' \
         | sed 's/ (proc-macro)//' \
@@ -68,22 +74,96 @@ fi
 # Checked for `quickjs-pure` **with every feature on**, because that is the widest the
 # engine ever gets: a feature that is off by default can still be checked in CI, and if it
 # is the one that breaks the rule there is no point waiting for a user to discover it.
+#
+# **Judged per target, because the answer depends on it.** `cc`/`bindgen`/`libc` are a
+# failure wherever they appear: a C toolchain is a C toolchain on every platform, and
+# `libc` is the engine reaching the platform directly. A `*-sys` crate is different — it can
+# be this platform's own bindings to an **OS-provided** library, which needs no C compiler and
+# vendors nothing. That is not hypothetical: `core-foundation-sys ← iana-time-zone ←
+# temporal_rs` appears on apple targets only (M13 A 期, `Temporal.Now`), and the linux and
+# windows closures have nothing C-flavoured at all. Before this, `check.sh` was red on every
+# macOS machine and green on every Linux one, for the same tree.
+#
+# So the rule is: a `*-sys` crate that follows the engine to **more than one** target is a
+# dependency of the engine and fails; one that appears on a single target is allowed **and
+# printed on every run**, so "allowed" never turns into "invisible". The narrowing is written
+# down in docs/requirements.md NFR-7 ② — it is a documented criterion change, not a silenced
+# check.
+host=$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')
+# `native` is this machine; the other three are what an embedder takes the engine to. A triple
+# equal to the host is dropped — `native` already speaks for it, and counting it twice would
+# turn every host-conditional dependency into a "two-target" one.
+targets="native"
+for triple in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+    [ "$triple" = "$host" ] || targets="$targets $triple"
+done
+
+# Judge one closure for C-flavoured dependencies, per target. `$1` is the label used in the
+# messages; the rest is handed to `cargo tree` (package + features). Sets `fail`.
+#
+# `cargo tree` has to *succeed*: an empty filtered list is the goal (the engine with no
+# features has a closure of zero third-party crates), so emptiness cannot be the failure
+# signal — the command's own exit status is.
+judge_no_c() {
+    label=$1
+    shift
+    found_sys=""
+    for target in $targets; do
+        if [ "$target" = native ]; then
+            raw=$(cargo tree "$@" -e normal --prefix none 2>/dev/null) && ok=1 || ok=0
+        else
+            raw=$(cargo tree "$@" --target "$target" -e normal --prefix none 2>/dev/null) && ok=1 || ok=0
+        fi
+        if [ "$ok" -ne 1 ]; then
+            echo "NFR-7 FAILED: $label did not resolve on $target"
+            echo "  A target that cannot be resolved is a hole in the rule, not a pass."
+            fail=1
+            continue
+        fi
+        deps=$(printf '%s\n' "$raw" | third_party_from)
+        for dep in $deps; do
+            case "$dep" in
+                cc|cc-*|bindgen)
+                    echo "NFR-7 FAILED: $label pulls in '$dep' ($target)"
+                    echo "  That is a C compiler or libclang at build time, on any target."
+                    fail=1
+                    ;;
+                libc|libc-*)
+                    echo "NFR-7 FAILED: $label pulls in '$dep' ($target)"
+                    echo "  Platform syscalls belong behind a host boundary, not in the engine."
+                    fail=1
+                    ;;
+                *-sys|*-sys-*)
+                    found_sys="$found_sys $dep:$target"
+                    ;;
+            esac
+        done
+    done
+
+    [ -n "$found_sys" ] || return 0
+    for dep in $(printf '%s\n' $found_sys | cut -d: -f1 | sort -u); do
+        where=$(printf '%s\n' $found_sys | grep "^$dep:" | cut -d: -f2 \
+            | sort -u | tr '\n' ' ' | sed 's/ *$//')
+        count=$(printf '%s\n' $found_sys | grep "^$dep:" | cut -d: -f2 \
+            | sort -u | wc -l | tr -d ' ')
+        if [ "$count" -gt 1 ]; then
+            echo "NFR-7 FAILED: $label pulls in '$dep' on more than one target ($where)"
+            echo "  That is a dependency of the engine, not one platform's bindings."
+            fail=1
+        else
+            echo "NFR-7 note: $label pulls in '$dep' on $where only."
+            echo "  Bindings to an OS-provided library on that platform: no C compiler, nothing"
+            echo "  vendored. Named here on every run so it cannot become invisible."
+        fi
+    done
+    return 0
+}
+
 for features in "" "--features intl" "--features temporal" "--all-features"; do
     # shellcheck disable=SC2086 # the empty case must expand to no argument at all
-    engine=$(third_party -p quickjs-pure $features)
-    for dep in $engine; do
-        case "$dep" in
-            cc|cc-*|bindgen|libc|libc-*|*-sys|*-sys-*)
-                echo "NFR-7 FAILED: quickjs-pure ($features) pulls in '$dep'"
-                echo "  The engine must not need a C compiler, libclang, a vendored C"
-                echo "  library, or platform syscalls. Those belong behind a host"
-                echo "  boundary, not in the interpreter."
-                fail=1
-                ;;
-        esac
-    done
+    judge_no_c "quickjs-pure${features:+ ($features)}" -p quickjs-pure $features
 done
-[ "$fail" -eq 0 ] && echo "NFR-7 ok: no cc/bindgen/*-sys/libc in quickjs-pure (any feature set)"
+[ "$fail" -eq 0 ] && echo "NFR-7 ok: no cc/bindgen/libc in quickjs-pure, and no *-sys on more than one target"
 
 # --- 3. quickjs-intl is off by default -----------------------------------------------
 #
@@ -104,19 +184,11 @@ fi
 
 # ...and with a feature on it must still be pure Rust. Checked separately from the engine
 # above because this is where `cc`/`bindgen` would actually appear if a dependency ever
-# changed: ICU4X is pure Rust today, and that is the property being pinned.
+# changed: ICU4X is pure Rust today, and that is the property being pinned. Same per-target
+# judgement as the engine: `temporal` reaches `iana-time-zone`, which reaches
+# `core-foundation-sys` on apple targets, and that one is named rather than failed.
 for features in intl temporal; do
-    deps=$(third_party -p quickjs-intl --features "$features")
-    for dep in $deps; do
-        case "$dep" in
-            cc|cc-*|bindgen|libc|libc-*|*-sys|*-sys-*)
-                echo "NFR-7 FAILED: quickjs-intl --features $features pulls in '$dep'"
-                echo "  The locale/Temporal layer must stay pure Rust: a C dependency"
-                echo "  here would undo the reason for choosing ICU4X and temporal_rs."
-                fail=1
-                ;;
-        esac
-    done
+    judge_no_c "quickjs-intl --features $features" -p quickjs-intl --features "$features"
 done
 [ "$fail" -eq 0 ] && echo "NFR-7 ok: quickjs-intl is pure Rust with intl/temporal on"
 

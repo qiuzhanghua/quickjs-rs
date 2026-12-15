@@ -150,25 +150,38 @@ def have_disassembler():
 def bytecode_counts():
     """Ask the disassembly tests how many cases they actually compared.
 
-    `None` when the tests could not run at all (no reference build). A *present* reference
-    that produces no counts file is a different thing — the tests ran and recorded nothing —
-    and [`main`] reports that as a problem, because it means the counting itself broke.
+    Returns `(counts, why)`. `counts` is `None` when no counts file appeared, and `why` then
+    says **which way** the tests failed to get that far — because there are two, and they used
+    to be reported as one:
+
+      cargo never built the test   → a cold cache plus the `--offline` in this script dies with
+                                     `failed to download … --offline was specified`. The counter
+                                     is fine; the dependency cache is empty. `cargo fetch` once.
+      the test ran and wrote nothing → *that* is a broken counter.
+
+    Reporting the first as the second sends the reader into `disasm_diff.rs` looking for a bug
+    that is not there (v0.22.0, first `check.sh` on a machine that had never built `intl`).
     """
     with tempfile.TemporaryDirectory() as scratch:
         env = dict(os.environ, QUICKJS_CASE_COUNTS=scratch)
-        subprocess.run(
+        run = subprocess.run(
             ["cargo", "test", "--offline", "-q", "-p", "quickjs-compile",
              "--test", "disasm_diff"],
-            cwd=ROOT, env=env, capture_output=True, check=False,
+            cwd=ROOT, env=env, capture_output=True, check=False, text=True,
         )
         counts_file = Path(scratch) / "disasm-cases.txt"
         if not counts_file.is_file():
-            return None
+            stderr = [line.strip() for line in (run.stderr or "").splitlines() if line.strip()]
+            first_error = next((line for line in stderr if line.startswith("error")), "")
+            if run.returncode == 0:
+                return None, "the tests passed but recorded nothing (the counting is broken)"
+            detail = f" ({first_error})" if first_error else ""
+            return None, f"cargo test exited {run.returncode} before the tests ran{detail}"
         counts = {}
         for line in counts_file.read_text().splitlines():
             name, given, compared = line.split("\t")
             counts[name] = (int(given), int(compared))
-        return counts
+        return counts, None
 
 
 def consistency_table():
@@ -210,15 +223,23 @@ def main():
     #   reference present,
     #   still no counts     → the tests ran and recorded nothing, which is a broken counter,
     #                         not a missing dependency. That stays an error.
-    counts = bytecode_counts()
+    #
+    # A third, added when a cold cargo cache made this file blame `disasm_diff.rs`: the test
+    # never built (`error: failed to download … --offline was specified`). `bytecode_counts`
+    # now hands back the reason, so the message names the right file — and `cargo fetch` is
+    # the fix, not an edit to the counter.
+    counts, why = bytecode_counts()
     if counts is None and not have_disassembler():
         print("  SKIPPED: bytecode rows need the reference's disassembling qjsc "
               "(run scripts/setup-oracle.sh); every other row is still checked")
     elif counts is None:
-        problems.append(
-            "bytecode counts: the reference build is present but the disassembly tests "
-            "recorded nothing — the counting in disasm_diff.rs is broken"
+        message = (
+            f"bytecode counts: the reference build is present but the rows were not measured "
+            f"— {why}"
         )
+        if "offline" in why or "failed to download" in why:
+            message += " (empty cargo cache: `cargo fetch` once, then re-run; the counter is not at fault)"
+        problems.append(message)
     else:
         total_given = sum(given for given, _ in counts.values())
         total_compared = sum(compared for _, compared in counts.values())
@@ -363,6 +384,80 @@ def main():
                 f"{measured:.1f}",
                 where="docs/compatibility.md",
             )
+
+    # -- the promised surface table, read back from the snapshot ------------
+    #
+    # compatibility.md publishes one row per 1.0 crate plus a total, and then says "whatever a
+    # number here says, that file is the truth" about `api-surface.txt`. Nothing read it back,
+    # so by v0.22.0 the table was three releases stale in both directions: `quickjs-pure` had
+    # grown 1524 → 1590, and `quickjs-intl` — a published crate the promise covers — was not
+    # in the table at all. Same failure as "1323", one indirection further out: the snapshot is
+    # generated and gated, the prose summarising it was not.
+    surface = ROOT / "docs" / "api-surface.txt"
+    if compatibility.is_file() and surface.is_file():
+        text = read(compatibility)
+        per_crate: dict[str, tuple[int, int]] = {}
+        promised_non_exhaustive = 0
+        crate = section = None
+        for line in read(surface).splitlines():
+            header = re.match(
+                r"# (quickjs-\S+) \(lib `[^`]+`\) — (\d+) promised, (\d+) internal", line
+            )
+            if header:
+                crate = header.group(1)
+                per_crate[crate] = (int(header.group(2)), int(header.group(3)))
+                section = None
+            elif line.startswith("## promised"):
+                section = "promised"
+            elif line.startswith("## internal"):
+                section = "internal"
+            elif "[non_exhaustive]" in line and section == "promised":
+                promised_non_exhaustive += 1
+
+        # The 1.0 crate table is the one whose cells are two bare numbers.
+        rows = re.findall(
+            r"^\s*\|\s*`(quickjs-[a-z]+)`\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|", text, re.M
+        )
+        for name, promised, internal in rows:
+            if name not in per_crate:
+                problems.append(
+                    f"compatibility.md lists `{name}` with {promised} promised, but the "
+                    "snapshot has no such crate"
+                )
+                continue
+            check(f"compatibility {name} promised", int(promised), per_crate[name][0],
+                  where="docs/compatibility.md")
+            check(f"compatibility {name} internal", int(internal), per_crate[name][1],
+                  where="docs/compatibility.md")
+
+        # A crate the promise covers but the table omits is the "1323" failure again: six
+        # crates summed, the seventh invisible. Only the table counts, not any mention of the
+        # name elsewhere in the file.
+        missing = sorted(set(per_crate) - {name for name, _, _ in rows})
+        if missing:
+            problems.append(
+                f"the promised-surface table in docs/compatibility.md has no row for "
+                f"{missing}, which the 1.0 promise covers"
+            )
+
+        total = re.search(
+            r"\|\s*\*\*total\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|\s*\*\*(\d+)\*\*\s*\|", text
+        )
+        if total:
+            check("compatibility total promised", int(total.group(1)),
+                  sum(p for p, _ in per_crate.values()), where="docs/compatibility.md")
+            check("compatibility total internal", int(total.group(2)),
+                  sum(i for _, i in per_crate.values()), where="docs/compatibility.md")
+
+        written = re.search(r"([A-Za-z-]+) of the promised enums carry it", text)
+        if written:
+            words = {"thirty-seven": 37, "thirty-two": 32}
+            number = int(written.group(1)) if written.group(1).isdigit() else words.get(
+                written.group(1).lower()
+            )
+            if number is not None:
+                check("compatibility #[non_exhaustive] promised enums", number,
+                      promised_non_exhaustive, where="docs/compatibility.md")
 
     # -- the C ABI surface (M15) -------------------------------------------
     #

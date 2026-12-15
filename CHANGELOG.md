@@ -30,6 +30,46 @@
   `scripts/test262-diff.py` 逐用例差分 **+0 / −0**；`scripts/check.sh` 全绿，
   `scripts/verify-claims.py` 30 个数字全部对得上。
 
+### 未发布 — 交接文档与门禁：macOS 上 `check.sh` 第一次能绿
+
+**没有引擎代码改动。** 一台从没编过 `intl` 的 macOS 机器上跑 `scripts/check.sh` 会红两次，
+两次都是**环境在冒充 bug**；另外 `handoff.md` 停在 v0.17.48、`docs/compatibility.md` 还写着
+`Intl`/`Temporal` "不在承诺里"。
+
+- **`check-no-engine-deps.sh` 的 `*-sys` 断言按目标平台判**（native + linux + windows + apple，
+  与宿主相同的 triple 只算一次）：`cc`/`bindgen`/`libc` 在哪个目标出现都仍然违规；`*-sys`
+  跨**多于一个**目标跟随引擎才算违规，只在一个目标出现的**打印成 note 不失败**。
+  实测 `core-foundation-sys ← iana-time-zone ← temporal_rs` 只在 apple 目标出现，linux 与
+  windows 目标的闭包里没有任何 C 味道的依赖——同一棵树在 Linux 上绿、macOS 上红。
+  判据的这处收窄写进 `docs/requirements.md` NFR-7 ② 与 `docs/m14-plan.md` §4.2，
+  **收窄的是判据，不是把检查关掉**。已反证：把 `-p quickjs-host` 喂给同一条判定，`libc`
+  立刻失败；`linux-raw-sys` / `windows-sys` 只报 note。
+- **`verify-claims.py` 不再把环境错误报成计数器损坏。** `bytecode_counts()` 回
+  `(counts, why)`，"cargo 没跑起来"（冷缓存 + `--offline`，引 cargo 自己的 `error:` 行并提示
+  `cargo fetch`）与"跑了但计数文件没写"分开；此前后者那句
+  `the counting in disasm_diff.rs is broken` 会把读者送进一个没问题的文件。
+- **`verify-claims.py` 新增 17 个数字的断言（30 → 47）**：`docs/compatibility.md` 的承诺面表
+  读回 `docs/api-surface.txt`——每 crate 的 promised/internal、合计、以及
+  `#[non_exhaustive]` 的枚举数；表里少一行也算失败。加它是因为那张表**已经漂了三版**：
+  还停在 v0.18.0 的 2768/1109 与六个 crate，而现在 **3941 promised / 1109 internal**、七个
+  （`quickjs-intl` 整行缺失），`quickjs-pure` 那行 1524 → **1590**，
+  `#[non_exhaustive]` 32 → **37**。
+- **`docs/compatibility.md`**：`Intl` 与 `Temporal` 两条"不承诺"改成"**默认构建下**不承诺"，
+  写清两个开关（编译期 feature + 运行期 `--experimental`）与现在的实测数字
+  （`built-ins/Temporal` 2614/2637）；1.0 crate 表补上 `quickjs-intl`。
+- **`docs/requirements.md`**：里程碑表里 `~~M13~~`/`~~M14~~` 两行还挂着「❌ 不做：4624 条用例，
+  与"能嵌入使用"无关」，而 FR-9 从 v0.2 起就写着"已确认纳入范围"、两期都已做完大半。
+  改成"2026-11-28 记过不做，已撤销"并指向计划；M15 那行的「编号跳过 M13/M14：那两位是已取消的」
+  同步改成"当时已取消、后来重新排期"（README 早已是后一种说法，只有这份文档没跟上）。
+- **`handoff.md`** 从 v0.17.48 补到 v0.22.0 + M13 A/B/C：头部（当前机器是 macOS、`main` 比
+  `v0.22.0` 多 8 个提交未发版）、§1 目标口径（`test/language` 收口后改成按 M13/M14 分期门禁）、
+  §2 数字与 v0.17.44 → `main` 的里程碑表、§3.1 已知缺口（`Temporal` 不再是缺口、
+  `decorator` 20 条、跳过条数按 feature 不按路径）、§5.1 开箱动作（test262 空壳怎么现形、
+  `rev-parse` 才是判据）、§6.5g 上面这两条 macOS 红灯、§7 文件索引（`m13-plan`/`m14-plan`/
+  `api-surface.txt`/`crates/quickjs-intl`）、§9 与 §10/§11（当前 47 个数字、待办与已知遗留）。
+- `check.sh` 在这台 macOS 上 **exit 0**（`m15-capi.sh` 四个模式仍 SKIPPED——它要 ELF，
+  在 ubuntu CI 里真跑）。
+
 ## v0.22.0 — 2026-12-12
 
 **M14 期 C 与 D：`Intl` 六个构造器全部落地，`Intl` 这一层到此收口。**
