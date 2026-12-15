@@ -1,0 +1,23 @@
+#!/bin/sh
+# 提交信息不许带 AI 署名的 trailer（`Co-Authored-By:` 之类）。
+#
+# 用户 2026-12-15 定的规矩：这个项目的提交信息里不得出现 `Co-Authored-By:`
+# 之类的 AI 署名（以及机器人邮箱）。历史里那 7 条已经改写掉，这条 hook 是让它
+# 不再长回来的地方。
+#
+# 装一次：`git config core.hooksPath .githooks`（见 README「提交约定」）。
+# 闸门是 `scripts/check.sh` 里的那条全历史扫描——hook 会被 `--no-verify` 绕过，
+# 扫描不会。
+set -eu
+
+msg=$(cat "$1")
+bad=$(printf '%s\n' "$msg" | grep -nEi \
+    -e '^[[:space:]]*(co-authored-by|ai-assisted-by|generated-by|assisted-by):' \
+    -e 'noreply@anthropic\.com' || true)
+
+if [ -n "$bad" ]; then
+    echo "commit-msg: 提交信息里不许有 AI 署名 trailer：" >&2
+    printf '%s\n' "$bad" | sed 's/^/  /' >&2
+    echo "删掉那几行再来（README「提交约定」）。" >&2
+    exit 1
+fi

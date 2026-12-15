@@ -7,6 +7,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# 提交信息闸门的第一道：本地钩子（`.githooks/commit-msg`）。`core.hooksPath` 是本地配置，
+# 不进仓库，所以每次跑闸门都幂等地把它接上 —— 跑过一次 check.sh，新 clone 也就有钩子了。
+./scripts/install-hooks.sh
+
 if [ "${1:-}" != "--fast" ]; then
     echo "== cargo fmt --check"
     cargo fmt --all -- --check
@@ -191,3 +195,26 @@ python3 ./scripts/api-surface.py --check
 # own source is fine. That happened twice (0.7.0 and 0.16.2) before this check existed.
 echo "== scripts/check-versions.py (internal dependency pins)"
 python3 ./scripts/check-versions.py
+
+# 提交信息里不许有 `Co-Authored-By:` 之类的 AI 署名 trailer（README「提交约定」）。
+# 用户 2026-12-15 定的规矩，当天把 v0.18.0–v0.24.0 之间那 7 条连历史一起改写了
+# （7cb2e48、36e9244、9341b56、7164778、94a1bda、ac4df8c、29a73ea 是旧号）。
+# `.githooks/commit-msg` 在本地拒收得更早，但它靠 `git config core.hooksPath`，
+# 也绕得过 `--no-verify`；这条扫遍 HEAD 的全部可达提交，绕不过。
+echo "== 提交信息：没有 AI 署名 trailer"
+if git rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    pattern='^[[:space:]]*(co-authored-by|ai-assisted-by|generated-by|assisted-by):'
+    # `--all` 而不是 `HEAD`：坏提交停在分支上也算。tag 的消息不在 `git log` 里，单独扫。
+    offenders=$(git log --all --format='%h %s' -i -E \
+        --grep="$pattern" --grep='noreply@anthropic\.com' || true)
+    for t in $(git for-each-ref --format='%(refname)' refs/tags); do
+        if git cat-file -p "$t" | grep -qEi -e "$pattern" -e 'noreply@anthropic\.com'; then
+            offenders=$(printf '%s\n%s' "$offenders" "tag $t")
+        fi
+    done
+    if [ -n "$(printf '%s' "$offenders" | tr -d '[:space:]')" ]; then
+        echo "这些 ref 的消息里有 AI 署名 trailer（README「提交约定」）：" >&2
+        printf '%s\n' "$offenders" | sed '/^$/d' >&2
+        exit 1
+    fi
+fi

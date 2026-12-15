@@ -1,0 +1,40 @@
+# 提交信息里不许有 `Co-Authored-By:` 之类的 AI 署名 trailer（README「提交约定」）。
+#
+# 为什么单独一个 workflow：`scripts/check.sh` 里的那条扫描是本地闸门，跑不跑取决于人；
+# 这个在每次推送和 PR 上自己跑，秒级，红了就摆在 PR 和 commit 列表上。它不阻止推送
+# （repository owner 在 GitHub 上没有服务端的 commit-msg 钩子可用），它是"事后一定被
+# 看见"的那道。要真拦，就把这个 job 设成必需检查 + 走 PR，见 README「提交约定」。
+#
+# 本地更早的一道是 `.githooks/commit-msg`，`git config core.hooksPath .githooks` 装。
+
+name: commit-msg
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  no-ai-attribution:
+    name: 提交信息没有 AI 署名
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 默认只拉一个提交，那扫不到历史；这个检查的意义就在历史里。
+          fetch-depth: 0
+      - name: scan
+        run: |
+          set -eu
+          pattern='^[[:space:]]*(co-authored-by|ai-assisted-by|generated-by|assisted-by):'
+          if git log --all --format='%h %s' -i -E \
+              --grep="$pattern" --grep='noreply@anthropic\.com' | grep -q .; then
+              echo "这些提交的信息里有 AI 署名 trailer（README「提交约定」）：" >&2
+              git log --all --format='%h %s' -i -E \
+                  --grep="$pattern" --grep='noreply@anthropic\.com' >&2
+              exit 1
+          fi
+          echo "提交信息干净：$(git rev-list --count --all) 个提交里没有 AI 署名。"

@@ -1054,6 +1054,25 @@ cargo run -p qjs -- --help    # 与上游 qjs --help 逐字节一致
 每个里程碑（M0、M1、…）单独提交，提交前必须 `./scripts/check.sh` 全绿；
 提交信息用 `feat(module): 中文摘要 (Mx)`，正文写清验收证据（测试数、与 C 版对比结论）。
 
+**提交信息里不得出现 `Co-Authored-By:` 之类的 AI 署名 trailer**（以及 `noreply@anthropic.com`
+这一类机器人邮箱）：作者只写 committer，没有第二个。历史里 v0.18.0–v0.24.0 之间那 7 条已经
+改写干净（v0.23.0、v0.24.0 的 tag 也重打了，逐字节内容没变），四道闸门让它不再长回来：
+
+| 闸门 | 拦什么 | 绕不过什么 / 绕得过什么 |
+|---|---|---|
+| `AGENTS.md` | 一开始就不写 | 靠 agent 读；提示不是强制 |
+| `.githooks/commit-msg` | 本地 `git commit` 直接拒收 | `git commit --no-verify` 绕得过 |
+| `./scripts/check.sh` 末段 | 提交前扫**全历史**（分支 + tag 消息） | 要有人跑它 |
+| `.github/workflows/commit-msg.yml` | 每次推送和 PR 上自己跑，红在 GitHub 上 | 不阻止推送；设成必需检查 + 走 PR 才拦得住 |
+
+`core.hooksPath` 是本地配置不进仓库，所以 `./scripts/check.sh` 每次都幂等地跑
+`./scripts/install-hooks.sh` 把钩子接上——跑过一次闸门，新 clone 也就有了。手动装：
+`./scripts/install-hooks.sh`（就是 `git config core.hooksPath .githooks`）。
+
+**天花板**：repository owner 在 GitHub 上没有可用的服务端 commit-msg 钩子。直推 `main`
+的流程里没有任何东西能阻止一个有推送权的人写入一条 trailer —— 能保证的是它一定被看见、
+且被闸门判红。
+
 ## 一致性测量
 
 三个量具，回答三个不同的问题。都要求先跑一次 `./scripts/setup-oracle.sh`（构建 C 参考

@@ -666,6 +666,13 @@ for src, dst in [("/tmp/la.txt", "docs/test262-language-baseline.txt.gz"),
 `FinalizationRegistry` 不触发、`test_with` 的 `ReferenceError`、以及一个永远绿的回归检查。
 **这些都不是靠读代码发现的。**
 
+**提交信息里不许有 AI 署名 trailer**（`Co-Authored-By:` 这类，以及 `noreply@anthropic.com`）：
+用户 2026-12-15 定的规矩。当天把 v0.18.0–v0.24.0 之间那 7 条（`29a73ea`、`ac4df8c`、`94a1bda`、
+`7164778`、`9341b56`、`36e9244`、`7cb2e48` 是旧号）连历史一起改写了，`main` 与 8 个 tag 强推，
+tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始就不写）、`.githooks/commit-msg`
+（本地拒收，`core.hooksPath` 由 `check.sh` 幂等接上）、`check.sh` 末段的全历史扫描、
+`.github/workflows/commit-msg.yml`（推送后自己跑）。判据与天花板见 README「提交约定」。
+
 ## 10. 待办
 
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
