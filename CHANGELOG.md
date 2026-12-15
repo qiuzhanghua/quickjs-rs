@@ -2,6 +2,82 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.26.0 — 2026-12-16
+
+**NFR-2：把「每条记录 2.3×」在 Linux 上拆成指令数与 IPC，并修掉那两半的病根。**
+`dispatch:empty-loop` **0.37 → 0.68×**；每条记录 81.15 → **52.11** 条指令、22.15 → **11.03** 个
+周期、IPC 3.65 → **4.69**（参考 38.86 / 7.96 / 4.85）；两个主套件 **18406/18406**、
+**23740/23740**，逐用例 **+0 / −0**；`scripts/check.sh` exit 0。`docs/api-surface.txt` 不变
+（4169 promised / 1111 internal，只动了 `interp.rs` 的臂体）。
+
+### 量法：`perf stat -e instructions,cycles`（`taskset -c 2`，3 次取中位数，减启动开销）
+
+同一条循环 `docs/spikes/empty-loop.js`（`n = 20000000`，每迭代 4 条融合记录 = 8000 万条记录）。
+三个 runner：真引擎、参考实现、以及 `docs/spikes/b-dispatch-cost.rs` 的**单跑 engine 版**
+（`/tmp/spike-b-engine`，原版 best-of-N + `black_box` 是给 ns/记录 用的）。启动开销用同一份
+二进制跑 `-e '1+1'` 量（`qjs` 10.5M 指令 / 8.4M 周期、参考 5.3M / 5.1M、模型 3.0M / 3.6M）。
+
+| runner | 指令/记录 | 周期/记录 | IPC | ns/记录 |
+|---|---|---|---|---|
+| 真引擎 v0.25.0 | **81.15** | **22.15** | **3.65** | **5.94** |
+| 模型 `engine` | 42.36 | 8.68 | 4.86 | 2.32 |
+| 参考实现 | 38.86 | 7.96 | 4.85 | 2.14 |
+| **真引擎 v0.26.0** | **52.11** | **11.03** | **4.69** | **2.96** |
+
+| | 指令比 | IPC 比 | 周期比 | 墙钟比 |
+|---|---|---|---|---|
+| v0.25.0 | 2.09× | 0.75× | 2.78× | 2.77× |
+| **v0.26.0** | **1.34×** | **0.97×** | **1.39×** | **1.38×** |
+
+绝对值 `6.502G / 1.780G / 0.4755 s` → **`4.180G / 0.891G / 0.2367 s`**（指令 −36%、周期 −50%）。
+
+**「2.3×」是两半的乘积，都在臂体里，不在分派形状上。** 改前的 `perf report` 自耗
+（`taskset -c 2 perf record -q -F 4000 -e cpu_core/cycles/` 或 `cpu_core/instructions/`）：
+`<Interp>::execute` 55.0% 周期 / 55.4% 指令、`put_loc` **20.3% / 26.4%**、`read_loc`
+**10.9% / 1.9%**、`read_arg` 4.4% / 16.1%、`to_number` **8.9% / 0.18%**。`read_loc` 与
+`to_number` 合计 **19.8% 的周期、2.0% 的指令**——不是「做的事多」，是每迭代两次**出圈调用**
+的代价落在分支/取指上（`read_loc` 每条指令的周期成本是 `execute` 的 5.9 倍、`to_number`
+是 50 倍）；`put_loc` 是另一半（两次借用、两次 `loc_cell` 查表、一次克隆，自己也是出圈调用）。
+改后 `perf report` 的 99.8% 落在 `<Interp>::execute` 一个符号里。
+
+### 改法（`crates/quickjs-pure/src/interp.rs`，只有三个融合臂）
+
+1. **`Frame::loc_ref` / `arg_ref`：按引用读槽位。** `LtLocArgJump`（`i < n`）与 `LtLocImmJump`
+   （立即数上界）**只比较**，未捕获的槽位就是一次数组读、零引用计数；**捕获变量**（槽位在
+   `RefCell` 里）仍走 `read_loc` 的克隆读。改前 `read_loc` 每迭代付一次 `Value::clone`
+   （tag 上的跳转表）加一次 drop。
+2. **`AddImmLoc` 就地读改写**（`*target = …`），与 `PostIncLoc` 同形：不再 `get_loc` +
+   `put_loc`。`checked_add` 溢出仍落到 `Float`（与慢路径一致），捕获槽位仍回落到慢路径。
+3. **`Frame::numbers_lt`：四种数字组合直接比**（`Int/Int`、`Int/Float`、`Float/Int`、
+   `Float/Float`），替代两次 `to_number()`。`i32 → f64` 无损所以等价；`NaN` 仍让 `<` 为假
+   （`if_false` 的语义是「`<` 不成立就退出」，不是 `>=`）；不是数字就返回 `None`，由慢路径
+   按真实顺序处理。
+
+**第 3 条是量的结果**：只做前两条时独立脚本 4.08G 指令、bench `dispatch:empty-loop` 287 ms；
+加上第 3 条是 4.18G / 253 ms。混合组合才是常态——上界来自 `scriptArgs`、`JSON.parse` 或除法
+是 `Float` 而计数器是 `Int`，只认 `Int/Int` 会把这种循环每一次迭代都送回慢路径。
+
+### 基线与判据
+
+- `bench.sh --assert`（`BENCH_REPEAT=3`）：`dispatch:empty-loop` **249 ms 对参考 171 ms = 0.68×**，
+  记录值 0.38 → **0.68**；另按「旧记录与今日实测取较高者」抬头 5 条（`global:read` 0.18 → 0.20，
+  `dispatch:arith`/`property:monomorphic` 0.16 → 0.17、`property:polymorphic` 0.14 → 0.15、
+  `call:loop` 0.15 → 0.16）。**`string:concat` 的 0.73 与 `call:recursion` 的 0.12 不抬记录值**
+  （参考侧抖动 / 只有 108 次迭代），按实测下限记的口径不变。
+- **判据一条没下调**：0.15× 地板照旧，本机仍有 **3 条**在地板下（`call:recursion` 0.10–0.12、
+  `property:method-call` 0.13–0.14、`global:write` 0.12–0.13），② 仍不过（最慢/最快 = 0.10/0.68，
+  而且 ② 是相对判据：最快那条抬到 0.68，门槛跟着抬到 0.34）。
+- **布局不确定性写进文档**：同一天同一份代码，`dispatch:empty-loop` 的比值在 0.66–0.68、独立
+  脚本的指令数在 4.08G–4.18G 之间摆；记录值按当天最好的一次记。
+
+### 下一步
+
+剩下的差是**纯指令数**：1.34×、每 4 条记录 208 条对参考 155 条（IPC 已经补平：4.69 对 4.86）。
+要么数清那 53 条多出来的指令（`frames.last()` 两次、`loc_cell.get` 的边界检查、`Value` 16
+字节装载——还没数），要么做有证据的那一块：**平帧**（模型里 −46.4 ns/call，投影
+`call:recursion` 0.17–0.22×）。数字与全部过程在 `docs/m12-plan.md` 指纹 D 续 4 / 续 5、
+`docs/nfr-6-discussion.md` §28、`docs/spikes/README.md`。
+
 ## v0.25.0 — 2026-12-16
 
 **M14 F 期：`Intl.Locale-info` 的七个 `getX` 落地，`intl402` 3310 → 3386/3394（99.8%）。**

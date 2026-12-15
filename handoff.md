@@ -80,6 +80,7 @@
 | **v0.23.0** | **M13 D/E/F 期收口**：`ZonedDateTime` 全量（+811/−1）、`Duration` 545/545 与 `relativeTo` 属性袋（+249/−0）、Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 → **2050/2051**）、13 条参考缺陷逐条复跑全过、`JS_AddIntrinsicIntl/Temporal` 按 feature 答 `0`/`−1` | `built-ins/Temporal` **4626/4626**、`intl402/Temporal` **2050/2051**（**6676/6677，参考过 6664**）、整个 `intl402` **3071/3394** |
 | **v0.24.0** | **M14 E 期**：`Intl.Segmenter`（§18，77/77）、`Intl.DisplayNames`（§12，56/56）、`Intl.DurationFormat`（§1.1，110/110）；`Duration.prototype.toLocaleString` 接上 `DurationFormat`；顺带修 **含未配对代理项的串互相判等**、**`formatToParts` 对字符串丢精度**、**单位名没有复数** | `intl402` **+239/−0** → **3310/3394**（97.5%）、`intl402/Temporal` **2051/2051** → 两个 Temporal 套件 **6677/6677** |
 | **v0.25.0** | **M14 F 期**：`Intl.Locale-info` 七个 `getX`（64/67）、零散 17 条里修掉 12（`toLocaleString` 转发 / `localeCompare` 走 `Collator` / `Date` 非有限值 / `supportedValuesOf` 交叉校验 / `-t-` 扩展 / 重复单例）；`--memory-limit` 覆盖按元素个数循环的 builtin；分配失败走 `InternalError` | `intl402` **+76/−0** → **3386/3394**（99.8%）、`intl402/Locale` 121 → **186/189**；两个主套件 +0/−0 |
+| **v0.26.0** | **NFR-2**：把「每条记录 2.3×」在 Linux 上拆开——**2.1× 指令 × 1.33× IPC**，都在三个融合臂的臂体里（`put_loc` 26.4% 指令、`read_loc`+`to_number` 19.8% 周期 / 2.0% 指令）；三个臂改成按引用读、就地写、`numbers_lt` 四组合自比，**不改分派形状** | `dispatch:empty-loop` **0.37 → 0.68×**（249 ms 对参考 171 ms）；每条记录 81.15 → **52.11** 指令、22.15 → **11.03** 周期、IPC 3.65 → **4.69**（参考 4.86），墙钟 0.4755 → **0.2367 s**；两个主套件 +0/−0 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -141,8 +142,12 @@
 * NFR-2（性能）仍是已记录缺口，见 `docs/requirements.md` §4，`bench.sh --assert` 会打出来。
   2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)）把它从「行不行」收窄成
   「哪一块」：**平帧**（模型里 −46.4 ns/call，投影 `call:recursion` 0.17–0.22×，够 ① 不够 ②）、
-  **换分派/取指形状四条假设全是零**、以及未定位的**每条记录 2.3×**。下一步（换 Linux 后的
-  第一件事）是 `perf stat -e instructions,cycles`，把它拆成「指令多」还是「IPC 低」。
+  **换分派/取指形状四条假设全是零**、以及未定位的**每条记录 2.3×**。
+  **v0.26.0 把最后那条量完了**（Linux `perf stat`，指纹 D 续 4）：2.3× = **2.09× 指令 × 0.75×
+  IPC**，两半都在臂体的三处出圈调用上；修掉之后是 **1.34× 指令 × IPC 0.97**，`dispatch:empty-loop`
+  0.37 → **0.68×**。**下一步的两块**：① 平帧（`call:recursion` 0.10–0.12× 是 ① 唯一还差一条的
+  用例，投影 0.17–0.22×）；② 剩下的 1.34× 是**纯指令数**（每 4 条记录 208 条对参考 155 条），
+  要先数清那 53 条（`frames.last()` 两次、`loc_cell.get` 边界检查、`Value` 装载）。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -761,19 +766,24 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `#[non_exhaustive]` 32 → **37**。三处都改了，并给 `verify-claims.py` 加了读回
   `docs/api-surface.txt` 的断言（现在共 47 个数字），已反证会红
 
-- [ ] **NFR-2 的下一刀：在 Linux（指纹 D）上把「每条记录 2.3×」拆成指令数与 IPC** ——
-  2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)，macOS arm64）把 NFR-2 从
-  「行不行」变成了「哪一块」：**平帧**（一条共享值栈 + `{pc, base}` 帧）在模型里每次调用
-  **−46.4 ns**（108.8 → 62.4，−43%），投影 `call:recursion`（174 ns/call、0.124×）→
-  **0.17–0.22×**（**① 的 0.15 地板过、② 仍不过**）；**换分派/取指形状四条假设全是 0 或负
-  收益**（单一密集 op 空间更慢、免检取指 + 帧 hoist 噪声内、match 1→97 臂 1.00×、`Frame`
-  尺寸 0），唯一确认的收益是 `width` 存字段（0.8 ns/记录）；同一条 `dispatch:empty-loop`
-  循环**真引擎 4.54、模型 1.94、参考 1.56 ns/记录**——模型里没有任何取指/分派改动能补上这
-  **2.3×**，所以它在**臂体**（或模型没建模的逐记录工作）里：**`execute` 的 39.5% 是「分派 +
-  臂体」，不是裸的 `match`**（`nfr-6-discussion.md` §27）。**要做的一次测量**：这台 Linux
-  上 `perf stat -e instructions,cycles` 对真引擎与 `docs/spikes/b-dispatch-cost.rs` 的同一
-  条循环（两行命令在 `docs/m12-plan.md` 指纹 D 续 4），指令数差 = 「做的事多」、IPC 差 =
-  「做得慢」，然后决定立不立那一次架构改动（平帧是唯一有证据的一块；「换分派」不该立项）
+- [x] ~~**NFR-2 的下一刀：在 Linux（指纹 D）上把「每条记录 2.3×」拆成指令数与 IPC**~~ ——
+  **v0.26.0 做完**。`perf stat -e instructions,cycles`（`taskset -c 2`，3 次取中位数，减去启动
+  开销，8000 万条记录）把 2.3× 拆成 **2.09× 指令 × 0.75× IPC**：改前自耗 `put_loc` 26.4%
+  指令 / 20.3% 周期、`read_loc` 10.9% 周期 / 1.9% 指令、`to_number` 8.9% / 0.18%——`read_loc`
+  + `to_number` 合计 19.8% 周期、2.0% 指令，是每迭代两次**出圈调用**的代价（分支/取指），
+  不是「做的事多」。
+  三个融合臂改成 ① `Frame::loc_ref`/`arg_ref` 按引用读（未捕获槽位零引用计数）、② `AddImmLoc`
+  就地读改写、③ `Frame::numbers_lt` 四组合自比（替代两次 `to_number()`，混合 Int/Float 才是
+  常态），**分派形状一条没改**。改后 **52.11 指令 / 11.03 周期 / IPC 4.69 / 2.96 ns** 每条记录
+  （参考 38.85 / 7.95 / 4.86 / 2.15、模型 42.37 / 8.68 / 4.86）→ **1.34× 指令 × 0.97× IPC**，
+  墙钟 0.4755 → 0.2367 s；`bench.sh --assert` 的 `dispatch:empty-loop` **0.37 → 0.68×**、记录值
+  0.38 → 0.68（另 5 条记录值按「旧记录与今日实测取较高者」抬高：`global:read` 0.18 → 0.20，
+  `dispatch:arith`/`property:monomorphic` 0.16 → 0.17、`property:polymorphic` 0.14 → 0.15、
+  `call:loop` 0.15 → 0.16；`string:concat` 0.73 与 `call:recursion` 0.12 是噪声，不抬）；两个主套件
+  **+0 / −0**（18406/18406、23740/23740）；`check.sh` exit 0。数字、量法、布局不确定性（同一天
+  0.66–0.68、独立脚本 4.08G–4.18G）在 `docs/m12-plan.md` 指纹 D 续 4 / 续 5、`nfr-6-discussion.md`
+  §28、`docs/spikes/README.md`。**下一步**：平帧（`call:recursion`）或数清剩下的 53 条指令
+
 - [ ] **`call:recursion` 0.10×（地板 0.15×，Linux 基线口径；macOS 上量到 0.12×）**：自耗在帧
   架构与臂体上，已按"已知缺口"归档，判据不下调；`property:method-call` 0.13–0.14×、
   `global:write` 0.12× 也压线。见 `docs/requirements.md` §4 与上面的 spike 待办
@@ -793,9 +803,13 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `docs/requirements.md` §4。**2026-12-16 两个 spike（[`docs/spikes/`](docs/spikes/README.md)）
   的结果**：平帧在模型里 −46.4 ns/call，投影 `call:recursion` 从 0.12× 到 **0.17–0.22×**
   （① 的 0.15 门槛过、② 的最慢/最快之比仍不过——② 要 0.31–0.35）；换分派/取指形状的四条
-  假设全是 0 或负收益；「每条记录 2.3×」（真引擎 4.54、模型 1.94、参考 1.56 ns/记录）还没
-  定位，它在臂体里而不是分派形状里（`nfr-6-discussion.md` §27 重算过 `execute` 的 39.5%）。
-  **下一步是 Linux 上的一次 `perf stat`**，见 §10 第一条与 `docs/m12-plan.md` 指纹 D 续 4。
+  假设全是 0 或负收益；「每条记录 2.3×」在臂体里而不是分派形状里（`nfr-6-discussion.md` §27
+  重算过 `execute` 的 39.5%）。**v0.26.0 把那次 Linux `perf stat` 做完了**：2.3× =
+  **2.09× 指令 × 0.75× IPC**，修掉三个融合臂的出圈调用后是 **1.34× 指令 × IPC 0.97**（`dispatch:
+  empty-loop` 0.37 → **0.68×**，**已过 0.15 地板**）。本机（Linux）当前 3 条在地板下：
+  `call:recursion` 0.10–0.12（记录值按实测下限记 0.10）、`property:method-call` 0.13–0.14、
+  `global:write` 0.12–0.13；② 仍不过（最慢/最快 = 0.10/0.68）。下一步是平帧（第一条的投影
+  0.17–0.22×）与剩下的 1.34× 指令数，见 §10。
 - **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
   （v0.17.41 起这台机器上已验证）。
 - **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C/D）。带机器键的那张是

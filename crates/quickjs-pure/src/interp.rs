@@ -558,6 +558,52 @@ impl Frame {
         }
     }
 
+    /// A local slot by reference, for the fused arms that only compare or read-modify-write.
+    ///
+    /// `None` for a captured slot: its value lives behind a `RefCell`, so reading it *is*
+    /// a clone, and cloning is what [`Self::read_loc`] is for. Every slot of a function
+    /// that creates no closure — which is the loop counter of every ordinary `for` — is
+    /// one array read with no reference-count bump at all. In the loop header `read_loc`
+    /// paid one clone (a jump table on the tag) and one drop per iteration.
+    #[inline]
+    fn loc_ref(&self, slot: usize) -> Option<&Value> {
+        let cell = self.code.loc_cell.get(slot).copied().unwrap_or(-1);
+        if cell != -1 {
+            return None;
+        }
+        self.locals.get(slot)
+    }
+
+    /// [`Self::loc_ref`] for an argument slot.
+    #[inline]
+    fn arg_ref(&self, slot: usize) -> Option<&Value> {
+        let cell = self.code.arg_cell.get(slot).copied().unwrap_or(-1);
+        if cell != -1 {
+            return None;
+        }
+        self.args.get(slot)
+    }
+
+    /// `left < right` for two values that are already numbers, `None` for anything else.
+    ///
+    /// `None` is the fused arms' **stop** signal, not an answer: the slow path owns
+    /// everything that is not a number, in its real order. The four number shapes are
+    /// answered here instead of through `ToNumber` — an out-of-line call the loop header
+    /// made twice per iteration (8% of `dispatch:empty-loop`'s cycles) — and `i32` → `f64`
+    /// is lossless, so comparing the `Int`s directly is the same answer. The mixed cases
+    /// are the common one in practice: a bound read from `scriptArgs`, `JSON.parse` or a
+    /// division is a `Float` while the counter is an `Int`.
+    #[inline]
+    fn numbers_lt(left: &Value, right: &Value) -> Option<bool> {
+        Some(match (left, right) {
+            (Value::Int(left), Value::Int(right)) => left < right,
+            (Value::Int(left), Value::Float(right)) => f64::from(*left) < *right,
+            (Value::Float(left), Value::Int(right)) => *left < f64::from(*right),
+            (Value::Float(left), Value::Float(right)) => left < right,
+            _ => return None,
+        })
+    }
+
     /// The values the caller actually passed, which is what `arguments` exposes.
     ///
     /// Borrowed from `args` in the common case; see [`Self::passed_overflow`].
@@ -11386,14 +11432,27 @@ impl<'a> Interp<'a> {
                     Fused::AddImmLoc => {
                         let slot = insn.a as usize;
                         let delta = insn.b as i32;
-                        let Value::Int(left) = self.get_loc(slot) else {
+                        // Read-modify-write in place, the same shape as `PostIncLoc`: `get_loc`
+                        // plus `put_loc` was two borrows of the frame, two `loc_cell` lookups,
+                        // one clone and one **out-of-line call** — 26.6% of this loop's
+                        // instructions in a `perf` sample — to add a constant to one slot.
+                        let frame = self.frames.last_mut().expect("a frame is live");
+                        let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
+                        let target = if cell < 0 {
+                            frame.locals.get_mut(slot)
+                        } else {
+                            None
+                        };
+                        let Some(target) = target else {
                             return Ok(self.stop(pc));
                         };
-                        let sum = match left.checked_add(delta) {
+                        let Value::Int(left) = *target else {
+                            return Ok(self.stop(pc));
+                        };
+                        *target = match left.checked_add(delta) {
                             Some(sum) => Value::Int(sum),
                             None => Value::Float(left as f64 + delta as f64),
                         };
-                        self.put_loc(slot, sum);
                     }
                     // `x += "literal"` / `x += y`: the operand is a string, so the append
                     // either allocates one or grows one. Both are the slow path's business;
@@ -11439,23 +11498,35 @@ impl<'a> Interp<'a> {
                         // `for (i = 0; i < n; i++)` with an argument bound, so a second
                         // `frames.last()` here is paid on every iteration. Measured 7.5% on
                         // `dispatch:empty-loop`.
-                        let (left, right) = {
-                            let frame = self.frame();
-                            (frame.read_loc(loc), frame.read_arg(arg))
-                        };
+                        //
+                        // Both slots are read **by reference** when neither is captured: the
+                        // arm only compares them, so the two clones (`Value::clone` is a jump
+                        // table on the tag) and their two drops were pure cost. A captured
+                        // slot lives behind a `RefCell` and keeps the cloning read.
+                        //
                         // Heavily measured: the bound is very often a `Float` even when the
                         // counter is an `Int` — anything that came from `+scriptArgs[2]`,
                         // `JSON.parse` or a division is one — so requiring both sides to be
                         // `Int` sent every iteration of those loops down the slow path. The
                         // comparison below is the same one `relational` makes for two numbers.
-                        if !is_number(&left) || !is_number(&right) {
-                            return Ok(self.stop(pc));
-                        }
+                        let ordered = {
+                            let frame = self.frame();
+                            match (frame.loc_ref(loc), frame.arg_ref(arg)) {
+                                (Some(left), Some(right)) => Frame::numbers_lt(left, right),
+                                _ => {
+                                    let left = frame.read_loc(loc);
+                                    let right = frame.read_arg(arg);
+                                    Frame::numbers_lt(&left, &right)
+                                }
+                            }
+                        };
                         // `if_false` branches on the comparison being false, which is **not**
                         // `a >= b`: a `NaN` bound makes `<` false, so the loop exits, while
                         // `>=` is also false and would keep it running forever. Clippy wants the
                         // negation folded; that would be a wrong answer.
-                        let ordered = left.to_number() < right.to_number();
+                        let Some(ordered) = ordered else {
+                            return Ok(self.stop(pc));
+                        };
                         let take_branch = !ordered;
                         if take_branch {
                             pc = insn.b as usize;
@@ -11464,14 +11535,25 @@ impl<'a> Interp<'a> {
                     }
                     // The same header with a literal bound: `if (!(x < k)) goto target`.
                     // The bound is an immediate, so only the counter needs a type test.
-                    #[allow(clippy::neg_cmp_op_on_partial_ord)]
                     Fused::LtLocImmJump => {
-                        let left = self.get_loc(insn.a as usize);
-                        if !is_number(&left) {
+                        let slot = insn.a as usize;
+                        let bound = insn.imm as i32;
+                        // Read by reference for the same reason as `LtLocArgJump`: the arm
+                        // only compares, so the clone and the `ToNumber` call are both cost
+                        // with no work behind them. A captured slot keeps the cloning read.
+                        let ordered = {
+                            let frame = self.frame();
+                            match frame.loc_ref(slot) {
+                                Some(left) => Frame::numbers_lt(left, &Value::Int(bound)),
+                                None => {
+                                    Frame::numbers_lt(&frame.read_loc(slot), &Value::Int(bound))
+                                }
+                            }
+                        };
+                        let Some(ordered) = ordered else {
                             return Ok(self.stop(pc));
-                        }
-                        let take_branch = !(left.to_number() < insn.imm as i32 as f64);
-                        if take_branch {
+                        };
+                        if !ordered {
                             pc = insn.b as usize;
                             continue;
                         }
