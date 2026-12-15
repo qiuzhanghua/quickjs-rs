@@ -304,13 +304,20 @@ mod tests {
 }
 
 impl Instant {
+    /// Wrap an already-built `temporal_rs` instant.
+    ///
+    /// Used by `ZonedDateTime.prototype.toInstant`, which has one in hand and would
+    /// otherwise round-trip it through `i128` and back through the range check.
+    #[must_use]
+    pub fn from_rs(inner: temporal_rs::Instant) -> Self {
+        Self { inner }
+    }
+
     /// `Temporal.Instant.prototype.toZonedDateTimeISO` (§5.3.28).
     ///
-    /// Phase A needs this because `toZonedDateTimeISO` is 19 of `Instant`'s cases and most
-    /// of them are about the *time zone argument* rather than about the resulting
-    /// `ZonedDateTime`. Returning the nine ISO fields plus the zone's identifier and offset
-    /// is enough for the binding layer to build a recognisable object; phase D replaces it
-    /// with a real `ZonedDateTime`.
+    /// A real `ZonedDateTime` since phase D: the phases before it answered the nine ISO
+    /// fields plus the zone's identifier and offset, which was enough to build a
+    /// recognisable object and nothing more.
     ///
     /// # Errors
     ///
@@ -318,30 +325,9 @@ impl Instant {
     pub fn to_zoned_iso(
         &self,
         time_zone: temporal_rs::TimeZone,
-    ) -> Result<super::now::ZonedFields, TemporalError> {
-        let zoned = self
-            .inner
-            .to_zoned_date_time_iso(time_zone.clone())
-            .ours()?;
-        Ok(super::now::ZonedFields {
-            fields: super::now::IsoFields {
-                year: zoned.year(),
-                month: zoned.month(),
-                day: zoned.day(),
-                hour: zoned.hour(),
-                minute: zoned.minute(),
-                second: zoned.second(),
-                millisecond: zoned.millisecond(),
-                microsecond: zoned.microsecond(),
-                nanosecond: zoned.nanosecond(),
-            },
-            time_zone: zoned
-                .time_zone()
-                .identifier()
-                .unwrap_or_else(|_| "UTC".to_string()),
-            offset_nanoseconds: zoned.offset_nanoseconds(),
-            epoch_nanoseconds: zoned.epoch_nanoseconds().as_i128(),
-        })
+    ) -> Result<super::ZonedDateTime, TemporalError> {
+        let zoned = self.inner.to_zoned_date_time_iso(time_zone).ours()?;
+        Ok(super::ZonedDateTime::from_rs(zoned))
     }
 }
 
@@ -367,7 +353,7 @@ impl Instant {
     pub fn to_zoned_iso_with_epoch(
         &self,
         time_zone: temporal_rs::TimeZone,
-    ) -> Result<super::now::ZonedFields, TemporalError> {
+    ) -> Result<super::ZonedDateTime, TemporalError> {
         self.to_zoned_iso(time_zone)
     }
 }

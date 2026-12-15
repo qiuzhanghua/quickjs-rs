@@ -250,6 +250,14 @@ pub struct PlainDate {
 }
 
 impl PlainDate {
+    /// Wrap an already-built `temporal_rs` date.
+    ///
+    /// Used by `ZonedDateTime.prototype.toPlainDate`.
+    #[must_use]
+    pub fn from_rs(inner: temporal_rs::PlainDate) -> Self {
+        Self { inner }
+    }
+
     /// `new Temporal.PlainDate(year, month, day[, calendar])`.
     ///
     /// The constructor **rejects** out-of-range fields rather than constraining them: the
@@ -372,11 +380,6 @@ impl PlainDate {
     /// unwrapped value because `temporal_rs`'s own `RelativeTo` enum stores one.
     pub(crate) fn into_rs(self) -> temporal_rs::PlainDate {
         self.inner
-    }
-
-    /// Wrap a `temporal_rs` date. See [`Self::into_rs`].
-    pub(crate) fn from_rs(inner: temporal_rs::PlainDate) -> Self {
-        Self { inner }
     }
 
     /// `calendarId`.
@@ -626,12 +629,12 @@ impl PlainDate {
         &self,
         time_zone: temporal_rs::TimeZone,
         time: Option<PlainTime>,
-    ) -> Result<super::now::ZonedFields, TemporalError> {
+    ) -> Result<super::ZonedDateTime, TemporalError> {
         let zoned = self
             .inner
             .to_zoned_date_time(time_zone, time.map(|time| time.inner))
             .ours()?;
-        Ok(super::now::zoned_fields_of(&zoned))
+        Ok(super::ZonedDateTime::from_rs(zoned))
     }
 }
 
@@ -646,6 +649,18 @@ pub struct PlainTime {
 }
 
 impl PlainTime {
+    /// Wrap an already-built `temporal_rs` time. Used by
+    /// `ZonedDateTime.prototype.toPlainTime`.
+    #[must_use]
+    pub fn from_rs(inner: temporal_rs::PlainTime) -> Self {
+        Self { inner }
+    }
+
+    /// The unwrapped value, for `ZonedDateTime.prototype.withPlainTime`.
+    pub(crate) fn into_rs(self) -> temporal_rs::PlainTime {
+        self.inner
+    }
+
     /// `new Temporal.PlainTime([hour, …])`, rejecting out-of-range fields.
     ///
     /// # Errors
@@ -875,6 +890,13 @@ pub struct PlainDateTime {
 }
 
 impl PlainDateTime {
+    /// Wrap an already-built `temporal_rs` date-time. Used by
+    /// `ZonedDateTime.prototype.toPlainDateTime`.
+    #[must_use]
+    pub fn from_rs(inner: temporal_rs::PlainDateTime) -> Self {
+        Self { inner }
+    }
+
     /// `new Temporal.PlainDateTime(year, …, nanosecond[, calendar])`, rejecting bad fields.
     ///
     /// # Errors
@@ -1265,12 +1287,12 @@ impl PlainDateTime {
         &self,
         time_zone: temporal_rs::TimeZone,
         disambiguation: temporal_rs::options::Disambiguation,
-    ) -> Result<super::now::ZonedFields, TemporalError> {
+    ) -> Result<super::ZonedDateTime, TemporalError> {
         let zoned = self
             .inner
             .to_zoned_date_time(time_zone, disambiguation)
             .ours()?;
-        Ok(super::now::zoned_fields_of(&zoned))
+        Ok(super::ZonedDateTime::from_rs(zoned))
     }
 }
 // ---------------------------------------------------------------------------

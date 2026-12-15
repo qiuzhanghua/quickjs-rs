@@ -12,10 +12,12 @@
 
 pub use temporal_rs::fields::{CalendarFields, DateTimeFields, YearMonthCalendarFields};
 pub use temporal_rs::options::{
-    DifferenceSettings, Disambiguation, DisplayCalendar, Overflow, RoundingIncrement, RoundingMode,
-    RoundingOptions, ToStringRoundingOptions, Unit,
+    DifferenceSettings, Disambiguation, DisplayCalendar, DisplayOffset, DisplayTimeZone,
+    OffsetDisambiguation, Overflow, RoundingIncrement, RoundingMode, RoundingOptions,
+    ToStringRoundingOptions, Unit,
 };
 pub use temporal_rs::partial::{
     PartialDate, PartialDateTime, PartialDuration, PartialTime, PartialYearMonth,
 };
-pub use temporal_rs::{Calendar, MonthCode, TimeZone};
+pub use temporal_rs::provider::TransitionDirection;
+pub use temporal_rs::{Calendar, MonthCode, TimeZone, UtcOffset};

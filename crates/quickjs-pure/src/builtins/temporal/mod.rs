@@ -27,9 +27,10 @@
 //! for that.
 
 pub mod plain;
+pub mod zoned;
 
 use js_gc::Gc;
-use quickjs_intl::temporal::{self, Duration, Instant, Now, TemporalError, ZonedFields};
+use quickjs_intl::temporal::{self, Duration, Instant, Now, TemporalError};
 use quickjs_intl::temporal::{FractionalSecondDigits, ToStringOptions};
 
 use crate::builtins::{arg, define_method, install_tag};
@@ -75,16 +76,17 @@ const SLOT_REALM_DURATION_PROTO: &str = "_temporal_duration_proto";
 /// `%Temporal.PlainDateTime.prototype%`.
 /// `%Temporal.PlainYearMonth.prototype%`.
 /// `%Temporal.PlainMonthDay.prototype%`.
-/// A `PlainDate`/`PlainDateTime`'s ISO fields, as a nine-element `Number` array.
-const SLOT_ISO_FIELDS: &str = "_temporal_iso_fields";
-/// `%Temporal.ZonedDateTime.prototype%`.
-const SLOT_REALM_ZONED_DATE_TIME_PROTO: &str = "_temporal_zoned_date_time_proto";
+/// A `ZonedDateTime`'s local ISO fields, as a nine-element `Number` array.
+///
+/// Only `ZonedDateTime` uses this slot — the five `Plain*` types each have their own
+/// (`Kind::slot`), so its presence *is* the `[[InitializedTemporalZonedDateTime]]` brand.
+pub(crate) const SLOT_ISO_FIELDS: &str = "_temporal_iso_fields";
 /// A `ZonedDateTime`'s `[[TimeZone]]`, as a string.
-const SLOT_TIME_ZONE: &str = "_temporal_time_zone";
-/// A `ZonedDateTime`'s offset from UTC, in nanoseconds, as a `Number`.
-const SLOT_OFFSET_NANOSECONDS: &str = "_temporal_offset_nanoseconds";
+pub(crate) const SLOT_TIME_ZONE: &str = "_temporal_time_zone";
 /// A `ZonedDateTime`'s `[[EpochNanoseconds]]`, as a `BigInt`.
-const SLOT_ZONED_EPOCH_NS: &str = "_temporal_zoned_epoch_ns";
+pub(crate) const SLOT_ZONED_EPOCH_NS: &str = "_temporal_zoned_epoch_ns";
+/// A `ZonedDateTime`'s `[[Calendar]]`, as the identifier string.
+pub(crate) const SLOT_ZONED_CALENDAR: &str = "_temporal_zoned_calendar";
 
 /// Install `Temporal`. Called from `builtins::install` when both the feature and
 /// `--experimental` are on.
@@ -110,7 +112,7 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     // `Now`, so the attribute triple is repeated rather than factored into a helper that
     // would hide which of the three each site chose.
     let plain = plain::install(interp, object_proto);
-    let zoned_constructor = install_zoned(interp, object_proto);
+    let zoned_constructor = zoned::install(interp, object_proto);
 
     for (name, value) in [
         ("Instant", Value::Object(instant_constructor)),
@@ -256,7 +258,7 @@ fn instant_construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> J
 /// `ToBigInt` (not `BigInt(value)`) is what the constructor and every `epochNanoseconds`
 /// setter use: a Number is a `TypeError` there, and a string is parsed as a BigInt literal
 /// — including the `SyntaxError` a malformed one raises.
-fn to_bigint_i128(interp: &mut Interp<'_>, value: &Value) -> JsResult<i128> {
+pub(crate) fn to_bigint_i128(interp: &mut Interp<'_>, value: &Value) -> JsResult<i128> {
     let big = crate::builtins::bigint::to_bigint(interp, value)?;
     big.to_i128()
         .ok_or_else(|| interp.range_error("epoch nanoseconds out of range"))
@@ -286,7 +288,7 @@ fn this_instant(interp: &Interp<'_>, this: &Value) -> JsResult<i128> {
 }
 
 /// Wrap epoch nanoseconds in a fresh `Temporal.Instant`.
-fn new_instant(interp: &mut Interp<'_>, nanoseconds: i128) -> JsResult<Value> {
+pub(crate) fn new_instant(interp: &mut Interp<'_>, nanoseconds: i128) -> JsResult<Value> {
     let proto = prototype_for(interp, SLOT_REALM_INSTANT_PROTO);
     let object = match proto {
         Some(proto) => interp.new_object(Some(proto)),
@@ -374,7 +376,7 @@ fn instant_to_zoned_date_time_iso(
     let zoned = instant
         .to_zoned_iso(zone)
         .map_err(|error| throw(interp, error))?;
-    new_zoned(interp, &zoned)
+    zoned::new_zoned(interp, &zoned)
 }
 
 fn instant_from(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -691,30 +693,50 @@ fn read_time_zone(
 
 /// `ToTemporalTimeZoneIdentifier`.
 ///
-/// A **string** (or an object that converts to one) naming a zone or offset, and nothing
-/// else: the reference answers `TypeError: timeZone must be a string` for `1`, `true` and
-/// `{}`, and `RangeError` only for a string that does not parse. `ToString`-then-parse would
-/// accept `1` as `"+01:00"`… except it does not — `"1"` is not an offset either — but it
-/// *would* accept `"UTC"`-shaped objects and the difference shows up on
-/// `timezone-wrong-type.js`'s number cases.
+/// A **string** naming a zone or offset, or a `ZonedDateTime` whose `[[TimeZone]]` slot is
+/// the answer (`ZonedDateTime/from/argument-propertybag-timezone-object.js` is the case that
+/// needs the object form). Everything else is a `TypeError`: the reference answers
+/// `TypeError: timeZone must be a string` for `null`, `true`, `1`, `1n`, a plain object or a
+/// `Duration`, and `RangeError` only for a string that does not parse. `ToString`-then-parse
+/// would have accepted `{}` as `"[object Object]"`.
 pub(crate) fn to_time_zone(
     interp: &mut Interp<'_>,
     value: &Value,
 ) -> JsResult<temporal::types::TimeZone> {
-    // A **String**, and nothing else: the reference answers `TypeError: timeZone must be a
-    // string` for `null`, `true`, `1`, `1n` and for a plain object or a `Duration`. (A
-    // `ZonedDateTime` is the one object form, and that is phase D.) The spec's `ToString`
-    // would have accepted `{}` as `"[object Object]"` and answered `RangeError`; the
-    // reference does not, and `timezone-wrong-type.js` lists `{}` under the `TypeError`
-    // group.
-    let Value::String(_) = value else {
+    if let Value::Object(object) = value
+        && let Some(Value::String(text)) = interp.internal_get(object, SLOT_TIME_ZONE)
+    {
+        let text = text.to_string_lossy().into_owned();
+        return temporal::types::TimeZone::try_from_identifier_str(&text)
+            .map_err(|_| interp.range_error(format!("{text:?} is not a valid time zone")));
+    }
+    if !matches!(value, Value::String(_)) {
         // A Symbol still has to be refused as "cannot convert", not as "wrong type", because
         // `to_string_strict` says so — but both are `TypeError`, so the distinction is only
         // in the message.
         return Err(interp.type_error("timeZone must be a string"));
-    };
+    }
     let text = interp.to_string_strict(value)?;
     temporal::types::TimeZone::try_from_str(&text)
+        .map_err(|_| interp.range_error(format!("{text:?} is not a valid time zone")))
+}
+
+/// `ToTemporalTimeZoneIdentifier` for the one caller that takes **only** an identifier:
+/// `new Temporal.ZonedDateTime(epochNanoseconds, timeZone)`.
+///
+/// `ZonedDateTime/timezone-iso-string.js` is the difference: an ISO date-time string is a
+/// valid *zone-like* argument everywhere else but a `RangeError` here, because the
+/// constructor's step is `ParseTimeZoneIdentifier` and not the permissive
+/// `ParseTemporalTimeZoneString`.
+pub(crate) fn to_time_zone_identifier(
+    interp: &mut Interp<'_>,
+    value: &Value,
+) -> JsResult<temporal::types::TimeZone> {
+    let Value::String(_) = value else {
+        return Err(interp.type_error("timeZone must be a string"));
+    };
+    let text = interp.to_string_strict(value)?;
+    temporal::types::TimeZone::try_from_identifier_str(&text)
         .map_err(|_| interp.range_error(format!("{text:?} is not a valid time zone")))
 }
 
@@ -1482,216 +1504,9 @@ fn now_zoned_date_time_iso(
 ) -> JsResult<Value> {
     let zone = now_time_zone(interp, &arg(args, 0))?;
     let zoned = Now::zoned_iso(zone).map_err(|error| throw(interp, error))?;
-    new_zoned(interp, &zoned)
+    zoned::new_zoned(interp, &zoned)
 }
 
 // The five `Plain*` types live in their own module: phase B is 2,000 cases of argument
 // conversion and field reading, and the phase-A file was already 1,700 lines of `Instant`
 // and `Duration` before it. See `plain.rs`.
-
-// ---------------------------------------------------------------------------
-// Temporal.ZonedDateTime (the minimum `toZonedDateTimeISO` and `Now` need)
-// ---------------------------------------------------------------------------
-
-/// `%Temporal.ZonedDateTime.prototype%` and its constructor, carrying only what an
-/// `Instant` conversion and `Now.zonedDateTimeISO()` can produce.
-///
-/// Phase D fills this in. What is here answers the five things those two entry points are
-/// checked for: the `instanceof` identity, `calendarId` (`"iso8601"`), `timeZoneId` (the
-/// zone's identifier), `epochNanoseconds`, and the nine ISO field accessors.
-fn install_zoned(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsObject> {
-    let proto = interp.new_object(Some(object_proto.clone()));
-    interp.realm.internal_slots.borrow_mut().insert(
-        SLOT_REALM_ZONED_DATE_TIME_PROTO,
-        Value::Object(proto.clone()),
-    );
-    let constructor = interp.new_native_constructor("ZonedDateTime", 0, zoned_construct);
-    constructor.define(
-        "prototype",
-        Property::with_attributes(Value::Object(proto.clone()), false, false),
-    );
-    proto.define(
-        "constructor",
-        Property::with_attributes(Value::Object(constructor.clone()), true, false),
-    );
-
-    // The nine ISO field accessors, which a `ZonedDateTime` reads from its *own* slot — the
-    // values are the local wall-clock fields `temporal_rs` projected the instant into, so they
-    // are the same nine names a `PlainDateTime` has and a different store behind them.
-    const ZONED_FIELDS: [(&str, &str, usize); 9] = [
-        ("year", "get year", 0),
-        ("month", "get month", 1),
-        ("day", "get day", 2),
-        ("hour", "get hour", 3),
-        ("minute", "get minute", 4),
-        ("second", "get second", 5),
-        ("millisecond", "get millisecond", 6),
-        ("microsecond", "get microsecond", 7),
-        ("nanosecond", "get nanosecond", 8),
-    ];
-    for (name, getter_name, index) in ZONED_FIELDS {
-        let getter = interp.new_host_function(getter_name, 0, {
-            let index = index;
-            Box::new(
-                move |interp: &mut Interp<'_>, this: Value, _args: &[Value]| {
-                    zoned_field(interp, &this, index)
-                },
-            )
-        });
-        proto.define(
-            name,
-            Property::accessor_with(Some(Value::Object(getter)), None, false),
-        );
-    }
-    const ZONED_ACCESSORS: [(&str, &str, NativeFn); 3] = [
-        ("calendarId", "get calendarId", zoned_calendar_id),
-        ("timeZoneId", "get timeZoneId", zoned_time_zone_id),
-        (
-            "epochNanoseconds",
-            "get epochNanoseconds",
-            zoned_epoch_nanoseconds,
-        ),
-    ];
-    for (name, getter_name, getter_fn) in ZONED_ACCESSORS {
-        let getter = interp.new_native(getter_name, 0, getter_fn);
-        proto.define(
-            name,
-            Property::accessor_with(Some(Value::Object(getter)), None, false),
-        );
-    }
-
-    install_tag(&proto, "Temporal.ZonedDateTime", interp);
-    constructor
-}
-
-/// `new Temporal.ZonedDateTime(epochNanoseconds, timeZone[, calendar])`.
-///
-/// Phase A implements this because `ToTemporalInstant`'s fast path needs to be *handed* a
-/// `ZonedDateTime` — `temporalHelpers.checkToTemporalInstantFastPath` builds one with
-/// `new Temporal.ZonedDateTime(1_000_000_000_987_654_321n, "UTC")` and asserts that
-/// converting it does not go through `toString`. The rest of the type (arithmetic,
-/// `withTimeZone`, `toString`) is phase D.
-fn zoned_construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if !interp.is_constructing() {
-        return Err(interp.type_error("Temporal.ZonedDateTime is not callable"));
-    }
-    let nanoseconds = to_bigint_i128(interp, &arg(args, 0))?;
-    Instant::from_epoch_nanoseconds(nanoseconds).map_err(|error| throw(interp, error))?;
-    let zone = to_time_zone(interp, &arg(args, 1))?;
-    // The third argument is a calendar. Only the ISO one exists in phase A, and anything
-    // else is a `RangeError` from the calendar grammar rather than a silent fallback.
-    let calendar = arg(args, 2);
-    if !matches!(calendar, Value::Undefined) {
-        let text = interp.to_string_strict(&calendar)?;
-        if !matches!(
-            text.as_str(),
-            "iso8601" | "iso-8601" | "ISO8601" | "ISO-8601"
-        ) {
-            return Err(interp.range_error(format!("{text:?} is not a supported calendar")));
-        }
-    }
-    let instant = to_rs_instant(interp, nanoseconds)?;
-    let zoned = instant
-        .to_zoned_iso_with_epoch(zone)
-        .map_err(|error| throw(interp, error))?;
-    new_zoned(interp, &zoned)
-}
-
-pub(crate) fn new_zoned(interp: &mut Interp<'_>, zoned: &ZonedFields) -> JsResult<Value> {
-    let elements: Vec<Value> = [
-        i32::from(zoned.fields.year),
-        i32::from(zoned.fields.month),
-        i32::from(zoned.fields.day),
-        i32::from(zoned.fields.hour),
-        i32::from(zoned.fields.minute),
-        i32::from(zoned.fields.second),
-        i32::from(zoned.fields.millisecond),
-        i32::from(zoned.fields.microsecond),
-        i32::from(zoned.fields.nanosecond),
-    ]
-    .into_iter()
-    .map(Value::Int)
-    .collect();
-    let array = interp.new_array(elements);
-    let proto = prototype_for(interp, SLOT_REALM_ZONED_DATE_TIME_PROTO);
-    let object = match proto {
-        Some(proto) => interp.new_object(Some(proto)),
-        None => interp.new_object(None),
-    };
-    interp.internal_set(&object, SLOT_ISO_FIELDS, Value::Object(array));
-    interp.internal_set(
-        &object,
-        SLOT_TIME_ZONE,
-        interp.string(zoned.time_zone.clone()),
-    );
-    interp.internal_set(
-        &object,
-        SLOT_OFFSET_NANOSECONDS,
-        Value::Float(zoned.offset_nanoseconds as f64),
-    );
-    interp.internal_set(
-        &object,
-        SLOT_ZONED_EPOCH_NS,
-        interp.bigint_from_i128(zoned.epoch_nanoseconds),
-    );
-    Ok(Value::Object(object))
-}
-
-/// One of a `ZonedDateTime`'s nine local ISO fields, by index.
-fn zoned_field(interp: &mut Interp<'_>, this: &Value, index: usize) -> JsResult<Value> {
-    let Value::Object(object) = this else {
-        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
-    };
-    let Some(Value::Object(array)) = interp.internal_get(object, SLOT_ISO_FIELDS) else {
-        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
-    };
-    let Some(elements) = array.array_elements() else {
-        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
-    };
-    match elements.get(index) {
-        Some(value @ (Value::Int(_) | Value::Float(_))) => Ok(value.clone()),
-        _ => Err(interp.type_error("not a Temporal.ZonedDateTime")),
-    }
-}
-
-/// `Temporal.ZonedDateTime.prototype.calendarId`.
-///
-/// Phase A has no calendar slot for a `ZonedDateTime`: `new Temporal.ZonedDateTime(ns, tz)`
-/// and every `toZonedDateTimeISO` use the ISO calendar, so the answer is a constant.
-fn zoned_calendar_id(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let Value::Object(object) = &this else {
-        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
-    };
-    if interp.internal_get(object, SLOT_ISO_FIELDS).is_none() {
-        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
-    }
-    Ok(interp.string("iso8601"))
-}
-
-fn zoned_time_zone_id(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let Value::Object(object) = &this else {
-        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
-    };
-    match interp.internal_get(object, SLOT_TIME_ZONE) {
-        // The **slot**, verbatim: `timezone-string.js` asserts that `toZonedDateTimeISO("UTC")`
-        // reports `"UTC"` and `toZonedDateTimeISO("+01:30")` reports `"+01:30"` — *not* the
-        // canonicalised `"Etc/UTC"` or `"+01:30"`-as-offset-object. `temporal_rs`'s
-        // `identifier()` already answers the spelling the argument used.
-        Some(Value::String(text)) => Ok(interp.string(text.to_string_lossy())),
-        _ => Err(interp.type_error("not a Temporal.ZonedDateTime")),
-    }
-}
-
-fn zoned_epoch_nanoseconds(
-    interp: &mut Interp<'_>,
-    this: Value,
-    _args: &[Value],
-) -> JsResult<Value> {
-    let Value::Object(object) = &this else {
-        return Err(interp.type_error("not a Temporal.ZonedDateTime"));
-    };
-    match interp.internal_get(object, SLOT_ZONED_EPOCH_NS) {
-        Some(value @ Value::BigInt(_)) => Ok(value),
-        _ => Err(interp.type_error("not a Temporal.ZonedDateTime")),
-    }
-}

@@ -100,10 +100,10 @@ impl Now {
     /// `RangeError` when the clock or the zone is unrepresentable.
     pub fn zoned_iso(
         time_zone: Option<temporal_rs::TimeZone>,
-    ) -> Result<ZonedFields, TemporalError> {
+    ) -> Result<super::ZonedDateTime, TemporalError> {
         let now = Temporal::local_now();
         let zoned = now.zoned_date_time_iso(time_zone).ours()?;
-        Ok(zoned_fields_of(&zoned))
+        Ok(super::ZonedDateTime::from_rs(zoned))
     }
 }
 

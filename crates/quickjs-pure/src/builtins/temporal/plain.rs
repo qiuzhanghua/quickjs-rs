@@ -113,6 +113,26 @@ impl Kind {
 
 /// The calendar a value was created with, as the identifier the slot stores.
 const SLOT_CALENDAR: &str = "_temporal_plain_calendar";
+
+/// The calendar identifier a plain `Temporal` object carries, for the four places that
+/// convert a Temporal object to a calendar (`WithCalendar`'s argument, a bag's `calendar`
+/// field, …). `None` for anything without the slot.
+pub(super) fn calendar_slot_of(interp: &Interp<'_>, object: &Gc<JsObject>) -> Option<String> {
+    match interp.internal_get(object, SLOT_CALENDAR) {
+        Some(Value::String(text)) => Some(text.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// `ToTemporalTime(value)` as a value rather than as [`Parts`]: `ZonedDateTime.prototype.
+/// withPlainTime` is the only caller that needs it in that form.
+pub(super) fn to_temporal_time_value(
+    interp: &mut Interp<'_>,
+    value: &Value,
+) -> JsResult<IntlPlainTime> {
+    let taken = to_temporal_time(interp, value)?;
+    taken.time(interp)
+}
 /// The kind tag, so `equals`/`compare`/`toString` can dispatch without the caller saying
 /// which type it is. Not reachable from script and not part of any brand check.
 const SLOT_KIND: &str = "_temporal_plain_kind";
@@ -301,7 +321,7 @@ const fn kind_tag(kind: Kind) -> i32 {
 /// The refusal matters: the reference answers `RangeError: value must be an integer` for
 /// `new Temporal.PlainDate(undefined, …)` and `NaN`, where a plain `as` cast would have made
 /// them `0` and produced a date.
-fn to_integer(interp: &mut Interp<'_>, value: &Value) -> JsResult<f64> {
+pub(super) fn to_integer(interp: &mut Interp<'_>, value: &Value) -> JsResult<f64> {
     // `Symbol` and `BigInt` are `TypeError` from `ToNumber` itself, which is what
     // `argument-convert.js` asserts for `1n` and `Symbol()` on every field.
     let number = interp.to_js_number(value)?;
@@ -327,7 +347,7 @@ fn to_year(interp: &mut Interp<'_>, value: &Value) -> JsResult<i32> {
 /// options at all — while an over-large value is left for the overflow to constrain. `255` is
 /// the stand-in for "too large": every such value constrains to 12/31 or is rejected, and the
 /// bound keeps the `u8` conversion total.
-fn to_positive(interp: &mut Interp<'_>, value: &Value) -> JsResult<u8> {
+pub(super) fn to_positive(interp: &mut Interp<'_>, value: &Value) -> JsResult<u8> {
     let truncated = to_integer(interp, value)?;
     if truncated < 1.0 {
         return Err(interp.range_error("value must be a finite positive number"));
@@ -346,7 +366,7 @@ fn to_positive(interp: &mut Interp<'_>, value: &Value) -> JsResult<u8> {
 /// The clamp is only there to keep the value inside `i64`; it has to be above every field's
 /// own bound (`999` for millisecond/microsecond/nanosecond), or a legal `555` would arrive as
 /// a constrained `255` — which is exactly what went wrong once.
-fn to_clock(interp: &mut Interp<'_>, value: &Value) -> JsResult<i64> {
+pub(super) fn to_clock(interp: &mut Interp<'_>, value: &Value) -> JsResult<i64> {
     let truncated = to_integer(interp, value)?;
     Ok(if truncated > 1_000_000.0 {
         1_000_000
@@ -363,7 +383,7 @@ fn to_clock(interp: &mut Interp<'_>, value: &Value) -> JsResult<i64> {
 /// `{monthCode: "L99M", year: Symbol()}` is a `RangeError` (syntax, here) while
 /// `{monthCode: "M99L", year: Symbol()}` is a `TypeError` (the year conversion, which has
 /// already happened by the time the calendar looks at the code).
-fn to_month_code(interp: &mut Interp<'_>, value: &Value) -> JsResult<MonthCode> {
+pub(super) fn to_month_code(interp: &mut Interp<'_>, value: &Value) -> JsResult<MonthCode> {
     // `ToPrimitive(value, string)` and then **require a String** — a full `ToString` would
     // accept `5` and `{toString: () => 5}`, which `from/month-code-wrong-type.js` lists as
     // `TypeError`s. The `toPrimitiveObserver` the order-of-operations test uses answers a
@@ -383,7 +403,7 @@ fn to_month_code(interp: &mut Interp<'_>, value: &Value) -> JsResult<MonthCode> 
 /// `checkToTemporalCalendarFastPath` replaces `calendarId` with a throwing getter to prove
 /// it), and a **string**. Everything else — a number, `null`, a plain object, a `Symbol` — is
 /// a `TypeError`, and `argument-propertybag-calendar-wrong-type.js` lists ten of them.
-fn to_bag_calendar(interp: &mut Interp<'_>, value: &Value) -> JsResult<String> {
+pub(super) fn to_bag_calendar(interp: &mut Interp<'_>, value: &Value) -> JsResult<String> {
     match value {
         Value::Undefined => Ok(String::from("iso8601")),
         Value::Object(object) => {
@@ -433,7 +453,7 @@ fn to_ctor_calendar(interp: &mut Interp<'_>, value: &Value) -> JsResult<String> 
 /// The read is unconditional — `order-of-operations.js` records `get`/`toString`/`call` even
 /// when the answer is the default — and the conversion happens *before* any field validation,
 /// which is what `options-read-before-algorithmic-validation.js` pins down.
-fn read_overflow(
+pub(super) fn read_overflow(
     interp: &mut Interp<'_>,
     options: &Option<Gc<JsObject>>,
 ) -> JsResult<Option<Overflow>> {
@@ -1262,7 +1282,7 @@ fn read_bag(
 
 /// A clock field already converted by [`read_bag`] — carried as a `Float` so it does not have
 /// to be `Value::Int`-bounded.
-fn clock_of(value: &Value) -> i64 {
+pub(super) fn clock_of(value: &Value) -> i64 {
     match value {
         Value::Float(large) => *large as i64,
         Value::Int(small) => i64::from(*small),
@@ -1271,7 +1291,7 @@ fn clock_of(value: &Value) -> i64 {
 }
 
 /// `Get(holder, name)`, treating `undefined` as absent.
-fn read_field(
+pub(super) fn read_field(
     interp: &mut Interp<'_>,
     object: &Gc<JsObject>,
     name: &str,
@@ -1282,7 +1302,7 @@ fn read_field(
 }
 
 /// The `era` field: `ToString`, and a bad identity is the calendar's problem, not ours.
-fn read_era(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Option<String>> {
+pub(super) fn read_era(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Option<String>> {
     match read_field(interp, object, "era")? {
         None => Ok(None),
         Some(value) => Ok(Some(interp.to_string_strict(&value)?)),
@@ -1397,7 +1417,7 @@ fn build_from_bag(
 
 /// `ToIntegerWithTruncation` already ran, so this only has to refuse what an `i32` cannot
 /// carry.
-fn to_year_of(interp: &mut Interp<'_>, truncated: f64) -> JsResult<i32> {
+pub(super) fn to_year_of(interp: &mut Interp<'_>, truncated: f64) -> JsResult<i32> {
     if truncated < f64::from(i32::MIN) || truncated > f64::from(i32::MAX) {
         return Err(interp.range_error("year out of range"));
     }
@@ -1979,11 +1999,11 @@ fn to_zoned_date_time(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> J
     let zoned = date
         .to_zoned_date_time(time_zone, plain_time)
         .map_err(|error| throw(interp, error))?;
-    super::new_zoned(interp, &zoned)
+    super::zoned::new_zoned(interp, &zoned)
 }
 
 /// `GetTemporalDisambiguationOption`.
-fn read_disambiguation(
+pub(super) fn read_disambiguation(
     interp: &mut Interp<'_>,
     options: &Option<Gc<JsObject>>,
 ) -> JsResult<Disambiguation> {
@@ -2010,7 +2030,7 @@ fn date_time_to_zoned(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> J
     let zoned = date_time
         .to_zoned_date_time(zone, disambiguation)
         .map_err(|error| throw(interp, error))?;
-    super::new_zoned(interp, &zoned)
+    super::zoned::new_zoned(interp, &zoned)
 }
 
 // ---------------------------------------------------------------------------
