@@ -30,7 +30,10 @@ use crate::value::Value;
 /// that a failure message can say which brand check failed.
 mod collator;
 mod date_time_format;
+mod list_format;
 mod number_format;
+mod plural_rules;
+mod relative_time_format;
 
 /// `Date.prototype.toLocaleString`'s formatting half, re-exported so `date.rs` does not have
 /// to reach into the `Intl` module's internals.
@@ -119,6 +122,13 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     // `Intl.Collator` (§10), which shares `NumberFormat`'s locale canonicalization but has
     // its own read order and its own "the receiver is ignored" rule.
     collator::install(interp, &intl, object_proto);
+    // `Intl.PluralRules` (§17), whose digit options are `NumberFormat`'s and whose plural
+    // rules are CLDR's.
+    plural_rules::install(interp, &intl, object_proto);
+    // `Intl.ListFormat` (§13), whose patterns are CLDR's list patterns.
+    list_format::install(interp, &intl, object_proto);
+    // `Intl.RelativeTimeFormat` (§17), whose patterns are CLDR's plural-sensitive ones.
+    relative_time_format::install(interp, &intl, object_proto);
 
     let global = interp.realm.global.clone();
     global.define(

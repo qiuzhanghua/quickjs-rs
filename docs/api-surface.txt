@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 3345 promised, 1109 internal, 4454 reachable.
+// Totals: 3431 promised, 1109 internal, 4540 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1566 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1569 promised, 67 internal
 
-## promised (1566 items)
+## promised (1569 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2704,16 +2704,19 @@ quickjs::interp::Realm.iterator_proto | field Option<js_gc::Gc<crate::object::Js
 quickjs::interp::Realm.iterator_protos | field std::collections::BTreeMap<String, js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.iterator_wrap_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.lexical_consts | field std::collections::BTreeSet<String>
+quickjs::interp::Realm.list_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.locale_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.map_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.number_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.number_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.object_proto | field js_gc::Gc<crate::object::JsObject>
 quickjs::interp::Realm.object_proto_to_string | field Option<js_gc::Gc<crate::object::JsObject>>
+quickjs::interp::Realm.plural_rules_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.promise_constructor | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.promise_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.regexp_ctor | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.regexp_proto | field Option<js_gc::Gc<crate::object::JsObject>>
+quickjs::interp::Realm.relative_time_format_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.set_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.string_proto | field Option<js_gc::Gc<crate::object::JsObject>>
 quickjs::interp::Realm.suppressed_error_proto | field Option<js_gc::Gc<crate::object::JsObject>>
@@ -3328,9 +3331,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 535 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 618 promised, 0 internal
 
-## promised (535 items)
+## promised (618 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3629,6 +3632,24 @@ quickjs_intl::intl::datetime::timezone::TimeZoneSpec::utc() | fn() -> Self
 quickjs_intl::intl::datetime::timezone::format_offset | fn(minutes: i32) -> String
 quickjs_intl::intl::datetime::timezone::parse_offset | fn(text: &str) -> Option<i32>
 quickjs_intl::intl::datetime::timezone::system_zone | fn() -> TimeZoneSpec
+quickjs_intl::intl::list | mod
+quickjs_intl::intl::list::ListPart | struct
+quickjs_intl::intl::list::ListPart.element | field bool
+quickjs_intl::intl::list::ListPart.value | field String
+quickjs_intl::intl::list::ListStyle | enum
+quickjs_intl::intl::list::ListStyle::Long | variant
+quickjs_intl::intl::list::ListStyle::Narrow | variant
+quickjs_intl::intl::list::ListStyle::Short | variant
+quickjs_intl::intl::list::ListStyle::as_str() | fn(self) -> &str
+quickjs_intl::intl::list::ListStyle::from_str() | fn(value: &str) -> Option<Self>
+quickjs_intl::intl::list::ListType | enum
+quickjs_intl::intl::list::ListType::Conjunction | variant
+quickjs_intl::intl::list::ListType::Disjunction | variant
+quickjs_intl::intl::list::ListType::Unit | variant
+quickjs_intl::intl::list::ListType::as_str() | fn(self) -> &str
+quickjs_intl::intl::list::ListType::from_str() | fn(value: &str) -> Option<Self>
+quickjs_intl::intl::list::format | fn(tag: &str, list_type: ListType, style: ListStyle, items: &[String]) -> Vec<ListPart>
+quickjs_intl::intl::list::format_to_string | fn(tag: &str, list_type: ListType, style: ListStyle, items: &[String]) -> String
 quickjs_intl::intl::locale | mod
 quickjs_intl::intl::locale::LocaleError | enum
 quickjs_intl::intl::locale::LocaleError::Invalid | variant
@@ -3758,6 +3779,9 @@ quickjs_intl::intl::number::format::PartType::PlusSign | variant
 quickjs_intl::intl::number::format::PartType::Unit | variant
 quickjs_intl::intl::number::format::format_integer_digits | fn(digits: &str, negative: bool, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::format::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
+quickjs_intl::intl::number::format::rounded_digits | fn(value: f64, options: &super::options::Digits, rounding_mode: super::options::RoundingMode, rounding_increment: u32) -> (String, String)
+quickjs_intl::intl::number::format::rounded_notation_digits | fn(value: f64, exponent: i32, mantissa_digits: u8, min_fraction: u8, max_fraction: u8, rounding_mode: super::options::RoundingMode) -> (String, String)
+quickjs_intl::intl::number::format::rounded_scaled_digits | fn(value: f64, exponent: i32, options: &super::options::Digits, rounding_mode: super::options::RoundingMode, rounding_increment: u32) -> (String, String)
 quickjs_intl::intl::number::format_integer_digits | fn(digits: &str, negative: bool, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::format_number | fn(value: f64, options: &super::options::NumberOptions, symbols: &super::Symbols) -> FormattedNumber
 quickjs_intl::intl::number::intern | fn(name: &str) -> &str
@@ -3849,6 +3873,68 @@ quickjs_intl::intl::options::OptionError::Type | variant
 quickjs_intl::intl::options::canonicalize_unicode_extension_value | fn(key: &str, value: &str) -> String
 quickjs_intl::intl::options::get_number_option | fn(value: Option<f64>, minimum: f64, maximum: f64, fallback: f64) -> Result<f64, OptionError>
 quickjs_intl::intl::options::lookup | fn(choices: &[(&str, &str)], value: &str) -> Option<&str>
+quickjs_intl::intl::plural | mod
+quickjs_intl::intl::plural::Operands | struct
+quickjs_intl::intl::plural::Operands.e | field i32
+quickjs_intl::intl::plural::Operands.f | field u64
+quickjs_intl::intl::plural::Operands.i | field u64
+quickjs_intl::intl::plural::Operands.n | field f64
+quickjs_intl::intl::plural::Operands.t | field u64
+quickjs_intl::intl::plural::Operands.v | field usize
+quickjs_intl::intl::plural::Operands.w | field usize
+quickjs_intl::intl::plural::PluralRules | struct
+quickjs_intl::intl::plural::PluralRules::categories() | fn(&self) -> &[PluralCategory]
+quickjs_intl::intl::plural::PluralRules::for_locale() | fn(locale: &str, rule_type: RuleType) -> Self
+quickjs_intl::intl::plural::PluralRules::select() | fn(&self, operands: &Operands) -> PluralCategory
+quickjs_intl::intl::plural::PluralRules::select_range() | fn(&self, start: &Operands, end: &Operands, same_formatted: bool) -> PluralCategory
+quickjs_intl::intl::plural::RuleType | enum
+quickjs_intl::intl::plural::RuleType::Cardinal | variant
+quickjs_intl::intl::plural::RuleType::Ordinal | variant
+quickjs_intl::intl::plural::RuleType::as_str() | fn(self) -> &str
+quickjs_intl::intl::plural::RuleType::from_str() | fn(value: &str) -> Option<Self>
+quickjs_intl::intl::plural::category_name | fn(category: icu::plurals::PluralCategory) -> &str
+quickjs_intl::intl::plural::compact_significand | fn(locale: &str, value: f64) -> (String, String, i32)
+quickjs_intl::intl::plural::eval_rule | fn(condition: &str, operands: &Operands) -> bool
+quickjs_intl::intl::plural::operands_for | fn(value: f64, digits: &super::number::options::Digits, rounding_mode: super::number::options::RoundingMode, rounding_increment: u32, exponent: i32) -> Option<Operands>
+quickjs_intl::intl::plural::operands_for_compact | fn(locale: &str, value: f64, digits: &super::number::options::Digits, rounding_mode: super::number::options::RoundingMode, rounding_increment: u32) -> Option<Operands>
+quickjs_intl::intl::plural::operands_for_scaled_notation | fn(value: f64, digits: &super::number::options::Digits, rounding_mode: super::number::options::RoundingMode, exponent: i32, mantissa_digits: u8) -> Option<Operands>
+quickjs_intl::intl::plural::operands_from_digits | fn(int_digits: &str, frac_digits: &str, exponent: i32) -> Operands
+quickjs_intl::intl::relative | mod
+quickjs_intl::intl::relative::Numeric | enum
+quickjs_intl::intl::relative::Numeric::Always | variant
+quickjs_intl::intl::relative::Numeric::Auto | variant
+quickjs_intl::intl::relative::Numeric::as_str() | fn(self) -> &str
+quickjs_intl::intl::relative::Numeric::from_str() | fn(value: &str) -> Option<Self>
+quickjs_intl::intl::relative::PartType | enum
+quickjs_intl::intl::relative::PartType::Decimal | variant
+quickjs_intl::intl::relative::PartType::Fraction | variant
+quickjs_intl::intl::relative::PartType::Group | variant
+quickjs_intl::intl::relative::PartType::Integer | variant
+quickjs_intl::intl::relative::PartType::Literal | variant
+quickjs_intl::intl::relative::PartType::as_str() | fn(self) -> &str
+quickjs_intl::intl::relative::RelativePart | struct
+quickjs_intl::intl::relative::RelativePart.kind | field PartType
+quickjs_intl::intl::relative::RelativePart.value | field String
+quickjs_intl::intl::relative::Style | enum
+quickjs_intl::intl::relative::Style::Long | variant
+quickjs_intl::intl::relative::Style::Narrow | variant
+quickjs_intl::intl::relative::Style::Short | variant
+quickjs_intl::intl::relative::Style::as_str() | fn(self) -> &str
+quickjs_intl::intl::relative::Style::from_str() | fn(value: &str) -> Option<Self>
+quickjs_intl::intl::relative::Unit | enum
+quickjs_intl::intl::relative::Unit::Day | variant
+quickjs_intl::intl::relative::Unit::Hour | variant
+quickjs_intl::intl::relative::Unit::Minute | variant
+quickjs_intl::intl::relative::Unit::Month | variant
+quickjs_intl::intl::relative::Unit::Quarter | variant
+quickjs_intl::intl::relative::Unit::Second | variant
+quickjs_intl::intl::relative::Unit::Week | variant
+quickjs_intl::intl::relative::Unit::Year | variant
+quickjs_intl::intl::relative::Unit::as_str() | fn(self) -> &str
+quickjs_intl::intl::relative::Unit::from_str() | fn(value: &str) -> Option<Self>
+quickjs_intl::intl::relative::format | fn(tag: &str, style: Style, numeric: Numeric, unit: Unit, value: f64) -> Vec<RelativePart>
+quickjs_intl::intl::relative::format_to_string | fn(tag: &str, style: Style, numeric: Numeric, unit: Unit, value: f64) -> String
+quickjs_intl::intl::relative::round_value | fn(value: f64) -> Option<icu::decimal::input::Decimal>
 quickjs_intl::intl::supported_values | fn(key: &str) -> Option<Vec<String>>
 quickjs_intl::intl::uppercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::temporal | mod

@@ -227,6 +227,12 @@ pub struct Realm {
     pub date_time_format_proto: Option<Gc<JsObject>>,
     /// `%Intl.Collator.prototype%`.
     pub collator_proto: Option<Gc<JsObject>>,
+    /// `%Intl.PluralRules.prototype%`.
+    pub plural_rules_proto: Option<Gc<JsObject>>,
+    /// `%Intl.ListFormat.prototype%`.
+    pub list_format_proto: Option<Gc<JsObject>>,
+    /// `%Intl.RelativeTimeFormat.prototype%`.
+    pub relative_time_format_proto: Option<Gc<JsObject>>,
     /// `%Intl%.[[FallbackSymbol]]`, the key `Intl.NumberFormat.call(obj)` uses to hang the
     /// real instance off a receiver that is already an `%Intl.NumberFormat.prototype%`
     /// instance (§15.3.1's `ChainNumberFormat`).
@@ -1509,6 +1515,9 @@ impl<'a> Interp<'a> {
                 number_format_proto: None,
                 date_time_format_proto: None,
                 collator_proto: None,
+                plural_rules_proto: None,
+                list_format_proto: None,
+                relative_time_format_proto: None,
                 intl_fallback_symbol: None,
                 typed_array_proto: None,
                 typed_array_protos: Vec::new(),

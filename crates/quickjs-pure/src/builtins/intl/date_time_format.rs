@@ -920,7 +920,7 @@ fn to_date_time_options(
     // prototype, and `undefined`/`null` becomes `%Object.prototype%`-less.
     let bag = interp.new_object(holder.clone());
     let mut need_defaults = true;
-    let mut present = |interp: &mut Interp<'_>, names: &[&str]| -> JsResult<bool> {
+    let present = |interp: &mut Interp<'_>, names: &[&str]| -> JsResult<bool> {
         let Some(holder) = &holder else {
             return Ok(false);
         };

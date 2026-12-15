@@ -755,6 +755,150 @@ fn rounding_sign(negative: bool) -> RoundingSign {
     }
 }
 
+/// The rounded integer and fraction digits of `value`, as ASCII.
+///
+/// This is §15.3.5's `FormatNumericToString` without the localization: the same
+/// rounding, the same digit pipeline, but the digits are left in ASCII and the
+/// grouping is not applied. `Intl.PluralRules` needs exactly this — the plural
+/// operands are computed from the *digits*, not from the rendered string, and a
+/// locale's numbering system must not change the answer.
+///
+/// `value` is the magnitude; the sign is not part of the result, because the plural
+/// rules never look at it.
+#[must_use]
+pub fn rounded_digits(
+    value: f64,
+    options: &super::options::Digits,
+    rounding_mode: RoundingMode,
+    rounding_increment: u32,
+) -> (String, String) {
+    rounded_scaled_digits(value, 0, options, rounding_mode, rounding_increment)
+}
+
+/// The rounded digits of `value / 10^exponent`, with the notation's own digit budget.
+///
+/// Scientific and engineering notation have their own budget: the mantissa carries
+/// `mantissa_digits` digits before the point (one for scientific, three for
+/// engineering) plus as many fraction digits as the resolved options allow, and the
+/// rounding happens *in the mantissa*.
+///
+/// The scaling is exact — it moves the decimal point of the value's own expansion —
+/// and the rounding is §15.3.5's `ToRawPrecision`, so the result is the digits the
+/// formatter would render.
+#[must_use]
+pub fn rounded_notation_digits(
+    value: f64,
+    exponent: i32,
+    mantissa_digits: u8,
+    min_fraction: u8,
+    max_fraction: u8,
+    rounding_mode: RoundingMode,
+) -> (String, String) {
+    let mut dec = Dec::from_f64(value);
+    dec.exp += exponent;
+    let total = u32::from(mantissa_digits) + u32::from(max_fraction);
+    let (rounded, _) = to_raw_precision(
+        dec,
+        mantissa_digits.max(1),
+        total.min(255) as u8,
+        rounding_mode,
+        RoundingSign::Positive,
+    );
+    let mut digits = rounded;
+    while digits.len() < mantissa_digits.max(1) as usize {
+        digits.push('0');
+    }
+    if digits.len() > total as usize {
+        digits.truncate(total as usize);
+    }
+    let split = mantissa_digits.max(1) as usize;
+    let (int_part, frac_part) = if digits.len() > split {
+        digits.split_at(split)
+    } else {
+        (digits.as_str(), "")
+    };
+    let mut frac_part = frac_part.to_string();
+    while frac_part.len() > min_fraction as usize && frac_part.ends_with('0') {
+        frac_part.pop();
+    }
+    (int_part.to_string(), frac_part)
+}
+
+/// The rounded integer and fraction digits of `value` scaled by `10^-exponent`.
+///
+/// The scaling is **exact**: it moves the decimal point of the value's exact
+/// expansion, which is what §16.5.12's `ComputeExponent` does before the rounding.
+/// Doing it in `f64` instead would lose digits — `123456.789 / 1e5` is not exactly
+/// `1.23456789` — and the plural operands are computed to the last digit.
+///
+/// `exponent` is the power of ten the value is *scaled down* by: the scientific or
+/// engineering exponent, or the locale's compact exponent.
+#[must_use]
+pub fn rounded_scaled_digits(
+    value: f64,
+    exponent: i32,
+    options: &super::options::Digits,
+    rounding_mode: RoundingMode,
+    rounding_increment: u32,
+) -> (String, String) {
+    let mut dec = Dec::from_f64(value);
+    dec.exp += exponent;
+    match options {
+        Digits::Fraction { min, max } => to_raw_fixed(
+            dec,
+            *min,
+            *max,
+            rounding_increment,
+            rounding_mode,
+            RoundingSign::Positive,
+        ),
+        Digits::Significant { min, max } => {
+            let (digits, exponent) =
+                to_raw_precision(dec, *min, *max, rounding_mode, RoundingSign::Positive);
+            let (int, frac, _) = significant_to_fixed(&digits, exponent);
+            (int, frac)
+        }
+        Digits::MorePrecision {
+            min_fraction,
+            max_fraction,
+            min_significant,
+            max_significant,
+        }
+        | Digits::LessPrecision {
+            min_fraction,
+            max_fraction,
+            min_significant,
+            max_significant,
+        } => {
+            // The two representations are compared the way §15.5.2 does, by their
+            // rounding magnitude, not by the length of the result.
+            let more = matches!(options, Digits::MorePrecision { .. });
+            let rank_dec = dec.clone();
+            let (fi, ff) = to_raw_fixed(
+                dec.clone(),
+                *min_fraction,
+                *max_fraction,
+                1,
+                rounding_mode,
+                RoundingSign::Positive,
+            );
+            let (sd, se) = to_raw_precision(
+                dec,
+                *min_significant,
+                *max_significant,
+                rounding_mode,
+                RoundingSign::Positive,
+            );
+            let (si, sf, _) = significant_to_fixed(&sd, se);
+            if more_precision_picks_fraction(more, &rank_dec, *max_fraction, *max_significant) {
+                (fi, ff)
+            } else {
+                (si, sf)
+            }
+        }
+    }
+}
+
 /// Format `value` per `options`. `symbols` supplies the locale-dependent strings.
 pub fn format_number(value: f64, options: &NumberOptions, symbols: &Symbols) -> FormattedNumber {
     let mut out = FormattedNumber {
