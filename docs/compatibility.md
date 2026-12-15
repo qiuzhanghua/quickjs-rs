@@ -39,17 +39,17 @@ decision someone has to make rather than work someone has to do; the third is a 
 
    | crate | promised | internal |
    |---|---|---|
-   | `quickjs-pure` | 1609 | 67 |
-   | `quickjs-intl` | 1302 | 0 |
+   | `quickjs-pure` | 1610 | 67 |
+   | `quickjs-intl` | 1313 | 0 |
    | `quickjs-compile` | 579 | 336 |
    | `quickjs-capi` | 284 | 375 |
    | `quickjs-parse` | 240 | 333 |
    | `quickjs-regexp` | 98 | 0 |
    | `quickjs-gc` | 45 | 0 |
-   | **total** | **4157** | **1111** |
+   | **total** | **4169** | **1111** |
 
    `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
-   (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1302
+   (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1313
    promised items are a surface an embedder opts into, not something the engine now pulls in.
 
    The `internal` half is the engine's mechanics: the AST (`js_parse::ast`, 311 items — a
@@ -178,12 +178,29 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   `--experimental` is passed. That two-switch shape is copied from the reference, which is
   `CONFIG_TEMPORAL_INTL=y` plus a runtime flag for the same reason. So a plain `cargo build`
   has no database and `toLocaleString` is `toString`, and no patch will change that — turning
-  the feature on is the only way to get it. **With `--features intl` the six constructors are
-  real** (v0.20.0–v0.22.0): `NumberFormat`, `DateTimeFormat`, `Collator`, `PluralRules`,
-  `ListFormat`, `RelativeTimeFormat`, plus `Intl.Locale` and `Intl.supportedValuesOf`. The
-  locale data is ICU4X `compiled_data` — statically linked, no runtime files, no C. What is
-  *still* not promised is the four `intl402` areas outside M14's scope: `DurationFormat` (110),
-  `Segmenter` (75), `Locale-info` (67), `DisplayNames` (52) — the 237 cases of M14's E phase.
+  the feature on is the only way to get it. **With `--features intl` the namespace is real**:
+  the ten constructors (`Collator`, `DateTimeFormat`, `DisplayNames`, `DurationFormat`,
+  `ListFormat`, `Locale`, `NumberFormat`, `PluralRules`, `RelativeTimeFormat`, `Segmenter`),
+  `Intl.supportedValuesOf`, and the locale-sensitive `String`/`Array`/`Date`/`TypedArray`
+  methods that delegate to them. `Intl`, `Locale` and `supportedValuesOf` landed in v0.20.0,
+  `NumberFormat` in v0.21.0, five formatters in v0.22.0, the last three in v0.24.0, and
+  `Intl.Locale`'s `Intl.Locale-info` methods — `getCalendars`, `getCollations`,
+  `getHourCycles`, `getNumberingSystems`, `getTextInfo`, `getTimeZones`, `getWeekInfo` — in
+  v0.25.0. The locale data is ICU4X `compiled_data` — statically linked, no runtime files,
+  no C. M14's E and F phases are closed: `Segmenter` **77/77**, `DisplayNames` **56/56**,
+  `DurationFormat` **110/110**, and `intl402` at **3386/3394**.
+  What is *still* not promised is the remaining **8**, and every one of them is a piece of
+  CLDR data ICU4X 2.4 does not ship rather than a wrong answer:
+  `NumberFormat.prototype.formatRange{,ToParts}` **3** (no number-range patterns: separator,
+  `~{0}`, affix collapsing); `DateTimeFormat.prototype.formatRange{,ToParts}` on a pair of
+  Temporal objects **2** (ICU4X's time-range pattern drops `second` when only the hour
+  differs); `Locale.prototype.getCalendars/region-priority` **1** (only the *first* entry of
+  `calendarPreferenceData` per region is shipped, so the list cannot distinguish two regions);
+  `Locale.prototype.getTimeZones` **2** (no region→zone table anywhere in ICU4X).
+  Three of the seven `Locale-info` methods answer a **shorter list than CLDR would** for the
+  same reason, never a wrong one, and `getTimeZones` answers `undefined`.
+  Those are listed with their reasons in [`test262-status.md`](test262-status.md) §2.1 — they
+  are runnable failures, counted and reported, not hidden.
 - **`Temporal` — the same two switches.** `temporal` is a compile-time feature, off by
   default, and the namespace needs `--experimental` at run time; the reference does not build
   it by default either. With both on it is implemented rather than stubbed — the whole

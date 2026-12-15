@@ -442,6 +442,18 @@ fn this_collator(interp: &mut Interp<'_>, this: &Value) -> JsResult<(String, Gc<
 }
 
 /// Rebuild the ordering key from the two slots.
+/// `String.prototype.localeCompare`'s compare, through this module's own option reading.
+pub fn locale_compare(
+    interp: &mut Interp<'_>,
+    left: &str,
+    right: &str,
+    locales: Value,
+    options: Value,
+) -> JsResult<i32> {
+    let (locale, bag) = read_options(interp, locales, options)?;
+    Ok(collator_key(&locale, &bag).compare(left, right))
+}
+
 fn collator_key(locale: &str, bag: &Gc<JsObject>) -> CollatorKey {
     let text = |name: &str| match bag.own_property(name).and_then(|property| property.value) {
         Some(Value::String(text)) => Some(text.to_string_lossy().into_owned()),

@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4157 promised, 1111 internal, 5268 reachable.
+// Totals: 4169 promised, 1111 internal, 5280 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,9 +1687,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1609 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1610 promised, 67 internal
 
-## promised (1609 items)
+## promised (1610 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2393,6 +2393,7 @@ quickjs::builtins::intl::format_time_for_to_locale_string | fn(interp: &mut crat
 quickjs::builtins::intl::format_year_month_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, year: i32, month: u8, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::format_zoned_for_to_locale_string | fn(interp: &mut crate::interp::Interp<'_>, epoch_ms: f64, time_zone: &str, calendar: &str, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<String>
 quickjs::builtins::intl::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
+quickjs::builtins::intl::locale_compare | fn(interp: &mut crate::interp::Interp<'_>, left: &str, right: &str, locales: crate::value::Value, options: crate::value::Value) -> crate::interp::JsResult<i32>
 quickjs::builtins::intl::unit_is_well_formed | fn(unit: &str) -> bool
 quickjs::builtins::iterator | mod
 quickjs::builtins::iterator::install | fn(interp: &mut crate::interp::Interp<'_>, object_proto: &js_gc::Gc<crate::object::JsObject>)
@@ -3371,9 +3372,9 @@ quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 
-# quickjs-intl (lib `quickjs_intl`) — 1302 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 1313 promised, 0 internal
 
-## promised (1302 items)
+## promised (1313 items)
 
 quickjs_intl::Enabled | struct
 quickjs_intl::Enabled.intl | field bool
@@ -3406,7 +3407,7 @@ quickjs_intl::intl::OptionError::Invalid | variant
 quickjs_intl::intl::OptionError::OutOfRange | variant
 quickjs_intl::intl::OptionError::Type | variant
 quickjs_intl::intl::available | mod
-quickjs_intl::intl::available::AVAILABLE_COLLATIONS | const [&str; 12]
+quickjs_intl::intl::available::AVAILABLE_COLLATIONS | const [&str; 9]
 quickjs_intl::intl::available::AVAILABLE_CURRENCIES | const [&str; 162]
 quickjs_intl::intl::available::AVAILABLE_UNITS | const [&str; 45]
 quickjs_intl::intl::available::supported_values | fn(key: &str) -> Option<Vec<String>>
@@ -3415,7 +3416,7 @@ quickjs_intl::intl::casemap | mod
 quickjs_intl::intl::casemap::lowercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::intl::casemap::uppercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::intl::collator | mod
-quickjs_intl::intl::collator::AVAILABLE_COLLATION_TYPES | const [&str; 11]
+quickjs_intl::intl::collator::AVAILABLE_COLLATION_TYPES | const [&str; 9]
 quickjs_intl::intl::collator::CaseFirst | enum
 quickjs_intl::intl::collator::CaseFirst::False | variant
 quickjs_intl::intl::collator::CaseFirst::Lower | variant
@@ -3791,6 +3792,17 @@ quickjs_intl::intl::locale::is_variant_subtag | fn(s: &str) -> bool
 quickjs_intl::intl::locale::lowercase_subtag | fn(s: &str) -> String
 quickjs_intl::intl::locale::titlecase_script | fn(s: &str) -> String
 quickjs_intl::intl::locale::uppercase_region | fn(s: &str) -> String
+quickjs_intl::intl::locale_info | mod
+quickjs_intl::intl::locale_info::WeekInfo | struct
+quickjs_intl::intl::locale_info::WeekInfo.first_day | field u8
+quickjs_intl::intl::locale_info::WeekInfo.weekend | field Vec<u8>
+quickjs_intl::intl::locale_info::calendars | fn(locale: &super::locale::LocaleId) -> Vec<String> [deprecated]
+quickjs_intl::intl::locale_info::collations | fn(locale: &super::locale::LocaleId) -> Vec<String>
+quickjs_intl::intl::locale_info::hour_cycles | fn(locale: &super::locale::LocaleId) -> Vec<String>
+quickjs_intl::intl::locale_info::numbering_systems | fn(locale: &super::locale::LocaleId) -> Vec<String>
+quickjs_intl::intl::locale_info::text_direction | fn(tag: &str) -> Option<&str>
+quickjs_intl::intl::locale_info::time_zones | fn(_locale: &super::locale::LocaleId) -> Option<Vec<String>>
+quickjs_intl::intl::locale_info::week_info | fn(tag: &str) -> Option<WeekInfo>
 quickjs_intl::intl::lowercase | fn(text: &str, language: Option<&str>) -> String
 quickjs_intl::intl::number | mod
 quickjs_intl::intl::number::FormattedNumber | struct

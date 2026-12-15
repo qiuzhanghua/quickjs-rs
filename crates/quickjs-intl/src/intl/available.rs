@@ -86,10 +86,15 @@ pub const AVAILABLE_UNITS: [&str; 45] = [
 ];
 
 /// The CLDR collation types a `co` keyword may take, sorted.
-pub const AVAILABLE_COLLATIONS: [&str; 12] = [
-    "compat", "dict", "emoji", "eor", "phonebk", "phonetic", "pinyin", "searchjl", "stroke",
-    "trad", "unihan", "zhuyin",
-];
+///
+/// **Not a second table**: it is the same list [`super::collator::AVAILABLE_COLLATION_TYPES`]
+/// `has_collation_data` filters with, so `supportedValuesOf("collation")` and what
+/// `new Intl.Collator(locale, {collation})` will resolve to cannot disagree. They did until
+/// v0.24.1: this list also carried `"dict"`, which the collator side did not know, so
+/// `supportedValuesOf` published an identifier the `Collator` accepted nowhere
+/// (`supportedValuesOf/collations-accepted-by-Collator.js`).
+pub const AVAILABLE_COLLATIONS: [&str; super::collator::AVAILABLE_COLLATION_TYPES.len()] =
+    super::collator::AVAILABLE_COLLATION_TYPES;
 
 /// `Intl.supportedValuesOf(key)`, or `None` for a key this build does not know.
 ///

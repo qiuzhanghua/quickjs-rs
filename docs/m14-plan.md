@@ -470,6 +470,30 @@ feature 之后它们立刻变成可运行（`MISSING_FEATURES` 里 `Temporal`/`I
 两个主套件在两次测量里都是 `test/built-ins` **18406/18406**、`test/language`
 **23740/23740**，`scripts/test262-diff.py` 对基线逐用例差分 **+0 / −0**。
 
+### 5.7 F 期实测（v0.25.0）：`intl402` 3310 → 3386/3394，余 8
+
+E 期把三个构造器做完之后余 84 条，账是两笔：`Locale-info` 的七个 `getX` **67**、其余 **17**。
+F 期把前者做到 64/67、后者修掉 12，逐用例差分 **+76 / −0**。
+
+| 做完 | 条数 | 怎么做的 |
+|---|---|---|
+| `Locale-info` 六个 `getX` | 64 | `getWeekInfo` 走 `icu::calendar::week::WeekInformation`；`getTextInfo` 走 `LocaleDirectionality`；`getHourCycles` 走 `locale_hour_cycle`（区域按 `rg` > 区域 > `sd` > likely > `001` 取，`001` 用 `und-001`）；`getNumberingSystems` 走 `decimal/symbols/v1`；`getCalendars` 走 `calendar/preferred/v1` 的**首选项**；`getCollations` 走「本 build 的 `Collator` 真能解出的那些」，空则回根 `["emoji","eor"]` |
+| 零散 17 条里的 12 条 | 12 | `Array`/`TypedArray.toLocaleString` 转发参数（只在 `Intl` 已安装时）、`localeCompare` 改走 `Collator`、`Date.toLocale*String` 的非有限时间值答 `Invalid Date`、`supportedValuesOf` 的两条交叉校验（`AVAILABLE_COLLATIONS` 改成引用 `AVAILABLE_COLLATION_TYPES`，去掉 ICU4X 没有数据的 `dict`/`phonetic`/`searchjl`）、`DisplayNames` 的 `currency` 只在 `AVAILABLE_CURRENCIES` 里答名字、`-t-` 扩展的 BCP 47 语法校验与 `m0-names` → `m0-prprname`、重复单例子标签 |
+
+**余 8 条，四条都是 ICU4X 2.4 没运那份 CLDR 数据**（逐条见
+[`test262-status.md`](test262-status.md) §2.1）：`NumberFormat.formatRange*` 3（没有
+number-range patterns）、`DateTimeFormat.formatRange*` 的时间区间模式丢 `second` 2、
+`getCalendars/region-priority` 1（只有首选项）、`getTimeZones` 2（没有区域→时区表）。
+
+**两条实测行为修正**：
+- `dict`/`phonetic`/`searchjl` 三个 collation 在 ICU4X 的 collator 数据里**任何 locale
+  都没有**（探了 60 个 locale），所以 `supportedValuesOf("collation")` 从 12 项变 **9** 项。
+  之前那 12 项里 `dict` 是第二张表自己加的、`phonetic`/`searchjl` 是从 CLDR 的
+  `bcp47/collation.xml` 抄的——三张表互相不认识，`collations-accepted-by-Collator.js`
+  两个方向一起校验才发现。
+- 时间区间模式：ICU4X 在「只差小时」时选 `h:mm a – h:mm a`，V8/Node 选
+  `h:mm:ss a – h:mm:ss a`。请求里有 `second` 也拿不到，改不动上游。
+
 ## 6. 不做清单（**写死，免得被当成"待做"**）
 
 | 不做 | 理由 |

@@ -1164,6 +1164,14 @@ pub fn format_for_to_locale_string(
     required: Required,
     defaults: Defaults,
 ) -> JsResult<String> {
+    // §21.4.4.38 step 2: a non-finite time value is `"Invalid Date"` **before** the options
+    // bag or the locale list is touched, which is what `this-value-invalid-date.js` asserts
+    // for all three of `toLocaleString`/`toLocaleDateString`/`toLocaleTimeString`. The
+    // `Intl.DateTimeFormat.prototype.format` path keeps its `RangeError` — the two differ on
+    // purpose. Without this shortcut the formatter was built first and then threw.
+    if !epoch_ms.is_finite() {
+        return Ok("Invalid Date".to_string());
+    }
     let bag = to_date_time_options(interp, options, required, defaults)?;
     let object = create_date_time_format(interp, locales, Value::Object(bag))?;
     format_value(interp, &object, epoch_ms)

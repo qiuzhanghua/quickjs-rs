@@ -586,19 +586,47 @@ fn ends_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
 fn locale_compare(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let text = wtf8_of(interp, &this)?;
     let other = interp.checked_to_wtf8(&arg(args, 0))?;
-    // §22.1.3.10 says two things: the *order* is implementation-defined, and strings that
+    // §22.1.3.10 step 4: the comparison is a `%Collator%` built from `(locales, options)`,
+    // so with `Intl` compiled in the order — and the exceptions — are `Intl.Collator`'s.
+    // ICU4X's collator takes `&str`; a string with a lone surrogate has no UTF-8 spelling,
+    // so those pairs fall back to the code-unit order the `Intl`-less build uses.
+    #[cfg(feature = "intl")]
+    {
+        if let (Some(left), Some(right)) = (text.as_str(), other.as_str()) {
+            let ordering = crate::builtins::intl::locale_compare(
+                interp,
+                left,
+                right,
+                arg(args, 1),
+                arg(args, 2),
+            )?;
+            return Ok(Value::Int(ordering));
+        }
+        // Still validate the arguments the way `Construct(%Collator%)` would.
+        let _ = crate::builtins::intl::locale_compare(interp, "", "", arg(args, 1), arg(args, 2))?;
+        Ok(Value::Int(match text.to_units().cmp(&other.to_units()) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }))
+    }
+    // No `Intl`: §22.1.3.10 says the *order* is implementation-defined, and strings that
     // are **canonically equivalent** must compare equal. The second is testable and the first
     // is not, so NFC is the whole of what this does — no locale data, because there is no
     // locale here to have data for. Comparing the normalized forms makes `"o\u0308"` and
     // `"ö"` one value and leaves every other pair in code-unit order
     // (`localeCompare/15.5.4.9_CE` is a list of canonical equivalences).
-    let left = crate::normalize::normalize(&text, crate::normalize::Form::Nfc);
-    let right = crate::normalize::normalize(&other, crate::normalize::Form::Nfc);
-    Ok(Value::Int(match left.to_units().cmp(&right.to_units()) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }))
+    #[cfg(not(feature = "intl"))]
+    {
+        let _ = (arg(args, 1), arg(args, 2));
+        let left = crate::normalize::normalize(&text, crate::normalize::Form::Nfc);
+        let right = crate::normalize::normalize(&other, crate::normalize::Form::Nfc);
+        Ok(Value::Int(match left.to_units().cmp(&right.to_units()) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        }))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,6 +1365,11 @@ fn repeat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     if !text.is_empty() && count.saturating_mul(text.len()) > (1 << 30) {
         return Err(interp.range_error("repeated string is too long"));
     }
+    // One allocation whose size comes straight from script: `--memory-limit` has to refuse
+    // it *before* `str::repeat` asks the allocator for half a gigabyte. The 1 GiB cap above
+    // is a `RangeError` and stays one — this is the memory limit, which is a different
+    // question (`'x'.repeat(1 << 29)` is a legal string that does not fit).
+    interp.reserve(text.len().saturating_mul(count))?;
     Ok(interp.string(text.repeat(count)))
 }
 
@@ -1380,8 +1413,11 @@ fn pad(interp: &mut Interp<'_>, this: Value, args: &[Value], at_start: bool) -> 
     // result: `'abc'.padStart(6, '\uD83D\uDCA9')` ends in a lone high surrogate, which the
     // reference produces and `String::from_utf16_lossy` would have turned into U+FFFD.
     let filler_units = filler.to_units();
-    let mut padding = Vec::with_capacity(needed);
+    // The padding is built in one Rust loop whose trip count comes from `maxLength`, so
+    // `--memory-limit` has to be told *before* the allocation, not after it.
+    let mut padding: Vec<u16> = interp.try_vec_with_capacity(needed)?;
     while padding.len() < needed {
+        interp.check_memory_limit()?;
         let take = (needed - padding.len()).min(filler_units.len());
         padding.extend_from_slice(&filler_units[..take]);
     }

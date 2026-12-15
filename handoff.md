@@ -6,9 +6,9 @@
 - 上一台是 Linux（写作 `/home/q/...`），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.24.0**（M14 E 期：`Segmenter`/`DisplayNames`/`DurationFormat`）；
-  `main` 与它同一个提交。两个主套件 `test/built-ins` **18406/18406**、
-  `test/language` **23740/23740，0 失败**
+- **最后一个发布是 v0.25.0**（M14 F 期：`Intl.Locale-info` 七个 `getX` + 零散 `intl402`
+  12 条 + `--memory-limit` 覆盖）；`main` 与它同一个提交。两个主套件
+  `test/built-ins` **18406/18406**、`test/language` **23740/23740，0 失败**
 - 工作树：干净；`main` 与 `gh/main` 一致
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
@@ -79,6 +79,7 @@
 | M13 B/C 期 | 五个 `Plain*` 的类型方法、`order-of-operations` 重排、`toLocaleString` 接 `Intl.DateTimeFormat` | 五目录 **2614/2637**，D 期开工时全目录 3565/4626 |
 | **v0.23.0** | **M13 D/E/F 期收口**：`ZonedDateTime` 全量（+811/−1）、`Duration` 545/545 与 `relativeTo` 属性袋（+249/−0）、Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 → **2050/2051**）、13 条参考缺陷逐条复跑全过、`JS_AddIntrinsicIntl/Temporal` 按 feature 答 `0`/`−1` | `built-ins/Temporal` **4626/4626**、`intl402/Temporal` **2050/2051**（**6676/6677，参考过 6664**）、整个 `intl402` **3071/3394** |
 | **v0.24.0** | **M14 E 期**：`Intl.Segmenter`（§18，77/77）、`Intl.DisplayNames`（§12，56/56）、`Intl.DurationFormat`（§1.1，110/110）；`Duration.prototype.toLocaleString` 接上 `DurationFormat`；顺带修 **含未配对代理项的串互相判等**、**`formatToParts` 对字符串丢精度**、**单位名没有复数** | `intl402` **+239/−0** → **3310/3394**（97.5%）、`intl402/Temporal` **2051/2051** → 两个 Temporal 套件 **6677/6677** |
+| **v0.25.0** | **M14 F 期**：`Intl.Locale-info` 七个 `getX`（64/67）、零散 17 条里修掉 12（`toLocaleString` 转发 / `localeCompare` 走 `Collator` / `Date` 非有限值 / `supportedValuesOf` 交叉校验 / `-t-` 扩展 / 重复单例）；`--memory-limit` 覆盖按元素个数循环的 builtin；分配失败走 `InternalError` | `intl402` **+76/−0** → **3386/3394**（99.8%）、`intl402/Locale` 121 → **186/189**；两个主套件 +0/−0 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -87,13 +88,14 @@
 引擎没变差——这是「解锁跳过条目」第三次以同样方式改变聚合指标。**这两个套件按 area 报，
 不报总百分比**（`docs/test262-status.md` §2.1）。
 
-> **下一轮该做什么**：M13 与 M14 的 E 期都已收口——`built-ins/Temporal` 4626/4626、
-> `intl402/Temporal` **2051/2051**、`intl402` **3310/3394**。余下 84 条：`Locale-info`
-> 的七个 `getX` **67**（`getCollations` 13、`getWeekInfo` 11、`getTextInfo` 11、
-> `getHourCycles` 10、`getNumberingSystems` 8、`getCalendars` 8、`getTimeZones` 6 —— 要
-> CLDR 的周/时区/文字数据，M14 A 期就留的账），其余 17 条零散（`supportedValuesOf` 交叉
-> 校验 2、`formatRange` 3、`localeCompare` 3、`getCanonicalLocales` 2、`toLocaleString` 3、
-> `Date`/`language-tags` 各 1）。**不要**为了凑数去放宽跳过判据（§3.2）。
+> **下一轮该做什么**：M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
+> `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
+> ICU4X 2.4 没有的 CLDR 数据，不是算法写错：`NumberFormat.formatRange*` **3**（没有
+> number-range patterns：分隔符 / `~{0}` / 前后缀折叠）、`DateTimeFormat.formatRange*`
+> 的时间区间模式丢 `second` **2**、`Locale.getCalendars/region-priority` **1**（只有
+> `calendarPreferenceData` 的首选项）、`Locale.getTimeZones` **2**（没有区域→时区表）。
+> 要动它们只能自己生成 CLDR 子集，而那是 `docs/m14-plan.md` §6 写死不做的。
+> **不要**为了凑数去放宽跳过判据（§3.2）。
 
 ## 3. 下一块的优先级
 
@@ -716,7 +718,18 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `intl402` **+239 / −0**（3071 → 3310/3394），三个 area 全满；`Duration.prototype.
   toLocaleString` 接上 `DurationFormat`，于是 M13 的最后一条也绿了（`intl402/Temporal`
   **2051/2051**，两个 Temporal 套件 **6677/6677**）。顺带修三个真缺陷（见 CHANGELOG）。
-  **还开着**：`Locale-info` 67 条
+- [x] ~~**M14 F 期：`Intl.Locale-info` 七个 `getX` + 零散 `intl402` + 内存上限**~~ ——
+  **v0.25.0 发完**：`intl402` **+76 / −0**（3310 → **3386/3394**，99.8%），
+  `Locale-info` 67 → 64 过、零散 17 → 5。**还开着 8 条**，全部是 ICU4X 2.4 没有的 CLDR
+  数据（数字区间模式 3、时间区间模式丢秒 2、日历多项列表 1、区域→时区表 2）。
+  另外补上 `--memory-limit` 在按元素个数循环的 builtin 里的检查与「分配失败走
+  `InternalError`」（`try_vec_with_capacity` / `try_push`）。**还开着**：那 8 条
+- [x] ~~**按元素个数循环的 builtin 缺 `check_memory_limit()`**~~ —— v0.25.0 补完：
+  `Array` 的 `push`/`unshift`/`slice`/`join`/`map`/`filter`/`some`/`every`/`find*`/
+  `reverse`/`copyWithin`/`sort`、`TypedArray` 的 `fill`/`set`/`sort`/`map`/`copyWithin`/
+  `join`/`toLocaleString`、`String.{repeat,padStart,padEnd}`；单笔大分配先
+  `Interp::reserve()`。同一轮的分配失败走 `try_reserve` → `InternalError: out of memory`
+  （`Vec::with_capacity`/`push`/`str::repeat` 原本会 abort）。`limits.rs` 十个用例全过
 - [x] ~~**M13 的 D/E/F 期，并把 A–C 一起发版**~~ —— **v0.23.0 发完**：D 期
   `ZonedDateTime` 全量（+811/−1）、C 期收尾 `Duration` 545/545 与 `relativeTo` 属性袋
   （+249/−0）、E 期 Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 →
@@ -742,10 +755,10 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   见 `docs/requirements.md` §4
 - [ ] **`Interp::execute` 的体积预算**（§6.5e（2））：它没有测试守着。往循环体里加东西
   之后，`--assert` 里"不相干的用例慢 5%"是唯一的信号，而它要被单独跑
-- [ ] **凡按元素个数循环的 builtin 都缺 `check_memory_limit()`** —— v0.17.41 只给
-  `Array.prototype.fill` 补了。`copyWithin`、`push` 的批量路径、`TypedArray` 的
-  `fill`/`set`/`sort` 写回、`String.prototype.repeat` 等都在同一个形状里（纯 Rust 循环
-  不返回解释器）。不是 bug，是内存上限在这些路径上不生效
+- [x] ~~**凡按元素个数循环的 builtin 都缺 `check_memory_limit()`**~~ —— v0.25.0 补完
+  （`Array`/`TypedArray`/`String` 十几个方法，见上面那条）。剩下的长尾是**没有**按元素
+  个数循环、但一次分配很大的地方（`String.prototype.replace` 的展开、`JSON.stringify`
+  的产物），它们靠 `Interp::reserve`/`try_vec_with_capacity` 覆盖，还没逐个补
 - [ ] 未跟踪的 `.tmp/` 探针目录已在提交前删除；需要时重建
 - [ ] `docs/test262-status.md` §4 的编号是历史追加的，§4.45–§4.53 排在中部而 §4.1–§4.44
   在文件前部（中间被 §5–§8 隔开）。这是文件既有的结构问题，不影响内容，暂未整理
@@ -763,9 +776,13 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 - **稠密数组仍是 O(index) 的存储代价**：越过 `ARRAY_ELEMENT_LIMIT`（`2^24`）的索引
   存成普通属性（正确，但属性表是线性扫描，成批写入会退化成 O(n²)）。参考实现用哈希表。
   这是已登记的表示层缺口（`docs/test262-status.md` 4.22 末尾）。
-- **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— 仍然没有兜底，
-  任何真正的 OOM（超出 `ARRAY_ELEMENT_LIMIT` 的守卫范围、也不在 `check_memory_limit`
-  覆盖的路径上）仍会核心转储。v0.17.41 缩小了这个窗口，没有关掉它。
+- **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— **窗口缩小了，
+  没有关掉**。v0.25.0 起脚本能决定大小的那些容器走 `Interp::try_vec_with_capacity` /
+  `try_push`（先问 `--memory-limit`，再 `try_reserve`，答 `InternalError: out of memory`），
+  `String.repeat`/`pad`/`join`/`sort` 与 `Array`/`TypedArray` 的 join 都在里面。仍然会
+  abort 的：**引擎自己的**固定大小分配、`Gc::new` 那一层（`Box` 失败仍走
+  `handle_alloc_error`）、以及任何没接上这两个入口的 `Vec`/`String` 增长。Rust 没有可失败
+  的全局分配器，所以真要做到「永不 abort」得在每个分配点都写 `try_` —— 那一层还没做。
 - **`Intl` / `Temporal` 是编译期 feature + 运行期 `--experimental` 双开关**（照参考实现：
   `CONFIG_TEMPORAL_INTL=y` 加一个运行期标志）。默认构建里 `typeof Intl === "undefined"`
   ——**这不是"没实现"，是没打开**。任何"Intl 没做"的结论都要先确认命令里带了
@@ -773,7 +790,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 - **`intl402` 与 `built-ins/Temporal` 不报总百分比**：分母随着 feature 解锁会跳（1272 → 3394），
   按 area 报才有意义（`docs/test262-status.md` §2.1）。v0.23.0 起前者是 **3071/3394**
   （其中 `intl402/Temporal` **2051/2051**）、后者是 **4626/4626**；v0.24.0 起前者是
-  **3310/3394**，余 84 条（`Locale-info` 67 + 其余 17）。
+  **3310/3394**；**v0.25.0 起是 3386/3394，余 8 条**——四条都是 ICU4X 2.4 没运的 CLDR
+  数据（`formatRange` 数字区间模式 3、时间区间模式丢秒 2、`getCalendars/region-priority`
+  1、`getTimeZones` 2），逐条见 §2.1。
 - **`test/language` 已无失败用例**（23740/23740，v0.17.44 起）。还剩 92 条跳过，逐条理由在
   `docs/test262-status.md` 的跳过表；**不要**为了让数字好看去放宽跳过判据（§3.2）。
 - **`source-phase-imports`（静态 `import source x from`）仍未实现**：243 条继续走"正向 +

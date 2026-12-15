@@ -581,6 +581,10 @@ fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // the value `length` already holds.
     let mut all_dense = dense;
     for value in args {
+        // A builtin's own loop never returns to the interpreter, so the per-instruction
+        // memory checkpoint cannot see it: `var a = []; for (;;) a.push({})` under
+        // `--memory-limit` has to ask here (same shape as `fill`).
+        interp.check_memory_limit()?;
         if dense && array.array_set(interp.heap, length, value.clone()) {
             length += 1;
             continue;
@@ -672,6 +676,7 @@ fn unshift(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
     // (§23.1.3.34 step 5.c).
     if count > 0 {
         for index in (0..length).rev() {
+            interp.check_memory_limit()?;
             let from = index;
             let to = index + count;
             if receiver_has(interp, &array, from)? {
@@ -729,6 +734,9 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     // `ArraySpeciesCreate(O, count)` before any element is read.
     let result = interp.array_species_create(&this, count)?;
     for index in start..end.max(start) {
+        // A builtin's loop never reaches the interpreter, so the memory limit has to be
+        // asked here: `slice` on a huge sparse array allocates one property per element.
+        interp.check_memory_limit()?;
         // A hole stays a hole: `[1,,3].slice(0)` keeps the gap.
         if let Some(value) = receiver_element(interp, &array, index)? {
             interp.create_data_property_or_throw(&result, index - start, value)?;
@@ -878,14 +886,29 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // A hole joins as an empty field, exactly as `undefined` does; the difference is
     // only visible to `forEach` and the debug printer. An element that is an object
     // goes through `ToString`, so a boxed number joins as `"1"`.
-    let mut parts = Vec::with_capacity(length);
+    // `length` comes from script. The capacity is **not** reserved up front: the reference
+    // builds one growing buffer, and `a.length = 2e6; a.join()` under `--memory-limit 4M`
+    // succeeds there (the answer is a 2 MB string) — reserving `length` slots of
+    // `String` up front would refuse it. Growth is still checked, so a genuine allocation
+    // failure raises `InternalError: out of memory` instead of aborting the process.
+    let mut parts: Vec<String> = interp.try_vec_with_capacity(length.min(1024))?;
+    let mut joined_length = 0usize;
     for index in 0..length {
+        // `join` on a 64M-element array is one Rust loop building one `String` per element;
+        // without the checkpoint `--memory-limit` only notices once it has finished.
+        interp.check_memory_limit()?;
         let part = match receiver_element(interp, &array, index)? {
             None | Some(Value::Undefined) | Some(Value::Null) => String::new(),
             Some(other) => interp.to_js_string(&other)?,
         };
-        parts.push(part);
+        joined_length = joined_length.saturating_add(part.len());
+        interp.try_push(&mut parts, part)?;
     }
+    // The joined string is the one big allocation: ask for it as a whole so the limit sees
+    // it before `join` writes it.
+    joined_length =
+        joined_length.saturating_add(separator.len().saturating_mul(length.saturating_sub(1)));
+    interp.reserve(joined_length)?;
     Ok(interp.string(parts.join(&separator)))
 }
 
@@ -1441,6 +1464,7 @@ fn iterate(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Vec
     let this_arg = callback_this(args);
     let mut out = Vec::new();
     for index in 0..length {
+        interp.check_memory_limit()?;
         // A hole is not an element: the iteration methods skip it entirely, so
         // `[1,,3].forEach(f)` calls `f` twice and the index passed is the real one.
         // `HasProperty` first and `[[Get]]` second, both read *now* rather than up front, so
@@ -1489,6 +1513,7 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
     // Holes stay holes: `[1,,3].map(f)` is `[f(1), <hole>, f(3)]`, not the two-element
     // `[f(1), f(3)]` that dropping holes produced.
     for index in 0..length {
+        interp.check_memory_limit()?;
         // `HasProperty` before `[[Get]]` (§23.1.3.x step 8.a): see `receiver_has_index`.
         if !receiver_has_index(interp, &array, index)? {
             continue;
@@ -1526,6 +1551,7 @@ fn filter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     let result = interp.array_species_create(&this, 0)?;
     let mut kept = 0;
     for index in 0..length {
+        interp.check_memory_limit()?;
         // `HasProperty` before `[[Get]]` (§23.1.3.x step 8.a): see `receiver_has_index`.
         if !receiver_has_index(interp, &array, index)? {
             continue;
@@ -1643,6 +1669,7 @@ fn some(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     }
     let this_arg = callback_this(args);
     for index in 0..length {
+        interp.check_memory_limit()?;
         // `HasProperty` before `[[Get]]` (§23.1.3.x step 8.a): see `receiver_has_index`.
         if !receiver_has_index(interp, &array, index)? {
             continue;
@@ -1678,6 +1705,7 @@ fn every(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     }
     let this_arg = callback_this(args);
     for index in 0..length {
+        interp.check_memory_limit()?;
         // `HasProperty` before `[[Get]]` (§23.1.3.x step 8.a): see `receiver_has_index`.
         if !receiver_has_index(interp, &array, index)? {
             continue;
@@ -1973,6 +2001,7 @@ fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
     }
     let mut lower = 0;
     while lower < middle {
+        interp.check_memory_limit()?;
         let upper = length - lower - 1;
         let lower_has = receiver_has(interp, &array, lower)?;
         let lower_value = if lower_has {
@@ -2041,17 +2070,22 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // means `HasProperty` is the right question for a hole: a value the prototype chain
     // supplies is a present element (`precise-prototype-element`).
     let length = receiver_length(interp, &array)?;
-    let mut padded: Vec<Value> = Vec::with_capacity(length);
+    // Capacity grows as elements are found rather than being reserved from `length`: a
+    // 500 000-long sparse array allocates nothing to sort in the reference, and reserving
+    // `length` `Value` slots up front refused it under `--memory-limit 8M`.
+    let mut padded: Vec<Value> = interp.try_vec_with_capacity(length.min(1024))?;
     for index in 0..length {
+        // Reading the elements is `length` `HasProperty` + `[[Get]]` pairs in one Rust loop:
+        // `sort` on a huge array never returns to the interpreter for the checkpoint.
+        interp.check_memory_limit()?;
         let key = PropertyKey::from(index.to_string());
         if interp.has_property_key(&array, &key)? {
-            padded.push(
-                interp
-                    .get_property_key(&array, &key)?
-                    .unwrap_or(Value::Undefined),
-            );
+            let value = interp
+                .get_property_key(&array, &key)?
+                .unwrap_or(Value::Undefined);
+            interp.try_push(&mut padded, value)?;
         } else {
-            padded.push(Value::Hole);
+            interp.try_push(&mut padded, Value::Hole)?;
         }
     }
     // Holes sort *after* every present element and are never passed to the comparator
@@ -2232,6 +2266,7 @@ fn merge_sort(interp: &mut Interp<'_>, items: &mut Vec<Value>, comparator: &Valu
     let mut right = items.split_off(items.len() / 2);
     merge_sort(interp, items, comparator)?;
     merge_sort(interp, &mut right, comparator)?;
+    interp.check_memory_limit()?;
     let mut merged = Vec::with_capacity(items.len() + right.len());
     let mut left_iter = std::mem::take(items).into_iter().peekable();
     let mut right_iter = right.into_iter().peekable();
@@ -2483,6 +2518,9 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     // elements it has not read yet, so a target inside the source goes backwards.
     let backwards = start < target && target < start + count;
     for step in 0..count {
+        // `copyWithin` on a 64M-element array is one Rust loop writing that many properties,
+        // so the per-instruction checkpoint never runs inside it.
+        interp.check_memory_limit()?;
         let offset = if backwards { count - 1 - step } else { step };
         let from = start + offset;
         let to = target + offset;
@@ -2742,14 +2780,31 @@ fn to_spliced(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
     Ok(Value::Object(result))
 }
 
-/// `a.toLocaleString()`: each element through its own `toLocaleString`, joined by `,`.
+/// `a.toLocaleString([locales[, options]])`: each element through its own `toLocaleString`,
+/// joined by `,`.
 ///
 /// Distinct from `toString` because the *elements* are asked, not the array: `Number`
 /// reaches `Number.prototype.toLocaleString`, `BigInt` reaches `BigInt.prototype`'s, and
 /// an element that overrides the method is honoured.
-fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+///
+/// The locale arguments are **forwarded**, as two arguments, to every element —
+/// `invoke-element-tolocalestring.js` spies on the call and requires `[undefined, undefined]`
+/// for a bare `a.toLocaleString()`, `[locale, options]` otherwise, and the extra arguments
+/// dropped. Without that, `[0].toLocaleString("th-u-nu-thai", {minimumFractionDigits: 3})`
+/// answered `"0"` while `(0).toLocaleString(…)` answered `"๐.๐๐๐"`.
+fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let object = receiver(interp, &this)?;
     let length = receiver_length(interp, &object)?;
+    // `Invoke(nextElement, "toLocaleString", « locales, options »)` is ECMA-402's shape;
+    // the base spec's `Invoke(nextElement, "toLocaleString")` takes no arguments, and
+    // `built-ins/Array/prototype/toLocaleString/invoke-element-tolocalestring.js` asserts
+    // exactly that when `typeof Intl !== "object"`. So the two arguments are forwarded only
+    // when `Intl` is actually installed in this realm.
+    let forwarded = if interp.realm.intl_enabled {
+        vec![arg(args, 0), arg(args, 1)]
+    } else {
+        Vec::new()
+    };
     let mut parts = Vec::with_capacity(length.min(1024));
     for index in 0..length {
         let element = receiver_element(interp, &object, index)?.unwrap_or(Value::Undefined);
@@ -2769,7 +2824,7 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
         };
         let text = match method {
             Some(method) if matches!(&method, Value::Object(o) if o.is_callable()) => {
-                let result = interp.call_value(method, element.clone(), Vec::new())?;
+                let result = interp.call_value(method, element.clone(), forwarded.clone())?;
                 interp.to_js_string(&result)?
             }
             // §23.1.3.26 step 6.b.ii invokes unconditionally and a missing method is a

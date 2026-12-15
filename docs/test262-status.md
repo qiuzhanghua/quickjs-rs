@@ -151,9 +151,17 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | | 可运行 | 通过 | 失败 |
 |---|---|---|---|
-| 整个 `intl402` | 3394 | **3310** | 84 |
+| 整个 `intl402` | 3394 | **3386** | 8 |
 | `intl402/Temporal/` 目录（M13 的范围） | 2051 | **2051** | 0 |
-| 目录外（M14 的范围） | 1343 | **1259** | 84 |
+| 目录外（M14 的范围） | 1343 | **1335** | 8 |
+
+**M14 F 期在 v0.25.0 收口**：`Intl.Locale-info` 的七个 `getX` 落地
+（`getWeekInfo` / `getTextInfo` / `getHourCycles` / `getNumberingSystems` / `getCalendars` /
+`getCollations` / `getTimeZones`），`intl402` 逐用例差分 **+76 / −0**（3310 → 3386）。
+`intl402/Locale` 121 → **186/189**、`intl402/Intl` **66/66**、
+`intl402/String/prototype/localeCompare` **10/10**、`intl402/Array` 2/2、
+`intl402/TypedArray` 1/1、`intl402/Date` 12/12。两个 Temporal 套件仍 **6677/6677**
+（`built-ins/Temporal` 4626 + `intl402/Temporal` 2051）。
 
 **M14 E 期在 v0.24.0 收口**：`Intl.Segmenter` **77/77**、`Intl.DisplayNames` **56/56**、
 `Intl.DurationFormat` **110/110**，`intl402` 逐用例差分 **+239 / −0**（3071 → 3310）。
@@ -161,11 +169,18 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 toLocaleString` 走它——于是 **`intl402/Temporal` 2051/2051**，两个 Temporal 套件合起来
 **6677/6677**，与 test262 的用例总数相等（参考实现是 6664）。
 
-余下 **84** 条：`Locale-info` 的七个 `getX` **67**（`getCollations` 13、`getWeekInfo` 11、
-`getTextInfo` 11、`getHourCycles` 10、`getNumberingSystems` 8、`getCalendars` 8、
-`getTimeZones` 6——要 CLDR 的周/时区/文字数据，M14 A 期就留下的账），其余 **17**
-（`supportedValuesOf` 的两条交叉校验、`formatRange` 3 条、`localeCompare` 3 条、
-`getCanonicalLocales` 2 条、`toLocaleString` 3 条、`Date`/`language-tags` 各 1）。
+余下 **8** 条，每一条都指向 ICU4X 2.4 没有的那份 CLDR 数据，不是算法写错：
+
+| 数量 | 用例 | 真因 |
+|---|---|---|
+| 3 | `NumberFormat/prototype/formatRange{,ToParts}` | CLDR 的**数字区间模式**（区间分隔符 `–` / ` - `、约等 `~{0}`、前后缀折叠）——ICU4X 2.4 没有 `NumberRangeFormatter`，这份数据也不在 `icu_decimal` 里 |
+| 2 | `DateTimeFormat/prototype/formatRange{,ToParts}/temporal-objects-resolved-time-zone.js` | ICU4X 的时间区间模式在「只差小时」时丢掉 `second`（给 `1:30 AM – 2:30 PM`，V8 给 `1:30:45 AM – 2:30:45 AM`） |
+| 1 | `Locale/prototype/getCalendars/region-priority.js` | 要 `calendarPreferenceData` 的**多项列表**：ICU4X 只运首选项，`fa-IN` 与 `fa-JP` 都成了 `["gregory"]`，五级优先级无法逐级区分 |
+| 2 | `Locale/prototype/getTimeZones/output-array{,-sorted}.js` | 要 CLDR/IANA 的**区域→时区**表；`icu_time` 有区名与偏移，但都按时区键、从不按区域 |
+
+`Locale-info` 的七个方法里，`getCalendars` 只答首选项、`getCollations` 只答本 build 的
+`Collator` 真能解出的那些、`getTimeZones` 恒答 `undefined`——三个都是**答案比 CLDR 短**，
+不是答案错，理由逐条写在 `quickjs_intl::intl::locale_info` 的模块文档里。
 
 **分母在 M13 A 期前后跳变过一次，读历史数字时要当心。** v0.22.0 记的是「958/1272」，
 那是 `Temporal` 还按 feature 跳过时的数；A 期接上 `temporal` feature 之后那 2051 条立刻

@@ -16,6 +16,7 @@ pub mod datetime;
 pub mod displaynames;
 pub mod list;
 pub mod locale;
+pub mod locale_info;
 pub mod number;
 pub mod options;
 pub mod plural;

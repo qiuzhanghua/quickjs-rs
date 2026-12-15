@@ -5659,6 +5659,48 @@ impl<'a> Interp<'a> {
         ))
     }
 
+    /// The `InternalError` a failed allocation owes the script.
+    ///
+    /// Rust's `Vec::with_capacity` and `String::repeat` do not *fail* on a short allocator —
+    /// they call `handle_alloc_error`, which aborts the process. A script that asks for a
+    /// container that cannot be allocated must get a catchable error instead, so the
+    /// script-sized allocations go through [`Self::try_vec_with_capacity`] and
+    /// [`Self::reserve`] rather than through the panicking constructors.
+    pub(crate) fn out_of_memory(&mut self) -> Signal {
+        Signal::Throw(self.make_error("InternalError", "out of memory"))
+    }
+
+    /// [`Vec::push`] with a fallible growth step.
+    ///
+    /// `push` calls `handle_alloc_error` when the growth cannot be served, which aborts the
+    /// process; this asks the allocator through `try_reserve` first, so the caller can turn
+    /// a refusal into `InternalError: out of memory`. The check is a capacity comparison on
+    /// the common path.
+    pub(crate) fn try_push<T>(&mut self, values: &mut Vec<T>, value: T) -> JsResult<()> {
+        if values.len() == values.capacity() {
+            values
+                .try_reserve(values.capacity().max(16))
+                .map_err(|_| self.out_of_memory())?;
+        }
+        values.push(value);
+        Ok(())
+    }
+
+    /// An empty `Vec` with room for `capacity` values, as a `JsResult`.
+    ///
+    /// Two refusals, in this order: the heap's own `--memory-limit`, then the allocator.
+    /// `Vec::with_capacity` covers neither — it aborts on a failed allocation, and the
+    /// memory limit is only consulted by the per-instruction checkpoint, which a builtin's
+    /// own loop never reaches. `capacity` is always a number that came from script.
+    pub(crate) fn try_vec_with_capacity<T>(&mut self, capacity: usize) -> JsResult<Vec<T>> {
+        self.reserve(capacity.saturating_mul(std::mem::size_of::<T>()))?;
+        let mut values: Vec<T> = Vec::new();
+        values
+            .try_reserve_exact(capacity)
+            .map_err(|_| self.out_of_memory())?;
+        Ok(values)
+    }
+
     /// Bytes of frame state the live call chain accounts for.
     pub fn stack_used(&self) -> usize {
         match self.frames.last() {

@@ -61,9 +61,15 @@ use icu_provider::prelude::*;
 /// `standard` and `search` are missing on purpose — see the module docs. Membership here is
 /// only half of "supported": [`has_collation_data`] is the other half, because a type this
 /// build knows may still have no tailoring for the locale asked for.
-pub const AVAILABLE_COLLATION_TYPES: [&str; 11] = [
-    "compat", "emoji", "eor", "phonebk", "phonetic", "pinyin", "searchjl", "stroke", "trad",
-    "unihan", "zhuyin",
+///
+/// `phonetic` and `searchjl` are missing because ICU4X 2.4 ships **no data for them** in any
+/// locale — `icu_collator_data` has no `phonetic`/`searchjl` marker attribute at all (probed
+/// over 60 locales). Listing them would make `Intl.supportedValuesOf("collation")` publish an
+/// identifier that `new Intl.Collator(locale, {collation})` can never resolve to, which is
+/// exactly what `supportedValuesOf/collations-accepted-by-Collator.js` checks in both
+/// directions.
+pub const AVAILABLE_COLLATION_TYPES: [&str; 9] = [
+    "compat", "emoji", "eor", "phonebk", "pinyin", "stroke", "trad", "unihan", "zhuyin",
 ];
 
 /// ECMA-402 `sensitivity`, and the ICU4X strength pair each one means.

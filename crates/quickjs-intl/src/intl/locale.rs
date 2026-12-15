@@ -309,6 +309,8 @@ fn structural(text: &str) -> Result<LocaleId, LocaleError> {
             || !has_no_duplicate_variants(extension)
             || !unicode_extension_has_no_singleton(extension)
             || !unicode_keys_are_well_formed(extension)
+            || !has_no_duplicate_singletons(text)
+            || !transformed_extension_is_well_formed(text)
         {
             return Err(LocaleError::Invalid);
         }
@@ -316,8 +318,62 @@ fn structural(text: &str) -> Result<LocaleId, LocaleError> {
     }
     Ok(LocaleId {
         canonical,
-        keywords: Vec::new(),
+        // ICU4X's parser is the one that fills `keywords` on the other path, and this one
+        // used to leave the list empty — so `new Intl.Locale("abcdefgh-u-co-phonebk")
+        // .collation` answered `""` while the tag on its own says `phonebk`. That is not a
+        // cosmetic difference: `Intl.Locale-info`'s `getCollations`/`getNumberingSystems`
+        // read the keyword back, and `language-subtag-with-more-than-three-letters.js` (in
+        // both directories) builds exactly these identifiers.
+        keywords: unicode_keywords_of(extension),
     })
+}
+
+/// The `-u-` keywords of an extension run, in their canonical spelling.
+///
+/// A `-u-` extension is `attributes *("-" key *("-" type))`: attributes are the 3–8 character
+/// subtags before the first two-character key. Keys and values are lower-cased, and the same
+/// `true`-dropping and type aliases the data-backed path applies run here, so the two paths
+/// report one answer for `-u-kn-true` and `-u-ca-gregorian`.
+fn unicode_keywords_of(extension: &str) -> Vec<(String, String)> {
+    let Some(start) = extension.find("-u-") else {
+        return Vec::new();
+    };
+    let tail = &extension[start + 3..];
+    let tail = match tail.find("-t-").or_else(|| tail.find("-x-")) {
+        Some(index) => &tail[..index],
+        None => tail,
+    };
+    let mut keywords: Vec<(String, String)> = Vec::new();
+    for subtag in tail.split('-') {
+        if subtag.is_empty() {
+            continue;
+        }
+        if subtag.len() == 2 {
+            keywords.push((subtag.to_ascii_lowercase(), String::new()));
+        } else if let Some(last) = keywords.last_mut() {
+            let lowered = subtag.to_ascii_lowercase();
+            if last.1.is_empty() {
+                last.1 = lowered;
+            } else {
+                last.1.push('-');
+                last.1.push_str(&lowered);
+            }
+        }
+        // A 3–8 character subtag before the first key is an attribute: nothing to record.
+    }
+    for (key, value) in &mut keywords {
+        // ICU4X's parser drops a `true` value for *every* key (`und-u-ca-true` comes back as
+        // `und-u-ca`), and `yes` for the boolean ones.
+        if value == "true" || (value == "yes" && BOOLEAN_KEYS.contains(&key.as_str())) {
+            value.clear();
+            continue;
+        }
+        if let Some(canonical) = canonicalize_unicode_type(key, value) {
+            *value = canonical.to_string();
+        }
+    }
+    keywords.sort();
+    keywords
 }
 
 /// Whether every `-u-` key is a letter followed by a letter-or-digit.
@@ -482,6 +538,127 @@ fn is_well_formed_extension(extension: &str) -> bool {
     })
 }
 
+/// Whether a tag repeats a singleton subtag, case-insensitively.
+///
+/// BCP 47 gives every singleton one extension, so `-u-…-u-…` is not a tag: it is two
+/// extensions sharing a marker. ICU4X's parser is lenient here and keeps the second run
+/// verbatim (it came back as `de-DE-u-kn-true-U-kn-true`, upper-cased and all), which is
+/// what `language-tags-with-underscore.js` walked into. Only the case-insensitive comparison
+/// catches it, because the two spellings differ solely in case.
+///
+/// The `-x-` private-use run takes the rest of the tag, so it is not scanned.
+fn has_no_duplicate_singletons(text: &str) -> bool {
+    let mut seen: Vec<u8> = Vec::new();
+    for subtag in text.split('-') {
+        if subtag.chars().count() != 1 {
+            continue;
+        }
+        let singleton = subtag.as_bytes()[0].to_ascii_lowercase();
+        if singleton == b'x' {
+            // `-x-` swallows everything after it: `cmn-hans-cn-u-ca-t-ca-x-t-u` ends on a
+            // `u` that is a private-use subtag, not a second `-u-`.
+            break;
+        }
+        if seen.contains(&singleton) {
+            return false;
+        }
+        seen.push(singleton);
+    }
+    true
+}
+
+/// Whether a tag's `-t-` extension follows BCP 47's `transformed_extensions` grammar.
+///
+/// `transformed-ext-invalid.js` walks every production in it: a `tlang` is a
+/// `unicode_language_id` (no extlang, at most one script, at most one region, and variants
+/// of the right shape), each `tkey` (`alpha digit`) must be followed by at least one
+/// `tvalue` subtag (`3*8alphanum`), and the extension cannot be empty. ICU4X's parser
+/// accepts all of these — it hands back `en-t-root` as-is — so the check has to live here.
+fn transformed_extension_is_well_formed(text: &str) -> bool {
+    let subtags: Vec<&str> = text.split('-').collect();
+    let mut index = 1;
+    while index < subtags.len() {
+        let subtag = subtags[index];
+        if subtag.chars().count() != 1 {
+            index += 1;
+            continue;
+        }
+        if subtag.as_bytes()[0].eq_ignore_ascii_case(&b'x') {
+            break;
+        }
+        // The run of this singleton: every subtag up to the next one-character subtag.
+        let start = index + 1;
+        let mut end = start;
+        while end < subtags.len() && subtags[end].chars().count() != 1 {
+            end += 1;
+        }
+        if subtag.as_bytes()[0].eq_ignore_ascii_case(&b't')
+            && !transform_run_is_well_formed(&subtags[start..end])
+        {
+            return false;
+        }
+        index = end;
+    }
+    true
+}
+
+/// The payload of a `-t-` extension: `(tlang)? (tfield)+`.
+fn transform_run_is_well_formed(run: &[&str]) -> bool {
+    if run.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    // A `tfield` begins with a `tkey`; anything else must be a `tlang`.
+    if !is_transform_key(run[0]) {
+        if !is_language_subtag(run[0]) {
+            return false;
+        }
+        index = 1;
+        if index < run.len() && is_script_subtag(run[index]) {
+            index += 1;
+        }
+        if index < run.len() && is_region_subtag(run[index]) {
+            index += 1;
+        }
+        let mut variants: Vec<String> = Vec::new();
+        while index < run.len() && is_variant_subtag(run[index]) {
+            let variant = run[index].to_ascii_lowercase();
+            if variants.contains(&variant) {
+                return false;
+            }
+            variants.push(variant);
+            index += 1;
+        }
+    }
+    while index < run.len() {
+        if !is_transform_key(run[index]) {
+            return false;
+        }
+        index += 1;
+        // `tkey tvalue`: a key must be followed by at least one value subtag.
+        let start = index;
+        while index < run.len() && !is_transform_key(run[index]) {
+            let value = run[index];
+            if !(3..=8).contains(&value.len()) || !value.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                return false;
+            }
+            index += 1;
+        }
+        if index == start {
+            return false;
+        }
+    }
+    true
+}
+
+/// `tkey = alpha digit`.
+fn is_transform_key(subtag: &str) -> bool {
+    subtag.len() == 2
+        && subtag.as_bytes()[0].is_ascii_alphabetic()
+        && subtag.as_bytes()[1].is_ascii_digit()
+}
+
 /// Split at the first singleton subtag: `("de-DE", "-u-ca-gregory")`.
 fn split_extension(text: &str) -> Option<(&str, &str)> {
     for (index, _) in text.match_indices('-') {
@@ -549,6 +726,13 @@ impl LocaleId {
         if !has_no_empty_extension(s) || !unicode_extension_has_no_singleton(s) {
             return Err(LocaleError::Invalid);
         }
+        // The two checks ICU4X's parser does not make: a repeated singleton
+        // (`de-DE-u-kn-true-U-kn-true` came back verbatim) and the `-t-` grammar
+        // (`en-t-root` came back as a language). Both are `RangeError`s in
+        // `language-tags-with-underscore.js` and `transformed-ext-invalid.js`.
+        if !has_no_duplicate_singletons(s) || !transformed_extension_is_well_formed(s) {
+            return Err(LocaleError::Invalid);
+        }
 
         if let Some((_, replacement)) = LANGUAGE_ALIASES
             .iter()
@@ -611,6 +795,23 @@ impl LocaleId {
             parsed.set(key, value);
         }
         locale.extensions.unicode.keywords = parsed;
+        // Deprecated `-t-` field values. CLDR's `bcp47/transform.xml` keeps these aliases in
+        // a file ICU4X does not ship, so the one the suite can observe is transcribed here:
+        // `m0-names` is the old spelling of `m0-prprname`
+        // (`transformed-ext-canonical.js`). The `tlang` alias (`en-t-iw` → `en-t-he`) is
+        // already ICU4X's — that half of the same test passes without a table.
+        if let (Ok(key), Ok(value)) = (
+            icu::locale::extensions::transform::Key::try_from_str("m0"),
+            icu::locale::extensions::transform::Value::try_from_str("prprname"),
+        ) && locale
+            .extensions
+            .transform
+            .fields
+            .get(&key)
+            .is_some_and(|current| current.to_string() == "names")
+        {
+            locale.extensions.transform.fields.set(key, value);
+        }
         let canonical = locale.to_string();
         let keywords: Vec<(String, String)> = locale
             .extensions

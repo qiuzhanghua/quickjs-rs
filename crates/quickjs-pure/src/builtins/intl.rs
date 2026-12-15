@@ -73,6 +73,31 @@ pub fn format_bigint_to_locale_string(
     number_format::format_bigint_digits_to_locale_string(interp, digits, negative, locales, options)
 }
 
+/// `String.prototype.localeCompare(that[, locales[, options]])`'s comparing half.
+///
+/// §22.1.3.10 step 4 constructs a `%Collator%` from the same two arguments and compares
+/// through it, so this is `Intl.Collator`'s own option reading and key, reached from
+/// `string.rs` without duplicating the option bag's grammar (or its exceptions:
+/// `throws-same-exceptions-as-Collator.js` compares the two error surfaces phrase by phrase)
+/// and without duplicating the ordering
+/// (`returns-same-results-as-Collator.js` sorts a list with the collator and with
+/// `localeCompare` and requires the same permutation).
+///
+/// Before `Intl` existed the answer here was NFC-then-code-unit, which is a legal
+/// implementation-defined order but not one that agrees with `Intl.Collator` — and it also
+/// made `Object.prototype.sensitivity = "base"` irrelevant instead of ignored
+/// (`default-options-object-prototype.js`).
+#[cfg(feature = "intl")]
+pub fn locale_compare(
+    interp: &mut Interp<'_>,
+    left: &str,
+    right: &str,
+    locales: Value,
+    options: Value,
+) -> JsResult<i32> {
+    collator::locale_compare(interp, left, right, locales, options)
+}
+
 /// `Number.prototype.toLocaleString`'s formatting half.
 ///
 /// Takes the `f64` itself rather than its text: `format_number` expands a double to its exact
@@ -212,9 +237,24 @@ fn install_locale(
     define_method(&proto, "maximize", 0, maximize, interp);
     define_method(&proto, "minimize", 0, minimize, interp);
     // `Intl.Locale-info`: `getWeekInfo`/`getCalendars`/… are *methods* on the prototype, not
-    // getters, and they return arrays/objects. They need CLDR week and calendar data, so they
-    // arrive with the data phase; leaving them undefined is the honest state and the suite
-    // records it rather than pretending.
+    // getters, and they return arrays/objects (`getWeekInfo/prop-desc.js` asserts
+    // `{writable: true, enumerable: false, configurable: true}`). The lookups live in
+    // `quickjs_intl::intl::locale_info`; what is left here is the object shape. Three of the
+    // seven answer less than CLDR would because ICU4X 2.4 does not carry the data — see that
+    // module's table.
+    define_method(&proto, "getCalendars", 0, get_calendars, interp);
+    define_method(&proto, "getCollations", 0, get_collations, interp);
+    define_method(&proto, "getHourCycles", 0, get_hour_cycles, interp);
+    define_method(
+        &proto,
+        "getNumberingSystems",
+        0,
+        get_numbering_systems,
+        interp,
+    );
+    define_method(&proto, "getTextInfo", 0, get_text_info, interp);
+    define_method(&proto, "getTimeZones", 0, get_time_zones, interp);
+    define_method(&proto, "getWeekInfo", 0, get_week_info, interp);
 
     crate::builtins::install_tag(&proto, "Intl.Locale", interp);
     constructor
@@ -903,6 +943,98 @@ fn numeric(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
         None => false,
         Some((_, value)) => value != "false",
     }))
+}
+
+/// `Intl.Locale.prototype.getCalendars` — an `Array` of calendar identifiers.
+fn get_calendars(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_locale(interp, &this)?;
+    Ok(string_array(
+        interp,
+        quickjs_intl::intl::locale_info::calendars(&id),
+    ))
+}
+
+/// `Intl.Locale.prototype.getCollations`.
+fn get_collations(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_locale(interp, &this)?;
+    Ok(string_array(
+        interp,
+        quickjs_intl::intl::locale_info::collations(&id),
+    ))
+}
+
+/// `Intl.Locale.prototype.getHourCycles`.
+fn get_hour_cycles(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_locale(interp, &this)?;
+    Ok(string_array(
+        interp,
+        quickjs_intl::intl::locale_info::hour_cycles(&id),
+    ))
+}
+
+/// `Intl.Locale.prototype.getNumberingSystems`.
+fn get_numbering_systems(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_locale(interp, &this)?;
+    Ok(string_array(
+        interp,
+        quickjs_intl::intl::locale_info::numbering_systems(&id),
+    ))
+}
+
+/// `Intl.Locale.prototype.getTimeZones` — `undefined` until a region→zone table exists.
+///
+/// Not "no method": `getTimeZones/branding.js` and `name.js` are about the function's own
+/// shape and pass with this; `output-array.js` needs the data.
+fn get_time_zones(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_locale(interp, &this)?;
+    Ok(match quickjs_intl::intl::locale_info::time_zones(&id) {
+        Some(zones) => string_array(interp, zones),
+        None => Value::Undefined,
+    })
+}
+
+/// `Intl.Locale.prototype.getTextInfo` — `{direction}`, with the key present either way.
+fn get_text_info(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_locale(interp, &this)?;
+    let info = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let direction = match quickjs_intl::intl::locale_info::text_direction(id.as_str()) {
+        Some(text) => interp.string(text),
+        None => Value::Undefined,
+    };
+    // `output-object-keys.js` asserts `Reflect.ownKeys` is exactly `['direction']`, with
+    // `{writable: true, enumerable: true, configurable: true}`.
+    info.define(
+        "direction",
+        Property::with_attributes(direction, true, true),
+    );
+    Ok(Value::Object(info))
+}
+
+/// `Intl.Locale.prototype.getWeekInfo` — `{firstDay, weekend}`.
+fn get_week_info(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+    let id = this_locale(interp, &this)?;
+    let Some(info) = quickjs_intl::intl::locale_info::week_info(id.as_str()) else {
+        return Ok(Value::Undefined);
+    };
+    let object = interp.new_object(Some(interp.realm.object_proto.clone()));
+    object.define(
+        "firstDay",
+        Property::with_attributes(Value::Int(i32::from(info.first_day)), true, true),
+    );
+    let weekend: Vec<Value> = info
+        .weekend
+        .iter()
+        .map(|day| Value::Int(i32::from(*day)))
+        .collect();
+    let weekend = Value::Object(interp.new_array(weekend));
+    object.define("weekend", Property::with_attributes(weekend, true, true));
+    Ok(Value::Object(object))
+}
+
+/// A fresh `Array` of strings — every `getX` that answers a list builds its own.
+fn string_array(interp: &Interp<'_>, items: Vec<String>) -> Value {
+    let elements = items.into_iter().map(|item| interp.string(item)).collect();
+    Value::Object(interp.new_array(elements))
 }
 
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

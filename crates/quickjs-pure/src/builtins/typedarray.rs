@@ -1476,12 +1476,17 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         Value::Undefined => ",".to_string(),
         _ => interp.to_string_strict(&arg(args, 0))?,
     };
-    let mut parts = Vec::with_capacity(elements.len());
+    // Growth is checked but not reserved up front: the reference builds one growing
+    // buffer, and a 500 000-element `join` under `--memory-limit 8M` fits there (the answer
+    // is a megabyte) — a `Vec<String>` of that length is 12 MB and would refuse it.
+    let mut parts: Vec<String> = interp.try_vec_with_capacity(elements.len().min(1024))?;
     for (_, element) in elements.iter() {
-        parts.push(match element {
+        interp.check_memory_limit()?;
+        let part = match element {
             Value::Undefined | Value::Null => String::new(),
             other => interp.to_js_string(&other)?,
-        });
+        };
+        interp.try_push(&mut parts, part)?;
     }
     Ok(interp.string(parts.join(&separator)))
 }
@@ -1566,6 +1571,9 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         }
         // 5.h: element by element, converting through each side's element type.
         for index in 0..source_length {
+            // `%TypedArray%.prototype.set` copies element by element in one Rust loop, so
+            // the per-instruction memory checkpoint never runs inside it.
+            interp.check_memory_limit()?;
             let value = source
                 .typed_array_element(index)
                 .unwrap_or(Value::Undefined);
@@ -1598,6 +1606,7 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     }
     // 6.g: one `Get` and one write per index, in order.
     for index in 0..source_length {
+        interp.check_memory_limit()?;
         let value = interp
             .get_property(&source, &index.to_string())?
             .unwrap_or(Value::Undefined);
@@ -1702,6 +1711,7 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // that no longer fits is a `TypeError` rather than a no-op.
     revalidate(interp, &object)?;
     for index in start as usize..end.max(start) as usize {
+        interp.check_memory_limit()?;
         write_element(interp, &buffer, element, base, index, stored.clone())?;
     }
     Ok(Value::Object(object))
@@ -2270,6 +2280,7 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
         return Err(interp.type_error("not a typed array"));
     };
     for (index, value) in elements.iter() {
+        interp.check_memory_limit()?;
         let mapped = call_typed(interp, &callback, value, index, &receiver, this_arg.clone())?;
         write_element(interp, &buffer, target_element, base, index, mapped)?;
     }
@@ -2721,6 +2732,7 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
         return Err(interp.type_error("not a typed array"));
     };
     for (offset, value) in source.into_iter().enumerate() {
+        interp.check_memory_limit()?;
         write_element(
             interp,
             &buffer,
@@ -2734,13 +2746,23 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
 }
 
 /// `a.toLocaleString()`: each element through its own `toLocaleString`, joined by `,`.
-fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
+fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     // `len` once, from the record — then each element is read and converted as the walk
     // reaches it, so an element `toLocaleString` resizes away contributes an empty field
     // rather than aborting the call or replaying a value that is no longer there.
     let elements = elements_of(interp, &this)?;
-    let mut parts = Vec::with_capacity(elements.len());
+    // §23.2.3.32 forwards `locales` and `options` to every element, the same two arguments
+    // `Array.prototype.toLocaleString` passes (`invoke-element-tolocalestring.js`).
+    // Forwarded only when `Intl` is installed: see `Array.prototype.toLocaleString`'s
+    // comment — the base spec passes no arguments.
+    let forwarded = if interp.realm.intl_enabled {
+        vec![arg(args, 0), arg(args, 1)]
+    } else {
+        Vec::new()
+    };
+    let mut parts: Vec<String> = interp.try_vec_with_capacity(elements.len().min(1024))?;
     for (_, element) in elements.iter() {
+        interp.check_memory_limit()?;
         // `undefined` and `null` contribute an empty field, exactly as `join` does.
         if matches!(element, Value::Undefined | Value::Null) {
             parts.push(String::new());
@@ -2757,12 +2779,12 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
         };
         let text = match method {
             Some(method) => {
-                let result = interp.call_value(method, element.clone(), Vec::new())?;
+                let result = interp.call_value(method, element.clone(), forwarded.clone())?;
                 interp.to_js_string(&result)?
             }
             None => interp.to_js_string(&element)?,
         };
-        parts.push(text);
+        interp.try_push(&mut parts, text)?;
     }
     Ok(interp.string(parts.join(",")))
 }

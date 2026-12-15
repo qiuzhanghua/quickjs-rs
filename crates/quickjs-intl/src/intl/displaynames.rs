@@ -297,12 +297,22 @@ impl DisplayNames {
             Type::Region => self.region_name(code)?,
             Type::Script => self.script_name(code)?,
             Type::Currency => {
-                // `unicode_currency_code`: exactly three alpha. The lookup has no data (see
-                // the module docs), so the answer is the upper-cased code.
+                // `unicode_currency_code`: exactly three alpha. ICU4X has no display-name
+                // data for currencies (see the module docs), so the name we have for a code
+                // is the code — but **only for the codes that exist**:
+                // `supportedValuesOf("currency")` is the list of those, and
+                // `currencies-accepted-by-DisplayNames.js` requires the two to agree in both
+                // directions (every published code answers a string under `fallback: "none"`,
+                // and no other code does).
                 if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
                     return Err(InvalidCode);
                 }
-                Some(code.to_ascii_uppercase())
+                let normalized = code.to_ascii_uppercase();
+                if super::available::AVAILABLE_CURRENCIES.contains(&normalized.as_str()) {
+                    Some(normalized)
+                } else {
+                    self.no_name(normalized)
+                }
             }
             Type::Calendar => {
                 // `unicode_locale_type`: 3–8 alphanumeric subtags joined by `-`. Note the
