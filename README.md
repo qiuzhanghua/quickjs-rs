@@ -24,17 +24,23 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v0.22.0**（minor）—— **M14 期 C：`Intl.DateTimeFormat` 从占位变成可用。**
-  `intl402/DateTimeFormat` **138/180 → 179/180**（65 条 Temporal 用例依 M13 跳过，1 条要
-  `$262.createRealm`），`intl402/Intl/supportedValuesOf` **0/25 → 21/25**，整个 `intl402`
-  通过数 464 → **664**。弹性日段（`dayPeriod:"long"` 的 `in the morning`/`noon`/`at night`）
-  按 CLDR 的规则表与名字表宽度算出来（`en` 无规则数据，用内置表，先例同 `digits.rs`）；
+- 📌 **v0.22.0**（minor）—— **M14 期 C 与 D：`Intl` 六个构造器全部落地。**
+  期 C：`intl402/DateTimeFormat` **138/180 → 179/180**（65 条 Temporal 用例依 M13 跳过，
+  1 条要 `$262.createRealm`），`intl402/Intl/supportedValuesOf` **0/25 → 21/25**。期 D：
+  `Collator` **64/64**、`PluralRules` 49/52 → **52/52**、`ListFormat` 1/80 → **80/80**、
+  `RelativeTimeFormat` 0/79 → **79/79**，新增 **275** 条；整个 `intl402` 通过数
+  464 → **958**，余 314 条集中在该期范围外的五处（`DurationFormat` 104、`Segmenter` 77、
+  `Locale-info` 67、`DisplayNames` 52、其余 14）。期 C 的弹性日段（`dayPeriod:"long"` 的
+  `in the morning`/`noon`/`at night`）按 CLDR 的规则表与名字表宽度算出来（`en` 无规则数据，
+  用内置表，先例同 `digits.rs`）；
   `de` 的 `{weekday:"short", month:"long"}` 改回 `Sa.`；`dateStyle:"short"` 的 `en-US` 收成
   `5/1/86`；`formatRangeToParts` 的 `source` 按 §11.5.8 逐字段比较改成真
   `shared`/`startRange`/`endRange`（判别最大差模式与回退模式用整串文本，两者只有这一条
   能分开），农历 `relatedYear` 的 part 类型按历法而非模式定；CLDR 44 的 `U+202F` 在
   literal 里换成 `U+0020`。`Intl.supportedValuesOf` 六个键里三个读真数据、三个写表
-  （货币/单位 provider 按模式与量纲索引，迭代不出标识符）。两个主套件仍
+  （货币/单位 provider 按模式与量纲索引，迭代不出标识符）。期 D 唯一一处自己求值的是
+  复数规则：ICU4X 用无符号的 `c` 表示指数，写不出 `fr` 的 `e != 0..5`，且它按 UTS 35
+  顺序试类别而非 CLDR 字母序，`5E-1` 会答 `one`。两个主套件仍
   `18406/18406` 与 `23740/23740`。
 - **v0.21.0**（minor）—— **M14 期 B：`Intl.NumberFormat` 从占位变成可用。**
   `intl402/NumberFormat` **195/250 → 246/250**，`intl402/Number` 7/7、`intl402/BigInt` 11/11，
@@ -792,7 +798,7 @@
 | M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——194 个行为一致、17 个部分实现、12 个在位但拒绝（`Intl`/`Temporal`/SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是当时已取消、现在已重新排期的 Temporal/Intl；M15 不依赖它们，编号不复用） |
 | **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-03 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
 | **M13** | **`Temporal`** | 🟡 **已排期**：推翻 2026-11-28 的「不做」，计划见 [`docs/m13-plan.md`](docs/m13-plan.md)。接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做绑定层。规模 6677 条（`built-ins` 4626 + `intl402` 2051），参考过 6664。**M14 先做，M13 后做**（`intl402/Temporal` 的 2051 条要 Intl） |
-| **M14** | **`Intl`**（ECMA-402） | 🟡 **期 A 已完成（v0.20.0）**：`Intl`/`Intl.Locale` 可用，`intl402/Locale` 121/189、`getCanonicalLocales` 34/38。期 0，计划见 [`docs/m14-plan.md`](docs/m14-plan.md)。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl) 骨架（`intl`/`temporal` 两个 feature **默认关**）、NFR-7 改判据并加断言、`--experimental` 从死代码接线。规模 1354 条（参考过 1332）。A–F 期见计划 |
+| **M14** | **`Intl`**（ECMA-402） | 🟡 **期 0/A/B/C/D 已完成（v0.22.0）**：`Intl` 六个构造器（`Locale`/`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`/`ListFormat`/`RelativeTimeFormat`）全部可用，`intl402` 通过数 **958/1272**（可运行集），余 314 条全在该期范围外的五处：`DurationFormat` 104、`Segmenter` 77、`Locale-info` 67、`DisplayNames` 52、其余 14（`formatRange` 真算法、`localeCompare`、`$262.createRealm`）。期 0 落了四件事：MSRV 1.85→1.100、新建 [`crates/quickjs-intl`](crates/quickjs-intl)、NFR-7 改判据并加断言、`--experimental` 从死代码接线。计划见 [`docs/m14-plan.md`](docs/m14-plan.md) |
 
 **两项明确不做，理由不是"难"，而是"做了也不是真的"。**
 

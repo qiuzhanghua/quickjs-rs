@@ -4,11 +4,20 @@
 
 ## v0.22.0 — 2026-12-12
 
-**M14 期 C：`Intl.DateTimeFormat` 从占位变成可用。** `intl402/DateTimeFormat`
+**M14 期 C 与 D：`Intl` 六个构造器全部落地，`Intl` 这一层到此收口。**
+
+期 C —— **`Intl.DateTimeFormat` 从占位变成可用。** `intl402/DateTimeFormat`
 138/180 → **179/180**（65 条 Temporal 用例依 M13 跳过，1 条要 `$262.createRealm`）；
 `intl402/Intl/supportedValuesOf` 0/25 → **21/25**，余下 4 条要 `Collator`/`DisplayNames`/
-`RelativeTimeFormat`。整个 `intl402` 通过数 464 → **664**，`test/built-ins`
-**18406/18406**、`test/language` **23740/23740** 无回归。
+`RelativeTimeFormat`。整个 `intl402` 通过数 464 → **664**。
+
+期 D —— **`Collator` / `PluralRules` / `ListFormat` / `RelativeTimeFormat` 一次到位，
+且四个 area 都是 100%**：`intl402/Collator` **64/64**、`PluralRules` 49/52 → **52/52**、
+`ListFormat` 1/80 → **80/80**、`RelativeTimeFormat` 0/79 → **79/79**，新增 275 条。
+同批把 `intl402` 里另外几条既有失败也修掉（`PluralRules` 的三条 `resolvedOptions`、
+`NumberFormat` 的 `compactDisplay` 键序），`NumberFormat` 246/250 → **247/250**，
+`Intl/supportedValuesOf` 21/25 → **22/25**。收尾时整个 `intl402` 通过数 664 → **958**，
+两个主套件 `test/built-ins` **18406/18406**、`test/language` **23740/23740** 无回归。
 
 ### 五处「ICU4X 不做、规范要求」的改写
 
@@ -54,6 +63,44 @@ ICU4X **没有规则数据**（`de`/`ja` 有），所以只有 `en` 用内置表
 六个键里三个能真读数据（历法、数字系统、时区），三个必须写表（货币、单位、collation）：
 ICU4X 的货币/单位 provider 按**模式**和**量纲类别**索引，不是按标识符，「哪些有数据」
 迭代不出来。表在 `intl/available.rs`，注释写明了每张表的出处与它为什么是表。
+
+### 期 D 的五处「ICU4X 不做、规范要求」的改写
+
+| 位置 | ICU4X 的回答 | ECMA-402 要的 |
+|---|---|---|
+| 复数规则求值 | 按 UTS 35 顺序试类别，`c` 无符号 | 按 CLDR 字母序；`fr` 的 `e != 0..5` 要带符号的指数 |
+| `resolvedOptions` 的数字槽 | 把默认 `minimumSignificantDigits` 也报出来 | 默认必须是 `undefined`，只放 `[[RoundingType]]` 那一对 |
+| `ListFormat` 的 `options` | `ToObject` | `GetOptionsObject`：`new Intl.ListFormat([], true)` 必须是 `TypeError` |
+| `RelativeTimeFormat` 的 `options` | `GetOptionsObject` | 仍是 `ToObject`（§17.1.1）：包装原始值并沿原型链找 `style`/`numeric` |
+| `RelativeTimeFormat` 的数 | `DecimalFormatter` 保留全部数字、忽略 `-u-nu-arab` | 过 `[[NumberFormat]]`：默认 0..3 位小数 + 该 locale 的编号系统 |
+
+第一条是本版唯一一处**自己求值**：`plural_data.rs` 由 `tools/gen_plural_data.py` 生成，
+`plural.rs` 按 CLDR 的字母序试类别。不这么做的话 `5E-1` 在 `fr` 下会答 `one` 而不是
+`many`——ICU4X 用无符号的 `c` 表示指数，写不出 `e != 0..5`。
+
+第三条与第四条是两个相邻构造器**故意不同**的选项门，各自的测试都写成对另一种取法的
+反例。最后一条还捎带上 `-0`：`numeric:"auto"` 下 ℝ(-0) 就是 0，所以
+`format(-0, "second")` 是 `"now"`——先按 `rounded_digits` 定位数，再回填符号。
+
+### `formatToParts` 的切分：两处都在 parts 层做
+
+`ListFormat` 的 `FormattedList` 会给未使用的模式槽写空 literal，零宽片段必须丢弃
+（否则 `["foo","bar"]` 出 5 个片段）；`RelativeTimeFormat` 的 decimal 片段内先外后序，
+按「先到先得」逐字节归类即得 ECMA-402 的 `integer`/`group`/`decimal`/`fraction` 分区。
+
+### `intl402` 余下的 314 条是哪五处
+
+| 缺口 | 条数 |
+|---|---|
+| `Intl.DurationFormat`（proposal，不在任何一期计划里） | 104 |
+| `Intl.Segmenter`（分词要 CLDR 的段边界数据） | 77 |
+| `Intl.Locale` 的七个 `getX`（`Locale-info`，要 CLDR 周/时区/文字数据） | 67 |
+| `Intl.DisplayNames`（要 CLDR 的语言/地区/货币显示名） | 52 |
+| 其余（`formatRange` 的真算法 4、`$262.createRealm` 11、`localeCompare` 3 等） | 14 |
+
+这五处都不在 `m14-plan.md` 的 C/D 期范围里，也不是 `Intl` 六个构造器的残缺：四个构造器
+（`NumberFormat`/`DateTimeFormat`/`Collator`/`PluralRules`）只剩 `formatRange` 这一类
+明确的算法缺口，`ListFormat`/`RelativeTimeFormat` 100%。
 
 ## v0.21.0 — 2026-12-11
 

@@ -7,7 +7,7 @@ nobody can rely on.
 ## Is this 1.0?
 
 **Not yet, and the engine is not the reason.** Both test262 suites are at 100% of what the
-runner can execute (`test/built-ins` 18351, `test/language` 23740), and the C ABI is 223
+runner can execute (`test/built-ins` 18406, `test/language` 23740), and the C ABI is 223
 symbols with a per-symbol verdict. What holds 1.0 back is the part a version number actually
 describes — the `pub` Rust surface — plus one measured non-functional requirement.
 
