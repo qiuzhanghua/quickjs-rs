@@ -4,11 +4,12 @@
 
 ## v0.23.0 — 2026-12-15
 
-**M13（Temporal）A–F 期收口：`test/built-ins/Temporal` 4626/4626、`test/intl402/Temporal`
-2050/2051。** 两个套件合起来 **6676/6677**——**比参考的 6664/6677 多 12 条**：参考实现自己
-不过的那 13 条（`docs/m13-plan.md` §2.1）我们全部通过，自己只差
-`Duration.prototype.toLocaleString/returns-same-results-as-DurationFormat.js` 一条，它要
-`Intl.DurationFormat`，属 [`docs/m14-plan.md`](docs/m14-plan.md) E 期，不在 M13 的范围里。
+**M13 收口：`Temporal` 全量落地，`test/built-ins/Temporal` 4626/4626。**
+
+`test/intl402/Temporal` **2050/2051**，两个套件合起来 **6676/6677**——**比参考的
+6664/6677 多 12 条**：参考实现自己不过的那 13 条（`docs/m13-plan.md` §2.1）我们全部通过，
+自己只差 `Duration.prototype.toLocaleString/returns-same-results-as-DurationFormat.js`
+一条，它要 `Intl.DurationFormat`，属 [`docs/m14-plan.md`](docs/m14-plan.md) E 期，不在 M13 的范围里。
 两个既有套件 `test/built-ins` **18406/18406**、`test/language` **23740/23740**，逐用例差分
 **+0 / −0**；`scripts/check.sh` 全绿。
 
