@@ -24,6 +24,16 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.28.1**（patch）—— **`eval` 造出来的闭包写捕获变量时不再在 `globalThis` 上另造一个。**
+  读走 `get_global`，写走 `resolve_binding` → `global_reference`，后者按 §9.1.1.4 查了本帧
+  eval 的局部、转发来的 `EvalBinding` cell、正在跑的 eval 的 `eval_scope` 栈，**唯独漏了
+  `ClosureEnv::eval_scope`**（闭包从创建它的那次 eval 继承的绑定表，`get_global`/`put_global`
+  都在查）。于是 `function t(){ var x = 4; eval("(function(){ eval(''); x = 9 })")() }` 里
+  `x` 停在 4 而 `globalThis.x` 变成 9。`global_reference` 在 eval 栈之后、词法全局之前补上
+  这一段就对齐了。`test/staging` **1205 → 1206/1384**（+1 / −0），两个主套件仍
+  **18406/18406** 与 **23740/23740**、`intl402` 仍 **3386/3394**、上游差分仍 **91/97**；
+  字节码格式与 promised 都没动，所以是 patch。细节见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.72d。
 - 📌 **v0.28.0**（minor）—— **逃出定义函数的闭包终于能用 `eval` 读到它捕获的变量。**
   `EvalSite` 记的 `owner`（往外数几帧）在调用链活着时是对的，闭包逃出去之后**恰好就是它
   错的地方**。改法是不在运行时猜，在编译期把名字**转发进**含 `eval` 的那个函数的闭包表

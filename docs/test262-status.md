@@ -4715,3 +4715,33 @@ f()()   // 参考 "function"，改前 undefined
 **90 → 91/97**（`test_builtin.js` 的 `test_eval` 从 GAP 变 PASS，它是这条 bug 的原始报信人）。
 两个主套件与 `intl402` 都是 +0 / −0。
 
+### 4.72d 引用构造漏查闭包自带的 `eval_scope`，写捕获变量变成了造全局（✅ 已修，staging +1 / −0）
+
+v0.28.0 之后，`eval` 造出来的闭包**读**捕获变量已经对了，**写**还不行：
+
+```js
+function t(){ var x = 4; var f = eval("function act(){ eval('') ; x = 9 } act") }
+t()()        // 参考 9；改前 `x` 仍是 4，而且 globalThis.x === 9
+```
+
+两个方向走的是两条路：读是 `get_global`，写是 `resolve_binding` → `global_reference`。
+`global_reference` 按 §9.1.1.4 查了「本帧 eval 声明的局部」「`EvalBinding` 转发来的 cell」
+「正在跑的 eval 的 `eval_scope` 栈」，**唯独漏了 `ClosureEnv::eval_scope`**——闭包从创建它的
+那次 eval 继承到的绑定表。`get_global` / `put_global` 都查这张表，所以同一个名字**从闭包
+读、从全局写**，两边都不报错，症状是「值没变，全局多了个同名属性」。
+
+报信人是 `staging/sm/eval/exhaustive-fun-normalcaller-direct-normalcode.js`：它把「调用者
+普通/函数 × 直接/间接 eval × 普通/strict 代码」穷举了一遍，只有「普通调用者 + 直接 eval +
+普通代码」这一格同时读又写。
+
+改法是 `global_reference` 在 `eval_scope` 栈之后、词法全局之前补一段查
+`self.frame().env.eval_scope` 的分支，命中就返回 `RefTarget::Cell`。顺序不能颠倒：**正在跑**
+的 eval 自己声明的 `var` 比继承来的表更近（严格 eval 的 `var` 私有性靠这一条），而继承来的表
+又比任何全局近。`read_only: false` 与 `get_global` 的对应分支一致——那张表不带 `const`
+信息，转发 binding 的只读性走 `EvalBinding::read_only`（§4.72c）。
+
+**结果**：`test/staging` **1205 → 1206/1384**，逐用例 **+1 / −0**；`built-ins`
+**18406/18406**、`language` **23740/23740**、`intl402` **3386/3394**、上游差分 **91/97**
+全部不变。回归测试钉在 `eval_in_a_closure_that_escaped_its_declaring_frame` 之后，四条：
+`var` + 嵌套 `eval(String())`（强制走通用路径）、`'use strict'` 下同形状（改前是
+`ReferenceError`）、`let` 加一层箭头、以及一个哪儿都不存在的名字仍按 §9.1.1.4.6 造全局。

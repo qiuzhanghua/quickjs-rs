@@ -11369,6 +11369,30 @@ impl<'a> Interp<'a> {
                 name: text.into_owned(),
             });
         }
+        // A closure created by an `eval` resolves its free names against the cells that
+        // eval saw — `get_global` and `put_global` both consult this table before the
+        // global object, and a reference has to agree with them or the read and the store
+        // would land in different places. Without it a `make_var_ref` (emitted whenever a
+        // direct `eval` in the same function could shadow the name) fell all the way
+        // through to the global object and *created* a global:
+        //
+        // ```js
+        // function t(){ var x = 4; return eval("function act(){ eval(''); x = 9 } act") }
+        // t()()   // `x` stayed 4, and `x = 9` landed on `globalThis`
+        // ```
+        if let Some(cell) = self
+            .frame()
+            .env
+            .eval_scope
+            .as_ref()
+            .and_then(|scope| scope.get(text.as_ref()))
+            .cloned()
+        {
+            return Ok(RefTarget::Cell {
+                cell,
+                read_only: false,
+            });
+        }
         // A **lexical global** — a script-level `let`/`const`/`class` — is a binding in a
         // side table, not a property of the global object, so the object lookup below would
         // call it unresolvable: `"use strict"; let s = 0; for (… of …) { s += x }` answered

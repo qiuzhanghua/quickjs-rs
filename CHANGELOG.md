@@ -2,6 +2,46 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.28.1 — 2026-12-17
+
+**`eval` 造出来的闭包写捕获变量时不再在 `globalThis` 上另造一个：引用和读现在查同一张表。**
+`test/staging` **1205 → 1206/1384（+1 / −0）**；`built-ins` **18406/18406**、`language`
+**23740/23740**、`intl402` **3386/3394**、上游差分 **91/97** 全部不变。`scripts/check.sh`
+exit 0。**patch**：字节码格式仍是 11、promised 仍是 4173、没有任何 `pub` 面变化。
+
+### 症状与真因
+
+v0.28.0 把 `eval` 的绑定沿闭包链转发之后，**读**已经落在正确的 cell 上，**写**还没有：
+
+```js
+function t(){ var x = 4; var f = eval("function act(){ eval('') ; x = 9 } act") }
+t()
+t()()        // 参考 9；改前 `x` 仍是 4，且 globalThis.x === 9
+```
+
+`x = 9` 是一条**赋值**，走的是 `resolve_binding` 而不是 `get_global`。这条名字在含 `eval`
+的函数里编译期只能定成「全局」（`make_var_ref`），于是落到 `global_reference`。那个函数按
+§9.1.1.4 的顺序查了三处——本帧 `eval` 声明的局部、`EvalBinding` 转发来的 cell、eval 自己的
+`eval_scope` 栈——**但漏了闭包自带的 `ClosureEnv::eval_scope`**，也就是 v0.28.0 之前就存在
+的那张「这个闭包从创建它的 eval 那里继承到的绑定」表。`get_global`/`put_global` 都查它，
+只有引用构造不查，于是同一个名字**读出闭包的 cell、写进全局对象**。
+
+`staging/sm/eval/exhaustive-fun-normalcaller-direct-normalcode.js` 就是拿这个组合穷举的：
+普通调用者 + 直接 eval + 普通代码，四种组合里只有这一种能同时读到、写到同一个绑定。
+
+### 改法
+
+`global_reference` 在 `eval_scope` 栈之后、词法全局之前补一段：查
+`self.frame().env.eval_scope`，命中就返回那个 cell 的 `RefTarget::Cell`。位置放在词法全局
+之前是因为它比全局近；放在 `eval_scope` 栈之后是因为**正在跑**的 eval 自己声明的 `var`
+仍然更近（严格 eval 的 `var` 私有性靠这一条）。`read_only: false` 与 `get_global` 里那条
+分支一致——那张表里没有 `const` 的信息，转发来的只读性由 `EvalBinding::read_only` 单独带。
+
+回归测试钉在 `eval_in_a_closure_that_escaped_its_declaring_frame` 后面：`var` + 嵌套
+`eval(String())` 强制走通用路径、`'use strict'` 下同一形状（改前是 `ReferenceError`）、
+`let` 加一层箭头（引用要再过一跳闭包项）、以及一个**哪儿都不存在**的名字仍然按 §9.1.1.4.6
+在全局对象上创建。
+
 ## v0.28.0 — 2026-12-17
 
 **逃出定义函数的闭包终于能用 `eval` 读到它捕获的变量：`eval` 的绑定改成沿闭包链转发。**

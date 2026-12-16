@@ -1897,6 +1897,56 @@ fn eval_in_a_closure_that_escaped_its_declaring_frame() {
         ),
         "3\n"
     );
+    // The *reference* has to agree with the read. A name the compiler could only resolve
+    // as "a global" inside an eval-made closure went through `global_reference`, which
+    // consulted the eval scopes and the global object but not the closure's own
+    // `eval_scope` table — so `x = 9` read the captured `x` on the way out and yet
+    // *created* a global on the way in, leaving `x` at 4:
+    //
+    // ```js
+    // function t(){ var x = 4; var f = eval("function act(){ eval('') ; x = 9 } act") }
+    // t()()   // 4, and `x` on globalThis — before the fix
+    // ```
+    //
+    // The inner `eval(String())` is what forces the general path: without it the closure's
+    // `x` is an ordinary forwarded reference and the store already landed right.
+    assert_eq!(
+        eval(
+            "function t(){ var x = 4; var f = eval('function act(){ eval(String()) ; x = 9 } act');\n\
+             f(); return [x, typeof globalThis.x] }\n\
+             print(t().join())"
+        ),
+        "9,undefined\n"
+    );
+    // Strict mode reads the same table, so the store is not a `ReferenceError` either.
+    assert_eq!(
+        eval(
+            "function t(){ 'use strict'; var x = 4;\n\
+             var f = eval('function act(){ eval(String()) ; x = 9 } act');\n\
+             f(); return [x, typeof globalThis.x] }\n\
+             print(t().join())"
+        ),
+        "9,undefined\n"
+    );
+    // `let` plus a nested arrow, so the reference goes through a closure entry one hop
+    // further out. A name that exists *nowhere* still creates the global — the sloppy
+    // write §9.1.1.4.6 asks for.
+    assert_eq!(
+        eval(
+            "function t(){ let n = 1;\n\
+             var g = eval('function act(){ return (function(){ eval(String()) ; n = 2; return n })() } act');\n\
+             return [g(), n] }\n\
+             print(t().join())"
+        ),
+        "2,2\n"
+    );
+    assert_eq!(
+        eval(
+            "function t(){ var f = eval('function act(){ eval(String()) ; zq = 7 } act'); f() }\n\
+             t(); print(typeof globalThis.zq)"
+        ),
+        "number\n"
+    );
 }
 
 #[test]
