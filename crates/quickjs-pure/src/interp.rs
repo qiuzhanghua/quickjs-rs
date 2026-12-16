@@ -558,29 +558,44 @@ impl Frame {
         }
     }
 
-    /// A local slot by reference, for the fused arms that only compare or read-modify-write.
+    /// A local slot by reference, for the fused arms.
     ///
-    /// `None` for a captured slot: its value lives behind a `RefCell`, so reading it *is*
-    /// a clone, and cloning is what [`Self::read_loc`] is for. Every slot of a function
-    /// that creates no closure — which is the loop counter of every ordinary `for` — is
-    /// one array read with no reference-count bump at all. In the loop header `read_loc`
-    /// paid one clone (a jump table on the tag) and one drop per iteration.
+    /// **Only valid for a slot the fusion pass proved is not captured**: the pass leaves
+    /// any group that touches a captured slot unfused (see [`crate::insn::fuse`]), so the
+    /// slot holds its value directly and is one array read with no reference-count bump.
+    /// The capture-table check that [`Self::read_loc`] has to make — a bounds check, a
+    /// load and a sentinel compare — is 5 of the 52 instructions a record cost, and it
+    /// cannot change its answer for a slot the compiler did not put in a cell.
+    ///
+    /// `None` here therefore means only "slot out of range" (a corrupt stream), which is
+    /// what the `debug_assert!` is about: a fused arm must never see a captured slot, and
+    /// the debug suites are where that contract is checked.
     #[inline]
-    fn loc_ref(&self, slot: usize) -> Option<&Value> {
-        let cell = self.code.loc_cell.get(slot).copied().unwrap_or(-1);
-        if cell != -1 {
-            return None;
-        }
+    fn plain_loc(&self, slot: usize) -> Option<&Value> {
+        debug_assert!(
+            matches!(self.code.loc_cell.get(slot), Some(&-1)),
+            "fused arm read a captured or out-of-range local slot {slot}"
+        );
         self.locals.get(slot)
     }
 
-    /// [`Self::loc_ref`] for an argument slot.
+    /// [`Self::plain_loc`] by mutable reference, for the fused read-modify-write arms.
     #[inline]
-    fn arg_ref(&self, slot: usize) -> Option<&Value> {
-        let cell = self.code.arg_cell.get(slot).copied().unwrap_or(-1);
-        if cell != -1 {
-            return None;
-        }
+    fn plain_loc_mut(&mut self, slot: usize) -> Option<&mut Value> {
+        debug_assert!(
+            matches!(self.code.loc_cell.get(slot), Some(&-1)),
+            "fused arm wrote a captured or out-of-range local slot {slot}"
+        );
+        self.locals.get_mut(slot)
+    }
+
+    /// [`Self::plain_loc`] for an argument slot.
+    #[inline]
+    fn plain_arg(&self, slot: usize) -> Option<&Value> {
+        debug_assert!(
+            matches!(self.code.arg_cell.get(slot), Some(&-1)),
+            "fused arm read a captured or out-of-range argument slot {slot}"
+        );
         self.args.get(slot)
     }
 
@@ -11436,14 +11451,11 @@ impl<'a> Interp<'a> {
                         // plus `put_loc` was two borrows of the frame, two `loc_cell` lookups,
                         // one clone and one **out-of-line call** — 26.6% of this loop's
                         // instructions in a `perf` sample — to add a constant to one slot.
+                        //
+                        // The record only exists when the slot is a plain one (see
+                        // `Frame::plain_loc_mut`), so there is no capture lookup here.
                         let frame = self.frames.last_mut().expect("a frame is live");
-                        let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
-                        let target = if cell < 0 {
-                            frame.locals.get_mut(slot)
-                        } else {
-                            None
-                        };
-                        let Some(target) = target else {
+                        let Some(target) = frame.plain_loc_mut(slot) else {
                             return Ok(self.stop(pc));
                         };
                         let Value::Int(left) = *target else {
@@ -11471,13 +11483,7 @@ impl<'a> Interp<'a> {
                         // loop's increment — 32% of an empty `for (j = 0; j < n; j++)`.
                         let slot = insn.a as usize;
                         let frame = self.frames.last_mut().expect("a frame is live");
-                        let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
-                        let target = if cell < 0 {
-                            frame.locals.get_mut(slot)
-                        } else {
-                            None
-                        };
-                        let Some(target) = target else {
+                        let Some(target) = frame.plain_loc_mut(slot) else {
                             return Ok(self.stop(pc));
                         };
                         let Value::Int(left) = *target else {
@@ -11511,13 +11517,9 @@ impl<'a> Interp<'a> {
                         // comparison below is the same one `relational` makes for two numbers.
                         let ordered = {
                             let frame = self.frame();
-                            match (frame.loc_ref(loc), frame.arg_ref(arg)) {
+                            match (frame.plain_loc(loc), frame.plain_arg(arg)) {
                                 (Some(left), Some(right)) => Frame::numbers_lt(left, right),
-                                _ => {
-                                    let left = frame.read_loc(loc);
-                                    let right = frame.read_arg(arg);
-                                    Frame::numbers_lt(&left, &right)
-                                }
+                                _ => None,
                             }
                         };
                         // `if_false` branches on the comparison being false, which is **not**
@@ -11543,11 +11545,9 @@ impl<'a> Interp<'a> {
                         // with no work behind them. A captured slot keeps the cloning read.
                         let ordered = {
                             let frame = self.frame();
-                            match frame.loc_ref(slot) {
+                            match frame.plain_loc(slot) {
                                 Some(left) => Frame::numbers_lt(left, &Value::Int(bound)),
-                                None => {
-                                    Frame::numbers_lt(&frame.read_loc(slot), &Value::Int(bound))
-                                }
+                                None => None,
                             }
                         };
                         let Some(ordered) = ordered else {

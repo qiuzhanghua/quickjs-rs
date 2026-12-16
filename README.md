@@ -24,6 +24,23 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.27.0**（minor）—— **NFR-2：把 `dispatch:empty-loop` 每迭代的 208 条指令数清了，
+  并把「槽位是否被捕获」搬到编译期。** 用带调试信息的 release 构建做**静态 trace**（`perf
+  annotate` 的样本有 skid，分支指令被抬高到 6 倍，不能用于数次数）：每迭代 **208 条 =
+  52.0 条/记录**（对 `perf stat` 的 52.11 差 0.2%），其中**槽位解析 47 条（22.6%）**里
+  「捕获表查表」三项（`loc_cell.get` 边界检查 + 装载 + `-1` 比较，每个被碰槽位 5 条）是
+  **编译期就定死的答案**，每迭代却问了三遍。改法：`predecode_with_capture` 让融合拒绝捕获
+  槽位、臂体改用 `plain_loc`/`plain_loc_mut`/`plain_arg` 直接读（契约由 `debug_assert!` 与
+  三条新单元测试守着，其中一条逐条核六种循环形状里每条融合记录的每个槽位）。改后
+  **166 条/迭代 = 41.61 条指令 / 8.68 周期 / IPC 4.80** 每条记录（参考 38.86 / 7.97 / 4.88）
+  → **1.07× 指令**、周期 1.09×、墙钟 1.09×；`bench.sh --assert` 的
+  `dispatch:empty-loop` **0.68 → 0.90×**（191 ms 对参考 170 ms；**发布树**的数字——同一天量到过
+  1.04×，那是包版本号改掉 crate 哈希、链接布局变了带来的，已写进文档，不当基线记）。两个主
+  套件仍 **18406/18406** 与 **23740/23740**，逐用例 +0 / −0。判据一条没下调（仍有 3 条在地板
+  下，② 的门槛随最快那条抬到 0.45）；下一刀仍是**平帧**。数字、量法与
+  分桶见 [`docs/m12-plan.md`](docs/m12-plan.md) 指纹 D 续 6 / 续 7、
+  [`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §29、
+  [`docs/spikes/README.md`](docs/spikes/README.md)。
 - 📌 **v0.26.0**（minor）—— **NFR-2：把「每条记录 2.3×」在 Linux 上拆成指令数与 IPC，并修掉
   那两半的病根。** `perf stat`（钉核 + 3 次取中位数 + 减启动）量同一条 `dispatch:empty-loop`
   循环：改前 **81.15 条指令 / 22.15 周期 / IPC 3.65** 每条记录（参考 38.86 / 7.96 / 4.85）——
@@ -847,7 +864,7 @@
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
-| M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.10×–0.58×**（指纹 C；换机器前的指纹 B 记的是 0.12×–0.47×）（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.10× 是唯一破 0.15× 地板的用例（指纹 C 上 `property:method-call` 0.14 也压线失效），它的自耗 39.5% 是 `execute` 这个符号（含内联的臂体）——2026-12-16 的两个 spike 把「换分派形状」的四条假设全部否掉，还留下每条记录 **2.3×** 未归因——**v0.26.0 把它拆开了**：2.09× 指令 × 0.75× IPC，都在三个融合臂的出圈调用上，修掉后是 **1.34× 指令 × IPC 0.97**、`dispatch:empty-loop` 0.37 → **0.68×**（见 [`docs/spikes/`](docs/spikes/README.md)、[`docs/m12-plan.md`](docs/m12-plan.md) 指纹 D 续 4）。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
+| M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.10×–0.58×**（指纹 C；换机器前的指纹 B 记的是 0.12×–0.47×）（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 的 0.5× 整体未达标，且已按「已知缺口」归档**（判据不下调）：`call:recursion` 0.10× 是唯一破 0.15× 地板的用例（指纹 C 上 `property:method-call` 0.14 也压线失效），它的自耗 39.5% 是 `execute` 这个符号（含内联的臂体）——2026-12-16 的两个 spike 把「换分派形状」的四条假设全部否掉，还留下每条记录 **2.3×** 未归因——**v0.26.0 把它拆开了**：2.09× 指令 × 0.75× IPC，都在三个融合臂的出圈调用上，修掉后是 **1.34× 指令 × IPC 0.97**、`dispatch:empty-loop` 0.37 → **0.68×**；**v0.27.0 又把剩下的 208 条指令按桶数清**（静态 trace），把「槽位是否被捕获」这个编译期答案搬到预解码，**52.11 → 41.61 条/记录**（对参考 **1.07×**），`dispatch:empty-loop` **0.90×**（见 [`docs/spikes/`](docs/spikes/README.md)、[`docs/m12-plan.md`](docs/m12-plan.md) 指纹 D 续 4–续 7）。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
 | M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——196 个行为一致、17 个部分实现、10 个在位但拒绝（SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由；`Intl`/`Temporal` 两条随 M14/M13 转为「行为一致」，要 `intl`/`temporal` feature 编进来才答 `0`）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是当时已取消、现在已重新排期的 Temporal/Intl；M15 不依赖它们，编号不复用） |
 | **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-03 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
 | **M13** | **`Temporal`** | ✅ **完成（v0.23.0 的 A–F 六期 + v0.24.0 补上最后一条）**：接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做绑定层。规模 6677 条（`built-ins` 4626 + `intl402` 2051），参考过 6664；**我们 6677/6677（100%）**——`test/built-ins/Temporal` **4626/4626**、`test/intl402/Temporal` **2051/2051**（最后那条 `Duration.prototype.toLocaleString` 随 v0.24.0 的 `Intl.DurationFormat` 转绿），参考自己不过的那 13 条**全过**。A 期 537/538 → B+C 3565 → **D**（`ZonedDateTime`，+811/−1）4375 → **C 收尾**（`Duration` 545/545、`relativeTo`）4624 → **E**（`toLocaleString` 接 Intl）4626；**F** 逐条复跑参考确认那 13 条，并把 `JS_AddIntrinsicTemporal` 改成按 feature 答 `0`/`−1`。两个主套件 18406/18406 与 23740/23740 无回归。计划与逐期记录见 [`docs/m13-plan.md`](docs/m13-plan.md) §11 |

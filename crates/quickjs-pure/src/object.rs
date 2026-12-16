@@ -1791,7 +1791,7 @@ impl CompiledCode {
                 next += 1;
             }
         }
-        let insns = crate::insn::predecode(&code.code);
+        let insns = crate::insn::predecode_with_capture(&code.code, &loc_cell, &arg_cell);
         let atom_keys = code.atoms.iter().map(atom_key_of).collect();
         CompiledCode {
             code,

@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4169 promised, 1111 internal, 5280 reachable.
+// Totals: 4169 promised, 1112 internal, 5281 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1687,7 +1687,7 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1610 promised, 67 internal
+# quickjs-pure (lib `quickjs`) — 1610 promised, 68 internal
 
 ## promised (1610 items)
 
@@ -3302,7 +3302,7 @@ quickjs::value::number_to_string_for_print | fn(value: f64) -> String
 quickjs::value::string_to_number | fn(text: &str) -> f64
 quickjs::value::to_int32 | fn(value: f64) -> i32
 
-## internal (67 items)
+## internal (68 items)
 
 quickjs::insn | mod
 quickjs::insn::Fused | enum
@@ -3324,6 +3324,7 @@ quickjs::insn::Insn.offset | field u32
 quickjs::insn::Insn.op | field js_compile::Opcode
 quickjs::insn::Insn::width() | fn(&self) -> usize
 quickjs::insn::predecode | fn(code: &[u8]) -> Vec<Insn>
+quickjs::insn::predecode_with_capture | fn(code: &[u8], loc_cell: &[i32], arg_cell: &[i32]) -> Vec<Insn>
 quickjs::normalize | mod
 quickjs::normalize::Form | enum
 quickjs::normalize::Form::Nfc | variant

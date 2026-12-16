@@ -135,7 +135,33 @@ const UNMAPPED: u32 = u32::MAX;
 /// point are kept: running off the end of a function is a normal return, so the
 /// truncation can never be reached by a well-formed program and it keeps a corrupted
 /// blob from being a panic in the decoder.
+///
+/// No capture mapping is known here, so every slot is assumed to be a **plain** one — see
+/// [`predecode_with_capture`], which is what the engine calls.
 pub fn predecode(code: &[u8]) -> Vec<Insn> {
+    predecode_inner(code, None)
+}
+
+/// [`predecode`], told which slots are captured.
+///
+/// The fusion pass refuses to fuse a group whose slots are captured, and that refusal is
+/// what lets the fused arms in the interpreter read `frame.locals`/`frame.args` directly
+/// instead of asking the frame whether the slot lives behind a `RefCell`. That question —
+/// a table bounds check, a table load and a sentinel compare, five instructions per
+/// touched slot — was **22.6% of `dispatch:empty-loop`'s instructions** (11.75 of the
+/// 52.0 per record that `perf annotate` attributed), and its answer is a property of the
+/// compiled function that never changes: `loc_cell[slot] != -1` exactly when the
+/// compiler's capture analysis put that binding in a cell.
+///
+/// The two tables are `CompiledCode::loc_cell` and `CompiledCode::arg_cell`: a slot is
+/// plain when its entry is `-1`. A slot with **no** entry at all is not plain either — a
+/// well-formed function declares every slot it uses, so that only happens with a corrupt
+/// stream, and the unfused path is the one that answers `undefined` for it.
+pub fn predecode_with_capture(code: &[u8], loc_cell: &[i32], arg_cell: &[i32]) -> Vec<Insn> {
+    predecode_inner(code, Some((loc_cell, arg_cell)))
+}
+
+fn predecode_inner(code: &[u8], capture: Option<(&[i32], &[i32])>) -> Vec<Insn> {
     let mut insns = Vec::with_capacity(code.len() / 2 + 1);
     let mut offsets = Vec::with_capacity(code.len() + 1);
     let mut pc = 0;
@@ -193,7 +219,7 @@ pub fn predecode(code: &[u8]) -> Vec<Insn> {
     // byte offset until the loop above turns it into an index, and a fusion that captured
     // the offset would jump to an instruction number equal to a byte count. That is
     // exactly the bug this ordering fixes — it made `dispatch:arith` answer `NaN`.
-    fuse(&mut insns);
+    fuse(&mut insns, capture);
     insns
 }
 
@@ -269,6 +295,22 @@ fn store_slot(op: Opcode, a: u32) -> Option<u32> {
     }
 }
 
+/// Whether `slot` is a **plain** slot — one whose value sits in `locals`/`args` rather
+/// than in a reference cell — per the capture tables.
+///
+/// `capture` is `None` when the caller has no mapping (`predecode` on its own, in tests):
+/// every slot counts as plain. When it is `Some`, only a slot whose table entry is `-1`
+/// qualifies; a slot with no entry at all does not, so a corrupt stream stays unfused.
+fn plain_slot(capture: Option<(&[i32], &[i32])>, local: bool, slot: u32) -> bool {
+    match capture {
+        None => true,
+        Some((loc_cell, arg_cell)) => {
+            let table = if local { loc_cell } else { arg_cell };
+            matches!(table.get(slot as usize), Some(&-1))
+        }
+    }
+}
+
 /// Collapse the hot instruction groups.
 ///
 /// Each pattern is matched over consecutive records, the *same* slot on both ends, and
@@ -277,10 +319,16 @@ fn store_slot(op: Opcode, a: u32) -> Option<u32> {
 /// record still starts at its first instruction's offset, so a jump into the middle of
 /// a group is impossible — the compiler never emits one, and if it did, the record is
 /// consumed from its start either way.
-fn fuse(insns: &mut [Insn]) {
+///
+/// A group that touches a **captured** slot is left alone: the fused arms in the
+/// interpreter read `locals`/`args` directly (see [`predecode_with_capture`]), so a
+/// captured slot would be read from the wrong place. Leaving the group unfused makes it
+/// run through the ordinary instructions, which do the cell lookup — four dispatches
+/// instead of one, and only for a loop whose counter a closure captures.
+fn fuse(insns: &mut [Insn], capture: Option<(&[i32], &[i32])>) {
     let mut index = 0;
     while index < insns.len() {
-        let width = fused_at(&insns[index..]);
+        let width = fused_at(&insns[index..], capture);
         match width {
             Some((fused, a, b, imm, span)) => {
                 let insn = &mut insns[index];
@@ -316,12 +364,19 @@ fn false_branch_target(insn: &Insn) -> Option<u32> {
     }
 }
 
-/// The fusion starting at `rest[0]`, as `(kind, operand a, operand b, span)`.
-fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, u32, usize)> {
+/// The fusion starting at `rest[0]`, as `(kind, operand a, operand b, imm, span)`.
+///
+/// `capture` is the same pair [`predecode_with_capture`] was given; a pattern whose
+/// slots are not all [`plain_slot`]s does not fuse.
+fn fused_at(
+    rest: &[Insn],
+    capture: Option<(&[i32], &[i32])>,
+) -> Option<(Fused, u32, u32, u32, usize)> {
     // `x = k`: `push k; put_loc x`.
     if let Some(value) = pushed_int(rest[0].op, rest[0].a)
         && let Some(store) = rest.get(1)
         && let Some(slot) = store_slot(store.op, store.a)
+        && plain_slot(capture, true, slot)
     {
         return Some((Fused::StoreImm, slot, value as u32, 0, 2));
     }
@@ -332,6 +387,7 @@ fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, u32, usize)> {
         && let (Some(add), Some(store)) = (rest.get(2), rest.get(3))
         && add.op == Opcode::Add
         && store_slot(store.op, store.a) == Some(slot)
+        && plain_slot(capture, true, slot)
     {
         return Some((Fused::AddImmLoc, slot, value as u32, 0, 4));
     }
@@ -340,6 +396,7 @@ fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, u32, usize)> {
         && pushed.op == Opcode::PushAtomValue
         && add.op == Opcode::Add
         && store_slot(store.op, store.a) == Some(slot)
+        && plain_slot(capture, true, slot)
     {
         return Some((Fused::AddAtomLoc, slot, pushed.a, 0, 4));
     }
@@ -350,6 +407,8 @@ fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, u32, usize)> {
         && store_slot(store.op, store.a) == Some(slot)
         && slot < 0x10000
         && source < 0x10000
+        && plain_slot(capture, true, slot)
+        && plain_slot(capture, true, source)
     {
         return Some((Fused::AddLocLoc, (slot << 16) | source, 0, 0, 4));
     }
@@ -360,6 +419,8 @@ fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, u32, usize)> {
         && store_slot(store.op, store.a) == Some(slot)
         && slot < 0x10000
         && source < 0x10000
+        && plain_slot(capture, true, slot)
+        && plain_slot(capture, false, source)
     {
         return Some((Fused::AddArgLoc, (slot << 16) | source, 0, 0, 4));
     }
@@ -372,6 +433,8 @@ fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, u32, usize)> {
         && let Some(target) = false_branch_target(branch)
         && slot < 0x10000
         && arg < 0x10000
+        && plain_slot(capture, true, slot)
+        && plain_slot(capture, false, arg)
     {
         return Some((Fused::LtLocArgJump, (slot << 16) | arg, target, 0, 4));
     }
@@ -384,6 +447,7 @@ fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, u32, usize)> {
         && cmp.op == Opcode::Lt
         && let Some(target) = false_branch_target(branch)
         && slot < 0x10000
+        && plain_slot(capture, true, slot)
     {
         return Some((Fused::LtLocImmJump, slot, target, imm as u32, 4));
     }
@@ -392,6 +456,7 @@ fn fused_at(rest: &[Insn]) -> Option<(Fused, u32, u32, u32, usize)> {
         && inc.op == Opcode::PostInc
         && store_slot(store.op, store.a) == Some(slot)
         && drop.op == Opcode::Drop
+        && plain_slot(capture, true, slot)
     {
         return Some((Fused::PostIncLoc, slot, 0, 0, 4));
     }
@@ -564,6 +629,122 @@ mod tests {
             panic!("the script's first constant is the function");
         };
         predecode(&first.code)
+    }
+
+    /// Decode the first function in `source` the way the engine does — with its capture
+    /// tables — and hand back the records beside those tables.
+    fn compiled_with_capture(source: &str) -> (Vec<Insn>, Vec<i32>, Vec<i32>) {
+        let program = js_parse::parse_script(source).expect("parses");
+        let code = js_compile::compile_script(&program).expect("compiles");
+        let js_compile::bytecode::Constant::Function(first) = &code.cpool[0] else {
+            panic!("the script's first constant is the function");
+        };
+        let code = crate::object::CompiledCode::new((**first).clone());
+        (
+            code.insns.clone(),
+            code.loc_cell.clone(),
+            code.arg_cell.clone(),
+        )
+    }
+
+    /// A group that touches a **captured** slot does not fuse.
+    ///
+    /// The fused arms read `locals`/`args` directly, so they may only ever see a slot the
+    /// compiler left in the frame. `i` here is captured by the closure the loop pushes, so
+    /// `i < n` and `i++` keep their four dispatches and reach the cell through the ordinary
+    /// instructions; `t += 1` still fuses, because `t` is not captured.
+    #[test]
+    fn a_captured_loop_counter_does_not_fuse() {
+        let (insns, loc_cell, _) = compiled_with_capture(
+            "function f(n){ var t = 0, fns = []; for (var i = 0; i < n; i++) { t += 1; \
+             fns.push(() => i) } return t + fns.length }",
+        );
+        let fused: Vec<Fused> = insns
+            .iter()
+            .filter(|insn| insn.fused != Fused::None)
+            .map(|insn| insn.fused)
+            .collect();
+        assert!(
+            !fused.contains(&Fused::LtLocArgJump) && !fused.contains(&Fused::PostIncLoc),
+            "the captured counter keeps the ordinary instructions: {fused:?}"
+        );
+        assert!(
+            fused.contains(&Fused::AddImmLoc),
+            "`t += 1` still fuses — `t` is a plain slot: {fused:?}"
+        );
+        assert!(loc_cell.iter().any(|cell| *cell != -1), "`i` is in a cell");
+    }
+
+    /// The same loop with no closure fuses all three, so the refusal above is about the
+    /// capture and not about the shape of the loop.
+    #[test]
+    fn the_same_loop_fuses_when_nothing_is_captured() {
+        let (insns, loc_cell, _) = compiled_with_capture(
+            "function f(n){ var t = 0; for (var i = 0; i < n; i++) t += 1; return t }",
+        );
+        assert!(
+            loc_cell.iter().all(|cell| *cell == -1),
+            "no slot is captured"
+        );
+        let fused: Vec<Fused> = insns
+            .iter()
+            .filter(|insn| insn.fused != Fused::None)
+            .map(|insn| insn.fused)
+            .collect();
+        assert!(
+            fused.contains(&Fused::LtLocArgJump)
+                && fused.contains(&Fused::AddImmLoc)
+                && fused.contains(&Fused::PostIncLoc),
+            "{fused:?}"
+        );
+    }
+
+    /// The invariant the fused arms rely on: **every** slot of **every** fused record is a
+    /// plain one. Checked over a spread of shapes rather than one, because a pattern added
+    /// later is exactly what would break it.
+    #[test]
+    fn every_fused_record_names_only_plain_slots() {
+        let sources = [
+            "function f(n){ var t = 0; for (var i = 0; i < n; i++) t += 1; return t }",
+            "function f(){ var t = 0; for (var i = 0; i < 100; i++) t += 1; return t }",
+            "function f(a,b){ var t = a; for (var i = 0; i < b; i++) { t += i; t = 3 } return t }",
+            "function f(a){ var s = 'x'; for (var i = 0; i < a; i++) s += 'y'; return s }",
+            "function f(a){ var t = 0; for (var i = 0; i < a; i++) t += i; return () => t }",
+            "function f(a){ var t = 1; for (var i = 0; i < a; i++) t += i; return t + (() => a)() }",
+        ];
+        for source in sources {
+            let (insns, loc_cell, arg_cell) = compiled_with_capture(source);
+            for insn in &insns {
+                let (locals, args): (Vec<u32>, Vec<u32>) = match insn.fused {
+                    Fused::None => continue,
+                    Fused::StoreImm
+                    | Fused::AddImmLoc
+                    | Fused::AddAtomLoc
+                    | Fused::PostIncLoc
+                    | Fused::LtLocImmJump => (vec![insn.a], vec![]),
+                    Fused::AddLocLoc => (vec![insn.a >> 16, insn.a & 0xFFFF], vec![]),
+                    Fused::LtLocArgJump | Fused::AddArgLoc => {
+                        (vec![insn.a >> 16], vec![insn.a & 0xFFFF])
+                    }
+                };
+                for slot in locals {
+                    assert_eq!(
+                        loc_cell.get(slot as usize),
+                        Some(&-1),
+                        "{source}: {:?} names local slot {slot}, which is captured",
+                        insn.fused
+                    );
+                }
+                for slot in args {
+                    assert_eq!(
+                        arg_cell.get(slot as usize),
+                        Some(&-1),
+                        "{source}: {:?} names argument slot {slot}, which is captured",
+                        insn.fused
+                    );
+                }
+            }
+        }
     }
 
     /// The three fusions a counting loop is made of, all at once.
