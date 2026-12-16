@@ -2,18 +2,19 @@
 
 交接文档。**读完这一页应当能直接接着做，不需要翻会话记录，也不需要翻别的文档。**
 
-- 仓库：**`/Users/q/space/research/quickjs-rs`**（当前这台是 macOS / Darwin arm64）
-- 上一台是 Linux（写作 `/home/q/...`），两个平台的分母一致，四处差别见 §5.0。
+- 仓库：**`/home/q/space/research/quickjs-rs`**（当前这台是 Linux x86_64；上一台是 macOS /
+  Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.25.0**（M14 F 期：`Intl.Locale-info` 七个 `getX` + 零散 `intl402`
-  12 条 + `--memory-limit` 覆盖）；`main` 与它同一个提交。两个主套件
+- **最后一个发布是 v0.27.1**（第一次全量跑 `test/staging`：跑器漏读块式 YAML 元数据 +
+  `RegExp.prototype.toString`/`test` 不是 generic + `eval` 的 `new.target` 越界）；
+  `main` 上的下一个是 **v0.28.0**（`eval` 绑定沿闭包链转发）。两个主套件
   `test/built-ins` **18406/18406**、`test/language` **23740/23740，0 失败**
 - 工作树：干净；`main` 与 `gh/main` 一致
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
-> **这台 macOS 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
-> （pin 在 `380d42b73e`，`harness/` 与 `test/harness/` 都在）——v0.23.0 与 v0.24.0 的数字
+> **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
+> （pin 在 `380d42b73e`，`harness/` 与 `test/harness/` 都在）——v0.26.0 之后的数字
 > 都是在这里量的。
 > `scripts/verify-claims.py` **47 个数字全对**。新机器照 §5.1 重建。
 
@@ -82,6 +83,8 @@
 | **v0.25.0** | **M14 F 期**：`Intl.Locale-info` 七个 `getX`（64/67）、零散 17 条里修掉 12（`toLocaleString` 转发 / `localeCompare` 走 `Collator` / `Date` 非有限值 / `supportedValuesOf` 交叉校验 / `-t-` 扩展 / 重复单例）；`--memory-limit` 覆盖按元素个数循环的 builtin；分配失败走 `InternalError` | `intl402` **+76/−0** → **3386/3394**（99.8%）、`intl402/Locale` 121 → **186/189**；两个主套件 +0/−0 |
 | **v0.26.0** | **NFR-2**：把「每条记录 2.3×」在 Linux 上拆开——**2.1× 指令 × 1.33× IPC**，都在三个融合臂的臂体里（`put_loc` 26.4% 指令、`read_loc`+`to_number` 19.8% 周期 / 2.0% 指令）；三个臂改成按引用读、就地写、`numbers_lt` 四组合自比，**不改分派形状** | `dispatch:empty-loop` **0.37 → 0.68×**（249 ms 对参考 171 ms）；每条记录 81.15 → **52.11** 指令、22.15 → **11.03** 周期、IPC 3.65 → **4.69**（参考 4.86），墙钟 0.4755 → **0.2367 s**；两个主套件 +0/−0 |
 | **v0.27.0** | **NFR-2**：把每迭代 **208 条指令**用静态 trace 按桶数清（`perf annotate` 的样本有 skid，不能用），发现**槽位解析 47 条（22.6%）**里「捕获表查表」三项是**编译期的答案**；`predecode_with_capture` 让融合只覆盖未捕获槽位，臂体改用 `plain_loc`/`plain_loc_mut`/`plain_arg`（`debug_assert!` + 三条新单元测试守契约），**分派形状与 `unsafe` 一条没动** | `dispatch:empty-loop` **0.68 → 0.90×**（发布树 191 ms 对参考 170 ms）；每迭代 208 → **166 条**，每条记录 52.11 → **41.61** 指令、11.03 → **8.68** 周期、IPC 4.69 → **4.80**（参考 4.88）→ **1.07× 指令 × 0.98× IPC**；两个主套件 +0/−0 |
+| **v0.27.1** | **第一次全量跑 `test/staging`**：跑器只认流式 YAML 序列（+107 例）、`RegExp.prototype.toString`/`test` 不是 generic、`eval` 里的 `new.target` 越界 | `staging` 1091/1385 → **1200/1384**（+109/−0）；`built-ins`/`language`/`intl402` 不变 |
+| **v0.28.0** | **`eval` 的绑定沿闭包链转发**（`forward_eval_captures`：声明帧标 `is_captured`、逐层 `ensure_closure`、site 改成 `captured` 读 `env.cells`），顺带修「命名函数表达式的自名对嵌套 `eval` 不可见」；字节码格式 **10 → 11** | `staging` 1200 → **1205/1384**（+5/−0）、上游差分 **90 → 91/97**；两个主套件 +0/−0、`intl402` 3386/3394 不变 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -137,10 +140,12 @@
 * **`test/intl402` 与 `test/built-ins/Temporal`**：从 M14/M13 起已经在量了（§2 的两套数字），
   命令是 `QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402`。它们**不进基线**，因为门禁构建
   不带 `intl`/`temporal` feature。
-* `test/staging` —— **已在 v0.27.1 量第一遍**：**1200/1384（86.7%）**，184 fail、103 unsupported。
-  第一次跑就抓到跑器只认流式 YAML 序列（§4.72，+107 / −0）和两个真 bug（`RegExp.prototype.
-  toString`/`test` 不是 generic、`eval` 里的 `new.target` 泄给了 eval 声明的函数）。数字
-  **不进基线**（提案与引擎边角，且 `sm/` 那一片是 SpiderMonkey 老测试）。
+* `test/staging` —— **v0.27.1 量第一遍 1200/1384（86.7%）**，**v0.28.0 起 1205/1384
+  （87.1%）**，179 fail、103 unsupported。第一次跑就抓到跑器只认流式 YAML 序列（§4.72，
+  +107 / −0）和两个真 bug（`RegExp.prototype.toString`/`test` 不是 generic、`eval` 里的
+  `new.target` 泄给了 eval 声明的函数）；v0.28.0 修掉「逃出定义函数的闭包用 `eval` 读不到
+  捕获变量」（§4.72c，+5 / −0）。数字**不进基线**（提案与引擎边角，且 `sm/` 那一片是
+  SpiderMonkey 老测试）。
 
 * `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——
   除了参考实现自己失败的那 6 条之外没有差异。

@@ -817,7 +817,36 @@ pub struct EvalVisible {
     /// `eval`, `1` its caller's definition and so on. A direct `eval` sees the whole
     /// chain, and the slot for a name declared in an enclosing function is only known
     /// at compile time.
+    ///
+    /// Ignored when [`EvalVisible::captured`] is set.
     pub owner: u32,
+    /// Whether the binding was forwarded into the `eval`-containing function's own
+    /// closure table.
+    ///
+    /// A name declared in an *enclosing function* has to outlive that function's frame:
+    /// `function b(){ let x = 1; return function(){ return eval("x") } }` must still
+    /// find `x` after `b` has returned. The `owner` arithmetic above cannot do that —
+    /// it reaches into a frame that is gone — so such a binding is captured through the
+    /// closure chain instead, exactly as a written reference would be. Then `index` is
+    /// an index into the calling function's own `closure_vars` (and its `env.cells`)
+    /// rather than into another frame's variable table.
+    pub captured: bool,
+    /// How an assignment to the binding through the `eval` is answered.
+    ///
+    /// Only meaningful for a [`EvalVisible::captured`] entry: a local reached through
+    /// `owner` still has its declaration in hand, but a forwarded one has only the
+    /// closure entry, which keeps `is_const` but not the function-name distinction
+    /// below.
+    pub read_only: u8,
+}
+
+impl EvalVisible {
+    /// The binding refuses assignment, and every attempt is a `TypeError`.
+    pub const READ_ONLY_CONST: u8 = 1;
+    /// The binding is a named function expression's own name: a `TypeError` in strict
+    /// mode, silently ignored in sloppy mode (§15.2.5: `SetMutableBinding` with
+    /// `S = false` never throws).
+    pub const READ_ONLY_FUNCTION_NAME: u8 = 2;
 }
 
 impl Function {

@@ -4635,16 +4635,83 @@ eval("class D extends C { constructor(){ super(); } } new D();")
 自己的 `new.target` 了。这条是 `sm/class/*` 与 `sm/expressions/destructuring-*` 那套
 `eval` 壳的公共前提。
 
-**已定位但未修：逃出定义函数的闭包用 `eval` 读不到捕获变量。**
+#### 4.72c 逃出定义函数的闭包用 `eval` 读不到捕获变量（✅ 已修，staging +5 / −0，上游差分 +1）
+
+v0.27.1 在这里留了一条「已定位未修」：
 
 ```js
 function outer(){ let x = 1; return function(){ return eval("x") } }
-outer()()   // 参考 1，我们 ReferenceError
+outer()()   // 参考 1，改前 ReferenceError
 ```
 
 `eval` 解析名字靠扫**活着的帧**（`eval_bindings` 里每项是 `frame: usize`），而 `outer` 的帧
 早就弹掉了。`ClosureEnv` 上已经有一份按名字的 `eval_scope`，但那是给**在 eval 里创建**的
-闭包用的；这里要的是反过来——普通闭包 + 后来才 eval。要动编译器把「这个函数体内有过 eval」
-和「它捕获了哪些名字」记下来，是结构性的改动，留给下一轮。`test/staging` 里 9 条
+闭包用的；这里要的是反过来——普通闭包 + 后来才 eval。`test/staging` 里 9 条
 `destructuring-array-default-*`（Mozilla 的 `non262-expressions-shell.js` 把每个表达式位置
 都套一遍 eval）和一批 `sm/eval` 都卡在这里。
+
+**真因在编译期的 `EvalSite` 表。** 每个可见名字记成 `(owner, is_arg, index)`，`owner` 是
+「往外数几帧」。这条算术在调用链活着时完全正确，而闭包逃出定义函数之后**恰好就是它错的
+地方**：闭包保住了自己帧的 `env`（那些 cell），保不住**调用者**的帧，于是「按帧号往下走」
+走到一个早就弹掉的帧。
+
+**改法是像写出来的引用那样转发**（`forward_eval_captures`，`quickjs-compile`）。不走运行时
+推断，而是把这条名字**转发进**含 `eval` 的那个函数的闭包表，走的正是普通自由变量引用走
+的那条 `resolve_slot` → `ensure_closure` 路：
+
+| 步 | 做什么 | 为什么是这个位置 |
+|---|---|---|
+| 1 | 在 `materialize_eval_sites()` **之后**跑 | 要看**最终的** site 表：外层函数体里写在闭包**后面**的 `let` 也得可见 |
+| 2 | 在 `capture_everything_for_eval()` **之前**跑 | 转发要先把声明槽标成 `is_captured`，那张计数是后者的产物 |
+| 3 | 两趟：先**只读**收集 `Wanted{name, owner_level, index, is_arg, is_const, is_lexical, read_only}`，再统一改 | 一借一改分得开，`&self.stack[owner_level]` 与 `&mut self.stack[level]` 不打架；收集时**校验** `args/vars[index].name` 真的等于 `binding.name`，不等就跳过 |
+| 4 | 声明帧标 `is_captured`，从 `owner_level + 1` 到 `current` 逐层 `ensure_closure`：第一跳 `Arg`/`Local`（直接指声明槽），之后每跳 `Ref`（指上一层闭包项） | 一个函数只能摸到它父亲那一帧 |
+| 5 | site 绑定改成 `captured = true, owner = 0, index = <闭包下标>` | `owner` 不再有意义；运行时读 `frame.env.cells[index]`，寿命是**闭包的** |
+
+跳过四种情况：已经 `captured` 的；`owner == 0`（本函数自己声明的——`capture_everything_for_eval`
+已经全放进 cell 了）；`owner_level == 0`（脚本体的绑定是全局）；`owner_level == current`。
+同名只转发一条：同一个函数的不同 site 对外层帧的解析结果一样。
+
+**运行时 `EvalSlot::Captured` 在四处要分开处理，每一处都踩过一次：**
+
+* `run_eval_script` 的 site 循环：只有当 `closure_vars[index].name` 真的等于 `binding.name`
+  时才 push，否则**回落到按名字扫帧**。合成函数（类字段初始化器、静态块）的**运行时**父链
+  与编译期静态父链不是同一条，硬信下标会读到属于别人的 cell。
+* `eval_cells_for`：转发来的绑定本来就是这个帧闭包的 cell，克隆一份塞进 eval 的作用域后
+  `continue`，不再查 `arg_cell`/`loc_cell`。
+* `eval_binding_value` / `set_eval_binding`：直接读 `env.cells[index]`。后者把「两种只读」
+  分开答（见下）。
+* `eval_binding_cell`：**这里出过一次真错**——第一版写的是 `owner.cells[index]`，那是
+  `arg_cell`/`loc_cell` 指向的**帧内槽位表**，转发绑定永远不在里面。症状是**读**对
+  **写**错：`function w(){ var a = 4; function h(b){ eval(b) } h("a = 3"); return a }` 返回
+  `4`；严格模式下更糟，直接 `ReferenceError`。原因是这条路径 `cell < 0` 后返回 `None`，
+  于是一个已经声明了的名字被判成「没有这个绑定」。
+* `declare_eval_local`：跳过 `Captured`，否则 eval 自己的 `var` 会盖掉转发进来的外层 cell。
+
+只读语义得跟着走：运行时看不到声明帧的变量表了，于是 `EvalVisible::read_only` 把两种拒绝
+写成两个常量——`READ_ONLY_CONST`（`const`，任何模式都是 `TypeError`）与
+`READ_ONLY_FUNCTION_NAME`（命名函数表达式的自名，只有严格模式抛，sloppy 静默丢弃，
+§15.2.5 的 `SetMutableBinding` 带 `S = false`）。后者在 `eval_binding_cell` 里从**闭包项**
+的 `is_const` 推出（那是**声明**函数的 strictness），不是从 eval 调用者的。
+
+**顺带修掉：命名函数表达式的自名对嵌套 `eval` 不可见。**
+
+```js
+var f = function n(){ return function(){ return eval("typeof n") } }
+f()()   // 参考 "function"，改前 undefined
+```
+
+自名本来不是声明出来的绑定：`resolve_slot` 在**第一次查不到**时才创建它，所以写出来的
+`typeof n` 能拿到（那次查找就创建了），而 `eval("typeof n")` 从字符串来、一次查找都没有。
+`var a = function n(){ var n; ... }` 的 `undefined` 也正是靠这个「懒惰创建」才对上参考的
+（函数体自己的 `var n` 是更近的绑定，§15.2.1 把自名放在包装环境里）。
+
+`resolve_eval_site` 现在**先**给每个**外层**函数补上自名绑定（函数作用域里已有同名非词法
+声明就跳过——那才是真正遮住自名的那个），此后它就跟别的变量一样进 site 表，
+`provide_self_name` 看到「已经懒惰创建」也照旧发那段 prologue 去初始化它。只用在外层：最内层
+还没跑 `provide_self_name`，而那个调用在函数体有直接 `eval` 时本来就会声明。
+
+**结果**：`test/staging` **1200 → 1205/1384（86.7% → 87.1%）**，逐用例 **+5 / −0**，五条全是
+`sm/expressions/destructuring-array-default-*`（说明这一簇还剩四条别的形状）；上游差分
+**90 → 91/97**（`test_builtin.js` 的 `test_eval` 从 GAP 变 PASS，它是这条 bug 的原始报信人）。
+两个主套件与 `intl402` 都是 +0 / −0。
+

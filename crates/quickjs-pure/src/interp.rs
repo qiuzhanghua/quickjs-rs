@@ -437,6 +437,13 @@ struct EvalBinding {
     slot: EvalSlot,
     /// The slot index within that table.
     index: usize,
+    /// [`js_compile::bytecode::EvalVisible::read_only`] for a [`EvalSlot::Captured`] binding.
+    ///
+    /// A local reached through its own frame still has the declaration in hand, so its
+    /// read-only answer is looked up there. A forwarded one has only the closure entry,
+    /// which knows `is_const` but not whether the name was a named function expression's,
+    /// so the compiler carries the distinction along.
+    read_only: u8,
 }
 
 /// Which table of a frame an [`EvalBinding`] indexes.
@@ -444,6 +451,13 @@ struct EvalBinding {
 enum EvalSlot {
     Arg,
     Local,
+    /// The calling function's own closure table (`frame.env.cells`).
+    ///
+    /// A binding declared in an *enclosing* function has to outlive that function's
+    /// frame, so the compiler forwards it into the closure of the function containing
+    /// the `eval` — exactly as a written reference would be. `index` then addresses
+    /// that closure table, not a variable table of any frame.
+    Captured,
 }
 
 /// One activation record.
@@ -4693,6 +4707,38 @@ impl<'a> Interp<'a> {
                 direct = true;
                 resolved_here = true;
                 for binding in &site.bindings {
+                    // A forwarded binding lives in *this* frame's closure, so it survives
+                    // the frame that declared it; see `EvalVisible::captured`.
+                    if binding.captured {
+                        let here = self.frames.len() - 1;
+                        let matched = self.frames.get(here).is_some_and(|frame| {
+                            frame
+                                .code
+                                .code
+                                .closure_vars
+                                .get(binding.index as usize)
+                                .is_some_and(|closure| closure.name == binding.name)
+                        });
+                        // The compiler forwards through its own static parent chain, which
+                        // a synthetic function (a class field initialiser or static block)
+                        // does not share with its run-time one. A mismatched entry falls
+                        // back to the by-name scan below rather than reading a cell that
+                        // belongs to something else.
+                        if matched {
+                            bindings.push(EvalBinding {
+                                name: binding.name.clone(),
+                                frame: here,
+                                slot: EvalSlot::Captured,
+                                index: binding.index as usize,
+                                // The closure entry knows `is_const` but not whether the
+                                // name was a named function expression's, and the declaring
+                                // frame's variable table is out of reach, so the compiler
+                                // carries the distinction along.
+                                read_only: binding.read_only,
+                            });
+                        }
+                        continue;
+                    }
                     // An enclosing function's frame sits `owner` levels below the one
                     // running the call.
                     let Some(frame) = self.frames.len().checked_sub(1 + binding.owner as usize)
@@ -4731,6 +4777,9 @@ impl<'a> Interp<'a> {
                             EvalSlot::Local
                         },
                         index: binding.index as usize,
+                        // A binding reached through its own frame still has its
+                        // declaration in hand, so the read-only answer is looked up there.
+                        read_only: 0,
                     });
                 }
             }
@@ -4763,6 +4812,7 @@ impl<'a> Interp<'a> {
                     frame: frame_index,
                     slot: EvalSlot::Arg,
                     index,
+                    read_only: 0,
                 });
             }
             for (index, local) in frame.code.code.vars.iter().enumerate() {
@@ -4771,6 +4821,7 @@ impl<'a> Interp<'a> {
                     frame: frame_index,
                     slot: EvalSlot::Local,
                     index,
+                    read_only: 0,
                 });
             }
         }
@@ -5130,6 +5181,13 @@ impl<'a> Interp<'a> {
                     .get(binding.index)
                     .copied()
                     .unwrap_or(-1),
+                // A forwarded binding is already a cell of this frame's closure.
+                EvalSlot::Captured => {
+                    if let Some(cell) = frame.env.cells.get(binding.index) {
+                        names.push((binding.name.clone(), cell.clone()));
+                    }
+                    continue;
+                }
             };
             if cell < 0 {
                 continue;
@@ -6489,6 +6547,14 @@ impl<'a> Interp<'a> {
     fn eval_binding_cell(&self, name: &str) -> Option<(Gc<Cell>, bool)> {
         let binding = self.eval_bindings.iter().find(|b| b.name == name)?;
         let owner = self.frames.get(binding.frame)?;
+        let read_only_of = |index: u32| {
+            owner
+                .code
+                .code
+                .vars
+                .get(index as usize)
+                .is_some_and(|def| def.is_const)
+        };
         let (cell, read_only) = match binding.slot {
             EvalSlot::Arg => (
                 owner
@@ -6506,13 +6572,32 @@ impl<'a> Interp<'a> {
                     .get(binding.index)
                     .copied()
                     .unwrap_or(-1),
-                owner
-                    .code
-                    .code
-                    .vars
-                    .get(binding.index)
-                    .is_some_and(|def| def.is_const),
+                read_only_of(binding.index as u32),
             ),
+            // Already a cell of this frame's closure, so no table lookup is needed. The
+            // declaring frame's table is gone by the time this can matter, which is why
+            // the closure entry carries the const-ness instead.
+            //
+            // `index` addresses `env.cells`, not `cells`: the frame's own `cells` array is
+            // the one `arg_cell`/`loc_cell` point into, and a forwarded binding never
+            // lives there.
+            EvalSlot::Captured => {
+                // `closure_vars[index].is_const` carries the *declaring* function's
+                // strictness for a function-expression name (`VarDef::is_const` is
+                // `strict` there), which is what decides the answer — not the strictness
+                // of the eval's own caller.
+                let closure = owner.code.code.closure_vars.get(binding.index);
+                let read_only = match binding.read_only {
+                    js_compile::bytecode::EvalVisible::READ_ONLY_CONST => true,
+                    // A named function expression's own name is only immutable in strict
+                    // mode (`SetMutableBinding` with `S = false` drops a sloppy store).
+                    js_compile::bytecode::EvalVisible::READ_ONLY_FUNCTION_NAME => {
+                        closure.is_some_and(|closure| closure.is_const)
+                    }
+                    _ => false,
+                };
+                return Some((owner.env.cells.get(binding.index).cloned()?, read_only));
+            }
         };
         if cell < 0 {
             return None;
@@ -6545,6 +6630,15 @@ impl<'a> Interp<'a> {
                     .unwrap_or(Value::Undefined),
                 _ => owner.locals.get(index).cloned().unwrap_or(Value::Undefined),
             },
+            // A forwarded binding is a cell of this frame's closure, so the value comes
+            // straight out of `env.cells` — whose lifetime is the closure's, not the
+            // declaring frame's.
+            EvalSlot::Captured => owner
+                .env
+                .cells
+                .get(index)
+                .map(|cell| cell.get())
+                .unwrap_or(Value::Undefined),
         })
     }
 
@@ -6562,8 +6656,41 @@ impl<'a> Interp<'a> {
         else {
             return Ok(false);
         };
-        let (slot, index, frame) = (binding.slot, binding.index, binding.frame);
+        let (slot, index, frame, declared_read_only) = (
+            binding.slot,
+            binding.index,
+            binding.frame,
+            binding.read_only,
+        );
         let strict = self.current_strict();
+        // A forwarded binding has only its closure entry, so the reason a store is refused
+        // travels with the site rather than coming from the declaring frame's variable
+        // table — which can be long gone by the time this runs.
+        if matches!(slot, EvalSlot::Captured) {
+            let Some(cell) = self
+                .frames
+                .get(frame)
+                .and_then(|owner| owner.env.cells.get(index).cloned())
+            else {
+                return Ok(false);
+            };
+            // The two read-only reasons answer differently: a `const` is always a
+            // `TypeError`, a named function expression's own name is only one in strict
+            // mode (`SetMutableBinding` with `S = false` drops a sloppy store silently).
+            return match declared_read_only {
+                js_compile::bytecode::EvalVisible::READ_ONLY_CONST => {
+                    Err(self.read_only_local(name))
+                }
+                js_compile::bytecode::EvalVisible::READ_ONLY_FUNCTION_NAME if strict => {
+                    Err(self.read_only_local(name))
+                }
+                js_compile::bytecode::EvalVisible::READ_ONLY_FUNCTION_NAME => Ok(true),
+                _ => {
+                    cell.set(value.clone());
+                    Ok(true)
+                }
+            };
+        }
         let Some(owner) = self.frames.get_mut(frame) else {
             return Ok(false);
         };
@@ -6611,6 +6738,10 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+            // Handled above, before the frame is borrowed mutably.
+            EvalSlot::Captured => {
+                unreachable!("a forwarded binding is stored before the frame borrow")
+            }
         }
         Ok(true)
     }
@@ -6637,11 +6768,16 @@ impl<'a> Interp<'a> {
         // `arguments`, and creating a second binding would leave the first — the one
         // closures read — untouched. A binding of an *outer* frame does not count: a
         // declaration shadows it rather than writing through.
-        if self
-            .eval_bindings
-            .iter()
-            .any(|binding| binding.name == name && binding.frame == caller)
-        {
+        //
+        // A forwarded binding records `frame` as the calling frame too (its cell lives in
+        // that frame's closure), but it is an enclosing function's binding, so it takes
+        // the shadowing path with the real outer ones: `function t(){ var c = 'outer';
+        // function f(a = eval('var c = 1'), p = () => c){} }` must leave `t`'s `c` alone.
+        if self.eval_bindings.iter().any(|binding| {
+            binding.name == name
+                && binding.frame == caller
+                && !matches!(binding.slot, EvalSlot::Captured)
+        }) {
             return None;
         }
         let phase = if self.in_parameter_list_at(caller) {

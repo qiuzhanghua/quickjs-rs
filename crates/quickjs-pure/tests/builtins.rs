@@ -1806,6 +1806,100 @@ fn eval_hands_its_scope_to_the_closures_it_builds() {
 }
 
 #[test]
+fn eval_in_a_closure_that_escaped_its_declaring_frame() {
+    // A direct `eval` resolves a name of an *enclosing* function. When the closure holding
+    // the `eval` outlives that function, the frame the name lived in is gone — so the
+    // compiler forwards the binding into the closure of the function that calls `eval`,
+    // exactly as a written reference would be. Before that, the site pointed at a frame by
+    // stack distance and this was a `ReferenceError`.
+    assert_eq!(
+        eval(
+            "function b(){ let x = 1; return function(){ return eval('x') } }\n\
+             print(b()())"
+        ),
+        "1\n"
+    );
+    // The same for a parameter (`Arg` slot) and for a `const`.
+    assert_eq!(
+        eval("function p(v){ return () => eval('v') } print(p(7)())"),
+        "7\n"
+    );
+    assert_eq!(
+        eval("function k(){ const c = 9; return () => eval('c') } print(k()())"),
+        "9\n"
+    );
+    // Two levels up at once, so each intermediate function needs its own forwarding entry.
+    assert_eq!(
+        eval(
+            "function o(){ let a = 5; return function(){ let b = 7; return function(){ return eval('a + b') } } }\n\
+             print(o()()())"
+        ),
+        "12\n"
+    );
+    // The forwarded binding is a live cell, not a copy: a store through the eval is seen by
+    // every other closure sharing it.
+    assert_eq!(
+        eval(
+            "function h(){ let n = 0; return [function(){ eval('n++') }, function(){ return n }] }\n\
+             var t = h(); t[0](); t[0](); print(t[1]())"
+        ),
+        "2\n"
+    );
+    // Read-only still holds through the forwarding, and the two reasons stay apart: a
+    // forwarded `const` throws even in sloppy mode, a forwarded function-expression name
+    // throws only in strict mode.
+    assert_eq!(
+        eval(
+            "function c(){ const z = 1; return () => { try { eval('z = 2') } catch(e) { return e.name } } }\n\
+             print(c()())"
+        ),
+        "TypeError\n"
+    );
+    assert_eq!(
+        eval(
+            "var f = function n(){ return function(){ eval('n = 1'); return n } };\n\
+             var g = f(); print(g() === f)"
+        ),
+        // The sloppy store is dropped silently, so the name still holds the function.
+        "true\n"
+    );
+    assert_eq!(
+        eval(
+            "var f = function n(){ 'use strict'; return function(){ try { eval('n = 1') } catch(e) { return e.name } } };\n\
+             print(f()())"
+        ),
+        "TypeError\n"
+    );
+    // …and a closure that names an enclosing binding *and* one of its own still shadows
+    // correctly, because the site's own entries come first.
+    assert_eq!(
+        eval(
+            "function s(){ let a = 1; function i(){ let a = 2; return eval('a') } return i() + a }\n\
+             print(s())"
+        ),
+        "3\n"
+    );
+    // A *write* through the eval has to reach the forwarded cell too, not just a read: the
+    // reference the eval builds is resolved to a cell as well, and that path indexed the
+    // calling frame's slot table instead of its closure, which silently dropped every store
+    // to an enclosing function's `var`/`let`.
+    assert_eq!(
+        eval(
+            "function w(){ var a = 4; function h(b){ eval(b) } h('a = 3'); return a }\n\
+             print(w())"
+        ),
+        "3\n"
+    );
+    assert_eq!(
+        eval(
+            "function w2(){ let a = 4; function h(b){ return eval(b) } h('a = 3'); return a }\n\
+             print(w2())"
+        ),
+        "3\n"
+    );
+}
+
+#[test]
 fn eval_respects_a_read_only_binding() {
     // A local `const` is as read-only through `eval` as it is directly.
     assert_eq!(

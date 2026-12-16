@@ -5595,12 +5595,53 @@ impl Compiler {
         /// later declaration (which shadows the earlier one in the same block).
         type ScopePriority = (usize, usize, std::cmp::Reverse<u32>);
 
+        let deepest = self.stack.len() - 1;
+        // A named function expression's own name is not declared up front: nothing hoists
+        // it, and [`Compiler::resolve_slot`] only creates the binding on the first lookup
+        // that walks out to that function. A direct `eval` names things from a string, so
+        // no lookup happens — and an eval inside a *nested* function then found no `n` at
+        // all. That is why
+        // `var f = function n(){ return function(){ eval("n = 1") } }` raised a
+        // `ReferenceError` instead of silently dropping the sloppy store. Materialising the
+        // binding here, before the walk below, puts it in the site's table like any other
+        // variable; `provide_self_name` then sees it as created lazily and still emits the
+        // prologue that initialises it.
+        //
+        // Only enclosing functions need this: the innermost one has not run
+        // `provide_self_name` yet, and that call already declares the name when the body
+        // holds a direct eval.
+        for state in self.stack.iter_mut().take(deepest) {
+            let Some(self_name) = state.self_name.clone() else {
+                continue;
+            };
+            // A function-scope `var`/function declaration of the same name is a *different*
+            // binding that shadows the name (`provide_self_name` skips the prologue then),
+            // and an existing entry covers a lazily created one too, so this also keeps two
+            // eval sites in the same function from pushing the name twice.
+            let present = state.vars.iter().enumerate().any(|(index, var)| {
+                var.name == self_name
+                    && state.var_block.get(index).copied() == Some(FUNCTION_SCOPE)
+                    && !var.is_lexical
+            });
+            if present {
+                continue;
+            }
+            let is_const = state.strict;
+            state.var_block.push(FUNCTION_SCOPE);
+            state.vars.push(VarDef {
+                kind: VarKind::FunctionName,
+                // In strict mode the name is immutable, so a store raises; sloppy mode
+                // drops the store instead (see `variable_instruction`).
+                is_const,
+                ..VarDef::var(&self_name)
+            });
+        }
+
         // `(sort key, binding)`, where a smaller key wins. The whole scope chain is
         // walked, innermost function first: a direct `eval` sees every enclosing
         // function's bindings, and none of them can be resolved at run time because the
         // runtime only has names to go on.
         let mut bindings: Vec<(ScopePriority, EvalVisible)> = Vec::new();
-        let deepest = self.stack.len() - 1;
         for (level, state) in self.stack.iter().enumerate().rev() {
             let owner = (deepest - level) as u32;
             // The innermost function's block is the one the call sat in, which is not
@@ -5657,6 +5698,8 @@ impl Compiler {
                         is_arg: true,
                         index: index as u32,
                         owner,
+                        captured: false,
+                        read_only: 0,
                     },
                 ));
             }
@@ -5698,6 +5741,8 @@ impl Compiler {
                         is_arg: false,
                         index: index as u32,
                         owner,
+                        captured: false,
+                        read_only: 0,
                     },
                 ));
             }
@@ -9470,6 +9515,180 @@ impl Compiler {
         Ok(self.finish_current())
     }
 
+    /// Move the bindings an `eval` can see of *enclosing* functions into this
+    /// function's own closure table.
+    ///
+    /// [`EvalSite`] records where each visible name lives as (owner, table, index), and
+    /// the runtime walks that many frames down to find it. That works while the calling
+    /// chain is alive and is exactly wrong when it is not: a closure that escapes keeps
+    /// its own frame's cells (through `env`), not the frames of its callers. So
+    /// `function b(){ let x = 1; return function(){ return eval("x") } }` answered a
+    /// `ReferenceError` — the slot the site named belonged to a frame that had returned.
+    ///
+    /// The fix is to forward the binding the way a *written* reference would be: mark it
+    /// captured in the frame that declares it, then add a closure entry to every function
+    /// in between so this one holds a `Ref` to it. The runtime then finds the cell in
+    /// `env.cells`, which outlives the declaring frame by construction.
+    ///
+    /// Runs after [`Compiler::materialize_eval_sites`], because the answer needs the
+    /// final site tables: a `let` written *after* the eval-containing function in the
+    /// enclosing body has to be visible, and its slot is not known before that.
+    fn forward_eval_captures(&mut self) {
+        let current = self.stack.len() - 1;
+        if self.stack[current].eval_sites.is_empty() {
+            return;
+        }
+        /// One binding to forward, with everything phase 2 needs.
+        struct Wanted {
+            name: String,
+            /// The enclosing function's position on the compiler stack.
+            owner_level: usize,
+            index: u32,
+            is_arg: bool,
+            is_const: bool,
+            is_lexical: bool,
+            read_only: u8,
+        }
+        // Phase 1: collect, leaving `self.stack` alone so the borrows stay simple.
+        //
+        // `owner` counts frames outward from the eval-containing function, so the level it
+        // names is `current - owner`. A binding the function itself declares needs no
+        // forwarding — [`Compiler::capture_everything_for_eval`] already puts all of those
+        // in cells — and neither does one that reaches the script body, whose bindings are
+        // globals (its `vars` are internal, e.g. `<ret>`).
+        let mut wanted: Vec<Wanted> = Vec::new();
+        for site in &self.stack[current].eval_sites {
+            for binding in &site.bindings {
+                if binding.captured || binding.owner == 0 {
+                    continue;
+                }
+                let Some(owner_level) = current.checked_sub(binding.owner as usize) else {
+                    continue;
+                };
+                if owner_level == 0 || owner_level == current {
+                    continue;
+                }
+                // Every site in one function resolves an enclosing frame's name the same
+                // way (the walk over those frames does not depend on where in this
+                // function the call sits), so one entry per name is enough.
+                if wanted.iter().any(|entry| entry.name == binding.name) {
+                    continue;
+                }
+                let (is_arg, index) = (binding.is_arg, binding.index);
+                let slot = &self.stack[owner_level];
+                let (is_const, is_lexical, read_only) = if is_arg {
+                    if slot.args.get(index as usize).map(|a| &a.name) != Some(&binding.name) {
+                        continue;
+                    }
+                    (false, false, 0)
+                } else {
+                    let Some(var) = slot.vars.get(index as usize) else {
+                        continue;
+                    };
+                    if var.name != binding.name {
+                        continue;
+                    }
+                    // The runtime can no longer see the declaring frame's variable table,
+                    // so the two reasons an assignment fails travel with the entry. A named
+                    // function expression's own name is only read-only in strict mode —
+                    // `SetMutableBinding` with `S = false` drops a sloppy store silently —
+                    // which is a different answer from a `const`'s `TypeError`.
+                    let read_only = if var.kind == VarKind::FunctionName {
+                        EvalVisible::READ_ONLY_FUNCTION_NAME
+                    } else if var.is_const {
+                        EvalVisible::READ_ONLY_CONST
+                    } else {
+                        0
+                    };
+                    (var.is_const, var.needs_check(), read_only)
+                };
+                wanted.push(Wanted {
+                    name: binding.name.clone(),
+                    owner_level,
+                    index,
+                    is_arg,
+                    is_const,
+                    is_lexical,
+                    read_only,
+                });
+            }
+        }
+        if wanted.is_empty() {
+            return;
+        }
+        // Phase 2: capture in the declaring frame, then forward outward. The first step
+        // names the slot directly (`arg 0` / `loc 3`); each later one is a `Ref` to the
+        // level before, because a function can only reach its own parent's frame.
+        let mut forwarded: Vec<(String, u32)> = Vec::with_capacity(wanted.len());
+        for item in &wanted {
+            if item.is_arg {
+                if let Some(arg) = self.stack[item.owner_level]
+                    .args
+                    .get_mut(item.index as usize)
+                {
+                    arg.is_captured = true;
+                }
+            } else if let Some(var) = self.stack[item.owner_level]
+                .vars
+                .get_mut(item.index as usize)
+            {
+                var.is_captured = true;
+            }
+            let mut previous = (
+                if item.is_arg {
+                    ClosureType::Arg
+                } else {
+                    ClosureType::Local
+                },
+                item.index,
+            );
+            let mut final_index = item.index;
+            for level in item.owner_level + 1..=current {
+                let kind = match (previous.0, level) {
+                    (ClosureType::Arg | ClosureType::Local, first)
+                        if first == item.owner_level + 1 =>
+                    {
+                        previous.0
+                    }
+                    _ => ClosureType::Ref,
+                };
+                final_index = ensure_closure(
+                    &mut self.stack,
+                    level,
+                    &item.name,
+                    item.is_const,
+                    item.is_lexical,
+                    kind,
+                    previous.1,
+                );
+                previous = (kind, final_index);
+            }
+            forwarded.push((item.name.clone(), final_index));
+        }
+        // Retarget every site entry the forwarding covers. `owner` is set to `0` because
+        // it no longer means anything: `captured` is what the runtime reads.
+        for site in &mut self.stack[current].eval_sites {
+            for binding in &mut site.bindings {
+                if binding.captured || binding.owner == 0 {
+                    continue;
+                }
+                let Some((_, index)) = forwarded.iter().find(|(name, _)| *name == binding.name)
+                else {
+                    continue;
+                };
+                binding.captured = true;
+                binding.owner = 0;
+                binding.is_arg = false;
+                binding.index = *index;
+                binding.read_only = wanted
+                    .iter()
+                    .find(|entry| entry.name == binding.name)
+                    .map(|entry| entry.read_only)
+                    .unwrap_or(0);
+            }
+        }
+    }
+
     /// Put every binding of a function that contains a direct `eval` into a cell.
     ///
     /// A direct eval can name any binding in scope, and any closure it creates has to
@@ -9513,6 +9732,7 @@ impl Compiler {
         self.provide_active_func_local();
         self.provide_self_name();
         self.materialize_eval_sites();
+        self.forward_eval_captures();
         self.capture_everything_for_eval();
         let (mut resolved, resolved_pos) = resolve(&mut self.stack);
         // Captured bindings need a reference cell; the count goes in the header so

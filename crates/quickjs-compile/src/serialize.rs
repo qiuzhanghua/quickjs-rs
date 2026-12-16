@@ -65,7 +65,7 @@ pub const MAGIC: [u8; 4] = *b"QJSB";
 /// 9 added the file name, the optional source text and the module tables. A blob written
 /// by 8 still *loads* its bytecode correctly, but it cannot say which file it came from
 /// or what it imports, so it is rejected rather than half-run.
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 
 /// Why a blob could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +267,8 @@ fn write_function(out: &mut Vec<u8>, function: &Function, options: Options) {
             out.push(u8::from(binding.is_arg));
             out.extend_from_slice(&binding.index.to_be_bytes());
             out.extend_from_slice(&binding.owner.to_be_bytes());
+            out.push(u8::from(binding.captured));
+            out.push(binding.read_only);
         }
         // Whether the call site has an `arguments` binding; see `EvalSite`.
         out.push(u8::from(site.arguments_allowed));
@@ -578,11 +580,15 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
             let is_arg = reader.take(1)?[0] != 0;
             let index = reader.u32()?;
             let owner = reader.u32()?;
+            let captured = reader.take(1)?[0] != 0;
+            let read_only = reader.take(1)?[0];
             bindings.push(crate::bytecode::EvalVisible {
                 name,
                 is_arg,
                 index,
                 owner,
+                captured,
+                read_only,
             });
         }
         let arguments_allowed = reader.take(1)?[0] != 0;
@@ -899,12 +905,16 @@ mod tests {
                         is_arg: true,
                         index: 0,
                         owner: 0,
+                        captured: false,
+                        read_only: 0,
                     },
                     crate::bytecode::EvalVisible {
                         name: "b".to_string(),
                         is_arg: false,
                         index: 1,
-                        owner: 2,
+                        owner: 0,
+                        captured: true,
+                        read_only: crate::bytecode::EvalVisible::READ_ONLY_CONST,
                     },
                 ],
                 // One private name of each shape the kind tag can take, and the setter

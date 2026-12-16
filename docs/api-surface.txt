@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4169 promised, 1112 internal, 5281 reachable.
+// Totals: 4173 promised, 1112 internal, 5285 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -764,9 +764,9 @@ js_parse::parser::parse_script_strict | fn(src: &str) -> crate::error::Result<Pr
 js_parse::parser::parse_suspensible_global_eval | fn(src: &str, strict: bool) -> crate::error::Result<Program>
 js_parse::parser::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
 
-# quickjs-compile (lib `js_compile`) — 579 promised, 336 internal
+# quickjs-compile (lib `js_compile`) — 583 promised, 336 internal
 
-## promised (579 items)
+## promised (583 items)
 
 js_compile::Compiler | struct
 js_compile::Compiler::compile() | fn(self, program: &Program) -> Result<CompiledFunction, SyntaxError>
@@ -1194,10 +1194,14 @@ js_compile::bytecode::EvalSite.column | field u32
 js_compile::bytecode::EvalSite.line | field u32
 js_compile::bytecode::EvalSite.private_names | field Vec<EvalPrivate>
 js_compile::bytecode::EvalVisible | struct
+js_compile::bytecode::EvalVisible.captured | field bool
 js_compile::bytecode::EvalVisible.index | field u32
 js_compile::bytecode::EvalVisible.is_arg | field bool
 js_compile::bytecode::EvalVisible.name | field String
 js_compile::bytecode::EvalVisible.owner | field u32
+js_compile::bytecode::EvalVisible.read_only | field u8
+js_compile::bytecode::EvalVisible::READ_ONLY_CONST() | assoc const u8
+js_compile::bytecode::EvalVisible::READ_ONLY_FUNCTION_NAME() | assoc const u8
 js_compile::bytecode::ExportEntry | enum
 js_compile::bytecode::ExportEntry::Indirect | variant
 js_compile::bytecode::ExportEntry::Local | variant
