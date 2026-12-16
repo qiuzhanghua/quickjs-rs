@@ -2006,23 +2006,76 @@ impl Trace for ClosureEnv {
 #[doc(hidden)]
 pub struct EvalScope {
     /// In lookup order: the innermost binding for a name first.
-    pub names: Vec<(String, Gc<Cell>)>,
+    ///
+    /// A `RefCell` because a strict `eval` **declares** into its own scope while its body
+    /// runs: `eval("var x = 1")` creates the binding at declaration time and the
+    /// initialiser stores into the cell afterwards. The scope has to be shareable by `Gc`
+    /// — a closure the eval builds keeps a handle to it — and a shared value cannot be
+    /// grown without interior mutability.
+    pub names: std::cell::RefCell<Vec<(String, Gc<Cell>)>>,
+    /// The scope this one is nested in, if any.
+    ///
+    /// Two things chain here. An eval's own variables sit inside the bindings of the frame
+    /// that called it, and a strict eval nested in another one also sees the outer eval's
+    /// `var`s. Chaining *shares* those bindings instead of copying them, which is the
+    /// point: `eval("var n = 0; (() => ++n)")` has to advance one cell, whichever end of
+    /// the chain reaches it.
+    pub parent: Option<Gc<EvalScope>>,
 }
 
 impl EvalScope {
-    /// The cell `name` resolves to, if this scope binds it.
-    pub fn get(&self, name: &str) -> Option<&Gc<Cell>> {
+    /// A scope with no bindings of its own, nested in `parent`.
+    pub fn new(parent: Option<Gc<EvalScope>>) -> EvalScope {
+        EvalScope {
+            names: std::cell::RefCell::new(Vec::new()),
+            parent,
+        }
+    }
+
+    /// The cell `name` resolves to in **this** scope, ignoring the chain.
+    ///
+    /// The interpreter's `eval_scope` is a stack of scopes and walks that stack itself, so
+    /// a lookup that also followed `parent` would resolve a name one scope too far out.
+    /// [`EvalScope::get`] is the version that does follow it.
+    pub fn get_own(&self, name: &str) -> Option<Gc<Cell>> {
         self.names
+            .borrow()
             .iter()
             .find(|(bound, _)| bound == name)
-            .map(|(_, cell)| cell)
+            .map(|(_, cell)| cell.clone())
+    }
+
+    /// Whether this scope itself binds `name`.
+    pub fn contains_own(&self, name: &str) -> bool {
+        self.names.borrow().iter().any(|(bound, _)| bound == name)
+    }
+
+    /// Bind `name` in this scope, replacing the cell if it is already here.
+    pub fn insert(&self, name: String, cell: Gc<Cell>) {
+        let mut names = self.names.borrow_mut();
+        match names.iter_mut().find(|(bound, _)| *bound == name) {
+            Some(slot) => slot.1 = cell,
+            None => names.push((name, cell)),
+        }
+    }
+
+    /// The cell `name` resolves to, following `parent` outwards.
+    ///
+    /// This is what a closure created by an `eval` uses: it carries the *innermost* scope
+    /// only, and everything that eval could see lives along the chain.
+    pub fn get(&self, name: &str) -> Option<Gc<Cell>> {
+        self.get_own(name)
+            .or_else(|| self.parent.as_ref().and_then(|parent| parent.get(name)))
     }
 }
 
 impl Trace for EvalScope {
     fn trace(&self, tracer: &mut Tracer) {
-        for (_, cell) in &self.names {
+        for (_, cell) in self.names.borrow().iter() {
             tracer.visit(cell);
+        }
+        if let Some(parent) = &self.parent {
+            tracer.visit(parent);
         }
     }
 }

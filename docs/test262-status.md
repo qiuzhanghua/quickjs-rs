@@ -4745,3 +4745,62 @@ t()()        // 参考 9；改前 `x` 仍是 4，而且 globalThis.x === 9
 全部不变。回归测试钉在 `eval_in_a_closure_that_escaped_its_declaring_frame` 之后，四条：
 `var` + 嵌套 `eval(String())`（强制走通用路径）、`'use strict'` 下同形状（改前是
 `ReferenceError`）、`let` 加一层箭头、以及一个哪儿都不存在的名字仍按 §9.1.1.4.6 造全局。
+
+### 4.72e `eval` 自己的 `var` 存两张表，它造出来的闭包只能查其中一张（✅ 已修，staging +11 / −0）
+
+§4.72d 修好「引用构造漏查闭包自带的 `eval_scope`」之后，同一族里还有一格是坏的，而且更基础：
+
+```js
+var g = 1;
+(function(){ var c = eval("var g = 5; (function(){ return g })"); return [c(), g] })()
+// 参考 [5,5]；改前 [null,null]
+```
+
+一个 `eval` 造的闭包**完全读不到** eval 自己声明的 `var`。`test/staging` 的
+`sm/eval/exhaustive-{fun,script}-normalcaller-direct-{strict,normal}code` 那组穷举一次
+暴露了 11 条。
+
+**真因是同一件事有两张不互通的表。** eval 运行期间，它自己的 `var` 在
+`Interp::eval_scope: Vec<BTreeMap<String, Value>>` —— **值**的映射；闭包逃出 eval 之后，
+靠 `ClosureEnv::eval_scope: Option<Gc<EvalScope>>` 回查，而 `EvalScope` 是
+**cell**（`Vec<(String, Gc<Cell>)>`）的映射。编译期把一条声明拆成两步
+（`declare_var_global` 建 cell，`init_global` 写值），只有第二步落在那张值表上；闭包那边
+查的却是 cell 表，永远查不到。
+
+**改法：让 `EvalScope` 成为唯一的那张表。**
+
+* `EvalScope::names` 从 `Vec<(String, Gc<Cell>)>` 改成
+  `RefCell<Vec<(String, Gc<Cell>)>>` —— eval 在**运行中**要往自己那一层 declare，而它已经是
+  一个 `Gc` 共享值，没有内部可变性就没法增长。
+* 新增 `EvalScope::parent: Option<Gc<EvalScope>>`，把「eval 自己那一层」与「它能看到的
+  其余一切」串成一条链。外层是**调用者**的绑定（就是原来 `active_eval_scope` 的内容，
+  由 `eval_cells_for` 算出），再往外交给闭包自己继承的 `ClosureEnv::eval_scope`，
+  所以嵌套 eval 的内层闭包仍看得到外层 eval 的 `var`。
+* `Interp::eval_scope` 的类型随之从 `Vec<BTreeMap<String, Value>>` 变成
+  `Vec<Gc<EvalScope>>`。
+
+于是**闭包取一次句柄就能走完整条链**，而这正是原来缺的那一步。
+
+新加的访问器分两组，不能合并：`get_own` / `contains_own` / `insert` 只看**本层**，
+因为解释器的 `eval_scope` 是一个**栈**、它自己会沿栈由内向外走；让 `get` 也走 `parent`
+会把名字解析到外面一层去。走链的 `get` 只给闭包用。
+
+顺带两处对齐：
+
+* `init_global` 不再判断 `global_knows`。严格 eval 的 `var` **总是**它自己的绑定，
+  与 realm 里有没有同名无所谓 —— `var g = 1; eval("'use strict'; var g = 5")` 必须让全局
+  `g` 保持 1。`global_knows` 因此没人调用了，连同它的理由一起删掉。
+* `global_reference` 里「名字在 eval 作用域里」那条分支现在直接返回 `RefTarget::Cell`，
+  不再返回按 `(栈深, 名字)` 寻址的 `RefTarget::EvalScope`。三条路径（`get_global`、
+  `put_global`、`global_reference`）从此指向同一个 cell。那个变体本身保留（它在
+  `docs/api-surface.txt` 的 promised 段里，删掉是 breaking）。
+
+**结果**：`test/staging` **1206 → 1217/1384**，逐用例 **+11 / −0**；`built-ins`
+**18406/18406**、`language` **23740/23740**、`intl402` **3386/3394**、上游差分 **91/97**
+全部不变；`scripts/check.sh` exit 0。内部 API 计数 1112 → 1117（`EvalScope` 的三个新方法与
+一个字段），promised 仍是 **4173**，字节码格式仍是 11，所以是 patch。
+
+回归测试是新加的 `a_closure_sees_the_vars_its_eval_declared`，六个用例：sloppy eval 落在
+调用者的变量环境（`[5,5]`，不是 `[5,1]`）、strict 调用者下 `var v` 不写外层、cell 共享所以
+`++n` 连续三次是 `1,2,3`、strict eval 里的函数声明照常提升、嵌套 eval 的 `o + p`、以及
+sloppy eval 不往全局泄漏。

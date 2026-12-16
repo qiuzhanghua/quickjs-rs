@@ -6,10 +6,10 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.28.1**（`eval` 造出来的闭包写捕获变量时不再在 `globalThis` 上另造一个：
-  `global_reference` 补查 `ClosureEnv::eval_scope`）；两个主套件 `test/built-ins`
+- **最后一个发布是 v0.28.2**（`eval` 自己声明的 `var` 现在对它造出来的闭包可见：eval 的作用域
+  从「名字→值」改成「名字→cell」）；两个主套件 `test/built-ins`
   **18406/18406**、`test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
-  `test/staging` **1206/1384**
+  `test/staging` **1217/1384**
 - 工作树：干净；`main` 与 `gh/main` 一致
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 

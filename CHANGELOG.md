@@ -2,6 +2,59 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.28.2 — 2026-12-17
+
+**`eval` 自己声明的 `var` 现在对它造出来的闭包可见：eval 的作用域从「名字→值」改成「名字→cell」。**
+`test/staging` **1206 → 1217/1384（+11 / −0）**；`built-ins` **18406/18406**、`language`
+**23740/23740**、`intl402` **3386/3394**、上游差分 **91/97** 全部不变。`scripts/check.sh`
+exit 0。**patch**：字节码格式仍是 11、promised 仍是 4173、没有任何 `pub` 面变化。
+
+### 症状与真因
+
+```js
+var g = 1;
+(function(){ var c = eval("var g = 5; (function(){ return g })"); return [c(), g] })()
+// 参考 [5,5]；改前 [null,null]
+```
+
+一个 `eval` 造的闭包**完全看不到** eval 自己声明的 `var`。这张表有两份，本来是为同一件事：
+
+* eval 运行期间，它自己的 `var` 存在 `Interp::eval_scope` 里，那是
+  `Vec<BTreeMap<String, Value>>` —— **值**的映射；
+* 闭包逃出 eval 之后，靠 `ClosureEnv::eval_scope` 回查，那是 `EvalScope { names: Vec<(String, Gc<Cell>)> }`
+  —— **cell** 的映射。
+
+编译期把 `var g = 5` 的声明和初始化拆成两步（`declare_var_global` 建 cell，`init_global` 再写值），
+而闭包只认第二张表，所以读到的永远是「查不到」。`test/staging` 里
+`sm/eval/exhaustive-*-direct-*-*` 那组穷举用例一次性暴露了 11 条。
+
+### 改法
+
+`EvalScope` 变成**唯一**的那张表：`names` 从 `Vec` 变成 `RefCell<Vec>`（eval 在运行中要往里
+**声明**，而它已经是一个 `Gc` 共享值），并新增 `parent: Option<Gc<EvalScope>>` 构成链。
+`Interp::eval_scope` 的类型随之从 `Vec<BTreeMap<String, Value>>` 变成 `Vec<Gc<EvalScope>>`。
+
+链的两端分别是什么：
+
+* 外层是**调用者**的绑定——`eval_cells_for` 算出来的那张表，也就是原来
+  `active_eval_scope` 的内容，现在作为 `parent` 挂在 eval 自己那一层外面；
+* 再往外交给闭包自己继承的 `ClosureEnv::eval_scope`，这样嵌套 eval 的内层闭包仍能
+  看到外层 eval 的 `var`（`eval("var a; eval('var b; (() => a + b)')")`）。
+
+因此**取一次句柄就能走到整条链**，这正是闭包需要的。新增的 `EvalScope::get_own` /
+`contains_own` / `insert` 与走链的 `get` 分开，因为解释器的 `eval_scope` 是一个栈、它自己
+会沿栈走；让 `get` 再走 `parent` 会把名字解析到外面一层去。
+
+顺带修的两处：`init_global` 不再判断 `global_knows`——严格 eval 的 `var` **总是**它自己的绑定
+（`var g = 1; eval("'use strict'; var g = 5")` 必须让全局 `g` 保持 1）；`global_reference`
+里那条「名字在 eval 作用域里」的分支现在直接返回 `RefTarget::Cell`，不再返回按
+(栈深, 名字) 寻址的 `RefTarget::EvalScope`——读写引用三条路径（`get_global`、`put_global`、
+`global_reference`）从此指向同一个 cell。
+
+回归测试是新加的 `a_closure_sees_the_vars_its_eval_declared`（六个用例：sloppy eval 落在
+调用者的变量环境、strict 调用者下 `var v` 不写外层、cell 共享所以 `++n` 连续三次是 1/2/3、
+strict eval 里的函数声明照常提升、嵌套 eval 的 `o + p`、以及 sloppy eval 不往全局泄漏）。
+
 ## v0.28.1 — 2026-12-17
 
 **`eval` 造出来的闭包写捕获变量时不再在 `globalThis` 上另造一个：引用和读现在查同一张表。**

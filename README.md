@@ -24,6 +24,17 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.28.2**（patch）—— **`eval` 自己声明的 `var` 现在对它造出来的闭包可见。**
+  `var g = 1; (function(){ var c = eval("var g = 5; (function(){ return g })"); return [c(), g] })()`
+  改前是 `[null,null]`，参考是 `[5,5]`。原因是同一件事存了**两张不互通的表**：eval 运行期间它的
+  `var` 在 `Interp::eval_scope`（`BTreeMap<String, Value>`，**值**的映射），逃出去的闭包却靠
+  `ClosureEnv::eval_scope`（`EvalScope`，**cell** 的映射）回查。修法是让 `EvalScope` 成为唯一的
+  那张表——`names` 改成 `RefCell<Vec<…>>`（eval 在运行中要往里声明，而它已是一个 `Gc` 共享值），
+  加 `parent: Option<Gc<EvalScope>>` 构成链：外层是调用者的绑定，再往外交给闭包自己继承的那张，
+  所以嵌套 eval 的内层闭包也看得到外层的 `var`。`test/staging` **1206 → 1217/1384**（+11 / −0），
+  两个主套件仍 **18406/18406** 与 **23740/23740**、`intl402` 仍 **3386/3394**、上游差分仍 **91/97**；
+  字节码格式与 promised 都没动，所以是 patch。细节见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.72e。
 - 📌 **v0.28.1**（patch）—— **`eval` 造出来的闭包写捕获变量时不再在 `globalThis` 上另造一个。**
   读走 `get_global`，写走 `resolve_binding` → `global_reference`，后者按 §9.1.1.4 查了本帧
   eval 的局部、转发来的 `EvalBinding` cell、正在跑的 eval 的 `eval_scope` 栈，**唯独漏了

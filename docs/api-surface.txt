@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4173 promised, 1112 internal, 5285 reachable.
+// Totals: 4173 promised, 1117 internal, 5290 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1691,7 +1691,7 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1610 promised, 68 internal
+# quickjs-pure (lib `quickjs`) — 1610 promised, 73 internal
 
 ## promised (1610 items)
 
@@ -3306,7 +3306,7 @@ quickjs::value::number_to_string_for_print | fn(value: f64) -> String
 quickjs::value::string_to_number | fn(text: &str) -> f64
 quickjs::value::to_int32 | fn(value: f64) -> i32
 
-## internal (68 items)
+## internal (73 items)
 
 quickjs::insn | mod
 quickjs::insn::Fused | enum
@@ -3350,8 +3350,13 @@ quickjs::object::CombinatorKind::AllSettledKeyed | variant
 quickjs::object::CombinatorKind::Any | variant
 quickjs::object::CombinatorKind::Race | variant
 quickjs::object::EvalScope | struct
-quickjs::object::EvalScope.names | field Vec<(String, js_gc::Gc<crate::value::Cell>)>
-quickjs::object::EvalScope::get() | fn(&self, name: &str) -> Option<&Gc<Cell>>
+quickjs::object::EvalScope.names | field std::cell::RefCell<Vec<(String, js_gc::Gc<crate::value::Cell>)>>
+quickjs::object::EvalScope.parent | field Option<js_gc::Gc<EvalScope>>
+quickjs::object::EvalScope::contains_own() | fn(&self, name: &str) -> bool
+quickjs::object::EvalScope::get() | fn(&self, name: &str) -> Option<Gc<Cell>>
+quickjs::object::EvalScope::get_own() | fn(&self, name: &str) -> Option<Gc<Cell>>
+quickjs::object::EvalScope::insert() | fn(&self, name: String, cell: Gc<Cell>)
+quickjs::object::EvalScope::new() | fn(parent: Option<Gc<EvalScope>>) -> EvalScope
 quickjs::object::FinalizationState | struct
 quickjs::object::FinalizationState.cleanup | field crate::value::Value
 quickjs::object::FinalizationState.registrations | field Vec<Registration>

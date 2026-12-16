@@ -1293,7 +1293,15 @@ pub struct Interp<'a> {
     /// A **stack**, innermost last, because evals nest: the inner eval of
     /// `eval("var a; eval('a')")` must still see the outer one's `a`, and each strict eval
     /// gets a fresh environment of its own layered over the previous.
-    eval_scope: Vec<BTreeMap<String, Value>>,
+    ///
+    /// Each entry is an [`EvalScope`] — a name→cell table — rather than a name→value map,
+    /// because a closure the eval creates has to reach these bindings and a value map has
+    /// no identity to share. With a value map, `eval("var g = 5; (() => g)")` built a
+    /// closure that could not see `g` at all (`[null, null]` instead of node's `[5, null]`,
+    /// which is what `test/staging`'s exhaustive eval cases report as five separate
+    /// failures). `EvalScope::parent` carries the chain the closure needs, so one handle
+    /// taken at closure-creation time reaches every scope the eval saw.
+    eval_scope: Vec<Gc<EvalScope>>,
     /// How deep the interpreter currently is inside an `eval`, so a `var` it declares can
     /// be created configurable — the distinction `(1, eval)("var g")` exists to exploit.
     eval_depth: usize,
@@ -4862,9 +4870,36 @@ impl<'a> Interp<'a> {
         } else {
             std::mem::take(&mut self.eval_scope)
         };
-        if code_strict {
-            self.eval_scope.push(BTreeMap::new());
+        // The scope the eval's own `var`s land in. It sits *outside* everything the eval can
+        // otherwise see: an eval's own declarations shadow the caller's bindings, which is
+        // what `(function(){ "use strict"; var v = 0; eval("var v = 1"); return v })()`
+        // answering `0` means. The caller's bindings are the `parent` of it, so one handle
+        // taken at closure-creation time reaches both.
+        let outer = if direct {
+            self.active_eval_scope
+                .clone()
+                .or_else(|| self.frame().env.eval_scope.clone())
+        } else {
+            // An indirect eval runs in the global environment: nothing of the caller's, and
+            // no enclosing eval's own scope either.
+            None
+        };
+        let eval_cells = self.eval_cells_for(&bindings);
+        let caller_scope = Gc::new(self.heap, EvalScope::new(outer));
+        for (name, cell) in eval_cells {
+            caller_scope.insert(name, cell);
         }
+        let eval_scope = if code_strict {
+            // A strict eval gets a variable environment of its own, laid over the scopes it
+            // can still see.
+            let scope = Gc::new(self.heap, EvalScope::new(Some(caller_scope)));
+            self.eval_scope.push(scope.clone());
+            scope
+        } else {
+            // A sloppy eval declares into the caller's variable environment instead, so no
+            // scope of its own is created and its `var`s are `declare_eval_local`'s job.
+            caller_scope
+        };
         // Only a *direct* eval inherits the caller's arguments object. An indirect one runs
         // in global scope, where `arguments` means whatever the global object says — which
         // is why `var arguments = 1; class C { x = (0, eval)('arguments;') }` answers `1`
@@ -4899,7 +4934,6 @@ impl<'a> Interp<'a> {
         let previous_new_target = self
             .eval_new_target
             .replace((eval_frame, inherited_new_target.unwrap_or(Value::Undefined)));
-        let eval_cells = self.eval_cells_for(&bindings);
         let previous_bindings = std::mem::replace(&mut self.eval_bindings, bindings);
         // A sloppy direct eval declares its `var`s in the caller's variable environment;
         // `declare_eval_local` needs to know which frame that is.
@@ -4913,9 +4947,12 @@ impl<'a> Interp<'a> {
         // whose compiler did not put a binding in a cell simply does not appear here —
         // reads and writes still work through `eval_bindings`, they just cannot outlive
         // the eval.
-        let previous_eval_scope = self
-            .active_eval_scope
-            .replace(Gc::new(self.heap, EvalScope { names: eval_cells }));
+        //
+        // For a strict eval this is the *inner* scope: its own `var`s are declared into
+        // that one while the body runs, and the caller's bindings hang off it as `parent`.
+        // A closure built inside the eval therefore sees both, which is what makes
+        // `eval("var g = 5; (() => g)")` answer `5`.
+        let previous_eval_scope = self.active_eval_scope.replace(eval_scope);
         let compiled = Gc::new(self.heap, CompiledCode::new(code));
         let closure_vars = compiled.code.closure_vars.clone();
         // Declaration instantiation is where this belongs: the check needs the caller frame
@@ -6302,8 +6339,12 @@ impl<'a> Interp<'a> {
         // writing its own: `eval("var o = 'str2'; eval('o')")` inside a function that also
         // has an `o`.
         for scope in self.eval_scope.iter().rev() {
-            if let Some(value) = scope.get(name) {
-                return Ok(value.clone());
+            if let Some(cell) = scope.get_own(name) {
+                let value = cell.get();
+                if matches!(value, Value::Uninitialized) {
+                    return Err(self.throw_reference(name));
+                }
+                return Ok(value);
             }
         }
         // A closure created by an `eval` resolves its free names against the bindings
@@ -6398,29 +6439,28 @@ impl<'a> Interp<'a> {
         // A *strict* eval has a variable environment of its own, so a name it declared
         // there shadows the caller's binding of the same name: in
         // `function f(){ "use strict"; var v = 0; eval("var v = 1") }` the outer `v` must
-        // stay 0 (`eval-code/direct/var-env-var-strict-caller`). `eval_scope` is `Some`
+        // stay 0 (`eval-code/direct/var-env-var-strict-caller`). `eval_scope` is non-empty
         // only while such an eval runs, and holds only the names it declared, so this is
         // narrower than it looks.
         //
-        // It sits ahead of the caller's bindings below on purpose: the *reads* take the
-        // same order (`get_global`), and a store that disagreed with its own read would
-        // write somewhere the eval cannot see.
+        // It sits ahead of the closure chain below on purpose: that chain is *outer* to the
+        // running eval, and the reads take the same order (`get_global`). A store that
+        // disagreed with its own read would write somewhere the eval cannot see.
+        for scope in self.eval_scope.iter().rev() {
+            if let Some(cell) = scope.get_own(&name) {
+                cell.set(value);
+                return Ok(());
+            }
+        }
         let closure_scope = self
             .frame()
             .env
             .eval_scope
             .as_ref()
-            .and_then(|scope| scope.get(&name))
-            .cloned();
+            .and_then(|scope| scope.get(&name));
         if let Some(cell) = closure_scope {
             cell.set(value);
             return Ok(());
-        }
-        for scope in self.eval_scope.iter_mut().rev() {
-            if let Some(slot) = scope.get_mut(&name) {
-                *slot = value;
-                return Ok(());
-            }
         }
         // A variable the running eval *declared* takes the write before any caller
         // binding: `eval("var c = 1")` creates `c` in the eval's own variable
@@ -6807,19 +6847,6 @@ impl<'a> Interp<'a> {
         Some(local_vars)
     }
 
-    /// Whether the realm already has a binding for `name`, lexically or as an *own*
-    /// property of the global object. Used to decide whether a store inside an
-    /// `eval` writes through to the realm or declares a binding of its own.
-    ///
-    /// Own rather than inherited: `eval("var toString = 1")` must not be taken for a
-    /// write to `Object.prototype.toString`, and must not shadow it either.
-    fn global_knows(&mut self, name: &str) -> bool {
-        if self.realm.globals.contains_key(name) {
-            return true;
-        }
-        self.realm.global.own_property(name).is_some()
-    }
-
     /// Whether the code currently running is strict.
     ///
     /// Read off the frame's function, which is where the parser's answer ended up; a
@@ -6837,20 +6864,26 @@ impl<'a> Interp<'a> {
     /// assignment goes through, and non-configurable, so `delete` refuses.
     fn init_global(&mut self, slot: usize, value: Value) -> JsResult<()> {
         let (name, lexical, _) = self.global_binding(slot);
-        // A `var` declared by the strict `eval` currently running belongs to the
-        // eval's scope, not to the global object: `eval("var v = 1")` must not make
-        // `typeof v` answer `"number"` afterwards. A name the realm already has is
-        // initialised in place, which is what a re-declaration inside eval does.
-        if !self.eval_scope.is_empty() && !lexical && !self.global_knows(&name) {
-            self.eval_scope
-                .last_mut()
-                .expect("checked above")
-                .insert(name, value);
+        // A `var` declared by a strict `eval` currently running belongs to the eval's
+        // scope, not to the global object: `eval("var v = 1")` must not make
+        // `typeof v` answer `"number"` afterwards, and `var g = 1; eval("'use strict';
+        // var g = 5")` must leave the global `g` alone — the eval declares a *new*
+        // binding of its own (`EvalDeclarationInstantiation` gives a strict eval a fresh
+        // variable environment). The cell was created by `declare_var_global` at
+        // declaration time holding `undefined`; this store is what makes it readable.
+        if !lexical && let Some(scope) = self.eval_scope.last() {
+            match scope.get_own(&name) {
+                Some(cell) => cell.set(value),
+                None => scope.insert(name, self.new_cell(value)),
+            }
             return Ok(());
         }
-        for scope in self.eval_scope.iter_mut().rev() {
-            if let Some(slot) = scope.get_mut(&name) {
-                *slot = value;
+        // A name an *outer* eval's scope or the caller's frame binds is written through
+        // rather than shadowed: nothing was declared into the running eval's own scope, so
+        // the binding the read resolves to is the one the store has to reach.
+        for scope in self.eval_scope.iter().rev() {
+            if let Some(cell) = scope.get_own(&name) {
+                cell.set(value);
                 return Ok(());
             }
         }
@@ -11356,18 +11389,17 @@ impl<'a> Interp<'a> {
         if let Some((cell, read_only)) = self.eval_binding_cell(&text) {
             return Ok(RefTarget::Cell { cell, read_only });
         }
-        // The eval's *own* `var`s (a strict eval gets a variable environment of its own) are
-        // a plain map, so the reference is addressed by (scope, name) instead of by cell.
-        if let Some(depth) = self
-            .eval_scope
-            .iter()
-            .rev()
-            .position(|scope| scope.contains_key(text.as_ref()))
-        {
-            return Ok(RefTarget::EvalScope {
-                depth,
-                name: text.into_owned(),
-            });
+        // The eval's *own* `var`s (a strict eval gets a variable environment of its own),
+        // and those of any enclosing strict eval. They are cell-backed, so the reference is
+        // an ordinary cell reference — which is also what `get_global` and `put_global`
+        // resolve the name to.
+        for scope in self.eval_scope.iter().rev() {
+            if let Some(cell) = scope.get_own(&text) {
+                return Ok(RefTarget::Cell {
+                    cell,
+                    read_only: false,
+                });
+            }
         }
         // A closure created by an `eval` resolves its free names against the cells that
         // eval saw — `get_global` and `put_global` both consult this table before the
@@ -11386,7 +11418,6 @@ impl<'a> Interp<'a> {
             .eval_scope
             .as_ref()
             .and_then(|scope| scope.get(text.as_ref()))
-            .cloned()
         {
             return Ok(RefTarget::Cell {
                 cell,
@@ -13453,7 +13484,8 @@ impl<'a> Interp<'a> {
                         .iter()
                         .rev()
                         .nth(depth)
-                        .and_then(|scope| scope.get(&name).cloned())
+                        .and_then(|scope| scope.get(&name))
+                        .map(|cell| cell.get())
                         .unwrap_or(Value::Undefined),
                     RefTarget::Property { base, name } => {
                         // An unresolvable reference is a name that is on neither the global
@@ -13512,8 +13544,18 @@ impl<'a> Interp<'a> {
                         }
                     }
                     RefTarget::EvalScope { depth, name } => {
-                        if let Some(scope) = self.eval_scope.iter_mut().rev().nth(depth) {
-                            scope.insert(name, value);
+                        // No longer produced — an eval's own scope is cell-backed now, so a
+                        // reference to one is a `RefTarget::Cell`. Kept as a variant so the
+                        // published surface does not lose one; a store through it still
+                        // follows the same stack.
+                        if let Some(cell) = self
+                            .eval_scope
+                            .iter()
+                            .rev()
+                            .nth(depth)
+                            .and_then(|scope| scope.get_own(&name))
+                        {
+                            cell.set(value);
                         }
                     }
                     RefTarget::Property { base, name } => {
@@ -17570,8 +17612,10 @@ impl<'a> Interp<'a> {
         // A strict `eval`'s `var` belongs to the eval's own scope: declaring it on the
         // global object is exactly the leak `typeof my_var === "undefined"` after
         // `eval("var my_var=2")` rules out.
-        if let Some(scope) = self.eval_scope.last_mut() {
-            scope.entry(name.to_string()).or_insert(Value::Undefined);
+        if let Some(scope) = self.eval_scope.last() {
+            if !scope.contains_own(name) {
+                scope.insert(name.to_string(), self.new_cell(Value::Undefined));
+            }
             return;
         }
         // A sloppy direct eval declares into its *caller's* variable environment. Doing

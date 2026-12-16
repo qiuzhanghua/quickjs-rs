@@ -1950,6 +1950,83 @@ fn eval_in_a_closure_that_escaped_its_declaring_frame() {
 }
 
 #[test]
+fn a_closure_sees_the_vars_its_eval_declared() {
+    // A `var` a **strict** eval declares lives in a variable environment of its own
+    // (§19.2.1.3 gives it a fresh one), and a closure the eval builds has to reach that
+    // environment afterwards. It could not: the eval's own scope was a
+    // `BTreeMap<String, Value>` while a closure's `EvalScope` was a name→cell table, so the
+    // two ends of one binding were two different tables. The closure read *nothing* — the
+    // symptom was `[null, null]` where node answers `[5, null]`, which is five failures in
+    // `test/staging`'s exhaustive eval cases.
+    //
+    // The fix makes the eval's own scope cell-backed and hangs everything else it sees off
+    // `EvalScope::parent`, so one handle taken at closure-creation time reaches it all.
+    assert_eq!(
+        eval(
+            "var g = 1;\n\
+             function t(){ var c = eval('var g = 5; (function(){ return g })'); return [c(), g] }\n\
+             print(t().join())"
+        ),
+        // This eval is *sloppy*, so its `var g` is declared in `t`'s variable environment:
+        // both the closure and `t` itself see 5, and the global `g` is untouched. Node
+        // answers the same.
+        "5,5\n"
+    );
+    // …and a strict *caller* is the same: declaring `var v` inside the eval does not write
+    // the caller's `v` (`eval-code/direct/var-env-var-strict-caller`), which is what makes
+    // the closure a separate binding rather than an alias.
+    assert_eq!(
+        eval(
+            "function t(){ 'use strict'; var v = 0;\n\
+             var c = eval('var v = 1; (function(){ return v })');\n\
+             return [c(), v] }\n\
+             print(t().join())"
+        ),
+        "1,0\n"
+    );
+    // The cell is *shared*, not copied: a closure that writes it must be seen by the next
+    // call, so the compile-time and run-time views are one binding.
+    assert_eq!(
+        eval(
+            "function t(){ var c = eval('var n = 0; (function(){ return ++n })'); return [c(), c(), c()] }\n\
+             print(t().join())"
+        ),
+        "1,2,3\n"
+    );
+    // A function declaration inside a strict eval lands in that same environment, so a
+    // call from a nested closure hoists normally.
+    assert_eq!(
+        eval(
+            "function t(){ 'use strict'; return eval('(function(){ return h() })(); function h(){ return 3 }') }\n\
+             print(t())"
+        ),
+        "3\n"
+    );
+    // A value map could not have carried this either: the binding is *created* when the
+    // declaration is instantiated and only then assigned, so a closure built by the same
+    // eval's hoisted function has to observe the assignment.
+    assert_eq!(
+        eval(
+            "function t(){ var c = eval('var o = 1; (function(){ return eval(\"var p = 2; (function(){ return o + p })\") })');\n\
+             return c()() }\n\
+             print(t())"
+        ),
+        "3\n"
+    );
+    // Sloppy eval still declares into the *caller's* variable environment and still leaks
+    // nothing to the global object.
+    assert_eq!(
+        eval(
+            "function t(){ return eval('var q = 4; 1'), typeof q }\n\
+             print(t()); print(typeof globalThis.q)"
+        ),
+        // `q` is `t`'s own variable once the eval has run, so inside `t` it is a number —
+        // and it is *not* on the global object.
+        "number\nundefined\n"
+    );
+}
+
+#[test]
 fn a_direct_eval_in_the_middle_of_a_chain_is_still_direct() {
     // `eval(...)` as the *object* of a member expression never reaches `Compiler::expr`:
     // the outermost `Member` goes to `chain_link`, which walks the links itself. The
