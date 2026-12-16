@@ -4,9 +4,9 @@
 
 ## v0.27.0 — 2026-12-16
 
-**NFR-2：把 `dispatch:empty-loop` 每迭代的 208 条指令数清了，并把「槽位是否被捕获」搬到
-编译期——52.11 → 41.61 条指令/记录（对参考 1.07×），`dispatch:empty-loop` 0.68 → 0.90×。**
-两个主套件 **18406/18406**、**23740/23740**，逐用例 **+0 / −0**；`scripts/check.sh` exit 0。
+**NFR-2：把每迭代 208 条指令按桶数清，槽位是否被捕获搬到编译期——每条记录 52.11 → 41.61 条指令。**
+`dispatch:empty-loop` 0.68 → **0.90×**（对参考 1.07× 的指令数），两个主套件
+**18406/18406**、**23740/23740**，逐用例 **+0 / −0**；`scripts/check.sh` exit 0。
 `docs/api-surface.txt` 的**承诺面不变**（4169 promised），internal 1111 → **1112**：
 多了一个本就在 `#[doc(hidden)]` 的 `quickjs::insn` 里的 `predecode_with_capture`。
 
