@@ -5838,8 +5838,17 @@ impl Compiler {
     fn is_direct_eval(expr: &Expr) -> bool {
         matches!(
             &expr.kind,
-            ExprKind::Call { callee, .. }
-                if matches!(&callee.unparen().kind, ExprKind::Ident(name) if name.name == "eval")
+            // `eval?.(x)` is an **indirect** eval: §13.3.6.1 `ChainEvaluation` for
+            // `OptionalChain : ?. Arguments` steps through `EvaluateCall` with the eval
+            // function's *reference* dropped, and PerformEval gets `direct = false`. So
+            // `(function(){ const a = "local"; return eval?.("a") })()` answers the global
+            // `a` (`expressions/optional-chaining/eval-optional-call`). Treating it as
+            // direct made the whole chain see the caller's bindings.
+            ExprKind::Call {
+                callee,
+                optional: false,
+                ..
+            } if matches!(&callee.unparen().kind, ExprKind::Ident(name) if name.name == "eval")
         )
     }
 
@@ -6323,6 +6332,14 @@ impl Compiler {
 
     /// One link of a chain, where `end` is the label a `?.` guard jumps to.
     fn chain_link(&mut self, expr: &Expr, end: Label) -> Result<(), SyntaxError> {
+        // A call in the middle of a chain never reaches [`Compiler::expr`]: `expr` hands
+        // the outermost `Member` to `chain_link_top`, which walks the links itself. A
+        // direct `eval` there is still a direct call — `eval("x").length` sees the
+        // caller's `x` — so its site has to be recorded here as well. Missing this
+        // silently downgraded it to an *indirect* one: the eval got the global
+        // environment, no bindings were in scope, and `eval("x").length` on a local
+        // raised `ReferenceError: 'x' is not defined` while `(eval("x")).length` worked.
+        self.note_direct_eval(expr);
         match &expr.kind {
             ExprKind::Member {
                 object,

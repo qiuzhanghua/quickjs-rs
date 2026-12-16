@@ -1950,6 +1950,54 @@ fn eval_in_a_closure_that_escaped_its_declaring_frame() {
 }
 
 #[test]
+fn a_direct_eval_in_the_middle_of_a_chain_is_still_direct() {
+    // `eval(...)` as the *object* of a member expression never reaches `Compiler::expr`:
+    // the outermost `Member` goes to `chain_link`, which walks the links itself. The
+    // direct-eval bookkeeping therefore has to happen there too. Without it no `EvalSite`
+    // is recorded, the call is read as an *indirect* one, and the eval lands in the global
+    // environment — so a local read through the chain was a `ReferenceError` while the
+    // parenthesised form, which does go through `expr`, worked.
+    assert_eq!(
+        eval("function f(){ var x = [1, 2]; return eval('x').length } print(f())"),
+        "2\n"
+    );
+    // A parameter and a computed read, so the receiver is not the only shape covered.
+    assert_eq!(
+        eval("function f(a){ return eval('a')[0] } print(f([7]))"),
+        "7\n"
+    );
+    // …and the materialisation that comes with a site is what keeps the binding alive:
+    // `x` has to be in a cell for the eval to see it. Read and write both.
+    assert_eq!(
+        eval("function f(){ var n = 1; eval('n = 5').toFixed(); return n } print(f())"),
+        "5\n"
+    );
+    // `arguments` is the case the upstream corpus noticed: with no site the eval got no
+    // arguments object either, so `eval('arguments').length` inside a parameterised
+    // function answered `0` (or threw) on every call.
+    assert_eq!(
+        eval("function g(a, b){ return eval('arguments').length } print(g(1, 2))"),
+        "2\n"
+    );
+    // A call in a longer chain and through `?.`, which takes the optional-chain path.
+    assert_eq!(
+        eval("function h(s){ return eval('s').toUpperCase().length } print(h('ab'))"),
+        "2\n"
+    );
+    // `eval?.(x)` is the opposite case: §13.3.6.1 evaluates it through `EvaluateCall`
+    // with the reference dropped, so it is an **indirect** eval and must *not* see the
+    // caller's bindings. Recording a site for it would have made the local `a` win.
+    assert_eq!(
+        eval(
+            "var a = 'global';\n\
+             function fn(){ var a = 'local'; return eval?.('a') }\n\
+             print(fn())"
+        ),
+        "global\n"
+    );
+}
+
+#[test]
 fn eval_respects_a_read_only_binding() {
     // A local `const` is as read-only through `eval` as it is directly.
     assert_eq!(
