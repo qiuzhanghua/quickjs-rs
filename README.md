@@ -24,6 +24,18 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.27.1**（patch）—— **第一次跑 `test/staging`：跑器漏读一半测试元数据，外加两个真
+  bug。** `test/staging` 之前**从来没被全量跑过**。第一遍 **1091/1385（78.8%）**，修完
+  **1200/1384（86.7%）**，逐用例 **+109 / −0**。三个根因：① 跑器只认**流式** YAML 序列
+  （`flags: [noStrict]`），**块式**（`flags:` 换行 + `  - noStrict`）读成空列表且**静默**——
+  360 个 staging 文件用块式，其中 26 条带 `with` 的用例因此按严格模式跑、抛
+  `SyntaxError: invalid keyword: with`，被记成**引擎失败**；② `RegExp.prototype.toString` /
+  `test` 多了「必须有内部槽」的检查（规范里两者都只要求接收者是对象）；③ `eval` 里的
+  `new.target` 越界给了 eval 声明的函数，于是 `eval("class D extends C { constructor(){ super() } }")`
+  拿 `undefined` 当 new target 去构造父类。两个主套件仍 **18406/18406** 与 **23740/23740**，
+  `intl402` 仍 **3386/3394**。已定位未修的一条（下一轮）：逃出定义函数的闭包用 `eval`
+  读不到它捕获的变量——`eval` 靠扫活着的帧解析名字。细节见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.72 / §4.72b。
 - 📌 **v0.27.0**（minor）—— **NFR-2：把 `dispatch:empty-loop` 每迭代的 208 条指令数清了，
   并把「槽位是否被捕获」搬到编译期。** 用带调试信息的 release 构建做**静态 trace**（`perf
   annotate` 的样本有 skid，分支指令被抬高到 6 倍，不能用于数次数）：每迭代 **208 条 =

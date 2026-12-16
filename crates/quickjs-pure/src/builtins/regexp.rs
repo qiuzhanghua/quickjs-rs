@@ -636,27 +636,50 @@ fn points_to_wtf8(points: &[u32]) -> crate::value::Wtf8 {
 }
 
 /// `RegExp.prototype.test(string)`.
+///
+/// §22.2.6.8 step 3 is `RegExpExec(R, S)`, **not** `R.[[RegExpMatcher]]`: a receiver whose
+/// own `exec` is callable answers for itself, and any non-`null` answer is `true` whatever
+/// its shape. Calling this module's `exec` directly skipped both halves, so
+/// `RegExp.prototype.test.call({exec() { return function(){} }}, "")` threw `TypeError:
+/// method called on a non-RegExp` where the spec answers `true`
+/// (`test/staging/sm/RegExp/RegExpExec-exec-type-check.js`, bug 1667094).
 fn test(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let result = exec(interp, this, args)?;
+    let text = arg(args, 0);
+    let result = regexp_exec(interp, &this, &text)?;
     Ok(Value::Bool(!matches!(result, Value::Null)))
 }
 
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let Some(object) = this.as_object() else {
+    // §22.2.6.9 `RegExp.prototype.toString` is **generic**: steps 2–5 are
+    // `ToString(Get(R, "source"))` and `ToString(Get(R, "flags"))`, nothing about slots.
+    // Requiring the internal slot (which this used to do) made
+    // `RegExp.prototype.toString.call({source: "foo", flags: "bar"})` throw where the spec
+    // and V8 both answer `"/foo/bar"`, and it made `RegExp.prototype.toString()` — the
+    // prototype itself as receiver — throw instead of answering `"/(?:)/"`, because the
+    // `source` and `flags` *getters* already know how to answer for that object.
+    // `test/staging/sm/RegExp/toString.js` and `.../sm/RegExp/prototype.js` are the two
+    // cases that caught it.
+    //
+    // The escaping is still the `source` getter's job (`escaped_source`), so the slot is
+    // not needed here at all: `Get` runs the getter, and a plain object supplies its own
+    // `source` text verbatim — which is what the spec asks for.
+    let Some(object) = this.as_object().cloned() else {
         return Err(interp.type_error("RegExp.prototype.toString called on a non-object"));
     };
-    let Some(data) = object.regexp() else {
-        return Err(interp.type_error("RegExp.prototype.toString called on a non-RegExp"));
-    };
-    // §22.2.6.9 step 4 is `ToString(Get(R, "source"))`, so the *getter* is what supplies
-    // the text — and it is the getter, not the slot, that escapes `/`. Using the slot made
-    // `String(new RegExp("/"))` answer `"///"` and `String(new RegExp("a/b"))` answer
-    // `"/a/b/"`, both of which re-parse as something else entirely.
-    let mut units = vec![u16::from(b'/')];
-    units.extend_from_slice(&escaped_source(&data.source).to_units());
-    units.push(u16::from(b'/'));
-    units.extend(data.flags.encode_utf16());
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&units)))
+    let source = interp
+        .get_property(&object, "source")?
+        .unwrap_or(Value::Undefined);
+    let source = interp.to_js_string(&source)?;
+    let flags = interp
+        .get_property(&object, "flags")?
+        .unwrap_or(Value::Undefined);
+    let flags = interp.to_js_string(&flags)?;
+    let mut out = String::with_capacity(source.len() + flags.len() + 2);
+    out.push('/');
+    out.push_str(&source);
+    out.push('/');
+    out.push_str(&flags);
+    Ok(interp.string(out))
 }
 
 fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

@@ -137,7 +137,11 @@
 * **`test/intl402` 与 `test/built-ins/Temporal`**：从 M14/M13 起已经在量了（§2 的两套数字），
   命令是 `QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402`。它们**不进基线**，因为门禁构建
   不带 `intl`/`temporal` feature。
-* `test/staging` ——仍然没量。
+* `test/staging` —— **已在 v0.27.1 量第一遍**：**1200/1384（86.7%）**，184 fail、103 unsupported。
+  第一次跑就抓到跑器只认流式 YAML 序列（§4.72，+107 / −0）和两个真 bug（`RegExp.prototype.
+  toString`/`test` 不是 generic、`eval` 里的 `new.target` 泄给了 eval 声明的函数）。数字
+  **不进基线**（提案与引擎边角，且 `sm/` 那一片是 SpiderMonkey 老测试）。
+
 * `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——
   除了参考实现自己失败的那 6 条之外没有差异。
 * NFR-2（性能）仍是已记录缺口，见 `docs/requirements.md` §4，`bench.sh --assert` 会打出来。

@@ -2,6 +2,51 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.27.1 — 2026-12-17
+
+**第一次跑 `test/staging`：跑器漏读了一半的测试元数据，外加两个真 bug。**
+`test/staging` 之前**从来没被全量跑过**（`docs/test262-status.md` §3.3 里挂着「仍然没量」）。
+第一遍 **1091/1385（78.8%）**；修完 **1200/1384（86.7%）**，逐用例 **+109 / −0**。
+`built-ins` **18406/18406**、`language` **23740/23740**、`intl402` **3386/3394** 全部不变
+（`intl402` 的 8 条失败仍是 ICU4X 缺 CLDR 数据，与版本无关）。
+
+### 三个根因
+
+1. **跑器只认流式 YAML 序列**（`crates/quickjs-conformance`，+107 例）。
+   `Test::parse` 把 `flags:`/`features:`/`includes:` 当「值在键那一行」的流式序列读，
+   于是**块式**写法（`flags:` 换行 + `  - noStrict`）读成空列表——**静默地**。
+   `noStrict` 没生效，26 条带 `with` 的用例按严格模式跑，`with` 变成 `SyntaxError`，
+   跑器把它记成**引擎失败**。`test/staging` 1487 个文件里 **360** 个用块式；主套件里 17 个
+   （全是 `features:`，只在 feature 真不支持时才出错，所以主套件数字没被污染）。
+   改法是 `sequence(value, &mut lines)`：值在键那一行就流式，空就往下读**缩进的** `- item`。
+   一个单元测试钉住四种形状（流式 / 块式 / 空块后面跟着 `description: |` / 标量值）。
+
+2. **`RegExp.prototype.toString` 和 `test` 不是 generic 的**（`quickjs-pure`）。
+   规范里 `toString`（§22.2.6.9）是 `ToString(Get(R, "source"))` + `ToString(Get(R, "flags"))`，
+   `test`（§22.2.6.8）走 `RegExpExec`——两者都只要求接收者是个对象。我们给两个都加了
+   「必须有 `[[RegExpMatcher]]`」的检查，于是
+   `RegExp.prototype.toString.call({source:"foo",flags:"bar"})` 抛 `TypeError`（应为 `"/foo/bar"`）、
+   `RegExp.prototype.toString()` 抛（应为 `"/(?:)/"`，那个对象的 getter 本来就答得出）、
+   `RegExp.prototype.test.call({exec(){return function(){}}}, "")` 抛（应为 `true`）。
+
+3. **`eval` 里的 `new.target` 泄给了 eval 声明的函数**（`quickjs-pure`）。
+   `eval_new_target` 是「当前 eval 的调用者的 new.target」，但它**没有记这是哪一帧的**，
+   所以 eval 里声明的一切（函数、类）都读到了它——`super()` 于是用 `undefined` 当 new target
+   去构造父类，抛 `TypeError: class constructors must be invoked with 'new'`：
+   ```js
+   class C{}; eval("class D extends C { constructor(){ super(); } } new D();")
+   ```
+   改成 `Option<(frame_index, Value)>`，只在「eval 自己的那一帧」上生效（`frame + 1 ==
+   frames.len()`），再深一层就有自己的 `new.target` 了。
+
+### 还没修的（已定位，写进 §4.72）
+
+`eval` 解析名字靠扫**活着的帧**，所以一个逃出定义函数的闭包用 `eval("x")` 读不到它捕获的
+`x`：`function outer(){ let x=1; return function(){ return eval("x") } } outer()()` 我们抛
+`ReferenceError`，参考给 `1`。这要动编译器——`ClosureEnv` 已经有一份按名字的 `eval_scope`，
+但那是为**在 eval 里创建**的闭包准备的，不是为「普通闭包 + 后来才 eval」准备的。
+`test/staging` 里 9 条 `destructuring-*` 和一批 `sm/eval` 卡在这里。
+
 ## v0.27.0 — 2026-12-16
 
 **NFR-2：把每迭代 208 条指令按桶数清，槽位是否被捕获搬到编译期——每条记录 52.11 → 41.61 条指令。**

@@ -41,8 +41,10 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::str::Lines;
 use std::time::{Duration, Instant};
 
 /// What running one test produced.
@@ -105,8 +107,9 @@ impl Test {
     /// Parse the `/*--- … ---*/` block at the top of a test262 file.
     ///
     /// Hand-rolled rather than through a YAML crate: the metadata is a handful of
-    /// top-level keys with scalar or flow-sequence values, and a YAML dependency is a lot
-    /// of parser for the subset actually used.
+    /// top-level keys with scalar, flow-sequence (`[a, b]`) or block-sequence (`- a` on the
+    /// following indented lines) values, and a YAML dependency is a lot of parser for the
+    /// subset actually used.
     pub fn parse(name: String, path: PathBuf, source: String) -> Test {
         let mut test = Test {
             name,
@@ -156,9 +159,9 @@ impl Test {
                 continue;
             };
             match key.trim() {
-                "flags" => test.flags = flow_sequence(value),
-                "includes" => test.includes = flow_sequence(value),
-                "features" => test.features = flow_sequence(value),
+                "flags" => test.flags = sequence(value, &mut lines),
+                "includes" => test.includes = sequence(value, &mut lines),
+                "features" => test.features = sequence(value, &mut lines),
                 _ => {}
             }
         }
@@ -386,7 +389,42 @@ fn metadata_block(source: &str) -> Option<&str> {
     Some(&source[start..end])
 }
 
-/// A `[a, b]` or `a` metadata value as a list.
+/// A metadata value that is a YAML sequence, in either of the two spellings test262 uses.
+///
+/// `flags: [noStrict]` is a *flow* sequence and lives entirely on the key's line.
+/// `flags:` followed by `  - noStrict` lines is a *block* sequence, and reading only the
+/// key's line yields an empty list — silently. The block form was simply never seen, so a
+/// `noStrict` test using `with` ran strict, threw `SyntaxError: invalid keyword: with`, and
+/// was reported as an engine failure: 26 failures under `test/staging` came from exactly
+/// this. 360 of its 1487 files spell a sequence in block form; 17 in
+/// `built-ins`/`language`/`intl402` do too (all `features:`, which only becomes a
+/// wrong-answer risk when a feature is genuinely unsupported).
+///
+/// Only an *indented* `- item` continues the sequence: an unindented one belongs to the
+/// next key, and the metadata block has no nested sequences.
+fn sequence(value: &str, lines: &mut Peekable<Lines<'_>>) -> Vec<String> {
+    let value = value.trim();
+    if !value.is_empty() {
+        return flow_sequence(value);
+    }
+    let mut items = Vec::new();
+    while let Some(line) = lines.peek() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !line.starts_with(' ') {
+            break;
+        }
+        let Some(item) = trimmed.strip_prefix("- ") else {
+            break;
+        };
+        lines.next();
+        let item = unquote(item);
+        if !item.is_empty() {
+            items.push(item);
+        }
+    }
+    items
+}
+
 fn flow_sequence(value: &str) -> Vec<String> {
     let value = value.trim();
     let inner = value
@@ -1369,5 +1407,55 @@ fn percent(part: usize, whole: usize) -> f64 {
         100.0
     } else {
         part as f64 * 100.0 / whole as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both spellings of a YAML sequence, which is one fact in two notations.
+    ///
+    /// The block form was unparsed for as long as this runner existed, and it is not
+    /// self-announcing: a `flags:` key with its items on the following lines reads as an
+    /// empty list, so the flag simply does not apply. 360 files under `test/staging` use
+    /// it, and the 26 `with`-statement tests among them were reported as engine failures
+    /// (`SyntaxError: invalid keyword: with`) when they were a runner gap. The numbers in
+    /// the comment on [`sequence`] came from a `grep` over the pinned checkout.
+    #[test]
+    fn metadata_sequences_are_read_in_both_spellings() {
+        let flow = Test::parse(
+            "t".into(),
+            PathBuf::from("t.js"),
+            "/*---\nflags: [noStrict, async]\nfeatures: [Symbol]\n---*/\n".into(),
+        );
+        assert_eq!(flow.flags, ["noStrict", "async"]);
+        assert_eq!(flow.features, ["Symbol"]);
+
+        let block = Test::parse(
+            "t".into(),
+            PathBuf::from("t.js"),
+            "/*---\nflags:\n  - noStrict\n  - async\nfeatures:\n  - Symbol\n---*/\n".into(),
+        );
+        assert_eq!(block.flags, ["noStrict", "async"]);
+        assert_eq!(block.features, ["Symbol"]);
+
+        // An *empty* block sequence ends at the next key, and a key whose value is a
+        // scalar is not a sequence at all — so `description: |` and everything under it
+        // must not be swallowed as items.
+        let empty = Test::parse(
+            "t".into(),
+            PathBuf::from("t.js"),
+            "/*---\nflags:\ndescription: |\n  - not a flag\n---*/\n".into(),
+        );
+        assert!(empty.flags.is_empty());
+
+        // A key with a scalar value keeps working.
+        let single = Test::parse(
+            "t".into(),
+            PathBuf::from("t.js"),
+            "/*---\nfeatures: Symbol\n---*/\n".into(),
+        );
+        assert_eq!(single.features, ["Symbol"]);
     }
 }

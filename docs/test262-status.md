@@ -4561,3 +4561,90 @@ Function.prototype.toString.call(p.proxy)   // 应为字符串，见上
 
 实测 `typeof revoked.proxy === "function"` 与三处 `TypeError` 均与参考一致，
 全量 +9 例（10836 → 10845），回归 0 例。
+
+### 4.72 测试运行器只认一种 YAML 写法，26 条 `with` 用例被记成引擎错（✅ 已修，staging +107 / −0）
+
+`test/staging` 第一次全量跑：**1091/1385（78.8%）**，294 fail。分簇之后最大的一簇是
+**26 条 `SyntaxError: invalid keyword: with`**，全部集中在 `staging/sm/lexical-environment/
+unscopables-*`、`staging/sm/Array/{values,unscopables}.js`、`staging/sm/regress/regress-55*`
+——而这些文件**都写着 `flags: - noStrict`**。
+
+**根因在跑器里，不在引擎里。** `Test::parse` 把元数据当「一行一个 `key: value`」读，
+`flags`/`features`/`includes` 走 `flow_sequence`（只认 `flags: [noStrict]` 这种流式写法）。
+而 test262 允许两种 YAML 序列写法：
+
+```yaml
+flags: [noStrict]      # 流式，值在键的那一行
+flags:                 # 块式，值在后面的缩进行
+  - noStrict
+```
+
+块式的键那一行是**空的**，于是 `flow_sequence("")` 给一个空列表——**静默地**。`noStrict`
+没被看到，测试按严格模式跑，`with` 就成了 `SyntaxError`，跑器把它记成**引擎失败**。
+`with` 一个跑得好的语法（`statements/with` 在 v0.17.13 之后是 100%），所以这条错误
+只要有人看失败清单就会跳出来，而 staging 之前**根本没被跑过**——它在
+`docs/test262-status.md` §3.3 的「还可以量的东西」里躺了很多版。
+
+规模：`test/staging` 1487 个文件里 **360** 个用块式写序列；`built-ins`/`language`/`intl402`
+里 **17** 个（全是 `features:`，只有在 feature 真不支持时才会出错，所以主套件的数字没被
+这条污染——重跑确认 **18406/18406、23740/23740** 不变）。
+
+**改法**（`crates/quickjs-conformance/src/bin/test262.rs`）：`sequence(value, &mut lines)`——
+值在键那一行就用流式，空就往下读**缩进的** `- item`，遇到第一个不缩进的行（下一个键）停。
+不缩进的 `- ` 不接续，因为元数据块里没有嵌套序列。
+
+**一次单元测试钉住四种形状**：流式、块式、空块（后面跟着 `description: |` 的
+`  - not a flag` 不能被吞成 flag）、标量值（`features: Symbol` 仍然是一个元素）。
+
+改后 `test/staging` **1091 → 1198/1384（86.6%）**，逐用例 **+107 / −0**（没有一条变红）。
+剩下 186 条的形状是 `staging/sm` 的 SpiderMonkey 老测试（`esid: pending`）：107 条
+`SameValue` 差异、16 条 `'X' is read-only`、13 条 `ReferenceError`、8 条「严格模式下不许
+删直接引用」等——**这是新打开的一片地，不是回归**，按 staging 的定位（提案与引擎边角）
+逐簇处理，不进基线。
+
+#### 4.72b 同一遍跑出来的两个引擎错：两个不是 generic 的方法，和一次 `new.target` 越界
+
+同一个 commit 里还有两条真缺陷，都是「同一个模式写了两遍，其中一遍多加了检查」。
+
+**`RegExp.prototype.toString` / `test` 多了「必须有内部槽」的检查。** 规范里两者都只要求
+接收者是个对象（§22.2.6.9 是 `ToString(Get(R, "source"))` + `ToString(Get(R, "flags"))`；
+§22.2.6.8 是 `RegExpExec`）。多出来的检查把三件合法的事变成 `TypeError`：
+
+| 调用 | 参考 | 修前 |
+|---|---|---|
+| `RegExp.prototype.toString.call({source:"foo",flags:"bar"})` | `"/foo/bar"` | 抛 |
+| `RegExp.prototype.toString()` | `"/(?:)/"` | 抛 |
+| `RegExp.prototype.test.call({exec(){return function(){}}}, "")` | `true` | 抛 |
+
+`toString` 现在整条走 `Get`（转义本来就在 `source` getter 里，`escaped_source` 一行没动），
+`test` 改叫 `regexp_exec`——`@@match`/`@@replace`/`@@search`/`@@split` 早就在用它，只有
+`test` 还直连编译好的匹配器。四条断言（`/a\/b/g`、`/\n\r/`、`/\u2028\u2029/`）逐个复核不变。
+
+**`eval` 里的 `new.target` 越界到了 eval 声明的函数上。** `eval_new_target` 记的是
+「eval 的调用者的 new.target」，但它不记**那是哪一帧的**，于是：
+
+```js
+class C{}
+eval("class D extends C { constructor(){ super(); } } new D();")
+// TypeError: class constructors must be invoked with 'new'
+```
+
+`super()` 走 `special_object 3` 读到的 `new.target` 是调用者的（这里是 `undefined`），
+去构造 `C` 就成了「不带 new 调类构造器」。参考给出 `D`。改成 `Option<(usize, Value)>`，
+只在 `frame_index + 1 == frames.len()`（也就是 eval 自己那一帧）时生效——再深一层就有
+自己的 `new.target` 了。这条是 `sm/class/*` 与 `sm/expressions/destructuring-*` 那套
+`eval` 壳的公共前提。
+
+**已定位但未修：逃出定义函数的闭包用 `eval` 读不到捕获变量。**
+
+```js
+function outer(){ let x = 1; return function(){ return eval("x") } }
+outer()()   // 参考 1，我们 ReferenceError
+```
+
+`eval` 解析名字靠扫**活着的帧**（`eval_bindings` 里每项是 `frame: usize`），而 `outer` 的帧
+早就弹掉了。`ClosureEnv` 上已经有一份按名字的 `eval_scope`，但那是给**在 eval 里创建**的
+闭包用的；这里要的是反过来——普通闭包 + 后来才 eval。要动编译器把「这个函数体内有过 eval」
+和「它捕获了哪些名字」记下来，是结构性的改动，留给下一轮。`test/staging` 里 9 条
+`destructuring-array-default-*`（Mozilla 的 `non262-expressions-shell.js` 把每个表达式位置
+都套一遍 eval）和一批 `sm/eval` 都卡在这里。

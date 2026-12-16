@@ -1319,8 +1319,15 @@ pub struct Interp<'a> {
     /// The caller's `new.target`, while an `eval` runs.
     ///
     /// The eval'd code is a script with no constructor of its own, so it inherits the
-    /// one the enclosing function was called with.
-    eval_new_target: Option<Value>,
+    /// one the enclosing function was called with. The pair is `(frame index, value)`:
+    /// the value belongs to **that one frame** and to nothing it calls. Without the index
+    /// every frame reached from inside the eval read the caller's `new.target`, so a
+    /// `super()` in a class the eval declared constructed the parent with `undefined` as
+    /// the new target — `TypeError: class constructors must be invoked with 'new'` —
+    /// instead of with the class being constructed (`staging/sm/class/*` and the
+    /// `staging/sm/expressions/destructuring-*` shell, which evals classes into every
+    /// expression position).
+    eval_new_target: Option<(usize, Value)>,
     /// `new.target` for the frame about to be pushed.
     ///
     /// `construct` parks the constructor here and `push_frame` takes it, which is how the
@@ -4833,9 +4840,14 @@ impl<'a> Interp<'a> {
             .rev()
             .find(|frame| !frame.code.code.is_arrow)
             .map(|frame| frame.new_target.clone());
+        // The frame the eval's own code runs in is the one `execute` is about to push, and
+        // the inherited value belongs to *it alone*: a function or class the eval declares
+        // has `new.target` of its own, so `super()` inside a constructor the eval wrote must
+        // see the class being constructed, not the caller's new target.
+        let eval_frame = self.frames.len();
         let previous_new_target = self
             .eval_new_target
-            .replace(inherited_new_target.unwrap_or(Value::Undefined));
+            .replace((eval_frame, inherited_new_target.unwrap_or(Value::Undefined)));
         let eval_cells = self.eval_cells_for(&bindings);
         let previous_bindings = std::mem::replace(&mut self.eval_bindings, bindings);
         // A sloppy direct eval declares its `var`s in the caller's variable environment;
@@ -9644,10 +9656,14 @@ impl<'a> Interp<'a> {
             // the same reason as `this.active_func` above — without that, `super()` inside
             // an arrow passed `undefined` as the new target and the parent constructor was
             // then rejected for being invoked without `new`.
-            3 => Ok(self
-                .eval_new_target
-                .clone()
-                .unwrap_or_else(|| self.frame().new_target.clone())),
+            3 => Ok(match &self.eval_new_target {
+                // Only the frame the eval's own code runs in inherits: one level *deeper*
+                // (a function the eval declared, or anything it calls) has a `new.target`
+                // of its own. Answering the inherited value there made `super()` in an
+                // eval-declared class construct with `undefined` as the new target.
+                Some((frame, value)) if *frame + 1 == self.frames.len() => value.clone(),
+                _ => self.frame().new_target.clone(),
+            }),
             // `[[HomeObject]]` of the function being run: what `super` is relative to.
             // An arrow has none of its own, so the lookup walks out to the enclosing
             // method — which is why `super` works inside an arrow inside a method.
