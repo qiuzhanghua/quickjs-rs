@@ -12521,6 +12521,35 @@ impl<'a> Interp<'a> {
                 self.push(a_value);
                 self.push(b);
             }
+            // `Rot4l`/`Rot5l` were declared in the opcode table but never implemented, so
+            // reaching one was an internal error rather than a wrong answer. They are the
+            // counter-clockwise rotations of four and five values, and `rot4l` is what a
+            // `super` lvalue stored *without* keeping the value needs: the value comes in
+            // under `receiver proto key` and has to move above them.
+            Rot4l => {
+                // `x a b c -> a b c x`
+                let c = self.pop();
+                let b = self.pop();
+                let a = self.pop();
+                let x = self.pop();
+                self.push(a);
+                self.push(b);
+                self.push(c);
+                self.push(x);
+            }
+            Rot5l => {
+                // `x a b c d -> a b c d x`
+                let d = self.pop();
+                let c = self.pop();
+                let b = self.pop();
+                let a = self.pop();
+                let x = self.pop();
+                self.push(a);
+                self.push(b);
+                self.push(c);
+                self.push(d);
+                self.push(x);
+            }
 
             Rest => {
                 // `...rest` in a parameter list: the arguments from index `a` on, as a

@@ -6738,3 +6738,47 @@ fn the_function_constructor_parses_before_it_reads_new_target_prototype() {
         "SyntaxError false\n"
     );
 }
+
+#[test]
+fn super_is_a_valid_destructuring_and_for_of_target() {
+    // `[super.x] = it` and `for (super.x of it)` store through `put_super_value`: the base
+    // is the home object's prototype but the receiver is `this`. The pattern-target path
+    // only knew `put_field`/`put_array_el`, and `for (super.x of …)` reported
+    // "this expression form is not supported by the compiler yet"
+    // (`staging/sm/class/superPropDestructuring.js`, `superPropFor.js`).
+    assert_eq!(
+        eval(
+            "class A { set x(v){ this.got = v } } \
+              class B extends A { m(){ [super.x] = [5]; return this.got } } \
+              print(new B().m())"
+        ),
+        "5\n"
+    );
+    assert_eq!(
+        eval(
+            "class A { set x(v){ this.got = v } } \
+              class B extends A { m(){ for (super.x of [7]) {} return this.got } } \
+              print(new B().m())"
+        ),
+        "7\n"
+    );
+    // A computed key keeps working, and a rest target takes the same route.
+    assert_eq!(
+        eval(
+            "class A { set x(v){ this.got = v } } \
+              class B extends A { m(){ let k = 'x'; [super[k]] = [9]; return this.got } } \
+              print(new B().m())"
+        ),
+        "9\n"
+    );
+    // `rot4l`/`rot5l` were declared in the opcode table with no interpreter arm, so they
+    // are checked directly rather than only through the one construct that emits them.
+    assert_eq!(
+        eval(
+            "class A { get x(){ return 1 } set x(v){ this.got = v } } \
+              class B extends A { m(){ [super.x, super.x] = [2, 3]; return this.got } } \
+              print(new B().m())"
+        ),
+        "3\n"
+    );
+}

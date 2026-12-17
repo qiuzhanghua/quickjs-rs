@@ -2,6 +2,47 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.28.5 — 2026-12-18
+
+**`super.x` 现在可以当解构/`for-of` 的赋值目标。** `test/staging` **1243 → 1245/1384
+（+2 / −0）**；`built-ins` **18406/18406**、`language` **23740/23740**、`intl402`
+**3386/3394**、上游差分 **91/97** 全部不变。`scripts/check.sh` exit 0。**patch**。
+
+### 症状与真因
+
+```js
+class A { set x(v){ this.got = v } }
+class B extends A {
+  m(){ [super.x] = [5] }        // 改前 SyntaxError: this expression form is not supported
+  n(){ for (super.x of [5]) {} } // 改前 TypeError: value is not an object
+}
+```
+
+`super.x = v` 走的是 `assign_super`（`put_super_value`：基是 home object 的原型，
+receiver 是 `this`），但**模式目标**那条路径只认 `put_field`/`put_array_el`。
+`prepare_member_target`/`store_member_value` 是给 `[o.p] = it` 用的「先把引用准备好、
+再取下一个值」的形状，它没有 `super` 分支；`destructure` 的 `PatternKind::Member` 分支同样
+没有。
+
+第二处更隐蔽：`for (super.x of …)` 的值**已经在栈上**（`for_of_next` 压的），而
+`put_super_value` 要的是 `receiver proto key value`，于是需要把最底下那个值转到顶上——
+这正好是 `rot4l` 的语义。**`Rot4l`/`Rot5l` 在 opcode 表里声明了却从来没有解释器分支**，
+参考的 `OP_rot4l` 就在 `quickjs.c` 里，我们这边是个空洞。
+
+### 改法
+
+1. `destructure` 的 `PatternKind::Member` 分支加 `super` 分支：`super_base()` 压
+   `recv proto`、压 key、`rot4l`（`val recv proto key` → `recv proto key val`）、
+   `put_super_value`。用 `rot4l` 不是 `insert4`：模式元素的值被自己的 store 消费掉、
+   不保留，而且栈上只有四个值，`insert4` 会读到下面那个。
+2. `prepare_member_target` 的 `super` 分支多压一个 key（`put_super_value` 的 key 是栈值
+   而不是操作数），返回 3 而不是 1/2 —— 调用方用它算 `for_of_next` 的「挡在前面几个值」。
+3. `store_member_value` 对上 `put_super_value`。
+4. 实现 `Rot4l`（`x a b c -> a b c x`）与 `Rot5l`（`x a b c d -> a b c d x`）。它们此前
+   只有声明，走到那里是内部错误而不是错误答案。
+
+回归测试一条：`super_is_a_valid_destructuring_and_for_of_target`（4 例）。
+
 ## v0.28.4 — 2026-12-18
 
 **`with` 里声明的函数丢了那个对象，直接 `eval` 拿到的是假的 `arguments`，外加

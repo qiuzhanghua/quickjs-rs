@@ -5028,3 +5028,31 @@ function f(a){ "use strict"; eval("arguments[0] = 17"); return arguments[0] }
 里短路）——记作用例/参考缺陷，不改。其余是 `invalid-parameter-list` /
 `parameter-redeclaration`（`Function` 构造器对 `/*`、参数重声明这类早期错误不抛，
 参考同样不抛）与 `function-name-for`（for-in 头里的匿名函数取名）。
+
+### 4.72h `super.x` 不是合法的模式目标；`rot4l`/`rot5l` 只有声明没有实现（✅ 已修，staging +2 / −0）
+
+```js
+class A { set x(v){ this.got = v } }
+class B extends A {
+  m(){ [super.x] = [5] }          // 改前 SyntaxError: this expression form is not supported
+  n(){ for (super.x of [5]) {} }  // 改前 TypeError: value is not an object
+}
+```
+
+`super.x = v` 走 `assign_super` → `put_super_value`（基是 home object 的原型，receiver 是
+`this`）。但**模式目标**是另一条路径：`[o.p] = it` 要求引用先于取值求值（`array-elem-itr-
+thrw-close` 数的就是这个），所以 `destructure_array` 先把引用准备好
+（`prepare_member_target`）、`for_of_next` 取值、再 `store_member_value`。这两条都没有
+`super` 分支，`destructure` 的 `PatternKind::Member` 分支同样没有。
+
+`for (super.x of …)` 还多一层：值**已经在栈上**（`for_of_next` 推的），而 `put_super_value`
+要的是 `receiver proto key value`，得把最底下那个值转到顶上。这正是 `rot4l` 的语义 ——
+而 **`Rot4l`/`Rot5l` 在 opcode 表里声明了，解释器里却从来没有分支**（参考的 `OP_rot4l`
+就在 `quickjs.c` 里）。走到那里不是错误答案，是内部错误，所以一直没人踩到。
+
+**改法**：`destructure` 的 member 分支加 `super` 处理（`super_base` → key → `rot4l` →
+`put_super_value`；用 `rot4l` 而不是 `insert4`，因为模式元素的值不保留，且栈上只有四个值）；
+`prepare_member_target` 的 `super` 分支多压一个 key 并返回 3（`put_super_value` 的 key 是栈
+值而不是操作数）；`store_member_value` 对上 `put_super_value`；补上 `Rot4l`/`Rot5l`。
+
+**回归测试**：`super_is_a_valid_destructuring_and_for_of_target`（4 例）。

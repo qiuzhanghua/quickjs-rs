@@ -24,6 +24,17 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.28.5**（patch）—— **`super.x` 现在可以当解构 / `for-of` 的赋值目标。**
+  `super.x = v` 走的是 `put_super_value`（基是 home object 的原型、receiver 是 `this`），
+  但**模式目标**那条路径只认 `put_field`/`put_array_el`：`[super.x] = [5]` 报
+  `this expression form is not supported by the compiler yet`。`for (super.x of it)` 又是
+  另一个形状——值**已经在栈上**（`for_of_next` 压的），而 `put_super_value` 要
+  `receiver proto key value`，需要把最底下那个值转到顶上，正好是 `rot4l` 的语义；而
+  `Rot4l`/`Rot5l` **在 opcode 表里声明了却从来没有解释器分支**。补上两个旋转、给
+  `prepare_member_target`/`store_member_value`/`destructure` 加 `super` 分支即可。
+  `test/staging` **1243 → 1245/1384**（+2 / −0），两个主套件仍 **18406/18406** 与
+  **23740/23740**、`intl402` 仍 **3386/3394**、上游差分仍 **91/97**；patch。
+  细节见 [`docs/test262-status.md`](docs/test262-status.md) §4.72h。
 - 📌 **v0.28.4**（patch）—— **`with` 里声明的函数丢了那个对象，直接 `eval` 拿到的是假的
   `arguments`，外加 `Function.prototype` 上的四处偏差。** `with (o) { function h(){ return x } }`
   改后 `h()` 是 `ReferenceError`：函数**声明**的体是延后编译的（hoisting 先把名字声明完再回头

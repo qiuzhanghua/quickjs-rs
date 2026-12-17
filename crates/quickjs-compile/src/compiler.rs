@@ -4972,6 +4972,34 @@ impl Compiler {
                 self.destructure_object(properties, rest, decl, pattern)
             }
             PatternKind::Member(member) if decl.is_none() => {
+                // `[super.x] = it` stores through `put_super_value`, not `put_field`: the
+                // base is the home object's prototype but the receiver is `this`. The value
+                // is already on the stack, so the base and key go above it and `insert4`
+                // lifts the value over them — the same order `assign_super` uses, only
+                // without a right-hand side to evaluate.
+                if matches!(member.object.unparen().kind, ExprKind::SuperProp) {
+                    self.super_base();
+                    match &member.property {
+                        MemberProp::Ident(name) => self.emit(
+                            Opcode::PushAtomValue,
+                            &[Op::Atom(Atom::from_text(&name.name))],
+                        ),
+                        MemberProp::Computed(index) => self.expr(index)?,
+                        MemberProp::Private(_) => {
+                            return Err(SyntaxError::new(
+                                "private fields are not supported by the compiler yet",
+                                member.span,
+                            ));
+                        }
+                    }
+                    // `val recv proto key` -> `recv proto key val`. `rot4l`, not `insert4`:
+                    // a pattern element's value is consumed by its own store and nothing is
+                    // kept, and there are only four values on the stack so `insert4` would
+                    // read one below them.
+                    self.emit(Opcode::Rot4l, &[]);
+                    self.emit(Opcode::PutSuperValue, &[]);
+                    return Ok(());
+                }
                 // An assignment pattern may store into a property. The value is on the
                 // stack, so the receiver and the key go above it and `rot3l`/`swap2`
                 // put the three in the order `put_array_el`/`put_field` expect.
@@ -5161,6 +5189,28 @@ impl Compiler {
     /// Push a member target's reference — the object, and the key when the property is
     /// computed — and answer how many values that put above the iterator record.
     fn prepare_member_target(&mut self, member: &ast::MemberPattern) -> Result<i32, SyntaxError> {
+        // `[super.x] = it`: the base is the home object's prototype, so it is pushed the
+        // same way `assign_super` pushes it and `put_super_value` consumes it.
+        if matches!(member.object.unparen().kind, ExprKind::SuperProp) {
+            self.super_base();
+            // `put_super_value` takes `receiver proto key value`, and the key is a stack
+            // value there rather than an operand — so unlike the ordinary forms, a named
+            // property pushes its key too. Three values go above the iterator record.
+            match &member.property {
+                MemberProp::Ident(name) => self.emit(
+                    Opcode::PushAtomValue,
+                    &[Op::Atom(Atom::from_text(&name.name))],
+                ),
+                MemberProp::Computed(index) => self.expr(index)?,
+                MemberProp::Private(_) => {
+                    return Err(SyntaxError::new(
+                        "private fields are not supported by the compiler yet",
+                        member.span,
+                    ));
+                }
+            }
+            return Ok(3);
+        }
         self.expr(&member.object)?;
         match &member.property {
             MemberProp::Ident(_) | MemberProp::Private(_) => Ok(1),
@@ -5178,6 +5228,20 @@ impl Compiler {
     /// `rot3l` in [`Compiler::destructure`]'s member case exist only because *it* starts
     /// with the value already on the stack.
     fn store_member_value(&mut self, member: &ast::MemberPattern) -> Result<(), SyntaxError> {
+        // `proto key value` is the order `put_super_value` takes, and it is the same order
+        // `prepare_member_target` left for the ordinary forms — so no reordering here.
+        if matches!(member.object.unparen().kind, ExprKind::SuperProp) {
+            return match &member.property {
+                MemberProp::Private(_) => Err(SyntaxError::new(
+                    "private fields are not supported by the compiler yet",
+                    member.span,
+                )),
+                _ => {
+                    self.emit(Opcode::PutSuperValue, &[]);
+                    Ok(())
+                }
+            };
+        }
         match &member.property {
             MemberProp::Ident(name) => {
                 self.emit(Opcode::PutField, &[Op::Atom(Atom::from_text(&name.name))]);

@@ -11,7 +11,7 @@ interpreter's code; both reach this crate instead.
 
 ```toml
 [dependencies]
-quickjs-regexp = "0.28.4"
+quickjs-regexp = "0.28.5"
 ```
 
 ## How much of `RegExp` works
