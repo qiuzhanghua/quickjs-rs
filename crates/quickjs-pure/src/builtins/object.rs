@@ -1538,8 +1538,14 @@ fn set_integrity_level(
     // two flags are what `[[Set]]` consults for a store into an element slot, and freezing
     // an array is exactly when they must flip.
     if object.is_array() {
-        object.set_elements_writable(false);
+        // §7.3.3 step 3.b: `Sealed` turns off `[[Configurable]]` for every own property and
+        // `Frozen` turns off `[[Writable]]` as well. An element vector carries both
+        // attributes as flags, and they are *separate* flags: sealing an array does not
+        // make it read-only, it only makes it fixed-length —
+        // `Object.seal([3,1,2]).sort()` reorders the elements and must not throw.
+        object.set_elements_configurable(false);
         if level == IntegrityLevel::Frozen {
+            object.set_elements_writable(false);
             object.set_length_writable(false);
         }
     }
@@ -1585,7 +1591,14 @@ fn own_keys_unlocked(
     // them, so an array frozen through `set_elements_writable` would otherwise read as
     // frozen while a store into it still succeeded.
     if object.is_array() {
-        if (check_configurable || check_writable) && object.elements_writable() {
+        // The element vector and the derived `length` carry their own flags; no key
+        // describes them, so an array frozen through `set_elements_writable` would
+        // otherwise read as frozen while a store into it still succeeded. The two axes are
+        // asked separately because `Object.seal` clears only the configurable one, and an
+        // array sealed that way is `isSealed` but not `isFrozen`.
+        if (check_configurable && object.elements_configurable())
+            || (check_writable && object.elements_writable())
+        {
             return Ok(true);
         }
         // `length` is writable or not, but never configurable, so only `isFrozen` cares.

@@ -24,6 +24,19 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.28.3**（patch）—— **数组元素的「可写」和「可配置」拆成两个标志，外加
+  `Array.from`/`concat` 的读序。** `Object.seal([3,1,2]).sort()` 改前抛 `TypeError`：一个
+  `elements_writable` 标志同时表示 `Object.seal` 与 `Object.freeze`，而 §7.3.3 里两者差的正是
+  这一步（seal 只关 `[[Configurable]]`）。`element_is_locked` 又要求「既不可写又不可配置」，
+  于是 `{writable:false}` 的元素被普通 store 覆盖、`sort` 把描述符改回可写；收缩 `length`
+  用的是**最低**的阻挡下标而不是 `ArraySetLength` 要的**最高**那个。另外 `defineProperty`
+  把值搬进属性表后，`array_set` 只写向量，读和 `getOwnPropertyDescriptor` 因此给出两个答案。
+  `Array.from`/`concat` 一侧是五条顺序错误：构造必须发生在「读 `length`」与「读元素」之间、
+  `@@iterator` 只能读一次、超长 `length` 要抛 `RangeError` 而不是截断、`concat` 要边读边写
+  且洞也让目标下标前进、写洞要走原型链上的 setter。`test/staging` **1217 → 1229/1384**
+  （+12 / −0），两个主套件仍 **18406/18406** 与 **23740/23740**、`intl402` 仍 **3386/3394**、
+  上游差分仍 **91/97**；字节码格式与 promised 都没动，所以是 patch。细节见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.72f。
 - 📌 **v0.28.2**（patch）—— **`eval` 自己声明的 `var` 现在对它造出来的闭包可见。**
   `var g = 1; (function(){ var c = eval("var g = 5; (function(){ return g })"); return [c(), g] })()`
   改前是 `[null,null]`，参考是 `[5,5]`。原因是同一件事存了**两张不互通的表**：eval 运行期间它的

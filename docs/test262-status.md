@@ -4804,3 +4804,115 @@ var g = 1;
 调用者的变量环境（`[5,5]`，不是 `[5,1]`）、strict 调用者下 `var v` 不写外层、cell 共享所以
 `++n` 连续三次是 `1,2,3`、strict eval 里的函数声明照常提升、嵌套 eval 的 `o + p`、以及
 sloppy eval 不往全局泄漏。
+
+### 4.72f 数组元素的「可写」与「可配置」被并成一个标志，`Array.from`/`concat` 读序错（✅ 已修，staging +12 / −0）
+
+`test/staging` 的 `sm/Array` 一共 9 条失败，8 条最终追到同一片代码：数组的元素属性。
+根本原因是 `ObjectData` 只有一个 `elements_writable`，而 §7.3.3 的 `SetIntegrityLevel` 里
+`Sealed` 与 `Frozen` 差的正是这一步：
+
+```js
+Object.seal([3,1,2]).sort()      // 参考 [1,2,3]；改前 TypeError: '0' is read-only
+Object.seal([1,2,3])[0] = 9      // 参考 9；改前 1
+Object.seal([1,2,3]).length = 5  // 参考 5；改前 3
+```
+
+`Sealed` 只关 `[[Configurable]]`，`Frozen` 才连 `[[Writable]]` 一起关。一个标志表达两件事，
+于是 seal 之后数组不能排序、不能填充、不能增长——4 条 `sm/Array` 与 3 条 `sm/strict` 是
+这一个原因。
+
+同一片代码里另外三处：
+
+* `element_is_locked` 要求「既不可写**又**不可配置」，而 §10.1.9.2 第 2 步只看
+  `[[Writable]]`。于是 `Object.defineProperty(a,0,{writable:false}); a.sort()` 通过，
+  写回还顺手把描述符改成 `writable: true`。
+* 收缩 `length` 用的是 `first_undeletable_at_or_above`（**最低**那个删不掉的），而
+  `ArraySetLength` 从 `oldLen-1` **往下**走、停下来的第一个是**最高**那个：
+  `[0,1,2]` 把 1 和 2 都 define 成不可配置之后，`a.length=0` 应当停在 3（参考），改前停在 2。
+  同一个规范步骤，`builtins/object.rs` 的 `defineProperty` 路径早就在用正确的
+  `last_undeletable_at_or_above`。
+* `defineProperty` 给下标加了属性之后值搬进属性表、向量那格清成 `Hole`，此后表遮蔽向量；
+  而 `array_set` 只写向量，于是 `a[0]=99` 读回 99、`getOwnPropertyDescriptor(a,"0").value`
+  仍是 10。`sort` 走同一个 `array_store`，同样分叉。
+* 顺带：`delete a[i]` 先 `delete_key` 再查「能不能删」，非可配置元素的表项被删掉了却报失败。
+
+**剩下的两条是顺序问题，不在元素属性上。**
+
+`Array.from` 的数组式分支先读 `length`、再读全部元素、**最后**才 `Construct(C, len)`。
+§23.1.2.1 第 6.b 步是「读 `length` → 构造 → 逐个读元素」，所以 `sm/Array/from_errors` 里那个
+记录日志的源期望 `"lC0"`，改前给 `"l0C"`。同一次重写还修掉：
+
+* `@@iterator` 被读了**两遍**（`has_iterator` + `get_iterator`）。proxy 上这是可观察的，
+  `sm/Array/from_proxy` 要求恰好一条 `get Symbol.iterator`。
+* 超长 `length` 被**截到**工程上界 2^26 而不抛 `RangeError`——`Array.from({length: Infinity})`
+  于是安静返回 2^26 个元素（`sm/Array/to-length`）。反过来说，`Array.from({length:3})` 现在
+  在构造时就把长度传进去，而不是构造完再补。
+* 字符串当数组式对象时按**码点**读，应当按**码元**（§10.4.3 `StringGet`）：
+  `@@iterator` 被删掉之后 `Array.from("𝄞")` 是两个孤立代理项
+  （`sm/Array/from_string`）。
+
+`concat` 则是「先把 spreadable 的元素攒进 `Vec` 再写」：§23.1.3.2 第 5.c 步是
+`HasProperty` → `[[Get]]` → `CreateDataPropertyOrThrow(n, P, …)`，而 `n` **无论元素在不在
+都前进**（5.c.iv）。攒起来写有两个后果：`sm/Array/concat-proxy` 里 species 的
+`defineProperty` 陷阱在写第 0 个元素时删掉源的第 1 个，改前看不见；`length: 6` 只有 3 个
+存在的元素时，洞让目标下标不前进，结果只有 3 格而不是 6 格
+（`built-ins/Array/prototype/concat/Array.prototype.concat_sloppy-arguments`，这一族一共
+9 条 built-ins 用例因此翻绿）。
+
+**六处顺序/边界修正**，全在 `write_element` 与 `fill` 上：
+
+* `write_element` 的快路径直接写向量，绕过了原型链。§10.1.9.2 第 1.d 步只在「目标没有 own
+  属性」时才走链，所以**写洞**要走链（`Array.prototype[0]` 的 setter 必须收到 `shift` 搬下来
+  的值）、写已有元素不走（`reverse` 不能惊动那个 setter）。这一处单独 +1
+  （`sm/Array/set-with-indexed-property-on-prototype-chain`）。
+* 这个「链上有没有索引属性」是**按对象**的答案，所以 `fill` 在循环外算一次传进去：放进循环里
+  `new Array(1<<24).fill(0)` 从 285 ms 变成 4300 ms（第一次尝试就撞上了）。
+* `fill` 的工程上界原本在循环**之前**判，于是
+  `fill.call({length: Infinity, set 0(v){throw 'invoked'}}, 1)` 抛 `RangeError` 而不是用户那个
+  `"invoked"`。改成和 `indexOf` 一样放进循环里。
+* `Array.prototype.toLocaleString` 读元素方法时用了装箱对象作 receiver，应当用 primitive
+  （`GetV`）：`sm/Array/toLocaleString` 里 `String.prototype.toLocaleString` 的 getter 断言
+  `typeof this === "string"`。
+* `set_result_length` 对「是数组」的对象直接写长度，proxy 的 `set` 陷阱因此不跑
+  （`Array.from.call(LoggingProxy, [3,4,5])` 少了 `set length`）。
+* `Array.prototype.concat` 结尾补一次 `Set(A, "length", n)`（第 5.g 步）——洞让下标前进之后
+  长度才跟得上。
+
+**改法**（按文件）：
+
+1. `object.rs`：`ObjectData` 新增 `elements_configurable`（默认 `true`，`pub(crate)` ——
+   内部机制，进承诺面等于给没人调用的函数发承诺）；`SetIntegrityLevel` 里 `Sealed` 只清它，
+   `Frozen` 再清 `elements_writable` 与 `length_writable`；`element_is_locked` →
+   `!elements_writable() || (有表项 && !is_accessor && !writable)`；`array_set` 成为唯一写
+   元素的收口，写完向量后若 `element_descriptors` 为真则把值同步进同一个下标的可写数据表项
+   （热路径只多一次 `bool` 判断）；seal/freeze 之后「删不掉」只对**存在**的元素成立
+   （`element_is_present` / `last_present_at_or_above`），所以
+   `Object.seal(new Array(3))` 可以 `delete a[1]`、可以 `a.length = 2`。
+2. `interp.rs`：`[[Set]]` 的截断改用 `last_undeletable_at_or_above`；`delete_property` 先查
+   可删性再删；`length` 的赋值只做**两次** `ToNumber`（第三次多出来的那次让
+   `[].length = {valueOf(){count++}}` 数到 3，参考是 2）。
+3. `builtins/array.rs`：`from` 的数组式分支按「读 `length` → `from_construct` → 逐
+   `from_element`」重写，`iterator_method` 只读一次交给 `get_iterator_from_method`，字符串按
+   码元切；`concat` 的 `spread_into_concat` 改成边读边写且洞也让下标前进；
+   `write_element` / `write_element_with` 拆开让链走向量只算一次；`fill` 的上界入循环。
+4. `builtins/object.rs`：`set_integrity_level` 与 `own_keys_unlocked` 按两轴分别读两个标志。
+
+**结果**：`test/staging` **1217 → 1229/1384**，逐用例 **+12 / −0**（`sm/Array` 9 条剩 1、
+`sm/strict` 3 条全过）。`built-ins` **18406/18406**、`language` **23740/23740**、
+`intl402` **3386/3394**、上游差分 **91/97** 全部不变；`scripts/check.sh` exit 0；
+`docs/api-surface.txt` 仍是 **4173 promised / 1117 internal**（新标志是 `pub(crate)`），
+字节码格式仍是 11，所以是 patch。
+
+回归测试七条：`a_sealed_array_is_still_writable_but_no_longer_resizable`（10 例）、
+`a_non_writable_element_refuses_a_store_even_when_configurable`（2 例）、
+`an_element_with_its_own_descriptor_stays_in_step_with_the_vector`（2 例）、
+`a_shrinking_length_stops_at_the_highest_element_it_cannot_delete`（2 例）、
+`from_and_concat_read_their_source_in_the_specified_order`（5 例）、
+`a_store_into_a_hole_reaches_a_setter_on_the_prototype_chain`（2 例）、
+`a_fill_work_bound_does_not_preempt_the_first_setter`（1 例）。
+
+**还剩什么**：`sm/Array/from-iterator-close.js`（`IteratorClose` 时 `return` 的 getter 抛
+还是 `defineProperty` 的错先报——规范要求原错误优先，我们报的是 `return` 那个），以及
+`sm/Array` 之外的 154 条：`sm/class/superProp*`（11 条，`super.x` 的引用语义）、
+`sm/Function/*`（12 条，`caller`/`toString`/`bind` 的边角）、
+`explicit-resource-management`（2 条）、`sm/Date/non-iso`、`sm/BigInt/*` 各几条。

@@ -7568,8 +7568,26 @@ impl<'a> Interp<'a> {
                     };
                 }
                 // Adding an index past the end makes the array longer, which a
-                // non-extensible array refuses.
+                // non-extensible array refuses. Sealing an array does *not* close it to
+                // this: `Object.seal([1,2,3]).length = 5` grows it, because `length` stays
+                // writable — only `preventExtensions` refuses a new index.
                 if index as usize >= object.array_length().unwrap_or(0) && !object.is_extensible() {
+                    return match on_failure {
+                        DeleteFailure::Throw => Err(self.type_error(format!(
+                            "cannot add property '{key}', object is not extensible"
+                        ))),
+                        DeleteFailure::Ignore => Ok(()),
+                    };
+                }
+                // Filling a hole creates an own element where there was none, which a
+                // non-extensible array refuses — the same `CreateDataProperty` step that
+                // turns away an index past the end. `Object.seal([1,,3])[1] = 9` stays a
+                // hole; `Object.preventExtensions` and sealing both make the object
+                // non-extensible.
+                if !object.is_extensible()
+                    && matches!(object.array_get(index as usize), None | Some(Value::Hole))
+                    && !object.has_own_key(key)
+                {
                     return match on_failure {
                         DeleteFailure::Throw => Err(self.type_error(format!(
                             "cannot add property '{key}', object is not extensible"
@@ -7671,37 +7689,31 @@ impl<'a> Interp<'a> {
             // test. A `valueOf` that locks `length` on its second call therefore turns the
             // store into a refused write rather than a silent success
             // (`length/define-own-prop-length-coercion-order-set`).
-            let rounded = self.coerce_array_length_twice(&value)?;
+            //
+            // Exactly two, and the answer of the *second* is the one used. A third
+            // conversion added here to re-derive the length as an `f64` ran the object's
+            // `valueOf` again: `[].length = {valueOf(){count++; return 1}}` answered
+            // `count === 3` where the reference — and `sm/Array/length-set-object` —
+            // answers 2.
+            //
+            // `array_length_of` is `ToNumber` followed by the `ToUint32` round-trip, so it
+            // already rejects everything `ArraySetLength` step 3 rejects: `a.length =
+            // 4294967297` and `a.length = 4.5` are both `RangeError`s, and the old "finite
+            // and non-negative then truncate" test let `[].length = 4294967297` produce a
+            // length no array can hold (`Array/length/S15.4.5.1_A1.1_T1`).
+            let length = self.coerce_array_length_twice(&value)? as usize;
             if !object.length_writable() {
                 return match on_failure {
                     DeleteFailure::Throw => Err(self.type_error("'length' is read-only")),
                     DeleteFailure::Ignore => Ok(()),
                 };
             }
-            // `ArraySetLength` converts with `ToNumber`, so a `new Number(6)` gives 6 and
-            // not `NaN` — `to_number` on the object itself skips `ToPrimitive` and
-            // answered `NaN`, which left the assignment silently ignored
-            // (`S15.4.5.2_A3_T2`).
-            let _ = rounded;
-            let length = self.to_js_number(&value)?;
-            // Step 3: `ToUint32(value)` must round-trip, or the length is not an array
-            // length at all. `a.length = 4294967297` and `a.length = 4.5` are both
-            // `RangeError`s; the old code only tested "finite and non-negative" and then
-            // truncated, so `[].length = 4294967297` quietly produced a length no array can
-            // hold (`Array/length/S15.4.5.1_A1.1_T1`).
-            let valid = length.is_finite()
-                && length >= 0.0
-                && length.fract() == 0.0
-                && length <= u32::MAX as f64;
-            if !valid {
-                return Err(self.range_error("invalid array length"));
-            }
             {
-                let length = length as usize;
                 // `a.length = n` with `n` below a non-configurable element cannot
                 // drop that element, so the whole assignment fails. The spec makes
                 // this a `TypeError` rather than a silent no-op, in any mode.
-                if let Some(blocked) = object.first_undeletable_at_or_above(length) {
+                let current = object.array_length().unwrap_or(0);
+                if let Some(blocked) = object.last_undeletable_at_or_above(length, current) {
                     // Sloppy mode stops the truncation at the blocking element
                     // instead of failing; strict mode raises.
                     // Both modes stop at the blocking element; they differ in
@@ -8001,15 +8013,19 @@ impl<'a> Interp<'a> {
             && let Some(length) = object.array_length()
             && (index as usize) < length
         {
+            // §10.4.4.2/§10.4.4.3 order: `[[GetOwnProperty]]` first, and a non-configurable
+            // element refuses the delete *before* anything is removed. Calling
+            // `delete_key` first dropped a non-configurable element's table entry and then
+            // reported failure — the property survived while the descriptor did not.
+            if object.element_is_undeletable(index) {
+                return Ok(false);
+            }
             // An accessor defined on an index lives in the property table rather than the
             // element vector, so both have to be cleared: `delete` after
             // `Object.defineProperty(a, "1", {get})` used to leave the getter answering.
             object.delete_key(key);
             // A hole rather than a shift: `delete a[0]` leaves `length` alone and the
             // index stops answering `in`.
-            if object.element_is_undeletable(index) {
-                return Ok(false);
-            }
             // §10.4.4.2 step 3: a *successful* delete of a mapped index ends the alias,
             // so a later `defineProperty(arguments, "0", {value})` writes to the object
             // and no longer through to the parameter. A refused delete leaves the

@@ -6,10 +6,10 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.28.2**（`eval` 自己声明的 `var` 现在对它造出来的闭包可见：eval 的作用域
-  从「名字→值」改成「名字→cell」）；两个主套件 `test/built-ins`
-  **18406/18406**、`test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
-  `test/staging` **1217/1384**
+- **最后一个发布是 v0.28.3**（数组元素的「可写」与「可配置」拆成两个标志，`Array.from`/
+  `concat` 的读序对齐规范）；两个主套件 `test/built-ins` **18406/18406**、
+  `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
+  `test/staging` **1229/1384**
 - 工作树：干净；`main` 与 `gh/main` 一致
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
@@ -86,6 +86,8 @@
 | **v0.27.1** | **第一次全量跑 `test/staging`**：跑器只认流式 YAML 序列（+107 例）、`RegExp.prototype.toString`/`test` 不是 generic、`eval` 里的 `new.target` 越界 | `staging` 1091/1385 → **1200/1384**（+109/−0）；`built-ins`/`language`/`intl402` 不变 |
 | **v0.28.0** | **`eval` 的绑定沿闭包链转发**（`forward_eval_captures`：声明帧标 `is_captured`、逐层 `ensure_closure`、site 改成 `captured` 读 `env.cells`），顺带修「命名函数表达式的自名对嵌套 `eval` 不可见」；字节码格式 **10 → 11** | `staging` 1200 → **1205/1384**（+5/−0）、上游差分 **90 → 91/97**；两个主套件 +0/−0、`intl402` 3386/3394 不变 |
 | **v0.28.1** | **引用构造补查闭包自带的 `eval_scope`**：`global_reference` 漏了 `ClosureEnv::eval_scope`，于是 eval 造出来的闭包**读**捕获变量对、**写**却落进 `globalThis`（`get_global`/`put_global` 都在查那张表，只有引用构造不查） | `staging` 1205 → **1206/1384**（+1/−0）；两个主套件 +0/−0、`intl402` 与上游差分 91/97 不变 |
+| **v0.28.2** | **eval 自己的 `var` 对它造出来的闭包可见**：`EvalScope` 成为唯一那张表（`names` 改 `RefCell`、加 `parent` 链），替掉「值一张、cell 一张」 | `staging` 1206 → **1217/1384**（+11/−0）；两个主套件 +0/−0、`intl402` 与上游差分不变 |
+| **v0.28.3** | **数组元素属性簇**：`elements_configurable` 与 `elements_writable` 拆开、`element_is_locked` 只看 `[[Writable]]`、收缩 `length` 取**最高**阻挡下标、`array_set` 同步属性表；`Array.from`/`concat` 的读序与读次数对齐规范 | `staging` 1217 → **1229/1384**（+12/−0）；两个主套件 +0/−0、`intl402` 3386/3394 与上游差分 91/97 不变 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -141,12 +143,14 @@
 * **`test/intl402` 与 `test/built-ins/Temporal`**：从 M14/M13 起已经在量了（§2 的两套数字），
   命令是 `QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402`。它们**不进基线**，因为门禁构建
   不带 `intl`/`temporal` feature。
-* `test/staging` —— **v0.27.1 量第一遍 1200/1384（86.7%）**，**v0.28.1 起 1206/1384
-  （87.1%）**，178 fail、103 unsupported。第一次跑就抓到跑器只认流式 YAML 序列（§4.72，
+* `test/staging` —— **v0.27.1 量第一遍 1200/1384（86.7%）**，**v0.28.3 起 1229/1384
+  （88.8%）**，155 fail、103 unsupported。第一次跑就抓到跑器只认流式 YAML 序列（§4.72，
   +107 / −0）和两个真 bug（`RegExp.prototype.toString`/`test` 不是 generic、`eval` 里的
   `new.target` 泄给了 eval 声明的函数）；v0.28.0 修掉「逃出定义函数的闭包用 `eval` 读不到
   捕获变量」（§4.72c，+5 / −0），v0.28.1 修掉同一族的写方向——引用构造漏查
-  `ClosureEnv::eval_scope`，写落进了 `globalThis`（§4.72d，+1 / −0）。数字**不进基线**
+  `ClosureEnv::eval_scope`，写落进了 `globalThis`（§4.72d，+1 / −0），v0.28.2 让 eval 自己的
+  `var` 对它造出来的闭包可见（§4.72e，+11 / −0），v0.28.3 修掉数组元素属性簇与
+  `Array.from`/`concat` 的读序（§4.72f，+12 / −0）。数字**不进基线**
   （提案与引擎边角，且 `sm/` 那一片是 SpiderMonkey 老测试）。
 
 * `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——

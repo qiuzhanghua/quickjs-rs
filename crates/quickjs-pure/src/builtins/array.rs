@@ -197,41 +197,122 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 
     // An iterable is read through `Symbol.iterator` first: a `Map` and a `Set` have no
     // `length`, so the array-like branch below finds nothing in them.
-    if interp.has_iterator(&source)? {
-        return from_iterable(interp, &this, &source, mapper, this_arg);
+    //
+    // The method is read **once** and handed to the walk. `has_iterator` + `get_iterator`
+    // read it twice, which is observable on a proxy: `sm/Array/from_proxy` asserts that
+    // `Array.from(new LoggingProxy([3,4,5]))` logs exactly one `get Symbol.iterator`, and
+    // reading it again put a second entry in front of the `length` read.
+    if let Some(method) = interp.iterator_method(&source)? {
+        return from_iterable(interp, &this, &source, method, mapper, this_arg);
     }
 
-    // The array-like branch: `length` is read once, then each index. `ToLength` saturates
-    // and the cap keeps a hostile `{length: 2**53-1}` from being an allocation.
+    // The array-like branch (§23.1.2.1 step 6): `length` is read, the result is
+    // **constructed**, and only then are the elements read one at a time. The order is
+    // observable — `sm/Array/from_errors` has a source whose `length` getter logs `l` and
+    // whose `0` getter logs `0`, and a constructor that logs `C`; the expected log is
+    // `"lC0"`. Reading the source into a `Vec` first and constructing afterwards answered
+    // `"l0C"` (and, since the constructor never saw the source, `"l0"`).
     let mut out = Vec::new();
     if let Value::String(text) = &source {
-        for point in text.wtf8().code_points() {
-            out.push(interp.string_wtf8(point));
+        // An array-like *string* is read through `Get(O, k)` — §10.4.3 `StringGet`, one
+        // **code unit** at a time — so a surrogate pair becomes two lone surrogates, not one
+        // astral character. `Array.from("𝄞")` with `String.prototype[Symbol.iterator]`
+        // still in place takes the iterator branch and answers the whole pair; with it
+        // deleted, the reference answers `["\ud834", "\udd1e"]`
+        // (`sm/Array/from_string`).
+        let units = text.wtf8().to_units();
+        for unit in units {
+            out.push(interp.string_wtf8(crate::value::Wtf8::from_units(&[unit])));
         }
-    } else if let Some(object) = source.as_object() {
-        let length = interp
-            .get_property(object, "length")?
-            .map(|value| value.to_number())
-            .unwrap_or(0.0);
-        let length = to_length(length).min(MAX_FROM_LENGTH);
-        for index in 0..length {
-            // A missing index contributes `undefined`; the result is as long as the source
-            // said, not as long as the indices that happen to exist. Skipping absent ones
-            // made `Array.from({length: 2})` an empty array.
-            let value = interp
-                .get_property(object, &index.to_string())?
-                .unwrap_or(Value::Undefined);
-            out.push(match &mapper {
-                None => value,
-                Some(mapper) => interp.call_value(
-                    mapper.clone(),
-                    this_arg.clone(),
-                    vec![value, crate::object::index_value(index)],
-                )?,
-            });
-        }
+        return fill_from_constructor(interp, &this, out);
     }
-    fill_from_constructor(interp, &this, out)
+    let Some(object) = source.as_object().cloned() else {
+        return fill_from_constructor(interp, &this, out);
+    };
+    let length = interp
+        .get_property(&object, "length")?
+        .map(|value| value.to_number())
+        .unwrap_or(0.0);
+    // `ToLength` saturates at `2^53-1`, and then the *array creation* decides: §23.1.2.1
+    // step 6.b calls `ArrayCreate(len)`, whose bound is `2^32-1` and whose overflow is a
+    // `RangeError`. Silently capping to the engine's own write bound answered a truncated
+    // array instead — `Array.from({length: Infinity})` produced 2^26 elements where the
+    // reference throws (`sm/Array/to-length`), and a truncated answer is wrong even when
+    // nobody is looking.
+    //
+    // The bound is checked *before* the construction, which is where `ArrayCreate` runs.
+    let length = to_length(length);
+    if length > MAX_ARRAY_LENGTH {
+        return Err(interp.range_error("invalid array length"));
+    }
+    if length > MAX_FROM_LENGTH {
+        return Err(interp.range_error("array-like length is too large to fill"));
+    }
+    // §23.1.2.1 step 6.b: `Construct(C, «𝔽(len)»)` — with the length as the argument, not
+    // zero. The result is created here rather than in `fill_from_constructor` because the
+    // element reads have to come *after* it.
+    let Some(result) = from_construct(interp, &this, length)? else {
+        // A `this` that is not a constructor means "the intrinsic array"; the elements are
+        // collected and filled in at the end, which is the same answer with nothing
+        // observable in between.
+        let mut values = Vec::with_capacity(length.min(1024));
+        for index in 0..length {
+            values.push(from_element(interp, &object, index, &mapper, &this_arg)?);
+        }
+        return Ok(Value::Object(interp.new_array(values)));
+    };
+    for index in 0..length {
+        let value = from_element(interp, &object, index, &mapper, &this_arg)?;
+        interp.create_data_property_or_throw(&result, index, value)?;
+    }
+    // §23.1.2.1 step 6.e: `Set(A, "length", 𝔽(len), true)`.
+    interp.set_property(&result, "length", crate::object::length_value(length))?;
+    Ok(Value::Object(result))
+}
+
+/// One element of `Array.from`'s array-like branch: `Get(O, k)`, then the mapper.
+fn from_element(
+    interp: &mut Interp<'_>,
+    object: &Gc<JsObject>,
+    index: usize,
+    mapper: &Option<Value>,
+    this_arg: &Value,
+) -> JsResult<Value> {
+    // A missing index contributes `undefined`; the result is as long as the source said,
+    // not as long as the indices that happen to exist. Skipping absent ones made
+    // `Array.from({length: 2})` an empty array.
+    let value = interp
+        .get_property(object, &index.to_string())?
+        .unwrap_or(Value::Undefined);
+    match mapper {
+        None => Ok(value),
+        Some(mapper) => interp.call_value(
+            mapper.clone(),
+            this_arg.clone(),
+            vec![value, crate::object::index_value(index)],
+        ),
+    }
+}
+
+/// `Construct(C, «length»)` for `Array.from`, or `None` when `C` is not a constructor.
+fn from_construct(
+    interp: &mut Interp<'_>,
+    this: &Value,
+    length: usize,
+) -> JsResult<Option<Gc<JsObject>>> {
+    let constructor = match this {
+        Value::Object(object) if object.is_constructor() => this.clone(),
+        _ => return Ok(None),
+    };
+    let created = interp.construct(
+        constructor.clone(),
+        constructor,
+        vec![crate::object::length_value(length)],
+    )?;
+    match created.as_object().cloned() {
+        Some(object) => Ok(Some(object)),
+        None => Err(interp.type_error("constructor did not answer an object")),
+    }
 }
 
 /// §23.1.2.1's iterator branch: `Construct(this, 0)` first, then `next` / map /
@@ -251,6 +332,7 @@ fn from_iterable(
     interp: &mut Interp<'_>,
     this: &Value,
     source: &Value,
+    method: Value,
     mapper: Option<Value>,
     this_arg: Value,
 ) -> JsResult<Value> {
@@ -273,7 +355,7 @@ fn from_iterable(
         return Err(interp.type_error("constructor did not answer an object"));
     };
 
-    let iterator = interp.get_iterator(source)?;
+    let iterator = interp.get_iterator_from_method(source, method)?;
     let mut index = 0usize;
     loop {
         let (element, done) = interp.iterator_step(&iterator)?;
@@ -413,7 +495,11 @@ fn fill_from_constructor(
 /// A species may answer a plain object, and a plain object's `length` is an ordinary
 /// property rather than the element vector's derived count.
 fn set_result_length(interp: &mut Interp<'_>, object: &Gc<JsObject>, len: usize) -> JsResult<()> {
-    if object.is_array() {
+    // `Set(A, "length", k, true)` runs the **proxy's** trap when `A` is one; the direct
+    // store bypasses it entirely, and `is_array()` is true for a proxy of an array, so
+    // `Array.from.call(LoggingProxy, [3,4,5])` ended without its `set length` entry
+    // (`sm/Array/from_proxy`).
+    if object.is_array() && object.proxy_state().is_none() && object.exotic().is_none() {
         object.array_set_length(interp.heap, len);
         return Ok(());
     }
@@ -800,10 +886,7 @@ fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     // properties.
     let receiver_value = Value::Object(array.clone());
     if is_concat_spreadable(interp, &receiver_value)? {
-        let elements = spread_into_concat(interp, &array, next)?;
-        for value in elements {
-            concat_append(interp, &result, &mut next, value)?;
-        }
+        spread_into_concat(interp, &array, &result, &mut next)?;
     } else {
         concat_append(interp, &result, &mut next, receiver_value)?;
     }
@@ -813,14 +896,17 @@ fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
                 continue;
             };
             // A string is spread by code unit, not by code point.
-            let elements = spread_into_concat(interp, object, next)?;
-            for element in elements {
-                concat_append(interp, &result, &mut next, element)?;
-            }
+            spread_into_concat(interp, object, &result, &mut next)?;
         } else {
             concat_append(interp, &result, &mut next, value.clone())?;
         }
     }
+    // §23.1.3.2 step 5.g: `Set(A, "length", 𝔽(n), true)`. It runs **even when the last
+    // elements were holes**, so a spreadable with `length: 6` and only three present
+    // indices produces a six-element result: `[].concat(sloppyArguments)` must answer
+    // `[1,2,3,undefined,undefined,undefined]`, and without this step the array stopped at
+    // three because a hole defines nothing (`Array.prototype.concat_sloppy-arguments`).
+    interp.set_property(&result, "length", crate::object::length_value(next))?;
     Ok(Value::Object(result))
 }
 
@@ -846,30 +932,49 @@ fn concat_append(
     interp.create_data_property_or_throw(result, index, value)
 }
 
-/// Read a spreadable's elements for `concat`, refusing before the read when the result
-/// would pass `2^53 - 1` (§23.1.3.2 step 5.b.iv).
+/// Spread one concat argument into the result.
 ///
-/// The check has to run *before* the elements are read, not after: that is what made the
-/// missing check a hang rather than a wrong answer. `[1].concat({length: 2**53-1,
-/// [Symbol.isConcatSpreadable]: true})` looped to `2^53 - 1` reading absent indices and
-/// never came back.
+/// §23.1.3.2 step 5.c is `HasProperty(E, P)` → `[[Get]]` → `CreateDataPropertyOrThrow(n,
+/// P, …)`, per index, and **`n` advances whether or not the element existed** (step 5.c.iv
+/// runs unconditionally). A hole therefore leaves a hole at the destination rather than
+/// moving the following elements down. Gathering the elements into a `Vec` first hid both
+/// halves: the species proxy in `sm/Array/concat-proxy` deletes `a[1]` from inside its
+/// `defineProperty` trap while index 0 is being written, and the result must have index 0
+/// and 2 defined and index 1 absent.
 fn spread_into_concat(
     interp: &mut Interp<'_>,
     object: &Gc<JsObject>,
-    so_far: usize,
-) -> JsResult<Vec<Value>> {
-    // The length is read once, here, and the elements are gathered from that same value —
-    // reading it again would run a `length` getter twice.
+    result: &Gc<JsObject>,
+    next: &mut usize,
+) -> JsResult<()> {
+    // The length is read once, here, and the loop is bounded by that value — reading it
+    // again would run a `length` getter twice.
     let length = receiver_length(interp, object)?;
-    match so_far.checked_add(length) {
+    match next.checked_add(length) {
         Some(total) if total <= MAX_INTEGER => {}
+        // §23.1.3.2 step 5.b.iv: refused *before* the elements are read, which is what
+        // makes `[1].concat({length: 2**53-1, [Symbol.isConcatSpreadable]: true})` a
+        // `TypeError` instead of a loop that never returns.
         _ => return Err(interp.type_error("invalid array length")),
     }
-    let mut out = Vec::with_capacity(length.min(1024));
     for index in 0..length {
-        out.push(receiver_element(interp, object, index)?.unwrap_or(Value::Hole));
+        interp.check_memory_limit()?;
+        let present = receiver_has_index(interp, object, index)?;
+        let value = if present {
+            receiver_element(interp, object, index)?
+        } else {
+            None
+        };
+        // `HasProperty` and `[[Get]]` both ran before the write, so a store the source
+        // reacts to cannot change what this index contributes — but it *can* change what a
+        // later index contributes, which is why the loop cannot be hoisted.
+        if let Some(value) = value {
+            concat_append(interp, result, next, value)?;
+        } else {
+            *next += 1;
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1501,7 +1606,7 @@ fn map(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
     // before the loop starts — and the length is read before the callback is looked at,
     // both of which are observable orders.
     let count = receiver_length(interp, &array)?;
-    let length = array_create_length(interp, count)?;
+    let length = count;
     let callback = arg(args, 0);
     if !matches!(&callback, Value::Object(object) if object.is_callable()) {
         return Err(interp.type_error("callback is not a function"));
@@ -1811,16 +1916,26 @@ fn fill(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     //
     // Same shape and same class as `receiver_copy`'s `MAX_ARRAY_LIKE`: a bound on work this
     // engine will do, reported as a `RangeError` so the script can catch it.
-    if end.saturating_sub(start) > MAX_ARRAY_LIKE {
-        return Err(interp.range_error("array-like length is too large to fill"));
-    }
+    //
+    // The check is **inside** the loop, like `indexOf`'s, because a setter can refuse the
+    // very first write: `fill.call({length: Infinity, set 0(v) { throw "invoked" }}, 1)`
+    // must throw `"invoked"`, and refusing the range up front answered a `RangeError`
+    // instead (`sm/Array/to-length`).
+    //
+    // The prototype-chain walk is per *object*, so it is answered once here rather than
+    // once per element — doing it inside the loop cost `new Array(1<<24).fill(0)` 285 →
+    // 4300 ms.
+    let chain_clear = !interp.prototype_chain_has_indexed_property(&array);
     for index in start..end {
+        if index.saturating_sub(start) > MAX_ARRAY_LIKE {
+            return Err(interp.range_error("array-like length is too large to fill"));
+        }
         // A builtin's `for` loop never returns to the interpreter, so the per-instruction
         // memory checkpoint never runs: `new Array(64 << 20).fill(0)` under
         // `--memory-limit 8M` ground for a minute instead of reporting `out of memory`.
         // Asking here is what makes the limit apply to the work the limit is about.
         interp.check_memory_limit()?;
-        write_element(interp, &array, index, value.clone())?;
+        write_element_with(interp, &array, index, value.clone(), chain_clear)?;
     }
     Ok(Value::Object(array))
 }
@@ -2572,18 +2687,39 @@ fn write_element(
     index: usize,
     value: Value,
 ) -> JsResult<()> {
+    let chain_clear = !interp.prototype_chain_has_indexed_property(object);
+    write_element_with(interp, object, index, value, chain_clear)
+}
+
+/// [`write_element`], with the prototype-chain answer the caller already has.
+///
+/// `Set(O, P, V)` consults the prototype chain only when `O` has no *own* property at `P`,
+/// so a store over an existing element never reaches it — but a store into a **hole** does,
+/// and `Array.prototype[0]`'s setter has to answer instead of an own element being created
+/// (`sm/Array/set-with-indexed-property-on-prototype-chain`). The walk is per *object* and
+/// only changes if the chain does, so a loop computes it once: doing it per element cost
+/// `new Array(1<<24).fill(0)` 285 → 4300 ms.
+fn write_element_with(
+    interp: &mut Interp<'_>,
+    object: &Gc<JsObject>,
+    index: usize,
+    value: Value,
+    chain_clear: bool,
+) -> JsResult<()> {
     // The fast path is `[[Set]]` on a plain array, which is what the hot callers —
     // `fill`, `copyWithin`, `push` — do millions of times: `new Array(64 << 20).fill(0)`
     // took 16 seconds when every element went through the generic property setter.
     //
     // It is only safe while the element vector is the authority: no accessor or
-    // non-default attribute recorded for any index, and the array extensible and its
-    // elements writable. Inside the current length a store cannot even change `length`.
+    // non-default attribute recorded for any index, the array extensible and its elements
+    // writable — and, for an index that is still a hole, no indexed property on the chain.
     if object.is_array()
         && object.elements_writable()
         && !object.has_element_descriptors()
         && object.is_extensible()
         && index < object.array_length().unwrap_or(0)
+        && (chain_clear
+            || matches!(object.array_get(index), Some(element) if !matches!(element, Value::Hole)))
         && object.array_set(interp.heap, index, value.clone())
     {
         return Ok(());
@@ -2814,12 +2950,17 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             continue;
         }
         // Read `toLocaleString` off the element's own chain, boxing a primitive first so
-        // that the prototype method is reachable.
+        // that the prototype method is reachable — but with the **primitive** as the
+        // receiver, because that is what `GetV(V, P)` does (§7.3.3): a getter installed on
+        // `String.prototype` sees `typeof this === "string"`, and the function it returns is
+        // then called with `V` itself, not with the wrapper. Boxing for both made
+        // `["test"].toLocaleString()` answer `"object"` (`sm/Array/toLocaleString`).
         let method = match &element {
             Value::Object(element) => interp.get_property(element, "toLocaleString")?,
             primitive => {
                 let boxed = interp.object_from(primitive)?;
-                interp.get_property(&boxed, "toLocaleString")?
+                let key = PropertyKey::from("toLocaleString");
+                interp.get_property_key_for(&boxed, Some(primitive), &key)?
             }
         };
         let text = match method {

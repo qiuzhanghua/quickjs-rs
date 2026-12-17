@@ -125,6 +125,255 @@ fn a_frozen_array_refuses_writes() {
     );
 }
 
+/// Sealing an array fixes its *shape*, not its values.
+///
+/// `Object.seal` turns off `[[Configurable]]` for every own property; `Object.freeze` turns
+/// off `[[Writable]]` as well. An element vector keeps those two attributes as separate
+/// flags, and conflating them made `Object.seal([3,1,2]).sort()` a `TypeError` — the
+/// reference reorders a sealed array happily and only refuses to change its length or to
+/// grow it.
+#[test]
+fn a_sealed_array_is_still_writable_but_no_longer_resizable() {
+    for (source, expected) in [
+        ("Object.seal([3,1,2]).sort().join()", "1,2,3"),
+        ("var a=Object.seal([1,2,3]); a.reverse(); a.join()", "3,2,1"),
+        ("var a=Object.seal([1,2,3]); a.fill(7); a.join()", "7,7,7"),
+        // A store into an existing element is a plain `[[Set]]`, which sealing does not
+        // affect.
+        ("var a=Object.seal([1,2,3]); a[0]=9; a[0]", "9"),
+        // …and the attributes really did change: `isSealed` says yes, `isFrozen` no.
+        (
+            "var a=Object.seal([1,2,3]); [Object.isSealed(a), Object.isFrozen(a)].join()",
+            "true,false",
+        ),
+    ] {
+        assert_eq!(value(source), expected, "{source}");
+    }
+    // Growing is fine too — `length` stays writable — and shrinking is refused because
+    // every element is now non-configurable. The reference leaves the array at its old
+    // length rather than truncating first, so the assertion covers both.
+    assert_eq!(
+        value("var a=Object.seal([1,2,3]); a.length=5; a.length"),
+        "5"
+    );
+    assert_eq!(
+        eval(
+            "'use strict'; var a=Object.seal([1,2,3]); try{a.length=1}catch(e){print(e.name)} print(a.length)"
+        ),
+        "TypeError\n3\n"
+    );
+    // Sloppy mode is the same refusal, silently.
+    assert_eq!(
+        eval("var a=Object.seal([1,2,3]); a.length=1; print(a.length)"),
+        "3\n"
+    );
+    // A *hole* is not an own property, so it is nothing to delete and nothing to keep:
+    // `Object.seal(new Array(3))` deletes and shrinks freely. Treating the flag as "every
+    // index is undeletable" made `delete a[1]` and `a.length = 2` both throw.
+    assert_eq!(
+        value("var a=Object.seal(new Array(3)); [delete a[1], a.length=2, a.length].join()"),
+        "true,2,2"
+    );
+}
+
+/// A non-writable element refuses `[[Set]]` whether or not it is configurable.
+///
+/// §10.1.9.2 step 2 tests `[[Writable]]` alone. Requiring both let a
+/// `{writable: false}` descriptor be overwritten by a plain store, and made `sort` — which
+/// writes every element back — succeed where the specification throws.
+#[test]
+fn a_non_writable_element_refuses_a_store_even_when_configurable() {
+    assert_eq!(
+        eval(
+            "var a=[20,10,30]; Object.defineProperty(a,0,{writable:false}); \
+             try{a.sort(); print('no throw')}catch(e){print(e.name)} print(a.join())"
+        ),
+        "TypeError\n20,10,30\n"
+    );
+    // The sloppy-mode store is silent but equally refused, and the descriptor survives it:
+    // it used to be clobbered back to `writable: true` by the write it should have refused.
+    assert_eq!(
+        value(
+            "var a=[1,2]; Object.defineProperty(a,0,{writable:false}); a[0]=9; \
+             [a[0], Object.getOwnPropertyDescriptor(a,0).writable].join()"
+        ),
+        "1,false"
+    );
+}
+
+/// A store into an element that `defineProperty` moved into the property table has to
+/// update the *table* as well as the vector.
+///
+/// The entry shadows the vector on every read once it exists, so writing only the vector
+/// left the two disagreeing: `a[0] = 99` read back 99 while
+/// `getOwnPropertyDescriptor(a, "0").value` still said 10. Spread over a table and a
+/// vector, "the element" has to be updated in both places.
+#[test]
+fn an_element_with_its_own_descriptor_stays_in_step_with_the_vector() {
+    assert_eq!(
+        value(
+            "var a=[1,2,3]; Object.defineProperty(a,0,{value:10,enumerable:false}); a[0]=99; \
+             [a[0], Object.getOwnPropertyDescriptor(a,0).value].join()"
+        ),
+        "99,99"
+    );
+    // `sort` reaches the same store through `array_store`, so it takes the same path.
+    assert_eq!(
+        value(
+            "var a=[3,1,2]; Object.defineProperty(a,0,{enumerable:false}); a.sort(); \
+             [a.join(), Object.getOwnPropertyDescriptor(a,0).value].join('|')"
+        ),
+        "1,2,3|1"
+    );
+}
+
+/// A shrinking `length` stops at the **highest** non-configurable element.
+///
+/// `ArraySetLength` walks *down* from the old length, so the first element it cannot delete
+/// is the last one in the range; the new length is that index plus one. Using the *lowest*
+/// blocker truncated to `lowest + 1`, which dropped elements that did not have to go:
+/// `[0,1,2]` with fixed indices 1 and 2 ended at length 2 instead of 3.
+#[test]
+fn a_shrinking_length_stops_at_the_highest_element_it_cannot_delete() {
+    assert_eq!(
+        value(
+            "var a=[1,2,3]; Object.defineProperty(a,1,{configurable:false}); \
+             Object.defineProperty(a,2,{configurable:false}); a.length=0; \
+             [a.length, Object.keys(a).join()].join('|')"
+        ),
+        "3|0,1,2"
+    );
+    // One blocker, in strict mode: the assignment throws *and* the array keeps its length —
+    // the reference does not truncate what it refused to delete.
+    assert_eq!(
+        eval(
+            "'use strict'; var a=[1,2,3]; Object.defineProperty(a,2,{configurable:false}); \
+             try{a.length=0}catch(e){print(e.name)} print(a.length)"
+        ),
+        "TypeError\n3\n"
+    );
+}
+
+/// `Array.from` and `Array.prototype.concat` read their source in a specified order.
+///
+/// Both used to gather the elements into a `Vec` first and only then do the observable
+/// work. Four separate cases depend on the interleaving:
+///
+/// * `Array.from` constructs the result *between* reading `length` and reading the first
+///   element (§23.1.2.1 step 6.b), so a source whose getters log sees `lC0` and not `l0C`;
+/// * `concat` writes each element as it reaches it (§23.1.3.2 step 5.c), so a species trap
+///   that deletes a source element mid-copy must see the deletion;
+/// * `concat` still advances the destination index for a **hole** (step 5.c.iv), so a
+///   spreadable with `length: 6` and three elements produces six slots;
+/// * a string read as an array-like goes one **code unit** at a time (§10.4.3).
+#[test]
+fn from_and_concat_read_their_source_in_the_specified_order() {
+    // `lC0`: length getter, then the constructor, then the element getters.
+    assert_eq!(
+        value(
+            "var log=''; function C(){log+='C'} \
+             var a={get length(){log+='l'; return 1}, get 0(){log+='0'; return 'q'}}; \
+             try{Array.from.call(C, a, function(){throw 1})}catch(e){} log"
+        ),
+        "lC0"
+    );
+    // A string with `@@iterator` removed is an array-like of code units, so a surrogate
+    // pair becomes two lone surrogates.
+    assert_eq!(
+        value(
+            "var saved=String.prototype[Symbol.iterator]; \
+             delete String.prototype[Symbol.iterator]; \
+             var a=Array.from('\\uD834\\uDD1E'); \
+             String.prototype[Symbol.iterator]=saved; \
+             [a.length, a[0].charCodeAt(0).toString(16), a[1].charCodeAt(0).toString(16)].join()"
+        ),
+        "2,d834,dd1e"
+    );
+    // `ToLength` saturates at 2^53-1 and `ArrayCreate` then refuses it. Capping to the
+    // engine's own write bound answered a truncated array instead.
+    assert_eq!(
+        throws("Array.from({length: Infinity})")
+            .split(':')
+            .next()
+            .unwrap(),
+        "RangeError"
+    );
+    // A hole advances the destination index rather than being skipped.
+    assert_eq!(
+        value(
+            "var a=(function(x,y,z){return arguments})(1,2,3); \
+             a[Symbol.isConcatSpreadable]=true; Object.defineProperty(a,'length',{value:6}); \
+             var r=[].concat(a); [r.length, 3 in r, r.join()].join('|')"
+        ),
+        "6|false|1,2,3,,,"
+    );
+    // `concat` writes as it goes, so a species `defineProperty` trap that deletes a source
+    // element is visible to the rest of the copy.
+    assert_eq!(
+        value(
+            "var a=[1,2,3]; \
+             a.constructor={[Symbol.species]: function(){ \
+               return new Proxy([], {defineProperty: function(t,k,v){ \
+                 if(String(k)==='0') delete a[1]; return Reflect.defineProperty(t,k,v) }}) }}; \
+             var r=a.concat(); [r.length, 0 in r, 1 in r, 2 in r].join()"
+        ),
+        "3,true,false,true"
+    );
+}
+
+/// A write into a **hole** consults the prototype chain, a write over an element does not.
+///
+/// `Set(O, P, V)` only walks the chain when `O` has no own property at `P`. `shift` moving
+/// element 1 into a hole at index 0 must therefore reach a setter on `Array.prototype[0]`,
+/// while `[1,2].reverse()` writing over existing elements must not. A direct element-vector
+/// store shadowed the setter, and the fix must not cost the dense `fill` path its speed, so
+/// the chain walk is answered once per call rather than once per element.
+#[test]
+fn a_store_into_a_hole_reaches_a_setter_on_the_prototype_chain() {
+    assert_eq!(
+        value(
+            // `got` must not be an array: `Array.prototype[0]`'s setter is on the chain of
+            // every array, so appending to an array from inside it would recurse.
+            "var got={n:0,v:null}; \
+             Object.defineProperty(Array.prototype, '0', {configurable:true, \
+               set:function(v){ got.n++; got.v=v }}); \
+             var a=[/*hole*/,'shift']; a.shift(); \
+             delete Array.prototype[0]; \
+             [got.n, got.v, 0 in a, a.length].join('|')"
+        ),
+        "1|shift|false|1"
+    );
+    // Over an existing element the setter is not consulted at all.
+    assert_eq!(
+        value(
+            "var called=false; \
+             Object.defineProperty(Array.prototype, '0', {configurable:true, \
+               set:function(){ called=true }}); \
+             var a=[1,2]; a.reverse(); \
+             delete Array.prototype[0]; \
+             [called, a.join()].join('|')"
+        ),
+        "false|2,1"
+    );
+}
+
+/// A builtin's own loop still has to reach a setter that refuses the first write.
+///
+/// `fill.call({length: Infinity, set 0(v) { throw 'invoked' }}, 1)` must throw `"invoked"`,
+/// not a `RangeError` about the range: the engine's work bound is a resource guard, and
+/// checking it up front answered before the user's code ever ran.
+#[test]
+fn a_fill_work_bound_does_not_preempt_the_first_setter() {
+    // The throw is a *string*, so what surfaces is that string rather than an error name.
+    assert!(
+        throws(
+            "Array.prototype.fill.call({length: Infinity, \
+             set 0(v) { throw 'invoked' }}, 1)"
+        )
+        .contains("invoked")
+    );
+}
+
 /// The boundaries of the `put_array_el` fast path.
 ///
 /// The fast path is one store instead of `propkey` (integer → string → parsed back) plus

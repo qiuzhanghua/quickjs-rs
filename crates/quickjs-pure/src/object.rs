@@ -2756,6 +2756,18 @@ pub struct ObjectData {
     /// non-writable element is recorded in the property table instead, which is what
     /// `Object.defineProperty(a, "3", {configurable: false})` does.
     pub elements_writable: bool,
+    /// Whether array elements may be deleted or re-described.
+    ///
+    /// Kept apart from [`ObjectData::elements_writable`] because the two integrity levels
+    /// differ exactly there: `Object.seal` clears *this* one and leaves the values
+    /// writable, while `Object.freeze` clears both. Conflating them is what made
+    /// `Object.seal([3,1,2]).sort()` a `TypeError`.
+    ///
+    /// `pub(crate)` rather than `pub`: unlike the flags above it, this one is not part of
+    /// the published surface — nothing an embedder does needs to ask how sealing differs
+    /// from freezing, and adding it as promised API for an internal mechanism is a promise
+    /// with no caller. The older flags stay `pub` because they already are.
+    pub(crate) elements_configurable: bool,
     /// Whether any element of this array has a descriptor of its own — an accessor, or a
     /// `writable`/`enumerable`/`configurable` that is not the default.
     ///
@@ -2914,6 +2926,7 @@ impl JsObject {
                 kind,
                 extensible: true,
                 elements_writable: true,
+                elements_configurable: true,
                 element_descriptors: false,
                 length_writable: true,
                 home_object: None,
@@ -3404,38 +3417,66 @@ impl JsObject {
     /// and the debug printer reports. A store *of* `undefined` is a real element.
     pub fn array_set(&self, heap: &js_gc::Heap, index: usize, value: Value) -> bool {
         let mut data = self.data.borrow_mut();
-        match &mut data.kind {
-            ObjectKind::Array { elements, length } => {
-                let before = elements.capacity();
-                // Growing has to fill the gap, and filling it means the vector really does
-                // hold `index + 1` slots — a store at `2^32-2` is 68 GB whatever the length
-                // field says, which is why the reference's allocation fails there. Refuse
-                // instead of aborting the process, and let the caller take the sparse path
-                // (an ordinary property plus a longer `length`).
-                //
-                // The bound is checked for *both* branches. It used to be checked only when
-                // the index was past `length`, on the reasoning that an index inside the
-                // length is at most `length` — true, and useless once `length` is 2^32-1:
-                // `a.length` can be set to 4 billion without allocating anything, so the
-                // very next store inside it asked for a 68 GB vector. That took eight
-                // seconds and tens of gigabytes to discover.
-                if index + 1 > ARRAY_ELEMENT_LIMIT {
-                    return false;
-                }
-                if index >= *length {
-                    elements.resize(index + 1, Value::Hole);
-                    *length = elements.len();
-                } else if index >= elements.len() {
-                    // Inside the logical length but past the dense prefix: a hole that is
-                    // being filled, so the vector has to catch up first.
-                    elements.resize(index + 1, Value::Hole);
-                }
-                elements[index] = value;
-                charge_capacity::<Value>(heap, before, elements.capacity());
-                true
+        let (written, synced) = {
+            let ObjectData {
+                kind,
+                props,
+                element_descriptors,
+                ..
+            } = &mut *data;
+            let ObjectKind::Array { elements, length } = kind else {
+                return false;
+            };
+            let before = elements.capacity();
+            // Growing has to fill the gap, and filling it means the vector really does
+            // hold `index + 1` slots — a store at `2^32-2` is 68 GB whatever the length
+            // field says, which is why the reference's allocation fails there. Refuse
+            // instead of aborting the process, and let the caller take the sparse path
+            // (an ordinary property plus a longer `length`).
+            //
+            // The bound is checked for *both* branches. It used to be checked only when
+            // the index was past `length`, on the reasoning that an index inside the
+            // length is at most `length` — true, and useless once `length` is 2^32-1:
+            // `a.length` can be set to 4 billion without allocating anything, so the
+            // very next store inside it asked for a 68 GB vector. That took eight
+            // seconds and tens of gigabytes to discover.
+            if index + 1 > ARRAY_ELEMENT_LIMIT {
+                return false;
             }
-            _ => false,
+            if index >= *length {
+                elements.resize(index + 1, Value::Hole);
+                *length = elements.len();
+            } else if index >= elements.len() {
+                // Inside the logical length but past the dense prefix: a hole that is
+                // being filled, so the vector has to catch up first.
+                elements.resize(index + 1, Value::Hole);
+            }
+            let stored = value.clone();
+            elements[index] = value;
+            charge_capacity::<Value>(heap, before, elements.capacity());
+            // A `defineProperty` that gave this index an attribute of its own left the
+            // *table* holding the value and blanked the slot to a hole; the table entry
+            // then shadows the vector on every read. Writing only the vector made the two
+            // disagree — `a[0] = 99` read back 99 while
+            // `getOwnPropertyDescriptor(a, "0").value` still said 10. Only a writable data
+            // entry needs the copy: an accessor is not a slot at all (and never reaches
+            // here), and a non-writable one has already been refused by the caller.
+            //
+            // The `Hole` case is excluded on purpose: it is how
+            // `[[DefineOwnProperty]]` blanks a slot after moving an index into the table,
+            // and copying that into the descriptor would make the element read as `Hole`.
+            let synced = *element_descriptors
+                && !matches!(stored, Value::Hole)
+                && sync_element_property(props, index, stored);
+            (true, synced)
+        };
+        if synced {
+            // The value changed in the table, so anything that remembered "the data
+            // property at slot N of this object" has to revalidate. `bump_props` is the
+            // invalidation every other table mutation uses.
+            data.bump_props();
         }
+        written
     }
 
     /// Store an element, honouring its attributes, reporting whether it happened.
@@ -3926,6 +3967,19 @@ impl JsObject {
         self.data.borrow_mut().elements_writable = writable;
     }
 
+    /// Whether array elements may be deleted — `Object.seal` clears this, `Object.freeze`
+    /// clears it too.
+    ///
+    /// `pub(crate)`: see [`ObjectData::elements_configurable`].
+    pub(crate) fn elements_configurable(&self) -> bool {
+        self.data.borrow().elements_configurable
+    }
+
+    /// Record whether array elements may be deleted.
+    pub(crate) fn set_elements_configurable(&self, configurable: bool) {
+        self.data.borrow_mut().elements_configurable = configurable;
+    }
+
     /// The attributes recorded for an array index, if `defineProperty` set any.
     pub fn element_attributes(&self, index: u32) -> Option<Property> {
         self.own_property(&index.to_string())
@@ -3938,11 +3992,52 @@ impl JsObject {
     /// it to be non-configurable. `Object.defineProperty(a, "3", {configurable: false})`
     /// leaves `a[3]` writable and yet undeletable, so `a.length = 2` must fail.
     pub fn element_is_undeletable(&self, index: u32) -> bool {
-        if !self.elements_writable() {
+        // A hole is not an own property at all, so deleting it always succeeds — even on a
+        // sealed array, where every *existing* element is non-configurable. Treating the
+        // flag as "every index is undeletable" made `Object.seal(new Array(3))` refuse
+        // `delete a[1]` and refuse `a.length = 2`.
+        if !self.element_is_present(index) {
+            return false;
+        }
+        if !self.elements_configurable() {
             return true;
         }
         self.element_attributes(index)
             .is_some_and(|property| !property.configurable)
+    }
+
+    /// Whether own element `index` exists. A hole is not an own property, in the vector or
+    /// in the table.
+    fn element_is_present(&self, index: u32) -> bool {
+        if self.has_own_key(&PropertyKey::from(index.to_string())) {
+            return true;
+        }
+        matches!(self.array_get(index as usize), Some(value) if !matches!(value, Value::Hole))
+    }
+
+    /// The highest own element in `from..below`, if there is one.
+    ///
+    /// This is what a shrinking `length` collides with on a sealed or frozen array: every
+    /// existing element is non-configurable, but a hole is nothing to delete. The vector
+    /// holds the dense prefix and its trailing holes are skipped, so the scan is bounded by
+    /// the *stored* slots rather than by `length` — which for a sparse array stays small.
+    fn last_present_at_or_above(&self, from: usize, below: usize) -> Option<usize> {
+        let top = below.min(self.array_allocated());
+        if top > from {
+            for index in (from..top).rev() {
+                if matches!(self.array_get(index), Some(value) if !matches!(value, Value::Hole)) {
+                    return Some(index);
+                }
+            }
+        }
+        let data = self.data.borrow();
+        data.props
+            .iter()
+            .filter_map(|(key, _)| {
+                let index = key.as_str().and_then(array_index)? as usize;
+                (index >= from && index < below).then_some(index)
+            })
+            .max()
     }
 
     /// The lowest index at or above `from` whose element cannot be deleted.
@@ -3954,8 +4049,9 @@ impl JsObject {
     /// times. Only two things can be undeletable — a frozen object (every element) and an
     /// index with a recorded descriptor (a handful) — so this looks at exactly those.
     pub fn first_undeletable_at_or_above(&self, from: usize) -> Option<usize> {
-        if !self.elements_writable() {
-            return Some(from);
+        if !self.elements_configurable() {
+            // Every present element is non-configurable now, but a hole is not an element.
+            return self.first_present_at_or_above(from);
         }
         let data = self.data.borrow();
         data.props
@@ -3963,6 +4059,30 @@ impl JsObject {
             .filter_map(|(key, property)| {
                 let index = key.as_str().and_then(array_index)? as usize;
                 (index >= from && !property.configurable).then_some(index)
+            })
+            .min()
+    }
+
+    /// The lowest own element at or above `from`, if there is one.
+    fn first_present_at_or_above(&self, from: usize) -> Option<usize> {
+        let allocated = self.array_allocated();
+        let dense = (from..allocated).find(
+            |index| matches!(self.array_get(*index), Some(value) if !matches!(value, Value::Hole)),
+        );
+        let sparse = self.lowest_table_index_at_or_above(from);
+        match (dense, sparse) {
+            (Some(dense), Some(sparse)) => Some(dense.min(sparse)),
+            (dense, sparse) => dense.or(sparse),
+        }
+    }
+
+    fn lowest_table_index_at_or_above(&self, from: usize) -> Option<usize> {
+        let data = self.data.borrow();
+        data.props
+            .iter()
+            .filter_map(|(key, _)| {
+                let index = key.as_str().and_then(array_index)? as usize;
+                (index >= from).then_some(index)
             })
             .min()
     }
@@ -3975,8 +4095,9 @@ impl JsObject {
         if below <= from {
             return None;
         }
-        if !self.elements_writable() {
-            return Some(below - 1);
+        if !self.elements_configurable() {
+            // Every *present* element is non-configurable; a hole is nothing to delete.
+            return self.last_present_at_or_above(from, below);
         }
         let data = self.data.borrow();
         data.props
@@ -3991,13 +4112,19 @@ impl JsObject {
     /// Whether a store at `index` would be rejected.
     ///
     /// An element is locked either by `Object.freeze` on the whole object or by a
-    /// non-configurable, non-writable descriptor recorded for that one index.
+    /// non-writable descriptor recorded for that one index.
     pub fn element_is_locked(&self, index: u32) -> bool {
         if !self.elements_writable() {
             return true;
         }
         self.element_attributes(index)
-            .is_some_and(|property| !property.writable && !property.configurable)
+            // §10.1.9.2 step 2: *any* non-writable data property refuses `[[Set]]`, whether
+            // or not it is also non-configurable. Requiring both let a `{writable: false}`
+            // element be overwritten by a plain store, so
+            // `Object.defineProperty(a, 0, {writable: false}); a.sort()` succeeded where the
+            // specification throws a `TypeError`. An accessor is not locked here — it has a
+            // setter to run, and the callers check for one before asking.
+            .is_some_and(|property| !property.is_accessor() && !property.writable)
     }
 
     /// The own property *names*, in definition order. Symbol keys are excluded:
@@ -4380,6 +4507,31 @@ fn drop_sparse_indices(props: &mut Vec<(PropertyKey, Property)>, length: usize) 
         None => true,
     });
     props.len() != before
+}
+
+/// Copy a stored element into its own table entry, when the entry is a writable data
+/// property for that same index.
+///
+/// The table entry, not the vector slot, is what every read and every
+/// `getOwnPropertyDescriptor` sees once `defineProperty` has given the index attributes of
+/// its own — so a store that only wrote the vector left the two disagreeing. Answers
+/// whether anything changed.
+fn sync_element_property(
+    props: &mut [(PropertyKey, Property)],
+    index: usize,
+    value: Value,
+) -> bool {
+    let Some((_, property)) = props
+        .iter_mut()
+        .find(|(key, _)| key.as_str().and_then(array_index) == Some(index as u32))
+    else {
+        return false;
+    };
+    if property.is_accessor() || !property.writable {
+        return false;
+    }
+    property.value = Some(value);
+    true
 }
 
 /// Tell the heap that a container's payload changed in place.
