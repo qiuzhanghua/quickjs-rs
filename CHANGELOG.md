@@ -2,6 +2,67 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.28.7 — 2026-12-18
+
+**`ToPropertyDescriptor` 现在按规范走 `HasProperty` + `Get`，模式里计算属性名之后的属性也不再读到
+`undefined`。** `test/staging` **1248 → 1252/1384（+4 / −0）**；`built-ins` **18406/18406**、
+`language` **23740/23740**、`intl402` **3386/3394**、上游差分 **91/97** 全部不变。
+`scripts/check.sh` exit 0。**patch**。
+
+### 症状与真因（一）：描述符只做了 `Get`，没做 `HasProperty`
+
+```js
+Object.defineProperty({}, "x", proxyThing);
+// 参考的可观察序列：
+// has enumerable, get enumerable, has configurable, get configurable,
+// has value, get value, has writable, get writable, has get, has set
+// 改前：直接 get value, get writable, …（少了每个 has，顺序也不同）
+```
+
+§6.2.6.5 每一条都是 `If HasProperty(Obj, "value"), then set desc.[[Value]] to
+Get(Obj, "value")`。两半都在脚本可见的 proxy 上可观察，而旧代码只跑了 `Get`；起点也从 `get`
+开始而不是 `value`。改成先按规范顺序（`value`, `writable`, `enumerable`, `configurable`,
+`get`, `set`）逐个 `HasProperty` + `Get`，并把结果存下来——顺带修掉「同一个字段被读两遍」，
+那会让计数翻倍。
+
+### 症状与真因（二）：trap 收到的描述符多带一个 `get`，顺序也不对
+
+```js
+Object.defineProperty(new Proxy({}, {defineProperty(t,k,d){ print(Object.getOwnPropertyNames(d)) }}),
+                      "foo", {configurable: true, set: function(){}});
+// 参考 ["set","configurable"]，改前 ["get","set","configurable"]
+```
+
+`descriptor_from_property` 对 accessor 无条件写 `get` 和 `set` 两个字段。可一个部分描述符只
+命名它自己的那几项，`Object.getOwnPropertyNames` 又是按插入序报的。改成按 `descriptor_fields`
+只写被命名的那些；accessor 的判定也从「有没有值」改成「是否命名了 `get`/`set`」——否则
+`{set: f}` 会被当成数据属性。
+
+### 症状与真因（三）：模式里计算属性名之后的属性读到 `undefined`
+
+```js
+let {[k]: v, b} = {a:1, b:2}          // 参考 b=2，改前 b=undefined
+let {[k]: v, b: b2} = {a:1, b:2}      // 改前 TypeError: cannot read property 'b' of undefined
+```
+
+解构对象时源要被读两次：一次读、一次留给下一个属性。`nested`（`let`/`const`，或嵌套模式）是
+「上面那个 `dup` 可以省掉」的情形，前提是读取指令自己保留一份源。字面量键那一支用
+`get_field2` 做到了，**计算键那一支用 `get_array_el`，把源吃掉了**。所以只要模式里出现
+`[表达式]: x`，它后面的属性就全部读自 `undefined`
+（`staging/sm/object/values-entries-lazy-props.js` 的 `for (let {object, [method]: expected} of …)`）。
+
+### 改法
+
+1. 新增 `descriptor_field`：`HasProperty` 为假答 `None`，为真答 `Some(Get(…))`；
+   `define_property_on` 按 `enumerable, configurable, value, writable, get, set` 取一次并全程复用
+   （规范顺序，且每个名字恰好一问）。
+2. `descriptor_from_property` 对 accessor 只写被命名的 `get`/`set`；accessor 判定改用
+   `descriptor_fields.has_get() || has_set()`。
+3. 对象模式的 `PropName::Computed` 分支在 `nested` 时改用 `get_array_el2`。
+
+回归测试两条：`a_descriptor_is_walked_the_way_to_property_descriptor_says`（4 例）、
+`a_property_after_a_computed_key_in_a_pattern_reads_from_the_right_source`（4 例）。
+
 ## v0.28.6 — 2026-12-18
 
 **`RegExp.prototype.source` 现在会把 `/…/` 里放不下的字符转义成能重新解析的形式。**

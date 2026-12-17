@@ -6810,3 +6810,80 @@ fn regexp_source_escapes_what_a_literal_could_not_carry() {
         "true\n"
     );
 }
+
+#[test]
+fn a_descriptor_is_walked_the_way_to_property_descriptor_says() {
+    // §6.2.6.5 writes every clause as `If HasProperty(Obj, "value") …`. Both halves are
+    // observable on a scriptable proxy, and the walk order is too — the earlier code ran
+    // only the `Get`, and started at `get` rather than at `value`
+    // (`staging/sm/object/defineProperty-proxy.js` counts the calls).
+    assert_eq!(
+        eval(
+            "var log = []; \
+              var p = new Proxy({enumerable:true,configurable:true,value:3,writable:true}, {\
+                  has:function(t,id){ log.push('has ' + id); return id in t }, \
+                  get:function(t,id){ log.push('get ' + id); return t[id] } }); \
+              Object.defineProperty({}, 'x', p); \
+              print(log.join(','))"
+        ),
+        "has enumerable,get enumerable,has configurable,get configurable,has value,get value,\
+has writable,get writable,has get,has set\n"
+    );
+    // A descriptor names only its own halves, and `Object.getOwnPropertyNames(desc)` in the
+    // trap sees them in the spec's order (`staging/sm/object/property-descriptor-order.js`).
+    assert_eq!(
+        eval(
+            "var p = new Proxy({}, { defineProperty:function(t,k,d){ \
+                  print(Object.getOwnPropertyNames(d).join(',')); return true } }); \
+              Object.defineProperty(p, 'foo', {configurable:true, set:function(){}})"
+        ),
+        "set,configurable\n"
+    );
+    assert_eq!(
+        eval(
+            "var p = new Proxy({}, { defineProperty:function(t,k,d){ \
+                  print(Object.getOwnPropertyNames(d).join(',')); return true } }); \
+              Object.defineProperty(p, 'foo', {get:function(){}, enumerable:true})"
+        ),
+        "get,enumerable\n"
+    );
+    // …and the data half keeps the reference's `value, writable, enumerable, configurable`.
+    assert_eq!(
+        eval(
+            "var p = new Proxy({}, { defineProperty:function(t,k,d){ \
+                  print(Object.getOwnPropertyNames(d).join(',')); return true } }); \
+              Object.defineProperty(p, 'foo', {value:1, writable:true, enumerable:true, \
+                                               configurable:true})"
+        ),
+        "value,writable,enumerable,configurable\n"
+    );
+}
+
+#[test]
+fn a_property_after_a_computed_key_in_a_pattern_reads_from_the_right_source() {
+    // `nested` is the case where the `dup` of the source is skipped because the read was
+    // expected to keep its own copy — the literal-key arm did that with `get_field2`, and
+    // the computed arm did not. So every *later* property of the pattern read from
+    // `undefined` (`staging/sm/object/values-entries-lazy-props.js`).
+    assert_eq!(
+        eval("var k = 'a'; let {[k]: v, b} = {a:1, b:2}; print(v, b)"),
+        "1 2\n"
+    );
+    assert_eq!(
+        eval("var k = 'a'; let {[k]: v, b: b2} = {a:1, b:2}; print(v, b2)"),
+        "1 2\n"
+    );
+    // …including through a `for-of` head, which is where the staging test reads it.
+    assert_eq!(
+        eval(
+            "var k = 'a'; \
+              for (let {[k]: v, b} of [{a:1, b:2}]) print(v, b)"
+        ),
+        "1 2\n"
+    );
+    // A shorthand before the computed key was already fine; keep it that way.
+    assert_eq!(
+        eval("var k = 'b'; let {a, [k]: v} = {a:1, b:2}; print(a, v)"),
+        "1 2\n"
+    );
+}

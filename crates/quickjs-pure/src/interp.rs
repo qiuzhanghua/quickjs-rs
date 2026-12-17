@@ -9096,11 +9096,28 @@ impl<'a> Interp<'a> {
         let names = |field: fn(&crate::object::DescriptorFields) -> bool| {
             fields.is_none_or(|fields| field(&fields))
         };
-        if property.is_accessor() {
-            let getter = property.getter.clone().unwrap_or(Value::Undefined);
-            let setter = property.setter.clone().unwrap_or(Value::Undefined);
-            object.define_data("get", getter);
-            object.define_data("set", setter);
+        // Accessor-ness for a *partial* descriptor is which fields it names, not which
+        // halves hold a value: `{configurable: true, set: f}` must not bring a `get` along.
+        let accessor = match fields {
+            Some(fields) => fields.has_get() || fields.has_set(),
+            None => property.is_accessor(),
+        };
+        if accessor {
+            // Only the halves the descriptor actually names. Building both made every
+            // accessor descriptor arrive with `get` in front — `{configurable: true,
+            // set: f}` reached the trap as `["get", "set", "configurable"]` where the
+            // reference answers `["set", "configurable"]`, and
+            // `Object.getOwnPropertyNames(desc)` shows the difference
+            // (`staging/sm/object/property-descriptor-order.js`). The insertion order here
+            // is the spec's: `get`, `set`, then the two generic attributes.
+            if names(|fields| fields.has_get()) {
+                let getter = property.getter.clone().unwrap_or(Value::Undefined);
+                object.define_data("get", getter);
+            }
+            if names(|fields| fields.has_set()) {
+                let setter = property.setter.clone().unwrap_or(Value::Undefined);
+                object.define_data("set", setter);
+            }
         } else {
             if names(|fields| fields.has_value()) {
                 let value = property.value.clone().unwrap_or(Value::Undefined);

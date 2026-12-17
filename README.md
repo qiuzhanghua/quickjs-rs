@@ -24,6 +24,16 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.28.7**（patch）—— **`ToPropertyDescriptor` 按规范走 `HasProperty` + `Get`；模式里
+  计算属性名之后的属性不再读到 `undefined`。** §6.2.6.5 每一条都是 `If HasProperty(Obj, "value"),
+  then set desc.[[Value]] to Get(Obj, "value")`，而旧代码只跑了 `Get`、起点还从 `get` 开始——
+  proxy 上两半都可观察，`staging/sm/object/defineProperty-proxy.js` 数的就是调用序列。trap 收到
+  的描述符也多带一个 `get`：accessor 分支无条件写 `get`/`set`，可部分描述符只该命名它自己那几项
+  （`{configurable:true, set:f}` 应当是 `["set","configurable"]`）。第三处是解构：源要读两次，
+  `nested` 是「省掉 `dup`、让读取指令自己留一份」的情形——字面量键用 `get_field2` 做到了，
+  计算键却用 `get_array_el` 把源吃掉了，于是 `[k]: x` 之后的所有属性都读自 `undefined`。
+  `test/staging` **1248 → 1252/1384**（+4 / −0），两个主套件仍 **18406/18406** 与
+  **23740/23740**、`intl402` 仍 **3386/3394**、上游差分仍 **91/97**；patch。
 - 📌 **v0.28.6**（patch）—— **`RegExp.prototype.source` 把 `/…/` 里放不下的字符转义成能
   重新解析的形式。** §22.2.6.13 的 `EncodeCompileTimeString` 要求 `eval("/" + source + "/")`
   还能解析，但三处不满足：U+2028/U+2029 是 `LineTerminator` 却被原样输出（参考也一样，

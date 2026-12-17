@@ -942,8 +942,20 @@ pub fn define_property_on(
     // only attributes (`{configurable: false}`) must still see the current value rather
     // than fall back to `undefined` and blank the element.
     let previous = crate::object::own_property_including_array(object, &key);
-    let getter = interp.get_property(&descriptor, "get")?;
-    let setter = interp.get_property(&descriptor, "set")?;
+    // §6.2.6.5 `ToPropertyDescriptor`, in the spec's order, with `HasProperty` before
+    // every `Get`. Both halves are observable and both were wrong: reading `get` straight
+    // away ran one `get get` on a descriptor proxy where the spec asks `has get` first
+    // (`staging/sm/object/defineProperty-proxy.js` counts the exact call sequence), and
+    // starting at `get` reordered the whole walk — a descriptor written
+    // `{enumerable, configurable, value, writable}` was visited
+    // `enumerable, configurable, value, writable, get, set` where the reference visits
+    // `value, writable, enumerable, configurable, get, set`.
+    let enumerable = descriptor_field(interp, &descriptor, "enumerable")?;
+    let configurable = descriptor_field(interp, &descriptor, "configurable")?;
+    let value = descriptor_field(interp, &descriptor, "value")?;
+    let writable = descriptor_field(interp, &descriptor, "writable")?;
+    let getter = descriptor_field(interp, &descriptor, "get")?;
+    let setter = descriptor_field(interp, &descriptor, "set")?;
     // ToPropertyDescriptor: a `get`/`set` that is present must be callable. `undefined`
     // means "absent" and is allowed, but `get: null` is a TypeError — accepting it stored
     // a non-callable getter that no read could run.
@@ -960,25 +972,25 @@ pub fn define_property_on(
     // turned it into a data property, so `getOwnPropertyDescriptor` came back with
     // `value`/`writable` where the test reads `get`/`set`
     // (`defineProperty/15.2.3.6-4-430` and its siblings).
+    // `descriptor_field` answers `Some` only when the name is *present*, so this is the
+    // `HasProperty` test the spec's step 6 asks for.
     let has_get = getter.is_some();
     let has_set = setter.is_some();
+    let has_value = value.is_some();
+    let has_writable = writable.is_some();
     // An accessor property *stays* an accessor when the descriptor only touches the
     // generic attributes. `Object.defineProperty(o, "e", {enumerable: true})` on an
     // accessor must keep the getter: ValidateAndApplyPropertyDescriptor step 9 says a
     // descriptor with no `[[Value]]`/`[[Writable]]`/`[[Get]]`/`[[Set]]` only updates
     // `[[Enumerable]]`/`[[Configurable]]`. Deciding `has_accessor` from the descriptor
     // alone converted the property to a data property and blanked its value.
-    let descriptor_is_data = interp.get_property(&descriptor, "value")?.is_some()
-        || interp.get_property(&descriptor, "writable")?.is_some();
+    let descriptor_is_data = has_value || has_writable;
     let has_accessor = has_get
         || has_set
         || (previous.as_ref().is_some_and(|p| p.is_accessor()) && !descriptor_is_data);
     // A descriptor may not be both kinds: `{value: 12, set: f}` is a TypeError, which
     // `ToPropertyDescriptor` refuses rather than silently preferring one half.
-    if has_accessor
-        && (interp.get_property(&descriptor, "value")?.is_some()
-            || interp.get_property(&descriptor, "writable")?.is_some())
-    {
+    if (has_get || has_set) && (has_value || has_writable) {
         return Err(interp.type_error("cannot have both a value and a getter/setter"));
     }
     // A proxy must be handed the **partial** descriptor, not this merged one.
@@ -1013,29 +1025,42 @@ pub fn define_property_on(
                 .is_some());
     if partial {
         let named = crate::object::DescriptorFields::new()
-            .value(interp.get_property(&descriptor, "value")?.is_some())
-            .writable(interp.get_property(&descriptor, "writable")?.is_some())
-            .enumerable(interp.get_property(&descriptor, "enumerable")?.is_some())
-            .configurable(interp.get_property(&descriptor, "configurable")?.is_some())
+            .value(has_value)
+            .writable(has_writable)
+            .enumerable(enumerable.is_some())
+            .configurable(configurable.is_some())
             .get(has_get)
             .set(has_set);
+        // The four generic attributes keep the spec's insertion order — `enumerable`,
+        // `configurable` — rather than the struct's field order, because this `Property`
+        // is what the proxy trap receives as its `desc` argument and
+        // `Object.getOwnPropertyNames(desc)` lists it in insertion order. The reference
+        // answers `["set", "configurable"]` for `{configurable: true, set: f}`, not
+        // `["get", "set", "configurable"]`, and building the record with `get` first put a
+        // spurious `get` in front of every accessor descriptor
+        // (`staging/sm/object/property-descriptor-order.js`).
         let property = if has_accessor {
-            Property {
-                getter,
-                setter,
+            let mut property = Property {
                 value: None,
                 writable: false,
-                enumerable: descriptor_bool(interp, &descriptor, "enumerable")?.unwrap_or(false),
-                configurable: descriptor_bool(interp, &descriptor, "configurable")?
+                enumerable: enumerable.map(|value| value.to_boolean()).unwrap_or(false),
+                configurable: configurable
+                    .map(|value| value.to_boolean())
                     .unwrap_or(false),
+                getter: None,
+                setter: None,
                 descriptor_fields: Some(named),
-            }
+            };
+            property.getter = getter;
+            property.setter = setter;
+            property
         } else {
             Property {
-                value: interp.get_property(&descriptor, "value")?,
-                writable: descriptor_bool(interp, &descriptor, "writable")?.unwrap_or(false),
-                enumerable: descriptor_bool(interp, &descriptor, "enumerable")?.unwrap_or(false),
-                configurable: descriptor_bool(interp, &descriptor, "configurable")?
+                value,
+                writable: writable.map(|value| value.to_boolean()).unwrap_or(false),
+                enumerable: enumerable.map(|value| value.to_boolean()).unwrap_or(false),
+                configurable: configurable
+                    .map(|value| value.to_boolean())
                     .unwrap_or(false),
                 getter: None,
                 setter: None,
@@ -1063,18 +1088,21 @@ pub fn define_property_on(
             .or_else(|| previous.as_ref().filter(|_| across || same_kind).map(pick))
             .unwrap_or(false)
     };
+    // The values parsed at the top, so each field is read exactly once — a descriptor
+    // proxy must see one `has`/`get` pair per name, and re-reading here doubled every
+    // count (`staging/sm/object/defineProperty-proxy.js`).
     let enumerable = inherited(
-        descriptor_bool(interp, &descriptor, "enumerable")?,
+        enumerable.map(|value| value.to_boolean()),
         |p| p.enumerable,
         true,
     );
     let configurable = inherited(
-        descriptor_bool(interp, &descriptor, "configurable")?,
+        configurable.map(|value| value.to_boolean()),
         |p| p.configurable,
         true,
     );
     let writable = inherited(
-        descriptor_bool(interp, &descriptor, "writable")?,
+        writable.map(|value| value.to_boolean()),
         |p| p.writable,
         false,
     );
@@ -1095,7 +1123,7 @@ pub fn define_property_on(
             descriptor_fields: None,
         }
     } else {
-        let value = match interp.get_property(&descriptor, "value")? {
+        let value = match value {
             Some(value) => value,
             None => previous
                 .as_ref()
@@ -1371,6 +1399,33 @@ pub(crate) fn same_accessor_half(left: &Option<Value>, right: &Option<Value>) ->
 }
 
 /// One boolean field of a property descriptor, or `None` when it is absent.
+/// One field of a property descriptor: `HasProperty` first, then `Get`.
+///
+/// §6.2.6.5 `ToPropertyDescriptor` writes every clause as
+/// `If HasProperty(Obj, "value"), then set desc.[[Value]] to Get(Obj, "value")`. Both
+/// halves are observable on a scriptable proxy, and the earlier code only ever ran the
+/// `Get` — so a descriptor proxy saw one `get` where the spec asks `has` **and** `get`,
+/// and the walk started at `get` rather than at `value`
+/// (`staging/sm/object/defineProperty-proxy.js` asserts the exact call log).
+///
+/// `None` means the name is absent; `Some(Undefined)` means it is present and `undefined`.
+/// That distinction is the whole point of a descriptor's "has" test.
+fn descriptor_field(
+    interp: &mut Interp<'_>,
+    descriptor: &Gc<JsObject>,
+    field: &str,
+) -> JsResult<Option<Value>> {
+    let key = PropertyKey::from(field);
+    if !interp.has_property_key(descriptor, &key)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        interp
+            .get_property(descriptor, field)?
+            .unwrap_or(Value::Undefined),
+    ))
+}
+
 fn descriptor_bool(
     interp: &mut Interp<'_>,
     descriptor: &Gc<JsObject>,

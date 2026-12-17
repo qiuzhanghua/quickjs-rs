@@ -5485,7 +5485,23 @@ impl Compiler {
                         self.emit(Opcode::ToPropkey, &[]);
                     }
                     self.pin_pending_binding(&mut pinned);
-                    self.emit(Opcode::GetArrayEl, &[]);
+                    // `get_array_el2`, not `get_array_el`, when `nested`: the source has to
+                    // survive for the pattern's *next* property, and `nested` is exactly the
+                    // case where the `dup` above was skipped because the read was expected to
+                    // keep its own copy. The literal-key arm honours that with
+                    // `get_field2`; this one did not, so every property after a computed key
+                    // read from `undefined` — `let {[k]: v, b} = {a:1,b:2}` gave
+                    // `b === undefined`, and `{b: b2}` threw "cannot read property 'b' of
+                    // undefined" (`staging/sm/object/values-entries-lazy-props.js` uses
+                    // `for (let {object, [method]: expected} of …)`).
+                    self.emit(
+                        if nested {
+                            Opcode::GetArrayEl2
+                        } else {
+                            Opcode::GetArrayEl
+                        },
+                        &[],
+                    );
                 }
                 PropName::Private(_) => {
                     return Err(SyntaxError::new(

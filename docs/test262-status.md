@@ -5079,3 +5079,49 @@ RegExp("\\\n").source                                // "\\\\n"，应当是 "\\n
 原样输出，行终止符换成转义字母），`in_class` 由 `[`/`]` 维护（类里的 `/` 不转义）。
 
 **回归测试**：`regexp_source_escapes_what_a_literal_could_not_carry`（4 例）。
+
+### 4.72j `ToPropertyDescriptor` 少了 `HasProperty`；模式里计算键之后的属性读错源（✅ 已修，staging +4 / −0）
+
+三处，前两处同源。
+
+#### (1) 只做了 `Get`，没做 `HasProperty`
+
+```js
+Object.defineProperty({}, "x", loggingProxy);
+// 参考：has enumerable, get enumerable, has configurable, get configurable,
+//       has value, get value, has writable, get writable, has get, has set
+// 改前：直接 get value, get writable, … —— 少了每个 has，顺序也不同
+```
+
+§6.2.6.5 每一条都是 `If HasProperty(Obj, "value"), then set desc.[[Value]] to
+Get(Obj, "value")`。两半在脚本可见的 proxy 上都可观察，而旧代码只跑了 `Get`；起点也从
+`get` 开始而不是 `value`。顺带还有「同一字段读两遍」——合并阶段又 `get_property` 了一次，
+计数因此翻倍。
+
+**改法**：新增 `descriptor_field`（`HasProperty` 为假答 `None`，为真答 `Some(Get(…))`），
+`define_property_on` 按 `enumerable, configurable, value, writable, get, set` 各取一次、
+全程复用。
+
+#### (2) trap 收到的描述符多一个 `get`
+
+`descriptor_from_property` 的 accessor 分支无条件写 `get` 和 `set`。可部分描述符只命名它自己
+那几项，`Object.getOwnPropertyNames` 按插入序报——于是 `{configurable:true, set:f}` 到手是
+`["get","set","configurable"]` 而不是 `["set","configurable"]`。accessor 的判定也从「有没有值」
+改成「是否命名了 `get`/`set`」，否则 `{set: f}` 会被当成数据属性。
+
+#### (3) 计算键之后的属性读自 `undefined`
+
+```js
+let {[k]: v, b} = {a:1, b:2}        // 参考 b=2，改前 b=undefined
+let {[k]: v, b: b2} = {a:1, b:2}    // 改前 TypeError: cannot read property 'b' of undefined
+```
+
+解构对象时源要读两次：一次读、一次留给下一个属性。`nested`（`let`/`const`，或嵌套模式）是
+「省掉上面那个 `dup`」的情形，前提是读取指令自己保留一份源。字面量键用 `get_field2` 做到了，
+**计算键用 `get_array_el`，把源吃掉了**。于是模式里只要出现 `[表达式]: x`，它后面的属性全部读自
+`undefined`（`values-entries-lazy-props.js` 的 `for (let {object, [method]: expected} of …)`）。
+
+**改法**：计算键分支在 `nested` 时改用 `get_array_el2`。
+
+**回归测试**：`a_descriptor_is_walked_the_way_to_property_descriptor_says`（4 例）、
+`a_property_after_a_computed_key_in_a_pattern_reads_from_the_right_source`（4 例）。
