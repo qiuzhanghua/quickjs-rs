@@ -24,6 +24,15 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.28.6**（patch）—— **`RegExp.prototype.source` 把 `/…/` 里放不下的字符转义成能
+  重新解析的形式。** §22.2.6.13 的 `EncodeCompileTimeString` 要求 `eval("/" + source + "/")`
+  还能解析，但三处不满足：U+2028/U+2029 是 `LineTerminator` 却被原样输出（参考也一样，
+  `staging/sm/RegExp/source.js`、`toString.js` 断言的是转义形式）、字符类里的 `/` 不需要
+  转义却被加了反斜杠（`[/]` 的 source 变成 `[\\/]`）、以及模式里已有的反斜杠本身就是那个
+  转义（`RegExp("\\\n")` 应当答 `\n` 而不是 `\\n`）。`escaped_source` 因此改成状态机：
+  记住上一个字符是不是反斜杠、以及是否在字符类里。`test/staging` **1245 → 1248/1384**
+  （+3 / −0），两个主套件仍 **18406/18406** 与 **23740/23740**、`intl402` 仍 **3386/3394**、
+  上游差分仍 **91/97**；patch。
 - 📌 **v0.28.5**（patch）—— **`super.x` 现在可以当解构 / `for-of` 的赋值目标。**
   `super.x = v` 走的是 `put_super_value`（基是 home object 的原型、receiver 是 `this`），
   但**模式目标**那条路径只认 `put_field`/`put_array_el`：`[super.x] = [5]` 报

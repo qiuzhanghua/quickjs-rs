@@ -695,9 +695,14 @@ fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
 /// §22.2.6.13 `EscapeRegExpPattern`, plus the "empty answers `(?:)`" rule that both the
 /// `source` getter and `toString` need so that `/` + source + `/` parses back.
 ///
-/// Exactly this much is escaped: a `/` that is not already escaped, and the two line
-/// terminators a pattern can contain. Everything else is reported verbatim, non-ASCII
-/// included — a surrogate pair survives as the pair, which is what `source/value-u`
+/// Exactly this much is escaped: a `/` that is not already escaped, and the four characters
+/// that would otherwise break the `/…/` literal form — `\n`, `\r` and the two line
+/// separators U+2028/U+2029. §22.2.6.13's `EncodeCompileTimeString` is why: the answer has
+/// to be re-parseable as source text, and a raw U+2028 inside a literal is a `LineTerminator`
+/// rather than pattern text. Both the reference and this engine used to report them
+/// verbatim, so `/` + source + `/` did not parse back
+/// (`staging/sm/RegExp/source.js`, `toString.js`). Everything else is reported verbatim,
+/// non-ASCII included — a surrogate pair survives as the pair, which is what `source/value-u`
 /// re-parses.
 pub(crate) fn escaped_source(source: &crate::value::Wtf8) -> crate::value::Wtf8 {
     // An empty pattern reports `(?:)` so that `/` + source + `/` parses again.
@@ -714,14 +719,51 @@ pub(crate) fn escaped_source(source: &crate::value::Wtf8) -> crate::value::Wtf8 
     // next character literal, so all that is needed is to remember whether the previous
     // character was one.
     let mut escaped = false;
+    // Whether a `/` would land inside a character class, where it needs no escaping at all:
+    // `[/]` re-parses fine while `[\/]` is what a *written* backslash already produces. The
+    // reference escapes both, so `/` + source + `/` gained a character it did not have
+    // (`staging/sm/RegExp/escape.js`).
+    let mut in_class = false;
     for unit in units {
+        // A line terminator never gets a *second* backslash. `RegExp("\\\n")` is the pattern
+        // text `\` + newline, whose last backslash already escapes the newline — so the
+        // answer is `\n`, not `\\n` (`staging/sm/RegExp/escape.js`). The same holds for `\r`
+        // and the two separators.
+        if escaped {
+            match unit {
+                0x000A => out.push(u16::from(b'n')),
+                0x000D => out.push(u16::from(b'r')),
+                0x2028 | 0x2029 => {
+                    out.push(u16::from(b'u'));
+                    out.extend(format!("{unit:04x}").encode_utf16());
+                }
+                u => out.push(u),
+            }
+            escaped = false;
+            continue;
+        }
         match unit {
-            u if u == u16::from(b'/') && !escaped => out.extend([u16::from(b'\\'), u]),
+            u if u == u16::from(b'/') && !in_class => out.extend([u16::from(b'\\'), u]),
             u if u == u16::from(b'\n') => out.extend([u16::from(b'\\'), u16::from(b'n')]),
             u if u == u16::from(b'\r') => out.extend([u16::from(b'\\'), u16::from(b'r')]),
+            // U+2028/U+2029 are `LineTerminator`s like `\n`/`\r`, and a literal cannot carry
+            // them inside `/…/`, so they get the escaped spelling a literal has no other way
+            // to express.
+            0x2028 | 0x2029 => {
+                out.extend([u16::from(b'\\'), u16::from(b'u')]);
+                out.extend(format!("{unit:04x}").encode_utf16());
+            }
+            u if u == u16::from(b'[') => {
+                in_class = true;
+                out.push(u);
+            }
+            u if u == u16::from(b']') => {
+                in_class = false;
+                out.push(u);
+            }
             u => out.push(u),
         }
-        escaped = unit == u16::from(b'\\') && !escaped;
+        escaped = unit == u16::from(b'\\');
     }
     crate::value::Wtf8::from_units(&out)
 }

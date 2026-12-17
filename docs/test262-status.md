@@ -5056,3 +5056,26 @@ thrw-close` 数的就是这个），所以 `destructure_array` 先把引用准�
 值而不是操作数）；`store_member_value` 对上 `put_super_value`；补上 `Rot4l`/`Rot5l`。
 
 **回归测试**：`super_is_a_valid_destructuring_and_for_of_target`（4 例）。
+
+### 4.72i `RegExp.prototype.source` 不保证 `"/" + source + "/"` 还能解析（✅ 已修，staging +3 / −0）
+
+```js
+new RegExp("\u2028").source                          // 一个真的 U+2028（参考也是）
+eval("/" + new RegExp("\u2028").source + "/")        // 于是这一行解析失败
+/[/]/.source                                         // 多了一个反斜杠
+RegExp("\\\n").source                                // "\\\\n"，应当是 "\\n"
+```
+
+§22.2.6.13 的 `EncodeCompileTimeString` 要求 `source` 拼回 `/` + source + `/` 还能解析。
+三条各自独立的规则缺失：
+
+1. U+2028/U+2029 是 `LineTerminator`，原样放进 `/…/` 会在那里断掉，必须写成 `\u2028`。
+   参考也报原样，所以是**两边共有**的缺陷。
+2. 字符类里的 `/` 不需要转义（`[/]` 重解析本来就对），无条件加反斜杠是多余的。
+3. 模式里已有的反斜杠**就是**那个转义：`RegExp("\\\n")` 的文本是 `\` + 换行，末尾那个
+   反斜杠已经转义了换行，再加一个就成了 `\\n`（匹配反斜杠 + n）。
+
+**改法**：`escaped_source` 改成状态机——`escaped` 记住上一个字符是不是反斜杠（是则本字符
+原样输出，行终止符换成转义字母），`in_class` 由 `[`/`]` 维护（类里的 `/` 不转义）。
+
+**回归测试**：`regexp_source_escapes_what_a_literal_could_not_carry`（4 例）。

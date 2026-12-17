@@ -6782,3 +6782,31 @@ fn super_is_a_valid_destructuring_and_for_of_target() {
         "3\n"
     );
 }
+
+#[test]
+fn regexp_source_escapes_what_a_literal_could_not_carry() {
+    // §22.2.6.13's `EncodeCompileTimeString`: the answer has to re-parse as `/` + source +
+    // `/`. Raw U+2028/U+2029 are `LineTerminator`s, so they must come back escaped — the
+    // reference reports them verbatim, which is why `/` + source + `/` did not parse there
+    // (`staging/sm/RegExp/source.js`, `toString.js`).
+    assert_eq!(
+        eval(r#"print(JSON.stringify(new RegExp("\u2028\u2029").source))"#),
+        "\"\\\\u2028\\\\u2029\"\n"
+    );
+    // A `/` needs no escape inside a character class, and *does* need one outside it.
+    assert_eq!(
+        eval("print(/[/]/.source, /[\\\\/]/.source, /a\\/b/.source)"),
+        "[/] [\\\\/] a\\/b\n"
+    );
+    // A backslash already in the pattern is the escape: `RegExp("\\\n")` is `\` + newline,
+    // so the answer is `\n` rather than `\\n` (`staging/sm/RegExp/escape.js`).
+    assert_eq!(
+        eval(r#"print(JSON.stringify(new RegExp("\\\n").source))"#),
+        "\"\\\\n\"\n"
+    );
+    // And the round trip is what the tests actually assert.
+    assert_eq!(
+        eval(r#"var s = new RegExp("\u2028").source; print(eval("/" + s + "/").source === s)"#),
+        "true\n"
+    );
+}
