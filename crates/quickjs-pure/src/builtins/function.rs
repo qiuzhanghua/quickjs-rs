@@ -114,7 +114,13 @@ pub fn install(interp: &mut Interp<'_>, function_proto: &Gc<JsObject>) {
         );
     }
 
-    let constructor = interp.new_native_constructor("Function", 1, constructor);
+    // `new_native_ctor`, not `new_native_constructor`: `new` must **not** pre-build the
+    // instance here, because that reads `new.target.prototype` before the arguments are
+    // parsed. §20.2.1.1 parses the parameter and body text first, and only step 7 reads
+    // the prototype — so `Reflect.construct(Function, ["@error"], newTarget)` with a
+    // throwing `prototype` getter on `newTarget` has to report the `SyntaxError` without
+    // ever running that getter (`staging/sm/Function/create-function-parse-before-getprototype`).
+    let constructor = interp.new_native_ctor("Function", 1, constructor);
     constructor.define(
         "prototype",
         Property::with_attributes(Value::Object(function_proto.clone()), false, false),
@@ -205,25 +211,12 @@ fn call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 
 fn apply(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let new_this = arg(args, 0);
-    let rest = match arg(args, 1) {
-        Value::Undefined | Value::Null => Vec::new(),
-        Value::Object(object) => {
-            let length = interp
-                .get_property(&object, "length")?
-                .map(|value| value.to_number().max(0.0) as usize)
-                .unwrap_or(0);
-            let mut out = Vec::with_capacity(length);
-            for index in 0..length {
-                out.push(
-                    interp
-                        .get_property(&object, &index.to_string())?
-                        .unwrap_or(Value::Undefined),
-                );
-            }
-            out
-        }
-        _ => return Err(interp.type_error("apply arguments must be an array-like")),
-    };
+    // `CreateListFromArrayLike`, which is the same algorithm `Reflect.apply` and spread use —
+    // so this goes through the shared helper rather than re-deriving it. The inline copy
+    // that used to live here read `length` with `Value::to_number`, which answers `NaN` for
+    // an object instead of running `ToPrimitive`: `f.apply(null, {length: {valueOf(){…}}})`
+    // called `f` with no arguments at all (staging/sm/Function/15.3.4.3-01.js step 5).
+    let rest = interp.array_like_to_args(&arg(args, 1))?;
     interp.call_value(this, new_this, rest)
 }
 
@@ -259,17 +252,27 @@ fn bind(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     //   Function.prototype.bind.call(bar, null, 1).length === 0`) — so what it actually
     //   reads is the own property. I briefly "fixed" this to `Get` and broke
     //   `instance-length-default-value`; the own read is the conforming one here.
+    //   "Own" means `[[GetOwnProperty]]`, not the raw table: a *proxy* target answers from
+    //   its `getOwnPropertyDescriptor` trap, so `Function.prototype.bind.call(proxy)` with
+    //   a descriptor saying `{value: 3}` binds a function of length 3
+    //   (`staging/sm/Function/bound-length-and-name`).
+    // * Only a **Number** contributes: step 6 is `if Type(targetLen) is not Number, let L be
+    //   +0𝔽`. A string `"15"` is not a Number, so the bound length is 0 rather than 15 —
+    //   `ToNumber` here answered 15.
     // * The subtraction happens **before** the integer truncation, not after. A `length` of
     //   `3.66` bound with one argument is `2`, not `3`.
     // * `+∞` survives: NaN maps to 0 and infinities stay, which is why a `Symbol` `length`
     //   answers `0` rather than throwing, and why an infinite `length` answers `Infinity`
     //   instead of `i32::MAX`.
-    let length = this
-        .as_object()
-        .and_then(|object| object.own_property("length"))
-        .and_then(|property| property.value)
-        .unwrap_or(Value::Undefined)
-        .to_number();
+    let length = match this.as_object() {
+        Some(object) => self_own_length(interp, object)?,
+        None => None,
+    };
+    let length = match length {
+        Some(Value::Int(number)) => number as f64,
+        Some(Value::Float(number)) => number,
+        _ => 0.0,
+    };
     let remaining = (length - leading.len() as f64).max(0.0);
     let remaining = if remaining.is_nan() {
         0.0
@@ -291,6 +294,19 @@ fn bind(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     let text = format!("bound {name}");
     bound.define("name", Property::name_or_length(interp.string(text)));
     Ok(Value::Object(bound))
+}
+
+/// `[[GetOwnProperty]](target, "length")`'s value, for `bind`.
+///
+/// Goes through the *internal* `[[GetOwnProperty]]` rather than the property table, because
+/// a proxy target answers from its `getOwnPropertyDescriptor` trap — the raw table of a
+/// proxy is empty by design. Answers `None` when the property is absent or is an accessor;
+/// the caller maps that to `+0`.
+fn self_own_length(interp: &mut Interp<'_>, target: &Gc<JsObject>) -> JsResult<Option<Value>> {
+    Ok(interp
+        .object_get_own_property(target, &crate::object::PropertyKey::from("length"))?
+        .filter(|property| !property.is_accessor())
+        .and_then(|property| property.value))
 }
 
 /// `%ThrowTypeError%`: unconditionally throws, for every restricted property.
@@ -321,12 +337,26 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
     if !matches!(&this, Value::Object(object) if object.is_callable()) {
         return Err(interp.type_error("Function.prototype.toString called on a non-callable"));
     }
-    let name = this
+    // §20.2.3.5 only demands that the text *have the syntax of* a `NativeFunction`, i.e.
+    // `function IdentifierName_opt ( ) { [native code] }`. That rules out reusing `name`
+    // verbatim for a bound function: its `name` is `"bound " + target.name`, two
+    // identifiers with a space between them, so `function bound unbound()` is not a
+    // `NativeFunction` at all. The reference does print that; `nativeFunctionMatcher.js`
+    // in test262's harness rejects it, and `staging/sm/Function/function-bind.js` asserts
+    // a bound function's text conforms. Omit the name there — the V8 spelling — which is
+    // legal because the identifier is optional.
+    let name = if this
         .as_object()
-        .and_then(|object| object.own_property("name"))
-        .and_then(|property| property.value)
-        .map(|value| value.to_js_string())
-        .unwrap_or_default();
+        .is_some_and(|object| object.is_bound_function())
+    {
+        String::new()
+    } else {
+        this.as_object()
+            .and_then(|object| object.own_property("name"))
+            .and_then(|property| property.value)
+            .map(|value| value.to_js_string())
+            .unwrap_or_default()
+    };
     // §20.2.3.5: a function compiled from script answers with its *original* text. Only
     // a native, bound or host function has no source behind it, and those are exactly
     // the ones the spec lets answer the `[native code]` form.

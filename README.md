@@ -24,6 +24,25 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.28.4**（patch）—— **`with` 里声明的函数丢了那个对象，直接 `eval` 拿到的是假的
+  `arguments`，外加 `Function.prototype` 上的四处偏差。** `with (o) { function h(){ return x } }`
+  改后 `h()` 是 `ReferenceError`：函数**声明**的体是延后编译的（hoisting 先把名字声明完再回头
+  编函数体），那时记录当前 `with` 局部名的列表已经弹掉，于是 `x` 解析成全局；函数**表达式**
+  就地编译所以一直是对的，这个不对称就是线索。同一条路径上的 `return g()` 又是另一个：尾调用
+  `tail_call` 不带 receiver，`this` 就成了 `undefined`，而 `with` 里的 `g` 按 §13.3.6.1 的
+  `WithBaseObject` 应当是 `o.g`。`eval("arguments")` 则是照实参**重新拼了个数组**：
+  `===` 不成立、类名是 `[object Array]`、写入只改到副本（严格模式 `arguments[0] = 17` 必须让
+  调用者那个对象真的变）——改成读调用环境里那个 `arguments` 绑定，没有时（顶层 eval）按参考
+  抛 `'arguments' is not defined`。改这里时撞出一个更老的 bug：`prepend_binding` 往指令流头部
+  插指令却**没同步位置表**，位置表又是 `eval_sites` 判断「直接/间接 eval」的依据，错位让直接
+  eval 认成间接的——它一度把 `test/language` 从 23740 打到 23709（31 条），修好后复原。
+  `Function.prototype` 一侧：绑定函数 `toString` 印成 `function bound unbound()`（两个标识符，
+  不合法，省略名字即可）、`apply` 内联的副本用 `Value::to_number` 读 `length`（对对象答 `NaN`
+  而不是走 `ToPrimitive`，`valueOf` 从没跑）、`Function` 构造器让 `new` 先建实例再解析源码
+  （§20.2.1.1 是先解析、第 7 步才读 `new.target.prototype`）。`test/staging`
+  **1217 → 1243/1384**（+26 / −0），两个主套件仍 **18406/18406** 与 **23740/23740**、
+  `intl402` 仍 **3386/3394**、上游差分仍 **91/97**；字节码格式与 promised 都没动，所以是 patch。
+  细节见 [`docs/test262-status.md`](docs/test262-status.md) §4.72g。
 - 📌 **v0.28.3**（patch）—— **数组元素的「可写」和「可配置」拆成两个标志，外加
   `Array.from`/`concat` 的读序。** `Object.seal([3,1,2]).sort()` 改前抛 `TypeError`：一个
   `elements_writable` 标志同时表示 `Object.seal` 与 `Object.freeze`，而 §7.3.3 里两者差的正是

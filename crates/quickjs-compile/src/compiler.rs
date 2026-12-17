@@ -701,7 +701,7 @@ struct FnState {
     /// `function f(){ return t } var t`, `t` is not declared yet when `f` is compiled,
     /// so the read resolved to a *global* instead of the enclosing `var`. Hoisting the
     /// names first and the bodies second is what removes that dependence.
-    deferred_funcs: Vec<(u64, Box<ast::Function>)>,
+    deferred_funcs: Vec<(u64, Box<ast::Function>, Vec<String>)>,
     /// The source position of the node being compiled. Every instruction emitted
     /// takes it, which is how the position table that feeds stack traces is built.
     cur_pos: Option<Position>,
@@ -1339,14 +1339,14 @@ impl Compiler {
     /// first", innermost outwards, and falls through to the ordinary access. The test is
     /// `in`, which is `HasProperty` — the same question the spec's Object Environment
     /// Record asks.
-    fn with_stmt(&mut self, object: &Expr, body: &Stmt) -> Result<(), SyntaxError> {
+    fn with_stmt(&mut self, offset: u64, object: &Expr, body: &Stmt) -> Result<(), SyntaxError> {
         // `with (e) s` completes with `UpdateEmpty(s, undefined)` — an *empty* body still
         // produces `undefined`, it does not inherit the previous statement's value. So
         // `eval("1; with({}){}")` is `undefined` while `eval("1; with({}){2;}")` is `2`.
         // Without this the sticky `<ret>` local leaked the `1` through, the same way it
         // would for an `if` or a loop.
         self.reset_value();
-        let name = self.next_with_name();
+        let name = with_local_name(offset);
         // The object expression is evaluated *outside* the scope this statement
         // introduces — but **inside** every enclosing one. `with (a) { with (b) {} }`
         // resolves `b` through `a` first, so taking the enclosing guards away here made
@@ -1365,16 +1365,17 @@ impl Compiler {
         result
     }
 
-    /// A hidden-local name for one `with` block.
+    /// A hidden-local name for a pinned with-guard reference.
     ///
-    /// Unique for the whole program, not just for the nesting depth: a closure created in
-    /// one `with` keeps its object alive after the block ends, so a *sibling* `with` at the
-    /// same depth must not reuse the slot — `with (o) { f = () => a }` followed by
-    /// `with (o2) { f() }` has to answer `o.a`, and reusing one `<with>` local made the
-    /// closure read the second object (`S13.2.2_A19_T6`, `S13_A15_T{1,3}`).
+    /// The `with` blocks themselves name theirs from their source offset (see
+    /// [`with_local_name`]), because a hoisted function declaration inside the block is
+    /// compiled before the block's code is emitted and still has to find the local. A pin
+    /// is a compiler-internal temporary of one expression, so a plain sequence number is
+    /// enough — but it must not collide with a `with` local, which it cannot because of the
+    /// distinct `<pin…>` spelling.
     fn next_with_name(&mut self) -> String {
         self.with_seq += 1;
-        format!("<with{}>", self.with_seq)
+        format!("<pin{}>", self.with_seq)
     }
 
     /// Resolve a `with`-guarded binding **now**, into a hidden local, for a store later.
@@ -2153,7 +2154,9 @@ impl Compiler {
                 };
                 self.for_in_of(stmt, left, right, body, kind, labels)?;
             }
-            StmtKind::With { object, body } => self.with_stmt(object, body)?,
+            StmtKind::With { object, body } => {
+                self.with_stmt(stmt.span.start.offset as u64, object, body)?
+            }
             StmtKind::ClassDecl(class) => self.class_definition(class, false)?,
             // `import` emits nothing: hoisting already bound its names, and the host
             // fills their cells before the body runs.
@@ -2771,11 +2774,13 @@ impl Compiler {
         if result.is_ok() {
             let deferred = std::mem::take(&mut self.state().deferred_funcs);
             let mut outcome = Ok(());
-            for (owner, func) in deferred {
+            for (owner, func, with_names) in deferred {
                 let previous = self.cur().current_block;
+                let saved_with = std::mem::replace(&mut self.state().with_names, with_names);
                 self.state().current_block = owner;
                 outcome = self.func_decl(&func);
                 self.state().current_block = previous;
+                self.state().with_names = saved_with;
                 if outcome.is_err() {
                     break;
                 }
@@ -2899,7 +2904,14 @@ impl Compiler {
                 // *after* this scope's hoisting finishes, so a name it uses resolves
                 // even when the `var` that declares it comes later in the source.
                 let owner = self.cur().current_block;
-                self.state().deferred_funcs.push((owner, func.clone()));
+                // The `with` blocks open at the declaration, carried along because the body
+                // is compiled *after* the enclosing scope finished hoisting — by then
+                // `with_names` has been popped, and a body that lost them resolved the
+                // shadowed name as a global (`staging/sm/Function/10.2.1.1.6.js`).
+                let with_names = self.cur().with_names.clone();
+                self.state()
+                    .deferred_funcs
+                    .push((owner, func.clone(), with_names));
             }
             StmtKind::ClassDecl(class) => {
                 if let Some(name) = &class.name {
@@ -2920,8 +2932,20 @@ impl Compiler {
             }
             StmtKind::While { body, .. }
             | StmtKind::DoWhile { body, .. }
-            | StmtKind::Labeled { body, .. }
-            | StmtKind::With { body, .. } => self.hoist_stmt(body)?,
+            | StmtKind::Labeled { body, .. } => self.hoist_stmt(body)?,
+            // A `with` body is hoisted **inside** the block's scope, because a function
+            // declaration in it is compiled after hoisting finishes and its body has to
+            // see the with object — `with (o) { function f(){ return o_property } }` is a
+            // closure over the object, and a body compiled outside the scope resolved the
+            // name as a global (`staging/sm/Function/10.2.1.1.6.js`).
+            StmtKind::With { body, .. } => {
+                let name = with_local_name(stmt.span.start.offset as u64);
+                self.declare_hidden_local(&name, VarKind::With);
+                self.state().with_names.push(name);
+                let result = self.hoist_stmt(body);
+                self.state().with_names.pop();
+                result?
+            }
             StmtKind::For { init, body, .. } => {
                 // A `for` head gets its own scope even when it declares nothing,
                 // because `let` in the head is scoped to the loop.
@@ -3200,6 +3224,15 @@ impl Compiler {
         for (index, instruction) in init.into_iter().enumerate() {
             self.stack[current].insns.insert(index, instruction);
         }
+        // `insn_pos` is index-aligned with `insns`, so the prologue needs one entry per
+        // instruction inserted or every position after it shifts. That is not cosmetic: the
+        // position table is what identifies a **direct eval call site** at run time
+        // (`run_eval_script` matches the current position against `eval_sites`), so a
+        // shifted entry made an eval resolve as *indirect* — `eval("arguments")` then
+        // answered `'arguments' is not defined` instead of the caller's object.
+        self.stack[current]
+            .insn_pos
+            .splice(0..0, std::iter::repeat_n(None, inserted));
         for placed in self.stack[current].labels.iter_mut().flatten() {
             *placed += inserted;
         }
@@ -3278,12 +3311,29 @@ impl Compiler {
         {
             return;
         }
-        if !mentioned && !self.cur().needs_arguments_local {
+        // A direct `eval` can name `arguments` without the source ever mentioning the word,
+        // and what it must then see is the caller's **own** object rather than a fresh
+        // array — `eval("arguments") === arguments` and `[object Arguments]` both depend on
+        // the binding existing (`staging/sm/Function/strict-arguments.js`).
+        //
+        // Not everywhere, though: an eval inside a class field initialiser or a static
+        // block is a `SyntaxError` if it so much as *contains* `arguments`, and those
+        // synthetic functions deliberately have no binding of the name
+        // (`no_arguments_binding`, §19.2.1.1 step 3).
+        let eval_needs_arguments = self.cur().has_direct_eval && !self.cur().no_arguments_binding;
+        if !mentioned && !self.cur().needs_arguments_local && !eval_needs_arguments {
             return;
         }
         // The request may have come only from a parameter-list arrow, in which case the
         // parameter scope's binding already answers for it and the body needs none.
-        if !mentioned && self.cur().has_parameter_expressions && !self.body_mentions_arguments() {
+        //
+        // A direct `eval` is the exception: it can name `arguments` without the source
+        // mentioning the word, and what it must then see is the *body's* object.
+        if !mentioned
+            && self.cur().has_parameter_expressions
+            && !self.body_mentions_arguments()
+            && !self.cur().has_direct_eval
+        {
             return;
         }
         // 0 is strict `arguments`, 1 is sloppy (mapped) `arguments`.
@@ -3495,6 +3545,15 @@ impl Compiler {
         for (index, instruction) in init.into_iter().enumerate() {
             self.stack[current].insns.insert(index, instruction);
         }
+        // `insn_pos` is index-aligned with `insns`, so the prologue needs one entry per
+        // instruction inserted or every position after it shifts. That is not cosmetic: the
+        // position table is what identifies a **direct eval call site** at run time
+        // (`run_eval_script` matches the current position against `eval_sites`), so a
+        // shifted entry made an eval resolve as *indirect* — `eval("arguments")` then
+        // answered `'arguments' is not defined` instead of the caller's object.
+        self.stack[current]
+            .insn_pos
+            .splice(0..0, std::iter::repeat_n(None, inserted));
         for placed in self.stack[current].labels.iter_mut().flatten() {
             *placed += inserted;
         }
@@ -6676,6 +6735,16 @@ impl Compiler {
             return Ok(true);
         }
         self.chain_link(callee, end)?;
+        // A bare `g()` in a `with` block where the object has `g` is a method call with the
+        // object as `this`, so it cannot take the tail form — `TailCall` passes `undefined`
+        // as the receiver. `return g()` inside `with (o) { function h(){…} }` ran `g` with
+        // the global object (`staging/sm/Function/10.2.1.1.6.js`). Bailing out here hands
+        // the call back to the ordinary path, which builds the `with_reference` receiver.
+        if let ExprKind::Ident(name) = &callee.unparen().kind
+            && !self.visible_with_names(&name.name).is_empty()
+        {
+            return Ok(false);
+        }
         for argument in arguments {
             self.expr(argument)?;
         }
@@ -8003,6 +8072,15 @@ impl Compiler {
         for (index, instruction) in init.into_iter().enumerate() {
             self.stack[current].insns.insert(index, instruction);
         }
+        // `insn_pos` is index-aligned with `insns`, so the prologue needs one entry per
+        // instruction inserted or every position after it shifts. That is not cosmetic: the
+        // position table is what identifies a **direct eval call site** at run time
+        // (`run_eval_script` matches the current position against `eval_sites`), so a
+        // shifted entry made an eval resolve as *indirect* — `eval("arguments")` then
+        // answered `'arguments' is not defined` instead of the caller's object.
+        self.stack[current]
+            .insn_pos
+            .splice(0..0, std::iter::repeat_n(None, inserted));
         for placed in self.stack[current].labels.iter_mut().flatten() {
             *placed += inserted;
         }
@@ -12220,4 +12298,15 @@ fn computed_key_count(properties: &[Option<PatternElement>]) -> usize {
             )
         })
         .count()
+}
+
+/// The hidden local that holds a `with` statement's object.
+///
+/// Derived from the statement's source offset rather than from a counter, so hoisting and
+/// emission agree on the name: a function declaration inside the block is compiled during
+/// hoisting, which runs before the block's own code is emitted, and its body still has to
+/// guard `with`-shadowed names against this local. The reference numbers these in source
+/// order, which the offset reproduces.
+fn with_local_name(offset: u64) -> String {
+    format!("<with{offset}>")
 }

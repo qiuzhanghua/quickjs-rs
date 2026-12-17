@@ -4916,3 +4916,115 @@ Object.seal([1,2,3]).length = 5  // 参考 5；改前 3
 `sm/Array` 之外的 154 条：`sm/class/superProp*`（11 条，`super.x` 的引用语义）、
 `sm/Function/*`（12 条，`caller`/`toString`/`bind` 的边角）、
 `explicit-resource-management`（2 条）、`sm/Date/non-iso`、`sm/BigInt/*` 各几条。
+
+### 4.72g `with` 里声明的函数看不到那个对象；直接 `eval` 的 `arguments` 是个新建数组（✅ 已修，staging +26 / −0）
+
+四件事，前两件是同一个作用域模型的两个面，第三件是改它们时撞出来的更老的 bug。
+
+#### (1) 延后编译的函数声明拿不到 `with` 的隐藏局部
+
+```js
+var o = { x: 7 };
+with (o) { function h(){ return x } }
+h()                                   // 参考 7，改前 ReferenceError
+```
+
+`with` 的对象存在一个 `VarKind::With` 隐藏局部里，块内名字引用编译成「先 `has` 这个对象」。
+但函数**声明**的体是**延后**编译的（`FnState::deferred_funcs`）：`hoist` 先把一个作用域里
+所有名字声明完，再回头编函数体，这样 `function f(){ return t } var t` 里的 `t` 才解析成
+外围的 `var`。延后到那一刻，`with_names` 已经被弹掉，函数体把 `x` 解析成全局。
+
+函数**表达式**不受影响——它在声明处就地编译，所以 `with (o) { var k = function(){ return x } }`
+一直是对的。这个不对称就是定位线索。
+
+而且隐藏局部的名字本来是在**发射**时用一个递增序号取的（`<with1>`、`<with2>`…），
+hoisting 阶段根本算不出它叫什么。修法是把名字改成**由语句偏移决定**
+（`with_local_name(offset)`），两个阶段必然算出同一个；hoisting 里先
+`declare_hidden_local` 再把名字压进 `with_names`，`deferred_funcs` 的每一项从
+`(owner, func)` 变成 `(owner, func, with_names)`，编函数体前把这份快照装回去。
+`pin_with_binding` 的临时局部仍走序号，但拼成 `<pinN>`，与 `<with…>` 不会撞。
+
+#### (2) `return g()` 走尾调用，丢了 `with` 给的 receiver
+
+读取修好之后 `this` 仍然不对：
+
+```js
+var o = { g: function(){ return this } };
+with (o) { function h(){ return g() } }
+h() === o                             // 参考 true，改前 false
+```
+
+`expr_if_tail_call` 把裸标识符直接编成 `tail_call`，而 `tail_call` 不带 receiver
+（它把 `undefined` 当 `this`，sloppy 下再换成全局对象）。§13.3.6.1 的 `EvaluateCall` 会问
+引用要 `WithBaseObject`，`with` 里的 `g` 是 `o.g`，所以这是方法调用。
+
+修法是：裸标识符且 `visible_with_names` 非空时 `return Ok(false)`，把调用交回普通路径——
+那里已经有一条写着 `with_reference` + `CallMethod` 的分支（`with-base-obj` 就是为它写的），
+只是被尾调用抢在前面。
+
+#### (3) `eval("arguments")` 是照实参重新拼的数组
+
+```js
+function f(a){ return eval("arguments") === arguments }        // 参考 true，改前 false
+function f(a){ "use strict"; eval("arguments[0] = 17"); return arguments[0] }
+                                                               // 参考 17，改前 42
+```
+
+`run_eval_script` 给 eval 造 `arguments` 用的是 `Value::Object(self.new_array(passed))`。
+三件事因此一起错：`===` 不成立、`Object.prototype.toString.call` 是 `[object Array]` 而不是
+`[object Arguments]`、写入只改到副本（严格模式下 `arguments` 本来就不映射参数，所以
+`arguments[0] = 17` 必须让调用者那个对象真的变）。
+
+正确模型：eval 看到的是**调用环境里那个 `arguments` 绑定**。有它时取它的值；没有时
+（顶层 eval）这个名字真的不在作用域里——参考抛 `'arguments' is not defined`，改前安静地
+返回 `[]`。`eval_binding_value` 因此拆出 `read_eval_binding(&EvalBinding)`，让 eval 的前导
+阶段在 `eval_bindings` 装好之前也能按 `EvalBinding` 读一次。
+
+配套的一步在编译器：含直接 `eval` 的函数即使源码里没写 `arguments` 也要建这个绑定
+（`provide_arguments` 加 `has_direct_eval && !no_arguments_binding`），否则 eval 无从读取。
+例外是 `no_arguments_binding` 的场景（类字段初始化器、静态块）：那里的 eval 只要**含有**
+`arguments` 就是 `SyntaxError`，§19.2.1.1 第 3 步要的正是「没有这个绑定」——不加这个判断
+会让 31 条 `class/elements/*direct-eval*` 用例从「抛 SyntaxError」变成「正常执行」。
+
+#### (4) 前插指令没同步位置表，直接 eval 被认成间接的
+
+(3) 一上线，`test/language` 从 23740 掉到 **23709**（31 条 eval 用例），
+`function f(v){ eval("v") }` 报 `'v' is not defined`。看起来像「eval 看不到调用者」，
+其实是：
+
+`prepend_binding` / `prepend_initialiser` 往 `insns` 头部插入指令，也把 `labels` 整体
+平移了，**唯独没有动 `insn_pos`**。两张表是下标对齐的，插入点之后每条指令记录的位置因此
+错一格。而 `run_eval_script` 正是拿**当前指令的位置**去匹配 `eval_sites` 判断「这次 eval
+是不是直接的」，错位让直接 eval 认成间接的，于是调用者的绑定全不可见。
+
+修法是三处 `insns.insert` 都跟着 `insn_pos.splice(0..0, repeat_n(None, inserted))`。
+这条 bug 和 (3) 没有概念关系——(3) 只是第一批**必然**踩到它的改动：它要求源码里没写
+`arguments` 的函数也插两条前导指令，于是位置表错位从「偶尔」变成「每次」。
+
+#### (5) `Function.prototype` 上的三处偏差
+
+* **绑定函数的 `toString` 不是 `NativeFunction`**。`name` 是 `"bound " + target.name`，
+  照抄进 `toString` 就是 `function bound unbound() { … }` —— 两个标识符，
+  `NativeFunction` 产生式最多一个 `IdentifierName`。参考也是这么印的，但
+  `tc39/test262/harness/nativeFunctionMatcher.js` 会拒收，`staging/sm/Function/function-bind.js`
+  就用它断言。该标识符是**可选**的，省略即可（V8 的写法）。
+* **`apply` 内联的 `CreateListFromArrayLike` 用 `Value::to_number` 读 `length`**。
+  那个函数对**对象**直接答 `NaN`（它刻意不走 `ToPrimitive`，为了保持全函数），于是
+  `f.apply(null, {length: {valueOf(){…}}})` 以 0 个实参调用、`valueOf` 从没跑。改成走共享的
+  `array_like_to_args`，并顺手把它自己那处 `to_number` 也改成 `to_js_number`
+  （`Reflect.apply` 与展开语法走同一个函数）。
+* **`Function` 构造器让 `new` 先建实例**。它用的是 `new_native_constructor`，而
+  §20.2.1.1 是先解析参数与体、**第 7 步**才 `GetPrototypeFromConstructor`，所以
+  `Reflect.construct(Function, ["@error"], target)` 里那条 `target.prototype` getter 一次都
+  不该被读到。换成 `new_native_ctor`（实现自己建实例）。
+
+**回归测试**：`a_direct_eval_reads_the_callers_own_arguments_object`（4 例）、
+`a_bound_function_prints_a_native_function_syntax_string`（2 例）、
+`apply_runs_to_primitive_on_an_object_length`（1 例）、
+`the_function_constructor_parses_before_it_reads_new_target_prototype`（1 例）。
+
+**还剩什么**：`staging/sm/Function` 剩 6 条。`function-caller-restrictions.js` 期望
+`caller.caller === null`，而本仓库**和参考**都答 `undefined`（sloppy 函数在 `interp.rs`
+里短路）——记作用例/参考缺陷，不改。其余是 `invalid-parameter-list` /
+`parameter-redeclaration`（`Function` 构造器对 `/*`、参数重声明这类早期错误不抛，
+参考同样不抛）与 `function-name-for`（for-in 头里的匿名函数取名）。

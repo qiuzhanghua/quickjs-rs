@@ -4674,11 +4674,14 @@ impl<'a> Interp<'a> {
             .or_else(|| self.frames.len().checked_sub(1));
         let env_index = self.frames.len().checked_sub(1);
         let caller = caller_index.and_then(|index| self.frames.get(index));
-        let (this, passed) = match caller {
-            Some(frame) => (frame.this.clone(), frame.passed().to_vec()),
+        // Only `this` is inherited from the frame. The passed values used to be copied out
+        // here to build a synthetic `arguments` array; the eval now reads the caller's own
+        // arguments object through its binding, so the copy is gone.
+        let this = match caller {
+            Some(frame) => frame.this.clone(),
             // No frame at all: the eval is running at the top level, so there is
             // nothing to inherit and the global receiver is right.
-            None => (Value::Object(self.realm.global.clone()), Vec::new()),
+            None => Value::Object(self.realm.global.clone()),
         };
         // Innermost frame first, so the first binding found for a name is the one that
         // shadows the rest. A script frame (`<eval>`) contributes nothing.
@@ -4839,15 +4842,26 @@ impl<'a> Interp<'a> {
         // The caller's `arguments`, as an array-like. Reading `length` and the indexed
         // elements is all the spec's ordinary uses need.
         //
-        // Known divergence: this is bound for a *global* eval too, where there is no
-        // caller and the reference throws `'arguments' is not defined`. Deciding properly
-        // needs "does the calling frame have an `arguments` of its own", which is not
-        // recorded anywhere the runtime can see — the caller of a direct eval has one, a
-        // script or eval body does not, and `eval(b)` passes the callee as a value so even
-        // the call-site detection does not answer it. Modelled as a binding in the caller's
-        // variable environment, this would fall out; that is a larger change than the one
-        // this comment is attached to.
-        let arguments = Value::Object(self.new_array(passed));
+        // The caller's **real** object when it has one. Synthesising a fresh array here
+        // made `eval("arguments") === arguments` false and reported `[object Array]`
+        // instead of `[object Arguments]`, so a strict eval's `arguments[0] = 17` mutated a
+        // copy and the caller's parameter linkage was invisible
+        // (`staging/sm/Function/strict-arguments.js`). A local `arguments` binding is
+        // exactly the case where the caller has one — `eval` sees the calling
+        // environment's `arguments` binding, whether it holds the implicit object or a
+        // `var arguments` the script wrote itself.
+        let caller_arguments = caller_index.and_then(|index| {
+            let binding = bindings.iter().find(|binding| {
+                binding.name == "arguments"
+                    && binding.frame == index
+                    && matches!(binding.slot, EvalSlot::Local | EvalSlot::Captured)
+            })?;
+            self.read_eval_binding(binding)
+        });
+        // No such binding, then `arguments` is simply not in scope for the eval — which is
+        // what makes `eval("arguments")` at the top level a `ReferenceError` rather than a
+        // freshly built empty array.
+        let arguments = caller_arguments;
 
         // Only a *strict* eval gets a variable environment of its own. A sloppy one
         // declares its `var`s in the caller's — which for a top-level eval is the global
@@ -4906,7 +4920,7 @@ impl<'a> Interp<'a> {
         // (`indirect-eval-contains-arguments`). Binding the caller's array there made it
         // answer the array instead.
         let previous_arguments = if direct {
-            self.eval_arguments.replace(arguments)
+            std::mem::replace(&mut self.eval_arguments, arguments)
         } else {
             None
         };
@@ -6651,6 +6665,16 @@ impl<'a> Interp<'a> {
             .eval_bindings
             .iter()
             .find(|binding| binding.name == name)?;
+        self.read_eval_binding(binding)
+    }
+
+    /// Read one already-resolved binding.
+    ///
+    /// Split out of [`Interp::eval_binding_value`] because the eval prologue needs to read a
+    /// binding *before* `eval_bindings` is installed: the caller's own `arguments` object is
+    /// the one the eval must see, and copying its value out there is what makes
+    /// `eval("arguments") === arguments` hold.
+    fn read_eval_binding(&self, binding: &EvalBinding) -> Option<Value> {
         let owner = self.frames.get(binding.frame)?;
         let (slot, index) = (binding.slot, binding.index);
         Some(match slot {
@@ -7237,7 +7261,23 @@ impl<'a> Interp<'a> {
         if target.module_namespace_marker() {
             let _ = self.object_get_own_property(&target, &key)?;
         }
-        self.set_property_with_key(&target, &key, value, on_failure)
+        // §6.2.3.2 step 6.b: the **base** runs `[[Set]]` with the receiver as `actualThis` —
+        // `base.[[Set]](P, V, actualThis)`, not `receiver.[[Set]](…)`. Starting the store at
+        // the receiver skipped nothing when the chain agreed, and was wrong when it did not:
+        // `Object.defineProperty(D.prototype, "x", {writable: false}); super.x = 1` inside a
+        // `D` method must create an own property on the instance, because
+        // `D.prototype` is not on the base's chain at all — the reference answers 1 where
+        // starting at the receiver found the non-writable property and threw
+        // (`staging/sm/class/superPropSkips`).
+        let receiver_value = Value::Object(target);
+        let start = self.require_object(proto)?;
+        if self.ordinary_set_with_receiver(&start, &receiver_value, &key, value, on_failure)? {
+            return Ok(());
+        }
+        match on_failure {
+            DeleteFailure::Throw => Err(self.type_error(format!("'{key}' is read-only"))),
+            DeleteFailure::Ignore => Ok(()),
+        }
     }
 
     /// The object a `super` operation needs, or the `TypeError` the spec raises.
@@ -10030,8 +10070,13 @@ impl<'a> Interp<'a> {
             }
             return Err(self.type_error("createListFromArrayLike called on non-object"));
         };
+        // `ToLength(Get(obj, "length"))`, so the length goes through `ToNumber` — and
+        // `ToNumber` of an object runs `ToPrimitive`. Reading it with `Value::to_number`
+        // (which answers `NaN` for any object) made `{length: {valueOf(){...}}}` look
+        // empty, so `valueOf` never ran: `staging/sm/Function/15.3.4.3-01.js` step 5
+        // asserts it did.
         let length = match self.get_property(&object, "length")? {
-            Some(length) => length.to_number(),
+            Some(length) => self.to_js_number(&length)?,
             None => 0.0,
         };
         if !length.is_finite() || length <= 0.0 {
@@ -15203,6 +15248,19 @@ impl<'a> Interp<'a> {
             entry.own = Some(index as u32);
             return Some(entry);
         }
+        // The receiver *does* own the key, but not as a plain data property — it is an
+        // accessor (or a hole). Nothing may be cached: the walk below would skip the
+        // receiver entirely, on the reasoning that the caller already answered "no" for it,
+        // and record whatever the prototype chain holds at that name. `class A { static get
+        // name(){ return "base" } }` then read `""` from `Function.prototype.name` on the
+        // *second* `C.name` through the same site.
+        if target.has_own_key(key) {
+            return Some(FieldCache {
+                key: key.clone(),
+                own: None,
+                inherited: None,
+            });
+        }
         // An inherited candidate belongs to *one* receiver, so the previous entry's is kept
         // only while it is this receiver's. Keeping a dead one is not a stale answer — the
         // identity check refuses it — it is worse: the entry still *looks* recorded, so this
@@ -16094,16 +16152,16 @@ impl<'a> Interp<'a> {
         if !function.is_callable() {
             return Ok(false);
         }
-        // Step 3: `[[BoundTargetFunction]]`. When `[[BoundThis]]` is an object it is what
-        // the walk starts from, so `bound[Symbol.hasInstance](x)` answers for the original
-        // `this` and not for `x` — which is the case `this-val-bound-target.js` covers.
-        if let Some((target, this)) = function.bound_target_and_this() {
-            let object = if this.as_object().is_some() {
-                this
-            } else {
-                object.clone()
-            };
-            return self.instance_of(&object, &target);
+        // Step 2: `C` has `[[BoundTargetFunction]]`, so the answer is
+        // `InstanceofOperator(O, BC)` on the **original** `O`. `[[BoundThis]]` plays no
+        // part: substituting it made `bound[Symbol.hasInstance](x)` ask whether the bound
+        // receiver is an instance, so every `H.call(boundFn, instance)` answered `false`
+        // while `instance instanceof boundFn` answered `true`
+        // (`staging/sm/Function/has-instance`). `this-val-bound-target.js` is what pins the
+        // bound case, and it passes either way — `BC.bind()` binds `undefined`, not an
+        // object.
+        if let Some((target, _)) = function.bound_target_and_this() {
+            return self.instance_of(object, &target);
         }
         let Value::Object(target) = object else {
             return Ok(false);

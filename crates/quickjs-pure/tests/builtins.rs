@@ -6656,3 +6656,85 @@ fn a_reviver_does_not_change_what_parse_returns_and_json_parse_coerces_its_text(
         assert!(throws(source).starts_with("SyntaxError"), "{source}");
     }
 }
+
+#[test]
+fn a_direct_eval_reads_the_callers_own_arguments_object() {
+    // The eval synthesised a fresh array here, so `eval("arguments") === arguments` was
+    // false, the class was `[object Array]` rather than `[object Arguments]`, and a store
+    // through it landed on the copy — `staging/sm/Function/strict-arguments.js` asks all
+    // three. What the eval must see is the calling environment's `arguments` binding.
+    assert_eq!(
+        eval("function f(a){ return eval('arguments') === arguments } print(f(1))"),
+        "true\n"
+    );
+    assert_eq!(
+        eval(
+            "function f(a){ return Object.prototype.toString.call(eval('arguments')) } \
+             print(f(1))"
+        ),
+        "[object Arguments]\n"
+    );
+    // …and a store through the eval reaches the caller's object, in strict mode too —
+    // where `arguments` is unmapped and the store still has to be visible afterwards.
+    assert_eq!(
+        eval(
+            "function f(a){ 'use strict'; return eval('arguments[0] = 17; arguments[0]') } \
+              print(f(42))"
+        ),
+        "17\n"
+    );
+    // No such binding, so the name is genuinely out of scope rather than an empty array.
+    assert_eq!(
+        eval("try { eval('arguments') } catch (e) { print(e.constructor.name) }"),
+        "ReferenceError\n"
+    );
+}
+
+#[test]
+fn a_bound_function_prints_a_native_function_syntax_string() {
+    // `name` is `"bound " + target.name` for a bound function, and echoing it verbatim
+    // produced `function bound unbound() { … }` — two identifiers, which no
+    // `NativeFunction` production allows. The identifier is optional, so it is omitted.
+    assert_eq!(
+        eval("print(String(function unbound(){}.bind(null)))"),
+        "function () {\n    [native code]\n}\n"
+    );
+    // A plain builtin keeps its name: the omission is specific to bound functions.
+    assert_eq!(
+        eval("print(String(Math.max).slice(0, 13))"),
+        "function max(\n"
+    );
+}
+
+#[test]
+fn apply_runs_to_primitive_on_an_object_length() {
+    // `Value::to_number` answers `NaN` for an object instead of running `ToPrimitive`, so
+    // an array-like whose `length` is an object called the target with no arguments at
+    // all and never ran `valueOf` (`staging/sm/Function/15.3.4.3-01.js` step 5).
+    assert_eq!(
+        eval(
+            "var called = false; \
+             var arg = { length: { valueOf: function () { called = true; return 3 } } }; \
+             function f(){ return arguments.length } \
+             print(f.apply(null, arg), called)"
+        ),
+        "3 true\n"
+    );
+}
+
+#[test]
+fn the_function_constructor_parses_before_it_reads_new_target_prototype() {
+    // §20.2.1.1 parses the parameter and body text first and reads the prototype at step
+    // 7, so a throwing `prototype` getter on `new.target` must not run when the source is
+    // a syntax error (`staging/sm/Function/create-function-parse-before-getprototype`).
+    assert_eq!(
+        eval(
+            "var touched = false; \
+             var target = Object.defineProperty(function(){}.bind(), 'prototype', { \
+                 get: function () { touched = true; return null } }); \
+             try { Reflect.construct(Function, ['@error'], target) } \
+             catch (e) { print(e.constructor.name, touched) }"
+        ),
+        "SyntaxError false\n"
+    );
+}

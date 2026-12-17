@@ -486,3 +486,51 @@ fn a_global_added_by_eval_is_seen_by_an_already_primed_site() {
          print(read());";
     assert_eq!(eval(source), "ReferenceError\n7\n");
 }
+
+#[test]
+fn a_receiver_that_owns_the_key_as_an_accessor_does_not_inherit_the_cache() {
+    // The receiver owns `name` as a getter, so the cache must record *nothing* for this
+    // site. It used to fall through to `record_inherited_lookup`, which skips level 0 on
+    // the reasoning that the caller had already answered "no" for the receiver — true of a
+    // plain data property, false here — and cached whatever `Function.prototype.name`
+    // holds. The second read through the same site then answered `""`
+    // (`staging/sm/class/className`).
+    //
+    // The `var q` between the reads is what makes the *first* read the priming one: without
+    // it the two `C.name` reads share a site but the second still goes to the slow path,
+    // because nothing has been recorded yet.
+    assert_eq!(
+        probe_after(
+            "class A { constructor() {}; static get name() { return 'base' } }",
+            3,
+            "var q = 1;",
+            "A.name"
+        ),
+        "base\n"
+    );
+    // …and through a *function* parameter, which is the shape the staging test uses: one
+    // site, several calls, the receiver passed in.
+    assert_eq!(
+        eval(
+            "class A { constructor() {}; static get name() { return 'base' } }\
+             function read(C) { return C.name; }\
+             for (var i = 0; i < 3; i++) read(A);\
+             print(read(A));"
+        ),
+        "base\n"
+    );
+    // A getter that is *removed* mid-stream falls back to the prototype's data property —
+    // `Function.prototype.name`, which is the empty string — and that is the same cache
+    // entry's business: the entry must have been empty all along.
+    assert_eq!(
+        eval(
+            "class B { constructor() {} }\
+             Object.defineProperty(B, 'name', { get: function () { return 'custom' } });\
+             function read(C) { return C.name; }\
+             for (var i = 0; i < 3; i++) read(B);\
+             delete B.name;\
+             print(JSON.stringify(read(B)));"
+        ),
+        "\"\"\n"
+    );
+}

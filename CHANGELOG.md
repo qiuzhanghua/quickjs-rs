@@ -2,6 +2,109 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.28.4 — 2026-12-18
+
+**`with` 里声明的函数丢了那个对象，直接 `eval` 拿到的是假的 `arguments`，外加
+`Function.prototype` 上的四处偏差。** `test/staging` **1217 → 1243/1384（+26 / −0）**；
+`built-ins` **18406/18406**、`language` **23740/23740**、`intl402` **3386/3394**、上游差分
+**91/97** 全部不变。`scripts/check.sh` exit 0。**patch**：字节码格式仍是 11、promised 仍是
+4173、没有任何 `pub` 面变化。
+
+### 症状与真因（一）：`with` 里声明的函数丢了那个对象
+
+```js
+var o = { x: 7 };
+with (o) { function h(){ return x } }
+h()                                   // 参考 7，改前 ReferenceError: 'x' is not defined
+```
+
+`with` 的对象存在一个隐藏局部里，块内的名字引用编译成「先问这个对象」。但**函数声明**的体
+是**延后**编译的：hoisting 先声明完一个作用域里所有名字，再回头编译那些函数体（这样
+`function f(){ return t } var t` 里的 `t` 才解析成外围的 `var` 而不是全局）。延后到那时，
+记录当前 `with` 局部名的列表已经被弹掉了，函数体于是把 `x` 解析成全局名字。
+函数**表达式**不受影响（它在声明处就地编译），所以
+`with (o) { var k = function(){ return x } }` 一直是对的——这个不对称正是线索。
+
+补上之后读取对了，但 `return g()` 这类**尾调用**仍不对：`expr_if_tail_call` 把裸标识符直接
+编成 `tail_call`，而这个指令不带 receiver，于是 `this` 是 `undefined`（sloppy 下换成全局
+对象）。参考在这里给的是 `o`——`with (o) { function h(){ return g() } }` 里的 `g` 是 `o.g`，
+按 §13.3.6.1 的 `WithBaseObject` 就是方法调用。
+
+### 症状与真因（二）：`eval("arguments")` 拿到的是一个新建的数组
+
+```js
+function f(a){ return eval("arguments") === arguments }        // 参考 true，改前 false
+function f(a){ "use strict"; eval("arguments[0] = 17"); return arguments[0] }
+                                                               // 参考 17，改前 42
+```
+
+给 eval 造 `arguments` 时是 `Value::Object(self.new_array(passed))` —— 照实参重新拼一个数组。
+于是三件事一起错：`===` 不成立、`Object.prototype.toString.call` 给出 `[object Array]` 而不是
+`[object Arguments]`、以及对它的写入只改到副本（严格模式下 `arguments` 本来就不映射参数，
+所以 `arguments[0] = 17` 必须让调用者那个对象真的变）。
+
+正确做法是让 eval 看到**调用环境里那个 `arguments` 绑定**：有它时取它的值，没有时
+（顶层 eval）这个名字就真的不在作用域里——参考抛 `'arguments' is not defined`，改前安静地
+返回 `[]`。配套的一步在编译器：含直接 `eval` 的函数即使源码没写 `arguments` 也要建这个绑定，
+否则 eval 无从读取。例外是 `no_arguments_binding` 的场景（类字段初始化器、静态块）：那里的
+eval 只要**含有** `arguments` 就是 `SyntaxError`，§19.2.1.1 第 3 步要的正是「没有这个绑定」。
+
+### 症状与真因（三）：前插指令让位置表错位
+
+改（二）时撞上的一个更老的问题：`prepend_binding` / `prepend_initialiser` 往 `insns` 头部
+插入指令，也把 `labels` 整体平移了，**唯独没有动 `insn_pos`**。这两张表是下标对齐的，于是
+插入点之后每条指令记录的位置都错了一格。
+
+位置表不是装饰——`run_eval_script` 正是拿**当前指令的位置**去匹配 `eval_sites` 来判断「这次
+eval 是不是直接的」，错位让直接 eval 认成了间接的，`function f(v){ eval("v") }` 就报
+`'v' is not defined`。这条修好前，改（二）一上线就让 `test/language` 从 23740 掉到 23709
+（31 条 eval 用例），症状看起来像「eval 看不到调用者」，其实是同一个后果。
+
+### 症状与真因（四）：`Function.prototype` 上的四处偏差
+
+```js
+String(function unbound(){}.bind(null))
+// 参考（以及改前）"function bound unbound() {\n    [native code]\n}"
+// 但这不是 NativeFunction 语法：那个产生式最多一个 IdentifierName
+f.apply(null, {length: {valueOf(){ called = true; return 17 }}})
+// 参考 17 且 called 为真，改前 0 个实参、valueOf 从没跑
+Reflect.construct(Function, ["@error"], throwingTarget)
+// 参考 SyntaxError 且不读 new.target.prototype，改前读了
+function f(a){ eval("arguments").length }   // 与（二）同源，见上
+```
+
+* 绑定函数的 `name` 是 `"bound " + target.name`，照抄进 `toString` 就成了两个标识符。
+  §20.2.3.5 只要求「具有 NativeFunction 的语法」，而那个标识符是**可选**的，所以省略
+  （V8 的写法）。不是跟着某个引擎抄：`tc39/test262/harness/nativeFunctionMatcher.js` 会拒收
+  `function bound fn()`，`staging/sm/Function/function-bind.js` 就用它断言。
+* `apply` 自己内联了一份 `CreateListFromArrayLike`，读 `length` 用的是 `Value::to_number` ——
+  那个函数对**对象**直接答 `NaN`（不走 `ToPrimitive`），于是长度成了 0、`valueOf` 从没跑。
+  改走共享的 `array_like_to_args`，顺带把后者自己也修了（同一处用 `to_number`，
+  `Reflect.apply` 与展开语法都走它）。
+* `Function` 构造器用的是 `new_native_constructor`，也就是让 `new` **先建实例再跑实现**。
+  §20.2.1.1 是先解析参数与体、第 7 步才 `GetPrototypeFromConstructor`，所以那条
+  `target.prototype` getter 一次都不该被读到。换成 `new_native_ctor`。
+
+### 改法
+
+1. `with` 的隐藏局部换成**由语句偏移决定**的名字（`with_local_name(offset)`），hoisting 与
+   发射因此一定算出同一个名字；hoisting 阶段先声明它并把名字压进当前 `with` 列表，
+   `deferred_funcs` 的每一项改成 `(owner, func, with_names)`，编译函数体时把快照装回去。
+   `pin_with_binding` 的临时局部仍走序号，但拼成 `<pinN>`，与 `<with…>` 不冲突。
+2. `expr_if_tail_call` 在裸标识符被 `with` 覆盖时返回 `Ok(false)`，把调用交回普通路径
+   （`with_reference` 会给它 `WithBaseObject` 作 receiver）。
+3. `run_eval_script` 从 `eval_bindings` 里找调用帧的 `arguments` 绑定取值；
+   `eval_binding_value` 拆出 `read_eval_binding(&EvalBinding)` 供它复用。
+4. `provide_arguments` 在 `has_direct_eval && !no_arguments_binding` 时也建绑定。
+5. 三处 `insns.insert` 都同步 `insn_pos.splice(0..0, …)`。
+6. `to_string` 对绑定函数省略名字；`Function` 构造器改用 `new_native_ctor`；
+   `apply` 改走 `array_like_to_args`，后者用 `to_js_number` 读 `length`。
+
+回归测试四条：`a_direct_eval_reads_the_callers_own_arguments_object`（4 例）、
+`a_bound_function_prints_a_native_function_syntax_string`（2 例）、
+`apply_runs_to_primitive_on_an_object_length`（1 例）、
+`the_function_constructor_parses_before_it_reads_new_target_prototype`（1 例）。
+
 ## v0.28.3 — 2026-12-17
 
 **数组元素的「可写」与「可配置」拆成两个标志，外加 `Array.from`/`concat` 的读序。**
