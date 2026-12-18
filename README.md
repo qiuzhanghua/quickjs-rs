@@ -24,6 +24,24 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.0**（minor）—— **`eval` 能不能写 `new.target` / `super.x` / `super()`，改成按
+  调用点的*词法*位置判定，而不是翻运行时栈。** 旧代码问的是「栈上现在有谁」：`in_method`
+  取最内层带 `[[HomeObject]]` 的帧，`new.target` 取最内层非箭头帧的 `is_script_body`。可
+  规范（§19.2.1）问的是「调用点所在的函数」——箭头把三项能力从它被写下的函数借走，而那个
+  函数往往早已返回，于是 `class C{m(){return()=>eval("super.x")}}` 出了方法就判非法。改法
+  是把答案记在**编译出来的 `Function`** 上（三个新字段，编译期按 FnState 填：箭头全继承、
+  普通函数只拿 `new.target`、方法由 `method_pending` 标出、派生类构造函数额外给 `super()`），
+  运行时只读最内层帧那份拷贝，同一组答案再经 `EvalCapabilities` 落到 eval 自己的 `Function`
+  上，于是嵌套 eval 也继承得到。顺带修掉「eval 出错时泄漏调用者环境」（「声明实例化 + 执行」
+  整段用 `?` 提前返回，恢复调用者的那几行被跳过，残留的死环境会被下一个 eval 找到）、
+  「`delete super[expr]` 不求值就抛」（§13.5.1.2 要先求值再 `ReferenceError`）、以及一个
+  本轮自己引入又自己修掉的回归（字段初始化器里 `eval("new.target")` 应是 `undefined` 而非
+  `SyntaxError`），以及「字段初始化器里的 `eval` 看不到自己那个类名」（`owner_level == 0`
+  的绑定不转发，同名块级绑定被外层那个抢先；`fields-*-class-name-binding-eval`）。`test/staging`
+  **1252 → 1265/1384**（+13 / −0），两个主套件仍
+  **18406/18406** 与 **23740/23740**、`intl402` 仍 **3386/3394**、上游差分仍 **91/97**；
+  字节码格式版本 **11 → 12**、promised 4173 → **4185**，所以是 minor。类体计算属性名 /
+  基类表达式的严格赋值（`strictExecution`）与 `superPropOrdering` 仍在，理由见 CHANGELOG。
 - 📌 **v0.28.7**（patch）—— **`ToPropertyDescriptor` 按规范走 `HasProperty` + `Get`；模式里
   计算属性名之后的属性不再读到 `undefined`。** §6.2.6.5 每一条都是 `If HasProperty(Obj, "value"),
   then set desc.[[Value]] to Get(Obj, "value")`，而旧代码只跑了 `Get`、起点还从 `get` 开始——

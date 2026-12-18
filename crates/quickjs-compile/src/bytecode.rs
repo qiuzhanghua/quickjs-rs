@@ -584,6 +584,30 @@ pub struct Function {
     /// to look outward for both — an `eval` inside an arrow sees the enclosing function's
     /// receiver, not the arrow's.
     pub is_arrow: bool,
+    /// Whether `new.target` may be written directly in this body.
+    ///
+    /// §15.8.1 makes `new.target` a syntactic form whose target is the enclosing function,
+    /// so it is legal in a function body and an arrow inside one, and nowhere else. A
+    /// direct `eval` inherits the answer from its call site — which is *lexical*, not
+    /// dynamic: `function f(){ (function(){ eval("new.target") })() }` is legal because `f`
+    /// is a function, even though the dynamically enclosing frame at the call is one too
+    /// and an eval at the top level is not. Recording it on the compiled function is what
+    /// lets `eval` answer that without scanning the run-time stack
+    /// (`eval-code/direct/new.target`, `staging/sm/class/newTargetEval`).
+    pub new_target_allowed: bool,
+    /// Whether `super.x` may be written directly in this body.
+    ///
+    /// A method, an accessor, a class field initialiser and a static block have a
+    /// `[[HomeObject]]`; an ordinary function does not, and neither does an arrow — but an
+    /// arrow *inherits* one from the method it was written in, and so does a direct `eval`
+    /// there. This is the `has_home_object` half of the reference's function flags.
+    pub super_allowed: bool,
+    /// Whether `super()` may be written directly in this body.
+    ///
+    /// Only a derived class constructor has it, and an arrow inherits it lexically for the
+    /// same reason. A direct `eval` does too: `eval("super()")` inside such a constructor
+    /// builds the caller's `this` (`eval-code/direct/super-call-arrow`).
+    pub super_call_allowed: bool,
     /// Whether the parameter list contains a default expression, and so gets a variable
     /// environment of its own (`PARAM_SCOPE` in the compiler).
     ///

@@ -2476,6 +2476,96 @@ fn eval_inherits_the_callers_super() {
 }
 
 #[test]
+fn eval_reads_the_derived_constructors_this_cell() {
+    // A direct eval's capabilities are decided **lexically**, by the function the call
+    // site sits in — not by what happens to be on the stack when the string runs. A
+    // derived constructor's `this` starts in the dead zone and only `super()` fills it,
+    // and the eval reads that same cell, so it sees the very object the constructor is
+    // building (and the `ReferenceError` before it is initialised).
+    assert_eq!(
+        eval(
+            "class Base { constructor() { this.base = 1 } }\n\
+             var log = [];\n\
+             class Derived extends Base {\n\
+                 constructor() { super(); log.push(eval('this.base'), eval('this') === this) }\n\
+             }\n\
+             new Derived();\n\
+             class Dead extends Base {\n\
+                 constructor() {\n\
+                     try { eval('this') } catch (e) { log.push(e.name + ': ' + e.message) }\n\
+                     super();\n\
+                 }\n\
+             }\n\
+             new Dead();\n\
+             class ViaEval extends Base {\n\
+                 constructor() { eval('super()'); log.push(this.base) }\n\
+             }\n\
+             new ViaEval();\n\
+             print(log.join('|'))"
+        ),
+        // `eval('super()')` is a call the constructor itself could have written: it
+        // initialises `this` and returns the parent's instance.
+        "1|true|ReferenceError: this is not initialized|1\n"
+    );
+    // `new.target` belongs to the calling function, and the value an eval sees is not a
+    // copy — `new F()` and `F()` differ.
+    assert_eq!(
+        eval(
+            "function F() { this.ok = eval('new.target === F') }\n\
+             print(new F().ok, F())"
+        ),
+        "true undefined\n"
+    );
+    // The `[[HomeObject]]` of the eval's call site outlives the method that owns it: an
+    // arrow that escaped after `f()` returned still resolves `super` against the object
+    // `f` was defined on. Changing the prototype afterwards is therefore visible.
+    assert_eq!(
+        eval(
+            "var o = { tag: 7, f() { return () => eval('super.tag') } };\n\
+             Object.setPrototypeOf(o, { tag: 8 });\n\
+             var escaped = o.f();\n\
+             Object.setPrototypeOf(o, Object.prototype);\n\
+             print(escaped())"
+        ),
+        "undefined\n"
+    );
+}
+
+#[test]
+fn eval_sees_the_class_name_of_its_own_scope() {
+    // A class's inner name is a `const` of the class scope, and a field initialiser is a
+    // synthetic function whose *dynamic* parent is the constructor — so a name it meets
+    // in a string cannot be resolved by walking frames. It has to travel through the
+    // compiler's static chain, one entry per scope, which is what makes the *inner*
+    // `Shadow` answer rather than the same-named binding of the block before it
+    // (`class-fields/fields-{instance,static}-class-name-binding-eval`).
+    assert_eq!(
+        eval(
+            "{ class Shadow { static tag = 'outer' } }\n\
+             { class Shadow { static tag = 'inner';\n\
+                              arrow = () => eval('Shadow');\n\
+                              direct = eval('Shadow');\n\
+                              m() { return eval('Shadow') } }\n\
+               var s = new Shadow();\n\
+               print(s.arrow().tag, s.direct.tag, s.m().tag) }"
+        ),
+        "inner inner inner\n"
+    );
+    // Forwarding from the outermost frame is what makes the *block* binding reachable at
+    // all; a top-level `class` inside a block stays a local of the script body. With no
+    // such binding in scope the name is simply not defined — and the error is the plain
+    // `ReferenceError` a global lookup would give, not a silent `undefined`.
+    assert_eq!(
+        eval(
+            "{ class Shadow { static tag = 'outer' } }\n\
+             { class Holder { f = () => eval('Nope') }\n\
+               try { new Holder().f() } catch (e) { print(e.name + ': ' + e.message) } }"
+        ),
+        "ReferenceError: 'Nope' is not defined\n"
+    );
+}
+
+#[test]
 fn object_prototype_has_a_proto_accessor() {
     // `__proto__` is an ordinary accessor on `Object.prototype`, not a magic property of
     // every object — scripts read and write it constantly.

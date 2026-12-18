@@ -1331,6 +1331,14 @@ pub struct Interp<'a> {
     /// during it keeps a handle (see [`ClosureEnv::eval_scope`]), which is what lets
     /// `eval("f = () => i")` work after the eval has returned.
     active_eval_scope: Option<Gc<EvalScope>>,
+    /// The cell an `eval`'s `this` resolves to, while that eval runs.
+    ///
+    /// §19.2.1 gives the eval'd code the *caller's* `this` binding rather than a copy, so
+    /// the compiler emits a name reference for it (`Compiler::this_expression`) — which is
+    /// what lets an arrow written inside the eval keep reading the right value after the
+    /// eval returns. The binding is a local of the calling function, so the reference has
+    /// to find it here rather than on the global object.
+    eval_this: Option<Gc<Cell>>,
     /// The frame that called the direct `eval` currently running, if any.
     ///
     /// A sloppy eval declares its `var`s in that frame's variable environment rather than
@@ -1683,6 +1691,7 @@ impl<'a> Interp<'a> {
             eval_arguments: None,
             eval_with: None,
             active_eval_scope: None,
+            eval_this: None,
             eval_caller: None,
             pending_new_target: None,
             active_new_target: Value::Undefined,
@@ -4545,10 +4554,26 @@ impl<'a> Interp<'a> {
             .map(|site| site.private_names.clone())
             .unwrap_or_default();
         let context = js_parse::EvalContext {
-            in_method: site.is_some() && self.enclosing_home_object().is_some(),
-            // `super()` belongs to a derived constructor, and an eval'd body is not a
-            // constructor at all: the caller frame's `this` is already built.
-            in_derived_constructor: false,
+            // What the eval'd source may write is decided **lexically** by the function the
+            // call site sits in, not by the frames on the stack at run time: the two agree
+            // for ordinary code but not for the shapes that matter here. An arrow borrows
+            // all three capabilities from the function it was written in, and an escaped
+            // closure has that function nowhere on the stack; a `with`, a callback or a
+            // getter called from inside a method has an unrelated frame there. The
+            // compiled function therefore carries the answers
+            // ([`Function::new_target_allowed`] and friends) and this reads them.
+            //
+            // A **global** eval has none of them, and an *indirect* one has no caller at
+            // all — `site` is `None` for both, since only a bare `eval(...)` callee leaves
+            // a site behind.
+            in_method: site.is_some()
+                && self
+                    .eval_caller_function()
+                    .is_some_and(|code| code.super_allowed),
+            in_derived_constructor: site.is_some()
+                && self
+                    .eval_caller_function()
+                    .is_some_and(|code| code.super_call_allowed),
             // Private names are lexically scoped, so a direct `eval` inside a class body
             // can see them; see `Interp::eval_private_names`.
             private_names: private.iter().map(|entry| entry.name.clone()).collect(),
@@ -4556,16 +4581,19 @@ impl<'a> Interp<'a> {
             // §19.2.1.1 asks the *caller's* function for `new.target`, and a script or
             // module body is not one: at the top level `eval('new.target')` is a
             // `SyntaxError`, not `undefined` (`eval-code/direct/new.target`).
-            // The *nearest non-arrow* frame, because an arrow has no `new.target` of its
-            // own and `() => eval("new.target")` at the top level is still a
-            // `SyntaxError` (`new.target-arrow`).
             new_target_allowed: site.is_some()
-                && !self
-                    .frames
-                    .iter()
-                    .rposition(|frame| !frame.code.code.is_arrow)
-                    .map(|index| self.frames[index].code.code.is_script_body)
-                    .unwrap_or(true),
+                && self
+                    .eval_caller_function()
+                    .is_some_and(|code| code.new_target_allowed),
+        };
+        // The same three answers go to the *compiler*, so they land on the eval body's own
+        // [`Function`]. That is what lets a nested eval inherit them again: the inner call's
+        // caller is this eval body, which has no source position for `eval_site_at_cursor` to
+        // consult, only these flags (`staging/sm/class/newTargetEval`).
+        let capabilities = js_compile::EvalCapabilities {
+            new_target_allowed: context.new_target_allowed,
+            super_allowed: context.in_method,
+            super_call_allowed: context.in_derived_constructor,
         };
         // A *global* eval is not a function body: `new.target` and `super` are out of
         // reach there. Its `{async: true}` form differs in the other direction — the body
@@ -4592,11 +4620,13 @@ impl<'a> Interp<'a> {
             }
         };
         let is_eval_body = self.compiling_eval_body;
-        let mut compiled = match if async_body {
-            js_compile::compile_eval_with_private(&program, &private, true, is_eval_body)
-        } else {
-            js_compile::compile_eval_with_private(&program, &private, false, is_eval_body)
-        } {
+        let mut compiled = match js_compile::compile_eval_with_private(
+            &program,
+            &private,
+            async_body,
+            is_eval_body,
+            capabilities,
+        ) {
             Ok(compiled) => compiled,
             // A construct the compiler does not handle yet is reported the same way a
             // parse error is: it happens before anything runs, so the trace is the
@@ -4672,13 +4702,45 @@ impl<'a> Interp<'a> {
             .iter()
             .rposition(|frame| !frame.code.code.is_arrow)
             .or_else(|| self.frames.len().checked_sub(1));
+        // Where `this` comes from, which is a narrower question: an eval body has no `this`
+        // of its own, so a **nested** eval must look past its caller's frame to the function
+        // that owns one. Without this the inner eval bound a fresh cell holding the
+        // `undefined` receiver `run_eval_script` passes, instead of the caller's
+        // pending-or-initialised `this`
+        // (`staging/sm/class/derivedConstructorArrowEvalNestedSuperCall`).
+        let this_index = self
+            .frames
+            .iter()
+            .rposition(|frame| !frame.code.code.is_arrow && !frame.code.code.is_script_body)
+            .or(caller_index);
         let env_index = self.frames.len().checked_sub(1);
-        let caller = caller_index.and_then(|index| self.frames.get(index));
+        let caller = this_index.and_then(|index| self.frames.get(index));
         // Only `this` is inherited from the frame. The passed values used to be copied out
         // here to build a synthetic `arguments` array; the eval now reads the caller's own
         // arguments object through its binding, so the copy is gone.
+        //
+        // A **class constructor** keeps `this` in a local, not in the receiver: a derived
+        // one starts in the dead zone and only gets a value when `super()` returns, and
+        // its `super()` *replaces* whatever `construct` put in the frame. Reading the
+        // receiver there handed the eval a different object from the one the constructor
+        // is working on — `eval("this") === this` was false and the object was empty, so a
+        // property the parent set on the real `this` was invisible
+        // (`staging/sm/class/derivedConstructorArrowEvalGetThis.js`). Before `super()`
+        // runs the local holds `Uninitialized`, which is exactly the `ReferenceError` the
+        // caller itself would get, so the local is the answer in both phases.
         let this = match caller {
-            Some(frame) => frame.this.clone(),
+            Some(frame) => match constructor_this_local(frame) {
+                Some(index) => self
+                    .read_eval_binding(&EvalBinding {
+                        name: "this".to_string(),
+                        frame: self.frames.len() - 1,
+                        slot: EvalSlot::Local,
+                        index,
+                        read_only: 0,
+                    })
+                    .unwrap_or(Value::Undefined),
+                None => frame.this.clone(),
+            },
             // No frame at all: the eval is running at the top level, so there is
             // nothing to inherit and the global receiver is right.
             None => Value::Object(self.realm.global.clone()),
@@ -4903,17 +4965,79 @@ impl<'a> Interp<'a> {
         for (name, cell) in eval_cells {
             caller_scope.insert(name, cell);
         }
+        // `this` is not an ordinary binding of the eval'd code — §19.2.1 runs it in the
+        // caller's environment — but it has to *behave* like one for every lookup the body
+        // performs, because the compiler emits a name reference for it
+        // (`Compiler::this_expression`) so that an arrow written in the eval captures a
+        // lookup rather than a value (`expressions/arrow-function/arrow/binding-tests-1`).
+        // This cell is what that arrow's closure finds: the constructor's own `this` local
+        // when the caller is one, so `eval("super(); this")` reads the object `super()`
+        // stored and a pending `super()` leaves the dead-zone marker the ordinary read
+        // paths already report. Every other function keeps its receiver in the frame, so a
+        // fresh cell holding that value is the binding.
+        //
+        // Direct only: an indirect eval runs in the global environment, where `this` is
+        // whatever receiver the frame was given and nothing of the caller's is visible
+        // (`eval-code/indirect/this-value-func`).
+        if direct {
+            let this_cell = this_index
+                .and_then(|index| {
+                    let frame = self.frames.get(index)?;
+                    let slot = constructor_this_local(frame)?;
+                    let cell = frame.code.loc_cell.get(slot).copied()?;
+                    frame.cells.get(usize::try_from(cell).ok()?).cloned()
+                })
+                .unwrap_or_else(|| self.new_cell(this.clone()));
+            caller_scope.insert("this".to_string(), this_cell);
+        }
+        // `this` is not an ordinary binding of the eval'd code — §19.2.1 runs it in the
+        // caller's environment — but it has to *behave* like one for every lookup the body
+        // performs, because the compiler emits a name reference for it
+        // (`Compiler::this_expression`) so that an arrow written in the eval captures a
+        // lookup rather than a value (`expressions/arrow-function/arrow/binding-tests-1`).
+        //
+        // The cell is what that lookup finds: the constructor's own `this` local when the
+        // caller is one, so `eval("super(); this")` reads the object `super()` stored and a
+        // pending `super()` leaves the dead-zone marker the ordinary read paths already
+        // report. Every other function keeps its receiver in the frame, so a fresh cell
+        // holding that value is the binding.
+        //
+        // Direct only: an indirect eval runs in the global environment, where `this` is
+        // whatever receiver the frame was given and nothing of the caller's is visible
+        // (`eval-code/indirect/this-value-func`).
+        //
+        // Installed in the eval's **innermost** scope rather than the caller's layer: the
+        // interpreter consults its own `eval_scope` entries before the outer chain, so a
+        // binding only in `caller_scope` would be invisible to a strict eval — which is
+        // every eval inside a class constructor. No `var this` can exist, so nothing can
+        // collide with it.
+        let this_cell = direct.then(|| {
+            this_index
+                .and_then(|index| {
+                    let frame = self.frames.get(index)?;
+                    let slot = constructor_this_local(frame)?;
+                    let cell = frame.code.loc_cell.get(slot).copied()?;
+                    frame.cells.get(usize::try_from(cell).ok()?).cloned()
+                })
+                .unwrap_or_else(|| self.new_cell(this.clone()))
+        });
         let eval_scope = if code_strict {
             // A strict eval gets a variable environment of its own, laid over the scopes it
             // can still see.
-            let scope = Gc::new(self.heap, EvalScope::new(Some(caller_scope)));
+            let scope = Gc::new(self.heap, EvalScope::new(Some(caller_scope.clone())));
             self.eval_scope.push(scope.clone());
             scope
         } else {
             // A sloppy eval declares into the caller's variable environment instead, so no
             // scope of its own is created and its `var`s are `declare_eval_local`'s job.
-            caller_scope
+            caller_scope.clone()
         };
+        // Also in the caller's layer, so a **closure** the eval builds finds it along
+        // `ClosureEnv::eval_scope` after the eval — and with it `Interp::eval_this` — has
+        // returned.
+        if let Some(cell) = &this_cell {
+            caller_scope.insert("this".to_string(), cell.clone());
+        }
         // Only a *direct* eval inherits the caller's arguments object. An indirect one runs
         // in global scope, where `arguments` means whatever the global object says — which
         // is why `var arguments = 1; class C { x = (0, eval)('arguments;') }` answers `1`
@@ -4937,9 +5061,17 @@ impl<'a> Interp<'a> {
         let inherited_new_target = self
             .frames
             .iter()
+            .enumerate()
             .rev()
-            .find(|frame| !frame.code.code.is_arrow)
-            .map(|frame| frame.new_target.clone());
+            .find(|(_, frame)| !frame.code.code.is_arrow)
+            .map(|(index, frame)| match &self.eval_new_target {
+                // A **nested** eval: its caller is another eval body, whose own
+                // `new.target` is the inherited one recorded here rather than the
+                // `undefined` its frame was pushed with — an eval body is called without
+                // `new`, so `frame.new_target` is not the answer for it either.
+                Some((frame_index, value)) if *frame_index == index => value.clone(),
+                _ => frame.new_target.clone(),
+            });
         // The frame the eval's own code runs in is the one `execute` is about to push, and
         // the inherited value belongs to *it alone*: a function or class the eval declares
         // has `new.target` of its own, so `super()` inside a constructor the eval wrote must
@@ -4967,22 +5099,19 @@ impl<'a> Interp<'a> {
         // A closure built inside the eval therefore sees both, which is what makes
         // `eval("var g = 5; (() => g)")` answer `5`.
         let previous_eval_scope = self.active_eval_scope.replace(eval_scope);
+        let previous_eval_this = std::mem::replace(&mut self.eval_this, this_cell);
         let compiled = Gc::new(self.heap, CompiledCode::new(code));
         let closure_vars = compiled.code.closure_vars.clone();
-        // Declaration instantiation is where this belongs: the check needs the caller frame
-        // (recorded just above) and the eval's own var names, and it raises before any of
-        // the eval's code runs.
-        self.check_eval_var_named_arguments(&closure_vars, code_strict)?;
-        let env = self.global_env(&closure_vars)?;
-        let callee = Value::Undefined;
-        // An async body does not run here: it becomes a coroutine and answers a promise,
-        // which is what makes `await` legal in it. `this` still has to be the caller's
-        // (for a global eval, the global object), because `this` is not part of `await`.
-        let result = if compiled.code.kind.is_async() {
-            self.run_async_body(compiled, env, this)
-        } else {
-            self.execute(compiled, env, this, Vec::new(), callee)
-        };
+        // Everything below runs with the eval's environment installed, so *every* exit —
+        // including the error paths — has to put the caller's back. Splitting the run out
+        // is what makes that unconditional: the body can raise while its declarations are
+        // being instantiated, before a single instruction has executed, and returning
+        // through `?` there used to skip the restoration entirely. That left a dead
+        // caller's `eval_scope`, `eval_bindings` and `eval_caller` behind for the *next*
+        // eval in the process to find, and a strict one left its scope on the stack, so a
+        // later sloppy `eval("var v = 1")` declared into a dead eval's scope instead of
+        // its caller's.
+        let result = self.run_eval_body(compiled, &closure_vars, code_strict, this);
         if code_strict {
             self.eval_scope.pop();
         }
@@ -4996,7 +5125,35 @@ impl<'a> Interp<'a> {
         self.eval_bindings = previous_bindings;
         self.eval_caller = previous_caller;
         self.active_eval_scope = previous_eval_scope;
+        self.eval_this = previous_eval_this;
         result
+    }
+
+    /// Run one `eval` body, with its environment already installed.
+    ///
+    /// Split out of [`Interp::run_eval_script`] only so that the caller's restoration
+    /// cannot be skipped: this half is the one that can return early.
+    fn run_eval_body(
+        &mut self,
+        compiled: Gc<CompiledCode>,
+        closure_vars: &[js_compile::bytecode::ClosureVar],
+        code_strict: bool,
+        this: Value,
+    ) -> JsResult<Value> {
+        // Declaration instantiation is where this belongs: the check needs the caller frame
+        // (recorded by the caller) and the eval's own var names, and it raises before any
+        // of the eval's code runs.
+        self.check_eval_var_named_arguments(closure_vars, code_strict)?;
+        let env = self.global_env(closure_vars)?;
+        let callee = Value::Undefined;
+        // An async body does not run here: it becomes a coroutine and answers a promise,
+        // which is what makes `await` legal in it. `this` still has to be the caller's
+        // (for a global eval, the global object), because `this` is not part of `await`.
+        if compiled.code.kind.is_async() {
+            self.run_async_body(compiled, env, this)
+        } else {
+            self.execute(compiled, env, this, Vec::new(), callee)
+        }
     }
 
     /// The declarations an eval cannot instantiate: they are `SyntaxError`/`TypeError`
@@ -6326,6 +6483,32 @@ impl<'a> Interp<'a> {
             .get(slot)
             .map(|c| c.name.as_str())
             .unwrap_or_default();
+        // `this` in an `eval` body is a *name* only because the body has no binding
+        // environment of its own: the compiler emits an ordinary reference so that an arrow
+        // written there captures a live lookup instead of a value
+        // (see `Compiler::this_expression`). It therefore must never reach the global
+        // object — the answer is the caller's binding, which is a derived constructor's
+        // dead-zone local while `super()` is still pending and the frame's receiver
+        // everywhere else. An arrow the eval built still finds that binding through its
+        // `ClosureEnv`, which is why the cell is installed in the eval's scope chain too.
+        if name == "this"
+            && let Some(cell) = &self.eval_this
+        {
+            let value = cell.get();
+            if matches!(value, Value::Uninitialized) {
+                return Err(Signal::Throw(
+                    self.make_error("ReferenceError", "this is not initialized"),
+                ));
+            }
+            return Ok(value);
+        }
+        // An **indirect** eval has no caller binding to share: §19.2.1 runs it in the
+        // global environment, so its `this` is the receiver the eval frame was handed —
+        // the global object (`eval-code/indirect/this-value-global`). The compiler still
+        // emits a name for it, because the source text is the same either way.
+        if name == "this" && self.eval_new_target.is_some() {
+            return Ok(self.frame().this.clone());
+        }
         let lexical = self.realm.globals.contains_key(name);
         // The common case, first: an ordinary global `var`, with a cache in front of the
         // prototype walk. Everything below is the `eval`/`with`/lexical ordering, which
@@ -6385,6 +6568,21 @@ impl<'a> Interp<'a> {
         // The frame that called `eval` is the innermost scope the eval'd code sees, so
         // its local `a` wins over a global `a`.
         if let Some(value) = self.eval_binding_value(name) {
+            // A derived constructor's `this` is in the dead zone until `super()` returns,
+            // and the eval body reads it as the ordinary name it is — which is exactly the
+            // `ReferenceError` the constructor itself would get. The wording is the
+            // constructor's rather than `throw_reference`'s, because the dead zone this
+            // `this` sits in is the constructor's, not a `let`'s.
+            if matches!(value, Value::Uninitialized) {
+                return Err(Signal::Throw(self.make_error(
+                    "ReferenceError",
+                    if name == "this" {
+                        "this is not initialized"
+                    } else {
+                        "the binding is not initialized"
+                    },
+                )));
+            }
             return Ok(value);
         }
         // A binding declared by the strict `eval` currently running shadows anything
@@ -6443,6 +6641,18 @@ impl<'a> Interp<'a> {
     /// deleted but is always writable.
     fn put_global(&mut self, slot: usize, value: Value) -> JsResult<()> {
         let (name, lexical, is_const) = self.global_binding(slot);
+
+        // `this` inside an `eval` is the caller's binding, reached through the cell the
+        // eval installed (`Interp::eval_this`); `super()` writes it with `PutVarInit`, so
+        // this is the plain-assignment half. It comes first for the same reason as in
+        // `init_global`: no `var this` can exist, so nothing of the eval's own can shadow
+        // it, and the strict-eval scope below would otherwise swallow the store.
+        if name == "this"
+            && let Some(cell) = self.eval_this.clone()
+        {
+            cell.set(value);
+            return Ok(());
+        }
 
         // An assignment inside a `with` writes through to the object that supplies the
         // name, which for an `eval` means consulting the same chain `get_global` does.
@@ -6888,6 +7098,33 @@ impl<'a> Interp<'a> {
     /// assignment goes through, and non-configurable, so `delete` refuses.
     fn init_global(&mut self, slot: usize, value: Value) -> JsResult<()> {
         let (name, lexical, _) = self.global_binding(slot);
+        // A direct `eval` body has no `this` binding of its own: §19.2.1 runs it in the
+        // caller's environment, and the compiler emits a name reference for `this` so an
+        // arrow built there captures a lookup. This store is what `super()` takes — an
+        // *initialisation* rather than an assignment — and it has to land on that same
+        // cell or it would define a `globalThis.this` while the constructor's local stayed
+        // in the dead zone
+        // (`staging/sm/class/derivedConstructorArrowEvalSuperCall.js`).
+        //
+        // It comes **first**, ahead of the strict-eval scope below: `this` is a reserved
+        // word, so no `var this` can exist and a `this` cell in the eval's own scope is
+        // never legitimate — creating one (which is what the strict path did, since a
+        // class constructor makes every direct eval inside it strict) hid the caller's
+        // binding from both this store and the reads that follow.
+        //
+        // The double-initialisation wording is the one the reference reports for this
+        // route; its var-ref form (`put_var_ref_check_init`) uses the same.
+        if name == "this"
+            && let Some(cell) = self.eval_this.clone()
+        {
+            if !matches!(cell.get(), Value::Uninitialized) {
+                return Err(Signal::Throw(
+                    self.make_error("ReferenceError", "this is not initialized"),
+                ));
+            }
+            cell.set(value);
+            return Ok(());
+        }
         // A `var` declared by a strict `eval` currently running belongs to the eval's
         // scope, not to the global object: `eval("var v = 1")` must not make
         // `typeof v` answer `"number"` afterwards, and `var g = 1; eval("'use strict';
@@ -9889,9 +10126,48 @@ impl<'a> Interp<'a> {
             // the constructor nowhere on the stack. The compiler therefore reads it out of
             // a closure variable of the enclosing function, exactly as the reference does
             // with its `this_active_func` local.
-            2 => Ok(self
-                .current_callee()
-                .map_or(Value::Undefined, Value::Object)),
+            2 => {
+                // A **direct eval** body has no callee of its own — `run_eval_script`
+                // passes `undefined` — but it runs inside the caller's constructor, and
+                // `eval("super()")` is legal there. `[[GetThisBinding]]` is the caller's,
+                // so the constructor `super()` resolves against has to be the caller's too;
+                // answering `undefined` made `GetSuper` produce `null` and the call report
+                // "not a constructor"
+                // (`staging/sm/class/derivedConstructorArrowEvalSuperCall.js`).
+                //
+                // The test is the same one `special_object 3` uses for an inherited
+                // `new.target`: the eval's own frame is the innermost one and it is a
+                // script body. A class the eval *declares* has a frame of its own below
+                // that, and a top-level script has no inherited value at all.
+                let eval_body = self
+                    .frames
+                    .last()
+                    .is_some_and(|frame| frame.code.code.is_script_body)
+                    && self
+                        .eval_new_target
+                        .as_ref()
+                        .is_some_and(|(frame, _)| *frame + 1 == self.frames.len());
+                if eval_body
+                    && let Some(callee) = self
+                        .frames
+                        .iter()
+                        .rev()
+                        .skip(1)
+                        // Neither an arrow nor another eval body has an `active_func` of
+                        // its own: both inherit it, so `eval("eval('super()')")` has to walk
+                        // past the outer eval body's frame to reach the constructor. That
+                        // frame's callee is `undefined` — `run_eval_script` calls it that
+                        // way — and answering with it made `GetSuper` produce `null`
+                        // (`staging/sm/class/derivedConstructorArrowEvalNestedSuperCall`).
+                        .find(|frame| !frame.code.code.is_arrow && !frame.code.code.is_script_body)
+                        .map(|frame| frame.callee.clone())
+                {
+                    return Ok(callee);
+                }
+                Ok(self
+                    .current_callee()
+                    .map_or(Value::Undefined, Value::Object))
+            }
             // `new.target`: set by `construct`, `undefined` for an ordinary call, and
             // inherited from the caller inside an `eval`. An arrow has no `new.target` of
             // its own either, so the lookup walks out to the nearest non-arrow frame for
@@ -9909,12 +10185,26 @@ impl<'a> Interp<'a> {
             // `[[HomeObject]]` of the function being run: what `super` is relative to.
             // An arrow has none of its own, so the lookup walks out to the enclosing
             // method — which is why `super` works inside an arrow inside a method.
-            4 => Ok(self
-                .frames
-                .iter()
-                .rev()
-                .find_map(|frame| frame.callee.as_object().and_then(|f| f.home_object()))
-                .map_or(Value::Undefined, Value::Object)),
+            4 => {
+                // A direct `eval` inside an arrow reads the binding the arrow captured:
+                // the method that owned the `[[HomeObject]]` may have returned by now, so
+                // the frames below cannot answer (`staging/sm/class/
+                // superPropEvalInsideArrow.js`).
+                if let Some(home) = self
+                    .eval_bindings
+                    .iter()
+                    .find(|binding| binding.name == HOME_OBJECT_BINDING)
+                    .and_then(|binding| self.read_eval_binding(binding))
+                {
+                    return Ok(home);
+                }
+                Ok(self
+                    .frames
+                    .iter()
+                    .rev()
+                    .find_map(|frame| frame.callee.as_object().and_then(|f| f.home_object()))
+                    .map_or(Value::Undefined, Value::Object))
+            }
             // `import.meta`: the innermost module body's meta object. Outside a module
             // the compiler never emits this, so an empty fallback is unreachable rather
             // than permissive.
@@ -9932,16 +10222,13 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// `[[HomeObject]]` of the innermost function that has one, if any.
     ///
-    /// An arrow has none, so the search walks out to the enclosing method — the same
-    /// rule `special_object 4` follows, and the reason `super` works inside an arrow
-    /// inside a method.
-    fn enclosing_home_object(&self) -> Option<Gc<JsObject>> {
-        self.frames
-            .iter()
-            .rev()
-            .find_map(|frame| frame.callee.as_object().and_then(|f| f.home_object()))
+    /// The *innermost* frame, arrow or not: an arrow has no capabilities of its own, and
+    /// its compiled function inherited them from the function it was written in, so reading
+    /// the arrow's own copy is exactly the lexical answer. Nothing deeper than the innermost
+    /// frame can be meant — that frame is where the `eval` call is being made.
+    fn eval_caller_function(&self) -> Option<&js_compile::bytecode::Function> {
+        self.frames.last().map(|frame| &frame.code.code)
     }
 
     /// The dispose method a `using` declaration should snapshot, or an error.
@@ -11525,6 +11812,12 @@ impl<'a> Interp<'a> {
     }
 
     fn throw_reference(&self, name: &str) -> Signal {
+        // `this` is never an ordinary unresolvable name: the only way a lookup of it can
+        // fail is the derived constructor's dead zone, and the reference reports that in
+        // its own words rather than as `'this' is not defined`.
+        if name == "this" {
+            return Signal::Throw(self.make_error("ReferenceError", "this is not initialized"));
+        }
         Signal::Throw(self.make_error("ReferenceError", &format!("'{name}' is not defined")))
     }
 
@@ -18577,6 +18870,30 @@ fn negate(value: Value) -> Value {
         Value::Int(i) => Value::Int(-i),
         other => Value::Float(-other.to_number()),
     }
+}
+
+/// The local slot a class constructor keeps `this` in, if this frame has one.
+///
+/// Both kinds of constructor declare a hidden local named `this` (`begin_this_local` for a
+/// base class, a lexical declaration for a derived one), while an ordinary function,
+/// method or arrow does not — so the name alone identifies the frame. A base constructor
+/// still stores its receiver there, which is why the local answers for both: it is the
+/// authority on what `this` means in that body, and the receiver is only a copy of it made
+/// at entry.
+/// The local an arrow (or static block) captures its enclosing method's `[[HomeObject]]`
+/// in.
+///
+/// The name is the compiler's own and starts with `<`, so no program can spell it. It is
+/// repeated here because the two crates do not depend on each other in that direction.
+pub const HOME_OBJECT_BINDING: &str = "<home_object>";
+
+fn constructor_this_local(frame: &Frame) -> Option<usize> {
+    frame
+        .code
+        .code
+        .vars
+        .iter()
+        .position(|var| var.name == "this")
 }
 
 fn increment(value: Value) -> Value {

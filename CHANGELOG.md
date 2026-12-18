@@ -2,6 +2,85 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.29.0 — 2026-12-19
+
+**`eval` 现在按调用点的*词法*位置决定它能不能写 `new.target` / `super.x` / `super()`，
+而不是去翻运行时栈；顺带修掉「`eval` 出错时泄漏调用者环境」和「字段初始化器里的 `eval`
+看不到自己那个类名」。** `test/staging` **1252 → 1265/1384（+13 / −0）**；`built-ins`
+**18406/18406**、`language` **23740/23740**、`intl402` **3386/3394**、上游差分 **91/97**
+全部不变。`scripts/check.sh` exit 0。**minor**。
+
+### 症状：能力问题问错了地方
+
+```js
+class C { m() { return () => eval("super.x"); } }   // 合法：箭头继承方法的 [[HomeObject]]
+let f = new C().m();
+f();                                                // 改前 ReferenceError / SyntaxError
+```
+
+旧代码用两条运行时线索回答「这个 eval 能写什么」：
+
+* `in_method` 取**最内层有 `[[HomeObject]]` 的帧**（`enclosing_home_object()`）；
+* `new_target_allowed` 取最内层非箭头帧的 `is_script_body`。
+
+两条都是**动态**答案，而规范要的是**词法**答案（§19.2.1 的 eval 提前错误规则问的是
+「调用点所在的函数」，不是「此刻栈上有谁」）。差别在三种形状上可见：箭头把三项能力从
+它被写下的函数借走，而那个函数早已返回；逃出定义函数的闭包同理；反过来，`with`、回调、
+从方法内部调用的 getter 会在栈上放一个毫不相干的帧。上例里 `m()` 已经返回，栈上再也
+找不到它，于是 `super.x` 被判非法。
+
+### 改法：把答案记在编译出来的函数上
+
+1. `Function` 新增三个字段——`new_target_allowed`、`super_allowed`、`super_call_allowed`
+   （`bytecode.rs`）——按 `FnState` 的规则在**编译期**填：箭头三项全继承，普通函数只拿
+   `new.target`，方法由 `method_pending` 标出（AST 没有 `is_method`），派生类构造函数由
+   `class_ctor_pending` 给 `super()`，字段初始化器 / 静态块只给 `super.x`。
+2. 运行时 `eval` 只读**最内层帧**的那份拷贝（`Interp::eval_caller_function`）——那一帧就是
+   `eval(...)` 被调用的地方，箭头读到的是它继承来的答案，正好是词法答案。
+3. 同一组答案通过 `js_compile::EvalCapabilities` 交给编译器，落到 eval **自己**的
+   `Function` 上，于是 `eval('eval("new.target")')` 的**内层** eval 也继承得到
+   （`staging/sm/class/newTargetEval`）。
+
+`serialize.rs` 里这三项单独占一个字节（原来的 flags 字节已满），字节码格式版本
+**11 → 12**。
+
+### 顺带修掉的四处
+
+* **`eval` 出错时会泄漏调用者环境。** `run_eval_script` 先装好调用者的
+  `eval_scope` / `eval_bindings` / `eval_caller`，然后「声明实例化 + 执行」整段用 `?`
+  提前返回，于是恢复调用者的那几行被跳过。残留的死调用者环境会被**下一个** eval 找到：
+  一个严格 eval 还把自己的 scope 留在栈上，之后一段 sloppy 的 `eval("var v = 1")` 就声明
+  进了死 eval 的 scope 而不是它自己的调用者。拆出 `run_eval_body`，恢复改成无条件执行。
+* **`delete super[expr]` 先求值再抛。** §13.5.1.2 的第 1 步是 `Let exprValue be ?
+  Evaluation of UnaryExpression`，第 3 步才 `ReferenceError`；旧代码直接抛，副作用丢了
+  （`staging/sm/class/superPropDelete`）。
+* **字段初始化器里的 `eval("new.target")` 被误判为 `SyntaxError`。** §19.2.1.1 的
+  「eval inside initializer」说余下规则按「outside a constructor, inside a method, **and
+  inside a function**」适用，所以只有「outside functions」那条禁止 `NewTarget`，而它管不到
+  这里；答案是 `undefined`（`statements/class/static-init-expr-new-target`）。这一条是在
+  本轮工作中**自己引入又自己修掉**的回归——第一版把字段初始化器的标志设成 `false`，一次
+  打红十二条 `class/elements/*direct-eval-err-contains-newtarget`。
+* **字段初始化器里的 `eval` 找不到类自己的名字。** `{ class C { static tag = "A" } } {
+  class C { static tag = "B"; f = () => eval("C") } }` 改前答 `A`，参考答 `B`
+  （`staging/sm/class/fields-{instance,static}-class-name-binding-eval`）。两层原因叠在一起：
+  编译期 `Compiler::forward_eval_captures` 认为最外层帧（脚本 / eval 体）的绑定都是全局的，
+  于是 `owner_level == 0` 直接跳过——但脚本体里**块内的** `class`/`let`/`const` 是那一帧的
+  普通局部，跳过它等于让这个 binding 根本不进转发链；运行时的兜底又只能按名字在调用者帧里
+  扫，两个同名块级绑定它分不出前后，取到了外层那个。修法是把 `owner_level == 0` 的跳过去掉：
+  真正的全局绑定居于 `closure_vars` 而不是 `vars`，下面的名字比对会自己把它们滤掉，所以放宽
+  之后只有「最外层帧的局部」这一类新进入转发链。
+
+### 还没做到的（如实记下）
+
+`staging/sm/class/strictExecution.js` 仍然失败：**类体里的计算属性名 / 基类表达式**里的
+赋值应当抛 `TypeError`（类总是严格模式，§15.7.1），而运行时属性写入的严格性读的是
+`frame().code.code.strict`——也就是**外层函数**的那一份，不是逐条指令的。`class_definition`
+里新加的 `state().strict = true` 只改善编译期判定，不改变运行时的赋值行为。修它要么新增
+两个 opcode（`PutFieldStrict` / `PutArrayElStrict`），要么把这两个表达式编译进一个合成的
+严格箭头函数；两者都侵入性较大，**上游参考实现同样失败**（Node 通过），所以这轮没有做。
+`staging/sm/class/superPropOrdering.js` 同理：`super[ruin()]` 把基对象改成 `null` 之后
+应当抛 `TypeError`，本引擎没抛。
+
 ## v0.28.7 — 2026-12-18
 
 **`ToPropertyDescriptor` 现在按规范走 `HasProperty` + `Get`，模式里计算属性名之后的属性也不再读到

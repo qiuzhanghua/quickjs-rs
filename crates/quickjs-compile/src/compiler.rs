@@ -565,6 +565,16 @@ struct FnState {
     /// initialiser before it returns.
     /// What the nested function about to be compiled should be told about its class.
     class_ctor_pending: Option<CtorKind>,
+    /// Whether the nested function about to be compiled is a **method**, so it gets a
+    /// `[[HomeObject]]` and may write `super.x`.
+    ///
+    /// The AST has no `is_method` marker — a method is a `Function` reached through a
+    /// property definition — so the compile site has to say so. It matters because
+    /// `super.x` is legal in an `eval` inside a method and a `SyntaxError` in one inside a
+    /// plain function, and that is decided lexically (`Function::super_allowed`) rather
+    /// than by scanning the run-time stack, which cannot tell the two apart once an arrow
+    /// or an escaped closure is involved.
+    method_pending: bool,
     /// Whether this function needs the hidden `this` local, because an arrow inside it
     /// refers to `this`.
     ///
@@ -587,6 +597,18 @@ struct FnState {
     /// enclosing function's `[[HomeObject]]`. The value is materialised into a local there
     /// by `special_object 4`, the same way `this` is.
     needs_home_object_local: bool,
+    /// Whether `new.target` may be written in this body; see
+    /// [`Function::new_target_allowed`].
+    ///
+    /// Lexical, like `this`: inherited by an arrow, given to every function, and false for
+    /// a script, a module and a **global** eval body — an eval in a function *is* allowed,
+    /// and that is the call site's answer rather than the eval body's own.
+    new_target_allowed: bool,
+    /// Whether `super.x` may be written in this body; see [`Function::super_allowed`].
+    super_allowed: bool,
+    /// Whether `super()` may be written in this body; see
+    /// [`Function::super_call_allowed`].
+    super_call_allowed: bool,
     /// Whether this function has an `arguments` binding of its own.
     ///
     /// False for a class field initialiser and a static block: §15.7 puts them outside any
@@ -761,12 +783,16 @@ impl FnState {
             param_prologue: Vec::new(),
             ctor_kind: CtorKind::None,
             class_ctor_pending: None,
+            method_pending: false,
             needs_this_local: false,
             needs_arguments_local: false,
             needs_new_target_local: false,
             has_this_prologue: false,
             needs_home_object_local: false,
             no_arguments_binding: false,
+            new_target_allowed: false,
+            super_allowed: false,
+            super_call_allowed: false,
             needs_active_func_local: false,
             with_names: Vec::new(),
             inherited_with_names: 0,
@@ -840,6 +866,22 @@ pub struct Compiler {
     /// This is the reference's `JS_EVAL_FLAG_ASYNC`: the body may `await`, and its
     /// completion value is wrapped so a returned promise is not adopted.
     async_body: bool,
+    /// The three lexical capabilities a **direct eval body** inherits from its call site;
+    /// see [`Function::new_target_allowed`] and friends.
+    ///
+    /// They are decided by the run time, which is the only place that can tell a direct eval
+    /// from an indirect one and remember which function the call site sat in, and then handed
+    /// over through [`compile_eval_with_private`]. Recording them on the eval body's own
+    /// [`Function`] is what makes a *nested* eval inherit them again: the second-level eval
+    /// asks its caller — the first eval body — which has no source position to consult, only
+    /// these flags. Leaving them off made `eval('eval("new.target")')` a `SyntaxError`
+    /// inside a plain function, where the spec lets it answer `undefined`
+    /// (`staging/sm/class/newTargetEval`).
+    eval_new_target_allowed: bool,
+    /// `super.x` in the eval body; see [`Compiler::eval_new_target_allowed`].
+    eval_super_allowed: bool,
+    /// `super()` in the eval body; see [`Compiler::eval_new_target_allowed`].
+    eval_super_call_allowed: bool,
     /// Enclosing functions, outermost first. The last entry is the current one.
     stack: Vec<FnState>,
     /// The private names visible at this point, innermost class body last.
@@ -1122,11 +1164,36 @@ pub fn compile_module(program: &Program) -> Result<CompiledFunction, SyntaxError
 ///
 /// `suspensible` selects the `{async: true}` form (`std.evalScript(s, {async: true})`), whose
 /// body may `await`.
+/// The three lexical capabilities a direct `eval` body inherits from its call site.
+///
+/// See [`Function::new_target_allowed`] and friends. The run time decides them, because only
+/// it can tell a direct `eval` from an indirect one and remember which function the call site
+/// sat in; the compiler only records them on the eval body's own [`Function`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EvalCapabilities {
+    /// `new.target` may appear.
+    pub new_target_allowed: bool,
+    /// `super.x` may appear.
+    pub super_allowed: bool,
+    /// `super()` may appear.
+    pub super_call_allowed: bool,
+}
+
+impl EvalCapabilities {
+    /// Nothing inherited: a global eval, an indirect one, or the `{async: true}` form.
+    pub const NONE: EvalCapabilities = EvalCapabilities {
+        new_target_allowed: false,
+        super_allowed: false,
+        super_call_allowed: false,
+    };
+}
+
 pub fn compile_eval_with_private(
     program: &Program,
     private: &[EvalPrivate],
     suspensible: bool,
     eval_body: bool,
+    capabilities: EvalCapabilities,
 ) -> Result<CompiledFunction, SyntaxError> {
     let mut compiler = if suspensible {
         let mut compiler = Compiler::new(false);
@@ -1135,6 +1202,17 @@ pub fn compile_eval_with_private(
     } else {
         Compiler::new(false)
     };
+    // A suspensible body is a *global* eval's, which inherits nothing regardless of where the
+    // call sat: `js_parse::parse_suspensible_global_eval` already rejects all three forms, and
+    // these flags agree with that rather than contradicting it.
+    let capabilities = if suspensible {
+        EvalCapabilities::NONE
+    } else {
+        capabilities
+    };
+    compiler.eval_new_target_allowed = capabilities.new_target_allowed;
+    compiler.eval_super_allowed = capabilities.super_allowed;
+    compiler.eval_super_call_allowed = capabilities.super_call_allowed;
     // `evalScript` reaches this same function but evaluates a *global script*, whose
     // top-level `let` is a global lexical binding; only a real `eval` gets the
     // per-evaluation environment §19.2.1.3 creates.
@@ -1170,6 +1248,9 @@ impl Compiler {
             module,
             eval_body: false,
             async_body: false,
+            eval_new_target_allowed: false,
+            eval_super_allowed: false,
+            eval_super_call_allowed: false,
             stack: Vec::new(),
             private_scopes: Vec::new(),
             discard_root: false,
@@ -1186,6 +1267,9 @@ impl Compiler {
             module: false,
             eval_body: false,
             async_body: true,
+            eval_new_target_allowed: false,
+            eval_super_allowed: false,
+            eval_super_call_allowed: false,
             stack: Vec::new(),
             private_scopes: Vec::new(),
             discard_root: false,
@@ -1203,6 +1287,12 @@ impl Compiler {
         state.is_script = !self.module;
         state.is_module = self.module;
         state.is_eval_body = self.eval_body;
+        // A direct eval body carries what its call site may write, so a *nested* eval can
+        // inherit it again; see [`Compiler::eval_new_target_allowed`]. Every other program
+        // shape starts from the false the field is born with.
+        state.new_target_allowed = self.eval_new_target_allowed;
+        state.super_allowed = self.eval_super_allowed;
+        state.super_call_allowed = self.eval_super_call_allowed;
         if self.module {
             state.module = Some(ModuleMeta::default());
         }
@@ -5965,6 +6055,23 @@ impl Compiler {
             .rev()
             .find(|state| !state.is_arrow)
             .is_some_and(|state| state.no_arguments_binding);
+        // An arrow has no `[[HomeObject]]` of its own, so `eval("super.x")` inside one has
+        // to reach the enclosing method's — and by the time the eval runs, the arrow may
+        // have escaped and the method returned. Materialising it into a `<home_object>`
+        // local *here* is what makes that reachable: the eval'd source cannot ask for it,
+        // since it is only a string. The same rule `super` written in the arrow follows,
+        // applied one level of indirection early
+        // (`staging/sm/class/superPropEvalInsideArrow.js`).
+        if self.cur().is_arrow
+            && let Some(target) = self.enclosing_function()
+        {
+            self.state_at(target).needs_home_object_local = true;
+            // Declared **now**, not at `finish_current`: the arrow materialises its own
+            // eval site while it is being compiled, which is before the enclosing method
+            // gets its locals, so the binding would otherwise be missing from the site's
+            // table. Same two steps `home_object` takes for a written `super`.
+            self.declare_at(target, HOME_OBJECT);
+        }
         self.state().pending_eval_sites.push((
             expr.span,
             block,
@@ -6425,8 +6532,17 @@ impl Compiler {
     }
 
     /// Emit the function a method/accessor property defines.
+    ///
+    /// A method of an object literal has a `[[HomeObject]]` — the literal — so `super.x` is
+    /// legal in its body and in an `eval` inside it, exactly as in a class method. Marking
+    /// it here is what carries that to [`Function::super_allowed`], which is a *lexical*
+    /// property of the function rather than something the run-time stack can answer.
     fn emit_method_function(&mut self, value: &Expr) -> Result<(), SyntaxError> {
-        self.expr(value)
+        let saved = self.state().method_pending;
+        self.state().method_pending = true;
+        let result = self.expr(value);
+        self.state().method_pending = saved;
+        result
     }
 
     /// The name a literal property key contributes.
@@ -6964,8 +7080,27 @@ impl Compiler {
         span: Span,
         body: impl FnOnce(&mut Self) -> Result<(), SyntaxError>,
     ) -> Result<CompiledFunction, SyntaxError> {
+        self.compile_synthetic_function_reporting(name, strict, span, None, body)
+    }
+
+    /// [`Compiler::compile_synthetic_function`] with a reported text that is not `span`.
+    ///
+    /// The two are different questions and conflating them cost a disassembly difference:
+    /// `span` is where the function *is* (its line/column, what a stack trace and the dump
+    /// header show), while `reported` is the source slice
+    /// `Function.prototype.toString` answers with. A class's implicit constructor is at the
+    /// end of the class body but *reports* the whole class definition.
+    fn compile_synthetic_function_reporting(
+        &mut self,
+        name: &str,
+        strict: bool,
+        span: Span,
+        reported: Option<Span>,
+        body: impl FnOnce(&mut Self) -> Result<(), SyntaxError>,
+    ) -> Result<CompiledFunction, SyntaxError> {
         let mut state = FnState::new(name.to_string(), FunctionKind::Normal);
-        state.span = Some((span.start.offset as usize, span.end.offset as usize));
+        let reported = reported.unwrap_or(span);
+        state.span = Some((reported.start.offset as usize, reported.end.offset as usize));
         state.strict = strict;
         state.created_in_block = self.cur().current_block;
         state.with_names = self.cur().with_names.clone();
@@ -7325,10 +7460,16 @@ impl Compiler {
         class: &Class,
         has_heritage: bool,
     ) -> Result<CompiledFunction, SyntaxError> {
-        self.compile_synthetic_function(
+        self.compile_synthetic_function_reporting(
             "",
             true,
             Span::new(class.body_end, class.body_end),
+            // The implicit constructor *is* the class's function object, so
+            // `Function.prototype.toString` must answer the whole class definition —
+            // `class B { m(){} }` — and not the `[native code]` fallback. An explicit
+            // constructor gets that same range from the parser (`source_span`); the
+            // synthetic one has no written text of its own, so the class supplies its own.
+            Some(class.span),
             |compiler| {
                 if has_heritage {
                     // A derived constructor's `this` does not exist until `super()` returns,
@@ -7401,6 +7542,23 @@ impl Compiler {
             // `arguments` of its own; see `FnState::no_arguments_binding`.
             let current = compiler.stack.len() - 1;
             compiler.stack[current].no_arguments_binding = true;
+            // Neither is an ordinary function body: both run with the class's
+            // `[[HomeObject]]`, which is why `super.x` is legal in a field and in an
+            // `eval` inside one, and why `super()` is not (a field is not a constructor).
+            //
+            // `new.target` *is* allowed, and answers `undefined`: a field initialiser and a
+            // static block are functions as far as the eval early-error rules are
+            // concerned — §19.2.1.1's "eval inside initializer" case says the remaining
+            // rules apply "outside a constructor, inside a method, **and inside a
+            // function**", so only the *outside functions* rule forbids `NewTarget`, and
+            // that one does not reach here. There is no enclosing constructor to name, so
+            // the special object answers `undefined`
+            // (`statements/class/static-init-expr-new-target`). Marking it disallowed made
+            // every `eval('new.target')` inside a field a `SyntaxError`, taking the twelve
+            // `class/elements/*direct-eval-err-contains-newtarget*` cases with it — they
+            // assert the opposite: the eval runs and sees `undefined`.
+            compiler.stack[current].super_allowed = true;
+            compiler.stack[current].new_target_allowed = true;
             if instance {
                 // An instance initialiser always carries a `<home_object>` local, because the
                 // brand block below reads it — even when that block turns out to be dead. The
@@ -7565,6 +7723,25 @@ impl Compiler {
     /// on the top of the stack: the prototype for instance members, the constructor
     /// itself for `static` ones, which is why a static member costs an extra `swap`.
     fn class_definition(&mut self, class: &Class, keep: bool) -> Result<(), SyntaxError> {
+        // "classes are parsed and executed in strict mode" — and *everything* a class
+        // definition evaluates is part of that, not just the method bodies: the heritage
+        // clause and every computed key run in strict code even when the class sits in
+        // sloppy code. The parser already flips its own mode (`Parser::parse_class`), which
+        // is what makes a method body strict, but the instructions *this* function emits for
+        // the heritage and the computed keys were still compiled under the enclosing
+        // function's sloppy mode — so `class b { [Object.preventExtensions({}).prop = 4]()
+        // {} }` silently created a property where the spec requires a `TypeError`
+        // (`staging/sm/class/strictExecution`). The reference sets `fd->js_mode |=
+        // JS_MODE_STRICT` on the *enclosing* function for exactly this reason.
+        let saved_strict = self.cur().strict;
+        self.state().strict = true;
+        let result = self.class_definition_inner(class, keep);
+        self.state().strict = saved_strict;
+        result
+    }
+
+    /// [`Compiler::class_definition`], with the enclosing function already in strict mode.
+    fn class_definition_inner(&mut self, class: &Class, keep: bool) -> Result<(), SyntaxError> {
         let parent_block = self.cur().current_block;
         let key = class.span.start.offset as u64;
         self.push_block(key, parent_block);
@@ -7753,7 +7930,14 @@ impl Compiler {
                     if let PropName::Computed(key) = member_key {
                         self.expr(key)?;
                     }
+                    // A class member is a method (or accessor) unless it is the
+                    // constructor, which `class_ctor_pending` already described: it has a
+                    // `[[HomeObject]]`, so `super.x` is legal inside it and inside an
+                    // `eval` there.
+                    let saved_method = self.state().method_pending;
+                    self.state().method_pending = true;
                     let function = self.compile_function_with_name(func, true)?;
+                    self.state().method_pending = saved_method;
                     let index = self.push_constant(Constant::Function(Box::new(function)));
                     self.emit(Opcode::Fclosure, &[Op::Const(index)]);
                     match member_key {
@@ -7971,6 +8155,20 @@ impl Compiler {
     /// variable. That is why `(() => this)()` inside `f` yields `f`'s receiver even when
     /// the arrow is called with none.
     fn this_expression(&mut self) {
+        // In a direct `eval` body `this` is a *name* rather than a value of the frame:
+        // §19.2.1 runs the eval'd code with the caller's environments, so `this` resolves
+        // through them and is re-read every time it is mentioned. Compiling it to
+        // `push_this` froze the value at the moment the body started, which is wrong on
+        // both sides of a `super()` call — before it the caller's binding is in the dead
+        // zone, after it the object exists and did not a moment ago. The name lookup goes
+        // through `get_global` → `eval_binding_value` → the caller's live cell instead,
+        // and an arrow written in the eval body captures that reference rather than the
+        // value, which is what makes `let a = eval("()=>this"); super(); a()` work
+        // (`staging/sm/class/derivedConstructorArrowEvalSuperCall.js`).
+        if self.cur().is_eval_body {
+            self.emit_var(VarAction::Get, "this");
+            return;
+        }
         // In a class constructor `this` is a local: a derived constructor only gets one
         // when `super()` returns, and reading the raw receiver would give the *outer*
         // one instead.
@@ -7993,6 +8191,12 @@ impl Compiler {
         // The script state is the bottom of the stack, so it is the fallback target. Its
         // own `provide_this_local` then prepends the `push_this` the arrow reads.
         let target = self.enclosing_function().unwrap_or(0);
+        // An arrow inside an eval body is the same case as the eval body itself: the name
+        // lookup is what stays live, and a local here would capture the value instead.
+        if self.state_at(target).is_eval_body {
+            self.emit_var(VarAction::Get, "this");
+            return;
+        }
         self.state_at(target).needs_this_local = true;
         self.declare_at(target, "this");
         self.emit_var(VarAction::Get, "this");
@@ -8271,10 +8475,30 @@ impl Compiler {
                     self.place_label(done);
                     return Ok(());
                 }
-                if let ExprKind::Member { object, .. } = &argument.unparen().kind
+                if let ExprKind::Member {
+                    object, property, ..
+                } = &argument.unparen().kind
                     && matches!(object.unparen().kind, ExprKind::SuperProp)
                 {
+                    // The refusal happens *after* the operand is evaluated: `delete
+                    // super[sideEffect = 1]` still performs the assignment before it
+                    // throws (`staging/sm/class/superPropDelete.js` asserts exactly
+                    // that), so the key cannot be skipped just because the result is
+                    // known to be an error.
                     self.super_base();
+                    match property {
+                        MemberProp::Ident(name) => self.emit(
+                            Opcode::PushAtomValue,
+                            &[Op::Atom(Atom::from_text(&name.name))],
+                        ),
+                        MemberProp::Computed(index) => self.expr(index)?,
+                        MemberProp::Private(_) => {
+                            return Err(SyntaxError::new(
+                                "deleting a private field is not allowed",
+                                argument.span,
+                            ));
+                        }
+                    }
                     self.emit(Opcode::ThrowError, &[Op::Atom(Atom::Null), Op::Int(3)]);
                     return Ok(());
                 }
@@ -9368,9 +9592,34 @@ impl Compiler {
         // A function born inside a parameter list inherits the prohibition: it must not
         // see the body bindings of the function it was created in.
         state.created_in_params = self.cur().in_params || self.cur().created_in_params;
+        // What the body may write, decided lexically here so that an `eval` inside it can
+        // be told at run time without scanning the stack; see
+        // [`Function::new_target_allowed`].
+        //
+        // An arrow has none of the three of its own — it borrows every one from the
+        // function it was written in, which is a *lexical* link and survives the arrow
+        // escaping its parent. A plain function gets `new.target` and nothing else: a
+        // `super` needs a `[[HomeObject]]`, which only a method-like function is given by
+        // `Compiler::set_home_object`'s call sites.
+        if func.is_arrow {
+            state.new_target_allowed = self.cur().new_target_allowed;
+            state.super_allowed = self.cur().super_allowed;
+            state.super_call_allowed = self.cur().super_call_allowed;
+        } else {
+            state.new_target_allowed = true;
+            // A method is the one shape the AST does not mark: the compile site says so
+            // through `method_pending`, because a method gets a `[[HomeObject]]` and a
+            // plain function does not.
+            state.super_allowed = self.cur().method_pending;
+        }
         // A class constructor knows what it is only because the class told it.
         if let Some(kind) = self.cur().class_ctor_pending {
             state.ctor_kind = kind;
+            // `super()` is the derived constructor's alone; a base one has no parent to
+            // construct. `super.x` is available to both, because both have a
+            // `[[HomeObject]]` (the class itself).
+            state.super_allowed = true;
+            state.super_call_allowed = kind == CtorKind::Derived;
         }
         // A named *expression* binds its own name; a declaration's name is already
         // bound in the enclosing scope.
@@ -9729,8 +9978,14 @@ impl Compiler {
         // `owner` counts frames outward from the eval-containing function, so the level it
         // names is `current - owner`. A binding the function itself declares needs no
         // forwarding — [`Compiler::capture_everything_for_eval`] already puts all of those
-        // in cells — and neither does one that reaches the script body, whose bindings are
-        // globals (its `vars` are internal, e.g. `<ret>`).
+        // in cells. The outermost frame (a script, module or eval body) *is* forwarded
+        // from: its top-level `var`s and function declarations are globals or module
+        // bindings living in `closure_vars` rather than `vars`, so the name match below
+        // filters those out on its own — but a `class`/`let`/`const` in a block there is an
+        // ordinary local of that frame. Skipping the level lost exactly the binding the
+        // eval was meant to see and let the run-time by-name fallback answer with a
+        // same-named binding of an outer block
+        // (`class-fields/fields-*-class-name-binding-eval`).
         let mut wanted: Vec<Wanted> = Vec::new();
         for site in &self.stack[current].eval_sites {
             for binding in &site.bindings {
@@ -9740,7 +9995,7 @@ impl Compiler {
                 let Some(owner_level) = current.checked_sub(binding.owner as usize) else {
                     continue;
                 };
-                if owner_level == 0 || owner_level == current {
+                if owner_level == current {
                     continue;
                 }
                 // Every site in one function resolves an enclosing frame's name the same
@@ -9939,6 +10194,9 @@ impl Compiler {
             // exactly the "script, eval or module body" the flag names.
             is_script_body: state.is_script || state.is_module,
             is_arrow: state.is_arrow,
+            new_target_allowed: state.new_target_allowed,
+            super_allowed: state.super_allowed,
+            super_call_allowed: state.super_call_allowed,
             has_parameter_expressions: state.has_parameter_expressions,
             simple_parameter_list: state.simple_parameter_list,
             body_start: state.body_start,

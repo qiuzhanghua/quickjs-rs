@@ -5125,3 +5125,68 @@ let {[k]: v, b: b2} = {a:1, b:2}    // 改前 TypeError: cannot read property 'b
 
 **回归测试**：`a_descriptor_is_walked_the_way_to_property_descriptor_says`（4 例）、
 `a_property_after_a_computed_key_in_a_pattern_reads_from_the_right_source`（4 例）。
+
+### 4.72k `eval` 的能力是**词法**问题，不能问运行时栈（✅ 已修，staging +13 / −0）
+
+#### (1) `super` / `new.target` / `this` 找错了来源
+
+```js
+class C { m() { return () => eval("super.x"); } }
+let f = new C().m();
+f();                       // §19.2.1：合法，箭头继承了方法的 [[HomeObject]]
+```
+
+旧代码用两条**动态**线索回答「这个 eval 能写什么」：`in_method` 取最内层带
+`[[HomeObject]]` 的帧，`new_target_allowed` 取最内层非箭头帧的 `is_script_body`。
+而 §19.2.1 的提前错误规则问的是「**调用点所在的函数**」。差别恰好出现在三种形状上：
+箭头把三项能力从它被写下的函数借走，而那个函数早已返回（上例）；逃出定义函数的闭包
+同理；反过来，`with`、回调、从方法内部调用的 getter 会在栈上放一个毫不相干的帧。
+
+**改法**：把答案记在**编译出来的 `Function`** 上——`new_target_allowed`、`super_allowed`、
+`super_call_allowed` 三个字段，编译期按 `FnState` 填（箭头三项全继承、普通函数只拿
+`new.target`、方法由 `method_pending` 标出、派生类构造函数额外给 `super()`、字段初始化器
+与静态块只给 `super.x`）；运行时 `Interp::eval_caller_function` 只读最内层帧那份拷贝。
+同一组答案经 `js_compile::EvalCapabilities` 落到 eval **自己**的 `Function` 上，嵌套 eval
+因此也能继承（`staging/sm/class/newTargetEval`）。字节码格式版本 **11 → 12**。
+
+派生类构造函数里的 `this` 是同一个问题的另一半：它是构造函数的**局部**（`super()` 之前
+处于死区），`run_eval_script` 因此按 `constructor_this_local` 读那个 cell，而不是读
+receiver——`eval("this") === this` 才成立，`super()` 之前读也才是
+`ReferenceError: this is not initialized`。
+
+#### (2) `eval` 出错时泄漏调用者环境
+
+`run_eval_script` 先装好调用者的 `eval_scope` / `eval_bindings` / `eval_caller`，然后
+「声明实例化 + 执行」整段用 `?` 提前返回，恢复调用者的几行被跳过。残留的死环境会被**下一个**
+eval 找到：一个严格 eval 还把自己的 scope 留在栈上，之后一段 sloppy 的 `eval("var v = 1")`
+就声明进了死 eval 的 scope。拆出 `run_eval_body`，恢复改成无条件执行。
+
+#### (3) 字段初始化器里的 `eval` 找不到自己那个类名
+
+```js
+{ class C { static tag = "A" } }
+{ class C { static tag = "B"; f = () => eval("C") } }
+new C().f().tag            // 参考 "B"，改前 "A"
+```
+
+两层原因叠在一起。编译期 `Compiler::forward_eval_captures` 认为最外层帧（脚本 / eval 体）
+的绑定都是全局的，于是 `owner_level == 0` 直接跳过——但脚本体里**块内的**
+`class`/`let`/`const` 是那一帧的普通局部，跳过它等于让这个 binding 根本不进转发链；
+运行时的兜底只能按名字在调用者帧里扫，两个同名块级绑定分不出前后，取到了外层那个。
+真正的全局绑定居于 `closure_vars` 而非 `vars`，名字比对会自己滤掉它们，所以把
+`owner_level == 0` 的跳过删掉即可，新进入转发链的只有「最外层帧的局部」这一类
+（`staging/sm/class/fields-{instance,static}-class-name-binding-eval`）。
+
+**回归测试**：`eval_reads_the_derived_constructors_this_cell`（3 例）、
+`eval_sees_the_class_name_of_its_own_scope`（2 例）。
+
+#### 仍然失败的：`strictExecution` / `superPropOrdering`
+
+`staging/sm/class/strictExecution.js` 要求类体里的**计算属性名 / 基类表达式**中的赋值抛
+`TypeError`（类总是严格模式，§15.7.1），而运行时属性写入的严格性读的是
+`frame().code.code.strict`——**外层函数**的那一份，不是逐条指令的。`class_definition` 里
+`state().strict = true` 只改善编译期判定，不改变运行时的赋值。修它要么新增两个 opcode
+（`PutFieldStrict` / `PutArrayElStrict`），要么把这两个表达式编译进一个合成的严格箭头函数；
+两者都侵入性较大，**上游参考实现同样失败**（Node 通过），所以这轮没有做。
+`staging/sm/class/superPropOrdering.js` 同理：`super[ruin()]` 把基对象改成 `null` 之后
+应当抛 `TypeError`，本引擎与参考实现都没抛。

@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4173 promised, 1117 internal, 5290 reachable.
+// Totals: 4185 promised, 1122 internal, 5307 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -764,13 +764,18 @@ js_parse::parser::parse_script_strict | fn(src: &str) -> crate::error::Result<Pr
 js_parse::parser::parse_suspensible_global_eval | fn(src: &str, strict: bool) -> crate::error::Result<Program>
 js_parse::parser::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
 
-# quickjs-compile (lib `js_compile`) — 583 promised, 336 internal
+# quickjs-compile (lib `js_compile`) — 594 promised, 341 internal
 
-## promised (583 items)
+## promised (594 items)
 
 js_compile::Compiler | struct
 js_compile::Compiler::compile() | fn(self, program: &Program) -> Result<CompiledFunction, SyntaxError>
 js_compile::Compiler::new() | fn(module: bool) -> Compiler
+js_compile::EvalCapabilities | struct
+js_compile::EvalCapabilities.new_target_allowed | field bool
+js_compile::EvalCapabilities.super_allowed | field bool
+js_compile::EvalCapabilities.super_call_allowed | field bool
+js_compile::EvalCapabilities::NONE() | assoc const EvalCapabilities
 js_compile::Function | struct
 js_compile::Function.args | field Vec<VarDef>
 js_compile::Function.atoms | field Vec<Atom>
@@ -790,11 +795,14 @@ js_compile::Function.kind | field FunctionKind
 js_compile::Function.line | field u32
 js_compile::Function.module | field Option<Box<ModuleMeta>>
 js_compile::Function.name | field String
+js_compile::Function.new_target_allowed | field bool
 js_compile::Function.positions | field Vec<LineCol>
 js_compile::Function.simple_parameter_list | field bool
 js_compile::Function.source | field Option<String>
 js_compile::Function.stack_size | field u32
 js_compile::Function.strict | field bool
+js_compile::Function.super_allowed | field bool
+js_compile::Function.super_call_allowed | field bool
 js_compile::Function.var_ref_count | field u32
 js_compile::Function.vars | field Vec<VarDef>
 js_compile::Function::instructions() | fn(&self) -> Vec<(usize, Instruction)>
@@ -1226,11 +1234,14 @@ js_compile::bytecode::Function.kind | field FunctionKind
 js_compile::bytecode::Function.line | field u32
 js_compile::bytecode::Function.module | field Option<Box<ModuleMeta>>
 js_compile::bytecode::Function.name | field String
+js_compile::bytecode::Function.new_target_allowed | field bool
 js_compile::bytecode::Function.positions | field Vec<LineCol>
 js_compile::bytecode::Function.simple_parameter_list | field bool
 js_compile::bytecode::Function.source | field Option<String>
 js_compile::bytecode::Function.stack_size | field u32
 js_compile::bytecode::Function.strict | field bool
+js_compile::bytecode::Function.super_allowed | field bool
+js_compile::bytecode::Function.super_call_allowed | field bool
 js_compile::bytecode::Function.var_ref_count | field u32
 js_compile::bytecode::Function.vars | field Vec<VarDef>
 js_compile::bytecode::Function::instructions() | fn(&self) -> Vec<(usize, Instruction)>
@@ -1320,7 +1331,7 @@ js_compile::bytecode::VarKind::UsingMethod | variant
 js_compile::bytecode::VarKind::With | variant
 js_compile::bytecode::VarKind::is_hoisted_declaration() | fn(self) -> bool
 js_compile::bytecode::VarKind::label() | fn(self) -> &str
-js_compile::compile_eval_with_private | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compile_eval_with_private | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compile_module | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compile_module_with_source | fn(program: &Program, source: &str) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compile_script | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
@@ -1352,15 +1363,20 @@ js_compile::serialize::deserialize | fn(bytes: &[u8]) -> Result<crate::bytecode:
 js_compile::serialize::serialize | fn(function: &crate::bytecode::Function) -> Vec<u8>
 js_compile::serialize::serialize_with | fn(function: &crate::bytecode::Function, options: Options) -> Vec<u8>
 
-## internal (336 items)
+## internal (341 items)
 
 js_compile::compiler | mod
 js_compile::compiler::Compiler | struct
 js_compile::compiler::Compiler::compile() | fn(self, program: &Program) -> Result<CompiledFunction, SyntaxError>
 js_compile::compiler::Compiler::new() | fn(module: bool) -> Compiler
+js_compile::compiler::EvalCapabilities | struct
+js_compile::compiler::EvalCapabilities.new_target_allowed | field bool
+js_compile::compiler::EvalCapabilities.super_allowed | field bool
+js_compile::compiler::EvalCapabilities.super_call_allowed | field bool
+js_compile::compiler::EvalCapabilities::NONE() | assoc const EvalCapabilities
 js_compile::compiler::IMPORT_META_BINDING | const &str
 js_compile::compiler::Label | tuple struct
-js_compile::compiler::compile_eval_with_private | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_eval_with_private | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compiler::compile_module | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compiler::compile_module_with_source | fn(program: &Program, source: &str) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compiler::compile_script | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
@@ -1691,9 +1707,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1610 promised, 73 internal
+# quickjs-pure (lib `quickjs`) — 1611 promised, 73 internal
 
-## promised (1610 items)
+## promised (1611 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2482,6 +2498,7 @@ quickjs::interp::FieldCache | struct
 quickjs::interp::GeneratorState | struct
 quickjs::interp::GeneratorState.is_async | field bool
 quickjs::interp::GlobalCache | struct
+quickjs::interp::HOME_OBJECT_BINDING | const &str
 quickjs::interp::Hint | enum [non_exhaustive]
 quickjs::interp::Hint::Default | variant
 quickjs::interp::Hint::Number | variant

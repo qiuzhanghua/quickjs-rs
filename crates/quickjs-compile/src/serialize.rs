@@ -65,7 +65,13 @@ pub const MAGIC: [u8; 4] = *b"QJSB";
 /// 9 added the file name, the optional source text and the module tables. A blob written
 /// by 8 still *loads* its bytecode correctly, but it cannot say which file it came from
 /// or what it imports, so it is rejected rather than half-run.
-pub const VERSION: u16 = 11;
+///
+/// 12 added the three lexical capability bits (`new.target` / `super.x` / `super()`),
+/// which a direct `eval` inherits from its call site. They are a *separate* byte rather
+/// than spare bits in the flags byte; that byte was already full, and an 11 reader would
+/// otherwise read the capability byte as the line number's first byte and misparse the
+/// whole function.
+pub const VERSION: u16 = 12;
 
 /// Why a blob could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +212,13 @@ fn write_function(out: &mut Vec<u8>, function: &Function, options: Options) {
             | (u8::from(function.simple_parameter_list) << 3)
             | (u8::from(function.is_derived_constructor) << 4)
             | (u8::from(function.is_script_body) << 5),
+    );
+    // The three lexical capabilities, in a byte of their own: the flags byte above is
+    // full, and these are a different question from the ones it carries.
+    out.push(
+        u8::from(function.new_target_allowed)
+            | (u8::from(function.super_allowed) << 1)
+            | (u8::from(function.super_call_allowed) << 2),
     );
     out.extend_from_slice(&function.line.to_be_bytes());
     out.extend_from_slice(&function.column.to_be_bytes());
@@ -519,6 +532,10 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
     let simple_parameter_list = flags & 8 != 0;
     let is_derived_constructor = flags & 16 != 0;
     let is_script_body = flags & 32 != 0;
+    let capabilities = reader.u8()?;
+    let new_target_allowed = capabilities & 1 != 0;
+    let super_allowed = capabilities & 2 != 0;
+    let super_call_allowed = capabilities & 4 != 0;
     let line = reader.u32()?;
     let column = reader.u32()?;
     let body_start = (reader.u32()?, reader.u32()?);
@@ -637,6 +654,9 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
         is_derived_constructor,
         is_script_body,
         is_arrow,
+        new_target_allowed,
+        super_allowed,
+        super_call_allowed,
         has_parameter_expressions,
         simple_parameter_list,
         body_start,
@@ -888,6 +908,9 @@ mod tests {
             is_derived_constructor: false,
             is_arrow: false,
             is_script_body: true,
+            new_target_allowed: false,
+            super_allowed: true,
+            super_call_allowed: false,
             has_parameter_expressions: false,
             simple_parameter_list: false,
             body_start: (1, 12),
