@@ -16514,7 +16514,14 @@ impl<'a> Interp<'a> {
         };
         // `instanceof` walks `[[GetPrototypeOf]]`, so a proxy answers through its trap —
         // which is also what makes `proxyOfInstance instanceof C` work.
-        let mut current = Some(target.clone());
+        //
+        // Step 6 starts at `O.[[GetPrototypeOf]]()`, not at `O` itself: the walk asks
+        // whether `C.prototype` is on `O`'s *chain*. Reading `O` first made
+        // `A.prototype instanceof A` — and `Function.prototype instanceof Function`,
+        // `Date.prototype instanceof Date` — answer `true`, which is the one object that
+        // must answer `false`, because it *is* the prototype being looked for
+        // (`staging/sm/Date/prototype-is-not-a-date`).
+        let mut current = self.object_prototype_of(target)?;
         while let Some(object) = current {
             if object.ptr_eq(&prototype) {
                 return Ok(true);

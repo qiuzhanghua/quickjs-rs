@@ -6977,3 +6977,35 @@ fn a_property_after_a_computed_key_in_a_pattern_reads_from_the_right_source() {
         "1 2\n"
     );
 }
+
+#[test]
+fn a_prototype_is_not_an_instance_of_its_own_constructor() {
+    // §10.3.1 step 6 starts the walk at `O.[[GetPrototypeOf]]()`, not at `O`. Starting at
+    // `O` made the one object that *is* `C.prototype` answer `true` for `instanceof C`,
+    // which contradicts both the spec and the reference (`Date.prototype instanceof Date`
+    // is the case `staging/sm/Date/prototype-is-not-a-date.js` pins).
+    assert_eq!(
+        eval(
+            "function A(){} class B{} var d = new Date(); \
+             print(A.prototype instanceof A, B.prototype instanceof B, \
+                   Function.prototype instanceof Function, \
+                   Date.prototype instanceof Date)"
+        ),
+        "false false false false\n"
+    );
+    // …and an ordinary instance is still an instance, so the fix is the starting point
+    // and not the loop.
+    assert_eq!(
+        eval(
+            "function A(){} var a = new A(); \
+             print(a instanceof A, a instanceof Object, a instanceof Function, \
+                   Object.getPrototypeOf(Date.prototype) === Object.prototype)"
+        ),
+        "true true false true\n"
+    );
+    // A subclass instance is an instance of both, which the chain walk still answers.
+    assert_eq!(
+        eval("class P{} class C extends P{} print(new C() instanceof C, new C() instanceof P)"),
+        "true true\n"
+    );
+}

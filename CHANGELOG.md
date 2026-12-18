@@ -2,6 +2,42 @@
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
 
+## v0.29.1 — 2026-12-19
+
+**`instanceof` 的链式查找从 `O.[[GetPrototypeOf]]()` 开始，不再从 `O` 本身开始——于是
+`A.prototype instanceof A` 是 `false` 了。** `test/staging` **1265 → 1266/1384（+1 / −0）**；
+`built-ins` **18406/18406**、`language` **23740/23740**、`intl402` **3386/3394**、上游差分
+**91/97** 全部不变。`scripts/check.sh` exit 0。**patch**。
+
+### 症状
+
+```js
+function A(){} class B{}
+A.prototype instanceof A          // 参考 false，改前 true
+B.prototype instanceof B          // 参考 false，改前 true
+Function.prototype instanceof Function   // 参考 false，改前 true
+Date.prototype instanceof Date    // 参考 false，改前 true
+```
+
+### 真因：起点少走了一步
+
+§10.3.1 `OrdinaryHasInstance(C, O)` 的第 6 步第一句是 `Let p be ? O.[[GetPrototypeOf]]()`，
+然后才是「沿 `p` 的链找 `C.prototype`」。旧代码把 `current` 初始化成 `Some(target)`，
+等于把 `O` 自己也算进了「`O` 的原型链」——于是**程序里唯一必须答 `false` 的那个对象**（它
+本身就是正在找的 `C.prototype`）答成了 `true`。
+
+改成 `self.object_prototype_of(target)?`。这不只是「起点差一格」：`[[GetPrototypeOf]]` 是会
+走代理 trap 与异质对象钩子的那道门，所以从它开始也意味着链上第一个节点就按规范取。
+
+### 为什么现在才发现
+
+`test/language/expressions/instanceof` 的 43 条一条都不问「`C.prototype` 自己算不算」——
+它们问的是原型链命中、`Symbol.hasInstance`、非对象 `prototype` 抛不抛。这条只在
+`staging/sm/Date/prototype-is-not-a-date.js`（Mozilla bug 861219）里被写下来。
+
+回归测试：`a_prototype_is_not_an_instance_of_its_own_constructor`（3 例，含一条「普通实例
+仍是实例」的反向断言，钉住改的是起点而不是循环）。
+
 ## v0.29.0 — 2026-12-19
 
 **`eval` 现在按调用点的*词法*位置决定它能不能写 `new.target` / `super.x` / `super()`，

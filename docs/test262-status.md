@@ -5190,3 +5190,35 @@ new C().f().tag            // 参考 "B"，改前 "A"
 两者都侵入性较大，**上游参考实现同样失败**（Node 通过），所以这轮没有做。
 `staging/sm/class/superPropOrdering.js` 同理：`super[ruin()]` 把基对象改成 `null` 之后
 应当抛 `TypeError`，本引擎与参考实现都没抛。
+
+### 4.72l `instanceof` 的起点少走了一步（✅ 已修，staging +1 / −0）
+
+§10.3.1 `OrdinaryHasInstance(C, O)` 第 6 步的第一句是
+
+```
+Let p be ? O.[[GetPrototypeOf]]().
+```
+
+然后才是「沿 `p` 的链找 `C.prototype`」。改前的 `instance_of` 把循环变量初始化成
+`Some(target)`，于是 `O` 自己也被当成了「`O` 的原型链上的一员」。差别只在一个对象上可见，
+但那恰好是程序里唯一**必须**答 `false` 的对象——它本身就是正在找的 `C.prototype`：
+
+```js
+function A(){} class B{}
+A.prototype instanceof A                  // 参考 false，改前 true
+B.prototype instanceof B                  // 同上
+Function.prototype instanceof Function    // 同上
+Date.prototype instanceof Date            // 同上
+```
+
+`test/language/expressions/instanceof` 的 43 条一条都不问这个：它们问原型链命中、
+`Symbol.hasInstance` 覆盖、非对象 `prototype` 抛不抛、`Proxy` 的 `getPrototypeOf` trap 被问
+几次。整族只有 `staging/sm/Date/prototype-is-not-a-date.js`（Mozilla bug 861219）写了
+`assert.sameValue(Date.prototype instanceof Date, false)`，这也是它直到这一轮才现形的原因。
+
+**改法**：`let mut current = self.object_prototype_of(target)?;`。这不只是「起点差一格」——
+`[[GetPrototypeOf]]` 是会走代理 trap 与异质对象钩子的那道门，从它开始意味着链上第一个节点
+也按规范取，而不是直接拿 `Gc` 指针比较。
+
+**回归测试**：`a_prototype_is_not_an_instance_of_its_own_constructor`（3 例）——其中第二条
+是反向断言（普通实例、`a instanceof Object`、子类实例对基类），钉住改的是**起点**而不是循环。

@@ -24,6 +24,17 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.1**（patch）—— **`instanceof` 的链式查找从 `O.[[GetPrototypeOf]]()` 开始，而不是
+  从 `O` 本身。** §10.3.1 第 6 步第一句就是 `Let p be ? O.[[GetPrototypeOf]]()`，旧代码把
+  `current` 初始化成 `Some(target)`，等于把对象自己也算进了它自己的原型链——于是程序里唯一
+  必须答 `false` 的那个对象（它**就是**正在找的 `C.prototype`）答成了 `true`：
+  `A.prototype instanceof A`、`B.prototype instanceof B`、`Function.prototype instanceof
+  Function`、`Date.prototype instanceof Date` 全是 `true`。这不只是起点差一格：从
+  `[[GetPrototypeOf]]` 开始也意味着链上第一个节点就走代理 trap 与异质对象钩子。
+  `test/language` 的 43 条 `instanceof` 一条都不问「`C.prototype` 自己算不算」，只有
+  `staging/sm/Date/prototype-is-not-a-date.js` 写了。`test/staging` **1265 → 1266/1384**
+  （+1 / −0），两个主套件仍 **18406/18406** 与 **23740/23740**、`intl402` 仍 **3386/3394**、
+  上游差分仍 **91/97**；patch。
 - 📌 **v0.29.0**（minor）—— **`eval` 能不能写 `new.target` / `super.x` / `super()`，改成按
   调用点的*词法*位置判定，而不是翻运行时栈。** 旧代码问的是「栈上现在有谁」：`in_method`
   取最内层带 `[[HomeObject]]` 的帧，`new.target` 取最内层非箭头帧的 `is_script_body`。可
