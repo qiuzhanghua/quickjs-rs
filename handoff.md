@@ -12,6 +12,9 @@
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1279/1384**
 - 工作树：干净；`main` 与 `gh/main` 一致（v0.29.7 的 tag、GitHub release、7 个 crate 已校验）
+- 发布校验（2026-12-21）：annotated tag `v0.29.7` 指向 `b2f4261`；GitHub release
+  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.7>；7 个 crate 的 crates.io
+  API 逐项确认 `0.29.7`
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
