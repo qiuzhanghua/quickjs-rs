@@ -6,8 +6,8 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.29.4**（P0：`scripts/staging-parity.py`，78 条 parity gap / 38 条我们领先 /
-  36 条 both fail）；两个主套件 `test/built-ins` **18406/18406**、
+- **最后一个发布是 v0.29.5**（P1 计划：`docs/m17-plan.md`，平帧设计/不变量/挂起帧方案；引擎未动）；
+  两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1270/1384**
 - 工作树：干净；`main` 与 `gh/main` 一致
@@ -97,6 +97,7 @@
 | **v0.29.2** | **`nip_catch` 只认 `CatchOffset`**（`undefined` 占位不再提前收手，for-of 的 `return` 会调迭代器的 `return()`）、**`for-in` 对非 nullish 先 `ToObject`**（字符串原始值产出下标）、**`PutValue` 用原始 `[[Base]]` 当 receiver**（strict 下 `(10).x = 1` 抛 `TypeError`，sloppy setter 收到原始值 this） | `staging` 1266 → **1270/1384**（+4/−0）；两个主套件 +0/−0、`intl402` 与上游差分不变 |
 | **v0.29.3** | **NFR-2 ① 的地板按要求从 0.15× 调到 0.10×**；把 v0.29.2 在 Linux（指纹 D）上的 14 个基准用例重测写进 `docs/m12-plan.md` 指纹 D 续 8（`bench.sh --assert` 14/14 达标，② 离散度仍失败，③ 通过） | 引擎未动；两个主套件、`intl402`、`staging`、上游差分全部沿用 v0.29.2 实测 |
 | **v0.29.4** | **P0：`scripts/staging-parity.py`** 把 `test/staging` 按参考实现分类（78 parity gap / 38 ours ahead / 36 both fail）；`BENCH_REPEAT=3` 采样口径写进 §8 | 引擎未动；各套件数字沿用 v0.29.2 实测 |
+| **v0.29.5** | **P1 计划：`docs/m17-plan.md`**（平帧布局/七条不变量/`DetachedFrame` 挂起方案/M17.1–M17.3）；记录 `RECYCLE_SLOTS` 8→64 与 args 池化两个无效实验 | 引擎未动；各套件数字沿用 v0.29.2 实测 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -186,7 +187,8 @@
   槽位解析 47 条（22.6%）里「捕获表查表」三项（每个被碰槽位 5 条）是编译期就定死的答案，
   搬到预解码（`predecode_with_capture`、融合拒绝捕获槽位）之后 **166 条/迭代 = 41.61 条/记录**、
   `dispatch:empty-loop` 0.68 → **0.90×**（指令 1.07×、周期 1.09×、墙钟 1.09×；数字是发布树
-  的，改版本号会改链接布局，见下）。**下一步仍是平帧**：剩下的 166 条里分派 + 循环尾 65 条（39%，不是杠杆）、
+  的，改版本号会改链接布局，见下）。**下一步仍是平帧**（设计/不变量/实施顺序见
+  `docs/m17-plan.md`）：剩下的 166 条里分派 + 循环尾 65 条（39%，不是杠杆）、
   **帧解析 23 条（13.9%）**（每臂一次 `frames.last()` + `imul $0xe0`）、槽位边界 31 条
   （18.7%，要 `get_unchecked`，§26 量过依据不足）、真正的工作 35 条（21.1%）。`call:recursion`
   0.11× 仍是 0.15× 阶段目标下最慢的一条（② 也卡在它），平帧是它唯一量过的候选。
