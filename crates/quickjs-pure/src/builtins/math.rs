@@ -211,7 +211,30 @@ fn asinh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Valu
 }
 
 fn atanh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    unary(interp, args, f64::atanh)
+    unary(interp, args, atanh_approx)
+}
+
+/// `atanh`, using the logarithmic form near the poles where the libm implementation
+/// behind `f64::atanh` loses far more than the 2-ULP tolerance the Mozilla test allows
+/// (`sm/Math/atanh-approx.js`: at -0.9999983310699463 it was 392 ULP off). For
+/// `|x| < 0.5` the direct implementation is the accurate one; the log form loses
+/// precision near zero, so the two ranges are split at 0.5. The expected values in that
+/// test are the platform libm's, which the reference calls directly.
+fn atanh_approx(x: f64) -> f64 {
+    if x.is_nan() || x.abs() > 1.0 {
+        return f64::NAN;
+    }
+    if x == 1.0 {
+        return f64::INFINITY;
+    }
+    if x == -1.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x.abs() >= 0.5 {
+        0.5 * ((1.0 + x) / (1.0 - x)).ln()
+    } else {
+        f64::atanh(x)
+    }
 }
 
 fn cosh(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {

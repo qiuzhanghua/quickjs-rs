@@ -986,7 +986,7 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     let length = receiver_length(interp, &array)?;
     let separator = match args.first() {
         None | Some(Value::Undefined) => ",".to_string(),
-        Some(value) => interp.to_js_string(value)?,
+        Some(value) => interp.to_string_strict(value)?,
     };
     // A hole joins as an empty field, exactly as `undefined` does; the difference is
     // only visible to `forEach` and the debug printer. An element that is an object
@@ -1004,7 +1004,7 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         interp.check_memory_limit()?;
         let part = match receiver_element(interp, &array, index)? {
             None | Some(Value::Undefined) | Some(Value::Null) => String::new(),
-            Some(other) => interp.to_js_string(&other)?,
+            Some(other) => interp.to_string_strict(&other)?,
         };
         joined_length = joined_length.saturating_add(part.len());
         interp.try_push(&mut parts, part)?;

@@ -162,10 +162,9 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
 /// The same key always answers the same symbol within a realm, and `Symbol.keyFor`
 /// recovers the key. This is the only way to get two equal symbols.
 fn symbol_for(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let key = match args.first() {
-        None | Some(Value::Undefined) => String::new(),
-        Some(value) => interp.checked_to_string(value)?,
-    };
+    // `Symbol.for()` has no key argument, so `Get` answers `undefined` and the spec's
+    // `ToString` makes the key `"undefined"`; an absent argument is not the empty string.
+    let key = interp.checked_to_string(&arg(args, 0))?;
     if let Some(existing) = interp.realm.symbol_registry.get(&key) {
         return Ok(existing.clone());
     }

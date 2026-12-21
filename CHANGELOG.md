@@ -1,3 +1,44 @@
+## v0.29.7 — 2026-12-21
+
+**P2 C1：把 `test/staging` 的 9 条内建转换、数值格式与描述符 parity gap 修掉，`staging` 1270 → 1279/1384（+9 / −0），parity gap 78 → 69；并首次把 P2 的 C1–C7 定义与 78 条归属写进 [`docs/p2-plan.md`](docs/p2-plan.md)。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394；`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+`handoff.md` 与 `docs/m17-plan.md` 从 v0.29.4 起引用「P2 的 C1–C7 批次」，但仓库里没有定义；本轮按 78 条 parity gap 的实际失败签名聚类，固定为 C1–C7（9/7/6/8/4/13/31），并先做根因全在转换与描述符上的 C1。9 条各自都是旧代码没走规范要求的转换或属性描述符，不是一条共同缺陷。
+
+### 改了什么
+
+- 新增 `docs/p2-plan.md`：P2 的范围、完成判据、7 批主题与 **78 条 gap 的逐条归属**、C1 的根因与复跑证据；`docs/m17-plan.md` 指向它。
+- `parseInt` / `parseFloat`：`ToString` 改为严格形式（Symbol 抛 `TypeError`），空白改用 ECMAScript `StrWhiteSpace`（含 U+FEFF、不含 NEL）。修 `sm/Number/parseInt-01.js` 与 `sm/global/parseInt-01.js`。
+- `Number.prototype.toExponential`：省略 digits 且值为零时输出 `0e+0`，不再泄漏 `-0` 的符号。修 `sm/Number/toExponential-values.js`。
+- `Symbol.for`：缺省键走 `ToString(undefined)`（`"undefined"`），不是空串。修 `sm/Symbol/for.js`。
+- `Array.prototype.join`：分隔符与元素用严格 `ToString`，Symbol 抛 `TypeError`。覆盖 `sm/Symbol/conversions.js` 的数组转换路径。
+- `Promise.prototype.constructor`：改为 writable、不可枚举。修 `sm/Promise/methods-non-enumerable.js`。
+- `JSON.stringify`：按规范 `SerializeJSONProperty`，只有 Number/String 包装对象走 `ToNumber`/`ToString`，Boolean/BigInt 读内部槽；删除对包装器 `valueOf` 改写后的旧容错路径。修 `sm/JSON/stringify-boxed-primitives.js`。
+- `ToPrimitive`：删除 `hint == default` 对 Date 的特判；默认 hint 交给 `Date.prototype[@@toPrimitive]`，删掉该方法后按普通 `valueOf`/`toString`。修 `sm/object/toPrimitive.js`。
+- `Math.atanh`：`|x| >= 0.5` 用 `0.5*ln((1+x)/(1-x))`，避开 `f64::atanh` 在边界附近数百 ULP 的误差。修 `sm/Math/atanh-approx.js`。
+- 版本号与 7 个发布 crate 的说明、内部依赖 pin 升到 `0.29.7`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test262`（`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1279/1384    (+9 / −0); reference 1310/1383
+                69 parity gaps, 38 ours ahead, 36 both fail
+intl402          3386/3394    (+0 / −0)
+```
+
+C1 的 9 条为 `sm/JSON/stringify-boxed-primitives.js`、`sm/Math/atanh-approx.js`、
+`sm/Number/parseInt-01.js`、`sm/Number/toExponential-values.js`、
+`sm/Promise/methods-non-enumerable.js`、`sm/Symbol/conversions.js`、`sm/Symbol/for.js`、
+`sm/global/parseInt-01.js`、`sm/object/toPrimitive.js`。下一个批次是 C2
+（Object/Proxy/Reflect 描述符与 receiver，7 条）。
+
 ## v0.29.6 — 2026-12-21
 
 **P1 M17 平帧落地：帧的参数、局部槽和操作数栈迁到一条共享值栈，`Frame` 224 → 160 字节，普通调用不再分配三个 `Vec`；`call:recursion` 0.11× → 0.20×；NFR-2 ② 离散度按要求放弃，④ 仍差 `global:write` 一条。**
@@ -22,13 +63,13 @@
 
 `./scripts/check.sh` exit 0。
 
-`test262`（`QJS_EXPERIMENTAL=1`）：
+`test262`（`intl402` 用 `QJS_EXPERIMENTAL=1`）：
 
 ```
 test/built-ins  18406/18406
 test/language   23740/23740
 test/staging    1270/1384 (ours); 1310/1383 (reference); 78 parity gaps, 38 ours ahead, 36 both fail
-intl402          3386/3394
+intl402          3386/3394    (+0 / −0)
 ```
 
 `BENCH_REPEAT=3 ./scripts/bench.sh`（release 树，ms）：

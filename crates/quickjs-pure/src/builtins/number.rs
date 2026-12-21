@@ -5,7 +5,7 @@ use crate::bignum::Big;
 use crate::builtins::{arg, define_method};
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property};
-use crate::value::{Value, number_to_string, string_to_number};
+use crate::value::{Value, is_js_whitespace, number_to_string, string_to_number};
 use js_gc::Gc;
 use std::cmp::Ordering;
 
@@ -527,7 +527,11 @@ fn to_exponential(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     }
     let digits = digits as usize;
     if omitted {
-        // Step 10.a: with no argument, as many digits as the value needs.
+        // Step 10.a: with no argument, as many digits as the value needs. Both zeroes
+        // spell `0e+0`, so the sign of negative zero must not reach the formatter.
+        if value == 0.0 {
+            return Ok(interp.string("0e+0".to_string()));
+        }
         return Ok(interp.string(normalise(&format!("{value:e}"))));
     }
     let sign = if value < 0.0 { "-" } else { "" };
@@ -714,10 +718,11 @@ fn boolean_value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
 /// 16, and parsing stops at the first invalid digit rather than failing.
 pub fn parse_int(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     // `ToString(string)`, so an object runs `ToPrimitive` — `parseInt(new Number(-1))` is
-    // `-1`, not `NaN` from the `"[object Number]"` the total conversion renders. `trim_start`
-    // is the spec's `StrWhiteSpace` trim, which is what makes `parseInt(" -1 ")` work.
-    let text = interp.to_js_string(&arg(args, 0))?;
-    let text = text.trim_start();
+    // `-1`, not `NaN` from the `"[object Number]"` the total conversion renders. `ToString`
+    // is the strict form, so a symbol is a `TypeError`; `StrWhiteSpace` is the ECMAScript set
+    // (which includes U+FEFF but not `char::is_whitespace`'s NEL).
+    let text = interp.to_string_strict(&arg(args, 0))?;
+    let text = text.trim_start_matches(is_js_whitespace);
     let (sign, rest) = match text.strip_prefix('-') {
         Some(rest) => (-1.0, rest),
         None => (1.0, text.strip_prefix('+').unwrap_or(text)),
@@ -763,9 +768,10 @@ pub fn parse_int(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsRes
 
 /// `parseFloat(text)`, which also stops at the first invalid character.
 pub fn parse_float(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    // `ToString`, so an object runs `ToPrimitive`: `parseFloat(new Number(-1.1))` is `-1.1`.
-    let text = interp.to_js_string(&arg(args, 0))?;
-    let trimmed = text.trim_start();
+    // `ToString`, so an object runs `ToPrimitive`: `parseFloat(new Number(-1.1))` is `-1.1`;
+    // symbols are refused, and the whitespace set is the same one `parseInt` uses.
+    let text = interp.to_string_strict(&arg(args, 0))?;
+    let trimmed = text.trim_start_matches(is_js_whitespace);
     // The longest prefix the number grammar accepts; `string_to_number` handles the
     // validation, so this only has to find where the prefix ends.
     let mut end = 0usize;

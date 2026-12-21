@@ -136,4 +136,5 @@ Frame {
 
 - 不追求离散度 ②：2026-12-21 已放弃该要求；平帧只对 ④ 的阶段目标负责。
 - 不改变 `--features intl,temporal` 或默认 feature 口径。
-- 不顺手做 `test/staging` 的语义修复（那是 P2 的 C1–C7 批次）。
+- 不顺手做 `test/staging` 的语义修复（那是 P2 的 C1–C7 批次，定义与清单见
+  [`docs/p2-plan.md`](p2-plan.md)）。

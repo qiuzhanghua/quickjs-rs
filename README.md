@@ -11,6 +11,7 @@
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
+- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1 已在 v0.29.7 完成）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -24,6 +25,13 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.7**（patch）—— **P2 C1：修掉 `test/staging` 的 9 条内建转换、数值格式与描述符
+  parity gap，并把 C1–C7 的定义与 78 条归属写进 [`docs/p2-plan.md`](docs/p2-plan.md)。**
+  `parseInt`/`parseFloat` 改严格 `ToString` 与 ECMAScript 空白、`toExponential` 的 `-0`、
+  `Symbol.for` 缺省键、`Array.prototype.join` 的 Symbol、`Promise.prototype.constructor`
+  不可枚举、`JSON.stringify` 包装对象、`ToPrimitive` 的 Date 特判、`Math.atanh` 边界精度；
+  `test/staging` **1270 → 1279/1384**（+9 / −0，parity gap **78 → 69**），`test/built-ins`
+  **18406/18406**、`test/language` **23740/23740** 逐用例 −0，`intl402` **3386/3394**；patch。
 - 📌 **v0.29.6**（patch）—— **P1 M17 平帧落地：参数、局部槽和操作数栈迁到一条共享值栈，`Frame`
   从 224 降到 160 字节，普通调用不再分配三个 `Vec`；同时换成单 `Gc<BytecodeFunction>`、
   lazy sloppy `this`、dead-slot 传参与 `LtArgImmJump` 融合。** 同一套 `test262` 仍

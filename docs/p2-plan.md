@@ -1,0 +1,181 @@
+# P2：`test/staging` parity gap 的 C1–C7 批次
+
+## 定义来源
+
+`docs/m17-plan.md` 与 `handoff.md` 从 v0.29.4 起引用「P2 的 C1–C7 批次」，但仓库里此前
+**没有**这七个批次的定义。本文件在 v0.29.7（2026-12-21）按 78 条 parity gap 的**实际失败
+签名**做聚类，把定义固定下来；之后每轮只按这里的清单推进，不再另起批次名。
+
+- 范围：`test/staging` 中**参考实现 PASS、我们不是 PASS** 的用例（`scripts/staging-parity.py`
+  的 parity gap）。参考实现也失败的 both-fail 和我们已经领先的用例不进 P2。
+- 分批原则：同一批共享根因、规范章节或验证手段，便于一次改一处并做全量差分。
+- 完成判据：清单内每个用例都 PASS，且 `test/built-ins`、`test/language` 逐用例无回退。
+  批次内允许拆成多个提交/版本；一个批次没做完时，下一批不开工。
+- 失败签名是当前的，不是承诺：修复一条可能暴露同一用例的下一条断言，所以以用例为单位
+  记账，不按断言数量记账。
+
+## 总览
+
+78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条）：
+
+| 批次 | 主题 | 条数 | 状态 |
+|---|---|---:|---|
+| C1 | 内建转换、数值格式与描述符 | 9 | **完成（v0.29.7）** |
+| C2 | Object / Proxy / Reflect 的属性不变式与 receiver | 7 | 未开始 |
+| C3 | BigInt、Date、String 的数值/文本边界 | 6 | 未开始 |
+| C4 | RegExp 匹配、替换与 Unicode 编译 | 8 | 未开始 |
+| C5 | Set 的四个集合方法 | 4 | 未开始 |
+| C6 | 迭代器关闭、Iterator helpers、TypedArray、显式资源管理 | 13 | 未开始 |
+| C7 | 语法/早期错误、函数/生成器/async/eval/词法环境长尾 | 31 | 未开始 |
+
+## C1 — 内建转换、数值格式与描述符（完成，v0.29.7）
+
+根因全部落在内建函数的转换或属性描述符，逐条修复：
+
+- `parseInt` / `parseFloat`：`ToString` 改成严格形式（Symbol 抛 `TypeError`），空白用
+  ECMAScript 的 `StrWhiteSpace`（含 U+FEFF、不含 NEL）；修 `parseInt-01.js` 两条。
+- `Number.prototype.toExponential`：无 digits 且值为零时输出 `0e+0`，不泄漏 `-0` 的符号。
+- `Symbol.for`：缺省键走 `ToString(undefined)`，即 `"undefined"`，不是空串。
+- `Array.prototype.join`：分隔符和元素走严格 `ToString`，Symbol 元素/分隔符抛 `TypeError`；
+  覆盖 `Symbol/conversions.js` 的 `[1, 2, sym]` 路径。
+- `Promise.prototype.constructor`：改成 writable、不可枚举；`Object.keys(Promise.prototype)`
+  回到 `[]`。
+- `JSON.stringify`：规范 `SerializeJSONProperty` 对包装对象只对 Number/String 走
+  `ToNumber`/`ToString`，Boolean/BigInt 用内部槽；删除脚本改掉包装器 `valueOf` 后仍读内部槽
+  的旧路径。
+- `ToPrimitive`：删除 `hint == default` 时对 Date 的特判；默认 hint 由
+  `Date.prototype[@@toPrimitive]` 自己转成 `"string"`，删掉该方法后 `0 + d` 必须走普通
+  `valueOf`/`toString`。
+- `Math.atanh`：`|x| >= 0.5` 用 `0.5*ln((1+x)/(1-x))`，`|x| < 0.5` 保留直接实现；原来
+  `f64::atanh` 在 -0.9999983310699463 处比期望差 392 ULP，而测试容差只有 2 ULP。
+
+清单：
+
+- `test/staging/sm/JSON/stringify-boxed-primitives.js`
+- `test/staging/sm/Math/atanh-approx.js`
+- `test/staging/sm/Number/parseInt-01.js`
+- `test/staging/sm/Number/toExponential-values.js`
+- `test/staging/sm/Promise/methods-non-enumerable.js`
+- `test/staging/sm/Symbol/conversions.js`
+- `test/staging/sm/Symbol/for.js`
+- `test/staging/sm/global/parseInt-01.js`
+- `test/staging/sm/object/toPrimitive.js`
+
+复跑：`test/staging` 从 1270/1384 到 **1279/1384**（+9 / −0），parity gap 78 → **69**；
+`built-ins` **18406/18406**、`language` **23740/23740** 均逐用例 +0 / −0，`intl402`
+**3386/3394** 逐用例 +0 / −0。证据见 `CHANGELOG` 的 v0.29.7 段。
+
+## C2 — Object / Proxy / Reflect 的属性不变式与 receiver
+
+对象描述符维护、Proxy trap 的 receiver 与撤销语义、Reflect 参数表检查。清单：
+
+- `test/staging/sm/Proxy/global-receiver.js`
+- `test/staging/sm/Proxy/revoke-as-side-effect.js`
+- `test/staging/sm/Proxy/revoked-get-function-realm-typeerror.js`
+- `test/staging/sm/Reflect/argumentsList.js`
+- `test/staging/sm/object/propertyIsEnumerable.js`
+- `test/staging/sm/object/proto-property-change-writability-set.js`
+- `test/staging/sm/regress/regress-1383630.js`
+
+## C3 — BigInt、Date、String 的数值/文本边界
+
+BigInt 与 Number/属性键的边界、非 ISO 日期解析、String 替换/大小写映射。清单：
+
+- `test/staging/sm/BigInt/Number-conversion-rounding.js`
+- `test/staging/sm/BigInt/large-bit-length.js`
+- `test/staging/sm/BigInt/property-name.js`
+- `test/staging/sm/Date/non-iso.js`
+- `test/staging/sm/String/replace-math.js`
+- `test/staging/sm/String/string-upper-lower-mapping.js`
+
+## C4 — RegExp 匹配、替换与 Unicode 编译
+
+构造器/`Symbol.match`/`Symbol.replace` 的读取顺序，`lastIndex` 缺失时的重新编译，
+`replace` trace 的调用序列，以及 Unicode 转义和 character class 的解析。清单：
+
+- `test/staging/sm/RegExp/constructor-ordering.js`
+- `test/staging/sm/RegExp/match-local-tolength-recompilation.js`
+- `test/staging/sm/RegExp/replace-local-tolength-recompilation.js`
+- `test/staging/sm/RegExp/replace-trace.js`
+- `test/staging/sm/RegExp/unicode-braced.js`
+- `test/staging/sm/RegExp/unicode-class-raw.js`
+- `test/staging/sm/RegExp/unicode-disallow-extended.js`
+- `test/staging/sm/RegExp/unicode-raw.js`
+
+## C5 — Set 的四个集合方法
+
+`union` / `intersection` / `isSubsetOf` / `symmetricDifference` 的完整提案语义和代理日志
+顺序；这四个不能只补方法名，必须把 `GetSetRecord`、迭代器和日志顺序一起对齐。清单：
+
+- `test/staging/sm/Set/intersection.js`
+- `test/staging/sm/Set/is-subset-of.js`
+- `test/staging/sm/Set/symmetric-difference.js`
+- `test/staging/sm/Set/union.js`
+
+## C6 — 迭代器关闭、Iterator helpers、TypedArray、显式资源管理
+
+迭代器关闭在构造失败路径上的顺序，`Iterator.from` 对代理的包装与
+`getPrototypeOf: undefined` 访问，Iterator helper 对生成器的拒绝，TypedArray 的 detached
+buffer / BigInt 错误类型，以及 `using` / `Dispose` 的异步路径。清单：
+
+- `test/staging/explicit-resource-management/async-disposal-from-sync-method-returning-a-promise.js`
+- `test/staging/explicit-resource-management/call-dispose-methods.js`
+- `test/staging/sm/Array/from-iterator-close.js`
+- `test/staging/sm/Iterator/from/proxy-not-wrapped.js`
+- `test/staging/sm/Iterator/from/proxy-wrap-next.js`
+- `test/staging/sm/Iterator/from/proxy-wrap-return.js`
+- `test/staging/sm/Iterator/prototype/iterator-helper-methods-throw-on-generators.js`
+- `test/staging/sm/Iterator/prototype/map/proxy-accesses.js`
+- `test/staging/sm/Map/constructor-iterator-close.js`
+- `test/staging/sm/TypedArray/from_string.js`
+- `test/staging/sm/TypedArray/prototype-constructor-identity.js`
+- `test/staging/sm/TypedArray/set-detached-bigint.js`
+- `test/staging/sm/TypedArray/set-detached.js`
+
+## C7 — 语法/早期错误、函数/生成器/async/eval/词法环境长尾
+
+这一批是剩余的长尾：解析器接受/拒绝的边角（私有名、解构、指数运算、`for await`、
+保留字、访问器 rest 参数）、函数名推导与参数重复检查、生成器/async 的
+`create-function-parse-before-getprototype`、`eval` 直接/间接调用与词法环境。它们多数不是
+一个共同根因，批内按子签名处理。清单：
+
+- `test/staging/sm/AsyncGenerators/create-function-parse-before-getprototype.js`
+- `test/staging/sm/AsyncGenerators/for-await-bad-syntax.js`
+- `test/staging/sm/Function/function-name-for.js`
+- `test/staging/sm/Function/parameter-redeclaration.js`
+- `test/staging/sm/PrivateName/illegal-in-class-context.js`
+- `test/staging/sm/async-functions/await-in-parameters-of-async-func.js`
+- `test/staging/sm/async-functions/create-function-parse-before-getprototype.js`
+- `test/staging/sm/class/boundFunctionSubclassing.js`
+- `test/staging/sm/destructuring/bug1396261.js`
+- `test/staging/sm/destructuring/order-super.js`
+- `test/staging/sm/expressions/destructuring-pattern-parenthesized.js`
+- `test/staging/sm/expressions/exponentiation-unparenthesised-unary.js`
+- `test/staging/sm/expressions/optional-chain.js`
+- `test/staging/sm/expressions/short-circuit-compound-assignment-anon-fns.js`
+- `test/staging/sm/extensions/TypedArray-set-object-funky-length-detaches.js`
+- `test/staging/sm/extensions/newer-type-functions-caller-arguments.js`
+- `test/staging/sm/extensions/string-literal-getter-setter-decompilation.js`
+- `test/staging/sm/generators/create-function-parse-before-getprototype.js`
+- `test/staging/sm/generators/runtime.js`
+- `test/staging/sm/generators/syntax.js`
+- `test/staging/sm/global/eval-01.js`
+- `test/staging/sm/global/eval-02.js`
+- `test/staging/sm/global/eval-native-callback-is-indirect.js`
+- `test/staging/sm/lexical-environment/block-scoped-functions-annex-b-parameter.js`
+- `test/staging/sm/lexical-environment/block-scoped-functions-annex-b-with.js`
+- `test/staging/sm/lexical-environment/for-loop.js`
+- `test/staging/sm/misc/future-reserved-words.js`
+- `test/staging/sm/object/accessor-arguments-rest.js`
+- `test/staging/sm/regress/regress-610026.js`
+- `test/staging/sm/regress/regress-699682.js`
+- `test/staging/sm/strict/directive-prologue-01.js`
+
+## 执行约定
+
+1. 开工前先跑 `./scripts/staging-parity.py` 核对当前 gap 清单；清单漂移时先更新本文件。
+2. 每批完成后跑完整 `test/staging` 的 `--outcomes` 做逐用例差分，确认只有目标用例
+   FAIL → PASS，没有 PASS → FAIL。
+3. 每轮发布前跑 `./scripts/check.sh`，并用 `scripts/test262-diff.py` 对两个主套件确认
+   `+0 / −0`。数字写入 `CHANGELOG`、`handoff.md` 与 `docs/compatibility.md`（若承诺面变化）。
+4. 保持 Goal active；C7 全部完成后才可把 P2 标为完成。

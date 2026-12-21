@@ -716,7 +716,7 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     );
     proto.define(
         "constructor",
-        Property::data(Value::Object(constructor.clone())),
+        Property::with_attributes(Value::Object(constructor.clone()), true, false),
     );
     for (name, length, func) in [
         ("resolve", 1, resolve as crate::object::NativeFn),

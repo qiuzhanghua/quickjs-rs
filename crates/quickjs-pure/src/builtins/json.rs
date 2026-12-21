@@ -241,36 +241,22 @@ fn unwrap_primitive_wrapper(interp: &mut Interp<'_>, value: &Value) -> JsResult<
     let Some(inner) = interp.internal_get(&object, "_value") else {
         return Ok(value.clone());
     };
-    // Only a box of a *primitive*: an ordinary object that happens to have `_value` must
-    // keep serialising as an object. (`Object.prototype.valueOf.call(realObject)` must not
-    // hand its `this` back as if it were boxed.)
-    let boxed = matches!(
-        inner,
-        Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Bool(_) | Value::BigInt(_)
-    );
-    if !boxed {
-        return Ok(value.clone());
+    // §25.5.2.2 `SerializeJSONProperty` step 3: Number and String boxes go through
+    // `ToNumber`/`ToString` (so script `valueOf`/`toString`/`@@toPrimitive` run), while
+    // Boolean and BigInt boxes use the internal slot directly. An ordinary object that
+    // happens to have `_value` keeps serialising as an object.
+    match inner {
+        Value::Bool(_) | Value::BigInt(_) => Ok(inner),
+        Value::String(_) => {
+            let text = interp.to_string_strict(&Value::Object(object))?;
+            Ok(interp.string(text))
+        }
+        Value::Int(_) | Value::Float(_) => {
+            let number = interp.to_js_number(&Value::Object(object))?;
+            Ok(Value::Float(number))
+        }
+        _ => Ok(value.clone()),
     }
-    // §25.5.2.2 `SerializeJSONProperty` step 3: `ToNumber`/`ToString` on the wrapper —
-    // i.e. `ToPrimitive`, which runs the **script's** `valueOf`/`toString`. Reading the
-    // internal slot answered the original value even when the wrapper's `valueOf` had been
-    // replaced (`value-number-object`, `value-string-object`).
-    let hint = if matches!(inner, Value::String(_)) {
-        crate::interp::Hint::String
-    } else {
-        crate::interp::Hint::Number
-    };
-    let primitive = interp.to_primitive(Value::Object(object), hint)?;
-    Ok(match primitive {
-        Value::Int(_) | Value::Float(_) | Value::String(_) | Value::Bool(_) => primitive,
-        // §25.5.2.2 step 4.d is `ToBigInt`, and step 5 turns the answer into the error: a
-        // BigInt has no JSON form, so `Object(0n)` is as unserialisable as `0n`
-        // (`value-bigint`).
-        Value::BigInt(_) => primitive,
-        // `ToPrimitive` on a Number box may legitimately answer something exotic; fall back
-        // to the slot rather than serialising an object.
-        _ => inner,
-    })
 }
 
 /// The verbatim JSON text of a `[[IsRawJSON]]` object, if that is what `object` is.

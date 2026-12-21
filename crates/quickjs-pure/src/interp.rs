@@ -15616,17 +15616,12 @@ impl<'a> Interp<'a> {
         let Value::Object(object) = &value else {
             return Ok(value);
         };
-        // A Date overrides the default hint to mean "string", which is what
-        // `Date.prototype[Symbol.toPrimitive]` does with hint `"default"`. Without
-        // this, `"" + new Date()` would print the milliseconds, not the date.
-        let hint = if hint == Hint::Default && is_date_object(self, object) {
-            Hint::String
-        } else {
-            hint
-        };
         // `Symbol.toPrimitive` wins over `valueOf`/`toString` when it exists, and it is
         // handed the hint as a string. This is the hook a Date uses for its default hint
-        // and a script uses to take over conversion entirely.
+        // (`Date.prototype[@@toPrimitive]` turns it into `"string"`) and a script uses to
+        // take over conversion entirely. If a script deletes that method, the ordinary
+        // number-hinted order must apply — a built-in Date special case here made `0 + d`
+        // still produce the date string instead of calling `valueOf`.
         let key = self.realm.well_known_key(WellKnown::ToPrimitive);
         // `GetMethod`, not "is it a callable object": the property has to be read and then
         // checked, in that order. Matching `Some(Value::Object(function))` instead skipped
@@ -18738,16 +18733,6 @@ pub enum DeleteFailure {
     Throw,
     /// Ignore the write, which is what a sloppy-mode assignment does.
     Ignore,
-}
-
-/// Whether `object` is a `Date` instance, by the class tag it carries.
-///
-/// Lives here rather than in `builtins::date` so `ToPrimitive` can ask without the
-/// builtins module depending on the interpreter's conversion order.
-fn is_date_object(interp: &Interp<'_>, object: &Gc<JsObject>) -> bool {
-    interp
-        .internal_get(object, "_class")
-        .is_some_and(|value| value.to_js_string() == "Date")
 }
 
 /// Which type `ToPrimitive` prefers when it converts an object.
