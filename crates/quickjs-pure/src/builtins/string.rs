@@ -6,13 +6,13 @@
 //! the two places that difference shows up (`charAt`/`charCodeAt` versus
 //! `codePointAt`) are called out where they occur.
 
-use crate::builtins::substitution::{Substitution, get_substitution};
+use crate::builtins::substitution::{Substitution, get_substitution, substitution_len};
 use crate::builtins::{arg, arg_integer_or, define_method};
 use crate::interp::{Interp, JsResult, WellKnown};
 use crate::normalize::{Form, normalize as normalize_text};
 use crate::object::{JsObject, Property};
-use crate::value::Value;
 use crate::value::is_js_whitespace;
+use crate::value::{Value, Wtf8};
 use js_gc::Gc;
 
 /// Install `String` and its prototype methods.
@@ -929,10 +929,8 @@ fn replace_shared(
                 )?;
                 out.extend_from_slice(&interp.checked_to_wtf8(&result)?.to_units());
             }
-            (None, Some(template)) => get_substitution(
-                &mut out,
-                template,
-                &Substitution {
+            (None, Some(template)) => {
+                let substitution = Substitution {
                     input: &text,
                     matched: text
                         .get(position..position + pattern.len())
@@ -943,8 +941,13 @@ fn replace_shared(
                     // `$<name>` literal text rather than empty expansions.
                     captures: &[],
                     names: None,
-                },
-            ),
+                };
+                let length = substitution_len(template, &substitution);
+                if out.len().saturating_add(length) > crate::value::JS_STRING_LEN_MAX {
+                    return Err(interp.range_error("invalid string length"));
+                }
+                get_substitution(&mut out, template, &substitution);
+            }
             (None, None) => unreachable!("a replacement is either callable or converted"),
         }
         end_of_last_match = position + pattern.len();
@@ -1275,9 +1278,80 @@ fn sup(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value>
     create_html(interp, &this, "sup", None, None)
 }
 
+/// Case-map the receiver without flattening unpaired surrogates.
+///
+/// Rust's `String::to_uppercase` (and `to_lowercase`) cannot represent a lone surrogate and
+/// `text_of` would have replaced it with U+FFFD. ECMAScript leaves a lone surrogate
+/// unchanged, so decode UTF-16 units here and map only well-formed scalar values.
+///
+/// The eight identity mappings below are the cases where the toolchain's Unicode 18 tables
+/// disagree with the Unicode 17 tables the conformance suite targets. U+0277/U+027C and
+/// U+AB4B/U+AB4C were unassigned in 17 (so they map to themselves), while 18 added
+/// lowercase/uppercase partners for them. U+A7DD, U+A7E2, U+AB6C and U+AB6D are the
+/// corresponding new partners, likewise unassigned in 17.
+const CASE_IDENTITY_17: [u32; 8] = [
+    0x0277, 0x027C, 0xAB4B, 0xAB4C, 0xA7DD, 0xA7E2, 0xAB6C, 0xAB6D,
+];
+
+fn case_mapped(interp: &mut Interp<'_>, this: Value, upper: bool) -> JsResult<Value> {
+    let units = wtf8_of(interp, &this)?.to_units();
+    let mut out = Vec::with_capacity(units.len());
+    // Rust's string mapping applies the conditional SpecialCasing rules (final sigma and
+    // friends), which a per-code-point mapping would lose. Feed it one whole run of scalar
+    // values at a time and keep lone surrogates and the Unicode-17 exceptions out of those
+    // runs, copying them through unchanged. They are unassigned or non-scalar, so neither
+    // can participate in a context-sensitive mapping.
+    let mut run = String::new();
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        let code_point = if (0xD800..=0xDBFF).contains(&unit)
+            && index + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[index + 1])
+        {
+            let low = units[index + 1];
+            index += 2;
+            0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00)
+        } else {
+            index += 1;
+            if (0xD800..=0xDFFF).contains(&unit) {
+                if !run.is_empty() {
+                    push_case_run(&mut out, &mut run, upper);
+                }
+                out.push(unit);
+                continue;
+            }
+            u32::from(unit)
+        };
+        if CASE_IDENTITY_17.contains(&code_point) {
+            if !run.is_empty() {
+                push_case_run(&mut out, &mut run, upper);
+            }
+            // These are all BMP scalar values, so one unit reproduces the code point.
+            out.push(code_point as u16);
+            continue;
+        }
+        let ch = char::from_u32(code_point).expect("surrogates were handled above");
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        push_case_run(&mut out, &mut run, upper);
+    }
+    Ok(interp.string_wtf8(Wtf8::from_units(&out)))
+}
+
+fn push_case_run(out: &mut Vec<u16>, run: &mut String, upper: bool) {
+    let mapped = if upper {
+        run.to_uppercase()
+    } else {
+        run.to_lowercase()
+    };
+    out.extend(mapped.encode_utf16());
+    run.clear();
+}
+
 fn to_upper_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let text = text_of(interp, &this)?.to_uppercase();
-    Ok(interp.string(text))
+    case_mapped(interp, this, true)
 }
 
 /// The language subtag of the first requested locale, canonicalized — `None` when the call
@@ -1329,8 +1403,7 @@ fn to_locale_upper_case(interp: &mut Interp<'_>, this: Value, args: &[Value]) ->
 }
 
 fn to_lower_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    let text = text_of(interp, &this)?.to_lowercase();
-    Ok(interp.string(text))
+    case_mapped(interp, this, false)
 }
 
 fn trim(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

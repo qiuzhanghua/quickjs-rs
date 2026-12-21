@@ -34,6 +34,7 @@ use js_parse::Span;
 use js_parse::SyntaxError;
 use js_parse::Wtf8;
 use js_parse::ast::{self, *};
+use std::collections::HashMap;
 
 /// A label id, local to the function being compiled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -495,6 +496,10 @@ struct FnState {
     closure_vars: Vec<ClosureVar>,
     cpool: Vec<Constant>,
     atoms: Vec<Atom>,
+    /// Index into `atoms`, so interning a literal is a hash lookup rather than a scan.
+    /// A large string-literal table (the Unicode case-mapping conformance test has
+    /// over 130k of them) otherwise made compilation quadratic in the number of atoms.
+    atom_indices: HashMap<Atom, u32>,
     /// Every lexical scope, in creation order.
     blocks: Vec<Block>,
     /// The block currently being parsed or compiled.
@@ -760,6 +765,7 @@ impl FnState {
             closure_vars: Vec::new(),
             cpool: Vec::new(),
             atoms: Vec::new(),
+            atom_indices: HashMap::new(),
             blocks: Vec::new(),
             current_block: 0,
             created_in_block: NO_PARENT,
@@ -11770,11 +11776,13 @@ fn intern_atom(state: &mut FnState, name: &str) -> u32 {
 /// the *string* `"null"`, which is what `throw_error` printed and what a `delete super.x`
 /// would have looked up.
 fn intern_atom_value(state: &mut FnState, atom: Atom) -> u32 {
-    if let Some(index) = state.atoms.iter().position(|a| *a == atom) {
-        return index as u32;
+    if let Some(&index) = state.atom_indices.get(&atom) {
+        return index;
     }
-    state.atoms.push(atom);
-    state.atoms.len() as u32 - 1
+    let index = state.atoms.len() as u32;
+    state.atoms.push(atom.clone());
+    state.atom_indices.insert(atom, index);
+    index
 }
 
 fn binary_opcode(op: BinaryOp) -> Opcode {

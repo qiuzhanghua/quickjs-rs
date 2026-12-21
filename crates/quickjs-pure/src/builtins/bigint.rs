@@ -185,6 +185,16 @@ fn bits_of(interp: &mut Interp<'_>, args: &[Value]) -> JsResult<u64> {
 fn as_int_n(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let bits = bits_of(interp, args)?;
     let value = to_bigint(interp, &arg(args, 1))?;
+    // Values that already fit are returned unchanged regardless of how wide `bits` is,
+    // so a request like `asIntN(2**32, 1n)` needs neither an allocation nor a RangeError.
+    // Anything else would need more words than a BigInt may have: report a catchable
+    // RangeError instead of letting the allocator abort the process.
+    if bits > crate::bigint::MAX_BITS {
+        if value.bit_length() < bits {
+            return Ok(interp.bigint(value));
+        }
+        return Err(interp.range_error("BigInt is too large"));
+    }
     Ok(interp.bigint(value.as_int_n(bits)))
 }
 
@@ -192,6 +202,15 @@ fn as_int_n(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
 fn as_uint_n(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let bits = bits_of(interp, args)?;
     let value = to_bigint(interp, &arg(args, 1))?;
+    // As in `as_int_n`: unchanged small values stay exact even for an enormous width,
+    // and a negative value would require the full width, so reject that width rather
+    // than allocating it.
+    if bits > crate::bigint::MAX_BITS {
+        if !value.is_negative() && value.bit_length() <= bits {
+            return Ok(interp.bigint(value));
+        }
+        return Err(interp.range_error("BigInt is too large"));
+    }
     Ok(interp.bigint(value.as_uint_n(bits)))
 }
 

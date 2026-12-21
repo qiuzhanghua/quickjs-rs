@@ -128,16 +128,55 @@ impl BigInt {
         }
     }
 
-    /// The value as an `f64`, for the relational comparisons that accept a Number.
+    /// The value as an `f64`, rounded to nearest with ties to even as IEEE 754 requires.
     ///
-    /// Rounding is the platform's, which is what `BigInt < Number` needs: the comparison is
-    /// on the mathematical values, and an `f64` cannot tell `2^60` from `2^60 + 1` anyway.
+    /// The old implementation accumulated words in floating point, which rounded after
+    /// every step and got the halfway cases near `Number.MAX_VALUE` wrong. Extracting the
+    /// top 53 bits plus a guard and sticky bit is both exact and matches `BigInt(Number(x))`
+    /// for values around `2^53`.
     pub fn to_f64(&self) -> f64 {
-        let mut value = 0.0f64;
-        for word in self.mag.iter().rev() {
-            value = value * 4294967296.0 + *word as f64;
+        let bits = self.bit_length();
+        if bits == 0 {
+            return 0.0;
         }
-        if self.negative { -value } else { value }
+        let sign = if self.negative { -1.0 } else { 1.0 };
+        // Anything at or above 2^1024 is Infinity; values just below it can still round
+        // up to Infinity during the significand rounding below.
+        if bits > 1024 {
+            return sign * f64::INFINITY;
+        }
+        let bit = |index: u64| -> bool {
+            let word = (index / 32) as usize;
+            self.mag
+                .get(word)
+                .is_some_and(|w| (w >> (index % 32)) & 1 != 0)
+        };
+        if bits <= 53 {
+            let mut value = 0u64;
+            for index in (0..bits).rev() {
+                value = (value << 1) | u64::from(bit(index));
+            }
+            return sign * value as f64;
+        }
+        let shift = bits - 53;
+        let mut top = 0u64;
+        for index in (shift..bits).rev() {
+            top = (top << 1) | u64::from(bit(index));
+        }
+        let guard = bit(shift - 1);
+        let sticky = (0..shift - 1).any(bit);
+        if guard && (sticky || top & 1 == 1) {
+            top += 1;
+        }
+        let mut exponent = bits - 1;
+        if top == 1 << 53 {
+            top >>= 1;
+            exponent += 1;
+        }
+        if exponent > 1023 {
+            return sign * f64::INFINITY;
+        }
+        sign * top as f64 * 2f64.powi((exponent - 52) as i32)
     }
 
     /// The value as an `i64` when it fits, which `BigInt.asIntN`-free paths use.

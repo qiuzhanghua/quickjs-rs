@@ -7,7 +7,9 @@
 //! `lastIndex`, a failed match resets it to zero, and the returned array carries the
 //! captured groups plus `index`, `input` and (for the `d` flag) `indices`.
 
-use crate::builtins::substitution::{Substitution, get_substitution, template_group_names};
+use crate::builtins::substitution::{
+    Substitution, get_substitution, substitution_len, template_group_names,
+};
 use crate::builtins::{arg, define_method, install_species_accessor};
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property};
@@ -1714,19 +1716,23 @@ fn substitute_generic(
             other => Some(interp.checked_to_wtf8(other)?.to_units()),
         });
     }
-    let mut out: Vec<u16> = Vec::new();
-    get_substitution(
-        &mut out,
-        template,
-        &Substitution {
-            input: units,
-            matched,
-            position,
-            match_len: matched.len(),
-            captures: &owned,
-            names: has_names.then_some(named.as_slice()),
-        },
-    );
+    let substitution = Substitution {
+        input: units,
+        matched,
+        position,
+        match_len: matched.len(),
+        captures: &owned,
+        names: has_names.then_some(named.as_slice()),
+    };
+    // Measure before building: `"1".repeat(2**20).replace(/(.+)/g, "$1".repeat(2**16))`
+    // expands to 2**36 code units, and letting `Vec` grow that far aborts the process
+    // rather than throwing the `RangeError` the reference produces.
+    let length = substitution_len(template, &substitution);
+    if length > crate::value::JS_STRING_LEN_MAX {
+        return Err(interp.range_error("invalid string length"));
+    }
+    let mut out = interp.try_vec_with_capacity(length)?;
+    get_substitution(&mut out, template, &substitution);
     Ok(out)
 }
 

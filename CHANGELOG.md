@@ -1,3 +1,38 @@
+## v0.29.9 — 2026-12-21
+
+**P2 C3：修掉 `test/staging` 的 6 条 BigInt、Date、String 数值/文本边界 parity gap，`staging` 1286 → 1292/1384（+6 / −0），parity gap 62 → 56。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+C3 是 `docs/p2-plan.md` 的第三批，6 条失败分别卡在 BigInt 到 Number 的舍入、超大位宽的 `asIntN`/`asUintN`、BigInt 属性键、非 ISO 日期的带符号年份、替换模板的巨型展开，以及大小写映射的 Unicode 边界。它们共享的根因是「先按本地便利写法算，再补规范检查」：舍入按平台、分配先于长度校验、逐码点映射先于上下文规则。
+
+### 改了什么
+
+- `BigInt` 转 `f64` 改成完整的 round-to-nearest-even：取最高 53 位、guard/sticky 决定进位，处理进位到 `2^53` 的指数变化和溢出到 `Infinity`。修 `BigInt/Number-conversion-rounding.js`。
+- `BigInt.asIntN` / `asUintN` 在宽度超过 `MAX_BITS` 时走无分配路径：已经能精确表示的值原样返回，其余抛可捕获的 `RangeError("BigInt is too large")`，不再让分配器 abort。修 `BigInt/large-bit-length.js`。
+- 属性键起始集合加入 `TokenKind::BigInt`，并把 BigInt 字面量转为十进制属性名；`{ get 5n() {} }` / `{ set 6n(v) {} }` 可以解析和执行。修 `BigInt/property-name.js`。
+- 非 ISO 日期解析只有在已经看见时间之后才把前导 `+`/`-` 当作时区偏移；`+001997-3-8 11:19:20` 的年份不再被当成偏移吞掉。修 `Date/non-iso.js`。
+- 替换模板新增无分配的 `substitution_len` 预测量：`RegExp` 与 `String.prototype.replace/replaceAll` 在分配前按 `JS_STRING_LEN_MAX` 抛 `RangeError("invalid string length")`；`replace-math.js` 的 `2**36` 展开不再 abort。
+- 大小写映射按整段合法 scalar 交给 Rust 的 `String::to_uppercase` / `to_lowercase`，保留 `Final_Sigma` 等上下文规则；孤立代理项原样输出，并对 Unicode 18 工具链与测试目标 Unicode 17 之间的 8 个码点保持 identity。修 `String/string-upper-lower-mapping.js`，且不破坏 `Final_Sigma_U180E.js`、`special_casing_conditional.js`。
+- 编译器的 atom 去重从线性扫描改为 `HashMap` 索引；该测试创建 65,536 条映射时的初始化从约 27 秒降到 0.28 秒，编译阶段不再随 atom 数量平方增长。
+- 版本号与 7 个发布 crate 的说明、内部依赖 pin 升到 `0.29.9`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test262`（`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1286 → 1292/1384  (+6 / −0); reference 1310/1383
+                62 → 56 parity gaps, 38 ours ahead, 36 both fail
+intl402          3386/3394    (+0 / −0)
+```
+
+C3 的 6 条为 `sm/BigInt/Number-conversion-rounding.js`、`sm/BigInt/large-bit-length.js`、`sm/BigInt/property-name.js`、`sm/Date/non-iso.js`、`sm/String/replace-math.js`、`sm/String/string-upper-lower-mapping.js`。下一个批次是 C4（RegExp，8 条）。
+
 ## v0.29.8 — 2026-12-21
 
 **P2 C2：修掉 `test/staging` 的 7 条 Object/Proxy/Reflect 属性不变式与 receiver parity gap，`staging` 1279 → 1286/1384（+7 / −0），parity gap 69 → 62。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。

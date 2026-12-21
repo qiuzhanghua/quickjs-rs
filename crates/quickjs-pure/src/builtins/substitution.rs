@@ -63,8 +63,57 @@ pub(crate) struct Substitution<'a> {
     pub names: Option<&'a [(String, Vec<u16>)]>,
 }
 
+/// Where an expansion sends its code units, so the same walk can either build the result or
+/// merely measure it before any memory is committed.
+trait Sink {
+    fn push_unit(&mut self, unit: u16);
+    fn extend_units(&mut self, units: &[u16]);
+}
+
+impl Sink for Vec<u16> {
+    fn push_unit(&mut self, unit: u16) {
+        self.push(unit);
+    }
+
+    fn extend_units(&mut self, units: &[u16]) {
+        self.extend_from_slice(units);
+    }
+}
+
+struct LengthSink {
+    length: usize,
+}
+
+impl Sink for LengthSink {
+    fn push_unit(&mut self, _unit: u16) {
+        self.length = self.length.saturating_add(1);
+    }
+
+    fn extend_units(&mut self, units: &[u16]) {
+        self.length = self.length.saturating_add(units.len());
+    }
+}
+
 /// Append `template` to `out`, expanding every `$` sequence.
 pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substitution<'_>) {
+    walk_substitution(out, template, sub);
+}
+
+/// The number of code units [`get_substitution`] would append.
+///
+/// `RegExp.prototype[@@replace]` expands a template once per match, and the template may
+/// repeat an arbitrarily large capture (`$1`) thousands of times. Building such an output
+/// first and checking its length afterwards lets the allocator abort the process on an
+/// oversized result; measuring it is allocation-free and lets the caller throw a
+/// `RangeError` instead. Saturates rather than overflowing, so an oversized answer always
+/// compares greater than the string limit.
+pub(crate) fn substitution_len(template: &Wtf8, sub: &Substitution<'_>) -> usize {
+    let mut length = LengthSink { length: 0 };
+    walk_substitution(&mut length, template, sub);
+    length.length
+}
+
+fn walk_substitution<S: Sink>(sink: &mut S, template: &Wtf8, sub: &Substitution<'_>) {
     const DOLLAR: u16 = b'$' as u16;
     const AMP: u16 = b'&' as u16;
     const BACKTICK: u16 = b'`' as u16;
@@ -83,30 +132,30 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
     let mut occurrence = 0usize;
     while at < points.len() {
         if points[at] != DOLLAR {
-            out.push(points[at]);
+            sink.push_unit(points[at]);
             at += 1;
             continue;
         }
         // A `$` that ends the template has nothing to escape into.
         let Some(next) = points.get(at + 1).copied() else {
-            out.push(DOLLAR);
+            sink.push_unit(DOLLAR);
             break;
         };
         match next {
             v if v == DOLLAR => {
-                out.push(DOLLAR);
+                sink.push_unit(DOLLAR);
                 at += 2;
             }
             v if v == AMP => {
-                out.extend_from_slice(sub.matched);
+                sink.extend_units(sub.matched);
                 at += 2;
             }
             v if v == BACKTICK => {
-                out.extend_from_slice(sub.input.get(..sub.position).unwrap_or_default());
+                sink.extend_units(sub.input.get(..sub.position).unwrap_or_default());
                 at += 2;
             }
             v if v == QUOTE => {
-                out.extend_from_slice(sub.input.get(end_of_match..).unwrap_or_default());
+                sink.extend_units(sub.input.get(end_of_match..).unwrap_or_default());
                 at += 2;
             }
             v if (ZERO..=NINE).contains(&v) => {
@@ -126,13 +175,13 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
                 };
                 if group >= 1 && group <= group_count {
                     if let Some(Some(units)) = sub.captures.get(group) {
-                        out.extend_from_slice(units);
+                        sink.extend_units(units);
                     }
                     // A group that did not participate is the empty string, not the text.
                     at += 1 + digits;
                 } else {
                     // Nothing named: the `$` is literal and the digits are not special.
-                    out.push(DOLLAR);
+                    sink.push_unit(DOLLAR);
                     at += 1;
                 }
             }
@@ -146,7 +195,7 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
                 let Some(close) = close else {
                     // `$<` with no `>` after it, or a pattern with no named groups at all:
                     // the `$` is literal and the `<` is copied by the next iteration.
-                    out.push(DOLLAR);
+                    sink.push_unit(DOLLAR);
                     at += 1;
                     continue;
                 };
@@ -155,13 +204,13 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
                 // `$n`, and both are the reference's. The caller already resolved this
                 // occurrence, `undefined` included.
                 if let Some((_, units)) = sub.names.and_then(|names| names.get(occurrence)) {
-                    out.extend_from_slice(units);
+                    sink.extend_units(units);
                 }
                 occurrence += 1;
                 at = close + 1;
             }
             _ => {
-                out.push(DOLLAR);
+                sink.push_unit(DOLLAR);
                 at += 1;
             }
         }

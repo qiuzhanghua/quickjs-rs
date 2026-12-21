@@ -16,13 +16,14 @@
 
 ## 总览
 
-78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条，v0.29.8 完成 C2 后剩 62 条）：
+78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条，v0.29.8 完成 C2 后剩 62 条，
+v0.29.9 完成 C3 后剩 56 条）：
 
 | 批次 | 主题 | 条数 | 状态 |
 |---|---|---:|---|
 | C1 | 内建转换、数值格式与描述符 | 9 | **完成（v0.29.7）** |
 | C2 | Object / Proxy / Reflect 的属性不变式与 receiver | 7 | **完成（v0.29.8）** |
-| C3 | BigInt、Date、String 的数值/文本边界 | 6 | 未开始 |
+| C3 | BigInt、Date、String 的数值/文本边界 | 6 | **完成（v0.29.9）** |
 | C4 | RegExp 匹配、替换与 Unicode 编译 | 8 | 未开始 |
 | C5 | Set 的四个集合方法 | 4 | 未开始 |
 | C6 | 迭代器关闭、Iterator helpers、TypedArray、显式资源管理 | 13 | 未开始 |
@@ -101,9 +102,34 @@
 `built-ins` **18406/18406**、`language` **23740/23740** 均逐用例 +0 / −0，`intl402`
 **3386/3394** 逐用例 +0 / −0。
 
-## C3 — BigInt、Date、String 的数值/文本边界
+## C3 — BigInt、Date、String 的数值/文本边界（完成，v0.29.9）
 
-BigInt 与 Number/属性键的边界、非 ISO 日期解析、String 替换/大小写映射。清单：
+BigInt 与 Number/属性键的边界、非 ISO 日期解析、String 替换/大小写映射。逐条修复：
+
+- `BigInt` 转 `f64` 改为完整的 round-to-nearest-even（最高 53 位 + guard/sticky，进位到
+  `2^53` 时调整指数，溢出返回 `Infinity`）；旧实现按 word 在浮点里累加，舍入点不对。
+  修 `BigInt/Number-conversion-rounding.js`。
+- `BigInt.asIntN` / `asUintN` 在宽度超过 `MAX_BITS` 时无分配地判断：已经能精确表示的值
+  原样返回，否则抛可捕获的 `RangeError("BigInt is too large")`。修
+  `BigInt/large-bit-length.js`。
+- 属性键解析接受 BigInt 字面量并转成十进制属性名，访问器 `get 5n()` / `set 6n(v)` 可用。
+  修 `BigInt/property-name.js`。
+- 非 ISO 日期只有在已经出现时间字段之后才把前导 `+`/`-` 当数字时区偏移。修
+  `Date/non-iso.js`。
+- 替换模板用无分配的 `substitution_len` 预测量，`RegExp` 与字符串 `replace`/`replaceAll`
+  在分配前按 `JS_STRING_LEN_MAX` 抛 `RangeError`，不再让超大展开把进程 abort。修
+  `String/replace-math.js`。
+- 大小写映射把连续合法 scalar 整段交给 Rust 的上下文映射（保留 `Final_Sigma`），孤立代理项
+  原样输出，并对 Unicode 18 工具链与 Unicode 17 目标的 8 个差异码点保持 identity；
+  编译器的 atom 去重改成 `HashMap`，65,536 条映射的初始化从约 27 秒降到 0.28 秒。修
+  `String/string-upper-lower-mapping.js`，同时保持 built-ins 的 `Final_Sigma_U180E.js` 与
+  `special_casing_conditional.js` 通过。
+
+复跑：`test/staging` 从 1286/1384 到 **1292/1384**（+6 / −0），parity gap 62 → **56**；
+`built-ins` **18406/18406**、`language` **23740/23740** 均逐用例 +0 / −0，`intl402`
+**3386/3394** 逐用例 +0 / −0。
+
+清单：
 
 - `test/staging/sm/BigInt/Number-conversion-rounding.js`
 - `test/staging/sm/BigInt/large-bit-length.js`

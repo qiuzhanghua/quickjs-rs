@@ -689,7 +689,15 @@ fn parse_otherstring(bytes: &[u8]) -> Option<([i32; 9], bool)> {
         let p_start = cursor.pos;
         let c = cursor.peek();
         if c == b'+' || c == b'-' {
-            let attempt = cursor.tz_offset(false);
+            // A leading sign is a date-year marker until a time has been seen; only
+            // then can it be a numeric timezone offset. Asking `tz_offset` first also
+            // consumed the digits of `+001997-3-8 11:19:20` as an offset and left the
+            // year parse starting after them, producing a date near year 1.
+            let attempt = if has_time {
+                cursor.tz_offset(false)
+            } else {
+                None
+            };
             if has_time && attempt.is_some() {
                 fields[8] = attempt?;
                 is_local = false;

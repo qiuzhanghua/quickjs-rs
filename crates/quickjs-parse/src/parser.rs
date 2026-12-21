@@ -6114,6 +6114,7 @@ fn is_property_key_start(kind: &TokenKind) -> bool {
             | TokenKind::Keyword(_)
             | TokenKind::String(_)
             | TokenKind::Number(_)
+            | TokenKind::BigInt(_)
             | TokenKind::Punct(Punct::LBracket)
             | TokenKind::Punct(Punct::Hash)
     )
