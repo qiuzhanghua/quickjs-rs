@@ -10,7 +10,7 @@ which the original cannot do, and it is why the C ABI is a separate crate
 
 ```toml
 [dependencies]
-quickjs-pure = "0.29.3"
+quickjs-pure = "0.29.4"
 ```
 
 The package is `quickjs-pure` but the library is `quickjs` (the plain name is taken on

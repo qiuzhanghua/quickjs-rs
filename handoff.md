@@ -6,8 +6,8 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.29.3**（NFR-2 ① 的验收地板从 0.15× 调到 0.10×；2026-12-21 的 Linux
-  基准重测结果写进 `docs/m12-plan.md` 指纹 D 续 8）；两个主套件 `test/built-ins` **18406/18406**、
+- **最后一个发布是 v0.29.4**（P0：`scripts/staging-parity.py`，78 条 parity gap / 38 条我们领先 /
+  36 条 both fail）；两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1270/1384**
 - 工作树：干净；`main` 与 `gh/main` 一致
@@ -96,6 +96,7 @@
 | **v0.29.1** | **`instanceof` 的链式查找从 `O.[[GetPrototypeOf]]()` 开始**（§10.3.1 第 6 步第一句），旧代码从 `O` 本身开始，于是 `A.prototype instanceof A` / `B.prototype instanceof B` / `Function.prototype instanceof Function` / `Date.prototype instanceof Date` 全答 `true` | `staging` 1265 → **1266/1384**（+1/−0）；两个主套件 +0/−0、`intl402` 与上游差分不变 |
 | **v0.29.2** | **`nip_catch` 只认 `CatchOffset`**（`undefined` 占位不再提前收手，for-of 的 `return` 会调迭代器的 `return()`）、**`for-in` 对非 nullish 先 `ToObject`**（字符串原始值产出下标）、**`PutValue` 用原始 `[[Base]]` 当 receiver**（strict 下 `(10).x = 1` 抛 `TypeError`，sloppy setter 收到原始值 this） | `staging` 1266 → **1270/1384**（+4/−0）；两个主套件 +0/−0、`intl402` 与上游差分不变 |
 | **v0.29.3** | **NFR-2 ① 的地板按要求从 0.15× 调到 0.10×**；把 v0.29.2 在 Linux（指纹 D）上的 14 个基准用例重测写进 `docs/m12-plan.md` 指纹 D 续 8（`bench.sh --assert` 14/14 达标，② 离散度仍失败，③ 通过） | 引擎未动；两个主套件、`intl402`、`staging`、上游差分全部沿用 v0.29.2 实测 |
+| **v0.29.4** | **P0：`scripts/staging-parity.py`** 把 `test/staging` 按参考实现分类（78 parity gap / 38 ours ahead / 36 both fail）；`BENCH_REPEAT=3` 采样口径写进 §8 | 引擎未动；各套件数字沿用 v0.29.2 实测 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -152,7 +153,10 @@
   命令是 `QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402`。它们**不进基线**，因为门禁构建
   不带 `intl`/`temporal` feature。
 * `test/staging` —— **v0.27.1 量第一遍 1200/1384（86.7%）**，**v0.29.2 起 1270/1384
-  （91.8%）**，114 fail、103 unsupported。第一次跑就抓到跑器只认流式 YAML 序列（§4.72，
+  （91.8%）**，114 fail、103 unsupported。**按参考实现分类**（`./scripts/staging-parity.py`）：
+  **78 条 parity gap**（参考 PASS、我们 FAIL）、38 条我们通过而参考失败、36 条两边都失败
+  （含 1 条分母差异）。优先修 78 条 parity gap；both fail 的多数是比钉住的参考实现更新
+  的测试或参考自身差异，不作为参考对齐的第一优先。第一次跑就抓到跑器只认流式 YAML 序列（§4.72，
   +107 / −0）和两个真 bug（`RegExp.prototype.toString`/`test` 不是 generic、`eval` 里的
   `new.target` 泄给了 eval 声明的函数）；v0.28.0 修掉「逃出定义函数的闭包用 `eval` 读不到
   捕获变量」（§4.72c，+5 / −0），v0.28.1 修掉同一族的写方向——引用构造漏查
@@ -662,11 +666,16 @@ print("回归:", [n for n in old if old[n]=='PASS' and new.get(n)!='PASS'])
 print("新通过:", sum(1 for n in old if old[n]!='PASS' and new.get(n)=='PASS'))
 EOF
 
+# staging 与参考实现逐用例分类；输出的 target/staging-parity/{ours,reference}.txt 留着
+./scripts/staging-parity.py --list 200
+
 # 门禁（fmt + clippy + tests + 6 个门禁，必须 exit 0）
 ./scripts/check.sh
 
 # 性能回归（不进 check.sh：墙钟阈值在共享机器上按构造就是 flaky）
+# 发布树用 repeat=3 取稳定值；repeat=1 的抖动另行记录
 ./scripts/bench.sh --assert
+BENCH_REPEAT=3 ./scripts/bench.sh --assert
 
 # 发布：一条命令做完全部四步（tag、push、GitHub release、crates.io 六个 crate）
 # 前置：工作树干净、已在 main 上、**且 commit 已经 push**（否则 preflight 拒绝）
@@ -861,6 +870,10 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   （`Array`/`TypedArray`/`String` 十几个方法，见上面那条）。剩下的长尾是**没有**按元素
   个数循环、但一次分配很大的地方（`String.prototype.replace` 的展开、`JSON.stringify`
   的产物），它们靠 `Interp::reserve`/`try_vec_with_capacity` 覆盖，还没逐个补
+- [x] ~~**P0：staging parity 与 bench 基线工具**~~ —— `scripts/staging-parity.py`（v0.29.4）：
+  同一套 `test/staging` 分别跑我们与参考实现，输出 78 条 parity gap / 38 条我们领先 /
+  36 条 both fail，并把两份 outcomes 留在 `target/staging-parity/`；handoff §8 记了
+  `BENCH_REPEAT=3` 的发布树采样口径。
 - [ ] 未跟踪的 `.tmp/` 探针目录已在提交前删除；需要时重建
 - [ ] `docs/test262-status.md` §4 的编号是历史追加的，§4.45–§4.53 排在中部而 §4.1–§4.44
   在文件前部（中间被 §5–§8 隔开）。这是文件既有的结构问题，不影响内容，暂未整理

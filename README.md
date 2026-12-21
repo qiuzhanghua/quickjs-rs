@@ -24,6 +24,12 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.4**（patch）—— **P0：新增 `scripts/staging-parity.py`，按参考实现给 `test/staging`
+  的失败排优先序。** 同一套 `test/staging` 分别用我们的 qjs 和参考 qjs 跑，再按用例分类：
+  **78 条 parity gap（参考 PASS、我们失败）、38 条我们领先、36 条两边都失败**。`handoff.md`
+  §3.3 明确先修 78 条 parity gap，§8 固定 `BENCH_REPEAT=3` 的发布树采样口径。引擎未动：
+  `test/staging` **1270/1384**，`test/built-ins` **18406/18406**、`test/language`
+  **23740/23740**、`intl402` **3386/3394**、上游差分 **91/97** 沿用 v0.29.2 实测；patch。
 - 📌 **v0.29.3**（patch）—— **NFR-2 ① 的验收地板从 0.15× 调到 0.10×，并把 2026-12-21 在 Linux
   （指纹 D）上对 v0.29.2 的 14 个基准用例重测结果补进文档。** `./scripts/bench.sh --assert`
   实测 **0.11×–0.88×**：`call:recursion` 0.11、`property:method-call` 0.13、`global:write`

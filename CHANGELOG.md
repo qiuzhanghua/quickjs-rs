@@ -1,3 +1,39 @@
+## v0.29.4 — 2026-12-21
+
+**P0：新增 `scripts/staging-parity.py`，把 `test/staging` 的失败按参考实现分成「参考通过、我们失败」「我们领先」「两边都失败」三类。**
+当前分类：**78 条 parity gap、38 条我们领先、36 条两边都失败**（另外 1 条运行集差异）；并固定发布树 `BENCH_REPEAT=3` 的采样口径。引擎未动，`test/staging` 1270/1384、`built-ins` 18406/18406、`language` 23740/23740、`intl402` 3386/3394、上游差分 91/97 沿用 v0.29.2 实测。`scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+staging 的 114 条失败不能直接按目录或总数排优先级：其中只有 78 条是参考实现能通过而我们
+失败的真正 parity gap；38 条是我们比参考实现更完整；36 条两边都失败（多数是比钉住的
+QuickJS 参考实现更新的测试或参考自身差异）。这个分类每次手工跑两遍 `test/staging` 再做
+集合差分，容易忘、也容易把 both fail 当成回归。
+
+### 改了什么
+
+- `scripts/staging-parity.py`：对同一套 `test/staging` 分别跑我们的
+  `target/release/qjs` 和 `oracle/quickjs-master/qjs`，把两份 outcomes 写到
+  `target/staging-parity/`，按 parity gap / ours ahead / both fail 分类并打印 gap 清单。
+- `handoff.md`：§3.3 写明清零顺序（先 78 条 parity gap；both fail 不优先）；§8 增加
+  `staging-parity.py` 与 `BENCH_REPEAT=3` 的发布树采样命令；§10 记 P0 已完成。
+- 版本号升到 0.29.4（workspace、内部依赖 pin 与发布 crate README）。
+
+### 验收
+
+`./scripts/staging-parity.py --list 5` 输出：
+
+```
+ours       1270/1384 runnable pass (91.8%), 114 fail, 103 skip
+reference  1310/1383 runnable pass (94.7%), 73 fail, 104 skip
+
+parity gaps (reference PASS, ours not PASS): 78
+ours ahead (ours PASS, reference not PASS):  38
+both fail:                                   36
+```
+
+`./scripts/check.sh` exit 0。引擎未动，test262 各套件与上游差分沿用 v0.29.2 实测。
+
 ## v0.29.3 — 2026-12-21
 
 **NFR-2 ① 的验收地板按要求从 0.15× 调到 0.10×；v0.29.2 在 Linux（指纹 D）上的基准重测结果补进文档：14/14 达标，② 离散度仍失败。**
