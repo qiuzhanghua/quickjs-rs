@@ -1,3 +1,42 @@
+## v0.29.3 — 2026-12-21
+
+**NFR-2 ① 的验收地板按要求从 0.15× 调到 0.10×；v0.29.2 在 Linux（指纹 D）上的基准重测结果补进文档：14/14 达标，② 离散度仍失败。**
+`./scripts/bench.sh --assert` exit 0；14 个用例实测 **0.11×–0.88×**（`call:recursion` 0.11、`property:method-call` 0.13、`global:write` 0.13、`dispatch:empty-loop` 0.88）。本轮未动引擎，`built-ins` 18406/18406、`language` 23740/23740、`intl402` 3386/3394、`staging` 1270/1384、上游差分 91/97 沿用 v0.29.2 实测。`scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+`test/staging` 收口之后，NFR-2 的剩余缺口是性能：`call:recursion` 0.10–0.12×、
+`property:method-call` 0.13–0.14×、`global:write` 0.12–0.13× 都在 0.15× 地板下，而
+`dispatch:empty-loop` 已到 0.90×。按用户 2026-12-21 的决定，① 的验收地板改为 **0.10×**
+（② 离散度与 ③ 回归判据不变，④ 阶段目标仍是 0.15× → 0.25× → 0.5×），并要求把该次
+基准测试的结果补进文档。
+
+### 改了什么
+
+- `scripts/bench.sh`：`FLOOR_HUNDREDTHS` 默认值 15 → 10，头部注释与两行汇总跟着改成
+  `0.10x floor`；`--assert` 末尾的提示按实际未过的规则打印（现在只剩 ② 时打 `NFR-2 2 not
+  met yet`，不再笼统写 `1/2`）。
+- `docs/requirements.md`：NFR-2 行改为 14 个用例、① ≥ 0.10×，并写入 2026-12-21 v0.29.2
+  实测状态；「NFR-2 的已知缺口」的判据说明、①/②/③/④ 表与"已知缺口意味着什么"段落更新。
+- `docs/m12-plan.md`：顶部状态与 §0 结论更新；新增**指纹 D 续 8**（v0.29.2，Linux，
+  `BENCH_SCALE=1 BENCH_REPEAT=1`）的 14 行实测表、`--assert` 三条判据输出与第二次运行的抖动。
+- `handoff.md` 与 `README.md`：当前 NFR-2 状态改为 ① 达标（0.10× 地板）、② 仍未达标。
+- `Cargo.toml` / `Cargo.lock` / 发布 crate 的 README 版本串：0.29.3。
+
+### 验收
+
+`./scripts/bench.sh --assert` 第一次运行（写入指纹 D 续 8）：
+
+```
+every case is at or above the 0.10x floor (NFR-2 1)
+spread: slowest call:recursion at 0.11x, fastest dispatch:empty-loop at 0.88x (NFR-2 2)
+the slowest case is under half the fastest — the spread rule fails (NFR-2 2)
+no case fell below its recorded value (NFR-2 3)
+```
+
+第二次运行同样是 ① 14/14、③ 通过、② 失败（最慢 `call:recursion`/`global:write` 0.13 对
+最快 `dispatch:empty-loop` 0.79）。`scripts/check.sh` exit 0。
+
 ## v0.29.2 — 2026-12-21
 
 **三处 staging 失败各自追到一个真缺陷：`nip_catch` 在 `undefined` 上提前收手、`for-in` 没做 `ToObject`、写原始值属性时把装箱对象当成了 receiver。**

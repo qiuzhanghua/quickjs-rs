@@ -6,8 +6,8 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.29.2**（`nip_catch` 只认 `CatchOffset`、`for-in` 先 `ToObject`、
-  写原始值属性用原始值 receiver）；两个主套件 `test/built-ins` **18406/18406**、
+- **最后一个发布是 v0.29.3**（NFR-2 ① 的验收地板从 0.15× 调到 0.10×；2026-12-21 的 Linux
+  基准重测结果写进 `docs/m12-plan.md` 指纹 D 续 8）；两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1270/1384**
 - 工作树：干净；`main` 与 `gh/main` 一致
@@ -95,6 +95,7 @@
 | **v0.29.0** | **`eval` 的三项能力按词法位置答**：`Function` 新增 `new_target_allowed`/`super_allowed`/`super_call_allowed`，编译期按 `FnState` 填（箭头三项全继承、方法由 `method_pending` 标、派生构造额外给 `super()`、字段初始化器/静态块只给 `super.x`），运行期只读最内层帧那份拷贝，经 `EvalCapabilities` 传给 eval 自己的 `Function`（嵌套 eval 因此也继承）；派生构造的 `this` 读那个局部 cell；`eval` 出错也恢复调用者环境（拆出 `run_eval_body`）；字段初始化器里的 `eval` 看得见自己那个类名（删掉 `forward_eval_captures` 的 `owner_level == 0` 跳过）；字节码格式 **11 → 12** | `staging` 1252 → **1265/1384**（+13/−0）；两个主套件 +0/−0、`intl402` 3386/3394 与上游差分 91/97 不变 |
 | **v0.29.1** | **`instanceof` 的链式查找从 `O.[[GetPrototypeOf]]()` 开始**（§10.3.1 第 6 步第一句），旧代码从 `O` 本身开始，于是 `A.prototype instanceof A` / `B.prototype instanceof B` / `Function.prototype instanceof Function` / `Date.prototype instanceof Date` 全答 `true` | `staging` 1265 → **1266/1384**（+1/−0）；两个主套件 +0/−0、`intl402` 与上游差分不变 |
 | **v0.29.2** | **`nip_catch` 只认 `CatchOffset`**（`undefined` 占位不再提前收手，for-of 的 `return` 会调迭代器的 `return()`）、**`for-in` 对非 nullish 先 `ToObject`**（字符串原始值产出下标）、**`PutValue` 用原始 `[[Base]]` 当 receiver**（strict 下 `(10).x = 1` 抛 `TypeError`，sloppy setter 收到原始值 this） | `staging` 1266 → **1270/1384**（+4/−0）；两个主套件 +0/−0、`intl402` 与上游差分不变 |
+| **v0.29.3** | **NFR-2 ① 的地板按要求从 0.15× 调到 0.10×**；把 v0.29.2 在 Linux（指纹 D）上的 14 个基准用例重测写进 `docs/m12-plan.md` 指纹 D 续 8（`bench.sh --assert` 14/14 达标，② 离散度仍失败，③ 通过） | 引擎未动；两个主套件、`intl402`、`staging`、上游差分全部沿用 v0.29.2 实测 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -166,7 +167,12 @@
 
 * `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——
   除了参考实现自己失败的那 6 条之外没有差异。
-* NFR-2（性能）仍是已记录缺口，见 `docs/requirements.md` §4，`bench.sh --assert` 会打出来。
+* NFR-2（性能）：**2026-12-21 起 ① 的验收地板是 0.10×**（② 离散度与 ③ 不回退不变，④ 阶段目标仍是
+  0.15× → 0.25× → 0.5×）。v0.29.2 的 `./scripts/bench.sh --assert` 实测：**① 14/14 达标**
+  （最慢 `call:recursion` 0.11×、`property:method-call` 0.13、`global:write` 0.13），**② 仍失败**
+  （最慢 0.11 对最快 `dispatch:empty-loop` 0.88，门槛 0.44），③ 通过；**④ 的 0.15× 阶段目标未过**。
+  完整 14 行见 `docs/m12-plan.md` 指纹 D 续 8，权威记录在 `docs/requirements.md` §4；
+  v0.29.3 把这一地板变更与重测结果固化（引擎未动）。
   2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)）把它从「行不行」收窄成
   「哪一块」：**平帧**（模型里 −46.4 ns/call，投影 `call:recursion` 0.17–0.22×，够 ① 不够 ②）、
   **换分派/取指形状四条假设全是零**、以及未定位的**每条记录 2.3×**。
@@ -179,7 +185,7 @@
   的，改版本号会改链接布局，见下）。**下一步仍是平帧**：剩下的 166 条里分派 + 循环尾 65 条（39%，不是杠杆）、
   **帧解析 23 条（13.9%）**（每臂一次 `frames.last()` + `imul $0xe0`）、槽位边界 31 条
   （18.7%，要 `get_unchecked`，§26 量过依据不足）、真正的工作 35 条（21.1%）。`call:recursion`
-  0.10–0.12× 还是 ① 唯一没过地板的用例，平帧是它唯一量过的候选。
+  0.11× 仍是 0.15× 阶段目标下最慢的一条（② 也卡在它），平帧是它唯一量过的候选。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -305,16 +311,16 @@ no case fell below its recorded value (NFR-2 3)
 而它**同时**会打：
 
 ```
-NFR-2 1/2 not met yet — that is the project's current distance from the target,
+NFR-2 2 not met yet — that is the project's current distance from the target,
 not a regression in this change.
 ```
 
-**这句是预期的，不是接手失败**：NFR-2 ①（每用例 ≥0.15×）和 ②（离散度）现在确实没达标
-（指纹 C 上 0.10×–0.58×）。这已经记成**已知缺口**而不是待办，权威记录在
-[`docs/requirements.md`](docs/requirements.md) §4 "NFR-2 的已知缺口"：判据**不下调**，
-但依据自耗采样写明"剩下的路走不通"。
+**这句是预期的，不是接手失败**：NFR-2 ① 的地板在 2026-12-21 按要求调到 0.10× 后已经达标
+（v0.29.2 实测 14/14，最慢 `call:recursion` 0.11×）；②（离散度）还没达标（最慢 0.11 对最快
+0.88）。② 记成**已知缺口**，权威记录在 [`docs/requirements.md`](docs/requirements.md) §4
+"NFR-2 的已知缺口"。
 
-**不要**为了把它变绿而调低 0.15×、放宽容差、或再叠一轮 1% 的改动假装在逼近。
+**不要**为了把 ② 变绿而放宽容差、或再叠一轮 1% 的改动假装在逼近。
 **基线是分机器的**：`docs/m12-plan.md` 里有三张表，`--assert` 与 `verify-claims` 都读
 **最后一个** `<!-- nfr2-baseline -->` 标记之后的行。换到第四种机器必须重测并新增一张表——
 沿用别台机器的记录值，闸门会永远通过（或永远红），两种都和没有闸门一样。
@@ -846,9 +852,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   / 续 7、`nfr-6-discussion.md` §29。
   **下一步：平帧**（剩下的 166 条里帧解析 23 条 = 13.9%，`call:recursion` 0.10–0.12×）
 
-- [ ] **`call:recursion` 0.10×（地板 0.15×，Linux 基线口径；macOS 上量到 0.12×）**：自耗在帧
-  架构与臂体上，已按"已知缺口"归档，判据不下调；`property:method-call` 0.13–0.14×、
-  `global:write` 0.12× 也压线。见 `docs/requirements.md` §4 与上面的 spike 待办
+- [ ] **`call:recursion` 0.11×（0.10× 地板已过；0.15× 阶段目标未过；Linux 基线口径）**：
+  自耗在帧架构与臂体上，② 也卡在它；主要候选仍是平帧。`property:method-call` 0.13×、
+  `global:write` 0.13× 同样低于 0.15× 阶段目标。见 `docs/requirements.md` §4 与上面的 spike 待办
 - [ ] **`Interp::execute` 的体积预算**（§6.5e（2））：它没有测试守着。往循环体里加东西
   之后，`--assert` 里"不相干的用例慢 5%"是唯一的信号，而它要被单独跑
 - [x] ~~**凡按元素个数循环的 builtin 都缺 `check_memory_limit()`**~~ —— v0.25.0 补完
@@ -861,8 +867,8 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 
 ## 11. 已知遗留
 
-- **NFR-2 未达标**（每用例 ≥0.15×）：记为已知缺口，判据不下调，见
-  `docs/requirements.md` §4。**2026-12-16 两个 spike（[`docs/spikes/`](docs/spikes/README.md)）
+- **NFR-2**：① 的地板从 2026-12-21 起是 0.10×，v0.29.2 实测 14/14 达标（最慢 `call:recursion`
+  0.11×）；② 离散度仍未达标（最慢 0.11 对最快 0.88），见 `docs/requirements.md` §4。**2026-12-16 两个 spike（[`docs/spikes/`](docs/spikes/README.md)）
   的结果**：平帧在模型里 −46.4 ns/call，投影 `call:recursion` 从 0.12× 到 **0.17–0.22×**
   （① 的 0.15 门槛过、② 的最慢/最快之比仍不过——② 要 0.31–0.35）；换分派/取指形状的四条
   假设全是 0 或负收益；「每条记录 2.3×」在臂体里而不是分派形状里（`nfr-6-discussion.md` §27
@@ -870,11 +876,11 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   **2.09× 指令 × 0.75× IPC**，修掉三个融合臂的出圈调用后是 **1.34× 指令 × IPC 0.97**（`dispatch:
   empty-loop` 0.37 → **0.68×**）。**v0.27.0 又把每迭代 208 条指令按桶数清**（静态 trace），
   砍掉「捕获表查表」那一块（编译期答案搬到预解码）之后是 **41.61 条指令/记录、1.07× 指令**
-  （周期与墙钟 1.09×），`dispatch:empty-loop` **0.90×**。本机（Linux）当前
-  仍 3 条在地板下：`call:recursion` 0.10–0.12（记录值按实测下限记 0.10）、
-  `property:method-call` 0.13–0.14、`global:write` 0.12–0.13；② 反而更红（最慢/最快 =
-  0.10/0.90 → 门槛 0.45）。下一步是平帧（第一条的投影 0.17–0.22×，也直接换掉剩下的帧解析
-  23 条 = 13.9%），见 §10。
+  （周期与墙钟 1.09×），`dispatch:empty-loop` **0.90×**。v0.29.2 重测（指纹 D 续 8）：
+  `call:recursion` 0.11、`property:method-call` 0.13、`global:write` 0.13，0.10× 地板下
+  14/14 达标；② 仍红（最慢/最快 = 0.11/0.88 → 门槛 0.44），0.15× 阶段目标也未过。
+  下一步是平帧（`call:recursion` 的投影 0.17–0.22×，也直接换掉剩下的帧解析 23 条 = 13.9%），
+  见 §10。
 - **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
   （v0.17.41 起这台机器上已验证）。
 - **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C/D）。带机器键的那张是

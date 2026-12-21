@@ -3,7 +3,7 @@
 #
 # NFR-2 asks for three things, and they are three different questions:
 #
-#   1. a floor   — every case at or above 0.15x the reference;
+#   1. a floor   — every case at or above 0.10x the reference;
 #   2. a spread  — the slowest case at least half the fastest, because a program is as
 #                  slow as its slowest path and one left-behind case is the whole story;
 #   3. no regression — nothing below the value `docs/m12-plan.md` §4 records.
@@ -43,7 +43,7 @@ ASSERT=0
 [ "$FILTER" = "--assert" ] && ASSERT=1 && FILTER=""
 
 # NFR-2 ①. The floor every case has to clear.
-FLOOR_HUNDREDTHS="${BENCH_FLOOR:-15}"
+FLOOR_HUNDREDTHS="${BENCH_FLOOR:-10}"
 
 # NFR-2 ③. The value each case recorded in `docs/m12-plan.md` §4, in hundredths. A case
 # that falls under its own recorded number is a regression even if it clears the floor, and
@@ -440,9 +440,9 @@ fi
 
 echo
 if [ "$slow" -gt 0 ]; then
-    echo "$slow case(s) below the 0.15x floor (NFR-2 1)"
+    echo "$slow case(s) below the 0.10x floor (NFR-2 1)"
 else
-    echo "every case is at or above the 0.15x floor (NFR-2 1)"
+    echo "every case is at or above the 0.10x floor (NFR-2 1)"
 fi
 if [ "$timed" -gt 0 ]; then
     echo "spread: slowest $min_case at $(printf '%d.%02d' $((min_hundredths / 100)) $((min_hundredths % 100)))x, fastest $max_case at $(printf '%d.%02d' $((max_hundredths / 100)) $((max_hundredths % 100)))x (NFR-2 2)"
@@ -467,8 +467,11 @@ if [ "$ASSERT" -eq 1 ]; then
         exit 4
     fi
     if [ "$slow" -gt 0 ] || [ "$spread_ok" -eq 0 ]; then
+        unmet=""
+        [ "$slow" -gt 0 ] && unmet="1"
+        [ "$spread_ok" -eq 0 ] && unmet="${unmet:+$unmet/}2"
         echo ""
-        echo "NFR-2 1/2 not met yet — that is the project's current distance from the target,"
+        echo "NFR-2 $unmet not met yet — that is the project's current distance from the target,"
         echo "not a regression in this change. It is recorded as a known gap, not a pending"
         echo "fix: docs/requirements.md §4 'NFR-2 的已知缺口' (causes in docs/m12-plan.md)."
     fi
