@@ -63,7 +63,13 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     let proto = match new_target.as_object() {
         Some(target) => match interp.get_property(target, "prototype")? {
             Some(Value::Object(proto)) => Some(proto),
-            _ => interp.realm.promise_proto.clone(),
+            // `OrdinaryCreateFromConstructor` falls back through `GetFunctionRealm`, which
+            // rejects a revoked `new.target`; `revoked-get-function-realm-typeerror.js`
+            // covers Promise alongside the other built-in constructors.
+            _ => {
+                interp.get_function_realm(target)?;
+                interp.realm.promise_proto.clone()
+            }
         },
         None => interp.realm.promise_proto.clone(),
     };

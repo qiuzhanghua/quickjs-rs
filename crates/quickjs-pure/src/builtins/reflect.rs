@@ -54,10 +54,14 @@ fn apply(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Valu
     // `undefined` is a TypeError rather than an empty call.
     let rest = match arg(args, 2) {
         Value::Object(object) => {
-            let length = interp
-                .get_property(&object, "length")?
-                .map(|value| value.to_number().max(0.0) as usize)
-                .unwrap_or(0);
+            let length = match interp.get_property(&object, "length")? {
+                // `LengthOfArrayLike` is `ToLength(Get(obj, "length"))`. Use the engine's
+                // observable `ToNumber`: the inherent `Value::to_number` answers NaN for
+                // objects and never runs `valueOf`, so `{length: {valueOf: … "1"}}`
+                // silently became an empty argument list (`Reflect/argumentsList.js`).
+                Some(value) => interp.to_js_number(&value)?.max(0.0) as usize,
+                None => 0,
+            };
             let mut out = Vec::with_capacity(length);
             for index in 0..length {
                 out.push(
@@ -101,12 +105,19 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
 /// Read an array-like argument into a vector.
 fn array_like(interp: &mut Interp<'_>, value: &Value) -> JsResult<Vec<Value>> {
     match value {
-        Value::Undefined | Value::Null => Ok(Vec::new()),
+        // §20.2.2.1 `Reflect.construct` step 2 calls `CreateListFromArrayLike` directly, not
+        // `Get` with an optional default: an omitted, `undefined` or `null` argumentsList
+        // is a `TypeError`, unlike `Reflect.apply`'s separate optional handling.
+        Value::Undefined | Value::Null => Err(interp.type_error("expected an array-like")),
         Value::Object(object) => {
-            let length = interp
-                .get_property(object, "length")?
-                .map(|value| value.to_number().max(0.0) as usize)
-                .unwrap_or(0);
+            let length = match interp.get_property(object, "length")? {
+                // `LengthOfArrayLike` is `ToLength(Get(obj, "length"))`. Use the engine's
+                // observable `ToNumber`: the inherent `Value::to_number` answers NaN for
+                // objects and never runs `valueOf`, so `{length: {valueOf: … "1"}}`
+                // silently became an empty argument list (`Reflect/argumentsList.js`).
+                Some(value) => interp.to_js_number(&value)?.max(0.0) as usize,
+                None => 0,
+            };
             let mut out = Vec::with_capacity(length);
             for index in 0..length {
                 out.push(

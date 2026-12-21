@@ -6957,19 +6957,18 @@ impl<'a> Interp<'a> {
                 if self.current_strict() {
                     return Err(self.throw_reference(&name));
                 }
-                // A plain assignment to a name nobody declared creates a **global**
-                // property, eval or not (§6.2.3.2 step 6: an unresolvable reference in
-                // sloppy code is `CreateDataPropertyOrThrow(globalObject, …)`). It is not a
-                // declaration, so it does not go into the caller's variable environment —
-                // doing that here made `new Function("eval('public = 1;')")()` leave no
-                // `globalThis.public` at all, because the value landed in a `LocalVars`
-                // entry nothing else could see (`directive-prologue/10.1.1-3{1,2}-s`).
+                // PutValue on an unresolvable reference in sloppy code is
+                // `Set(globalObject, name, value, false)` (§6.2.4.9), not a direct
+                // definition. Going through Set is observable: a setter or a proxy on the
+                // global's prototype must run, and a refusal must be silently ignored.
+                // Defining an own property here shadowed both — `global-receiver.js` never
+                // saw its proxy `set` trap and `proto-property-change-writability-set.js`
+                // kept the `{}` an inherited setter had refused.
                 //
                 // A `var` an earlier eval declared in that environment has already been
                 // found by the `LocalVars` check above, so reaching here means there is no
                 // such binding.
-                global.define_data(&name, value);
-                Ok(())
+                self.set_property_with(&global, &name, value, DeleteFailure::Ignore)
             }
         }
     }
@@ -8928,6 +8927,14 @@ impl<'a> Interp<'a> {
                     "proxy 'getOwnPropertyDescriptor' made '{key}' non-configurable"
                 )));
             }
+            // §10.5.5 step 16.b: the descriptor cannot claim the opposite enumerability
+            // from the non-configurable target property. `regress-1383630.js` exercises
+            // every other invariant too, and this was the one missing.
+            if descriptor.enumerable != target_desc.enumerable {
+                return Err(self.type_error(format!(
+                    "proxy 'getOwnPropertyDescriptor' changed the enumerability of '{key}'"
+                )));
+            }
             let target_is_data = !target_desc.is_accessor();
             let result_is_data = !descriptor.is_accessor();
             if result_is_data && !target_is_data {
@@ -9098,12 +9105,13 @@ impl<'a> Interp<'a> {
             vec![Value::Object(target.clone()), key_value, descriptor],
         )?
         else {
-            // No trap: `? target.[[DefineOwnProperty]](P, Desc)`. `None` is the "keep
-            // going" answer and `object_define_own_property` turns it into exactly that
-            // forwarding — see the note there. (Reading it as "not a proxy" would define
-            // the property on the proxy object itself, whose table is empty and which no
-            // read ever consults.)
-            return Ok(None);
+            // No trap: `? target.[[DefineOwnProperty]](P, Desc)`, through the target
+            // captured before the trap lookup. Returning `None` made the caller re-read
+            // the proxy's slots, which throws if reading the trap revoked the proxy
+            // (`revoke-as-side-effect.js`); the saved target is still valid.
+            return Ok(Some(
+                self.object_define_own_property(&target, key, property)?,
+            ));
         };
         if !result.to_boolean() {
             return Ok(Some(false));
@@ -9125,6 +9133,55 @@ impl<'a> Interp<'a> {
                 return Err(self.type_error(format!(
                     "proxy 'defineProperty' made '{key}' non-configurable"
                 )));
+            }
+        }
+        // §10.5.4 step 9.d: a non-configurable target fixes its enumerability, so a trap
+        // claiming success with a different [[Enumerable]] is refused just like the same
+        // contradiction reported by `getOwnPropertyDescriptor`.
+        if named.has_enumerable()
+            && let Some(target_desc) = &target_desc
+            && !target_desc.configurable
+            && property.enumerable != target_desc.enumerable
+        {
+            return Err(self.type_error(format!(
+                "proxy 'defineProperty' changed the enumerability of '{key}'"
+            )));
+        }
+        // §10.5.4 step 12.c–g: a non-configurable target also fixes whether the property is
+        // data or accessor, and — once an accessor — the actual getter and setter pair.
+        // `regress-1383630.js` walks each of these as a separate case.
+        if let Some(target_desc) = &target_desc
+            && !target_desc.configurable
+        {
+            let target_is_data = !target_desc.is_accessor();
+            let desc_is_data = named.has_value() || named.has_writable();
+            let desc_is_accessor = named.has_get() || named.has_set();
+            if desc_is_accessor && target_is_data {
+                return Err(self.type_error(format!(
+                    "proxy 'defineProperty' changed the kind of '{key}'"
+                )));
+            }
+            if desc_is_data && !target_is_data {
+                return Err(self.type_error(format!(
+                    "proxy 'defineProperty' changed the kind of '{key}'"
+                )));
+            }
+            if desc_is_accessor && !target_is_data {
+                let same = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
+                    (None | Some(Value::Undefined), None | Some(Value::Undefined)) => true,
+                    (Some(a), Some(b)) => a.same_value(b),
+                    _ => false,
+                };
+                if named.has_get() && !same(&target_desc.getter, &property.getter) {
+                    return Err(self.type_error(format!(
+                        "proxy 'defineProperty' changed the getter of '{key}'"
+                    )));
+                }
+                if named.has_set() && !same(&target_desc.setter, &property.setter) {
+                    return Err(self.type_error(format!(
+                        "proxy 'defineProperty' changed the setter of '{key}'"
+                    )));
+                }
             }
         }
         // Step 11's other half: reporting that a property was made *configurable* needs a
@@ -11651,9 +11708,7 @@ impl<'a> Interp<'a> {
                     // revokedProxy()` quietly produced an `%Object.prototype%` instance —
                     // `base-ctor-revoked-proxy` revokes the proxy from inside its own `get`
                     // trap, so it is already revoked when this fallback runs.
-                    if prototype_source.proxy_state().is_some() {
-                        self.proxy_parts(&prototype_source)?;
-                    }
+                    self.get_function_realm(&prototype_source)?;
                     let fallback = self.get_property(function, "prototype")?;
                     match fallback {
                         Some(Value::Object(proto)) => Some(proto),
@@ -17594,6 +17649,30 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// The realm a constructor belongs to, with only its exception behaviour observable
+    /// here: every realm in this engine shares its intrinsics, so the useful part of
+    /// §10.2.1 `GetFunctionRealm` is unwrapping bound functions and proxies. A revoked
+    /// proxy has no `[[ProxyTarget]]` and throws.
+    pub(crate) fn get_function_realm(&mut self, function: &Gc<JsObject>) -> JsResult<()> {
+        if function.proxy_state().is_some() {
+            let Some((target, _handler)) = self.proxy_parts(function)? else {
+                unreachable!("a proxy has parts unless it is revoked");
+            };
+            return self.get_function_realm(&target);
+        }
+        let bound = function.with(|data| match &data.kind {
+            ObjectKind::Function(Callable::Bound { target, .. }) => Some(target.clone()),
+            _ => None,
+        });
+        match bound {
+            Some(target) => match target.as_object() {
+                Some(target) => self.get_function_realm(target),
+                None => Ok(()),
+            },
+            None => Ok(()),
+        }
+    }
+
     /// `OrdinaryCreateFromConstructor(new.target, default_proto)`.
     ///
     /// A native constructor calls this once it has validated its arguments, which is the
@@ -17640,7 +17719,10 @@ impl<'a> Interp<'a> {
         };
         match self.get_property(&target, "prototype")? {
             Some(Value::Object(proto)) => Ok(Some(proto)),
-            _ => Ok(default_proto),
+            _ => {
+                self.get_function_realm(&target)?;
+                Ok(default_proto)
+            }
         }
     }
 
@@ -17651,7 +17733,10 @@ impl<'a> Interp<'a> {
         };
         match self.get_property(&target, "prototype")? {
             Some(Value::Object(proto)) => Ok(proto),
-            _ => Ok(default_proto),
+            _ => {
+                self.get_function_realm(&target)?;
+                Ok(default_proto)
+            }
         }
     }
 

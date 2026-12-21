@@ -16,12 +16,12 @@
 
 ## 总览
 
-78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条）：
+78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条，v0.29.8 完成 C2 后剩 62 条）：
 
 | 批次 | 主题 | 条数 | 状态 |
 |---|---|---:|---|
 | C1 | 内建转换、数值格式与描述符 | 9 | **完成（v0.29.7）** |
-| C2 | Object / Proxy / Reflect 的属性不变式与 receiver | 7 | 未开始 |
+| C2 | Object / Proxy / Reflect 的属性不变式与 receiver | 7 | **完成（v0.29.8）** |
 | C3 | BigInt、Date、String 的数值/文本边界 | 6 | 未开始 |
 | C4 | RegExp 匹配、替换与 Unicode 编译 | 8 | 未开始 |
 | C5 | Set 的四个集合方法 | 4 | 未开始 |
@@ -65,7 +65,7 @@
 `built-ins` **18406/18406**、`language` **23740/23740** 均逐用例 +0 / −0，`intl402`
 **3386/3394** 逐用例 +0 / −0。证据见 `CHANGELOG` 的 v0.29.7 段。
 
-## C2 — Object / Proxy / Reflect 的属性不变式与 receiver
+## C2 — Object / Proxy / Reflect 的属性不变式与 receiver（完成，v0.29.8）
 
 对象描述符维护、Proxy trap 的 receiver 与撤销语义、Reflect 参数表检查。清单：
 
@@ -76,6 +76,30 @@
 - `test/staging/sm/object/propertyIsEnumerable.js`
 - `test/staging/sm/object/proto-property-change-writability-set.js`
 - `test/staging/sm/regress/regress-1383630.js`
+
+根因与修复：
+
+- 非严格代码对**不可解析引用**的赋值改为 `Set(globalObject, name, value, false)`，而不是直接
+  在全局对象上定义自有属性；原型 setter 和全局 proxy 的 `set`/拒绝语义因此可见。修
+  `global-receiver.js`、`proto-property-change-writability-set.js`。
+- `ToPropertyKey(V)` 必须在 `ToObject(this)` 之前：任一侧抛异常时，规范先看键的转换。
+  修 `object/propertyIsEnumerable.js`。
+- Proxy 无 `defineProperty` trap 时，直接对 trap 查找前捕获的 target 执行
+  `[[DefineOwnProperty]]`，不重新读取代理槽；代理在 trap 查找时被撤销也不会改成抛错。
+  修 `revoke-as-side-effect.js`。
+- `GetFunctionRealm` 解包 proxy（已撤销则抛 `TypeError`）与 bound function，并在
+  `GetPrototypeFromConstructor` 的原型回退和 Promise 构造函数回退中调用。修
+  `revoked-get-function-realm-typeerror.js`。
+- `Reflect.apply` / `Reflect.construct` 的 array-like 长度使用可观察的 `ToNumber`（不是
+  固有数值转换），`argumentsList` 为 `null`/`undefined` 时抛 `TypeError`。修
+  `Reflect/argumentsList.js`。
+- 补全 Proxy `getOwnPropertyDescriptor`/`defineProperty` 在 target 属性不可配置时的
+  `enumerable`、属性类型（data/accessor）与 getter/setter 同一性不变式。修
+  `regress-1383630.js`。
+
+复跑：`test/staging` 从 1279/1384 到 **1286/1384**（+7 / −0），parity gap 69 → **62**；
+`built-ins` **18406/18406**、`language` **23740/23740** 均逐用例 +0 / −0，`intl402`
+**3386/3394** 逐用例 +0 / −0。
 
 ## C3 — BigInt、Date、String 的数值/文本边界
 

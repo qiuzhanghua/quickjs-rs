@@ -560,13 +560,17 @@ fn is_prototype_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
 }
 
 fn property_is_enumerable(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let object = this_object(interp, &this)?;
+    // §20.1.3.4 steps 1-2 run `ToPropertyKey(V)` *before* `ToObject(this)`. A throwing
+    // `toString`/`valueOf` on the key must escape even when `this` is null/undefined, and
+    // `propertyIsEnumerable.js` checks that order through every error kind.
+    //
     // A symbol argument is a symbol key, not the string `Symbol(x)`. Stringifying it made
     // `Object.prototype.propertyIsEnumerable.call(o, sym)` answer `false` for every symbol
     // property, which is how a whole family of test262 class tests — those that verify a
     // computed symbol key through `verifyProperty` — failed on a property that was
     // perfectly enumerable.
     let key = interp.propkey(&arg(args, 0))?;
+    let object = this_object(interp, &this)?;
     // `? O.[[GetOwnProperty]](P)` — the internal method, not the property table. Reading
     // the table directly answered `false` for every property reached through a proxy (a
     // proxy's table is empty by design), and `verifyProperty` calls this to cross-check

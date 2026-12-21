@@ -11,7 +11,7 @@
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1 已在 v0.29.7 完成）
+- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1、C2 已分别在 v0.29.7、v0.29.8 完成）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -25,6 +25,14 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.8**（patch）—— **P2 C2：修掉 `test/staging` 的 7 条 Object/Proxy/Reflect
+  属性不变式与 receiver parity gap。** 非严格不可解析赋值改走全局 `Set`（让原型 setter 与
+  全局 proxy 可见）；`propertyIsEnumerable` 先 `ToPropertyKey` 再 `ToObject`；Proxy 无
+  `defineProperty` trap 时改用预先捕获的 target；`GetFunctionRealm` 解包 proxy/bound 并接到
+  构造函数原型回退；`Reflect` 的 array-like 长度改用可观察 `ToNumber`；补齐不可配置属性的
+  枚举性、类型与 getter/setter 不变式。`test/staging` **1279 → 1286/1384**（+7 / −0，
+  parity gap **69 → 62**），`test/built-ins` **18406/18406**、`test/language`
+  **23740/23740** 逐用例 −0，`intl402` **3386/3394**；patch。
 - 📌 **v0.29.7**（patch）—— **P2 C1：修掉 `test/staging` 的 9 条内建转换、数值格式与描述符
   parity gap，并把 C1–C7 的定义与 78 条归属写进 [`docs/p2-plan.md`](docs/p2-plan.md)。**
   `parseInt`/`parseFloat` 改严格 `ToString` 与 ECMAScript 空白、`toExponential` 的 `-0`、

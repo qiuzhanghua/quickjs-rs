@@ -1,3 +1,40 @@
+## v0.29.8 — 2026-12-21
+
+**P2 C2：修掉 `test/staging` 的 7 条 Object/Proxy/Reflect 属性不变式与 receiver parity gap，`staging` 1279 → 1286/1384（+7 / −0），parity gap 69 → 62。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+C2 是 `docs/p2-plan.md` 固定的第二批：7 条失败都落在对象内部方法、Proxy trap 的撤销与不变式、Reflect 的 array-like 参数表，以及非严格不可解析赋值的 receiver 语义上。它们不是新的语言特性，而是旧实现绕开了规范中可观察的内部步骤。
+
+### 改了什么
+
+- 非严格代码向不可解析引用赋值时，改为对全局对象执行带 `Throw=false` 的 `Set`，不再直接定义自有数据属性；原型 setter 和全局 proxy 因此能观察到这次写入。修 `sm/Proxy/global-receiver.js`、`sm/object/proto-property-change-writability-set.js`。
+- `Object.prototype.propertyIsEnumerable` 按规范先做 `ToPropertyKey(V)`，再做 `ToObject(this)`。修 `sm/object/propertyIsEnumerable.js`。
+- Proxy 没有 `defineProperty` trap 时，对 trap 查找前捕获的 target 直接执行 `[[DefineOwnProperty]]`，不重新读取代理槽；代理在 side effect 中被撤销也不再误抛。修 `sm/Proxy/revoke-as-side-effect.js`。
+- 新增 `Interp::get_function_realm`：解包 proxy（已撤销则抛 `TypeError`）与 bound function；`GetPrototypeFromConstructor` 的原型回退和 Promise 构造函数的原型回退都经过它。修 `sm/Proxy/revoked-get-function-realm-typeerror.js`。
+- `Reflect.apply` / `Reflect.construct` 的 array-like 长度改用可观察的 `ToNumber`；`argumentsList` 为原始值时抛 `TypeError`。修 `sm/Reflect/argumentsList.js`。
+- 补全 Proxy 在 target 属性不可配置时的不变式检查：`getOwnPropertyDescriptor` 检查 `enumerable`，`defineProperty` 检查枚举性、data/accessor 类型以及 getter/setter 同一性。修 `sm/regress/regress-1383630.js`。
+- 版本号与 7 个发布 crate 的说明、内部依赖 pin 升到 `0.29.8`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test262`（`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1279 → 1286/1384  (+7 / −0); reference 1310/1383
+                69 → 62 parity gaps, 38 ours ahead, 36 both fail
+intl402          3386/3394    (+0 / −0)
+```
+
+C2 的 7 条为 `sm/Proxy/global-receiver.js`、`sm/Proxy/revoke-as-side-effect.js`、
+`sm/Proxy/revoked-get-function-realm-typeerror.js`、`sm/Reflect/argumentsList.js`、
+`sm/object/propertyIsEnumerable.js`、`sm/object/proto-property-change-writability-set.js`、
+`sm/regress/regress-1383630.js`。下一个批次是 C3（BigInt/Date/String，6 条）。
+
 ## v0.29.7 — 2026-12-21
 
 **P2 C1：把 `test/staging` 的 9 条内建转换、数值格式与描述符 parity gap 修掉，`staging` 1270 → 1279/1384（+9 / −0），parity gap 78 → 69；并首次把 P2 的 C1–C7 定义与 78 条归属写进 [`docs/p2-plan.md`](docs/p2-plan.md)。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394；`./scripts/check.sh` exit 0。**patch**。
