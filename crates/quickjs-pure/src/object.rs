@@ -307,7 +307,7 @@ impl JsObject {
     /// code rather than off the enclosing context.
     pub fn function_is_strict(&self) -> bool {
         match &self.data.borrow().kind {
-            ObjectKind::Function(Callable::Bytecode { code, .. }) => code.code.strict,
+            ObjectKind::Function(Callable::Bytecode(function)) => function.code.code.strict,
             _ => false,
         }
     }
@@ -1407,16 +1407,36 @@ pub type HostFn = Box<
 pub type NativeFn =
     fn(&mut crate::interp::Interp<'_>, Value, &[Value]) -> crate::interp::JsResult<Value>;
 
+/// What a compiled JavaScript function consists of: its bytecode and the environment
+/// captured when the function object was created.
+///
+/// Kept together because every caller that needs one needs the other: a call roots both
+/// for the duration of the frame, and tracing the pair as one `Gc` is both cheaper and
+/// harder to get wrong than two independent references.
+#[derive(Debug)]
+pub struct BytecodeFunction {
+    /// The bytecode and slot mapping.
+    pub code: Gc<CompiledCode>,
+    /// The captured environment.
+    pub env: Gc<ClosureEnv>,
+}
+
+impl Trace for BytecodeFunction {
+    fn trace(&self, tracer: &mut Tracer) {
+        tracer.visit(&self.code);
+        tracer.visit(&self.env);
+    }
+}
+
 /// The body of a callable object.
 #[non_exhaustive]
 pub enum Callable {
     /// A function compiled from JavaScript source.
-    Bytecode {
-        /// The bytecode and slot mapping.
-        code: Gc<CompiledCode>,
-        /// The captured environment.
-        env: Gc<ClosureEnv>,
-    },
+    ///
+    /// The bytecode and its captured environment are roots of the same allocation, so
+    /// a call site (and a frame) needs one reference rather than two. Both are immutable
+    /// once compiled, so this is also one `Gc` bump instead of two on every call.
+    Bytecode(Gc<BytecodeFunction>),
     /// A function produced by `Function.prototype.bind`.
     ///
     /// This is a variant rather than a native function carrying the state in
@@ -1642,10 +1662,7 @@ pub enum Callable {
 impl Trace for Callable {
     fn trace(&self, tracer: &mut Tracer) {
         match self {
-            Callable::Bytecode { code, env } => {
-                tracer.visit(code);
-                tracer.visit(env);
-            }
+            Callable::Bytecode(function) => tracer.visit(function),
             Callable::Bound { target, this, args } => {
                 target.trace(tracer);
                 this.trace(tracer);
@@ -3196,7 +3213,9 @@ impl JsObject {
         // method has none. Removing it unconditionally made `{ *m(){} }.m.prototype`
         // `undefined` (`expressions/object/method-definition/generator-prototype-prop`).
         let is_generator = match &data.kind {
-            ObjectKind::Function(Callable::Bytecode { code, .. }) => code.code.kind.is_generator(),
+            ObjectKind::Function(Callable::Bytecode(function)) => {
+                function.code.code.kind.is_generator()
+            }
             _ => false,
         };
         if home.is_some() && !is_generator {

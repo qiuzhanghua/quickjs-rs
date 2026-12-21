@@ -376,17 +376,15 @@ fn source_text(interp: &Interp<'_>, this: &Value) -> Option<String> {
             return text.wtf8().as_str().map(str::to_string);
         }
         object.with(|data| match &data.kind {
-            crate::object::ObjectKind::Function(crate::object::Callable::Bytecode {
-                code, ..
-            }) => {
+            crate::object::ObjectKind::Function(crate::object::Callable::Bytecode(function)) => {
                 // A builtin written in JavaScript (`Array.fromAsync`, the async
                 // iterator helpers) is still a *builtin*: §20.2.3.5 gives those the
                 // `[native code]` form whatever language the algorithm happens to be
                 // written in, and `built-in-function-object.js` checks every intrinsic.
-                if code.code.filename.as_deref() == Some("<builtin>") {
+                if function.code.code.filename.as_deref() == Some("<builtin>") {
                     None
                 } else {
-                    code.code.source.clone()
+                    function.code.code.source.clone()
                 }
             }
             _ => None,
@@ -401,9 +399,13 @@ fn source_text(interp: &Interp<'_>, this: &Value) -> Option<String> {
 fn declaration_position(this: &Value) -> Option<(Option<String>, u32, u32)> {
     this.as_object().and_then(|object| {
         object.with(|data| match &data.kind {
-            crate::object::ObjectKind::Function(crate::object::Callable::Bytecode {
-                code, ..
-            }) => Some((code.code.filename.clone(), code.code.line, code.code.column)),
+            crate::object::ObjectKind::Function(crate::object::Callable::Bytecode(function)) => {
+                Some((
+                    function.code.code.filename.clone(),
+                    function.code.code.line,
+                    function.code.code.column,
+                ))
+            }
             _ => None,
         })
     })

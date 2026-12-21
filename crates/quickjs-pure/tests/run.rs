@@ -730,6 +730,36 @@ fn a_fused_loop_header_converts_its_operands() {
     );
 }
 
+/// The argument base-case header: `if (n < 2)` in a recursive function. The integer
+/// case is the fast arm; strings, `NaN`, `undefined` and objects must take the same
+/// comparison the slow path would, and a throwing `valueOf` must still propagate.
+#[test]
+fn a_fused_argument_base_case_respects_the_comparison() {
+    assert_eq!(
+        value(
+            r#"
+            (function () {
+                function base(n) { return n < 2 ? "base" : "other"; }
+                var calls = 0;
+                var boxed = { valueOf: function () { calls++; return 1 } };
+                var boom = { valueOf: function () { throw new RangeError("no") } };
+                var caught = "-";
+                try { base(boom) } catch (e) { caught = e.name }
+                // An argument captured by a closure stays on the unfused path; the
+                // base case must still return the same answer.
+                function captured(n) {
+                    var read = function () { return n };
+                    return n < 2 ? read() : -1;
+                }
+                return [base(1), base(2), base("1"), base(NaN), base(undefined),
+                        base(null), base(boxed), calls, caught, captured(1)].join("|");
+            })()
+            "#
+        ),
+        "base|other|base|other|other|base|base|1|RangeError|1"
+    );
+}
+
 // -- global inline cache ---------------------------------------------------
 //
 // A `var` global is a property of the global object, so a read is a property read. One is
@@ -853,12 +883,13 @@ fn an_eval_declared_variable_still_shadows_a_global_inside_a_with() {
     );
 }
 
-// -- frame buffer recycling ------------------------------------------------
+// -- frame slot reuse -------------------------------------------------------
 //
-// A finished frame's `locals`, `passed` and operand stack go back into a pool, so the next
-// call reuses their capacity. Two things have to hold: the buffers must be empty (a buffer
-// full of values is a GC root — see the `FinalizationRegistry` test in `builtins.rs`), and
-// a fresh frame must not see anything the previous one left behind.
+// A frame's arguments, locals and operand stack live on the shared value stack, and a
+// finished frame truncates them; an over-long argument list still gets its own pooled
+// buffer. Either way a fresh frame must start with every slot `undefined` and must not see
+// anything the previous call left behind (values that survive are GC roots — see the
+// `FinalizationRegistry` test in `builtins.rs`).
 
 /// A recycled frame must start with every slot `undefined`, not with the caller's leftovers.
 #[test]
@@ -904,10 +935,10 @@ fn a_reused_frame_gets_its_own_arguments() {
     );
 }
 
-/// A recursive function that both uses `arguments` and recurses: the pool is used for every
-/// call in the chain, so a shared buffer would corrupt the parent's.
+/// A recursive function that both uses `arguments` and recurses: every call in the chain
+/// reuses the shared stack slots, so a wrongly shared buffer would corrupt the parent's.
 #[test]
-fn recursion_with_arguments_is_not_corrupted_by_the_pool() {
+fn recursion_with_arguments_is_not_corrupted_by_the_shared_stack() {
     assert_eq!(
         value(
             r#"

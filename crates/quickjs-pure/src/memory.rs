@@ -214,7 +214,7 @@ fn classify(object: &JsObject, usage: &mut MemoryUsage, census: &mut ClassCensus
             // interesting part: 117 native `Function`s next to one bytecode function says
             // something completely different from 118 of either.
             ObjectKind::Function(callable) => match callable {
-                Callable::Bytecode { .. } => "Function (bytecode)",
+                Callable::Bytecode(_) => "Function (bytecode)",
                 Callable::Bound { .. } => "Function (bound)",
                 Callable::Revoker(_) | Callable::ModuleBinding { .. } => "Function (shim)",
                 _ => {

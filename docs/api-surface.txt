@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4185 promised, 1122 internal, 5307 reachable.
+// Totals: 4188 promised, 1123 internal, 5311 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1707,9 +1707,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1611 promised, 73 internal
+# quickjs-pure (lib `quickjs`) — 1614 promised, 74 internal
 
-## promised (1611 items)
+## promised (1614 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2932,6 +2932,9 @@ quickjs::object::BufferStorage::immutable() | fn(bytes: Vec<u8>) -> BufferStorag
 quickjs::object::BufferStorage::is_resizable() | fn(&self) -> bool
 quickjs::object::BufferStorage::max_byte_length() | fn(&self) -> usize
 quickjs::object::BufferStorage::resizable() | fn(bytes: Vec<u8>, max: usize) -> BufferStorage
+quickjs::object::BytecodeFunction | struct
+quickjs::object::BytecodeFunction.code | field js_gc::Gc<CompiledCode>
+quickjs::object::BytecodeFunction.env | field js_gc::Gc<ClosureEnv>
 quickjs::object::Callable | enum [non_exhaustive]
 quickjs::object::Callable::AwaitResume | variant
 quickjs::object::Callable::Bound | variant
@@ -3323,7 +3326,7 @@ quickjs::value::number_to_string_for_print | fn(value: f64) -> String
 quickjs::value::string_to_number | fn(text: &str) -> f64
 quickjs::value::to_int32 | fn(value: f64) -> i32
 
-## internal (73 items)
+## internal (74 items)
 
 quickjs::insn | mod
 quickjs::insn::Fused | enum
@@ -3331,6 +3334,7 @@ quickjs::insn::Fused::AddArgLoc | variant
 quickjs::insn::Fused::AddAtomLoc | variant
 quickjs::insn::Fused::AddImmLoc | variant
 quickjs::insn::Fused::AddLocLoc | variant
+quickjs::insn::Fused::LtArgImmJump | variant
 quickjs::insn::Fused::LtLocArgJump | variant
 quickjs::insn::Fused::LtLocImmJump | variant
 quickjs::insn::Fused::None | variant

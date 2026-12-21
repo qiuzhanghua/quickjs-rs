@@ -1,3 +1,58 @@
+## v0.29.6 — 2026-12-21
+
+**P1 M17 平帧落地：帧的参数、局部槽和操作数栈迁到一条共享值栈，`Frame` 224 → 160 字节，普通调用不再分配三个 `Vec`；`call:recursion` 0.11× → 0.20×；NFR-2 ② 离散度按要求放弃，④ 仍差 `global:write` 一条。**
+`test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 −0；`test/staging` 1270/1384（78 条 parity gap 不变）；`intl402` 3386/3394、逐用例 −0。`BENCH_REPEAT=3 ./scripts/bench.sh --assert`：① 14/14 达标、③ 无回归；② 已放弃（最慢 `global:write` 0.14×、最快 `dispatch:empty-loop` 0.92× 仍作诊断）；④ 只差 `global:write` 一条（0.14 < 0.15）。`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+`docs/m17-plan.md`（v0.29.5）把有证据的唯一性能候选收窄到平帧：每次调用不再为参数、局部槽和操作数栈各分配并释放一个 `Vec`，帧只存共享值栈上的偏移。模型预测每次调用 −46.4 ns、`call:recursion` 0.17–0.22×；本轮把它实现并测量，目标是 ④ 的 0.15× 阶段，而不是 ②。
+
+### 改了什么
+
+- `Interp` 增加共享的 `Interp::values`；`Frame` 用 `values_base`/`operand_base` 描述参数、局部槽、操作数栈三段连续区间，普通调用/返回改为追加与截断，不再分配三个 `Vec`；帧缩到 **160 字节**。
+- 调用快路保留 dead slot（`discard_below`），参数不搬；sloppy `this` 改为 lazy，仅真正读取 `this` 时替换并写回。
+- 生成器/async 的挂起帧改用 `DetachedFrame { frame, slots }`，挂起时把槽位从共享栈 `split_off`，恢复时压回并重建偏移；GC trace 覆盖挂起槽位。
+- `Callable::Bytecode` 从 `{ code, env }` 两个 `Gc` 改成单个 `Gc<BytecodeFunction>`；帧、函数对象与 trace 都只持有一个根。
+- 新增 `Fused::LtArgImmJump`（`get_arg x; push k; lt; if_false target`），只融合未捕获的、编号 < 0x10000 的参数槽；整数走快路，字符串/`NaN`/对象/抛异常的 `valueOf` 与慢路一致。
+- 回收池只保留“实参多于声明参数”的 overflow 拷贝，旧参数/局部槽/操作数栈缓冲池删除；同步清理 `Frame`、`take_values`、`unwind_to` 等过时注释，并修正 `pc`/`at` 的字段说明。
+- 新增 `a_fused_argument_base_case_respects_the_comparison`，覆盖整数、字符串、`NaN`、`undefined`、`null`、对象 `valueOf`、抛异常与捕获参数不融合。
+- 按 2026-12-21 的决定放弃 NFR-2 ②（离散度）：`scripts/bench.sh` 不再把它当验收判据，只把最慢/最快比值作为诊断打印；需求、M12/M17 计划与 README 同步。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test262`（`QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406
+test/language   23740/23740
+test/staging    1270/1384 (ours); 1310/1383 (reference); 78 parity gaps, 38 ours ahead, 36 both fail
+intl402          3386/3394
+```
+
+`BENCH_REPEAT=3 ./scripts/bench.sh`（release 树，ms）：
+
+```
+case                    iters   ours(ms) ref(ms) ratio
+dispatch:empty-loop  20000000     182     169   0.92
+dispatch:arith        5000000     800     130   0.16
+property:monomorphic  5000000     415      81   0.19
+property:polymorphic  5000000     730     113   0.15
+property:method-call  2000000     444      72   0.16
+global:read           5000000     285      63   0.22
+global:write          5000000     432      62   0.14
+array:indexed         5000000     414      69   0.16
+array:push            2000000     335      64   0.19
+array:map              200000     670     121   0.18
+call:recursion            108     350      73   0.20
+call:loop             2000000     230      51   0.22
+string:concat         1200000     108      83   0.76
+object:allocate       1000000     302     106   0.35
+```
+
+① 每用例 ≥0.10× 14/14 达标；② 已放弃（最慢 0.14、最快 0.92 仅作诊断）；③ 无回退；④ `call:recursion` 0.20× 与 `property:method-call` 0.16× 已过 0.15×，`global:write` 0.14× 未过。
+
 ## v0.29.5 — 2026-12-21
 
 **P1 计划：新增 `docs/m17-plan.md`，把平帧（flat frame）的布局、不变量、生成器挂起帧方案和实施顺序固定下来；并记录两个已否定的局部优化实验。**

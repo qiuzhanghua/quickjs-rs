@@ -22,9 +22,9 @@ use js_compile::opcode::Opcode;
 use js_gc::{Gc, Heap, WeakGc};
 
 use crate::object::{
-    Callable, ClassDef, ClassId, ClosureEnv, CompiledCode, EvalScope, JsObject, LocalVars,
-    NativeFn, ObjectKind, Opaque, Property, PropertyKey, RefTarget, array_index, has_own,
-    lookup_key, lookup_key_above, same_proto,
+    BytecodeFunction, Callable, ClassDef, ClassId, ClosureEnv, CompiledCode, EvalScope, JsObject,
+    LocalVars, NativeFn, ObjectKind, Opaque, Property, PropertyKey, RefTarget, array_index,
+    has_own, lookup_key, lookup_key_above, same_proto,
 };
 use crate::value::{Cell, Value, number_to_string};
 
@@ -451,7 +451,7 @@ struct EvalBinding {
 enum EvalSlot {
     Arg,
     Local,
-    /// The calling function's own closure table (`frame.env.cells`).
+    /// The calling function's own closure table (`frame.bytecode.env.cells`).
     ///
     /// A binding declared in an *enclosing* function has to outlive that function's
     /// frame, so the compiler forwards it into the closure of the function containing
@@ -460,57 +460,76 @@ enum EvalSlot {
     Captured,
 }
 
+/// Where a call's arguments live when its frame is pushed.
+///
+/// Most calls have them in an owned `Vec` built by the caller. The bytecode fast path
+/// leaves them at the top of the shared value stack instead: removing the callee and
+/// receiver shifts them down, and the new frame adopts them in place — no allocation,
+/// no copy, and no second pass over the arguments.
+enum FrameArgs {
+    Owned(Vec<Value>),
+    /// `count` arguments and how many dead slots sit immediately below them in the
+    /// shared stack. A fast call leaves the callee and receiver slots behind (holding
+    /// `undefined`) instead of shifting the arguments down; `discard_below` tells
+    /// `pop_frame` how far to truncate when the frame returns.
+    Stack {
+        count: usize,
+        discard_below: u8,
+    },
+}
+
 /// One activation record.
 struct Frame {
-    /// The bytecode being run.
-    code: Gc<CompiledCode>,
-    /// The cells this closure captured.
-    env: Gc<ClosureEnv>,
+    /// The bytecode being run and the cells this closure captured.
+    ///
+    /// One reference roots both: the function object's `Callable::Bytecode` points at
+    /// the same allocation, so a frame needs no separate root for either half.
+    bytecode: Gc<BytecodeFunction>,
     /// The `this` binding.
     this: Value,
-    /// Argument slots, sized to the declared parameter count.
-    args: Vec<Value>,
+    /// Where this frame's argument slots start in [`Interp::values`].
+    ///
+    /// Args, locals and the operand stack are three consecutive slices of one shared
+    /// value stack; the frame stores only their offsets. A call therefore allocates no
+    /// buffers and drops none: pushing a frame appends its slots, popping one truncates
+    /// them away.
+    values_base: usize,
+    /// Where this frame's operand stack starts in [`Interp::values`].
+    ///
+    /// Kept rather than derived from `values_base + code.args.len() + code.vars.len()`
+    /// because it is read on every push and pop.
+    operand_base: usize,
     /// How many values the caller actually passed, which is what `arguments.length`
     /// reports and what `...rest` slices from.
     passed_count: usize,
-    /// The passed values, **only when they do not fit in [`Self::args`]**.
+    /// The passed values, **only when the caller supplied more than the declared
+    /// parameters**.
     ///
-    /// `args` is sized to the declared parameters, so a call that passes no more than
-    /// that already holds every passed value in its first `passed_count` slots — copying
-    /// them here as well was two writes and a buffer per call, on the hottest path in
-    /// the engine (11.6% of `property:method-call` in `memmove`, plus the `Vec::resize`
-    /// beside it). `None` means exactly that, and [`Self::passed`] answers the slice of
-    /// `args`. A call with *extra* arguments — the ones `truncate` drops — has to keep
-    /// its own copy.
-    ///
-    /// Boxed to keep the field **8 bytes instead of 24**, which is the whole reason it is a
-    /// `Box<Vec<_>>` and not a `Vec<_>`: `Frame` is 216 bytes and `frames.push` copies the
-    /// whole struct on every call. Measured, 240 → 224 bytes is worth ~1% on `call:loop`
-    /// and `call:recursion`; the `u32` conversion that would have taken it to 216 was
-    /// worth *less than the casts it added* and was reverted. `Box<[Value]>` would be a
-    /// fat pointer (16 bytes), so it has to be `Box<Vec<_>>` — hence the silenced lint.
+    /// The shared stack holds exactly `arg_count` argument slots, because that is all the
+    /// body can address. A call that passed more — `arguments[2]` still has to see them —
+    /// keeps its own copy here; `None` means the frame's argument slots are the whole
+    /// list, and [`Self::passed`] borrows those. This is rare enough that the copy does
+    /// not show up on the hot paths, and boxing keeps the field 8 bytes instead of 24:
+    /// `Frame` is 160 bytes and `frames.push` copies it on every call. `Box<[Value]>`
+    /// would be a fat pointer (16 bytes), so it has to be `Box<Vec<_>>` — hence the
+    /// silenced lint.
     #[allow(clippy::box_collection)]
     passed_overflow: Option<Box<Vec<Value>>>,
-    /// Local slots.
-    locals: Vec<Value>,
     /// Reference cells for this frame's own captured bindings.
     cells: Vec<Gc<Cell>>,
-    /// The operand stack.
-    stack: Vec<Value>,
     /// Variables a direct `eval` has declared in this call; see [`LocalVars`].
     local_vars: Option<Gc<LocalVars>>,
 
     /// Index of the next instruction, not a byte offset.
     ///
-    /// `u32` rather than `usize`: a jump target is already stored as `u32` (see
-    /// `Insn::a`), so this is the width the rest of the decoder assumes, and the field
-    /// was the only place that widened it. Two `usize` here cost 16 bytes of a 240-byte
-    /// `Frame`, and `frames.push` copies the whole struct on every call.
+    /// Kept as a `usize` even though a jump target is stored as `u32` (see `Insn::a`):
+    /// converting these two fields to `u32` was measured *slower* than the 8 bytes it
+    /// saved, because every dispatch pays an `as` cast.
     pc: usize,
     /// Byte offset of the instruction being executed, which is what a stack trace
     /// reports. `pc` has already moved past it by the time an instruction runs.
     ///
-    /// Also `u32`, matching `Insn::offset`, which is where it is assigned from.
+    /// Kept `usize` for the same reason as `pc`.
     at: usize,
     /// The callee, so a native builtin can tell which constructor it is.
     callee: Value,
@@ -528,6 +547,12 @@ struct Frame {
     /// leave the counter wrong. There are eight places that drop frames; one subtraction
     /// forgotten in any of them would leak budget until the depth limit moved.
     stack_base: usize,
+    /// How many dead slots (`undefined`) sit directly below this frame's arguments in
+    /// the shared stack. A fast call replaces the callee and receiver in place instead
+    /// of removing them and shifting the arguments, so the frame has to remember how
+    /// far below its `values_base` the caller's stack resumes. Lives in the tail
+    /// padding, so it costs no frame bytes.
+    discard_below: u8,
     /// Whether this frame's body ended in a `tail_call`.
     ///
     /// The reference's `tail_call` is not a frame-reusing tail call: it calls the callee
@@ -548,10 +573,11 @@ impl Frame {
     /// `size_of::<Frame>()` and a panic branch; halving it in one fused arm measured 7.5%
     /// on `dispatch:empty-loop`, which is the arm that makes up that whole loop.
     #[inline]
-    fn read_loc(&self, slot: usize) -> Value {
-        let cell = self.code.loc_cell.get(slot).copied().unwrap_or(-1);
+    fn read_loc(&self, values: &[Value], slot: usize) -> Value {
+        let cell = self.bytecode.code.loc_cell.get(slot).copied().unwrap_or(-1);
         if cell == -1 {
-            return self.locals.get(slot).cloned().unwrap_or(Value::Undefined);
+            let index = self.operand_base - self.bytecode.code.code.vars.len() + slot;
+            return values.get(index).cloned().unwrap_or(Value::Undefined);
         }
         match self.cells.get(cell as usize) {
             Some(cell) => cell.get(),
@@ -561,10 +587,13 @@ impl Frame {
 
     /// [`Self::read_loc`] for an argument slot.
     #[inline]
-    fn read_arg(&self, slot: usize) -> Value {
-        let cell = self.code.arg_cell.get(slot).copied().unwrap_or(-1);
+    fn read_arg(&self, values: &[Value], slot: usize) -> Value {
+        let cell = self.bytecode.code.arg_cell.get(slot).copied().unwrap_or(-1);
         if cell == -1 {
-            return self.args.get(slot).cloned().unwrap_or(Value::Undefined);
+            return values
+                .get(self.values_base + slot)
+                .cloned()
+                .unwrap_or(Value::Undefined);
         }
         match self.cells.get(cell as usize) {
             Some(cell) => cell.get(),
@@ -585,32 +614,32 @@ impl Frame {
     /// what the `debug_assert!` is about: a fused arm must never see a captured slot, and
     /// the debug suites are where that contract is checked.
     #[inline]
-    fn plain_loc(&self, slot: usize) -> Option<&Value> {
+    fn plain_loc<'a>(&self, values: &'a [Value], slot: usize) -> Option<&'a Value> {
         debug_assert!(
-            matches!(self.code.loc_cell.get(slot), Some(&-1)),
+            matches!(self.bytecode.code.loc_cell.get(slot), Some(&-1)),
             "fused arm read a captured or out-of-range local slot {slot}"
         );
-        self.locals.get(slot)
+        values.get(self.operand_base - self.bytecode.code.code.vars.len() + slot)
     }
 
     /// [`Self::plain_loc`] by mutable reference, for the fused read-modify-write arms.
     #[inline]
-    fn plain_loc_mut(&mut self, slot: usize) -> Option<&mut Value> {
+    fn plain_loc_mut<'a>(&self, values: &'a mut [Value], slot: usize) -> Option<&'a mut Value> {
         debug_assert!(
-            matches!(self.code.loc_cell.get(slot), Some(&-1)),
+            matches!(self.bytecode.code.loc_cell.get(slot), Some(&-1)),
             "fused arm wrote a captured or out-of-range local slot {slot}"
         );
-        self.locals.get_mut(slot)
+        values.get_mut(self.operand_base - self.bytecode.code.code.vars.len() + slot)
     }
 
     /// [`Self::plain_loc`] for an argument slot.
     #[inline]
-    fn plain_arg(&self, slot: usize) -> Option<&Value> {
+    fn plain_arg<'a>(&self, values: &'a [Value], slot: usize) -> Option<&'a Value> {
         debug_assert!(
-            matches!(self.code.arg_cell.get(slot), Some(&-1)),
+            matches!(self.bytecode.code.arg_cell.get(slot), Some(&-1)),
             "fused arm read a captured or out-of-range argument slot {slot}"
         );
-        self.args.get(slot)
+        values.get(self.values_base + slot)
     }
 
     /// `left < right` for two values that are already numbers, `None` for anything else.
@@ -635,35 +664,32 @@ impl Frame {
 
     /// The values the caller actually passed, which is what `arguments` exposes.
     ///
-    /// Borrowed from `args` in the common case; see [`Self::passed_overflow`].
-    fn passed(&self) -> &[Value] {
+    /// Borrowed from the shared value stack in the common case; see
+    /// [`Self::passed_overflow`].
+    fn passed(&self, values: &[Value]) -> Vec<Value> {
         match &self.passed_overflow {
-            Some(values) => values,
-            None => &self.args[..self.passed_count],
+            Some(values) => values.as_ref().clone(),
+            None => values
+                .get(self.values_base..self.values_base + self.passed_count)
+                .unwrap_or(&[])
+                .to_vec(),
         }
     }
 
     /// The decoded instructions of the function this frame runs.
     ///
-    /// A method rather than `frame.code.insns` at the call site so that the borrow is
+    /// A method rather than `frame.bytecode.code.insns` at the call site so that the borrow is
     /// obviously of the frame — the dispatch loop holds one across a `get`.
     fn insns(&self) -> &[crate::insn::Insn] {
-        &self.code.insns
+        &self.bytecode.code.insns
     }
 }
 
 impl js_gc::Trace for Frame {
     fn trace(&self, tracer: &mut js_gc::Tracer) {
-        self.code.trace(tracer);
-        self.env.trace(tracer);
+        self.bytecode.trace(tracer);
         self.this.trace(tracer);
-        for value in &self.args {
-            value.trace(tracer);
-        }
-        for value in self.passed() {
-            value.trace(tracer);
-        }
-        for value in &self.locals {
+        for value in self.passed_overflow.iter().flat_map(|values| values.iter()) {
             value.trace(tracer);
         }
         for cell in &self.cells {
@@ -672,17 +698,58 @@ impl js_gc::Trace for Frame {
         if let Some(local_vars) = &self.local_vars {
             tracer.visit(local_vars);
         }
-        for value in &self.stack {
-            value.trace(tracer);
-        }
         self.callee.trace(tracer);
         self.new_target.trace(tracer);
     }
 }
 
+/// A frame parked in a generator: its args, locals and operand stack copied out of the
+/// shared value stack, since only the frames on the active call chain live there.
+struct DetachedFrame {
+    /// The frame itself, with [`Frame::values_base`] and [`Frame::operand_base`] stale
+    /// until it is attached again.
+    frame: Frame,
+    /// Args, then locals, then the operand stack, all consecutive as they were in
+    /// [`Interp::values`].
+    slots: Vec<Value>,
+}
+
+impl DetachedFrame {
+    /// Remove `frame`'s slots from the end of the shared stack and keep them here.
+    ///
+    /// The frame must be the top of `values` (it has just been popped from `frames`).
+    fn detach(frame: Frame, values: &mut Vec<Value>) -> Self {
+        let slots = values.split_off(frame.values_base);
+        DetachedFrame { frame, slots }
+    }
+
+    /// Put the frame's slots back at the top of the shared stack and reconnect the offsets.
+    ///
+    /// The frame must not already be live; `values` is the caller's stack, so the generator
+    /// frame's operand stack starts above whatever the resumer left there.
+    fn attach(self, values: &mut Vec<Value>) -> Frame {
+        let mut frame = self.frame;
+        let args = frame.bytecode.code.code.args.len();
+        let vars = frame.bytecode.code.code.vars.len();
+        frame.values_base = values.len();
+        frame.operand_base = frame.values_base + args + vars;
+        values.extend(self.slots);
+        frame
+    }
+}
+
+impl js_gc::Trace for DetachedFrame {
+    fn trace(&self, tracer: &mut js_gc::Tracer) {
+        self.frame.trace(tracer);
+        for value in &self.slots {
+            value.trace(tracer);
+        }
+    }
+}
+
 /// The magic number `next()` resumes a `yield` with. `0` is falsy, which is the value the
 /// emitted `if_false` treats as "keep going".
-/// How many finished frames' value buffers are kept for reuse.
+/// How many finished calls' extra-argument buffers are kept for reuse.
 const RECYCLE_SLOTS: usize = 8;
 
 /// The largest buffer worth keeping. See [`Interp::free_values`].
@@ -1073,7 +1140,7 @@ pub enum ResumeKind {
 /// separately allocated buffers.
 pub struct GeneratorState {
     /// The detached frame, or `None` once the generator has finished or while it runs.
-    frame: Option<Frame>,
+    frame: Option<DetachedFrame>,
     /// How far it got.
     phase: GeneratorPhase,
     /// Whether the last suspension was an `await` rather than a `yield`.
@@ -1274,16 +1341,23 @@ pub struct Interp<'a> {
     pub realm: Realm,
     /// Active frames, outermost first.
     frames: Vec<Frame>,
-    /// Value buffers from frames that have finished, reused by the next call.
+    /// The value stack shared by all active frames.
     ///
-    /// A call used to allocate four `Vec`s — the argument slots, the `arguments` copy,
-    /// the locals and the operand stack — and free all four on return. `call:recursion`
-    /// is 400k calls to a function that is 27 deep, so the work was 400k allocations to
-    /// keep 27 frames alive. Recycling makes it proportional to *depth*.
+    /// A frame's args, locals and operand stack are consecutive slices of this one
+    /// buffer, described by [`Frame::values_base`] and [`Frame::operand_base`]. Values
+    /// above the top frame's operand base are that frame's operand stack.
+    values: Vec<Value>,
+    /// Extra-argument buffers from finished calls, reused when the next call also passes
+    /// more arguments than its body declares.
     ///
-    /// Bounded in both directions: a few buffers per kind, and none larger than
-    /// [`RECYCLE_MAX_CAPACITY`] — a frame that pushed ten thousand operands is a one-off,
-    /// and keeping its buffer would pin that memory for the rest of the run.
+    /// Before M17 a call allocated four `Vec`s — argument slots, the `arguments` copy,
+    /// locals and the operand stack — and freed all four on return. Now those slots live
+    /// on [`Self::values`] and are truncated on return; only a call with *extra* arguments
+    /// still needs a buffer of its own.
+    ///
+    /// Bounded in both directions: a few buffers, and none larger than
+    /// [`RECYCLE_MAX_CAPACITY`] — a one-off call with ten thousand arguments should not
+    /// pin that memory for the rest of the run.
     free_values: Vec<Vec<Value>>,
     /// A strict-mode `eval`'s own variable scope, while its script runs.
     ///
@@ -1678,6 +1752,7 @@ impl<'a> Interp<'a> {
                 template_map: std::collections::HashMap::new(),
             },
             frames: Vec::new(),
+            values: Vec::new(),
             free_values: Vec::new(),
             global_cache: {
                 let mut cache = Vec::new();
@@ -3108,7 +3183,8 @@ impl<'a> Interp<'a> {
         this: Value,
     ) -> JsResult<Value> {
         let promise = self.new_promise();
-        let coroutine = self.new_coroutine_from(code, env, this, Vec::new(), Value::Undefined)?;
+        let bytes = Gc::new(self.heap, BytecodeFunction { code, env });
+        let coroutine = self.new_coroutine_from(bytes, this, Vec::new(), Value::Undefined)?;
         if let Err(Signal::Throw(reason)) =
             self.drive_async(&coroutine, &promise, ResumeKind::Start, Value::Undefined)
         {
@@ -3126,10 +3202,10 @@ impl<'a> Interp<'a> {
         let Some(object) = function.as_object().cloned() else {
             return Err(self.type_error("not a function"));
         };
-        let Some((code, env)) = bytecode_of(&object) else {
+        let Some(bytes) = bytecode_of(&object) else {
             return Err(self.type_error("not a function"));
         };
-        self.new_coroutine_from(code, env, this, args, function)
+        self.new_coroutine_from(bytes, this, args, function)
     }
 
     /// Build a coroutine over an already-resolved body.
@@ -3143,14 +3219,14 @@ impl<'a> Interp<'a> {
     /// `Binding = 1` inside it silently succeeded (`named-reassign-fn-name-in-body`).
     fn new_coroutine_from(
         &mut self,
-        code: Gc<CompiledCode>,
-        env: Gc<ClosureEnv>,
+        bytecode: Gc<BytecodeFunction>,
         this: Value,
         args: Vec<Value>,
         callee: Value,
     ) -> JsResult<Gc<JsObject>> {
-        self.push_frame(code, env, this, args, callee)?;
+        self.push_frame(bytecode, this, FrameArgs::Owned(args), callee)?;
         let frame = self.frames.pop().expect("push_frame just pushed it");
+        let frame = DetachedFrame::detach(frame, &mut self.values);
         let state = GeneratorState {
             frame: Some(frame),
             phase: GeneratorPhase::SuspendedStart,
@@ -4658,6 +4734,7 @@ impl<'a> Interp<'a> {
     fn eval_site_at_cursor(&self) -> Option<&js_compile::bytecode::EvalSite> {
         let frame = self.frames.last()?;
         let (line, column) = frame
+            .bytecode
             .code
             .code
             .position_at(frame.at as u32)
@@ -4666,6 +4743,7 @@ impl<'a> Interp<'a> {
         // `call` instruction is the callee's, which sits a few columns inside the call
         // expression the compiler recorded, so an exact match would never be found.
         frame
+            .bytecode
             .code
             .code
             .eval_sites
@@ -4700,7 +4778,7 @@ impl<'a> Interp<'a> {
         let caller_index = self
             .frames
             .iter()
-            .rposition(|frame| !frame.code.code.is_arrow)
+            .rposition(|frame| !frame.bytecode.code.code.is_arrow)
             .or_else(|| self.frames.len().checked_sub(1));
         // Where `this` comes from, which is a narrower question: an eval body has no `this`
         // of its own, so a **nested** eval must look past its caller's frame to the function
@@ -4711,10 +4789,11 @@ impl<'a> Interp<'a> {
         let this_index = self
             .frames
             .iter()
-            .rposition(|frame| !frame.code.code.is_arrow && !frame.code.code.is_script_body)
+            .rposition(|frame| {
+                !frame.bytecode.code.code.is_arrow && !frame.bytecode.code.code.is_script_body
+            })
             .or(caller_index);
         let env_index = self.frames.len().checked_sub(1);
-        let caller = this_index.and_then(|index| self.frames.get(index));
         // Only `this` is inherited from the frame. The passed values used to be copied out
         // here to build a synthetic `arguments` array; the eval now reads the caller's own
         // arguments object through its binding, so the copy is gone.
@@ -4728,18 +4807,18 @@ impl<'a> Interp<'a> {
         // (`staging/sm/class/derivedConstructorArrowEvalGetThis.js`). Before `super()`
         // runs the local holds `Uninitialized`, which is exactly the `ReferenceError` the
         // caller itself would get, so the local is the answer in both phases.
-        let this = match caller {
-            Some(frame) => match constructor_this_local(frame) {
-                Some(index) => self
+        let this = match this_index {
+            Some(index) => match self.frames.get(index).and_then(constructor_this_local) {
+                Some(local) => self
                     .read_eval_binding(&EvalBinding {
                         name: "this".to_string(),
                         frame: self.frames.len() - 1,
                         slot: EvalSlot::Local,
-                        index,
+                        index: local,
                         read_only: 0,
                     })
                     .unwrap_or(Value::Undefined),
-                None => frame.this.clone(),
+                None => self.frame_this(index),
             },
             // No frame at all: the eval is running at the top level, so there is
             // nothing to inherit and the global receiver is right.
@@ -4761,6 +4840,7 @@ impl<'a> Interp<'a> {
         let mut resolved_here = false;
         if let Some(frame) = self.frames.last() {
             let (line, column) = frame
+                .bytecode
                 .code
                 .code
                 .position_at(frame.at as u32)
@@ -4770,6 +4850,7 @@ impl<'a> Interp<'a> {
             // sits a few columns inside the call expression the compiler recorded. A
             // site is unique per call, so "the closest one behind us" identifies it.
             if let Some(site) = frame
+                .bytecode
                 .code
                 .code
                 .eval_sites
@@ -4786,6 +4867,7 @@ impl<'a> Interp<'a> {
                         let here = self.frames.len() - 1;
                         let matched = self.frames.get(here).is_some_and(|frame| {
                             frame
+                                .bytecode
                                 .code
                                 .code
                                 .closure_vars
@@ -4830,9 +4912,9 @@ impl<'a> Interp<'a> {
                     // initializer`).
                     let names_match = self.frames.get(frame).is_some_and(|owner| {
                         let table = if binding.is_arg {
-                            &owner.code.code.args
+                            &owner.bytecode.code.code.args
                         } else {
-                            &owner.code.code.vars
+                            &owner.bytecode.code.code.vars
                         };
                         table
                             .get(binding.index as usize)
@@ -4879,7 +4961,7 @@ impl<'a> Interp<'a> {
                 continue;
             }
             let frame = &self.frames[frame_index];
-            for (index, arg) in frame.code.code.args.iter().enumerate() {
+            for (index, arg) in frame.bytecode.code.code.args.iter().enumerate() {
                 bindings.push(EvalBinding {
                     name: arg.name.clone(),
                     frame: frame_index,
@@ -4888,7 +4970,7 @@ impl<'a> Interp<'a> {
                     read_only: 0,
                 });
             }
-            for (index, local) in frame.code.code.vars.iter().enumerate() {
+            for (index, local) in frame.bytecode.code.code.vars.iter().enumerate() {
                 bindings.push(EvalBinding {
                     name: local.name.clone(),
                     frame: frame_index,
@@ -4954,7 +5036,7 @@ impl<'a> Interp<'a> {
         let outer = if direct {
             self.active_eval_scope
                 .clone()
-                .or_else(|| self.frame().env.eval_scope.clone())
+                .or_else(|| self.frame().bytecode.env.eval_scope.clone())
         } else {
             // An indirect eval runs in the global environment: nothing of the caller's, and
             // no enclosing eval's own scope either.
@@ -4984,7 +5066,7 @@ impl<'a> Interp<'a> {
                 .and_then(|index| {
                     let frame = self.frames.get(index)?;
                     let slot = constructor_this_local(frame)?;
-                    let cell = frame.code.loc_cell.get(slot).copied()?;
+                    let cell = frame.bytecode.code.loc_cell.get(slot).copied()?;
                     frame.cells.get(usize::try_from(cell).ok()?).cloned()
                 })
                 .unwrap_or_else(|| self.new_cell(this.clone()));
@@ -5016,7 +5098,7 @@ impl<'a> Interp<'a> {
                 .and_then(|index| {
                     let frame = self.frames.get(index)?;
                     let slot = constructor_this_local(frame)?;
-                    let cell = frame.code.loc_cell.get(slot).copied()?;
+                    let cell = frame.bytecode.code.loc_cell.get(slot).copied()?;
                     frame.cells.get(usize::try_from(cell).ok()?).cloned()
                 })
                 .unwrap_or_else(|| self.new_cell(this.clone()))
@@ -5063,7 +5145,7 @@ impl<'a> Interp<'a> {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, frame)| !frame.code.code.is_arrow)
+            .find(|(_, frame)| !frame.bytecode.code.code.is_arrow)
             .map(|(index, frame)| match &self.eval_new_target {
                 // A **nested** eval: its caller is another eval body, whose own
                 // `new.target` is the inherited one recorded here rather than the
@@ -5229,7 +5311,7 @@ impl<'a> Interp<'a> {
                         && self
                             .frames
                             .get(binding.frame)
-                            .and_then(|frame| frame.code.code.vars.get(binding.index))
+                            .and_then(|frame| frame.bytecode.code.code.vars.get(binding.index))
                             .is_some_and(|local| local.is_lexical)
                 });
             if lexical {
@@ -5311,6 +5393,7 @@ impl<'a> Interp<'a> {
                 .get(caller)
                 .map(|frame| {
                     frame
+                        .bytecode
                         .code
                         .code
                         .args
@@ -5343,7 +5426,7 @@ impl<'a> Interp<'a> {
         let caller_is_arrow = self
             .frames
             .get(caller)
-            .is_some_and(|frame| frame.code.code.is_arrow);
+            .is_some_and(|frame| frame.bytecode.code.code.is_arrow);
         // A *parameter* named `arguments`, not merely a binding of that name: a body
         // `let arguments` is in the body's environment, which is the one that is separate and
         // therefore cannot collide. The slot tells them apart — an argument lives in
@@ -5378,12 +5461,14 @@ impl<'a> Interp<'a> {
             };
             let cell = match binding.slot {
                 EvalSlot::Arg => frame
+                    .bytecode
                     .code
                     .arg_cell
                     .get(binding.index)
                     .copied()
                     .unwrap_or(-1),
                 EvalSlot::Local => frame
+                    .bytecode
                     .code
                     .loc_cell
                     .get(binding.index)
@@ -5391,7 +5476,7 @@ impl<'a> Interp<'a> {
                     .unwrap_or(-1),
                 // A forwarded binding is already a cell of this frame's closure.
                 EvalSlot::Captured => {
-                    if let Some(cell) = frame.env.cells.get(binding.index) {
+                    if let Some(cell) = frame.bytecode.env.cells.get(binding.index) {
                         names.push((binding.name.clone(), cell.clone()));
                     }
                     continue;
@@ -5544,6 +5629,19 @@ impl<'a> Interp<'a> {
         args: Vec<Value>,
         callee: Value,
     ) -> JsResult<Value> {
+        let bytecode = Gc::new(self.heap, BytecodeFunction { code, env });
+        self.execute_bytecode(bytecode, this, args, callee)
+    }
+
+    /// [`Self::execute`] for a body whose bytecode and environment are already rooted
+    /// together by a function object (or by a caller that has just wrapped them).
+    fn execute_bytecode(
+        &mut self,
+        bytecode: Gc<BytecodeFunction>,
+        this: Value,
+        args: Vec<Value>,
+        callee: Value,
+    ) -> JsResult<Value> {
         let depth = self.frames.len();
         if depth == 0 {
             // A throw that reached the host ends the *active* mode: the next one is catchable
@@ -5552,7 +5650,7 @@ impl<'a> Interp<'a> {
             // for the throw that evaluation will raise.
             self.uncatchable = false;
         }
-        self.push_frame(code, env, this, args, callee)?;
+        self.push_frame(bytecode, this, FrameArgs::Owned(args), callee)?;
         loop {
             // The fast loop first: it runs whole runs of records with `pc` in a register.
             //
@@ -5584,11 +5682,8 @@ impl<'a> Interp<'a> {
                         return Ok(value);
                     }
                     // The caller resumes with the value on its stack.
-                    self.frames
-                        .last_mut()
-                        .expect("a caller is live")
-                        .stack
-                        .push(value);
+                    debug_assert!(self.frames.last().is_some());
+                    self.values.push(value);
                 }
                 Err(Signal::Throw(value)) => {
                     // The host's standing request becomes the active mode for this unwind,
@@ -5652,21 +5747,33 @@ impl<'a> Interp<'a> {
     fn catch_here(&mut self, value: &mut Value) -> Option<()> {
         loop {
             // Popped one at a time so no frame borrow is held across the close below.
-            let top = self.frames.last_mut()?.stack.pop()?;
+            let top = {
+                let frame = self.frames.last()?;
+                if self.values.len() <= frame.operand_base {
+                    return None;
+                }
+                self.values.pop()?
+            };
             let Value::CatchOffset(offset) = top else {
                 continue;
             };
             if offset != 0 {
                 let frame = self.frames.last_mut().expect("the frame was just read");
-                frame.stack.push(value.clone());
+                self.values.push(value.clone());
                 frame.pc = offset as usize;
                 return Some(());
             }
             // The record's `iter` and `next` sit directly below the marker.
             let close = {
-                let frame = self.frames.last_mut().expect("the frame was just read");
-                let next = frame.stack.pop();
-                let iterator = frame.stack.pop();
+                let frame = self.frames.last().expect("the frame was just read");
+                let mut next = None;
+                if self.values.len() > frame.operand_base {
+                    next = self.values.pop();
+                }
+                let mut iterator = None;
+                if self.values.len() > frame.operand_base {
+                    iterator = self.values.pop();
+                }
                 match (iterator, next) {
                     (Some(iterator), Some(_next)) => Some(iterator),
                     // A malformed record cannot be closed, but unwinding still has to go
@@ -5709,17 +5816,16 @@ impl<'a> Interp<'a> {
 
     fn push_frame(
         &mut self,
-        code: Gc<CompiledCode>,
-        env: Gc<ClosureEnv>,
+        bytecode: Gc<BytecodeFunction>,
         this: Value,
-        mut args: Vec<Value>,
+        args: FrameArgs,
         callee: Value,
     ) -> JsResult<()> {
         // Two bounds, and the byte budget is the one that decides in practice. The
         // reference's message is `stack overflow` on an `InternalError`, not V8's
         // `Maximum call stack size exceeded` on a *string* — the difference is visible:
         // a script may `catch (e) { e.name }` and only the former answers `InternalError`.
-        let frame_cost = Self::frame_cost(&code);
+        let frame_cost = Self::frame_cost(&bytecode.code);
         let stack_base = self.stack_used();
         if self.frames.len() >= self.max_frames
             || stack_base.saturating_add(frame_cost) > self.stack_limit
@@ -5728,66 +5834,79 @@ impl<'a> Interp<'a> {
                 self.make_error("InternalError", "stack overflow"),
             ));
         }
-        let arg_count = code.code.args.len();
+        let arg_count = bytecode.code.code.args.len();
         // How many were actually passed, which `arguments.length` reports and
         // `assert(x)` depends on: a call with one argument must not look like a call
         // with one argument and an explicit `undefined`.
-        let passed = args.len();
-        // Missing arguments are `undefined` in their slots; extra ones are dropped
-        // from the slots but still reachable through `arguments`.
         //
-        // A call that passes no more than the declared parameters needs **no** copy:
-        // after the resize below, `args[..passed]` *is* the passed values. Only the
-        // extra ones — which `truncate` is about to drop — have to be kept, and they are
-        // the rare case. This used to copy every call: one `Value` clone per argument
-        // into a recycled buffer, 11.6% of `property:method-call` in the `memmove`.
-        let passed_overflow = (passed > arg_count).then(|| {
-            let mut values = self.take_values(passed, Value::Undefined);
-            values[..passed].clone_from_slice(&args[..passed]);
-            values
-        });
-        // Only when the counts differ, which for the overwhelmingly common call — as many
-        // arguments as parameters — is never. `resize` followed by `truncate` on equal
-        // lengths is two length compares and nothing else, but this is the hottest few
-        // instructions in the engine: `call:recursion` executes it twice per `fib` step.
-        if passed != arg_count {
-            args.resize(arg_count, Value::Undefined);
-            args.truncate(arg_count);
-        }
-        let cell_count = code.code.var_ref_count as usize;
+        // Missing arguments are `undefined` in their slots; extra ones are dropped from
+        // the slots but still reachable through `arguments`. Both paths first put the
+        // arguments (exactly `arg_count` of them) at the top of the shared stack, so the
+        // rest of the frame is built the same way regardless of where they came from.
+        let (passed, values_base, passed_overflow, discard_below) = match args {
+            FrameArgs::Owned(mut args) => {
+                let passed = args.len();
+                let passed_overflow = if passed > arg_count {
+                    let mut values = self.take_values(passed, Value::Undefined);
+                    values[..passed].clone_from_slice(&args[..passed]);
+                    Some(values)
+                } else {
+                    None
+                };
+                if passed != arg_count {
+                    args.resize(arg_count, Value::Undefined);
+                    args.truncate(arg_count);
+                }
+                let values_base = self.values.len();
+                self.values.extend(args);
+                (passed, values_base, passed_overflow, 0)
+            }
+            FrameArgs::Stack {
+                count,
+                discard_below,
+            } => {
+                // The caller has already removed its callee and receiver, so the top
+                // `count` values are precisely this call's arguments and the caller's
+                // operand stack ends where they start. Adopting them means `pop_frame`'s
+                // truncate restores the caller's stack with nothing copied.
+                let passed = count;
+                let values_base = self.values.len() - count;
+                let passed_overflow = if passed > arg_count {
+                    let mut values = self.take_values(passed, Value::Undefined);
+                    values[..passed]
+                        .clone_from_slice(&self.values[values_base..values_base + passed]);
+                    Some(values)
+                } else {
+                    None
+                };
+                self.values
+                    .resize(values_base + arg_count, Value::Undefined);
+                (passed, values_base, passed_overflow, discard_below)
+            }
+        };
+        let cell_count = bytecode.code.code.var_ref_count as usize;
         let mut cells = Vec::with_capacity(cell_count);
         for _ in 0..cell_count {
             cells.push(self.new_cell(Value::Undefined));
         }
-        let locals = self.take_values(code.code.vars.len(), Value::Undefined);
         // A captured argument lives in its cell, not in the argument slot, so the
         // incoming value has to be moved there before the body runs.
-        for (slot, cell) in code.arg_cell.iter().enumerate() {
+        for (slot, cell) in bytecode.code.arg_cell.iter().enumerate() {
             if *cell >= 0
-                && let Some(value) = args.get(slot).cloned()
+                && let Some(value) = self.values.get(values_base + slot).cloned()
             {
                 cells[*cell as usize].set(value);
             }
         }
-        // Sloppy mode substitutes the global object for a missing receiver and boxes a
-        // primitive one, so `function f(){ return typeof this }` called as `f.call(1)`
-        // reports `object`. Strict mode passes the value through untouched.
-        let this = if code.code.strict {
-            this
-        } else if this.is_nullish() {
-            Value::Object(self.realm.global.clone())
-        } else if matches!(this, Value::Object(_)) {
-            this
-        } else {
-            match crate::builtins::this_object(self, &this) {
-                Ok(boxed) => Value::Object(boxed),
-                Err(_) => this,
-            }
-        };
-        let stack_depth = code.code.stack_size as usize + 1;
-        // Taken before the `push` borrows `self.frames`, because the operand stack comes
-        // out of the same recycle pool the locals did.
-        let stack = self.take_values(stack_depth, Value::Undefined);
+        // A sloppy function substitutes the global object for a missing receiver and
+        // boxes a primitive one, so `function f(){ return typeof this }` called as
+        // `f.call(1)` reports `object`. Strict mode passes the value through untouched.
+        //
+        // The substitution is *lazy*: it happens the first time the body actually reads
+        // `this`, and the result is written back here, so repeated reads see the same
+        // object. Most functions never read it (every plain recursive helper, for one),
+        // and cloning the global object into their frame on every call was pure tax.
+        let stack_depth = bytecode.code.code.stack_size as usize + 1;
         // §10.2.1.3 step 31: a non-simple parameter list containing an `eval` gets its
         // variable environment — a declarative record *outside* the parameter scope —
         // before a single default runs. A closure created in the parameter list captures
@@ -5795,42 +5914,69 @@ impl<'a> Interp<'a> {
         // in `function f(a = () => x, b = (eval('var x = "inside"'), 0)) {}` both closures
         // answer `"inside"` (`scope-param-{elem,rest}-var-open`). Created lazily by the
         // `eval` itself, the first closure captured nothing and read the *global* `x`.
-        let local_vars = (code.code.has_parameter_expressions
+        let local_vars = (bytecode.code.code.has_parameter_expressions
             // An arrow gets one too: `(() => { eval('var x = 1') })` declares `x` in the
             // arrow's own variable environment, and the closures created around it have
             // to see it. The record it *inherits* is still consulted — see
             // [`Interp::eval_local_vars`], which walks the chain rather than picking one.
-            && code.code.body_start != (0, 0)
-            && code
-                .code
-                .eval_sites
+            && bytecode.code.code.body_start != (0, 0)
+            && bytecode.code.code.eval_sites
                 .iter()
-                .any(|site| (site.line, site.column) < code.code.body_start))
+                .any(|site| (site.line, site.column) < bytecode.code.code.body_start))
         .then(|| Gc::new(self.heap, LocalVars::new()));
+        // The frame's args, locals and operand stack are three consecutive slices of the
+        // shared stack. The arguments are already in place; appending locals and the
+        // operand region is the only remaining per-call `Vec` work, and it usually grows
+        // an existing allocation instead of making one.
+        let operand_base = values_base + arg_count + bytecode.code.code.vars.len();
+        let values_end = operand_base + stack_depth;
+        self.values.resize(values_end, Value::Undefined);
         self.frames.push(Frame {
-            code,
-            env,
+            bytecode,
             this,
-            args,
+            values_base,
+            operand_base,
             passed_count: passed,
             passed_overflow: passed_overflow.map(Box::new),
-            locals,
             cells,
             local_vars,
-            // Exactly the depth the compiler computed, so the operand stack never
-            // reallocates. (`16` was an arbitrary guess, and a loop that pushed more than
-            // that reallocated on its way in — a malloc per call.) The recycle pool keeps
-            // the buffer between calls, so "exactly" costs nothing after the first one.
-            stack,
             pc: 0,
             at: 0,
             callee,
             new_target: self.pending_new_target.take().unwrap_or(Value::Undefined),
             cost: frame_cost,
             stack_base,
+            discard_below,
             tail: false,
         });
         Ok(())
+    }
+
+    /// The receiver of the frame at `index`, applying the sloppy-mode substitution the
+    /// first time it is read. The result is cached in the frame, because boxing a
+    /// primitive must produce the same object for every read.
+    fn frame_this(&mut self, index: usize) -> Value {
+        let this = self.frames[index].this.clone();
+        if self.frames[index].bytecode.code.code.strict {
+            return this;
+        }
+        let substituted = match &this {
+            Value::Object(_) => return this,
+            Value::Undefined | Value::Null => Value::Object(self.realm.global.clone()),
+            _ => match crate::builtins::this_object(self, &this) {
+                Ok(boxed) => Value::Object(boxed),
+                // Only nullish receivers fail to box, and those were handled above.
+                Err(_) => return this,
+            },
+        };
+        self.frames[index].this = substituted.clone();
+        substituted
+    }
+
+    /// The receiver of the innermost frame.
+    fn current_this(&mut self) -> Value {
+        let index = self.frames.len().saturating_sub(1);
+        self.frame_this(index)
     }
 
     /// A value buffer of `len` slots, from the recycle pool when there is one.
@@ -5849,45 +5995,31 @@ impl<'a> Interp<'a> {
         buffer
     }
 
-    /// Return a finished frame's value buffers for the next call to reuse.
-    fn recycle(free_values: &mut Vec<Vec<Value>>, frame: &mut Frame) {
-        for mut buffer in [
-            std::mem::take(&mut frame.locals),
-            frame
-                .passed_overflow
-                .take()
-                .map(|buffer| *buffer)
-                .unwrap_or_default(),
-            std::mem::take(&mut frame.stack),
-        ] {
-            // **Empty it here, not when it is reused.** A holding buffer in the pool is a
-            // GC root: it kept every value the frame held reachable, which is invisible
-            // until a `WeakRef` or a `FinalizationRegistry` callback fails to fire. The
-            // `finalization_registry_runs_its_callback_at_a_safe_point` test caught
-            // exactly that within one run — the target `{}` of a finished IIFE was still
-            // in its operand stack, in the pool.
+    /// Pop a finished frame and recycle its extra-argument buffer, if it had one.
+    ///
+    /// Every place that drops a frame goes through here. Truncating the shared stack
+    /// drops the ordinary argument/locals/operand slots; only the boxed copy made when
+    /// a call passed more arguments than the body declares belongs to the frame.
+    fn pop_frame(&mut self) -> Option<()> {
+        // Truncate in place: `Vec::pop` would move the 160-byte `Frame` onto the stack
+        // only to take its overflow buffer, whereas `truncate` drops it where it is.
+        let last = self.frames.len().checked_sub(1)?;
+        let base = self.frames[last].values_base - self.frames[last].discard_below as usize;
+        // The frame's args, locals and operand stack are the tail of the shared stack; the
+        // caller's own stack ends exactly where they begin.
+        self.values.truncate(base);
+        // Only the extra-argument copy is still owned by the frame. The common case has
+        // none, which is why this is a branch and not a buffer.
+        if let Some(buffer) = self.frames[last].passed_overflow.take() {
+            let mut buffer = *buffer;
             buffer.clear();
-            // A buffer with no capacity is what `Vec::new` is; putting it back would just
-            // fill the pool with nothing to offer.
-            if free_values.len() < RECYCLE_SLOTS
+            if self.free_values.len() < RECYCLE_SLOTS
                 && buffer.capacity() > 0
                 && buffer.capacity() <= RECYCLE_MAX_CAPACITY
             {
-                free_values.push(buffer);
+                self.free_values.push(buffer);
             }
         }
-    }
-
-    /// Pop a finished frame and keep its buffers.
-    ///
-    /// Every place that drops a frame goes through here: a recycled buffer is also where
-    /// the values it held are dropped (`clear` runs the drops), so skipping this loses
-    /// nothing but the reuse.
-    fn pop_frame(&mut self) -> Option<()> {
-        // PROBE: 原地回收再 truncate。`Vec::pop` 会把 224 字节的 `Frame` 整个搬到栈上
-        // 就为了取三个 `Vec` 缓冲；`truncate` 在原地 drop，一次搬运都没有。
-        let last = self.frames.len().checked_sub(1)?;
-        Self::recycle(&mut self.free_values, &mut self.frames[last]);
         self.frames.truncate(last);
         Some(())
     }
@@ -6068,7 +6200,7 @@ impl<'a> Interp<'a> {
     /// Only names the eval created are here: a name the frame already declared statically
     /// is written through to its own slot instead, so this cannot shadow a real local.
     fn eval_created_local(&self, slot: usize) -> Option<Gc<Cell>> {
-        let name = &self.frame().code.code.closure_vars.get(slot)?.name;
+        let name = &self.frame().bytecode.code.code.closure_vars.get(slot)?.name;
         // The frame's **own** variable environment only. A `LocalVars` belonging to an
         // enclosing frame is a different environment: `get_var_ref` is already reading the
         // closure cell the compiler resolved, and letting an outer frame's eval-declared
@@ -6099,7 +6231,7 @@ impl<'a> Interp<'a> {
             },
         };
         match self.frames.get(index) {
-            Some(frame) => frame.local_vars.is_some() || frame.env.local_vars.is_some(),
+            Some(frame) => frame.local_vars.is_some() || frame.bytecode.env.local_vars.is_some(),
             None => false,
         }
     }
@@ -6128,10 +6260,11 @@ impl<'a> Interp<'a> {
             return Some((local_vars, phase));
         }
         frame
+            .bytecode
             .env
             .local_vars
             .clone()
-            .map(|local_vars| (local_vars, frame.env.local_phase))
+            .map(|local_vars| (local_vars, frame.bytecode.env.local_phase))
     }
 
     /// The `LocalVars` that holds `name`, innermost first, with the phase to read it at.
@@ -6174,10 +6307,12 @@ impl<'a> Interp<'a> {
             // The record this frame inherited. Its own phase is what was in force when the
             // closure was made: a default expression's declarations are only visible to
             // the closures created while the parameters ran.
-            if let Some(local_vars) = &frame.env.local_vars
-                && local_vars.get(name, frame.env.local_phase).is_some()
+            if let Some(local_vars) = &frame.bytecode.env.local_vars
+                && local_vars
+                    .get(name, frame.bytecode.env.local_phase)
+                    .is_some()
             {
-                return Some((local_vars.clone(), frame.env.local_phase));
+                return Some((local_vars.clone(), frame.bytecode.env.local_phase));
             }
         }
         None
@@ -6202,7 +6337,7 @@ impl<'a> Interp<'a> {
         let Some(frame) = self.frames.get(frame) else {
             return false;
         };
-        let code = &frame.code.code;
+        let code = &frame.bytecode.code.code;
         if !code.has_parameter_expressions {
             return false;
         }
@@ -6217,10 +6352,12 @@ impl<'a> Interp<'a> {
         }
     }
 
+    #[inline]
     fn frame(&self) -> &Frame {
         self.frames.last().expect("a frame is live")
     }
 
+    #[inline]
     fn frame_mut(&mut self) -> &mut Frame {
         self.frames.last_mut().expect("a frame is live")
     }
@@ -6236,13 +6373,21 @@ impl<'a> Interp<'a> {
     /// for every read and fatal for this one — a clone is exactly the second handle that
     /// rules out growing the string in place.
     fn take_loc(&mut self, slot: usize) -> Option<Value> {
-        let frame = self.frames.last_mut()?;
-        if frame.code.loc_cell.get(slot).copied().unwrap_or(-1) != -1 {
+        let frame = self.frames.last()?;
+        if frame
+            .bytecode
+            .code
+            .loc_cell
+            .get(slot)
+            .copied()
+            .unwrap_or(-1)
+            != -1
+        {
             return None;
         }
-        frame
-            .locals
-            .get_mut(slot)
+        let index = frame.operand_base - frame.bytecode.code.code.vars.len() + slot;
+        self.values
+            .get_mut(index)
             .map(|value| std::mem::replace(value, Value::Undefined))
     }
 
@@ -6314,18 +6459,27 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    #[inline]
     fn get_arg(&self, slot: usize) -> Value {
-        self.frame().read_arg(slot)
+        self.frame().read_arg(&self.values, slot)
     }
 
     fn put_arg(&mut self, slot: usize, value: Value) {
-        let cell = self.frame().code.arg_cell.get(slot).copied().unwrap_or(-1);
+        let frame = self.frames.last().expect("a frame is live");
+        let cell = frame
+            .bytecode
+            .code
+            .arg_cell
+            .get(slot)
+            .copied()
+            .unwrap_or(-1);
         if cell == -1 {
-            if let Some(slot) = self.frame_mut().args.get_mut(slot) {
+            let index = frame.values_base + slot;
+            if let Some(slot) = self.values.get_mut(index) {
                 *slot = value;
             }
         } else {
-            self.frame().cells[cell as usize].set(value);
+            frame.cells[cell as usize].set(value);
         }
     }
 
@@ -6335,15 +6489,22 @@ impl<'a> Interp<'a> {
         // so the common case is one array read and a clone: 20% of every loop iteration
         // used to go through a helper call for it (`get_loc` 10.8% + `read_slot` 6.4% in a
         // sample of `dispatch:arith`).
-        self.frame().read_loc(slot)
+        self.frame().read_loc(&self.values, slot)
     }
 
     fn put_loc(&mut self, slot: usize, value: Value) {
         // One borrow instead of three, and the cell check on the frame we already hold.
-        let frame = self.frames.last_mut().expect("a frame is live");
-        let cell = frame.code.loc_cell.get(slot).copied().unwrap_or(-1);
+        let frame = self.frames.last().expect("a frame is live");
+        let cell = frame
+            .bytecode
+            .code
+            .loc_cell
+            .get(slot)
+            .copied()
+            .unwrap_or(-1);
         if cell < 0 {
-            if let Some(slot) = frame.locals.get_mut(slot) {
+            let index = frame.operand_base - frame.bytecode.code.code.vars.len() + slot;
+            if let Some(slot) = self.values.get_mut(index) {
                 *slot = value;
             }
         } else if let Some(cell) = frame.cells.get(cell as usize) {
@@ -6356,6 +6517,7 @@ impl<'a> Interp<'a> {
     /// The name a global-slot operand refers to.
     fn global_name(&self, slot: usize) -> String {
         self.frame()
+            .bytecode
             .code
             .code
             .closure_vars
@@ -6409,7 +6571,7 @@ impl<'a> Interp<'a> {
     fn with_objects(&self) -> Vec<Gc<JsObject>> {
         let mut objects = Vec::new();
         for frame in self.frames.iter().rev() {
-            for (index, var) in frame.code.code.vars.iter().enumerate().rev() {
+            for (index, var) in frame.bytecode.code.code.vars.iter().enumerate().rev() {
                 if var.kind != js_compile::VarKind::With {
                     continue;
                 }
@@ -6419,6 +6581,7 @@ impl<'a> Interp<'a> {
                 // holds `undefined`, and a `with` object is always boxed, so a non-object
                 // entry is simply not in scope yet.
                 let value = frame
+                    .bytecode
                     .code
                     .loc_cell
                     .get(index)
@@ -6426,7 +6589,10 @@ impl<'a> Interp<'a> {
                     .filter(|cell| *cell >= 0)
                     .and_then(|cell| frame.cells.get(cell as usize))
                     .map(|cell| cell.get())
-                    .or_else(|| frame.locals.get(index).cloned());
+                    .or_else(|| {
+                        let slot = frame.operand_base - frame.bytecode.code.code.vars.len() + index;
+                        self.values.get(slot).cloned()
+                    });
                 if let Some(Value::Object(object)) = value {
                     objects.push(object);
                 }
@@ -6463,7 +6629,7 @@ impl<'a> Interp<'a> {
             // Asking the frame only was a wrong answer — `test_with` lost `z`, which the
             // upstream corpus caught and no unit test did.
             && !self.has_visible_local_vars()
-            && self.frame().env.eval_scope.is_none()
+            && self.frame().bytecode.env.eval_scope.is_none()
     }
 
     fn get_global(&mut self, slot: usize) -> JsResult<Value> {
@@ -6476,7 +6642,7 @@ impl<'a> Interp<'a> {
         // "Lexical" stays the presence test `global_binding` documents — a `GlobalRef`
         // forwarded through a nested function has its flags cleared, so the flag cannot
         // be believed.
-        let code = self.frame().code.clone();
+        let code = self.frame().bytecode.code.clone();
         let name = code
             .code
             .closure_vars
@@ -6507,7 +6673,7 @@ impl<'a> Interp<'a> {
         // the global object (`eval-code/indirect/this-value-global`). The compiler still
         // emits a name for it, because the source text is the same either way.
         if name == "this" && self.eval_new_target.is_some() {
-            return Ok(self.frame().this.clone());
+            return Ok(self.current_this());
         }
         let lexical = self.realm.globals.contains_key(name);
         // The common case, first: an ordinary global `var`, with a cache in front of the
@@ -6548,6 +6714,7 @@ impl<'a> Interp<'a> {
         // that eval saw, even after the eval (and its frames) are gone.
         if let Some(cell) = self
             .frame()
+            .bytecode
             .env
             .eval_scope
             .as_ref()
@@ -6678,6 +6845,7 @@ impl<'a> Interp<'a> {
         }
         let closure_scope = self
             .frame()
+            .bytecode
             .env
             .eval_scope
             .as_ref()
@@ -6813,6 +6981,7 @@ impl<'a> Interp<'a> {
         let owner = self.frames.get(binding.frame)?;
         let read_only_of = |index: u32| {
             owner
+                .bytecode
                 .code
                 .code
                 .vars
@@ -6822,6 +6991,7 @@ impl<'a> Interp<'a> {
         let (cell, read_only) = match binding.slot {
             EvalSlot::Arg => (
                 owner
+                    .bytecode
                     .code
                     .arg_cell
                     .get(binding.index)
@@ -6831,6 +7001,7 @@ impl<'a> Interp<'a> {
             ),
             EvalSlot::Local => (
                 owner
+                    .bytecode
                     .code
                     .loc_cell
                     .get(binding.index)
@@ -6850,7 +7021,7 @@ impl<'a> Interp<'a> {
                 // strictness for a function-expression name (`VarDef::is_const` is
                 // `strict` there), which is what decides the answer — not the strictness
                 // of the eval's own caller.
-                let closure = owner.code.code.closure_vars.get(binding.index);
+                let closure = owner.bytecode.code.code.closure_vars.get(binding.index);
                 let read_only = match binding.read_only {
                     js_compile::bytecode::EvalVisible::READ_ONLY_CONST => true,
                     // A named function expression's own name is only immutable in strict
@@ -6860,7 +7031,10 @@ impl<'a> Interp<'a> {
                     }
                     _ => false,
                 };
-                return Some((owner.env.cells.get(binding.index).cloned()?, read_only));
+                return Some((
+                    owner.bytecode.env.cells.get(binding.index).cloned()?,
+                    read_only,
+                ));
             }
         };
         if cell < 0 {
@@ -6888,26 +7062,49 @@ impl<'a> Interp<'a> {
         let owner = self.frames.get(binding.frame)?;
         let (slot, index) = (binding.slot, binding.index);
         Some(match slot {
-            EvalSlot::Arg => match owner.code.arg_cell.get(index).copied().unwrap_or(-1) {
+            EvalSlot::Arg => match owner
+                .bytecode
+                .code
+                .arg_cell
+                .get(index)
+                .copied()
+                .unwrap_or(-1)
+            {
                 cell if cell >= 0 => owner
                     .cells
                     .get(cell as usize)
                     .map(|cell| cell.get())
                     .unwrap_or(Value::Undefined),
-                _ => owner.args.get(index).cloned().unwrap_or(Value::Undefined),
+                _ => self
+                    .values
+                    .get(owner.values_base + index)
+                    .cloned()
+                    .unwrap_or(Value::Undefined),
             },
-            EvalSlot::Local => match owner.code.loc_cell.get(index).copied().unwrap_or(-1) {
+            EvalSlot::Local => match owner
+                .bytecode
+                .code
+                .loc_cell
+                .get(index)
+                .copied()
+                .unwrap_or(-1)
+            {
                 cell if cell >= 0 => owner
                     .cells
                     .get(cell as usize)
                     .map(|cell| cell.get())
                     .unwrap_or(Value::Undefined),
-                _ => owner.locals.get(index).cloned().unwrap_or(Value::Undefined),
+                _ => self
+                    .values
+                    .get(owner.operand_base - owner.bytecode.code.code.vars.len() + index)
+                    .cloned()
+                    .unwrap_or(Value::Undefined),
             },
             // A forwarded binding is a cell of this frame's closure, so the value comes
             // straight out of `env.cells` — whose lifetime is the closure's, not the
             // declaring frame's.
             EvalSlot::Captured => owner
+                .bytecode
                 .env
                 .cells
                 .get(index)
@@ -6944,7 +7141,7 @@ impl<'a> Interp<'a> {
             let Some(cell) = self
                 .frames
                 .get(frame)
-                .and_then(|owner| owner.env.cells.get(index).cloned())
+                .and_then(|owner| owner.bytecode.env.cells.get(index).cloned())
             else {
                 return Ok(false);
             };
@@ -6969,20 +7166,27 @@ impl<'a> Interp<'a> {
             return Ok(false);
         };
         match slot {
-            EvalSlot::Arg => match owner.code.arg_cell.get(index).copied().unwrap_or(-1) {
+            EvalSlot::Arg => match owner
+                .bytecode
+                .code
+                .arg_cell
+                .get(index)
+                .copied()
+                .unwrap_or(-1)
+            {
                 cell if cell >= 0 => {
                     if let Some(cell) = owner.cells.get(cell as usize) {
                         cell.set(value.clone());
                     }
                 }
                 _ => {
-                    if let Some(slot) = owner.args.get_mut(index) {
+                    if let Some(slot) = self.values.get_mut(owner.values_base + index) {
                         *slot = value.clone();
                     }
                 }
             },
             EvalSlot::Local => {
-                let declared = owner.code.code.vars.get(index);
+                let declared = owner.bytecode.code.code.vars.get(index);
                 // A `const` is read-only even through `eval`. The realm records this for
                 // globals (see `lexical_consts`), but a local's `const`-ness is only in
                 // the bytecode, so this is where it has to be enforced.
@@ -6999,14 +7203,22 @@ impl<'a> Interp<'a> {
                         Ok(true)
                     };
                 }
-                match owner.code.loc_cell.get(index).copied().unwrap_or(-1) {
+                match owner
+                    .bytecode
+                    .code
+                    .loc_cell
+                    .get(index)
+                    .copied()
+                    .unwrap_or(-1)
+                {
                     cell if cell >= 0 => {
                         if let Some(cell) = owner.cells.get(cell as usize) {
                             cell.set(value.clone());
                         }
                     }
                     _ => {
-                        if let Some(slot) = owner.locals.get_mut(index) {
+                        let slot = owner.operand_base - owner.bytecode.code.code.vars.len() + index;
+                        if let Some(slot) = self.values.get_mut(slot) {
                             *slot = value.clone();
                         }
                     }
@@ -7089,7 +7301,7 @@ impl<'a> Interp<'a> {
     pub fn current_strict(&self) -> bool {
         self.frames
             .last()
-            .is_some_and(|frame| frame.code.code.strict)
+            .is_some_and(|frame| frame.bytecode.code.code.strict)
     }
 
     /// Initialise a declared global, which is what ends its dead zone.
@@ -7447,7 +7659,7 @@ impl<'a> Interp<'a> {
         // therefore fails *silently* — `super.y = 9` after `Object.freeze(obj)` must not
         // throw, while the same line in a strict method must
         // (`super/prop-{dot,expr}-obj-ref-non-strict` against their strict siblings).
-        let strict = self.frame().code.code.strict;
+        let strict = self.frame().bytecode.code.code.strict;
         let on_failure = if strict {
             DeleteFailure::Throw
         } else {
@@ -7618,8 +7830,8 @@ impl<'a> Interp<'a> {
             "prototype",
             Property::prototype_of(Value::Object(proto.clone()), false),
         );
-        if let Some((code, _)) = bytecode_of(function) {
-            let length = code.code.defined_args;
+        if let Some(bytes) = bytecode_of(function) {
+            let length = bytes.code.code.defined_args;
             function.define(
                 "length",
                 Property::name_or_length(Value::Int(length as i32)),
@@ -9410,9 +9622,7 @@ impl<'a> Interp<'a> {
                     this: this.clone(),
                     leading: leading.clone(),
                 }),
-                Callable::Bytecode { code, env } => {
-                    Some(NativeCall::Bytecode(code.clone(), env.clone()))
-                }
+                Callable::Bytecode(bytes) => Some(NativeCall::Bytecode(bytes.clone())),
                 Callable::Revoker(slots) => Some(NativeCall::Revoker(slots.clone())),
                 Callable::PromiseResolve(promise) => {
                     Some(NativeCall::PromiseResolve(promise.clone()))
@@ -9865,16 +10075,16 @@ impl<'a> Interp<'a> {
                 all.extend(args);
                 self.call_value(target, bound_this, all)
             }
-            Some(NativeCall::Bytecode(code, env)) => {
-                if code.code.kind.is_generator() {
+            Some(NativeCall::Bytecode(bytes)) => {
+                if bytes.code.code.kind.is_generator() {
                     return self.new_generator(callee, this, args);
                 }
-                if code.code.kind.is_async() {
+                if bytes.code.code.kind.is_async() {
                     // Same coroutine machinery as a generator; the difference is only in
                     // what the completion does — see `new_async_function`.
                     return self.new_async_function(callee, this, args);
                 }
-                self.execute(code, env, this, args, callee)
+                self.execute_bytecode(bytes, this, args, callee)
             }
             None => Err(Signal::Throw(
                 self.make_error("TypeError", "not a function"),
@@ -9980,7 +10190,7 @@ impl<'a> Interp<'a> {
     fn special_object(&mut self, magic: u32) -> JsResult<Value> {
         match magic {
             0 | 1 => {
-                let args = self.frame().passed().to_vec();
+                let args = self.frame().passed(&self.values);
                 let proto = self.realm.object_proto.clone();
                 let object = self.new_object(Some(proto));
                 // The marker `Object.prototype.toString` needs: an arguments object is an
@@ -10011,11 +10221,12 @@ impl<'a> Interp<'a> {
                 let mapped_cells: Vec<Option<Gc<Cell>>> = if magic == 1 {
                     let frame = self.frame();
                     frame
+                        .bytecode
                         .code
                         .code
                         .args
                         .iter()
-                        .zip(frame.code.arg_cell.iter())
+                        .zip(frame.bytecode.code.arg_cell.iter())
                         .map(|(arg, cell)| {
                             // §10.4.4.2 walks the parameter names **backwards** when it
                             // builds `mappedNames`, so a repeated name belongs to its last
@@ -10142,7 +10353,7 @@ impl<'a> Interp<'a> {
                 let eval_body = self
                     .frames
                     .last()
-                    .is_some_and(|frame| frame.code.code.is_script_body)
+                    .is_some_and(|frame| frame.bytecode.code.code.is_script_body)
                     && self
                         .eval_new_target
                         .as_ref()
@@ -10159,7 +10370,10 @@ impl<'a> Interp<'a> {
                         // frame's callee is `undefined` — `run_eval_script` calls it that
                         // way — and answering with it made `GetSuper` produce `null`
                         // (`staging/sm/class/derivedConstructorArrowEvalNestedSuperCall`).
-                        .find(|frame| !frame.code.code.is_arrow && !frame.code.code.is_script_body)
+                        .find(|frame| {
+                            !frame.bytecode.code.code.is_arrow
+                                && !frame.bytecode.code.code.is_script_body
+                        })
                         .map(|frame| frame.callee.clone())
                 {
                     return Ok(callee);
@@ -10228,7 +10442,7 @@ impl<'a> Interp<'a> {
     /// the arrow's own copy is exactly the lexical answer. Nothing deeper than the innermost
     /// frame can be meant — that frame is where the `eval` call is being made.
     fn eval_caller_function(&self) -> Option<&js_compile::bytecode::Function> {
-        self.frames.last().map(|frame| &frame.code.code)
+        self.frames.last().map(|frame| &frame.bytecode.code.code)
     }
 
     /// The dispose method a `using` declaration should snapshot, or an error.
@@ -10410,12 +10624,13 @@ impl<'a> Interp<'a> {
         let Some(object) = function.as_object().cloned() else {
             return Err(self.type_error("not a generator function"));
         };
-        let Some((code, env)) = bytecode_of(&object) else {
+        let Some(bytes) = bytecode_of(&object) else {
             return Err(self.type_error("not a generator function"));
         };
-        let is_async = code.code.kind.is_async();
-        self.push_frame(code, env, this, args, function)?;
+        let is_async = bytes.code.code.kind.is_async();
+        self.push_frame(bytes, this, FrameArgs::Owned(args), function)?;
         let frame = self.frames.pop().expect("push_frame just pushed it");
+        let frame = DetachedFrame::detach(frame, &mut self.values);
         // A fresh generator is *suspended at start*: the body has not run, so a
         // `return`/`throw` on it finishes without executing anything.
         let mut state = GeneratorState {
@@ -11106,7 +11321,7 @@ impl<'a> Interp<'a> {
             GeneratorPhase::SuspendedYield => {}
         }
 
-        let Some(mut frame) = state.frame.take() else {
+        let Some(mut detached) = state.frame.take() else {
             return Ok((Value::Undefined, true, false, None));
         };
         // `next(v)` and `return(v)` re-enter the `yield` with the value *and* the magic
@@ -11116,19 +11331,19 @@ impl<'a> Interp<'a> {
         match kind {
             ResumeKind::Next | ResumeKind::Start => {
                 if state.phase == GeneratorPhase::SuspendedYield {
-                    frame.stack.push(value);
+                    detached.slots.push(value);
                     // An `await` resumes with its value alone; only a `yield` gets the
                     // magic number that says which of `next`/`return` resumed it.
                     if !state.parked_on_await {
-                        frame.stack.push(Value::Int(RESUME_NEXT));
+                        detached.slots.push(Value::Int(RESUME_NEXT));
                     }
                 }
             }
             ResumeKind::Return => {
                 // A `return` on a not-yet-started generator is handled above, so this is
                 // always a real resumption.
-                frame.stack.push(value);
-                frame.stack.push(Value::Int(RESUME_RETURN));
+                detached.slots.push(value);
+                detached.slots.push(Value::Int(RESUME_RETURN));
             }
             ResumeKind::Throw => {
                 // At a `yield*` the exception is *data* for the delegation: the compiled
@@ -11136,8 +11351,8 @@ impl<'a> Interp<'a> {
                 // `throw`. Everywhere else it is raised at the suspension point, so the
                 // body's own handler sees it.
                 if state.phase == GeneratorPhase::SuspendedYield && state.parked_on_yield_star {
-                    frame.stack.push(value);
-                    frame.stack.push(Value::Int(RESUME_THROW));
+                    detached.slots.push(value);
+                    detached.slots.push(Value::Int(RESUME_THROW));
                 } else {
                     raised = Some(value);
                 }
@@ -11146,6 +11361,7 @@ impl<'a> Interp<'a> {
         state.phase = GeneratorPhase::Executing;
 
         let depth = self.frames.len();
+        let frame = detached.attach(&mut self.values);
         self.frames.push(frame);
         // A `throw` unwinds from where the frame parked, exactly as if the exception had
         // happened at the `yield`.
@@ -11167,14 +11383,14 @@ impl<'a> Interp<'a> {
             match self.step() {
                 Ok(Step::Continue) => {}
                 Ok(Step::Suspend(reason)) if self.frames.len() == own_frame => {
-                    let mut frame = self.frames.pop().expect("a frame is live");
+                    let frame = self.frames.pop().expect("a frame is live");
                     // `yield` left the value on the stack; `initial_yield` left nothing.
                     let yielded = if reason == SuspendKind::Initial {
                         Value::Undefined
                     } else {
-                        frame.stack.pop().unwrap_or(Value::Undefined)
+                        self.values.pop().unwrap_or(Value::Undefined)
                     };
-                    state.frame = Some(frame);
+                    state.frame = Some(DetachedFrame::detach(frame, &mut self.values));
                     state.parked_on_await = reason == SuspendKind::Await;
                     state.parked_on_yield_star =
                         matches!(reason, SuspendKind::YieldStar | SuspendKind::AsyncYieldStar);
@@ -11209,11 +11425,8 @@ impl<'a> Interp<'a> {
                     if self.frames.len() > depth {
                         // A nested call finished: hand the value back to its caller and
                         // keep running the generator body.
-                        self.frames
-                            .last_mut()
-                            .expect("a caller is live")
-                            .stack
-                            .push(value);
+                        debug_assert!(self.frames.last().is_some());
+                        self.values.push(value);
                         continue;
                     }
                     state.phase = GeneratorPhase::Completed;
@@ -11243,7 +11456,7 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Pop frames until `depth` are left, keeping their buffers.
+    /// Pop frames until `depth` are left, recycling any extra-argument buffers.
     fn unwind_to(&mut self, depth: usize) {
         while self.frames.len() > depth {
             self.pop_frame();
@@ -11256,22 +11469,57 @@ impl<'a> Interp<'a> {
         args: Vec<Value>,
     ) -> JsResult<Option<Value>> {
         if let Value::Object(function) = &callee
-            && let Some((code, env)) = bytecode_of(function)
+            && let Some(bytes) = bytecode_of(function)
         {
             // Calling a generator function does not run anything: it captures the
             // arguments in a frame and hands back the generator object.
-            if code.code.kind.is_generator() {
+            if bytes.code.code.kind.is_generator() {
                 return self.new_generator(callee, this, args).map(Some);
             }
             // An async function answers a promise and runs its body as a coroutine, so it
             // takes the same path as a plain call into it.
-            if code.code.kind.is_async() {
+            if bytes.code.code.kind.is_async() {
                 return self.new_async_function(callee, this, args).map(Some);
             }
-            self.push_frame(code, env, this, args, callee)?;
+            self.push_frame(bytes, this, FrameArgs::Owned(args), callee)?;
             return Ok(None);
         }
         self.call_value(callee, this, args).map(Some)
+    }
+
+    /// `call_or_push` for a call whose arguments are already at the top of the shared
+    /// stack, with the callee and receiver removed. A bytecode callee adopts them in
+    /// place; anything else (native, host, generator, bound) still needs an owned
+    /// `Vec`, so only that fallback pays for one.
+    fn call_or_push_stack(
+        &mut self,
+        callee: Value,
+        this: Value,
+        argc: usize,
+        discard_below: u8,
+    ) -> JsResult<Option<Value>> {
+        if let Value::Object(function) = &callee
+            && let Some(bytes) = bytecode_of(function)
+            && !bytes.code.code.kind.is_generator()
+            && !bytes.code.code.kind.is_async()
+        {
+            self.push_frame(
+                bytes,
+                this,
+                FrameArgs::Stack {
+                    count: argc,
+                    discard_below,
+                },
+                callee,
+            )?;
+            return Ok(None);
+        }
+        let args = self.pop_n(argc);
+        if discard_below != 0 {
+            let keep = self.values.len() - discard_below as usize;
+            self.values.truncate(keep);
+        }
+        self.call_or_push(callee, this, args)
     }
 
     /// `new callee(args)`.
@@ -11315,8 +11563,8 @@ impl<'a> Interp<'a> {
             // A generator function has no `[[Construct]]`, and the reference names it in
             // the message: `new (function* G(){})()` reports "G is not a constructor".
             if object.with(|data| match &data.kind {
-                ObjectKind::Function(Callable::Bytecode { code, .. }) => {
-                    code.code.kind.is_generator()
+                ObjectKind::Function(Callable::Bytecode(bytes)) => {
+                    bytes.code.code.kind.is_generator()
                 }
                 _ => false,
             }) {
@@ -11434,8 +11682,8 @@ impl<'a> Interp<'a> {
         // §15.7.1 step 12 makes a non-object return a `TypeError`
         // (`Function/internals/Construct/derived-return-val`).
         let derived = function.with(|data| match &data.kind {
-            ObjectKind::Function(Callable::Bytecode { code, .. }) => {
-                code.code.is_derived_constructor
+            ObjectKind::Function(Callable::Bytecode(bytes)) => {
+                bytes.code.code.is_derived_constructor
             }
             _ => false,
         });
@@ -11639,6 +11887,7 @@ impl<'a> Interp<'a> {
         match kind {
             VarSlot::Loc => self
                 .frame()
+                .bytecode
                 .code
                 .code
                 .vars
@@ -11646,6 +11895,7 @@ impl<'a> Interp<'a> {
                 .map(|v| v.name.clone()),
             VarSlot::Closure => self
                 .frame()
+                .bytecode
                 .code
                 .code
                 .closure_vars
@@ -11661,6 +11911,7 @@ impl<'a> Interp<'a> {
         match kind {
             VarSlot::Loc => self
                 .frame()
+                .bytecode
                 .code
                 .code
                 .vars
@@ -11668,6 +11919,7 @@ impl<'a> Interp<'a> {
                 .is_some_and(|v| v.is_const),
             VarSlot::Closure => self
                 .frame()
+                .bytecode
                 .code
                 .code
                 .closure_vars
@@ -11692,6 +11944,7 @@ impl<'a> Interp<'a> {
         let name = match kind {
             VarSlot::Loc => self
                 .frame()
+                .bytecode
                 .code
                 .code
                 .vars
@@ -11699,6 +11952,7 @@ impl<'a> Interp<'a> {
                 .map(|v| v.name.clone()),
             VarSlot::Closure => self
                 .frame()
+                .bytecode
                 .code
                 .code
                 .closure_vars
@@ -11779,6 +12033,7 @@ impl<'a> Interp<'a> {
         // ```
         if let Some(cell) = self
             .frame()
+            .bytecode
             .env
             .eval_scope
             .as_ref()
@@ -11973,6 +12228,18 @@ impl<'a> Interp<'a> {
                     self.frame_mut().pc = insn.b as usize;
                 }
             }
+            // The same header for a recursive function's argument base case.
+            Fused::LtArgImmJump => {
+                let left = self.get_arg(insn.a as usize);
+                let right = Value::Int(insn.imm as i32);
+                let taken = match &left {
+                    Value::Int(left) => !(*left < insn.imm as i32),
+                    _ => !self.relational(Opcode::Lt, left, right)?.to_boolean(),
+                };
+                if taken {
+                    self.frame_mut().pc = insn.b as usize;
+                }
+            }
             Fused::None => unreachable!("only called for a fused record"),
         }
         Ok(Step::Continue)
@@ -12009,7 +12276,7 @@ impl<'a> Interp<'a> {
             // two orders of magnitude and was measured as such.
             let (code, mut pc) = {
                 let frame = self.frame();
-                (frame.code.clone(), frame.pc)
+                (frame.bytecode.code.clone(), frame.pc)
             };
             let insns = &code.insns;
             loop {
@@ -12032,8 +12299,8 @@ impl<'a> Interp<'a> {
                         //
                         // The record only exists when the slot is a plain one (see
                         // `Frame::plain_loc_mut`), so there is no capture lookup here.
-                        let frame = self.frames.last_mut().expect("a frame is live");
-                        let Some(target) = frame.plain_loc_mut(slot) else {
+                        let frame = self.frames.last().expect("a frame is live");
+                        let Some(target) = frame.plain_loc_mut(&mut self.values, slot) else {
                             return Ok(self.stop(pc));
                         };
                         let Value::Int(left) = *target else {
@@ -12060,8 +12327,8 @@ impl<'a> Interp<'a> {
                         // lookups and a clone, and this arm is the whole body of a counting
                         // loop's increment — 32% of an empty `for (j = 0; j < n; j++)`.
                         let slot = insn.a as usize;
-                        let frame = self.frames.last_mut().expect("a frame is live");
-                        let Some(target) = frame.plain_loc_mut(slot) else {
+                        let frame = self.frames.last().expect("a frame is live");
+                        let Some(target) = frame.plain_loc_mut(&mut self.values, slot) else {
                             return Ok(self.stop(pc));
                         };
                         let Value::Int(left) = *target else {
@@ -12095,7 +12362,10 @@ impl<'a> Interp<'a> {
                         // comparison below is the same one `relational` makes for two numbers.
                         let ordered = {
                             let frame = self.frame();
-                            match (frame.plain_loc(loc), frame.plain_arg(arg)) {
+                            match (
+                                frame.plain_loc(&self.values, loc),
+                                frame.plain_arg(&self.values, arg),
+                            ) {
                                 (Some(left), Some(right)) => Frame::numbers_lt(left, right),
                                 _ => None,
                             }
@@ -12123,7 +12393,26 @@ impl<'a> Interp<'a> {
                         // with no work behind them. A captured slot keeps the cloning read.
                         let ordered = {
                             let frame = self.frame();
-                            match frame.plain_loc(slot) {
+                            match frame.plain_loc(&self.values, slot) {
+                                Some(left) => Frame::numbers_lt(left, &Value::Int(bound)),
+                                None => None,
+                            }
+                        };
+                        let Some(ordered) = ordered else {
+                            return Ok(self.stop(pc));
+                        };
+                        if !ordered {
+                            pc = insn.b as usize;
+                            continue;
+                        }
+                    }
+                    // The argument base-case header: `if (!(x < k)) goto target`.
+                    Fused::LtArgImmJump => {
+                        let arg = insn.a as usize;
+                        let bound = insn.imm as i32;
+                        let ordered = {
+                            let frame = self.frame();
+                            match frame.plain_arg(&self.values, arg) {
                                 Some(left) => Frame::numbers_lt(left, &Value::Int(bound)),
                                 None => None,
                             }
@@ -12223,9 +12512,9 @@ impl<'a> Interp<'a> {
                             };
                             // `a[i]` consumes both operands and leaves the element in their
                             // place: one `truncate` and one write, no `pop`/`push` pair.
-                            let frame = self.frame_mut();
-                            frame.stack.truncate(frame.stack.len() - 2);
-                            frame.stack.push(value);
+                            let len = self.values.len();
+                            self.values.truncate(len.saturating_sub(2));
+                            self.values.push(value);
                         }
                         // `a[i] = v` on a dense array with an integer index: see
                         // `fast_array_set` for why the whole store is one step.
@@ -12277,8 +12566,7 @@ impl<'a> Interp<'a> {
                                 // the top slot rather than a `pop` and a `push`: the length
                                 // never changes, so neither `Vec` arm has a capacity check or a
                                 // drop to run beyond the one the overwrite itself does.
-                                let frame = self.frame_mut();
-                                match frame.stack.last_mut() {
+                                match self.values.last_mut() {
                                     Some(slot) => *slot = value,
                                     None => return Ok(self.stop(pc)),
                                 }
@@ -12384,12 +12672,16 @@ impl<'a> Interp<'a> {
                             }
                             self.check_memory()?;
                             self.check_interrupt()?;
-                            let args = self.pop_n(argc);
-                            let callee = self.pop();
+                            // Keep the arguments where they are: the callee slot becomes a
+                            // dead `undefined` slot instead of being removed, so the caller's
+                            // arguments do not move (see `FrameArgs::Stack`).
+                            let callee_index = self.values.len() - argc - 1;
+                            let callee =
+                                std::mem::replace(&mut self.values[callee_index], Value::Undefined);
                             // A plain call has no receiver; the callee decides what to do with
                             // `undefined` (a sloppy function substitutes the global object).
                             if let Some(result) =
-                                self.call_or_push(callee, Value::Undefined, args)?
+                                self.call_or_push_stack(callee, Value::Undefined, argc, 1)?
                             {
                                 // Native, host, generator, async, bound — no frame was pushed,
                                 // so this loop is still describing the right function. `pc`
@@ -12425,8 +12717,14 @@ impl<'a> Interp<'a> {
     ///
     /// The guard the fast loop uses before it takes an arithmetic record: two numbers
     /// cannot run script, so the arm may not throw and may not change frames.
+    #[inline]
     fn numeric_pair(&self) -> bool {
-        is_number(&self.peek(0)) && is_number(&self.peek(1))
+        // Read the two slots straight out of the shared stack instead of cloning them
+        // through `peek`: this guard runs before every arithmetic and comparison op in the
+        // fast loop, and `call:recursion` reaches it four times per call.
+        let frame = self.frame();
+        let stack = &self.values[frame.operand_base..];
+        stack.len() >= 2 && is_number(&stack[stack.len() - 1]) && is_number(&stack[stack.len() - 2])
     }
 
     /// `a[i]` for a dense array and an integer index, without the string round trip.
@@ -12458,7 +12756,14 @@ impl<'a> Interp<'a> {
     /// records nothing — the slow arm is about to walk the chain and record it.
     fn fast_get_plain_global(&self, slot: usize) -> Option<Value> {
         let frame = self.frame();
-        let name = frame.code.code.closure_vars.get(slot)?.name.as_str();
+        let name = frame
+            .bytecode
+            .code
+            .code
+            .closure_vars
+            .get(slot)?
+            .name
+            .as_str();
         // "Lexical" is presence in the realm's table, not the closure var's flag: a
         // `GlobalRef` forwarded through a nested function has its flags cleared.
         if self.realm.globals.contains_key(name) {
@@ -12495,7 +12800,7 @@ impl<'a> Interp<'a> {
         // Borrowed straight out of the operand stack: `peek` clones a `Value`, which for
         // an object receiver is a reference-count bump that the answer never needs.
         let frame = self.frame();
-        let object = frame.stack.last()?;
+        let object = self.values.get(self.values.len().checked_sub(1)?)?;
         let Value::Object(target) = object else {
             return None;
         };
@@ -12503,7 +12808,7 @@ impl<'a> Interp<'a> {
         if target.proxy_state().is_some() {
             return None;
         }
-        let key = frame.code.atom_keys.get(atom)?;
+        let key = frame.bytecode.code.atom_keys.get(atom)?;
         let cached = self.field_cache[Self::field_cache_slot(key, site)].as_ref()?;
         if cached.key != *key {
             return None;
@@ -12611,27 +12916,45 @@ impl<'a> Interp<'a> {
         None
     }
 
+    #[inline]
     fn push(&mut self, value: Value) {
-        self.frame_mut().stack.push(value);
+        self.values.push(value);
     }
 
+    #[inline]
     fn pop(&mut self) -> Value {
-        self.frame_mut().stack.pop().unwrap_or(Value::Undefined)
+        let frame = self.frame();
+        if self.values.len() > frame.operand_base {
+            self.values.pop().unwrap_or(Value::Undefined)
+        } else {
+            Value::Undefined
+        }
     }
 
     fn pop_n(&mut self, count: usize) -> Vec<Value> {
-        let frame = self.frame_mut();
-        let start = frame.stack.len().saturating_sub(count);
-        frame.stack.split_off(start)
+        let frame = self.frame();
+        let start = self
+            .values
+            .len()
+            .saturating_sub(count)
+            .max(frame.operand_base);
+        self.values.split_off(start)
     }
 
+    #[inline]
     fn peek(&self, back: usize) -> Value {
         let frame = self.frame();
-        frame
-            .stack
-            .get(frame.stack.len().wrapping_sub(1 + back))
+        let len = self.values.len().saturating_sub(frame.operand_base);
+        self.values
+            .get(frame.operand_base + len.wrapping_sub(1 + back))
             .cloned()
             .unwrap_or(Value::Undefined)
+    }
+
+    /// The top frame's operand stack, as a slice of the shared stack.
+    fn stack(&self) -> &[Value] {
+        let frame = self.frame();
+        &self.values[frame.operand_base..]
     }
 
     #[allow(clippy::too_many_lines)]
@@ -12671,7 +12994,7 @@ impl<'a> Interp<'a> {
                 self.push(Value::Object(self.new_object(Some(proto))));
             }
             PushThis => {
-                let this = self.frame().this.clone();
+                let this = self.current_this();
                 self.push(this);
             }
             PushConst | PushConst8 => {
@@ -12867,7 +13190,8 @@ impl<'a> Interp<'a> {
                 // frame, not on it.
                 let frame = self.frame();
                 let from = a as usize;
-                let collected: Vec<Value> = frame.passed().iter().skip(from).cloned().collect();
+                let collected: Vec<Value> =
+                    frame.passed(&self.values).into_iter().skip(from).collect();
                 let array = self.new_array(collected);
                 self.push(Value::Object(array));
             }
@@ -12967,7 +13291,7 @@ impl<'a> Interp<'a> {
                 };
                 let parent = callee.proto().map_or(Value::Null, Value::Object);
                 let new_target = self.frame().new_target.clone();
-                let args = self.frame().passed().to_vec();
+                let args = self.frame().passed(&self.values);
                 let result = self.construct(parent, new_target, args)?;
                 self.push(result);
             }
@@ -12986,7 +13310,14 @@ impl<'a> Interp<'a> {
                 // closure over a captured block variable read `undefined`, and a loop
                 // terminated after one iteration.
                 let slot = self.slot_operand(op, a);
-                let index = self.frame().code.loc_cell.get(slot).copied().unwrap_or(-1);
+                let index = self
+                    .frame()
+                    .bytecode
+                    .code
+                    .loc_cell
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(-1);
                 if index >= 0 {
                     let current = self.frame().cells[index as usize].get();
                     let fresh = self.new_cell(current);
@@ -13409,7 +13740,7 @@ impl<'a> Interp<'a> {
                 // scans for `JS_TAG_CATCH_OFFSET` alone.
                 let top = self.pop();
                 loop {
-                    if self.frame().stack.is_empty() {
+                    if self.values.len() <= self.frame().operand_base {
                         // The compiler emitted a `nip_catch` with no handler in scope.
                         // That is its own bug rather than the script's, and it must not
                         // quietly eat the frame's stack looking for the marker.
@@ -13474,11 +13805,13 @@ impl<'a> Interp<'a> {
             // -- calls ------------------------------------------------------
             Call | Call0 | Call1 | Call2 | Call3 => {
                 let argc = self.argc_operand(op, a);
-                let args = self.pop_n(argc);
-                let callee = self.pop();
+                // See the fast arm: the callee slot is left as a dead `undefined` so the
+                // arguments stay put for `FrameArgs::Stack`.
+                let callee_index = self.values.len() - argc - 1;
+                let callee = std::mem::replace(&mut self.values[callee_index], Value::Undefined);
                 // A plain call has no receiver; the callee decides what to do with
                 // `undefined` (a sloppy function substitutes the global object).
-                if let Some(result) = self.call_or_push(callee, Value::Undefined, args)? {
+                if let Some(result) = self.call_or_push_stack(callee, Value::Undefined, argc, 1)? {
                     self.push(result);
                 }
             }
@@ -13495,10 +13828,12 @@ impl<'a> Interp<'a> {
             }
             CallMethod => {
                 let argc = a as usize;
-                let args = self.pop_n(argc);
-                let callee = self.pop();
-                let this = self.pop();
-                if let Some(result) = self.call_or_push(callee, this, args)? {
+                // `this callee args…`: both receivers become dead `undefined` slots, so
+                // the arguments stay at the top of the shared stack without a memmove.
+                let callee_index = self.values.len() - argc - 1;
+                let callee = std::mem::replace(&mut self.values[callee_index], Value::Undefined);
+                let this = std::mem::replace(&mut self.values[callee_index - 1], Value::Undefined);
+                if let Some(result) = self.call_or_push_stack(callee, this, argc, 2)? {
                     self.push(result);
                 }
             }
@@ -13537,19 +13872,19 @@ impl<'a> Interp<'a> {
                     Value::Undefined
                 };
                 if let Value::Object(function) = &callee
-                    && let Some((code, env)) = bytecode_of(function)
+                    && let Some(bytes) = bytecode_of(function)
                 {
                     // A generator or async body is not run here at all: calling it only
                     // *creates* the generator/coroutine, so it must not inherit this
                     // frame. Doing so made `function f(){ return g() }` push `g`'s body
                     // onto `f`'s frame, and the first `yield`/`await` then reported
                     // "a generator body ran as an ordinary call".
-                    if code.code.kind.is_generator() || code.code.kind.is_async() {
+                    if bytes.code.code.kind.is_generator() || bytes.code.code.kind.is_async() {
                         let value = self.call_value(callee, this, args)?;
                         return Ok(Step::Return(value));
                     }
                     self.frame_mut().tail = true;
-                    self.push_frame(code, env, this, args, callee)?;
+                    self.push_frame(bytes, this, FrameArgs::Owned(args), callee)?;
                     return Ok(Step::Continue);
                 }
                 // A native callee has no frame to reuse, so its value is simply
@@ -13658,7 +13993,7 @@ impl<'a> Interp<'a> {
                 // just below is what lets the borrow outlive the `&mut self` the lookup
                 // needs — one refcount bump instead of a key clone plus its drop, on the
                 // hottest property path there is: every `o.x` and every `o.m()` receiver.
-                let code = self.frame().code.clone();
+                let code = self.frame().bytecode.code.clone();
                 let key = &code.atom_keys[a as usize];
                 let value = self.read_field_cached(&object, key, next)?;
                 if op == GetField2 {
@@ -13707,7 +14042,7 @@ impl<'a> Interp<'a> {
                 // `PropertyKey`, which is an `Rc` bump plus its drop for a key the callee
                 // only reads. `this.value = …` is the write half of the hottest loop in
                 // `property:method-call`, and `own_property_key` was 4.8% of the case.
-                let code = self.frame().code.clone();
+                let code = self.frame().bytecode.code.clone();
                 let key = &code.atom_keys[a as usize];
                 self.write_field_key(&object, key, value)?;
             }
@@ -13725,7 +14060,7 @@ impl<'a> Interp<'a> {
                 // (`{ "\uD800": 1 }`), and going through a `String` would turn that into
                 // three U+FFFD — a property under a different name from the one
                 // `o["\uD800"]` reads.
-                let code = self.frame().code.clone();
+                let code = self.frame().bytecode.code.clone();
                 let key = code.atom_keys[a as usize].clone();
                 // No naming here. `{m: function(){}}` is named by the *compiler*, which
                 // emits `set_name` — and only where `NamedEvaluation` applies, so
@@ -13843,7 +14178,7 @@ impl<'a> Interp<'a> {
                     }
                     _ => {
                         let slot = b as usize;
-                        let code = self.frame().code.clone();
+                        let code = self.frame().bytecode.code.clone();
                         let (cell, read_only) = match op {
                             MakeLocRef => (
                                 code.loc_cell
@@ -13873,7 +14208,7 @@ impl<'a> Interp<'a> {
                                     .is_some_and(|var| var.is_const),
                             ),
                         };
-                        match cell.or_else(|| self.frame().env.cells.get(slot).cloned()) {
+                        match cell.or_else(|| self.frame().bytecode.env.cells.get(slot).cloned()) {
                             Some(cell) => RefTarget::Cell { cell, read_only },
                             None => {
                                 return Err(Signal::Throw(self.make_error(
@@ -14107,7 +14442,7 @@ impl<'a> Interp<'a> {
                 // The exact key, like `define_field`: a quoted method key may hold an
                 // unpaired surrogate, and `{ "\uD800"(){} }` has to define the property
                 // that `o["\uD800"]` finds.
-                let code = self.frame().code.clone();
+                let code = self.frame().bytecode.code.clone();
                 let key = code.atom_keys[a as usize].clone();
                 // A method's `[[HomeObject]]` is the object it was defined on, which is
                 // what `super` inside it resolves against.
@@ -14312,8 +14647,8 @@ impl<'a> Interp<'a> {
                     // The result's `value` is meaningless once the iterator is done:
                     // `function* g(){ return 0 } var [x] = g()` leaves `x` undefined
                     // rather than binding the generator's return value.
-                    let top = self.frame().stack.len() - 1 - iterator_slot;
-                    self.frame_mut().stack[top] = Value::Undefined;
+                    let top = self.values.len() - 1 - iterator_slot;
+                    self.values[top] = Value::Undefined;
                     self.push(Value::Undefined);
                     self.push(Value::Bool(true));
                 } else {
@@ -14454,9 +14789,10 @@ impl<'a> Interp<'a> {
                 // Re-arm the marker `for_await_of_next` disabled; the step got this far, so
                 // from here on the record is closeable again.
                 {
-                    let depth = self.frame().stack.len();
+                    let depth = self.stack().len();
                     if depth >= 2 {
-                        self.frame_mut().stack[depth - 1] = Value::CatchOffset(0);
+                        let index = self.values.len() - 1;
+                        self.values[index] = Value::CatchOffset(0);
                     }
                 }
                 let done = match &result {
@@ -14474,9 +14810,10 @@ impl<'a> Interp<'a> {
                     //
                     // The layout is fixed because only `for await` emits this opcode:
                     // `iter next catch [result]`, so the iterator is three below the top.
-                    let depth = self.frame().stack.len();
+                    let depth = self.stack().len();
                     if depth >= 3 {
-                        self.frame_mut().stack[depth - 3] = Value::Undefined;
+                        let index = self.values.len() - 3;
+                        self.values[index] = Value::Undefined;
                     }
                     self.push(Value::Undefined);
                     self.push(Value::Bool(true));
@@ -14602,6 +14939,7 @@ impl<'a> Interp<'a> {
     /// engine's own tables.
     fn atom_wtf8(&self, index: usize) -> crate::value::Wtf8 {
         self.frame()
+            .bytecode
             .code
             .code
             .atoms
@@ -14617,6 +14955,7 @@ impl<'a> Interp<'a> {
 
     fn atom_text(&self, index: usize) -> String {
         self.frame()
+            .bytecode
             .code
             .code
             .atoms
@@ -14635,7 +14974,7 @@ impl<'a> Interp<'a> {
     }
 
     fn constant(&mut self, index: usize) -> JsResult<Value> {
-        let constant = self.frame().code.code.cpool.get(index).cloned();
+        let constant = self.frame().bytecode.code.code.cpool.get(index).cloned();
         Ok(match &constant {
             Some(Constant::Number(number)) => Value::Float(*number),
             Some(Constant::String(text)) => self.string_wtf8(text.clone()),
@@ -14727,7 +15066,7 @@ impl<'a> Interp<'a> {
     /// is read and written through `get_var`/`put_var` by name instead, which is
     /// what lets the global object satisfy it.
     fn var_ref_cell(&self, slot: usize) -> Option<Gc<Cell>> {
-        self.frame().env.cells.get(slot).cloned()
+        self.frame().bytecode.env.cells.get(slot).cloned()
     }
 
     /// Whether `slot` refers to a global binding through the reference table.
@@ -14738,6 +15077,7 @@ impl<'a> Interp<'a> {
     /// be routed, not performed on the placeholder.
     fn is_global_slot(&self, slot: usize) -> bool {
         self.frame()
+            .bytecode
             .code
             .code
             .closure_vars
@@ -14784,7 +15124,8 @@ impl<'a> Interp<'a> {
     /// this frame is itself holding. That is how a variable three functions deep
     /// stays one binding.
     fn closure(&mut self, index: usize) -> JsResult<Value> {
-        let Some(Constant::Function(function)) = self.frame().code.code.cpool.get(index).cloned()
+        let Some(Constant::Function(function)) =
+            self.frame().bytecode.code.code.cpool.get(index).cloned()
         else {
             return Err(Signal::Throw(
                 self.make_error("InternalError", "fclosure of a non-function"),
@@ -14795,17 +15136,29 @@ impl<'a> Interp<'a> {
             let cell = match closure_var.closure_type {
                 ClosureType::Arg => {
                     let slot = closure_var.var_idx as usize;
-                    self.frame().code.arg_cell.get(slot).copied().unwrap_or(-1)
+                    self.frame()
+                        .bytecode
+                        .code
+                        .arg_cell
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(-1)
                 }
                 ClosureType::Local => {
                     let slot = closure_var.var_idx as usize;
-                    self.frame().code.loc_cell.get(slot).copied().unwrap_or(-1)
+                    self.frame()
+                        .bytecode
+                        .code
+                        .loc_cell
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(-1)
                 }
                 ClosureType::Ref | ClosureType::GlobalRef => {
                     // A `Ref` names a cell in this frame's own closure table; a
                     // `GlobalRef` also starts there, then resolves by name below.
                     let slot = closure_var.var_idx as usize;
-                    if let Some(cell) = self.frame().env.cells.get(slot) {
+                    if let Some(cell) = self.frame().bytecode.env.cells.get(slot) {
                         cells.push(cell.clone());
                         continue;
                     }
@@ -14848,7 +15201,7 @@ impl<'a> Interp<'a> {
         let eval_scope = self
             .active_eval_scope
             .clone()
-            .or_else(|| self.frame().env.eval_scope.clone());
+            .or_else(|| self.frame().bytecode.env.eval_scope.clone());
         // A closure sees the variables a direct `eval` declared in the frame it was
         // created in — the ones declared before *and after* it, so the same object is
         // shared; only the phase bounds which of them are visible.
@@ -14886,7 +15239,11 @@ impl<'a> Interp<'a> {
                 .or_else(|| self.realm.function_proto.clone().into()),
             js_compile::bytecode::FunctionKind::Normal => self.realm.function_proto.clone().into(),
         };
-        let object = JsObject::function(self.heap, proto, Callable::Bytecode { code, env });
+        let object = JsObject::function(
+            self.heap,
+            proto,
+            Callable::Bytecode(Gc::new(self.heap, BytecodeFunction { code, env })),
+        );
         object.set_constructible(constructible);
         object.define(
             "length",
@@ -16059,7 +16416,7 @@ impl<'a> Interp<'a> {
             return Ok(());
         }
         // `put_field`/`put_array_el` are plain assignments, so the mode decides.
-        let on_failure = if self.frame().code.code.strict {
+        let on_failure = if self.frame().bytecode.code.code.strict {
             DeleteFailure::Throw
         } else {
             DeleteFailure::Ignore
@@ -16101,7 +16458,7 @@ impl<'a> Interp<'a> {
         // refusal described above — the wrapper is discarded, so the store would otherwise
         // report success and change nothing.
         if is_symbol_base && boxed.own_property_key(key).is_some() {
-            if self.frame().code.code.strict {
+            if self.frame().bytecode.code.code.strict {
                 return Err(Signal::Throw(self.make_error(
                     "TypeError",
                     &format!("cannot set property '{key}' of a symbol"),
@@ -16404,7 +16761,7 @@ impl<'a> Interp<'a> {
     fn with_get_binding(&mut self, object: &Value, name: &str) -> JsResult<Value> {
         let key = PropertyKey::from(name);
         if !self.has_property_value(object, &key)? {
-            if self.frame().code.code.strict {
+            if self.frame().bytecode.code.code.strict {
                 return Err(self.throw_reference(name));
             }
             return Ok(Value::Undefined);
@@ -16420,7 +16777,7 @@ impl<'a> Interp<'a> {
     /// a `ReferenceError` rather than whatever the failed store would have thrown.
     fn with_put_binding(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
         let key = PropertyKey::from(name);
-        if !self.has_property_value(object, &key)? && self.frame().code.code.strict {
+        if !self.has_property_value(object, &key)? && self.frame().bytecode.code.code.strict {
             return Err(self.throw_reference(name));
         }
         self.write_field_key(object, &key, value)
@@ -17826,10 +18183,11 @@ impl<'a> Interp<'a> {
     /// one store both records "this iterator must not be closed" and keeps
     /// [`Interp::catch_here`] from calling `return` on an iterator whose `next` threw.
     fn clear_iterator_slot(&mut self, slot: usize) {
-        let frame = self.frame_mut();
-        let depth = frame.stack.len();
+        let frame = self.frame();
+        let depth = self.values.len().saturating_sub(frame.operand_base);
         if depth > slot {
-            frame.stack[depth - 1 - slot] = Value::Undefined;
+            let index = self.values.len() - 1 - slot;
+            self.values[index] = Value::Undefined;
         }
     }
 
@@ -17942,7 +18300,7 @@ impl<'a> Interp<'a> {
         self.frames
             .iter()
             .rev()
-            .filter_map(|frame| frame.code.code.filename.clone())
+            .filter_map(|frame| frame.bytecode.code.code.filename.clone())
             .nth(level)
     }
 
@@ -17956,7 +18314,7 @@ impl<'a> Interp<'a> {
     /// directory instead of beside the file that called `eval`.
     pub fn script_or_module_file_name(&self) -> Option<String> {
         self.frames.iter().rev().find_map(|frame| {
-            let name = frame.code.code.filename.as_deref()?;
+            let name = frame.bytecode.code.code.filename.as_deref()?;
             (!name.starts_with('<')).then(|| name.to_string())
         })
     }
@@ -18022,7 +18380,7 @@ impl<'a> Interp<'a> {
                 }
                 false => {
                     let frame = &self.frames[index];
-                    let code = &frame.code.code;
+                    let code = &frame.bytecode.code.code;
                     let file = code.filename.as_deref().unwrap_or("<input>");
                     // The name comes from the function *object*, not from the compiled code:
                     // an anonymous function expression is named by the property it is stored
@@ -18264,9 +18622,9 @@ impl<'a> Interp<'a> {
 /// The bytecode and environment of a function object, if it is a bytecode function.
 ///
 /// Extracted before a call so no borrow of the object is held across it.
-fn bytecode_of(function: &Gc<JsObject>) -> Option<(Gc<CompiledCode>, Gc<ClosureEnv>)> {
+fn bytecode_of(function: &Gc<JsObject>) -> Option<Gc<BytecodeFunction>> {
     function.with(|data| match &data.kind {
-        ObjectKind::Function(Callable::Bytecode { code, env }) => Some((code.clone(), env.clone())),
+        ObjectKind::Function(Callable::Bytecode(bytes)) => Some(bytes.clone()),
         _ => None,
     })
 }
@@ -18277,7 +18635,7 @@ enum NativeCall {
     /// A host closure. The `Rc` was cloned out of the function object, so calling it does
     /// not hold that object's `RefCell` borrow.
     Host(std::rc::Rc<std::cell::RefCell<crate::object::HostFn>>),
-    Bytecode(Gc<CompiledCode>, Gc<ClosureEnv>),
+    Bytecode(Gc<BytecodeFunction>),
     Bound {
         target: Value,
         this: Value,
@@ -18984,6 +19342,7 @@ pub const HOME_OBJECT_BINDING: &str = "<home_object>";
 
 fn constructor_this_local(frame: &Frame) -> Option<usize> {
     frame
+        .bytecode
         .code
         .code
         .vars

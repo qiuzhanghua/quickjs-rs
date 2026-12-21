@@ -107,6 +107,14 @@ pub enum Fused {
     /// the header is four dispatches on every iteration. `a` is the slot, `b` is the
     /// target instruction index, `imm` is the bound.
     LtLocImmJump,
+    /// `if (!(x < k)) goto target` for an **argument**: `get_arg x; push k; lt;
+    /// if_false target`.
+    ///
+    /// The recursive-function counterpart of [`Fused::LtLocImmJump`] — a base case such as
+    /// `if (n < 2) return n` runs on every call, and the three extra dispatches are a
+    /// measurable part of a recursive call. `a` is the argument slot, `b` the target,
+    /// `imm` the bound.
+    LtArgImmJump,
 }
 
 impl Insn {
@@ -120,7 +128,8 @@ impl Insn {
             | Fused::AddArgLoc
             | Fused::PostIncLoc
             | Fused::LtLocArgJump
-            | Fused::LtLocImmJump => 4,
+            | Fused::LtLocImmJump
+            | Fused::LtArgImmJump => 4,
             Fused::StoreImm => 2,
         }
     }
@@ -379,6 +388,18 @@ fn fused_at(
         && plain_slot(capture, true, slot)
     {
         return Some((Fused::StoreImm, slot, value as u32, 0, 2));
+    }
+    // A recursive function's base case: `get_arg x; push k; lt; if_false target`.
+    // Handled before the local patterns because the first read is an argument.
+    if let (Some(bound), Some(cmp), Some(branch)) = (rest.get(1), rest.get(2), rest.get(3))
+        && let Some(arg) = arg_slot(rest[0].op, rest[0].a)
+        && let Some(imm) = pushed_int(bound.op, bound.a)
+        && cmp.op == Opcode::Lt
+        && let Some(target) = false_branch_target(branch)
+        && arg < 0x10000
+        && plain_slot(capture, false, arg)
+    {
+        return Some((Fused::LtArgImmJump, arg, target, imm as u32, 4));
     }
     // The rest start from a read of the same local they write.
     let slot = load_slot(rest[0].op, rest[0].a)?;
@@ -711,6 +732,7 @@ mod tests {
             "function f(a){ var s = 'x'; for (var i = 0; i < a; i++) s += 'y'; return s }",
             "function f(a){ var t = 0; for (var i = 0; i < a; i++) t += i; return () => t }",
             "function f(a){ var t = 1; for (var i = 0; i < a; i++) t += i; return t + (() => a)() }",
+            "function f(a){ if (a < 2) return a; return 0 }",
         ];
         for source in sources {
             let (insns, loc_cell, arg_cell) = compiled_with_capture(source);
@@ -726,6 +748,7 @@ mod tests {
                     Fused::LtLocArgJump | Fused::AddArgLoc => {
                         (vec![insn.a >> 16], vec![insn.a & 0xFFFF])
                     }
+                    Fused::LtArgImmJump => (vec![], vec![insn.a]),
                 };
                 for slot in locals {
                     assert_eq!(

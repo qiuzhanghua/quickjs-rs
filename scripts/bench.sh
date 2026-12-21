@@ -1,17 +1,17 @@
 #!/bin/sh
 # Runs the microbenchmarks on both engines and prints the ratio.
 #
-# NFR-2 asks for three things, and they are three different questions:
+# NFR-2 has two acceptance questions plus one diagnostic:
 #
 #   1. a floor   — every case at or above 0.10x the reference;
-#   2. a spread  — the slowest case at least half the fastest, because a program is as
-#                  slow as its slowest path and one left-behind case is the whole story;
+#   2. a spread  — withdrawn on 2026-12-21 (no longer an acceptance requirement); the
+#                  slowest/fastest ratio is still printed, for diagnosis only;
 #   3. no regression — nothing below the value `docs/m12-plan.md` §4 records.
 #
 # Every one of those is a claim about *this* machine at *this* commit, so the script
 # measures both engines in the same run, in the same shape — no stored numbers, nothing to
-# go stale. `--assert` turns (2) and (3) into an exit code; (1) is printed as a verdict on
-# every line, so a run without `--assert` still reports it.
+# go stale. `--assert` turns (3) into an exit code; (1) is printed as a verdict, so a run
+# without `--assert` still reports it.
 #
 # Why the wall clock is not in `scripts/check.sh`: on a shared machine a timing threshold is
 # flaky by construction, and a flaky gate gets switched off — after which it is not a gate.
@@ -431,13 +431,6 @@ if [ "$check_mode" -eq 1 ]; then
     echo "$checked microbench case(s) agree on both engines (checksums only)"
     exit 0
 fi
-# NFR-2 ②: the spread. A program is as slow as its slowest path, so a suite with one case
-# at 0.06x and another at 0.33x has a problem that "the average is fine" hides.
-spread_ok=1
-if [ "$timed" -gt 0 ] && [ $((min_hundredths * 2)) -lt "$max_hundredths" ]; then
-    spread_ok=0
-fi
-
 echo
 if [ "$slow" -gt 0 ]; then
     echo "$slow case(s) below the 0.10x floor (NFR-2 1)"
@@ -445,10 +438,7 @@ else
     echo "every case is at or above the 0.10x floor (NFR-2 1)"
 fi
 if [ "$timed" -gt 0 ]; then
-    echo "spread: slowest $min_case at $(printf '%d.%02d' $((min_hundredths / 100)) $((min_hundredths % 100)))x, fastest $max_case at $(printf '%d.%02d' $((max_hundredths / 100)) $((max_hundredths % 100)))x (NFR-2 2)"
-    if [ "$spread_ok" -eq 0 ]; then
-        echo "the slowest case is under half the fastest — the spread rule fails (NFR-2 2)"
-    fi
+    echo "spread: slowest $min_case at $(printf '%d.%02d' $((min_hundredths / 100)) $((min_hundredths % 100)))x, fastest $max_case at $(printf '%d.%02d' $((max_hundredths / 100)) $((max_hundredths % 100)))x (diagnostic; NFR-2 2 withdrawn 2026-12-21)"
 fi
 if [ "$regressed" -gt 0 ]; then
     echo "$regressed case(s) below their recorded value (NFR-2 3)"
@@ -457,21 +447,18 @@ else
 fi
 
 # `--assert` fails on a **regression**, which is a fact about the change in front of you.
-# It does not fail because ① and ② are unmet: those describe where the project is, and a
-# gate that is red for a reason nobody in this commit caused is a gate people learn to
-# ignore. ① and ② are printed on every run so they cannot be forgotten either.
+# It does not fail because ① is unmet: that describes where the project is, and a gate
+# that is red for a reason nobody in this commit caused is a gate people learn to ignore.
+# ① is printed on every run so it cannot be forgotten either.
 if [ "$ASSERT" -eq 1 ]; then
     if [ "$regressed" -gt 0 ]; then
         echo "" >&2
         echo "NFR-2 3 failed: a case fell below its recorded value" >&2
         exit 4
     fi
-    if [ "$slow" -gt 0 ] || [ "$spread_ok" -eq 0 ]; then
-        unmet=""
-        [ "$slow" -gt 0 ] && unmet="1"
-        [ "$spread_ok" -eq 0 ] && unmet="${unmet:+$unmet/}2"
+    if [ "$slow" -gt 0 ]; then
         echo ""
-        echo "NFR-2 $unmet not met yet — that is the project's current distance from the target,"
+        echo "NFR-2 1 not met yet — that is the project's current distance from the target,"
         echo "not a regression in this change. It is recorded as a known gap, not a pending"
         echo "fix: docs/requirements.md §4 'NFR-2 的已知缺口' (causes in docs/m12-plan.md)."
     fi
