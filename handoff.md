@@ -6,11 +6,11 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **待发布版本是 v0.29.6**（M17 平帧：`Frame` 224 → 160 字节、共享值栈；`call:recursion` 0.11× → 0.20×，② 已放弃、④ 只差 `global:write`）；
+- **最后一个发布是 v0.29.6**（M17 平帧：`Frame` 224 → 160 字节、共享值栈；`call:recursion` 0.11× → 0.20×，② 已放弃、④ 只差 `global:write`）；
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1270/1384**
-- 工作树：v0.29.6 的改动待提交；发布后改为干净、`main` 与 `gh/main` 一致
+- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.6 的 tag、GitHub release、7 个 crate 已校验）
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
