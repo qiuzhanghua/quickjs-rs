@@ -7009,3 +7009,69 @@ fn a_prototype_is_not_an_instance_of_its_own_constructor() {
         "true true\n"
     );
 }
+
+#[test]
+fn for_in_converts_a_primitive_string_to_object() {
+    // §14.7.5.6 step 5 is a `ToObject(exprValue)`; the index properties of a string live
+    // on the wrapper, not in a table the raw primitive has, so without the conversion
+    // `for (var k in "ab")` ran zero iterations (`staging/sm/statements/
+    // for-inof-name-iteration-expression-contains-index-string`).
+    assert_eq!(
+        eval("var r = []; for (var k in 'ab') r.push(k); print(r.join());"),
+        "0,1\n"
+    );
+    // Step 3 returns before the conversion for nullish, so those loops stay empty.
+    assert_eq!(
+        eval("var n = 0; for (var k in null) n++; for (var k in undefined) n++; print(n);"),
+        "0\n"
+    );
+}
+
+#[test]
+fn returning_from_a_finally_closes_the_for_of_iterator() {
+    // A `return` out of a `for-of` body whose `finally` runs has an `undefined` above the
+    // `catch_offset` marker (the dummy value `gosub` is handed). Stopping the `nip_catch`
+    // scan at the first `undefined` left the marker and the `iter next` pair on the stack,
+    // so the `iterator_close` that followed closed the loop's `next` method instead of
+    // its iterator and `return` was never called
+    // (`staging/sm/statements/for-inof-finally`).
+    assert_eq!(
+        eval(
+            "var closed = 0; \
+             var it = { [Symbol.iterator]() { return { \
+                 next() { return { value: 1, done: false }; }, \
+                 return() { closed++; return {}; } \
+             }; } }; \
+             var f = function () { \
+                 for (var x of it) { try {} finally { return 7; } } \
+             }; \
+             var r = f(); print(r, closed);"
+        ),
+        "7 1\n"
+    );
+}
+
+#[test]
+fn assigning_to_a_primitive_uses_the_primitive_as_receiver() {
+    // §6.2.5.6 boxes the base but passes `GetThisValue(V)` — the primitive — as the
+    // receiver. With the box as receiver, a writable data property on the prototype made
+    // `OrdinarySetWithOwnDescriptor` create the property on the throwaway wrapper and
+    // report success, so strict assignment did not throw
+    // (`staging/sm/strict/primitive-assignment`).
+    assert_eq!(
+        value(
+            "var r; try { (function(){ 'use strict'; (10).x = 1; })(); r = 'no'; } \
+             catch (e) { r = e instanceof TypeError; } r"
+        ),
+        "true"
+    );
+    // Sloppy assignment still yields the value, and a setter sees the primitive `this`.
+    assert_eq!(
+        value(
+            "var n = 0; \
+             Object.defineProperty(Number.prototype, 'y', { set(v) { 'use strict'; n = typeof this + ':' + v; } }); \
+             var r = (10).y = 3; r + '|' + n"
+        ),
+        "3|number:3"
+    );
+}

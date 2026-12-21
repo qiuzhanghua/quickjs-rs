@@ -13397,13 +13397,28 @@ impl<'a> Interp<'a> {
             NipCatch => {
                 // `catch_offset ... ret_val -> ret_val`: drop everything down to and
                 // including the marker, keeping the top value.
+                //
+                // **Only** a `CatchOffset` ends the scan. An `undefined` sits *above* the
+                // marker on the way out of a `try`/`finally` — it is the dummy return value
+                // the epilogue hands `gosub` — so stopping at one left the marker, and the
+                // `for of` record under it, on the stack. The `rot3r; undefined;
+                // iterator_close` that follows then closed the loop's *`next` method*
+                // instead of its iterator, and `for (x of y) { try {} finally { return 1 } }`
+                // never called the iterator's `return`
+                // (`staging/sm/statements/for-inof-finally`). The reference's `OP_nip_catch`
+                // scans for `JS_TAG_CATCH_OFFSET` alone.
                 let top = self.pop();
                 loop {
-                    match self.pop() {
-                        Value::CatchOffset(_) | Value::Undefined => break,
-                        _ => {}
-                    }
                     if self.frame().stack.is_empty() {
+                        // The compiler emitted a `nip_catch` with no handler in scope.
+                        // That is its own bug rather than the script's, and it must not
+                        // quietly eat the frame's stack looking for the marker.
+                        self.push(top);
+                        return Err(Signal::Throw(
+                            self.make_error("InternalError", "no catch offset to nip"),
+                        ));
+                    }
+                    if let Value::CatchOffset(_) = self.pop() {
                         break;
                     }
                 }
@@ -14214,7 +14229,25 @@ impl<'a> Interp<'a> {
             // -- iteration --------------------------------------------------
             ForInStart => {
                 let value = self.pop();
-                let record = self.for_in_record(&value)?;
+                // §14.7.5.6 `ForIn/OfHeadEvaluation` step 5: `ToObject(exprValue)`. Without
+                // it a *primitive* string enumerated nothing at all — the index properties
+                // it should report live on the boxed wrapper, not in a table the raw
+                // primitive has — so `for (var k in "ab")` ran zero iterations instead of
+                // yielding `"0"` and `"1"` (`staging/sm/statements/
+                // for-inof-name-iteration-expression-contains-index-string`).
+                // `undefined`/`null` are handled by step 3, which returns before the
+                // conversion: the loop body is simply never entered.
+                let record = if value.is_nullish() {
+                    None
+                } else {
+                    let object = self.object_from(&value)?;
+                    Some(self.for_in_record(&Value::Object(object))?)
+                };
+                let record = match record {
+                    Some(record) => record,
+                    // A record with no keys: one `for_in_next` reports done.
+                    None => self.new_object(None),
+                };
                 self.push(Value::Object(record));
             }
             ForInNext => {
@@ -15954,13 +15987,27 @@ impl<'a> Interp<'a> {
 
     fn write_field_key(&mut self, object: &Value, key: &PropertyKey, value: Value) -> JsResult<()> {
         // `PutValue` on a property whose base is a **primitive** boxes the base first
-        // (§6.2.3.2 step 6.a.ii) and then does an ordinary `[[Set]]` on the temporary
-        // object. That is observable twice: a *setter* found on the primitive's prototype
-        // runs (`0..x = 1` with a proxy on `Number.prototype` calls its `set` trap), and
-        // the write itself still lands nowhere, because the box is discarded —
-        // `Symbol/auto-boxing-non-strict`'s `sym.a = 1` leaves `sym.a` `undefined`.
-        // Treating the whole thing as a no-op got the first half wrong, and throwing got
-        // the second.
+        // (§6.2.5.6 step 6.a.ii) and then does an ordinary `[[Set]]` on the temporary
+        // object — but with the **primitive** as the receiver (step 6.a.iii passes
+        // `GetThisValue(V)`, which is the reference's `[[Base]]`, not the box).
+        //
+        // That distinction is observable three ways:
+        //
+        // * a *setter* found on the primitive's prototype runs (`0..x = 1` with a proxy
+        //   on `Number.prototype` calls its `set` trap), and it is called with the
+        //   primitive as `this`;
+        // * the write itself lands nowhere, because the box is discarded —
+        //   `Symbol/auto-boxing-non-strict`'s `sym.a = 1` leaves `sym.a` `undefined`;
+        // * and a **writable data property on the prototype** is *not* written to,
+        //   because `OrdinarySetWithOwnDescriptor` step 6 asks the **receiver** for its
+        //   own descriptor (§10.1.9.2), and the receiver is a primitive, so the answer
+        //   is "receiver is not an Object" → `false` → a `TypeError` in strict code.
+        //
+        // Passing the *box* as the receiver made that last case succeed: the box has
+        // no own property for the key either, but the ordinary path treats "the receiver
+        // is the object" as "create the property here", so `"use strict"; (10).x = 1`
+        // wrote `x` onto the throwaway wrapper and reported success. The reference
+        // refuses it (`staging/sm/strict/primitive-assignment`).
         let boxed = match object {
             Value::Object(object) => object.clone(),
             Value::Null | Value::Undefined => {
@@ -15980,6 +16027,15 @@ impl<'a> Interp<'a> {
             primitive => crate::builtins::this_object(self, primitive)?,
         };
         let is_symbol_base = matches!(object, Value::Symbol(_));
+        let base_is_object = matches!(object, Value::Object(_));
+        // The receiver is the reference's `[[Base]]`: the primitive itself when the base
+        // was a primitive, the object otherwise. §6.2.5.7 `GetThisValue` returns
+        // `V.[[Base]]` unchanged, so it is the primitive that has to be handed on.
+        let receiver = if base_is_object {
+            Value::Object(boxed.clone())
+        } else {
+            object.clone()
+        };
         let object = &boxed;
         // The write half of the property inline cache, in effect: an own, writable,
         // non-accessor data property already holds this key, so `[[Set]]` has nothing to
@@ -16008,7 +16064,39 @@ impl<'a> Interp<'a> {
         } else {
             DeleteFailure::Ignore
         };
-        let result = self.set_property_with_key(object, key, value, on_failure);
+        // The store goes through `[[Set]]` with the receiver above, so the prototype
+        // walk and the setter call see the primitive. `set_property_with_key` is the
+        // "the receiver *is* the object" path, which is the wrong one here: it would ask
+        // the boxed wrapper for its own descriptor and then *create* the property on it.
+        //
+        // Object bases keep the old path: its proxies and host classes answer a refusal
+        // with their own diagnostic (`property 'x' is read-only`), which the boolean
+        // receiver variant cannot carry.
+        let result = if base_is_object {
+            self.set_property_with_key(object, key, value, on_failure)
+        } else {
+            let result = self.set_property_with_key_receiver(
+                object,
+                key,
+                value,
+                Some(&receiver),
+                on_failure,
+            )?;
+            // A store that the receiver refused has to be reported the way the reference
+            // reports it: a `TypeError` in strict code and a silent no-op in sloppy code.
+            // `set_property_with_key_receiver` answers a refusal as `false` rather than
+            // raising, because `Reflect.set` needs the boolean.
+            if !result {
+                return match on_failure {
+                    DeleteFailure::Throw => Err(Signal::Throw(self.make_error(
+                        "TypeError",
+                        &format!("cannot set property '{key}' of {}", receiver.to_js_string()),
+                    ))),
+                    DeleteFailure::Ignore => Ok(()),
+                };
+            }
+            Ok(())
+        };
         // A symbol base that only *gained* an own property on its throwaway wrapper is the
         // refusal described above — the wrapper is discarded, so the store would otherwise
         // report success and change nothing.

@@ -24,6 +24,17 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.2**（patch）—— **三处 staging 失败各自追到一个真缺陷：`nip_catch` 在 `undefined`
+  上提前收手、`for-in` 没做 `ToObject`、写原始值属性时把装箱对象当成了 receiver。**
+  从 `for-of` 里 `return` 时 finally 的 epilogue 会在 `catch_offset` 上方留下一个占位
+  `undefined`；`NipCatch` 原来遇到它也停，标记和 `iter next` 对留在栈上，后面的
+  `iterator_close` 便关错了对象，迭代器的 `return()` 不会被调用。现在只有 `CatchOffset`
+  结束扫描。`for-in` 按 §14.7.5.6 第 5 步先 `ToObject`，字符串原始值才会有 `"0"`、`"1"`
+  两个下标。`PutValue` 按 §6.2.5.6 第 6.a.iii 步把原始值本身当 receiver 交给 `[[Set]]`
+  （不是临时装箱对象），于是 `"use strict"; (10).x = 1` 抛 `TypeError`，sloppy 模式下
+  setter 收到的 `this` 也是原始值。`test/staging` **1266 → 1270/1384**（+4 / −0），
+  两个主套件仍 **18406/18406** 与 **23740/23740**、`intl402` 仍 **3386/3394**、上游差分
+  仍 **91/97**；patch。
 - 📌 **v0.29.1**（patch）—— **`instanceof` 的链式查找从 `O.[[GetPrototypeOf]]()` 开始，而不是
   从 `O` 本身。** §10.3.1 第 6 步第一句就是 `Let p be ? O.[[GetPrototypeOf]]()`，旧代码把
   `current` 初始化成 `Some(target)`，等于把对象自己也算进了它自己的原型链——于是程序里唯一

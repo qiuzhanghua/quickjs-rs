@@ -5222,3 +5222,35 @@ Date.prototype instanceof Date            // 同上
 
 **回归测试**：`a_prototype_is_not_an_instance_of_its_own_constructor`（3 例）——其中第二条
 是反向断言（普通实例、`a instanceof Object`、子类实例对基类），钉住改的是**起点**而不是循环。
+
+### 4.72m `nip_catch` 在 `undefined` 上提前收手；`for-in` 没做 `ToObject`；写原始值的属性把装箱对象当 receiver（✅ 已修，staging +4 / −0）
+
+三条各对应一条 staging 失败，都是控制流与引用语义上的旧偏差。
+
+**（1）`nip_catch` 只应认 `catch_offset`。** 从 `for-of` 里 `return` 出去时，finally 的 epilogue
+会经 `gosub` 交一个占位的 `undefined`，它就在 `catch_offset` 标记的上面。`NipCatch` 原来遇到
+`CatchOffset` **或** `Undefined` 就停；停在那个占位上时，标记和它下面的 `iter next` 对都留在
+栈里，后面的 `rot3r; undefined; iterator_close` 于是关闭了循环的 **`next` 方法**而不是迭代器，
+迭代器的 `return()` 一次都没被调用。改成只认 `Value::CatchOffset`，并给「编译器没生成
+handler」的情况一个 `InternalError` 而不是悄悄把帧栈吃空。修掉
+`staging/sm/statements/for-inof-finally.js`。
+
+**（2）`for-in` 的第一步是 `ToObject`。** §14.7.5.6 step 5 对非 nullish 的 `exprValue` 做
+`ToObject`，字符串的下标属性在装箱后的 wrapper 上；旧代码直接把原始字符串交给
+`for_in_record`，于是 `for (var k in "ab")` 零次迭代而不是产出 `"0"`、`"1"`。改成先
+`object_from` 再建记录（nullish 按 step 3 直接返回空循环）。修掉
+`staging/sm/statements/for-inof-name-iteration-expression-contains-index-string.js`。
+
+**（3）`PutValue` 的 receiver 是原始值本身，不是装箱对象。** §6.2.5.6 step 6.a.iii 把
+`GetThisValue(V)`——即引用里的 `[[Base]]`——作为 receiver 交给 `[[Set]]`。旧代码把临时的
+装箱对象当成 receiver，于是原始值原型上一个**可写数据属性**会被 `OrdinarySetWithOwnDescriptor`
+当作「receiver 上新建属性」而成功：`"use strict"; (10).x = 1` 本该抛 `TypeError`，却写到了
+那个马上丢弃的 wrapper 上并报告成功。改法是在原始值基上走带显式 receiver 的
+`set_property_with_key_receiver`，把 `false` 按严格模式转成 `TypeError`；对象基仍走原路径，
+因为 proxy 与 host class 的拒绝要带它们自己的 `read-only` 诊断。修掉
+`staging/sm/strict/primitive-assignment.js` 与 `staging/sm/Symbol/as-base-value.js`。
+
+**回归测试**：`for_in_converts_a_primitive_string_to_object`、
+`returning_from_a_finally_closes_the_for_of_iterator`、
+`assigning_to_a_primitive_uses_the_primitive_as_receiver`（均在
+`crates/quickjs-pure/tests/builtins.rs`）。

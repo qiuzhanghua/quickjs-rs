@@ -1,3 +1,54 @@
+## v0.29.2 — 2026-12-21
+
+**三处 staging 失败各自追到一个真缺陷：`nip_catch` 在 `undefined` 上提前收手、`for-in` 没做 `ToObject`、写原始值属性时把装箱对象当成了 receiver。**
+`test/staging` **1266 → 1270/1384（+4 / −0）**；`built-ins` **18406/18406**、`language` **23740/23740**、`intl402` **3386/3394**、上游差分 **91/97** 全部不变。`scripts/check.sh` exit 0。**patch**。
+
+### 症状
+
+```js
+for (var k in "ab") {}            // 参考产出 "0"、"1"，改前零次迭代
+
+for (var x of it) {
+  try {} finally { return 7; }     // 参考调用 it 的 return()，改前关错了对象
+}
+
+(function () { "use strict"; (10).x = 1; })();   // 参考抛 TypeError，改前成功
+```
+
+前两条各对应一个会停在 `undefined` 上的 `nip_catch` 扫描与一个没做 `ToObject` 的
+`ForInStart`；第三条是 `PutValue` 的 receiver 给错了。三条的 `staging` 用例分别是
+`sm/statements/for-inof-finally`、
+`sm/statements/for-inof-name-iteration-expression-contains-index-string`、
+`sm/strict/primitive-assignment`、`sm/Symbol/as-base-value`。
+
+### 真因与改法
+
+1. **`NipCatch` 只该认 `CatchOffset`。** 从 `for-of` 里 `return` 出去时，finally 的 epilogue
+   会经 `gosub` 交一个占位的 `undefined`，它就在 `catch_offset` 标记上面。旧代码遇到
+   `Value::Undefined` 也 `break`，标记和它下面的 `iter next` 对因此留在栈上；随后的
+   `rot3r; undefined; iterator_close` 关闭了循环的 `next` 方法而不是迭代器，迭代器的
+   `return()` 不会被调用。改成只认 `Value::CatchOffset`，并给「编译器没生成 handler」的
+   情况一个 `InternalError`，不让它悄悄吃空帧栈。
+
+2. **`for-in` 第 5 步是 `ToObject(exprValue)`。** 字符串的下标属性在装箱后的 wrapper 上，
+   旧代码把原始字符串直接交给 `for_in_record`，于是 `for (var k in "ab")` 零次迭代。
+   改成先 `object_from` 再建记录；`null`/`undefined` 按第 3 步直接返回空循环。
+
+3. **`PutValue` 的 receiver 是引用里的原始 `[[Base]]`，不是装箱对象。** §6.2.5.6 step 6.a.iii
+   把 `GetThisValue(V)` 交给 `[[Set]]`；旧代码把临时装箱对象当 receiver，于是原始值原型上
+   一个可写数据属性会被 `OrdinarySetWithOwnDescriptor` 当成「receiver 上新建属性」而成功，
+   `"use strict"; (10).x = 1` 本该抛 `TypeError` 却报告成功。改法是在原始值基上走带显式
+   receiver 的 `set_property_with_key_receiver`，把返回的 `false` 按严格模式转成 `TypeError`；
+   对象基保持原路径，因为 proxy 与 host class 的拒绝要带它们自己的 `read-only` 诊断。
+
+### 回归测试
+
+`for_in_converts_a_primitive_string_to_object`、
+`returning_from_a_finally_closes_the_for_of_iterator`、
+`assigning_to_a_primitive_uses_the_primitive_as_receiver`（`crates/quickjs-pure/tests/builtins.rs`）。
+第二个用例里的 `for-of` 迭代器 `return()` 必须被调用一次；第三个用例同时钉住严格模式抛
+`TypeError` 与 sloppy 模式下 setter 收到的 `this` 是原始值。
+
 # 更新日志
 
 本项目的版本号只表达**可用性边界**，不表达与上游 QuickJS 的功能对等度。
