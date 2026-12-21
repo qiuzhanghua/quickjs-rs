@@ -11,7 +11,7 @@
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1、C2、C3 已分别在 v0.29.7、v0.29.8、v0.29.9 完成）
+- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1、C2、C3、C4 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10 完成）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -25,6 +25,15 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.10**（patch）—— **P2 C4：修掉 `test/staging` 的 8 条 RegExp 构造顺序、重编译、
+  替换 trace 与 Unicode 转义 parity gap。** `RegExp` 构造器只做一次 `IsRegExp`，先快照
+  内部 source/flags，再读取 `new.target.prototype`，最后才 `ToString`；`exec` 在
+  `lastIndex` 转换后重新取内部 matcher；`Symbol.replace` 按规范顺序执行并推进空匹配；
+  parser 接受代理项码点的 `\u{...}` 与严格模式字符类里的 `-`；`u`/`v` 正则编译和 `eval`
+  源转换把原始孤立代理项写成 braced escape，不再与相邻转义配成代理对。`test/staging`
+  **1292 → 1300/1384**（+8 / −0，parity gap **56 → 48**），`test/built-ins`
+  **18406/18406**、`test/language` **23740/23740** 逐用例 −0，`intl402` **3386/3394**；
+  patch。
 - 📌 **v0.29.9**（patch）—— **P2 C3：修掉 `test/staging` 的 6 条 BigInt、Date、String
   数值/文本边界 parity gap。** BigInt 转 `f64` 改为完整 round-to-nearest-even；
   `asIntN`/`asUintN` 对超大位宽走无分配路径并抛可捕获的 `RangeError`；BigInt 字面量可以

@@ -122,15 +122,108 @@ fn js_print(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
 /// wrong for a direct eval that closes over local variables.
 fn eval(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let source = match args.first() {
-        // `to_source_text`, not `to_string_lossy`: a lone surrogate in the source is
-        // illegal to lose, because `eval("/" + "\ud800" + "/").source` has to give that
-        // code unit back.
-        Some(Value::String(text)) => text.to_source_text().into_owned(),
+        Some(Value::String(text)) => eval_source_text(text.wtf8()),
         // Anything that is not a string is returned unchanged, per the spec.
         Some(other) => return Ok(other.clone()),
         None => return Ok(Value::Undefined),
     };
     interp.eval_in_global(&source)
+}
+
+/// Turn an eval source string into `&str` input for the parser without changing how a lone
+/// surrogate behaves in a regular expression literal.
+///
+/// The parser's source is UTF-8, so a lone surrogate has to be spelled as an escape. In a
+/// string literal or a non-Unicode pattern `\uXXXX` denotes the same code unit, but in a
+/// `u`/`v` pattern it is an *escape* and can pair with the escape before it. A raw
+/// surrogate, which `eval` was given, cannot pair. The baseline `to_source_text` therefore
+/// turned `/\\uD83D<raw DC38>/u` into `/\uD83D\uDC38/u`, which matched a pair where the
+/// spec requires no match. Inside those literals spell the code unit as a braced escape
+/// instead: `\u{DC38}` does not pair with `\uD83D`.
+fn eval_source_text(text: &crate::value::Wtf8) -> String {
+    let units = text.to_units();
+    let mut has_lone = false;
+    for (index, unit) in units.iter().enumerate() {
+        if (0xD800..=0xDBFF).contains(unit) {
+            if !matches!(units.get(index + 1), Some(0xDC00..=0xDFFF)) {
+                has_lone = true;
+                break;
+            }
+        } else if (0xDC00..=0xDFFF).contains(unit)
+            && (index == 0 || !(0xD800..=0xDBFF).contains(&units[index - 1]))
+        {
+            has_lone = true;
+            break;
+        }
+    }
+    if !has_lone {
+        return text.to_source_text().into_owned();
+    }
+
+    // A three-byte placeholder keeps every byte offset identical to the escaped source the
+    // parser would otherwise have seen, so the spans below can be checked by offset.
+    let mut placeholder = String::new();
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && matches!(units.get(index + 1), Some(0xDC00..=0xDFFF))
+        {
+            let low = units[index + 1];
+            let point = 0x10000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
+            placeholder.push(char::from_u32(point).expect("a surrogate pair is a scalar value"));
+            index += 2;
+        } else if (0xD800..=0xDFFF).contains(&unit) {
+            placeholder.push('\u{FDD0}');
+            index += 1;
+        } else {
+            placeholder.push(char::from_u32(unit as u32).expect("a non-surrogate is a scalar"));
+            index += 1;
+        }
+    }
+
+    let Ok(spans) = js_parse::regex_literal_spans(&placeholder) else {
+        return text.to_source_text().into_owned();
+    };
+    if spans.is_empty() {
+        return text.to_source_text().into_owned();
+    }
+
+    let mut source = String::new();
+    let mut offset = 0usize;
+    index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && matches!(units.get(index + 1), Some(0xDC00..=0xDFFF))
+        {
+            let low = units[index + 1];
+            let point = 0x10000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
+            let ch = char::from_u32(point).expect("a surrogate pair is a scalar value");
+            source.push(ch);
+            offset += ch.len_utf8();
+            index += 2;
+        } else if (0xD800..=0xDFFF).contains(&unit) {
+            let in_unicode_regexp = spans
+                .iter()
+                .any(|(start, end)| (*start as usize) <= offset && offset < *end as usize);
+            if in_unicode_regexp {
+                source.push_str(&format!("\\u{{{unit:04X}}}"));
+            } else {
+                source.push_str(&format!("\\u{unit:04X}"));
+            }
+            // The parser will see the placeholder there; offsets are compared against that
+            // text, whose lone surrogates also occupy three bytes.
+            offset += 3;
+            index += 1;
+        } else {
+            let ch = char::from_u32(unit as u32).expect("a non-surrogate is a scalar");
+            source.push(ch);
+            offset += ch.len_utf8();
+            index += 1;
+        }
+    }
+    source
 }
 
 /// Collect unreachable cycles and drain the finalizer queue.

@@ -17,14 +17,14 @@
 ## 总览
 
 78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条，v0.29.8 完成 C2 后剩 62 条，
-v0.29.9 完成 C3 后剩 56 条）：
+v0.29.9 完成 C3 后剩 56 条，v0.29.10 完成 C4 后剩 48 条）：
 
 | 批次 | 主题 | 条数 | 状态 |
 |---|---|---:|---|
 | C1 | 内建转换、数值格式与描述符 | 9 | **完成（v0.29.7）** |
 | C2 | Object / Proxy / Reflect 的属性不变式与 receiver | 7 | **完成（v0.29.8）** |
 | C3 | BigInt、Date、String 的数值/文本边界 | 6 | **完成（v0.29.9）** |
-| C4 | RegExp 匹配、替换与 Unicode 编译 | 8 | 未开始 |
+| C4 | RegExp 匹配、替换与 Unicode 编译 | 8 | **完成（v0.29.10）** |
 | C5 | Set 的四个集合方法 | 4 | 未开始 |
 | C6 | 迭代器关闭、Iterator helpers、TypedArray、显式资源管理 | 13 | 未开始 |
 | C7 | 语法/早期错误、函数/生成器/async/eval/词法环境长尾 | 31 | 未开始 |
@@ -138,7 +138,7 @@ BigInt 与 Number/属性键的边界、非 ISO 日期解析、String 替换/大�
 - `test/staging/sm/String/replace-math.js`
 - `test/staging/sm/String/string-upper-lower-mapping.js`
 
-## C4 — RegExp 匹配、替换与 Unicode 编译
+## C4 — RegExp 匹配、替换与 Unicode 编译（完成，v0.29.10）
 
 构造器/`Symbol.match`/`Symbol.replace` 的读取顺序，`lastIndex` 缺失时的重新编译，
 `replace` trace 的调用序列，以及 Unicode 转义和 character class 的解析。清单：
@@ -151,6 +151,17 @@ BigInt 与 Number/属性键的边界、非 ISO 日期解析、String 替换/大�
 - `test/staging/sm/RegExp/unicode-class-raw.js`
 - `test/staging/sm/RegExp/unicode-disallow-extended.js`
 - `test/staging/sm/RegExp/unicode-raw.js`
+
+构造器只做一次 `IsRegExp`；已有内部槽的 pattern 在 `RegExpAlloc` 前快照内部
+source/flags，其他对象先 Get 原始值，`ToString` 留到 `RegExpInitialize`。`exec` 在
+`lastIndex` 转换后重新取内部 matcher；`Symbol.replace` 按规范顺序读取并在空匹配时推进。
+parser 接受代理项码点的 `\u{...}` 与严格模式字符类里的 `-`；`u`/`v` 模式编译时和 `eval`
+的源文本转换都把原始孤立代理项写成 braced escape，避免和相邻转义意外配成代理对。
+除清单 8 条外，同根因的 `constructor-ordering-2.js` 也通过；`sm/RegExp` 现在 87/87。
+
+复跑：`test/staging` 从 1292/1384 到 **1300/1384**（+8 / −0），parity gap 56 → **48**；
+`built-ins` **18406/18406**、`language` **23740/23740** 均逐用例 +0 / −0，`intl402`
+**3386/3394** 逐用例 +0 / −0。
 
 ## C5 — Set 的四个集合方法
 

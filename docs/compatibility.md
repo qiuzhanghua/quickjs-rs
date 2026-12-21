@@ -43,10 +43,10 @@ decision someone has to make rather than work someone has to do; the third is a 
    | `quickjs-intl` | 1313 | 0 |
    | `quickjs-compile` | 594 | 341 |
    | `quickjs-capi` | 284 | 375 |
-   | `quickjs-parse` | 240 | 333 |
+   | `quickjs-parse` | 241 | 334 |
    | `quickjs-regexp` | 98 | 0 |
    | `quickjs-gc` | 45 | 0 |
-   | **total** | **4188** | **1123** |
+   | **total** | **4189** | **1124** |
 
    `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
    (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1313

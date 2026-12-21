@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4188 promised, 1123 internal, 5311 reachable.
+// Totals: 4189 promised, 1124 internal, 5313 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -183,9 +183,9 @@ quickjs_regexp::unicode::string_property | fn(name: &str) -> Option<&[&[u32]]>
 ## internal (0 items)
 
 
-# quickjs-parse (lib `js_parse`) — 240 promised, 333 internal
+# quickjs-parse (lib `js_parse`) — 241 promised, 334 internal
 
-## promised (240 items)
+## promised (241 items)
 
 js_parse::BigIntLiteral | struct
 js_parse::BigIntLiteral.digits | field String
@@ -403,6 +403,7 @@ js_parse::parse_suspensible_global_eval | fn(src: &str, strict: bool) -> crate::
 js_parse::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
 js_parse::parser_limits | mod
 js_parse::parser_limits::DEFAULT_MAX_DEPTH | const u32
+js_parse::regex_literal_spans | fn(src: &str) -> crate::error::Result<Vec<(u32, u32)>>
 js_parse::wtf8 | mod
 js_parse::wtf8::Wtf8 | struct
 js_parse::wtf8::Wtf8::allocated_bytes() | fn(&self) -> usize
@@ -428,7 +429,7 @@ js_parse::wtf8::Wtf8::to_units() | fn(&self) -> Vec<u16>
 js_parse::wtf8::Wtf8::unit_at() | fn(&self, index: usize) -> Option<Wtf8>
 js_parse::wtf8::Wtf8::utf16_len() | fn(&self) -> usize
 
-## internal (333 items)
+## internal (334 items)
 
 js_parse::ast | mod
 js_parse::ast::ArrayElement | enum
@@ -763,6 +764,7 @@ js_parse::parser::parse_script | fn(src: &str) -> crate::error::Result<Program>
 js_parse::parser::parse_script_strict | fn(src: &str) -> crate::error::Result<Program>
 js_parse::parser::parse_suspensible_global_eval | fn(src: &str, strict: bool) -> crate::error::Result<Program>
 js_parse::parser::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parser::regex_literal_spans | fn(src: &str) -> crate::error::Result<Vec<(u32, u32)>>
 
 # quickjs-compile (lib `js_compile`) — 594 promised, 341 internal
 

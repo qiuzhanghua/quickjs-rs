@@ -472,11 +472,28 @@ pub struct Parser<'a> {
     arrow_head_committed: bool,
     /// Open lexical scopes, innermost last.
     scopes: Vec<Scope>,
+    /// Byte spans of regular expression literals whose flags make the pattern use a
+    /// code-point grammar (`u` or `v`). The caller that converts a lone-surrogate source
+    /// string uses these to keep a *raw* surrogate distinguishable from an escape.
+    regex_literal_spans: Vec<(u32, u32)>,
 }
 
 /// Parse `src` as a `Script`.
 pub fn parse_script(src: &str) -> Result<Program> {
     Parser::new(src, false)?.parse_program()
+}
+
+/// Byte spans of the `u`/`v` regular expression literals in a script.
+///
+/// This is a scanner for callers that have to rewrite a source string containing lone
+/// surrogates: inside such a literal a raw surrogate must not become an ordinary
+/// `\uXXXX` escape, because that changes how it pairs with a neighbouring escape. The full
+/// parse still happens afterwards; a parse failure here simply means there is no valid
+/// script to rewrite.
+pub fn regex_literal_spans(src: &str) -> Result<Vec<(u32, u32)>> {
+    let mut parser = Parser::new(src, false)?;
+    parser.parse_program()?;
+    Ok(parser.regex_literal_spans)
 }
 
 /// Parse `src` as a `Module`.
@@ -671,6 +688,7 @@ impl<'a> Parser<'a> {
             arrow_head_committed: false,
             scopes: vec![Scope::function(Vec::new())],
             saw_direct_eval: false,
+            regex_literal_spans: Vec::new(),
         })
     }
 
@@ -5522,6 +5540,10 @@ impl<'a> Parser<'a> {
                 "invalid regular expression flags",
                 self.current.span,
             ));
+        }
+        if seen & ((1 << 5) | (1 << 7)) != 0 {
+            self.regex_literal_spans
+                .push((self.current.span.start.offset, self.current.span.end.offset));
         }
         self.bump()?;
         Ok(Expr::new(

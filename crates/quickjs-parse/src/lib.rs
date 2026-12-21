@@ -180,6 +180,7 @@ pub use lexer::Lexer;
 pub use parser::{
     EvalContext, Parser, parse_eval_script, parse_eval_script_in, parse_expression, parse_module,
     parse_script, parse_script_strict, parse_suspensible_global_eval, parse_suspensible_script,
+    regex_literal_spans,
 };
 
 /// Parser configuration constants and helpers.

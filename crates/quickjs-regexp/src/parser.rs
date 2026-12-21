@@ -782,7 +782,7 @@ impl Parser {
             }
             _ => {
                 self.pos += 1;
-                Ok(Node::Char(self.escape_char(c)?))
+                Ok(Node::Char(self.escape_char(c, false)?))
             }
         }
     }
@@ -878,7 +878,7 @@ impl Parser {
     /// [`Parser::atom_escape`]'s fallback, which is why `\b` means backspace here: outside a
     /// class it never gets this far, because `atom_escape` reads it as a word boundary
     /// first.
-    fn escape_char(&mut self, c: char) -> Result<u32, PatternError> {
+    fn escape_char(&mut self, c: char, in_class: bool) -> Result<u32, PatternError> {
         Ok(match c {
             'b' => 0x08,
             'n' => 0x0A,
@@ -923,10 +923,6 @@ impl Parser {
                     .map_err(|_| self.error("invalid code point escape"))?;
                 if code > 0x10FFFF {
                     return Err(self.error("code point out of range"));
-                }
-                // A surrogate is not a code point, so the strict grammar refuses it outright.
-                if (0xD800..0xE000).contains(&code) {
-                    return Err(self.error("code point escape names a surrogate"));
                 }
                 code
             }
@@ -982,7 +978,9 @@ impl Parser {
                 // `SyntaxCharacter` or `/`. Annex B widens it to any character, which is
                 // why `\A` is a literal `A` under `/(?:)/` but a `SyntaxError` under `u`
                 // (`unicode_restricted_identity_escape_alpha`, `…_escape`).
-                if self.unicode && !is_syntax_character(other) {
+                // Inside a class `-` is also an IdentityEscape in the strict grammars
+                // (`ClassEscape` admits it so `[\-]` and `[A\-Z]` can spell a literal dash).
+                if self.unicode && !(is_syntax_character(other) || (in_class && other == '-')) {
                     return Err(self.error("invalid escape"));
                 }
                 other as u32
@@ -1165,7 +1163,7 @@ impl Parser {
                         .peek()
                         .ok_or_else(|| self.error("\\ at end of pattern"))?;
                     self.pos += 1;
-                    self.escape_char(escape)?
+                    self.escape_char(escape, true)?
                 }
                 Some(character) => {
                     self.pos += 1;
@@ -1208,7 +1206,7 @@ impl Parser {
             }
             _ => {
                 self.pos += 1;
-                let character = self.escape_char(c)?;
+                let character = self.escape_char(c, true)?;
                 // An escaped character may still open a range: `[\--0]` is a range from
                 // `-` to `0`.
                 self.set_range_from(character)
@@ -1234,7 +1232,7 @@ impl Parser {
                             .peek()
                             .ok_or_else(|| self.error("\\ at end of pattern"))?;
                         self.pos += 1;
-                        member.push(self.escape_char(escape)?);
+                        member.push(self.escape_char(escape, true)?);
                     }
                     Some(character) => {
                         self.pos += 1;
@@ -1397,7 +1395,7 @@ impl Parser {
             }
             _ => {
                 self.pos += 1;
-                let ch = self.escape_char(e)?;
+                let ch = self.escape_char(e, true)?;
                 Ok(ClassAtom::Range(ch, ch))
             }
         }

@@ -39,7 +39,12 @@ pub struct RegExpData {
 /// Install `RegExp` and its prototype methods.
 pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) -> Gc<JsObject> {
     let prototype = interp.new_object(Some(object_proto.clone()));
-    let constructor = interp.new_native_constructor("RegExp", 2, constructor);
+    // Use a native constructor that builds its own instance: the engine would otherwise read
+    // `new.target.prototype` *before* the constructor body. That early read runs a user
+    // getter before the pattern's `source`/`flags` are copied, so recompiling the pattern
+    // from that getter (`constructor-ordering.js`) changed the new regexp. `allocate` below
+    // reads the prototype at the spec's place, after the arguments have been snapshotted.
+    let constructor = interp.new_native_ctor("RegExp", 2, constructor);
     constructor.define(
         "prototype",
         Property::with_attributes(Value::Object(prototype.clone()), false, false),
@@ -252,6 +257,8 @@ fn hex_digit(nibble: u32) -> u8 {
 fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let pattern = arg(args, 0);
     let flags = arg(args, 1);
+    // §22.2.4.1 step 1: `IsRegExp` is called exactly once, before any lookup that follows.
+    let pattern_is_regexp = crate::builtins::string::is_regexp(interp, &pattern)?;
     // §22.2.4.1 steps 3–4: **called as a function** with a RegExp pattern, no flags, and a
     // `constructor` that is the intrinsic `%RegExp%` answers the argument itself — not a
     // copy. `RegExp(re)` therefore keeps `re.indicator === 1`
@@ -263,7 +270,7 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         // which is what `from-regexp-like-short-circuit` uses (`{constructor: RegExp,
         // [Symbol.match]: true}`). Requiring the internal slot as well fell through to the
         // copy path, where the object is stringified and its `constructor` never read.
-        && crate::builtins::string::is_regexp(interp, &pattern)?
+        && pattern_is_regexp
     {
         let intrinsic = interp.realm.regexp_ctor.clone();
         let constructor = interp.get_property(object, "constructor")?;
@@ -275,40 +282,57 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
             return Ok(pattern);
         }
     }
-    let (source, flags) = if crate::builtins::string::is_regexp(interp, &pattern)? {
-        let Value::Object(object) = &pattern else {
-            return Err(interp.type_error("a regexp is not an object"));
-        };
-        let source = interp
-            .get_property(object, "source")?
-            .unwrap_or(Value::Undefined);
-        let source = interp.checked_to_wtf8(&source)?;
-        let flags = if matches!(flags, Value::Undefined) {
-            let flags = interp
-                .get_property(object, "flags")?
+    // §22.2.4.1 steps 7–10: snapshot the source and flags (reading `source`/`flags` from an
+    // ordinary RegExp-like), then `RegExpAlloc`, and only *then* `ToString` both in
+    // `RegExpInitialize`. Converting the flags before allocating ran a `flags.toString` ahead
+    // of the `new.target.prototype` lookup (`constructor-ordering-2.js`).
+    let (source, flags) =
+        if let Some(object) = pattern.as_object().filter(|object| object.is_regexp()) {
+            // A real RegExp (even one whose `Symbol.match` was overridden to false): the internal
+            // slots are the source of truth, and the matcher is copied without reparsing.
+            let Some(data) = object.regexp() else {
+                return Err(interp.type_error("a RegExp object lost its internal slot"));
+            };
+            let source = interp.string_wtf8(data.source.clone());
+            let flags = if matches!(flags, Value::Undefined) {
+                interp.string(data.flags.clone())
+            } else {
+                flags
+            };
+            (source, flags)
+        } else if pattern_is_regexp {
+            let Value::Object(object) = &pattern else {
+                return Err(interp.type_error("a regexp is not an object"));
+            };
+            let source = interp
+                .get_property(object, "source")?
                 .unwrap_or(Value::Undefined);
-            interp.checked_to_string(&flags)?
+            let flags = if matches!(flags, Value::Undefined) {
+                interp
+                    .get_property(object, "flags")?
+                    .unwrap_or(Value::Undefined)
+            } else {
+                flags
+            };
+            (source, flags)
         } else {
-            interp.checked_to_string(&flags)?
+            // `RegExpCreate(undefined, flags)`: the *pattern* is empty, the flags are not.
+            // Dropping them made `new RegExp(x, "g")` a non-global regexp, so
+            // `"asdf".replace(new RegExp(undefined, "g"), "1")` replaced once rather than five
+            // times — test262's `replace/S15.5.4.11_A1_T17`.
+            (pattern.clone(), flags)
         };
-        (source, flags)
-    } else {
-        // `RegExpCreate(undefined, flags)`: the *pattern* is empty, the flags are not.
-        // Dropping them made `new RegExp(x, "g")` a non-global regexp, so
-        // `"asdf".replace(new RegExp(undefined, "g"), "1")` replaced once rather than five
-        // times — test262's `replace/S15.5.4.11_A1_T17`.
-        let source = match &pattern {
-            Value::Undefined => crate::value::Wtf8::new(""),
-            other => interp.checked_to_wtf8(other)?,
-        };
-        let flags = if matches!(flags, Value::Undefined) {
-            String::new()
-        } else {
-            interp.checked_to_string(&flags)?
-        };
-        (source, flags)
-    };
     let object = allocate(interp)?;
+    // §22.2.3.3 steps 1–2: `undefined` is the empty pattern/flags, anything else is
+    // `ToString`-ed now, after the prototype has been read.
+    let source = match &source {
+        Value::Undefined => crate::value::Wtf8::new(""),
+        other => interp.checked_to_wtf8(other)?,
+    };
+    let flags = match &flags {
+        Value::Undefined => String::new(),
+        other => interp.checked_to_string(other)?,
+    };
     Ok(Value::Object(initialise(interp, object, &source, &flags)?))
 }
 
@@ -377,7 +401,10 @@ fn compile(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
         }) else {
             return Err(invalid_pattern(interp, String::new(), "flags"));
         };
-        let regex = match Regex::compile(&compile_text(&source), parsed) {
+        let regex = match Regex::compile(
+            &compile_text(&source, parsed.unicode || parsed.unicode_sets),
+            parsed,
+        ) {
             Ok(regex) => std::rc::Rc::new(regex),
             // The reference reports the engine's own message, not a generic one.
             Err(error) => return Err(invalid_pattern(interp, error.message, "")),
@@ -412,10 +439,9 @@ pub fn exec_on(
     object: &Gc<JsObject>,
     text: &crate::value::Wtf8,
 ) -> JsResult<Value> {
-    let Some(data) = object.regexp() else {
+    if object.regexp().is_none() {
         return Err(interp.type_error("method called on a non-RegExp"));
-    };
-    let sticky_or_global = data.regex.flags.global || data.regex.flags.sticky;
+    }
     // §22.2.6.2 step 4.b is `ToLength(Get(R, "lastIndex"))` **before** the flag test, so a
     // non-global regexp still reads (and converts) `lastIndex` — a `valueOf` runs — and only
     // then is the value discarded. Skipping the read made `exec/failure-lastindex-access`
@@ -433,6 +459,15 @@ pub fn exec_on(
     } else {
         raw.trunc()
     };
+    // Reading and converting `lastIndex` runs user code, and that code may call
+    // `re.compile(...)` to change the pattern and its flags. The spec's `RegExpBuiltinExec`
+    // takes its matcher and flag checks from the internal slots *after* this conversion, so
+    // re-read them here instead of keeping the snapshot taken on entry
+    // (`match-local-tolength-recompilation.js`, `replace-…`).
+    let data = object
+        .regexp()
+        .expect("a RegExp object keeps its internal slot");
+    let sticky_or_global = data.regex.flags.global || data.regex.flags.sticky;
     let start = if sticky_or_global {
         if !raw.is_finite() {
             interp.set_property(object, "lastIndex", Value::Int(0))?;
@@ -773,12 +808,13 @@ pub(crate) fn escaped_source(source: &crate::value::Wtf8) -> crate::value::Wtf8 
 /// The text handed to [`Regex::compile`], which reads `char`s and so cannot hold a lone
 /// surrogate.
 ///
-/// A lone surrogate in a pattern is a code unit to match, and `\uD800` is the escape that
-/// spells exactly that code unit — in every flag mode, since `\uXXXX` is an atom either
-/// way. Spelling it out is therefore the same pattern, not a rewrite of what it means. The
+/// A lone surrogate in a pattern is a code unit to match. Spelling it as `\uXXXX` works in
+/// non-Unicode mode, but in `u`/`v` mode that escape is a surrogate-pair *lead*: a following
+/// `\uXXXX` low half would be folded into one astral atom. The raw lone surrogate therefore
+/// has to become `\u{XXXX}`, which is a standalone code-unit atom and never pairs. The
 /// reference accepts these too: `new RegExp("\ud800", "u")` compiles there and reports
 /// `.source` as `"\ud800"`.
-fn compile_text(source: &crate::value::Wtf8) -> String {
+fn compile_text(source: &crate::value::Wtf8, unicode: bool) -> String {
     if let Some(text) = source.as_str() {
         return text.to_string();
     }
@@ -798,7 +834,11 @@ fn compile_text(source: &crate::value::Wtf8) -> String {
             }
             // A lone surrogate has no `char`, so it is spelled as its escape.
             (lone @ 0xD800..=0xDFFF, _) => {
-                out.push_str(&format!("\\u{lone:04X}"));
+                if unicode {
+                    out.push_str(&format!("\\u{{{lone:04X}}}"));
+                } else {
+                    out.push_str(&format!("\\u{lone:04X}"));
+                }
                 index += 1;
             }
             (unit, _) => {
@@ -1492,89 +1532,36 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         .get_property(&object, "flags")?
         .unwrap_or(Value::Undefined);
     let flags = interp.checked_to_string(&flags)?;
-    // 10. `global` comes from the property, not `flags`. A regexp whose `global` was
-    // redefined must follow the property — `coerce-global.js` walks `undefined`, `null`, `0`,
-    // `""` and `NaN`, all of which are falsy but are not the same as "no `g` flag".
-    let global = interp
-        .get_property(&object, "global")?
-        .unwrap_or(Value::Undefined)
-        .to_boolean();
-    // 11.a–11.d. `lastIndex` is zeroed before the loop, and `fullUnicode` is read from
-    // `unicode` — only on this path. `v` counts as unicode for `AdvanceStringIndex`.
-    let mut full_unicode = false;
+    // 10–11. `global` and `fullUnicode` come from the `flags` string, not from the
+    // `global`/`unicode` properties. Reading the latter would be observable and is not what
+    // the spec says; a getter for `flags` still sees those properties inside the getter
+    // itself (`get-global-err`, `coerce-global`).
+    let global = flags.contains('g');
+    let full_unicode = flags.contains('u') || flags.contains('v');
     if global {
-        let unicode = interp
-            .get_property(&object, "unicode")?
-            .unwrap_or(Value::Undefined)
-            .to_boolean();
-        let unicode_sets = if unicode {
-            false
-        } else {
-            // §22.2.6.11 step 11.c reads `unicodeSets` only when `unicode` is false, and only
-            // when the pattern has the `v` flag; `flags` already tells us that.
-            flags.contains('v')
-        };
-        full_unicode = unicode || unicode_sets;
         interp.set_property(&object, "lastIndex", Value::Int(0))?;
     }
-    // 12–13. Collect the matches.
-    //
-    // Each entry is the `RegExpExec` result as a *value* plus the pieces taken out of it, so
-    // an `exec` that answers a plain object with a hand-made `index` is honoured exactly like
-    // the builtin's array.
-    struct Hit {
-        result: Value,
-        /// `ToString(result[0])`, in code units.
-        matched: Vec<u16>,
-        /// `ToIntegerOrInfinity(result.index)`, clamped into the string.
-        position: usize,
-        /// The capture values as `RegExpExec` reported them, still uncoerced.
-        captures: Vec<Value>,
-    }
-    let mut hits: Vec<Hit> = Vec::new();
+    // 12. Collect the `RegExpExec` results. Their array-like properties are not read until
+    // every match has been found: reading `length`, `[0]` and the captures here would be
+    // observable during the next `exec` and is out of order (`replace-trace.js`). The only
+    // per-hit read needed for the loop is `ToString(result[0])`, to notice an empty match
+    // and advance `lastIndex`.
+    let mut results: Vec<Value> = Vec::new();
     loop {
         let subject = interp.string_wtf8(text.clone());
         let result = regexp_exec(interp, &matcher, &subject)?;
         let Value::Object(hit) = &result else {
             break;
         };
-        let zero = interp.get_property(hit, "0")?.unwrap_or(Value::Undefined);
-        let matched = interp.checked_to_wtf8(&zero)?.to_units();
-        let index = interp
-            .get_property(hit, "index")?
-            .unwrap_or(Value::Undefined);
-        let index = interp.to_js_number(&index)?;
-        // A `lastIndex`/`index` past the end has no characters before it, but the text still
-        // appends to the end rather than panicking — the spec's `ToLength` clamps it.
-        let position = to_length(index) as usize;
-        // §22.2.6.11 step 14.b.i is `LengthOfArrayLike(result)`, which reads the `length`
-        // **property** — not the internal array length. A hand-made `exec` result is a plain
-        // object, so `array_length()` answered `None` and every group vanished; a group whose
-        // `toString` throws then never threw.
-        let length = interp
-            .get_property(hit, "length")?
-            .unwrap_or(Value::Undefined);
-        let length = to_length(interp.to_js_number(&length)?) as usize;
-        let mut captures = Vec::with_capacity(length.saturating_sub(1));
-        for i in 1..length {
-            captures.push(
-                interp
-                    .get_property(hit, &i.to_string())?
-                    .unwrap_or(Value::Undefined),
-            );
-        }
-        hits.push(Hit {
-            result,
-            matched,
-            position: position.min(units.len()),
-            captures,
-        });
         if !global {
+            results.push(result);
             break;
         }
-        // `matched` is empty exactly when `result[0]` is the empty string; then `lastIndex`
-        // has to advance or the loop cannot end.
-        if !hits.last().is_some_and(|h| h.matched.is_empty()) {
+        let zero = interp.get_property(hit, "0")?.unwrap_or(Value::Undefined);
+        let matched = interp.checked_to_wtf8(&zero)?.to_units();
+        results.push(result);
+        // An empty match has to advance `lastIndex` or the loop cannot end.
+        if !matched.is_empty() {
             continue;
         }
         let this_index = interp
@@ -1584,22 +1571,66 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         let next = advance_string_index(&units, to_length(this_index), full_unicode);
         interp.set_property(&object, "lastIndex", Value::Float(next))?;
     }
-    if hits.is_empty() {
+    if results.is_empty() {
         return Ok(interp.string_wtf8(text));
     }
     // 14. Assemble.
     let mut out: Vec<u16> = Vec::new();
     let mut next_source_position = 0usize;
-    for hit in &hits {
+    for result in &results {
+        let Value::Object(hit) = result else {
+            unreachable!("regexp_exec answers an object or null");
+        };
+        // 14.b.i: `LengthOfArrayLike` reads the `length` **property**, not the internal array
+        // length. A hand-made `exec` result is a plain object, so `array_length()` answered
+        // `None` and every group vanished; a group whose `toString` throws then never threw.
+        let length = interp
+            .get_property(hit, "length")?
+            .unwrap_or(Value::Undefined);
+        let length = to_length(interp.to_js_number(&length)?) as usize;
+        let captures_count = length.saturating_sub(1);
+        // 14.b.iii: `matched` is read before `index`.
+        let zero = interp.get_property(hit, "0")?.unwrap_or(Value::Undefined);
+        let matched = interp.checked_to_wtf8(&zero)?.to_units();
+        let index = interp
+            .get_property(hit, "index")?
+            .unwrap_or(Value::Undefined);
+        let index = interp.to_js_number(&index)?;
+        // A `lastIndex`/`index` past the end has no characters before it, but the text still
+        // appends to the end rather than panicking — the spec clamps `position`.
+        let position = to_length(index) as usize;
+        let position = position.min(units.len());
+        // 14.b.vi–vii: each capture is `Get`, then `ToString` when defined. A missing capture
+        // stays `undefined` in the list (it is an argument for a functional replacer, and the
+        // empty string for `$n`).
+        let mut captures: Vec<Value> = Vec::with_capacity(captures_count);
+        for i in 1..=captures_count {
+            let capture = interp
+                .get_property(hit, &i.to_string())?
+                .unwrap_or(Value::Undefined);
+            let capture = match capture {
+                Value::Undefined => Value::Undefined,
+                other => {
+                    let units = interp.checked_to_wtf8(&other)?.to_units();
+                    interp.string_wtf8(crate::value::Wtf8::from_units(&units))
+                }
+            };
+            captures.push(capture);
+        }
+        // 14.b.viii: the groups object is read after all capture conversions, and before
+        // either dispatch path.
+        let named_captures = interp
+            .get_property(hit, "groups")?
+            .unwrap_or(Value::Undefined);
         // §22.2.6.11 step 14.j.i: a match whose `index` moved **backwards** is an
         // ill-behaved `exec` override, and the substitution for it is ignored entirely —
         // neither the replacement nor the skipped text is appended
         // (`Symbol.replace/g-pos-decrement`). Clamping the start instead duplicated the
         // replacement.
-        if hit.position < next_source_position {
+        if position < next_source_position {
             continue;
         }
-        let start = hit.position;
+        let start = position;
         if start > units.len() {
             break;
         }
@@ -1608,14 +1639,14 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
             interp,
             &replacement,
             template.as_ref(),
-            &hit.result,
-            &hit.matched,
-            &hit.captures,
+            &matched,
+            &captures,
+            named_captures,
             &units,
             start,
         )?;
         out.extend_from_slice(&substituted);
-        next_source_position = start + hit.matched.len();
+        next_source_position = start + matched.len();
     }
     if next_source_position < units.len() {
         out.extend_from_slice(&units[next_source_position..]);
@@ -1625,17 +1656,18 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
 
 /// Expand one match of `RegExp.prototype[@@replace]`.
 ///
-/// Every capture is a **value** out of the `RegExpExec` result, `ToString`-ed here, rather
-/// than a slice this function takes itself — an `exec` that returns `{ 0: ..., 1: { toString
-/// throws } }` is observable, and `result-coerce-capture-err.js` asserts the throw.
+/// Every capture is a **value** out of the `RegExpExec` result. They have already been
+/// `ToString`-ed in the assembly phase, in order and before `groups` is read — an `exec` that
+/// returns `{ 0: ..., 1: { toString throws } }` is observable, and
+/// `result-coerce-capture-err.js` asserts the throw.
 #[allow(clippy::too_many_arguments)]
 fn substitute_generic(
     interp: &mut Interp<'_>,
     replacement: &Value,
     template: Option<&crate::value::Wtf8>,
-    result: &Value,
     matched: &[u16],
     captures: &[Value],
+    named_captures: Value,
     units: &[u16],
     position: usize,
 ) -> JsResult<Vec<u16>> {
@@ -1652,14 +1684,8 @@ fn substitute_generic(
         // `Get(result, "groups")` is not `undefined`. A pattern with no names has no
         // `groups` property at all, so the callback gets 5 arguments rather than 6
         // (`Symbol.replace/fn-invoke-args` counts them).
-        let groups = match result.as_object() {
-            Some(hit) => interp
-                .get_property(hit, "groups")?
-                .unwrap_or(Value::Undefined),
-            None => Value::Undefined,
-        };
-        if !matches!(groups, Value::Undefined) {
-            args.push(groups);
+        if !matches!(named_captures, Value::Undefined) {
+            args.push(named_captures);
         }
         // 14.c.ix: the *result* of the call is `ToString`-ed, keeping any unpaired surrogate
         // it produced.
@@ -1670,14 +1696,6 @@ fn substitute_generic(
         // A non-callable replacement was coerced by the caller; reaching here would mean the
         // two decisions disagreed.
         return Err(interp.type_error("replacement was neither callable nor coerced"));
-    };
-    // 14.d.ii: `namedCaptures` is `Get(result, "groups")`, and `undefined` means "no named
-    // groups at all", which is what makes `$<y>` literal rather than empty.
-    let named_captures = match result.as_object() {
-        Some(hit) => interp
-            .get_property(hit, "groups")?
-            .unwrap_or(Value::Undefined),
-        None => Value::Undefined,
     };
     // §22.1.3.19.1 steps 2–3: `namedCaptures` is `Get(result, "groups")`, and when it is not
     // `undefined` it is **`ToObject`-ed right away** — so `groups: null` is a `TypeError`
@@ -1778,7 +1796,10 @@ fn initialise(
     let Some(parsed) = Flags::parse(flags) else {
         return Err(invalid_pattern(interp, String::new(), "flags"));
     };
-    let regex = match Regex::compile(&compile_text(source), parsed) {
+    let regex = match Regex::compile(
+        &compile_text(source, parsed.unicode || parsed.unicode_sets),
+        parsed,
+    ) {
         Ok(regex) => regex,
         Err(error) => {
             // The reference reports the engine's own message, not a generic one.

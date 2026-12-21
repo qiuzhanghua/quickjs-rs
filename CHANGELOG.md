@@ -1,3 +1,37 @@
+## v0.29.10 — 2026-12-21
+
+**P2 C4：修掉 `test/staging` 的 8 条 RegExp 构造顺序、`lastIndex` 重编译、替换 trace 与 Unicode 转义 parity gap，`staging` 1292 → 1300/1384（+8 / −0），parity gap 56 → 48。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+C4 是 `docs/p2-plan.md` 的第四批：8 条失败都在可观察的 RegExp 边界。构造器本应先快照模式与标志、再读取 `new.target.prototype`、最后才对 source/flags 做 `ToString`；旧实现一边读属性一边转换，且在已有内部槽的 RegExp 上错误地重新 Get `source`/`flags`。`exec`/`replace` 在读取 `lastIndex` 之后没有重新取内部 matcher，`replace` 的替换 trace 顺序和空匹配处理也与规范不一致。Unicode 一侧则把原始孤立代理项和 `\uD83D` 这类转义混为一谈：字面量源码经 `eval` 的 `&str` 边界后，原始低代理被改写成 `\uDC38`，于是与前面的转义高代理配成了一个合法的代理对。
+
+### 改了什么
+
+- `RegExp` 构造器先执行一次 `IsRegExp(pattern)`。pattern 已有 `[[RegExpMatcher]]` 时直接快照内部 source/flags，不再 Get 被覆盖的 `source`/`flags`；其他 `IsRegExp` 对象在 `RegExpAlloc` 之前只 Get 原始值，`ToString` 留到 `RegExpInitialize`。`RegExpAlloc` 因此会在 flags 的 `toString` 之前读取 `new.target.prototype`。修 `sm/RegExp/constructor-ordering.js`、`sm/RegExp/constructor-ordering-2.js`。
+- `exec` 在读取并把 `lastIndex` 转成数字之后重新取对象的 RegExp 内部数据，观察 `valueOf` 中发生的重编译。修 `sm/RegExp/match-local-tolength-recompilation.js`。
+- `Symbol.replace` 按规范顺序执行 `lastIndex` 读取、匹配和替换，空匹配按 `AdvanceStringIndex` 推进；命名捕获在替换前一次取好，不再在每次替换时重新读取。修 `sm/RegExp/replace-local-tolength-recompilation.js`、`sm/RegExp/replace-trace.js`。
+- 正则 parser 接受 `\u{...}` 形式的代理项码点，并允许严格模式字符类里的 `-` 转义；`compile_text` 在 `u`/`v` 模式下把孤立代理项写成 braced escape，避免其与相邻转义意外配对。修 `sm/RegExp/unicode-braced.js`、`sm/RegExp/unicode-disallow-extended.js`。
+- `eval` 的源文本转换新增正则字面量感知：先用一个等宽占位符跑 parser 取得 `u`/`v` 字面量的字节范围，范围外的孤立代理项仍写成 `\uXXXX`，范围内的写成 `\u{XXXX}`。这保留了“原始代理项不能配对、相邻两个转义可以配对”的区别。修 `sm/RegExp/unicode-class-raw.js`、`sm/RegExp/unicode-raw.js`。
+- 为取得上述字面量范围，`quickjs-parse` 新增公开函数 `regex_literal_spans`；`docs/api-surface.txt` 同步到新的 API 快照。
+- `RegExp` 构造器改用 `new_native_ctor` 注册，以保留 `new.target`。版本号与 7 个发布 crate 的说明、内部依赖 pin 升到 `0.29.10`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test262`（`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1292 → 1300/1384  (+8 / −0); reference 1310/1383
+                56 → 48 parity gaps, 38 ours ahead, 36 both fail
+intl402          3386/3394    (+0 / −0)
+```
+
+C4 清单的 8 条为 `sm/RegExp/constructor-ordering.js`、`match-local-tolength-recompilation.js`、`replace-local-tolength-recompilation.js`、`replace-trace.js`、`unicode-braced.js`、`unicode-disallow-extended.js`、`unicode-class-raw.js`、`unicode-raw.js`。`constructor-ordering-2.js` 是同一根因的追加用例，也一并修复；`sm/RegExp` 目录现在 87/87 runnable pass。下一个批次是 C5（Set，4 条）。
+
 ## v0.29.9 — 2026-12-21
 
 **P2 C3：修掉 `test/staging` 的 6 条 BigInt、Date、String 数值/文本边界 parity gap，`staging` 1286 → 1292/1384（+6 / −0），parity gap 62 → 56。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
