@@ -17,7 +17,7 @@
 ## 总览
 
 78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条，v0.29.8 完成 C2 后剩 62 条，
-v0.29.9 完成 C3 后剩 56 条，v0.29.10 完成 C4 后剩 48 条）：
+v0.29.9 完成 C3 后剩 56 条，v0.29.10 完成 C4 后剩 48 条，v0.29.11 完成 C5 后剩 44 条）：
 
 | 批次 | 主题 | 条数 | 状态 |
 |---|---|---:|---|
@@ -25,7 +25,7 @@ v0.29.9 完成 C3 后剩 56 条，v0.29.10 完成 C4 后剩 48 条）：
 | C2 | Object / Proxy / Reflect 的属性不变式与 receiver | 7 | **完成（v0.29.8）** |
 | C3 | BigInt、Date、String 的数值/文本边界 | 6 | **完成（v0.29.9）** |
 | C4 | RegExp 匹配、替换与 Unicode 编译 | 8 | **完成（v0.29.10）** |
-| C5 | Set 的四个集合方法 | 4 | 未开始 |
+| C5 | Set 的四个集合方法 | 4 | **完成（v0.29.11）** |
 | C6 | 迭代器关闭、Iterator helpers、TypedArray、显式资源管理 | 13 | 未开始 |
 | C7 | 语法/早期错误、函数/生成器/async/eval/词法环境长尾 | 31 | 未开始 |
 
@@ -163,7 +163,7 @@ parser 接受代理项码点的 `\u{...}` 与严格模式字符类里的 `-`；`
 `built-ins` **18406/18406**、`language` **23740/23740** 均逐用例 +0 / −0，`intl402`
 **3386/3394** 逐用例 +0 / −0。
 
-## C5 — Set 的四个集合方法
+## C5 — Set 的四个集合方法（完成，v0.29.11）
 
 `union` / `intersection` / `isSubsetOf` / `symmetricDifference` 的完整提案语义和代理日志
 顺序；这四个不能只补方法名，必须把 `GetSetRecord`、迭代器和日志顺序一起对齐。清单：
@@ -172,6 +172,17 @@ parser 接受代理项码点的 `\u{...}` 与严格模式字符类里的 `-`；`
 - `test/staging/sm/Set/is-subset-of.js`
 - `test/staging/sm/Set/symmetric-difference.js`
 - `test/staging/sm/Set/union.js`
+
+`union` / `symmetricDifference` 先调用 other 的 `keys()` 并读取其 `next`，再复制 receiver
+作为结果初值；`next` getter 对 receiver 的清空/重填因此进入结果。`intersection` 与
+`isSubsetOf` 改为按实时 `[[SetData]]` 槽位遍历 receiver：每次回调前重新读内容，跳过删除
+留下的 tombstone，看到追加或重加后的键；`intersection` 对 after-`has` 仍存在的键用
+`contains_key` 去重，`isSubsetOf` 在 `has` 返回 false 时提前停止。取得迭代器与逐项遍历拆成
+`set_record_keys_iter` / `record_keys_iter_until`，提前停止时仍走 `IteratorClose`。
+
+复跑：`test/staging` 从 1300/1384 到 **1304/1384**（+4 / −0），parity gap 48 → **44**；
+`sm/Set` 7/7 runnable pass；`built-ins` **18406/18406**、`language` **23740/23740** 均逐用例
++0 / −0，`intl402` **3386/3394** 逐用例 +0 / −0。
 
 ## C6 — 迭代器关闭、Iterator helpers、TypedArray、显式资源管理
 

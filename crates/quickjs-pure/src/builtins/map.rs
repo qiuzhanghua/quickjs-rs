@@ -19,7 +19,7 @@
 //! iterator implementation in the engine, and no test here distinguishes the two.
 
 use crate::builtins::{arg, define_method, install_species_accessor, method};
-use crate::interp::{Interp, JsResult, WellKnown};
+use crate::interp::{Interp, Iterator, JsResult, WellKnown};
 use crate::object::{JsObject, Property};
 use crate::value::Value;
 use js_gc::Gc;
@@ -686,28 +686,41 @@ impl SetRecord {
     }
 }
 
-/// The keys a set-like object yields: `record.keys()` then iterate it to exhaustion.
+/// Create `record.keys()`'s iterator, including the observable read of its `next` property.
 ///
-/// Only for the methods that have to see *every* key (`union`, `symmetricDifference`). The
-/// ones that may stop early (`intersection`, `isSupersetOf`, `isDisjointFrom`) walk
-/// incrementally instead — see [`set_record_keys_until`] — because stopping is observable:
-/// the iterator's `return` runs, and `isDisjointFrom/set-like-iter-return` counts both
-/// `next` and `return` calls.
-fn set_record_keys(interp: &mut Interp<'_>, record: &SetRecord) -> JsResult<Vec<Value>> {
+/// `union` and `symmetricDifference` need this separate from walking it: they seed their
+/// result with a copy of the receiver *after* acquiring the iterator, and a `next` getter
+/// is allowed to mutate the receiver. The methods that may stop early
+/// (`intersection`, `isSupersetOf`, `isDisjointFrom`) instead walk incrementally — see
+/// [`set_record_keys_until`] — because stopping runs the iterator's `return`
+/// (`isDisjointFrom/set-like-iter-return` counts both `next` and `return` calls).
+fn set_record_keys_iter(interp: &mut Interp<'_>, record: &SetRecord) -> JsResult<Iterator> {
     // The receiver, not `undefined`: `keys` is a method on the *argument*, so it needs the
     // argument as `this` — passing `undefined` made `Set.prototype.keys` report "method
     // called on a non-collection" for a perfectly good Set.
     let iterator = interp.call_value(record.keys.clone(), record.receiver.clone(), Vec::new())?;
     // `GetIteratorFromMethod` (§7.4.2), not an `@@iterator` lookup: `keys()` has already
-    // answered with the iterator itself.
-    let iterator = interp.iterator_from_method(iterator)?;
-    let mut out = Vec::new();
+    // answered with the iterator itself. This also reads the iterator's `next` property,
+    // which is observable and may mutate the receiver before the result is seeded.
+    interp.iterator_from_method(iterator)
+}
+
+/// Walk an already-acquired `keys` iterator, letting the caller stop early.
+fn record_keys_iter_until(
+    interp: &mut Interp<'_>,
+    iterator: &Iterator,
+    mut visit: impl FnMut(&mut Interp<'_>, &Value) -> JsResult<bool>,
+) -> JsResult<()> {
     loop {
-        let (key, done) = interp.iterator_step(&iterator)?;
+        let (key, done) = interp.iterator_step(iterator)?;
         if done {
-            return Ok(out);
+            return Ok(());
         }
-        out.push(key);
+        if !visit(interp, &key)? {
+            // `IteratorClose` with a normal completion, so an error from `return` *does*
+            // propagate — unlike the throwing path, which keeps the original error.
+            return interp.close_iterator(iterator);
+        }
     }
 }
 
@@ -719,19 +732,35 @@ fn set_record_keys(interp: &mut Interp<'_>, record: &SetRecord) -> JsResult<Vec<
 fn set_record_keys_until(
     interp: &mut Interp<'_>,
     record: &SetRecord,
+    visit: impl FnMut(&mut Interp<'_>, &Value) -> JsResult<bool>,
+) -> JsResult<()> {
+    let iterator = set_record_keys_iter(interp, record)?;
+    record_keys_iter_until(interp, &iterator, visit)
+}
+
+/// Walk the receiver's live `[[SetData]]`, re-reading it before each step.
+///
+/// The set methods specify "for each element e of O.[[SetData]]", not a snapshot: a `has`
+/// callback may delete the current key, append a new one, or delete and re-add one. A
+/// deleted slot is skipped; a re-added key is visited again at its new position.
+fn receiver_keys_until(
+    interp: &mut Interp<'_>,
+    this: &Value,
     mut visit: impl FnMut(&mut Interp<'_>, &Value) -> JsResult<bool>,
 ) -> JsResult<()> {
-    let iterator = interp.call_value(record.keys.clone(), record.receiver.clone(), Vec::new())?;
-    let iterator = interp.iterator_from_method(iterator)?;
+    let (object, _) = this_set(interp, this)?;
+    let mut index = 0usize;
     loop {
-        let (key, done) = interp.iterator_step(&iterator)?;
-        if done {
+        let slots = object.collection_slots().unwrap_or_default();
+        let Some(slot) = slots.get(index) else {
             return Ok(());
-        }
+        };
+        index += 1;
+        let Some((key, _)) = slot.clone() else {
+            continue;
+        };
         if !visit(interp, &key)? {
-            // `IteratorClose` with a normal completion, so an error from `return` *does*
-            // propagate — unlike the throwing path, which keeps the original error.
-            return interp.close_iterator(&iterator);
+            return Ok(());
         }
     }
 }
@@ -813,14 +842,15 @@ fn intersection(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     let (_, entries) = this_set(interp, &this)?;
     let mut kept = Vec::new();
     if (entries.len() as f64) <= record.size {
-        for (key, _) in &entries {
+        receiver_keys_until(interp, &this, |interp, key| {
             if record.has(interp, key)? {
                 // `SetDataHas` again after the user call: `has` may have deleted `key`.
-                if receiver_has(interp, &this, key)? {
+                if receiver_has(interp, &this, key)? && !contains_key(&kept, key) {
                     kept.push(key.clone());
                 }
             }
-        }
+            Ok(true)
+        })?;
     } else {
         // `keys` order, but each key checked against the *current* receiver.
         set_record_keys_until(interp, &record, |interp, key| {
@@ -869,13 +899,18 @@ fn difference(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
 fn union(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (_, _) = this_set(interp, &this)?;
     let record = set_record(interp, &arg(args, 0))?;
+    // Acquire `other.keys()` and read its `next` *before* copying the receiver: either
+    // observation can mutate the receiver, and this is the order `union` specifies
+    // (`union/set-like-class-mutation`).
+    let iterator = set_record_keys_iter(interp, &record)?;
     let (_, entries) = this_set(interp, &this)?;
     let mut keys: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
-    for key in set_record_keys(interp, &record)? {
-        if !contains_key(&keys, &key) {
-            keys.push(key);
+    record_keys_iter_until(interp, &iterator, |_, key| {
+        if !contains_key(&keys, key) {
+            keys.push(key.clone());
         }
-    }
+        Ok(true)
+    })?;
     set_of(interp, keys)
 }
 
@@ -895,9 +930,13 @@ fn union(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
 fn symmetric_difference(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (_, _) = this_set(interp, &this)?;
     let record = set_record(interp, &arg(args, 0))?;
+    // As in `union`, the keys iterator (including its `next` read) is created before the
+    // receiver is copied; a `next` getter that clears and refills the receiver is visible
+    // in the result (`symmetricDifference/set-like-class-mutation`).
+    let iterator = set_record_keys_iter(interp, &record)?;
     let (_, entries) = this_set(interp, &this)?;
     let mut kept: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
-    set_record_keys_until(interp, &record, |interp, key| {
+    record_keys_iter_until(interp, &iterator, |interp, key| {
         if receiver_has(interp, &this, key)? {
             kept.retain(|existing| !existing.same_value_zero(key));
         } else if !contains_key(&kept, key) {
@@ -916,20 +955,21 @@ fn is_subset_of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     if (entries.len() as f64) > record.size {
         return Ok(Value::Bool(false));
     }
-    for (key, _) in entries {
-        // Re-read before each probe and again after it. The order is
-        // `Has(O, key)` *after* `has` — so a key `has` deleted is skipped, not asked
-        // about, and the answer is still `true`
-        // (`isSubsetOf/set-like-class-mutation`: `has("a")` deletes `c`, and `c` must never
-        // be passed to `has`).
-        if !receiver_has(interp, &this, &key)? {
-            continue;
+    let mut answer = true;
+    receiver_keys_until(interp, &this, |interp, key| {
+        // Re-read before each probe: a key `has` deleted is skipped, not asked about, and
+        // the answer is still `true` (`isSubsetOf/set-like-class-mutation`: `has("a")`
+        // deletes `c`, and `c` must never be passed to `has`).
+        if !receiver_has(interp, &this, key)? {
+            return Ok(true);
         }
-        if !record.has(interp, &key)? {
-            return Ok(Value::Bool(false));
+        if !record.has(interp, key)? {
+            answer = false;
+            return Ok(false);
         }
-    }
-    Ok(Value::Bool(true))
+        Ok(true)
+    })?;
+    Ok(Value::Bool(answer))
 }
 
 /// `Set.prototype.isSupersetOf(other)` — §24.2.3.14.

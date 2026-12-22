@@ -1,3 +1,34 @@
+## v0.29.11 — 2026-12-22
+
+**P2 C5：修掉 `test/staging` 的 4 条 Set 集合方法 parity gap，`staging` 1300 → 1304/1384（+4 / −0），parity gap 48 → 44。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+C5 是 `docs/p2-plan.md` 的第五批：4 条失败都在 `union` / `intersection` / `isSubsetOf` / `symmetricDifference` 的实时数据与可观察顺序。规范要求这些方法在迭代 receiver 或取得 other 的 `keys` 迭代器之后，每次用户回调之前重新观察集合内容；旧实现先把 receiver 的键复制成快照，或在复制 receiver 之后才取得 other 的 keys 迭代器。于是 `has`/`next` getter 删除、重加或清空元素时，结果看到了过时的快照：迭代器遗漏追加的键、重复保留已删除后重加的键，`union` / `symmetricDifference` 在 `next` getter 改完 receiver 后仍以修改前的副本起算。
+
+### 改了什么
+
+- 新增 `receiver_keys_until`：按实时 `[[SetData]]` 槽位逐项遍历，每次回调前重新读取集合内容；删除留下的 tombstone 被跳过，追加或删除后重加的键会按新槽位再次出现。`intersection` 的 receiver 分支和 `isSubsetOf` 都改用它，不再遍历旧快照。
+- `intersection` 在 `has` 返回 true 后再次确认键仍在 receiver 中，并用 `contains_key` 去重，避免“删除后重加”的键在结果中出现两次；`isSubsetOf` 在 `has` 返回 false 时立即停止并返回 false。
+- 拆开“取得 keys 迭代器”和“逐项走迭代器”：`set_record_keys_iter` 负责调用 `other.keys()` 并执行 `iterator_from_method`（包括可观察的 `next` 读取），`record_keys_iter_until` 负责后续遍历并支持提前停止后 `IteratorClose`。`union` / `symmetricDifference` 先取得迭代器，再复制 receiver 作为结果初值，与规范顺序一致。
+- 版本号与 7 个发布 crate 的说明、内部依赖 pin 升到 `0.29.11`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test262`（`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1300 → 1304/1384  (+4 / −0); reference 1310/1383
+                48 → 44 parity gaps, 38 ours ahead, 36 both fail
+intl402          3386/3394    (+0 / −0)
+```
+
+C5 清单的 4 条为 `sm/Set/intersection.js`、`sm/Set/is-subset-of.js`、`sm/Set/symmetric-difference.js`、`sm/Set/union.js`。`sm/Set` 目录现在 7/7 runnable pass。下一个批次是 C6（迭代器关闭、Iterator helpers、TypedArray、显式资源管理）。
+
 ## v0.29.10 — 2026-12-21
 
 **P2 C4：修掉 `test/staging` 的 8 条 RegExp 构造顺序、`lastIndex` 重编译、替换 trace 与 Unicode 转义 parity gap，`staging` 1292 → 1300/1384（+8 / −0），parity gap 56 → 48。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
