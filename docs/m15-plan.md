@@ -522,7 +522,7 @@ S6 把 B6/B7 的符号做完了，S7 剩下的不是符号而是**证据**：
 | 风险 | 对策 |
 |---|---|
 | 47 位指针假设 | S2 里断言；不满足时回退分配，不静默 |
-| `extern "C"` 里 panic | v0.29.16 起每个入口经 `ffi::guard`；按返回形状取 fallback，有 context 时记 pending `InternalError`（NFR-5，见 `docs/p3-plan.md` S2） |
+| `extern "C"` 里 panic | v0.29.16 起每个入口经 `ffi::guard`；按返回形状取 fallback，有 context 时记 pending `InternalError`。v0.29.17 起执行期压力由默认 `cargo test` 的 `runtime_fuzz`、CLI limit 测试与可选的 `scripts/fuzz-execute.py` 覆盖；原生栈、GC 深链与 ArrayBuffer 记账均有回归（NFR-5，见 `docs/p3-plan.md` S2/S3） |
 | 引用计数与 `Rc` 双计数不一致 → 提前释放或泄漏 | S5 用 `bjson_test_reference` 的环状引用当压力用例；再补一个"建→dup→free→free"的循环 10 万次不涨内存的测试 |
 | `-rdynamic` 在现代链接器上让哈希表膨胀、启动变慢 | 只在 `qjs` 二进制上开，且 M15 完成后重跑 `scripts/bench.sh --assert` 确认启动 < 2 ms |
 | 把 ABI 层做成"能链接就算过" | 验收判据写死为"三个 JS 驱动的 stdout/stderr/退出码与参考逐字节一致"，不接受"能加载" |

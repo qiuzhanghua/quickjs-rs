@@ -199,3 +199,64 @@ fn a_weak_edge_does_not_keep_a_cycle_alive() {
     assert_eq!(heap.live_count(), 0);
     assert!(watcher.is_expired(), "the weak handle outlives its target");
 }
+
+#[test]
+fn a_deep_chain_is_released_iteratively() {
+    // Dropping a long chain used to recurse through the Rust stack: the parent's drop
+    // finalized its child, whose drop finalized its child, and so on. The collector's mark
+    // loop was already iterative, but ordinary reference-count release was not, so a deep
+    // object graph could abort the host while being freed. Keep the chain far deeper than a
+    // default 2 MiB test thread can recurse through.
+    let heap = Heap::new();
+    let drops = drops();
+    let mut chain = Gc::new(&heap, Leaf::new(&drops));
+    for _ in 0..100_000 {
+        let next = Gc::new(&heap, Leaf::new(&drops));
+        *next.child.borrow_mut() = Some(chain);
+        chain = next;
+    }
+    drop(chain);
+    assert_eq!(drops.get(), 100_001);
+    assert_eq!(heap.live_count(), 0);
+    assert_eq!(heap.allocated_bytes(), 0);
+}
+
+#[test]
+fn a_queued_release_keeps_its_header_alive_for_weak_handles() {
+    // Field order matters: the strong child is dropped first and queued, then the weak
+    // handle to the same child is dropped while the value is still waiting to be
+    // finalized. The queue has to hold a strong count until it drains, or the weak drop
+    // would free the header the release loop is about to use.
+    struct Node {
+        child: Option<Gc<Node>>,
+        watcher: Option<js_gc::WeakGc<Node>>,
+    }
+    impl Trace for Node {
+        fn trace(&self, tracer: &mut Tracer) {
+            self.child.trace(tracer);
+            self.watcher.trace(tracer);
+        }
+    }
+
+    let heap = Heap::new();
+    let mut node = Gc::new(
+        &heap,
+        Node {
+            child: None,
+            watcher: None,
+        },
+    );
+    for _ in 0..8 {
+        let watcher = node.downgrade();
+        node = Gc::new(
+            &heap,
+            Node {
+                child: Some(node),
+                watcher: Some(watcher),
+            },
+        );
+    }
+    drop(node);
+    assert_eq!(heap.live_count(), 0);
+    assert_eq!(heap.allocated_bytes(), 0);
+}

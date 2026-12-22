@@ -230,6 +230,28 @@ impl JsObject {
         self.data.borrow_mut().kind = ObjectKind::ArrayBuffer(storage);
     }
 
+    /// Make this object an `ArrayBuffer` and report its bytes to `heap`.
+    ///
+    /// [`set_array_buffer`](Self::set_array_buffer) cannot do this itself because it has no
+    /// heap handle, and the bytes become part of the heap's accounting only when the object
+    /// is registered.  A buffer is registered as an ordinary object first and turned into an
+    /// `ArrayBuffer` afterwards, so without this second step the backing store would be
+    /// missing from `allocated` until collection, while collection still subtracts it.
+    ///
+    /// The capacity (not the length) is charged, matching [`JsObject::external_bytes`].
+    pub fn set_array_buffer_accounted(
+        &self,
+        heap: &js_gc::Heap,
+        storage: Rc<RefCell<BufferStorage>>,
+    ) {
+        let before = self
+            .array_buffer_storage()
+            .map_or(0, |old| old.borrow().bytes.capacity());
+        let after = storage.borrow().bytes.capacity();
+        self.set_array_buffer(storage);
+        heap.adjust_payload(after as isize - before as isize);
+    }
+
     /// The live entries of this object, when it is a `Map` or a `Set`.
     ///
     /// Tombstones are skipped, so this is what every *reader* wants. A live iterator must

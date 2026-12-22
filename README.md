@@ -12,7 +12,7 @@
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
 - 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
-- 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15、S2 在 v0.29.16 完成）
+- 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15、S2 在 v0.29.16、S3 在 v0.29.17 完成）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -26,6 +26,12 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.17**（patch）—— **P3 S3：执行期与资源压力 fuzz，P3 完成。** 默认
+  `cargo test` 跑确定性 `runtime_fuzz`（30 个压力片段 + 96 个种子变异 case，内存/栈/
+  interrupt 预算）；新增可选 `scripts/fuzz-execute.py`，本轮 1,000 case 0 finding。
+  修复生成器/async 原生栈递归、GC 深链递归释放、ArrayBuffer/TypedArray 长度与记账、
+  bjson 反序列化 OOM；`test/built-ins`、`test/language`、`test/staging` 逐用例
+  +0 / −0，`intl402` 无变化。
 - 📌 **v0.29.16**（patch）—— **P3 S2：C ABI 全部 223 个 `extern "C"` 导出加统一的
   `catch_unwind` 边界，按返回形状返回约定 fallback。** 有 context 的入口把 panic 记为
   pending `InternalError`，保留已有异常与默认 panic hook 诊断；无 context 的入口返回

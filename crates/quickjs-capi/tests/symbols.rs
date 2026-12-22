@@ -2498,3 +2498,50 @@ fn a_host_block_is_released_at_collection_not_at_creation() {
     // Freed by the callback above, so the Rust side must not touch it again.
     std::mem::forget(block);
 }
+
+#[test]
+fn array_buffer_c_allocations_fail_safely_and_the_context_recovers() {
+    let engine = Engine::new();
+    // SAFETY: every value is released, and the runtime/context stay live for the whole test.
+    unsafe {
+        // A length above the engine's 2 GiB index limit is a range error before any
+        // allocation, so a null block is safe here even though the caller passes no storage.
+        let too_long = quickjs::buffers::JS_NewArrayBuffer(
+            engine.context,
+            std::ptr::null_mut(),
+            i32::MAX as usize + 1,
+            None,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert!(
+            too_long.is_exception(),
+            "oversized length must be an exception"
+        );
+        let text = engine.pending();
+        assert!(
+            text.contains("invalid array buffer length"),
+            "unexpected error: {text}"
+        );
+
+        // The C-side allocation path checks the engine's memory budget before asking the
+        // allocator. With 1 MiB allowed, a 16 MiB copy must be a catchable C exception, not
+        // an abort in `Vec` growth or a Rust panic across `extern "C"`.
+        quickjs::state::JS_SetMemoryLimit(engine.runtime, 1 << 20);
+        let bytes = vec![0u8; 16 << 20];
+        let copy =
+            quickjs::bjson::JS_NewArrayBufferCopy(engine.context, bytes.as_ptr(), bytes.len());
+        assert!(copy.is_exception(), "OOM must be an exception");
+        // Raise the limit before reading the exception as a string: that conversion itself
+        // needs allocations and would otherwise fail for the wrong reason.
+        quickjs::state::JS_SetMemoryLimit(engine.runtime, usize::MAX);
+        let text = engine.pending();
+        assert!(text.contains("out of memory"), "unexpected error: {text}");
+
+        // The failed allocation left the context reusable, including its ArrayBuffer path.
+        assert_eq!(engine.eval_text("1 + 1"), "2");
+        let small = quickjs::bjson::JS_NewArrayBufferCopy(engine.context, bytes.as_ptr(), 64);
+        assert!(!small.is_exception(), "small copy after recovery");
+        quickjs::runtime::release(small);
+    }
+}

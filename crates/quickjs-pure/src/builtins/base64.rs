@@ -593,9 +593,12 @@ fn new_uint8(interp: &mut Interp<'_>, bytes: &[u8]) -> JsResult<Gc<JsObject>> {
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let buffer = interp.new_object(Some(buffer_proto));
-    buffer.set_array_buffer(std::rc::Rc::new(std::cell::RefCell::new(
-        crate::object::BufferStorage::fixed(bytes.to_vec()),
-    )));
+    buffer.set_array_buffer_accounted(
+        interp.heap,
+        std::rc::Rc::new(std::cell::RefCell::new(
+            crate::object::BufferStorage::fixed(bytes.to_vec()),
+        )),
+    );
     let proto = interp
         .realm
         .typed_array_protos

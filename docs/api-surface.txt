@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4192 promised, 1125 internal, 5317 reachable.
+// Totals: 4194 promised, 1125 internal, 5319 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -1713,9 +1713,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1614 promised, 74 internal
+# quickjs-pure (lib `quickjs`) — 1616 promised, 74 internal
 
-## promised (1614 items)
+## promised (1616 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2156,6 +2156,7 @@ quickjs::JsObject::proxy_state() | fn(&self) -> Option<ProxyRef>
 quickjs::JsObject::reference() | fn(&self) -> Option<RefTarget>
 quickjs::JsObject::regexp() | fn(&self) -> Option<crate::builtins::regexp::RegExpData>
 quickjs::JsObject::set_array_buffer() | fn(&self, storage: Rc<RefCell<BufferStorage>>)
+quickjs::JsObject::set_array_buffer_accounted() | fn(&self, heap: &js_gc::Heap, storage: Rc<RefCell<BufferStorage>>)
 quickjs::JsObject::set_class_constructor() | fn(&self, yes: bool)
 quickjs::JsObject::set_collection() | fn(&self, heap: &js_gc::Heap, entries: Vec<(Value, Value)>, is_set: bool)
 quickjs::JsObject::set_collection_slots() | fn(&self, heap: &js_gc::Heap, entries: Vec<Option<(Value, Value)>>, is_set: bool)
@@ -3105,6 +3106,7 @@ quickjs::object::JsObject::proxy_state() | fn(&self) -> Option<ProxyRef>
 quickjs::object::JsObject::reference() | fn(&self) -> Option<RefTarget>
 quickjs::object::JsObject::regexp() | fn(&self) -> Option<crate::builtins::regexp::RegExpData>
 quickjs::object::JsObject::set_array_buffer() | fn(&self, storage: Rc<RefCell<BufferStorage>>)
+quickjs::object::JsObject::set_array_buffer_accounted() | fn(&self, heap: &js_gc::Heap, storage: Rc<RefCell<BufferStorage>>)
 quickjs::object::JsObject::set_class_constructor() | fn(&self, yes: bool)
 quickjs::object::JsObject::set_collection() | fn(&self, heap: &js_gc::Heap, entries: Vec<(Value, Value)>, is_set: bool)
 quickjs::object::JsObject::set_collection_slots() | fn(&self, heap: &js_gc::Heap, entries: Vec<Option<(Value, Value)>>, is_set: bool)

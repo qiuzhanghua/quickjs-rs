@@ -38,7 +38,10 @@ pub fn new_array_buffer(interp: &mut Interp<'static>, bytes: Vec<u8>) -> Gc<JsOb
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let object = interp.new_object(Some(proto));
-    object.set_array_buffer(Rc::new(RefCell::new(BufferStorage::fixed(bytes))));
+    object.set_array_buffer_accounted(
+        interp.heap,
+        Rc::new(RefCell::new(BufferStorage::fixed(bytes))),
+    );
     object
 }
 
@@ -58,9 +61,12 @@ pub fn new_array_buffer_with_release(
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let object = interp.new_object(Some(proto));
-    object.set_array_buffer(Rc::new(RefCell::new(BufferStorage::fixed_with_release(
-        bytes, release,
-    ))));
+    object.set_array_buffer_accounted(
+        interp.heap,
+        Rc::new(RefCell::new(BufferStorage::fixed_with_release(
+            bytes, release,
+        ))),
+    );
     object
 }
 

@@ -400,6 +400,17 @@ pub struct Heap {
     /// A `Cell` because a limit is set once by the host and read on every allocation, and
     /// because [`Heap::fits`] may need to collect, which takes `&self`.
     memory_limit: Cell<Option<usize>>,
+    /// Boxes whose last strong handle has gone, waiting to be finalized.
+    ///
+    /// Finalizing a chain of values used to recurse through the Rust stack: dropping a
+    /// parent dropped its `Gc` fields, which finalized their pointees, and so on. A deep
+    /// (but ordinary) object chain therefore overflowed the host stack while being freed,
+    /// even though the collector itself marks iteratively. The queue turns that recursion
+    /// into one loop.
+    pending_releases: RefCell<Vec<NonNull<Header>>>,
+    /// Whether [`Heap::drain_releases`] is already on the stack, so nested drops only
+    /// append and the outermost one keeps draining.
+    releasing: Cell<bool>,
 }
 
 impl Default for Heap {
@@ -420,6 +431,8 @@ impl Heap {
             threshold: Cell::new(usize::MAX),
             memory_limit: Cell::new(None),
             trace: RefCell::new(None),
+            pending_releases: RefCell::new(Vec::new()),
+            releasing: Cell::new(false),
         }
     }
 
@@ -454,6 +467,34 @@ impl Heap {
             && let Some(callback) = slot.as_mut()
         {
             callback(event);
+        }
+    }
+
+    /// Queue a box whose strong count has just reached zero and finalize it iteratively.
+    ///
+    /// `releasing` makes the queue re-entrant: a value being finalized can drop `Gc`
+    /// fields, and those drops only enqueue their own pointees while the outermost loop
+    /// continues. That is what keeps a deep object chain from recursing through Rust.
+    fn defer_release(&self, h: NonNull<Header>) {
+        self.pending_releases.borrow_mut().push(h);
+        if self.releasing.replace(true) {
+            return;
+        }
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _reset = Reset(&self.releasing);
+        loop {
+            let next = self.pending_releases.borrow_mut().pop();
+            let Some(next) = next else {
+                break;
+            };
+            // SAFETY: the box's last strong handle was dropped and the queue holds the
+            // finalization; no other code can reach the value while it is being released.
+            unsafe { release(next) };
         }
     }
 
@@ -1000,10 +1041,17 @@ fn dec_strong(h: NonNull<Header>) {
     let header = unsafe { h.as_ref() };
     let strong = header.strong.get();
     debug_assert!(strong > 0, "Gc strong count underflow");
-    header.strong.set(strong - 1);
     if strong == 1 {
-        // SAFETY: we just dropped the last reference.
-        unsafe { release(h) };
+        // The box no longer has a strong reference, but it must not be finalized by
+        // recursing through this drop: freeing a deep chain would overflow the Rust stack.
+        // The heap's release queue drains it iteratively instead. The count stays at one
+        // so the queue itself holds the box: a `WeakGc` dropped before the queue drains
+        // must not free a header whose value is still waiting to be finalized.
+        // SAFETY: caller guarantees the header is live and its heap outlives it.
+        let heap = unsafe { header.heap.as_ref() };
+        heap.defer_release(h);
+    } else {
+        header.strong.set(strong - 1);
     }
 }
 

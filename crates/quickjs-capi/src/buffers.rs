@@ -30,6 +30,7 @@
 use core::ffi::{c_int, c_void};
 
 use engine::Value;
+use engine::interp::{JsResult, Signal};
 
 use crate::atoms::Atom;
 use crate::builtins_typed;
@@ -106,12 +107,6 @@ pub unsafe extern "C" fn JS_NewArrayBuffer(
         let Some(context) = (unsafe { ctx.as_ref() }) else {
             return jsvalue::EXCEPTION;
         };
-        let bytes: Vec<u8> = if buf.is_null() {
-            vec![0; len]
-        } else {
-            // SAFETY: the caller guarantees `len` readable bytes.
-            unsafe { core::slice::from_raw_parts(buf, len) }.to_vec()
-        };
         // The callback is attached to the storage and runs when *that* dies, which is when the
         // reference runs it too. The closure captures the raw pointers, and the C API's contract
         // is what makes that sound: `buf` belongs to the library from this call until `free_func`
@@ -124,15 +119,35 @@ pub unsafe extern "C" fn JS_NewArrayBuffer(
                 unsafe { free_func(opaque, buf) };
             }) as Box<dyn FnOnce()>
         });
-        context.with_current_interp(|interp| {
+        let result = context.with_current_interp(move |interp| -> JsResult<Value> {
+            if len > i32::MAX as usize {
+                return Err(interp.range_error("invalid array buffer length"));
+            }
+            // A C caller can pass a length the machine cannot serve; `vec![0; len]` and
+            // `to_vec` abort in that case, so both the runtime limit and the allocator are
+            // asked first. The C ABI reports this as the exception `JS_NewArrayBuffer` owes.
+            interp.reserve(len)?;
+            let mut bytes: Vec<u8> = Vec::new();
+            if bytes.try_reserve_exact(len).is_err() {
+                return Err(Signal::Throw(
+                    interp.make_error("InternalError", "out of memory"),
+                ));
+            }
+            if buf.is_null() {
+                bytes.resize(len, 0);
+            } else {
+                // SAFETY: the caller guarantees `len` readable bytes.
+                bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(buf, len) });
+            }
             let buffer = match release {
                 Some(release) => {
                     builtins_typed::new_array_buffer_with_release(interp, bytes, release)
                 }
                 None => builtins_typed::new_array_buffer(interp, bytes),
             };
-            jsvalue_of(Value::Object(buffer))
-        })
+            Ok(Value::Object(buffer))
+        });
+        runtime::result_value(context, result)
     })
 }
 
@@ -153,12 +168,19 @@ pub unsafe extern "C" fn JS_DetachArrayBuffer(ctx: *mut JsContext, obj: JsValue)
         let Some(storage) = object.array_buffer_storage() else {
             return;
         };
-        let mut storage = storage.borrow_mut();
-        // `transfer()`'s semantics: the bytes stop being reachable through this buffer, and every
-        // view over it starts answering zero length. Freeing them here rather than clearing is
-        // what makes the detach observable as an allocation drop.
-        storage.bytes = Vec::new();
-        storage.detached = true;
+        let before = {
+            let mut storage = storage.borrow_mut();
+            // `transfer()`'s semantics: the bytes stop being reachable through this buffer, and
+            // every view over it starts answering zero length. Freeing them here rather than
+            // clearing is what makes the detach observable as an allocation drop.
+            let before = storage.bytes.capacity();
+            storage.bytes = Vec::new();
+            storage.detached = true;
+            before
+        };
+        // Detaching drops the bytes, so the payload the heap was charged for them has to go
+        // with them; otherwise `JS_MemoryUsage` drifts upwards after every detach.
+        object.heap().adjust_payload(-(before as isize));
     })
 }
 

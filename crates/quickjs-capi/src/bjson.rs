@@ -31,6 +31,7 @@
 use std::collections::HashMap;
 
 use engine::builtins::typedarray::ELEMENT_TYPES;
+use engine::interp::{JsResult, Signal};
 use engine::object::{BufferStorage, JsObject, PropertyKey, ViewLength};
 use engine::{Gc, Interp, Value};
 
@@ -525,12 +526,27 @@ impl<'a, 'h, 'i> Reader<'a, 'h, 'i> {
                 // Registered before the bytes are read, for the same reason the array is:
                 // the index is first-sighting order on both sides.
                 self.created.push(buffer.clone());
-                let bytes = self.bytes(byte_length)?.to_vec();
+                let raw = self.bytes(byte_length)?;
+                // `byte_length` is bounded by the input buffer, but the caller's input is
+                // not part of the engine heap. Check the memory budget before copying so a
+                // deserialised buffer cannot silently exceed `JS_SetMemoryLimit`, and use a
+                // fallible allocation so Rust's OOM handler is never reached.
+                self.interp
+                    .reserve(raw.len())
+                    .map_err(|_| "out of memory".to_string())?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(raw.len())
+                    .map_err(|_| "out of memory".to_string())?;
+                bytes.extend_from_slice(raw);
                 let storage = match max {
                     Some(max) => BufferStorage::resizable(bytes, max),
                     None => BufferStorage::fixed(bytes),
                 };
-                buffer.set_array_buffer(std::rc::Rc::new(std::cell::RefCell::new(storage)));
+                buffer.set_array_buffer_accounted(
+                    self.interp.heap,
+                    std::rc::Rc::new(std::cell::RefCell::new(storage)),
+                );
                 Ok(Value::Object(buffer))
             }
             TAG_TYPED_ARRAY => {
@@ -685,6 +701,10 @@ pub unsafe extern "C" fn JS_ReadObject(
         let read = context.with_current_interp(|interp| read(interp, input, flags));
         match read {
             Ok(value) => jsvalue_of(value),
+            Err(message) if message == "out of memory" => {
+                runtime::throw_error(context, "InternalError", &message);
+                jsvalue::EXCEPTION
+            }
             Err(message) => runtime::throw_error(context, "TypeError", &message),
         }
     })
@@ -761,23 +781,33 @@ pub unsafe extern "C" fn JS_NewArrayBufferCopy(
             runtime::throw_error(context, "TypeError", "null pointer");
             return jsvalue::EXCEPTION;
         }
-        let bytes = if len == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: the caller guarantees `len` readable bytes.
-            unsafe { std::slice::from_raw_parts(buf, len) }.to_vec()
-        };
-        context.with_current_interp(|interp| {
+        let result = context.with_current_interp(|interp| -> JsResult<Value> {
+            if len > i32::MAX as usize {
+                return Err(interp.range_error("invalid array buffer length"));
+            }
+            interp.reserve(len)?;
+            let mut bytes: Vec<u8> = Vec::new();
+            if bytes.try_reserve_exact(len).is_err() {
+                return Err(Signal::Throw(
+                    interp.make_error("InternalError", "out of memory"),
+                ));
+            }
+            if len != 0 {
+                // SAFETY: the caller guarantees `len` readable bytes.
+                bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(buf, len) });
+            }
             let proto = interp
                 .realm
                 .array_buffer_proto
                 .clone()
                 .unwrap_or_else(|| interp.realm.object_proto.clone());
             let buffer = interp.new_object(Some(proto));
-            buffer.set_array_buffer(std::rc::Rc::new(std::cell::RefCell::new(
-                BufferStorage::fixed(bytes),
-            )));
-            jsvalue_of(Value::Object(buffer))
-        })
+            buffer.set_array_buffer_accounted(
+                interp.heap,
+                std::rc::Rc::new(std::cell::RefCell::new(BufferStorage::fixed(bytes))),
+            );
+            Ok(Value::Object(buffer))
+        });
+        runtime::result_value(context, result)
     })
 }

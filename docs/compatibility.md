@@ -39,14 +39,14 @@ decision someone has to make rather than work someone has to do; the third is a 
 
    | crate | promised | internal |
    |---|---|---|
-   | `quickjs-pure` | 1614 | 74 |
+   | `quickjs-pure` | 1616 | 74 |
    | `quickjs-intl` | 1313 | 0 |
    | `quickjs-compile` | 597 | 342 |
    | `quickjs-capi` | 284 | 375 |
    | `quickjs-parse` | 241 | 334 |
    | `quickjs-regexp` | 98 | 0 |
    | `quickjs-gc` | 45 | 0 |
-   | **total** | **4192** | **1125** |
+   | **total** | **4194** | **1125** |
 
    `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
    (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1313

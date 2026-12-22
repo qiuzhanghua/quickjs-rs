@@ -694,9 +694,10 @@ fn new_array_buffer(interp: &mut Interp<'_>, bytes: Vec<u8>) -> Gc<JsObject> {
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let object = interp.new_object(Some(proto));
-    object.set_array_buffer(Rc::new(RefCell::new(
-        quickjs::object::BufferStorage::fixed(bytes),
-    )));
+    object.set_array_buffer_accounted(
+        interp.heap,
+        Rc::new(RefCell::new(quickjs::object::BufferStorage::fixed(bytes))),
+    );
     object
 }
 

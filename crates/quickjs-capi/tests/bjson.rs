@@ -389,6 +389,51 @@ fn a_date_round_trips_as_a_date() {
     );
 }
 
+#[test]
+fn a_deserialised_buffer_respects_the_memory_limit() {
+    let engine = Engine::new();
+    // A valid fixed ArrayBuffer carrying 4 MiB. The input block lives in the C caller's
+    // memory, so only an explicit check makes the copy obey the engine's 1 MiB budget.
+    const LENGTH: usize = 4 << 20;
+    let mut bytes = vec![1, 12]; // VERSION, TAG_ARRAY_BUFFER
+    let mut length = LENGTH as u64;
+    loop {
+        let mut byte = (length & 0x7f) as u8;
+        length >>= 7;
+        if length == 0 {
+            bytes.push(byte);
+            break;
+        }
+        byte |= 0x80;
+        bytes.push(byte);
+    }
+    bytes.push(0); // not resizable
+    bytes.resize(bytes.len() + LENGTH, 0);
+
+    // SAFETY: the runtime/context are live and the limit is a plain runtime setting.
+    unsafe { quickjs::state::JS_SetMemoryLimit(engine.runtime, 1 << 20) };
+    let restored = engine.read(&bytes, 0);
+    assert!(restored.is_exception(), "the copy must respect the limit");
+    // Reading the exception as text allocates, so restore the limit first.
+    unsafe { quickjs::state::JS_SetMemoryLimit(engine.runtime, usize::MAX) };
+    let text = engine.pending_text();
+    assert!(
+        text.contains("InternalError") && text.contains("out of memory"),
+        "unexpected error: {text}"
+    );
+
+    // The failed read left the context usable, and a small buffer still round trips.
+    assert_eq!(engine.text("1 + 1"), "2");
+    let small = engine.eval("new ArrayBuffer(8)");
+    let bytes = engine.write(small, 0).expect("writing a small buffer");
+    // SAFETY: `small` is a new reference.
+    unsafe { runtime::release(small) };
+    let restored = engine.read(&bytes, 0);
+    assert!(!restored.is_exception(), "small buffer after recovery");
+    // SAFETY: the restored value is a new reference.
+    unsafe { runtime::release(restored) };
+}
+
 impl Engine {
     /// Round trip `source` and answer `JSON.stringify(restored)`.
     fn round_trip_json(&self, source: &str) -> String {

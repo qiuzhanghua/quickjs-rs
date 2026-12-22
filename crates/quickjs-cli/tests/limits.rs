@@ -284,3 +284,86 @@ fn the_default_stack_budget_is_finite() {
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stdout, "stack overflow\n");
 }
+
+/// Typed arrays and ArrayBuffers are script-sized requests too: before the length was
+/// bounded, `new Uint8Array(100_000_000)` ignored a 4M limit and went straight to the
+/// allocator. Both shapes have to stop at the same limit and with the same error as the
+/// reference.
+#[test]
+fn array_buffer_allocations_respect_the_memory_limit() {
+    assert_same_as_reference(
+        "memory-array-buffer",
+        r#"
+        for (const make of [
+            () => new ArrayBuffer(100000000),
+            () => new Uint8Array(100000000),
+        ]) {
+            try { make() } catch (e) { print(e.name, "|", e.message) }
+        }
+        "#,
+        &["--memory-limit", "4M"],
+    );
+}
+
+/// The index limit is not the machine's allocation limit: lengths above `INT32_MAX` are
+/// `RangeError`s, never a wrapped negative `.byteLength` or `.length`. `maxByteLength` has
+/// the same boundary and its own message.
+#[test]
+fn array_buffer_lengths_above_the_index_limit_are_range_errors() {
+    assert_same_as_reference(
+        "array-buffer-index-limit",
+        r#"
+        const cases = [
+            () => new ArrayBuffer(4294967296),
+            () => new ArrayBuffer(2147483648),
+            () => new Uint8Array(3000000000),
+            () => new ArrayBuffer(0, { maxByteLength: 4294967296 }),
+        ];
+        for (const make of cases) {
+            try { make() } catch (e) { print(e.name, "|", e.message) }
+        }
+        "#,
+        &[],
+    );
+}
+
+/// A failed construction must not leave the context poisoned. The reference throws a
+/// catchable error and the next allocation in the same script still works; an engine that
+/// aborts, or that latches the failure, fails this case.
+#[test]
+fn a_failed_array_buffer_allocation_leaves_the_context_usable() {
+    assert_same_as_reference(
+        "memory-array-buffer-recovery",
+        r#"
+        try { new ArrayBuffer(100000000) } catch (e) { print(e.name, "|", e.message) }
+        const b = new ArrayBuffer(16);
+        const v = new Uint8Array(b);
+        v[3] = 42;
+        print(b.byteLength, v[3]);
+        "#,
+        &["--memory-limit", "4M"],
+    );
+}
+
+/// Recursive generators and recursive async functions consume frames without a plain
+/// function-call loop; the stack budget has to cover both the same way the reference does.
+#[test]
+fn the_stack_limit_covers_recursive_generators_and_async() {
+    assert_same_as_reference(
+        "stack-generator",
+        r#"
+        function* g(n) { yield n; yield* g(n + 1) }
+        try { for (const x of g(0)) {} }
+        catch (e) { print(e.name, "|", e.message) }
+        "#,
+        &["--stack-size", "64k"],
+    );
+    assert_same_as_reference(
+        "stack-async",
+        r#"
+        async function f() { await f() }
+        f().catch(e => print(e.name, "|", e.message));
+        "#,
+        &["--stack-size", "64k"],
+    );
+}

@@ -1006,6 +1006,16 @@ const OOM_HYSTERESIS: usize = 64 * 1024;
 /// The stack budget when the host sets none: the reference's `JS_DEFAULT_STACK_SIZE`.
 pub const DEFAULT_STACK_SIZE: usize = 1024 * 1024;
 
+/// An address inside the current host stack frame.
+///
+/// Taking the address of a local is safe and forces it into memory, so the value follows
+/// the host stack pointer closely enough to measure native recursion. The comparison uses
+/// the absolute distance, which works whether the stack grows up or down.
+fn host_stack_pointer() -> usize {
+    let probe = 0u8;
+    std::ptr::addr_of!(probe) as usize
+}
+
 /// How many instructions run between polls of [`Interp::interrupt`].
 ///
 /// The reference's `JS_INTERRUPT_COUNTER_INIT`, so a handler that counts polls sees the same
@@ -1593,6 +1603,16 @@ pub struct Interp<'a> {
     /// and this engine lands in the same neighbourhood — measured, not fudged, by
     /// `crates/quickjs-cli/tests/limits.rs`.
     pub stack_limit: usize,
+    /// Where the host stack pointed while this interpreter was built.
+    ///
+    /// Ordinary JavaScript calls are frames, not Rust calls, so they never consume this
+    /// budget. Generator and async resumption is the exception: `next()`, `yield*`, and
+    /// the initial synchronous part of an async call re-enter [`Self::step_generator`]
+    /// through native builtins. A chain of those is native recursion, and the frame-cost
+    /// budget alone undercounts it. Measuring the host stack keeps the configured limit
+    /// tied to what can actually abort the process, the same job the reference gives
+    /// `js_check_stack_overflow`.
+    native_stack_base: usize,
     /// The most frames that may be live at once, whatever the byte budget says.
     ///
     /// A second bound for a reason the reference does not have: our frames cost less than
@@ -1820,6 +1840,7 @@ impl<'a> Interp<'a> {
             // `JS_DEFAULT_STACK_SIZE`, which is what `qjs` uses when `--stack-size` is
             // absent.
             stack_limit: DEFAULT_STACK_SIZE,
+            native_stack_base: host_stack_pointer(),
             max_frames: MAX_FRAMES,
             jobs: std::collections::VecDeque::new(),
             tasks: Vec::new(),
@@ -11578,6 +11599,18 @@ impl<'a> Interp<'a> {
                 }
             }
             GeneratorPhase::SuspendedYield => {}
+        }
+
+        // Resuming a generator can recurse through native builtins (`yield*`, the
+        // synchronous prefix of an async call). Those frames already count against the
+        // value-slot budget, but that budget is not native stack, and an embedding with a
+        // small worker stack must get the same `InternalError` the reference gives rather
+        // than an abort. The check is after the completed/start-exception cases so a
+        // generator that does no work still answers without touching the native stack.
+        if self.native_stack_base.abs_diff(host_stack_pointer()) > self.stack_limit {
+            return Err(Signal::Throw(
+                self.make_error("InternalError", "stack overflow"),
+            ));
         }
 
         let Some(mut detached) = state.frame.take() else {

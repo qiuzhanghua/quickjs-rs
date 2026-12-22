@@ -21,7 +21,7 @@ P1（M17 平帧）在 v0.29.6 完成，P2（`test/staging` parity gap）在 v0.2
 |---|---|---|
 | S1 | Rust 宿主回调 panic 边界；解析器确定性 mutation fuzz；深嵌套栈溢出修复 | **完成（v0.29.15）** |
 | S2 | C ABI 所有 `extern "C"` 入口的 `catch_unwind` 边界与逐返回类型 fallback | **完成（v0.29.16）** |
-| S3 | 执行期 / 资源压力 fuzz、OOM / `--stack-size` 压力、发现项修复 | 未开始 |
+| S3 | 执行期 / 资源压力 fuzz、OOM / `--stack-size` 压力、发现项修复 | **完成（v0.29.17）** |
 
 每批的共同要求：
 
@@ -78,6 +78,9 @@ S1 只解决了 Rust `HostFn` 闭包的 panic，不能据此宣称 NFR-5 已全�
 - C ABI 的 `extern "C"` 入口还没有统一 `catch_unwind` 边界（S2）。
 - 执行期 fuzz、OOM、深层 JS 递归的对抗性压力还没系统化（S3）；现有 `--stack-size`
   测试覆盖了运行期预算，但 P3 还要在 fuzz 条件下复验。
+
+以上两项已分别由 S2（v0.29.16）与 S3（v0.29.17）闭合；这段保留的是 S1 时点的边界
+说明。
 
 ## S2 — C ABI 的 `catch_unwind` 边界（完成，v0.29.16）
 
@@ -155,25 +158,79 @@ fallback。每次注入后检查 pending exception 是 `InternalError`、清掉�
 ### 明确未声称
 
 - 边界只捕获 unwind；abort、SIGSEGV 和栈溢出仍不能被它捕获，这些由 S3 的预算/压力测试
-  继续处理。
+  处理（已在 v0.29.17 完成，见下）。
 - 若 panic 发生在导出函数已经部分修改对象之后，barrier 仍会返回 fallback 并保留诊断，
   但不承诺被修改对象处于事务性一致状态；它承诺的是不发生跨 C ABI 的 unwinding，以及
   有 context 时把失败记入 pending exception。
-- NFR-5 尚未全达标：执行期 fuzz、OOM 与 `--stack-size` 的对抗性压力属于 S3。
+- S2 时点 NFR-5 尚未全达标：执行期 fuzz、OOM 与 `--stack-size` 的对抗性压力属于 S3；
+  S3 已在 v0.29.17 补齐，见下。
 
-## S3 — 执行期与资源压力 fuzz（未开始）
+## S3 — 执行期与资源压力 fuzz（完成，v0.29.17）
 
-目标：把「解析器不 panic」推进到「运行脚本不 panic、不逃出栈/内存预算」。
+目标：把「解析器不 panic」推进到「运行脚本不 panic、不逃出栈/内存预算」。本批同时补齐了
+NFR-5 的执行期部分和 NFR-10 的执行期 fuzz 目标。
 
-- 在 `quickjs-pure` 增加确定性的执行期 smoke fuzz：输入来自受控的源片段或种子变异，
-  用 `Interp::interrupt` 给每次执行设步数/时间预算，用 `set_memory_limit` 和
-  `set_stack_size` 设资源上限；区分「脚本抛异常」「预算中断」和「宿主 panic/abort」。
-- 复跑 test262 语料驱动的 compile fuzz 之上，增加执行 fuzz 的可选脚本；任何 finding
-  保存可重放样本、种子和触发命令。默认 `cargo test` 只保留秒级 smoke。
-- 压力项：极深 JS 递归、递归生成器/async、超大数组与对象、字符串重复、TypedArray/
-  ArrayBuffer 边界、OOM 路径；验证 `--stack-size` 与内存上限在嵌入和 CLI 两条路都生效。
-- 每个真实 finding 按根因修复并留回归测试；不用提高上限或把测试加 `#[ignore]` 代替修复。
+### 确定性 smoke（默认门禁）
 
-完成判据：默认 `cargo test` 的运行期 smoke 与 `--stack-size` 压力通过；可选语料 fuzz 有
-可重放样本；`check.sh` exit 0；两个主套件与 `test/staging` 逐用例无回退；NFR-5 的
-Rust/C 两个 panic 边界和 NFR-10 的 fuzz 目标都有仓库内实现与证据。
+- 新增 `crates/quickjs-pure/tests/runtime_fuzz.rs`。30 个受控片段覆盖极深 JS 递归、递归
+  生成器/`async`、自引用 `generator`、超大数组/对象、字符串重复、TypedArray/
+  ArrayBuffer 长度与 transfer、OOM 路径、无限循环与普通脚本异常；固定种子再做 96 个
+  字符变异 case。每个 case 新建 Runtime，`set_memory_limit(4 MiB)`、
+  `set_stack_size(64 KiB)`，并用 `Interp::interrupt` 每 200 次轮询打断；外层
+  `catch_unwind` 只用于发现宿主 panic，之后先 GC 再执行 `1 + 1` 验证 context 仍可用。
+- 同一文件另有 4 条定向测试：深层递归/生成器/async 的栈预算、内存压力是可 catch 的
+  引擎错误、interrupt 预算能停住死循环且不会粘住下一条脚本、普通脚本异常不算宿主失败。
+  这些测试都在默认 `cargo test` 中运行。
+- `crates/quickjs-cli/tests/limits.rs` 增至 14 条：新增 ArrayBuffer 的分配记账、长度上限、
+  失败后可用性，以及递归生成器/async 的 CLI 栈限制回归。
+- `crates/quickjs-capi/tests/bjson.rs` 增加反序列化大 buffer 的内存上限回归；`symbols.rs`
+  增加 C 分配入口长度/内存失败后可恢复的回归。C ABI 的 panic 边界仍由 S2 的 16 条
+  `ffi` 测试覆盖。
+
+### 发现项与修复
+
+- **生成器/async 的原生栈递归**：`yield*` 与 `async` 递归在 `step_generator` 里一层层
+  调用宿主函数，旧的 JS 帧深度/步数限制拦不住，64 KiB 预算下会 SIGABRT。`Interp` 现在
+  在构造时记录宿主栈指针，`step_generator` 在真正进入下一步前比较当前栈指针与基址，
+  超过 `stack_limit` 就抛出可 catch 的 `InternalError: stack overflow`。CLI 在
+  `ulimit -s 2048` 下运行递归生成器/async 不再 abort。
+- **GC 深链的递归释放**：标记过程是迭代式的，但最后一个强引用释放时沿 `drop` 递归回收
+  子对象；无限对象链在 2 MiB 测试线程栈上会 SIGABRT。`Heap` 增加
+  `pending_releases` 队列，`dec_strong` 把最后一个引用的释放延后，由 `defer_release`
+  迭代排空，避免释放路径递归。回归：100,001 节点链 drop 后 `drops=100001`、
+  `live_count=0`、`allocated_bytes=0`；带 weak handle 的延迟释放另有测试。
+- **ArrayBuffer/TypedArray 记账与长度边界**：纯 Rust 内建、`quickjs-host` 与 C API 的
+  ArrayBuffer 存储统一走 `set_array_buffer_accounted`；长度或 `maxByteLength` 超过
+  `i32::MAX` 时在 `OrdinaryCreateFromConstructor` 之后抛 `RangeError`，分配前先做内存
+  预检。`transfer` 先建新对象再 detach，失败保留源 buffer；bjson 反序列化在复制前
+  `reserve` 并用 `try_reserve_exact`，OOM 转为 `InternalError: out of memory`。
+- **一条真实崩溃链的 C API 回归**：`JS_NewArrayBufferCopy` 请求超限时返回
+  `JS_EXCEPTION` 而不是 abort；恢复限制后 context 能继续求值并创建小 buffer。
+
+### 可选语料执行 fuzz
+
+- 新增 `scripts/fuzz-execute.py`（不进 `check.sh`）。它从 test262 `language`/`built-ins`
+  取出小于 8 KiB 的源码，按种子做字符变异，逐例以
+  `qjs --memory-limit 16M --stack-size 64k` 在子进程执行；脚本异常不算 finding，信号、
+  abort、Rust panic 或宿主超时才记 finding。finding 保存 `case.js`、`finding.txt`、
+  `reproduce.sh` 与直接触发命令到 `target/fuzz-execute-findings/`。
+- 本轮跑了 1,000 个 case（seed 20260707，8 jobs，16M/64k）与 50 个 case
+  （seed 1，4 jobs），均 0 finding、exit 0。保存路径用合成的超时引擎单独验证过，确认
+  三类文件都写出；这不等于该轮跑出了真实引擎崩溃。
+- CLI 没有 instruction-budget 选项，因此该脚本里的 timeout 是宿主观察；确定性的
+  `Interp::interrupt` 预算由上面的 `runtime_fuzz` 覆盖。
+
+### 明确未声称
+
+- fuzz 是抽样，不是「任意脚本永不 abort」的证明；C ABI 的 `catch_unwind` 不捕获
+  abort/SIGSEGV，栈溢出必须由解析深度、JS 帧预算和原生栈预算在到达之前拒绝。
+- 原生栈预算依赖宿主线程的实际可用栈；默认门禁在 Linux x64 的测试线程上验证，其他平台
+  仍由 CI 的默认 `cargo test` 覆盖已实现的预算路径，没有声称跨平台栈尺寸等价。
+- 超时 finding 只说明该样本在该宿主上超时，需先在确定性 interrupt 预算下复现才能归为
+  引擎问题；本轮 1,000 个样本没有产生真实 finding。
+- 没有提高任何既有上限，也没有用 `#[ignore]` 隐藏压力测试。
+
+完成判据均已满足：默认 `cargo test` 的运行期 smoke 与 `--stack-size` 压力通过；可选语料
+fuzz 有可重放样本机制；`check.sh` exit 0；两个主套件与 `test/staging` 逐用例无回退；
+NFR-5 的 Rust/C 两个 panic 边界、执行期资源预算和 NFR-10 的执行期 fuzz 目标都有仓库内
+实现与证据。

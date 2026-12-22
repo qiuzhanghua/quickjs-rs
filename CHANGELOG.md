@@ -1,3 +1,101 @@
+## v0.29.17 — 2026-12-22
+
+**P3 S3：执行期与资源压力 fuzz，P3 完成。** 默认 `cargo test` 新增确定性 `runtime_fuzz`
+（30 个压力片段 + 96 个种子变异 case，内存、栈与 interrupt 预算）；修复递归生成器/async
+的原生栈溢出、GC 深链的递归释放、ArrayBuffer/TypedArray 长度与记账、bjson 反序列化
+OOM。新增可选 `scripts/fuzz-execute.py`，本轮 1,000 个 test262 变异 case 0 finding。
+`./scripts/check.sh` exit 0；两个主套件、`test/staging` 与 `intl402` 逐用例 +0 / −0，
+`test/staging` 对参考实现的 parity gap 仍为 0（[`docs/p3-plan.md`](docs/p3-plan.md)）。**patch**。
+
+### 为什么
+
+P3 前两批只闭合了 Rust 宿主回调、解析器和 C ABI 的 panic 边界；脚本仍可以靠深层 JS
+递归、递归生成器/async、超长 ArrayBuffer 或内存压力把宿主带到 abort/SIGABRT，而没有
+一个默认门禁测试持续施加这些压力。NFR-5 要求 `--stack-size` 防爆栈与资源失败可恢复，
+NFR-10 要求仓库内有可在 `cargo test` 中运行的 fuzz 目标；只修 panic 边界不足以满足。
+
+S3 因此把压力分成两层：默认门禁里跑秒级的确定性执行 smoke，另提供依赖 test262 语料、
+逐例子进程执行的可选 fuzz。压力测试实际抓到并修掉了三条 abort 链：生成器/async 的
+原生栈递归、GC 释放无限对象链时的递归、以及 ArrayBuffer 长度/记账绕过内存限制的路径。
+
+### 改了什么
+
+- 新增 `crates/quickjs-pure/tests/runtime_fuzz.rs`：30 个受控片段覆盖深层 JS 递归、
+  递归生成器/`async`、超大数组/对象、字符串重复、ArrayBuffer/TypedArray 边界与
+  `transfer`、OOM、死循环和普通脚本异常；固定种子再做 96 个字符变异 case。每个 case
+  新建 Runtime，`set_memory_limit(4 MiB)`、`set_stack_size(64 KiB)`，并用
+  `Interp::interrupt` 每 200 次轮询打断；`catch_unwind` 只用于发现宿主 panic，之后先
+  GC 再执行 `1 + 1` 验证 context 仍可用。另有 4 条定向测试分别覆盖栈预算、内存压力、
+  interrupt 不粘住下一条脚本、普通脚本异常不是宿主失败。
+- 生成器/async 的原生层递归：`Interp` 构造时记录宿主栈基址，`step_generator` 在真正
+  取帧前比较当前栈指针，超过 `stack_limit` 抛出可 catch 的
+  `InternalError: stack overflow`。CLI 在 `ulimit -s 2048` 下跑递归生成器/async 不再
+  abort。
+- GC 深链释放：`Heap` 增加 `pending_releases` 队列，最后一个强引用不再沿 `drop` 递归
+  释放，而由 `defer_release` 迭代排空；weak handle 的延迟释放语义保留。回归链
+  100,001 个节点，drop 后 `live_count=0`、`allocated_bytes=0`。
+- ArrayBuffer/TypedArray：纯 Rust 内建、`quickjs-host` 与 C API 的存储统一走
+  `set_array_buffer_accounted`；长度和 `maxByteLength` 超过 `i32::MAX` 抛 `RangeError`，
+  分配前做内存预检；`transfer` 先建新对象再 detach，失败保留源 buffer。bjson
+  反序列化复制前 `reserve` 并使用 `try_reserve_exact`，OOM 转
+  `InternalError: out of memory`；`JS_NewArrayBufferCopy` 等 C 分配入口失败后 context
+  仍能继续求值。
+- 新增 `scripts/fuzz-execute.py`（不进 `check.sh`）：从 test262 `language`/`built-ins`
+  取小于 8 KiB 的源码做种子变异，逐例跑
+  `qjs --memory-limit 16M --stack-size 64k`；脚本异常不算 finding，信号、abort、Rust
+  panic 或宿主超时才记 finding，并把 `case.js`、`finding.txt`、`reproduce.sh` 保存到
+  `target/fuzz-execute-findings/`。
+- `crates/quickjs-capi/tests/bjson.rs` 增加大 buffer 反序列化的内存上限回归；
+  `symbols.rs` 增加 C 分配入口长度/内存失败后可恢复的回归；
+  `crates/quickjs-cli/tests/limits.rs` 增至 14 条，补 ArrayBuffer 与递归生成器/async
+  的 CLI 限制测试。
+- 更新 `docs/p3-plan.md` 的 S3 实现与明确未声称、`docs/requirements.md` 的 NFR-5/NFR-10
+  进度、`docs/m15-plan.md` 风险表、README；版本号与内部依赖 pin 升到 `0.29.17`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+```
+cargo test -p quickjs-pure --test runtime_fuzz            5 passed
+cargo test -p quickjs-gc                                 26 passed
+  cycles 12, deterministic 10, trace 4
+cargo test -p quickjs-cli --test limits                  14 passed
+cargo test -p quickjs-capi --test bjson                  10 passed
+cargo test -p quickjs-capi --test symbols                31 passed
+```
+
+可选执行 fuzz（`scripts/fuzz-execute.py`）：
+
+```
+1,000 cases, seed 20260707, 8 jobs, 16M/64k   0 findings, exit 0
+   50 cases, seed 1,        4 jobs, 16M/64k   0 findings, exit 0
+```
+
+保存路径用合成的超时引擎单独验证（`case.js`/`finding.txt`/`reproduce.sh` 均写出）；
+本轮 1,000 个样本没有产生真实引擎 finding。CLI 没有 instruction-budget 选项，因此脚本
+的超时是宿主观察；确定性的 `Interp::interrupt` 预算由 `runtime_fuzz` 覆盖。
+
+`test262`（同一 checkout `380d42b73e`；`intl402` 用 `QJS_EXPERIMENTAL=1` 与
+`--features intl,temporal`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1348/1384    (+0 / −0); 36 both-fail, parity gap 0
+intl402          3386/3394   (+0 / −0)
+```
+
+与参考实现的对齐没有新增缺口：`test/staging` 的 parity gap 仍为 0，38 条我们通过而参考
+失败、36 条两边都失败；本轮只增加资源压力回归，不改 JS 语义。
+
+### 明确未声称
+
+fuzz 是抽样，不证明任意脚本永不 abort。`catch_unwind` 不捕获 abort/SIGSEGV；栈溢出由
+解析深度、JS 帧预算和原生栈预算在到达前拒绝。原生栈预算依赖宿主线程实际可用栈，默认
+门禁在 Linux x64 测试线程上验证。超时 finding 只是宿主观察，需在确定性 interrupt 预算
+下复现才能归为引擎问题。没有提高既有上限，也没有用 `#[ignore]` 隐藏压力测试。
+
 ## v0.29.16 — 2026-12-22
 
 **P3 S2：C ABI 全部 223 个 `extern "C"` 导出加统一 `catch_unwind` 边界，按返回形状返回约定 fallback。** panic 不再越过 C ABI 栈帧；有 context 的入口记 pending `InternalError`，无 context 的入口返回 NULL / 安全失败值，默认 panic hook 仍输出诊断。`cargo test` 里可确定性触发各返回形状的注入 panic 并验证引擎随后仍可用；`./scripts/check.sh` exit 0，`test/built-ins`、`test/language`、`test/staging` 与 `intl402` 逐用例 +0 / −0。执行期与资源压力 fuzz 仍在 S3，**不是 NFR-5 全达标**（[`docs/p3-plan.md`](docs/p3-plan.md)）。**patch**。
