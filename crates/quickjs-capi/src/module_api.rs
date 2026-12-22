@@ -67,21 +67,23 @@ pub unsafe extern "C" fn JS_SetModulePrivateValue(
     m: *mut JsModuleDef,
     val: JsValue,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        // SAFETY: the C API consumes the reference whatever happens.
-        unsafe { runtime::release(val) };
-        return -1;
-    };
-    let Some(definition) = (unsafe { c_module(context, m) }) else {
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            // SAFETY: the C API consumes the reference whatever happens.
+            unsafe { runtime::release(val) };
+            return -1;
+        };
+        let Some(definition) = (unsafe { c_module(context, m) }) else {
+            // SAFETY: as above.
+            unsafe { runtime::release(val) };
+            return -1;
+        };
+        let value = unsafe { arg(val) }.unwrap_or(Value::Undefined);
         // SAFETY: as above.
         unsafe { runtime::release(val) };
-        return -1;
-    };
-    let value = unsafe { arg(val) }.unwrap_or(Value::Undefined);
-    // SAFETY: as above.
-    unsafe { runtime::release(val) };
-    definition.private = Some(value);
-    0
+        definition.private = Some(value);
+        0
+    })
 }
 
 /// `JS_GetModulePrivateValue`: the value [`JS_SetModulePrivateValue`] stored, or `undefined`.
@@ -94,16 +96,18 @@ pub unsafe extern "C" fn JS_GetModulePrivateValue(
     ctx: *mut JsContext,
     m: *mut JsModuleDef,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    match unsafe { c_module(context, m) } {
-        Some(definition) => match &definition.private {
-            Some(value) => jsvalue_of(value.clone()),
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        match unsafe { c_module(context, m) } {
+            Some(definition) => match &definition.private {
+                Some(value) => jsvalue_of(value.clone()),
+                None => jsvalue::UNDEFINED,
+            },
             None => jsvalue::UNDEFINED,
-        },
-        None => jsvalue::UNDEFINED,
-    }
+        }
+    })
 }
 
 /// `JS_GetModuleName`: the module's specifier, as an atom.
@@ -113,14 +117,16 @@ pub unsafe extern "C" fn JS_GetModulePrivateValue(
 /// `m` must come from `JS_NewCModule`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_GetModuleName(ctx: *mut JsContext, m: *mut JsModuleDef) -> Atom {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return crate::atoms::ATOM_NULL;
-    };
-    let Some(definition) = (unsafe { c_module(context, m) }) else {
-        return crate::atoms::ATOM_NULL;
-    };
-    let name = definition.name.clone();
-    crate::properties::with_atoms(context, |table| table.intern(&name))
+    crate::ffi::guard(ctx, 0, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return crate::atoms::ATOM_NULL;
+        };
+        let Some(definition) = (unsafe { c_module(context, m) }) else {
+            return crate::atoms::ATOM_NULL;
+        };
+        let name = definition.name.clone();
+        crate::properties::with_atoms(context, |table| table.intern(&name))
+    })
 }
 
 /// `JS_GetModuleNamespace`: the module namespace object.
@@ -139,33 +145,35 @@ pub unsafe extern "C" fn JS_GetModuleNamespace(
     ctx: *mut JsContext,
     m: *mut JsModuleDef,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(definition) = (unsafe { c_module(context, m) }) else {
-        return runtime::throw_error(context, "TypeError", "not a module of this context");
-    };
-    let exports: Vec<(String, Value)> = definition
-        .declared
-        .iter()
-        .map(|name| {
-            let value = definition
-                .values
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.clone())
-                .unwrap_or(Value::Undefined);
-            (name.clone(), value)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(definition) = (unsafe { c_module(context, m) }) else {
+            return runtime::throw_error(context, "TypeError", "not a module of this context");
+        };
+        let exports: Vec<(String, Value)> = definition
+            .declared
+            .iter()
+            .map(|name| {
+                let value = definition
+                    .values
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or(Value::Undefined);
+                (name.clone(), value)
+            })
+            .collect();
+        context.with_current_interp(|interp| {
+            let object = interp.new_object(Some(interp.realm.object_proto.clone()));
+            for (name, value) in exports {
+                // A namespace binding is read-only in the language, so the property is defined
+                // non-writable and enumerable — which is what `ns.x = 1` failing depends on.
+                let _ = interp.set_property(&object, &name, value);
+            }
+            jsvalue_of(Value::Object(object))
         })
-        .collect();
-    context.with_current_interp(|interp| {
-        let object = interp.new_object(Some(interp.realm.object_proto.clone()));
-        for (name, value) in exports {
-            // A namespace binding is read-only in the language, so the property is defined
-            // non-writable and enumerable — which is what `ns.x = 1` failing depends on.
-            let _ = interp.set_property(&object, &name, value);
-        }
-        jsvalue_of(Value::Object(object))
     })
 }
 
@@ -180,18 +188,20 @@ pub unsafe extern "C" fn JS_GetModuleNamespace(
 /// `m` must be null or a module of this context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_GetImportMeta(ctx: *mut JsContext, m: *mut JsModuleDef) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    if unsafe { c_module(context, m) }.is_some() {
-        // A C module has no `import.meta`: it was not parsed, so it has no meta properties.
-        return jsvalue::UNDEFINED;
-    }
-    // `import.meta` is built per module record and the engine keeps it on the module, which
-    // the C side never sees as a `Gc<JsObject>`; a caller reaching it goes through
-    // `JS_Eval` of `import.meta`, which is the same object a script would see.
-    let _ = context;
-    jsvalue::UNDEFINED
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        if unsafe { c_module(context, m) }.is_some() {
+            // A C module has no `import.meta`: it was not parsed, so it has no meta properties.
+            return jsvalue::UNDEFINED;
+        }
+        // `import.meta` is built per module record and the engine keeps it on the module, which
+        // the C side never sees as a `Gc<JsObject>`; a caller reaching it goes through
+        // `JS_Eval` of `import.meta`, which is the same object a script would see.
+        let _ = context;
+        jsvalue::UNDEFINED
+    })
 }
 
 /// `JS_GetScriptOrModuleName`: the file name of the code at `n_stack_levels` up.
@@ -208,16 +218,18 @@ pub unsafe extern "C" fn JS_GetScriptOrModuleName(
     ctx: *mut JsContext,
     n_stack_levels: c_int,
 ) -> Atom {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return crate::atoms::ATOM_NULL;
-    };
-    let level = n_stack_levels.max(0) as usize;
-    let name: Option<String> =
-        context.with_current_interp(|interp| interp.script_or_module_name_at(level));
-    match name {
-        Some(name) => crate::properties::with_atoms(context, |table| table.intern(&name)),
-        None => crate::atoms::ATOM_NULL,
-    }
+    crate::ffi::guard(ctx, 0, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return crate::atoms::ATOM_NULL;
+        };
+        let level = n_stack_levels.max(0) as usize;
+        let name: Option<String> =
+            context.with_current_interp(|interp| interp.script_or_module_name_at(level));
+        match name {
+            Some(name) => crate::properties::with_atoms(context, |table| table.intern(&name)),
+            None => crate::atoms::ATOM_NULL,
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -241,16 +253,18 @@ pub unsafe extern "C" fn JS_SetModuleLoaderFunc(
     module_loader: crate::cdefs::ModuleLoaderFunc,
     opaque: *mut c_void,
 ) {
-    let Some(runtime) = (unsafe { rt.as_ref() }) else {
-        return;
-    };
-    runtime.set_module_loader_hooks(runtime::ModuleLoaderHooks {
-        normalize: module_normalize,
-        loader: module_loader,
-        loader2: None,
-        check_attrs: None,
-        opaque,
-    });
+    crate::ffi::guard(core::ptr::null_mut(), (), || {
+        let Some(runtime) = (unsafe { rt.as_ref() }) else {
+            return;
+        };
+        runtime.set_module_loader_hooks(runtime::ModuleLoaderHooks {
+            normalize: module_normalize,
+            loader: module_loader,
+            loader2: None,
+            check_attrs: None,
+            opaque,
+        });
+    })
 }
 
 /// `JS_SetModuleLoaderFunc2`: the same, plus the import-attribute check.
@@ -266,16 +280,18 @@ pub unsafe extern "C" fn JS_SetModuleLoaderFunc2(
     module_check_attrs: crate::cdefs::ModuleCheckAttrs,
     opaque: *mut c_void,
 ) {
-    let Some(runtime) = (unsafe { rt.as_ref() }) else {
-        return;
-    };
-    runtime.set_module_loader_hooks(runtime::ModuleLoaderHooks {
-        normalize: module_normalize,
-        loader: None,
-        loader2: module_loader,
-        check_attrs: module_check_attrs,
-        opaque,
-    });
+    crate::ffi::guard(core::ptr::null_mut(), (), || {
+        let Some(runtime) = (unsafe { rt.as_ref() }) else {
+            return;
+        };
+        runtime.set_module_loader_hooks(runtime::ModuleLoaderHooks {
+            normalize: module_normalize,
+            loader: None,
+            loader2: module_loader,
+            check_attrs: module_check_attrs,
+            opaque,
+        });
+    })
 }
 
 /// `JS_LoadModule`: load and evaluate the module `basename` names.
@@ -289,28 +305,30 @@ pub unsafe extern "C" fn JS_LoadModule(
     basename: *const c_char,
     filename: *const c_char,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    // SAFETY: the caller guarantees NUL-terminated strings.
-    let specifier = unsafe {
-        c_text(if filename.is_null() {
-            basename
-        } else {
-            filename
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        // SAFETY: the caller guarantees NUL-terminated strings.
+        let specifier = unsafe {
+            c_text(if filename.is_null() {
+                basename
+            } else {
+                filename
+            })
+        };
+        let _ = basename;
+        context.with_context(|engine| match engine.eval_module(&specifier) {
+            Ok(value) => jsvalue_of(value),
+            Err(error) => {
+                // A module failure arrives as a rendered `Error`; the pending exception is a
+                // `SyntaxError` carrying that text, which is what `JS_GetException` hands back.
+                let text = error.to_string();
+                let error = engine.interp_mut().make_error("SyntaxError", &text);
+                context.set_pending(error);
+                jsvalue::EXCEPTION
+            }
         })
-    };
-    let _ = basename;
-    context.with_context(|engine| match engine.eval_module(&specifier) {
-        Ok(value) => jsvalue_of(value),
-        Err(error) => {
-            // A module failure arrives as a rendered `Error`; the pending exception is a
-            // `SyntaxError` carrying that text, which is what `JS_GetException` hands back.
-            let text = error.to_string();
-            let error = engine.interp_mut().make_error("SyntaxError", &text);
-            context.set_pending(error);
-            jsvalue::EXCEPTION
-        }
     })
 }
 
@@ -324,7 +342,7 @@ pub unsafe extern "C" fn JS_LoadModule(
 /// `obj` is ignored.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ResolveModule(_ctx: *mut JsContext, _obj: JsValue) -> c_int {
-    0
+    crate::ffi::guard(_ctx, -1, || 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -356,13 +374,17 @@ pub unsafe extern "C" fn JS_EvalThis(
     filename: *const c_char,
     eval_flags: c_int,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return crate::jsvalue::EXCEPTION;
-    };
-    // The receiver is borrowed, not consumed: `arg` decodes a copy of the engine handle.
-    let this = unsafe { crate::conversions::arg(this_obj) };
-    // SAFETY: the caller's contract is `JS_Eval`'s.
-    unsafe { crate::runtime::eval_with_this(context, input, input_len, filename, eval_flags, this) }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return crate::jsvalue::EXCEPTION;
+        };
+        // The receiver is borrowed, not consumed: `arg` decodes a copy of the engine handle.
+        let this = unsafe { crate::conversions::arg(this_obj) };
+        // SAFETY: the caller's contract is `JS_Eval`'s.
+        unsafe {
+            crate::runtime::eval_with_this(context, input, input_len, filename, eval_flags, this)
+        }
+    })
 }
 
 /// `JS_DetectModule`: whether `input` parses as a module rather than a script.
@@ -380,16 +402,18 @@ pub unsafe extern "C" fn JS_DetectModule(
     input: *const c_char,
     input_len: usize,
 ) -> crate::cdefs::Bool {
-    if input.is_null() {
-        return 0;
-    }
-    // SAFETY: the caller guarantees `input_len` readable bytes.
-    let bytes = unsafe { core::slice::from_raw_parts(input.cast::<u8>(), input_len) };
-    let source = String::from_utf8_lossy(bytes);
-    // The module grammar is the test: source that parses as a module but not as a script is a
-    // module, and source that parses as neither is a script (the reference's rule — detection
-    // is a hint for the caller, not a validation).
-    c_int::from(engine::is_module_source(&source))
+    crate::ffi::guard(core::ptr::null_mut(), 0, || {
+        if input.is_null() {
+            return 0;
+        }
+        // SAFETY: the caller guarantees `input_len` readable bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(input.cast::<u8>(), input_len) };
+        let source = String::from_utf8_lossy(bytes);
+        // The module grammar is the test: source that parses as a module but not as a script is a
+        // module, and source that parses as neither is a script (the reference's rule — detection
+        // is a hint for the caller, not a validation).
+        c_int::from(engine::is_module_source(&source))
+    })
 }
 
 /// `JS_WriteObject2`: `JS_WriteObject` plus the shared-`ArrayBuffer` table.
@@ -409,14 +433,16 @@ pub unsafe extern "C" fn JS_WriteObject2(
     psab_tab: *mut *mut *mut u8,
     psab_tab_len: *mut usize,
 ) -> *mut u8 {
-    if !psab_tab.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *psab_tab = std::ptr::null_mut() };
-    }
-    if !psab_tab_len.is_null() {
-        // SAFETY: as above.
-        unsafe { *psab_tab_len = 0 };
-    }
-    // SAFETY: the caller's contract is `JS_WriteObject`'s.
-    unsafe { crate::bjson::JS_WriteObject(ctx, psize, obj, flags) }
+    crate::ffi::guard(ctx, core::ptr::null_mut(), || {
+        if !psab_tab.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *psab_tab = std::ptr::null_mut() };
+        }
+        if !psab_tab_len.is_null() {
+            // SAFETY: as above.
+            unsafe { *psab_tab_len = 0 };
+        }
+        // SAFETY: the caller's contract is `JS_WriteObject`'s.
+        unsafe { crate::bjson::JS_WriteObject(ctx, psize, obj, flags) }
+    })
 }

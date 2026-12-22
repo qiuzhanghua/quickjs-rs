@@ -63,20 +63,22 @@ pub unsafe extern "C" fn JS_NewAtomLen(
     str: *const c_char,
     len: usize,
 ) -> Atom {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return crate::atoms::ATOM_NULL;
-    };
-    if str.is_null() && len != 0 {
-        return crate::atoms::ATOM_NULL;
-    }
-    let bytes: &[u8] = if len == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller guarantees `len` readable bytes.
-        unsafe { core::slice::from_raw_parts(str.cast::<u8>(), len) }
-    };
-    let text = String::from_utf8_lossy(bytes);
-    with_atoms(context, |table| table.intern(&text))
+    crate::ffi::guard(ctx, 0, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return crate::atoms::ATOM_NULL;
+        };
+        if str.is_null() && len != 0 {
+            return crate::atoms::ATOM_NULL;
+        }
+        let bytes: &[u8] = if len == 0 {
+            &[]
+        } else {
+            // SAFETY: the caller guarantees `len` readable bytes.
+            unsafe { core::slice::from_raw_parts(str.cast::<u8>(), len) }
+        };
+        let text = String::from_utf8_lossy(bytes);
+        with_atoms(context, |table| table.intern(&text))
+    })
 }
 
 /// `JS_NewAtom`: intern a NUL-terminated string.
@@ -86,12 +88,14 @@ pub unsafe extern "C" fn JS_NewAtomLen(
 /// `str` must be null or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_NewAtom(ctx: *mut JsContext, str: *const c_char) -> Atom {
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let text = unsafe { c_text(str) };
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return crate::atoms::ATOM_NULL;
-    };
-    with_atoms(context, |table| table.intern(&text))
+    crate::ffi::guard(ctx, 0, || {
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let text = unsafe { c_text(str) };
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return crate::atoms::ATOM_NULL;
+        };
+        with_atoms(context, |table| table.intern(&text))
+    })
 }
 
 /// `JS_NewAtomUInt32`: intern an unsigned 32-bit index.
@@ -101,11 +105,13 @@ pub unsafe extern "C" fn JS_NewAtom(ctx: *mut JsContext, str: *const c_char) -> 
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_NewAtomUInt32(ctx: *mut JsContext, number: u32) -> Atom {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return crate::atoms::ATOM_NULL;
-    };
-    let text = number.to_string();
-    with_atoms(context, |table| table.intern(&text))
+    crate::ffi::guard(ctx, 0, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return crate::atoms::ATOM_NULL;
+        };
+        let text = number.to_string();
+        with_atoms(context, |table| table.intern(&text))
+    })
 }
 
 /// `JS_DupAtom`: keep an atom alive.
@@ -115,7 +121,7 @@ pub unsafe extern "C" fn JS_NewAtomUInt32(ctx: *mut JsContext, number: u32) -> A
 /// check is for.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_DupAtom(_ctx: *mut JsContext, atom: Atom) -> Atom {
-    atom
+    crate::ffi::guard(_ctx, 0, || atom)
 }
 
 /// `JS_FreeAtom`: release an atom.
@@ -123,11 +129,15 @@ pub extern "C" fn JS_DupAtom(_ctx: *mut JsContext, atom: Atom) -> Atom {
 /// A no-op for the same reason [`JS_DupAtom`] is: atoms outlive every caller here, and
 /// invalidating one would make a module's static `JSAtom` unusable on its second call.
 #[unsafe(no_mangle)]
-pub extern "C" fn JS_FreeAtom(_ctx: *mut JsContext, _atom: Atom) {}
+pub extern "C" fn JS_FreeAtom(_ctx: *mut JsContext, _atom: Atom) {
+    crate::ffi::guard(_ctx, (), || {})
+}
 
 /// `JS_FreeAtomRT`: [`JS_FreeAtom`]'s runtime-level spelling.
 #[unsafe(no_mangle)]
-pub extern "C" fn JS_FreeAtomRT(_rt: *mut JsRuntime, _atom: Atom) {}
+pub extern "C" fn JS_FreeAtomRT(_rt: *mut JsRuntime, _atom: Atom) {
+    crate::ffi::guard(core::ptr::null_mut(), (), || {})
+}
 
 /// `JS_AtomToValue`: the atom's text as a string value, or `undefined` for `ATOM_NULL`.
 #[unsafe(no_mangle)]
@@ -136,15 +146,17 @@ pub extern "C" fn JS_FreeAtomRT(_rt: *mut JsRuntime, _atom: Atom) {}
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_AtomToValue(ctx: *mut JsContext, atom: Atom) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    // The reference answers `JS_UNDEFINED` for the null atom rather than throwing, and a
-    // caller that walks a property list depends on that.
-    let Some(text) = with_atoms(context, |table| table.text(atom).map(str::to_string)) else {
-        return jsvalue_of(Value::Undefined);
-    };
-    context.with_current_interp(|interp| jsvalue_of(interp.string(text)))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        // The reference answers `JS_UNDEFINED` for the null atom rather than throwing, and a
+        // caller that walks a property list depends on that.
+        let Some(text) = with_atoms(context, |table| table.text(atom).map(str::to_string)) else {
+            return jsvalue_of(Value::Undefined);
+        };
+        context.with_current_interp(|interp| jsvalue_of(interp.string(text)))
+    })
 }
 
 /// `JS_AtomToString`: [`JS_AtomToValue`] under its other name.
@@ -154,8 +166,10 @@ pub unsafe extern "C" fn JS_AtomToValue(ctx: *mut JsContext, atom: Atom) -> JsVa
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_AtomToString(ctx: *mut JsContext, atom: Atom) -> JsValue {
-    // SAFETY: the caller's contract is `JS_AtomToValue`'s.
-    unsafe { JS_AtomToValue(ctx, atom) }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        // SAFETY: the caller's contract is `JS_AtomToValue`'s.
+        unsafe { JS_AtomToValue(ctx, atom) }
+    })
 }
 
 /// `JS_AtomToCStringLen`: the atom's text as a `js_malloc` block.
@@ -169,28 +183,30 @@ pub unsafe extern "C" fn JS_AtomToCStringLen(
     plen: *mut usize,
     atom: Atom,
 ) -> *mut c_char {
-    if !plen.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *plen = 0 };
-    }
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    let Some(text) = with_atoms(context, |table| table.text(atom).map(str::to_string)) else {
-        return std::ptr::null_mut();
-    };
-    // SAFETY: `alloc_raw_zeroed` gives a zeroed block, so the terminator is already written.
-    let block = unsafe { crate::alloc::alloc_raw_zeroed(text.len() + 1) };
-    if block.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the block holds `text.len() + 1` writable bytes.
-    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), block, text.len()) };
-    if !plen.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *plen = text.len() };
-    }
-    block.cast()
+    crate::ffi::guard(ctx, core::ptr::null_mut(), || {
+        if !plen.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *plen = 0 };
+        }
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let Some(text) = with_atoms(context, |table| table.text(atom).map(str::to_string)) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: `alloc_raw_zeroed` gives a zeroed block, so the terminator is already written.
+        let block = unsafe { crate::alloc::alloc_raw_zeroed(text.len() + 1) };
+        if block.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the block holds `text.len() + 1` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), block, text.len()) };
+        if !plen.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *plen = text.len() };
+        }
+        block.cast()
+    })
 }
 
 /// `JS_ValueToAtom`: the atom for a value's property key.
@@ -200,25 +216,27 @@ pub unsafe extern "C" fn JS_AtomToCStringLen(
 /// `val` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ValueToAtom(ctx: *mut JsContext, val: JsValue) -> Atom {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return crate::atoms::ATOM_NULL;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        return crate::atoms::ATOM_NULL;
-    };
-    // A symbol is not an atom in this table, and the reference would answer an atom for its
-    // description — which is a lie about identity. Answering `ATOM_NULL` instead is caught by
-    // every caller's own null check.
-    if matches!(value, Value::Symbol(_)) {
-        return crate::atoms::ATOM_NULL;
-    }
-    match context.with_current_interp(|interp| interp.checked_to_string(&value)) {
-        Ok(text) => with_atoms(context, |table| table.intern(&text)),
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            crate::atoms::ATOM_NULL
+    crate::ffi::guard(ctx, 0, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return crate::atoms::ATOM_NULL;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            return crate::atoms::ATOM_NULL;
+        };
+        // A symbol is not an atom in this table, and the reference would answer an atom for its
+        // description — which is a lie about identity. Answering `ATOM_NULL` instead is caught by
+        // every caller's own null check.
+        if matches!(value, Value::Symbol(_)) {
+            return crate::atoms::ATOM_NULL;
         }
-    }
+        match context.with_current_interp(|interp| interp.checked_to_string(&value)) {
+            Ok(text) => with_atoms(context, |table| table.intern(&text)),
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                crate::atoms::ATOM_NULL
+            }
+        }
+    })
 }
 
 /// Run `f` with this context's runtime atom table.
@@ -274,15 +292,17 @@ pub unsafe extern "C" fn JS_GetPropertyUint32(
     this_obj: JsValue,
     idx: u32,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(target) = (unsafe { arg(this_obj) }) else {
-        return runtime::throw_error(context, "TypeError", "not an object");
-    };
-    let key = PropertyKey::from(idx.to_string());
-    let result = context.with_current_interp(|interp| interp.read_field_key(&target, &key));
-    runtime::result_value(context, result)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(target) = (unsafe { arg(this_obj) }) else {
+            return runtime::throw_error(context, "TypeError", "not an object");
+        };
+        let key = PropertyKey::from(idx.to_string());
+        let result = context.with_current_interp(|interp| interp.read_field_key(&target, &key));
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_GetPropertyInternal`: the general read, with an explicit receiver.
@@ -302,37 +322,39 @@ pub unsafe extern "C" fn JS_GetPropertyInternal(
     receiver: JsValue,
     throw_ref_error: Bool,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(target) = (unsafe { arg(obj) }) else {
-        return runtime::throw_error(context, "TypeError", "not an object");
-    };
-    let Some(key) = atom_key(context, atom) else {
-        return jsvalue::UNDEFINED;
-    };
-    let receiver = if receiver.is_null() {
-        None
-    } else {
-        unsafe { arg(receiver) }
-    };
-    let result = context.with_current_interp(|interp| {
-        let object = match &target {
-            Value::Object(object) => object.clone(),
-            // A primitive is read through `ToObject`, so `"ab".length` works; the receiver
-            // stays the primitive, which is what an inherited getter has to see.
-            other => interp.object_from(other)?,
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
         };
-        let read = interp.get_property_key_for(&object, receiver.as_ref(), &key)?;
-        match read {
-            Some(value) => Ok(value),
-            None if throw_ref_error != 0 => {
-                Err(interp.type_error(format!("property '{key}' is not defined")))
+        let Some(target) = (unsafe { arg(obj) }) else {
+            return runtime::throw_error(context, "TypeError", "not an object");
+        };
+        let Some(key) = atom_key(context, atom) else {
+            return jsvalue::UNDEFINED;
+        };
+        let receiver = if receiver.is_null() {
+            None
+        } else {
+            unsafe { arg(receiver) }
+        };
+        let result = context.with_current_interp(|interp| {
+            let object = match &target {
+                Value::Object(object) => object.clone(),
+                // A primitive is read through `ToObject`, so `"ab".length` works; the receiver
+                // stays the primitive, which is what an inherited getter has to see.
+                other => interp.object_from(other)?,
+            };
+            let read = interp.get_property_key_for(&object, receiver.as_ref(), &key)?;
+            match read {
+                Some(value) => Ok(value),
+                None if throw_ref_error != 0 => {
+                    Err(interp.type_error(format!("property '{key}' is not defined")))
+                }
+                None => Ok(Value::Undefined),
             }
-            None => Ok(Value::Undefined),
-        }
-    });
-    runtime::result_value(context, result)
+        });
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_HasProperty`: whether `this_obj` has `prop` (own or inherited).
@@ -346,33 +368,35 @@ pub unsafe extern "C" fn JS_HasProperty(
     this_obj: JsValue,
     prop: Atom,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(target) = (unsafe { arg(this_obj) }) else {
-        runtime::throw_error(context, "TypeError", "not an object");
-        return -1;
-    };
-    let Some(key) = atom_key(context, prop) else {
-        return 0;
-    };
-    let result = context.with_current_interp(|interp| {
-        let object = match &target {
-            Value::Object(object) => object.clone(),
-            other => interp.object_from(other)?,
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
         };
-        // `HasProperty`, not `HasOwnProperty`: the prototype chain counts, which is what
-        // `"length" in []` asks about.
-        let found = interp.has_property_key(&object, &key)?;
-        Ok(c_int::from(found))
-    });
-    match result {
-        Ok(answer) => answer,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            -1
+        let Some(target) = (unsafe { arg(this_obj) }) else {
+            runtime::throw_error(context, "TypeError", "not an object");
+            return -1;
+        };
+        let Some(key) = atom_key(context, prop) else {
+            return 0;
+        };
+        let result = context.with_current_interp(|interp| {
+            let object = match &target {
+                Value::Object(object) => object.clone(),
+                other => interp.object_from(other)?,
+            };
+            // `HasProperty`, not `HasOwnProperty`: the prototype chain counts, which is what
+            // `"length" in []` asks about.
+            let found = interp.has_property_key(&object, &key)?;
+            Ok(c_int::from(found))
+        });
+        match result {
+            Ok(answer) => answer,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                -1
+            }
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -394,7 +418,9 @@ pub unsafe extern "C" fn JS_SetPropertyUint32(
     idx: u32,
     val: JsValue,
 ) -> c_int {
-    set_indexed(ctx, this_obj, idx.to_string(), val, 0)
+    crate::ffi::guard(ctx, -1, || {
+        set_indexed(ctx, this_obj, idx.to_string(), val, 0)
+    })
 }
 
 /// `JS_SetPropertyInt64`: the same for a 64-bit index.
@@ -409,7 +435,9 @@ pub unsafe extern "C" fn JS_SetPropertyInt64(
     idx: i64,
     val: JsValue,
 ) -> c_int {
-    set_indexed(ctx, this_obj, idx.to_string(), val, 0)
+    crate::ffi::guard(ctx, -1, || {
+        set_indexed(ctx, this_obj, idx.to_string(), val, 0)
+    })
 }
 
 /// `JS_SetPropertyInternal`: the general store.
@@ -429,63 +457,65 @@ pub unsafe extern "C" fn JS_SetPropertyInternal(
     this_obj: JsValue,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(target) = (unsafe { arg(obj) }) else {
-        unsafe { runtime::release(val) };
-        runtime::throw_error(context, "TypeError", "not an object");
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    // The C API consumes the reference it was handed, whatever happens next.
-    // SAFETY: the caller's contract.
-    unsafe { runtime::release(val) };
-    let Some(key) = atom_key(context, atom) else {
-        runtime::throw_error(context, "TypeError", "invalid atom");
-        return -1;
-    };
-    let receiver = if this_obj.is_null() {
-        None
-    } else {
-        unsafe { arg(this_obj) }
-    };
-    let on_failure = if flags & PROP_THROW != 0 {
-        engine::interp::DeleteFailure::Throw
-    } else {
-        engine::interp::DeleteFailure::Ignore
-    };
-    let strict = flags & PROP_THROW_STRICT != 0;
-    let result = context.with_current_interp(|interp| {
-        let object = match &target {
-            Value::Object(object) => object.clone(),
-            other => interp.object_from(other)?,
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
         };
-        let accepted = interp.set_property_with_key_receiver(
-            &object,
-            &key,
-            value,
-            receiver.as_ref(),
-            on_failure,
-        )?;
-        // A refused store is `-1` only when the caller asked for the throw; otherwise it is
-        // a silent no-op that still answers "not accepted", which is what `0`/`-1` split on.
-        if accepted || !(on_failure == engine::interp::DeleteFailure::Throw || strict) {
-            Ok(0)
+        let Some(target) = (unsafe { arg(obj) }) else {
+            unsafe { runtime::release(val) };
+            runtime::throw_error(context, "TypeError", "not an object");
+            return -1;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        // The C API consumes the reference it was handed, whatever happens next.
+        // SAFETY: the caller's contract.
+        unsafe { runtime::release(val) };
+        let Some(key) = atom_key(context, atom) else {
+            runtime::throw_error(context, "TypeError", "invalid atom");
+            return -1;
+        };
+        let receiver = if this_obj.is_null() {
+            None
         } else {
-            Ok(-1)
+            unsafe { arg(this_obj) }
+        };
+        let on_failure = if flags & PROP_THROW != 0 {
+            engine::interp::DeleteFailure::Throw
+        } else {
+            engine::interp::DeleteFailure::Ignore
+        };
+        let strict = flags & PROP_THROW_STRICT != 0;
+        let result = context.with_current_interp(|interp| {
+            let object = match &target {
+                Value::Object(object) => object.clone(),
+                other => interp.object_from(other)?,
+            };
+            let accepted = interp.set_property_with_key_receiver(
+                &object,
+                &key,
+                value,
+                receiver.as_ref(),
+                on_failure,
+            )?;
+            // A refused store is `-1` only when the caller asked for the throw; otherwise it is
+            // a silent no-op that still answers "not accepted", which is what `0`/`-1` split on.
+            if accepted || !(on_failure == engine::interp::DeleteFailure::Throw || strict) {
+                Ok(0)
+            } else {
+                Ok(-1)
+            }
+        });
+        match result {
+            Ok(answer) => answer,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                -1
+            }
         }
-    });
-    match result {
-        Ok(answer) => answer,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            -1
-        }
-    }
+    })
 }
 
 /// The shared body of `JS_SetPropertyUint32`/`Int64`.
@@ -589,15 +619,17 @@ pub unsafe extern "C" fn JS_DefinePropertyValue(
     val: JsValue,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(key) = atom_key(context, prop) else {
-        unsafe { runtime::release(val) };
-        runtime::throw_error(context, "TypeError", "invalid atom");
-        return -1;
-    };
-    define_value(context, this_obj, key, val, flags)
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(key) = atom_key(context, prop) else {
+            unsafe { runtime::release(val) };
+            runtime::throw_error(context, "TypeError", "invalid atom");
+            return -1;
+        };
+        define_value(context, this_obj, key, val, flags)
+    })
 }
 
 /// `JS_DefinePropertyValueStr`: the same, keyed by a string.
@@ -613,12 +645,14 @@ pub unsafe extern "C" fn JS_DefinePropertyValueStr(
     val: JsValue,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let key = PropertyKey::from(unsafe { c_text(name) });
-    define_value(context, this_obj, key, val, flags)
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let key = PropertyKey::from(unsafe { c_text(name) });
+        define_value(context, this_obj, key, val, flags)
+    })
 }
 
 /// `JS_DefinePropertyValueUint32`: the same, keyed by an index.
@@ -634,16 +668,18 @@ pub unsafe extern "C" fn JS_DefinePropertyValueUint32(
     val: JsValue,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    define_value(
-        context,
-        this_obj,
-        PropertyKey::from(idx.to_string()),
-        val,
-        flags,
-    )
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        define_value(
+            context,
+            this_obj,
+            PropertyKey::from(idx.to_string()),
+            val,
+            flags,
+        )
+    })
 }
 
 /// `JS_DefinePropertyValueInt64`: the same, keyed by a 64-bit index.
@@ -659,16 +695,18 @@ pub unsafe extern "C" fn JS_DefinePropertyValueInt64(
     val: JsValue,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    define_value(
-        context,
-        this_obj,
-        PropertyKey::from(idx.to_string()),
-        val,
-        flags,
-    )
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        define_value(
+            context,
+            this_obj,
+            PropertyKey::from(idx.to_string()),
+            val,
+            flags,
+        )
+    })
 }
 
 /// `JS_DefinePropertyValueValue`: the same, keyed by a value (`ToPropertyKey` on it).
@@ -684,28 +722,30 @@ pub unsafe extern "C" fn JS_DefinePropertyValueValue(
     val: JsValue,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(key_value) = (unsafe { arg(prop) }) else {
-        unsafe {
-            runtime::release(prop);
-            runtime::release(val);
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(key_value) = (unsafe { arg(prop) }) else {
+            unsafe {
+                runtime::release(prop);
+                runtime::release(val);
+            }
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        // SAFETY: the C API consumes the key's reference.
+        unsafe { runtime::release(prop) };
+        match context.with_current_interp(|interp| interp.propkey(&key_value)) {
+            Ok(key) => define_value(context, this_obj, key, val, flags),
+            Err(signal) => {
+                // SAFETY: the value's reference is consumed even on this path.
+                unsafe { runtime::release(val) };
+                let _ = runtime::result_value(context, Err(signal));
+                -1
+            }
         }
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    // SAFETY: the C API consumes the key's reference.
-    unsafe { runtime::release(prop) };
-    match context.with_current_interp(|interp| interp.propkey(&key_value)) {
-        Ok(key) => define_value(context, this_obj, key, val, flags),
-        Err(signal) => {
-            // SAFETY: the value's reference is consumed even on this path.
-            unsafe { runtime::release(val) };
-            let _ = runtime::result_value(context, Err(signal));
-            -1
-        }
-    }
+    })
 }
 
 /// The shared body of the `JS_DefinePropertyValue*` family.
@@ -768,19 +808,21 @@ pub unsafe extern "C" fn JS_DefineProperty(
     setter: JsValue,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(key) = atom_key(context, prop) else {
-        unsafe {
-            runtime::release(val);
-            runtime::release(getter);
-            runtime::release(setter);
-        }
-        runtime::throw_error(context, "TypeError", "invalid atom");
-        return -1;
-    };
-    define_property(context, this_obj, key, val, getter, setter, flags)
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(key) = atom_key(context, prop) else {
+            unsafe {
+                runtime::release(val);
+                runtime::release(getter);
+                runtime::release(setter);
+            }
+            runtime::throw_error(context, "TypeError", "invalid atom");
+            return -1;
+        };
+        define_property(context, this_obj, key, val, getter, setter, flags)
+    })
 }
 
 /// `JS_DefinePropertyGetSet`: the accessor-only spelling.
@@ -797,29 +839,31 @@ pub unsafe extern "C" fn JS_DefinePropertyGetSet(
     setter: JsValue,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(key) = atom_key(context, prop) else {
-        unsafe {
-            runtime::release(getter);
-            runtime::release(setter);
-        }
-        runtime::throw_error(context, "TypeError", "invalid atom");
-        return -1;
-    };
-    // The accessor convention is `flags | JS_PROP_GETSET`, and the value is "not present" so
-    // the property is an accessor and stays one.
-    let flags = flags | (1 << 4) | (1 << 11) | (1 << 12);
-    define_property(
-        context,
-        this_obj,
-        key,
-        jsvalue::UNDEFINED,
-        getter,
-        setter,
-        flags,
-    )
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(key) = atom_key(context, prop) else {
+            unsafe {
+                runtime::release(getter);
+                runtime::release(setter);
+            }
+            runtime::throw_error(context, "TypeError", "invalid atom");
+            return -1;
+        };
+        // The accessor convention is `flags | JS_PROP_GETSET`, and the value is "not present" so
+        // the property is an accessor and stays one.
+        let flags = flags | (1 << 4) | (1 << 11) | (1 << 12);
+        define_property(
+            context,
+            this_obj,
+            key,
+            jsvalue::UNDEFINED,
+            getter,
+            setter,
+            flags,
+        )
+    })
 }
 
 /// The shared body of [`JS_DefineProperty`] and [`JS_DefinePropertyGetSet`].
@@ -910,13 +954,15 @@ pub unsafe extern "C" fn JS_DeleteProperty(
     prop: Atom,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(key) = atom_key(context, prop) else {
-        return 0;
-    };
-    delete_key(context, obj, key, flags)
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(key) = atom_key(context, prop) else {
+            return 0;
+        };
+        delete_key(context, obj, key, flags)
+    })
 }
 
 /// `JS_DeletePropertyInt64`: the same, keyed by an index.
@@ -931,10 +977,12 @@ pub unsafe extern "C" fn JS_DeletePropertyInt64(
     idx: i64,
     flags: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    delete_key(context, obj, PropertyKey::from(idx.to_string()), flags)
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        delete_key(context, obj, PropertyKey::from(idx.to_string()), flags)
+    })
 }
 
 /// The shared body of the two deletes.
@@ -987,101 +1035,103 @@ pub unsafe extern "C" fn JS_GetOwnPropertyNames(
     obj: JsValue,
     flags: c_int,
 ) -> c_int {
-    if !ptab.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *ptab = std::ptr::null_mut() };
-    }
-    if !plen.is_null() {
-        // SAFETY: as above.
-        unsafe { *plen = 0 };
-    }
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(target) = (unsafe { arg(obj) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    let entries = context.with_current_interp(|interp| {
-        let object = match &target {
-            Value::Object(object) => object.clone(),
-            other => interp.object_from(other)?,
-        };
-        let keys = interp.object_own_property_keys(&object)?;
-        let mut entries: Vec<(Atom, bool)> = Vec::new();
-        for key in keys {
-            let is_symbol = key.is_symbol();
-            // `JS_GPN_*_MASK` selects which kinds are reported. The reference's default
-            // (no mask set) is strings *and* symbols, which is what `Reflect.ownKeys` gives.
-            let any_mask = flags & (GPN_STRING_MASK | GPN_SYMBOL_MASK | GPN_PRIVATE_MASK);
-            let wanted = if any_mask == 0 {
-                true
-            } else if is_symbol {
-                flags & GPN_SYMBOL_MASK != 0
-            } else {
-                flags & GPN_STRING_MASK != 0
-            };
-            if !wanted {
-                continue;
-            }
-            let property = interp.object_get_own_property(&object, &key)?;
-            let enumerable = property.as_ref().is_some_and(|p| p.enumerable);
-            if flags & GPN_ENUM_ONLY != 0 && !enumerable {
-                continue;
-            }
-            // A symbol key has no atom, and this layer's atom table has no symbol entries, so
-            // it is reported under its description — which is the only thing a C caller can
-            // do with it anyway (`JS_AtomToString` is the only reader).
-            let text = match &key {
-                PropertyKey::String(text) => text.to_string_lossy().into_owned(),
-                PropertyKey::Symbol(symbol) => symbol.to_display_string(),
-            };
-            let atom = with_atoms(context, |table| table.intern(&text));
-            entries.push((atom, enumerable));
+    crate::ffi::guard(ctx, -1, || {
+        if !ptab.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *ptab = std::ptr::null_mut() };
         }
-        Ok(entries)
-    });
-    let entries = match entries {
-        Ok(entries) => entries,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
+        if !plen.is_null() {
+            // SAFETY: as above.
+            unsafe { *plen = 0 };
+        }
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(target) = (unsafe { arg(obj) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        let entries = context.with_current_interp(|interp| {
+            let object = match &target {
+                Value::Object(object) => object.clone(),
+                other => interp.object_from(other)?,
+            };
+            let keys = interp.object_own_property_keys(&object)?;
+            let mut entries: Vec<(Atom, bool)> = Vec::new();
+            for key in keys {
+                let is_symbol = key.is_symbol();
+                // `JS_GPN_*_MASK` selects which kinds are reported. The reference's default
+                // (no mask set) is strings *and* symbols, which is what `Reflect.ownKeys` gives.
+                let any_mask = flags & (GPN_STRING_MASK | GPN_SYMBOL_MASK | GPN_PRIVATE_MASK);
+                let wanted = if any_mask == 0 {
+                    true
+                } else if is_symbol {
+                    flags & GPN_SYMBOL_MASK != 0
+                } else {
+                    flags & GPN_STRING_MASK != 0
+                };
+                if !wanted {
+                    continue;
+                }
+                let property = interp.object_get_own_property(&object, &key)?;
+                let enumerable = property.as_ref().is_some_and(|p| p.enumerable);
+                if flags & GPN_ENUM_ONLY != 0 && !enumerable {
+                    continue;
+                }
+                // A symbol key has no atom, and this layer's atom table has no symbol entries, so
+                // it is reported under its description — which is the only thing a C caller can
+                // do with it anyway (`JS_AtomToString` is the only reader).
+                let text = match &key {
+                    PropertyKey::String(text) => text.to_string_lossy().into_owned(),
+                    PropertyKey::Symbol(symbol) => symbol.to_display_string(),
+                };
+                let atom = with_atoms(context, |table| table.intern(&text));
+                entries.push((atom, enumerable));
+            }
+            Ok(entries)
+        });
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                return -1;
+            }
+        };
+        if entries.is_empty() {
+            return 0;
+        }
+        let size = entries.len() * core::mem::size_of::<JSPropertyEnum>();
+        // SAFETY: `alloc_raw_zeroed` gives `size` zeroed, 8-aligned bytes.
+        let block = unsafe { crate::alloc::alloc_raw_zeroed(size) };
+        if block.is_null() {
+            runtime::throw_error(context, "InternalError", "out of memory");
             return -1;
         }
-    };
-    if entries.is_empty() {
-        return 0;
-    }
-    let size = entries.len() * core::mem::size_of::<JSPropertyEnum>();
-    // SAFETY: `alloc_raw_zeroed` gives `size` zeroed, 8-aligned bytes.
-    let block = unsafe { crate::alloc::alloc_raw_zeroed(size) };
-    if block.is_null() {
-        runtime::throw_error(context, "InternalError", "out of memory");
-        return -1;
-    }
-    // SAFETY: the block is `entries.len()` `JSPropertyEnum`s.
-    let table = block.cast::<JSPropertyEnum>();
-    for (index, (atom, enumerable)) in entries.iter().enumerate() {
-        // SAFETY: `index` is in range.
-        unsafe {
-            table.add(index).write(JSPropertyEnum {
-                is_enumerable: if flags & GPN_SET_ENUM != 0 {
-                    c_int::from(*enumerable)
-                } else {
-                    0
-                },
-                atom: *atom,
-            });
+        // SAFETY: the block is `entries.len()` `JSPropertyEnum`s.
+        let table = block.cast::<JSPropertyEnum>();
+        for (index, (atom, enumerable)) in entries.iter().enumerate() {
+            // SAFETY: `index` is in range.
+            unsafe {
+                table.add(index).write(JSPropertyEnum {
+                    is_enumerable: if flags & GPN_SET_ENUM != 0 {
+                        c_int::from(*enumerable)
+                    } else {
+                        0
+                    },
+                    atom: *atom,
+                });
+            }
         }
-    }
-    if !ptab.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *ptab = table };
-    }
-    if !plen.is_null() {
-        // SAFETY: as above.
-        unsafe { *plen = entries.len() as u32 };
-    }
-    0
+        if !ptab.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *ptab = table };
+        }
+        if !plen.is_null() {
+            // SAFETY: as above.
+            unsafe { *plen = entries.len() as u32 };
+        }
+        0
+    })
 }
 
 /// `JS_FreePropertyEnum`: release what [`JS_GetOwnPropertyNames`] allocated.
@@ -1095,8 +1145,10 @@ pub unsafe extern "C" fn JS_FreePropertyEnum(
     tab: *mut JSPropertyEnum,
     _len: u32,
 ) {
-    // SAFETY: the caller's contract; the allocator checks the header before freeing.
-    unsafe { crate::alloc::free_raw(tab.cast()) }
+    crate::ffi::guard(_ctx, (), || {
+        // SAFETY: the caller's contract; the allocator checks the header before freeing.
+        unsafe { crate::alloc::free_raw(tab.cast()) }
+    })
 }
 
 /// `JS_GetOwnProperty`: a complete descriptor for `obj[prop]`.
@@ -1111,71 +1163,73 @@ pub unsafe extern "C" fn JS_GetOwnProperty(
     obj: JsValue,
     prop: Atom,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(target) = (unsafe { arg(obj) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    let Some(key) = atom_key(context, prop) else {
-        return 0;
-    };
-    let found = context.with_current_interp(|interp| {
-        let object = match &target {
-            Value::Object(object) => object.clone(),
-            other => interp.object_from(other)?,
-        };
-        interp.object_get_own_property(&object, &key)
-    });
-    let property = match found {
-        Ok(Some(property)) => property,
-        Ok(None) => return 0,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
             return -1;
+        };
+        let Some(target) = (unsafe { arg(obj) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        let Some(key) = atom_key(context, prop) else {
+            return 0;
+        };
+        let found = context.with_current_interp(|interp| {
+            let object = match &target {
+                Value::Object(object) => object.clone(),
+                other => interp.object_from(other)?,
+            };
+            interp.object_get_own_property(&object, &key)
+        });
+        let property = match found {
+            Ok(Some(property)) => property,
+            Ok(None) => return 0,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                return -1;
+            }
+        };
+        if desc.is_null() {
+            return 1;
         }
-    };
-    if desc.is_null() {
-        return 1;
-    }
-    let mut flags = 0;
-    if property.configurable {
-        flags |= c_int::from(prop::CONFIGURABLE);
-    }
-    if property.writable {
-        flags |= c_int::from(prop::WRITABLE);
-    }
-    if property.enumerable {
-        flags |= c_int::from(prop::ENUMERABLE);
-    }
-    // `JS_PROP_GETSET` for an accessor; a data property leaves the bit clear.
-    let is_accessor =
-        property.getter.is_some() || property.setter.is_some() || property.value.is_none();
-    if is_accessor {
-        flags |= 1 << 4;
-    }
-    let descriptor = JSPropertyDescriptor {
-        flags,
-        value: property
-            .value
-            .as_ref()
-            .map(|v| jsvalue_of(v.clone()))
-            .unwrap_or(jsvalue::UNDEFINED),
-        getter: property
-            .getter
-            .as_ref()
-            .map(|v| jsvalue_of(v.clone()))
-            .unwrap_or(jsvalue::UNDEFINED),
-        setter: property
-            .setter
-            .as_ref()
-            .map(|v| jsvalue_of(v.clone()))
-            .unwrap_or(jsvalue::UNDEFINED),
-    };
-    // SAFETY: the caller guarantees a writable pointer.
-    unsafe { desc.write(descriptor) };
-    1
+        let mut flags = 0;
+        if property.configurable {
+            flags |= c_int::from(prop::CONFIGURABLE);
+        }
+        if property.writable {
+            flags |= c_int::from(prop::WRITABLE);
+        }
+        if property.enumerable {
+            flags |= c_int::from(prop::ENUMERABLE);
+        }
+        // `JS_PROP_GETSET` for an accessor; a data property leaves the bit clear.
+        let is_accessor =
+            property.getter.is_some() || property.setter.is_some() || property.value.is_none();
+        if is_accessor {
+            flags |= 1 << 4;
+        }
+        let descriptor = JSPropertyDescriptor {
+            flags,
+            value: property
+                .value
+                .as_ref()
+                .map(|v| jsvalue_of(v.clone()))
+                .unwrap_or(jsvalue::UNDEFINED),
+            getter: property
+                .getter
+                .as_ref()
+                .map(|v| jsvalue_of(v.clone()))
+                .unwrap_or(jsvalue::UNDEFINED),
+            setter: property
+                .setter
+                .as_ref()
+                .map(|v| jsvalue_of(v.clone()))
+                .unwrap_or(jsvalue::UNDEFINED),
+        };
+        // SAFETY: the caller guarantees a writable pointer.
+        unsafe { desc.write(descriptor) };
+        1
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,23 +1243,25 @@ pub unsafe extern "C" fn JS_GetOwnProperty(
 /// `val` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_GetPrototype(ctx: *mut JsContext, val: JsValue) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        return runtime::throw_error(context, "TypeError", "not a value");
-    };
-    let result = context.with_current_interp(|interp| {
-        let object = match &value {
-            Value::Object(object) => object.clone(),
-            other => interp.object_from(other)?,
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
         };
-        Ok(match interp.object_prototype_of(&object)? {
-            Some(proto) => Value::Object(proto),
-            None => Value::Null,
-        })
-    });
-    runtime::result_value(context, result)
+        let Some(value) = (unsafe { arg(val) }) else {
+            return runtime::throw_error(context, "TypeError", "not a value");
+        };
+        let result = context.with_current_interp(|interp| {
+            let object = match &value {
+                Value::Object(object) => object.clone(),
+                other => interp.object_from(other)?,
+            };
+            Ok(match interp.object_prototype_of(&object)? {
+                Some(proto) => Value::Object(proto),
+                None => Value::Null,
+            })
+        });
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_SetPrototype`: `[[SetPrototypeOf]]`, answering `-1` for a refused cycle.
@@ -1219,43 +1275,45 @@ pub unsafe extern "C" fn JS_SetPrototype(
     obj: JsValue,
     proto_val: JsValue,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(target) = (unsafe { arg(obj) }) else {
-        runtime::throw_error(context, "TypeError", "not an object");
-        return -1;
-    };
-    let proto = match unsafe { arg(proto_val) } {
-        Some(Value::Object(object)) => Some(object),
-        Some(Value::Null) => None,
-        _ => {
-            runtime::throw_error(context, "TypeError", "prototype must be an object or null");
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
             return -1;
-        }
-    };
-    let result = context.with_current_interp(|interp| {
-        let object = match &target {
-            Value::Object(object) => object.clone(),
-            other => interp.object_from(other)?,
         };
-        let accepted = interp.object_set_prototype_of(&object, proto)?;
-        // This is the *throwing* form: the reference calls `JS_SetPrototypeInternal` with
-        // `throw_flag` set, so a refusal — the operation itself fails quietly — surfaces as
-        // a `TypeError`. Answering a bare `-1` left the caller with an error code and no
-        // exception to describe it.
-        if !accepted {
-            return Err(interp.type_error("circular prototype chain"));
+        let Some(target) = (unsafe { arg(obj) }) else {
+            runtime::throw_error(context, "TypeError", "not an object");
+            return -1;
+        };
+        let proto = match unsafe { arg(proto_val) } {
+            Some(Value::Object(object)) => Some(object),
+            Some(Value::Null) => None,
+            _ => {
+                runtime::throw_error(context, "TypeError", "prototype must be an object or null");
+                return -1;
+            }
+        };
+        let result = context.with_current_interp(|interp| {
+            let object = match &target {
+                Value::Object(object) => object.clone(),
+                other => interp.object_from(other)?,
+            };
+            let accepted = interp.object_set_prototype_of(&object, proto)?;
+            // This is the *throwing* form: the reference calls `JS_SetPrototypeInternal` with
+            // `throw_flag` set, so a refusal — the operation itself fails quietly — surfaces as
+            // a `TypeError`. Answering a bare `-1` left the caller with an error code and no
+            // exception to describe it.
+            if !accepted {
+                return Err(interp.type_error("circular prototype chain"));
+            }
+            Ok(0)
+        });
+        match result {
+            Ok(answer) => answer,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                -1
+            }
         }
-        Ok(0)
-    });
-    match result {
-        Ok(answer) => answer,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            -1
-        }
-    }
+    })
 }
 
 /// `JS_IsExtensible`: whether new properties may be added.
@@ -1265,28 +1323,30 @@ pub unsafe extern "C" fn JS_SetPrototype(
 /// `obj` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_IsExtensible(ctx: *mut JsContext, obj: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(target) = (unsafe { arg(obj) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    let result = context.with_current_interp(|interp| {
-        let object = match &target {
-            Value::Object(object) => object.clone(),
-            other => interp.object_from(other)?,
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
         };
-        let extensible = interp.object_is_extensible(&object)?;
-        Ok(c_int::from(extensible))
-    });
-    match result {
-        Ok(answer) => answer,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            -1
+        let Some(target) = (unsafe { arg(obj) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        let result = context.with_current_interp(|interp| {
+            let object = match &target {
+                Value::Object(object) => object.clone(),
+                other => interp.object_from(other)?,
+            };
+            let extensible = interp.object_is_extensible(&object)?;
+            Ok(c_int::from(extensible))
+        });
+        match result {
+            Ok(answer) => answer,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                -1
+            }
         }
-    }
+    })
 }
 
 /// `JS_PreventExtensions`: make the object non-extensible.
@@ -1296,28 +1356,30 @@ pub unsafe extern "C" fn JS_IsExtensible(ctx: *mut JsContext, obj: JsValue) -> c
 /// `obj` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_PreventExtensions(ctx: *mut JsContext, obj: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(target) = (unsafe { arg(obj) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    let result = context.with_current_interp(|interp| {
-        let object = match &target {
-            Value::Object(object) => object.clone(),
-            other => interp.object_from(other)?,
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
         };
-        let accepted = interp.object_prevent_extensions(&object)?;
-        Ok(if accepted { 0 } else { -1 })
-    });
-    match result {
-        Ok(answer) => answer,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            -1
+        let Some(target) = (unsafe { arg(obj) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        let result = context.with_current_interp(|interp| {
+            let object = match &target {
+                Value::Object(object) => object.clone(),
+                other => interp.object_from(other)?,
+            };
+            let accepted = interp.object_prevent_extensions(&object)?;
+            Ok(if accepted { 0 } else { -1 })
+        });
+        match result {
+            Ok(answer) => answer,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                -1
+            }
         }
-    }
+    })
 }
 
 /// `JS_SetConstructorBit`: whether `new` is allowed on a function object.
@@ -1331,19 +1393,21 @@ pub unsafe extern "C" fn JS_SetConstructorBit(
     func_obj: JsValue,
     val: Bool,
 ) -> Bool {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return 0;
-    };
-    let Some(Value::Object(object)) = (unsafe { arg(func_obj) }) else {
-        runtime::throw_error(context, "TypeError", "not an object");
-        return 0;
-    };
-    if !object.is_callable() {
-        runtime::throw_error(context, "TypeError", "not a function");
-        return 0;
-    }
-    object.set_constructible(val != 0);
-    1
+    crate::ffi::guard(ctx, 0, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return 0;
+        };
+        let Some(Value::Object(object)) = (unsafe { arg(func_obj) }) else {
+            runtime::throw_error(context, "TypeError", "not an object");
+            return 0;
+        };
+        if !object.is_callable() {
+            runtime::throw_error(context, "TypeError", "not a function");
+            return 0;
+        }
+        object.set_constructible(val != 0);
+        1
+    })
 }
 
 /// `JS_SetIsHTMLDDA`: mark the object as `document.all`-like.
@@ -1358,7 +1422,9 @@ pub unsafe extern "C" fn JS_SetConstructorBit(
 ///
 /// `obj` must be a live `JSValue`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn JS_SetIsHTMLDDA(_ctx: *mut JsContext, _obj: JsValue) {}
+pub unsafe extern "C" fn JS_SetIsHTMLDDA(_ctx: *mut JsContext, _obj: JsValue) {
+    crate::ffi::guard(_ctx, (), || {})
+}
 
 /// `JS_SetUncatchableException`: prevent `try`/`catch` from seeing the pending exception.
 ///
@@ -1377,12 +1443,14 @@ pub unsafe extern "C" fn JS_SetIsHTMLDDA(_ctx: *mut JsContext, _obj: JsValue) {}
 /// `ctx` must be a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_SetUncatchableException(ctx: *mut JsContext, flag: Bool) {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return;
-    };
-    // The *standing request*, not the active mode: the host sets this and then evaluates,
-    // so the throw that evaluation raises is the one it applies to.
-    context.with_current_interp(|interp| interp.uncatchable_next = flag != 0);
+    crate::ffi::guard(ctx, (), || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return;
+        };
+        // The *standing request*, not the active mode: the host sets this and then evaluates,
+        // so the throw that evaluation raises is the one it applies to.
+        context.with_current_interp(|interp| interp.uncatchable_next = flag != 0);
+    })
 }
 
 /// A helper used by [`JS_Throw`]-family conversions that need `Signal`.

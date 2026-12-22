@@ -972,7 +972,9 @@ pub unsafe fn release(value: JsValue) {
 /// `JS_NewRuntime`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_NewRuntime() -> *mut JsRuntime {
-    Box::into_raw(JsRuntime::new())
+    crate::ffi::guard(core::ptr::null_mut(), core::ptr::null_mut(), || {
+        Box::into_raw(JsRuntime::new())
+    })
 }
 
 /// `JS_FreeRuntime`: drop the runtime and every context it still owns.
@@ -983,8 +985,10 @@ pub extern "C" fn JS_NewRuntime() -> *mut JsRuntime {
 /// considered dead afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_FreeRuntime(rt: *mut JsRuntime) {
-    // SAFETY: the caller's contract.
-    unsafe { JsRuntime::free(rt) }
+    crate::ffi::guard(core::ptr::null_mut(), (), || {
+        // SAFETY: the caller's contract.
+        unsafe { JsRuntime::free(rt) }
+    })
 }
 
 /// `JS_NewContext`.
@@ -994,11 +998,13 @@ pub unsafe extern "C" fn JS_FreeRuntime(rt: *mut JsRuntime) {
 /// `rt` must be a live runtime.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_NewContext(rt: *mut JsRuntime) -> *mut JsContext {
-    if rt.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the caller's contract.
-    unsafe { JsContext::new(rt) }
+    crate::ffi::guard(core::ptr::null_mut(), core::ptr::null_mut(), || {
+        if rt.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller's contract.
+        unsafe { JsContext::new(rt) }
+    })
 }
 
 /// `JS_FreeContext`: drop one context, leaving its runtime alive.
@@ -1008,26 +1014,28 @@ pub unsafe extern "C" fn JS_NewContext(rt: *mut JsRuntime) -> *mut JsContext {
 /// `ctx` must come from `JS_NewContext` and not have been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_FreeContext(ctx: *mut JsContext) {
-    if ctx.is_null() {
-        return;
-    }
-    // A duplicated context is not freed until every `JS_DupContext` has been paired with a
-    // release, which is the reference's contract and the whole point of the function.
-    if let Some(context) = unsafe { ctx.as_ref() }
-        && !context.release_ref()
-    {
-        return;
-    }
-    // SAFETY: the caller's contract.
-    let context = unsafe { Box::from_raw(ctx) };
-    context.free_modules();
-    // SAFETY: the runtime outlives every context it adopted — `JS_FreeRuntime` drops
-    // contexts first — so the back-pointer is still valid here.
-    if let Some(runtime) = unsafe { context.runtime().as_ref() } {
-        // SAFETY: `ctx` is the context being freed, and it is removed from the runtime's
-        // lists before the runtime could ever reach it again.
-        unsafe { runtime.disown(ctx) };
-    }
+    crate::ffi::guard(core::ptr::null_mut(), (), || {
+        if ctx.is_null() {
+            return;
+        }
+        // A duplicated context is not freed until every `JS_DupContext` has been paired with a
+        // release, which is the reference's contract and the whole point of the function.
+        if let Some(context) = unsafe { ctx.as_ref() }
+            && !context.release_ref()
+        {
+            return;
+        }
+        // SAFETY: the caller's contract.
+        let context = unsafe { Box::from_raw(ctx) };
+        context.free_modules();
+        // SAFETY: the runtime outlives every context it adopted — `JS_FreeRuntime` drops
+        // contexts first — so the back-pointer is still valid here.
+        if let Some(runtime) = unsafe { context.runtime().as_ref() } {
+            // SAFETY: `ctx` is the context being freed, and it is removed from the runtime's
+            // lists before the runtime could ever reach it again.
+            unsafe { runtime.disown(ctx) };
+        }
+    })
 }
 
 /// `JS_GetException`: the pending exception as a new reference, or `null` when there is
@@ -1038,15 +1046,17 @@ pub unsafe extern "C" fn JS_FreeContext(ctx: *mut JsContext) {
 /// `ctx` must be a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_GetException(ctx: *mut JsContext) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::NULL;
-    };
-    match context.take_pending() {
-        Some(value) => convert::encode(&value),
-        // The reference answers `JS_NULL` rather than `JS_UNDEFINED`, so a script that
-        // reads `.message` off it gets a `TypeError` instead of `undefined`.
-        None => jsvalue::NULL,
-    }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::NULL;
+        };
+        match context.take_pending() {
+            Some(value) => convert::encode(&value),
+            // The reference answers `JS_NULL` rather than `JS_UNDEFINED`, so a script that
+            // reads `.message` off it gets a `TypeError` instead of `undefined`.
+            None => jsvalue::NULL,
+        }
+    })
 }
 
 /// `JS_Throw`: replace the pending exception with `obj`, answering `JS_EXCEPTION`.
@@ -1057,14 +1067,16 @@ pub unsafe extern "C" fn JS_GetException(ctx: *mut JsContext) -> JsValue {
 /// consumes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_Throw(ctx: *mut JsContext, obj: JsValue) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let value = unsafe { argument(obj) }.unwrap_or(Value::Undefined);
-    // SAFETY: the C API consumes the reference it was handed.
-    unsafe { release(obj) };
-    context.set_pending(value);
-    jsvalue::EXCEPTION
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let value = unsafe { argument(obj) }.unwrap_or(Value::Undefined);
+        // SAFETY: the C API consumes the reference it was handed.
+        unsafe { release(obj) };
+        context.set_pending(value);
+        jsvalue::EXCEPTION
+    })
 }
 
 /// `JS_Eval`: compile and run `input` as global (or module) code.
@@ -1088,8 +1100,10 @@ pub unsafe extern "C" fn JS_Eval(
     filename: *const core::ffi::c_char,
     eval_flags: core::ffi::c_int,
 ) -> JsValue {
-    // SAFETY: the caller's contract is this function's.
-    unsafe { eval_with_this_raw(ctx, input, input_len, filename, eval_flags, None) }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        // SAFETY: the caller's contract is this function's.
+        unsafe { eval_with_this_raw(ctx, input, input_len, filename, eval_flags, None) }
+    })
 }
 
 /// The body of `JS_Eval` and `JS_EvalThis`, which differ only in the receiver.
@@ -1246,5 +1260,7 @@ pub(crate) unsafe fn eval_with_this(
 /// because a Rust-side test and a future `--symbols` entry may want it.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_IsException(value: JsValue) -> c_int {
-    c_int::from(value.is_exception())
+    crate::ffi::guard(core::ptr::null_mut(), 1, || {
+        c_int::from(value.is_exception())
+    })
 }

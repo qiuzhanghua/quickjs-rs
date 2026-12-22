@@ -46,6 +46,9 @@ use core::ffi::c_void;
 pub mod cdefs;
 pub mod jsvalue;
 
+/// The unwind barrier every C ABI export goes through.
+mod ffi;
+
 #[doc(hidden)]
 pub mod alloc;
 #[doc(hidden)]
@@ -106,8 +109,10 @@ pub use runtime::{argument, release};
 /// bytes from it may be written in the meantime.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_malloc(_ctx: *mut JsContext, size: usize) -> *mut c_void {
-    // SAFETY: the caller's contract is exactly `alloc_raw`'s.
-    unsafe { alloc::alloc_raw(size) }.cast()
+    crate::ffi::guard(_ctx, core::ptr::null_mut(), || {
+        // SAFETY: the caller's contract is exactly `alloc_raw`'s.
+        unsafe { alloc::alloc_raw(size) }.cast()
+    })
 }
 
 /// `js_mallocz`: [`js_malloc`], zeroed.
@@ -117,8 +122,10 @@ pub unsafe extern "C" fn js_malloc(_ctx: *mut JsContext, size: usize) -> *mut c_
 /// Same as [`js_malloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_mallocz(_ctx: *mut JsContext, size: usize) -> *mut c_void {
-    // SAFETY: the caller's contract is exactly `alloc_raw_zeroed`'s.
-    unsafe { alloc::alloc_raw_zeroed(size) }.cast()
+    crate::ffi::guard(_ctx, core::ptr::null_mut(), || {
+        // SAFETY: the caller's contract is exactly `alloc_raw_zeroed`'s.
+        unsafe { alloc::alloc_raw_zeroed(size) }.cast()
+    })
 }
 
 /// `js_malloc_rt`: the runtime-level spelling of [`js_malloc`].
@@ -128,8 +135,10 @@ pub unsafe extern "C" fn js_mallocz(_ctx: *mut JsContext, size: usize) -> *mut c
 /// Same as [`js_malloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_malloc_rt(_rt: *mut JsRuntime, size: usize) -> *mut c_void {
-    // SAFETY: the caller's contract is exactly `alloc_raw`'s.
-    unsafe { alloc::alloc_raw(size) }.cast()
+    crate::ffi::guard(core::ptr::null_mut(), core::ptr::null_mut(), || {
+        // SAFETY: the caller's contract is exactly `alloc_raw`'s.
+        unsafe { alloc::alloc_raw(size) }.cast()
+    })
 }
 
 /// `js_mallocz_rt`: the runtime-level spelling of [`js_mallocz`].
@@ -139,8 +148,10 @@ pub unsafe extern "C" fn js_malloc_rt(_rt: *mut JsRuntime, size: usize) -> *mut 
 /// Same as [`js_malloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_mallocz_rt(_rt: *mut JsRuntime, size: usize) -> *mut c_void {
-    // SAFETY: the caller's contract is exactly `alloc_raw_zeroed`'s.
-    unsafe { alloc::alloc_raw_zeroed(size) }.cast()
+    crate::ffi::guard(core::ptr::null_mut(), core::ptr::null_mut(), || {
+        // SAFETY: the caller's contract is exactly `alloc_raw_zeroed`'s.
+        unsafe { alloc::alloc_raw_zeroed(size) }.cast()
+    })
 }
 
 /// `js_free`: release a block from [`js_malloc`], or do nothing for a null pointer.
@@ -151,8 +162,10 @@ pub unsafe extern "C" fn js_mallocz_rt(_rt: *mut JsRuntime, size: usize) -> *mut
 /// afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_free(_ctx: *mut JsContext, ptr: *mut c_void) {
-    // SAFETY: the caller's contract is exactly `free_raw`'s.
-    unsafe { alloc::free_raw(ptr.cast()) }
+    crate::ffi::guard(_ctx, (), || {
+        // SAFETY: the caller's contract is exactly `free_raw`'s.
+        unsafe { alloc::free_raw(ptr.cast()) }
+    })
 }
 
 /// `js_free_rt`: the runtime-level spelling of [`js_free`].
@@ -162,8 +175,10 @@ pub unsafe extern "C" fn js_free(_ctx: *mut JsContext, ptr: *mut c_void) {
 /// Same as [`js_free`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_free_rt(_rt: *mut JsRuntime, ptr: *mut c_void) {
-    // SAFETY: the caller's contract is exactly `free_raw`'s.
-    unsafe { alloc::free_raw(ptr.cast()) }
+    crate::ffi::guard(core::ptr::null_mut(), (), || {
+        // SAFETY: the caller's contract is exactly `free_raw`'s.
+        unsafe { alloc::free_raw(ptr.cast()) }
+    })
 }
 
 /// `js_realloc`: resize a block from [`js_malloc`], keeping its contents.
@@ -178,12 +193,14 @@ pub unsafe extern "C" fn js_realloc(
     ptr: *mut c_void,
     size: usize,
 ) -> *mut c_void {
-    // `js_realloc` has no way to be told the old size — the reference asks its allocator,
-    // which records it. Ours records the payload size in the block header, so this is the
-    // one place the two contracts differ, and reading the header is what closes the gap.
-    let old_size = unsafe { alloc::payload_size(ptr.cast()) };
-    // SAFETY: `ptr` is a live block of `old_size`, as `realloc_raw` requires.
-    unsafe { alloc::realloc_raw(ptr.cast(), old_size, size) }.cast()
+    crate::ffi::guard(_ctx, core::ptr::null_mut(), || {
+        // `js_realloc` has no way to be told the old size — the reference asks its allocator,
+        // which records it. Ours records the payload size in the block header, so this is the
+        // one place the two contracts differ, and reading the header is what closes the gap.
+        let old_size = unsafe { alloc::payload_size(ptr.cast()) };
+        // SAFETY: `ptr` is a live block of `old_size`, as `realloc_raw` requires.
+        unsafe { alloc::realloc_raw(ptr.cast(), old_size, size) }.cast()
+    })
 }
 
 /// `js_realloc_rt`: the runtime-level spelling of [`js_realloc`].
@@ -197,9 +214,11 @@ pub unsafe extern "C" fn js_realloc_rt(
     ptr: *mut c_void,
     size: usize,
 ) -> *mut c_void {
-    let old_size = unsafe { alloc::payload_size(ptr.cast()) };
-    // SAFETY: `ptr` is a live block of `old_size`, as `realloc_raw` requires.
-    unsafe { alloc::realloc_raw(ptr.cast(), old_size, size) }.cast()
+    crate::ffi::guard(core::ptr::null_mut(), core::ptr::null_mut(), || {
+        let old_size = unsafe { alloc::payload_size(ptr.cast()) };
+        // SAFETY: `ptr` is a live block of `old_size`, as `realloc_raw` requires.
+        unsafe { alloc::realloc_raw(ptr.cast(), old_size, size) }.cast()
+    })
 }
 
 /// `js_realloc2`: [`js_realloc`] that also reports the slack.
@@ -218,14 +237,16 @@ pub unsafe extern "C" fn js_realloc2(
     size: usize,
     pslack: *mut usize,
 ) -> *mut c_void {
-    let old_size = unsafe { alloc::payload_size(ptr.cast()) };
-    // SAFETY: `ptr` is a live block of `old_size`.
-    let answer = unsafe { alloc::realloc_raw(ptr.cast(), old_size, size) };
-    if !answer.is_null() && !pslack.is_null() {
-        // SAFETY: the caller promised `pslack` is writable.
-        unsafe { *pslack = size };
-    }
-    answer.cast()
+    crate::ffi::guard(_ctx, core::ptr::null_mut(), || {
+        let old_size = unsafe { alloc::payload_size(ptr.cast()) };
+        // SAFETY: `ptr` is a live block of `old_size`.
+        let answer = unsafe { alloc::realloc_raw(ptr.cast(), old_size, size) };
+        if !answer.is_null() && !pslack.is_null() {
+            // SAFETY: the caller promised `pslack` is writable.
+            unsafe { *pslack = size };
+        }
+        answer.cast()
+    })
 }
 
 /// `js_malloc_usable_size`: how big a block actually is.
@@ -240,8 +261,10 @@ pub unsafe extern "C" fn js_realloc2(
 /// `ptr` must be null or a live pointer from the `js_malloc` family.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn js_malloc_usable_size(_ctx: *mut JsContext, ptr: *const c_void) -> usize {
-    // SAFETY: the caller's contract is `payload_size`'s.
-    unsafe { alloc::payload_size(ptr.cast_mut().cast()) }
+    crate::ffi::guard(_ctx, 0, || {
+        // SAFETY: the caller's contract is `payload_size`'s.
+        unsafe { alloc::payload_size(ptr.cast_mut().cast()) }
+    })
 }
 
 /// `js_malloc_usable_size_rt`: the runtime-level spelling of
@@ -255,8 +278,10 @@ pub unsafe extern "C" fn js_malloc_usable_size_rt(
     _rt: *mut JsRuntime,
     ptr: *const c_void,
 ) -> usize {
-    // SAFETY: the caller's contract is `payload_size`'s.
-    unsafe { alloc::payload_size(ptr.cast_mut().cast()) }
+    crate::ffi::guard(core::ptr::null_mut(), 0, || {
+        // SAFETY: the caller's contract is `payload_size`'s.
+        unsafe { alloc::payload_size(ptr.cast_mut().cast()) }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -276,11 +301,13 @@ pub unsafe extern "C" fn js_malloc_usable_size_rt(
 /// used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __JS_FreeValue(_ctx: *mut JsContext, value: JsValue) {
-    let Some(payload) = value.as_ptr() else {
-        return;
-    };
-    // SAFETY: the caller guarantees the count reached zero, so this box has no other owner.
-    unsafe { alloc::free_value(payload) }
+    crate::ffi::guard(_ctx, (), || {
+        let Some(payload) = value.as_ptr() else {
+            return;
+        };
+        // SAFETY: the caller guarantees the count reached zero, so this box has no other owner.
+        unsafe { alloc::free_value(payload) }
+    })
 }
 
 /// `__JS_FreeValueRT`: the runtime-level spelling of [`__JS_FreeValue`].
@@ -290,9 +317,11 @@ pub unsafe extern "C" fn __JS_FreeValue(_ctx: *mut JsContext, value: JsValue) {
 /// Same as [`__JS_FreeValue`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __JS_FreeValueRT(_rt: *mut JsRuntime, value: JsValue) {
-    let Some(payload) = value.as_ptr() else {
-        return;
-    };
-    // SAFETY: the caller guarantees the count reached zero.
-    unsafe { alloc::free_value(payload) }
+    crate::ffi::guard(core::ptr::null_mut(), (), || {
+        let Some(payload) = value.as_ptr() else {
+            return;
+        };
+        // SAFETY: the caller guarantees the count reached zero.
+        unsafe { alloc::free_value(payload) }
+    })
 }

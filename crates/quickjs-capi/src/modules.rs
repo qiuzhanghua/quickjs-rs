@@ -62,26 +62,28 @@ pub unsafe extern "C" fn JS_NewCModule(
     name_str: *const c_char,
     func: ModuleInitFunc,
 ) -> *mut JsModuleDef {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    if name_str.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let name = unsafe { CStr::from_ptr(name_str) }
-        .to_string_lossy()
-        .into_owned();
-    let definition = Box::new(JsModuleDef {
-        name,
-        declared: Vec::new(),
-        values: Vec::new(),
-        init: func,
-        private: None,
-    });
-    let raw = Box::into_raw(definition);
-    context.module_table().borrow_mut().push(raw);
-    raw
+    crate::ffi::guard(ctx, core::ptr::null_mut(), || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        if name_str.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let name = unsafe { CStr::from_ptr(name_str) }
+            .to_string_lossy()
+            .into_owned();
+        let definition = Box::new(JsModuleDef {
+            name,
+            declared: Vec::new(),
+            values: Vec::new(),
+            init: func,
+            private: None,
+        });
+        let raw = Box::into_raw(definition);
+        context.module_table().borrow_mut().push(raw);
+        raw
+    })
 }
 
 /// `JS_AddModuleExport`: declare a name this module will export.
@@ -99,20 +101,22 @@ pub unsafe extern "C" fn JS_AddModuleExport(
     m: *mut JsModuleDef,
     export_name: *const c_char,
 ) -> c_int {
-    let Some(definition) = (unsafe { m.as_mut() }) else {
-        return -1;
-    };
-    if export_name.is_null() {
-        return -1;
-    }
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let name = unsafe { CStr::from_ptr(export_name) }
-        .to_string_lossy()
-        .into_owned();
-    if !definition.declared.iter().any(|existing| existing == &name) {
-        definition.declared.push(name);
-    }
-    0
+    crate::ffi::guard(_ctx, -1, || {
+        let Some(definition) = (unsafe { m.as_mut() }) else {
+            return -1;
+        };
+        if export_name.is_null() {
+            return -1;
+        }
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let name = unsafe { CStr::from_ptr(export_name) }
+            .to_string_lossy()
+            .into_owned();
+        if !definition.declared.iter().any(|existing| existing == &name) {
+            definition.declared.push(name);
+        }
+        0
+    })
 }
 
 /// `JS_AddModuleExportList`: declare every name in a function-list table.
@@ -127,18 +131,20 @@ pub unsafe extern "C" fn JS_AddModuleExportList(
     tab: *const cdefs::JSCFunctionListEntry,
     len: c_int,
 ) -> c_int {
-    if tab.is_null() || len < 0 {
-        return -1;
-    }
-    for index in 0..len as usize {
-        // SAFETY: the caller guarantees `len` entries.
-        let entry = unsafe { &*tab.add(index) };
-        // SAFETY: `m` came from `JS_NewCModule`, and the entry's name is NUL-terminated.
-        if unsafe { JS_AddModuleExport(ctx, m, entry.name) } != 0 {
+    crate::ffi::guard(ctx, -1, || {
+        if tab.is_null() || len < 0 {
             return -1;
         }
-    }
-    0
+        for index in 0..len as usize {
+            // SAFETY: the caller guarantees `len` entries.
+            let entry = unsafe { &*tab.add(index) };
+            // SAFETY: `m` came from `JS_NewCModule`, and the entry's name is NUL-terminated.
+            if unsafe { JS_AddModuleExport(ctx, m, entry.name) } != 0 {
+                return -1;
+            }
+        }
+        0
+    })
 }
 
 /// `JS_SetModuleExport`: give a declared export its value, consuming `val`.
@@ -154,38 +160,40 @@ pub unsafe extern "C" fn JS_SetModuleExport(
     export_name: *const c_char,
     val: JsValue,
 ) -> c_int {
-    let Some(definition) = (unsafe { m.as_mut() }) else {
-        return -1;
-    };
-    if export_name.is_null() {
-        return -1;
-    }
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let name = unsafe { CStr::from_ptr(export_name) }
-        .to_string_lossy()
-        .into_owned();
-    // The reference's `find_export_entry` fails for an undeclared name, and its caller then
-    // frees the value. Mirroring the failure rather than quietly declaring it keeps a typo in
-    // a module's own init visible.
-    if !definition.declared.iter().any(|existing| existing == &name) {
-        // SAFETY: the C API consumes `val` even on failure.
+    crate::ffi::guard(_ctx, -1, || {
+        let Some(definition) = (unsafe { m.as_mut() }) else {
+            return -1;
+        };
+        if export_name.is_null() {
+            return -1;
+        }
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let name = unsafe { CStr::from_ptr(export_name) }
+            .to_string_lossy()
+            .into_owned();
+        // The reference's `find_export_entry` fails for an undeclared name, and its caller then
+        // frees the value. Mirroring the failure rather than quietly declaring it keeps a typo in
+        // a module's own init visible.
+        if !definition.declared.iter().any(|existing| existing == &name) {
+            // SAFETY: the C API consumes `val` even on failure.
+            unsafe { runtime::release(val) };
+            return -1;
+        }
+        // SAFETY: `val` came from this crate or is a primitive.
+        let value = unsafe { runtime::argument(val) }.unwrap_or(Value::Undefined);
+        // SAFETY: the reference consumes the reference it was handed.
         unsafe { runtime::release(val) };
-        return -1;
-    }
-    // SAFETY: `val` came from this crate or is a primitive.
-    let value = unsafe { runtime::argument(val) }.unwrap_or(Value::Undefined);
-    // SAFETY: the reference consumes the reference it was handed.
-    unsafe { runtime::release(val) };
-    if let Some(entry) = definition
-        .values
-        .iter_mut()
-        .find(|(existing, _)| existing == &name)
-    {
-        entry.1 = value;
-    } else {
-        definition.values.push((name, value));
-    }
-    0
+        if let Some(entry) = definition
+            .values
+            .iter_mut()
+            .find(|(existing, _)| existing == &name)
+        {
+            entry.1 = value;
+        } else {
+            definition.values.push((name, value));
+        }
+        0
+    })
 }
 
 /// `JS_SetModuleExportList`: create each value from a function-list table and export it.
@@ -200,22 +208,24 @@ pub unsafe extern "C" fn JS_SetModuleExportList(
     tab: *const cdefs::JSCFunctionListEntry,
     len: c_int,
 ) -> c_int {
-    if tab.is_null() || len < 0 {
-        return -1;
-    }
-    for index in 0..len as usize {
-        // SAFETY: the caller guarantees `len` entries.
-        let entry = unsafe { &*tab.add(index) };
-        let value = match entry_value(ctx, entry) {
-            Some(value) => value,
-            None => return -1,
-        };
-        // SAFETY: `m` is a module definition and the entry's name is NUL-terminated.
-        if unsafe { JS_SetModuleExport(ctx, m, entry.name, value) } != 0 {
+    crate::ffi::guard(ctx, -1, || {
+        if tab.is_null() || len < 0 {
             return -1;
         }
-    }
-    0
+        for index in 0..len as usize {
+            // SAFETY: the caller guarantees `len` entries.
+            let entry = unsafe { &*tab.add(index) };
+            let value = match entry_value(ctx, entry) {
+                Some(value) => value,
+                None => return -1,
+            };
+            // SAFETY: `m` is a module definition and the entry's name is NUL-terminated.
+            if unsafe { JS_SetModuleExport(ctx, m, entry.name, value) } != 0 {
+                return -1;
+            }
+        }
+        0
+    })
 }
 
 /// The `JSValue` a function-list entry defines, for the two kinds a module can export.

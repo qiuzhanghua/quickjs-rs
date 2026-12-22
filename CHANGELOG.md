@@ -1,3 +1,43 @@
+## v0.29.16 — 2026-12-22
+
+**P3 S2：C ABI 全部 223 个 `extern "C"` 导出加统一 `catch_unwind` 边界，按返回形状返回约定 fallback。** panic 不再越过 C ABI 栈帧；有 context 的入口记 pending `InternalError`，无 context 的入口返回 NULL / 安全失败值，默认 panic hook 仍输出诊断。`cargo test` 里可确定性触发各返回形状的注入 panic 并验证引擎随后仍可用；`./scripts/check.sh` exit 0，`test/built-ins`、`test/language`、`test/staging` 与 `intl402` 逐用例 +0 / −0。执行期与资源压力 fuzz 仍在 S3，**不是 NFR-5 全达标**（[`docs/p3-plan.md`](docs/p3-plan.md)）。**patch**。
+
+### 为什么
+
+C ABI 是嵌入宿主与引擎之间的 FFI 边界。Rust panic 一旦从 `extern "C"` 函数 unwind 出去就是未定义行为，C 调用方既接不到 `JS_EXCEPTION`，也拿不到一个可以继续调用的 runtime。S1 只闭合了 Rust 宿主 `HostFn` 和解析器的 panic 路径；`docs/m15-plan.md` 早先已把「每个 `extern "C"` 入口 `catch_unwind`」写进风险对策，但 C ABI 层此前仍是逐个函数裸奔。
+
+### 改了什么
+
+- 新增私有模块 `crates/quickjs-capi/src/ffi.rs`。`guard(context, fallback, body)` 以 `catch_unwind(AssertUnwindSafe(...))` 包住导出函数体，成功后原样返回，捕获 panic 时先报告再返回该调用约定的 fallback。223 个 `#[unsafe(no_mangle)]` 导出全部接入（17 个 safe、206 个 unsafe）；签名、符号名和 ABI 不变。
+- `report_panic` 在 `ctx` 非空且没有 pending exception 时写入 `InternalError: native API call panicked`；已有 pending exception 不覆盖。报告逻辑自身再包一层 `catch_unwind`。默认 panic hook 不替换，panic 位置与栈照常诊断，边界不静默吞掉。`JS_FreeContext` 因对象可能已在销毁中而传空 context；`JS_ExecutePendingJob` 入口没有 `JsContext` 参数（`pctx` 是输出指针）同样传空。
+- 按返回形状取 fallback：`JsValue` → `JS_EXCEPTION`；`c_int` → `-1`；`Bool` → `0`；指针 → NULL；`()` 无返回；`Atom`/`ClassId`/`usize`/`i64` → `0`。六个与通用值不同的约定单独处理：`JS_GetStripInfo`/`JS_IsRegisteredClass` → `0`、`JS_IsException`/`JS_HasException` → `1`、`JS_PromiseState` → `2`（REJECTED）、`JS_AtomicsPollWaiters` → `0`。
+- 新增 16 条 `ffi.rs` 单元测试，用仅 `#[cfg(test)]` 的 thread-local 开关在下一次导出调用时注入 panic：逐类检查 fallback、pending `InternalError`、清除异常后同一 context 仍能 `JS_Eval`、已有 pending 异常不被覆盖，以及 `JS_GetStripInfo` 的前值保留。另有一条源码清单回归断言导出总数为 223 且每个函数体都以 `crate::ffi::guard(` 开头。
+- 更新 `docs/p3-plan.md` 的 S2 实现、fallback 清单与明确未声称；`docs/m15-plan.md` 风险项、`docs/requirements.md` 的 NFR-5 进度同步到 S2 实际状态。版本号与 8 个内部依赖 pin 升到 `0.29.16`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+```
+cargo test -p quickjs-capi --lib                                     30 passed
+  ffi boundary tests (return shapes + pending preservation)           16 passed
+```
+
+注入 panic 时 stderr 的 `panicked at` 来自默认 panic hook，测试断言 fallback 与随后可继续调用引擎，测试本身通过。
+
+`test262`（同一 checkout `380d42b73e`；`intl402` 用 `QJS_EXPERIMENTAL=1`）逐用例与 v0.29.15 完全相同：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1348/1384    (+0 / −0); 36 both-fail, parity gap 0
+intl402          3386/3394   (+0 / −0)
+```
+
+### 明确未声称
+
+`catch_unwind` 只捕获 unwind，不捕获 abort、SIGSEGV 或栈溢出；这些仍由 S3 的资源预算与执行期 fuzz 处理。panic 若发生在导出已经部分修改对象之后，barrier 不保证对象事务性一致，只保证不跨 C ABI unwind，并在有 context 时记录失败。NFR-5 的三个部分中，执行期 fuzz / OOM / `--stack-size` 对抗性压力尚未系统化，因此本版不宣称 NFR-5 全达标。
+
 ## v0.29.15 — 2026-12-22
 
 **P3 S1：Rust 宿主回调的 panic 转成可 catch 的 `InternalError`；解析器加确定性 mutation smoke fuzz，并修掉 `[` 深嵌套绕过深度限制导致的栈溢出。** Rust 宿主 `HostFn` 的 panic 不再越过引擎边界；解析器对 10,000 层括号/一元/幂/赋值递归链统一返回语法错误；`./scripts/check.sh` exit 0。`test/built-ins`、`test/language`、`test/staging` 逐用例 +0 / −0，`intl402` 无变化。这是 P3 的第一批，**不是 NFR-5 全达标**：C ABI 的 `extern "C"` 边界在 S2，执行期 fuzz 在 S3（[`docs/p3-plan.md`](docs/p3-plan.md)）。**patch**。

@@ -48,6 +48,8 @@ crates/quickjs-pure/src/interp.rs
 #   src/value_helpers.rs — 转调 `convert` 的安全封装；本身只有一处 SAFETY 注释里的 unsafe。
 #   src/bjson.rs  — 序列化器的两个 C 入口（`JS_WriteObject`/`JS_ReadObject`）要接裸指针，
 #                    `JS_GetArrayBuffer` 还要把缓冲区里的字节借出去。
+#   src/ffi.rs    — panic barrier 报告 pending exception 时要解引用调用方交来的
+#                    `*mut JSContext`；每次访问都带 SAFETY 说明。
 #
 # 位编码（src/jsvalue.rs）是**零 unsafe**的：它只做整数运算，能不要 unsafe 就不要。
 #
@@ -72,6 +74,7 @@ crates/quickjs-capi/src/cdefs.rs
 crates/quickjs-capi/src/host.rs
 crates/quickjs-capi/src/lib.rs
 crates/quickjs-capi/src/modules.rs
+crates/quickjs-capi/src/ffi.rs
 crates/quickjs-capi/src/value_helpers.rs
 crates/quickjs-capi/src/objects.rs
 crates/quickjs-capi/src/runtime.rs

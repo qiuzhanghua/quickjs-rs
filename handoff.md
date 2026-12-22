@@ -6,15 +6,16 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.29.15**（P3 S1：Rust 宿主 `HostFn` 的 panic 转成可 catch 的
-  `InternalError`；解析器确定性 mutation smoke fuzz 与深嵌套 guard 修复）；
+- **最后一个发布是 v0.29.16**（P3 S2：C ABI 全部 223 个 `extern "C"` 入口统一
+  `catch_unwind` 边界，按返回形状取 fallback；有 context 时记录 pending
+  `InternalError`）；
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1348/1384**
-- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.15 的 tag、GitHub release、7 个 crate 已校验）
-- 发布校验（2026-12-22）：annotated tag `v0.29.15` → release commit `6b0b3c6`；GitHub release
-  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.15>；7 个 crate 的 crates.io
-  API 逐项确认 `0.29.15` 且未 yank
+- 工作树：干净；`main` 推送后与 `gh/main` 一致（v0.29.16 的 tag、GitHub release、7 个 crate
+  的结果由紧随其后的 handoff commit 写入并校验）
+- 发布校验：本轮发布完成后写入 annotated tag、release commit、GitHub release URL 与
+  crates.io 七个 crate 的逐项确认
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
@@ -42,13 +43,13 @@
 FAIL 的 parity gap 从 78 条降到 0，C1–C7 全部完成（清单与完成判据见
 [`docs/p2-plan.md`](docs/p2-plan.md)）。Goal 仍 active，**P3 的固定清单在
 [`docs/p3-plan.md`](docs/p3-plan.md)**：S1（Rust 宿主回调 / 解析器，v0.29.15 完成）、
-S2（C ABI 全部 `extern "C"` 入口的 `catch_unwind` 边界）、S3（执行期与资源压力 fuzz）。
-**下一轮从 S2 开始**。
+S2（C ABI 全部 `extern "C"` 入口的 `catch_unwind` 边界，v0.29.16 完成）、
+S3（执行期与资源压力 fuzz）。**下一轮从 S3 开始**。
 **注意 NFR-2 ②（离散度）已于 2026-12-21 放弃，不应再作为 P3 的验收项。**
 
 **每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。曾经有过
-"提交了但忘了发"的情况，用户会问。**v0.29.15 已发布**，`main` 上没有压着的提交；
-`CHANGELOG` 顶部就是 `## v0.29.15` 段。
+"提交了但忘了发"的情况，用户会问。**v0.29.16 是本轮发布**，`main` 上没有压着的提交；
+`CHANGELOG` 顶部就是 `## v0.29.16` 段。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -118,6 +119,7 @@ S2（C ABI 全部 `extern "C"` 入口的 `catch_unwind` 边界）、S3（执行�
 | **v0.29.13** | **P2 C7 余下 30 条中的 26 条**：解析器早期错误（`for await`、一元 `**`、私有名 `in` 优先级、setter rest、属性简写、严格模式程序级八进制与指令序言、`super?.x`）；生成器/async/动态构造器先解析源码再取 `newTarget.prototype`，`%…Function%` 继承 `Function`，`bind` 结果继承目标原型；原生函数 `caller`/`arguments` 走 `%ThrowTypeError%`；`eval` 按运行期是否为初始 `%eval%` 区分直接/间接，`EvalSite` 带完整范围、eval 函数保留自身源码；`with` 查找区分调用者 with 与定义处 with；可选方法调用短路守卫、Annex B `for (var x = init in obj)` 初始化器 | `staging` 1318 → **1344/1384**（+26/−0，parity gap 30 → **4**）；`built-ins`/`language` 逐用例 +0/−0；`intl402` 3386/3394 无变化；C7 余 4 条，下一批继续 C7 |
 | **v0.29.14** | **P2 C7 最后 4 条，P2 完成**：解构赋值里的 `super.x` 目标按 `put_super_value` 顺序准备引用；Annex B 块级函数在参数同名与 `with` 环境里的绑定/复制（预扫描块词法名、块内绑定优先、声明处复制）；`regress-610026` 的 2^21 个空块通过 `block_keys` 常数时间去重、编译器跳过空块、解析器折叠连续空块（保留前 1024 个）与 `For`/`ForIn`/`ForOf`/`Try` 的 AST `Box` 化处理 | `staging` 1344 → **1348/1384**（+4/−0，parity gap 4 → **0**）；`built-ins`/`language` 逐用例 +0/−0；`intl402` 3386/3394 无变化；C7 31/31，P2 完成 |
 | **v0.29.15** | **P3 S1：Rust 宿主回调 panic 边界 + 解析器 fuzz / 深嵌套修复**：`HostFn` panic 转 `InternalError`；深度记账移到 `parse_assignment`，一元/幂/赋值递归只在实际递归处计层；`[` 100,000 层栈溢出改为普通语法错误；新增 10,000 次解析的确定性 mutation smoke fuzz 与可选 `scripts/fuzz-compile.py`。**明确不是 NFR-5 全达标**：C ABI 在 S2，执行期 fuzz 在 S3 | 两个主套件、`staging` 逐用例 +0/−0；`host` panic 回归与解析器 `panic_fuzz` 通过；`scripts/check.sh` exit 0 |
+| **v0.29.16** | **P3 S2：C ABI panic 边界**：`quickjs-capi` 全部 223 个 `extern "C"` 导出统一经 `ffi::guard`，按返回形状取 fallback；有 context 时记录 pending `InternalError` 且不覆盖已有异常；保留默认 panic hook；`JS_FreeContext` 用空 context 报告、`JS_ExecutePendingJob` 不把输出指针当 context。`ffi.rs` 列入 NFR-6 白名单并逐处带 SAFETY 说明 | `cargo test -p quickjs-capi --lib` 30 passed（ffi 16 个，含逐返回形状与静态导出清单）；`test262`（380d42b73e）逐用例与 v0.29.15 完全相同：built-ins 18406/18406、language 23740/23740、staging 1348/1384（36 both-fail、parity gap 0）、intl402 3386/3394 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -126,11 +128,9 @@ S2（C ABI 全部 `extern "C"` 入口的 `catch_unwind` 边界）、S3（执行�
 引擎没变差——这是「解锁跳过条目」第三次以同样方式改变聚合指标。**这两个套件按 area 报，
 不报总百分比**（`docs/test262-status.md` §2.1）。
 
-> **下一轮该做什么**：**P3 S1 已在 v0.29.15 完成**；`docs/p3-plan.md` 的固定清单从 **S2**
-> 接着做：先对 `crates/quickjs-capi` 的所有 `extern "C"` 导出做返回形状清单，给每个入口
-> 加统一 `catch_unwind` 边界与逐形状 fallback，并在 `cargo test` 里确定性触发每类 panic。
-> S1 没有做 C ABI 边界，也没有声称 NFR-5 全达标；NFR-2 ② 离散度已于 2026-12-21 放弃，
-> 不再作为验收项。
+> **下一轮该做什么**：**P3 S2 已在 v0.29.16 完成**；`docs/p3-plan.md` 的固定清单从 **S3**
+> 接着做执行期与资源压力 fuzz（范围与完成判据以该文档为准）。S1/S2 只覆盖 Rust 宿主回调
+> 与 C ABI 边界，不等于 NFR-5 全达标；NFR-2 ② 离散度已于 2026-12-21 放弃，不再作为验收项。
 > P2 用 `test/staging` 的参考对齐做尺子，不进入两个主套件的发布基线。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
@@ -784,8 +784,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   修掉，**P2 完成，parity gap 0**。
 - [ ] **P3：稳定性问题** —— Goal 仍 active。固定清单 [`docs/p3-plan.md`](docs/p3-plan.md)：
   S1 完成（v0.29.15：Rust 宿主回调 panic → `InternalError`、解析器 mutation smoke fuzz、
-  深嵌套栈溢出修复）；**下一步 S2**：C ABI 所有 `extern "C"` 入口的 `catch_unwind` 边界；
-  S3：执行期/资源压力 fuzz。S1 不等同 NFR-5 全达标。NFR-2 ② 已于 2026-12-21 放弃；
+  深嵌套栈溢出修复）；S2 完成（v0.29.16：C ABI 全部 223 个 `extern "C"` 入口的
+  `catch_unwind` 边界与逐形状 fallback）；**下一步 S3**：执行期/资源压力 fuzz。
+  S1/S2 不等同 NFR-5 全达标。NFR-2 ② 已于 2026-12-21 放弃；
   上次实测（v0.29.6）① 14/14、③ 无回归、④ 只差 `global:write` 一条。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份

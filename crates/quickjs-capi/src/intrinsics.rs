@@ -34,31 +34,31 @@ fn installed(_ctx: *mut JsContext) -> core::ffi::c_int {
 /// `JS_AddIntrinsicBaseObjects`: `Object`, `Function`, `Array`, `String`, `Number`, …
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicBaseObjects(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicDate`: `Date`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicDate(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicEval`: `eval` and `Function`'s runtime compilation.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicEval(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicStringNormalize`: `String.prototype.normalize`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicStringNormalize(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicRegExp`: `RegExp`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicRegExp(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicRegExpCompiler`: the regexp-to-bytecode compiler.
@@ -66,42 +66,44 @@ pub extern "C" fn JS_AddIntrinsicRegExp(ctx: *mut JsContext) -> core::ffi::c_int
 /// Void because the reference has no way to fail it; the engine's regexp engine is a
 /// backtracking matcher over the parsed pattern, so there is nothing to compile.
 #[unsafe(no_mangle)]
-pub extern "C" fn JS_AddIntrinsicRegExpCompiler(_ctx: *mut JsContext) {}
+pub extern "C" fn JS_AddIntrinsicRegExpCompiler(_ctx: *mut JsContext) {
+    crate::ffi::guard(_ctx, (), || {})
+}
 
 /// `JS_AddIntrinsicJSON`: `JSON`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicJSON(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicProxy`: `Proxy` and `Reflect`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicProxy(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicMapSet`: `Map`, `Set`, `WeakMap`, `WeakSet`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicMapSet(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicTypedArrays`: `ArrayBuffer`, the views and `DataView`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicTypedArrays(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicPromise`: `Promise`, and `Symbol.asyncIterator`'s machinery.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicPromise(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicWeakRef`: `WeakRef` and `FinalizationRegistry`.
 #[unsafe(no_mangle)]
 pub extern "C" fn JS_AddIntrinsicWeakRef(ctx: *mut JsContext) -> core::ffi::c_int {
-    installed(ctx)
+    crate::ffi::guard(ctx, -1, || installed(ctx))
 }
 
 /// `JS_AddIntrinsicIntl`: `Intl` — `NumberFormat`, `DateTimeFormat`, `Collator`, …
@@ -114,12 +116,14 @@ pub extern "C" fn JS_AddIntrinsicWeakRef(ctx: *mut JsContext) -> core::ffi::c_in
 /// `ctx` must be a live context from [`crate::runtime::JS_NewContext`], or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_AddIntrinsicIntl(ctx: *mut JsContext) -> core::ffi::c_int {
-    // SAFETY: the caller's contract is that `ctx` is live or null; a null one has nothing to
-    // install into, which is the same answer as a build without the tables.
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    c_int_of(context.enable_intl())
+    crate::ffi::guard(ctx, -1, || {
+        // SAFETY: the caller's contract is that `ctx` is live or null; a null one has nothing to
+        // install into, which is the same answer as a build without the tables.
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        c_int_of(context.enable_intl())
+    })
 }
 
 /// `JS_AddIntrinsicTemporal`: `Temporal` — `Instant`, `PlainDate`, `ZonedDateTime`, …
@@ -131,11 +135,13 @@ pub unsafe extern "C" fn JS_AddIntrinsicIntl(ctx: *mut JsContext) -> core::ffi::
 /// As [`JS_AddIntrinsicIntl`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_AddIntrinsicTemporal(ctx: *mut JsContext) -> core::ffi::c_int {
-    // SAFETY: as [`JS_AddIntrinsicIntl`].
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    c_int_of(context.enable_temporal())
+    crate::ffi::guard(ctx, -1, || {
+        // SAFETY: as [`JS_AddIntrinsicIntl`].
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        c_int_of(context.enable_temporal())
+    })
 }
 
 /// `0` for "installed", `-1` for "this build/context does not have it" — the reference's
@@ -159,4 +165,5 @@ pub unsafe extern "C" fn JS_SetLocaleCallbacks(
     _ctx: *mut JsContext,
     _callbacks: *const core::ffi::c_void,
 ) {
+    crate::ffi::guard(_ctx, (), || {})
 }

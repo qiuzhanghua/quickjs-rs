@@ -12,7 +12,7 @@
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
 - 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
-- 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15 完成）
+- 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15、S2 在 v0.29.16 完成）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -26,6 +26,12 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.16**（patch）—— **P3 S2：C ABI 全部 223 个 `extern "C"` 导出加统一的
+  `catch_unwind` 边界，按返回形状返回约定 fallback。** 有 context 的入口把 panic 记为
+  pending `InternalError`，保留已有异常与默认 panic hook 诊断；无 context 的入口返回
+  NULL / 安全失败值。新增按返回形状确定性注入 panic 的测试和源码导出清单回归；
+  默认 `cargo test` 可跑。`test/built-ins`、`test/language`、`test/staging` 逐用例
+  +0 / −0；执行期 fuzz 仍在 S3，不宣称 NFR-5 全达标。
 - 📌 **v0.29.15**（patch）—— **P3 S1：Rust 宿主回调 panic 转为可 catch 的
   `InternalError`；解析器加确定性 mutation smoke fuzz，并修掉 `[` 深嵌套绕过深度限制
   导致的栈溢出。** `HostFn` panic 在统一分派点转换、catch 后 context 继续可用；解析器

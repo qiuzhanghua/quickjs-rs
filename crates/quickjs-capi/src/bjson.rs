@@ -620,42 +620,44 @@ pub unsafe extern "C" fn JS_WriteObject(
     obj: JsValue,
     flags: i32,
 ) -> *mut u8 {
-    if !psize.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *psize = 0 };
-    }
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    let Some(value) = (unsafe { runtime::argument(obj) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return std::ptr::null_mut();
-    };
-    let written = context.with_current_interp(|interp| write(interp, &value, flags));
-    let bytes = match written {
-        Ok(bytes) => bytes,
-        Err(message) => {
-            // The reference puts almost every one of these in a `TypeError`, and the driver
-            // checks `e instanceof TypeError` for the circular case.
-            runtime::throw_error(context, "TypeError", &message);
+    crate::ffi::guard(ctx, core::ptr::null_mut(), || {
+        if !psize.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *psize = 0 };
+        }
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let Some(value) = (unsafe { runtime::argument(obj) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return std::ptr::null_mut();
+        };
+        let written = context.with_current_interp(|interp| write(interp, &value, flags));
+        let bytes = match written {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                // The reference puts almost every one of these in a `TypeError`, and the driver
+                // checks `e instanceof TypeError` for the circular case.
+                runtime::throw_error(context, "TypeError", &message);
+                return std::ptr::null_mut();
+            }
+        };
+        // The block comes from `js_malloc`, because the C side frees it with `js_free` and a
+        // `Vec`'s pointer is not something that function understands.
+        // SAFETY: `alloc_raw` has no preconditions beyond a size.
+        let block = unsafe { crate::alloc::alloc_raw(bytes.len()) };
+        if block.is_null() {
+            runtime::throw_error(context, "InternalError", "out of memory");
             return std::ptr::null_mut();
         }
-    };
-    // The block comes from `js_malloc`, because the C side frees it with `js_free` and a
-    // `Vec`'s pointer is not something that function understands.
-    // SAFETY: `alloc_raw` has no preconditions beyond a size.
-    let block = unsafe { crate::alloc::alloc_raw(bytes.len()) };
-    if block.is_null() {
-        runtime::throw_error(context, "InternalError", "out of memory");
-        return std::ptr::null_mut();
-    }
-    // SAFETY: `block` is `bytes.len()` bytes of writable storage by `alloc_raw`'s contract.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), block, bytes.len()) };
-    if !psize.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *psize = bytes.len() };
-    }
-    block
+        // SAFETY: `block` is `bytes.len()` bytes of writable storage by `alloc_raw`'s contract.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), block, bytes.len()) };
+        if !psize.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *psize = bytes.len() };
+        }
+        block
+    })
 }
 
 /// `JS_ReadObject`: rebuild the value `buf` describes.
@@ -670,20 +672,22 @@ pub unsafe extern "C" fn JS_ReadObject(
     buf_len: usize,
     flags: i32,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    if buf.is_null() {
-        runtime::throw_error(context, "TypeError", "invalid object format");
-        return jsvalue::EXCEPTION;
-    }
-    // SAFETY: the caller guarantees `buf_len` readable bytes.
-    let input = unsafe { std::slice::from_raw_parts(buf, buf_len) };
-    let read = context.with_current_interp(|interp| read(interp, input, flags));
-    match read {
-        Ok(value) => jsvalue_of(value),
-        Err(message) => runtime::throw_error(context, "TypeError", &message),
-    }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        if buf.is_null() {
+            runtime::throw_error(context, "TypeError", "invalid object format");
+            return jsvalue::EXCEPTION;
+        }
+        // SAFETY: the caller guarantees `buf_len` readable bytes.
+        let input = unsafe { std::slice::from_raw_parts(buf, buf_len) };
+        let read = context.with_current_interp(|interp| read(interp, input, flags));
+        match read {
+            Ok(value) => jsvalue_of(value),
+            Err(message) => runtime::throw_error(context, "TypeError", &message),
+        }
+    })
 }
 
 /// `JS_GetArrayBuffer`: the bytes of an `ArrayBuffer`, for a C module to read.
@@ -702,38 +706,40 @@ pub unsafe extern "C" fn JS_GetArrayBuffer(
     psize: *mut usize,
     obj: JsValue,
 ) -> *mut u8 {
-    if !psize.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *psize = 0 };
-    }
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    let Some(value) = (unsafe { runtime::argument(obj) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return std::ptr::null_mut();
-    };
-    let Some(storage) = value
-        .as_object()
-        .and_then(|object| object.array_buffer_storage())
-    else {
-        runtime::throw_error(context, "TypeError", "not an ArrayBuffer");
-        return std::ptr::null_mut();
-    };
-    let storage = storage.borrow();
-    if storage.detached {
-        runtime::throw_error(context, "TypeError", "ArrayBuffer is detached");
-        return std::ptr::null_mut();
-    }
-    if !psize.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *psize = storage.bytes.len() };
-    }
-    // Borrowed out of the storage's `Vec`: the reference hands out `abuf->data` the same
-    // way, and the lifetime is the buffer's, not the borrow's.
-    let bytes = storage.bytes.as_ptr() as *mut u8;
-    drop(storage);
-    bytes
+    crate::ffi::guard(ctx, core::ptr::null_mut(), || {
+        if !psize.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *psize = 0 };
+        }
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let Some(value) = (unsafe { runtime::argument(obj) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return std::ptr::null_mut();
+        };
+        let Some(storage) = value
+            .as_object()
+            .and_then(|object| object.array_buffer_storage())
+        else {
+            runtime::throw_error(context, "TypeError", "not an ArrayBuffer");
+            return std::ptr::null_mut();
+        };
+        let storage = storage.borrow();
+        if storage.detached {
+            runtime::throw_error(context, "TypeError", "ArrayBuffer is detached");
+            return std::ptr::null_mut();
+        }
+        if !psize.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *psize = storage.bytes.len() };
+        }
+        // Borrowed out of the storage's `Vec`: the reference hands out `abuf->data` the same
+        // way, and the lifetime is the buffer's, not the borrow's.
+        let bytes = storage.bytes.as_ptr() as *mut u8;
+        drop(storage);
+        bytes
+    })
 }
 
 /// `JS_NewArrayBufferCopy`: a new `ArrayBuffer` holding a copy of `len` bytes at `buf`.
@@ -747,29 +753,31 @@ pub unsafe extern "C" fn JS_NewArrayBufferCopy(
     buf: *const u8,
     len: usize,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    if buf.is_null() && len != 0 {
-        runtime::throw_error(context, "TypeError", "null pointer");
-        return jsvalue::EXCEPTION;
-    }
-    let bytes = if len == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: the caller guarantees `len` readable bytes.
-        unsafe { std::slice::from_raw_parts(buf, len) }.to_vec()
-    };
-    context.with_current_interp(|interp| {
-        let proto = interp
-            .realm
-            .array_buffer_proto
-            .clone()
-            .unwrap_or_else(|| interp.realm.object_proto.clone());
-        let buffer = interp.new_object(Some(proto));
-        buffer.set_array_buffer(std::rc::Rc::new(std::cell::RefCell::new(
-            BufferStorage::fixed(bytes),
-        )));
-        jsvalue_of(Value::Object(buffer))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        if buf.is_null() && len != 0 {
+            runtime::throw_error(context, "TypeError", "null pointer");
+            return jsvalue::EXCEPTION;
+        }
+        let bytes = if len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: the caller guarantees `len` readable bytes.
+            unsafe { std::slice::from_raw_parts(buf, len) }.to_vec()
+        };
+        context.with_current_interp(|interp| {
+            let proto = interp
+                .realm
+                .array_buffer_proto
+                .clone()
+                .unwrap_or_else(|| interp.realm.object_proto.clone());
+            let buffer = interp.new_object(Some(proto));
+            buffer.set_array_buffer(std::rc::Rc::new(std::cell::RefCell::new(
+                BufferStorage::fixed(bytes),
+            )));
+            jsvalue_of(Value::Object(buffer))
+        })
     })
 }

@@ -74,25 +74,27 @@ pub unsafe extern "C" fn JS_NewStringLen(
     str1: *const c_char,
     len1: usize,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    if str1.is_null() && len1 != 0 {
-        return runtime::throw_error(context, "TypeError", "null string");
-    }
-    let bytes: &[u8] = if len1 == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller guarantees `len1` readable bytes.
-        unsafe { core::slice::from_raw_parts(str1.cast::<u8>(), len1) }
-    };
-    // A string that is not valid WTF-8 cannot have come from this engine, and inventing one
-    // would be worse than refusing: the reference would store the bytes and produce a string
-    // whose `length` is a guess.
-    let Some(text) = engine::value::Wtf8::from_wtf8_bytes(bytes) else {
-        return runtime::throw_error(context, "TypeError", "invalid string bytes");
-    };
-    context.with_current_interp(|interp| jsvalue_of(interp.string_wtf8(text)))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        if str1.is_null() && len1 != 0 {
+            return runtime::throw_error(context, "TypeError", "null string");
+        }
+        let bytes: &[u8] = if len1 == 0 {
+            &[]
+        } else {
+            // SAFETY: the caller guarantees `len1` readable bytes.
+            unsafe { core::slice::from_raw_parts(str1.cast::<u8>(), len1) }
+        };
+        // A string that is not valid WTF-8 cannot have come from this engine, and inventing one
+        // would be worse than refusing: the reference would store the bytes and produce a string
+        // whose `length` is a guess.
+        let Some(text) = engine::value::Wtf8::from_wtf8_bytes(bytes) else {
+            return runtime::throw_error(context, "TypeError", "invalid string bytes");
+        };
+        context.with_current_interp(|interp| jsvalue_of(interp.string_wtf8(text)))
+    })
 }
 
 /// `JS_NewAtomString`: a string, interning it on the way.
@@ -106,12 +108,14 @@ pub unsafe extern "C" fn JS_NewStringLen(
 /// `str1` must be null or a NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_NewAtomString(ctx: *mut JsContext, str1: *const c_char) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let text = unsafe { c_text(str1) };
-    context.with_current_interp(|interp| jsvalue_of(interp.string(text)))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let text = unsafe { c_text(str1) };
+        context.with_current_interp(|interp| jsvalue_of(interp.string(text)))
+    })
 }
 
 /// `JS_NewBigInt64`: a `BigInt` from an `i64`.
@@ -121,11 +125,13 @@ pub unsafe extern "C" fn JS_NewAtomString(ctx: *mut JsContext, str1: *const c_ch
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_NewBigInt64(ctx: *mut JsContext, value: i64) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| {
-        jsvalue_of(interp.bigint(engine::bigint::BigInt::from_i64(value)))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| {
+            jsvalue_of(interp.bigint(engine::bigint::BigInt::from_i64(value)))
+        })
     })
 }
 
@@ -136,11 +142,13 @@ pub unsafe extern "C" fn JS_NewBigInt64(ctx: *mut JsContext, value: i64) -> JsVa
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_NewBigUint64(ctx: *mut JsContext, value: u64) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| {
-        jsvalue_of(interp.bigint(engine::bigint::BigInt::from_u64(value)))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| {
+            jsvalue_of(interp.bigint(engine::bigint::BigInt::from_u64(value)))
+        })
     })
 }
 
@@ -155,34 +163,36 @@ pub unsafe extern "C" fn JS_NewBigUint64(ctx: *mut JsContext, value: u64) -> JsV
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_NewBigInt128(ctx: *mut JsContext, low: u64, high: u64) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    // Step through the decimal representation rather than a limb layout: `from_string` is the
-    // one constructor this engine's `BigInt` exposes that is not width-limited, so the value
-    // is assembled arithmetically.
-    let magnitude = (u128::from(high) << 64) | u128::from(low);
-    let negative = high >> 63 != 0;
-    let unsigned = if negative {
-        // Two's complement: negate in 128 bits, which is exact because the modulus is 2^128.
-        (!magnitude).wrapping_add(1)
-    } else {
-        magnitude
-    };
-    let mut big = engine::bigint::BigInt::zero();
-    let mut remaining = unsigned;
-    let mut power = engine::bigint::BigInt::one();
-    let ten = engine::bigint::BigInt::from_i64(10);
-    while remaining != 0 {
-        let digit = engine::bigint::BigInt::from_i64((remaining % 10) as i64);
-        big = big.add(&digit.mul(&power));
-        power = power.mul(&ten);
-        remaining /= 10;
-    }
-    if negative {
-        big = big.negate();
-    }
-    context.with_current_interp(|interp| jsvalue_of(interp.bigint(big)))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        // Step through the decimal representation rather than a limb layout: `from_string` is the
+        // one constructor this engine's `BigInt` exposes that is not width-limited, so the value
+        // is assembled arithmetically.
+        let magnitude = (u128::from(high) << 64) | u128::from(low);
+        let negative = high >> 63 != 0;
+        let unsigned = if negative {
+            // Two's complement: negate in 128 bits, which is exact because the modulus is 2^128.
+            (!magnitude).wrapping_add(1)
+        } else {
+            magnitude
+        };
+        let mut big = engine::bigint::BigInt::zero();
+        let mut remaining = unsigned;
+        let mut power = engine::bigint::BigInt::one();
+        let ten = engine::bigint::BigInt::from_i64(10);
+        while remaining != 0 {
+            let digit = engine::bigint::BigInt::from_i64((remaining % 10) as i64);
+            big = big.add(&digit.mul(&power));
+            power = power.mul(&ten);
+            remaining /= 10;
+        }
+        if negative {
+            big = big.negate();
+        }
+        context.with_current_interp(|interp| jsvalue_of(interp.bigint(big)))
+    })
 }
 
 /// `JS_NewSymbol`: a symbol with `description`, optionally from the global registry.
@@ -196,25 +206,28 @@ pub unsafe extern "C" fn JS_NewSymbol(
     description: *const c_char,
     is_global: Bool,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let text = if description.is_null() {
-        None
-    } else {
-        // SAFETY: the caller guarantees a NUL-terminated string.
-        Some(unsafe { c_text(description) })
-    };
-    context.with_current_interp(|interp| {
-        let value = match text {
-            // `Symbol.for(k)` consults the realm's registry, which is what makes two calls
-            // with the same key the same symbol. The C API's `is_global` means exactly that.
-            Some(key) if is_global != 0 => interp.symbol_for(&key),
-            other => {
-                engine::builtins::symbol::symbol_value(interp, engine::value::JsSymbol::new(other))
-            }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
         };
-        jsvalue_of(value)
+        let text = if description.is_null() {
+            None
+        } else {
+            // SAFETY: the caller guarantees a NUL-terminated string.
+            Some(unsafe { c_text(description) })
+        };
+        context.with_current_interp(|interp| {
+            let value = match text {
+                // `Symbol.for(k)` consults the realm's registry, which is what makes two calls
+                // with the same key the same symbol. The C API's `is_global` means exactly that.
+                Some(key) if is_global != 0 => interp.symbol_for(&key),
+                other => engine::builtins::symbol::symbol_value(
+                    interp,
+                    engine::value::JsSymbol::new(other),
+                ),
+            };
+            jsvalue_of(value)
+        })
     })
 }
 
@@ -225,20 +238,22 @@ pub unsafe extern "C" fn JS_NewSymbol(
 /// `proto` must be null or a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_NewObjectProto(ctx: *mut JsContext, proto: JsValue) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let proto = if proto.is_null() {
-        None
-    } else {
-        match unsafe { arg(proto) } {
-            Some(Value::Object(object)) => Some(object),
-            Some(Value::Null) => None,
-            Some(_) => return runtime::throw_error(context, "TypeError", "not an object"),
-            None => return runtime::throw_error(context, "TypeError", "not a value"),
-        }
-    };
-    context.with_current_interp(|interp| jsvalue_of(Value::Object(interp.new_object(proto))))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let proto = if proto.is_null() {
+            None
+        } else {
+            match unsafe { arg(proto) } {
+                Some(Value::Object(object)) => Some(object),
+                Some(Value::Null) => None,
+                Some(_) => return runtime::throw_error(context, "TypeError", "not an object"),
+                None => return runtime::throw_error(context, "TypeError", "not a value"),
+            }
+        };
+        context.with_current_interp(|interp| jsvalue_of(Value::Object(interp.new_object(proto))))
+    })
 }
 
 /// `JS_NewArray`: an empty array.
@@ -248,10 +263,13 @@ pub unsafe extern "C" fn JS_NewObjectProto(ctx: *mut JsContext, proto: JsValue) 
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_NewArray(ctx: *mut JsContext) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| jsvalue_of(Value::Object(interp.new_array(Vec::new()))))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context
+            .with_current_interp(|interp| jsvalue_of(Value::Object(interp.new_array(Vec::new()))))
+    })
 }
 
 /// `JS_NewDate`: a `Date` for `epoch_ms`.
@@ -261,15 +279,17 @@ pub unsafe extern "C" fn JS_NewArray(ctx: *mut JsContext) -> JsValue {
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_NewDate(ctx: *mut JsContext, epoch_ms: f64) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| {
-        let proto = interp.realm.date_proto.clone();
-        let object = interp.new_object(Some(proto));
-        interp.internal_set(&object, "_class", interp.string("Date"));
-        interp.internal_set(&object, "_date_value", Value::Float(epoch_ms));
-        jsvalue_of(Value::Object(object))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| {
+            let proto = interp.realm.date_proto.clone();
+            let object = interp.new_object(Some(proto));
+            interp.internal_set(&object, "_class", interp.string("Date"));
+            interp.internal_set(&object, "_date_value", Value::Float(epoch_ms));
+            jsvalue_of(Value::Object(object))
+        })
     })
 }
 
@@ -284,35 +304,37 @@ pub unsafe extern "C" fn JS_ThisDateValue(
     valp: *mut f64,
     this_val: JsValue,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(Value::Object(object)) = (unsafe { arg(this_val) }) else {
-        return runtime::throw_error(context, "TypeError", "not a Date").to_int_or_minus_one();
-    };
-    let value = context.with_current_interp(|interp| {
-        // The class tag is what makes it a `Date`; a plain object with a `_date_value`-shaped
-        // symbol is not one, which is the check `Date.prototype.getTime` makes too.
-        if !interp
-            .internal_get(&object, "_class")
-            .is_some_and(|tag| tag.to_js_string() == "Date")
-        {
-            return None;
-        }
-        interp
-            .internal_get(&object, "_date_value")
-            .map(|v| v.to_number())
-    });
-    match value {
-        Some(number) => {
-            if !valp.is_null() {
-                // SAFETY: the caller guarantees a writable pointer.
-                unsafe { *valp = number };
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(Value::Object(object)) = (unsafe { arg(this_val) }) else {
+            return runtime::throw_error(context, "TypeError", "not a Date").to_int_or_minus_one();
+        };
+        let value = context.with_current_interp(|interp| {
+            // The class tag is what makes it a `Date`; a plain object with a `_date_value`-shaped
+            // symbol is not one, which is the check `Date.prototype.getTime` makes too.
+            if !interp
+                .internal_get(&object, "_class")
+                .is_some_and(|tag| tag.to_js_string() == "Date")
+            {
+                return None;
             }
-            0
+            interp
+                .internal_get(&object, "_date_value")
+                .map(|v| v.to_number())
+        });
+        match value {
+            Some(number) => {
+                if !valp.is_null() {
+                    // SAFETY: the caller guarantees a writable pointer.
+                    unsafe { *valp = number };
+                }
+                0
+            }
+            None => runtime::throw_error(context, "TypeError", "not a Date").to_int_or_minus_one(),
         }
-        None => runtime::throw_error(context, "TypeError", "not a Date").to_int_or_minus_one(),
-    }
+    })
 }
 
 /// `JS_NewError`: a plain `Error`.
@@ -322,10 +344,12 @@ pub unsafe extern "C" fn JS_ThisDateValue(
 ///
 /// `ctx` must be a live context.
 pub unsafe extern "C" fn JS_NewError(ctx: *mut JsContext) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| jsvalue_of(interp.make_error("Error", "")))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| jsvalue_of(interp.make_error("Error", "")))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +363,9 @@ pub unsafe extern "C" fn JS_NewError(ctx: *mut JsContext) -> JsValue {
 /// `pres` must be null or writable, `val` a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToInt32(ctx: *mut JsContext, pres: *mut i32, val: JsValue) -> c_int {
-    to_int32_like(ctx, pres.cast(), val, engine::value::to_int32)
+    crate::ffi::guard(ctx, -1, || {
+        to_int32_like(ctx, pres.cast(), val, engine::value::to_int32)
+    })
 }
 
 /// `JS_ToInt32Sat`: `ToInt32` clamped to the `int` range instead of wrapped.
@@ -356,11 +382,13 @@ pub unsafe extern "C" fn JS_ToInt32Sat(
     pres: *mut c_int,
     val: JsValue,
 ) -> c_int {
-    to_int32_like(ctx, pres, val, |number| {
-        if number.is_nan() {
-            return 0;
-        }
-        number.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+    crate::ffi::guard(ctx, -1, || {
+        to_int32_like(ctx, pres, val, |number| {
+            if number.is_nan() {
+                return 0;
+            }
+            number.trunc().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+        })
     })
 }
 
@@ -397,35 +425,37 @@ fn to_int32_like(
 /// `pres` must be null or writable, `val` a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToInt64(ctx: *mut JsContext, pres: *mut i64, val: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    match with_number(context, value, |interp, value| interp.to_js_number(value)) {
-        Ok(number) => {
-            // `ToInt64` is "the value if it is an integer in range, otherwise fail" — it
-            // truncates first (so `1.5` is `1`) and then refuses anything that does not fit.
-            let truncated = if number.is_nan() || number.is_infinite() {
-                return runtime::throw_error(context, "TypeError", "not an integer")
-                    .to_int_or_minus_one();
-            } else {
-                number.trunc()
-            };
-            if truncated < i64::MIN as f64 || truncated >= -(i64::MIN as f64) {
-                return runtime::throw_error(context, "TypeError", "not an integer")
-                    .to_int_or_minus_one();
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        match with_number(context, value, |interp, value| interp.to_js_number(value)) {
+            Ok(number) => {
+                // `ToInt64` is "the value if it is an integer in range, otherwise fail" — it
+                // truncates first (so `1.5` is `1`) and then refuses anything that does not fit.
+                let truncated = if number.is_nan() || number.is_infinite() {
+                    return runtime::throw_error(context, "TypeError", "not an integer")
+                        .to_int_or_minus_one();
+                } else {
+                    number.trunc()
+                };
+                if truncated < i64::MIN as f64 || truncated >= -(i64::MIN as f64) {
+                    return runtime::throw_error(context, "TypeError", "not an integer")
+                        .to_int_or_minus_one();
+                }
+                if !pres.is_null() {
+                    // SAFETY: the caller guarantees a writable pointer.
+                    unsafe { *pres = truncated as i64 };
+                }
+                0
             }
-            if !pres.is_null() {
-                // SAFETY: the caller guarantees a writable pointer.
-                unsafe { *pres = truncated as i64 };
-            }
-            0
+            Err(()) => -1,
         }
-        Err(()) => -1,
-    }
+    })
 }
 
 /// `JS_ToInt64Sat`: `ToInt64` clamped to the `i64` range.
@@ -435,28 +465,30 @@ pub unsafe extern "C" fn JS_ToInt64(ctx: *mut JsContext, pres: *mut i64, val: Js
 /// `pres` must be null or writable, `val` a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToInt64Sat(ctx: *mut JsContext, pres: *mut i64, val: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    match with_number(context, value, |interp, value| interp.to_js_number(value)) {
-        Ok(number) => {
-            let clamped = if number.is_nan() {
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        match with_number(context, value, |interp, value| interp.to_js_number(value)) {
+            Ok(number) => {
+                let clamped = if number.is_nan() {
+                    0
+                } else {
+                    number.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+                };
+                if !pres.is_null() {
+                    // SAFETY: the caller guarantees a writable pointer.
+                    unsafe { *pres = clamped };
+                }
                 0
-            } else {
-                number.trunc().clamp(i64::MIN as f64, i64::MAX as f64) as i64
-            };
-            if !pres.is_null() {
-                // SAFETY: the caller guarantees a writable pointer.
-                unsafe { *pres = clamped };
             }
-            0
+            Err(()) => -1,
         }
-        Err(()) => -1,
-    }
+    })
 }
 
 /// `JS_ToInt64Clamp`: `JS_ToInt64Sat` and then an affine shift, which is how the reference
@@ -474,24 +506,26 @@ pub unsafe extern "C" fn JS_ToInt64Clamp(
     max: i64,
     neg_offset: i64,
 ) -> c_int {
-    let status = unsafe { JS_ToInt64Sat(ctx, pres, val) };
-    if status != 0 {
-        return status;
-    }
-    if pres.is_null() {
-        return 0;
-    }
-    // SAFETY: `JS_ToInt64Sat` just wrote it, so the pointer is live.
-    let value = unsafe { *pres };
-    let adjusted = if value < 0 {
-        value.saturating_add(neg_offset)
-    } else {
-        value
-    };
-    // A clamped result is the answer, not an error: the reference's callers use this to bound
-    // a time value and expect the bound rather than a `RangeError`.
-    unsafe { *pres = adjusted.clamp(min, max) };
-    0
+    crate::ffi::guard(ctx, -1, || {
+        let status = unsafe { JS_ToInt64Sat(ctx, pres, val) };
+        if status != 0 {
+            return status;
+        }
+        if pres.is_null() {
+            return 0;
+        }
+        // SAFETY: `JS_ToInt64Sat` just wrote it, so the pointer is live.
+        let value = unsafe { *pres };
+        let adjusted = if value < 0 {
+            value.saturating_add(neg_offset)
+        } else {
+            value
+        };
+        // A clamped result is the answer, not an error: the reference's callers use this to bound
+        // a time value and expect the bound rather than a `RangeError`.
+        unsafe { *pres = adjusted.clamp(min, max) };
+        0
+    })
 }
 
 /// `JS_ToInt64Ext`: `ToInt64`, but a `BigInt` is accepted too.
@@ -501,24 +535,26 @@ pub unsafe extern "C" fn JS_ToInt64Clamp(
 /// `pres` must be null or writable, `val` a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToInt64Ext(ctx: *mut JsContext, pres: *mut i64, val: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    if let Value::BigInt(big) = &value {
-        // `ToBigInt64`: modulo 2^64, which is what a `BigInt64Array` store does.
-        let numeric = big.to_i64_wrapping();
-        if !pres.is_null() {
-            // SAFETY: the caller guarantees a writable pointer.
-            unsafe { *pres = numeric };
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        if let Value::BigInt(big) = &value {
+            // `ToBigInt64`: modulo 2^64, which is what a `BigInt64Array` store does.
+            let numeric = big.to_i64_wrapping();
+            if !pres.is_null() {
+                // SAFETY: the caller guarantees a writable pointer.
+                unsafe { *pres = numeric };
+            }
+            return 0;
         }
-        return 0;
-    }
-    // SAFETY: the pointer and value contracts are `JS_ToInt64`'s.
-    unsafe { JS_ToInt64(ctx, pres, val) }
+        // SAFETY: the pointer and value contracts are `JS_ToInt64`'s.
+        unsafe { JS_ToInt64(ctx, pres, val) }
+    })
 }
 
 /// `JS_ToBigInt64`: a `BigInt` (or a number) as an `i64`, modulo 2^64.
@@ -528,25 +564,27 @@ pub unsafe extern "C" fn JS_ToInt64Ext(ctx: *mut JsContext, pres: *mut i64, val:
 /// `pres` must be null or writable, `val` a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToBigInt64(ctx: *mut JsContext, pres: *mut i64, val: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    match value {
-        Value::BigInt(big) => {
-            if !pres.is_null() {
-                // SAFETY: the caller guarantees a writable pointer.
-                unsafe { *pres = big.to_i64_wrapping() };
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        match value {
+            Value::BigInt(big) => {
+                if !pres.is_null() {
+                    // SAFETY: the caller guarantees a writable pointer.
+                    unsafe { *pres = big.to_i64_wrapping() };
+                }
+                0
             }
-            0
+            // A Number is a `TypeError`, exactly as `ToBigInt` says: `1n + 1` throws.
+            _ => runtime::throw_error(context, "TypeError", "cannot convert to BigInt")
+                .to_int_or_minus_one(),
         }
-        // A Number is a `TypeError`, exactly as `ToBigInt` says: `1n + 1` throws.
-        _ => runtime::throw_error(context, "TypeError", "cannot convert to BigInt")
-            .to_int_or_minus_one(),
-    }
+    })
 }
 
 /// `JS_ToBigInt128`: a `BigInt` as a 128-bit two's-complement pair.
@@ -561,8 +599,10 @@ pub unsafe extern "C" fn JS_ToBigInt128(
     phigh: *mut u64,
     val: JsValue,
 ) -> c_int {
-    // SAFETY: the caller's contract is `to_bigint128`'s.
-    unsafe { to_bigint128(ctx, plow, phigh, val, false) }
+    crate::ffi::guard(ctx, -1, || {
+        // SAFETY: the caller's contract is `to_bigint128`'s.
+        unsafe { to_bigint128(ctx, plow, phigh, val, false) }
+    })
 }
 
 /// `JS_ToBigInt128Sat`: [`JS_ToBigInt128`] clamped to the 128-bit range.
@@ -577,8 +617,10 @@ pub unsafe extern "C" fn JS_ToBigInt128Sat(
     phigh: *mut u64,
     val: JsValue,
 ) -> c_int {
-    // SAFETY: as above.
-    unsafe { to_bigint128(ctx, plow, phigh, val, true) }
+    crate::ffi::guard(ctx, -1, || {
+        // SAFETY: as above.
+        unsafe { to_bigint128(ctx, plow, phigh, val, true) }
+    })
 }
 
 /// The shared body of the two 128-bit conversions.
@@ -668,19 +710,21 @@ unsafe fn to_bigint128(
 /// `val` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToObject(ctx: *mut JsContext, val: JsValue) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        return runtime::throw_error(context, "TypeError", "not a value");
-    };
-    match context.with_current_interp(|interp| interp.object_from(&value)) {
-        Ok(object) => context.with_current_interp(|interp| {
-            let _ = interp;
-            jsvalue_of(Value::Object(object))
-        }),
-        Err(signal) => runtime::result_value(context, Err(signal)),
-    }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            return runtime::throw_error(context, "TypeError", "not a value");
+        };
+        match context.with_current_interp(|interp| interp.object_from(&value)) {
+            Ok(object) => context.with_current_interp(|interp| {
+                let _ = interp;
+                jsvalue_of(Value::Object(object))
+            }),
+            Err(signal) => runtime::result_value(context, Err(signal)),
+        }
+    })
 }
 
 /// `JS_ToPrimitive`: `ToPrimitive` with a `hint` (`0` default, `1` number, `2` string).
@@ -690,20 +734,22 @@ pub unsafe extern "C" fn JS_ToObject(ctx: *mut JsContext, val: JsValue) -> JsVal
 /// `val` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToPrimitive(ctx: *mut JsContext, val: JsValue, hint: c_int) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        return runtime::throw_error(context, "TypeError", "not a value");
-    };
-    let hint = match hint {
-        // `JS_HINT_NUMBER` / `JS_HINT_STRING` / `JS_HINT_DEFAULT`, in the header's order.
-        0 => engine::interp::Hint::Number,
-        1 => engine::interp::Hint::String,
-        _ => engine::interp::Hint::Default,
-    };
-    let result = context.with_current_interp(|interp| interp.to_primitive(value, hint));
-    runtime::result_value(context, result)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            return runtime::throw_error(context, "TypeError", "not a value");
+        };
+        let hint = match hint {
+            // `JS_HINT_NUMBER` / `JS_HINT_STRING` / `JS_HINT_DEFAULT`, in the header's order.
+            0 => engine::interp::Hint::Number,
+            1 => engine::interp::Hint::String,
+            _ => engine::interp::Hint::Default,
+        };
+        let result = context.with_current_interp(|interp| interp.to_primitive(value, hint));
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_ToString`: `ToString`, which calls `toString`/`valueOf` and so can throw.
@@ -713,17 +759,19 @@ pub unsafe extern "C" fn JS_ToPrimitive(ctx: *mut JsContext, val: JsValue, hint:
 /// `val` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToString(ctx: *mut JsContext, val: JsValue) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        return runtime::throw_error(context, "TypeError", "not a value");
-    };
-    let result = context.with_current_interp(|interp| {
-        let text = interp.checked_to_string(&value)?;
-        Ok(interp.string(text))
-    });
-    runtime::result_value(context, result)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            return runtime::throw_error(context, "TypeError", "not a value");
+        };
+        let result = context.with_current_interp(|interp| {
+            let text = interp.checked_to_string(&value)?;
+            Ok(interp.string(text))
+        });
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_ToPropertyKey`: `ToPropertyKey`, which keeps a symbol as a symbol.
@@ -733,31 +781,33 @@ pub unsafe extern "C" fn JS_ToString(ctx: *mut JsContext, val: JsValue) -> JsVal
 /// `val` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToPropertyKey(ctx: *mut JsContext, val: JsValue) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        return runtime::throw_error(context, "TypeError", "not a value");
-    };
-    let converted = context
-        .with_current_interp(|interp| interp.to_primitive(value, engine::interp::Hint::String));
-    match converted {
-        Ok(Value::Symbol(_)) => {
-            let value = converted.expect("just matched");
-            context.with_current_interp(|interp| {
-                let _ = interp;
-                jsvalue_of(value)
-            })
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            return runtime::throw_error(context, "TypeError", "not a value");
+        };
+        let converted = context
+            .with_current_interp(|interp| interp.to_primitive(value, engine::interp::Hint::String));
+        match converted {
+            Ok(Value::Symbol(_)) => {
+                let value = converted.expect("just matched");
+                context.with_current_interp(|interp| {
+                    let _ = interp;
+                    jsvalue_of(value)
+                })
+            }
+            Ok(value) => {
+                let result = context.with_current_interp(|interp| {
+                    let text = interp.checked_to_string(&value)?;
+                    Ok(interp.string(text))
+                });
+                runtime::result_value(context, result)
+            }
+            Err(signal) => runtime::result_value(context, Err(signal)),
         }
-        Ok(value) => {
-            let result = context.with_current_interp(|interp| {
-                let text = interp.checked_to_string(&value)?;
-                Ok(interp.string(text))
-            });
-            runtime::result_value(context, result)
-        }
-        Err(signal) => runtime::result_value(context, Err(signal)),
-    }
+    })
 }
 
 /// `JS_ToUTF32String`: the code points of a string, as a `js_malloc` block.
@@ -771,43 +821,45 @@ pub unsafe extern "C" fn JS_ToUTF32String(
     pbuf: *mut *mut u32,
     val: JsValue,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    let text = match context.with_current_interp(|interp| interp.checked_to_wtf8(&value)) {
-        Ok(text) => text,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        let text = match context.with_current_interp(|interp| interp.checked_to_wtf8(&value)) {
+            Ok(text) => text,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                return -1;
+            }
+        };
+        let points: Vec<u32> = text.code_point_values();
+        if pbuf.is_null() {
+            return 0;
+        }
+        // The block is `js_malloc`'s because the caller frees it with `js_free`, and a `Vec`'s
+        // pointer is not something that function understands. One extra element holds the NUL
+        // terminator the reference writes, which is not part of the returned count.
+        // SAFETY: `alloc_raw` has no preconditions beyond a size.
+        let block = unsafe { crate::alloc::alloc_raw((points.len() + 1) * 4) };
+        if block.is_null() {
+            runtime::throw_error(context, "InternalError", "out of memory");
             return -1;
         }
-    };
-    let points: Vec<u32> = text.code_point_values();
-    if pbuf.is_null() {
-        return 0;
-    }
-    // The block is `js_malloc`'s because the caller frees it with `js_free`, and a `Vec`'s
-    // pointer is not something that function understands. One extra element holds the NUL
-    // terminator the reference writes, which is not part of the returned count.
-    // SAFETY: `alloc_raw` has no preconditions beyond a size.
-    let block = unsafe { crate::alloc::alloc_raw((points.len() + 1) * 4) };
-    if block.is_null() {
-        runtime::throw_error(context, "InternalError", "out of memory");
-        return -1;
-    }
-    // SAFETY: the block is `(len + 1) * 4` writable bytes, and `points` is `len` elements.
-    unsafe {
-        let out = block.cast::<u32>();
-        for (index, point) in points.iter().enumerate() {
-            out.add(index).write(*point);
+        // SAFETY: the block is `(len + 1) * 4` writable bytes, and `points` is `len` elements.
+        unsafe {
+            let out = block.cast::<u32>();
+            for (index, point) in points.iter().enumerate() {
+                out.add(index).write(*point);
+            }
+            out.add(points.len()).write(0);
+            pbuf.write(out);
         }
-        out.add(points.len()).write(0);
-        pbuf.write(out);
-    }
-    0
+        0
+    })
 }
 
 /// `JS_ToCStringNZ`: [`crate::objects::JS_ToCStringLen2`] without the length.
@@ -817,8 +869,10 @@ pub unsafe extern "C" fn JS_ToUTF32String(
 /// `val1` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToCStringNZ(ctx: *mut JsContext, val1: JsValue) -> *const c_char {
-    // SAFETY: the caller's contract is `JS_ToCStringLen2`'s with a null length pointer.
-    unsafe { crate::objects::JS_ToCStringLen2(ctx, std::ptr::null_mut(), val1, 0) }
+    crate::ffi::guard(ctx, core::ptr::null(), || {
+        // SAFETY: the caller's contract is `JS_ToCStringLen2`'s with a null length pointer.
+        unsafe { crate::objects::JS_ToCStringLen2(ctx, std::ptr::null_mut(), val1, 0) }
+    })
 }
 
 /// The text of a NUL-terminated string argument, or the empty string for null.
@@ -867,4 +921,5 @@ pub unsafe extern "C" fn JS_MarkValue(
     _val: JsValue,
     _mark_func: *mut c_void,
 ) {
+    crate::ffi::guard(core::ptr::null_mut(), (), || {})
 }

@@ -93,42 +93,46 @@ pub unsafe extern "C" fn JS_NewArrayBuffer(
     opaque: *mut c_void,
     is_shared: Bool,
 ) -> JsValue {
-    let Some(_context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    if is_shared != 0 {
-        // A shared buffer needs `SharedArrayBuffer`, which this engine installs only when a
-        // host asks for atomics; the C API's `is_shared` is honoured by answering the plain
-        // buffer, and the README records the gap.
-        let _ = is_shared;
-    }
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let bytes: Vec<u8> = if buf.is_null() {
-        vec![0; len]
-    } else {
-        // SAFETY: the caller guarantees `len` readable bytes.
-        unsafe { core::slice::from_raw_parts(buf, len) }.to_vec()
-    };
-    // The callback is attached to the storage and runs when *that* dies, which is when the
-    // reference runs it too. The closure captures the raw pointers, and the C API's contract
-    // is what makes that sound: `buf` belongs to the library from this call until `free_func`
-    // runs, so nothing else may release it in between.
-    let release: Option<Box<dyn FnOnce()>> = free_func.map(|free_func| {
-        let buf = buf.cast::<c_void>();
-        Box::new(move || {
-            // SAFETY: `free_func` and `opaque` are the caller's, and the block is still
-            // ours — this closure runs exactly once, from the storage's `Drop`.
-            unsafe { free_func(opaque, buf) };
-        }) as Box<dyn FnOnce()>
-    });
-    context.with_current_interp(|interp| {
-        let buffer = match release {
-            Some(release) => builtins_typed::new_array_buffer_with_release(interp, bytes, release),
-            None => builtins_typed::new_array_buffer(interp, bytes),
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(_context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
         };
-        jsvalue_of(Value::Object(buffer))
+        if is_shared != 0 {
+            // A shared buffer needs `SharedArrayBuffer`, which this engine installs only when a
+            // host asks for atomics; the C API's `is_shared` is honoured by answering the plain
+            // buffer, and the README records the gap.
+            let _ = is_shared;
+        }
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let bytes: Vec<u8> = if buf.is_null() {
+            vec![0; len]
+        } else {
+            // SAFETY: the caller guarantees `len` readable bytes.
+            unsafe { core::slice::from_raw_parts(buf, len) }.to_vec()
+        };
+        // The callback is attached to the storage and runs when *that* dies, which is when the
+        // reference runs it too. The closure captures the raw pointers, and the C API's contract
+        // is what makes that sound: `buf` belongs to the library from this call until `free_func`
+        // runs, so nothing else may release it in between.
+        let release: Option<Box<dyn FnOnce()>> = free_func.map(|free_func| {
+            let buf = buf.cast::<c_void>();
+            Box::new(move || {
+                // SAFETY: `free_func` and `opaque` are the caller's, and the block is still
+                // ours — this closure runs exactly once, from the storage's `Drop`.
+                unsafe { free_func(opaque, buf) };
+            }) as Box<dyn FnOnce()>
+        });
+        context.with_current_interp(|interp| {
+            let buffer = match release {
+                Some(release) => {
+                    builtins_typed::new_array_buffer_with_release(interp, bytes, release)
+                }
+                None => builtins_typed::new_array_buffer(interp, bytes),
+            };
+            jsvalue_of(Value::Object(buffer))
+        })
     })
 }
 
@@ -139,21 +143,23 @@ pub unsafe extern "C" fn JS_NewArrayBuffer(
 /// `obj` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_DetachArrayBuffer(ctx: *mut JsContext, obj: JsValue) {
-    let Some(_context) = (unsafe { ctx.as_ref() }) else {
-        return;
-    };
-    let Some(Value::Object(object)) = (unsafe { arg(obj) }) else {
-        return;
-    };
-    let Some(storage) = object.array_buffer_storage() else {
-        return;
-    };
-    let mut storage = storage.borrow_mut();
-    // `transfer()`'s semantics: the bytes stop being reachable through this buffer, and every
-    // view over it starts answering zero length. Freeing them here rather than clearing is
-    // what makes the detach observable as an allocation drop.
-    storage.bytes = Vec::new();
-    storage.detached = true;
+    crate::ffi::guard(ctx, (), || {
+        let Some(_context) = (unsafe { ctx.as_ref() }) else {
+            return;
+        };
+        let Some(Value::Object(object)) = (unsafe { arg(obj) }) else {
+            return;
+        };
+        let Some(storage) = object.array_buffer_storage() else {
+            return;
+        };
+        let mut storage = storage.borrow_mut();
+        // `transfer()`'s semantics: the bytes stop being reachable through this buffer, and every
+        // view over it starts answering zero length. Freeing them here rather than clearing is
+        // what makes the detach observable as an allocation drop.
+        storage.bytes = Vec::new();
+        storage.detached = true;
+    })
 }
 
 /// `JS_NewTypedArray`: a view, built the way `new Uint8Array(...)` would be.
@@ -171,20 +177,23 @@ pub unsafe extern "C" fn JS_NewTypedArray(
     argv: *const JsValue,
     array_type: c_int,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let element = match builtins_typed::element_from_kind(array_type) {
-        Some(element) => element,
-        None => {
-            return runtime::throw_error(context, "TypeError", "unknown typed array kind");
-        }
-    };
-    // SAFETY: the caller's contract on `argv`.
-    let args = unsafe { crate::calls::decode_args(argc, argv) };
-    let result = context
-        .with_current_interp(|interp| builtins_typed::construct_typed_array(interp, element, args));
-    runtime::result_value(context, result)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let element = match builtins_typed::element_from_kind(array_type) {
+            Some(element) => element,
+            None => {
+                return runtime::throw_error(context, "TypeError", "unknown typed array kind");
+            }
+        };
+        // SAFETY: the caller's contract on `argv`.
+        let args = unsafe { crate::calls::decode_args(argc, argv) };
+        let result = context.with_current_interp(|interp| {
+            builtins_typed::construct_typed_array(interp, element, args)
+        });
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_NewUint8Array`: a `Uint8Array` over a C block, taking ownership of it.
@@ -201,21 +210,23 @@ pub unsafe extern "C" fn JS_NewUint8Array(
     opaque: *mut c_void,
     is_shared: Bool,
 ) -> JsValue {
-    // SAFETY: the caller's contract is `JS_NewArrayBuffer`'s.
-    let buffer = unsafe { JS_NewArrayBuffer(ctx, buf, len, free_func, opaque, is_shared) };
-    if buffer.is_exception() {
-        return buffer;
-    }
-    // The view covers the whole buffer, which is what the reference builds.
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| match unsafe { arg(buffer) } {
-        Some(Value::Object(object)) => {
-            let view = builtins_typed::new_view(interp, &object, builtins_typed::UINT8, 0, len);
-            jsvalue_of(Value::Object(view))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        // SAFETY: the caller's contract is `JS_NewArrayBuffer`'s.
+        let buffer = unsafe { JS_NewArrayBuffer(ctx, buf, len, free_func, opaque, is_shared) };
+        if buffer.is_exception() {
+            return buffer;
         }
-        _ => jsvalue::EXCEPTION,
+        // The view covers the whole buffer, which is what the reference builds.
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| match unsafe { arg(buffer) } {
+            Some(Value::Object(object)) => {
+                let view = builtins_typed::new_view(interp, &object, builtins_typed::UINT8, 0, len);
+                jsvalue_of(Value::Object(view))
+            }
+            _ => jsvalue::EXCEPTION,
+        })
     })
 }
 
@@ -230,20 +241,22 @@ pub unsafe extern "C" fn JS_NewUint8ArrayCopy(
     buf: *const u8,
     len: usize,
 ) -> JsValue {
-    // SAFETY: the caller's contract is `JS_NewArrayBufferCopy`'s.
-    let buffer = unsafe { crate::bjson::JS_NewArrayBufferCopy(ctx, buf, len) };
-    if buffer.is_exception() {
-        return buffer;
-    }
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| match unsafe { arg(buffer) } {
-        Some(Value::Object(object)) => {
-            let view = builtins_typed::new_view(interp, &object, builtins_typed::UINT8, 0, len);
-            jsvalue_of(Value::Object(view))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        // SAFETY: the caller's contract is `JS_NewArrayBufferCopy`'s.
+        let buffer = unsafe { crate::bjson::JS_NewArrayBufferCopy(ctx, buf, len) };
+        if buffer.is_exception() {
+            return buffer;
         }
-        _ => jsvalue::EXCEPTION,
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| match unsafe { arg(buffer) } {
+            Some(Value::Object(object)) => {
+                let view = builtins_typed::new_view(interp, &object, builtins_typed::UINT8, 0, len);
+                jsvalue_of(Value::Object(view))
+            }
+            _ => jsvalue::EXCEPTION,
+        })
     })
 }
 
@@ -262,18 +275,20 @@ pub unsafe extern "C" fn JS_NewUint8ArrayCopy2(
     len: usize,
     is_immutable: Bool,
 ) -> JsValue {
-    if is_immutable != 0 {
-        let Some(context) = (unsafe { ctx.as_ref() }) else {
-            return jsvalue::EXCEPTION;
-        };
-        return runtime::throw_error(
-            context,
-            "TypeError",
-            "immutable ArrayBuffers are not supported",
-        );
-    }
-    // SAFETY: the caller's contract is `JS_NewUint8ArrayCopy`'s.
-    unsafe { JS_NewUint8ArrayCopy(ctx, buf, len) }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        if is_immutable != 0 {
+            let Some(context) = (unsafe { ctx.as_ref() }) else {
+                return jsvalue::EXCEPTION;
+            };
+            return runtime::throw_error(
+                context,
+                "TypeError",
+                "immutable ArrayBuffers are not supported",
+            );
+        }
+        // SAFETY: the caller's contract is `JS_NewUint8ArrayCopy`'s.
+        unsafe { JS_NewUint8ArrayCopy(ctx, buf, len) }
+    })
 }
 
 /// `JS_GetTypedArrayBuffer`: the view's buffer and its geometry.
@@ -289,29 +304,31 @@ pub unsafe extern "C" fn JS_GetTypedArrayBuffer(
     pbyte_length: *mut usize,
     pbytes_per_element: *mut usize,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(Value::Object(object)) = (unsafe { arg(obj) }) else {
-        return runtime::throw_error(context, "TypeError", "not a typed array");
-    };
-    let Some((buffer, element, offset, length)) = object.typed_array_parts() else {
-        return runtime::throw_error(context, "TypeError", "not a typed array");
-    };
-    let size = element.size();
-    if !pbyte_offset.is_null() {
-        // SAFETY: the caller guarantees a writable pointer.
-        unsafe { *pbyte_offset = offset * size };
-    }
-    if !pbyte_length.is_null() {
-        // SAFETY: as above.
-        unsafe { *pbyte_length = length * size };
-    }
-    if !pbytes_per_element.is_null() {
-        // SAFETY: as above.
-        unsafe { *pbytes_per_element = size };
-    }
-    jsvalue_of(Value::Object(buffer))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(Value::Object(object)) = (unsafe { arg(obj) }) else {
+            return runtime::throw_error(context, "TypeError", "not a typed array");
+        };
+        let Some((buffer, element, offset, length)) = object.typed_array_parts() else {
+            return runtime::throw_error(context, "TypeError", "not a typed array");
+        };
+        let size = element.size();
+        if !pbyte_offset.is_null() {
+            // SAFETY: the caller guarantees a writable pointer.
+            unsafe { *pbyte_offset = offset * size };
+        }
+        if !pbyte_length.is_null() {
+            // SAFETY: as above.
+            unsafe { *pbyte_length = length * size };
+        }
+        if !pbytes_per_element.is_null() {
+            // SAFETY: as above.
+            unsafe { *pbytes_per_element = size };
+        }
+        jsvalue_of(Value::Object(buffer))
+    })
 }
 
 /// `JS_GetTypedArrayType`: the view's `JSTypedArrayEnum`, or `-1`.
@@ -321,13 +338,15 @@ pub unsafe extern "C" fn JS_GetTypedArrayBuffer(
 /// `obj` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_GetTypedArrayType(obj: JsValue) -> c_int {
-    let Some(Value::Object(object)) = (unsafe { arg(obj) }) else {
-        return -1;
-    };
-    match object.typed_array_element_type() {
-        Some(element) => builtins_typed::kind_from_element(element),
-        None => -1,
-    }
+    crate::ffi::guard(core::ptr::null_mut(), -1, || {
+        let Some(Value::Object(object)) = (unsafe { arg(obj) }) else {
+            return -1;
+        };
+        match object.typed_array_element_type() {
+            Some(element) => builtins_typed::kind_from_element(element),
+            None => -1,
+        }
+    })
 }
 
 /// `JS_AtomicsPollWaiters`: how many waiters a `SharedArrayBuffer` has.
@@ -340,7 +359,7 @@ pub unsafe extern "C" fn JS_GetTypedArrayType(obj: JsValue) -> c_int {
 /// `ctx` is ignored.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_AtomicsPollWaiters(_ctx: *mut JsContext) -> i64 {
-    0
+    crate::ffi::guard(_ctx, 0, || 0)
 }
 
 /// `JS_AtomicsSetAsyncWaker`: register a wake-up callback for `Atomics.waitAsync`.
@@ -349,7 +368,9 @@ pub unsafe extern "C" fn JS_AtomicsPollWaiters(_ctx: *mut JsContext) -> i64 {
 ///
 /// The arguments are ignored.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn JS_AtomicsSetAsyncWaker(_cb: *const c_void, _opaque: *mut c_void) {}
+pub unsafe extern "C" fn JS_AtomicsSetAsyncWaker(_cb: *const c_void, _opaque: *mut c_void) {
+    crate::ffi::guard(core::ptr::null_mut(), (), || {})
+}
 
 /// `JS_SetSharedArrayBufferFunctions`: install the host's shared-memory allocator.
 ///
@@ -361,6 +382,7 @@ pub unsafe extern "C" fn JS_SetSharedArrayBufferFunctions(
     _rt: *mut runtime::JsRuntime,
     _sf: *const c_void,
 ) {
+    crate::ffi::guard(core::ptr::null_mut(), (), || {})
 }
 
 /// `JS_JSONStringify`: `JSON.stringify(obj, replacer, space)`.
@@ -379,19 +401,21 @@ pub unsafe extern "C" fn JS_JSONStringify(
     replacer: JsValue,
     space0: JsValue,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let value = unsafe { arg(obj) }.unwrap_or(Value::Undefined);
-    let replacer = unsafe { arg(replacer) }.unwrap_or(Value::Undefined);
-    let space = unsafe { arg(space0) }.unwrap_or(Value::Undefined);
-    let result = context.with_current_interp(|interp| {
-        let global = Value::Object(interp.realm.global.clone());
-        let json = interp.read_field(&global, "JSON")?;
-        let stringify = interp.read_field(&json, "stringify")?;
-        interp.call_value(stringify, json, vec![value, replacer, space])
-    });
-    runtime::result_value(context, result)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let value = unsafe { arg(obj) }.unwrap_or(Value::Undefined);
+        let replacer = unsafe { arg(replacer) }.unwrap_or(Value::Undefined);
+        let space = unsafe { arg(space0) }.unwrap_or(Value::Undefined);
+        let result = context.with_current_interp(|interp| {
+            let global = Value::Object(interp.realm.global.clone());
+            let json = interp.read_field(&global, "JSON")?;
+            let stringify = interp.read_field(&json, "stringify")?;
+            interp.call_value(stringify, json, vec![value, replacer, space])
+        });
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_ParseJSON`: parse `buf_len` bytes as JSON.
@@ -406,8 +430,10 @@ pub unsafe extern "C" fn JS_ParseJSON(
     buf_len: usize,
     filename: *const core::ffi::c_char,
 ) -> JsValue {
-    // SAFETY: the caller's contract is `JS_ParseJSON2`'s with `flags == 0`.
-    unsafe { JS_ParseJSON2(ctx, buf, buf_len, filename, 0) }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        // SAFETY: the caller's contract is `JS_ParseJSON2`'s with `flags == 0`.
+        unsafe { JS_ParseJSON2(ctx, buf, buf_len, filename, 0) }
+    })
 }
 
 /// `JS_ParseJSON2`: parse JSON, optionally as extended JSON.
@@ -426,20 +452,23 @@ pub unsafe extern "C" fn JS_ParseJSON2(
     _filename: *const core::ffi::c_char,
     flags: c_int,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    if buf.is_null() {
-        return runtime::throw_error(context, "SyntaxError", "null JSON");
-    }
-    // SAFETY: the caller guarantees `buf_len` readable bytes.
-    let bytes = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), buf_len) };
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    const JS_PARSE_JSON_EXT: c_int = 1 << 0;
-    let extended = flags & JS_PARSE_JSON_EXT != 0;
-    let result = context
-        .with_current_interp(|interp| engine::builtins::json::parse_text(interp, &text, extended));
-    runtime::result_value(context, result)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        if buf.is_null() {
+            return runtime::throw_error(context, "SyntaxError", "null JSON");
+        }
+        // SAFETY: the caller guarantees `buf_len` readable bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(buf.cast::<u8>(), buf_len) };
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        const JS_PARSE_JSON_EXT: c_int = 1 << 0;
+        let extended = flags & JS_PARSE_JSON_EXT != 0;
+        let result = context.with_current_interp(|interp| {
+            engine::builtins::json::parse_text(interp, &text, extended)
+        });
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_ParseJSON3`: the same, plus a record of where each value came from.
@@ -460,8 +489,10 @@ pub unsafe extern "C" fn JS_ParseJSON3(
     flags: c_int,
     _pr: *mut c_void,
 ) -> JsValue {
-    // SAFETY: the caller's contract is `JS_ParseJSON2`'s.
-    unsafe { JS_ParseJSON2(ctx, buf, buf_len, filename, flags) }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        // SAFETY: the caller's contract is `JS_ParseJSON2`'s.
+        unsafe { JS_ParseJSON2(ctx, buf, buf_len, filename, flags) }
+    })
 }
 
 /// `JS_SameValue`: `Object.is(a, b)`.
@@ -471,10 +502,12 @@ pub unsafe extern "C" fn JS_ParseJSON3(
 /// Both values must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_SameValue(_ctx: *mut JsContext, op1: JsValue, op2: JsValue) -> Bool {
-    match (unsafe { arg(op1) }, unsafe { arg(op2) }) {
-        (Some(left), Some(right)) => c_int::from(left.same_value(&right)),
-        _ => 0,
-    }
+    crate::ffi::guard(_ctx, 0, || {
+        match (unsafe { arg(op1) }, unsafe { arg(op2) }) {
+            (Some(left), Some(right)) => c_int::from(left.same_value(&right)),
+            _ => 0,
+        }
+    })
 }
 
 /// `JS_SameValueZero`: `SameValueZero` — `Object.is` except that `±0` are equal.
@@ -488,10 +521,12 @@ pub unsafe extern "C" fn JS_SameValueZero(
     op1: JsValue,
     op2: JsValue,
 ) -> Bool {
-    match (unsafe { arg(op1) }, unsafe { arg(op2) }) {
-        (Some(left), Some(right)) => c_int::from(left.same_value_zero(&right)),
-        _ => 0,
-    }
+    crate::ffi::guard(_ctx, 0, || {
+        match (unsafe { arg(op1) }, unsafe { arg(op2) }) {
+            (Some(left), Some(right)) => c_int::from(left.same_value_zero(&right)),
+            _ => 0,
+        }
+    })
 }
 
 /// `JS_StrictEq`: `a === b`.
@@ -501,10 +536,12 @@ pub unsafe extern "C" fn JS_SameValueZero(
 /// Both values must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_StrictEq(_ctx: *mut JsContext, op1: JsValue, op2: JsValue) -> Bool {
-    match (unsafe { arg(op1) }, unsafe { arg(op2) }) {
-        (Some(left), Some(right)) => c_int::from(left.strict_equals(&right)),
-        _ => 0,
-    }
+    crate::ffi::guard(_ctx, 0, || {
+        match (unsafe { arg(op1) }, unsafe { arg(op2) }) {
+            (Some(left), Some(right)) => c_int::from(left.strict_equals(&right)),
+            _ => 0,
+        }
+    })
 }
 
 /// `JS_NewSymbol`'s atom-keyed cousin: nothing here, but `Atom` is imported so a reader

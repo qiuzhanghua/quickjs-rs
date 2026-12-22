@@ -45,12 +45,14 @@ pub(crate) unsafe fn arg(value: JsValue) -> Option<Value> {
 /// `ctx` must be a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_NewObject(ctx: *mut JsContext) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| {
-        let proto = interp.realm.object_proto.clone();
-        jsvalue_of(Value::Object(interp.new_object(Some(proto))))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| {
+            let proto = interp.realm.object_proto.clone();
+            jsvalue_of(Value::Object(interp.new_object(Some(proto))))
+        })
     })
 }
 
@@ -61,12 +63,14 @@ pub unsafe extern "C" fn JS_NewObject(ctx: *mut JsContext) -> JsValue {
 /// `ctx` must be a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_GetGlobalObject(ctx: *mut JsContext) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| {
-        let global = interp.realm.global.clone();
-        jsvalue_of(Value::Object(global))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| {
+            let global = interp.realm.global.clone();
+            jsvalue_of(Value::Object(global))
+        })
     })
 }
 
@@ -81,26 +85,28 @@ pub unsafe extern "C" fn JS_NewObjectProtoClass(
     proto: JsValue,
     class_id: cdefs::ClassId,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(proto) = (unsafe { arg(proto) }) else {
-        return runtime::throw_error(context, "TypeError", "prototype is not an object");
-    };
-    let Some(prototype) = proto.as_object().cloned() else {
-        return runtime::throw_error(context, "TypeError", "prototype is not an object");
-    };
-    context.with_current_interp(|interp| {
-        match interp.new_host_object(Some(prototype), ClassId::from_raw(class_id)) {
-            Some(object) => jsvalue_of(Value::Object(object)),
-            // The C API answers `NULL` here, which the caller reports as an exception; the
-            // reference spells it as a `TypeError` from `JS_ThrowTypeErrorInvalidClass`.
-            None => runtime::throw_error(
-                context,
-                "TypeError",
-                &format!("invalid class id {class_id}"),
-            ),
-        }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(proto) = (unsafe { arg(proto) }) else {
+            return runtime::throw_error(context, "TypeError", "prototype is not an object");
+        };
+        let Some(prototype) = proto.as_object().cloned() else {
+            return runtime::throw_error(context, "TypeError", "prototype is not an object");
+        };
+        context.with_current_interp(|interp| {
+            match interp.new_host_object(Some(prototype), ClassId::from_raw(class_id)) {
+                Some(object) => jsvalue_of(Value::Object(object)),
+                // The C API answers `NULL` here, which the caller reports as an exception; the
+                // reference spells it as a `TypeError` from `JS_ThrowTypeErrorInvalidClass`.
+                None => runtime::throw_error(
+                    context,
+                    "TypeError",
+                    &format!("invalid class id {class_id}"),
+                ),
+            }
+        })
     })
 }
 
@@ -111,18 +117,20 @@ pub unsafe extern "C" fn JS_NewObjectProtoClass(
 /// `ctx` must be a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_NewObjectClass(ctx: *mut JsContext, class_id: c_int) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_current_interp(|interp| {
-        match interp.new_host_object(None, ClassId::from_raw(class_id as u32)) {
-            Some(object) => jsvalue_of(Value::Object(object)),
-            None => runtime::throw_error(
-                context,
-                "TypeError",
-                &format!("invalid class id {class_id}"),
-            ),
-        }
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_current_interp(|interp| {
+            match interp.new_host_object(None, ClassId::from_raw(class_id as u32)) {
+                Some(object) => jsvalue_of(Value::Object(object)),
+                None => runtime::throw_error(
+                    context,
+                    "TypeError",
+                    &format!("invalid class id {class_id}"),
+                ),
+            }
+        })
     })
 }
 
@@ -138,18 +146,20 @@ pub unsafe extern "C" fn JS_GetPropertyStr(
     this_obj: JsValue,
     name: *const c_char,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let Some(target) = (unsafe { arg(this_obj) }) else {
-        return runtime::throw_error(context, "TypeError", "not an object");
-    };
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
-    // `read_field` rather than `get_property`: a `JSValue` may be a string primitive, whose
-    // `length` and indices the engine answers without boxing it.
-    let result = context.with_current_interp(|interp| interp.read_field(&target, &name));
-    runtime::result_value(context, result)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let Some(target) = (unsafe { arg(this_obj) }) else {
+            return runtime::throw_error(context, "TypeError", "not an object");
+        };
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+        // `read_field` rather than `get_property`: a `JSValue` may be a string primitive, whose
+        // `length` and indices the engine answers without boxing it.
+        let result = context.with_current_interp(|interp| interp.read_field(&target, &name));
+        runtime::result_value(context, result)
+    })
 }
 
 /// `JS_SetPropertyStr`: write a property by name, answering `-1` on failure.
@@ -165,37 +175,39 @@ pub unsafe extern "C" fn JS_SetPropertyStr(
     name: *const c_char,
     value: JsValue,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(target) = (unsafe { arg(this_obj) }) else {
-        runtime::throw_error(context, "TypeError", "not an object");
-        return -1;
-    };
-    let Some(new_value) = (unsafe { arg(value) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
-    let result = context.with_current_interp(|interp| match target.as_object() {
-        Some(object) => interp.set_property(object, &name, new_value),
-        None => Err(engine::Signal::Throw(interp.make_error(
-            "TypeError",
-            &format!("cannot set property '{name}' of a primitive"),
-        ))),
-    });
-    // The reference takes `JSValue val` here, not `JSValueConst`: the write consumes the
-    // caller's reference.
-    // SAFETY: the caller's reference is ours to drop.
-    unsafe { runtime::release(value) };
-    match result {
-        Ok(()) => 0,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            -1
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(target) = (unsafe { arg(this_obj) }) else {
+            runtime::throw_error(context, "TypeError", "not an object");
+            return -1;
+        };
+        let Some(new_value) = (unsafe { arg(value) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+        let result = context.with_current_interp(|interp| match target.as_object() {
+            Some(object) => interp.set_property(object, &name, new_value),
+            None => Err(engine::Signal::Throw(interp.make_error(
+                "TypeError",
+                &format!("cannot set property '{name}' of a primitive"),
+            ))),
+        });
+        // The reference takes `JSValue val` here, not `JSValueConst`: the write consumes the
+        // caller's reference.
+        // SAFETY: the caller's reference is ours to drop.
+        unsafe { runtime::release(value) };
+        match result {
+            Ok(()) => 0,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                -1
+            }
         }
-    }
+    })
 }
 
 /// `JS_ToBool`: the truthiness of a value, or `-1` for an exception.
@@ -205,16 +217,18 @@ pub unsafe extern "C" fn JS_SetPropertyStr(
 /// `val` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToBool(ctx: *mut JsContext, val: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    match unsafe { arg(val) } {
-        Some(value) => c_int::from(value.to_boolean()),
-        None => {
-            runtime::throw_error(context, "TypeError", "not a value");
-            -1
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        match unsafe { arg(val) } {
+            Some(value) => c_int::from(value.to_boolean()),
+            None => {
+                runtime::throw_error(context, "TypeError", "not a value");
+                -1
+            }
         }
-    }
+    })
 }
 
 /// `JS_ToIndex`: a valid array index, or a `RangeError`.
@@ -224,31 +238,33 @@ pub unsafe extern "C" fn JS_ToBool(ctx: *mut JsContext, val: JsValue) -> c_int {
 /// `plen` must be writable and `val` a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToIndex(ctx: *mut JsContext, plen: *mut u64, val: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    let number = match context.with_current_interp(|interp| interp.to_js_number(&value)) {
-        Ok(number) => number,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        let number = match context.with_current_interp(|interp| interp.to_js_number(&value)) {
+            Ok(number) => number,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                return -1;
+            }
+        };
+        // `ToIndex`: an integer in `0 ..= 2^53 - 1`, and `-0` is `0`.
+        let index = number.trunc();
+        if number.is_nan() || index != number || index < 0.0 || index > 9_007_199_254_740_991.0 {
+            runtime::throw_error(context, "RangeError", "invalid array index");
             return -1;
         }
-    };
-    // `ToIndex`: an integer in `0 ..= 2^53 - 1`, and `-0` is `0`.
-    let index = number.trunc();
-    if number.is_nan() || index != number || index < 0.0 || index > 9_007_199_254_740_991.0 {
-        runtime::throw_error(context, "RangeError", "invalid array index");
-        return -1;
-    }
-    if !plen.is_null() {
-        // SAFETY: the caller guarantees the pointer is writable.
-        unsafe { *plen = index as u64 };
-    }
-    0
+        if !plen.is_null() {
+            // SAFETY: the caller guarantees the pointer is writable.
+            unsafe { *plen = index as u64 };
+        }
+        0
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -277,23 +293,25 @@ pub unsafe extern "C" fn JS_NewCFunction2(
     cproto: c_int,
     magic: c_int,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    // SAFETY: the caller guarantees a NUL-terminated string.
-    let name = unsafe { std::ffi::CStr::from_ptr(name) }
-        .to_string_lossy()
-        .into_owned();
-    let Some(kind) = u8::try_from(cproto).ok().and_then(CFunctionEnum::from_raw) else {
-        return runtime::throw_error(
-            context,
-            "TypeError",
-            &format!("unsupported JSCFunctionEnum {cproto}"),
-        );
-    };
-    context.with_current_interp(|interp| {
-        let function = make_c_function(interp, func, kind, name, length, magic);
-        jsvalue_of(Value::Object(function))
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        // SAFETY: the caller guarantees a NUL-terminated string.
+        let name = unsafe { std::ffi::CStr::from_ptr(name) }
+            .to_string_lossy()
+            .into_owned();
+        let Some(kind) = u8::try_from(cproto).ok().and_then(CFunctionEnum::from_raw) else {
+            return runtime::throw_error(
+                context,
+                "TypeError",
+                &format!("unsupported JSCFunctionEnum {cproto}"),
+            );
+        };
+        context.with_current_interp(|interp| {
+            let function = make_c_function(interp, func, kind, name, length, magic);
+            jsvalue_of(Value::Object(function))
+        })
     })
 }
 
@@ -531,36 +549,39 @@ pub unsafe extern "C" fn JS_SetConstructor(
     func_obj: JsValue,
     proto: JsValue,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let (Some(function), Some(prototype)) = (unsafe { arg(func_obj) }, unsafe { arg(proto) })
-    else {
-        runtime::throw_error(context, "TypeError", "not an object");
-        return -1;
-    };
-    let (Some(function), Some(prototype)) = (function.as_object(), prototype.as_object()) else {
-        runtime::throw_error(context, "TypeError", "not an object");
-        return -1;
-    };
-    // `prototype` is `{writable: true, enumerable: false, configurable: false}` and
-    // `constructor` is `{writable: true, enumerable: false, configurable: true}` — the two
-    // shapes `JS_SetConstructor2` spells with `0` and `JS_PROP_WRITABLE|JS_PROP_CONFIGURABLE`.
-    function.define(
-        "prototype",
-        Property {
-            value: Some(Value::Object(prototype.clone())),
-            writable: true,
-            enumerable: false,
-            configurable: false,
-            ..Property::default()
-        },
-    );
-    prototype.define(
-        "constructor",
-        Property::with_attributes(Value::Object(function.clone()), true, false),
-    );
-    0
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let (Some(function), Some(prototype)) = (unsafe { arg(func_obj) }, unsafe { arg(proto) })
+        else {
+            runtime::throw_error(context, "TypeError", "not an object");
+            return -1;
+        };
+        let (Some(function), Some(prototype)) = (function.as_object(), prototype.as_object())
+        else {
+            runtime::throw_error(context, "TypeError", "not an object");
+            return -1;
+        };
+        // `prototype` is `{writable: true, enumerable: false, configurable: false}` and
+        // `constructor` is `{writable: true, enumerable: false, configurable: true}` — the two
+        // shapes `JS_SetConstructor2` spells with `0` and `JS_PROP_WRITABLE|JS_PROP_CONFIGURABLE`.
+        function.define(
+            "prototype",
+            Property {
+                value: Some(Value::Object(prototype.clone())),
+                writable: true,
+                enumerable: false,
+                configurable: false,
+                ..Property::default()
+            },
+        );
+        prototype.define(
+            "constructor",
+            Property::with_attributes(Value::Object(function.clone()), true, false),
+        );
+        0
+    })
 }
 
 /// `JS_SetPropertyFunctionList`: install a static table of definitions.
@@ -580,26 +601,29 @@ pub unsafe extern "C" fn JS_SetPropertyFunctionList(
     tab: *const JSCFunctionListEntry,
     len: c_int,
 ) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(object) = (unsafe { arg(obj) }).and_then(|value| value.as_object().cloned()) else {
-        runtime::throw_error(context, "TypeError", "not an object");
-        return -1;
-    };
-    if tab.is_null() || len <= 0 {
-        return 0;
-    }
-    context.with_current_interp(|interp| {
-        for index in 0..len as usize {
-            // SAFETY: the caller guarantees `tab` holds `len` entries.
-            let entry = unsafe { &*tab.add(index) };
-            if let Err(signal) = install_entry(interp, &object, entry) {
-                let _ = runtime::result_value(context, Err(signal));
-                return -1;
-            }
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(object) = (unsafe { arg(obj) }).and_then(|value| value.as_object().cloned())
+        else {
+            runtime::throw_error(context, "TypeError", "not an object");
+            return -1;
+        };
+        if tab.is_null() || len <= 0 {
+            return 0;
         }
-        0
+        context.with_current_interp(|interp| {
+            for index in 0..len as usize {
+                // SAFETY: the caller guarantees `tab` holds `len` entries.
+                let entry = unsafe { &*tab.add(index) };
+                if let Err(signal) = install_entry(interp, &object, entry) {
+                    let _ = runtime::result_value(context, Err(signal));
+                    return -1;
+                }
+            }
+            0
+        })
     })
 }
 
@@ -776,17 +800,19 @@ fn wrap_accessor(
 /// `pclass_id` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_NewClassID(pclass_id: *mut cdefs::ClassId) -> cdefs::ClassId {
-    let Some(slot) = (unsafe { pclass_id.as_mut() }) else {
-        return 0;
-    };
-    if *slot != 0 {
-        return *slot;
-    }
-    // No runtime needed: ids are global, exactly as in the reference, because the id a
-    // module remembers has to keep meaning the same class in every runtime it is
-    // registered with.
-    *slot = runtime::allocate_class_id();
-    *slot
+    crate::ffi::guard(core::ptr::null_mut(), 0, || {
+        let Some(slot) = (unsafe { pclass_id.as_mut() }) else {
+            return 0;
+        };
+        if *slot != 0 {
+            return *slot;
+        }
+        // No runtime needed: ids are global, exactly as in the reference, because the id a
+        // module remembers has to keep meaning the same class in every runtime it is
+        // registered with.
+        *slot = runtime::allocate_class_id();
+        *slot
+    })
 }
 
 /// `JS_NewClass`: register a class with the runtime.
@@ -801,17 +827,20 @@ pub unsafe extern "C" fn JS_NewClass(
     class_id: cdefs::ClassId,
     class_def: *const JSClassDef,
 ) -> c_int {
-    let (Some(runtime), Some(definition)) = (unsafe { rt.as_ref() }, unsafe { class_def.as_ref() })
-    else {
-        return -1;
-    };
-    let declaration = runtime::ClassDecl {
-        finalizer: definition.finalizer,
-        gc_mark: definition.gc_mark,
-        exotic: definition.exotic,
-        name: definition.class_name,
-    };
-    -c_int::from(!runtime.define_class(class_id, declaration))
+    crate::ffi::guard(core::ptr::null_mut(), -1, || {
+        let (Some(runtime), Some(definition)) =
+            (unsafe { rt.as_ref() }, unsafe { class_def.as_ref() })
+        else {
+            return -1;
+        };
+        let declaration = runtime::ClassDecl {
+            finalizer: definition.finalizer,
+            gc_mark: definition.gc_mark,
+            exotic: definition.exotic,
+            name: definition.class_name,
+        };
+        -c_int::from(!runtime.define_class(class_id, declaration))
+    })
 }
 
 /// `JS_IsRegisteredClass`.
@@ -824,10 +853,10 @@ pub unsafe extern "C" fn JS_IsRegisteredClass(
     rt: *mut JsRuntime,
     class_id: cdefs::ClassId,
 ) -> c_int {
-    match unsafe { rt.as_ref() } {
+    crate::ffi::guard(core::ptr::null_mut(), 0, || match unsafe { rt.as_ref() } {
         Some(runtime) => c_int::from(runtime.has_class(class_id)),
         None => 0,
-    }
+    })
 }
 
 /// `JS_GetClassID`: the class an object belongs to, or `JS_INVALID_CLASS_ID`.
@@ -837,13 +866,15 @@ pub unsafe extern "C" fn JS_IsRegisteredClass(
 /// `value` must be a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_GetClassID(value: JsValue) -> cdefs::ClassId {
-    let Some(value) = (unsafe { arg(value) }) else {
-        return 0;
-    };
-    value
-        .as_object()
-        .and_then(|object| object.host_class_id())
-        .map_or(0, |id| id.get())
+    crate::ffi::guard(core::ptr::null_mut(), 0, || {
+        let Some(value) = (unsafe { arg(value) }) else {
+            return 0;
+        };
+        value
+            .as_object()
+            .and_then(|object| object.host_class_id())
+            .map_or(0, |id| id.get())
+    })
 }
 
 /// `JS_SetClassProto`: the prototype `JS_NewObjectClass` uses for `class_id`.
@@ -858,17 +889,20 @@ pub unsafe extern "C" fn JS_SetClassProto(
     class_id: cdefs::ClassId,
     obj: JsValue,
 ) {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return;
-    };
-    let Some(prototype) = (unsafe { arg(obj) }).and_then(|value| value.as_object().cloned()) else {
-        return;
-    };
-    // SAFETY: the C API consumes the reference it was handed.
-    unsafe { runtime::release(obj) };
-    context.with_current_interp(|interp| {
-        interp.set_host_class_proto(ClassId::from_raw(class_id), prototype);
-    });
+    crate::ffi::guard(ctx, (), || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return;
+        };
+        let Some(prototype) = (unsafe { arg(obj) }).and_then(|value| value.as_object().cloned())
+        else {
+            return;
+        };
+        // SAFETY: the C API consumes the reference it was handed.
+        unsafe { runtime::release(obj) };
+        context.with_current_interp(|interp| {
+            interp.set_host_class_proto(ClassId::from_raw(class_id), prototype);
+        });
+    })
 }
 
 /// `JS_GetClassProto`: the prototype installed for `class_id`, as a new reference.
@@ -881,15 +915,17 @@ pub unsafe extern "C" fn JS_GetClassProto(
     ctx: *mut JsContext,
     class_id: cdefs::ClassId,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    context.with_interp(
-        |interp| match interp.host_class_proto(ClassId::from_raw(class_id)) {
-            Some(proto) => jsvalue_of(Value::Object(proto)),
-            None => jsvalue::UNDEFINED,
-        },
-    )
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        context.with_interp(
+            |interp| match interp.host_class_proto(ClassId::from_raw(class_id)) {
+                Some(proto) => jsvalue_of(Value::Object(proto)),
+                None => jsvalue::UNDEFINED,
+            },
+        )
+    })
 }
 
 /// `JS_SetOpaque`: attach a payload pointer to a host-class instance.
@@ -899,13 +935,15 @@ pub unsafe extern "C" fn JS_GetClassProto(
 /// `obj` must be a live `JSValue`; `opaque` is the host's to own.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_SetOpaque(obj: JsValue, opaque: *mut core::ffi::c_void) {
-    let Some(value) = (unsafe { arg(obj) }) else {
-        return;
-    };
-    let Some(object) = value.as_object() else {
-        return;
-    };
-    object.set_host_opaque(engine::Opaque::new(opaque.cast()));
+    crate::ffi::guard(core::ptr::null_mut(), (), || {
+        let Some(value) = (unsafe { arg(obj) }) else {
+            return;
+        };
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        object.set_host_opaque(engine::Opaque::new(opaque.cast()));
+    })
 }
 
 /// `JS_GetOpaque`: the payload of `obj` when it is an instance of `class_id`.
@@ -922,23 +960,25 @@ pub unsafe extern "C" fn JS_GetOpaque(
     obj: JsValue,
     class_id: cdefs::ClassId,
 ) -> *mut core::ffi::c_void {
-    if runtime::is_finalizer_sentinel(obj) {
-        return runtime::finalizer_opaque(class_id)
-            .map(|opaque| opaque.cast())
-            .unwrap_or(std::ptr::null_mut());
-    }
-    let Some(value) = (unsafe { arg(obj) }) else {
-        return std::ptr::null_mut();
-    };
-    let Some(object) = value.as_object() else {
-        return std::ptr::null_mut();
-    };
-    if object.host_class_id().is_none_or(|id| id.get() != class_id) {
-        return std::ptr::null_mut();
-    }
-    object
-        .host_opaque()
-        .map_or(std::ptr::null_mut(), |opaque| opaque.as_ptr().cast())
+    crate::ffi::guard(core::ptr::null_mut(), core::ptr::null_mut(), || {
+        if runtime::is_finalizer_sentinel(obj) {
+            return runtime::finalizer_opaque(class_id)
+                .map(|opaque| opaque.cast())
+                .unwrap_or(std::ptr::null_mut());
+        }
+        let Some(value) = (unsafe { arg(obj) }) else {
+            return std::ptr::null_mut();
+        };
+        let Some(object) = value.as_object() else {
+            return std::ptr::null_mut();
+        };
+        if object.host_class_id().is_none_or(|id| id.get() != class_id) {
+            return std::ptr::null_mut();
+        }
+        object
+            .host_opaque()
+            .map_or(std::ptr::null_mut(), |opaque| opaque.as_ptr().cast())
+    })
 }
 
 /// `JS_GetOpaque2`: [`JS_GetOpaque`], raising a `TypeError` instead of answering null.
@@ -952,23 +992,25 @@ pub unsafe extern "C" fn JS_GetOpaque2(
     obj: JsValue,
     class_id: cdefs::ClassId,
 ) -> *mut core::ffi::c_void {
-    // SAFETY: the caller's contract.
-    let opaque = unsafe { JS_GetOpaque(obj, class_id) };
-    if !opaque.is_null() {
-        return opaque;
-    }
-    if let Some(context) = unsafe { ctx.as_ref() } {
-        // The reference names the class in its message ("not a Point"), which is what tells
-        // a script author which `this` was wrong.
-        // SAFETY: the runtime pointer is live for as long as the context is.
-        let runtime = unsafe { context.runtime().as_ref() };
-        let name = runtime
-            .and_then(|runtime| runtime.class(class_id))
-            .map(|decl| class_name(decl.name))
-            .unwrap_or_else(|| format!("class {class_id}"));
-        runtime::throw_error(context, "TypeError", &format!("not a {name}"));
-    }
-    std::ptr::null_mut()
+    crate::ffi::guard(ctx, core::ptr::null_mut(), || {
+        // SAFETY: the caller's contract.
+        let opaque = unsafe { JS_GetOpaque(obj, class_id) };
+        if !opaque.is_null() {
+            return opaque;
+        }
+        if let Some(context) = unsafe { ctx.as_ref() } {
+            // The reference names the class in its message ("not a Point"), which is what tells
+            // a script author which `this` was wrong.
+            // SAFETY: the runtime pointer is live for as long as the context is.
+            let runtime = unsafe { context.runtime().as_ref() };
+            let name = runtime
+                .and_then(|runtime| runtime.class(class_id))
+                .map(|decl| class_name(decl.name))
+                .unwrap_or_else(|| format!("class {class_id}"));
+            runtime::throw_error(context, "TypeError", &format!("not a {name}"));
+        }
+        std::ptr::null_mut()
+    })
 }
 
 /// A class's name, from the C string it was registered with.
@@ -989,10 +1031,12 @@ fn class_name(name: *const c_char) -> String {
 /// `ctx` must be a live context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_GetRuntime(ctx: *mut JsContext) -> *mut JsRuntime {
-    match unsafe { ctx.as_ref() } {
-        Some(context) => context.runtime(),
-        None => std::ptr::null_mut(),
-    }
+    crate::ffi::guard(ctx, core::ptr::null_mut(), || {
+        match unsafe { ctx.as_ref() } {
+            Some(context) => context.runtime(),
+            None => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// `JS_ThrowRangeError`: raise a `RangeError` with the given message.
@@ -1011,18 +1055,20 @@ pub unsafe extern "C" fn JS_ThrowRangeError(
     ctx: *mut JsContext,
     message: *const c_char,
 ) -> JsValue {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return jsvalue::EXCEPTION;
-    };
-    let message = if message.is_null() {
-        String::new()
-    } else {
-        // SAFETY: the caller guarantees a NUL-terminated string.
-        unsafe { std::ffi::CStr::from_ptr(message) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    runtime::throw_error(context, "RangeError", &message)
+    crate::ffi::guard(ctx, crate::jsvalue::EXCEPTION, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return jsvalue::EXCEPTION;
+        };
+        let message = if message.is_null() {
+            String::new()
+        } else {
+            // SAFETY: the caller guarantees a NUL-terminated string.
+            unsafe { std::ffi::CStr::from_ptr(message) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        runtime::throw_error(context, "RangeError", &message)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,26 +1082,28 @@ pub unsafe extern "C" fn JS_ThrowRangeError(
 /// `pres` must be writable and `val` a live `JSValue`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_ToFloat64(ctx: *mut JsContext, pres: *mut f64, val: JsValue) -> c_int {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return -1;
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return -1;
-    };
-    match context.with_current_interp(|interp| interp.to_js_number(&value)) {
-        Ok(number) => {
-            if !pres.is_null() {
-                // SAFETY: the caller guarantees the pointer is writable.
-                unsafe { *pres = number };
+    crate::ffi::guard(ctx, -1, || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return -1;
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return -1;
+        };
+        match context.with_current_interp(|interp| interp.to_js_number(&value)) {
+            Ok(number) => {
+                if !pres.is_null() {
+                    // SAFETY: the caller guarantees the pointer is writable.
+                    unsafe { *pres = number };
+                }
+                0
             }
-            0
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                -1
+            }
         }
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
-            -1
-        }
-    }
+    })
 }
 
 /// `JS_ToCStringLen2`: the value as a NUL-terminated UTF-8 string, allocated by
@@ -1074,38 +1122,40 @@ pub unsafe extern "C" fn JS_ToCStringLen2(
     val: JsValue,
     _cesu8: c_int,
 ) -> *mut c_char {
-    let Some(context) = (unsafe { ctx.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    let Some(value) = (unsafe { arg(val) }) else {
-        runtime::throw_error(context, "TypeError", "not a value");
-        return std::ptr::null_mut();
-    };
-    let text = match context.with_current_interp(|interp| interp.to_js_string(&value)) {
-        Ok(text) => text,
-        Err(signal) => {
-            let _ = runtime::result_value(context, Err(signal));
+    crate::ffi::guard(ctx, core::ptr::null_mut(), || {
+        let Some(context) = (unsafe { ctx.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let Some(value) = (unsafe { arg(val) }) else {
+            runtime::throw_error(context, "TypeError", "not a value");
+            return std::ptr::null_mut();
+        };
+        let text = match context.with_current_interp(|interp| interp.to_js_string(&value)) {
+            Ok(text) => text,
+            Err(signal) => {
+                let _ = runtime::result_value(context, Err(signal));
+                return std::ptr::null_mut();
+            }
+        };
+        let bytes = text.as_bytes();
+        // SAFETY: `alloc_raw_zeroed` gives a zeroed block of the requested size, which is the
+        // same allocator `js_mallocz` uses and therefore the one `js_free`/`JS_FreeCString`
+        // expects.
+        let buffer = unsafe { crate::alloc::alloc_raw_zeroed(bytes.len() + 1) };
+        if buffer.is_null() {
+            runtime::throw_error(context, "InternalError", "out of memory");
             return std::ptr::null_mut();
         }
-    };
-    let bytes = text.as_bytes();
-    // SAFETY: `alloc_raw_zeroed` gives a zeroed block of the requested size, which is the
-    // same allocator `js_mallocz` uses and therefore the one `js_free`/`JS_FreeCString`
-    // expects.
-    let buffer = unsafe { crate::alloc::alloc_raw_zeroed(bytes.len() + 1) };
-    if buffer.is_null() {
-        runtime::throw_error(context, "InternalError", "out of memory");
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the block holds `bytes.len() + 1` writable bytes, and the last one was zeroed.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
-    }
-    if !plen.is_null() {
-        // SAFETY: the caller guarantees the pointer is writable.
-        unsafe { *plen = bytes.len() };
-    }
-    buffer.cast()
+        // SAFETY: the block holds `bytes.len() + 1` writable bytes, and the last one was zeroed.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
+        }
+        if !plen.is_null() {
+            // SAFETY: the caller guarantees the pointer is writable.
+            unsafe { *plen = bytes.len() };
+        }
+        buffer.cast()
+    })
 }
 
 /// `JS_FreeCString`: release a string from [`JS_ToCStringLen2`].
@@ -1115,6 +1165,8 @@ pub unsafe extern "C" fn JS_ToCStringLen2(
 /// `ptr` must be null or a live pointer from `JS_ToCStringLen2`, and must not be used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn JS_FreeCString(_ctx: *mut JsContext, ptr: *const c_char) {
-    // SAFETY: the caller's contract; the allocator checks the header before freeing.
-    unsafe { crate::alloc::free_raw(ptr.cast_mut().cast()) }
+    crate::ffi::guard(_ctx, (), || {
+        // SAFETY: the caller's contract; the allocator checks the header before freeing.
+        unsafe { crate::alloc::free_raw(ptr.cast_mut().cast()) }
+    })
 }
