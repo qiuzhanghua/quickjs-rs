@@ -12,10 +12,10 @@
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1348/1384**
-- 工作树：干净；`main` 推送后与 `gh/main` 一致（v0.29.16 的 tag、GitHub release、7 个 crate
-  的结果由紧随其后的 handoff commit 写入并校验）
-- 发布校验：本轮发布完成后写入 annotated tag、release commit、GitHub release URL 与
-  crates.io 七个 crate 的逐项确认
+- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.16 的 tag、GitHub release、7 个 crate 已校验）
+- 发布校验（2026-12-22）：annotated tag `v0.29.16` → release commit `901957f`；GitHub release
+  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.16>；7 个 crate 的 crates.io
+  API 逐项确认 `0.29.16` 且未 yank
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
@@ -48,7 +48,7 @@ S3（执行期与资源压力 fuzz）。**下一轮从 S3 开始**。
 **注意 NFR-2 ②（离散度）已于 2026-12-21 放弃，不应再作为 P3 的验收项。**
 
 **每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。曾经有过
-"提交了但忘了发"的情况，用户会问。**v0.29.16 是本轮发布**，`main` 上没有压着的提交；
+"提交了但忘了发"的情况，用户会问。**v0.29.16 已发布**，`main` 上没有压着的提交；
 `CHANGELOG` 顶部就是 `## v0.29.16` 段。
 
 ## 2. 当前数字（已实测，非估算）
