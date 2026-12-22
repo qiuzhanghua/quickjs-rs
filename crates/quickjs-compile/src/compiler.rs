@@ -1201,6 +1201,19 @@ pub fn compile_eval_with_private(
     eval_body: bool,
     capabilities: EvalCapabilities,
 ) -> Result<CompiledFunction, SyntaxError> {
+    compile_eval_with_private_source(program, private, suspensible, eval_body, capabilities, None)
+}
+
+/// [`compile_eval_with_private`] with the original eval source, so functions created by
+/// the evaluated code can answer `Function.prototype.toString` with their own text.
+pub fn compile_eval_with_private_source(
+    program: &Program,
+    private: &[EvalPrivate],
+    suspensible: bool,
+    eval_body: bool,
+    capabilities: EvalCapabilities,
+    source: Option<&str>,
+) -> Result<CompiledFunction, SyntaxError> {
     let mut compiler = if suspensible {
         let mut compiler = Compiler::new(false);
         compiler.async_body = true;
@@ -1223,6 +1236,7 @@ pub fn compile_eval_with_private(
     // top-level `let` is a global lexical binding; only a real `eval` gets the
     // per-evaluation environment §19.2.1.3 creates.
     compiler.eval_body = eval_body;
+    compiler.source = source.map(str::to_string);
     if !private.is_empty() {
         let scope: std::collections::HashMap<String, PrivateUse> = private
             .iter()
@@ -4733,6 +4747,19 @@ impl Compiler {
         self.push_block(loop_key, loop_parent);
         self.emit_scope_enter(loop_key);
 
+        // Annex B.3.5's legacy `for (var x = init in obj)` evaluates the initializer
+        // once, before the iterated expression. The binding itself is already hoisted;
+        // this only runs the initializer and stores it.
+        if let ForHead::VarDecl(decl) = left
+            && decl.kind == VarDeclKind::Var
+            && decl
+                .declarators
+                .first()
+                .is_some_and(|declarator| declarator.init.is_some())
+        {
+            self.var_decl(decl)?;
+        }
+
         // The iterated expression is evaluated inside the loop's scope, after the
         // bindings exist in the temporal dead zone.
         self.expr(right)?;
@@ -5989,6 +6016,8 @@ impl Compiler {
         self.state().eval_sites.push(EvalSite {
             line: span.start.line,
             column: span.start.column,
+            end_line: span.end.line,
+            end_column: span.end.column,
             bindings,
             private_names,
             arguments_allowed,
@@ -6730,6 +6759,14 @@ impl Compiler {
                             self.private_callee(&binding, kind)?;
                         }
                     }
+                    if *optional {
+                        // The receiver was already loaded under the callee; a missing
+                        // method short-circuits the whole chain, so both slots leave the
+                        // stack and one `undefined` takes their place. This has to happen
+                        // before the arguments, which a short-circuited call must not
+                        // evaluate.
+                        self.optional_call_guard(end);
+                    }
                     if Self::has_spread(arguments) {
                         // Stack is `obj func`; the array goes on top, then `perm3`
                         // reorders to the `func this array` that `apply` wants.
@@ -6782,6 +6819,12 @@ impl Compiler {
                     self.place_label(short);
                     self.emit(Opcode::Undefined, &[]);
                     self.place_label(call);
+                    if *optional {
+                        // Without this, `(a?.b)?.()` calls the `undefined` placeholder
+                        // instead of short-circuiting, while the non-optional `(a?.b)()`
+                        // deliberately keeps the throw.
+                        self.optional_call_guard(end);
+                    }
                     if Self::has_spread(arguments) {
                         self.argument_array(arguments)?;
                         self.emit(Opcode::Perm3, &[]);
@@ -6859,6 +6902,9 @@ impl Compiler {
                 }
                 for argument in arguments {
                     self.expr(argument)?;
+                }
+                if Self::is_direct_eval(expr) {
+                    self.state().cur_pos = expr.op_pos.or(Some(expr.span.start));
                 }
                 self.emit(Opcode::Call, &[Op::Int(arguments.len() as i32)]);
                 Ok(())
@@ -6962,6 +7008,23 @@ impl Compiler {
         self.emit(Opcode::Dup, &[]);
         self.emit(Opcode::IsUndefinedOrNull, &[]);
         self.emit_jump(Opcode::IfFalse, cont, &[]);
+        self.emit(Opcode::Drop, &[]);
+        self.emit(Opcode::Undefined, &[]);
+        self.emit_jump(Opcode::Goto, end, &[]);
+        self.place_label(cont);
+    }
+
+    /// Optional call guard for a method call, whose stack already holds `receiver callee`.
+    ///
+    /// The receiver has to disappear on the short-circuit path too: otherwise the chain
+    /// result would sit on top of a stale base and every later instruction would see the
+    /// wrong stack shape.
+    fn optional_call_guard(&mut self, end: Label) {
+        let cont = self.new_label();
+        self.emit(Opcode::Dup, &[]);
+        self.emit(Opcode::IsUndefinedOrNull, &[]);
+        self.emit_jump(Opcode::IfFalse, cont, &[]);
+        self.emit(Opcode::Drop, &[]);
         self.emit(Opcode::Drop, &[]);
         self.emit(Opcode::Undefined, &[]);
         self.emit_jump(Opcode::Goto, end, &[]);
@@ -8455,12 +8518,17 @@ impl Compiler {
                 // tail, which is what this reproduces.
                 if let ExprKind::OptionalChain(inner) = &argument.unparen().kind
                     && let ExprKind::Member {
-                        object, property, ..
+                        object,
+                        property,
+                        optional,
                     } = &inner.unparen().kind
                 {
                     let end = self.new_label();
                     let done = self.new_label();
                     self.chain_link(object, end)?;
+                    if *optional {
+                        self.optional_guard(end);
+                    }
                     match property {
                         MemberProp::Ident(name) => self.emit(
                             Opcode::PushAtomValue,
@@ -8791,7 +8859,9 @@ impl Compiler {
                 // `x ||= function(){}` is a `NamedEvaluation` of the right-hand side, so the
                 // function is named `x` — the same rule plain assignment follows
                 // (`lgcl-*-namedevaluation-function`).
-                self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                if names_it {
+                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                }
                 if pinned {
                     self.emit(Opcode::Insert2, &[]);
                     self.emit(Opcode::PutRefValue, &[]);

@@ -1379,6 +1379,20 @@ pub struct Interp<'a> {
     /// How deep the interpreter currently is inside an `eval`, so a `var` it declares can
     /// be created configurable — the distinction `(1, eval)("var g")` exists to exploit.
     eval_depth: usize,
+    /// The intrinsic `%eval%` function of this realm, when the global still holds it.
+    ///
+    /// A syntactic `eval(...)` call is direct only when the *runtime* callee is this
+    /// exact intrinsic, not merely when the source has the shape of a direct call. A
+    /// bound wrapper around it has that shape but is an ordinary call to the wrapper,
+    /// and so is indirect (`staging/sm/global/eval-native-callback-is-indirect`).
+    eval_function: Option<Gc<JsObject>>,
+    /// How many bound-function calls are currently dispatching to the intrinsic `%eval%`.
+    ///
+    /// `run_eval_script` sees the syntactic call site in the source, so this counter is
+    /// what distinguishes a direct `eval(...)` from the wrapper's `call_value(target,
+    /// ...)`: the wrapper invokes the native eval through an ordinary call, which must
+    /// not inherit the caller's environment.
+    eval_indirect_calls: usize,
     /// Whether the program currently being compiled is an `eval` body rather than a
     /// global script. See [`Compiler::eval_body`].
     compiling_eval_body: bool,
@@ -1399,6 +1413,20 @@ pub struct Interp<'a> {
     /// `None` outside an eval, which is what keeps a finished block's object from
     /// shadowing ordinary bytecode reads.
     eval_with: Option<Vec<Gc<JsObject>>>,
+    /// The `with` objects a direct `eval` inherits from enclosing eval frames.
+    ///
+    /// An eval body is a script frame, not a function boundary: `eval('eval("x")')`
+    /// inside `with (o)` must still see `o`, even though the inner call's immediate
+    /// caller is the outer eval script and that frame has no `with` local of its own.
+    /// This is only the part inherited through such transparent frames; its position is
+    /// inside the caller's variable environment, so it outranks the caller's locals.
+    eval_active_with: Option<Vec<Gc<JsObject>>>,
+    /// The subset of [`Interp::eval_active_with`] inherited from an enclosing eval, as
+    /// opposed to `with` objects active in the immediate caller frame.
+    ///
+    /// Kept separately so the immediate caller's `with` stays ahead of its own `var`
+    /// declarations while inherited ones only move ahead of transparent eval frames.
+    eval_inherited_with: Option<Vec<Gc<JsObject>>>,
     /// The bindings the running direct `eval` makes visible, as name → cell.
     ///
     /// Set for the duration of an eval and then restored, but every closure created
@@ -1761,10 +1789,14 @@ impl<'a> Interp<'a> {
             },
             eval_scope: Vec::new(),
             eval_depth: 0,
+            eval_function: None,
+            eval_indirect_calls: 0,
             compiling_eval_body: false,
             eval_bindings: Vec::new(),
             eval_arguments: None,
             eval_with: None,
+            eval_active_with: None,
+            eval_inherited_with: None,
             active_eval_scope: None,
             eval_this: None,
             eval_caller: None,
@@ -1805,6 +1837,15 @@ impl<'a> Interp<'a> {
             unhandled: Vec::new(),
         };
         crate::builtins::install(&mut interp);
+        // Remember the intrinsic before any user code can replace the global property:
+        // a later `eval = other` must not turn a bound wrapper of the original into a
+        // direct call, and a replacement `eval` must not make the intrinsic indirect.
+        interp.eval_function = interp
+            .realm
+            .global
+            .own_property("eval")
+            .and_then(|property| property.value)
+            .and_then(|value| value.as_object().cloned());
         interp
     }
 
@@ -4365,20 +4406,30 @@ impl<'a> Interp<'a> {
     }
 
     /// A new bound function.
-    pub fn new_bound(&self, target: Value, this: Value, args: Vec<Value>) -> Gc<JsObject> {
+    pub fn new_bound(
+        &mut self,
+        target: Value,
+        this: Value,
+        args: Vec<Value>,
+    ) -> JsResult<Gc<JsObject>> {
         // §10.4.1.3 BoundFunctionCreate: a bound function has `[[Call]]` because it was
         // made by calling `bind`, and `[[Construct]]` exactly when its target has one.
         // `new (function(){}.bind(null))()` works; `new (()=>{}).bind(null)()` does not.
+        //
+        // Its prototype is the target's `[[GetPrototypeOf]]`, not always
+        // `Function.prototype`: a bound function made from an instance of a `Function`
+        // subclass still inherits that subclass's prototype, and a target whose prototype
+        // was set to `null` produces a bound function whose prototype is `null` too.
         let constructible = target
             .as_object()
             .is_some_and(|target| target.is_constructor());
-        let bound = JsObject::function(
-            self.heap,
-            Some(self.realm.function_proto.clone()),
-            Callable::Bound { target, this, args },
-        );
+        let proto = match target.as_object() {
+            Some(object) => self.object_prototype_of(object)?,
+            None => Some(self.realm.function_proto.clone()),
+        };
+        let bound = JsObject::function(self.heap, proto, Callable::Bound { target, this, args });
         bound.set_constructible(constructible);
-        bound
+        Ok(bound)
     }
 
     /// A new reference cell.
@@ -4696,12 +4747,13 @@ impl<'a> Interp<'a> {
             }
         };
         let is_eval_body = self.compiling_eval_body;
-        let mut compiled = match js_compile::compile_eval_with_private(
+        let mut compiled = match js_compile::compile_eval_with_private_source(
             &program,
             &private,
             async_body,
             is_eval_body,
             capabilities,
+            Some(source),
         ) {
             Ok(compiled) => compiled,
             // A construct the compiler does not handle yet is reported the same way a
@@ -4742,13 +4794,19 @@ impl<'a> Interp<'a> {
         // The nearest site at or before the current position: the recorded position of the
         // `call` instruction is the callee's, which sits a few columns inside the call
         // expression the compiler recorded, so an exact match would never be found.
+        if self.eval_indirect_calls > 0 {
+            return None;
+        }
         frame
             .bytecode
             .code
             .code
             .eval_sites
             .iter()
-            .filter(|site| (site.line, site.column) <= (line, column))
+            .filter(|site| {
+                (site.line, site.column) <= (line, column)
+                    && (line, column) <= (site.end_line, site.end_column)
+            })
             .max_by_key(|site| (site.line, site.column))
     }
 
@@ -4838,7 +4896,9 @@ impl<'a> Interp<'a> {
         // callee to a value first and leave no site behind.
         let mut direct = false;
         let mut resolved_here = false;
-        if let Some(frame) = self.frames.last() {
+        if self.eval_indirect_calls == 0
+            && let Some(frame) = self.frames.last()
+        {
             let (line, column) = frame
                 .bytecode
                 .code
@@ -4855,7 +4915,10 @@ impl<'a> Interp<'a> {
                 .code
                 .eval_sites
                 .iter()
-                .filter(|site| (site.line, site.column) <= (line, column))
+                .filter(|site| {
+                    (site.line, site.column) <= (line, column)
+                        && (line, column) <= (site.end_line, site.end_column)
+                })
                 .max_by_key(|site| (site.line, site.column))
             {
                 direct = true;
@@ -5140,6 +5203,36 @@ impl<'a> Interp<'a> {
         } else {
             Vec::new()
         });
+        // A direct eval inside another eval body inherits the outer eval's active
+        // `with` scopes. The outer body is a transparent script frame, so its
+        // immediate frame has no `with` local to find; without this the inner eval
+        // resolved the caller's local variable instead
+        // (the upstream `test_closure.js` `test_with` case).
+        let caller_is_script = env_index.is_some_and(|index| {
+            self.frames
+                .get(index)
+                .is_some_and(|frame| frame.bytecode.code.code.is_script_body)
+        });
+        let inherited_with = if direct && caller_is_script {
+            self.eval_active_with.clone().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let active_with = if direct {
+            let mut objects = env_index
+                .map(|index| self.with_objects_for_frame(index))
+                .unwrap_or_default();
+            objects.extend(inherited_with.iter().cloned());
+            objects
+        } else {
+            Vec::new()
+        };
+        let previous_active_with =
+            std::mem::replace(&mut self.eval_active_with, direct.then_some(active_with));
+        let previous_inherited_with = std::mem::replace(
+            &mut self.eval_inherited_with,
+            direct.then_some(inherited_with),
+        );
         let inherited_new_target = self
             .frames
             .iter()
@@ -5203,6 +5296,8 @@ impl<'a> Interp<'a> {
         }
         self.eval_arguments = previous_arguments;
         self.eval_with = previous_with;
+        self.eval_active_with = previous_active_with;
+        self.eval_inherited_with = previous_inherited_with;
         self.eval_new_target = previous_new_target;
         self.eval_bindings = previous_bindings;
         self.eval_caller = previous_caller;
@@ -6567,48 +6662,67 @@ impl<'a> Interp<'a> {
         None
     }
 
-    /// Every active `with` object, innermost first.
-    fn with_objects(&self) -> Vec<Gc<JsObject>> {
+    /// The active `with` objects of one frame, innermost block first.
+    fn with_objects_for_frame(&self, frame_index: usize) -> Vec<Gc<JsObject>> {
         let mut objects = Vec::new();
-        for frame in self.frames.iter().rev() {
-            for (index, var) in frame.bytecode.code.code.vars.iter().enumerate().rev() {
-                if var.kind != js_compile::VarKind::With {
-                    continue;
-                }
-                // A captured binding lives in its cell and not in the slot list, so the
-                // cell is consulted first — a closure created inside the block is exactly
-                // what makes the object captured. Before the store runs the slot still
-                // holds `undefined`, and a `with` object is always boxed, so a non-object
-                // entry is simply not in scope yet.
-                let value = frame
-                    .bytecode
-                    .code
-                    .loc_cell
-                    .get(index)
-                    .copied()
-                    .filter(|cell| *cell >= 0)
-                    .and_then(|cell| frame.cells.get(cell as usize))
-                    .map(|cell| cell.get())
-                    .or_else(|| {
-                        let slot = frame.operand_base - frame.bytecode.code.code.vars.len() + index;
-                        self.values.get(slot).cloned()
-                    });
-                if let Some(Value::Object(object)) = value {
-                    objects.push(object);
-                }
+        let Some(frame) = self.frames.get(frame_index) else {
+            return objects;
+        };
+        for (index, var) in frame.bytecode.code.code.vars.iter().enumerate().rev() {
+            if var.kind != js_compile::VarKind::With {
+                continue;
+            }
+            // A captured binding lives in its cell and not in the slot list, so the
+            // cell is consulted first — a closure created inside the block is exactly
+            // what makes the object captured. Before the store runs the slot still
+            // holds `undefined`, and a `with` object is always boxed, so a non-object
+            // entry is simply not in scope yet.
+            let value = frame
+                .bytecode
+                .code
+                .loc_cell
+                .get(index)
+                .copied()
+                .filter(|cell| *cell >= 0)
+                .and_then(|cell| frame.cells.get(cell as usize))
+                .map(|cell| cell.get())
+                .or_else(|| {
+                    let slot = frame.operand_base - frame.bytecode.code.code.vars.len() + index;
+                    self.values.get(slot).cloned()
+                });
+            if let Some(Value::Object(object)) = value {
+                objects.push(object);
             }
         }
         objects
     }
 
-    fn with_lookup(&mut self, name: &str) -> JsResult<Option<Value>> {
-        for object in self.eval_with.clone().unwrap_or_default() {
+    /// Every active `with` object, innermost frame first.
+    fn with_objects(&self) -> Vec<Gc<JsObject>> {
+        let mut objects = Vec::new();
+        for frame_index in (0..self.frames.len()).rev() {
+            objects.extend(self.with_objects_for_frame(frame_index));
+        }
+        objects
+    }
+
+    fn with_lookup_in(
+        &mut self,
+        objects: Vec<Gc<JsObject>>,
+        name: &str,
+    ) -> JsResult<Option<Value>> {
+        for object in objects {
             let key = self.string(name.to_string());
             if self.has_property(&key, &Value::Object(object.clone()))? {
                 return Ok(Some(self.read_field(&Value::Object(object), name)?));
             }
         }
         Ok(None)
+    }
+
+    fn with_lookup(&mut self, name: &str) -> JsResult<Option<Value>> {
+        let objects = self.eval_with.clone().unwrap_or_default();
+        self.with_lookup_in(objects, name)
     }
 
     /// Whether every scope between here and the global object is an ordinary one.
@@ -6683,18 +6797,36 @@ impl<'a> Interp<'a> {
         if !lexical && self.scopes_are_plain() {
             return self.get_plain_global(name, slot);
         }
+        // A `with` block that the eval *caller itself* is executing is the innermost
+        // part of the scope the eval sees, so it wins over the caller's own locals:
+        // `function f(){ var a = 1; with (o) eval("a") }` reads `o.a`. A `with` that only
+        // encloses the caller's *definition* is outside its variable environment, so it
+        // is consulted after the caller's bindings below; that is what makes
+        // `with (o) { f = function(){ var a = 1; return eval("a") } }` answer `1`, not
+        // the stale `o.a` left in the finished block's slot.
+        if let Some(caller) = self.eval_caller.flatten() {
+            let objects = self.with_objects_for_frame(caller);
+            if let Some(value) = self.with_lookup_in(objects, name)? {
+                return Ok(value);
+            }
+        }
+        // A nested eval inherits the outer eval's active `with` scopes through the
+        // transparent eval frame. They are inner to the enclosing function's locals,
+        // so they have to come before the caller bindings below, but a strict eval's
+        // own variable environment still sits inside them and wins.
+        let inherited_with = self.eval_inherited_with.clone().unwrap_or_default();
+        let shadowed_by_eval_scope = self
+            .eval_scope
+            .iter()
+            .rev()
+            .any(|scope| scope.get_own(name).is_some());
+        if !shadowed_by_eval_scope && let Some(value) = self.with_lookup_in(inherited_with, name)? {
+            return Ok(value);
+        }
         if name == "arguments"
             && let Some(arguments) = &self.eval_arguments
         {
             return Ok(arguments.clone());
-        }
-        // A `with` block around the *call site* is part of the scope an `eval` sees, so
-        // the objects live when the eval started are consulted before anything else. The
-        // snapshot is taken at entry rather than scanning the frames on every read: a
-        // block that has already finished still leaves its object in the slot, and a
-        // bytecode read outside the block must not see it.
-        if let Some(value) = self.with_lookup(name)? {
-            return Ok(value);
         }
         // A name a **running** eval declared itself outranks the caller's bindings — that
         // is what makes a strict eval's `var` private to it. It has to come first here, and
@@ -6750,6 +6882,15 @@ impl<'a> Interp<'a> {
                     },
                 )));
             }
+            return Ok(value);
+        }
+        // A `with` around the caller's *definition* is outside the caller's variable
+        // environment. It is therefore consulted only after the caller's own bindings:
+        // a closure created inside `with (o) { f = function(){ var a = 1; return
+        // eval("a") } }` reads its own `a`, not the `o.a` left in the finished block's
+        // slot. A `with` that the caller is actually executing was handled above, before
+        // `arguments` and the caller's bindings.
+        if let Some(value) = self.with_lookup(name)? {
             return Ok(value);
         }
         // A binding declared by the strict `eval` currently running shadows anything
@@ -7475,6 +7616,10 @@ impl<'a> Interp<'a> {
             && object.is_constructor()
             && object.is_callable()
             && !object.is_bound_function()
+            // Built-in functions have no `[[Realm]]`/script body for the legacy
+            // `caller`/`arguments` rule; they go to `%ThrowTypeError%` like other
+            // non-ECMAScript functions (`extensions/newer-type-functions-caller-arguments`).
+            && !object.is_native_function()
             // …and only when the body is **sloppy**. A strict body reaches the
             // `%ThrowTypeError%` pair on `Function.prototype` instead, which is what the
             // whole `Function/15.3.5.4_2-*gs` family is written against
@@ -10141,7 +10286,19 @@ impl<'a> Interp<'a> {
             }) => {
                 let mut all = leading;
                 all.extend(args);
-                self.call_value(target, bound_this, all)
+                let bound_eval = self
+                    .eval_function
+                    .as_ref()
+                    .zip(target.as_object())
+                    .is_some_and(|(eval, object)| eval.ptr_eq(object));
+                if bound_eval {
+                    self.eval_indirect_calls += 1;
+                }
+                let result = self.call_value(target, bound_this, all);
+                if bound_eval {
+                    self.eval_indirect_calls -= 1;
+                }
+                result
             }
             Some(NativeCall::Bytecode(bytes)) => {
                 if bytes.code.code.kind.is_generator() {

@@ -36,9 +36,9 @@ pub mod opcode;
 // mechanism a curated facade needs.
 pub use bytecode::{Function, FunctionKind, LineCol, VarDef, VarKind};
 pub use compiler::{
-    Compiler, EvalCapabilities, IMPORT_META_BINDING, compile_eval_with_private, compile_module,
-    compile_module_with_source, compile_script, compile_script_suspensible,
-    compile_script_with_source, disassemble,
+    Compiler, EvalCapabilities, IMPORT_META_BINDING, compile_eval_with_private,
+    compile_eval_with_private_source, compile_module, compile_module_with_source, compile_script,
+    compile_script_suspensible, compile_script_with_source, disassemble,
 };
 pub use number::number_to_string;
 pub use opcode::{OpFormat, OpInfo, Opcode};

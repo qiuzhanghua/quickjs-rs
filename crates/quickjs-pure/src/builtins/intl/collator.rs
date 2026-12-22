@@ -93,7 +93,7 @@ fn compare_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
         return Ok(bound);
     }
     let target = interp.new_native("", 2, compare_call);
-    let bound = interp.new_bound(Value::Object(target), this.clone(), Vec::new());
+    let bound = interp.new_bound(Value::Object(target), this.clone(), Vec::new())?;
     // `compare/compare-function-{length,name}.js`: `length` is 2, `name` is `""`, and
     // `compare-function-property-order.js` asserts `length` is defined before `name`.
     bound.define("length", Property::configurable_only(Value::Int(2)));

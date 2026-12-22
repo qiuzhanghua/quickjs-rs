@@ -103,7 +103,7 @@ pub fn install(interp: &mut Interp<'_>, proto: &Gc<JsObject>) {
     // through the proto chain and must be *this*, not `Function`: deleting
     // `g.constructor.prototype[Symbol.toStringTag]` is how a test removes the tag, and if
     // `constructor` pointed at `Function` that `delete` would hit the wrong object.
-    let generator_function = interp.new_native("GeneratorFunction", 1, {
+    let generator_function = interp.new_native_ctor("GeneratorFunction", 1, {
         // A native fn is a plain pointer, so the kind is baked in by building one closure
         // per kind and boxing the pointer.
         fn trampoline(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -112,6 +112,15 @@ pub fn install(interp: &mut Interp<'_>, proto: &Gc<JsObject>) {
         trampoline
     });
     generator_function.set_constructible(true);
+    // §27.3.1: `%GeneratorFunction%` inherits from `Function`, like `%AsyncFunction%`.
+    if let Some(Value::Object(function_constructor)) = interp
+        .realm
+        .global
+        .own_property("Function")
+        .and_then(|p| p.value)
+    {
+        generator_function.set_proto(Some(function_constructor));
+    }
     let generator_function_proto = interp.new_object(Some(function_proto.clone()));
     generator_function.define(
         "prototype",
@@ -186,7 +195,7 @@ pub fn install(interp: &mut Interp<'_>, proto: &Gc<JsObject>) {
     // `Object.getOwnPropertySymbols(%GeneratorPrototype%)`.
 
     // -- `%AsyncFunction%` (plain `async function`) ------------------------------
-    let async_function = interp.new_native("AsyncFunction", 1, {
+    let async_function = interp.new_native_ctor("AsyncFunction", 1, {
         fn trampoline(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
             generator_function_constructor(FunctionFactory::Async)(interp, this, args)
         }
@@ -232,13 +241,22 @@ pub fn install(interp: &mut Interp<'_>, proto: &Gc<JsObject>) {
     // from `%AsyncFunction.prototype%`: an async generator function is not an async
     // function (§27.4.3.1). The extra link was visible as an extra level in the chain and
     // cost the four `AsyncGeneratorFunction/*` cases.
-    let async_generator_function = interp.new_native("AsyncGeneratorFunction", 1, {
+    let async_generator_function = interp.new_native_ctor("AsyncGeneratorFunction", 1, {
         fn trampoline(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
             generator_function_constructor(FunctionFactory::AsyncGenerator)(interp, this, args)
         }
         trampoline
     });
     async_generator_function.set_constructible(true);
+    // §27.4.1: `%AsyncGeneratorFunction%` inherits from `Function` as well.
+    if let Some(Value::Object(function_constructor)) = interp
+        .realm
+        .global
+        .own_property("Function")
+        .and_then(|p| p.value)
+    {
+        async_generator_function.set_proto(Some(function_constructor));
+    }
     let async_generator_function_proto = interp.new_object(Some(function_proto.clone()));
     async_generator_function.define(
         "prototype",
@@ -414,10 +432,34 @@ fn generator_function_constructor(
         let compiled = js_compile::compile_script(&program).map_err(|error| {
             crate::interp::Signal::Throw(interp.make_error("SyntaxError", &error.message))
         })?;
-        // `new` hands us the instance the runtime built from `NewTarget.prototype`; a
-        // generator function is a function object, so the compiled closure *is* the answer.
+        // A generator function is a function object, so the compiled closure *is* the
+        // answer. `new_native_ctor` deliberately does not pre-read `NewTarget.prototype`:
+        // a parse error has to be reported before that getter runs. Only now, after the
+        // source compiled, does `GetPrototypeFromConstructor` apply, with each kind's
+        // own `%…Function.prototype%` as the fallback.
         let function = interp.run_function_source(compiled)?;
         if let Value::Object(object) = &function {
+            if matches!(interp.current_new_target(), Value::Object(_)) {
+                let fallback = match kind {
+                    FunctionFactory::Generator => interp
+                        .realm
+                        .generator_function_proto
+                        .clone()
+                        .unwrap_or_else(|| interp.realm.function_proto.clone()),
+                    FunctionFactory::Async => interp
+                        .realm
+                        .async_function_proto
+                        .clone()
+                        .unwrap_or_else(|| interp.realm.function_proto.clone()),
+                    FunctionFactory::AsyncGenerator => interp
+                        .realm
+                        .async_generator_function_proto
+                        .clone()
+                        .unwrap_or_else(|| interp.realm.function_proto.clone()),
+                };
+                let proto = interp.ctor_prototype(fallback)?;
+                object.set_proto(Some(proto));
+            }
             // §CreateDynamicFunction step 29 `SetFunctionName(F, "anonymous")` →
             // `{writable: false, enumerable: false, configurable: true}`.
             // `with_attributes` ties `configurable` to `writable`, so the name came back

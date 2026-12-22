@@ -240,7 +240,7 @@ fn bind(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     }
     let bound_this = arg(args, 0);
     let leading: Vec<Value> = args.iter().skip(1).cloned().collect();
-    let bound = interp.new_bound(this.clone(), bound_this, leading.clone());
+    let bound = interp.new_bound(this.clone(), bound_this, leading.clone())?;
     // `bind` shortens `length` by the number of bound arguments and renames the
     // function, both observable on the result.
     //

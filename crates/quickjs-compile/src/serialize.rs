@@ -71,7 +71,7 @@ pub const MAGIC: [u8; 4] = *b"QJSB";
 /// than spare bits in the flags byte; that byte was already full, and an 11 reader would
 /// otherwise read the capability byte as the line number's first byte and misparse the
 /// whole function.
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 
 /// Why a blob could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +274,8 @@ fn write_function(out: &mut Vec<u8>, function: &Function, options: Options) {
     for site in &function.eval_sites {
         out.extend_from_slice(&site.line.to_be_bytes());
         out.extend_from_slice(&site.column.to_be_bytes());
+        out.extend_from_slice(&site.end_line.to_be_bytes());
+        out.extend_from_slice(&site.end_column.to_be_bytes());
         out.extend_from_slice(&(site.bindings.len() as u32).to_be_bytes());
         for binding in &site.bindings {
             write_string(out, &binding.name);
@@ -590,6 +592,8 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
     for _ in 0..eval_site_count {
         let line = reader.u32()?;
         let column = reader.u32()?;
+        let end_line = reader.u32()?;
+        let end_column = reader.u32()?;
         let binding_count = reader.u32()? as usize;
         let mut bindings = Vec::with_capacity(binding_count);
         for _ in 0..binding_count {
@@ -629,6 +633,8 @@ fn read_function(reader: &mut Reader<'_>) -> Result<Function, DecodeError> {
         eval_sites.push(crate::bytecode::EvalSite {
             line,
             column,
+            end_line,
+            end_column,
             bindings,
             private_names,
             arguments_allowed,
@@ -922,6 +928,8 @@ mod tests {
             eval_sites: vec![crate::bytecode::EvalSite {
                 line: 3,
                 column: 7,
+                end_line: 3,
+                end_column: 17,
                 bindings: vec![
                     crate::bytecode::EvalVisible {
                         name: "a".to_string(),

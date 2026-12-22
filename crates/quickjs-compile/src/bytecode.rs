@@ -780,11 +780,19 @@ pub enum ExportEntry {
 /// One direct `eval(...)` call site and the bindings visible at it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalSite {
-    /// Source position of the call, which is how the runtime finds the site: it asks
-    /// for the position of the `call` instruction it is executing.
+    /// Source position of the start of the call, which is how the runtime finds the site:
+    /// it asks for the position of the `call` instruction it is executing.
     pub line: u32,
-    /// Column of the call.
+    /// Column of the start of the call.
     pub column: u32,
+    /// Source position just past the end of the call expression.
+    ///
+    /// The runtime needs the whole range, not just the start: a later indirect call such as
+    /// `var foo = eval; foo("a+1")` or `(0, eval)("a+1")` must not be mistaken for an
+    /// earlier direct site just because it is textually to its right.
+    pub end_line: u32,
+    /// Column just past the end of the call expression.
+    pub end_column: u32,
     /// Visible bindings, innermost scope first, so the first name match wins.
     pub bindings: Vec<EvalVisible>,
     /// The private names the calling code can see, for an `eval` inside a class body.

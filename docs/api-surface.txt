@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4189 promised, 1124 internal, 5313 reachable.
+// Totals: 4192 promised, 1125 internal, 5317 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -766,9 +766,9 @@ js_parse::parser::parse_suspensible_global_eval | fn(src: &str, strict: bool) ->
 js_parse::parser::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
 js_parse::parser::regex_literal_spans | fn(src: &str) -> crate::error::Result<Vec<(u32, u32)>>
 
-# quickjs-compile (lib `js_compile`) — 594 promised, 341 internal
+# quickjs-compile (lib `js_compile`) — 597 promised, 342 internal
 
-## promised (594 items)
+## promised (597 items)
 
 js_compile::Compiler | struct
 js_compile::Compiler::compile() | fn(self, program: &Program) -> Result<CompiledFunction, SyntaxError>
@@ -1201,6 +1201,8 @@ js_compile::bytecode::EvalSite | struct
 js_compile::bytecode::EvalSite.arguments_allowed | field bool
 js_compile::bytecode::EvalSite.bindings | field Vec<EvalVisible>
 js_compile::bytecode::EvalSite.column | field u32
+js_compile::bytecode::EvalSite.end_column | field u32
+js_compile::bytecode::EvalSite.end_line | field u32
 js_compile::bytecode::EvalSite.line | field u32
 js_compile::bytecode::EvalSite.private_names | field Vec<EvalPrivate>
 js_compile::bytecode::EvalVisible | struct
@@ -1334,6 +1336,7 @@ js_compile::bytecode::VarKind::With | variant
 js_compile::bytecode::VarKind::is_hoisted_declaration() | fn(self) -> bool
 js_compile::bytecode::VarKind::label() | fn(self) -> &str
 js_compile::compile_eval_with_private | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compile_eval_with_private_source | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities, source: Option<&str>) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compile_module | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compile_module_with_source | fn(program: &Program, source: &str) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compile_script | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
@@ -1365,7 +1368,7 @@ js_compile::serialize::deserialize | fn(bytes: &[u8]) -> Result<crate::bytecode:
 js_compile::serialize::serialize | fn(function: &crate::bytecode::Function) -> Vec<u8>
 js_compile::serialize::serialize_with | fn(function: &crate::bytecode::Function, options: Options) -> Vec<u8>
 
-## internal (341 items)
+## internal (342 items)
 
 js_compile::compiler | mod
 js_compile::compiler::Compiler | struct
@@ -1379,6 +1382,7 @@ js_compile::compiler::EvalCapabilities::NONE() | assoc const EvalCapabilities
 js_compile::compiler::IMPORT_META_BINDING | const &str
 js_compile::compiler::Label | tuple struct
 js_compile::compiler::compile_eval_with_private | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_eval_with_private_source | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities, source: Option<&str>) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compiler::compile_module | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compiler::compile_module_with_source | fn(program: &Program, source: &str) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
 js_compile::compiler::compile_script | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
@@ -1961,7 +1965,7 @@ quickjs::Interp::new() | fn(heap: &Heap) -> Interp<'a>
 quickjs::Interp::new_array() | fn(&self, elements: Vec<Value>) -> Gc<JsObject>
 quickjs::Interp::new_array_of_length() | fn(&self, length: usize) -> Gc<JsObject>
 quickjs::Interp::new_async_function() | fn(&mut self, function: Value, this: Value, args: Vec<Value>) -> JsResult<Value>
-quickjs::Interp::new_bound() | fn(&self, target: Value, this: Value, args: Vec<Value>) -> Gc<JsObject>
+quickjs::Interp::new_bound() | fn(&mut self, target: Value, this: Value, args: Vec<Value>) -> JsResult<Gc<JsObject>>
 quickjs::Interp::new_cell() | fn(&self, value: Value) -> Gc<Cell>
 quickjs::Interp::new_ctor_array() | fn(&mut self) -> JsResult<Gc<JsObject>>
 quickjs::Interp::new_ctor_instance() | fn(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>>
@@ -2618,7 +2622,7 @@ quickjs::interp::Interp::new() | fn(heap: &Heap) -> Interp<'a>
 quickjs::interp::Interp::new_array() | fn(&self, elements: Vec<Value>) -> Gc<JsObject>
 quickjs::interp::Interp::new_array_of_length() | fn(&self, length: usize) -> Gc<JsObject>
 quickjs::interp::Interp::new_async_function() | fn(&mut self, function: Value, this: Value, args: Vec<Value>) -> JsResult<Value>
-quickjs::interp::Interp::new_bound() | fn(&self, target: Value, this: Value, args: Vec<Value>) -> Gc<JsObject>
+quickjs::interp::Interp::new_bound() | fn(&mut self, target: Value, this: Value, args: Vec<Value>) -> JsResult<Gc<JsObject>>
 quickjs::interp::Interp::new_cell() | fn(&self, value: Value) -> Gc<Cell>
 quickjs::interp::Interp::new_ctor_array() | fn(&mut self) -> JsResult<Gc<JsObject>>
 quickjs::interp::Interp::new_ctor_instance() | fn(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>>

@@ -97,7 +97,7 @@ fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
     // `f.format(1)` works with any `this`. Building a plain closure instead would make
     // `f.format.call(null, 1)` a `TypeError`, which the suite checks.
     let target = interp.new_native("", 1, format_call);
-    let bound = interp.new_bound(Value::Object(target), this, Vec::new());
+    let bound = interp.new_bound(Value::Object(target), this, Vec::new())?;
     // §15.3.3: the bound function's `name` is `""` and its `length` is `1` — both are
     // asserted by `format-function-name.js` / `format-function-length.js`, and neither is
     // what `BoundFunctionCreate` would derive from a target called `"format"`.

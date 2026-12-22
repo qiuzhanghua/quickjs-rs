@@ -141,7 +141,7 @@ fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
     // (`this-value-datetimeformat-prototype.js`).
     this_date_time_format(interp, &this)?;
     let target = interp.new_native("", 1, format_call);
-    let bound = interp.new_bound(Value::Object(target), this, Vec::new());
+    let bound = interp.new_bound(Value::Object(target), this, Vec::new())?;
     // `format-function-{name,length}.js` assert `length` is 1 and `name` is `""`, and
     // `format-function-property-order.js` asserts `length` is defined *before* `name`.
     bound.define("length", Property::configurable_only(Value::Int(1)));

@@ -47,6 +47,7 @@ struct Snapshot<'a> {
     prev_end: Position,
     strict: bool,
     allow_in: bool,
+    private_in_min_prec: u8,
     ctx: FnCtx,
     loop_depth: u32,
     switch_depth: u32,
@@ -310,7 +311,7 @@ struct Scope {
     /// does not clash with an earlier `let`, and a function inside a block is
     /// scoped to that block instead of hoisting.
     fn_names: Vec<String>,
-    /// Names of *simple* (identifier) parameters, if this is a function body.
+    /// Names bound by the parameters, if this is a function body.
     params: Vec<String>,
     /// Names bound by a `catch` parameter, as a simple identifier.
     ///
@@ -408,6 +409,12 @@ pub struct Parser<'a> {
     strict: bool,
     module: bool,
     allow_in: bool,
+    /// The `min_prec` of the binary loop currently parsing an operand.
+    ///
+    /// `PrivateIdentifier in ShiftExpression` is a relational expression, so it may only
+    /// appear where a relational expression is allowed. Without this, `#x` was accepted as
+    /// an operand of a tighter operator, and `1 + #x in o` parsed as `1 + (#x in o)`.
+    private_in_min_prec: u8,
     ctx: FnCtx,
     loop_depth: u32,
     switch_depth: u32,
@@ -666,6 +673,7 @@ impl<'a> Parser<'a> {
             strict: module,
             module,
             allow_in: true,
+            private_in_min_prec: 0,
             ctx: FnCtx {
                 in_async: module || async_body,
                 ..FnCtx::default()
@@ -728,6 +736,16 @@ impl<'a> Parser<'a> {
         }
         if self.module {
             self.check_module_exports(&body)?;
+        }
+        // Annex B B.1.2: an octal escape anywhere in a body that also has a `"use strict"`
+        // directive is an early error, however far apart the two are. Function bodies check
+        // this after their prologue; the program itself needs the same check for
+        // `'\145'; 'use strict';`.
+        if self.strict && self.lexer.legacy_octal_count() > 0 {
+            return Err(self.error_at(
+                "octal escape sequences are not allowed in strict mode",
+                Span::new(start, start),
+            ));
         }
         Ok(Program {
             kind: if self.module {
@@ -1136,6 +1154,7 @@ impl<'a> Parser<'a> {
             prev_end: self.prev_end,
             strict: self.strict,
             allow_in: self.allow_in,
+            private_in_min_prec: self.private_in_min_prec,
             ctx: self.ctx,
             loop_depth: self.loop_depth,
             switch_depth: self.switch_depth,
@@ -1158,6 +1177,7 @@ impl<'a> Parser<'a> {
         self.prev_end = snap.prev_end;
         self.strict = snap.strict;
         self.allow_in = snap.allow_in;
+        self.private_in_min_prec = snap.private_in_min_prec;
         self.ctx = snap.ctx;
         self.loop_depth = snap.loop_depth;
         self.switch_depth = snap.switch_depth;
@@ -2068,6 +2088,9 @@ impl<'a> Parser<'a> {
 
         // `for (;;)`
         if self.at_punct(Punct::Semicolon) {
+            if is_await {
+                return Err(self.error("expected 'of' or 'in' in for await"));
+            }
             self.bump()?;
             return self.parse_for_classic(start, None);
         }
@@ -2122,6 +2145,14 @@ impl<'a> Parser<'a> {
                                 declarator.span,
                             ));
                     }
+                    // The legacy production allows only a plain binding after `var`;
+                    // a destructuring pattern with an initializer is not covered.
+                    if !matches!(declarator.target.unparen_kind(), PatternKind::Ident(_)) {
+                        return Err(self.error_at(
+                            "a declaration in the head of a for-in loop can't have an initializer",
+                            declarator.span,
+                        ));
+                    }
                 }
                 if is_await && !is_of {
                     return Err(self.error("for await is only valid with 'of'"));
@@ -2160,6 +2191,33 @@ impl<'a> Parser<'a> {
                     },
                     span,
                 ));
+            }
+            if is_await {
+                return Err(self.error("expected 'of' or 'in' in for await"));
+            }
+            // A classic `for` head may not omit an initializer that its declaration kind
+            // requires; `for (const x;;)` and `for (let [x];;)` were accepted because the
+            // declarators were parsed with `require_init` off to allow `for (x of y)`.
+            for declarator in &decl.declarators {
+                if declarator.init.is_some() {
+                    continue;
+                }
+                if kind == VarDeclKind::Const {
+                    return Err(
+                        self.error_at("missing initializer for const variable", declarator.span)
+                    );
+                }
+                if kind.is_using() {
+                    return Err(
+                        self.error_at("missing initializer in using declaration", declarator.span)
+                    );
+                }
+                if !matches!(declarator.target.unparen_kind(), PatternKind::Ident(_)) {
+                    return Err(self.error_at(
+                        "missing initializer in destructuring declaration",
+                        declarator.span,
+                    ));
+                }
             }
             self.expect_punct(Punct::Semicolon)?;
             return self.parse_for_classic(start, Some(ForInit::VarDecl(decl)));
@@ -2219,6 +2277,9 @@ impl<'a> Parser<'a> {
             ));
         }
         let _ = expr_start;
+        if is_await {
+            return Err(self.error("expected 'of' or 'in' in for await"));
+        }
         self.expect_punct(Punct::Semicolon)?;
         self.parse_for_classic(start, Some(ForInit::Expr(Box::new(expr))))
     }
@@ -2759,6 +2820,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let property_start = self.current.span.start;
+            let key_token = self.current.kind.clone();
             let key = self.parse_property_key()?;
             if self.eat_punct(Punct::Colon)? {
                 let value = self.parse_binding_element()?;
@@ -2769,6 +2831,15 @@ impl<'a> Parser<'a> {
                     span: self.span_from(property_start),
                 }));
             } else {
+                // Only an identifier can be shorthand: `{ "a" }` and `{ 1 }` are not
+                // property definitions, and a string key here would otherwise invent an
+                // identifier named `a` that never appeared in the source.
+                if !matches!(key_token, TokenKind::Ident(_)) {
+                    return Err(self.error_at(
+                        "expecting ':' after a property name",
+                        self.span_from(property_start),
+                    ));
+                }
                 let PropName::Literal(PropKey::Str(name)) = &key else {
                     return Err(
                         self.error("expecting ':' after a computed or numeric property key")
@@ -2999,7 +3070,9 @@ impl<'a> Parser<'a> {
         // cases in `expressions/function` accepted the declaration.
         if strict
             && let Some(ident) = &name
-            && (ident.name == "eval" || ident.name == "arguments")
+            && (ident.name == "eval"
+                || ident.name == "arguments"
+                || Keyword::is_strict_reserved(&ident.name))
         {
             let span = ident.span;
             return Err(self.error_at("invalid function name in strict code", span));
@@ -3090,6 +3163,12 @@ impl<'a> Parser<'a> {
         is_method: bool,
     ) -> Result<(Vec<Pattern>, Span, FunctionBody, bool)> {
         let params_span = self.prev_end;
+        // The body is not part of the formal parameter list. A function nested inside
+        // another function's default expression starts with the outer flag still set, and
+        // without clearing it here its own `await`/`yield` operators were mistaken for uses
+        // in the outer parameters.
+        let saved_in_formal_parameters = self.in_formal_parameters;
+        self.in_formal_parameters = false;
         // Strictness is per function, so the body saves and restores it itself rather
         // than trusting every caller to do so: `function f(){ "use strict" }` must
         // leave the code after it sloppy, and the enclosing scope may well have been
@@ -3181,7 +3260,10 @@ impl<'a> Parser<'a> {
                 let mut names = Vec::new();
                 param.bound_names(&mut names);
                 for name in names {
-                    if name.name == "eval" || name.name == "arguments" || name.name == "let" {
+                    if name.name == "eval"
+                        || name.name == "arguments"
+                        || Keyword::is_strict_reserved(&name.name)
+                    {
                         return Err(
                             self.error_at("invalid variable name in strict mode", name.span)
                         );
@@ -3193,6 +3275,7 @@ impl<'a> Parser<'a> {
         self.strict = saved_strict;
         self.lexer.set_strict(saved_strict);
         self.in_case_clause = saved_in_case;
+        self.in_formal_parameters = saved_in_formal_parameters;
         Ok((
             params,
             params_span_value,
@@ -3540,7 +3623,10 @@ impl<'a> Parser<'a> {
                     func.span,
                 ));
             }
-            if kind == MethodKind::Set && func.params.len() != 1 {
+            if kind == MethodKind::Set
+                && (func.params.len() != 1
+                    || matches!(func.params[0].unparen_kind(), PatternKind::Rest(_)))
+            {
                 return Err(self.error_at(
                     "invalid number of arguments for getter or setter",
                     func.span,
@@ -4072,7 +4158,9 @@ impl<'a> Parser<'a> {
                 let pattern = self.expr_to_pattern_inner(*inner, kind, nested)?;
                 if matches!(
                     pattern.unparen_kind(),
-                    PatternKind::Object { .. } | PatternKind::Array { .. }
+                    PatternKind::Object { .. }
+                        | PatternKind::Array { .. }
+                        | PatternKind::Assign { .. }
                 ) {
                     return Err(self.error_at("invalid assignment target", span));
                 }
@@ -4117,8 +4205,6 @@ impl<'a> Parser<'a> {
             }
             ExprKind::Object(properties) => {
                 self.check_spread_trailing_comma(span, "assignment rest property must be last")?;
-                self.cover_inits
-                    .retain(|cover| !span_contains(span, *cover));
                 let mut out = Vec::new();
                 let mut rest = None;
                 let count = properties.len();
@@ -4159,6 +4245,12 @@ impl<'a> Parser<'a> {
             }
             ExprKind::Assign { op, target, value } if op.is_simple() => {
                 // `{a = 1}` inside a pattern: the target must itself be a pattern.
+                // The shorthand is no longer a cover initializer now that it has become
+                // a real assignment element. Remove only this exact span: an object or
+                // array literal nested behind a member expression is still an ordinary
+                // expression, and its own cover initializers must remain for the
+                // end-of-statement check.
+                self.cover_inits.retain(|cover| *cover != span);
                 let target = match target.kind {
                     PatternKind::Ident(ident) => {
                         // The name checks the bare-identifier arm below runs have to run
@@ -4469,6 +4561,8 @@ impl<'a> Parser<'a> {
         // variable environment, not the enclosing one — save and restore, exactly as for a
         // written function.
         let saved_eval = std::mem::replace(&mut self.saw_direct_eval, false);
+        let saved_in_formal_parameters = self.in_formal_parameters;
+        self.in_formal_parameters = false;
         let body_start = self.current.span.start;
         let (body, strict) = if self.at_punct(Punct::LBrace) {
             let (block, strict) = self.parse_arrow_block(&head.params)?;
@@ -4481,6 +4575,7 @@ impl<'a> Parser<'a> {
             (FunctionBody::Expr(Box::new(expr)), (end, strict))
         };
         let has_direct_eval = std::mem::replace(&mut self.saw_direct_eval, saved_eval);
+        self.in_formal_parameters = saved_in_formal_parameters;
         self.ctx = saved_ctx;
         self.loop_depth = saved_loop;
         self.switch_depth = saved_switch;
@@ -4749,6 +4844,8 @@ impl<'a> Parser<'a> {
 
     fn parse_binary(&mut self, allow_in: bool, min_prec: u8) -> Result<Expr> {
         let start = self.current.span.start;
+        let saved_private_in_min_prec = self.private_in_min_prec;
+        self.private_in_min_prec = min_prec;
         let mut lhs = self.parse_unary()?;
         while let Some((prec, op)) = binary_operator(&self.current.kind, allow_in) {
             if prec < min_prec {
@@ -4764,6 +4861,7 @@ impl<'a> Parser<'a> {
             let rhs = self.parse_binary(allow_in, next_min)?;
             lhs = build_binary(op, lhs, rhs, self.span_from(start), op_pos)?;
         }
+        self.private_in_min_prec = saved_private_in_min_prec;
         Ok(lhs)
     }
 
@@ -4857,6 +4955,11 @@ impl<'a> Parser<'a> {
             }
             self.bump()?;
             let argument = self.parse_unary()?;
+            if self.at_punct(Punct::StarStar) {
+                return Err(self.error(
+                    "unparenthesized unary expression can't appear on the left-hand side of '**'",
+                ));
+            }
             return Ok(Expr::new(
                 ExprKind::Await(Box::new(argument)),
                 self.span_from(start),
@@ -4944,6 +5047,18 @@ impl<'a> Parser<'a> {
                     );
                 }
                 TokenKind::Punct(Punct::QuestionDot) => {
+                    // `super?.x` and `super?.[x]` are not optional chains: the grammar's
+                    // `OptionalChain` starts from a MemberExpression, and `super` only
+                    // forms one through an ordinary `.`/`[]` access. A `super()` call is a
+                    // CallExpression, though, so `super()?.x` is a valid optional chain on
+                    // its result. Allowing the `?.` on bare `super` produced a SuperProp
+                    // base the compiler later read as an ordinary property access.
+                    if matches!(expr.unparen().kind, ExprKind::SuperProp) {
+                        return Err(self.error_at(
+                            "optional chaining cannot be used on 'super'",
+                            self.current.span,
+                        ));
+                    }
                     saw_optional = true;
                     self.bump()?;
                     if self.at_punct(Punct::LParen) {
@@ -5380,7 +5495,9 @@ impl<'a> Parser<'a> {
             // grammar forbids it — a `for` head, for instance. The reference parses the head
             // with the `[~In]` production, so `for (#f in v;;)` fails on the `#f` itself with
             // "unexpected token in expression: '#f'" rather than somewhere later.
-            TokenKind::Punct(Punct::Hash) if self.allow_in => self.parse_private_in(start),
+            TokenKind::Punct(Punct::Hash) if self.allow_in && self.private_in_min_prec <= 8 => {
+                self.parse_private_in(start)
+            }
             // Reached only when `in` is unavailable, so `#f` cannot start an expression here.
             // The message is the reference's, which quotes the whole private name rather than
             // the lone `#` that the token stream holds.
@@ -5724,6 +5841,7 @@ impl<'a> Parser<'a> {
                         });
                     }
                 }
+                let key_token = self.current.kind.clone();
                 let key = self.parse_property_key()?;
                 let is_computed = matches!(key, PropName::Computed(_));
                 if self.at_punct(Punct::LParen) {
@@ -5778,7 +5896,13 @@ impl<'a> Parser<'a> {
                                     func.span,
                                 ));
                             }
-                            if kind == MethodKind::Set && func.params.len() != 1 {
+                            if kind == MethodKind::Set
+                                && (func.params.len() != 1
+                                    || matches!(
+                                        func.params[0].unparen_kind(),
+                                        PatternKind::Rest(_)
+                                    ))
+                            {
                                 return Err(self.error_at(
                                     "invalid number of arguments for getter or setter",
                                     func.span,
@@ -5837,6 +5961,12 @@ impl<'a> Parser<'a> {
                 } else {
                     // Shorthand `{a}` / `{a = 1}` (the latter only inside a
                     // destructuring pattern).
+                    if !matches!(key_token, TokenKind::Ident(_)) {
+                        return Err(self.error_at(
+                            "expecting ':' after a property name",
+                            self.span_from(property_start),
+                        ));
+                    }
                     let PropName::Literal(PropKey::Str(name)) = &key else {
                         return Err(self.error("expecting ':' after a property name"));
                     };
@@ -6055,10 +6185,20 @@ fn pattern_has_default(pattern: &Pattern) -> bool {
 }
 
 fn simple_parameter_names(params: &[Pattern]) -> Vec<String> {
+    // The reference treats a parameter that is a bare identifier, a defaulted
+    // identifier (`a = 0`) or a rest identifier (`...a`) as a simple parameter for
+    // the body's lexical-redeclaration check, but not names reached through a
+    // destructuring pattern. Keeping that shape matters: it rejects
+    // `function f(a = 0) { let a; }` while accepting
+    // `function f({a}) { let a; }`, which is what the reference does.
     params
         .iter()
         .filter_map(|param| match &param.kind {
             PatternKind::Ident(id) => Some(id.name.clone()),
+            PatternKind::Assign { target, .. } | PatternKind::Rest(target) => match &target.kind {
+                PatternKind::Ident(id) => Some(id.name.clone()),
+                _ => None,
+            },
             _ => None,
         })
         .collect()

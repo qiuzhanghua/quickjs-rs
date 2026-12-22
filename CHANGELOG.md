@@ -1,3 +1,36 @@
+## v0.29.13 — 2026-12-22
+
+**P2 C7：修掉 `test/staging` 剩余 30 条 parity gap 中的 26 条语法/早期错误、函数/生成器/async/eval/词法环境用例；`staging` 1318 → 1344/1384（+26 / −0），parity gap 30 → 4。** C7 的 31 条累计修掉 27 条（C6 的 1 条 TypedArray 加本轮 26 条），余 4 条。`test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+C7 是 `docs/p2-plan.md` 的第七批，也是 P2 的最后一批长尾：多数用例各自落在解析器接受/拒绝的边角、函数与动态构造器的名字和原型、生成器/async 的解析顺序、以及 `eval` 直接/间接判定与 `with` 作用域顺序上。旧实现把这些边界交给零散的编译期假设或运行期近似，结果不是错误地接受/拒绝源码，就是让 `eval` 看到了调用者不该看到的环境。26 条分属这些根因，本批逐簇修复。
+
+### 改了什么
+
+- 解析器语法与早期错误：`for await` 的畸形头部、`**` 左侧未加括号的一元表达式、私有名 `in` 的优先级、属性名简写必须来自标识符、setter 的 rest 参数、严格模式里程序级的八进制转义与指令序言、函数名推导对保留字的检查，以及函数体词法重声明沿用参考引擎对顶层简单/默认/rest 标识符参数的收集口径（解构内部绑定不参与）；`super?.x` 被拒绝，而 `super()?.x` 继续作为结果上的可选链。同步修掉 `test/language` 的 `super()?.a` 与 `#x in` 优先级回归。
+- 函数、生成器与动态构造器：`%GeneratorFunction%`、`%AsyncFunction%`、`%AsyncGeneratorFunction%` 在解析源码之后才读取 `newTarget.prototype`，解析失败不再触发 getter；三个构造器继承 `Function`；`new Function` 风格入口按各自身的 `%…Function.prototype%` 取构造原型。`Function.prototype.bind` 的结果继承目标的 `[[GetPrototypeOf]]`，绑定自 Function 子类实例或原型已置 `null` 的函数时不再强制回到 `Function.prototype`。
+- `eval` 与作用域：记住 realm 初始的 `%eval%`，只有运行期调用的确是它时才按直接 eval 处理；绑定包装后的 `eval` 因此是间接调用，`eval` 原生回调也不会继承调用者环境。`EvalSite` 记录完整起止位置，文本上位于其后的间接调用不会被误认为直接调用，链中间的 `eval(...).method()` 调用指令也保留在 site 范围内；eval 创建的函数带自己的源码文本供 `Function.prototype.toString` 使用。`with` 的查找顺序拆成「调用者正在执行的 with」在调用者绑定之前、「仅围住函数定义的 with」在调用者绑定之后，直接 eval 同时通过 `global-env-rec-with` 与闭包内的 `eval-02`。
+- 可选链与引用：方法可选调用在压入参数前补齐短路守卫，`(a?.b)?.()` 不再调用占位 `undefined`，`(a?.b)()` 仍按规范抛出；复合赋值只在真正发生 NamedEvaluation 时写函数名，短路分支不再替左值命名。`for (var x = init in obj)` 的 Annex B 初始化器在迭代前执行一次。
+- 函数对象边角：原生函数的 `caller` / `arguments` 走 `%ThrowTypeError%`，不再泄漏内部访问器。字节码格式因 `EvalSite` 扩展 **12 → 13**，随附的内建字节码已由生成器重建。
+- 版本号与 7 个发布 crate 的说明、内部依赖 pin 升到 `0.29.13`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test262`（`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1318 → 1344/1384  (+26 / −0); reference 1310/1383
+                30 → 4 parity gaps, 38 ours ahead, 36 both fail
+intl402          3386/3394    (+0 / −0)
+```
+
+C7 仍剩 4 条，均未在本轮处理：`sm/destructuring/order-super.js`（解构里 `super` 形式尚未被编译器支持）、`sm/lexical-environment/block-scoped-functions-annex-b-parameter.js` 与 `sm/lexical-environment/block-scoped-functions-annex-b-with.js`（Annex B 块级函数绑定与复制）、`sm/regress/regress-610026.js`（2^21 层嵌套块的 eval 挂起）。C7 未完成，P2 不标记完成。
+
 ## v0.29.12 — 2026-12-22
 
 **P2 C6：修掉 `test/staging` 的 13 条迭代器关闭、Iterator helpers、TypedArray 与显式资源管理 parity gap；同时修掉 C7 清单里同根的 `sm/extensions/TypedArray-set-object-funky-length-detaches.js`，`staging` 1304 → 1318/1384（+14 / −0），parity gap 44 → 30。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。

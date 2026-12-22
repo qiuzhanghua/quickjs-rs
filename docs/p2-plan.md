@@ -18,7 +18,7 @@
 
 78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条，v0.29.8 完成 C2 后剩 62 条，
 v0.29.9 完成 C3 后剩 56 条，v0.29.10 完成 C4 后剩 48 条，v0.29.11 完成 C5 后剩 44 条，
-v0.29.12 完成 C6 后剩 30 条）：
+v0.29.12 完成 C6 后剩 30 条，v0.29.13 完成 C7 中的 26 条后剩 4 条）：
 
 | 批次 | 主题 | 条数 | 状态 |
 |---|---|---:|---|
@@ -28,7 +28,7 @@ v0.29.12 完成 C6 后剩 30 条）：
 | C4 | RegExp 匹配、替换与 Unicode 编译 | 8 | **完成（v0.29.10）** |
 | C5 | Set 的四个集合方法 | 4 | **完成（v0.29.11）** |
 | C6 | 迭代器关闭、Iterator helpers、TypedArray、显式资源管理 | 13 | **完成（v0.29.12）** |
-| C7 | 语法/早期错误、函数/生成器/async/eval/词法环境长尾 | 31 | 未开始（已随 C6 修掉 1 条，余 30） |
+| C7 | 语法/早期错误、函数/生成器/async/eval/词法环境长尾 | 31 | **进行中（v0.29.13 修掉 26 条，余 4 条）** |
 
 ## C1 — 内建转换、数值格式与描述符（完成，v0.29.7）
 
@@ -210,9 +210,9 @@ buffer / BigInt 错误类型，以及 `using` / `Dispose` 的异步路径。清�
 `intl402` **3386/3394** 逐用例 +0 / −0。
 
 C7 清单里的 `test/staging/sm/extensions/TypedArray-set-object-funky-length-detaches.js`
-与 C6 的 TypedArray `set` detached 检查同根，本批一并修掉，因此 C7 余 30 条。
+与 C6 的 TypedArray `set` detached 检查同根，本批一并修掉，因此 v0.29.12 时 C7 余 30 条（v0.29.13 的复跑见本节末尾）。
 
-## C7 — 语法/早期错误、函数/生成器/async/eval/词法环境长尾（未开始，余 30 条）
+## C7 — 语法/早期错误、函数/生成器/async/eval/词法环境长尾（进行中，余 4 条）
 
 这一批是剩余的长尾：解析器接受/拒绝的边角（私有名、解构、指数运算、`for await`、
 保留字、访问器 rest 参数）、函数名推导与参数重复检查、生成器/async 的
@@ -250,6 +250,19 @@ C7 清单里的 `test/staging/sm/extensions/TypedArray-set-object-funky-length-d
 - `test/staging/sm/regress/regress-610026.js`
 - `test/staging/sm/regress/regress-699682.js`
 - `test/staging/sm/strict/directive-prologue-01.js`
+
+**v0.29.13 复跑**：C7 的 31 条中 27 条 PASS（C6 已修 TypedArray 1 条，本轮修 26 条），
+`test/staging` **1318 → 1344/1384**（+26 / −0），parity gap **30 → 4**。仍 FAIL 的 4 条：
+
+- `test/staging/sm/destructuring/order-super.js`：解构里的 `super` 形式尚未被编译器支持。
+- `test/staging/sm/lexical-environment/block-scoped-functions-annex-b-parameter.js`：Annex B
+  块级函数在参数作用域里的绑定与复制。
+- `test/staging/sm/lexical-environment/block-scoped-functions-annex-b-with.js`：同一根因，
+  `with` 环境里看不到声明点复制的绑定。
+- `test/staging/sm/regress/regress-610026.js`：2^21 层嵌套块的 `eval` 挂起。
+
+因此 C7 未完成，下一批继续这 4 条；P2 不标记完成。`test/built-ins` 与 `test/language`
+均为逐用例 +0 / −0，`intl402` 同样 +0 / −0（数字见 `CHANGELOG.md` 的 v0.29.13 段）。
 
 ## 执行约定
 

@@ -11,7 +11,7 @@
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1、C2、C3、C4、C5、C6 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12 完成）
+- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1、C2、C3、C4、C5、C6 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12 完成；C7 已修 27/31，余 4 条）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -25,6 +25,17 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.13**（patch）—— **P2 C7：修掉 `test/staging` 剩余 30 条 parity gap 中的 26 条
+  语法/早期错误、函数/生成器/async/eval/词法环境长尾，parity gap 30 → 4；C7 累计修掉 27/31。**
+  解析器补齐 `for await`、一元 `**`、私有名 `in` 优先级、setter rest、属性简写、严格模式八进制
+  转义与指令序言等早期错误；`super?.x` 被拒绝而 `super()?.x` 仍合法。函数、生成器与
+  `%…Function%` 构造器在源码解析后才取 `newTarget.prototype` 并继承 `Function`，`bind` 结果继承
+  目标的原型；原生函数的 `caller`/`arguments` 走 `%ThrowTypeError%`。`eval` 只在运行期确实是
+  初始 `%eval%` 时才直接调用，绑定包装与原生回调走间接；`EvalSite` 记录完整范围、eval 函数保留
+  自身源码。`with` 查找区分调用者正在执行的 with 与仅围住函数定义的 with。可选方法调用补齐
+  短路守卫，Annex B `for (var x = init in obj)` 在迭代前执行初始化器。`test/staging` **1318 →
+  1344/1384**（+26 / −0，parity gap **30 → 4**），`built-ins` **18406/18406**、`language`
+  **23740/23740**、`intl402` **3386/3394** 逐用例 +0 / −0；C7 余 4 条，P2 未完成；patch。
 - 📌 **v0.29.12**（patch）—— **P2 C6：修掉 `test/staging` 的 13 条迭代器关闭、Iterator helpers、
   TypedArray 与显式资源管理 parity gap，并顺带修掉 C7 清单里同根的 1 条 TypedArray detached
   用例。** Iterator helper 先校验 `_kind` 再写状态，`Iterator.from` 按 `IteratorHasPrototype`
