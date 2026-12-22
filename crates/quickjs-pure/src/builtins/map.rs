@@ -356,10 +356,11 @@ fn make_collection(
             let entry = match step {
                 Ok(Some(entry)) => entry,
                 Ok(None) => break,
-                Err(signal) => {
-                    let _ = interp.close_iterator(&iterator);
-                    return Err(signal);
-                }
+                // `IteratorStep` failing is *not* the body failing: §24.1.1.1 only closes
+                // when processing the entry (or calling `set`) throws, and a throwing
+                // `next`/`done`/`value` must leave the iterator unclosed
+                // (`staging/sm/Map/constructor-iterator-close`).
+                Err(signal) => return Err(signal),
             };
             let outcome = (|interp: &mut Interp<'_>| -> JsResult<()> {
                 if is_set_form {

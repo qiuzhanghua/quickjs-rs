@@ -6,15 +6,16 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.29.11**（P2 C5：4 条 Set 集合方法实时数据与可观察顺序 parity gap；
-  `test/staging` 1300 → 1304/1384，parity gap 48 → 44）；
+- **最后一个发布是 v0.29.12**（P2 C6：13 条迭代器关闭、Iterator helpers、TypedArray 与显式
+  资源管理 parity gap，并顺带修掉 C7 的 1 条 TypedArray detached 用例；
+  `test/staging` 1304 → 1318/1384，parity gap 44 → 30）；
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
-  `test/staging` **1304/1384**
-- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.11 的 tag、GitHub release、7 个 crate 已校验）
-- 发布校验（2026-12-22）：annotated tag `v0.29.11` 指向 `267d344`；GitHub release
-  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.11>；7 个 crate 的 crates.io
-  API 逐项确认 `0.29.11`
+  `test/staging` **1318/1384**
+- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.12 的 tag、GitHub release、7 个 crate 已校验）
+- 发布校验（2026-12-22）：annotated tag `v0.29.12`；GitHub release
+  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.12>；7 个 crate 的 crates.io
+  API 逐项确认 `0.29.12`
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
@@ -42,13 +43,14 @@
 parity gap**，按 [`docs/p2-plan.md`](docs/p2-plan.md) 的 C1–C7 逐批推进。C1 已在 v0.29.7
 完成（9 条，parity gap 78 → 69），C2 已在 v0.29.8 完成（7 条，parity gap 69 → 62），
 C3 已在 v0.29.9 完成（6 条，parity gap 62 → 56），C4 已在 v0.29.10 完成（8 条，parity
-gap 56 → 48），C5 已在 v0.29.11 完成（4 条，parity gap 48 → 44），下一批是 C6（13 条）。
+gap 56 → 48），C5 已在 v0.29.11 完成（4 条，parity gap 48 → 44），C6 已在 v0.29.12
+完成（13 条，parity gap 44 → 30；另顺带修掉 C7 中同根的 1 条），下一批是 C7（余 30 条）。
 P2 的批次定义
 来自 2026-12-21 对实际失败签名的聚类，不是更早的正式计划。
 
 **每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。曾经有过
-"提交了但忘了发"的情况，用户会问。**v0.29.11 已发布**，`main` 上没有压着的提交；
-`CHANGELOG` 顶部就是 `## v0.29.11` 段。
+"提交了但忘了发"的情况，用户会问。**v0.29.12 已发布**，`main` 上没有压着的提交；
+`CHANGELOG` 顶部就是 `## v0.29.12` 段。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -114,6 +116,7 @@ P2 的批次定义
 | **v0.29.9** | **P2 C3**：6 条 BigInt/Date/String 数值与文本边界 gap；BigInt 转 `f64` 的 round-to-nearest-even、超大位宽 `asIntN`/`asUintN` 的无分配判断、BigInt 属性键、非 ISO 日期带符号年份、替换模板的长度预测量、上下文相关大小写映射与编译器 atom `HashMap` | `staging` 1286 → **1292/1384**（+6/−0，parity gap 62 → **56**）；`built-ins`/`language` 逐用例 +0/−0；`intl402` 3386/3394 无变化；下一个批次 C4 |
 | **v0.29.10** | **P2 C4**：8 条 RegExp 构造顺序、`lastIndex` 重编译、替换 trace 与 Unicode 转义 gap；构造器只做一次 `IsRegExp` 并调整快照/`ToString` 顺序、`exec` 在 `lastIndex` 转换后重取 matcher、`Symbol.replace` 规范顺序、parser 接受 `\u{...}` 代理项与严格模式类内 `-`、`u`/`v` 编译和 `eval` 源转换把原始孤立代理项写成 braced escape | `staging` 1292 → **1300/1384**（+8/−0，parity gap 56 → **48**）；`built-ins`/`language` 逐用例 +0/−0；`intl402` 3386/3394 无变化；下一个批次 C5 |
 | **v0.29.11** | **P2 C5**：4 条 Set 集合方法实时数据与可观察顺序 gap；`intersection`/`isSubsetOf` 按实时 `[[SetData]]` 遍历并在每次回调前重读内容、跳过 tombstone、看到追加与重加，`intersection` 去重、`isSubsetOf` 提前停止，`union`/`symmetricDifference` 先取得 keys 迭代器（含 `next` 读取）再复制 receiver | `staging` 1300 → **1304/1384**（+4/−0，parity gap 48 → **44**）；`sm/Set` 7/7；`built-ins`/`language` 逐用例 +0/−0；`intl402` 3386/3394 无变化；下一个批次 C6 |
+| **v0.29.12** | **P2 C6**：13 条迭代器关闭、Iterator helpers、TypedArray 与显式资源管理 gap；helper 先校验 `_kind` 再写状态，`Iterator.from` 按 `IteratorHasPrototype` 走代理原型链，Map 构造器不在 `IteratorStep` 抛错时关闭迭代器，其他关闭点保留原异常并吞掉取/调 `return` 的错误；TypedArray 元素类型改读内部槽、`from` 处理字符串来源、`set` 在偏移量转换后再查 detached/越界；类静态块复用语句区使 `using` 生效，`await using` 只等待来自 `Symbol.asyncDispose` 的返回值 | `staging` 1304 → **1318/1384**（+14/−0，parity gap 44 → **30**；另修掉 C7 中同根的 1 条）；`built-ins`/`language` 逐用例 +0/−0；`intl402` 3386/3394 无变化；下一个批次 C7 剩余 30 条 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -122,7 +125,8 @@ P2 的批次定义
 引擎没变差——这是「解锁跳过条目」第三次以同样方式改变聚合指标。**这两个套件按 area 报，
 不报总百分比**（`docs/test262-status.md` §2.1）。
 
-> **下一轮该做什么**：**P1 已完成；P2 C1/C2/C3/C4/C5 已分别在 v0.29.7/v0.29.8/v0.29.9/v0.29.10/v0.29.11 完成，下一批做 C6（13 条）**，
+> **下一轮该做什么**：**P1 已完成；P2 C1/C2/C3/C4/C5/C6 已分别在
+> v0.29.7/v0.29.8/v0.29.9/v0.29.10/v0.29.11/v0.29.12 完成，下一批做 C7 剩余的 30 条**，
 > 清单与完成判据见 [`docs/p2-plan.md`](docs/p2-plan.md)，之后按 C7 推进。
 > P2 用 `test/staging` 的参考对齐做尺子，不进入两个主套件的发布基线。
 >
@@ -182,12 +186,13 @@ P2 的批次定义
 * `test/staging` —— **v0.27.1 量第一遍 1200/1384（86.7%）**，**v0.29.2 起 1270/1384
   （91.8%），v0.29.7 的 C1 后 1279/1384（92.4%），v0.29.8 的 C2 后 1286/1384
   （92.9%），v0.29.9 的 C3 后 1292/1384（93.4%），v0.29.10 的 C4 后 1300/1384（93.9%），
-  v0.29.11 的 C5 后 **1304/1384（94.2%）**，80 fail、103 unsupported。**按参考实现分类**
-  （`./scripts/staging-parity.py`）：**44 条 parity gap**（参考 PASS、我们 FAIL）、38 条我们
-  通过而参考失败、36 条两边都失败（含 1 条分母差异）。P2 的范围、C1–C7 的定义与 44 条的
+  v0.29.11 的 C5 后 1304/1384（94.2%），v0.29.12 的 C6 后 **1318/1384（95.2%）**，
+  66 fail、103 unsupported。**按参考实现分类**
+  （`./scripts/staging-parity.py`）：**30 条 parity gap**（参考 PASS、我们 FAIL）、38 条我们
+  通过而参考失败、36 条两边都失败（含 1 条分母差异）。P2 的范围、C1–C7 的定义与各条的
   逐条归属在 [`docs/p2-plan.md`](docs/p2-plan.md)；C1 的 9 条在 v0.29.7 修掉、C2 的 7 条在
   v0.29.8 修掉、C3 的 6 条在 v0.29.9 修掉、C4 的 8 条在 v0.29.10 修掉、C5 的 4 条在
-  v0.29.11 修掉，下一批 C6。
+  v0.29.11 修掉、C6 的 13 条和 C7 中同根的 1 条在 v0.29.12 修掉，下一批 C7 剩余 30 条。
   优先修 parity gap；both fail 的多数是比钉住的参考实现更新
   的测试或参考自身差异，不作为参考对齐的第一优先。第一次跑就抓到跑器只认流式 YAML 序列（§4.72，
   +107 / −0）和两个真 bug（`RegExp.prototype.toString`/`test` 不是 generic、`eval` 里的
@@ -768,8 +773,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 ## 10. 待办
 
 - [ ] **P2：清零 `test/staging` parity gap**（[`docs/p2-plan.md`](docs/p2-plan.md)）—— C1 完成
-  （v0.29.7，9 条）、C2 完成（v0.29.8，7 条）、C3 完成（v0.29.9，6 条）；
-  C4 完成（v0.29.10，8 条）、C5 完成（v0.29.11，4 条）；C6–C7 余 44 条，下一批 C6（13 条）。
+  （v0.29.7，9 条）、C2 完成（v0.29.8，7 条）、C3 完成（v0.29.9，6 条）、
+  C4 完成（v0.29.10，8 条）、C5 完成（v0.29.11，4 条）、C6 完成（v0.29.12，13 条，
+  另顺带修掉 C7 的 1 条）；C7 余 30 条，下一批 C7。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见

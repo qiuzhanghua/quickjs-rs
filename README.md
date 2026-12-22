@@ -11,7 +11,7 @@
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1、C2、C3、C4、C5 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11 完成）
+- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1、C2、C3、C4、C5、C6 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12 完成）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -25,6 +25,16 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.12**（patch）—— **P2 C6：修掉 `test/staging` 的 13 条迭代器关闭、Iterator helpers、
+  TypedArray 与显式资源管理 parity gap，并顺带修掉 C7 清单里同根的 1 条 TypedArray detached
+  用例。** Iterator helper 先校验 `_kind` 再写状态，`Iterator.from` 按 `IteratorHasPrototype`
+  从原型开始走代理链；Map 构造器不在 `IteratorStep` 抛错时关闭迭代器，其他关闭点保留原异常并
+  吞掉取 `return`/调用它的错误；TypedArray 元素类型改读内部槽、`from` 处理字符串来源、
+  `set` 的 detached/越界检查放到偏移量转换之后；类静态块复用语句区使 `using` 生效，
+  `await using` 只等待来自 `Symbol.asyncDispose` 的返回值，同步 `Symbol.dispose` 返回 promise
+  也不等待。`test/staging` **1304 → 1318/1384**（+14 / −0，parity gap **44 → 30**），
+  `test/built-ins` **18406/18406**、`test/language` **23740/23740** 逐用例 −0，
+  `intl402` **3386/3394**；patch。
 - 📌 **v0.29.11**（patch）—— **P2 C5：修掉 `test/staging` 的 4 条 Set 集合方法 parity gap。**
   `union` / `intersection` / `isSubsetOf` / `symmetricDifference` 在用户回调之间按实时
   `[[SetData]]` 重新观察 receiver，每次回调前跳过已删除的 tombstone、看到追加与重加的键；

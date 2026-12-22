@@ -9550,21 +9550,32 @@ impl<'a> Interp<'a> {
     /// A `Property` from the descriptor object a trap returned.
     fn property_from_descriptor(&mut self, value: &Value) -> JsResult<Property> {
         let object = self.object_from(value)?;
+        // `ToPropertyDescriptor` asks `HasProperty` before `Get` for every field, and its
+        // order is observable: `enumerable`, `configurable`, `value`, `writable`, `get`,
+        // `set`. The old implementation treated `get_property`'s `Some` as "present",
+        // which is false for a proxy whose trap answers `undefined`, so a descriptor
+        // carrying only `value` looked like an accessor too
+        // (`sm/Iterator/prototype/map/proxy-accesses`).
         let field = |interp: &mut Self, name: &str| -> JsResult<Option<Value>> {
-            interp.get_property(&object, name)
+            let key = PropertyKey::from(name);
+            if interp.has_property_key(&object, &key)? {
+                interp.get_property_key(&object, &key)
+            } else {
+                Ok(None)
+            }
         };
-        let getter = field(self, "get")?;
-        let setter = field(self, "set")?;
-        let accessor = getter.is_some() || setter.is_some();
         let boolean = |interp: &mut Self, name: &str| -> JsResult<bool> {
-            Ok(interp
-                .get_property(&object, name)?
-                .is_some_and(|value| value.to_boolean()))
+            Ok(field(interp, name)?.is_some_and(|value| value.to_boolean()))
         };
         let enumerable = boolean(self, "enumerable")?;
         let configurable = boolean(self, "configurable")?;
+        let data_value = field(self, "value")?;
+        let data_writable = field(self, "writable")?;
+        let getter = field(self, "get")?;
+        let setter = field(self, "set")?;
+        let accessor = getter.is_some() || setter.is_some();
         if accessor {
-            if field(self, "value")?.is_some() || field(self, "writable")?.is_some() {
+            if data_value.is_some() || data_writable.is_some() {
                 return Err(
                     self.type_error("a descriptor cannot be both a data property and an accessor")
                 );
@@ -9580,8 +9591,8 @@ impl<'a> Interp<'a> {
             })
         } else {
             Ok(Property {
-                value: Some(field(self, "value")?.unwrap_or(Value::Undefined)),
-                writable: boolean(self, "writable")?,
+                value: Some(data_value.unwrap_or(Value::Undefined)),
+                writable: data_writable.is_some_and(|value| value.to_boolean()),
                 enumerable,
                 configurable,
                 getter: None,
@@ -10515,13 +10526,17 @@ impl<'a> Interp<'a> {
         let Some(object) = value.as_object() else {
             return Err(self.type_error("not an object"));
         };
+        let mut from_async = false;
         let mut method = if await_form {
             let found = self.get_property_key(
                 object,
                 &self.realm.well_known_key(WellKnown::AsyncDisposable),
             )?;
             match found {
-                Some(found) if !found.is_nullish() => Some(found),
+                Some(found) if !found.is_nullish() => {
+                    from_async = true;
+                    Some(found)
+                }
                 _ => self
                     .get_property_key(object, &self.realm.well_known_key(WellKnown::Disposable))?,
             }
@@ -10537,6 +10552,25 @@ impl<'a> Interp<'a> {
         let callable = found.as_object().is_some_and(|object| object.is_callable());
         if !callable {
             return Err(self.type_error("dispose method is not a function"));
+        }
+        // An async-dispose operation only awaits the result of a method that came from
+        // `Symbol.asyncDispose`. Falling back to a synchronous `Symbol.dispose` calls it
+        // and discards its result, even when that result is a promise; awaiting it would
+        // let a never-settling promise block `disposeAsync` or `await using`
+        // (`async-disposal-from-sync-method-returning-a-promise.js`). A small bound native
+        // does the call with the resource as `this` and returns `undefined`.
+        if await_form && !from_async {
+            let discard = self.new_native("usingDispose", 1, using_dispose_sync);
+            let bound = JsObject::function(
+                self.heap,
+                Some(self.realm.function_proto.clone()),
+                Callable::Bound {
+                    target: Value::Object(discard),
+                    this: value.clone(),
+                    args: vec![found],
+                },
+            );
+            return Ok(Value::Object(bound));
         }
         Ok(found)
     }
@@ -18242,16 +18276,19 @@ impl<'a> Interp<'a> {
     }
 
     /// §7.4.6 `IteratorClose` where an error is already propagating, so the `return` result
-    /// cannot replace it.
+    /// (and anything raised while obtaining or calling it) cannot replace it.
     fn close_iterator_after_throw(&mut self, iterator: &Iterator) -> JsResult<()> {
-        let method = self.read_field(&iterator.object, "return")?;
-        if matches!(method, Value::Undefined | Value::Null) {
-            return Ok(());
-        }
-        if !matches!(&method, Value::Object(object) if object.is_callable()) {
-            return Err(self.type_error("iterator return is not a function"));
-        }
-        self.call_value(method, iterator.object.clone(), Vec::new())?;
+        let _ = (|| -> JsResult<()> {
+            let method = self.read_field(&iterator.object, "return")?;
+            if matches!(method, Value::Undefined | Value::Null) {
+                return Ok(());
+            }
+            if !matches!(&method, Value::Object(object) if object.is_callable()) {
+                return Err(self.type_error("iterator return is not a function"));
+            }
+            self.call_value(method, iterator.object.clone(), Vec::new())?;
+            Ok(())
+        })();
         Ok(())
     }
 
@@ -19668,3 +19705,13 @@ fn immutable_index_accepts(object: &Gc<JsObject>, numeric: f64, property: &Prope
 /// so [`Interp::array_species_create`] — the one place every `ArraySpeciesCreate` goes
 /// through — can enforce it without depending on a builtin module.
 const ARRAY_CREATE_LIMIT: usize = (1 << 32) - 1;
+
+/// Wrapper target for a synchronous `Symbol.dispose` used in an async-dispose
+/// context: call the real method with the resource as `this`, then discard its result.
+fn using_dispose_sync(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(method) = args.first().cloned() else {
+        return Ok(Value::Undefined);
+    };
+    interp.call_value(method, this, Vec::new())?;
+    Ok(Value::Undefined)
+}

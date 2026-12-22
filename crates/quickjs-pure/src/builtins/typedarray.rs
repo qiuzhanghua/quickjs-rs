@@ -533,11 +533,6 @@ fn install_views(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
     let global = interp.realm.global.clone();
     for (element, name) in ELEMENT_TYPES {
         let proto = interp.new_object(Some(shared.clone()));
-        // The constructor reads the element type off this, so `new` is the only way in.
-        proto.define(
-            "_element",
-            Property::with_attributes(Value::Int(element as i32), false, false),
-        );
         proto.define(
             "BYTES_PER_ELEMENT",
             Property::with_attributes(Value::Int(element.size() as i32), false, false),
@@ -546,10 +541,11 @@ fn install_views(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         // `Object.getPrototypeOf(Int8Array)` is `%TypedArray%`, which is where `from` and
         // `of` live; without it the statics were unreachable from every constructor.
         constructor.set_proto(Some(intrinsic.clone()));
-        constructor.define(
-            "_element",
-            Property::with_attributes(Value::Int(element as i32), false, false),
-        );
+        // The element type is an internal slot, not a property: a real `_element` property
+        // showed up in `Object.getOwnPropertyNames(Int8Array.prototype)` and
+        // `Object.getOwnPropertyNames(Int8Array)`, which `prototype-constructor-identity`
+        // compares against the spec's exact lists.
+        interp.internal_set(&constructor, "_element", Value::Int(element as i32));
         constructor.define(
             "BYTES_PER_ELEMENT",
             Property::with_attributes(Value::Int(element.size() as i32), false, false),
@@ -1113,11 +1109,9 @@ fn to_index(interp: &mut Interp<'_>, value: &Value, what: &str) -> JsResult<usiz
     Ok(number as usize)
 }
 
-/// The element type a typed-array *constructor* stands for, read off its `_element`.
+/// The element type a typed-array *constructor* stands for, read from its internal slot.
 fn element_of_constructor(interp: &Interp<'_>, callee: &Gc<JsObject>) -> Option<ElementType> {
-    let raw = callee
-        .own_property("_element")
-        .and_then(|property| property.value)?;
+    let raw = interp.internal_get(callee, "_element")?;
     let raw = raw.to_number() as i32;
     let found = ELEMENT_TYPES
         .into_iter()
@@ -1517,7 +1511,19 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         .as_object()
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
-    let (_, _, _, target_length) = validate_view(interp, &target, Access::Write)?;
+    // Step 3 brand check, then the immutable-buffer refusal of step 5. Neither the detached
+    // nor the out-of-bounds state is tested here: step 6 converts `offset` first, and that
+    // conversion may detach the buffer while still raising its own error
+    // (`staging/sm/TypedArray/set-detached`, "No detached check on function entry").
+    let Some((buffer, _, _, target_length, _)) = target.typed_array_geometry() else {
+        return Err(interp.type_error("not a typed array"));
+    };
+    if buffer
+        .array_buffer_storage()
+        .is_some_and(|storage| storage.borrow().immutable)
+    {
+        return Err(interp.type_error("ArrayBuffer is immutable"));
+    }
     // Steps 3–4. `ToIntegerOrInfinity(offset)` runs script, and a `valueOf` may detach or
     // resize the target's buffer — hence the detachment check right after.
     let offset = match args.get(1) {
@@ -1532,6 +1538,12 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     } else {
         usize::MAX
     };
+    // The detached/bounds check is deliberately after `ToIntegerOrInfinity(offset)` and
+    // before `ToObject(source)`/`Get(src, "length")`: a target detached during the length
+    // getter must still finish the loop with no error
+    // (`array-arg-targetbuffer-detached-on-get-src-value-no-throw`), while one already
+    // detached at this point is a `TypeError` before the source getter runs.
+    ensure_attached(interp, &target)?;
     let src = arg(args, 0);
 
     // Step 5: a typed-array source, decided by internal slot.
@@ -1545,9 +1557,12 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
                 interp.type_error("the source buffer was detached or resized out of bounds")
             );
         }
-        // 5.b–c: and so does the target's, *after* the offset conversion ran.
-        let (target_buffer, target_element, target_base, _) =
-            validate_view(interp, &target, Access::Write)?;
+        // 5.b–c: the target's buffer was checked above, after the offset conversion ran.
+        let Some((target_buffer, target_element, target_base, _, _)) =
+            target.typed_array_geometry()
+        else {
+            return Err(interp.type_error("not a typed array"));
+        };
         // 5.f–g.
         if offset.saturating_add(source_length) > target_length {
             return Err(interp.range_error("source is too large"));
@@ -1563,7 +1578,10 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
             let destination = target_base + offset * size;
             if let Some(storage) = target_buffer.array_buffer_storage() {
                 let mut storage = storage.borrow_mut();
-                if !storage.detached && end <= storage.bytes.len() {
+                if !storage.detached
+                    && end <= storage.bytes.len()
+                    && destination + source_length * size <= storage.bytes.len()
+                {
                     storage.bytes.copy_within(start..end, destination);
                 }
             }
@@ -1598,8 +1616,6 @@ fn set_from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
             }
         }
     };
-    // 6.d–e: the target's buffer must still be attached.
-    ensure_attached(interp, &target)?;
     // 6.f.
     if offset.saturating_add(source_length) > target_length {
         return Err(interp.range_error("source is too large"));
@@ -1659,15 +1675,17 @@ fn set_element(
         })
 }
 
-/// Refuse a view whose buffer is gone, without objecting to one merely resized out of
-/// bounds.
+/// Refuse a view whose buffer is detached or whose bytes no longer fit.
 ///
 /// `set` runs this *between* its conversions: the spec checks `IsDetachedBuffer` there, and
 /// a view the buffer has shrunk away from is still a view — its writes are simply dropped.
 fn ensure_attached(interp: &Interp<'_>, target: &Gc<JsObject>) -> JsResult<()> {
-    let Some((buffer, _, _, _, _)) = target.typed_array_geometry() else {
+    let Some((buffer, _, _, _, out_of_bounds)) = target.typed_array_geometry() else {
         return Err(interp.type_error("not a typed array"));
     };
+    if out_of_bounds {
+        return Err(interp.type_error("the buffer was detached or resized out of bounds"));
+    }
     let detached = buffer
         .array_buffer_storage()
         .is_some_and(|storage| storage.borrow().detached);
@@ -1801,6 +1819,14 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     let mut arraylike: Option<(Gc<JsObject>, usize)> = None;
     if let Some(method) = method {
         items = interp.collect_with_method(&source, method)?;
+    } else if let Value::String(text) = &source {
+        // With `String.prototype[Symbol.iterator]` removed, a primitive string is still an
+        // array-like: its `length` is the number of **code units**, and each index reads one
+        // unit. A surrogate pair therefore becomes two lone surrogates
+        // (`from/from-string`, and the mirror in `Array.from`).
+        for unit in text.wtf8().to_units() {
+            items.push(interp.string_wtf8(crate::value::Wtf8::from_units(&[unit])));
+        }
     } else if let Some(object) = source.as_object().cloned() {
         // `ToIndex(Get(items, "length"))` — a throwing `valueOf` there must propagate
         // (`from/arylk-to-length-error`), and a Symbol is a `TypeError`. `ToLength` swallowed

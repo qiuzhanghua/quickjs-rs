@@ -523,6 +523,41 @@ fn write_hidden(object: &JsObject, name: &str, value: Value) {
     object.define(name, Property::with_attributes(value, true, false));
 }
 
+/// `RequireInternalSlot` for the iterator-helper methods.
+///
+/// These methods are shared by every helper kind, but a generator is an iterator too and
+/// inherits nothing that would stop `helperProto.next.call(gen())` from writing helper
+/// fields onto it. Check the `_kind` brand before touching any state, so a foreign iterator
+/// is a `TypeError` rather than a silently corrupted helper
+/// (`iterator-helper-methods-throw-on-generators`).
+fn require_helper(interp: &mut Interp<'_>, this: &Value) -> JsResult<js_gc::Gc<JsObject>> {
+    let Some(object) = this.as_object().cloned() else {
+        return Err(interp.type_error("not an iterator helper"));
+    };
+    let valid = matches!(
+        read_hidden(interp, &object, KIND)?,
+        Value::Int(kind)
+            if matches!(
+                kind,
+                KIND_MAP
+                    | KIND_FILTER
+                    | KIND_TAKE
+                    | KIND_DROP
+                    | KIND_FLAT_MAP
+                    | KIND_CHUNKS
+                    | KIND_WINDOWS
+                    | KIND_CONCAT
+                    | KIND_ZIP
+                    | KIND_ZIP_KEYED
+            )
+    );
+    if valid {
+        Ok(object)
+    } else {
+        Err(interp.type_error("not an iterator helper"))
+    }
+}
+
 /// The receiver as an iterator record, or the `TypeError` a non-object gets.
 fn source_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<crate::interp::Iterator> {
     iterator_record(interp, this)
@@ -548,6 +583,7 @@ fn require_callback(interp: &mut Interp<'_>, this: &Value, value: &Value) -> JsR
 // ---------------------------------------------------------------------------
 
 fn helper_next(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let object = require_helper(interp, &this)?;
     // §27.1.4.4 step 1: a helper is a generator, and stepping a generator that is already
     // running is a `TypeError`. The case that notices is a source `next` which calls back
     // into the helper: `TestIterator.next` does `iter.next()` on the helper it is feeding
@@ -556,7 +592,7 @@ fn helper_next(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     // Tracked with a plain flag on the helper object rather than by reusing the generator
     // machinery, because these helpers are native functions with hidden slots, not real
     // generator frames.
-    if let Some(object) = this.as_object().cloned() {
+    {
         // A helper that is already **completed** may be re-entered: `return` on a
         // suspended-start helper completes it *before* closing its sources, so a source's
         // `return` that calls back into the helper gets `{done: true}`
@@ -590,9 +626,8 @@ fn helper_next(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
             // `return` calls instead of one).
             let _ = close_helper(interp, &object);
         }
-        return outcome;
+        outcome
     }
-    helper_step(interp, &this, args)
 }
 
 fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResult<Value> {
@@ -1024,11 +1059,12 @@ fn stored_source(object: &JsObject, interp: &mut Interp<'_>) -> JsResult<crate::
 }
 
 fn helper_return(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    let object = require_helper(interp, &this)?;
     // §27.1.4.4 step 1 applies to `return` as much as to `next`: a helper is a generator,
     // and re-entering one that is running is a `TypeError`. The case that notices is a
     // source `return` that calls back into the helper it belongs to
     // (`concat/throws-typeerror-when-generator-is-running-return`).
-    let guard = this.as_object().cloned();
+    let guard = Some(object);
     if let Some(object) = &guard {
         // A helper that is already **completed** may be re-entered: a `return` on a
         // suspended-start helper sets the state to completed *before* closing the sources, so
@@ -1563,13 +1599,15 @@ fn iterator_flattenable(
 /// is the canonical example. Without wrapping, the array has no `next` and the helper
 /// died with "not a function".
 fn into_iterator(interp: &mut Interp<'_>, value: Value) -> JsResult<Value> {
-    // Already an `Iterator`: hand it back untouched, so `Iterator.from(xs) === xs` holds
-    // for anything this engine produced. The test is the prototype chain, which is the
-    // same thing `instanceof Iterator` reports.
-    if is_iterator(interp, &value) {
-        return Ok(value);
-    }
     let record = iterator_flattenable(interp, &value, true)?;
+    // §27.1.3.1: only *after* `GetIteratorFlattenable` has read `@@iterator` and `next` is
+    // the iterator's prototype chain inspected. `IteratorHasPrototype` starts at
+    // `iterator.[[GetPrototypeOf]]()`, and each step is an observable `[[GetPrototypeOf]]`
+    // — so a proxy's trap must run, and the test expects exactly one `getPrototypeOf`
+    // entry after the two property reads (`from/proxy-not-wrapped`).
+    if iterator_has_prototype(interp, &record)? {
+        return Ok(record.object);
+    }
     let proto = interp
         .realm
         .iterator_wrap_proto
@@ -1591,26 +1629,37 @@ fn into_iterator(interp: &mut Interp<'_>, value: Value) -> JsResult<Value> {
     Ok(Value::Object(object))
 }
 
-/// Whether `value`'s prototype chain reaches `Iterator.prototype`.
-fn is_iterator(interp: &mut Interp<'_>, value: &Value) -> bool {
+/// `IteratorHasPrototype(iterator)`: whether the prototype chain above `value` reaches the
+/// current realm's `%Iterator.prototype%`.
+///
+/// The walk deliberately starts at the object's prototype, not at the object itself:
+/// `Iterator.prototype` is not an iterator, and a proxy's `[[GetPrototypeOf]]` is part of
+/// the algorithm rather than an implementation detail.
+fn iterator_has_prototype(
+    interp: &mut Interp<'_>,
+    record: &crate::interp::Iterator,
+) -> JsResult<bool> {
     let Some(target) = interp.realm.iterator_proto.clone() else {
-        return false;
+        return Ok(false);
     };
-    let mut current = value.as_object().cloned();
+    let Some(object) = record.object.as_object().cloned() else {
+        return Ok(false);
+    };
+    let mut current = interp.object_prototype_of(&object)?;
     // Bounded walk: a proxy could answer with a cycle, and `instanceof` has the same
     // problem, so this stops rather than hangs.
     for _ in 0..10_000 {
         match current {
             Some(object) => {
                 if object.ptr_eq(&target) {
-                    return true;
+                    return Ok(true);
                 }
-                current = object.proto();
+                current = interp.object_prototype_of(&object)?;
             }
-            None => return false,
+            None => return Ok(false),
         }
     }
-    false
+    Ok(false)
 }
 
 /// `%WrapForValidIteratorPrototype%.next`: forward to the wrapped iterator untouched.

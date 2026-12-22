@@ -406,21 +406,26 @@ fn from_iterable(
 /// original error wins. Getting this backwards turned `iter-map-fn-err` red: its `return`
 /// answers `undefined`, so the mapper's `Test262Error` was replaced by our `TypeError`.
 ///
-/// An error *from calling* `return` still propagates, which is the difference between the
-/// two halves of step 6 and what `iter-map-fn-return` checks.
+/// Every error raised while closing — a getter for `return`, a non-callable value, or the
+/// call itself — is swallowed here. The pending throw is the completion that wins; letting
+/// one of those replace it is what made `sm/Array/from-iterator-close` see
+/// `"return getter throws"` instead of `"defineProperty throws"`.
 fn close_iterator_after_throw(
     interp: &mut Interp<'_>,
     iterator: &crate::interp::Iterator,
 ) -> JsResult<()> {
-    let method = interp.read_field(&iterator.object, "return")?;
-    if matches!(method, Value::Undefined | Value::Null) {
-        return Ok(());
-    }
-    if !matches!(&method, Value::Object(object) if object.is_callable()) {
-        return Err(interp.type_error("iterator return is not a function"));
-    }
-    // The answer is deliberately not checked: it cannot replace the pending error.
-    interp.call_value(method, iterator.object.clone(), Vec::new())?;
+    let _ = (|| -> JsResult<()> {
+        let method = interp.read_field(&iterator.object, "return")?;
+        if matches!(method, Value::Undefined | Value::Null) {
+            return Ok(());
+        }
+        if !matches!(&method, Value::Object(object) if object.is_callable()) {
+            return Err(interp.type_error("iterator return is not a function"));
+        }
+        // The answer is deliberately not checked: it cannot replace the pending error.
+        interp.call_value(method, iterator.object.clone(), Vec::new())?;
+        Ok(())
+    })();
     Ok(())
 }
 

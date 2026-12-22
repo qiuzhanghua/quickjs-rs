@@ -17,7 +17,8 @@
 ## 总览
 
 78 条 gap 分成 7 批（v0.29.7 完成 C1 后剩 69 条，v0.29.8 完成 C2 后剩 62 条，
-v0.29.9 完成 C3 后剩 56 条，v0.29.10 完成 C4 后剩 48 条，v0.29.11 完成 C5 后剩 44 条）：
+v0.29.9 完成 C3 后剩 56 条，v0.29.10 完成 C4 后剩 48 条，v0.29.11 完成 C5 后剩 44 条，
+v0.29.12 完成 C6 后剩 30 条）：
 
 | 批次 | 主题 | 条数 | 状态 |
 |---|---|---:|---|
@@ -26,8 +27,8 @@ v0.29.9 完成 C3 后剩 56 条，v0.29.10 完成 C4 后剩 48 条，v0.29.11 �
 | C3 | BigInt、Date、String 的数值/文本边界 | 6 | **完成（v0.29.9）** |
 | C4 | RegExp 匹配、替换与 Unicode 编译 | 8 | **完成（v0.29.10）** |
 | C5 | Set 的四个集合方法 | 4 | **完成（v0.29.11）** |
-| C6 | 迭代器关闭、Iterator helpers、TypedArray、显式资源管理 | 13 | 未开始 |
-| C7 | 语法/早期错误、函数/生成器/async/eval/词法环境长尾 | 31 | 未开始 |
+| C6 | 迭代器关闭、Iterator helpers、TypedArray、显式资源管理 | 13 | **完成（v0.29.12）** |
+| C7 | 语法/早期错误、函数/生成器/async/eval/词法环境长尾 | 31 | 未开始（已随 C6 修掉 1 条，余 30） |
 
 ## C1 — 内建转换、数值格式与描述符（完成，v0.29.7）
 
@@ -184,7 +185,7 @@ parser 接受代理项码点的 `\u{...}` 与严格模式字符类里的 `-`；`
 `sm/Set` 7/7 runnable pass；`built-ins` **18406/18406**、`language` **23740/23740** 均逐用例
 +0 / −0，`intl402` **3386/3394** 逐用例 +0 / −0。
 
-## C6 — 迭代器关闭、Iterator helpers、TypedArray、显式资源管理
+## C6 — 迭代器关闭、Iterator helpers、TypedArray、显式资源管理（完成，v0.29.12）
 
 迭代器关闭在构造失败路径上的顺序，`Iterator.from` 对代理的包装与
 `getPrototypeOf: undefined` 访问，Iterator helper 对生成器的拒绝，TypedArray 的 detached
@@ -204,7 +205,14 @@ buffer / BigInt 错误类型，以及 `using` / `Dispose` 的异步路径。清�
 - `test/staging/sm/TypedArray/set-detached-bigint.js`
 - `test/staging/sm/TypedArray/set-detached.js`
 
-## C7 — 语法/早期错误、函数/生成器/async/eval/词法环境长尾
+复跑：`test/staging` 从 1304/1384 到 **1318/1384**（+14 / −0），parity gap 44 → **30**；
+`built-ins` **18406/18406**、`language` **23740/23740** 均逐用例 +0 / −0，
+`intl402` **3386/3394** 逐用例 +0 / −0。
+
+C7 清单里的 `test/staging/sm/extensions/TypedArray-set-object-funky-length-detaches.js`
+与 C6 的 TypedArray `set` detached 检查同根，本批一并修掉，因此 C7 余 30 条。
+
+## C7 — 语法/早期错误、函数/生成器/async/eval/词法环境长尾（未开始，余 30 条）
 
 这一批是剩余的长尾：解析器接受/拒绝的边角（私有名、解构、指数运算、`for await`、
 保留字、访问器 rest 参数）、函数名推导与参数重复检查、生成器/async 的

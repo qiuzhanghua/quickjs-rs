@@ -7705,9 +7705,10 @@ impl Compiler {
         let result = (|| {
             self.hoist(body, body_key)?;
             self.emit_scope_enter(body_key);
-            for statement in body {
-                self.stmt(statement)?;
-            }
+            // A static block is a statement list like any other, so `using` declarations
+            // inside it need the same disposal regions as a normal block (`call-dispose-
+            // methods.js` covers one).
+            self.stmts(body)?;
             if self.end_is_reachable() {
                 self.emit(Opcode::ReturnUndef, &[]);
             }

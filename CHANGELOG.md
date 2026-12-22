@@ -1,3 +1,34 @@
+## v0.29.12 — 2026-12-22
+
+**P2 C6：修掉 `test/staging` 的 13 条迭代器关闭、Iterator helpers、TypedArray 与显式资源管理 parity gap；同时修掉 C7 清单里同根的 `sm/extensions/TypedArray-set-object-funky-length-detaches.js`，`staging` 1304 → 1318/1384（+14 / −0），parity gap 44 → 30。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+C6 是 `docs/p2-plan.md` 的第六批：迭代器在构造失败、`Iterator.from` 代理包装、helper 接收者品牌校验与 `IteratorClose` 错误覆盖上的顺序不对；TypedArray 的构造器身份、字符串来源、detached buffer 与 BigInt 错误类型各自跑到了规范步骤之前或之后；显式资源管理在类静态块里没有复用 `using` 的语句区，且 `await using` 会把同步 `Symbol.dispose` 的返回值也当成待等待的 promise。13 条分属这些根因。`sm/extensions/TypedArray-set-object-funky-length-detaches.js` 与 TypedArray `set` 的 detached 检查顺序同根，随本批一并修掉。
+
+### 改了什么
+
+- Iterator helper 的 `next` / `return` 在改动任何 helper 状态前先校验 `_kind` 内部槽，生成器等外来迭代器得到 `TypeError`，不再被误写成 helper。`Iterator.from` 先执行 `GetIteratorFlattenable`，再按 `IteratorHasPrototype` 从对象的原型开始走链，代理的 `[[GetPrototypeOf]]` 因此按规范可见且只走一次。Map 构造器只在处理条目或调用 `set` 抛出时关闭迭代器；`IteratorStep` 自身的错误不再触发关闭，`Array.from` 等其他关闭点在保留原异常时吞掉取 `return` 或调用它所抛的错误。
+- TypedArray 构造器的元素类型改从内部槽读取，不再暴露 `_element` 属性；`from` 的字符串来源、`set` 在偏移量转换之后再做的 detached / 越界检查、BigInt 写入 detached buffer 的错误类型都与规范步骤对齐，`set` 的源对象长度 getter 途中 detach 目标也不影响后续循环。
+- 类静态块改用语句区编译，`using` / `await using` 的释放机制在静态块内生效；`await using` 只有在方法来自 `Symbol.asyncDispose` 时才等待返回值，回退到同步 `Symbol.dispose` 时以资源为 `this` 调用并丢弃结果，即使它返回 promise 也不等待。`AsyncDisposableStack.disposeAsync()` 走同一路径。
+- 版本号与 7 个发布 crate 的说明、内部依赖 pin 升到 `0.29.12`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test262`（`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1304 → 1318/1384  (+14 / −0); reference 1310/1383
+                44 → 30 parity gaps, 38 ours ahead, 36 both fail
+intl402          3386/3394    (+0 / −0)
+```
+
+C6 清单 13 条全部 PASS；C7 清单中的 `sm/extensions/TypedArray-set-object-funky-length-detaches.js` 也一并 PASS。下一个批次是 C7 剩余的 30 条。
+
 ## v0.29.11 — 2026-12-22
 
 **P2 C5：修掉 `test/staging` 的 4 条 Set 集合方法 parity gap，`staging` 1300 → 1304/1384（+4 / −0），parity gap 48 → 44。** `test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
