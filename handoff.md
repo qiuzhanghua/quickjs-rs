@@ -12,7 +12,7 @@
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1304/1384**
 - 工作树：干净；`main` 与 `gh/main` 一致（v0.29.11 的 tag、GitHub release、7 个 crate 已校验）
-- 发布校验（2026-12-22）：annotated tag `v0.29.11`；GitHub release
+- 发布校验（2026-12-22）：annotated tag `v0.29.11` 指向 `267d344`；GitHub release
   <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.11>；7 个 crate 的 crates.io
   API 逐项确认 `0.29.11`
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
