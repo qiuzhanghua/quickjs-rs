@@ -11,7 +11,7 @@
   已完成；早期错误收口是持续性的长尾，见其 §5）
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
-- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1、C2、C3、C4、C5、C6 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12 完成；C7 已修 27/31，余 4 条）
+- 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -25,6 +25,13 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.14**（patch）—— **P2 C7 完成：修掉 `test/staging` 最后 4 条 parity gap，
+  parity gap 4 → 0，P2 清零；C7 31/31。** 解构赋值里的 `super.x` 目标按 `put_super_value`
+  所需顺序准备引用；Annex B 块级函数在参数作用域与 `with` 环境里的绑定/复制补齐；
+  `regress-610026` 的 2^21 个空块由解析器折叠连续空块、`HashSet` 去重作用域注册、编译器
+  跳过空块与 AST `Box` 化共同处理。`test/staging` **1344 → 1348/1384**（+4 / −0，
+  parity gap **4 → 0**），`built-ins` **18406/18406**、`language` **23740/23740**、
+  `intl402` **3386/3394** 逐用例 +0 / −0；C7 31/31，P2 完成；patch。
 - 📌 **v0.29.13**（patch）—— **P2 C7：修掉 `test/staging` 剩余 30 条 parity gap 中的 26 条
   语法/早期错误、函数/生成器/async/eval/词法环境长尾，parity gap 30 → 4；C7 累计修掉 27/31。**
   解析器补齐 `for await`、一元 `**`、私有名 `in` 优先级、setter rest、属性简写、严格模式八进制

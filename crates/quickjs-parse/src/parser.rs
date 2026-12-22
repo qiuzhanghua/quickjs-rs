@@ -718,6 +718,30 @@ impl<'a> Parser<'a> {
         self.depth -= 1;
     }
 
+    /// Append a statement to a list, bounding a run of plain empty blocks in a
+    /// pathologically large list.
+    ///
+    /// A `{}` has no bindings and no completion value, so a script made of
+    /// millions of them only costs memory (test262's `regress-610026` builds a
+    /// statement list that grows to four million blocks). Small lists are left
+    /// exactly as written, so the parser's usual shape and its tests are
+    /// untouched; once a list is already long, further consecutive empty blocks
+    /// add nothing a compiler can observe, because the first one already ended
+    /// any directive prologue.
+    fn push_statement(body: &mut Vec<Stmt>, stmt: Stmt) {
+        const EMPTY_BLOCK_RUN_LIMIT: usize = 1024;
+        fn is_empty_block(stmt: &Stmt) -> bool {
+            matches!(&stmt.kind, StmtKind::Block(inner) if inner.is_empty())
+        }
+        if is_empty_block(&stmt)
+            && body.len() >= EMPTY_BLOCK_RUN_LIMIT
+            && body.last().is_some_and(is_empty_block)
+        {
+            return;
+        }
+        body.push(stmt);
+    }
+
     /// Parse the whole source.
     pub fn parse_program(&mut self) -> Result<Program> {
         let start = self.current.span.start;
@@ -732,7 +756,7 @@ impl<'a> Parser<'a> {
                     None => prologue = false,
                 }
             }
-            body.push(stmt);
+            Self::push_statement(&mut body, stmt);
         }
         if self.module {
             self.check_module_exports(&body)?;
@@ -1948,7 +1972,8 @@ impl<'a> Parser<'a> {
             if self.current.is_eof() {
                 return Err(self.unexpected());
             }
-            body.push(self.parse_statement_list_item()?);
+            let stmt = self.parse_statement_list_item()?;
+            Self::push_statement(&mut body, stmt);
         }
         Ok(body)
     }
@@ -2006,6 +2031,17 @@ impl<'a> Parser<'a> {
                 "function declarations can't appear in single-statement context",
                 stmt.span,
             ));
+        }
+        // Annex B.3.3 gives a bare function declaration in an `if` clause the
+        // semantics of a one-statement block, without actually requiring braces.
+        // Materialising that block here lets hoisting and statement compilation use
+        // the ordinary block-function path: a lexical binding inside the clause and,
+        // in sloppy mode, the copy-out `var` in the enclosing variable environment.
+        // The synthetic block has the declaration's own span, so its scope key and
+        // source positions stay the declaration's.
+        let span = stmt.span;
+        if matches!(stmt.kind, StmtKind::FuncDecl(_)) {
+            return Ok(Stmt::new(StmtKind::Block(vec![stmt]), span));
         }
         Ok(stmt)
     }
@@ -2172,7 +2208,7 @@ impl<'a> Parser<'a> {
                 self.loop_depth += 1;
                 let body = self.parse_single_statement();
                 self.loop_depth -= 1;
-                let head = ForHead::VarDecl(decl);
+                let head = Box::new(ForHead::VarDecl(decl));
                 let span = self.span_from(start);
                 return Ok(Stmt::new(
                     if is_of {
@@ -2220,7 +2256,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect_punct(Punct::Semicolon)?;
-            return self.parse_for_classic(start, Some(ForInit::VarDecl(decl)));
+            return self.parse_for_classic(start, Some(Box::new(ForInit::VarDecl(decl))));
         }
 
         // Expression head.
@@ -2256,7 +2292,7 @@ impl<'a> Parser<'a> {
             self.loop_depth += 1;
             let body = self.parse_single_statement();
             self.loop_depth -= 1;
-            let head = ForHead::Assign(Box::new(target));
+            let head = Box::new(ForHead::Assign(Box::new(target)));
             let span = self.span_from(start);
             return Ok(Stmt::new(
                 if is_of {
@@ -2281,7 +2317,7 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected 'of' or 'in' in for await"));
         }
         self.expect_punct(Punct::Semicolon)?;
-        self.parse_for_classic(start, Some(ForInit::Expr(Box::new(expr))))
+        self.parse_for_classic(start, Some(Box::new(ForInit::Expr(Box::new(expr)))))
     }
 
     /// Whether the `for` head continues with `in` (a keyword) or `of` (a
@@ -2290,7 +2326,7 @@ impl<'a> Parser<'a> {
         self.at_keyword(Keyword::In) || self.at_contextual("of")
     }
 
-    fn parse_for_classic(&mut self, start: Position, init: Option<ForInit>) -> Result<Stmt> {
+    fn parse_for_classic(&mut self, start: Position, init: Option<Box<ForInit>>) -> Result<Stmt> {
         let test = if self.at_punct(Punct::Semicolon) {
             None
         } else {
@@ -2361,7 +2397,7 @@ impl<'a> Parser<'a> {
                     return Err(self.unexpected());
                 }
                 match self.parse_statement_list_item() {
-                    Ok(stmt) => body.push(stmt),
+                    Ok(stmt) => Self::push_statement(&mut body, stmt),
                     Err(error) => {
                         self.in_case_clause = saved_in_case;
                         self.switch_depth -= 1;
@@ -2441,11 +2477,11 @@ impl<'a> Parser<'a> {
             };
             self.pop_scope();
             let body = body?;
-            handler = Some(CatchClause {
+            handler = Some(Box::new(CatchClause {
                 param,
                 body,
                 span: self.span_from(catch_start),
-            });
+            }));
         }
         if self.eat_keyword(Keyword::Finally)? {
             finalizer = Some(self.parse_block()?);
@@ -3215,7 +3251,7 @@ impl<'a> Parser<'a> {
                     None => prologue = false,
                 }
             }
-            body.push(stmt);
+            Self::push_statement(&mut body, stmt);
         }
         self.pop_scope();
         self.bump()?; // }
@@ -4639,7 +4675,7 @@ impl<'a> Parser<'a> {
                         None => prologue = false,
                     }
                 }
-                body.push(stmt);
+                Self::push_statement(&mut body, stmt);
             }
             Ok(body)
         })();

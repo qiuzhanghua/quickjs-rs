@@ -124,7 +124,7 @@ pub enum StmtKind {
     For {
         /// `null` for `for (;;)`, otherwise a var/let/const declaration or an
         /// expression.
-        init: Option<ForInit>,
+        init: Option<Box<ForInit>>,
         /// Loop condition.
         test: Option<Box<Expr>>,
         /// Per-iteration update expression.
@@ -135,7 +135,7 @@ pub enum StmtKind {
     /// `for (decl|lhs in expr) body`
     ForIn {
         /// Left-hand side.
-        left: ForHead,
+        left: Box<ForHead>,
         /// Enumerated object.
         right: Box<Expr>,
         /// Loop body.
@@ -146,7 +146,7 @@ pub enum StmtKind {
         /// Whether `await` was present.
         is_await: bool,
         /// Left-hand side.
-        left: ForHead,
+        left: Box<ForHead>,
         /// Iterated value.
         right: Box<Expr>,
         /// Loop body.
@@ -186,7 +186,7 @@ pub enum StmtKind {
         /// Guarded block.
         block: Vec<Stmt>,
         /// Catch clause, if present.
-        handler: Option<CatchClause>,
+        handler: Option<Box<CatchClause>>,
         /// Finalizer block, if present.
         finalizer: Option<Vec<Stmt>>,
     },

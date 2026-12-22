@@ -34,7 +34,7 @@ use js_parse::Span;
 use js_parse::SyntaxError;
 use js_parse::Wtf8;
 use js_parse::ast::{self, *};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A label id, local to the function being compiled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -502,6 +502,12 @@ struct FnState {
     atom_indices: HashMap<Atom, u32>,
     /// Every lexical scope, in creation order.
     blocks: Vec<Block>,
+    /// The keys already in `blocks`, so registering a scope is constant time.
+    ///
+    /// Scopes are registered once while hoisting and again when the same block
+    /// is compiled. Scanning `blocks` for an existing key made a flat list of
+    /// two million empty blocks quadratic (staging `regress-610026`).
+    block_keys: HashSet<u64>,
     /// The block currently being parsed or compiled.
     current_block: u64,
     /// The block a *nested* function was created in, so a capture made from here can be
@@ -512,6 +518,16 @@ struct FnState {
     /// The block each local was declared in, parallel to `vars`. `0` means the
     /// function scope, where `var` bindings live.
     var_block: Vec<u64>,
+    /// Lexical names written directly in each block, recorded before the block is
+    /// hoisted.
+    ///
+    /// Annex B's scope check looks at the whole lexical scope, not just the
+    /// declarations already visited in source order. A `let` that follows a block
+    /// function still occupies the same lexical scope and still suppresses the
+    /// Annex B `var`, so the name has to be visible before that `let` is hoisted.
+    /// The final flag distinguishes function declarations, which share the current
+    /// block's function binding and therefore must not suppress its own copy-out.
+    block_lexicals: Vec<(u64, String, bool)>,
     /// Set when the expression just compiled left no value on the stack.
     ///
     /// Only a store can do that: `put_field` consumes the object and the value, so
@@ -669,6 +685,17 @@ struct FnState {
     has_parameter_expressions: bool,
     /// `IsSimpleParameterList`: every parameter is a plain binding identifier.
     simple_parameter_list: bool,
+    /// Every parameter name that occupies an argument slot.
+    ///
+    /// Annex B's block-function rule does not copy a function declaration to the
+    /// enclosing variable environment when that name is already a parameter; the
+    /// variable would be the same binding and the copy would overwrite the argument.
+    /// Only a name that directly names an argument slot counts: the reference checks
+    /// for `ARGUMENT_VAR_OFFSET`, so a defaulted or rest identifier is protected but
+    /// a name destructured from an object is not — that name lives in a local, and
+    /// the reference's Annex B copy does overwrite it. Defaulted and destructured
+    /// names cannot be recovered from `args` alone.
+    parameter_names: Vec<String>,
     /// Whether the instructions being emitted belong to the parameter list.
     ///
     /// References made here must not see the body's `var`s: the body has not run yet,
@@ -728,7 +755,17 @@ struct FnState {
     /// `function f(){ return t } var t`, `t` is not declared yet when `f` is compiled,
     /// so the read resolved to a *global* instead of the enclosing `var`. Hoisting the
     /// names first and the bodies second is what removes that dependence.
-    deferred_funcs: Vec<(u64, Box<ast::Function>, Vec<String>)>,
+    deferred_funcs: Vec<(u64, Box<ast::Function>, Vec<String>, bool)>,
+    /// Constant-pool indices of Annex B block functions that own the copy-out at
+    /// their declaration, keyed by the declaration's source position.
+    ///
+    /// Reference QuickJS creates the function object at the declaration and copies
+    /// *that* object to the variable environment. With duplicate declarations in
+    /// one block, only the first declaration has `create_func_var` set, so only it
+    /// copies; the later declaration still updates the shared lexical binding at
+    /// block entry. Copying the lexical slot instead would give the outer binding
+    /// the last function object rather than the first.
+    annex_b_copies: Vec<(u64, u32)>,
     /// The source position of the node being compiled. Every instruction emitted
     /// takes it, which is how the position table that feeds stack traces is built.
     cur_pos: Option<Position>,
@@ -767,9 +804,11 @@ impl FnState {
             atoms: Vec::new(),
             atom_indices: HashMap::new(),
             blocks: Vec::new(),
+            block_keys: HashSet::new(),
             current_block: 0,
             created_in_block: NO_PARENT,
             var_block: Vec::new(),
+            block_lexicals: Vec::new(),
             no_value: false,
             label_since_insn: false,
             discard_value: false,
@@ -809,6 +848,7 @@ impl FnState {
             body_start: (0, 0),
             has_parameter_expressions: false,
             simple_parameter_list: true,
+            parameter_names: Vec::new(),
             in_params: false,
             needs_param_arguments: false,
             created_in_params: false,
@@ -821,6 +861,7 @@ impl FnState {
             stmt_depth: 0,
             hoisted: Vec::new(),
             deferred_funcs: Vec::new(),
+            annex_b_copies: Vec::new(),
             cur_pos: None,
             insn_pos: Vec::new(),
         }
@@ -1861,7 +1902,7 @@ impl Compiler {
     /// Start a new lexical scope inside `parent`.
     fn push_block(&mut self, key: u64, parent: u64) {
         let state = self.state();
-        if !state.blocks.iter().any(|b| b.key == key) {
+        if state.block_keys.insert(key) {
             state.blocks.push(Block { key, parent });
         }
         state.current_block = key;
@@ -2108,6 +2149,13 @@ impl Compiler {
                 self.state().cur_pos = saved;
             }
             StmtKind::Block(body) => {
+                if body.is_empty() {
+                    // An empty block has no bindings and emits no instructions: entering
+                    // its scope is a no-op, so keeping it out of the block tables keeps
+                    // deeply repetitive scripts from paying for scopes nobody can observe.
+                    // (The parser still records the statement; only compilation skips it.)
+                    return Ok(());
+                }
                 // The block's declarations were hoisted with its enclosing
                 // statement list, so there is nothing left to declare here.
                 let key = stmt.span.start.offset as u64;
@@ -2122,8 +2170,11 @@ impl Compiler {
             }
             StmtKind::VarDecl(decl) => self.var_decl(decl)?,
             // A function declaration was already instantiated when its scope was
-            // entered, so the statement itself emits nothing.
-            StmtKind::FuncDecl(_) => {}
+            // entered. Only Annex B's block functions do anything here: evaluating
+            // the declaration copies the block's current lexical value out to the
+            // enclosing variable environment. Doing that at block entry instead made
+            // `with` see the copy too early and let a parameter be overwritten.
+            StmtKind::FuncDecl(func) => self.copy_annex_b_function(func),
             StmtKind::If { test, cons, alt } => {
                 self.reset_value();
                 let else_label = self.new_label();
@@ -2180,7 +2231,7 @@ impl Compiler {
                 self.emit_scope_enter(for_key);
                 let mut using_head = None;
                 if let Some(init) = init {
-                    match init {
+                    match &**init {
                         ForInit::VarDecl(decl) if decl.kind.is_using() => {
                             // A `using` resource declared in the head lives until the whole
                             // statement ends, not one iteration, so the disposal region has
@@ -2246,10 +2297,10 @@ impl Compiler {
                 handler,
                 finalizer,
             } => {
-                self.try_stmt(stmt, block, handler, finalizer.as_deref())?;
+                self.try_stmt(stmt, block, handler.as_deref(), finalizer.as_deref())?;
             }
             StmtKind::ForIn { left, right, body } => {
-                self.for_in_of(stmt, left, right, body, ForLoopKind::In, labels)?;
+                self.for_in_of(stmt, left.as_ref(), right, body, ForLoopKind::In, labels)?;
             }
             StmtKind::ForOf {
                 left,
@@ -2262,7 +2313,7 @@ impl Compiler {
                 } else {
                     ForLoopKind::Of
                 };
-                self.for_in_of(stmt, left, right, body, kind, labels)?;
+                self.for_in_of(stmt, left.as_ref(), right, body, kind, labels)?;
             }
             StmtKind::With { object, body } => {
                 self.with_stmt(stmt.span.start.offset as u64, object, body)?
@@ -2569,7 +2620,7 @@ impl Compiler {
         &mut self,
         decl: &VarDecl,
         index: usize,
-        init: &Option<ForInit>,
+        init: &Option<Box<ForInit>>,
         test: &Option<Box<Expr>>,
         update: &Option<Box<Expr>>,
         body: &Stmt,
@@ -2630,7 +2681,7 @@ impl Compiler {
     #[allow(clippy::too_many_arguments)]
     fn for_loop_tail(
         &mut self,
-        init: &Option<ForInit>,
+        init: &Option<Box<ForInit>>,
         test: &Option<Box<Expr>>,
         update: &Option<Box<Expr>>,
         body: &Stmt,
@@ -2644,7 +2695,7 @@ impl Compiler {
         // `close_loc`, which swaps in a new reference cell holding the
         // current value; the three points below are the ones it uses — after
         // the initialiser, before the update, and after the loop.
-        let loop_bindings = match init {
+        let loop_bindings = match init.as_deref() {
             Some(ForInit::VarDecl(decl)) if decl.kind != VarDeclKind::Var => {
                 let mut names: Vec<String> = Vec::new();
                 for declarator in &decl.declarators {
@@ -2876,6 +2927,7 @@ impl Compiler {
     fn hoist(&mut self, body: &[Stmt], block: u64) -> Result<(), SyntaxError> {
         let saved = self.cur().current_block;
         self.state().current_block = block;
+        self.record_block_lexicals(block, body);
         let result = self.hoist_list(body);
         // Only now is every binding of this scope known, so the deferred function
         // bodies can be compiled against the finished list. Compiled at its own
@@ -2884,11 +2936,11 @@ impl Compiler {
         if result.is_ok() {
             let deferred = std::mem::take(&mut self.state().deferred_funcs);
             let mut outcome = Ok(());
-            for (owner, func, with_names) in deferred {
+            for (owner, func, with_names, annex_b_copy) in deferred {
                 let previous = self.cur().current_block;
                 let saved_with = std::mem::replace(&mut self.state().with_names, with_names);
                 self.state().current_block = owner;
-                outcome = self.func_decl(&func);
+                outcome = self.func_decl(&func, annex_b_copy);
                 self.state().current_block = previous;
                 self.state().with_names = saved_with;
                 if outcome.is_err() {
@@ -2975,8 +3027,8 @@ impl Compiler {
                 // code too — `switch (0) { default: function* x(){} } x` is a
                 // `ReferenceError` where `function x(){}` would have created a `var`
                 // (the parser makes the same distinction: see `plain_fn_names`).
-                let plain = !func.is_async && !func.is_generator;
-                let block_scoped = nested && (self.cur().strict || !plain);
+                let block_scoped = nested;
+                let mut annex_b_copy = false;
                 if let Some(name) = &func.name {
                     if block_scoped {
                         // Lexical: lives in the block and is invisible outside it, but —
@@ -2993,7 +3045,45 @@ impl Compiler {
                         } else {
                             crate::bytecode::VarKind::FunctionDecl
                         };
-                        self.declare(&name.name.clone(), def);
+                        // Duplicate plain function declarations in one block share a
+                        // single lexical binding. Adding a second slot makes reads
+                        // keep seeing the first (uninitialised) slot while the
+                        // hoisted `Fclosure` writes the second, and the reference
+                        // gives duplicate declarations one binding too.
+                        let has_same_block_lexical =
+                            self.cur().vars.iter().enumerate().any(|(index, var)| {
+                                var.name == name.name
+                                    && var.is_lexical
+                                    && self.cur().var_block.get(index).copied()
+                                        == Some(self.cur().current_block)
+                            });
+                        // This test must see the scopes before this declaration adds its
+                        // own lexical binding. After `declare` the block always contains
+                        // one, which would incorrectly suppress the Annex B `var` and its
+                        // copy for every ordinary block function.
+                        let has_lexical_before = self.has_lexical_in_scope_chain(&name.name);
+                        if !has_same_block_lexical {
+                            self.declare(&name.name.clone(), def);
+                        }
+                        // Sloppy plain block functions are *also* Annex B functions:
+                        // the enclosing variable environment gets a `var` binding,
+                        // which starts out undefined (the block's lexical binding is
+                        // the function from block entry onwards) and is filled only
+                        // when the declaration statement is evaluated. See
+                        // `stmt_inner`'s `FuncDecl` arm for that copy.
+                        //
+                        // A parameter of the same name owns the variable-environment
+                        // binding; B.3.3.1 does not instantiate another one, and the
+                        // argument value must survive. `eval('var f')` and other early
+                        // errors have already been decided by the parser.
+                        if self.annex_b_function_has_var(func) && !has_lexical_before {
+                            let mut def = VarDef::var(name.name.clone());
+                            if self.cur().declares_globally(&def) {
+                                def.kind = crate::bytecode::VarKind::GlobalFunctionDecl;
+                            }
+                            self.declare_var(&name.name.clone(), def);
+                            annex_b_copy = true;
+                        }
                     } else {
                         // A function declaration is a `var` binding that happens to
                         // hold a function, not a lexical one.
@@ -3021,7 +3111,7 @@ impl Compiler {
                 let with_names = self.cur().with_names.clone();
                 self.state()
                     .deferred_funcs
-                    .push((owner, func.clone(), with_names));
+                    .push((owner, func.clone(), with_names, annex_b_copy));
             }
             StmtKind::ClassDecl(class) => {
                 if let Some(name) = &class.name {
@@ -3063,7 +3153,7 @@ impl Compiler {
                 let parent = self.cur().current_block;
                 self.push_block(key, parent);
                 if let Some(init) = init
-                    && let ForInit::VarDecl(decl) = init
+                    && let ForInit::VarDecl(decl) = &**init
                 {
                     self.hoist_stmt(&Stmt::new(StmtKind::VarDecl(decl.clone()), stmt.span))?;
                 }
@@ -3074,7 +3164,7 @@ impl Compiler {
                 let key = stmt.span.start.offset as u64;
                 let parent = self.cur().current_block;
                 self.push_block(key, parent);
-                if let ForHead::VarDecl(decl) = left {
+                if let ForHead::VarDecl(decl) = &**left {
                     self.hoist_stmt(&Stmt::new(StmtKind::VarDecl(decl.clone()), stmt.span))?;
                 }
                 self.hoist_stmt(body)?;
@@ -3147,6 +3237,7 @@ impl Compiler {
                 let parent = self.cur().current_block;
                 self.push_block(key, parent);
                 for case in cases {
+                    self.record_block_lexicals(key, &case.body);
                     self.hoist_list(&case.body)?;
                 }
                 self.state().current_block = parent;
@@ -3158,11 +3249,49 @@ impl Compiler {
 
     /// Hoist a nested statement list, which is its own lexical scope.
     fn hoist_block(&mut self, key: u64, body: &[Stmt]) -> Result<(), SyntaxError> {
+        if body.is_empty() {
+            return Ok(());
+        }
         let parent = self.cur().current_block;
         self.push_block(key, parent);
+        self.record_block_lexicals(key, body);
         self.hoist_list(body)?;
         self.state().current_block = parent;
         Ok(())
+    }
+
+    /// Remember the lexical names a statement list declares directly, before the
+    /// statements are walked. Only bindings belonging to this statement list are
+    /// recorded; nested blocks record their own when they are hoisted.
+    fn record_block_lexicals(&mut self, block: u64, body: &[Stmt]) {
+        for stmt in body {
+            match &stmt.kind {
+                StmtKind::VarDecl(decl) if decl.kind != VarDeclKind::Var => {
+                    for declarator in &decl.declarators {
+                        let mut names = Vec::new();
+                        declarator.target.bound_names(&mut names);
+                        for name in names {
+                            self.state().block_lexicals.push((block, name.name, false));
+                        }
+                    }
+                }
+                StmtKind::ClassDecl(class) => {
+                    if let Some(name) = &class.name {
+                        self.state()
+                            .block_lexicals
+                            .push((block, name.name.clone(), false));
+                    }
+                }
+                StmtKind::FuncDecl(func) if block != self.cur().body_block => {
+                    if let Some(name) = &func.name {
+                        self.state()
+                            .block_lexicals
+                            .push((block, name.name.clone(), true));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// A block key for one part of a `try` statement.
@@ -3413,12 +3542,11 @@ impl Compiler {
         // entry, which is why `function f(){ return typeof arguments; var arguments = 1 }`
         // answers `"object"` (`S13_A15_T4`). Suppressing the prologue for those two made
         // `typeof arguments` `"undefined"`.
-        if self
-            .cur()
-            .vars
-            .iter()
-            .any(|var| var.name == "arguments" && var.needs_check())
-        {
+        if self.cur().vars.iter().enumerate().any(|(index, var)| {
+            var.name == "arguments"
+                && var.needs_check()
+                && self.cur().var_block.get(index).copied() == Some(self.cur().body_block)
+        }) {
             return;
         }
         // A direct `eval` can name `arguments` without the source ever mentioning the word,
@@ -4517,7 +4645,7 @@ impl Compiler {
         &mut self,
         stmt: &Stmt,
         block: &[Stmt],
-        handler: &Option<CatchClause>,
+        handler: Option<&CatchClause>,
         finalizer: Option<&[Stmt]>,
     ) -> Result<(), SyntaxError> {
         let catch_label = self.new_label();
@@ -5472,6 +5600,7 @@ impl Compiler {
                     MemberProp::Computed(index) => Some(index.as_ref()),
                     _ => None,
                 };
+                let is_super = matches!(member.object.unparen().kind, ExprKind::SuperProp);
                 match key {
                     PropName::Literal(literal) => {
                         let name = self.property_key_text(literal, *span)?;
@@ -5482,25 +5611,50 @@ impl Compiler {
                             self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&name))]);
                             self.emit(Opcode::PutArrayEl, &[]);
                         }
-                        self.emit(Opcode::Dup, &[]);
-                        self.expr(&member.object)?;
-                        if let Some(index) = computed {
-                            self.expr(index)?;
-                        }
-                        self.emit(Opcode::Rot3l, &[]);
-                        match computed {
-                            // The name is a string atom already, so `get_array_el`'s
-                            // `ToPropertyKey` is a no-op — but it stringifies in the *read*,
-                            // and a literal name has nothing observable to evaluate.
-                            Some(_) => {
-                                self.emit(
+                        if is_super {
+                            // `super` needs the receiver, prototype and target key below
+                            // the source property's value for `put_super_value`. Keep the
+                            // source on the stack and lift it over the three reference
+                            // values before reading, exactly like the ordinary member
+                            // target does with its object and key.
+                            self.emit(Opcode::Dup, &[]);
+                            self.super_base();
+                            match &member.property {
+                                MemberProp::Ident(name) => self.emit(
                                     Opcode::PushAtomValue,
-                                    &[Op::Atom(Atom::from_wtf8(&name))],
-                                );
-                                self.emit(Opcode::GetArrayEl, &[]);
+                                    &[Op::Atom(Atom::from_text(&name.name))],
+                                ),
+                                MemberProp::Computed(index) => self.expr(index)?,
+                                MemberProp::Private(_) => {
+                                    return Err(SyntaxError::new(
+                                        "private fields are not supported by the compiler yet",
+                                        member.span,
+                                    ));
+                                }
                             }
-                            None => {
-                                self.emit(Opcode::GetField, &[Op::Atom(Atom::from_wtf8(&name))])
+                            self.emit(Opcode::Rot4l, &[]);
+                            self.emit(Opcode::GetField, &[Op::Atom(Atom::from_wtf8(&name))]);
+                        } else {
+                            self.emit(Opcode::Dup, &[]);
+                            self.expr(&member.object)?;
+                            if let Some(index) = computed {
+                                self.expr(index)?;
+                            }
+                            self.emit(Opcode::Rot3l, &[]);
+                            match computed {
+                                // The name is a string atom already, so `get_array_el`'s
+                                // `ToPropertyKey` is a no-op — but it stringifies in the *read*,
+                                // and a literal name has nothing observable to evaluate.
+                                Some(_) => {
+                                    self.emit(
+                                        Opcode::PushAtomValue,
+                                        &[Op::Atom(Atom::from_wtf8(&name))],
+                                    );
+                                    self.emit(Opcode::GetArrayEl, &[]);
+                                }
+                                None => {
+                                    self.emit(Opcode::GetField, &[Op::Atom(Atom::from_wtf8(&name))])
+                                }
                             }
                         }
                     }
@@ -5515,20 +5669,47 @@ impl Compiler {
                         self.emit(Opcode::ToPropkey, &[]);
                         if let Some(log) = &key_log {
                             taken.push(Wtf8::default());
+                            // Logging consumes a copy of the source key; keep the one the
+                            // property read below still needs.
+                            self.emit(Opcode::Dup, &[]);
                             self.emit_var(VarAction::Get, log);
                             self.push_number(slot as f64);
                             self.emit(Opcode::Rot3l, &[]);
                             self.emit(Opcode::PutArrayEl, &[]);
                         }
-                        self.expr(&member.object)?;
-                        match computed {
-                            Some(index) => {
-                                self.expr(index)?;
-                                self.emit(Opcode::Swap2, &[]);
+                        if is_super {
+                            self.super_base();
+                            match &member.property {
+                                MemberProp::Ident(name) => self.emit(
+                                    Opcode::PushAtomValue,
+                                    &[Op::Atom(Atom::from_text(&name.name))],
+                                ),
+                                MemberProp::Computed(index) => self.expr(index)?,
+                                MemberProp::Private(_) => {
+                                    return Err(SyntaxError::new(
+                                        "private fields are not supported by the compiler yet",
+                                        member.span,
+                                    ));
+                                }
                             }
-                            None => self.emit(Opcode::Rot3r, &[]),
+                            // The five values above the saved source are `source` (the
+                            // duplicate), source key, and the three super reference
+                            // values. Two left rotations bring `source key` back to the
+                            // top for `get_array_el`, leaving the reference underneath.
+                            self.emit(Opcode::Rot5l, &[]);
+                            self.emit(Opcode::Rot5l, &[]);
+                            self.emit(Opcode::GetArrayEl, &[]);
+                        } else {
+                            self.expr(&member.object)?;
+                            match computed {
+                                Some(index) => {
+                                    self.expr(index)?;
+                                    self.emit(Opcode::Swap2, &[]);
+                                }
+                                None => self.emit(Opcode::Rot3r, &[]),
+                            }
+                            self.emit(Opcode::GetArrayEl, &[]);
                         }
-                        self.emit(Opcode::GetArrayEl, &[]);
                     }
                     PropName::Private(_) => {
                         return Err(SyntaxError::new(
@@ -5732,14 +5913,162 @@ impl Compiler {
     /// A declaration is visible before the statement that declares it, so the
     /// code that creates the function object belongs at the top of the enclosing
     /// scope, not at the declaration.
-    fn func_decl(&mut self, func: &ast::Function) -> Result<(), SyntaxError> {
+    fn func_decl(&mut self, func: &ast::Function, annex_b_copy: bool) -> Result<(), SyntaxError> {
         let name = func.name.as_ref().expect("a declaration has a name");
         let function = self.compile_function(func)?;
         let pool_index = self.push_constant(Constant::Function(Box::new(function)));
         let target = self.hoist_target(&name.name);
         let block = self.cur().current_block;
         self.state().hoisted.push((block, target, pool_index));
+        if annex_b_copy {
+            self.state()
+                .annex_b_copies
+                .push((func.span.start.offset as u64, pool_index));
+        }
         Ok(())
+    }
+
+    /// Whether a function declaration has Annex B.3.3 block-function semantics in
+    /// the current sloppy function or script body.
+    fn is_annex_b_function(&self, func: &ast::Function) -> bool {
+        let state = self.cur();
+        state.current_block != state.body_block
+            && !state.strict
+            && !func.is_async
+            && !func.is_generator
+    }
+
+    /// Whether this Annex B block function also gets a binding in the enclosing
+    /// variable environment.
+    ///
+    /// A parameter of the same name already owns that binding, and B.3.3.1 does not
+    /// instantiate another one. Copying into it would overwrite the argument.
+    fn annex_b_function_has_var(&self, func: &ast::Function) -> bool {
+        if !self.is_annex_b_function(func) {
+            return false;
+        }
+        func.name.as_ref().is_some_and(|name| {
+            !self
+                .cur()
+                .parameter_names
+                .iter()
+                .any(|parameter| parameter == &name.name)
+        })
+    }
+
+    /// Whether a lexical declaration of `name` exists in the current block or
+    /// any block that encloses it.
+    ///
+    /// B.3.3.1 refuses the Annex B `var` when substituting it for the function
+    /// would collide with a lexical declaration. The collision can sit in an
+    /// enclosing block: in `{ let x; { function x(){} } }` the inner declaration
+    /// is block-scoped only and must not copy out to the function.
+    fn has_lexical_in_scope_chain(&self, name: &str) -> bool {
+        let state = self.cur();
+        let mut block = state.current_block;
+        while block != 0 {
+            let found = state.vars.iter().enumerate().any(|(index, var)| {
+                var.name == name
+                    && var.is_lexical
+                    && state.var_block.get(index).copied() == Some(block)
+            });
+            if found {
+                return true;
+            }
+            let predeclared = state
+                .block_lexicals
+                .iter()
+                .any(|(owner, lexical, function)| {
+                    *owner == block
+                    && lexical == name
+                    // A function declaration in the current block shares the binding
+                    // this declaration creates; future duplicates must not suppress
+                    // its own Annex B copy. In an enclosing block the function is a
+                    // different lexical binding and does count as a collision.
+                    && !(*function && block == state.current_block)
+                });
+            if predeclared {
+                return true;
+            }
+            block = state
+                .blocks
+                .iter()
+                .find(|entry| entry.key == block)
+                .map_or(0, |entry| entry.parent);
+        }
+        false
+    }
+
+    /// Apply B.3.3.1's copy-out at the point the declaration statement is evaluated.
+    ///
+    /// The block has its own lexical function binding, instantiated at block entry.
+    /// The outer `var` binding exists from the start but is undefined until this copy
+    /// runs, and the copy bypasses any enclosing `with`.
+    fn copy_annex_b_function(&mut self, func: &ast::Function) {
+        let Some(name) = func.name.as_ref() else {
+            return;
+        };
+        let Some(pool_index) = self
+            .cur()
+            .annex_b_copies
+            .iter()
+            .find(|(offset, _)| *offset == func.span.start.offset as u64)
+            .map(|(_, pool_index)| *pool_index)
+        else {
+            return;
+        };
+        let owner = self.cur().current_block;
+        let duplicate = self
+            .cur()
+            .block_lexicals
+            .iter()
+            .filter(|(block, lexical, function)| {
+                *block == owner && *function && lexical == &name.name
+            })
+            .count()
+            > 1;
+        if duplicate {
+            // With duplicate declarations the shared lexical binding may already
+            // hold the later function, while the reference copies the first
+            // declaration's own object. Create that object again for the copy.
+            self.emit(Opcode::Fclosure, &[Op::Const(pool_index)]);
+        } else if let Some(index) = local_slot_index(self.cur(), &name.name, owner) {
+            // A single declaration is copied by reading the block's lexical binding.
+            // It holds the very object the declaration just produced, so a reference
+            // taken inside the block (`outerX = x`) and the copied outer binding are
+            // the same function object, as the Annex B tests require.
+            self.emit(Opcode::GetLocCheck, &[Op::Slot(Slot::Loc(index as u32))]);
+        } else {
+            self.emit(Opcode::Fclosure, &[Op::Const(pool_index)]);
+        }
+        // The variable-environment binding is either a function-scope local (the
+        // usual case) or a script global. Resolving from the body block skips the
+        // block's lexical binding, which is deliberately *not* the destination.
+        let body_block = self.cur().body_block;
+        let target = self
+            .cur()
+            .vars
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, var)| {
+                var.name == name.name
+                    && !var.is_lexical
+                    && self.cur().var_block.get(*index).copied() == Some(FUNCTION_SCOPE)
+            })
+            .map(|(index, _)| index as u32);
+        if let Some(index) = target {
+            self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(index))]);
+            return;
+        }
+        let pos = self.cur().cur_pos;
+        self.state().insns.push(Insn::Var {
+            action: VarAction::PutRef,
+            name: name.name.clone(),
+            block: body_block,
+            in_params: false,
+        });
+        self.state().insn_pos.push(pos);
     }
 
     /// Where a name lives, for a hoisted declaration.
@@ -5758,12 +6087,15 @@ impl Compiler {
     fn hoist_target(&self, name: &str) -> HoistTarget {
         let state = self.cur();
         let block = state.current_block;
-        if let Some(index) = state.args.iter().position(|a| a.name == name) {
-            return HoistTarget::Arg(index as u32);
-        }
         // The innermost binding of this name that belongs to the block being hoisted.
         // Falling back to a name-only search would reach a same-named binding in a sibling
         // scope, so a miss here means the declaration is global, not "look elsewhere".
+        //
+        // A block's own lexical binding shadows a parameter of the same name. Annex B
+        // deliberately gives a block function with a parameter's name no outer `var`,
+        // but the block still has its own lexical function binding, and it is the one
+        // the Fclosure must initialise. Checking `args` first overwrote the argument
+        // and left the block binding uninitialised.
         if let Some(index) = state
             .vars
             .iter()
@@ -5775,6 +6107,9 @@ impl Compiler {
             .map(|(index, _)| index)
         {
             return HoistTarget::Loc(index as u32);
+        }
+        if let Some(index) = state.args.iter().position(|a| a.name == name) {
+            return HoistTarget::Arg(index as u32);
         }
         // A global function declaration is not a slot at all.
         HoistTarget::Global(name.to_string())
@@ -9666,6 +10001,20 @@ impl Compiler {
             .params
             .iter()
             .all(|pattern| matches!(pattern.kind, PatternKind::Ident(_)));
+        for pattern in &func.params {
+            // Strip `= default` and `...` wrappers: the reference's argument-slot
+            // test reaches the plain identifier underneath those, but not into an
+            // array/object destructuring pattern.
+            let mut target = pattern;
+            while let PatternKind::Assign { target: inner, .. } | PatternKind::Rest(inner) =
+                &target.kind
+            {
+                target = inner;
+            }
+            if let PatternKind::Ident(name) = &target.kind {
+                state.parameter_names.push(name.name.clone());
+            }
+        }
         // A function born inside a parameter list inherits the prohibition: it must not
         // see the body bindings of the function it was created in.
         state.created_in_params = self.cur().in_params || self.cur().created_in_params;
@@ -10311,24 +10660,24 @@ fn rebuild_scope_chain(state: &mut FnState) {
     // real block that happens to start at offset zero keeps its own level instead of
     // being merged into the function scope.
     let mut levels: Vec<u64> = vec![FUNCTION_SCOPE];
+    // Parent keys by level, filled alongside `levels`; the parents are resolved to
+    // levels once every block is registered.
+    let mut parent_keys: Vec<u64> = vec![FUNCTION_SCOPE];
+    let mut level_by_key: HashMap<u64, usize> = HashMap::with_capacity(state.blocks.len() + 1);
+    level_by_key.insert(FUNCTION_SCOPE, 0);
     for block in &state.blocks {
-        if !levels.contains(&block.key) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = level_by_key.entry(block.key) {
+            entry.insert(levels.len());
             levels.push(block.key);
+            parent_keys.push(block.parent);
         }
     }
-    let level_of = |key: u64| -> usize { levels.iter().position(|k| *k == key).unwrap_or(0) };
+    let level_of = |key: u64| -> usize { level_by_key.get(&key).copied().unwrap_or(0) };
     let parent_level = |level: usize| -> usize {
         if level == 0 {
             return 0;
         }
-        let key = levels[level];
-        let parent = state
-            .blocks
-            .iter()
-            .find(|b| b.key == key)
-            .map(|b| b.parent)
-            .unwrap_or(FUNCTION_SCOPE);
-        level_of(parent)
+        level_of(parent_keys.get(level).copied().unwrap_or(FUNCTION_SCOPE))
     };
 
     // Own bindings per level, in declaration order.

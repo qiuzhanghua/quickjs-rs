@@ -600,48 +600,44 @@ fn for_loops() {
     ));
     match stmt("for (var i = 0; i < 1; i++) ;").kind {
         StmtKind::For {
-            init: Some(ForInit::VarDecl(_)),
-            ..
-        } => {}
+            init: Some(init), ..
+        } => assert!(matches!(init.as_ref(), ForInit::VarDecl(_))),
         other => panic!("unexpected {other:?}"),
     }
     match stmt("for (i = 0; i < 1; i++) ;").kind {
         StmtKind::For {
-            init: Some(ForInit::Expr(_)),
-            ..
-        } => {}
+            init: Some(init), ..
+        } => assert!(matches!(init.as_ref(), ForInit::Expr(_))),
         other => panic!("unexpected {other:?}"),
     }
     match stmt("for (const x of xs) ;").kind {
         StmtKind::ForOf {
             is_await: false,
-            left: ForHead::VarDecl(_),
+            left,
             ..
-        } => {}
+        } => assert!(matches!(left.as_ref(), ForHead::VarDecl(_))),
         other => panic!("unexpected {other:?}"),
     }
     match stmt("for (x of xs) ;").kind {
-        StmtKind::ForOf {
-            left: ForHead::Assign(_),
-            ..
-        } => {}
+        StmtKind::ForOf { left, .. } => {
+            assert!(matches!(left.as_ref(), ForHead::Assign(_)))
+        }
         other => panic!("unexpected {other:?}"),
     }
     match stmt("for (const k in o) ;").kind {
-        StmtKind::ForIn {
-            left: ForHead::VarDecl(_),
-            ..
-        } => {}
+        StmtKind::ForIn { left, .. } => {
+            assert!(matches!(left.as_ref(), ForHead::VarDecl(_)))
+        }
         other => panic!("unexpected {other:?}"),
     }
     // The head uses AssignmentExpression[~In], so `1 in {}` is *not* a binary
     // expression there; the `in` starts a for-in clause (legacy sloppy form).
     assert!(parse_script("for (var x = 1 in {}; ; ) ;").is_err());
     match stmt("for (var x = 1 in {});").kind {
-        StmtKind::ForIn {
-            left: ForHead::VarDecl(decl),
-            ..
-        } => {
+        StmtKind::ForIn { left, .. } => {
+            let ForHead::VarDecl(decl) = left.as_ref() else {
+                panic!("expected a declaration head")
+            };
             assert!(
                 decl.declarators[0].init.is_some(),
                 "Annex B allows an initialiser here"
@@ -652,9 +648,8 @@ fn for_loops() {
     // Parenthesised, `in` is a binary operator again.
     match stmt("for (var x = (1 in {}); ; ) ;").kind {
         StmtKind::For {
-            init: Some(ForInit::VarDecl(_)),
-            ..
-        } => {}
+            init: Some(init), ..
+        } => assert!(matches!(init.as_ref(), ForInit::VarDecl(_))),
         other => panic!("unexpected {other:?}"),
     }
 }

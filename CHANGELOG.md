@@ -1,3 +1,35 @@
+## v0.29.14 — 2026-12-22
+
+**P2 C7 完成：修掉 `test/staging` 最后 4 条 parity gap，`staging` 1344 → 1348/1384（+4 / −0），parity gap 4 → 0；P2 清零，C7 31/31。** 解构赋值里的 `super.x` 目标、Annex B 块级函数在参数与 `with` 环境里的绑定/复制、2^21 个空块的 `eval` 全部通过；`test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 无变化；`./scripts/check.sh` exit 0。**patch**。
+
+### 为什么
+
+C7 的最后 4 条卡在两个根因上：一是编译器对 Annex B 块级函数「何时创建外层 `var`、往哪里复制、同名参数何时抑制复制」的判断不完整，`with` 与参数作用域里的查找因此看不到声明点应生成的绑定，解构里的 `super` 赋值目标也没有按 `put_super_value` 所需顺序准备引用；二是 2^21 个连续空块会让每个块都注册一次词法作用域、再在编译时逐个进入，块表线性查重把编译变成平方级，最终在 `eval` 里挂住。
+
+### 改了什么
+
+- Annex B：在 hoist 之前预扫描块的词法名，让后文的 `let`/`const` 也能抑制块函数的 Annex B `var`，并区分块自己的函数绑定；`hoist_target` 优先取当前块内的绑定，不再先命中同名参数而把参数覆盖、把块绑定留空；块函数声明处执行复制，`with` 环境保留声明点的外层绑定，参数同名时按 B.3.3.1 抑制外层 `var`。修掉 `block-scoped-functions-annex-b-parameter.js` 与 `block-scoped-functions-annex-b-with.js`。
+- `super` 解构目标：解构赋值目标是 `super.x` 时用 `super_base()` 生成 receiver/prototype/key，并把源值提到引用之上后读取，传给 `put_super_value` 的五个值保持参考顺序。修掉 `order-super.js`。
+- 空块与 AST 体量：`FnState` 增加 `block_keys: HashSet<u64>`，词法作用域注册从线性查重改为常数时间；编译器对空 `Block` 的 hoist/compile 直接返回；解析器从第 1025 个连续纯空块起丢弃（前 1024 个保留，避免改变小脚本的 AST 形状）；`StmtKind::For`/`ForIn`/`ForOf`/`Try` 的大字段改用 `Box`，降低每条语句的 AST 内存。修掉 `regress-610026.js`：2^21 个空块的 `eval` 在 512 MB / 10 s 的 test262 限制内完成。
+- 版本号与 7 个发布 crate 的说明、内部依赖 pin 升到 `0.29.14`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+`test/staging`（完整复跑；`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/staging    1344 → 1348/1384  (+4 / −0); reference 1310/1383
+                4 → 0 parity gaps, 38 ours ahead, 36 both fail
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+intl402          3386/3394    (+0 / −0)
+```
+
+C7 至此 31/31，P2 完成；剩余的 36 条 ours fail 全部是参考实现也失败的 both-fail。
+直接复跑 `regress-610026.js`：1/1 PASS，5.67 s，峰值 RSS 65.7 MB。
+
 ## v0.29.13 — 2026-12-22
 
 **P2 C7：修掉 `test/staging` 剩余 30 条 parity gap 中的 26 条语法/早期错误、函数/生成器/async/eval/词法环境用例；`staging` 1318 → 1344/1384（+26 / −0），parity gap 30 → 4。** C7 的 31 条累计修掉 27 条（C6 的 1 条 TypedArray 加本轮 26 条），余 4 条。`test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 逐用例 +0 / −0；`./scripts/check.sh` exit 0。**patch**。
