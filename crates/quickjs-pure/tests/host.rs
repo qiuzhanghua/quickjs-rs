@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use quickjs::{Context, Runtime, Value};
+use quickjs::{Context, JsResult, Runtime, Value};
 
 /// Run `source`, returning what `print` produced.
 fn run(register: impl FnOnce(&mut Context<'_>), source: &str) -> String {
@@ -357,5 +357,60 @@ fn host_state_is_per_context() {
     assert_eq!(
         second.eval("tag()").expect("second runs").to_js_string(),
         "two"
+    );
+}
+
+/// A panic in a host closure is engine-visible, not process-visible.
+///
+/// Embeddings write `HostFn` closures in safe Rust; a bug in one is ordinary host code,
+/// not a reason to unwind through the interpreter or (in the C ABI) across an
+/// `extern "C"` frame. It becomes the same catchable `InternalError` the engine uses for
+/// resource limits, and the bookkeeping the dispatch pushed has to be popped so the
+/// context remains usable afterwards. Both the plain-call and constructor paths share
+/// that dispatch, so both are exercised here.
+#[test]
+fn a_host_panic_is_a_catchable_internal_error() {
+    let output = run(
+        |context| {
+            context
+                .set_global_function(
+                    "explode",
+                    0,
+                    Box::new(|_interp, _this, _args| -> JsResult<Value> { panic!("boom") }),
+                )
+                .unwrap();
+            context
+                .set_global_constructor(
+                    "Exploding",
+                    0,
+                    Box::new(|_interp, _this, _args| -> JsResult<Value> { panic!("construct") }),
+                )
+                .unwrap();
+            context
+                .set_global_function(
+                    "alive",
+                    0,
+                    Box::new(|interp, _this, _args| Ok(interp.string("yes"))),
+                )
+                .unwrap();
+        },
+        r#"
+        for (const run of [
+            () => explode(),
+            () => new Exploding(),
+        ]) {
+            try {
+                run();
+                print("not thrown");
+            } catch (error) {
+                print(error.name + "|" + error.message + "|" + (error instanceof InternalError));
+            }
+        }
+        print(alive());
+        "#,
+    );
+    assert_eq!(
+        output,
+        "InternalError|host function panicked|true\nInternalError|host function panicked|true\nyes\n"
     );
 }

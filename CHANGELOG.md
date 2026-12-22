@@ -1,3 +1,46 @@
+## v0.29.15 — 2026-12-22
+
+**P3 S1：Rust 宿主回调的 panic 转成可 catch 的 `InternalError`；解析器加确定性 mutation smoke fuzz，并修掉 `[` 深嵌套绕过深度限制导致的栈溢出。** Rust 宿主 `HostFn` 的 panic 不再越过引擎边界；解析器对 10,000 层括号/一元/幂/赋值递归链统一返回语法错误；`./scripts/check.sh` exit 0。`test/built-ins`、`test/language`、`test/staging` 逐用例 +0 / −0，`intl402` 无变化。这是 P3 的第一批，**不是 NFR-5 全达标**：C ABI 的 `extern "C"` 边界在 S2，执行期 fuzz 在 S3（[`docs/p3-plan.md`](docs/p3-plan.md)）。**patch**。
+
+### 为什么
+
+解析器是外部脚本进入引擎的第一道边界，但 `parse_expression` 的深度记账挡不住所有递归路径：数组字面量经 `parse_assignment` 递归，`[` 嵌套可以一直往下走，释放态下 100,000 层会以 SIGABRT 结束进程。普通语法错误可以化为 `SyntaxError`，栈溢出却连 JavaScript 的 `try` 都接不住。宿主侧同理：Rust 宿主回调的 panic 之前会越过 `HostFn` 调用边界，脚本只能看到宿主崩溃，而不是一个可处理的错误。
+
+NFR-5 把这两类 panic 边界列为验收项，NFR-10 要求仓库内有 fuzz 目标；`docs/m15-plan.md` 的风险表早就承诺 C ABI 每个 `extern "C"` 入口要 `catch_unwind`，但代码里此前没有统一实现。P3 因此先把**已经能闭合的 Rust 宿主与解析器边界**修好并留下会在默认门禁里跑的回归，C ABI 与执行期压力另列批次。
+
+### 改了什么
+
+- `NativeCall::Host` 的 `HostFn` 调用包进 `catch_unwind(AssertUnwindSafe(...))`，panic 转为 `InternalError: host function panicked`；恢复 `active_new_target`、弹出 `native_frames`、还原 `current_native` 的路径不变。只捕获宿主闭包，不捕获引擎内建的 `NativeCall::Native`，避免把引擎 bug 伪装成脚本可 catch 的错误。回归测试 `a_host_panic_is_a_catchable_internal_error` 同时覆盖普通调用与 constructor，并在 catch 之后继续使用同一 context。
+- 解析器深度记账从 `parse_expression` 移到 `parse_assignment`；一元和二元运算只在真正递归解析操作数时记一层。这样括号嵌套仍按层数计，右结合的 `**`、深一元链、深赋值链也受同一 guard 约束。旧限制下 `[` 100,000 层在释放态触发栈溢出，修复后 `(`、`[`、`{` 均返回普通语法错误。
+- 新增 `crates/quickjs-parse/tests/panic_fuzz.rs`：固定种子 xorshift64*，18 个语法角种子做字符级变异，对五个公开解析入口各跑 2,000 次（每次测试共 10,000 次解析），要求只返回接受或拒绝、绝不 unwind；同文件构造 10,000 层结构嵌套及一元/幂/赋值链。默认 `cargo test` 即可运行。
+- 新增 `scripts/fuzz-compile.py`：用 test262 的真实 `language`/`built-ins` 源做可复现的字符变异，逐例跑 `qjs --dump-bytecode`，把崩溃信号、Rust panic 与超时记为 finding。它依赖 test262 checkout 和大量子进程，刻意不进 `check.sh`；默认门禁使用上面的进程内 smoke fuzz。
+- 新增 `docs/p3-plan.md`，固定 S1–S3 的范围与完成判据；同步更新 `docs/requirements.md` 的 NFR-5/NFR-10 进度、README 的 P3 链接。版本号与发布 crate 的说明、内部依赖 pin 升到 `0.29.15`。
+
+### 验收
+
+`./scripts/check.sh` exit 0。
+
+```
+cargo test -p quickjs-pure --test host a_host_panic_is_a_catchable_internal_error  1 passed
+cargo test -p quickjs-parse --test panic_fuzz                                     2 passed
+scripts/fuzz-compile.py --cases 200 --jobs 2 --seed 1                             0 findings
+```
+
+回归测试中 stderr 的 `panicked at` 是 panic hook 打印的宿主栈，测试断言成功；引擎把它转成了 `InternalError`。
+
+`test262`（同一 checkout `380d42b73e`；`intl402` 用 `QJS_EXPERIMENTAL=1`）：
+
+```
+test/built-ins  18406/18406  (+0 / −0)
+test/language   23740/23740  (+0 / −0)
+test/staging    1348/1384    (+0 / −0); 36 both-fail, parity gap 0
+intl402          3386/3394   (+0 / −0)
+```
+
+### 明确未声称
+
+S1 只闭合了 Rust `HostFn` 与解析器这两条路径。NFR-5 的 C ABI `catch_unwind` 边界尚未实现，执行期 fuzz / OOM / `--stack-size` 的对抗性压力尚未系统化；这两项分别属于 S2、S3，不能因为本版发布就宣称 NFR-5 全达标。
+
 ## v0.29.14 — 2026-12-22
 
 **P2 C7 完成：修掉 `test/staging` 最后 4 条 parity gap，`staging` 1344 → 1348/1384（+4 / −0），parity gap 4 → 0；P2 清零，C7 31/31。** 解构赋值里的 `super.x` 目标、Annex B 块级函数在参数与 `with` 环境里的绑定/复制、2^21 个空块的 `eval` 全部通过；`test/built-ins` 18406/18406、`test/language` 23740/23740 逐用例 +0 / −0，`intl402` 3386/3394 无变化；`./scripts/check.sh` exit 0。**patch**。

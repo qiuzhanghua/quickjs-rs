@@ -12,6 +12,7 @@
 - 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
 - 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
+- 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15 完成）
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -25,6 +26,13 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v0.29.15**（patch）—— **P3 S1：Rust 宿主回调 panic 转为可 catch 的
+  `InternalError`；解析器加确定性 mutation smoke fuzz，并修掉 `[` 深嵌套绕过深度限制
+  导致的栈溢出。** `HostFn` panic 在统一分派点转换、catch 后 context 继续可用；解析器
+  深度记账移到 `parse_assignment`，深一元/幂/赋值链同样受约束，`(`、`[`、`{` 的
+  深嵌套都返回语法错误。新增 `scripts/fuzz-compile.py` 作为可选 test262 语料活动。
+  `test/built-ins`、`test/language`、`test/staging` 逐用例 +0 / −0；这是 P3 的第一批，
+  C ABI 边界与执行期 fuzz 尚未完成。
 - 📌 **v0.29.14**（patch）—— **P2 C7 完成：修掉 `test/staging` 最后 4 条 parity gap，
   parity gap 4 → 0，P2 清零；C7 31/31。** 解构赋值里的 `super.x` 目标按 `put_super_value`
   所需顺序准备引用；Annex B 块级函数在参数作用域与 `with` 环境里的绑定/复制补齐；

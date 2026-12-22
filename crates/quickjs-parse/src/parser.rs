@@ -4428,11 +4428,14 @@ impl<'a> Parser<'a> {
     // -- expressions -------------------------------------------------------
 
     /// `Expression` (comma separated).
+    ///
+    /// `parse_assignment` below is the actual recursion guard: `parse_expression`
+    /// always reaches it, and every nested construct (parentheses, array/object
+    /// literal elements, arguments, template substitutions) reaches the next one
+    /// through it. Counting here *and* there made a nested parenthesis cost two
+    /// levels and rejected programs the old limit accepted.
     fn parse_expression(&mut self, allow_in: bool) -> Result<Expr> {
-        self.enter()?;
-        let result = self.parse_expression_unguarded(allow_in);
-        self.leave();
-        result
+        self.parse_expression_unguarded(allow_in)
     }
 
     fn parse_expression_unguarded(&mut self, allow_in: bool) -> Result<Expr> {
@@ -4461,6 +4464,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assignment(&mut self, allow_in: bool) -> Result<Expr> {
+        self.enter()?;
+        let result = self.parse_assignment_guarded(allow_in);
+        self.leave();
+        result
+    }
+
+    fn parse_assignment_guarded(&mut self, allow_in: bool) -> Result<Expr> {
         let start = self.current.span.start;
 
         // `yield` in a generator — but never in its own formal parameters
@@ -4894,7 +4904,13 @@ impl<'a> Parser<'a> {
             } else {
                 prec + 1
             };
-            let rhs = self.parse_binary(allow_in, next_min)?;
+            // Only a recursive call can deepen the host stack here. The recursive call is
+            // guarded rather than the whole function so an ordinary expression still costs
+            // one depth level (the `parse_assignment` guard), not one per precedence layer.
+            self.enter()?;
+            let rhs = self.parse_binary(allow_in, next_min);
+            self.leave();
+            let rhs = rhs?;
             lhs = build_binary(op, lhs, rhs, self.span_from(start), op_pos)?;
         }
         self.private_in_min_prec = saved_private_in_min_prec;
@@ -4919,7 +4935,11 @@ impl<'a> Parser<'a> {
         if let Some(op) = unary {
             let op_pos = self.current.span.start;
             self.bump()?;
-            let argument = self.parse_unary()?;
+            // As in `parse_binary`, guard the recursive call, not every ordinary operand.
+            self.enter()?;
+            let argument = self.parse_unary();
+            self.leave();
+            let argument = argument?;
             if op == UnaryOp::Delete
                 && self.strict
                 && let ExprKind::Ident(ident) = &argument.unparen().kind

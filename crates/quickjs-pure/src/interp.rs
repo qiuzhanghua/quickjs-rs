@@ -9983,10 +9983,21 @@ impl<'a> Interp<'a> {
                         &mut self.active_new_target,
                         parked.unwrap_or(Value::Undefined),
                     );
-                    let result = {
+                    // A panic in an embedding's closure must not unwind through the
+                    // interpreter (or across `extern "C"` in the C ABI). The closure is
+                    // host code, so a panic is reported as a catchable `InternalError`
+                    // here, the same class the engine uses for its resource limits. The
+                    // frame and new.target state restored below is what keeps a caught
+                    // panic from leaking into the next call.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let mut body = func.borrow_mut();
                         body(self, this, &args)
-                    };
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(Signal::Throw(
+                            self.make_error("InternalError", "host function panicked"),
+                        ))
+                    });
                     self.active_new_target = outer_new_target;
                     result
                 };
