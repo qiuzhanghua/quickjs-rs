@@ -6,16 +6,15 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.29.17**（P3 S3：执行期与资源压力 fuzz，P3 完成；默认
-  `cargo test` 的 `runtime_fuzz` 施压内存/栈/interrupt，修复生成器/async 原生栈、
-  GC 深链迭代释放与 ArrayBuffer/TypedArray 记账边界）；
+- **最后一个发布是 v0.29.18**（P4 S1：`global:write` 从 0.14× 抬到 0.20×，
+  NFR-2 的 0.15× 阶段 14/14 完成；`put_global` 借用固定不变的名字并走纯净全局写缓存）；
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1348/1384**
-- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.17 的 tag、GitHub release、7 个 crate 已校验）
-- 发布校验（2026-12-23）：annotated tag `v0.29.17` → release commit `3766fa6`；GitHub release
-  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.17>；7 个 crate 的 crates.io
-  API 逐项确认 `0.29.17` 且未 yank
+- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.18 的 tag、GitHub release、7 个 crate 已校验）
+- 发布校验（2026-12-23）：annotated tag `v0.29.18` → release commit `14edd7b`；GitHub release
+  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.18>；7 个 crate 的 crates.io
+  API 逐项确认 `0.29.18` 且未 yank
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
@@ -44,12 +43,14 @@ FAIL 的 parity gap 从 78 条降到 0，C1–C7 全部完成（清单与完成�
 [`docs/p2-plan.md`](docs/p2-plan.md)）。**P3 的固定清单在
 [`docs/p3-plan.md`](docs/p3-plan.md)**：S1（Rust 宿主回调 / 解析器，v0.29.15 完成）、
 S2（C ABI 全部 `extern "C"` 入口的 `catch_unwind` 边界，v0.29.16 完成）、
-S3（执行期与资源压力 fuzz，v0.29.17 完成）。**P3 三批全部完成，Goal 的固定清单已闭合**。
+S3（执行期与资源压力 fuzz，v0.29.17 完成）。**P3 三批全部完成**。**P4 的固定清单在
+[`docs/p4-plan.md`](docs/p4-plan.md)**：S1（`global:write` 收口，v0.29.18 完成）、
+S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19）、S3 只有 S2 判 go 才做。
 **注意 NFR-2 ②（离散度）已于 2026-12-21 放弃，不应再作为 P3 的验收项。**
 
 **每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。曾经有过
-"提交了但忘了发"的情况，用户会问。**v0.29.17 已发布**，`main` 上没有压着的提交；
-`CHANGELOG` 顶部就是 `## v0.29.17` 段。
+"提交了但忘了发"的情况，用户会问。**v0.29.18 已发布**，`main` 上没有压着的提交；
+`CHANGELOG` 顶部就是 `## v0.29.18` 段。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -129,9 +130,10 @@ S3（执行期与资源压力 fuzz，v0.29.17 完成）。**P3 三批全部完�
 引擎没变差——这是「解锁跳过条目」第三次以同样方式改变聚合指标。**这两个套件按 area 报，
 不报总百分比**（`docs/test262-status.md` §2.1）。
 
-> **下一轮该做什么**：**P3 已在 v0.29.17 完成**，S1/S2/S3 全部收口，Goal 的固定清单
-> 已闭合。没有自动续接的下一批；新的稳定性或性能目标由用户重新指定，不要自行从旧计划里
-> 翻未批准项。NFR-2 ② 离散度已于 2026-12-21 放弃，不再作为验收项。P2 用 `test/staging`
+> **下一轮该做什么**：**P4 S1 已在 v0.29.18 完成**；固定清单从 **S2** 接着做——对 11 条
+> 低于 0.25× 的用例做可复现成本测量并给 go/no-go（不改引擎，v0.29.19）。只有 S2 判 go
+> 才进入 S3，且 S3 只批准先做可校准模型/spike，不立即实现。**0.5× 不在 P4**。
+> NFR-2 ② 离散度已于 2026-12-21 放弃，不再作为验收项。P2 用 `test/staging`
 > 的参考对齐做尺子，不进入两个主套件的发布基线。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
@@ -216,10 +218,10 @@ S3（执行期与资源压力 fuzz，v0.29.17 完成）。**P3 三批全部完�
 * `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——
   除了参考实现自己失败的那 6 条之外没有差异。
 * NFR-2（性能）：**2026-12-21 起 ① 的验收地板是 0.10×**（② 离散度于 2026-12-21 放弃、不再作为验收项，③ 不回退不变，④ 阶段目标仍是
-  0.15× → 0.25× → 0.5×）。**v0.29.6 的 `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 实测：
-  ① 14/14 达标**（最慢 `global:write` 0.14×），③ 通过；**④ 只差 `global:write` 一条**
-  （`call:recursion` 0.20×、`property:method-call` 0.16× 已过，`global:write` 0.14× 未过）。
-  完整 14 行见 `docs/m12-plan.md` 指纹 D 续 9 与 `docs/m17-plan.md` §5，权威记录在
+  0.15× → 0.25× → 0.5×）。**v0.29.18 的 `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 实测：
+  ① 14/14 达标**（最慢 `property:polymorphic` 0.15×），③ 通过；**④ 的 0.15× 阶段完成，14/14 达线**
+  （`global:write` 0.20×），**0.25× 仍为 3/14**，留给 P4 S2 测量与 go/no-go。
+  完整 14 行见 `docs/p4-plan.md` §S1 与 `docs/m12-plan.md` 指纹 D 续 9，权威记录在
   `docs/requirements.md` §4；v0.29.3 把 0.10× 地板变更固化。
   2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)）把它从「行不行」收窄成
   「哪一块」：**平帧**（模型里 −46.4 ns/call，投影 `call:recursion` 0.17–0.22×，够 ① 不够 ②）、
@@ -232,8 +234,9 @@ S3（执行期与资源压力 fuzz，v0.29.17 完成）。**P3 三批全部完�
   `dispatch:empty-loop` 0.68 → **0.90×**（指令 1.07×、周期 1.09×、墙钟 1.09×；数字是发布树
   的，改版本号会改链接布局，见下）。**平帧已在 v0.29.6 做完**（`docs/m17-plan.md` §1–§5）：
   共享值栈把 `Frame` 从 224 降到 160 字节，普通调用不再分配三个 `Vec`，`call:recursion`
-  **0.11× → 0.20×**。② 已放弃（最慢 `global:write` 0.14×、最快 0.92× 仅作诊断）；下一阶段要从
-  `global:write` 的 profile 开始，不要重复已被否决的 `RECYCLE_SLOTS`/args 池化或分派形状实验。
+  **0.11× → 0.20×**。v0.29.18 的 S1 把 `global:write` 0.14× → 0.20× 后，0.15× 阶段收口；
+  ② 已放弃（最慢 0.15×、最快 1.00× 仅作诊断）。下一阶段是 P4 S2 的成本测量，不要重复已被
+  否决的 `RECYCLE_SLOTS`/args 池化或分派形状实验。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -715,11 +718,18 @@ EOF
 ./scripts/bench.sh --assert
 BENCH_REPEAT=3 ./scripts/bench.sh --assert
 
-# 发布：一条命令做完全部四步（tag、push、GitHub release、crates.io 六个 crate）
+# 发布：一条命令做完全部四步（tag、push、GitHub release、crates.io 七个 crate）
 # 前置：工作树干净、已在 main 上、**且 commit 已经 push**（否则 preflight 拒绝）
 git push gh main && ./scripts/release.sh
 ./scripts/release.sh --dry-run         # 只打印计划，不动任何东西
 ```
+
+本机 `CARGO_HOME` 在 `/home/q/cot/repo/cargo`（仓库工作区之外）。受限会话里跑
+`release.sh` 时，`publish` 可能已传完前几个 crate，随后在验证 tarball 时因写 registry
+缓存 `Permission denied` 中止。tag/GitHub release 此时已创建，不要重跑 `release.sh`；
+换一个工作区内、没有被 source replacement 的可写 `CARGO_HOME`（如
+`$PWD/target/cargo-home`）跑 `./scripts/publish.sh --upload`，脚本会跳过已经发布的
+版本并补齐剩余 crate，之后再按上面的方法逐项校验。
 
 `/tmp/test262-380d42b7` 与 `/tmp/tc39-test262` 都是早先的位置，现在都没了（`/tmp` 会被清）。
 **现在的位置是仓库里的 `tc39/test262`**（完整克隆，已在 `.gitignore` 里），§5.1 的
@@ -747,9 +757,9 @@ git push gh main && ./scripts/release.sh
    五个 `crates/*/README.md` 里的版本串一起改
 6. 再跑一次 `check.sh`（`verify-claims.py` 会核对 README 里的 **47** 个数字）
 7. `git commit` → **`git push gh main`** → `./scripts/release.sh`
-   （这一条做 tag、push tag、GitHub release、crates.io 六次上传；**只 commit 不发版 = 没做完**，
+   （这一条做 tag、push tag、GitHub release、crates.io 七次上传；**只 commit 不发版 = 没做完**，
    见 §6.5b（1）。`release.sh` 可重跑）
-8. 六个 crate 全部 `Published` 才算完；`gh release list | head -1` 与
+8. 七个 crate 全部 `Published` 才算完；`gh release list | head -1` 与
    `git ls-remote --tags gh | grep vX.Y.Z` 各确认一次
 
 **注意**：`verify-claims.py` 会把 README 里发布的所有数字和实测对账。写文档时不要四舍五入
@@ -787,8 +797,11 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   S1 完成（v0.29.15：Rust 宿主回调 panic → `InternalError`、解析器 mutation smoke fuzz、
   深嵌套栈溢出修复）；S2 完成（v0.29.16：C ABI 全部 223 个 `extern "C"` 入口的
   `catch_unwind` 边界与逐形状 fallback）；S3 完成（v0.29.17：默认执行期/资源压力 fuzz，
-  原生栈、GC 深链、ArrayBuffer 记账等发现项修复）。**P3 完成**。NFR-2 ② 已于 2026-12-21 放弃；
-  上次实测（v0.29.6）① 14/14、③ 无回归、④ 只差 `global:write` 一条。
+  原生栈、GC 深链、ArrayBuffer 记账等发现项修复）。**P3 完成**。
+- [ ] **P4：把 NFR-2 从 0.15× 推向 0.25×**（[`docs/p4-plan.md`](docs/p4-plan.md)）：
+  **S1 完成**（v0.29.18：`global:write` 0.14× → 0.20×，14/14 达到 0.15×，③ 无回退）。
+  **S2 待做**（v0.29.19）：对 11 条低于 0.25× 的用例做成本测量并写 go/no-go；只有判 go
+  才进入 S3（先批准可校准的 spike，不立即实现）。NFR-2 ② 已放弃；0.5× 不在 P4。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见
@@ -910,9 +923,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   / 续 7、`nfr-6-discussion.md` §29。
   **下一步：平帧**（剩下的 166 条里帧解析 23 条 = 13.9%，`call:recursion` 0.10–0.12×）
 
-- [ ] **`call:recursion` 0.11×（0.10× 地板已过；0.15× 阶段目标未过；Linux 基线口径）**：
-  自耗在帧架构与臂体上，② 也卡在它；主要候选仍是平帧。`property:method-call` 0.13×、
-  `global:write` 0.13× 同样低于 0.15× 阶段目标。见 `docs/requirements.md` §4 与上面的 spike 待办
+- [x] ~~**`call:recursion` 的 0.15× 阶段目标**~~ —— v0.29.6 平帧后 0.20×；
+  `property:method-call` 0.15×、`global:write` 0.20×。NFR-2 的 0.15× 阶段 14/14 于
+  v0.29.18 完成；距离 0.25× 的 11 条由 P4 S2 测量，见 `docs/p4-plan.md` 与 `docs/requirements.md` §4
 - [ ] **`Interp::execute` 的体积预算**（§6.5e（2））：它没有测试守着。往循环体里加东西
   之后，`--assert` 里"不相干的用例慢 5%"是唯一的信号，而它要被单独跑
 - [x] ~~**凡按元素个数循环的 builtin 都缺 `check_memory_limit()`**~~ —— v0.25.0 补完
@@ -929,11 +942,12 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 
 ## 11. 已知遗留
 
-- **NFR-2**：① 的地板从 2026-12-21 起是 0.10×，v0.29.6 实测 14/14 达标（最慢 `global:write`
-  0.14×）；**② 离散度已于 2026-12-21 放弃**，不再作为验收项；**④ 只差 `global:write` 一条**
-  （0.14×，阶段目标 0.15×），见 `docs/requirements.md` §4。平帧（v0.29.6）已把
-  `call:recursion` 从 0.11× 抬到 0.20×，M17 已完成；下一阶段从 `global:write` 的 profile 开始。
-  2026-12-16 的两个 spike、v0.26.0/v0.27.0 的 profile 记录见
+- **NFR-2**：① 的地板从 2026-12-21 起是 0.10×，v0.29.18 实测 14/14 达标（最慢
+  `property:polymorphic` 0.15×）；**② 离散度已于 2026-12-21 放弃**，不再作为验收项；
+  **④ 的 0.15× 阶段已完成（14/14）**，**0.25× 仍为 3/14**，见 `docs/p4-plan.md` 与
+  `docs/requirements.md` §4。P4 S2 先做 11 条低于 0.25× 的成本测量与 go/no-go，只有判 go
+  才进入 S3，且先批准可校准的 spike。平帧（v0.29.6）已把 `call:recursion` 从 0.11× 抬到
+  0.20×，M17 已完成；2026-12-16 的两个 spike、v0.26.0/v0.27.0 的 profile 记录见
   [`docs/spikes/`](spikes/README.md)、`docs/m12-plan.md` 指纹 D 续 4–续 9、`docs/m17-plan.md`。
 - **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
   （v0.17.41 起这台机器上已验证）。
