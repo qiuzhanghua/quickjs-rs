@@ -9,7 +9,7 @@
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
-- 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（API 已冻结；1.0.0 已发布并完成验证，条件 5 已关闭；哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
+- 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（API 已冻结；1.0.0 与 1.0.1 已发布并完成验证，条件 5 已关闭；哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
 - 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
 - 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15、S2 在 v0.29.16、S3 在 v0.29.17 完成）
@@ -17,10 +17,10 @@
 - 🧱 P5 的拆解与提案：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，2026-12-23 已获授权并完成；S1–S4 是 1.0 后的分配失败边界、大索引数组、可选 feature/体积门禁与 test262 重钉试验。**S1–S4 仍是提案，尚未授权**）
 
 > **1.0 状态（2026-12-23）**：API 已冻结（基线 4194 个 promised items，见
-> [`docs/compatibility.md`](docs/compatibility.md)），**1.0.0 已发布并完成验证**：
-> annotated tag `v1.0.0`、GitHub release、七个 crate 的 1.0.0 与干净安装冒烟均已核实，
-> 条件 5 于 2026-12-23 关闭。NFR-2 ③ 正式豁免为 1.0 门禁，仅作诊断——它仍未通过，失败
-> 记录不改写。
+> [`docs/compatibility.md`](docs/compatibility.md)），**1.0.0 已发布并完成验证，1.0.1
+> 文档修正 patch 也已发布并验证**：annotated tag `v1.0.0`、`v1.0.1`，GitHub release、七个
+> crate 的 1.0.1 与干净安装冒烟均已核实，条件 5 于 2026-12-23 关闭；1.0.1 不改引擎、公开
+> API 或 C ABI。NFR-2 ③ 正式豁免为 1.0 门禁，仅作诊断——它仍未通过，失败记录不改写。
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -34,12 +34,12 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **v1.0.1**（patch，**文档修正版**）—— **1.0.1 把 1.0.0 之后的文档更正装进发布包。**
+- 📌 **v1.0.1**（patch，**已发布 2026-12-23**）—— **1.0.1 把 1.0.0 之后的文档更正装进发布包。**
   1.0 的公开 API、C ABI、引擎语义与 test262 数字均不变；修正 crate README 的 1.0 状态、
   安装示例与 1.0.0 验收记录中的 bench 表述：① 14/14 至少 0.10×、最慢
   `property:polymorphic` 0.14×，③ 仍 exit 4（2 条低于记录值，已豁免、仅作诊断）。
-  1.0.0 的 tag 与已发布包内旧文档不可修改，本 patch 不移动它；发布链验证记录见
-  [`handoff.md`](handoff.md)。
+  1.0.0 的 tag 与已发布包内旧文档不可修改，本 patch 不移动它；crates.io 的最新版本
+  `1.0.1` 已携带更正的 README。发布链验证记录见 [`handoff.md`](handoff.md)。
 - 📌 **v1.0.0**（major，**已发布 2026-12-23**）—— **1.0 API 冻结后的第一个稳定版。** 冻结基线仍是
   `docs/api-surface.txt` 的 **4194 个 promised items**（1125 个内部项），没有删除、改名或
   收紧任何承诺；C ABI 的 223 个 `extern "C"` 导出不变。1.0 的五项关闭条件中，API 冻结、
