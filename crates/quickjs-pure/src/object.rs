@@ -20,6 +20,36 @@ use std::rc::Rc;
 
 use crate::value::{Cell, JsSymbol, Value};
 
+/// An internal dense-array operation could not allocate.
+///
+/// Public array methods keep their historical infallible signatures; their internal
+/// fallible counterparts use this type so engine call sites can turn it into the
+/// catchable `InternalError: out of memory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArrayAllocError {
+    /// The allocator refused a growth request.
+    OutOfMemory,
+}
+
+fn abort_on_array_alloc_failure<T>(result: Result<T, ArrayAllocError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(ArrayAllocError::OutOfMemory) => {
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<Value>())
+        }
+    }
+}
+
+fn try_resize_elements(elements: &mut Vec<Value>, needed: usize) -> Result<(), ArrayAllocError> {
+    if needed > elements.len() {
+        elements
+            .try_reserve(needed - elements.len())
+            .map_err(|_| ArrayAllocError::OutOfMemory)?;
+        elements.resize(needed, Value::Hole);
+    }
+    Ok(())
+}
+
 /// The bytes an `ArrayBuffer` owns, plus whether they have been detached.
 ///
 /// `transfer()` moves the bytes to a new buffer and leaves this one empty and detached; a
@@ -3005,6 +3035,24 @@ impl JsObject {
         )
     }
 
+    /// An array from an existing dense element vector, without a second allocation.
+    ///
+    /// The internal constructor avoids the `Vec::with_capacity` + per-element
+    /// `array_set` copy that [`crate::Interp::new_array`] used to do. Failure of the
+    /// (already allocated) vector is no longer possible here; the result box itself is
+    /// still C1 / S1.4.
+    pub(crate) fn array_from_elements(
+        heap: &js_gc::Heap,
+        proto: Option<Gc<JsObject>>,
+        elements: Vec<Value>,
+    ) -> Gc<JsObject> {
+        let length = elements.len();
+        Gc::new(
+            heap,
+            JsObject::new(ObjectKind::Array { elements, length }, proto),
+        )
+    }
+
     /// An instance of a host class (`JS_NewObjectProtoClass`).
     ///
     /// The opaque starts null; the host fills it with [`JsObject::set_host_opaque`], which
@@ -3437,17 +3485,35 @@ impl JsObject {
     }
 
     /// Append to an array and return the new length.
+    ///
+    /// This is the public API as it has always been. Engine callers that can report an
+    /// allocation failure use [`Self::try_array_push`]; the wrapper preserves the
+    /// historical abort-on-OOM behaviour for outside callers.
     pub fn array_push(&self, heap: &js_gc::Heap, value: Value) -> usize {
+        abort_on_array_alloc_failure(self.try_array_push(heap, value))
+    }
+
+    /// Fallible counterpart of [`Self::array_push`].
+    pub(crate) fn try_array_push(
+        &self,
+        heap: &js_gc::Heap,
+        value: Value,
+    ) -> Result<usize, ArrayAllocError> {
         let mut data = self.data.borrow_mut();
         match &mut data.kind {
             ObjectKind::Array { elements, length } => {
                 let before = elements.capacity();
+                if elements.len() == elements.capacity() {
+                    elements
+                        .try_reserve(1)
+                        .map_err(|_| ArrayAllocError::OutOfMemory)?;
+                }
                 elements.push(value);
                 *length = elements.len();
                 charge_capacity::<Value>(heap, before, elements.capacity());
-                *length
+                Ok(*length)
             }
-            _ => 0,
+            _ => Ok(0),
         }
     }
 
@@ -3457,8 +3523,23 @@ impl JsObject {
     /// `undefined`: `a = [1]; a[3] = 4` has holes at 1 and 2, which `forEach` skips
     /// and the debug printer reports. A store *of* `undefined` is a real element.
     pub fn array_set(&self, heap: &js_gc::Heap, index: usize, value: Value) -> bool {
+        abort_on_array_alloc_failure(self.try_array_set(heap, index, value))
+    }
+
+    /// Fallible counterpart of [`Self::array_set`].
+    ///
+    /// The vector is grown with `try_reserve` before any `resize`/length update, so an
+    /// `Err` leaves the array as it was. A sparse index past
+    /// [`ARRAY_ELEMENT_LIMIT`] still returns `Ok(false)` for the caller to take the
+    /// ordinary-property path.
+    pub(crate) fn try_array_set(
+        &self,
+        heap: &js_gc::Heap,
+        index: usize,
+        value: Value,
+    ) -> Result<bool, ArrayAllocError> {
         let mut data = self.data.borrow_mut();
-        let (written, synced) = {
+        let synced = {
             let ObjectData {
                 kind,
                 props,
@@ -3466,7 +3547,7 @@ impl JsObject {
                 ..
             } = &mut *data;
             let ObjectKind::Array { elements, length } = kind else {
-                return false;
+                return Ok(false);
             };
             let before = elements.capacity();
             // Growing has to fill the gap, and filling it means the vector really does
@@ -3481,16 +3562,16 @@ impl JsObject {
             // `a.length` can be set to 4 billion without allocating anything, so the
             // very next store inside it asked for a 68 GB vector. That took eight
             // seconds and tens of gigabytes to discover.
-            if index + 1 > ARRAY_ELEMENT_LIMIT {
-                return false;
+            if index >= ARRAY_ELEMENT_LIMIT {
+                return Ok(false);
             }
             if index >= *length {
-                elements.resize(index + 1, Value::Hole);
+                try_resize_elements(elements, index + 1)?;
                 *length = elements.len();
             } else if index >= elements.len() {
                 // Inside the logical length but past the dense prefix: a hole that is
                 // being filled, so the vector has to catch up first.
-                elements.resize(index + 1, Value::Hole);
+                try_resize_elements(elements, index + 1)?;
             }
             let stored = value.clone();
             elements[index] = value;
@@ -3506,10 +3587,9 @@ impl JsObject {
             // The `Hole` case is excluded on purpose: it is how
             // `[[DefineOwnProperty]]` blanks a slot after moving an index into the table,
             // and copying that into the descriptor would make the element read as `Hole`.
-            let synced = *element_descriptors
+            *element_descriptors
                 && !matches!(stored, Value::Hole)
-                && sync_element_property(props, index, stored);
-            (true, synced)
+                && sync_element_property(props, index, stored)
         };
         if synced {
             // The value changed in the table, so anything that remembered "the data
@@ -3517,7 +3597,7 @@ impl JsObject {
             // invalidation every other table mutation uses.
             data.bump_props();
         }
-        written
+        Ok(true)
     }
 
     /// Store an element, honouring its attributes, reporting whether it happened.
@@ -3526,10 +3606,24 @@ impl JsObject {
     /// than [`Self::array_set`]: the spec has them go through `[[Set]]`, so a frozen
     /// element makes them throw instead of being quietly overwritten.
     pub fn array_store(&self, heap: &js_gc::Heap, index: usize, value: Value) -> bool {
+        abort_on_array_alloc_failure(self.try_array_store(heap, index, value))
+    }
+
+    /// Fallible counterpart of [`Self::array_store`].
+    pub(crate) fn try_array_store(
+        &self,
+        heap: &js_gc::Heap,
+        index: usize,
+        value: Value,
+    ) -> Result<bool, ArrayAllocError> {
         // The ordinary array — nothing in it has ever been given an attribute of its own —
         // has no table entry that a slot write could shadow, so the vector is the answer.
         if !self.has_element_descriptors() {
-            return self.elements_writable() && self.array_set(heap, index, value);
+            return if self.elements_writable() {
+                self.try_array_set(heap, index, value)
+            } else {
+                Ok(false)
+            };
         }
         // Otherwise this index may be an accessor (which is not a slot at all) or
         // read-only. `false` sends the caller down the slow path, which is the only one
@@ -3537,23 +3631,37 @@ impl JsObject {
         if let Some(property) = self.element_attributes(index as u32)
             && (property.is_accessor() || !property.writable)
         {
-            return false;
+            return Ok(false);
         }
-        self.elements_writable() && self.array_set(heap, index, value)
+        if self.elements_writable() {
+            self.try_array_set(heap, index, value)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Store `value` as a plain element without creating holes, used by `push`.
     pub fn array_push_hole(&self, heap: &js_gc::Heap) -> bool {
+        abort_on_array_alloc_failure(self.try_array_push_hole(heap))
+    }
+
+    /// Fallible counterpart of [`Self::array_push_hole`].
+    pub(crate) fn try_array_push_hole(&self, heap: &js_gc::Heap) -> Result<bool, ArrayAllocError> {
         let mut data = self.data.borrow_mut();
         match &mut data.kind {
             ObjectKind::Array { elements, length } => {
                 let before = elements.capacity();
+                if elements.len() == elements.capacity() {
+                    elements
+                        .try_reserve(1)
+                        .map_err(|_| ArrayAllocError::OutOfMemory)?;
+                }
                 elements.push(Value::Hole);
                 *length = elements.len();
                 charge_capacity::<Value>(heap, before, elements.capacity());
-                true
+                Ok(true)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 

@@ -550,8 +550,8 @@ fn perform_keyed(
                 crate::object::PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
                 other => interp.string(other.as_str().unwrap_or_default()),
             };
-            keys.array_set(interp.heap, index, key_value);
-            values.array_set(interp.heap, index, Value::Undefined);
+            interp.array_alloc(keys.try_array_set(interp.heap, index, key_value))?;
+            interp.array_alloc(values.try_array_set(interp.heap, index, Value::Undefined))?;
             let next_promise =
                 interp.call_value(resolve_method.clone(), constructor.clone(), vec![element])?;
             let fulfilled = interp.builtin_function(

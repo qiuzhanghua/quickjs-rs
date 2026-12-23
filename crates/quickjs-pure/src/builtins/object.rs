@@ -410,7 +410,7 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         };
         if let Value::Object(array) = &bucket {
             let length = array.array_length().unwrap_or(0);
-            array.array_set(interp.heap, length, value);
+            interp.array_alloc(array.try_array_set(interp.heap, length, value))?;
             array.array_set_length(interp.heap, length + 1);
         }
         index += 1;

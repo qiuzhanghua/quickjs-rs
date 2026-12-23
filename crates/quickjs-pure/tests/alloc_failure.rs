@@ -136,6 +136,13 @@ fn small_allocations_do_not_consume_the_arming_window() {
     assert_child_ok(&output, "no-noise");
 }
 
+/// C2: a dense array growth past the injector's threshold must be catchable.
+#[test]
+fn array_element_growth_failure_is_catchable() {
+    let output = run_child("array");
+    assert_child_ok(&output, "array");
+}
+
 /// The child entry point. In the parent it is a no-op; the parent invokes this binary with
 /// `--exact child_case_driver`, so this is the only test that runs in the child.
 #[test]
@@ -145,6 +152,7 @@ fn child_case_driver() {
     };
     match case.as_str() {
         "caught" => child_caught(),
+        "array" => child_array(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }
@@ -185,6 +193,45 @@ fn child_caught() {
         "the failure must be catchable, and it must be the InternalError the engine promises"
     );
     println!("QJS_ALLOC_CHILD_OK=caught");
+}
+
+/// C2: growing a dense array past 1 MiB goes through `try_array_set`. The script must see
+/// a catchable `InternalError`, the failed store must leave `length` untouched, and a
+/// later store must still work.
+fn child_array() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"(function () {
+                let a = [];
+                try {
+                    a[131072] = 1;
+                    print("no-throw");
+                } catch (error) {
+                    print(error.name + "|" + error.message + "|" +
+                          (error instanceof InternalError) + "|" + a.length);
+                }
+                a[3] = 7;
+                print(a.length + "|" + a[3] + "|" + (1 in a));
+            })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true|0\n4|7|false\n",
+        "the array growth failure must be catchable and leave the array unchanged"
+    );
+    println!("QJS_ALLOC_CHILD_OK=array");
 }
 
 /// A call that only makes small allocations must leave the trigger armed. This is the

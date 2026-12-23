@@ -144,7 +144,7 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     }
     let array = interp.new_ctor_array()?;
     for (index, value) in args.iter().enumerate() {
-        array.array_set(interp.heap, index, value.clone());
+        interp.array_alloc(array.try_array_set(interp.heap, index, value.clone()))?;
     }
     Ok(Value::Object(array))
 }
@@ -676,7 +676,7 @@ fn push(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         // memory checkpoint cannot see it: `var a = []; for (;;) a.push({})` under
         // `--memory-limit` has to ask here (same shape as `fill`).
         interp.check_memory_limit()?;
-        if dense && array.array_set(interp.heap, length, value.clone()) {
+        if dense && interp.array_alloc(array.try_array_set(interp.heap, length, value.clone()))? {
             length += 1;
             continue;
         }
@@ -2115,7 +2115,7 @@ fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
             if matches!(value, Value::Hole) && index >= array.array_length().unwrap_or(0) {
                 continue;
             }
-            array.array_set(interp.heap, index, value);
+            interp.array_alloc(array.try_array_set(interp.heap, index, value))?;
         }
         return Ok(Value::Object(array));
     }
@@ -2328,7 +2328,7 @@ fn store_or_throw(
             crate::interp::DeleteFailure::Throw,
         );
     }
-    if array.array_store(interp.heap, index, value.clone()) {
+    if interp.array_alloc(array.try_array_store(interp.heap, index, value.clone()))? {
         return Ok(());
     }
     // `array_store` refuses for two different reasons, and they want different answers.
@@ -2725,7 +2725,7 @@ fn write_element_with(
         && index < object.array_length().unwrap_or(0)
         && (chain_clear
             || matches!(object.array_get(index), Some(element) if !matches!(element, Value::Hole)))
-        && object.array_set(interp.heap, index, value.clone())
+        && interp.array_alloc(object.try_array_set(interp.heap, index, value.clone()))?
     {
         return Ok(());
     }

@@ -3077,7 +3077,7 @@ impl<'a> Interp<'a> {
             {
                 return Ok(());
             }
-            done.array_set(self.heap, index, Value::Bool(true));
+            self.array_alloc(done.try_array_set(self.heap, index, Value::Bool(true)))?;
         }
         let resolve = field("resolve");
         let reject = field("reject");
@@ -3119,10 +3119,10 @@ impl<'a> Interp<'a> {
         };
         match kind {
             4 => {
-                results.array_set(self.heap, index, value);
+                self.array_alloc(results.try_array_set(self.heap, index, value))?;
             }
             0 => {
-                results.array_set(self.heap, index, value);
+                self.array_alloc(results.try_array_set(self.heap, index, value))?;
             }
             // `allSettled` (and its keyed twin) never rejects; each slot records what
             // happened.
@@ -3135,11 +3135,11 @@ impl<'a> Interp<'a> {
                     record.define_data("status", self.string("rejected"));
                     record.define_data("reason", value);
                 }
-                results.array_set(self.heap, index, Value::Object(record));
+                self.array_alloc(results.try_array_set(self.heap, index, Value::Object(record)))?;
             }
             // `any`: a rejection is parked in the errors array and the sweep continues.
             2 => {
-                results.array_set(self.heap, index, value);
+                self.array_alloc(results.try_array_set(self.heap, index, value))?;
             }
             _ => {}
         }
@@ -4200,7 +4200,7 @@ impl<'a> Interp<'a> {
                 // length left at 0, which is a silent wrong answer.
                 let value = property.value.clone().unwrap_or(Value::Undefined);
                 object.delete_key(key);
-                if object.array_set(self.heap, index as usize, value) {
+                if self.array_alloc(object.try_array_set(self.heap, index as usize, value))? {
                     return Ok(true);
                 }
                 // Past the dense limit the element lives in the table like any property.
@@ -4223,7 +4223,7 @@ impl<'a> Interp<'a> {
             object.define_key(key, property);
             // The slot stays, so `length` does not shrink; a hole is not an element, so
             // the table entry is now what a read finds.
-            object.array_set(self.heap, index as usize, Value::Hole);
+            self.array_alloc(object.try_array_set(self.heap, index as usize, Value::Hole))?;
             // `ArraySetLength` step 2 of `OrdinaryDefineOwnProperty`'s index branch —
             // `length = index + 1` — applies whatever the descriptor's *attributes* are,
             // not just to a plain one: `Object.defineProperty(a, 4294967294, {value: 100})`
@@ -4260,15 +4260,7 @@ impl<'a> Interp<'a> {
 
     /// A new array.
     pub fn new_array(&self, elements: Vec<Value>) -> Gc<JsObject> {
-        let array = JsObject::array(
-            self.heap,
-            Some(self.realm.array_proto.clone()),
-            elements.len(),
-        );
-        for (index, element) in elements.into_iter().enumerate() {
-            array.array_set(self.heap, index, element);
-        }
-        array
+        JsObject::array_from_elements(self.heap, Some(self.realm.array_proto.clone()), elements)
     }
 
     /// A new native function object.
@@ -6255,6 +6247,18 @@ impl<'a> Interp<'a> {
     /// [`Self::reserve`] rather than through the panicking constructors.
     pub(crate) fn out_of_memory(&mut self) -> Signal {
         Signal::Throw(self.make_error("InternalError", "out of memory"))
+    }
+
+    /// Turn a dense-array allocation failure into the script-visible `InternalError`.
+    ///
+    /// Array growth goes through [`JsObject::try_array_set`] and friends so a script
+    /// that asks for an array the host cannot back gets a catchable error instead of
+    /// an abort. This is the single conversion point used by the engine call sites.
+    pub(crate) fn array_alloc<T>(
+        &mut self,
+        result: Result<T, crate::object::ArrayAllocError>,
+    ) -> JsResult<T> {
+        result.map_err(|_| self.out_of_memory())
     }
 
     /// [`Vec::push`] with a fallible growth step.
@@ -8353,7 +8357,11 @@ impl<'a> Interp<'a> {
                         _ => {}
                     }
                 }
-                if object.array_set(self.heap, index as usize, value.clone()) {
+                if self.array_alloc(object.try_array_set(
+                    self.heap,
+                    index as usize,
+                    value.clone(),
+                ))? {
                     return Ok(());
                 }
                 // Past the dense limit the slot is too far out to be worth one `Value`
@@ -8718,7 +8726,7 @@ impl<'a> Interp<'a> {
             // and no longer through to the parameter. A refused delete leaves the
             // mapping alone.
             object.drop_mapped_argument(index as usize);
-            object.array_set(self.heap, index as usize, Value::Hole);
+            self.array_alloc(object.try_array_set(self.heap, index as usize, Value::Hole))?;
             return Ok(true);
         }
         // An array's `length` is a non-configurable own property that lives outside the
@@ -12841,7 +12849,11 @@ impl<'a> Interp<'a> {
                         }
                         // `a[i] = v` on a dense array with an integer index: see
                         // `fast_array_set` for why the whole store is one step.
-                        Opcode::PutArrayEl if self.fast_array_set() => {}
+                        Opcode::PutArrayEl => {
+                            if !self.fast_array_set()? {
+                                return Ok(self.stop(pc));
+                            }
+                        }
                         // `o.x` resolved from the inline cache without leaving the loop.
                         //
                         // The cache is keyed by `(receiver identity, atom, site)` and a
@@ -13176,31 +13188,31 @@ impl<'a> Interp<'a> {
     ///
     /// A prototype setter cannot intercept: an *own* element shadows it, and the slow path
     /// writes the own element too once `array_set` says it did.
-    fn fast_array_set(&mut self) -> bool {
+    fn fast_array_set(&mut self) -> JsResult<bool> {
         // Every test runs *before* anything is popped: a refusal has to leave the stack
         // exactly as the slow path expects to find it. Popping first and reporting the
         // failure afterwards silently emptied the stack — `new Uint8Array(2); a[5] = 1`
         // then ran the slow path with nothing to write.
         let Value::Int(index) = self.peek(1) else {
-            return false;
+            return Ok(false);
         };
         // `array_index` accepts `0..u32::MAX`, which for an `i32` is `0..=i32::MAX`.
         if index < 0 {
-            return false;
+            return Ok(false);
         }
         // Only a real array: a typed array's elements live in its buffer, a string-like
         // object has no element vector, and `array_set` on either does nothing.
         let Value::Object(object) = self.peek(2) else {
-            return false;
+            return Ok(false);
         };
         if !object.is_array() || !object.elements_writable() || object.has_element_descriptors() {
-            return false;
+            return Ok(false);
         }
         // A non-extensible array reports `false` here, but the *slow* path has to decide
         // whether that is a silent no-op or a `TypeError` (strict mode), and it can only do
         // that with the key and the stack still intact.
         if !object.is_extensible() {
-            return false;
+            return Ok(false);
         }
         // Inside the logical length, so the store cannot change `length`. Combined with
         // extensibility above, the only growth left for `array_set` is filling a hole in
@@ -13208,7 +13220,7 @@ impl<'a> Interp<'a> {
         // shape this fast path exists for. A store past the length would grow the array,
         // and whether that is allowed is the slow path's question.
         if index as usize >= object.array_length().unwrap_or(0) {
-            return false;
+            return Ok(false);
         }
         // Only an *own element* can take the inline store. A hole is not an own property,
         // so §10.1.9.2 step 1.d sends the store to the prototype chain — where a `set`
@@ -13220,17 +13232,17 @@ impl<'a> Interp<'a> {
         // `array:push` appends past the length, which this path already refused.
         if !matches!(object.array_get(index as usize), Some(value) if !matches!(value, Value::Hole))
         {
-            return false;
+            return Ok(false);
         }
         // The bound `array_set` refuses past. Checking it here keeps that arm from having
         // to report a failure after the operands are gone.
         if index as usize + 1 > crate::object::ARRAY_ELEMENT_LIMIT {
-            return false;
+            return Ok(false);
         }
         let value = self.pop();
         self.pop();
         self.pop();
-        object.array_store(self.heap, index as usize, value)
+        self.array_alloc(object.try_array_store(self.heap, index as usize, value))
     }
 
     /// Leave the fast loop in front of the record at `pc`, having executed nothing of it.
@@ -16627,10 +16639,18 @@ impl<'a> Interp<'a> {
             // Only an *array* stores into the element vector. A numeric key
             // on an ordinary object is an ordinary property, which is what
             // makes `{1: 'a'}` iterate as a key rather than disappear.
-            let stored = target.is_array()
-                && key.as_str().and_then(array_index).is_some_and(|index| {
-                    target.array_set(self.heap, index as usize, value.clone())
-                });
+            let stored = if target.is_array() {
+                match key.as_str().and_then(array_index) {
+                    Some(index) => self.array_alloc(target.try_array_set(
+                        self.heap,
+                        index as usize,
+                        value.clone(),
+                    ))?,
+                    None => false,
+                }
+            } else {
+                false
+            };
             if !stored {
                 // `CreateDataPropertyOrThrow`, not a raw table insert: a class
                 // field is defined with `[[DefineOwnProperty]]`, so a frozen
@@ -18036,7 +18056,7 @@ impl<'a> Interp<'a> {
             && object.elements_writable()
             && !object.has_element_descriptors()
             && object.is_extensible()
-            && object.array_set(self.heap, index, value.clone())
+            && self.array_alloc(object.try_array_set(self.heap, index, value.clone()))?
         {
             return Ok(());
         }
@@ -18602,7 +18622,7 @@ impl<'a> Interp<'a> {
             if done {
                 break;
             }
-            target.array_set(self.heap, start + added, value);
+            self.array_alloc(target.try_array_set(self.heap, start + added, value))?;
             added += 1;
         }
         Ok((start + added) as i32)

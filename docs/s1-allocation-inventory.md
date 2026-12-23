@@ -1,7 +1,7 @@
 # P5 S1.1：分配点清单与失败边界（2026-12-23）
 
-**状态：S1.1 已完成，S1.2 的测试注入器已完成。** S1.3（按类修复）与 S1.4（`Gc::new` 对象图）
-都还没有授权，本文不把它们算作已做。
+**状态：S1.1 已完成，S1.2 的测试注入器已完成；S1.3 已获授权，C2 稠密数组元素已修复并注入
+验证，其余类仍在进行。** S1.4（`Gc::new` 对象图）还没有授权，本文不把它算作已做。
 
 这是本轮的范围声明，不是“所有分配都已审计”的证明。**不在本文的覆盖项里、或没有标为
 已覆盖的分配，不因此变成可 catch。** 没有列出的 raw `Vec` / `String` / `Box` 分配仍按未覆盖
@@ -24,7 +24,8 @@
 
 ## 已经接上的可失败入口（现状，不是 S1.3 的修复）
 
-源码搜索得到默认引擎里显式的可失败分配入口只有这些：
+S1.1 时源码搜索得到默认引擎里显式的可失败分配入口只有这些（S1.3 C2 新增的
+`try_array_*` 见下文完成记录，不在这个旧快照里）：
 
 - 6 处 `try_vec_with_capacity`：`String.padStart/padEnd` 的第一个 padding buffer；
   `Array.join` 的 parts；`Array.sort` 的临时 values；`TypedArray.join` 与
@@ -59,7 +60,7 @@ builtin 不会 abort。
 | 类 | 脚本控制 | 当前失败行为 | heap 记账 | 代表点 | S1.3? |
 |---|---|---|---|---|---|
 | C1 `Gc::new` 对象图 / `Box` | JS 每创建一个对象、字符串、闭包、编译对象；源码长度也会放大 | **abort**；`Gc::new` 用 `Box::new`，没有 fallible 入口 | 分配成功后才 `register`，不预检 | `crates/quickjs-gc/src/lib.rs:867`；`Gc::new` 被 `value.rs`、`interp.rs`、`object.rs` 大量调用 | **否，留给 S1.4** |
-| C2 稠密数组元素 `Vec<Value>` | `a.length`、索引写入、`push`、`new Array(n)` | **abort**；`array_push`/`array_set`/`Vec::with_capacity` 都是 raw | 增长后 `charge_capacity`；初始容量随对象注册 | `object.rs:3000,3445,3488,3493` | 是 |
+| C2 稠密数组元素 `Vec<Value>` | `a.length`、索引写入、`push`、`new Array(n)` | **已覆盖（S1.3 C2）**；JS 可达路径改走 `try_array_set`/`try_array_store`/`try_array_push*`，失败为可 catch 的 `InternalError`。公开的 `array_set`/`array_store`/`array_push`/`array_push_hole` 签名不变，仍保留 abort 兼容行为（仅外部直接调用者如 C ABI `bjson`）；`Interp::new_array` 直接移入 `Vec`，不再先建空数组再逐个写入 | 增长后 `charge_capacity`；`try_reserve` 在扩容前执行，失败不改 `length` | `object.rs` 的 `array_*` / `try_array_*`；`interp.rs:array_alloc` | 已修 |
 | C3 对象属性表 `props` | 大量属性键；对象属性表增长 | **abort**；`data.props.push` 无 fallible 入口 | **不计入 heap**（`memory.rs` 单独加回报告） | `object.rs:3880,3888` | 是 |
 | C4 `Map` / `Set` entries | 大量 `set/add`、集合运算、迭代器结果 | **abort**；`collection_entries()` 先 clone，再 push，再重建 | 重建后 `set_collection_slots` 才调整；中间不预检 | `object.rs:259,371`；`builtins/map.rs:524` 等 | 是 |
 | C5 字符串载荷与字符串 builtin | 字符串长度、repeat/pad、replace、JSON.stringify、Base64、字符串拼接/转换 | **partial 后 abort**；`repeat` 只 `reserve` 后 `str::repeat`；pad 第二个 `Vec`、JSON 输出的增长、`Wtf8` 拼接/Rc 都 raw | 最终字符串 bytes 在 `Gc` 后计入；中间 buffer 不计 | `value.rs:123-167`；`builtins/string.rs:1446,1497`；`builtins/json.rs:87`；`quickjs-parse/src/wtf8.rs:162,190` | 是 |
@@ -107,21 +108,43 @@ builtin 不会 abort。
 
 - `a_failed_allocation_is_catchable_in_a_subprocess`：`padStart(2^21)` 的第一个大
   `Vec<u16>` 走 `try_vec_with_capacity`，失败后脚本 catch 到 `InternalError: out of memory`；
+- `array_element_growth_failure_is_catchable`：`a[131072] = 1` 的稠密元素扩容走
+  `try_array_set`，失败后脚本 catch 到 `InternalError: out of memory`，`a.length` 仍为 0，
+  随后的小索引写入成功；
 - `small_allocations_do_not_consume_the_arming_window`：一个只分配小值的调用必须成功，且调用后
   触发仍处于 armed 状态，证明测试/调用机制本身的小分配不会污染窗口；
-- 第三个 `child_case_driver` 是子进程入口，在父进程里是 no-op。
+- `child_case_driver` 是子进程入口，在父进程里是 no-op。
 
 命令和结果：
 
 ```text
 $ cargo test -p quickjs-pure --test alloc_failure -- --nocapture
-running 3 tests
+running 4 tests
+test array_element_growth_failure_is_catchable ... ok
 test child_case_driver ... ok
 test small_allocations_do_not_consume_the_arming_window ... ok
 test a_failed_allocation_is_catchable_in_a_subprocess ... ok
 ```
 
-限制：目前只有 padStart 第一个大 buffer 这一条路径经过注入**实测**；其余“可 catch / abort”
-是代码审计分类，不是逐点注入结果。注入器目前也不能证明不同 allocator 实现（例如返回 null
-与回收站语义不同的分配器）下的行为；C1/C11 及第三方分配仍是保留边界。S1.3 每修一类，应把
-该类加入这个父子进程 runner，并在成功路径上保持现有测试和 `./scripts/check.sh` 全绿。
+限制：目前只有 padStart 第一个大 buffer 与 C2 数组元素扩容经过注入**实测**；其余“可 catch /
+abort”是代码审计分类，不是逐点注入结果。注入器目前也不能证明不同 allocator 实现（例如返回
+null 与回收站语义不同的分配器）下的行为；C1/C11 及第三方分配仍是保留边界。S1.3 每修一类，
+应把该类加入这个父子进程 runner，并在成功路径上保持现有测试和 `./scripts/check.sh` 全绿。
+
+## S1.3 完成记录
+
+### C2 稠密数组元素（2026-12-24）
+
+范围为 JS 引擎可达的稠密数组写入与扩容；未改公开 API、`ARRAY_ELEMENT_LIMIT`、内存记账或
+稀疏回退语义。
+
+- `JsObject` 内部新增 `try_array_set` / `try_array_store` / `try_array_push` /
+  `try_array_push_hole`，扩容一律先 `try_reserve` 再 `resize`/`push`，失败返回
+  `ArrayAllocError::OutOfMemory`；公开方法委托它们并在失败时保留原来的 abort 行为。
+- `Interp::array_alloc` 把失败映射为 `InternalError: out of memory`；`interp.rs`、
+  `builtins/{array,map,object,promise}.rs` 的 JS 可达调用点全部转换。`fast_array_set` 也改为
+  返回 `JsResult<bool>`，OOM 不再被误当成“未命中快路径”。
+- `Interp::new_array` 通过 `JsObject::array_from_elements` 直接移入 `Vec`，不再用
+  `Vec::with_capacity` 后逐个 `array_set` 复制一遍。
+- 已知保留：`quickjs-capi/src/bjson.rs` 直接调用公开 `array_push`，属于 C ABI 边界的宿主
+  路径，仍按公开方法语义 abort；未纳入 JS 引擎可达路径的 C2 修复。
