@@ -74,8 +74,9 @@ the reference's own compiler (`qjsc -c`) on the upstream suite, the examples and
 so a construct this crate refuses and the reference accepts — or the reverse — is a test
 failure rather than a difference nobody noticed.
 
-**Pre-1.0**, and `pub` items in this crate have changed in 0.x minors. The stability
-promise, and which crates are intended for 1.0, is in
+**Pre-1.0 history:** `pub` items in this crate changed in 0.x minors. From 1.0 the promised
+`pub` surface is frozen; additions remain subject to the compatibility policy. The stability
+promise, and which crates are published as 1.0, is in
 [`docs/compatibility.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/compatibility.md).
 
 [`quickjs-pure`]: https://crates.io/crates/quickjs-pure

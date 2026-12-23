@@ -6,24 +6,34 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.29.19**（P4 S2：11 条低于 0.25× 的用例完成可复现成本测量，判定
-  no-go，S3 未授权；没有引擎改动，`0.25×` 仍为 3/14）；本机发布验收的 bench ③ **未通过**
-  （`bench.sh --assert` exit 4，最后一次完整运行 3 条低于记录基线；v0.29.18 tag 同样重建
-  `dispatch:empty-loop` 也是 0.76×，记录基线在当前机器状态/链接布局下不可复现）；
-  **2026-12-23 决定：NFR-2 ③ 正式豁免为 1.0 门禁，仅作诊断**（失败历史保留，见
-  `docs/requirements.md` §4）；
+- **最后一个发布是 v1.0.0**（2026-12-23：API 冻结后的第一个稳定版；发布提交 `0345967`，
+  annotated tag `v1.0.0`；GitHub release、七个 crate 与干净安装冒烟均已校验）。最终 bench
+  ① 14/14 至少 0.10×，最慢 `property:polymorphic` 0.14×；③ **未通过**
+  （`bench.sh --assert` exit 4，2 条低于记录值：`dispatch:empty-loop` 0.76× / 记录 0.92×、
+  `string:concat` 0.55× / 记录 0.76×；v0.29.18 tag 同样重建 empty-loop 也是 0.76×，记录
+  基线在当前机器状态/链接布局下不可复现）；**2026-12-23 决定：NFR-2 ③ 正式豁免为 1.0 门禁，
+  仅作诊断**（失败历史保留，见 `docs/requirements.md` §4；v0.29.19 的 3 条失败记录保留在
+  `CHANGELOG.md`）；
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1348/1384**
 - **1.0 状态（2026-12-23）**：API 已冻结（基线 4194 promised items，
-  `docs/compatibility.md`）；五项关闭条件中前四项已关闭，**发布链（第五项）已于
-  2026-12-23 获授权并执行中**。版本已升到 `1.0.0`，发布验证尚待完成。
-- 工作树：1.0 候选已提交，版本与依赖 pin 已升到 `1.0.0`，工作树干净；本发布提交推送后
-  `main` 与 `gh/main` 一致。`v1.0.0` tag、GitHub release、7 个 crate 与干净安装冒烟仍在
-  执行/验证中（v0.29.19 的 tag、GitHub release、7 个 crate 已校验）
-- 发布校验（2026-12-23）：annotated tag `v0.29.19` → release commit `7647659`；GitHub release
-  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.19>；7 个 crate 的 crates.io
-  API 逐项确认 `0.29.19` 且未 yank
+  `docs/compatibility.md`）；五项关闭条件**已全部关闭**。发布链（第五项）于 2026-12-23
+  获授权并完成验证，版本已发布为 `1.0.0`。
+- 工作树：发布提交 `0345967` 后工作树干净，`main` 与 `gh/main` 一致；关闭条件 5 的单独
+  文档提交紧随其后（`git log -1` 即该提交），不移动 tag。
+- 发布校验（2026-12-23，v1.0.0）：annotated tag `v1.0.0` → release commit `0345967`；
+  GitHub release <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.0>；七个 crate
+  的 crates.io API 逐项确认 `1.0.0` 且未 yank；干净安装冒烟在独立临时项目/独立
+  `CARGO_HOME` 中只依赖 crates.io 的 `=1.0.0` 包（无 path），`quickjs-pure` 编译并运行通过，
+  `quickjs-capi` 与 `quickjs-intl` 编译通过，cargo metadata 确认七个包来源均为 crates.io。
+- 发布链中断与恢复：首次运行在 `quickjs-compile` 验证阶段因 `CARGO_HOME` 位于工作区外、
+  沙箱拒绝写缓存而失败（当时已发布 `quickjs-gc` / `quickjs-parse` / `quickjs-regexp`）；
+  获得 `danger-full-access` 后重跑，脚本识别已发布的三个 crate 并跳过，其余四个发布成功，
+  未重复上传，`v1.0.0` tag 未移动或重建。
+- 发布校验（历史，v0.29.19）：annotated tag `v0.29.19` → release commit `7647659`；GitHub
+  release <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.19>；7 个 crate 的
+  crates.io API 逐项确认 `0.29.19` 且未 yank
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
@@ -60,9 +70,9 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 
 **常规流程是每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。
 曾经有过"提交了但忘了发"的情况，用户会问。v0.29.19 已发布，1.0 候选先提交为 `9c3309f`；
-**用户于 2026-12-23 明确授权完整 S0 发布**，本发布提交把版本、依赖 pin 与文档升到 `1.0.0`，
-随后推送、运行 `scripts/release.sh` 并验证 tag、GitHub release、7 个 crate 与干净安装。
-条件 5 在验证完成后由单独文档提交关闭。`CHANGELOG` 顶部是 `## v1.0.0` 段。
+**用户于 2026-12-23 明确授权完整 S0 发布**，发布提交 `0345967` 把版本、依赖 pin 与文档升到
+`1.0.0`，随后推送、运行 `scripts/release.sh` 并完成 tag、GitHub release、7 个 crate 与干净
+安装的验证。条件 5 由紧随其后的单独文档提交关闭。`CHANGELOG` 顶部是 `## v1.0.0` 段。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -136,6 +146,7 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 | **v0.29.17** | **P3 S3：执行期与资源压力 fuzz，P3 完成**：默认 `runtime_fuzz` 用 30 个压力片段 + 96 个种子变异 case，加 4 条定向测试，覆盖内存/栈/interrupt 预算；修生成器/async 原生栈溢出、GC 深链递归释放、ArrayBuffer/TypedArray 记账与长度边界、bjson 反序列化 OOM 和 C 分配失败恢复；新增可选 `scripts/fuzz-execute.py` | `./scripts/check.sh` exit 0；bjson 10、symbols 31、gc 26（cycles 12 / deterministic 10 / trace 4）、limits 14、runtime_fuzz 5 passed；`test262`：built-ins 18406/18406、language 23740/23740、intl402 3386/3394 逐用例与 v0.29.16 +0/−0；staging 1348/1384（outcome 与 v0.29.15 基线相同，38 ours ahead、36 both-fail、parity gap 0）；1,000 case 执行 fuzz 0 findings |
 | **v0.29.18** | **P4 S1：`global:write` 收口，NFR-2 的 0.15× 阶段完成**：`put_global` 借用代码对象里固定不变的全局名，不再每次写入都克隆 `String`，普通 `var` 不再查 `lexical_consts`；没有 `with`/`eval` 环境时先走纯净全局写缓存，未命中回落完整路径。**没有引入 `unsafe`**，未改派发、取指、参数缓冲或帧缓存 | `./scripts/check.sh` exit 0；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 通过（`global:write` 428 → 330 ms、0.14× → **0.20×**，14/14 达 0.15×，③ 无回退）；`built-ins` 18406/18406、`language` 23740/23740、`intl402` 3386/3394（8 条已知 CLDR）；`staging` ours 1348/1384、ref 1310/1383，parity gap 0、ours ahead 38、both fail 36 |
 | **v0.29.19** | **P4 S2：11 条低于 0.25× 的成本测量与 no-go**：新增可重放的 records/分配/profile/成本脚本与两份 TSV，记录逐 case 的指令、周期、IPC、分配、墙钟、自耗和共享桶；按判据判 no-go，S3 未授权。**没有引擎改动**，`0.25×` 仍为 3/14 | `./scripts/check.sh` exit 0；`test262` built-ins 18406/18406、language 23740/23740、intl402 3386/3394（8 条已知 CLDR）、staging 1348/1384，四个套件逐用例与 v0.29.18 完全相同（parity gap 0）；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 本机多次 exit 4，最后一次完整运行 `dispatch:empty-loop` 0.75×（记录 0.92×）、`call:recursion` 0.16×（记录 0.20×）、`string:concat` 0.60×（记录 0.76×）低于容差下限，其余 11 条通过；v0.29.18 tag 同样重建 empty-loop 也是 0.76×，不是本版引擎回退；14/14 仍 ≥0.15×、`0.25×` 仍为 3/14 |
+| **v1.0.0** | **P5 S0：API 冻结后的第一个稳定版，条件 5 关闭**：API surface 冻结在 4194 promised / 1125 internal；C ABI 223 个导出不变；`Date.prototype.toTemporalInstant` 仅在 `temporal` + `--experimental` 可见；NFR-2 ③ 豁免为 1.0 门禁、仅作诊断 | 发布提交 `0345967`，annotated tag `v1.0.0`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.0)；七个 1.0.0 crate 未 yank；干净安装冒烟（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 cargo metadata 来源校验通过；`./scripts/check.sh` exit 0、API 4194 promised + 1125 internal、verify-claims 47/47；test262 口径与 v0.29.19 相同（built-ins 18406/18406、language 23740/23740、intl402 3386/3394、staging 1348/1384）；bench ① 14/14 ≥0.10×、最慢 0.14×，③ exit 4（2 条低于记录值）；已发布 tag/包内旧 bench 表述不可改，GitHub release notes 与 main 已更正 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -146,12 +157,13 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 
 > **下一轮该做什么**：**P4 S1 已在 v0.29.18 完成，S2 已在 v0.29.19 完成并判 no-go，
 > S3 未授权**；固定清单到这里为止，不要在没有新证据时自动开始优化或重做 S2 的
-> dispatch/分派实验。`0.25×` 仍为 3/14，14/14 ≥0.15。若继续性能工作，先取得用户明确
+> dispatch/分派实验。`0.25×` 仍为 3/14；v0.29.18 阶段记录 14/14 ≥0.15×，1.0.0 最终运行
+> 最慢 0.14×、未复现该阶段值。若继续性能工作，先取得用户明确
 > 的新方向，再按 S2 的判据重新立项。**0.5× 不在 P4**。
 > NFR-2 ② 离散度已于 2026-12-21 放弃，不再作为验收项。P2 用 `test/staging`
 > 的参考对齐做尺子，不进入两个主套件的发布基线。
-> **1.0.0 已完成发布授权，发布验证进行中；条件 5 尚未关闭。** 发布门与 1.0 后事项见
-> [`docs/p5-plan.md`](docs/p5-plan.md)：S0 正在执行，S1–S4 也都还是提案。
+> **1.0.0 已发布并完成验证；条件 5 已关闭。** 发布门与 1.0 后事项见
+> [`docs/p5-plan.md`](docs/p5-plan.md)：S0 已完成，S1–S4 也都还是提案。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
@@ -173,7 +185,7 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 
 ## 3. 下一块的优先级
 
-1.0.0 的发布门（条件 5）已获授权、正在验证，S0–S4 见
+1.0.0 的发布门（条件 5）已完成并关闭；S0 完成记录与 S1–S4 提案见
 [`docs/p5-plan.md`](docs/p5-plan.md)；**S1–S4 没有授权，不自动开始其中任何一批**。下面
 讨论的缺口仍不进这份提案。
 
@@ -242,10 +254,14 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 * `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——
   除了参考实现自己失败的那 6 条之外没有差异。
 * NFR-2（性能）：**2026-12-21 起 ① 的验收地板是 0.10×**（② 离散度于 2026-12-21 放弃、不再作为验收项；③ 自 2026-12-23 起正式豁免为 1.0 门禁、仅作诊断，失败记录保留；④ 阶段目标仍是
-  0.15× → 0.25× → 0.5×）。**v0.29.18 的 `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 实测：
-  ① 14/14 达标**（最慢 `property:polymorphic` 0.15×），③ 通过；**④ 的 0.15× 阶段完成，14/14 达线**
-  （`global:write` 0.20×），**0.25× 仍为 3/14**；v0.29.19 的 P4 S2 完成 11 条的成本测量，
-  判定 no-go、S3 未授权，证据见 `docs/p4-plan.md` §S2。发布验收的 ③ 未通过，自 2026-12-23 起正式豁免为 1.0 门禁、仅作诊断。
+  0.15× → 0.25× → 0.5×）。**1.0.0 最终验收（2026-12-23）**：① 14/14 达标、最慢
+  `property:polymorphic` 0.14×，0.15× 未复现；③ 未通过（exit 4，2 条低于记录值），
+  已豁免为 1.0 门禁、仅作诊断；0.25× 仍为 3/14，S2 no-go、S3 未授权。**历史：v0.29.18**
+  的 `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 实测：① 14/14 达标（最慢
+  `property:polymorphic` 0.15×），③ 通过；④ 的 0.15× 阶段完成，14/14 达线
+  （`global:write` 0.20×），0.25× 仍为 3/14；v0.29.19 的 P4 S2 完成 11 条的成本测量，
+  判定 no-go、S3 未授权，证据见 `docs/p4-plan.md` §S2。v0.29.19 发布验收的 ③ 未通过，
+  自 2026-12-23 起正式豁免为 1.0 门禁、仅作诊断。
   完整 14 行见 `docs/p4-plan.md` §S1 与 `docs/m12-plan.md` 指纹 D 续 9，权威记录在
   `docs/requirements.md` §4；v0.29.3 把 0.10× 地板变更固化。
   2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)）把它从「行不行」收窄成
@@ -678,7 +694,7 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 | 下一轮修什么、为什么这么排 | [`docs/plan-next.md`](docs/plan-next.md)（**已标为历史排期表**，当前的排期看 `docs/m13-plan.md` / `docs/m14-plan.md`） |
 | **M13 的 `Temporal` 工期与门禁** | [`docs/m13-plan.md`](docs/m13-plan.md)（A 期 537/538、门禁 95%；§10.6 是工期实测与估计相反的那一段） |
 | **M14 的 `Intl` 工期、分期门禁、area 归属** | [`docs/m14-plan.md`](docs/m14-plan.md)（§5.6 写明"只看目录名会分错"——64 条 `DateTimeFormat` 失败属于 M13） |
-| **承诺面（哪些 pub 项算 API）** | [`docs/api-surface.txt`](docs/api-surface.txt)（2768 promised / 1109 internal），生成与校验是 `scripts/api-surface.py --check` |
+| **承诺面（哪些 pub 项算 API）** | [`docs/api-surface.txt`](docs/api-surface.txt)（4194 promised / 1125 internal），生成与校验是 `scripts/api-surface.py --check` |
 | Windows 方案的每一步与验收口径 | [`docs/m16-plan.md`](docs/m16-plan.md)（方案 C；§6 第 3 条与 §9.1 是口径） |
 | 宿主层缺口（`std`/`os`） | [`docs/test262-status.md`](docs/test262-status.md) §4.37 / §4.38；测试头注释见 `crates/quickjs-host/tests/` |
 | `std`/`os` 怎么设计的、fd 多路为什么分层 | [`docs/m9-plan.md`](docs/m9-plan.md) |
@@ -827,9 +843,11 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   **S1 完成**（v0.29.18：`global:write` 0.14× → 0.20×，14/14 达到 0.15×，③ 无回退）。
   **S2 完成**（v0.29.19）：对 11 条低于 0.25× 的用例完成可复现成本测量并写 go/no-go；
   **判定 no-go，S3 未授权**。P4 固定清单到此结束。NFR-2 ② 已放弃；0.5× 不在 P4。
-- [ ] **P5 提案**（[`docs/p5-plan.md`](docs/p5-plan.md)）：S0 是 1.0.0 发布门（2026-12-23
-  已获授权，验证中）；S1 分配失败边界、S2 大索引数组、S3 可选 feature/`Interp::execute`
-  体积门禁、S4 test262 重钉试验都尚未授权。
+- [x] **P5 S0：1.0.0 发布门**（[`docs/p5-plan.md`](docs/p5-plan.md)）—— 2026-12-23 授权并
+  完成；发布提交 `0345967`、annotated tag `v1.0.0`、GitHub release、七个 crate 与干净
+  安装冒烟均已验证，条件 5 关闭。
+- [ ] **P5 S1–S4 提案**（[`docs/p5-plan.md`](docs/p5-plan.md)）：S1 分配失败边界、S2 大索引
+  数组、S3 可选 feature/`Interp::execute` 体积门禁、S4 test262 重钉试验都尚未授权。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见

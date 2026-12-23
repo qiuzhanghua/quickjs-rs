@@ -77,9 +77,10 @@ reports `… is not supported by the compiler yet` rather than emitting wrong co
 anything it does not, so an unimplemented construct is a loud error and never a wrong
 answer.
 
-**Pre-1.0**, and `pub` items in this crate have changed in 0.x minors: the bytecode type
-and the opcode table are not frozen, because a new syntax form sometimes needs a new
-instruction. The stability promise is in
+**Pre-1.0 history:** `pub` items in this crate changed in 0.x minors, where the bytecode type
+and opcode table were not frozen because a new syntax form sometimes needed a new
+instruction. From 1.0 the promised `pub` surface is frozen; additions remain subject to the
+compatibility policy. The stability promise is in
 [`docs/compatibility.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/compatibility.md).
 
 [`quickjs-pure`]: https://crates.io/crates/quickjs-pure

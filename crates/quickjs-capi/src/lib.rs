@@ -26,10 +26,9 @@
 //!
 //! # Status
 //!
-//! M15's S2: the value/allocator layer plus the `js_malloc` family of exports. The
-//! remaining symbols are S3–S7 in `docs/m15-plan.md` §5. This crate is `publish = false`
-//! until that surface is complete — a `libquickjs` missing half its symbols is worse than
-//! no `libquickjs`.
+//! All **223** `extern "C"` symbols are exported: 196 behave exactly like the reference,
+//! 17 are partial, and 10 refuse rather than return a wrong answer (see the crate README
+//! for the per-symbol verdicts). The C ABI is part of the frozen 1.0 promise.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]

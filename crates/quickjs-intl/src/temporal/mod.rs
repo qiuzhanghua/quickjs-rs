@@ -1,9 +1,10 @@
 //! The `Temporal` proposal.
 //!
-//! Phase A of `docs/m13-plan.md` covers `Temporal.Instant` and `Temporal.Now` (538 cases).
-//! This module holds the parts whose signatures name a `temporal_rs` type — the binding
-//! layer that turns them into JS objects lives in `quickjs-pure`, on the other side of the
-//! dependency boundary.
+//! `Temporal` is implemented and ships with 1.0.0. This module holds the parts whose
+//! signatures name a `temporal_rs` type; the binding layer that turns them into JS objects
+//! lives in `quickjs-pure`, on the other side of the dependency boundary, and is visible to
+//! JS only with the `temporal` feature and `--experimental`. The plan and completion record
+//! are in `docs/m13-plan.md`.
 //!
 //! # Why the split is where it is
 //!

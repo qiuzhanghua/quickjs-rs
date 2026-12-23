@@ -85,9 +85,10 @@ enum that separates *syntax*, *exception*, and *not implemented*.
 
 ## Status
 
-**Pre-1.0.** The engine executes the language; the *API* is still moving, and 0.x minor
-releases have made breaking changes to it. What that means concretely is in
+**1.0 API frozen 2026-12-23.** The engine executes the language; the promised `pub` surface
+is frozen, and a breaking change needs a major version. The 0.x minors made breaking
+changes and remain pre-1.0 history. What that means concretely is in
 [`docs/compatibility.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/compatibility.md):
-which crates are intended for 1.0, what each promises, and what is explicitly not promised.
+which crates are published as 1.0, what each promises, and what is explicitly not promised.
 
 [quickjs-rs]: https://github.com/qiuzhanghua/quickjs-rs

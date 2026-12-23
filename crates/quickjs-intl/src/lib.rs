@@ -23,25 +23,15 @@
 //! `toLocaleString` is precisely the seam — `temporal_rs` computes "Reiwa 6, March", and
 //! `icu::datetime` lays that out as `令和6年3月15日`.
 //!
-//! # What is here now
+//! # Status
 //!
-//! Phase 0 of [`docs/m14-plan.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/m14-plan.md)
-//! and [`docs/m13-plan.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/m13-plan.md):
-//! the crate boundary, the feature split, and the dependency rules — plus the two smallest
-//! real operations that pin the dependency versions where a test can see them:
+//! ECMA-402 (`Intl`) and `Temporal` are implemented and ship with 1.0.0. They are visible
+//! to JS only when the engine is compiled with the corresponding feature and run with
+//! `--experimental`; the default build exposes neither surface.
 //!
-//! * [`intl::locale`] — `CanonicalizeUnicodeLocaleId`, the operation every ECMA-402 entry
-//!   point starts from (`Intl.getCanonicalLocales`, `resolvedOptions().locale`,
-//!   `Locale.prototype.toString`).
-//! * [`temporal::instant`] — the `Instant` conversions, which are `Temporal`'s
-//!   UTC-only arithmetic and the base phase A of the `Temporal` plan builds on.
-//!
-//! **No JS-visible surface is exposed yet** and nothing in the engine calls this crate: the
-//! constructors, prototypes and argument coercion are the binding layer, and they need the
-//! engine's `Value` type, which lives on the other side of this boundary. A stub that
-//! returned a plausible answer would be worse than an absent one: `Intl.NumberFormat`
-//! answering `"1,234.5"` for every locale passes more tests than it deserves and hides the
-//! ones it fails.
+//! The plan and completion records are `docs/m13-plan.md` for `Temporal` and
+//! `docs/m14-plan.md` for `Intl`; the dependency rules are checked by
+//! `scripts/check-no-engine-deps.sh`.
 //!
 //! # Feature layout
 //!

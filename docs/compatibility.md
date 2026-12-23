@@ -6,8 +6,8 @@ nobody can rely on.
 
 ## Is this 1.0?
 
-**The 1.0 API is frozen as of 2026-12-23, and the version is now 1.0.0 as a release
-candidate.** The frozen baseline is [`api-surface.txt`](api-surface.txt): **4194 promised
+**The 1.0 API is frozen as of 2026-12-23, and 1.0.0 was released on that date.** The
+frozen baseline is [`api-surface.txt`](api-surface.txt): **4194 promised
 items**, SHA-256
 `b7028bf1091abe7ea5bd18208090774b736b20665dcc4171284a38bff2c5e2b4`. The freeze took effect
 that day; **there is no further quiet period to wait out**. Additions remain allowed, but
@@ -17,14 +17,14 @@ The engine is not the reason 1.0 waited. Both test262 suites are at 100% of what
 execute (`test/built-ins` 18406, `test/language` 23740), and the C ABI is 223 `extern "C"`
 exports with a per-symbol verdict: the reference's 211 `JS_*` symbols, plus 11 `js_*` allocator
 entry points and `JS_IsException`. What used to hold 1.0 back — naming the promised surface and
-deciding what to do about one non-functional measurement — is resolved below. Running and
-verifying the release chain is the remaining step.
+deciding what to do about one non-functional measurement — is resolved below. The release
+chain has been run and verified; its evidence is recorded below and in
+[`handoff.md`](../handoff.md).
 
-### What is actually left
+### What was left at the 1.0 review
 
-The 1.0 review left five closure items. The first four are closed as of 2026-12-23; the fifth
-is the release itself and was **authorized on 2026-12-23**. Its verification is recorded by
-the follow-up documentation commit.
+The 1.0 review left five closure items. All five are closed as of 2026-12-23; the release
+itself was **authorized and completed on 2026-12-23**. Verification is recorded below.
 
 1. **The `pub` surface is named, measured, gated, and frozen. — closed 2026-12-23.**
    [`api-surface.txt`](api-surface.txt) is the surface, computed by
@@ -106,10 +106,13 @@ the follow-up documentation commit.
    2026-12-23.** Both are explicitly **not promised for 1.0**, alongside the items in “What is
    not promised” below. Neither is claimed by the conformance figures; a feature being present
    in a proposal suite is not a 1.0 commitment.
-5. **The release chain is authorized and in progress. — authorized 2026-12-23.**
-   The candidate is at version `1.0.0`; the release commit, tag, GitHub release, seven-crate
-   publish, and clean-install smoke test are being executed. Closing items 1–4 was not itself
-   the authorization; the go-ahead came separately and explicitly.
+5. **The release chain ran and was verified. — authorized and closed 2026-12-23.**
+   Release commit `0345967`, annotated tag `v1.0.0`, and GitHub release
+   <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.0> are in place. All seven
+   crates published at `1.0.0`, and a clean-install smoke using those crates (pinned to
+   `=1.0.0`, no path dependencies) passed for `quickjs-pure`, `quickjs-capi`, and
+   `quickjs-intl`; cargo metadata resolved every `quickjs-*` package from crates.io. Closing
+   items 1–4 was not itself the authorization; the go-ahead came separately and explicitly.
 
 The older NFR-9 debug-surface item is closed as well: `-T`/`--trace` was wired to
 the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.
@@ -122,15 +125,15 @@ file.
 
 ## The crates, and what each one is for
 
-| crate | intended for 1.0 | what it is |
+| crate | published as 1.0.0 | what it is |
 |---|---|---|
-| [`quickjs-pure`](https://crates.io/crates/quickjs-pure) | **yes** | the engine; the crate almost everyone wants |
-| [`quickjs-capi`](https://crates.io/crates/quickjs-capi) | **yes** | the C ABI, for hosts written in C or bound from Go/Python |
-| [`quickjs-regexp`](https://crates.io/crates/quickjs-regexp) | **yes** | `RegExp`; usable alone, and the reason the compiler can validate a literal |
-| [`quickjs-parse`](https://crates.io/crates/quickjs-parse) | **yes** | lexer, AST and parser |
-| [`quickjs-compile`](https://crates.io/crates/quickjs-compile) | **yes** | AST to bytecode |
-| [`quickjs-gc`](https://crates.io/crates/quickjs-gc) | **yes** | reference counting with cycle collection |
-| [`quickjs-intl`](https://crates.io/crates/quickjs-intl) | **yes** | the locale and `Temporal` data layer; the one crate allowed a third-party dependency, and **both features are off by default** |
+| [`quickjs-pure`](https://crates.io/crates/quickjs-pure) | **1.0.0** | the engine; the crate almost everyone wants |
+| [`quickjs-capi`](https://crates.io/crates/quickjs-capi) | **1.0.0** | the C ABI, for hosts written in C or bound from Go/Python |
+| [`quickjs-regexp`](https://crates.io/crates/quickjs-regexp) | **1.0.0** | `RegExp`; usable alone, and the reason the compiler can validate a literal |
+| [`quickjs-parse`](https://crates.io/crates/quickjs-parse) | **1.0.0** | lexer, AST and parser |
+| [`quickjs-compile`](https://crates.io/crates/quickjs-compile) | **1.0.0** | AST to bytecode |
+| [`quickjs-gc`](https://crates.io/crates/quickjs-gc) | **1.0.0** | reference counting with cycle collection |
+| [`quickjs-intl`](https://crates.io/crates/quickjs-intl) | **1.0.0** | the locale and `Temporal` data layer; the one crate allowed a third-party dependency, and **both features are off by default** |
 | `quickjs-host` | no — not published | the `std`/`os` module layer of the CLI |
 | `quickjs-aot` | no — not published | ahead-of-time bytecode, unfinished |
 | `quickjs-cli` | no — not published | the `qjs` stand-in |
@@ -148,8 +151,8 @@ and each has its own promise.
 
 - **Minimum supported Rust version: 1.100**, declared as the workspace `rust-version` and used
   by CI. A future increase is a compatibility event and is recorded here.
-- **Semver from 1.0.** A breaking change to a `pub` item is a major version. Today, pre-1.0,
-  0.x minors have carried breaking changes and that is what the 0.x range means.
+- **Semver from 1.0.** A breaking change to a `pub` item is a major version. The 0.x minors
+  carried breaking changes and remain outside the 1.0 promise.
 - **What counts as breaking**: removing or renaming a `pub` item, adding a required argument, a
   new `pub` enum variant on an enum with no `#[non_exhaustive]`, tightening a bound, changing a
   returned error type.

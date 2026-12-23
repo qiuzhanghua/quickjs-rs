@@ -1,13 +1,13 @@
 //! ECMA-402 `Intl`.
 //!
-//! Phase A ships the parts that need **no locale data**: the `Intl` namespace's shared
-//! operations, [`locale`] canonicalization, and the option-reading helpers the format
-//! constructors will use in phases B and C. The formats themselves arrive later, and they
-//! all take a [`LocaleId`](locale::LocaleId) from here.
+//! This module holds the locale data and operations for the `Intl` namespace. The
+//! constructors, prototypes and argument coercion live in `quickjs-pure`, on the other
+//! side of this crate boundary; they are visible to JS only with the `intl` feature and
+//! `--experimental`.
 //!
-//! The split matters for the size budget: `docs/m14-plan.md` §5 puts the whole of phase A
-//! at +92 KB because it only touches `icu::locale` and `icu::decimal`, and the heavy tables
-//! (`datetime`, `calendar`, `collator`) are not linked until something references them.
+//! The split keeps this crate the only one allowed to pull third-party code. Feature and
+//! dependency rules are checked by `scripts/check-no-engine-deps.sh`; the plan and
+//! completion record are in `docs/m14-plan.md`.
 
 pub mod available;
 pub mod casemap;

@@ -84,7 +84,8 @@ have been allocated, and `live_count` / `allocated_bytes` make the heap observab
 Part of the [quickjs-rs] project — a from-scratch Rust implementation of
 [QuickJS](https://github.com/bellard/quickjs). It is usable on its own, and it is the crate
 whose API is closest to stable: `Heap`/`Gc`/`WeakGc`/`Trace`/`Tracer` have not changed in
-many minor releases. **Pre-1.0** regardless — see
+many minor releases. **1.0 stable line:** the promised `pub` surface is frozen as of
+2026-12-23, and a breaking change needs a major version (the 0.x history remains pre-1.0) — see
 [`docs/compatibility.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/compatibility.md).
 
 [`quickjs-pure`]: https://crates.io/crates/quickjs-pure

@@ -8,7 +8,7 @@
 1.0 的五项关闭条件在 2026-12-23 收口：API surface 已命名、测量、门禁并冻结；NFR-2 ③
 **正式豁免为 1.0 门禁**（决定不等于通过，它仍未通过）；`Date.prototype.toTemporalInstant`
 已实现；`decorators` 与 `tail-call-optimization` 明确不承诺；发布链由本版执行，tag、
-GitHub release、七个 crate 与干净安装的验证由随后的文档提交记录。
+GitHub release、七个 crate 与干净安装的验证已于 2026-12-23 完成，条件 5 当日关闭。
 
 ### 改了什么
 
@@ -32,13 +32,17 @@ GitHub release、七个 crate 与干净安装的验证由随后的文档提交�
   `--experimental` 时 `test/built-ins` **23040/23040**、`test/staging` **1350/1387**
   （37 fail：36 wrong + 1 hang；100 skip）、`test/intl402` **3386/3394**（8 条已知
   ICU4X 2.4 CLDR 数据缺口），两种口径的 staging parity gap 都是 0。
-- `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 的 ① 通过：14/14 至少 0.10×，14/14 至少
-  0.15×，`0.25×` 仍为 3/14。**③ 仍未通过（exit 4）**：本机最终候选上
+- `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 的 ① 通过：14/14 至少 0.10×；最慢
+  `property:polymorphic` **0.14×**（v0.29.18 记录的 0.15× 在本次运行未复现），
+  `0.25×` 仍为 3/14。**③ 仍未通过（exit 4）**：本机最终候选上
   `dispatch:empty-loop` 0.76×（记录 0.92×）、`string:concat` 0.55×（记录 0.76×）低于
   记录值，NFR-2 ② 已放弃。③ 已豁免为 1.0 门禁、仅作诊断；失败记录保留，不写成“无回退”。
 - 发布链：annotated tag `v1.0.0`、GitHub release、`quickjs-gc` / `quickjs-parse` /
   `quickjs-regexp` / `quickjs-compile` / `quickjs-intl` / `quickjs-pure` /
   `quickjs-capi` 七个 1.0.0 crate 与干净安装冒烟的验证记录见 `handoff.md`。
+- 发布后更正（2026-12-23）：`v1.0.0` tag 与最初的 GitHub release notes 把 ① 写成
+  “14/14 至少 0.15×”；最终验收日志的最慢项是 0.14×，该表述不实。tag 不移动；
+  GitHub release notes 与本文已更正，失败记录保持。
 
 ## v0.29.19 — 2026-12-23
 

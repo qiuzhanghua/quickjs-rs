@@ -26,15 +26,18 @@ the host syscall layer. Both constraints on it are checked by
 
 ## Status
 
-**Phase 0: the crate boundary only.** No ECMA-402 or `Temporal` surface is exposed yet,
-and nothing in the engine calls this crate. The plans are
-[`docs/m14-plan.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/m14-plan.md)
+**ECMA-402 and `Temporal` are implemented and ship with 1.0.0.** Both features are off by
+default; when the engine is built with `intl` and/or `temporal` and run with
+`--experimental`, the corresponding JS surface is enabled. The plans and completion records
+are in [`docs/m14-plan.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/m14-plan.md)
 for `Intl` and
 [`docs/m13-plan.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/m13-plan.md)
 for `Temporal`.
 
-The empty modules are deliberate. A stub that answers `"1,234.5"` for every locale passes
-more tests than it deserves and hides the ones it would fail.
+With no features this crate compiles to an empty rlib and its dependency closure is empty,
+so the default engine build still pulls no third-party crate. Its implementation is not a
+stub: the data and semantics are real, and the JS bindings stay behind the feature and
+runtime switches above.
 
 ## Why not write it
 
