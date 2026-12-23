@@ -11,7 +11,7 @@ behaviour matches.
 
 ```toml
 [dependencies]
-quickjs-compile = "1.0.0"
+quickjs-compile = "1.0.1"
 ```
 
 The package is `quickjs-compile` but the library is `js_compile`:

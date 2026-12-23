@@ -26,7 +26,7 @@ the host syscall layer. Both constraints on it are checked by
 
 ## Status
 
-**ECMA-402 and `Temporal` are implemented and ship with 1.0.0.** Both features are off by
+**ECMA-402 and `Temporal` are implemented and ship from 1.0.0 onward.** Both features are off by
 default; when the engine is built with `intl` and/or `temporal` and run with
 `--experimental`, the corresponding JS surface is enabled. The plans and completion records
 are in [`docs/m14-plan.md`](https://github.com/qiuzhanghua/quickjs-rs/blob/main/docs/m14-plan.md)

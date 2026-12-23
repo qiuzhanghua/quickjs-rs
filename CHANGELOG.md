@@ -1,3 +1,33 @@
+## v1.0.1 — 2026-12-23
+
+**1.0.1：文档修正 patch。** 1.0 的公开 API、C ABI、引擎语义与 test262 数字均不变；本版
+只把 1.0.0 之后在 `main` 上的文档更正装进发布包，修正 crate README 的 1.0 状态表述，
+以及 1.0.0 验收记录中被写错的 bench 表述。**patch**。
+
+### 为什么
+
+1.0.0 的发布包（以及 crates.io 上 1.0.0 页面）里，四个 crate README 的 Status 仍写着
+“Pre-1.0”，而 API 已在 2026-12-23 冻结；同一批发布文档还把 bench ① 写成
+“14/14 至少 0.15×”，最终验收的最慢项实际是 0.14×。已发布的 tag 与 crate 版本不可修改，
+所以用 1.0.1 携带 `main` 上的更正。失败记录（③ exit 4）与既有豁免不变，不写成“无回退”。
+
+### 改了什么
+
+- 版本与内部依赖 pin 从 1.0.0 升到 1.0.1；五个 crate README 的安装示例同步。
+- crate README 的 1.0 状态与非包内文档整理为 2026-12-23 的冻结事实；1.0.1 包内 README
+  不再把“Pre-1.0”写成当前状态。
+- 1.0.0 的 CHANGELOG/README 中 bench ① 改为 14/14 至少 0.10×、最慢
+  `property:polymorphic` 0.14×；③ 的 exit 4 与两条低于记录值的失败保留。**没有引擎源码、
+  公开 API、C ABI 或 test262 skip 改动。**
+
+### 验收
+
+- `./scripts/check.sh` exit 0；`verify-claims` 47/47、`api-surface` 4194 promised +
+  1125 internal、`check-versions` workspace 1.0.1 且内部 pin 一致。
+- 1.0.1 发布包内 `crates/quickjs-pure/README.md` 的 Status 为
+  `**1.0 API frozen 2026-12-23.**`，不再是 `**Pre-1.0.**`；七个 crate 的 1.0.1 tarball、
+  tag、GitHub release 与干净安装验证由发布流程执行，结果记录在 `handoff.md`。
+
 ## v1.0.0 — 2026-12-23
 
 **1.0.0：API 冻结后的第一个稳定版。** 公开承诺是
