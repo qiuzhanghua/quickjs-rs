@@ -6,15 +6,17 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v0.29.18**（P4 S1：`global:write` 从 0.14× 抬到 0.20×，
-  NFR-2 的 0.15× 阶段 14/14 完成；`put_global` 借用固定不变的名字并走纯净全局写缓存）；
+- **最后一个发布是 v0.29.19**（P4 S2：11 条低于 0.25× 的用例完成可复现成本测量，判定
+  no-go，S3 未授权；没有引擎改动，`0.25×` 仍为 3/14）；本机发布验收的 bench ③ **未通过**
+  （`bench.sh --assert` exit 4，最后一次完整运行 3 条低于记录基线；v0.29.18 tag 同样重建
+  `dispatch:empty-loop` 也是 0.76×，记录基线在当前机器状态/链接布局下不可复现）；
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1348/1384**
-- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.18 的 tag、GitHub release、7 个 crate 已校验）
-- 发布校验（2026-12-23）：annotated tag `v0.29.18` → release commit `14edd7b`；GitHub release
-  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.18>；7 个 crate 的 crates.io
-  API 逐项确认 `0.29.18` 且未 yank
+- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.19 的 tag、GitHub release、7 个 crate 已校验）
+- 发布校验（2026-12-23）：annotated tag `v0.29.19` → release commit `7647659`；GitHub release
+  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.19>；7 个 crate 的 crates.io
+  API 逐项确认 `0.29.19` 且未 yank
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
@@ -45,12 +47,13 @@ FAIL 的 parity gap 从 78 条降到 0，C1–C7 全部完成（清单与完成�
 S2（C ABI 全部 `extern "C"` 入口的 `catch_unwind` 边界，v0.29.16 完成）、
 S3（执行期与资源压力 fuzz，v0.29.17 完成）。**P3 三批全部完成**。**P4 的固定清单在
 [`docs/p4-plan.md`](docs/p4-plan.md)**：S1（`global:write` 收口，v0.29.18 完成）、
-S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 完成并判 no-go）、S3 未授权。
+S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 完成并判 no-go，发布验收
+③ 未通过）、S3 未授权。
 **注意 NFR-2 ②（离散度）已于 2026-12-21 放弃，不应再作为 P3 的验收项。**
 
 **每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。曾经有过
-"提交了但忘了发"的情况，用户会问。**v0.29.18 已发布**，`main` 上没有压着的提交；
-`CHANGELOG` 顶部就是 `## v0.29.18` 段。
+"提交了但忘了发"的情况，用户会问。**v0.29.19 已发布**，`main` 上没有压着的提交；
+`CHANGELOG` 顶部就是 `## v0.29.19` 段。
 
 ## 2. 当前数字（已实测，非估算）
 
