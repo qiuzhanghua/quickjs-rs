@@ -177,7 +177,8 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > NFR-2 ② 离散度已于 2026-12-21 放弃，不再作为验收项。P2 用 `test/staging`
 > 的参考对齐做尺子，不进入两个主套件的发布基线。
 > **1.0.1 文档修正 patch 已发布并完成验证；条件 5 已关闭。** 发布门与 1.0 后事项见
-> [`docs/p5-plan.md`](docs/p5-plan.md)：S0 已完成，S1–S4 也都还是提案，仍未授权。
+> [`docs/p5-plan.md`](docs/p5-plan.md)：S0 已完成；**P5 S1.1–S1.2（分配点清单 + 测试注入器）
+> 已完成**，S1.3–S1.4 与 S2–S4 仍未授权。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
@@ -200,8 +201,8 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 ## 3. 下一块的优先级
 
 1.0.0 的发布门（条件 5）已完成并关闭；S0 完成记录与 S1–S4 提案见
-[`docs/p5-plan.md`](docs/p5-plan.md)；**S1–S4 没有授权，不自动开始其中任何一批**。下面
-讨论的缺口仍不进这份提案。
+[`docs/p5-plan.md`](docs/p5-plan.md)；**S1.1–S1.2 已完成；S1.3–S1.4 与 S2–S4 没有授权，
+不自动开始其中任何一批**。下面讨论的缺口仍不进这份提案。
 
 **分母里没有失败可聚了**——`test/language` 23740/23740。所以这一节从「修什么」变成
 「还能往哪儿走」，以及「哪些东西不许动」。
@@ -863,8 +864,13 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 - [x] **1.0.1 文档修正 patch**（2026-12-23）—— 发布提交 `8147aae`、annotated tag
   `v1.0.1`、GitHub release、七个 crate 与干净安装冒烟均已验证；只修正 1.0.0 包内
   README/bench 文档，不改引擎/API，不授权 S1–S4。
-- [ ] **P5 S1–S4 提案**（[`docs/p5-plan.md`](docs/p5-plan.md)）：S1 分配失败边界、S2 大索引
-  数组、S3 可选 feature/`Interp::execute` 体积门禁、S4 test262 重钉试验都尚未授权。
+- [x] **P5 S1.1–S1.2：分配点清单与测试注入器**（[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）
+  —— 2026-12-23 授权并完成；默认引擎 14 个显式 fallible 入口，C1–C12 未覆盖/保留边界；
+  `alloc_failure` 父子进程注入器；仅 `padStart` 第一个 buffer 实测，不修引擎。
+- [ ] **P5 S1.3–S1.4**：按类修复（数组/字符串/属性表/`Map`/`Set`/解析编译等）与 `Gc`
+  对象图 spike 尚未授权。
+- [ ] **P5 S2–S4 提案**（[`docs/p5-plan.md`](docs/p5-plan.md)）：S2 大索引数组、S3 可选
+  feature/`Interp::execute` 体积门禁、S4 test262 重钉试验尚未授权。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见

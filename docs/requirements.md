@@ -300,7 +300,7 @@ S2 于 v0.29.19 判定 no-go、S3 未授权，见 `docs/p4-plan.md` §S2；③ �
 
 ---
 
-**NFR-6 的宿主例外（两处）**
+**NFR-6 的宿主例外与测试例外**
 
 **其一：`quickjs-host/src/env.rs`**
 
@@ -336,6 +336,13 @@ S2 于 v0.29.19 判定 no-go、S3 未授权，见 `docs/p4-plan.md` §S2；③ �
 机制上有个实测结论：**`rustix` 1.1.6 把 `runtime` 模块标成 `pub(crate)`**，
 `kernel_sigaction` 对外不可达。改用 `libc::signal`——它本来就是宿主层的声明依赖
 且参考调的就是 `signal(3)`。
+
+**测试专用例外（S1.2）**
+
+`crates/quickjs-pure/tests/alloc_failure.rs` 的分配失败注入器需要
+`unsafe impl GlobalAlloc`；它只编译进该 integration test，不进入库或生产二进制。
+`scripts/check-unsafe.sh` 将这个文件单独列入白名单并注明理由。S1.2 不新增生产
+`unsafe`，也没有运行期全局分配器开关。
 
 ---
 

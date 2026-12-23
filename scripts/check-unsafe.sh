@@ -84,6 +84,15 @@ crates/quickjs-capi/tests/objects.rs
 crates/quickjs-capi/tests/symbols.rs
 "
 
+# `crates/quickjs-pure/tests/alloc_failure.rs` is S1.2's test-only allocation-failure
+# injector. Its `#[global_allocator]` must be a process-wide allocator to make `alloc`
+# return null on a controlled request, so it necessarily contains `unsafe impl
+# GlobalAlloc`; the file is compiled only into that integration test, not into the
+# library or any production binary.
+allowed="$allowed
+crates/quickjs-pure/tests/alloc_failure.rs
+"
+
 # The four host exceptions, each with its argument in the file itself:
 #
 #   env.rs    — `setenv(3)` has no safe wrapper in any available crate.
