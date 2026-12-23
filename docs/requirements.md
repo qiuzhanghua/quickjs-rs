@@ -1,6 +1,8 @@
 # quickjs-rs 需求分析（纯 Rust 重写 QuickJS）
 
-> 状态：v1.0 —— M0–M6 已完成（`qjs` 能执行 JS 与 ES 模块）；v0.5.0 已发布
+> 状态：**1.0 的范围与 API 已冻结（2026-12-23），1.0.0 尚未发布**；当前最后发布为 v0.29.19。
+> M0–M6 的原始 v1.0 范围（能执行 JS 与 ES 模块）早已完成，后续范围与里程碑以本文各节及
+> `docs/compatibility.md` 为准。NFR-2 ③ 已于 2026-12-23 正式豁免为 1.0 门禁，仅作诊断（见 §4）。
 > 上游基线：`https://github.com/bellard/quickjs` `master`，`VERSION = 2026-06-04`
 
 ---
@@ -29,6 +31,8 @@
 
 语言能力（`doc/quickjs.texi` + `Changelog`）：
 - 近乎完整 **ES2025**（含 Annex B、Unicode），未实现：尾调用、`Atomics.waitAsync`。
+  **1.0 明确不承诺 `decorators` 与 `tail-call-optimization`**（见
+  [`compatibility.md`](compatibility.md) 的“What is not promised”）。
 - 全量 ES6 模块（含 TLA、动态 `import()`、JSON 模块 + import attributes、循环导入）。
 - 自有字节码格式 + `JS_WriteObject/JS_ReadObject` 序列化（qjsc 的 AOT 基础）。
 - GC = **引用计数 + 循环回收**（确定性释放、内存占用低）。
@@ -164,6 +168,9 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
   （tag 在 bit 47 以上），而头文件里的 `JS_DupValue`/`JS_FreeValue` 是 `static inline`，
   会直接读写载荷指针 `-4` 处的 `ref_count`，所以这层必须**位兼容**而不是边界转换，
   见 [`m15-plan.md`](m15-plan.md) §2。
+- 实际动态导出共 **223 个**：上述 211 个参考 `JS_*` 符号，加 11 个 `js_*` 分配器入口和
+  1 个 `JS_IsException`（头文件里的 `static inline`，为 Rust 调用方导出；这是唯一一个参考
+  实现不需要导出的条目）。逐符号表与计数断言见 `crates/quickjs-capi/tests/symbols.rs`。
 - 目的：让现有 C/其他语言绑定（如 `quickjs-ng` 用户、Go/Python 绑定）可直接链接替换。
 - 代价：值表示被 ABI 绑死 → 放在独立 crate，内部用 `Value ↔ JSValue` 转换，仅牺牲少量性能。
 - 验收：用上游 `examples/*.c`、`tests/bjson.c` 编译链接通过并运行一致。实测这三个文件只用到
@@ -177,7 +184,7 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 | 编号 | 要求 | 验收方式 |
 |---|---|---|
 | NFR-1 | **纯 Rust**：默认构建不调用 C 编译器、不链接 C 代码；`cargo build` 即可 | CI 在无 clang 容器内构建通过 |
-| NFR-2 | 性能（对着本机 C 版 `qjs`，14 个用例）：**① 每用例 ≥ 0.10×**；**② 离散度：2026-12-21 放弃，不再作为验收项**（原“最慢一档 ≥ 最快一档的一半”取消；`bench.sh` 仍打印最慢/最快比值，仅作诊断）；**③ 不回退**（任何用例不得低于 `docs/m12-plan.md` §4 记录的值）；**④ 阶段目标 0.15× → 0.25× → 0.5×**；启动 < 2 ms。**当前状态（2026-12-23，v0.29.18 实测，S2 于 v0.29.19 完成，见 `docs/p4-plan.md` §S1、§S2）：① 达标（14/14，最慢 `property:polymorphic` 0.15×）；④ 的 0.15× 阶段目标完成（14/14，`global:write` 0.20×）；0.25× 仍为 3/14，S2 对余下 11 条完成测量并判定 no-go，S3 未授权；本轮发布验收 ③ 未通过（见下表）**。见下方"NFR-2 的已知缺口"（2026-12-16 的两个 spike 见 [`docs/spikes/`](spikes/README.md)） | `scripts/bench.sh --assert`（① 与 ③ 判定，② 已放弃；墙钟阈值不进 `check.sh`，见下）+ `scripts/verify-claims.py` 校验公开数字 |
+| NFR-2 | 性能（对着本机 C 版 `qjs`，14 个用例）：**① 每用例 ≥ 0.10×**；**② 离散度：2026-12-21 放弃，不再作为验收项**（原“最慢一档 ≥ 最快一档的一半”取消；`bench.sh` 仍打印最慢/最快比值，仅作诊断）；**③ 不回退（2026-12-23 起豁免为 1.0 门禁，仅作诊断）**（任何用例不得低于 `docs/m12-plan.md` §4 记录的值）；**④ 阶段目标 0.15× → 0.25× → 0.5×**；启动 < 2 ms。**当前状态（2026-12-23）：① 达标（14/14，最慢 `property:polymorphic` 0.15×）；④ 的 0.15× 阶段目标完成（14/14，`global:write` 0.20×）；0.25× 仍为 3/14，S2 对余下 11 条完成测量并判定 no-go，S3 未授权；本轮发布验收 ③ 未通过，但 ③ 自 2026-12-23 起正式豁免为 1.0 门禁、仅作诊断（失败数据保留在下表；见 `docs/p4-plan.md` §S1、§S2）**。见下方"NFR-2 的已知缺口"（2026-12-16 的两个 spike 见 [`docs/spikes/`](spikes/README.md)） | `scripts/bench.sh --assert`（仍判定 ① 与 ③，② 已放弃；但 ③ 自 2026-12-23 起仅作诊断，1.0 门禁已豁免；脚本在 ③ 失败时仍会 exit 4。墙钟阈值不进 `check.sh`，见下）+ `scripts/verify-claims.py` 校验公开数字 |
 | NFR-3 | 内存：空 Runtime < 1 MB；`--memory-limit` 精确生效（超限抛 `InternalError: out of memory`） | 内存测试 + `-d` 统计对比。**两条都已接线**：`--memory-limit` 早已逐字节对拍过；`-d` 从「解析了但无人读」改成参考形状的报告（第 2 批，2026-12-03），`shapes` 一行恒 0 并标 `(not modelled)`，见 [`test262-status.md`](test262-status.md) §4.37 |
 | NFR-4 | 确定性释放：`Rc` 语义，作用域结束即释放；循环引用由周期性 collector 回收（对齐上游 RD/GC 行为） | 析构计数器测试（finalizer 触发时机） |
 | NFR-5 | 无 panic 逃逸：宿主回调 panic 转为 `InternalError`；`catch_unwind` 边界；`--stack-size` 防爆栈 | fuzz + 深递归测试。**当前进度（v0.29.17，P3 S3 完成）**：Rust `HostFn` 的 panic 已在统一分派点转为可 catch 的 `InternalError`；解析器有确定性 mutation smoke fuzz 与 10,000 层深嵌套/递归链回归测试；C ABI 全部 223 个 `extern "C"` 导出经 `ffi::guard` 的 `catch_unwind` 边界并按返回形状取 fallback，有 context 时记 pending `InternalError`，默认 panic hook 仍输出诊断；执行期有默认 `cargo test` 里的 `runtime_fuzz`（30 个压力片段 + 96 个种子变异 case，内存/栈/interrupt 预算），生成器与 async 的原生栈递归、GC 深链递归释放、ArrayBuffer/TypedArray 记账与长度边界、bjson 反序列化 OOM 均有回归测试；可选语料执行 fuzz 是 [`scripts/fuzz-execute.py`](../scripts/fuzz-execute.py)。见 [`docs/p3-plan.md`](p3-plan.md) |
@@ -195,12 +202,25 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 “最慢一档 ≥ 最快一档的一半”不再是验收项，`bench.sh` 仍打印最慢/最快比值，仅作诊断；④ 阶段
 目标仍写 0.15× → 0.25× → 0.5×。下面记的是当前实测和剩余距离。
 
+**2026-12-23 决定：③ 正式豁免为 1.0 门禁，仅作诊断。** 豁免不是通过：③ 仍未通过，下面的
+失败测量与历史记录不改写、不删除。理由如下。
+
+- ① 已在 0.10× 地板达标（14/14），④ 的 0.15× 阶段目标也已完成，② 已于 2026-12-21 放弃；
+  本轮发布验收中未通过的是 ③。
+- v0.29.19 的 ③ 失败（`bench.sh --assert` exit 4）记录为 3 条用例低于各自记录基线的 15%
+  容差下限。在当前机器上按同一方式重建 v0.29.18 tag，`dispatch:empty-loop` 同样是 0.76×，
+  而 v0.29.19 没有引擎源码改动。这**不能证明存在 v0.29.19 引入的引擎回退**，但也不能宣称
+  “无回退”：记录基线在当前机器状态/链接布局下不可复现。
+- 剩下的性能距离是架构性的，不是再叠一轮小优化能消掉的（见本节下方的 spike、`execute` 自耗
+  与 `m12-plan` 的测量）。项目决定不让这项测量继续阻断 1.0；③ 继续由 `bench.sh --assert`
+  测量并保留诊断价值，`check.sh` 的墙钟定位也不变。**这不构成 1.0 已发布的决定。**
+
 | 判定 | 现在 | 差多少 |
 |---|---|---|
 | ① 每用例 ≥ 0.10× | **14 个全达标**（v0.29.18 实测，见 `docs/p4-plan.md` §S1）：最慢 `property:polymorphic` 0.15×，`global:write` 0.20×；其余均 ≥0.15 | 地板已过；0.15× 阶段目标也已过 |
 | ② 离散度（已放弃） | 最慢 0.15、最快 **0.75**（v0.29.18 发布验收时为 1.00；原门槛 0.50）；比值继续打印，仅作诊断 | 不再是验收项 |
-| ③ 不回退 | **本轮未通过**：`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 多次 exit 4；最后一次完整运行 `dispatch:empty-loop` 0.75×、`call:recursion` 0.16×、`string:concat` 0.60× 低于各自记录值的 15% 容差下限。v0.29.18 tag 在当前机器重建 empty-loop 也是 0.76×；v0.29.19 无引擎源码改动，详见 `CHANGELOG.md` | 记录基线在当前机器状态/链接布局下不可复现；不是本版引入的引擎回退 |
-| ④ 阶段目标 | **0.15× 这一档完成**（14/14，最慢 0.15×；`global:write` 0.20×）；**0.25× 仍只有 3/14**（本轮 `dispatch:empty-loop` 0.75、`string:concat` 0.65、`object:allocate` 0.32；v0.29.18 发布验收时为 0.88 / 1.00 / 0.32），其余 11 条已由 P4 S2 测量并判 no-go（v0.29.19），S3 未授权 | 0.25× 的距离与 no-go 证据见 `docs/p4-plan.md` §S2；本轮未过的是 ③，不是 0.25× 条数 |
+| ③ 不回退（**2026-12-23 起豁免为 1.0 门禁，仅作诊断**） | **本轮未通过**：`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 多次 exit 4；最后一次完整运行 `dispatch:empty-loop` 0.75×、`call:recursion` 0.16×、`string:concat` 0.60× 低于各自记录值的 15% 容差下限。v0.29.18 tag 在当前机器重建 empty-loop 也是 0.76×；v0.29.19 无引擎源码改动，详见 `CHANGELOG.md` | 记录基线在当前机器状态/链接布局下不可复现；无证据归因于 v0.29.19 的引擎改动；**豁免不改变“未通过”这一事实** |
+| ④ 阶段目标 | **0.15× 这一档完成**（14/14，最慢 0.15×；`global:write` 0.20×）；**0.25× 仍只有 3/14**（本轮 `dispatch:empty-loop` 0.75、`string:concat` 0.65、`object:allocate` 0.32；v0.29.18 发布验收时为 0.88 / 1.00 / 0.32），其余 11 条已由 P4 S2 测量并判 no-go（v0.29.19），S3 未授权 | 0.25× 的距离与 no-go 证据见 `docs/p4-plan.md` §S2；本轮未过的是 ③（已豁免为 1.0 门禁，仅作诊断），不是 0.25× 条数 |
 
 **为什么"再攒几个小改动"不成立**，依据是自耗采样（`call:recursion`，CPU 采样 5 秒）：
 
@@ -269,7 +289,7 @@ IPC 0.97（`dispatch:empty-loop` 0.37 → 0.68×）。**v0.27.0 又把剩下的 
 数字必须与实测一致，由 `verify-claims.py` 把关。剩余缺口是 ④ 的阶段目标：M17 平帧
 （v0.29.6）把 `call:recursion` 抬到 0.20×，v0.29.18 的 P4 S1 再把 `global:write` 抬到
 0.20×，**0.15× 这一档已 14/14 完成**；**0.25× 仍只有 3/14**，其余 11 条已由 P4 S2 测量，
-S2 于 v0.29.19 判定 no-go、S3 未授权，见 `docs/p4-plan.md` §S2；③ 的回归闸门不变。
+S2 于 v0.29.19 判定 no-go、S3 未授权，见 `docs/p4-plan.md` §S2；③ 的回归测量保留为诊断，2026-12-23 起正式豁免为 1.0 门禁。
 （2026-12-16 起：平帧已有量过的候选并已落地；
 换分派形状已量过否决；「每条记录 2.3×」已定位并修到 1.07×。全部数字与跑法见
 [`docs/spikes/`](spikes/README.md)、`m12-plan.md` 指纹 D 续 4–续 9、`docs/m17-plan.md`。）

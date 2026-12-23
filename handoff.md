@@ -10,10 +10,17 @@
   no-go，S3 未授权；没有引擎改动，`0.25×` 仍为 3/14）；本机发布验收的 bench ③ **未通过**
   （`bench.sh --assert` exit 4，最后一次完整运行 3 条低于记录基线；v0.29.18 tag 同样重建
   `dispatch:empty-loop` 也是 0.76×，记录基线在当前机器状态/链接布局下不可复现）；
+  **2026-12-23 决定：NFR-2 ③ 正式豁免为 1.0 门禁，仅作诊断**（失败历史保留，见
+  `docs/requirements.md` §4）；
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1348/1384**
-- 工作树：干净；`main` 与 `gh/main` 一致（v0.29.19 的 tag、GitHub release、7 个 crate 已校验）
+- **1.0 状态（2026-12-23）**：API 已冻结（基线 4194 promised items，
+  `docs/compatibility.md`）；五项关闭条件中前四项已关闭，**发布链（第五项）等待明确授权**，
+  1.0.0 尚未发布。
+- 工作树：**本批 1.0 收口改动未提交**（`Date.prototype.toTemporalInstant` 与相关文档），
+  等待审阅；按用户要求**未 commit、未打 tag、未发布**，版本仍为 `0.29.19`。`main` 与
+  `gh/main` 在 HEAD 上一致（v0.29.19 的 tag、GitHub release、7 个 crate 已校验）
 - 发布校验（2026-12-23）：annotated tag `v0.29.19` → release commit `7647659`；GitHub release
   <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v0.29.19>；7 个 crate 的 crates.io
   API 逐项确认 `0.29.19` 且未 yank
@@ -51,9 +58,11 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 ③ 未通过）、S3 未授权。
 **注意 NFR-2 ②（离散度）已于 2026-12-21 放弃，不应再作为 P3 的验收项。**
 
-**每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。曾经有过
-"提交了但忘了发"的情况，用户会问。**v0.29.19 已发布**，`main` 上没有压着的提交；
-`CHANGELOG` 顶部就是 `## v0.29.19` 段。
+**常规流程是每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。
+曾经有过"提交了但忘了发"的情况，用户会问。v0.29.19 已发布，在本批之前 `main` 上没有压着
+的提交。**但本批（2026-12-23）按用户明确要求只保留本地候选：不 commit、不打 tag、
+不 push/publish、不运行 `release.sh`；版本仍是 `0.29.19`。发布链是 1.0 的第五个关闭条件，
+故意保持未关闭，等待明确授权。** `CHANGELOG` 顶部是 1.0 状态注记，其后是 `## v0.29.19` 段。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -141,6 +150,8 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > 的新方向，再按 S2 的判据重新立项。**0.5× 不在 P4**。
 > NFR-2 ② 离散度已于 2026-12-21 放弃，不再作为验收项。P2 用 `test/staging`
 > 的参考对齐做尺子，不进入两个主套件的发布基线。
+> **1.0.0 尚未发布，条件 5 仍开放。** 发布门与 1.0 后事项见
+> [`docs/p5-plan.md`](docs/p5-plan.md)：S0 需要明确的发布授权，S1–S4 也都还是提案。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
@@ -151,13 +162,19 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > 要动它们只能自己生成 CLDR 子集，而那是 `docs/m14-plan.md` §6 写死不做的。
 > **不要**为了凑数去放宽跳过判据（§3.2）。
 >
-> **实验模式的 `built-ins` 是另一组数字**：`QJS_EXPERIMENTAL=1` 下全量
-> **23032/23040**（8 fail、856 unsupported，v0.29.6）。8 条**全部**是
-> `Date/prototype/toTemporalInstant/*`——缺 `Date.prototype.toTemporalInstant`。这是实验
-> 模式独立的已知缺口，**不进入默认口径的发布数字**（默认构建 `test/built-ins`
-> 18406/18406，5490 unsupported）。
+> **实验模式是另一组数字**：`QJS_EXPERIMENTAL=1` 下，2026-12-23 实测 `built-ins`
+> **23040/23040**（0 fail、856 unsupported），`staging` **1350/1387**（37 fail：36 wrong +
+> 1 hang，100 skip），对参考实现逐用例分类的 **parity gap 0**（38 ours ahead、37 both fail）。
+> 原先 `built-ins` 的 8 条 `Date/prototype/toTemporalInstant/*` 已随
+> `Date.prototype.toTemporalInstant` 实现而通过（需要 `temporal` feature 编译并加
+> `--experimental`；默认构建与默认运行期仍不暴露该方法）。这些数字**不进入默认口径的发布
+> 数字**（默认构建 `test/built-ins` 18406/18406，5490 unsupported；`staging` 默认
+> 1348/1384，parity gap 0）。
 
 ## 3. 下一块的优先级
+
+1.0.0 的发布门（条件 5）仍开放，S0–S4 见 [`docs/p5-plan.md`](docs/p5-plan.md)；**没有授权就
+不执行发布，也不自动开始其中任何一批**。下面讨论的缺口仍不进这份提案。
 
 **分母里没有失败可聚了**——`test/language` 23740/23740。所以这一节从「修什么」变成
 「还能往哪儿走」，以及「哪些东西不许动」。
@@ -223,11 +240,11 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 
 * `scripts/realworld.sh` 与 `oracle/quickjs-master/tests/*.js`：**91/97、零 known gap**——
   除了参考实现自己失败的那 6 条之外没有差异。
-* NFR-2（性能）：**2026-12-21 起 ① 的验收地板是 0.10×**（② 离散度于 2026-12-21 放弃、不再作为验收项，③ 不回退不变，④ 阶段目标仍是
+* NFR-2（性能）：**2026-12-21 起 ① 的验收地板是 0.10×**（② 离散度于 2026-12-21 放弃、不再作为验收项；③ 自 2026-12-23 起正式豁免为 1.0 门禁、仅作诊断，失败记录保留；④ 阶段目标仍是
   0.15× → 0.25× → 0.5×）。**v0.29.18 的 `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 实测：
   ① 14/14 达标**（最慢 `property:polymorphic` 0.15×），③ 通过；**④ 的 0.15× 阶段完成，14/14 达线**
   （`global:write` 0.20×），**0.25× 仍为 3/14**；v0.29.19 的 P4 S2 完成 11 条的成本测量，
-  判定 no-go、S3 未授权，证据见 `docs/p4-plan.md` §S2。
+  判定 no-go、S3 未授权，证据见 `docs/p4-plan.md` §S2。发布验收的 ③ 未通过，自 2026-12-23 起正式豁免为 1.0 门禁、仅作诊断。
   完整 14 行见 `docs/p4-plan.md` §S1 与 `docs/m12-plan.md` 指纹 D 续 9，权威记录在
   `docs/requirements.md` §4；v0.29.3 把 0.10× 地板变更固化。
   2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)）把它从「行不行」收窄成
@@ -335,7 +352,7 @@ cargo build --release             # 全工作区，不只是 -p quickjs-cli
     ./scripts/m15-capi.sh --embed && ./scripts/m15-capi.sh --header
 
 ./scripts/check.sh                # 提交前的门禁，全绿就说明接手正确
-./scripts/bench.sh --assert       # NFR-2 ③；换了机器先按 §5.0 重测基线
+./scripts/bench.sh --assert       # NFR-2 ③；2026-12-23 起豁免为 1.0 门禁、仅作诊断（仍会 exit 4）；换机器先按 §5.0 重测基线
 
 # 两个不进基线的套件（要 feature，会编一次带 intl+temporal 的 qjs）
 QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402
@@ -357,7 +374,7 @@ all 47 published numbers match what the suites measure
 在 Linux 上才真跑。此前没有这道平台判断，macOS 上 `check.sh` 直接死在
 `m15-capi: no libquickjs.so in target/debug`（`cargo build` 是成功的，产物叫 `.dylib`）——
 也就是说这台机器的门禁在 2026-12-02 之前一直不是绿的，只是没人在这台机器上跑过。
-C ABI 的 211 个符号现在**只在 CI 的 ubuntu 任务里被检查**（`.github/workflows/ci.yml`）。
+C ABI 的 223 个导出符号现在**只在 CI 的 ubuntu 任务里被检查**（`.github/workflows/ci.yml`）。
 
 `bench.sh --assert` 是**另一条命令**，因为它测量的墙钟不进 `check.sh`（共享机器上的时间阈值
 按构造就是 flaky，而 flaky 的门禁会被关掉）。它的输出里要找的是这一行：
@@ -809,6 +826,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   **S1 完成**（v0.29.18：`global:write` 0.14× → 0.20×，14/14 达到 0.15×，③ 无回退）。
   **S2 完成**（v0.29.19）：对 11 条低于 0.25× 的用例完成可复现成本测量并写 go/no-go；
   **判定 no-go，S3 未授权**。P4 固定清单到此结束。NFR-2 ② 已放弃；0.5× 不在 P4。
+- [ ] **P5 提案**（[`docs/p5-plan.md`](docs/p5-plan.md)）：S0 是 1.0.0 发布门（条件 5 开放，
+  需明确授权）；S1 分配失败边界、S2 大索引数组、S3 可选 feature/`Interp::execute` 体积
+  门禁、S4 test262 重钉试验都尚未授权。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见
@@ -954,10 +974,12 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `property:polymorphic` 0.15×）；**② 离散度已于 2026-12-21 放弃**，不再作为验收项；
   **④ 的 0.15× 阶段已完成（14/14）**，**0.25× 仍为 3/14**，见 `docs/p4-plan.md` 与
   `docs/requirements.md` §4。P4 S2 于 v0.29.19 完成 11 条低于 0.25× 的成本测量，**判 no-go、
-  S3 未授权**。平帧（v0.29.6）已把 `call:recursion` 从 0.11× 抬到
+  S3 未授权**。**③ 于 2026-12-23 正式豁免为 1.0 门禁，仅作诊断；仍未通过，失败记录保留**。
+  平帧（v0.29.6）已把 `call:recursion` 从 0.11× 抬到
   0.20×，M17 已完成；2026-12-16 的两个 spike、v0.26.0/v0.27.0 的 profile 记录见
   [`docs/spikes/`](spikes/README.md)、`docs/m12-plan.md` 指纹 D 续 4–续 9、`docs/m17-plan.md`。
-- **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
+- **C ABI 的 223 个导出符号**（211 个参考 `JS_*` + 11 个 `js_*` 分配器入口 +
+  `JS_IsException`）：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑
   （v0.17.41 起这台机器上已验证）。
 - **`docs/m12-plan.md` 的性能基线是分机器的**（指纹 A/B/C/D）。带机器键的那张是
   `<!-- nfr2-baseline Linux-x86_64 -->`（v0.17.47 口径），换机器必须重测并追加，别沿用。

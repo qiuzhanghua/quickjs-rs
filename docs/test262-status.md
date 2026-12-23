@@ -125,8 +125,10 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 | `runner: $262` 在模块用例中不可用（`AbstractModuleSource`） | 8 |
 | 用例与它自己引的规范矛盾（`test262-defect`，§4.69） | 1 |
 
-`runner:` 那 287 条是**本 runner 的缺口，不是引擎的**。Temporal（4634）占了跳过的 84%，
-它不在 `requirements.md` 的范围内，这只是把"没打算做"与"做了但坏了"分开。
+`runner:` 那 287 条是**本 runner 的缺口，不是引擎的**。Temporal（4634，含 8 条 Date）
+占了跳过的 84%，这些用例需要编译期 `temporal` feature 与运行期 `--experimental`，默认构建
+不开启；M13 实现了 Temporal 命名空间，本轮补上 Date 方法，但默认门禁仍不解锁。这只是把
+"被 feature 挡住的"与"做了但坏了"分开。
 
 **跳过表曾经过期，代价是 822 条用例从未被测量。** 两张表原先还各有一条：
 
@@ -197,6 +199,14 @@ toLocaleString` 走它——于是 **`intl402/Temporal` 2051/2051**，两个 Tem
 M14 的四个 D 期 area 都是 100%（`Collator` 64/64、`PluralRules` 52/52、`ListFormat` 80/80、
 `RelativeTimeFormat` 79/79）；`DateTimeFormat` 已经是 243/245（那 64 条带
 `features: [Temporal]` 的用例随 M13 B/D/E 期转绿了）。
+
+**实验模式（`QJS_EXPERIMENTAL=1`）下的同一把尺子**：2026-12-23 实测 `built-ins`
+**23040/23040**（0 fail、856 unsupported）。此前 `23032/23040` 的 8 条
+`Date/prototype/toTemporalInstant/*` 已全部通过；`Date.prototype.toTemporalInstant`
+在安装 `Temporal` 全局后定义到 `Date.prototype`，arity 为 0。`staging` 同次实测
+**1350/1387**（37 fail、100 skip），逐用例对参考实现分类后的 parity gap 是 **0**。这些
+数字同样不进默认基线；该方法只在 `temporal` feature 编译且运行期加 `--experimental` 时
+存在，默认构建和默认运行期（即使编译了 feature 但不加 `--experimental`）下仍然没有它。
 
 
 ## 3. 失败面在哪

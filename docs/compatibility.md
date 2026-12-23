@@ -6,25 +6,29 @@ nobody can rely on.
 
 ## Is this 1.0?
 
-**Not yet, and the engine is not the reason.** Both test262 suites are at 100% of what the
-runner can execute (`test/built-ins` 18406, `test/language` 23740), and the C ABI is 223
-symbols with a per-symbol verdict. What holds 1.0 back is the part a version number actually
-describes — the `pub` Rust surface — plus one measured non-functional requirement.
+**The 1.0 API is frozen as of 2026-12-23, but 1.0.0 has not been released.** The frozen
+baseline is [`api-surface.txt`](api-surface.txt): **4194 promised items**, SHA-256
+`b7028bf1091abe7ea5bd18208090774b736b20665dcc4171284a38bff2c5e2b4`. The freeze took effect
+that day; **there is no further quiet period to wait out**. Additions remain allowed, but
+removing, renaming, or tightening a promised item now needs a major version.
 
-A 1.0 says "I will not break you in a patch or a minor". That is achievable, and the intent is
-to say it — but only after the surface has been quiet for a while and the crates that are
-supposed to be 1.0 are named. This document names them, so the decision is visible rather
-than implied by whatever happened to be published last.
+The engine is not the reason 1.0 waited. Both test262 suites are at 100% of what the runner can
+execute (`test/built-ins` 18406, `test/language` 23740), and the C ABI is 223 `extern "C"`
+exports with a per-symbol verdict: the reference's 211 `JS_*` symbols, plus 11 `js_*` allocator
+entry points and `JS_IsException`. What used to hold 1.0 back — naming the promised surface and
+deciding what to do about one non-functional measurement — is resolved below. Releasing the
+candidate is the open item.
 
 ### What is actually left
 
-Three items, in the order they should be closed. The first is the blocker; the second is a
-decision someone has to make rather than work someone has to do; the third is a small gap.
+The 1.0 review left five closure items. The first four are closed as of 2026-12-23; the fifth
+is the release itself and is **deliberately open until an explicit go-ahead**.
 
-1. **The `pub` surface is bigger than the API — but it is now measured, and gated.**
+1. **The `pub` surface is named, measured, gated, and frozen. — closed 2026-12-23.**
    [`api-surface.txt`](api-surface.txt) is the surface, computed by
    `scripts/api-surface.py` from rustdoc's JSON and checked by `scripts/check.sh`. Whatever a
-   number here says, that file is the truth.
+   number here says, that file is the truth. The freeze applies to those 4194 promised items
+   immediately; it does not wait for another quiet release.
 
    **The numbers this item used to carry were wrong**, and the way they were wrong is the
    argument for the gate: it said "1323 `pub` items, 75 `pub` enums across the six 1.0 crates",
@@ -35,7 +39,7 @@ decision someone has to make rather than work someone has to do; the third is a 
    **package** and moves each JSON out immediately, so that cannot recur, and `--check` fails
    when the snapshot and the code disagree in either direction.
 
-   The two decisions are now made, and the snapshot is what records them:
+   The two scope decisions are recorded in the snapshot:
 
    | crate | promised | internal |
    |---|---|---|
@@ -52,6 +56,14 @@ decision someone has to make rather than work someone has to do; the third is a 
    (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1313
    promised items are a surface an embedder opts into, not something the engine now pulls in.
 
+   **What the freeze permits:** adding a `pub` item or an inherent impl, adding a variant to a
+   `#[non_exhaustive]` enum, documentation-only changes, and behaviour fixes that move toward
+   the specification. Additions grow the snapshot and must be re-recorded by the gate; they do
+   not lift the freeze on anything already listed. **What it forbids without a major version:**
+   removing or renaming a promised item, adding a required argument, tightening a bound,
+   changing a returned error type, or adding a variant to an enum not marked
+   `#[non_exhaustive]`. The C ABI has the same rule — see “The C ABI” below.
+
    The `internal` half is the engine's mechanics: the AST (`js_parse::ast`, 311 items — a
    frozen AST would mean "this language will never gain syntax"), the instruction set
    (`js_compile::opcode`), the compiler's state machine, the VM's `Insn`/`Fused`, and in
@@ -65,23 +77,46 @@ decision someone has to make rather than work someone has to do; the third is a 
    turned those methods private too — a real break. Hidden modules keep the code compiling and
    withdraw only the promise. Roots that must stay nameable were re-exported at the crate root
    first, which is what the `pub use` lines in each `lib.rs` now do.
-2. **NFR-2 ① and ② are not met**: `call:recursion` runs at 0.09× against a 0.15× requirement
-   (five of fourteen cases are under the floor, not one), and the dispersion rule fails as a
-   consequence. The measurement, and the argument that no
-   further micro-optimisation closes the gap, are in [`requirements.md`](requirements.md) §4 —
-   `execute` is 39.5% of that case's self cost — the whole symbol, arms included (a 2026-12-16
-   spike pair, [`spikes/`](spikes/README.md), put four "change the dispatch shape" hypotheses
-   to the test and all four came out zero; what is left unattributed is 2.3× per record).
-   Either the interpreter core is re-architected or the requirement is formally amended. The document
-   says the threshold is not to be lowered, so the decision is the former.
-3. ~~**NFR-9's debug surface is one switch short**~~ — closed: `-T`/`--trace` was wired to
-   the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.
-   It prints the reference compiler's own text, and
-   `crates/quickjs-cli/tests/dump_bytecode.rs` compares it against `qjsc-dump` byte for byte.
-   It is **absent from `--help`** (that text is asserted identical to the reference, which has
-   no such flag — same rule as `--module-name`, see below), and it is not byte-identical to
-   the reference everywhere: see "what the bytecode dump disagrees about" at the end of this
-   file.
+2. **NFR-2 ③ is formally waived as a 1.0 gate. — decided 2026-12-23; it did not pass.**
+   NFR-2 ① is met at its 2026-12-21 floor of 0.10× (14/14), ② was abandoned on 2026-12-21, and
+   the 0.15× stage of ④ is met. The only unmet measurement is ③, “no case falls below its
+   recorded baseline”. The v0.29.19 acceptance recorded `dispatch:empty-loop` 0.75× (baseline
+   0.92×), `call:recursion` 0.16× (0.20×), and `string:concat` 0.60× (0.76×); three of fourteen
+   fell below the 15% tolerance and `bench.sh --assert` exited 4. Rebuilding the v0.29.18 tag on
+   the same machine put `dispatch:empty-loop` at 0.76×, and v0.29.19 changed no engine source.
+   So the evidence does not show a v0.29.19 engine regression, but **the recorded baselines are
+   not reproducible on this machine** and this document does not claim “no regression”.
+
+   The decision is a formal exemption, not a rewrite of the result: ③ is no longer a 1.0 gate,
+   remains diagnostic, and the failed measurements stay in the history above. The rationale —
+   including the 2026-12-16 dispatch-shape spikes and the architectural gap that remains — is
+   in [`requirements.md`](requirements.md) §4. `bench.sh --assert` still exits 4; the gate
+   waiver does not change what that script measures.
+3. **`Date.prototype.toTemporalInstant` is implemented. — closed 2026-12-23.**
+   It was the eight-case gap in the experimental `test/built-ins` run. The method is installed
+   only when the `temporal` feature is compiled in and `--experimental` enabled the namespace,
+   so a default build and a default runtime still do not expose it. It reads the Date's
+   `[[DateValue]]` (a non-Date or non-object receiver is a `TypeError`), rejects an invalid Date
+   with a `RangeError`, converts the integral millisecond value to `epochNanoseconds` exactly,
+   and returns a `Temporal.Instant`. The eight dedicated test262 cases pass. This adds no Rust
+   API: the helper is `pub(crate)` and the `pub` surface snapshot is unchanged.
+4. **The scope exclusions name `decorators` and `tail-call-optimization`. — closed
+   2026-12-23.** Both are explicitly **not promised for 1.0**, alongside the items in “What is
+   not promised” below. Neither is claimed by the conformance figures; a feature being present
+   in a proposal suite is not a 1.0 commitment.
+5. **The release chain is not run. — open, awaiting explicit authorization.**
+   The candidate stays at version `0.29.19`. No commit, tag, publish, or `scripts/release.sh`
+   run was made, and the 1.0 package/publish verification is therefore still unexercised.
+   Closing items 1–4 does not itself authorize releasing 1.0.0.
+
+The older NFR-9 debug-surface item is closed as well: `-T`/`--trace` was wired to
+the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.
+It prints the reference compiler's own text, and
+`crates/quickjs-cli/tests/dump_bytecode.rs` compares it against `qjsc-dump` byte for byte.
+It is **absent from `--help`** (that text is asserted identical to the reference, which has
+no such flag — same rule as `--module-name`, see below), and it is not byte-identical to
+the reference everywhere: see "what the bytecode dump disagrees about" at the end of this
+file.
 
 ## The crates, and what each one is for
 
@@ -109,6 +144,8 @@ and each has its own promise.
 
 ### The Rust API
 
+- **Minimum supported Rust version: 1.100**, declared as the workspace `rust-version` and used
+  by CI. A future increase is a compatibility event and is recorded here.
 - **Semver from 1.0.** A breaking change to a `pub` item is a major version. Today, pre-1.0,
   0.x minors have carried breaking changes and that is what the 0.x range means.
 - **What counts as breaking**: removing or renaming a `pub` item, adding a required argument, a
@@ -165,6 +202,10 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   it will not be.
 - **The 223 exported symbols will not be removed or renamed.** Adding is allowed; subtracting
   is not.
+- **The 223 export count is exact.** It is the reference's 211 `JS_*` export symbols, plus 11
+  `js_*` allocator entry points and `JS_IsException` (the header's `static inline` helper,
+  exported for Rust callers and the one entry the reference need not export). The table in
+  `crates/quickjs-capi/tests/symbols.rs` pins all 223.
 - **Per-symbol behaviour is pinned in `crates/quickjs-capi/tests/symbols.rs`** — 196 exact, 17
   partial, 10 present and refusing. The three counts are in that table, and a test fails when
   a symbol lacks a row or a row outlives its symbol. `JS_AddIntrinsicIntl` /
@@ -211,14 +252,18 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   `test/intl402/Temporal` at **2051/2051**. That is **6677/6677 = 100%** — the reference
   itself only passes 6664, and the 13 cases it fails all pass here. The last one,
   `Duration.prototype.toLocaleString`, went green with `Intl.DurationFormat` in v0.24.0.
-  Because it is a feature, the default-build test262 numbers still skip all **4634** `Temporal`
-  cases, which is one of the reasons [`test262-status.md`](test262-status.md) §2.1 reports
-  those two suites per area instead of as a percentage: unlocking a feature moves the
-  denominator, not the engine.
+  `Date.prototype.toTemporalInstant` joined on 2026-12-23 under the same two switches; it is
+  the Date-side entry point, not part of the `Temporal` namespace. Because it is a feature,
+  the default-build test262 numbers still skip all **4634** feature-gated cases (**4626** under
+  `Temporal` plus the eight Date method tests), which is one of the reasons
+  [`test262-status.md`](test262-status.md) §2.1 reports those two suites per area instead of as
+  a percentage: unlocking a feature moves the denominator, not the engine.
 - **`Atomics` and `SharedArrayBuffer`.** This engine is single-threaded; there is nothing to
   wait on. These are the two real losses against the reference and they are permanent.
-- **`ShadowRealm`**, `regexp-duplicate-named-groups`, `import-bytes`, and
-  the source-phase-imports proposal: outside the target.
+- **`ShadowRealm`**, `regexp-duplicate-named-groups`, `import-bytes`, the
+  source-phase-imports proposal, **`decorators`**, and **`tail-call-optimization`**: outside
+  the 1.0 target. Decorators and tail-call optimization are explicit 1.0 scope exclusions,
+  not pending work hidden behind a test262 skip.
 
   The **immutable-`ArrayBuffer` proposal** is *not* in that list any more
   (v0.18.1). `ArrayBuffer.prototype.immutable`, `sliceToImmutable` and `transferToImmutable`

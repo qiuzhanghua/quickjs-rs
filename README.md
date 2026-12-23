@@ -3,17 +3,22 @@
 用**纯 Rust** 重写 [bellard/quickjs](https://github.com/bellard/quickjs)（基线**钉在提交** `3d5e064`、`VERSION = 2026-06-04`，见 [`scripts/oracle-pin.txt`](scripts/oracle-pin.txt)），
 目标：不依赖 C 代码即可构建，功能/语义等价，可替换现有 quickjs 使用场景（嵌入式脚本、CLI 解释器、AOT 编译）。
 
-- 📄 需求分析：[`docs/requirements.md`](docs/requirements.md)（v0.5，关键决策已确认）
+- 📄 需求分析：[`docs/requirements.md`](docs/requirements.md)（v1.0；范围与 API 已于 2026-12-23 冻结）
 - 🔁 接手/换机器：[`handoff.md`](handoff.md)（开箱步骤 + 已知的坑 + 文件索引，**唯一一份**）；
   本仓库**直接提交 `main`、不用 PR**，门禁 `scripts/check.sh` 就是评审环节
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
-- 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
+- 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（API 已冻结，1.0.0 尚未发布；哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
 - 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
 - 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15、S2 在 v0.29.16、S3 在 v0.29.17 完成）
-- 🎯 P4 的拆解与验收：[`docs/p4-plan.md`](docs/p4-plan.md)（NFR-2 的 0.15× 收口；S1 在 v0.29.18 完成，S2 对 11 条低于 0.25× 的用例做成本测量，v0.29.19 判定 no-go、S3 未授权）
+- 🎯 P4 的拆解与验收：[`docs/p4-plan.md`](docs/p4-plan.md)（NFR-2 的 0.15× 收口；S1 在 v0.29.18 完成，S2 对 11 条低于 0.25× 的用例做成本测量，v0.29.19 判定 no-go、S3 未授权；NFR-2 ③ 于 2026-12-23 正式豁免为 1.0 门禁，仅作诊断）
+- 🧱 P5 的拆解与提案：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，条件 5 仍开放；S1–S4 是 1.0 后的分配失败边界、大索引数组、可选 feature/体积门禁与 test262 重钉试验。**均为提案，尚未授权**）
+
+> **1.0 状态（2026-12-23）**：API 已冻结（基线 4194 个 promised items，见
+> [`docs/compatibility.md`](docs/compatibility.md)），**1.0.0 尚未发布**。NFR-2 ③ 正式豁免为
+> 1.0 门禁，仅作诊断——它仍未通过，失败记录不改写。发布链等待明确授权。
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -35,7 +40,8 @@
   其余单桶候选要清掉 57%–81% 的桶，且没有可校准的共享机制。**没有引擎改动**；
   `0.25×` 仍为 3/14，14/14 ≥0.15 不变。本机 `bench.sh --assert` 的 ③ 未通过（exit 4，
   最后一次完整运行 3 条低于记录基线）；这是记录基线在当前机器状态/链接布局下不可复现，
-  不写成无回退，详见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.29.19 验收。
+  不写成无回退，详见 [`CHANGELOG.md`](CHANGELOG.md) 的 v0.29.19 验收。**2026-12-23 决定：
+  ③ 正式豁免为 1.0 门禁，仅作诊断；失败记录保留，1.0.0 尚未发布。**
 - 📌 **v0.29.18**（patch）—— **P4 S1：`global:write` 收口，NFR-2 的 0.15× 阶段完成。**
   `put_global` 改为借用代码对象里固定不变的全局名，不再每次写入都克隆 `String`、
   对普通 `var` 也不再查 `lexical_consts`；在没有 `with`/`eval` 环境时先走纯净全局写缓存，
@@ -1143,7 +1149,7 @@
 | **M9** | **`std`/`os` 宿主模块 + 事件循环（timer）+ CLI + REPL** | ✅ 拆解与验收见 [`docs/m9-plan.md`](docs/m9-plan.md) |
 | **M10** | **语言收尾：私有类元素 `#x`、test262 尺子、早期错误收口** | ✅ M10a/M10b 完成（`language` +6468）；M10c 早期错误是长尾，按批推进、不设完成日 |
 | **M11** | **字节码 AOT（qjsc 等价）** | ✅ 脚本与模块都出可执行文件，产物与 `qjs script.js`/`qjs -m script.js` 的 stdout/stderr/退出码逐字节一致（10 组整进程对拍）。BJSON 划归 M15（它是 C API 能力，见 [`docs/m11-plan.md`](docs/m11-plan.md) §5） |
-| M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.10×–0.58×**（指纹 C；换机器前的指纹 B 记的是 0.12×–0.47×；**2026-12-21 Linux 指纹 D 上 v0.29.6 实测为 0.14×–0.92×**，① 的 0.10× 地板 14/14 达标，② 已放弃）（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 ① 的地板 2026-12-21 下调为 0.10×；v0.29.6 实测 14/14 达标；② 离散度已于 2026-12-21 放弃（最慢/最快仍作诊断）；v0.29.18 的 P4 S1 把 `global:write` 从 0.14× 抬到 0.20×，0.15× 阶段目标 14/14 完成（最慢 0.15×），0.25× 仍为 3/14；v0.29.19 的 P4 S2 测量 11 条低于 0.25× 的用例并判 no-go，S3 未授权（见 `docs/p4-plan.md`）**；M17 平帧把帧缩到 160 字节并取消普通调用的值缓冲分配（见下方 M17 行），离散度 ② 虽已放弃，其 profile 记录仍保留：`call:recursion` 的自耗 39.5% 是 `execute` 这个符号（含内联的臂体）——2026-12-16 的两个 spike 把「换分派形状」的四条假设全部否掉，还留下每条记录 **2.3×** 未归因——**v0.26.0 把它拆开了**：2.09× 指令 × 0.75× IPC，都在三个融合臂的出圈调用上，修掉后是 **1.34× 指令 × IPC 0.97**、`dispatch:empty-loop` 0.37 → **0.68×**；**v0.27.0 又把剩下的 208 条指令按桶数清**（静态 trace），把「槽位是否被捕获」这个编译期答案搬到预解码，**52.11 → 41.61 条/记录**（对参考 **1.07×**），`dispatch:empty-loop` **0.90×**（见 [`docs/spikes/`](docs/spikes/README.md)、[`docs/m12-plan.md`](docs/m12-plan.md) 指纹 D 续 4–续 8）。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
+| M12 | 性能优化（内联缓存、NaN boxing、字符串就地追加、peephole）+ 资源限制（`--memory-limit`/`--stack-size`） | 🟡 **资源限制已完成**（M12a）：两个选项真正生效，溢出与超限都是可 `catch` 的 `InternalError`。性能（M12b）十三轮后 **0.10×–0.58×**（指纹 C；换机器前的指纹 B 记的是 0.12×–0.47×；**2026-12-21 Linux 指纹 D 上 v0.29.6 实测为 0.14×–0.92×**，① 的 0.10× 地板 14/14 达标，② 已放弃）（预解码 + 超指令 + 寄存器化 pc + 帧回收 + 全局缓存 + cell 检查内联 + 字符串就地追加 + 属性内联缓存 + 数组元素快路 + 原型命中缓存 + 写路径捷径 + `Call` 接回快循环 + `pop_frame` 原地回收），**NFR-2 ① 的地板 2026-12-21 下调为 0.10×；v0.29.6 实测 14/14 达标；② 离散度已于 2026-12-21 放弃（最慢/最快仍作诊断）；v0.29.18 的 P4 S1 把 `global:write` 从 0.14× 抬到 0.20×，0.15× 阶段目标 14/14 完成（最慢 0.15×），0.25× 仍为 3/14；v0.29.19 的 P4 S2 测量 11 条低于 0.25× 的用例并判 no-go，S3 未授权（见 `docs/p4-plan.md`；NFR-2 ③ 于 2026-12-23 正式豁免为 1.0 门禁、仅作诊断）**；M17 平帧把帧缩到 160 字节并取消普通调用的值缓冲分配（见下方 M17 行），离散度 ② 虽已放弃，其 profile 记录仍保留：`call:recursion` 的自耗 39.5% 是 `execute` 这个符号（含内联的臂体）——2026-12-16 的两个 spike 把「换分派形状」的四条假设全部否掉，还留下每条记录 **2.3×** 未归因——**v0.26.0 把它拆开了**：2.09× 指令 × 0.75× IPC，都在三个融合臂的出圈调用上，修掉后是 **1.34× 指令 × IPC 0.97**、`dispatch:empty-loop` 0.37 → **0.68×**；**v0.27.0 又把剩下的 208 条指令按桶数清**（静态 trace），把「槽位是否被捕获」这个编译期答案搬到预解码，**52.11 → 41.61 条/记录**（对参考 **1.07×**），`dispatch:empty-loop` **0.90×**（见 [`docs/spikes/`](docs/spikes/README.md)、[`docs/m12-plan.md`](docs/m12-plan.md) 指纹 D 续 4–续 8）。帧缓存与 `unsafe` 操作数栈两条路线均已实测否决（见 [`docs/requirements.md`](docs/requirements.md) §4「NFR-2 的已知缺口」、[`docs/m12-plan.md`](docs/m12-plan.md) 第九至十二步、[`docs/nfr-6-discussion.md`](docs/nfr-6-discussion.md) §26） |
 | M15 | C ABI 层 | ✅ M15 完成（S1–S7）：**三个验收驱动 `test_fib.js`/`test_point.js`/`test_bjson.js` 全部与参考实现逐字节一致**；**参考实现的 211 个 `JS_*` 导出符号全部导出**，加上 11 个 `js_*` 分配器入口和 1 个 `JS_IsException` 共 223 个，逐个写在 `crates/quickjs-capi/tests/symbols.rs` 的 223 行表里——196 个行为一致、17 个部分实现、10 个在位但拒绝（SharedArrayBuffer/自定义分配器等引擎没有的东西，逐条给理由；`Intl`/`Temporal` 两条随 M14/M13 转为「行为一致」，要 `intl`/`temporal` feature 编进来才答 `0`）；另外 `crates/quickjs-capi/tests/c/embed.c` 是**不经过 qjs、自己建 runtime/限额/中断**的 C 宿主，`--embed` 用两套库各编一遍、输出逐字节相同：计划见 [`docs/m15-plan.md`](docs/m15-plan.md)（编号跳过 M13/M14：那是当时已取消、现在已重新排期的 Temporal/Intl；M15 不依赖它们，编号不复用） |
 | **M16** | **Windows 宿主层（方案 C）** | ✅ **完成（2026-12-03 验收闭环）**：`quickjs-host` 的 `_WIN32` 分支对齐 C 版 `quickjs-libc.c`——`os`/`std` 逐函数 `cfg`（不再整模块消失）、`sys.rs` 收三处平台差异（`errno`/`Handle`/`oflag`）、`os.setReadHandler` 的 stdin-only 语义；10 个 crate 在 Windows 上零错误零警告，CI 的 `host (windows-latest)` 是真门禁。`Worker`/`exec`/`pipe`/`lstat` 等与参考的 `_WIN32` 分支同样不做。**Windows 的验收口径是「文件面等价」而不是「与参考逐字相同」**（参考解释器是 Unix C 构建，在 Windows 上编它会把 MinGW 与 ucrt 的差异混进逐字比较里）：`test_std.js` 里不需要 oracle 的断言全部搬成两边都跑的 Rust 用例，27 条在 windows-latest 上执行。见 [`docs/m16-plan.md`](docs/m16-plan.md) §9 / §9.1 |
 | **M13** | **`Temporal`** | ✅ **完成（v0.23.0 的 A–F 六期 + v0.24.0 补上最后一条）**：接到 [`temporal_rs`](https://crates.io/crates/temporal_rs) 上（Boa 与 V8 都在用），自己做绑定层。规模 6677 条（`built-ins` 4626 + `intl402` 2051），参考过 6664；**我们 6677/6677（100%）**——`test/built-ins/Temporal` **4626/4626**、`test/intl402/Temporal` **2051/2051**（最后那条 `Duration.prototype.toLocaleString` 随 v0.24.0 的 `Intl.DurationFormat` 转绿），参考自己不过的那 13 条**全过**。A 期 537/538 → B+C 3565 → **D**（`ZonedDateTime`，+811/−1）4375 → **C 收尾**（`Duration` 545/545、`relativeTo`）4624 → **E**（`toLocaleString` 接 Intl）4626；**F** 逐条复跑参考确认那 13 条，并把 `JS_AddIntrinsicTemporal` 改成按 feature 答 `0`/`−1`。两个主套件 18406/18406 与 23740/23740 无回归。计划与逐期记录见 [`docs/m13-plan.md`](docs/m13-plan.md) §11 |

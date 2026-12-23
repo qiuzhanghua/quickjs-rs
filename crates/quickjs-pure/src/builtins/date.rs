@@ -1086,6 +1086,29 @@ fn get_time(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
     Ok(Value::Float(this_date_value(interp, &this)?))
 }
 
+/// §21.4.4.32 `Date.prototype.toTemporalInstant ( )`.
+///
+/// Installed from `temporal::install`, not here, so the method exists exactly when the
+/// Temporal namespace does: the `temporal` feature is compiled in and `--experimental`
+/// enabled it for this realm. A default build keeps the Date prototype it had before.
+///
+/// A Date's `[[DateValue]]` is already an integral millisecond count clipped to ±8.64e15,
+/// so the conversion is exact in `i128` and cannot overflow a valid Date. An invalid Date
+/// is the one case the spec rejects here with a `RangeError`.
+#[cfg(feature = "temporal")]
+pub(crate) fn to_temporal_instant(
+    interp: &mut Interp<'_>,
+    this: Value,
+    _args: &[Value],
+) -> JsResult<Value> {
+    let milliseconds = this_date_value(interp, &this)?;
+    if !milliseconds.is_finite() {
+        return Err(interp.range_error("invalid time value"));
+    }
+    let nanoseconds = (milliseconds as i128) * 1_000_000;
+    crate::builtins::temporal::new_instant(interp, nanoseconds)
+}
+
 fn set_time(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     this_date_value(interp, &this)?;
     let value = interp.to_js_number(&arg(args, 0))?;

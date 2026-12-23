@@ -133,6 +133,18 @@ pub fn install(interp: &mut Interp<'_>, object_proto: &Gc<JsObject>) {
         "Temporal",
         Property::with_attributes(Value::Object(temporal), true, false),
     );
+
+    // `Date.prototype.toTemporalInstant` belongs to the Temporal feature, not to Date:
+    // installing it with Date would leak a Temporal method into default builds. It is
+    // added after the namespaces because `new_instant` needs `instant::install` to have
+    // installed the realm's Instant prototype.
+    crate::builtins::define_method(
+        &interp.realm.date_proto,
+        "toTemporalInstant",
+        0,
+        crate::builtins::date::to_temporal_instant,
+        interp,
+    );
 }
 
 // ---------------------------------------------------------------------------

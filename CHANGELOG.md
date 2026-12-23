@@ -1,3 +1,9 @@
+> **2026-12-23 的 1.0 状态**：API 已冻结（基线见
+> [`docs/compatibility.md`](docs/compatibility.md)），最后发布仍是 **v0.29.19**，1.0.0
+> 尚未发布。NFR-2 ③ 已正式豁免为 1.0 门禁，仅作诊断；它仍未通过，下面的失败记录保留。
+> `Date.prototype.toTemporalInstant` 是本批 1.0 收口新增的实现（仅 `temporal` feature +
+> `--experimental` 可见），不构成新版本条目。
+
 ## v0.29.19 — 2026-12-23
 
 **P4 S2：11 条低于 0.25× 的用例完成可复现成本测量，判定 no-go，S3 未授权。** 每条用例给出
