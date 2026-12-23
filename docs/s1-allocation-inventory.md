@@ -47,6 +47,10 @@
 | `RegExp` substitution 输出 | `crates/quickjs-pure/src/builtins/regexp.rs:1752` | 只覆盖展开后的 `Vec<u16>`；captures/临时 vec 未覆盖 |
 | `ArrayBuffer` / `TypedArray` backing store | `crates/quickjs-pure/src/builtins/typedarray.rs:644-653,768,904` | 分配失败可映射为 `RangeError`（ArrayBuffer）或 `InternalError`；内存记账在申请/增长处 |
 
+旧文档里“`String.repeat`/`pad`/`join`/`sort` 都走 `try_*`”的概括不准确：当前树里
+`repeat` 只做 `reserve`，`pad` 只有第一个 buffer 和 join 只有 parts / sort 只有临时表在
+`try_*` 里。以本表为准。
+
 这些覆盖**都只覆盖子分配**。结果值最终还要经过 `Gc::new`（见 C1），所以不能据此说整个
 builtin 不会 abort。
 

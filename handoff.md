@@ -922,8 +922,11 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `Array` 的 `push`/`unshift`/`slice`/`join`/`map`/`filter`/`some`/`every`/`find*`/
   `reverse`/`copyWithin`/`sort`、`TypedArray` 的 `fill`/`set`/`sort`/`map`/`copyWithin`/
   `join`/`toLocaleString`、`String.{repeat,padStart,padEnd}`；单笔大分配先
-  `Interp::reserve()`。同一轮的分配失败走 `try_reserve` → `InternalError: out of memory`
-  （`Vec::with_capacity`/`push`/`str::repeat` 原本会 abort）。`limits.rs` 十个用例全过
+  `Interp::reserve()`。同一轮为部分容器加了 `try_reserve` → `InternalError: out of memory`
+  （`Vec::with_capacity`/`push`/`str::repeat` 原本会 abort）。`limits.rs` 十个用例全过。
+  **S1.1 更正（2026-12-23）**：当前树里 `String.repeat`、`padStart/padEnd` 的第二个
+  buffer、`Array.join` 的成品串仍不是 fallible；`reserve` 只检查 `--memory-limit`。以
+  [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) 为准。
 - [x] ~~**M13 的 D/E/F 期，并把 A–C 一起发版**~~ —— **v0.23.0 发完**：D 期
   `ZonedDateTime` 全量（+811/−1）、C 期收尾 `Duration` 545/545 与 `relativeTo` 属性袋
   （+249/−0）、E 期 Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 →
@@ -1031,12 +1034,14 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   存成普通属性（正确，但属性表是线性扫描，成批写入会退化成 O(n²)）。参考实现用哈希表。
   这是已登记的表示层缺口（`docs/test262-status.md` 4.22 末尾）。
 - **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— **窗口缩小了，
-  没有关掉**。v0.25.0 起脚本能决定大小的那些容器走 `Interp::try_vec_with_capacity` /
-  `try_push`（先问 `--memory-limit`，再 `try_reserve`，答 `InternalError: out of memory`），
-  `String.repeat`/`pad`/`join`/`sort` 与 `Array`/`TypedArray` 的 join 都在里面。仍然会
-  abort 的：**引擎自己的**固定大小分配、`Gc::new` 那一层（`Box` 失败仍走
-  `handle_alloc_error`）、以及任何没接上这两个入口的 `Vec`/`String` 增长。Rust 没有可失败
-  的全局分配器，所以真要做到「永不 abort」得在每个分配点都写 `try_` —— 那一层还没做。
+  没有关掉**。v0.25.0 起部分脚本可控容器走 `Interp::try_*`（先问 `--memory-limit`，再
+  `try_reserve`，答 `InternalError: out of memory`）；**当前覆盖与未覆盖的完整清单见
+  [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)**。仍会 abort 的包括
+  `String.repeat`（只做 `reserve` 后 `str::repeat`）、`pad` 的第二个 buffer、`Gc::new`
+  那一层（`Box` 失败仍走 `handle_alloc_error`）、以及任何没接上可失败入口的
+  `Vec`/`String`/`Box` 增长；`Array.join` / `Array.sort` / `TypedArray.join` 只有部分临时
+  vector 在 `try_*` 里。固定大小分配的清单见 S1.1 的 C12。Rust 没有可失败的全局分配器，
+  所以真要做到「永不 abort」得在每个分配点都写 `try_` 或改变分配器边界——那一层还没做。
 - **`Intl` / `Temporal` 是编译期 feature + 运行期 `--experimental` 双开关**（照参考实现：
   `CONFIG_TEMPORAL_INTL=y` 加一个运行期标志）。默认构建里 `typeof Intl === "undefined"`
   ——**这不是"没实现"，是没打开**。任何"Intl 没做"的结论都要先确认命令里带了
