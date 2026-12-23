@@ -1,3 +1,50 @@
+## v0.29.19 — 2026-12-23
+
+**P4 S2：11 条低于 0.25× 的用例完成可复现成本测量，判定 no-go，S3 未授权。** 每条用例给出
+同机同次构建上的指令、周期、IPC、分配/释放、records、墙钟和 profile 自耗，并按共享成本桶
+汇总。`dispatch:arith`、`property:polymorphic`、`array:indexed` 即使清空全部可归因的非
+dispatch 桶，上界仍只有 0.181 / 0.238 / 0.211；其余单桶候选要清掉 57%–81% 的桶，且没有
+可校准的共享机制。**没有引擎改动**，`0.25×` 仍为 3/14，14/14 ≥0.15 不变。**patch**。
+
+### 为什么
+
+P4 的固定清单要求先把 11 条低于 0.25× 的用例量化成共享成本桶，再决定是否进入 S3；
+只有至少一个共享桶能解释多条用例的差额、且候选机制有可校准模型，才判 go。此前已经否决
+换分派/取指形状、槽位池、帧缓存和 `unsafe` 操作数栈；S2 不能把这些路线改名重来。测量结果
+显示剩余差额要么绝对到不了 0.25×（三条全清也不够），要么落在需要清掉大半桶、却没有
+可定位机制的局部成本上，因此按判据判 no-go。
+
+### 改了什么
+
+- 新增可重放入口：`scripts/s2-cost.py`（每用例 `perf stat` + 进程基线 + 3 次中位数）、
+  `scripts/s2-mcount.c`（LD_PRELOAD 统计 libc 分配/释放）、`scripts/s2-buckets.py`
+  （自耗/行级 profile 的符号与行号启发式分桶），以及两份插桩补丁
+  `scripts/s2-records.patch`、`scripts/s2-oracle-alloc.patch`。
+- 新增测量数据 `docs/s2-cost.tsv`（11 条用例的表头 + 22 行记录：每条用例的 ours 与
+  `n=0` 基线）和 `docs/s2-buckets.tsv`（11 条用例的 10 个桶）。
+- 将 `docs/p4-plan.md` 的 S2 节补成最终记录：环境、n=0 基线、两种分配口径、records 的
+  确定性计数、bench/cost 的 n 差异、profile 采样频率与行级/inclusive 限制、逐 case 墙钟
+  与投影、桶定义、为什么 no-go、以及可重放的补丁与构建步骤；S3 标为未授权。
+- 更新 `docs/requirements.md` 的 NFR-2 状态、`README.md`、`handoff.md` 与版本号/内部依赖
+  pin 到 `0.29.19`。**没有引擎源码改动**，没有新增 `unsafe`。
+
+### 验收
+
+`./scripts/check.sh` exit 0；`verify-claims` 的 47 个公开数字全部与测量的值一致，
+`gen-capability-report`、`gen-builtin-bytecode`、`api-surface`、`check-versions` 和提交
+信息扫描也通过。`test262`（`380d42b73e`）：`built-ins` **18406/18406**、`language`
+**23740/23740**、`intl402` **3386/3394**（8 条已知 CLDR 失败）、`staging`
+**1348/1384**（1 条 hang、35 条 wrong answers）；四个套件的逐用例 outcome 与 v0.29.18
+完全相同，`staging` 的 parity gap 仍为 **0**。S2 数据 `docs/s2-cost.tsv` 为表头 + 22 条
+记录、`docs/s2-buckets.tsv` 为表头 + 11 行，两份补丁的 `patch --dry-run` 均通过。
+
+本机 `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 多次 **exit 4**；最后一次完整运行中
+`dispatch:empty-loop` **0.75×**（记录 0.92×）、`call:recursion` **0.16×**（记录 0.20×）、
+`string:concat` **0.60×**（记录 0.76×）低于各自的 15% 容差下限，其余 11 条通过；
+14/14 仍 ≥0.15×，0.25× 仍为 3/14。将 v0.29.18 的 tag 用同样的 `cargo build --release`
+在本机重建后，`dispatch:empty-loop` 同样是 **0.76×**，与本版一致；本版没有引擎源码改动。
+这些记录基线在当前机器状态/链接布局下不可复现，本轮 **不声称 ③ 无回退**。
+
 ## v0.29.18 — 2026-12-23
 
 **P4 S1：收掉 `global:write` 的 0.15× 差额，NFR-2 的 0.15× 阶段完成。** v0.29.17 的 14 个

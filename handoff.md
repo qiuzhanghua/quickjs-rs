@@ -45,7 +45,7 @@ FAIL 的 parity gap 从 78 条降到 0，C1–C7 全部完成（清单与完成�
 S2（C ABI 全部 `extern "C"` 入口的 `catch_unwind` 边界，v0.29.16 完成）、
 S3（执行期与资源压力 fuzz，v0.29.17 完成）。**P3 三批全部完成**。**P4 的固定清单在
 [`docs/p4-plan.md`](docs/p4-plan.md)**：S1（`global:write` 收口，v0.29.18 完成）、
-S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19）、S3 只有 S2 判 go 才做。
+S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 完成并判 no-go）、S3 未授权。
 **注意 NFR-2 ②（离散度）已于 2026-12-21 放弃，不应再作为 P3 的验收项。**
 
 **每轮都必须真的发布**（push + tag + GitHub release + crates.io 七个 crate）。曾经有过
@@ -122,6 +122,8 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19�
 | **v0.29.15** | **P3 S1：Rust 宿主回调 panic 边界 + 解析器 fuzz / 深嵌套修复**：`HostFn` panic 转 `InternalError`；深度记账移到 `parse_assignment`，一元/幂/赋值递归只在实际递归处计层；`[` 100,000 层栈溢出改为普通语法错误；新增 10,000 次解析的确定性 mutation smoke fuzz 与可选 `scripts/fuzz-compile.py`。**明确不是 NFR-5 全达标**：C ABI 在 S2，执行期 fuzz 在 S3 | 两个主套件、`staging` 逐用例 +0/−0；`host` panic 回归与解析器 `panic_fuzz` 通过；`scripts/check.sh` exit 0 |
 | **v0.29.16** | **P3 S2：C ABI panic 边界**：`quickjs-capi` 全部 223 个 `extern "C"` 导出统一经 `ffi::guard`，按返回形状取 fallback；有 context 时记录 pending `InternalError` 且不覆盖已有异常；保留默认 panic hook；`JS_FreeContext` 用空 context 报告、`JS_ExecutePendingJob` 不把输出指针当 context。`ffi.rs` 列入 NFR-6 白名单并逐处带 SAFETY 说明 | `cargo test -p quickjs-capi --lib` 30 passed（ffi 16 个，含逐返回形状与静态导出清单）；`test262`（380d42b73e）逐用例与 v0.29.15 完全相同：built-ins 18406/18406、language 23740/23740、staging 1348/1384（36 both-fail、parity gap 0）、intl402 3386/3394 |
 | **v0.29.17** | **P3 S3：执行期与资源压力 fuzz，P3 完成**：默认 `runtime_fuzz` 用 30 个压力片段 + 96 个种子变异 case，加 4 条定向测试，覆盖内存/栈/interrupt 预算；修生成器/async 原生栈溢出、GC 深链递归释放、ArrayBuffer/TypedArray 记账与长度边界、bjson 反序列化 OOM 和 C 分配失败恢复；新增可选 `scripts/fuzz-execute.py` | `./scripts/check.sh` exit 0；bjson 10、symbols 31、gc 26（cycles 12 / deterministic 10 / trace 4）、limits 14、runtime_fuzz 5 passed；`test262`：built-ins 18406/18406、language 23740/23740、intl402 3386/3394 逐用例与 v0.29.16 +0/−0；staging 1348/1384（outcome 与 v0.29.15 基线相同，38 ours ahead、36 both-fail、parity gap 0）；1,000 case 执行 fuzz 0 findings |
+| **v0.29.18** | **P4 S1：`global:write` 收口，NFR-2 的 0.15× 阶段完成**：`put_global` 借用代码对象里固定不变的全局名，不再每次写入都克隆 `String`，普通 `var` 不再查 `lexical_consts`；没有 `with`/`eval` 环境时先走纯净全局写缓存，未命中回落完整路径。**没有引入 `unsafe`**，未改派发、取指、参数缓冲或帧缓存 | `./scripts/check.sh` exit 0；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 通过（`global:write` 428 → 330 ms、0.14× → **0.20×**，14/14 达 0.15×，③ 无回退）；`built-ins` 18406/18406、`language` 23740/23740、`intl402` 3386/3394（8 条已知 CLDR）；`staging` ours 1348/1384、ref 1310/1383，parity gap 0、ours ahead 38、both fail 36 |
+| **v0.29.19** | **P4 S2：11 条低于 0.25× 的成本测量与 no-go**：新增可重放的 records/分配/profile/成本脚本与两份 TSV，记录逐 case 的指令、周期、IPC、分配、墙钟、自耗和共享桶；按判据判 no-go，S3 未授权。**没有引擎改动**，`0.25×` 仍为 3/14 | `./scripts/check.sh` exit 0；`test262` built-ins 18406/18406、language 23740/23740、intl402 3386/3394（8 条已知 CLDR）、staging 1348/1384，四个套件逐用例与 v0.29.18 完全相同（parity gap 0）；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 本机多次 exit 4，最后一次完整运行 `dispatch:empty-loop` 0.75×（记录 0.92×）、`call:recursion` 0.16×（记录 0.20×）、`string:concat` 0.60×（记录 0.76×）低于容差下限，其余 11 条通过；v0.29.18 tag 同样重建 empty-loop 也是 0.76×，不是本版引擎回退；14/14 仍 ≥0.15×、`0.25×` 仍为 3/14 |
 
 **多了两个不进基线的套件：`intl402` 与 `built-ins/Temporal`。** 它们要
 `QJS_EXPERIMENTAL=1` + `--features intl,temporal` 才跑得起来，而门禁用的默认构建里两者都是
@@ -130,9 +132,10 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19�
 引擎没变差——这是「解锁跳过条目」第三次以同样方式改变聚合指标。**这两个套件按 area 报，
 不报总百分比**（`docs/test262-status.md` §2.1）。
 
-> **下一轮该做什么**：**P4 S1 已在 v0.29.18 完成**；固定清单从 **S2** 接着做——对 11 条
-> 低于 0.25× 的用例做可复现成本测量并给 go/no-go（不改引擎，v0.29.19）。只有 S2 判 go
-> 才进入 S3，且 S3 只批准先做可校准模型/spike，不立即实现。**0.5× 不在 P4**。
+> **下一轮该做什么**：**P4 S1 已在 v0.29.18 完成，S2 已在 v0.29.19 完成并判 no-go，
+> S3 未授权**；固定清单到这里为止，不要在没有新证据时自动开始优化或重做 S2 的
+> dispatch/分派实验。`0.25×` 仍为 3/14，14/14 ≥0.15。若继续性能工作，先取得用户明确
+> 的新方向，再按 S2 的判据重新立项。**0.5× 不在 P4**。
 > NFR-2 ② 离散度已于 2026-12-21 放弃，不再作为验收项。P2 用 `test/staging`
 > 的参考对齐做尺子，不进入两个主套件的发布基线。
 >
@@ -220,7 +223,8 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19�
 * NFR-2（性能）：**2026-12-21 起 ① 的验收地板是 0.10×**（② 离散度于 2026-12-21 放弃、不再作为验收项，③ 不回退不变，④ 阶段目标仍是
   0.15× → 0.25× → 0.5×）。**v0.29.18 的 `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 实测：
   ① 14/14 达标**（最慢 `property:polymorphic` 0.15×），③ 通过；**④ 的 0.15× 阶段完成，14/14 达线**
-  （`global:write` 0.20×），**0.25× 仍为 3/14**，留给 P4 S2 测量与 go/no-go。
+  （`global:write` 0.20×），**0.25× 仍为 3/14**；v0.29.19 的 P4 S2 完成 11 条的成本测量，
+  判定 no-go、S3 未授权，证据见 `docs/p4-plan.md` §S2。
   完整 14 行见 `docs/p4-plan.md` §S1 与 `docs/m12-plan.md` 指纹 D 续 9，权威记录在
   `docs/requirements.md` §4；v0.29.3 把 0.10× 地板变更固化。
   2026-12-16 的两个 spike（[`docs/spikes/`](docs/spikes/README.md)）把它从「行不行」收窄成
@@ -235,8 +239,8 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19�
   的，改版本号会改链接布局，见下）。**平帧已在 v0.29.6 做完**（`docs/m17-plan.md` §1–§5）：
   共享值栈把 `Frame` 从 224 降到 160 字节，普通调用不再分配三个 `Vec`，`call:recursion`
   **0.11× → 0.20×**。v0.29.18 的 S1 把 `global:write` 0.14× → 0.20× 后，0.15× 阶段收口；
-  ② 已放弃（最慢 0.15×、最快 1.00× 仅作诊断）。下一阶段是 P4 S2 的成本测量，不要重复已被
-  否决的 `RECYCLE_SLOTS`/args 池化或分派形状实验。
+  ② 已放弃（最慢 0.15×、最快 1.00× 仅作诊断）。P4 S2 已完成并判 no-go，S3 未授权；
+  不要重复已被否决的 `RECYCLE_SLOTS`/args 池化或分派形状实验。
 
 ## 4. 方法：本轮真正有效的两件事
 
@@ -800,8 +804,8 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   原生栈、GC 深链、ArrayBuffer 记账等发现项修复）。**P3 完成**。
 - [ ] **P4：把 NFR-2 从 0.15× 推向 0.25×**（[`docs/p4-plan.md`](docs/p4-plan.md)）：
   **S1 完成**（v0.29.18：`global:write` 0.14× → 0.20×，14/14 达到 0.15×，③ 无回退）。
-  **S2 待做**（v0.29.19）：对 11 条低于 0.25× 的用例做成本测量并写 go/no-go；只有判 go
-  才进入 S3（先批准可校准的 spike，不立即实现）。NFR-2 ② 已放弃；0.5× 不在 P4。
+  **S2 完成**（v0.29.19）：对 11 条低于 0.25× 的用例完成可复现成本测量并写 go/no-go；
+  **判定 no-go，S3 未授权**。P4 固定清单到此结束。NFR-2 ② 已放弃；0.5× 不在 P4。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见
@@ -925,7 +929,8 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 
 - [x] ~~**`call:recursion` 的 0.15× 阶段目标**~~ —— v0.29.6 平帧后 0.20×；
   `property:method-call` 0.15×、`global:write` 0.20×。NFR-2 的 0.15× 阶段 14/14 于
-  v0.29.18 完成；距离 0.25× 的 11 条由 P4 S2 测量，见 `docs/p4-plan.md` 与 `docs/requirements.md` §4
+  v0.29.18 完成；距离 0.25× 的 11 条由 P4 S2 测量，v0.29.19 判 no-go、S3 未授权，见
+  `docs/p4-plan.md` 与 `docs/requirements.md` §4
 - [ ] **`Interp::execute` 的体积预算**（§6.5e（2））：它没有测试守着。往循环体里加东西
   之后，`--assert` 里"不相干的用例慢 5%"是唯一的信号，而它要被单独跑
 - [x] ~~**凡按元素个数循环的 builtin 都缺 `check_memory_limit()`**~~ —— v0.25.0 补完
@@ -945,8 +950,8 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 - **NFR-2**：① 的地板从 2026-12-21 起是 0.10×，v0.29.18 实测 14/14 达标（最慢
   `property:polymorphic` 0.15×）；**② 离散度已于 2026-12-21 放弃**，不再作为验收项；
   **④ 的 0.15× 阶段已完成（14/14）**，**0.25× 仍为 3/14**，见 `docs/p4-plan.md` 与
-  `docs/requirements.md` §4。P4 S2 先做 11 条低于 0.25× 的成本测量与 go/no-go，只有判 go
-  才进入 S3，且先批准可校准的 spike。平帧（v0.29.6）已把 `call:recursion` 从 0.11× 抬到
+  `docs/requirements.md` §4。P4 S2 于 v0.29.19 完成 11 条低于 0.25× 的成本测量，**判 no-go、
+  S3 未授权**。平帧（v0.29.6）已把 `call:recursion` 从 0.11× 抬到
   0.20×，M17 已完成；2026-12-16 的两个 spike、v0.26.0/v0.27.0 的 profile 记录见
   [`docs/spikes/`](spikes/README.md)、`docs/m12-plan.md` 指纹 D 续 4–续 9、`docs/m17-plan.md`。
 - **C ABI 的 211 个符号**：macOS 上相关门禁 SKIPPED，Linux 上 `m15-capi.sh` 真跑

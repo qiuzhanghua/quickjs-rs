@@ -1,0 +1,34 @@
+--- a/quickjs.c	2026-11-28 19:08:07.000000000 +0800
++++ b/quickjs.c	2026-12-23 08:49:27.017508745 +0800
+@@ -1837,18 +1837,31 @@
+     }
+ }
+ 
++/* S2 measurement instrumentation: logical allocator requests at the public
++   runtime API, which the arena-backed implementation amortises. */
++static unsigned long long s2_nmalloc, s2_nrealloc, s2_nfree;
++
++__attribute__((destructor)) static void s2_alloc_report(void)
++{
++    fprintf(stderr, "S2_ALLOC malloc=%llu realloc=%llu free=%llu\n",
++            s2_nmalloc, s2_nrealloc, s2_nfree);
++}
++
+ void *js_malloc_rt(JSRuntime *rt, size_t size)
+ {
++    s2_nmalloc++;
+     return __js_malloc(&rt->malloc_ctx, size);
+ }
+ 
+ void js_free_rt(JSRuntime *rt, void *ptr)
+ {
++    s2_nfree++;
+     __js_free(&rt->malloc_ctx, ptr);
+ }
+ 
+ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
+ {
++    s2_nrealloc++;
+     return __js_realloc(&rt->malloc_ctx, ptr, size);
+ }
+ 

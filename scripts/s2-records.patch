@@ -1,0 +1,54 @@
+--- a/crates/quickjs-pure/src/interp.rs	2026-12-23 08:24:15.973928586 +0800
++++ b/crates/quickjs-pure/src/interp.rs	2026-12-23 08:47:02.320304839 +0800
+@@ -16,6 +16,7 @@
+ //! loop costs nothing until it throws.
+ 
+ use std::collections::{BTreeMap, BTreeSet};
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use js_compile::bytecode::{Atom, ClosureType, Constant, Function as CompiledFunction};
+ use js_compile::opcode::Opcode;
+@@ -28,6 +29,19 @@
+ };
+ use crate::value::{Cell, Value, number_to_string};
+ 
++/// S2 cost-measurement instrumentation (never committed): every dispatch of a
++/// bytecode record, fused or not, increments this counter.
++static S2_RECORDS: AtomicU64 = AtomicU64::new(0);
++static S2_STOPS: AtomicU64 = AtomicU64::new(0);
++
++impl Drop for Interp<'_> {
++    fn drop(&mut self) {
++        if std::env::var_os("QJS_RECORDS").is_some() {
++            eprintln!("QJS_RECORDS={}", S2_RECORDS.load(Ordering::Relaxed).saturating_sub(S2_STOPS.load(Ordering::Relaxed)));
++        }
++    }
++}
++
+ /// Why execution stopped.
+ #[derive(Debug, Clone)]
+ pub enum Signal {
+@@ -12406,6 +12420,7 @@
+     // measured at 16% of a tight arithmetic loop's total time.
+     #[inline(always)]
+     fn step(&mut self) -> JsResult<Step> {
++        S2_RECORDS.fetch_add(1, Ordering::Relaxed);
+         // The instruction is already decoded (see [`crate::insn`]), so this is an index
+         // and a `Copy` read rather than a table lookup plus a width switch. Only the
+         // borrow lives across the boundary; nothing is cloned.
+@@ -12607,6 +12622,7 @@
+                     self.frame_mut().pc = pc;
+                     return Ok(Some(Value::Undefined));
+                 };
++                S2_RECORDS.fetch_add(1, Ordering::Relaxed);
+                 match insn.fused {
+                     // `x = k`
+                     Fused::StoreImm => self.put_loc(insn.a as usize, Value::Int(insn.b as i32)),
+@@ -13235,6 +13251,7 @@
+ 
+     /// Leave the fast loop in front of the record at `pc`, having executed nothing of it.
+     fn stop(&mut self, pc: usize) -> Option<Value> {
++        S2_STOPS.fetch_add(1, Ordering::Relaxed);
+         self.frame_mut().pc = pc;
+         None
+     }
