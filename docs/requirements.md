@@ -177,7 +177,7 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 | 编号 | 要求 | 验收方式 |
 |---|---|---|
 | NFR-1 | **纯 Rust**：默认构建不调用 C 编译器、不链接 C 代码；`cargo build` 即可 | CI 在无 clang 容器内构建通过 |
-| NFR-2 | 性能（对着本机 C 版 `qjs`，14 个用例）：**① 每用例 ≥ 0.10×**；**② 离散度：2026-12-21 放弃，不再作为验收项**（原“最慢一档 ≥ 最快一档的一半”取消；`bench.sh` 仍打印最慢/最快比值，仅作诊断）；**③ 不回退**（任何用例不得低于 `docs/m12-plan.md` §4 记录的值）；**④ 阶段目标 0.15× → 0.25× → 0.5×**；启动 < 2 ms。**当前状态（2026-12-21，v0.29.6 实测，见 `docs/m17-plan.md` §5）：① 达标（14/14，最慢 `global:write` 0.14×）**；④ 0.15× 阶段目标部分通过（`call:recursion` 0.20、`property:method-call` 0.16；`global:write` 0.14 仍未过）。见下方"NFR-2 的已知缺口"（2026-12-16 的两个 spike 见 [`docs/spikes/`](spikes/README.md)） | `scripts/bench.sh --assert`（① 与 ③ 判定，② 已放弃；墙钟阈值不进 `check.sh`，见下）+ `scripts/verify-claims.py` 校验公开数字 |
+| NFR-2 | 性能（对着本机 C 版 `qjs`，14 个用例）：**① 每用例 ≥ 0.10×**；**② 离散度：2026-12-21 放弃，不再作为验收项**（原“最慢一档 ≥ 最快一档的一半”取消；`bench.sh` 仍打印最慢/最快比值，仅作诊断）；**③ 不回退**（任何用例不得低于 `docs/m12-plan.md` §4 记录的值）；**④ 阶段目标 0.15× → 0.25× → 0.5×**；启动 < 2 ms。**当前状态（2026-12-23，v0.29.18 实测，见 `docs/p4-plan.md` §S1）：① 达标（14/14，最慢 `property:polymorphic` 0.15×）；④ 的 0.15× 阶段目标完成（14/14，`global:write` 0.20×），0.25× 阶段仍为 3/14**。见下方"NFR-2 的已知缺口"（2026-12-16 的两个 spike 见 [`docs/spikes/`](spikes/README.md)） | `scripts/bench.sh --assert`（① 与 ③ 判定，② 已放弃；墙钟阈值不进 `check.sh`，见下）+ `scripts/verify-claims.py` 校验公开数字 |
 | NFR-3 | 内存：空 Runtime < 1 MB；`--memory-limit` 精确生效（超限抛 `InternalError: out of memory`） | 内存测试 + `-d` 统计对比。**两条都已接线**：`--memory-limit` 早已逐字节对拍过；`-d` 从「解析了但无人读」改成参考形状的报告（第 2 批，2026-12-03），`shapes` 一行恒 0 并标 `(not modelled)`，见 [`test262-status.md`](test262-status.md) §4.37 |
 | NFR-4 | 确定性释放：`Rc` 语义，作用域结束即释放；循环引用由周期性 collector 回收（对齐上游 RD/GC 行为） | 析构计数器测试（finalizer 触发时机） |
 | NFR-5 | 无 panic 逃逸：宿主回调 panic 转为 `InternalError`；`catch_unwind` 边界；`--stack-size` 防爆栈 | fuzz + 深递归测试。**当前进度（v0.29.17，P3 S3 完成）**：Rust `HostFn` 的 panic 已在统一分派点转为可 catch 的 `InternalError`；解析器有确定性 mutation smoke fuzz 与 10,000 层深嵌套/递归链回归测试；C ABI 全部 223 个 `extern "C"` 导出经 `ffi::guard` 的 `catch_unwind` 边界并按返回形状取 fallback，有 context 时记 pending `InternalError`，默认 panic hook 仍输出诊断；执行期有默认 `cargo test` 里的 `runtime_fuzz`（30 个压力片段 + 96 个种子变异 case，内存/栈/interrupt 预算），生成器与 async 的原生栈递归、GC 深链递归释放、ArrayBuffer/TypedArray 记账与长度边界、bjson 反序列化 OOM 均有回归测试；可选语料执行 fuzz 是 [`scripts/fuzz-execute.py`](../scripts/fuzz-execute.py)。见 [`docs/p3-plan.md`](p3-plan.md) |
@@ -189,7 +189,7 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 | NFR-11 | 可嵌入：`no_std` 不支持（明确），但 `std` 访问集中在 `sys` 层，便于后续移植 | 架构评审 |
 | NFR-12 | MSRV：edition 2024（rustc ≥ **1.100**）。2026-12-09 由 1.85 抬到 1.88（`icu` 2.4 与 `temporal_rs` 的要求，即 M14 期 0 的下限），随即按项目统一口径再抬到 **1.100**——与作者其它项目一致，只维护一个 MSRV。**1.100 高于依赖要求，是项目选择，不是外部约束**；代价是低于 1.100 的工具链不再能构建。**注意 clippy 的判断基准随 `rust-version` 上移**：每次抬 MSRV 都要重跑 `cargo clippy -D warnings`，新稳定语法的 lint（`collapsible_if`、`nonnull_unchecked_on_box_ptr` 等）会让既有代码变成错误 | CI（`rust-toolchain` 固定 stable；`cargo clippy -D warnings` 在 `check.sh` 里） |
 
-**NFR-2 的已知缺口（2026-11-30 记录，2026-12-21 更新）**
+**NFR-2 的已知缺口（2026-11-30 记录，2026-12-23 更新）**
 
 **2026-12-21 决定**：① 的验收地板从 **0.15× 下调到 0.10×**；**② 离散度要求放弃**——原
 “最慢一档 ≥ 最快一档的一半”不再是验收项，`bench.sh` 仍打印最慢/最快比值，仅作诊断；④ 阶段
@@ -197,10 +197,10 @@ C（rquickjs 兼容）暂不纳入范围，只在公共 API 设计上避免明�
 
 | 判定 | 现在 | 差多少 |
 |---|---|---|
-| ① 每用例 ≥ 0.10× | **14 个全达标**（v0.29.6 实测，见 `docs/m17-plan.md` §5）：最慢 `global:write` 0.14×，`call:recursion` 0.20、`property:method-call` 0.16；其余 12 个 ≥0.15 | 地板已过；`global:write` 0.14 仍低于 0.15× 阶段目标 |
-| ② 离散度（已放弃） | 最慢 0.14、最快 **0.92**（原门槛 0.46）；比值继续打印，仅作诊断 | 不再是验收项 |
+| ① 每用例 ≥ 0.10× | **14 个全达标**（v0.29.18 实测，见 `docs/p4-plan.md` §S1）：最慢 `property:polymorphic` 0.15×，`global:write` 0.20×；其余均 ≥0.15 | 地板已过；0.15× 阶段目标也已过 |
+| ② 离散度（已放弃） | 最慢 0.15、最快 **1.00**（原门槛 0.50）；比值继续打印，仅作诊断 | 不再是验收项 |
 | ③ 不回退 | 达标（本次 `--assert`：no case fell below its recorded value；记录值按指纹 D 续 9） | — |
-| ④ 阶段目标 | 0.15× 这一档**部分通过**：`call:recursion` 0.20、`property:method-call` 0.16 已过；`global:write` 0.14 仍低于 0.15 | — |
+| ④ 阶段目标 | **0.15× 这一档完成**（14/14，最慢 0.15×；`global:write` 0.20×）；**0.25× 仍只有 3/14**（`dispatch:empty-loop` 0.88、`string:concat` 1.00、`object:allocate` 0.32），其余 11 条待 P4 S2 测量 | 0.25× 的距离见 `docs/p4-plan.md` §S2 |
 
 **为什么"再攒几个小改动"不成立**，依据是自耗采样（`call:recursion`，CPU 采样 5 秒）：
 

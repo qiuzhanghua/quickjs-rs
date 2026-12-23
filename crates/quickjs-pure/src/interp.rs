@@ -6969,7 +6969,25 @@ impl<'a> Interp<'a> {
     /// written by its initialiser, and a non-configurable `var` global may not be
     /// deleted but is always writable.
     fn put_global(&mut self, slot: usize, value: Value) -> JsResult<()> {
-        let (name, lexical, is_const) = self.global_binding(slot);
+        // Borrow the name, exactly as `get_global` does. `global_binding` builds a
+        // `String` for it on every store; in `global:write` that showed up as
+        // `global_binding` (10.9% inclusive) and `String::clone` (1.57% self) plus the
+        // matching malloc/free under it. The name is fixed in the code object, so a
+        // `Gc` bump lets it outlive the `&mut self` calls below without allocating.
+        // An ordinary global `var` still tests `globals` once; `lexical_consts` is
+        // checked only when that test says the binding is lexical.
+        let code = self.frame().bytecode.code.clone();
+        let name = code
+            .code
+            .closure_vars
+            .get(slot)
+            .map(|c| c.name.as_str())
+            .unwrap_or_default();
+        // "Lexical" stays the presence test `global_binding` documents — a `GlobalRef`
+        // forwarded through a nested function has its flags cleared, so the flag cannot
+        // be believed.
+        let lexical = self.realm.globals.contains_key(name);
+        let is_const = lexical && self.realm.lexical_consts.contains(name);
 
         // `this` inside an `eval` is the caller's binding, reached through the cell the
         // eval installed (`Interp::eval_this`); `super()` writes it with `PutVarInit`, so
@@ -6983,10 +7001,25 @@ impl<'a> Interp<'a> {
             return Ok(());
         }
 
+        // The store half of `get_plain_global`'s cache, reached before the eval/`with`
+        // checks when none of those environments exists. Those checks are all empty for
+        // an ordinary script, and taking the cache here skips cloning the name, then
+        // re-walking every scope before arriving at the same cache entry.
+        if !lexical && self.scopes_are_plain() {
+            let site = slot & (GLOBAL_CACHE_SLOTS - 1);
+            let global = self.realm.global.clone();
+            if let Some(cached) = &self.global_cache[site]
+                && global.upgrades_to(&cached.object)
+                && global.write_data_at(cached.index, name, value.clone())
+            {
+                return Ok(());
+            }
+        }
+
         // An assignment inside a `with` writes through to the object that supplies the
         // name, which for an `eval` means consulting the same chain `get_global` does.
-        if let Some(owner) = self.with_owner(&name) {
-            self.set_property_with(&owner, &name, value, DeleteFailure::Ignore)?;
+        if let Some(owner) = self.with_owner(name) {
+            self.set_property_with(&owner, name, value, DeleteFailure::Ignore)?;
             return Ok(());
         }
         // A *strict* eval has a variable environment of its own, so a name it declared
@@ -7000,7 +7033,7 @@ impl<'a> Interp<'a> {
         // running eval, and the reads take the same order (`get_global`). A store that
         // disagreed with its own read would write somewhere the eval cannot see.
         for scope in self.eval_scope.iter().rev() {
-            if let Some(cell) = scope.get_own(&name) {
+            if let Some(cell) = scope.get_own(name) {
                 cell.set(value);
                 return Ok(());
             }
@@ -7011,7 +7044,7 @@ impl<'a> Interp<'a> {
             .env
             .eval_scope
             .as_ref()
-            .and_then(|scope| scope.get(&name));
+            .and_then(|scope| scope.get(name));
         if let Some(cell) = closure_scope {
             cell.set(value);
             return Ok(());
@@ -7020,30 +7053,30 @@ impl<'a> Interp<'a> {
         // binding: `eval("var c = 1")` creates `c` in the eval's own variable
         // environment even when an enclosing function has a `var c` of its own.
         if self.eval_caller.flatten().is_some()
-            && let Some(cell) = self.lookup_eval_local(&name)
+            && let Some(cell) = self.lookup_eval_local(name)
         {
             cell.set(value);
             return Ok(());
         }
         // A binding of the frame that called `eval` takes the write, which is what
         // makes `f("a = 3")` change the caller's `a`.
-        if self.set_eval_binding(&name, &value)? {
+        if self.set_eval_binding(name, &value)? {
             return Ok(());
         }
         // An *assignment* to a name nobody declared is not a declaration, so it falls
         // through to the global: strict mode raises `ReferenceError` for it, which is what
         // `eval("1 + (@not_def = 1)")` has to do.
         if lexical {
-            if let Some(cell) = self.realm.globals.get(&name).cloned() {
+            if let Some(cell) = self.realm.globals.get(name).cloned() {
                 // A lexical global starts out `Uninitialized` and only `init_global` ends
                 // that, so a store reaching here is either a plain assignment to a slot
                 // still in its dead zone — `x = 1; let x` at the top level, a
                 // `ReferenceError` — or a write to a `const` whose initialiser already ran.
                 if matches!(cell.get(), Value::Uninitialized) {
-                    return Err(self.dead_zone_global(&name));
+                    return Err(self.dead_zone_global(name));
                 }
                 if is_const {
-                    return Err(self.read_only_global(&name));
+                    return Err(self.read_only_global(name));
                 }
                 cell.set(value);
                 return Ok(());
@@ -7052,13 +7085,13 @@ impl<'a> Interp<'a> {
             // mode and a silent global creation otherwise; creating the cell here
             // keeps both paths from losing the value.
             let cell = self.new_cell(value);
-            self.realm.globals.insert(name, cell);
+            self.realm.globals.insert(name.to_string(), cell);
             return Ok(());
         }
         // A variable a direct `eval` declared in this call shadows the global object, even
         // when the global already has a property of that name — `var c = "global"` at the
         // top level must not capture `eval("var c = 1")` inside a function.
-        if let Some(cell) = self.lookup_eval_local(&name) {
+        if let Some(cell) = self.lookup_eval_local(name) {
             cell.set(value);
             return Ok(());
         }
@@ -7078,11 +7111,11 @@ impl<'a> Interp<'a> {
         let global = self.realm.global.clone();
         if let Some(cached) = &self.global_cache[site]
             && global.upgrades_to(&cached.object)
-            && global.write_data_at(cached.index, &name, value.clone())
+            && global.write_data_at(cached.index, name, value.clone())
         {
             return Ok(());
         }
-        match global.own_property(&name) {
+        match global.own_property(name) {
             // A `var` global is writable, so the store goes straight through — but
             // through the property, so `globalThis.v = 3` and `v = 3` agree. A failed
             // store (a non-writable or accessor-without-setter global) is a silent
@@ -7094,13 +7127,13 @@ impl<'a> Interp<'a> {
                 } else {
                     DeleteFailure::Ignore
                 };
-                let result = self.set_property_with(&global, &name, value, on_failure);
+                let result = self.set_property_with(&global, name, value, on_failure);
                 // Teach the cache the slot for a plain writable own data property, which is
                 // what a declared `var` is. Without this the fast path above could never
                 // fire for a global that is only ever *written* — its entry would have to
                 // be put there by a read of the same slot, and a write-only loop has none.
                 if result.is_ok()
-                    && let Some(index) = global.own_data_index(&name)
+                    && let Some(index) = global.own_data_index(name)
                 {
                     self.global_cache[site] = Some(GlobalCache {
                         object: global.downgrade(),
@@ -7117,7 +7150,7 @@ impl<'a> Interp<'a> {
             // `"use strict"; x = 1` looked like it worked.
             None => {
                 if self.current_strict() {
-                    return Err(self.throw_reference(&name));
+                    return Err(self.throw_reference(name));
                 }
                 // PutValue on an unresolvable reference in sloppy code is
                 // `Set(globalObject, name, value, false)` (§6.2.4.9), not a direct
@@ -7130,7 +7163,7 @@ impl<'a> Interp<'a> {
                 // A `var` an earlier eval declared in that environment has already been
                 // found by the `LocalVars` check above, so reaching here means there is no
                 // such binding.
-                self.set_property_with(&global, &name, value, DeleteFailure::Ignore)
+                self.set_property_with(&global, name, value, DeleteFailure::Ignore)
             }
         }
     }

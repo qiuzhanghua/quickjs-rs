@@ -1,3 +1,43 @@
+## v0.29.18 — 2026-12-23
+
+**P4 S1：收掉 `global:write` 的 0.15× 差额，NFR-2 的 0.15× 阶段完成。** v0.29.17 的 14 个
+基准用例里只剩 `global:write` 低于 0.15×（0.14×）；本批按 profile 改掉全局写路径上的
+每次分配和重复查找，实测 **0.20×**，14/14 达到 0.15×。没有改语义，没有引入 `unsafe`，
+没有重走已否决的槽位池/分派形状/帧缓存路线。`./scripts/check.sh` exit 0；两个主套件、
+`test/staging` 逐用例 +0 / −0，`intl402` 无变化（[`docs/p4-plan.md`](docs/p4-plan.md)）。
+**patch**。
+
+### 为什么
+
+NFR-2 ① 的 0.10× 地板已经 14/14 达标，但 ④ 的 0.15× 阶段还差 `global:write` 一条。
+`perf record`（5,000,000 次迭代）把这条用例的成本指出来：`global_binding` 自耗 6.62%、
+inclusive 10.88%，其下是每次写入都克隆一个 `String` 以及 malloc/free；`String::clone`
+单独占 1.57% 自耗。读路径 `get_plain_global` 早已借用代码对象里固定不变的全局名，写路径
+`put_global` 还在走 `global_binding`，两边不对称。
+
+### 改了什么
+
+- `put_global` 改为先克隆 `Gc` 代码对象、借用其中 `ClosureVar::name`，不再为每次全局写
+  构造 `String`；词法标志只对真正命中 `realm.globals` 的名字查 `lexical_consts`。
+- 在 `!lexical && scopes_are_plain()` 时先走纯净全局写缓存（与读路径
+  `get_plain_global` 对齐）：没有 `with`、直接 `eval` 绑定、eval 作用域或可见 eval 局部
+  变量时，原来那些检查不可能命中。缓存未命中仍回落到完整路径，因此语义不变。
+- 没有改变分派形状、参数/槽位池或帧缓存；没有新增 `unsafe`。
+- 更新 `docs/p4-plan.md` 的 S1 测量/改动/验收记录、`docs/requirements.md` 的 NFR-2 当前
+  状态、README、handoff；版本号与内部依赖 pin 升到 `0.29.18`。
+
+### 验收
+
+`BENCH_REPEAT=3 ./scripts/bench.sh --assert`：`global:write` 428 → 330 ms、参考 66 ms，
+**0.14× → 0.20×**；14/14 达到 0.15×（最慢 `property:polymorphic` 0.15×），③ 无回退。
+
+```
+built-ins:  +0 fixed / -0 regressed   (18406/18406)
+language:   +0 fixed / -0 regressed   (23740/23740)
+staging:    +0 fixed / -0 regressed   (1348/1384; parity gap 0, both fail 36)
+intl402:    3386/3394, same 8 CLDR data-gap failures
+```
+
 ## v0.29.17 — 2026-12-22
 
 **P3 S3：执行期与资源压力 fuzz，P3 完成。** 默认 `cargo test` 新增确定性 `runtime_fuzz`
