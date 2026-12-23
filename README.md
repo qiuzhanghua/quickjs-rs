@@ -9,16 +9,17 @@
 - 🧭 M9 的拆解与验收：[`docs/m9-plan.md`](docs/m9-plan.md)（`std`/`os` + 事件循环 + CLI/REPL，已完成）
 - 🗺️ M10 的拆解与验收：[`docs/m10-plan.md`](docs/m10-plan.md)（私有类元素 + test262 尺子，
   已完成；早期错误收口是持续性的长尾，见其 §5）
-- 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（API 已冻结，1.0.0 尚未发布；哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
+- 🤝 **兼容性与 1.0**：[`docs/compatibility.md`](docs/compatibility.md)（API 已冻结，1.0.0 发布验证待完成；哪些 crate 进 1.0、Rust API 与 C ABI 各自承诺什么、明确不承诺什么、兼容目标钉在哪个提交）
 - 🔒 M12 的拆解：[`docs/m12-plan.md`](docs/m12-plan.md)（资源限制已完成；性能为何单列，§4）
 - 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
 - 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15、S2 在 v0.29.16、S3 在 v0.29.17 完成）
 - 🎯 P4 的拆解与验收：[`docs/p4-plan.md`](docs/p4-plan.md)（NFR-2 的 0.15× 收口；S1 在 v0.29.18 完成，S2 对 11 条低于 0.25× 的用例做成本测量，v0.29.19 判定 no-go、S3 未授权；NFR-2 ③ 于 2026-12-23 正式豁免为 1.0 门禁，仅作诊断）
-- 🧱 P5 的拆解与提案：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，条件 5 仍开放；S1–S4 是 1.0 后的分配失败边界、大索引数组、可选 feature/体积门禁与 test262 重钉试验。**均为提案，尚未授权**）
+- 🧱 P5 的拆解与提案：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，2026-12-23 已获授权并执行中；S1–S4 是 1.0 后的分配失败边界、大索引数组、可选 feature/体积门禁与 test262 重钉试验。**S1–S4 仍是提案，尚未授权**）
 
 > **1.0 状态（2026-12-23）**：API 已冻结（基线 4194 个 promised items，见
-> [`docs/compatibility.md`](docs/compatibility.md)），**1.0.0 尚未发布**。NFR-2 ③ 正式豁免为
-> 1.0 门禁，仅作诊断——它仍未通过，失败记录不改写。发布链等待明确授权。
+> [`docs/compatibility.md`](docs/compatibility.md)），**版本已升到 1.0.0，发布验证待完成**；
+> 条件 5 由后续文档提交关闭。NFR-2 ③ 正式豁免为 1.0 门禁，仅作诊断——它仍未通过，失败
+> 记录不改写。
 
 > **本页所有 test262 数字的口径。** 两个套件分开报、从不相加：
 >
@@ -32,6 +33,17 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v1.0.0**（major，发布候选）—— **1.0 API 冻结后的第一个稳定版。** 冻结基线仍是
+  `docs/api-surface.txt` 的 **4194 个 promised items**（1125 个内部项），没有删除、改名或
+  收紧任何承诺；C ABI 的 223 个 `extern "C"` 导出不变。1.0 的五项关闭条件中，API 冻结、
+  NFR-2 ③ 正式豁免（**仍未通过，失败记录保留**）、`Date.prototype.toTemporalInstant`
+  与 scope exclusions 已关闭，发布链由本版执行，验证后由单独文档提交关闭条件 5。
+  `Date.prototype.toTemporalInstant` 仅在 `temporal` feature + `--experimental` 可见，
+  新增 8 个通过的 test262 用例，没有新增 Rust 公开 API。默认 `built-ins`
+  **18406/18406**、`language` **23740/23740**、`staging` **1348/1384**；feature 全开 +
+  `--experimental` 时 `built-ins` **23040/23040**、`staging` **1350/1387**（37 fail：
+  36 wrong + 1 hang；100 skip）、`intl402` **3386/3394**（8 条已知 CLDR 数据缺口）。
+  本批没有放宽任何 skip/分母，也没有改 API 基线。
 - 📌 **v0.29.19**（patch）—— **P4 S2：11 条低于 0.25× 的成本测量完成，判定 no-go，S3 未授权。**
   逐用例记录指令/周期/IPC、分配/释放、records、profile 自耗与共享成本桶，并按源码行映射
   汇总；数据在 [`docs/s2-cost.tsv`](docs/s2-cost.tsv)、[`docs/s2-buckets.tsv`](docs/s2-buckets.tsv)，

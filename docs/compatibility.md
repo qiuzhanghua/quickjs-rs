@@ -6,8 +6,9 @@ nobody can rely on.
 
 ## Is this 1.0?
 
-**The 1.0 API is frozen as of 2026-12-23, but 1.0.0 has not been released.** The frozen
-baseline is [`api-surface.txt`](api-surface.txt): **4194 promised items**, SHA-256
+**The 1.0 API is frozen as of 2026-12-23, and the version is now 1.0.0 as a release
+candidate.** The frozen baseline is [`api-surface.txt`](api-surface.txt): **4194 promised
+items**, SHA-256
 `b7028bf1091abe7ea5bd18208090774b736b20665dcc4171284a38bff2c5e2b4`. The freeze took effect
 that day; **there is no further quiet period to wait out**. Additions remain allowed, but
 removing, renaming, or tightening a promised item now needs a major version.
@@ -16,13 +17,14 @@ The engine is not the reason 1.0 waited. Both test262 suites are at 100% of what
 execute (`test/built-ins` 18406, `test/language` 23740), and the C ABI is 223 `extern "C"`
 exports with a per-symbol verdict: the reference's 211 `JS_*` symbols, plus 11 `js_*` allocator
 entry points and `JS_IsException`. What used to hold 1.0 back — naming the promised surface and
-deciding what to do about one non-functional measurement — is resolved below. Releasing the
-candidate is the open item.
+deciding what to do about one non-functional measurement — is resolved below. Running and
+verifying the release chain is the remaining step.
 
 ### What is actually left
 
 The 1.0 review left five closure items. The first four are closed as of 2026-12-23; the fifth
-is the release itself and is **deliberately open until an explicit go-ahead**.
+is the release itself and was **authorized on 2026-12-23**. Its verification is recorded by
+the follow-up documentation commit.
 
 1. **The `pub` surface is named, measured, gated, and frozen. — closed 2026-12-23.**
    [`api-surface.txt`](api-surface.txt) is the surface, computed by
@@ -104,10 +106,10 @@ is the release itself and is **deliberately open until an explicit go-ahead**.
    2026-12-23.** Both are explicitly **not promised for 1.0**, alongside the items in “What is
    not promised” below. Neither is claimed by the conformance figures; a feature being present
    in a proposal suite is not a 1.0 commitment.
-5. **The release chain is not run. — open, awaiting explicit authorization.**
-   The candidate stays at version `0.29.19`. No commit, tag, publish, or `scripts/release.sh`
-   run was made, and the 1.0 package/publish verification is therefore still unexercised.
-   Closing items 1–4 does not itself authorize releasing 1.0.0.
+5. **The release chain is authorized and in progress. — authorized 2026-12-23.**
+   The candidate is at version `1.0.0`; the release commit, tag, GitHub release, seven-crate
+   publish, and clean-install smoke test are being executed. Closing items 1–4 was not itself
+   the authorization; the go-ahead came separately and explicitly.
 
 The older NFR-9 debug-surface item is closed as well: `-T`/`--trace` was wired to
 the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.

@@ -1,8 +1,44 @@
-> **2026-12-23 的 1.0 状态**：API 已冻结（基线见
-> [`docs/compatibility.md`](docs/compatibility.md)），最后发布仍是 **v0.29.19**，1.0.0
-> 尚未发布。NFR-2 ③ 已正式豁免为 1.0 门禁，仅作诊断；它仍未通过，下面的失败记录保留。
-> `Date.prototype.toTemporalInstant` 是本批 1.0 收口新增的实现（仅 `temporal` feature +
-> `--experimental` 可见），不构成新版本条目。
+## v1.0.0 — 2026-12-23
+
+**1.0.0：API 冻结后的第一个稳定版。** 公开承诺是
+[`docs/api-surface.txt`](docs/api-surface.txt) 的 **4194 个 promised items**（另有 1125 个
+内部项）：没有删除、改名或收紧任何一项，相对 1.0 候选也没有公开 API 变化；C ABI 的 223 个
+`extern "C"` 导出不变。**major**。
+
+1.0 的五项关闭条件在 2026-12-23 收口：API surface 已命名、测量、门禁并冻结；NFR-2 ③
+**正式豁免为 1.0 门禁**（决定不等于通过，它仍未通过）；`Date.prototype.toTemporalInstant`
+已实现；`decorators` 与 `tail-call-optimization` 明确不承诺；发布链由本版执行，tag、
+GitHub release、七个 crate 与干净安装的验证由随后的文档提交记录。
+
+### 改了什么
+
+- 新增 `Date.prototype.toTemporalInstant`：只在 `temporal` feature 编译并启用
+  `--experimental` 时安装；非对象/非 Date 接收者抛 `TypeError`，无效 Date 抛 `RangeError`，
+  按 `epochNanoseconds` 精确转换并返回 `Temporal.Instant`。helper 是 `pub(crate)`，不新增
+  Rust 公开 API；8 个专用 test262 用例通过。
+- API 冻结文档与门禁：`docs/api-surface.txt` 保持 **4194 promised / 1125 internal**，
+  SHA-256 `b7028bf1091abe7ea5bd18208090774b736b20665dcc4171284a38bff2c5e2b4`。
+- 版本与内部依赖 pin 升到 `1.0.0`，crate README 的安装示例同步；新增 P5 提案，S0 为
+  1.0.0 发布门。除 `Date.prototype.toTemporalInstant` 外没有引擎语义改动，没有放宽任何
+  skip 判据或分母。
+
+### 验收
+
+- `./scripts/check.sh` exit 0；`./scripts/api-surface.py --check` 为 4194 promised +
+  1125 internal；`./scripts/verify-claims.py` 47 个 README 数字全对；`git diff --check`
+  通过。
+- test262 钉在 `380d42b73e`，逐用例结果保留：默认构建 `test/built-ins` **18406/18406**、
+  `test/language` **23740/23740**、`test/staging` **1348/1384**；feature 全开 +
+  `--experimental` 时 `test/built-ins` **23040/23040**、`test/staging` **1350/1387**
+  （37 fail：36 wrong + 1 hang；100 skip）、`test/intl402` **3386/3394**（8 条已知
+  ICU4X 2.4 CLDR 数据缺口），两种口径的 staging parity gap 都是 0。
+- `BENCH_REPEAT=3 ./scripts/bench.sh --assert` 的 ① 通过：14/14 至少 0.10×，14/14 至少
+  0.15×，`0.25×` 仍为 3/14。**③ 仍未通过（exit 4）**：本机最终候选上
+  `dispatch:empty-loop` 0.76×（记录 0.92×）、`string:concat` 0.55×（记录 0.76×）低于
+  记录值，NFR-2 ② 已放弃。③ 已豁免为 1.0 门禁、仅作诊断；失败记录保留，不写成“无回退”。
+- 发布链：annotated tag `v1.0.0`、GitHub release、`quickjs-gc` / `quickjs-parse` /
+  `quickjs-regexp` / `quickjs-compile` / `quickjs-intl` / `quickjs-pure` /
+  `quickjs-capi` 七个 1.0.0 crate 与干净安装冒烟的验证记录见 `handoff.md`。
 
 ## v0.29.19 — 2026-12-23
 
