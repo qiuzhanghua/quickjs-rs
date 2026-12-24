@@ -201,13 +201,15 @@ type Entries = Vec<(Value, Value)>;
 type Slots = Vec<Option<(Value, Value)>>;
 
 /// The entries of `this`, which must be a `Map` or a `Set`.
-fn entries_of(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
+fn entries_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
     let object = this
         .as_object()
         .ok_or_else(|| interp.type_error("method called on a non-collection"))?;
-    let entries = object
-        .collection_entries()
-        .ok_or_else(|| interp.type_error("method called on a non-collection"))?;
+    let entries = match object.try_collection_entries() {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return Err(interp.type_error("method called on a non-collection")),
+        Err(_) => return Err(interp.out_of_memory()),
+    };
     Ok((object.clone(), entries))
 }
 
@@ -218,7 +220,7 @@ fn entries_of(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entr
 /// silently works on the Set. The two test262 cases that catch this
 /// (`getOrInsert{,Computed}/does-not-have-mapdata-internal-slot-set.js`) were passing
 /// *vacuously* before the methods existed: `undefined` also throws a `TypeError`.
-fn map_entries_of(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
+fn map_entries_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
     let (object, entries) = entries_of(interp, this)?;
     if object.collection_is_set() != Some(false) {
         return Err(interp.type_error("method called on a non-map"));
@@ -258,7 +260,7 @@ fn define_collection_method(
 /// reached some other way (a bound function, say) — permissive in that case, because the
 /// spec's guarantee is about the intrinsic method and guessing would break callers who
 /// legitimately borrowed it.
-fn entries_of_method(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
+fn entries_of_method(interp: &mut Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
     let (object, entries) = entries_of(interp, this)?;
     let expected = interp
         .current_native()
@@ -277,13 +279,18 @@ fn entries_of_method(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject
 ///
 /// Only `delete` needs this: everything else either reads live entries or rebuilds the
 /// collection whole, and a rebuild legitimately discards the tombstones.
-fn entries_of_method_slots(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Slots)> {
+fn entries_of_method_slots(
+    interp: &mut Interp<'_>,
+    this: &Value,
+) -> JsResult<(Gc<JsObject>, Slots)> {
     let object = this
         .as_object()
         .ok_or_else(|| interp.type_error("method called on a non-collection"))?;
-    let slots = object
-        .collection_slots()
-        .ok_or_else(|| interp.type_error("method called on a non-collection"))?;
+    let slots = match object.try_collection_slots() {
+        Ok(Some(slots)) => slots,
+        Ok(None) => return Err(interp.type_error("method called on a non-collection")),
+        Err(_) => return Err(interp.out_of_memory()),
+    };
     let expected = interp
         .current_native()
         .and_then(|callee| interp.internal_get(&callee, "_collection_is_set"))
@@ -336,7 +343,9 @@ fn make_collection(
             interp.new_object(proto.or(Some(interp.realm.object_proto.clone())))
         }
     };
-    object.set_collection(interp.heap, Vec::new(), is_set_form);
+    object
+        .try_set_collection(interp.heap, Vec::new(), is_set_form)
+        .map_err(|_| interp.out_of_memory())?;
     let source = arg(args, 0);
     if !matches!(source, Value::Undefined | Value::Null) {
         let adder_key = if is_set_form { "add" } else { "set" };
@@ -404,13 +413,16 @@ fn normalize_key(value: Value) -> Value {
     }
 }
 
-fn set_entry(interp: &Interp<'_>, object: &Gc<JsObject>, key: Value) -> JsResult<()> {
+fn set_entry(interp: &mut Interp<'_>, object: &Gc<JsObject>, key: Value) -> JsResult<()> {
     let key = normalize_key(key);
     // The **slots**, not the live entries: a rebuild would compact away the tombstones a
     // running `forEach` or iterator is using as positions. `Set/prototype/forEach/
     // iterates-values-deleted-then-readded` is exactly that: delete `2`, then re-add it,
     // and the re-added entry has to land *after* the walk's current index.
-    let mut slots = object.collection_slots().unwrap_or_default();
+    let mut slots = object
+        .try_collection_slots()
+        .map_err(|_| interp.out_of_memory())?
+        .unwrap_or_default();
     let is_set = object.collection_is_set().unwrap_or(false);
     let existing = slots.iter_mut().find_map(|slot| match slot {
         Some((existing, _)) if existing.same_value_zero(&key) => Some(slot),
@@ -426,9 +438,8 @@ fn set_entry(interp: &Interp<'_>, object: &Gc<JsObject>, key: Value) -> JsResult
         }
         // Both classes start the value at `undefined`: a `Set` never reads it, and a `Map`
         // overwrites it as soon as the pair is known.
-        None => slots.push(Some((key.clone(), Value::Undefined))),
+        None => interp.try_push(&mut slots, Some((key.clone(), Value::Undefined)))?,
     }
-    let _ = interp;
     object.set_collection_slots(interp.heap, slots, is_set);
     Ok(())
 }
@@ -446,7 +457,9 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
     }
     let proto = interp.realm.map_proto.clone();
     let result = interp.new_object(proto.or(Some(interp.realm.object_proto.clone())));
-    result.set_collection(interp.heap, Vec::new(), false);
+    result
+        .try_set_collection(interp.heap, Vec::new(), false)
+        .map_err(|_| interp.out_of_memory())?;
 
     let iterator = interp.get_iterator(&items)?;
     let mut index = 0i32;
@@ -462,7 +475,10 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         )?;
         // One mutable pass over the entries: find the bucket by `SameValueZero`, else
         // start a new one at the end.
-        let mut entries = result.collection_entries().unwrap_or_default();
+        let mut entries = result
+            .try_collection_entries()
+            .map_err(|_| interp.out_of_memory())?
+            .unwrap_or_default();
         let slot = entries
             .iter()
             .position(|(existing, _)| existing.same_value_zero(&key));
@@ -470,7 +486,7 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
             Some(position) => position,
             None => {
                 let bucket = Value::Object(interp.new_array(Vec::new()));
-                entries.push((key, bucket));
+                interp.try_push(&mut entries, (key, bucket))?;
                 entries.len() - 1
             }
         };
@@ -479,7 +495,9 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
             interp.array_alloc(array.try_array_set(interp.heap, length, value))?;
             array.array_set_length(interp.heap, length + 1);
         }
-        result.set_collection(interp.heap, entries, false);
+        result
+            .try_set_collection(interp.heap, entries, false)
+            .map_err(|_| interp.out_of_memory())?;
         index += 1;
     }
     Ok(Value::Object(result))
@@ -521,8 +539,10 @@ fn get_or_insert(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
         return Ok(existing.clone());
     }
     let value = arg(args, 1);
-    entries.push((key, value.clone()));
-    object.set_collection(interp.heap, entries, false);
+    interp.try_push(&mut entries, (key, value.clone()))?;
+    object
+        .try_set_collection(interp.heap, entries, false)
+        .map_err(|_| interp.out_of_memory())?;
     Ok(value)
 }
 
@@ -558,9 +578,11 @@ fn get_or_insert_computed(interp: &mut Interp<'_>, this: Value, args: &[Value]) 
         .find(|(candidate, _)| candidate.same_value_zero(&key))
     {
         Some((_, slot)) => *slot = value.clone(),
-        None => entries.push((key, value.clone())),
+        None => interp.try_push(&mut entries, (key, value.clone()))?,
     }
-    object.set_collection(interp.heap, entries, false);
+    object
+        .try_set_collection(interp.heap, entries, false)
+        .map_err(|_| interp.out_of_memory())?;
     Ok(value)
 }
 
@@ -593,7 +615,7 @@ fn set(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> 
                 *held = value;
             }
         }
-        None => slots.push(Some((key, value))),
+        None => interp.try_push(&mut slots, Some((key, value)))?,
     }
     object.set_collection_slots(interp.heap, slots, false);
     Ok(this)
@@ -752,7 +774,10 @@ fn receiver_keys_until(
     let (object, _) = this_set(interp, this)?;
     let mut index = 0usize;
     loop {
-        let slots = object.collection_slots().unwrap_or_default();
+        let slots = object
+            .try_collection_slots()
+            .map_err(|_| interp.out_of_memory())?
+            .unwrap_or_default();
         let Some(slot) = slots.get(index) else {
             return Ok(());
         };
@@ -770,7 +795,7 @@ fn receiver_keys_until(
 fn set_of(interp: &mut Interp<'_>, keys: Vec<Value>) -> JsResult<Value> {
     let proto = interp.realm.set_proto.clone();
     let object = interp.new_object(proto.or(Some(interp.realm.object_proto.clone())));
-    let mut entries: Entries = Vec::with_capacity(keys.len());
+    let mut entries: Entries = interp.try_vec_with_capacity(keys.len())?;
     for key in keys {
         // A key that arrived through `keys()` was never normalised — a `Set` built here has
         // to apply the same `-0` → `+0` rule `add` does, or `union` of `[-0]` answers `-0`.
@@ -779,15 +804,17 @@ fn set_of(interp: &mut Interp<'_>, keys: Vec<Value>) -> JsResult<Value> {
             .iter()
             .any(|(existing, _)| existing.same_value_zero(&key))
         {
-            entries.push((key, Value::Undefined));
+            interp.try_push(&mut entries, (key, Value::Undefined))?;
         }
     }
-    object.set_collection(interp.heap, entries, true);
+    object
+        .try_set_collection(interp.heap, entries, true)
+        .map_err(|_| interp.out_of_memory())?;
     Ok(Value::Object(object))
 }
 
 /// The receiver as a set's entries, refusing anything that is not one.
-fn this_set(interp: &Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
+fn this_set(interp: &mut Interp<'_>, this: &Value) -> JsResult<(Gc<JsObject>, Entries)> {
     if !is_set(interp, this)? {
         return Err(interp.type_error("method called on a non-Set"));
     }
@@ -817,7 +844,7 @@ fn has_entry(entries: &Entries, key: &Value) -> bool {
 /// method that has already called into `other`: `symmetricDifference`, `difference` and
 /// `intersection` each answer differently when the entries are re-read
 /// (`set-like-class-mutation`).
-fn receiver_has(interp: &Interp<'_>, this: &Value, key: &Value) -> JsResult<bool> {
+fn receiver_has(interp: &mut Interp<'_>, this: &Value, key: &Value) -> JsResult<bool> {
     let (_, entries) = entries_of(interp, this)?;
     Ok(has_entry(&entries, key))
 }
@@ -847,7 +874,7 @@ fn intersection(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
             if record.has(interp, key)? {
                 // `SetDataHas` again after the user call: `has` may have deleted `key`.
                 if receiver_has(interp, &this, key)? && !contains_key(&kept, key) {
-                    kept.push(key.clone());
+                    interp.try_push(&mut kept, key.clone())?;
                 }
             }
             Ok(true)
@@ -856,7 +883,7 @@ fn intersection(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         // `keys` order, but each key checked against the *current* receiver.
         set_record_keys_until(interp, &record, |interp, key| {
             if receiver_has(interp, &this, key)? && !contains_key(&kept, key) {
-                kept.push(key.clone());
+                interp.try_push(&mut kept, key.clone())?;
             }
             Ok(true)
         })?;
@@ -883,12 +910,15 @@ fn difference(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
         let mut kept = Vec::new();
         for (key, _) in entries {
             if !record.has(interp, &key)? {
-                kept.push(key);
+                interp.try_push(&mut kept, key)?;
             }
         }
         return set_of(interp, kept);
     }
-    let mut kept: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
+    let mut kept: Vec<Value> = interp.try_vec_with_capacity(entries.len())?;
+    for (key, _) in entries {
+        interp.try_push(&mut kept, key)?;
+    }
     set_record_keys_until(interp, &record, |_, key| {
         kept.retain(|existing| !existing.same_value_zero(key));
         Ok(true)
@@ -905,10 +935,13 @@ fn union(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     // (`union/set-like-class-mutation`).
     let iterator = set_record_keys_iter(interp, &record)?;
     let (_, entries) = this_set(interp, &this)?;
-    let mut keys: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
-    record_keys_iter_until(interp, &iterator, |_, key| {
+    let mut keys: Vec<Value> = interp.try_vec_with_capacity(entries.len())?;
+    for (key, _) in entries {
+        interp.try_push(&mut keys, key)?;
+    }
+    record_keys_iter_until(interp, &iterator, |interp, key| {
         if !contains_key(&keys, key) {
-            keys.push(key.clone());
+            interp.try_push(&mut keys, key.clone())?;
         }
         Ok(true)
     })?;
@@ -936,12 +969,15 @@ fn symmetric_difference(interp: &mut Interp<'_>, this: Value, args: &[Value]) ->
     // in the result (`symmetricDifference/set-like-class-mutation`).
     let iterator = set_record_keys_iter(interp, &record)?;
     let (_, entries) = this_set(interp, &this)?;
-    let mut kept: Vec<Value> = entries.into_iter().map(|(key, _)| key).collect();
+    let mut kept: Vec<Value> = interp.try_vec_with_capacity(entries.len())?;
+    for (key, _) in entries {
+        interp.try_push(&mut kept, key)?;
+    }
     record_keys_iter_until(interp, &iterator, |interp, key| {
         if receiver_has(interp, &this, key)? {
             kept.retain(|existing| !existing.same_value_zero(key));
         } else if !contains_key(&kept, key) {
-            kept.push(key.clone());
+            interp.try_push(&mut kept, key.clone())?;
         }
         Ok(true)
     })?;
@@ -1062,7 +1098,9 @@ fn delete(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
 fn clear(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (object, _) = entries_of_method(interp, &this)?;
     let is_set = object.collection_is_set().unwrap_or(false);
-    object.set_collection(interp.heap, Vec::new(), is_set);
+    object
+        .try_set_collection(interp.heap, Vec::new(), is_set)
+        .map_err(|_| interp.out_of_memory())?;
     Ok(Value::Undefined)
 }
 
@@ -1086,7 +1124,10 @@ fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     // `iterates-values-deleted-then-readded`, `deleted-values-during-foreach`).
     let mut index = 0usize;
     loop {
-        let slots = object.collection_slots().unwrap_or_default();
+        let slots = object
+            .try_collection_slots()
+            .map_err(|_| interp.out_of_memory())?
+            .unwrap_or_default();
         let Some(slot) = slots.get(index) else {
             break;
         };
@@ -1169,7 +1210,10 @@ fn collection_iterator_next(
         .map(|value| value.to_number() as i32)
         .unwrap_or(1);
     let is_set_form = collection.collection_is_set().unwrap_or(false);
-    let Some(slots) = collection.collection_slots() else {
+    let Some(slots) = collection
+        .try_collection_slots()
+        .map_err(|_| interp.out_of_memory())?
+    else {
         return Err(interp.type_error("next called on an object that is not a Map or Set iterator"));
     };
     while let Some(slot) = slots.get(index) {

@@ -31,6 +31,9 @@ use quickjs::{Context, Runtime, Value};
 const CHILD_ENV: &str = "QUICKJS_ALLOC_FAILURE_CHILD";
 /// The child harness and call machinery must not reach this size; the target path does.
 const BIG_ALLOCATION: usize = 1 << 20;
+/// A collection snapshot of 8192 slots is large enough to cross this threshold while the
+/// setup cost of building the Set stays reasonable.
+const COLLECTION_ALLOCATION: usize = 1 << 18;
 const PAD_LENGTH: usize = 1 << 21;
 
 #[global_allocator]
@@ -256,6 +259,15 @@ fn uri_percent_encode_failure_is_catchable() {
     assert_child_ok(&output, "uri-encode");
 }
 
+/// C4: `Set.prototype.add` snapshots the collection's slots before appending. That snapshot
+/// and the vector growth must both be fallible, so a large Set reports a catchable
+/// `InternalError` and keeps its previous contents after the failed add.
+#[test]
+fn collection_growth_failure_is_catchable() {
+    let output = run_child("collection-growth");
+    assert_child_ok(&output, "collection-growth");
+}
+
 /// The child entry point. In the parent it is a no-op; the parent invokes this binary with
 /// `--exact child_case_driver`, so this is the only test that runs in the child.
 #[test]
@@ -281,6 +293,7 @@ fn child_case_driver() {
         "string-conversion" => child_string_conversion(),
         "escape-growth" => child_escape_growth(),
         "uri-encode" => child_uri_encode(),
+        "collection-growth" => child_collection_growth(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }
@@ -917,6 +930,44 @@ fn child_uri_encode() {
         "the URI encoder output growth must be catchable"
     );
     println!("QJS_ALLOC_CHILD_OK=uri-encode");
+}
+
+/// C4: a Set large enough that its slot snapshot crosses the injection threshold must fail
+/// as a catchable `InternalError`; the failed add must leave the Set unchanged.
+fn child_collection_growth() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.set = new Set();
+               for (let i = 0; i < 8192; i++) set.add(i);
+               (function () {
+                   try {
+                       set.add(-1);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print(set.size + "|" + set.has(0) + "|" + set.has(-1));
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(COLLECTION_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\n8192|true|false\n",
+        "the Set slot snapshot failure must be catchable and leave the Set unchanged"
+    );
+    println!("QJS_ALLOC_CHILD_OK=collection-growth");
 }
 
 /// A call that only makes small allocations must leave the trigger armed. This is the

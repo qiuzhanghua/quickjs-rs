@@ -1,8 +1,8 @@
 # P5 S1.1：分配点清单与失败边界（2026-12-23）
 
-**状态：S1.1 已完成，S1.2 的测试注入器已完成；S1.3 已获授权，C2 稠密数组元素与 C5 字符串
-的命名载荷路径已修复并注入验证，C5 按本节的范围完成。** S1.4（`Gc::new` 对象图）还没有
-授权，本文不把它算作已做。
+**状态：S1.1 已完成，S1.2 的测试注入器已完成；S1.3 已获授权，C2 稠密数组元素、C4
+`Map`/`Set` entries 与 C5 字符串的命名载荷路径已修复并注入验证，C4 与 C5 按本节的范围
+完成。** S1.4（`Gc::new` 对象图）还没有授权，本文不把它算作已做。
 
 这是本轮的范围声明，不是“所有分配都已审计”的证明。**不在本文的覆盖项里、或没有标为
 已覆盖的分配，不因此变成可 catch。** 没有列出的 raw `Vec` / `String` / `Box` 分配仍按未覆盖
@@ -68,7 +68,7 @@ builtin 不会 abort。
 | C1 `Gc::new` 对象图 / `Box` | JS 每创建一个对象、字符串、闭包、编译对象；源码长度也会放大 | **abort**；`Gc::new` 用 `Box::new`，没有 fallible 入口 | 分配成功后才 `register`，不预检 | `crates/quickjs-gc/src/lib.rs:867`；`Gc::new` 被 `value.rs`、`interp.rs`、`object.rs` 大量调用 | **否，留给 S1.4** |
 | C2 稠密数组元素 `Vec<Value>` | `a.length`、索引写入、`push`、`new Array(n)` | **已覆盖（S1.3 C2）**；JS 可达路径改走 `try_array_set`/`try_array_store`/`try_array_push*`，失败为可 catch 的 `InternalError`。公开的 `array_set`/`array_store`/`array_push`/`array_push_hole` 签名不变，仍保留 abort 兼容行为（仅外部直接调用者如 C ABI `bjson`）；`Interp::new_array` 直接移入 `Vec`，不再先建空数组再逐个写入 | 增长后 `charge_capacity`；`try_reserve` 在扩容前执行，失败不改 `length` | `object.rs` 的 `array_*` / `try_array_*`；`interp.rs:array_alloc` | 已修 |
 | C3 对象属性表 `props` | 大量属性键；对象属性表增长 | **abort**；`data.props.push` 无 fallible 入口 | **不计入 heap**（`memory.rs` 单独加回报告） | `object.rs:3880,3888` | 是 |
-| C4 `Map` / `Set` entries | 大量 `set/add`、集合运算、迭代器结果 | **abort**；`collection_entries()` 先 clone，再 push，再重建 | 重建后 `set_collection_slots` 才调整；中间不预检 | `object.rs:259,371`；`builtins/map.rs:524` 等 | 是 |
+| C4 `Map` / `Set` entries | 大量 `set/add`、集合运算、迭代器结果 | **已覆盖（S1.3 C4）**：Map/Set 方法先取得可失败 entries/slots 快照，重建与结果集合也走可失败分配；失败为可 catch 的 `InternalError`。公开 `collection_*` 与 `set_collection` 仍保留兼容的 total/abort 语义 | 重建时把 slots 整体移回对象；快照与增长先 `try_reserve`/`try_push`，失败不改原集合 | `object.rs` 的 `try_collection_entries` / `try_collection_slots` / `try_set_collection`；`builtins/map.rs` | 已完成（按 C4 范围） |
 | C5 字符串载荷与字符串 builtin | 字符串长度、repeat/pad、replace、JSON.stringify、Base64、字符串拼接/转换 | **已覆盖（S1.3 C5）**：字符串拼接/转换、repeat/pad、slice/replace/split/case/normalize、fromCharCode/raw、JSON.stringify、Base64、escape/URI 编码与解码均走 fallible helper 并映射为 `InternalError`；边界见 C5 记录（运行时 parser、RegExp、批量数组、非字符串 total 转换与 `Gc::new` 不在本类） | 最终字符串 bytes 在 `Gc` 后计入；中间 buffer 不计 | `value.rs` 的 `try_wtf8_*`；`builtins/{string,json,base64,global}.rs`；`quickjs-parse/src/wtf8.rs:162,190` | 已完成（按 C5 范围） |
 | C6 词法/解析（源码长度驱动） | 脚本长度、token 数、AST 节点数 | **abort**；`Vec` 增长与 `Box::new` 节点都是 raw | **否**，AST/lexer 临时数据不在 heap | `quickjs-parse/src/lexer.rs:207,656,957`；`parser.rs` 中大量 `Box::new` / `Vec` 节点 | 是 |
 | C7 编译（源码长度驱动） | 函数大小、指令/常量/atom 数量 | **abort**；`Compiler` 的 `insns`/`atoms`/`cpool` 等是 `Vec::new` + push | 最终 `CompiledCode` 注册后计入；中间表不计 | `quickjs-compile/src/compiler.rs:800-866,10779,12269` | 是 |
@@ -139,10 +139,11 @@ test string_pad_final_buffer_failure_is_catchable ... ok
 ```
 
 限制：目前经过注入**实测**的是 padStart 第一个大 buffer、pad 的最终 joined buffer、
-`repeat` 结果 bytes 与 C2 数组元素扩容；其余“可 catch / abort”是代码审计分类，不是逐点注入
-结果。注入器目前也不能证明不同 allocator 实现（例如返回 null 与回收站语义不同的分配器）下
-的行为；C1/C11 及第三方分配仍是保留边界。S1.3 每修一类，应把该类加入这个父子进程 runner，
-并在成功路径上保持现有测试和 `./scripts/check.sh` 全绿。
+`repeat` 结果 bytes、C2 数组元素扩容、C4 集合 slots 快照与 C5 的命名路径；其余“可 catch /
+abort”是代码审计分类，不是逐点注入结果。注入器目前也不能证明不同 allocator 实现（例如
+返回 null 与回收站语义不同的分配器）下的行为；C1/C11 及第三方分配仍是保留边界。S1.3
+每修一类，应把该类加入这个父子进程 runner，并在成功路径上保持现有测试和
+`./scripts/check.sh` 全绿。
 
 ## S1.3 完成记录
 
@@ -161,6 +162,39 @@ test string_pad_final_buffer_failure_is_catchable ... ok
   `Vec::with_capacity` 后逐个 `array_set` 复制一遍。
 - 已知保留：`quickjs-capi/src/bjson.rs` 直接调用公开 `array_push`，属于 C ABI 边界的宿主
   路径，仍按公开方法语义 abort；未纳入 JS 引擎可达路径的 C2 修复。
+
+### C4 `Map` / `Set` entries（2026-12-24，完成）
+
+本次修的是 Map/Set builtin 在读取、重建与增长集合条目时由脚本可控制的分配；没有改公开
+API、集合语义、迭代顺序、tombstone 语义或 test262 判据。内部仍沿用“取得整个 entries/slots
+快照、必要时重建”的表示，不改变这一存储模型。
+
+- `object.rs` 新增 crate-private 的 `try_collection_entries` / `try_collection_slots`，分别以
+  `try_reserve_exact` 为 live entries 与含 tombstone 的 slots 预留容量，再逐项克隆；公开的
+  `collection_entries` / `collection_slots` 保持原样。另新增 `try_set_collection`，把
+  entries 转成 slots 的过程改为可失败，公开 `set_collection` 仍保留兼容的 total 行为。
+- `builtins/map.rs` 中 `entries_of`、`map_entries_of`、`entries_of_method`、
+  `entries_of_method_slots`、`set_entry`、`this_set`、`receiver_has` 改为可取得 `Interp`
+  的失败结果；Map/Set 的 `set`/`add`/`delete`/`get`/`has`/`size`、`getOrInsert*`、
+  `groupBy`、`forEach`、迭代器 `next`、`clear` 与集合运算均走可失败快照或增长。集合运算
+  的结果 `Vec`、`union`/`difference`/`intersection`/`symmetricDifference` 的 keys/kept 缓冲
+  与 `set_of` 都以 `try_vec_with_capacity` / `try_push` 预留；失败在 JS 可达调用处映射为
+  `InternalError: out of memory`。
+- 注入回归：`alloc_failure` 新增 `collection_growth_failure_is_catchable`（`collection-growth`），
+  构造 8192 项的 Set 后注入其 slots 快照分配，`set.add` 被 catch 为
+  `InternalError: out of memory`，Set 仍为 8192 项且不含失败的新元素。`alloc_failure`
+  共 20 个测试；`builtins` 238 passed / 1 ignored；test262 定向 `Map` 203/203、
+  `Set` 382/382（各 1 条 unsupported 为 runner 的 `$262.createRealm`）。其余 Map/Set 路径
+  是同一组 helper 的代码审计结论，不称为逐点注入。
+- **C4 完成判据**：Map/Set builtin 中由集合规模直接驱动的 entries/slots 快照、结果集合
+  构建与条目增长已走可失败入口，失败可被脚本 catch；没有新增公开 API，没有改变集合语义
+  或 test262 判据。
+- **保留边界（不把 C4 算作覆盖这些）**：`collection_entries()` / `collection_slots()` /
+  `set_collection()` 这三个公开方法仍是 total 兼容入口；`print.rs` 的对象打印仍直接使用
+  `collection_entries()`，属于 C10/C12 的展示/参数路径。`Gc::new` 创建 Map/Set 与迭代器
+  对象本身仍属 C1/S1.4；集合方法里的参数表、call frame、回调 payload 等固定或按参数
+  构造的临时 `Vec` 仍按 C10 处理；集合键/值的字符串转换、错误消息与打印格式化仍按 C12
+  保留。
 
 ### C5 字符串（2026-12-24，完成）
 

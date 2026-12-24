@@ -20,6 +20,9 @@ use std::rc::Rc;
 
 use crate::value::{Cell, JsSymbol, Value};
 
+/// A collection's `[[MapData]]` with its positions and tombstones.
+type CollectionSlots = Vec<Option<(Value, Value)>>;
+
 /// An internal dense-array operation could not allocate.
 ///
 /// Public array methods keep their historical infallible signatures; their internal
@@ -295,6 +298,28 @@ impl JsObject {
         }
     }
 
+    /// [`JsObject::collection_entries`] with a fallible snapshot allocation.
+    ///
+    /// Map/Set builtins use this instead of the public infallible helper so a
+    /// script-sized collection can fail as a catchable `InternalError` instead of aborting
+    /// in the middle of a method.
+    pub(crate) fn try_collection_entries(
+        &self,
+    ) -> Result<Option<Vec<(Value, Value)>>, std::collections::TryReserveError> {
+        match &self.data.borrow().kind {
+            ObjectKind::Collection { entries, .. } => {
+                let live = entries.iter().flatten().count();
+                let mut result = Vec::new();
+                result.try_reserve_exact(live)?;
+                for entry in entries.iter().flatten() {
+                    result.push(entry.clone());
+                }
+                Ok(Some(result))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// The entries **with their positions**, tombstones included.
     ///
     /// This is `[[MapData]]`, and the reason a `Map`/`Set` iterator can be live: the spec
@@ -306,6 +331,23 @@ impl JsObject {
         match &self.data.borrow().kind {
             ObjectKind::Collection { entries, .. } => Some(entries.clone()),
             _ => None,
+        }
+    }
+
+    /// [`JsObject::collection_slots`] with a fallible snapshot allocation.
+    pub(crate) fn try_collection_slots(
+        &self,
+    ) -> Result<Option<CollectionSlots>, std::collections::TryReserveError> {
+        match &self.data.borrow().kind {
+            ObjectKind::Collection { entries, .. } => {
+                let mut result = Vec::new();
+                result.try_reserve_exact(entries.len())?;
+                for entry in entries {
+                    result.push(entry.clone());
+                }
+                Ok(Some(result))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -400,6 +442,25 @@ impl JsObject {
     pub fn set_collection(&self, heap: &js_gc::Heap, entries: Vec<(Value, Value)>, is_set: bool) {
         let slots: Vec<Option<(Value, Value)>> = entries.into_iter().map(Some).collect();
         self.set_collection_slots(heap, slots, is_set);
+    }
+
+    /// [`JsObject::set_collection`] with a fallible conversion to explicit slots.
+    ///
+    /// The public method keeps its historical infallible signature; Map/Set builtins use
+    /// this crate-private form so a bulk rebuild cannot abort on allocation failure.
+    pub(crate) fn try_set_collection(
+        &self,
+        heap: &js_gc::Heap,
+        entries: Vec<(Value, Value)>,
+        is_set: bool,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(entries.len())?;
+        for entry in entries {
+            slots.push(Some(entry));
+        }
+        self.set_collection_slots(heap, slots, is_set);
+        Ok(())
     }
 
     /// [`JsObject::set_collection`] with explicit positions, tombstones included.

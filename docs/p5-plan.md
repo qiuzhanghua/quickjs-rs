@@ -4,7 +4,7 @@
 
 本文写于 2026-12-23。**2026-12-23 用户明确授权了 S0 的完整发布**，S0 已完成；同日稍后
 又明确授权 **P5 S1.1–S1.2**，这两项已完成；随后授权 **S1.3 按类修复**，正在进行（C2、
-C5 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
+C4、C5 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
 它把 1.0.0 发布（关闭条件 5）和发布后的首批开发放在同一条线上，因为后者应当等发布门关上
 之后再做。
 
@@ -20,11 +20,11 @@ C5 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未�
   更正装进发布包（发布提交 `8147aae`，annotated tag `v1.0.1`，七个 crate 与干净安装均已
   验证）；它不改引擎、API 或 C ABI，**不属于 S1–S4**。
 - **S1.1–S1.2 于 2026-12-23 获授权并完成**：分配点清单、测试注入器与保留边界见
-  `docs/s1-allocation-inventory.md`。**S1.3 随后获授权，C2 稠密数组元素与 C5 字符串已完成；
-  S1.4 仍未授权。**
+  `docs/s1-allocation-inventory.md`。**S1.3 随后获授权，C2 稠密数组元素、C4 `Map`/`Set`
+  与 C5 字符串已完成；S1.4 仍未授权。**
 
-**S0 与 S1.1–S1.2 已于 2026-12-23 获授权并完成，S1.3 已获授权并正在按类推进（C2、C5
-完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
+**S0 与 S1.1–S1.2 已于 2026-12-23 获授权并完成，S1.3 已获授权并正在按类推进（C2、C4、
+C5 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
 
 ## 当前基线（2026-12-23）
 
@@ -213,17 +213,26 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   `Vec`。公开 API 签名不变，外部直接调用仍保留 abort 兼容行为。
 - 注入回归：`alloc_failure` 增加 `array_element_growth_failure_is_catchable`，共 4 个测试；
   `a[131072] = 1` 失败被 catch，且 `length` 不变、后续写入正常。
+- **C4 `Map`/`Set` entries（2026-12-24，完成）**：`JsObject` 新增内部 fallible 的
+  `try_collection_entries` / `try_collection_slots` / `try_set_collection`；Map/Set 的
+  `set`/`add`/`delete`/`get`/`has`/`size`、`getOrInsert*`、`forEach`、迭代器 `next`、
+  `groupBy` 与集合运算都改为可失败快照或增长，失败映射为可 catch 的
+  `InternalError: out of memory`。公开 `collection_*` / `set_collection` 保留 total 兼容
+  语义。`alloc_failure` 增加 `collection_growth_failure_is_catchable`（当前共 20 个测试）；
+  test262 定向 `Map` 203/203、`Set` 382/382（各 1 条 unsupported 为
+  `$262.createRealm`）。打印路径与 `Gc::new` 等保留边界见 C4 记录。
 - **C5 字符串（2026-12-24，完成）**：`JsString::concat` 扁平路径与 rope flatten、字符串
   `+`、repeat/pad、slice/replace/split/case/normalize、fromCharCode/fromCodePoint/raw、
   JSON.stringify 与 rawJSON、Base64、RegExp substitution、Array/TypedArray join 成品串、
   escape/URI 编码与解码全部走 fallible helper；失败在 JS 可达调用处映射为可 catch 的
-  `InternalError`。`alloc_failure` 共 19 个测试，其中 15 个直接注入 C5 路径；C2 的一个
-  用例和注入器自身对照也在同一文件。运行时 parser、源码编译、RegExp 编译、批量数组、
+  `InternalError`。C5 完成时 `alloc_failure` 共 19 个测试，其中 15 个直接注入 C5 路径；
+  C2 的一个用例和注入器自身对照也在同一文件（C4 加入后当前为 20 个）。运行时 parser、
+  源码编译、RegExp 编译、批量数组、
   非字符串 total 转换与 `Gc::new` 是明确的保留边界，见
   [`docs/s1-allocation-inventory.md`](s1-allocation-inventory.md) 的 C5 记录，不由本类覆盖。
 - 验收：`./scripts/check.sh` exit 0（verify-claims 47/47、api-surface 4194 promised +
   1125 internal、lang-diff 91/97、realworld 2 passed / 0 differ）。
-- **剩余**：C4 `Map`/`Set`、C3 属性表、C6/C7 解析/编译、C8
+- **剩余**：C3 属性表、C6/C7 解析/编译、C8
   RegExp、C9 批量临时数组、C10 调用帧/参数；C1 仍留给 S1.4。S1 整批验收（含两个主套件、
   staging、intl402 与实验模式无新增差异）尚未完成。
 
