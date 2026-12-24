@@ -143,6 +143,20 @@ fn array_element_growth_failure_is_catchable() {
     assert_child_ok(&output, "array");
 }
 
+/// C5: `String.prototype.repeat` builds its bytes through `try_wtf8_repeat`.
+#[test]
+fn string_repeat_failure_is_catchable() {
+    let output = run_child("repeat");
+    assert_child_ok(&output, "repeat");
+}
+
+/// C5: `padStart`'s final joined buffer is fallible too, not only its first padding vec.
+#[test]
+fn string_pad_final_buffer_failure_is_catchable() {
+    let output = run_child("pad-tail");
+    assert_child_ok(&output, "pad-tail");
+}
+
 /// The child entry point. In the parent it is a no-op; the parent invokes this binary with
 /// `--exact child_case_driver`, so this is the only test that runs in the child.
 #[test]
@@ -153,6 +167,8 @@ fn child_case_driver() {
     match case.as_str() {
         "caught" => child_caught(),
         "array" => child_array(),
+        "repeat" => child_repeat(),
+        "pad-tail" => child_pad_tail(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }
@@ -232,6 +248,80 @@ fn child_array() {
         "the array growth failure must be catchable and leave the array unchanged"
     );
     println!("QJS_ALLOC_CHILD_OK=array");
+}
+
+/// C5: the repeated result buffer (1 MiB of bytes) must fail as a catchable
+/// `InternalError`. Before S1.3 the capacity check only reserved memory; `str::repeat`
+/// then allocated the bytes unguarded.
+fn child_repeat() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"(function () {
+                try {
+                    "x".repeat(1048576);
+                    print("no-throw");
+                } catch (error) {
+                    print(error.name + "|" + error.message + "|" +
+                          (error instanceof InternalError));
+                }
+                print("ok");
+            })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the repeated buffer failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=repeat");
+}
+
+/// C5: let the padding `Vec<u16>` through, then fail the final joined `Vec<u16>`.
+/// The first and second script-sized requests are both above the threshold, so
+/// `fail_after = 1` targets the second one.
+fn child_pad_tail() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"(function () {
+                try {
+                    "abc".padStart(2097152, "x");
+                    print("no-throw");
+                } catch (error) {
+                    print(error.name + "|" + error.message + "|" +
+                          (error instanceof InternalError));
+                }
+                print("ok");
+            })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 1);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the final joined buffer failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=pad-tail");
 }
 
 /// A call that only makes small allocations must leave the trigger armed. This is the

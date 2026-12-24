@@ -1443,7 +1443,9 @@ fn repeat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     // is a `RangeError` and stays one — this is the memory limit, which is a different
     // question (`'x'.repeat(1 << 29)` is a legal string that does not fit).
     interp.reserve(text.len().saturating_mul(count))?;
-    Ok(interp.string(text.repeat(count)))
+    let repeated = crate::value::try_wtf8_repeat(&crate::value::Wtf8::new(text), count)
+        .map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(repeated))
 }
 
 fn pad_start(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1485,7 +1487,8 @@ fn pad(interp: &mut Interp<'_>, this: Value, args: &[Value], at_start: bool) -> 
     // The padding is cut at a *code unit* boundary, so half of a surrogate pair is a legal
     // result: `'abc'.padStart(6, '\uD83D\uDCA9')` ends in a lone high surrogate, which the
     // reference produces and `String::from_utf16_lossy` would have turned into U+FFFD.
-    let filler_units = filler.to_units();
+    let filler_units =
+        crate::value::try_wtf8_to_units(&filler).map_err(|_| interp.out_of_memory())?;
     // The padding is built in one Rust loop whose trip count comes from `maxLength`, so
     // `--memory-limit` has to be told *before* the allocation, not after it.
     let mut padding: Vec<u16> = interp.try_vec_with_capacity(needed)?;
@@ -1494,17 +1497,19 @@ fn pad(interp: &mut Interp<'_>, this: Value, args: &[Value], at_start: bool) -> 
         let take = (needed - padding.len()).min(filler_units.len());
         padding.extend_from_slice(&filler_units[..take]);
     }
-    let mut joined = Vec::with_capacity(current + needed);
+    let mut joined = interp.try_vec_with_capacity(current + needed)?;
+    let text_units = crate::value::try_wtf8_to_units(&text).map_err(|_| interp.out_of_memory())?;
     if at_start {
         joined.extend_from_slice(&padding);
     }
-    joined.extend_from_slice(&text.to_units());
+    joined.extend_from_slice(&text_units);
     if !at_start {
         joined.extend_from_slice(&padding);
     }
     // `Wtf8::from_units` folds a surrogate pair that happens to meet at the seam, which is
     // exactly what the concatenation means: the units are adjacent, so they *are* a pair.
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&joined)))
+    let joined = crate::value::try_wtf8_from_units(&joined).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(joined))
 }
 
 /// `String.prototype.toString` and `valueOf`: `thisStringValue`, a real brand check.

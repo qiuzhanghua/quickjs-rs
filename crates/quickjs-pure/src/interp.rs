@@ -15906,7 +15906,9 @@ impl<'a> Interp<'a> {
             if let (Value::String(left), Value::String(right)) = (&left, &right) {
                 // `None` is the length ceiling (`JS_STRING_LEN_MAX`), which the reference
                 // reports as `InternalError: string too long`.
-                let Some(joined) = crate::value::JsString::concat(self.heap, left, right) else {
+                let Some(joined) = crate::value::JsString::try_concat(self.heap, left, right)
+                    .map_err(|_| self.out_of_memory())?
+                else {
                     return Err(Signal::Throw(
                         self.make_error("InternalError", "string too long"),
                     ));
@@ -15920,7 +15922,8 @@ impl<'a> Interp<'a> {
             let right = self.checked_to_wtf8(&right)?;
             // Not `format!`: `Wtf8::concat` is what keeps a surrogate pair split across the
             // join canonical, so `"\uD800" + "\uDC00"` equals `"\u{10000}"`.
-            let text = left.concat(&right);
+            let text =
+                crate::value::try_wtf8_concat(&left, &right).map_err(|_| self.out_of_memory())?;
             self.push(self.string_wtf8(text));
             return Ok(());
         }

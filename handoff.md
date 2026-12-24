@@ -178,7 +178,7 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > 的参考对齐做尺子，不进入两个主套件的发布基线。
 > **1.0.1 文档修正 patch 已发布并完成验证；条件 5 已关闭。** 发布门与 1.0 后事项见
 > [`docs/p5-plan.md`](docs/p5-plan.md)：S0 已完成；**P5 S1.1–S1.2（分配点清单 + 测试注入器）
-> 已完成，S1.3 已获授权并正在按类推进（C2 稠密数组元素已完成并注入验证）**，S1.4 与
+> 已完成，S1.3 已获授权并正在按类推进（C2 稠密数组元素已完成并注入验证，C5 字符串进行中）**，S1.4 与
 > S2–S4 仍未授权。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
@@ -203,7 +203,7 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 
 1.0.0 的发布门（条件 5）已完成并关闭；S0 完成记录与 S1–S4 提案见
 [`docs/p5-plan.md`](docs/p5-plan.md)；**S1.1–S1.2 已完成；S1.3 已获授权，按类修复进行中
-（C2 已完成）；S1.4 与 S2–S4 没有授权，不自动开始其中任何一批**。下面讨论的缺口仍不进
+（C2 已完成，C5 进行中）；S1.4 与 S2–S4 没有授权，不自动开始其中任何一批**。下面讨论的缺口仍不进
 这份提案。
 
 **分母里没有失败可聚了**——`test/language` 23740/23740。所以这一节从「修什么」变成
@@ -869,8 +869,8 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 - [x] **P5 S1.1–S1.2：分配点清单与测试注入器**（[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）
   —— 2026-12-23 授权并完成；默认引擎 14 个显式 fallible 入口，C1–C12 未覆盖/保留边界；
   `alloc_failure` 父子进程注入器；仅 `padStart` 第一个 buffer 实测，不修引擎。
-- [~] **P5 S1.3**：按类修复已获授权，进行中。**C2 稠密数组元素已完成并注入验证**
-  （`alloc_failure` 共 4 个测试）；剩余 C3–C10。每类完成后的记录见
+- [~] **P5 S1.3**：按类修复已获授权，进行中。**C2 稠密数组元素已完成并注入验证；C5
+  字符串部分完成**（`alloc_failure` 共 6 个测试）；剩余 C5 其余点与 C3–C10。每类完成后的记录见
   [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) 与
   [`docs/p5-plan.md`](docs/p5-plan.md)。
 - [ ] **P5 S1.4**：`Gc::new` 对象图 spike 尚未授权。
@@ -931,7 +931,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   （`Vec::with_capacity`/`push`/`str::repeat` 原本会 abort）。`limits.rs` 十个用例全过。
   **S1.1 更正（2026-12-23）**：当前树里 `String.repeat`、`padStart/padEnd` 的第二个
   buffer、`Array.join` 的成品串仍不是 fallible；`reserve` 只检查 `--memory-limit`。以
-  [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) 为准。
+  [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) 为准。**S1.3 C5
+  （2026-12-24，进行中）** 已修 `repeat` 与 pad 最终 joined buffer；`Array.join` 成品串与
+  C5 其余点仍未覆盖。
 - [x] ~~**M13 的 D/E/F 期，并把 A–C 一起发版**~~ —— **v0.23.0 发完**：D 期
   `ZonedDateTime` 全量（+811/−1）、C 期收尾 `Duration` 545/545 与 `relativeTo` 属性袋
   （+249/−0）、E 期 Temporal 的 `toLocaleString` 接 `Intl`（`intl402/Temporal` 1304 →
@@ -1042,12 +1044,13 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   没有关掉**。v0.25.0 起部分脚本可控容器走 `Interp::try_*`（先问 `--memory-limit`，再
   `try_reserve`，答 `InternalError: out of memory`）；**当前覆盖与未覆盖的完整清单见
   [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)**。仍会 abort 的包括
-  `String.repeat`（只做 `reserve` 后 `str::repeat`）、`pad` 的第二个 buffer、`Gc::new`
-  那一层（`Box` 失败仍走 `handle_alloc_error`）、以及任何没接上可失败入口的
-  `Vec`/`String`/`Box` 增长；`Array.join` / `Array.sort` / `TypedArray.join` 只有部分临时
-  vector 在 `try_*` 里。**S1.3 已完成 C2 稠密数组元素扩容**：JS 可达的索引写入/`push`/
+  `Gc::new` 那一层（`Box` 失败仍走 `handle_alloc_error`）、以及任何没接上可失败入口的
+  `Vec`/`String`/`Box` 增长；C5 的 JSON/Base64/replace 等仍在审计，`Array.join` /
+  `Array.sort` / `TypedArray.join` 只有部分临时 vector 在 `try_*` 里。**S1.3 已完成 C2
+  稠密数组元素扩容**：JS 可达的索引写入/`push`/
   `new Array` 走 `try_*`，失败为可 catch 的 `InternalError`；公开数组方法的外部直接调用
-  仍保留 abort 行为。固定大小分配的清单见 S1.1 的 C12。Rust 没有可失败的全局分配器，
+  仍保留 abort 行为。**C5 进行中**：字符串拼接、`+`、`repeat` 与 pad 末尾 buffer 已走
+  fallible helper，JSON/Base64/replace 等仍未覆盖。固定大小分配的清单见 S1.1 的 C12。Rust 没有可失败的全局分配器，
   所以真要做到「永不 abort」得在每个分配点都写 `try_` 或改变分配器边界——那一层还没做。
 - **`Intl` / `Temporal` 是编译期 feature + 运行期 `--experimental` 双开关**（照参考实现：
   `CONFIG_TEMPORAL_INTL=y` 加一个运行期标志）。默认构建里 `typeof Intl === "undefined"`

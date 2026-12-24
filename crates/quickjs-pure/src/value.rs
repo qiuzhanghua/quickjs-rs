@@ -92,6 +92,253 @@ const ROPE_MAX_DEPTH: u16 = 2048;
 /// ceiling is what turns that into `InternalError: string too long` instead of an overflow.
 pub const JS_STRING_LEN_MAX: usize = (1 << 30) - 1;
 
+/// A string buffer could not be allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StringAllocError {
+    OutOfMemory,
+}
+
+fn abort_on_string_alloc_failure<T>(result: Result<T, StringAllocError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(StringAllocError::OutOfMemory) => {
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>())
+        }
+    }
+}
+
+fn array_alloc_error() -> StringAllocError {
+    StringAllocError::OutOfMemory
+}
+
+fn push_utf8(out: &mut Vec<u8>, code: u32) -> Result<(), StringAllocError> {
+    let bytes: [u8; 4];
+    let slice: &[u8] = match code {
+        0..=0x7f => {
+            bytes = [code as u8, 0, 0, 0];
+            &bytes[..1]
+        }
+        0x80..=0x7ff => {
+            bytes = [
+                0xc0 | ((code >> 6) as u8),
+                0x80 | ((code & 0x3f) as u8),
+                0,
+                0,
+            ];
+            &bytes[..2]
+        }
+        0x800..=0xffff => {
+            bytes = [
+                0xe0 | ((code >> 12) as u8),
+                0x80 | (((code >> 6) & 0x3f) as u8),
+                0x80 | ((code & 0x3f) as u8),
+                0,
+            ];
+            &bytes[..3]
+        }
+        _ => {
+            bytes = [
+                0xf0 | ((code >> 18) as u8),
+                0x80 | (((code >> 12) & 0x3f) as u8),
+                0x80 | (((code >> 6) & 0x3f) as u8),
+                0x80 | ((code & 0x3f) as u8),
+            ];
+            &bytes[..4]
+        }
+    };
+    if out.capacity() - out.len() < slice.len() {
+        out.try_reserve(slice.len())
+            .map_err(|_| array_alloc_error())?;
+    }
+    out.extend_from_slice(slice);
+    Ok(())
+}
+
+fn front_surrogate_bytes(bytes: &[u8]) -> Option<[u8; 3]> {
+    if bytes.len() >= 3 && bytes[0] == 0xed && (bytes[2] & 0xc0) == 0x80 {
+        Some([bytes[0], bytes[1], bytes[2]])
+    } else {
+        None
+    }
+}
+
+fn back_surrogate_bytes(bytes: &[u8]) -> Option<[u8; 3]> {
+    let start = bytes.len().checked_sub(3)?;
+    let end = bytes.len();
+    if bytes[start] == 0xed && (bytes[end - 1] & 0xc0) == 0x80 {
+        Some([bytes[start], bytes[end - 2], bytes[end - 1]])
+    } else {
+        None
+    }
+}
+
+fn ends_with_high_surrogate(bytes: &[u8]) -> bool {
+    matches!(back_surrogate_bytes(bytes), Some([_, hi, _]) if (hi & 0xf0) == 0xa0)
+}
+
+fn starts_with_low_surrogate(bytes: &[u8]) -> bool {
+    matches!(front_surrogate_bytes(bytes), Some([_, lo, _]) if (lo & 0xf0) == 0xb0)
+}
+
+fn surrogate_unit(bytes: [u8; 3]) -> u32 {
+    if (bytes[1] & 0xf0) == 0xa0 {
+        0xd800 + (((bytes[1] & 0x0f) as u32) << 6) + (bytes[2] & 0x3f) as u32
+    } else {
+        0xdc00 + (((bytes[1] & 0x0f) as u32) << 6) + (bytes[2] & 0x3f) as u32
+    }
+}
+
+fn wtf8_bytes_have_surrogate(bytes: &[u8]) -> bool {
+    bytes
+        .windows(2)
+        .any(|pair| pair[0] == 0xed && (pair[1] & 0xe0) == 0xa0)
+}
+
+/// Concatenate two strings, reporting allocator failure instead of aborting.
+///
+/// The encoding rule is the same as [`Wtf8::concat`]: a high surrogate at the end of
+/// `left` and a low surrogate at the start of `right` fold into the astral code point they
+/// spell. Building the bytes directly lets the growth be `try_reserve`d.
+pub(crate) fn try_wtf8_concat(left: &Wtf8, right: &Wtf8) -> Result<Wtf8, StringAllocError> {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    let bridge = ends_with_high_surrogate(a) && starts_with_low_surrogate(b);
+    let mut out = Vec::new();
+    let needed = a.len() + b.len();
+    if bridge {
+        out.try_reserve(needed - 2)
+            .map_err(|_| array_alloc_error())?;
+        out.extend_from_slice(&a[..a.len() - 3]);
+        let hi = surrogate_unit(back_surrogate_bytes(a).unwrap());
+        let lo = surrogate_unit(front_surrogate_bytes(b).unwrap());
+        push_utf8(&mut out, 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))?;
+        out.extend_from_slice(&b[3..]);
+        let valid = left.is_valid() && right.is_valid() || !wtf8_bytes_have_surrogate(&out);
+        return Ok(Wtf8::from_parts(out, valid));
+    }
+    out.try_reserve(needed).map_err(|_| array_alloc_error())?;
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    Ok(Wtf8::from_parts(out, left.is_valid() && right.is_valid()))
+}
+
+/// Repeat `text` `count` times, building the bytes with a fallible reservation.
+pub(crate) fn try_wtf8_repeat(text: &Wtf8, count: usize) -> Result<Wtf8, StringAllocError> {
+    if count == 0 || text.is_empty() {
+        return Ok(Wtf8::from_parts(Vec::new(), true));
+    }
+    if count == 1 {
+        return Ok(text.clone());
+    }
+    let a = text.as_bytes();
+    let bridge = ends_with_high_surrogate(a) && starts_with_low_surrogate(a);
+    let mut out = Vec::new();
+    if bridge {
+        let needed = a
+            .len()
+            .checked_mul(count)
+            .and_then(|n| n.checked_sub(2 * (count - 1)))
+            .ok_or(StringAllocError::OutOfMemory)?;
+        out.try_reserve(needed).map_err(|_| array_alloc_error())?;
+        out.extend_from_slice(a);
+        let hi = surrogate_unit(back_surrogate_bytes(a).unwrap());
+        let lo = surrogate_unit(front_surrogate_bytes(a).unwrap());
+        let combined = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00);
+        for _ in 1..count {
+            out.truncate(out.len() - 3);
+            push_utf8(&mut out, combined)?;
+            out.extend_from_slice(&a[3..]);
+        }
+        let valid = text.is_valid() || !wtf8_bytes_have_surrogate(&out);
+        return Ok(Wtf8::from_parts(out, valid));
+    }
+    let needed = a
+        .len()
+        .checked_mul(count)
+        .ok_or(StringAllocError::OutOfMemory)?;
+    out.try_reserve(needed).map_err(|_| array_alloc_error())?;
+    for _ in 0..count {
+        out.extend_from_slice(a);
+    }
+    Ok(Wtf8::from_parts(out, text.is_valid()))
+}
+
+fn push_unit(out: &mut Vec<u16>, unit: u16) -> Result<(), StringAllocError> {
+    if out.len() == out.capacity() {
+        out.try_reserve(1).map_err(|_| array_alloc_error())?;
+    }
+    out.push(unit);
+    Ok(())
+}
+
+/// Build canonical WTF-8 from UTF-16 code units, with a fallible byte buffer.
+pub(crate) fn try_wtf8_from_units(units: &[u16]) -> Result<Wtf8, StringAllocError> {
+    let mut out = Vec::new();
+    let mut valid = true;
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xd800..=0xdbff).contains(&unit)
+            && let Some(&low) = units.get(index + 1)
+            && (0xdc00..=0xdfff).contains(&low)
+        {
+            let high = (unit - 0xd800) as u32;
+            let low = (low - 0xdc00) as u32;
+            push_utf8(&mut out, 0x10000 + (high << 10) + low)?;
+            index += 2;
+            continue;
+        }
+        if (0xd800..=0xdfff).contains(&unit) {
+            valid = false;
+        }
+        push_utf8(&mut out, unit as u32)?;
+        index += 1;
+    }
+    Ok(Wtf8::from_parts(out, valid))
+}
+
+/// Decode canonical WTF-8 to UTF-16 code units, with a fallible unit buffer.
+pub(crate) fn try_wtf8_to_units(text: &Wtf8) -> Result<Vec<u16>, StringAllocError> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let first = bytes[index];
+        let (code, width) = if first < 0x80 {
+            (first as u32, 1)
+        } else if first < 0xe0 {
+            (
+                (((first & 0x1f) as u32) << 6) | (bytes[index + 1] & 0x3f) as u32,
+                2,
+            )
+        } else if first < 0xf0 {
+            (
+                (((first & 0x0f) as u32) << 12)
+                    | (((bytes[index + 1] & 0x3f) as u32) << 6)
+                    | (bytes[index + 2] & 0x3f) as u32,
+                3,
+            )
+        } else {
+            (
+                (((first & 0x07) as u32) << 18)
+                    | (((bytes[index + 1] & 0x3f) as u32) << 12)
+                    | (((bytes[index + 2] & 0x3f) as u32) << 6)
+                    | (bytes[index + 3] & 0x3f) as u32,
+                4,
+            )
+        };
+        if code <= 0xffff {
+            push_unit(&mut out, code as u16)?;
+        } else {
+            let value = code - 0x10000;
+            push_unit(&mut out, 0xd800 + (value >> 10) as u16)?;
+            push_unit(&mut out, 0xdc00 + (value & 0x3ff) as u16)?;
+        }
+        index += width;
+    }
+    Ok(out)
+}
+
 impl JsString {
     /// Wrap `text`.
     pub fn new(text: impl Into<String>) -> JsString {
@@ -123,19 +370,31 @@ impl JsString {
         left: &Gc<JsString>,
         right: &Gc<JsString>,
     ) -> Option<JsString> {
+        abort_on_string_alloc_failure(JsString::try_concat(heap, left, right))
+    }
+
+    /// The fallible form of [`Self::concat`], for the interpreter's `+`.
+    pub(crate) fn try_concat(
+        heap: &js_gc::Heap,
+        left: &Gc<JsString>,
+        right: &Gc<JsString>,
+    ) -> Result<Option<JsString>, StringAllocError> {
         // Appending nothing is the identity, and `x + ""` is a common shape.
         if right.utf16_len() == 0 {
-            return Some(JsString::from_wtf8(left.flat().clone()));
+            return Ok(Some(JsString::from_wtf8(left.flat().clone())));
         }
         if left.utf16_len() == 0 {
-            return Some(JsString::from_wtf8(right.flat().clone()));
+            return Ok(Some(JsString::from_wtf8(right.flat().clone())));
         }
         if left.utf16_len() + right.utf16_len() > JS_STRING_LEN_MAX {
-            return None;
+            return Ok(None);
         }
         let short_append = right.utf16_len() <= ROPE_SHORT_LEN;
         if short_append && left.utf16_len() <= ROPE_SHORT2_LEN {
-            return Some(JsString::from_wtf8(left.flat().concat(right.flat())));
+            return Ok(Some(JsString::from_wtf8(try_wtf8_concat(
+                left.flat(),
+                right.flat(),
+            )?)));
         }
         // A rope whose right child can still absorb the new text **by copying**: merge there
         // instead of growing the spine, so a chain of short appends stays at depth two.
@@ -152,19 +411,23 @@ impl JsString {
             } = &left.repr
             && last.utf16_len() <= ROPE_SHORT_LEN
         {
-            let merged = JsString::concat(heap, last, right)?;
-            return Some(JsString::rope(
+            let merged = JsString::try_concat(heap, last, right)?
+                .expect("merged string is below the length ceiling");
+            return Ok(Some(JsString::rope(
                 heap,
                 outer_left.clone(),
                 Gc::new(heap, merged),
-            ));
+            )));
         }
         // A tree taller than the bound is flattened rather than grown. This is what keeps
         // left-deep accumulation (`s = c + s`) from becoming a linked list.
         if left.depth().max(right.depth()) + 1 > ROPE_MAX_DEPTH {
-            return Some(JsString::from_wtf8(left.flat().concat(right.flat())));
+            return Ok(Some(JsString::from_wtf8(try_wtf8_concat(
+                left.flat(),
+                right.flat(),
+            )?)));
         }
-        Some(JsString::rope(heap, left.clone(), right.clone()))
+        Ok(Some(JsString::rope(heap, left.clone(), right.clone())))
     }
 
     fn rope(_heap: &js_gc::Heap, left: Gc<JsString>, right: Gc<JsString>) -> JsString {
@@ -1213,5 +1476,42 @@ mod tests {
         assert!(!Value::Float(f64::NAN).to_boolean());
         assert!(!Value::Float(-0.0).to_boolean());
         assert!(Value::Float(0.1).to_boolean());
+    }
+
+    #[test]
+    fn fallible_string_builders_fold_surrogate_boundaries() {
+        let high = Wtf8::from_units(&[0xd800]);
+        let low = Wtf8::from_units(&[0xdc00]);
+        let joined = try_wtf8_concat(&high, &low).unwrap();
+        assert_eq!(joined, Wtf8::from_units(&[0xd800, 0xdc00]));
+        assert!(joined.is_valid());
+        assert_eq!(joined.utf16_len(), 2);
+
+        // A low surrogate followed by a high one is invalid on its own, but repeating it
+        // creates a high+low boundary that must fold while the outer lone units stay.
+        let edge = Wtf8::from_units(&[0xdc00, 0xd800]);
+        let repeated = try_wtf8_repeat(&edge, 2).unwrap();
+        assert_eq!(
+            repeated,
+            Wtf8::from_units(&[0xdc00, 0xd800, 0xdc00, 0xd800])
+        );
+        assert!(!repeated.is_valid());
+        assert_eq!(repeated.utf16_len(), 4);
+        assert!(try_wtf8_repeat(&edge, 0).unwrap().as_bytes().is_empty());
+    }
+
+    #[test]
+    fn fallible_unit_conversion_round_trips() {
+        let units = [0x61, 0xd83d, 0xdca9, 0xd800, 0xdc00, 0xdc00];
+        let text = try_wtf8_from_units(&units).unwrap();
+        assert_eq!(try_wtf8_to_units(&text).unwrap(), units);
+        let repeated = try_wtf8_repeat(&text, 3).unwrap();
+        let expected: Vec<u16> = units
+            .iter()
+            .copied()
+            .cycle()
+            .take(units.len() * 3)
+            .collect();
+        assert_eq!(try_wtf8_to_units(&repeated).unwrap(), expected);
     }
 }
