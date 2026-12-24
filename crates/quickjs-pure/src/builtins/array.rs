@@ -1019,7 +1019,8 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     joined_length =
         joined_length.saturating_add(separator.len().saturating_mul(length.saturating_sub(1)));
     interp.reserve(joined_length)?;
-    Ok(interp.string(parts.join(&separator)))
+    let joined = crate::value::try_join(&parts, &separator).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string(joined))
 }
 
 /// §23.1.3.33 `Array.prototype.toString ( )`.
@@ -2946,12 +2947,12 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
     } else {
         Vec::new()
     };
-    let mut parts = Vec::with_capacity(length.min(1024));
+    let mut parts = interp.try_vec_with_capacity(length.min(1024))?;
     for index in 0..length {
         let element = receiver_element(interp, &object, index)?.unwrap_or(Value::Undefined);
         // `undefined` and `null` contribute an empty field, exactly as `join` does.
         if matches!(element, Value::Undefined | Value::Null) {
-            parts.push(String::new());
+            interp.try_push(&mut parts, String::new())?;
             continue;
         }
         // Read `toLocaleString` off the element's own chain, boxing a primitive first so
@@ -2978,9 +2979,10 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             // whose prototype method is absent, so this keeps that behaviour.
             _ => interp.to_js_string(&element)?,
         };
-        parts.push(text);
+        interp.try_push(&mut parts, text)?;
     }
-    Ok(interp.string(parts.join(",")))
+    let joined = crate::value::try_join(&parts, ",").map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string(joined))
 }
 
 /// The `@@unscopables` list: `Object.create(null)` with `true` at each method name.

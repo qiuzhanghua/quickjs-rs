@@ -360,36 +360,58 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
     // §20.2.3.5: a function compiled from script answers with its *original* text. Only
     // a native, bound or host function has no source behind it, and those are exactly
     // the ones the spec lets answer the `[native code]` form.
-    if let Some(text) = source_text(interp, &this) {
+    if let Some(text) = source_text(interp, &this)? {
         return Ok(interp.string(text));
     }
     Ok(interp.string(format!("function {name}() {{\n    [native code]\n}}")))
 }
 
 /// The original source text of a script function, if it was compiled from source.
-fn source_text(interp: &Interp<'_>, this: &Value) -> Option<String> {
-    this.as_object().and_then(|object| {
-        // A dynamically created function carries its synthesised text in an **internal
-        // slot** — not a property, so `Object.getOwnPropertyNames` cannot see it — and
-        // that text is what `toString` must answer, not the slice we compiled.
-        if let Some(Value::String(text)) = interp.internal_get(object, "_source_text") {
-            return text.wtf8().as_str().map(str::to_string);
-        }
-        object.with(|data| match &data.kind {
-            crate::object::ObjectKind::Function(crate::object::Callable::Bytecode(function)) => {
-                // A builtin written in JavaScript (`Array.fromAsync`, the async
-                // iterator helpers) is still a *builtin*: §20.2.3.5 gives those the
-                // `[native code]` form whatever language the algorithm happens to be
-                // written in, and `built-in-function-object.js` checks every intrinsic.
-                if function.code.code.filename.as_deref() == Some("<builtin>") {
-                    None
-                } else {
-                    function.code.code.source.clone()
+fn source_text(interp: &mut Interp<'_>, this: &Value) -> JsResult<Option<String>> {
+    let Some(object) = this.as_object() else {
+        return Ok(None);
+    };
+    // A dynamically created function carries its synthesised text in an **internal
+    // slot** — not a property, so `Object.getOwnPropertyNames` cannot see it — and
+    // that text is what `toString` must answer, not the slice we compiled.
+    if let Some(Value::String(text)) = interp.internal_get(object, "_source_text") {
+        let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+        let Some(source) = bytes.as_str() else {
+            return Ok(None);
+        };
+        let mut out = String::new();
+        out.try_reserve(source.len())
+            .map_err(|_| interp.out_of_memory())?;
+        out.push_str(source);
+        return Ok(Some(out));
+    }
+    let result = object.with(
+        |data| -> Result<Option<String>, crate::value::StringAllocError> {
+            match &data.kind {
+                crate::object::ObjectKind::Function(crate::object::Callable::Bytecode(
+                    function,
+                )) => {
+                    // A builtin written in JavaScript (`Array.fromAsync`, the async
+                    // iterator helpers) is still a *builtin*: §20.2.3.5 gives those the
+                    // `[native code]` form whatever language the algorithm happens to be
+                    // written in, and `built-in-function-object.js` checks every intrinsic.
+                    if function.code.code.filename.as_deref() == Some("<builtin>") {
+                        return Ok(None);
+                    }
+                    let Some(source) = &function.code.code.source else {
+                        return Ok(None);
+                    };
+                    let mut out = String::new();
+                    out.try_reserve(source.len())
+                        .map_err(|_| crate::value::StringAllocError::OutOfMemory)?;
+                    out.push_str(source);
+                    Ok(Some(out))
                 }
+                _ => Ok(None),
             }
-            _ => None,
-        })
-    })
+        },
+    );
+    result.map_err(|_| interp.out_of_memory())
 }
 
 /// The declaration position of a function object: file, line and column.

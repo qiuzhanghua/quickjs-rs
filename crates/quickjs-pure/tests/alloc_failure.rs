@@ -157,6 +157,105 @@ fn string_pad_final_buffer_failure_is_catchable() {
     assert_child_ok(&output, "pad-tail");
 }
 
+/// C5: `String.raw` copies a large chunk into a units buffer through the fallible append
+/// helper.
+#[test]
+fn string_raw_growth_failure_is_catchable() {
+    let output = run_child("raw-growth");
+    assert_child_ok(&output, "raw-growth");
+}
+
+/// C5: `slice` first copies the receiver's code units through the fallible converter.
+#[test]
+fn string_slice_failure_is_catchable() {
+    let output = run_child("slice");
+    assert_child_ok(&output, "slice");
+}
+
+/// C5: `replace`'s result buffer is fallible after the receiver's units were copied.
+#[test]
+fn string_replace_result_failure_is_catchable() {
+    let output = run_child("replace");
+    assert_child_ok(&output, "replace");
+}
+
+/// C5: normalization copies into fallible code-point and decomposition buffers.
+#[test]
+fn string_normalize_failure_is_catchable() {
+    let output = run_child("normalize");
+    assert_child_ok(&output, "normalize");
+}
+
+/// C5: case mapping reserves its result buffer fallibly and grows it fallibly when an
+/// expanded character (here `ß` to `SS`) outgrows the first estimate.
+#[test]
+fn string_case_mapping_growth_failure_is_catchable() {
+    let output = run_child("case-growth");
+    assert_child_ok(&output, "case-growth");
+}
+
+/// C5: `Uint8Array.prototype.toBase64` builds its alphabet-encoded string fallibly.
+#[test]
+fn base64_encode_failure_is_catchable() {
+    let output = run_child("base64");
+    assert_child_ok(&output, "base64");
+}
+
+/// C5: after the input string copy is allowed, the decoder's own destination buffer is
+/// reserved fallibly.
+#[test]
+fn base64_decode_failure_is_catchable() {
+    let output = run_child("base64-decode");
+    assert_child_ok(&output, "base64-decode");
+}
+
+/// C5: `JSON.stringify` copies the string's code units and grows its output buffer through
+/// the fallible writer.
+#[test]
+fn json_stringify_failure_is_catchable() {
+    let output = run_child("json");
+    assert_child_ok(&output, "json");
+}
+
+/// C5: an array replacer's string entries are copied through the fallible conversion, not
+/// through `Value::to_string_lossy` and a raw `Vec`.
+#[test]
+fn json_replacer_failure_is_catchable() {
+    let output = run_child("json-replacer");
+    assert_child_ok(&output, "json-replacer");
+}
+
+/// C5: a `JSON.rawJSON` string is copied fallibly before it is written.
+#[test]
+fn json_raw_text_failure_is_catchable() {
+    let output = run_child("json-raw");
+    assert_child_ok(&output, "json-raw");
+}
+
+/// C5: copying a string receiver through `String.prototype.toString` is fallible rather
+/// than flattening and cloning with a raw `Vec`.
+#[test]
+fn string_conversion_failure_is_catchable() {
+    let output = run_child("string-conversion");
+    assert_child_ok(&output, "string-conversion");
+}
+
+/// C5: `escape` no longer formats each `%uXXXX` unit through a throwaway `String`; its
+/// output buffer grows fallibly when the escaped form is several times the input.
+#[test]
+fn escape_growth_failure_is_catchable() {
+    let output = run_child("escape-growth");
+    assert_child_ok(&output, "escape-growth");
+}
+
+/// C5: `encodeURIComponent`'s percent-encoder reserves its destination fallibly as each
+/// escaped byte outgrows the one-byte-per-input estimate.
+#[test]
+fn uri_percent_encode_failure_is_catchable() {
+    let output = run_child("uri-encode");
+    assert_child_ok(&output, "uri-encode");
+}
+
 /// The child entry point. In the parent it is a no-op; the parent invokes this binary with
 /// `--exact child_case_driver`, so this is the only test that runs in the child.
 #[test]
@@ -169,6 +268,19 @@ fn child_case_driver() {
         "array" => child_array(),
         "repeat" => child_repeat(),
         "pad-tail" => child_pad_tail(),
+        "raw-growth" => child_raw_growth(),
+        "slice" => child_slice(),
+        "replace" => child_replace(),
+        "normalize" => child_normalize(),
+        "case-growth" => child_case_growth(),
+        "base64" => child_base64(),
+        "base64-decode" => child_base64_decode(),
+        "json" => child_json(),
+        "json-replacer" => child_json_replacer(),
+        "json-raw" => child_json_raw(),
+        "string-conversion" => child_string_conversion(),
+        "escape-growth" => child_escape_growth(),
+        "uri-encode" => child_uri_encode(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }
@@ -322,6 +434,489 @@ fn child_pad_tail() {
         "the final joined buffer failure must be catchable"
     );
     println!("QJS_ALLOC_CHILD_OK=pad-tail");
+}
+
+/// C5: `String.raw` copies one 1 Mi-unit chunk into its output buffer. The copy goes
+/// through the fallible append helper and the injected failure must be catchable.
+fn child_raw_growth() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.template = {raw: ["x".repeat(1048576), "y"]};
+               (function () {
+                   try {
+                       String.raw(template);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the String.raw growth failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=raw-growth");
+}
+
+/// C5: a 1 Mi-unit receiver's `slice` asks for a 2 MiB units vector.
+fn child_slice() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "x".repeat(1048576);
+               (function () {
+                   try {
+                       text.slice(0);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the slice units failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=slice");
+}
+
+/// C5: let the receiver's 2 MiB units vector through, then fail the equally sized result
+/// buffer that `replace` reserves before expanding the template.
+fn child_replace() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "x".repeat(1048576);
+               (function () {
+                   try {
+                       text.replace("x", "y");
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 1);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the replace result buffer failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=replace");
+}
+
+/// C5: let `text_of` copy the 1 MiB receiver, then fail the units copy inside the
+/// normalization path. The decomposition tables add a second large buffer after it.
+fn child_normalize() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "a\u0308".repeat(262144);
+               (function () {
+                   try {
+                       text.normalize();
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 1);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the normalize buffer failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=normalize");
+}
+
+/// C5: `ß` uppercases to `SS`. The first three qualifying allocations are the receiver's
+/// units, the case-mapping units, and the result vector's first estimate; the fourth is the
+/// growth that the expanded result needs.
+fn child_case_growth() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "\u00df".repeat(524288);
+               (function () {
+                   try {
+                       text.toUpperCase();
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 3);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the case mapping growth failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=case-growth");
+}
+
+/// C5: the encoded output of a 768 KiB array is exactly 1 MiB, so the injector catches
+/// `encode`'s fallible reservation rather than the smaller input copy.
+fn child_base64() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.bytes = new Uint8Array(786432);
+               globalThis.bytes.fill(65);
+               (function () {
+                   try {
+                       bytes.toBase64();
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the base64 output buffer failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=base64");
+}
+
+/// C5: the 1.2 Mi-character input copy is allowed through; the next qualifying request is
+/// the decoder's 900 KiB destination buffer, which must be fallible.
+fn child_base64_decode() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "A".repeat(1200000);
+               (function () {
+                   try {
+                       Uint8Array.fromBase64(text);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(500_000, 1);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the base64 decoder destination failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=base64-decode");
+}
+
+/// C5: `JSON.stringify` first copies the 1 Mi-unit string into code units (2 MiB), which
+/// is already over the threshold and must reach the script as a catchable error.
+fn child_json() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "x".repeat(1048576);
+               (function () {
+                   try {
+                       JSON.stringify(text);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the JSON writer failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=json");
+}
+
+/// C5: the replacer array itself keeps huge strings; building the PropertyList must copy
+/// their text fallibly.
+fn child_json_replacer() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "x".repeat(1048576);
+               globalThis.replacer = [text];
+               (function () {
+                   try {
+                       JSON.stringify({}, replacer);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the replacer PropertyList copy failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=json-replacer");
+}
+
+/// C5: `JSON.rawJSON` keeps a string of JSON source; stringify copies it fallibly before
+/// writing it verbatim.
+fn child_json_raw() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.raw = JSON.rawJSON('"' + "x".repeat(1048576) + '"');
+               (function () {
+                   try {
+                       JSON.stringify(raw);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the rawJSON text copy failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=json-raw");
+}
+
+/// C5: `String.prototype.toString` returns the receiver's text, but taking that text out
+/// of the engine still needs a fallible copy.
+fn child_string_conversion() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "x".repeat(1048576);
+               (function () {
+                   try {
+                       text.toString();
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the string receiver copy failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=string-conversion");
+}
+
+/// C5: escaping a non-ASCII unit expands it to six ASCII characters, so the output buffer
+/// has to grow far past the number of input code units.
+fn child_escape_growth() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "\u4e2d".repeat(200000);
+               (function () {
+                   try {
+                       escape(text);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the escape output growth must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=escape-growth");
+}
+
+/// C5: percent-encoding one character takes three bytes, so the encoder's one-byte-per-
+/// input reserve has to be grown fallibly while it writes.
+fn child_uri_encode() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.text = "\u4e2d".repeat(200000);
+               (function () {
+                   try {
+                       encodeURIComponent(text);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BIG_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the URI encoder output growth must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=uri-encode");
 }
 
 /// A call that only makes small allocations must leave the trigger armed. This is the

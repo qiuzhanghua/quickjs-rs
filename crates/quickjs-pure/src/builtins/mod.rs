@@ -205,9 +205,15 @@ pub fn to_string_wtf8(interp: &mut Interp<'_>, value: &Value) -> JsResult<crate:
         value.clone()
     };
     match &primitive {
-        Value::String(text) => Ok(text.wtf8().clone()),
+        Value::String(text) => {
+            let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+            crate::value::try_wtf8_clone(bytes).map_err(|_| interp.out_of_memory())
+        }
         Value::Symbol(_) => Err(interp.type_error("cannot convert a Symbol to a string")),
-        other => Ok(crate::value::Wtf8::new(other.to_js_string())),
+        other => {
+            let text = other.to_js_string();
+            crate::value::try_wtf8_from_str(&text).map_err(|_| interp.out_of_memory())
+        }
     }
 }
 

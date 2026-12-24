@@ -1,8 +1,8 @@
 # P5 S1.1：分配点清单与失败边界（2026-12-23）
 
-**状态：S1.1 已完成，S1.2 的测试注入器已完成；S1.3 已获授权，C2 稠密数组元素已修复并注入
-验证，C5 字符串已修复拼接、repeat 与 pad 的末尾 buffer 并注入验证，C5 其余点仍在进行。**
-S1.4（`Gc::new` 对象图）还没有授权，本文不把它算作已做。
+**状态：S1.1 已完成，S1.2 的测试注入器已完成；S1.3 已获授权，C2 稠密数组元素与 C5 字符串
+的命名载荷路径已修复并注入验证，C5 按本节的范围完成。** S1.4（`Gc::new` 对象图）还没有
+授权，本文不把它算作已做。
 
 这是本轮的范围声明，不是“所有分配都已审计”的证明。**不在本文的覆盖项里、或没有标为
 已覆盖的分配，不因此变成可 catch。** 没有列出的 raw `Vec` / `String` / `Box` 分配仍按未覆盖
@@ -53,9 +53,10 @@ S1.1 时源码搜索得到默认引擎里显式的可失败分配入口只有这
 `repeat` 只做 `reserve`，`pad` 只有第一个 buffer 和 join 只有 parts / sort 只有临时表在
 `try_*` 里。以本表为准。
 
-以上是 S1.1 的基线快照。S1.3 C5 已把 `String.repeat` 和 pad 的最终 joined buffer 改成
-fallible（见下文 C5 记录）；`Array.join`、`Array.sort`、`TypedArray` 等其余子分配仍以此表
-的“未覆盖”为准，直到各自条目被修复。
+以上是 S1.1 的基线快照。S1.3 C5 已把 `String.repeat`、pad 的最终 joined buffer、
+`Array.join` / `TypedArray.join` / `toLocaleString` 的成品串、RegExp substitution 输出与
+JSON/Base64 等字符串载荷改成 fallible（见下文 C5 记录）；`Array.sort` 的临时数组与
+TypedArray 的其他临时 buffer 等仍以此表的“未覆盖”为准，直到各自条目被修复。
 
 这些覆盖**都只覆盖子分配**。结果值最终还要经过 `Gc::new`（见 C1），所以不能据此说整个
 builtin 不会 abort。
@@ -68,7 +69,7 @@ builtin 不会 abort。
 | C2 稠密数组元素 `Vec<Value>` | `a.length`、索引写入、`push`、`new Array(n)` | **已覆盖（S1.3 C2）**；JS 可达路径改走 `try_array_set`/`try_array_store`/`try_array_push*`，失败为可 catch 的 `InternalError`。公开的 `array_set`/`array_store`/`array_push`/`array_push_hole` 签名不变，仍保留 abort 兼容行为（仅外部直接调用者如 C ABI `bjson`）；`Interp::new_array` 直接移入 `Vec`，不再先建空数组再逐个写入 | 增长后 `charge_capacity`；`try_reserve` 在扩容前执行，失败不改 `length` | `object.rs` 的 `array_*` / `try_array_*`；`interp.rs:array_alloc` | 已修 |
 | C3 对象属性表 `props` | 大量属性键；对象属性表增长 | **abort**；`data.props.push` 无 fallible 入口 | **不计入 heap**（`memory.rs` 单独加回报告） | `object.rs:3880,3888` | 是 |
 | C4 `Map` / `Set` entries | 大量 `set/add`、集合运算、迭代器结果 | **abort**；`collection_entries()` 先 clone，再 push，再重建 | 重建后 `set_collection_slots` 才调整；中间不预检 | `object.rs:259,371`；`builtins/map.rs:524` 等 | 是 |
-| C5 字符串载荷与字符串 builtin | 字符串长度、repeat/pad、replace、JSON.stringify、Base64、字符串拼接/转换 | **部分覆盖（S1.3 C5 进行中）**：`JsString::concat` 扁平路径、`+` 的 WTF-8 拼接、`repeat`、pad 末尾 joined buffer 已走 fallible helper 并映射为 `InternalError`；其余如 JSON 输出、Base64、replace/case/normalize、`fromCharCode`/`raw`、rope flatten 仍按点审计 | 最终字符串 bytes 在 `Gc` 后计入；中间 buffer 不计 | `value.rs` 的 `try_wtf8_*`；`builtins/string.rs` 的 `repeat`/`pad`；`builtins/json.rs:87`；`quickjs-parse/src/wtf8.rs:162,190` | 进行中，未完成 |
+| C5 字符串载荷与字符串 builtin | 字符串长度、repeat/pad、replace、JSON.stringify、Base64、字符串拼接/转换 | **已覆盖（S1.3 C5）**：字符串拼接/转换、repeat/pad、slice/replace/split/case/normalize、fromCharCode/raw、JSON.stringify、Base64、escape/URI 编码与解码均走 fallible helper 并映射为 `InternalError`；边界见 C5 记录（运行时 parser、RegExp、批量数组、非字符串 total 转换与 `Gc::new` 不在本类） | 最终字符串 bytes 在 `Gc` 后计入；中间 buffer 不计 | `value.rs` 的 `try_wtf8_*`；`builtins/{string,json,base64,global}.rs`；`quickjs-parse/src/wtf8.rs:162,190` | 已完成（按 C5 范围） |
 | C6 词法/解析（源码长度驱动） | 脚本长度、token 数、AST 节点数 | **abort**；`Vec` 增长与 `Box::new` 节点都是 raw | **否**，AST/lexer 临时数据不在 heap | `quickjs-parse/src/lexer.rs:207,656,957`；`parser.rs` 中大量 `Box::new` / `Vec` 节点 | 是 |
 | C7 编译（源码长度驱动） | 函数大小、指令/常量/atom 数量 | **abort**；`Compiler` 的 `insns`/`atoms`/`cpool` 等是 `Vec::new` + push | 最终 `CompiledCode` 注册后计入；中间表不计 | `quickjs-compile/src/compiler.rs:800-866,10779,12269` | 是 |
 | C8 RegExp 模式编译与 captures | pattern 长度、输入长度、捕获组数 | **abort**；`chars.collect`、captures/临时 units 的 `Vec::with_capacity` 都 raw | **否**（除最终结果外的临时数据） | `quickjs-regexp/src/parser.rs:84`；`builtins/regexp.rs:507,543,1606,1729` | 是 |
@@ -161,10 +162,12 @@ test string_pad_final_buffer_failure_is_catchable ... ok
 - 已知保留：`quickjs-capi/src/bjson.rs` 直接调用公开 `array_push`，属于 C ABI 边界的宿主
   路径，仍按公开方法语义 abort；未纳入 JS 引擎可达路径的 C2 修复。
 
-### C5 字符串（2026-12-24，进行中）
+### C5 字符串（2026-12-24，完成）
 
 本次修的是字符串构造中可由脚本长度直接放大、且调用方能把失败变成 JS 异常的路径；没有改
-公开 API、`Wtf8` 定义或 test262 判据。
+公开 API、`Wtf8` 定义或 test262 判据。C5 的范围是字符串载荷与字符串 builtin 中由字符串
+长度直接驱动的分配；运行时 parser、源码编译、RegExp 编译、批量数组与 `Gc::new` 的最终对象
+不在本类，保留边界见本节末尾。
 
 - `value.rs` 新增内部 `StringAllocError`、`try_wtf8_concat`、`try_wtf8_repeat`、
   `try_wtf8_from_units` / `try_wtf8_to_units`；`JsString::concat` 的公开签名不变，内部拆为
@@ -173,12 +176,39 @@ test string_pad_final_buffer_failure_is_catchable ... ok
 - `interp.rs` 的字符串 `+` 改为 `try_concat` / `try_wtf8_concat`，失败映射为
   `InternalError: out of memory`；`None`（超过字符串长度上限）仍是原 `string too long`
   错误。
-- `String.prototype.repeat` 改为 `Wtf8` 上的 fallible repeat；`padStart/padEnd` 的 filler
-  与 text units、最终 joined `Vec<u16>`、units→Wtf8 都改为 fallible。按 code unit 截断、
-  lone surrogate 与跨 seam surrogate pair 合并语义保持不变。
-- 注入回归：`alloc_failure` 增加 `repeat` 与 `pad-tail` 两个子进程用例，共 6 个测试通过；
-  `builtins` 238 passed / 1 ignored，`basics` 7 passed。
-- **C5 未完成部分**：`builtins/string.rs` 的 `fromCharCode`/`fromCodePoint`/`raw`、replace/
-  split/slice/case/normalize/HTML 方法中的 raw `Vec` 与 `Wtf8::from_units`，JSON.stringify
-  输出增长，Base64、`Array.prototype.join` 最终 `parts.join`，以及 `Wtf8` rope 的 flatten。
-  这些仍是未覆盖边界，不能把 C5 记为完成。
+- `builtins/string.rs` 的 trim/concat/toWellFormed/createHtml/split/replace/localeCompare/
+  normalize/case mapping/slice/substring/substr/charAt/fromCharCode/fromCodePoint/raw、
+  dispatcher 参数表、`matchAll` 的 flags 检查与 HTML 属性值复制均改走 fallible helper；
+  `String.prototype.repeat` 使用 `try_wtf8_repeat`，`padStart/padEnd` 的 filler、text units、
+  最终 joined `Vec<u16>` 与 units→Wtf8 也都可失败。按 code unit 截断、lone surrogate 与
+  跨 seam surrogate pair 合并语义保持不变。
+- `substitution.rs` 的 units 版本与模板 group names、`regexp.rs` 的替换输出、`array.rs` /
+  `typedarray.rs` 的 join/toLocaleString 成品串、`base64.rs` 的编码/解码与临时缓冲、
+  `json.rs` 的 stringify 输出/转义/缩进/key 与 rawJSON 文本、`function.rs` 的
+  `Function.prototype.toString` 源码复制均改为 fallible；`json.rs` 的 array replacer 属性
+  列表也不再经过判不出失败的 `to_string_lossy` 与 raw `Vec`。
+- `global.rs` 的 `escape`/`unescape`、`encodeURI`/`encodeURIComponent`/解码路径不再用
+  `format!` 或逐字符 `String` 临时量，输出与
+  escape 展开缓冲可失败；percent 编码直接走有效的 `str::chars`，避免
+  `Wtf8::code_points` 为每个字符分配一个 `Wtf8`。
+- `value.rs` 的 `JsString` rope flatten、`try_wtf8_concat`/`try_wtf8_repeat`/
+  `try_wtf8_from_units`/`try_wtf8_to_units`/`try_wtf8_clone`/`try_wtf8_to_string_lossy`
+  以及 `normalize.rs` 的 `try_normalize` 全部返回失败而非 abort；最终字符串对象仍受 C1 的
+  `Gc::new` 边界约束。
+- 注入回归：`alloc_failure` 现有 19 个测试，其中 15 个直接覆盖 C5 路径（`repeat`、pad 末尾
+  buffer、`String.raw` 增长、slice、replace、normalize、case mapping 增长、Base64 编解码、
+  JSON.stringify、array replacer、rawJSON、字符串转换、escape 输出增长、URI percent 编码
+  增长），另有 C2 数组元素、注入器自身与 no-noise 对照；`builtins` 238 passed / 1 ignored，
+  `basics` 7 passed。只有这些注入用例是实测；其余路径是代码审计结论。
+- **C5 完成判据**：上述由字符串长度直接放大的字符串载荷与字符串 builtin 路径已全部走到
+  可失败入口，失败在 JS 可达调用处映射为可 catch 的 `InternalError`；没有新增公开 API、
+  没有改变字符串语义或 test262 判据。
+- **保留边界（不把 C5 算作覆盖这些）**：`JSON.parse` 的运行时 parser（token 字符串、
+  identifier、数组/对象 `Vec`、source map、索引转换与 reviver）属于 C6/后续解析类；
+  `eval`/源码复制余下的 parser 与 Function constructor 源码拼接属于 C6/C7；RegExp 模式
+  编译与 captures 属于 C8；`Array.from` 字符串分支、Array.sort 临时数组、Iterator/
+  TypedArray 批量临时数组属于 C9；参数表/call frame 属于 C10；`Value::to_js_string` 的
+  非字符串 total 转换（BigInt/Symbol/Number、错误消息、print/Intl 格式化）受公开 total API
+  约束，列为 C12 保留边界；`quickjs-parse/src/wtf8.rs` 的公开 raw 构造方法、C ABI 与
+  `Intl` locale 数据也不在本类；所有结果对象的最终 `Gc::new` 仍属 C1/S1.4。上述路径仍可能
+  abort，不能由 C5 的完成推断为可 catch。

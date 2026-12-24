@@ -61,7 +61,7 @@ enum Repr {
         /// [`JsString::wtf8`]), and a `RefCell` borrow cannot outlive the accessor. A
         /// `OnceCell` gives a reference tied to `&self` with no runtime flag, which is what
         /// keeps every existing caller of `wtf8()`/`as_str()` unchanged.
-        flat: std::cell::OnceCell<Wtf8>,
+        flat: std::cell::OnceCell<Result<Wtf8, StringAllocError>>,
     },
 }
 
@@ -339,6 +339,56 @@ pub(crate) fn try_wtf8_to_units(text: &Wtf8) -> Result<Vec<u16>, StringAllocErro
     Ok(out)
 }
 
+/// Copy valid UTF-8 into a fresh `Wtf8`, reserving exactly the bytes it needs.
+pub(crate) fn try_wtf8_from_str(text: &str) -> Result<Wtf8, StringAllocError> {
+    let mut out = Vec::new();
+    out.try_reserve(text.len())
+        .map_err(|_| array_alloc_error())?;
+    out.extend_from_slice(text.as_bytes());
+    Ok(Wtf8::from_parts(out, true))
+}
+
+/// Copy a string's bytes into a fresh `Wtf8` without aborting on allocation failure.
+pub(crate) fn try_wtf8_clone(text: &Wtf8) -> Result<Wtf8, StringAllocError> {
+    let mut out = Vec::new();
+    out.try_reserve(text.as_bytes().len())
+        .map_err(|_| array_alloc_error())?;
+    out.extend_from_slice(text.as_bytes());
+    Ok(Wtf8::from_parts(out, text.is_valid()))
+}
+
+/// The fallible form of [`Wtf8::to_string_lossy`], for a receiver that may hold a lone
+/// surrogate. Decoding through UTF-16 units lets the replacement of each unpaired surrogate
+/// and the string's growth both go through `try_reserve` rather than aborting.
+pub(crate) fn try_wtf8_to_string_lossy(text: &Wtf8) -> Result<String, StringAllocError> {
+    let units = try_wtf8_to_units(text)?;
+    let mut out = String::new();
+    out.try_reserve(units.len())
+        .map_err(|_| array_alloc_error())?;
+    for unit in char::decode_utf16(units) {
+        out.push(unit.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    Ok(out)
+}
+
+/// Join already-converted parts into one string, reserving the exact result capacity.
+pub(crate) fn try_join(parts: &[String], separator: &str) -> Result<String, StringAllocError> {
+    let total = parts
+        .iter()
+        .fold(0usize, |total, part| total.saturating_add(part.len()));
+    let separators = parts.len().saturating_sub(1);
+    let total = total.saturating_add(separator.len().saturating_mul(separators));
+    let mut out = String::new();
+    out.try_reserve(total).map_err(|_| array_alloc_error())?;
+    for (index, part) in parts.iter().enumerate() {
+        if index != 0 {
+            out.push_str(separator);
+        }
+        out.push_str(part);
+    }
+    Ok(out)
+}
+
 impl JsString {
     /// Wrap `text`.
     pub fn new(text: impl Into<String>) -> JsString {
@@ -494,13 +544,19 @@ impl JsString {
 
     /// The bytes, flattening a rope the first time and keeping the result.
     fn flat(&self) -> &Wtf8 {
+        abort_on_string_alloc_failure(self.try_flat())
+    }
+
+    /// The bytes, flattening a rope the first time. The allocation failure is reported
+    /// instead of aborting so script paths can turn it into `InternalError`.
+    fn try_flat(&self) -> Result<&Wtf8, StringAllocError> {
         match &self.repr {
-            Repr::Flat(text) => text,
-            Repr::Rope { .. } => self.rope_flat(),
+            Repr::Flat(text) => Ok(text),
+            Repr::Rope { .. } => self.try_rope_flat(),
         }
     }
 
-    fn rope_flat(&self) -> &Wtf8 {
+    fn try_rope_flat(&self) -> Result<&Wtf8, StringAllocError> {
         let Repr::Rope {
             left,
             right,
@@ -511,24 +567,34 @@ impl JsString {
         else {
             unreachable!("only called for a rope")
         };
-        flat.get_or_init(|| {
-            let mut out = Vec::with_capacity(*bytes);
-            left.append_flat_to(&mut out);
-            right.append_flat_to(&mut out);
-            let valid = left.flat().is_valid() && right.flat().is_valid();
-            Wtf8::from_parts(out, valid)
-        })
+        let stored = flat.get_or_init(|| {
+            let mut out = Vec::new();
+            out.try_reserve(*bytes).map_err(|_| array_alloc_error())?;
+            left.try_append_flat_to(&mut out)?;
+            right.try_append_flat_to(&mut out)?;
+            let valid = left.try_flat()?.is_valid() && right.try_flat()?.is_valid();
+            Ok(Wtf8::from_parts(out, valid))
+        });
+        match stored {
+            Ok(text) => Ok(text),
+            Err(error) => Err(*error),
+        }
     }
 
     /// Append this string's bytes to `out`, flattening subtrees as it goes.
-    fn append_flat_to(&self, out: &mut Vec<u8>) {
+    fn try_append_flat_to(&self, out: &mut Vec<u8>) -> Result<(), StringAllocError> {
         match &self.repr {
-            Repr::Flat(text) => out.extend_from_slice(text.as_bytes()),
+            Repr::Flat(text) => {
+                out.try_reserve(text.as_bytes().len())
+                    .map_err(|_| array_alloc_error())?;
+                out.extend_from_slice(text.as_bytes());
+            }
             Repr::Rope { left, right, .. } => {
-                left.append_flat_to(out);
-                right.append_flat_to(out);
+                left.try_append_flat_to(out)?;
+                right.try_append_flat_to(out)?;
             }
         }
+        Ok(())
     }
 
     /// Byte length, without flattening.
@@ -557,6 +623,11 @@ impl JsString {
     /// The string's bytes.
     pub fn wtf8(&self) -> &Wtf8 {
         self.flat()
+    }
+
+    /// The string's bytes, reporting a rope flattening allocation failure.
+    pub(crate) fn try_wtf8(&self) -> Result<&Wtf8, StringAllocError> {
+        self.try_flat()
     }
 
     /// The text as source code for the parser, which reads `&str` and so has to have a
@@ -614,7 +685,11 @@ impl Trace for JsString {
         // `flat()` here would allocate the full buffer of every rope just to weigh it.
         let own = match &self.repr {
             Repr::Flat(text) => text.allocated_bytes(),
-            Repr::Rope { flat, .. } => flat.get().map(|text| text.as_bytes().len()).unwrap_or(0),
+            Repr::Rope { flat, .. } => flat
+                .get()
+                .and_then(|result| result.as_ref().ok())
+                .map(|text| text.as_bytes().len())
+                .unwrap_or(0),
         };
         own + units
     }

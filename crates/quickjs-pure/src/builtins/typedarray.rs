@@ -1546,7 +1546,8 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         };
         interp.try_push(&mut parts, part)?;
     }
-    Ok(interp.string(parts.join(&separator)))
+    let joined = crate::value::try_join(&parts, &separator).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string(joined))
 }
 
 /// `a.set(source, offset)` — §23.2.3.24.
@@ -2880,7 +2881,8 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
         };
         interp.try_push(&mut parts, text)?;
     }
-    Ok(interp.string(parts.join(",")))
+    let joined = crate::value::try_join(&parts, ",").map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string(joined))
 }
 
 /// `a.with(index, value)`: a copy with one element replaced.

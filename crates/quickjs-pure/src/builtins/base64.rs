@@ -34,6 +34,7 @@ use crate::builtins::typedarray::ElementType;
 use crate::builtins::{arg, define_method};
 use crate::interp::{Interp, JsResult, Signal};
 use crate::object::{JsObject, Property};
+use crate::value::StringAllocError;
 use js_gc::Gc;
 
 /// The standard alphabet: `+` is 62 and `/` is 63.
@@ -294,9 +295,12 @@ fn from_base64(src: &[u8], dst: &mut [u8], alphabet: Alphabet, last_chunk: LastC
     }
 }
 
-fn encode(src: &[u8], alphabet: Alphabet) -> String {
+fn encode(src: &[u8], alphabet: Alphabet) -> Result<String, StringAllocError> {
     let table = alphabet.encode_table();
-    let mut out = String::with_capacity(src.len().div_ceil(3) * 4);
+    let capacity = src.len().div_ceil(3) * 4;
+    let mut out = String::new();
+    out.try_reserve(capacity)
+        .map_err(|_| StringAllocError::OutOfMemory)?;
     // `as_chunks` rather than `chunks_exact`: the triples are then `&[u8; 3]`, so the three
     // indices are statically in bounds and the remainder comes back as one slice instead of
     // being asked for afterwards.
@@ -324,7 +328,7 @@ fn encode(src: &[u8], alphabet: Alphabet) -> String {
         }
         _ => {}
     }
-    out
+    Ok(out)
 }
 
 fn hex_value(byte: u8) -> Option<u8> {
@@ -362,14 +366,16 @@ fn from_hex(src: &[u8], dst: &mut [u8]) -> Decoded {
     }
 }
 
-fn to_hex(src: &[u8]) -> String {
+fn to_hex(src: &[u8]) -> Result<String, StringAllocError> {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(src.len() * 2);
+    let mut out = String::new();
+    out.try_reserve(src.len() * 2)
+        .map_err(|_| StringAllocError::OutOfMemory)?;
     for byte in src {
         out.push(DIGITS[(byte >> 4) as usize] as char);
         out.push(DIGITS[(byte & 0xf) as usize] as char);
     }
-    out
+    Ok(out)
 }
 
 /// `GetOptionsObject(options)`: `undefined` is fine, anything else must be an object.
@@ -399,7 +405,12 @@ fn string_option(
     };
     match value {
         Value::Undefined => Ok(None),
-        Value::String(text) => Ok(Some(text.to_string_lossy().into_owned())),
+        Value::String(text) => {
+            let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+            crate::value::try_wtf8_to_string_lossy(bytes)
+                .map(Some)
+                .map_err(|_| interp.out_of_memory())
+        }
         _ => Err(interp.type_error(format!("expected string for {name}"))),
     }
 }
@@ -431,12 +442,22 @@ fn last_chunk_option(
 /// surrogates are *not* folded into one astral character, because the bytes come from the
 /// WTF-8 form rather than from a lossy `String`.
 fn argument_bytes(interp: &mut Interp<'_>, value: &Value) -> JsResult<Vec<u8>> {
-    let text = interp.to_js_string(value)?;
-    let value = interp.string(text);
-    Ok(match &value {
-        Value::String(text) => text.wtf8().as_bytes().to_vec(),
-        _ => unreachable!("interp.string always answers a string"),
-    })
+    let mut out = Vec::new();
+    match value {
+        Value::String(text) => {
+            let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+            out.try_reserve(bytes.as_bytes().len())
+                .map_err(|_| interp.out_of_memory())?;
+            out.extend_from_slice(bytes.as_bytes());
+        }
+        other => {
+            let text = interp.to_js_string(other)?;
+            out.try_reserve(text.len())
+                .map_err(|_| interp.out_of_memory())?;
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+    Ok(out)
 }
 
 /// `RequireInternalSlot(this, [[TypedArrayName]] = "Uint8Array")`, then the bytes.
@@ -499,19 +520,25 @@ fn uint8_bytes(interp: &Interp<'_>, object: &Gc<JsObject>) -> JsResult<(usize, u
 }
 
 /// Copy a range of the buffer's bytes out.
-fn read_bytes(object: &Gc<JsObject>, offset: usize, length: usize) -> Vec<u8> {
+fn read_bytes(
+    object: &Gc<JsObject>,
+    offset: usize,
+    length: usize,
+) -> Result<Vec<u8>, StringAllocError> {
     let Some(storage) = object
         .typed_array_parts()
         .and_then(|(buffer, _, _, _)| buffer.array_buffer_storage())
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let storage = storage.borrow();
-    storage
-        .bytes
-        .get(offset..offset + length)
-        .map(<[u8]>::to_vec)
-        .unwrap_or_default()
+    let mut out = Vec::new();
+    if let Some(bytes) = storage.bytes.get(offset..offset + length) {
+        out.try_reserve(length)
+            .map_err(|_| StringAllocError::OutOfMemory)?;
+        out.extend_from_slice(bytes);
+    }
+    Ok(out)
 }
 
 /// Run `f` over a mutable window of the buffer's bytes.
@@ -525,8 +552,8 @@ fn with_bytes<R>(
     offset: usize,
     length: usize,
     f: impl FnOnce(&mut [u8]) -> R,
-) -> R {
-    let mut scratch = read_bytes(object, offset, length);
+) -> Result<R, StringAllocError> {
+    let mut scratch = read_bytes(object, offset, length)?;
     let answer = f(&mut scratch);
     if let Some(storage) = object
         .typed_array_parts()
@@ -535,7 +562,7 @@ fn with_bytes<R>(
     {
         target.copy_from_slice(&scratch);
     }
-    answer
+    Ok(answer)
 }
 
 /// `Uint8Array.fromBase64(string[, options])`.
@@ -551,7 +578,10 @@ fn from_base64_method(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> 
     let src = argument_bytes(interp, &arg(args, 0))?;
     // Capacity: a four-character quantum yields at most three bytes, and a partial quantum
     // can add two more. Deliberately generous — the decoder stops at what it needs.
-    let mut dst = vec![0u8; (src.len() / 4) * 3 + 3];
+    let mut dst = Vec::new();
+    dst.try_reserve_exact((src.len() / 4) * 3 + 3)
+        .map_err(|_| interp.out_of_memory())?;
+    dst.resize((src.len() / 4) * 3 + 3, 0);
     let decoded = from_base64(&src, &mut dst, alphabet, last_chunk);
     if decoded.error {
         return Err(Signal::Throw(
@@ -569,7 +599,10 @@ fn from_hex_method(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsR
         return Err(interp.type_error("expected string"));
     }
     let src = argument_bytes(interp, &arg(args, 0))?;
-    let mut dst = vec![0u8; src.len() / 2 + 1];
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(src.len() / 2 + 1)
+        .map_err(|_| interp.out_of_memory())?;
+    dst.resize(src.len() / 2 + 1, 0);
     let decoded = from_hex(&src, &mut dst);
     if decoded.error {
         return Err(Signal::Throw(
@@ -593,10 +626,14 @@ fn new_uint8(interp: &mut Interp<'_>, bytes: &[u8]) -> JsResult<Gc<JsObject>> {
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
     let buffer = interp.new_object(Some(buffer_proto));
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len())
+        .map_err(|_| interp.out_of_memory())?;
+    copy.extend_from_slice(bytes);
     buffer.set_array_buffer_accounted(
         interp.heap,
         std::rc::Rc::new(std::cell::RefCell::new(
-            crate::object::BufferStorage::fixed(bytes.to_vec()),
+            crate::object::BufferStorage::fixed(copy),
         )),
     );
     let proto = interp
@@ -627,8 +664,8 @@ fn to_base64(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
         None => false,
     };
     let (offset, length) = uint8_bytes(interp, &object)?;
-    let bytes = read_bytes(&object, offset, length);
-    let mut text = encode(&bytes, alphabet);
+    let bytes = read_bytes(&object, offset, length).map_err(|_| interp.out_of_memory())?;
+    let mut text = encode(&bytes, alphabet).map_err(|_| interp.out_of_memory())?;
     if omit_padding {
         while text.ends_with('=') {
             text.pop();
@@ -641,8 +678,9 @@ fn to_base64(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
 fn to_hex_method(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let object = uint8_view(interp, &this)?;
     let (offset, length) = uint8_bytes(interp, &object)?;
-    let bytes = read_bytes(&object, offset, length);
-    Ok(interp.string(to_hex(&bytes)))
+    let bytes = read_bytes(&object, offset, length).map_err(|_| interp.out_of_memory())?;
+    let text = to_hex(&bytes).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string(text))
 }
 
 /// `u8.setFromBase64(string[, options])` → `{read, written}`.
@@ -658,7 +696,8 @@ fn set_from_base64(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
     let (offset, length) = uint8_bytes(interp, &object)?;
     let decoded = with_bytes(&object, offset, length, |dst| {
         from_base64(&src, dst, alphabet, last_chunk)
-    });
+    })
+    .map_err(|_| interp.out_of_memory())?;
     // The bytes decoded before the failure stay in the target — that is specified, and
     // `writes-up-to-error.js` reads them back.
     if decoded.error {
@@ -677,7 +716,8 @@ fn set_from_hex(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     }
     let src = argument_bytes(interp, &arg(args, 0))?;
     let (offset, length) = uint8_bytes(interp, &object)?;
-    let decoded = with_bytes(&object, offset, length, |dst| from_hex(&src, dst));
+    let decoded = with_bytes(&object, offset, length, |dst| from_hex(&src, dst))
+        .map_err(|_| interp.out_of_memory())?;
     if decoded.error {
         return Err(Signal::Throw(
             interp.make_error("SyntaxError", "invalid hex string"),

@@ -41,7 +41,7 @@ use crate::normalize_tables::{
     CANONICAL_DECOMPOSITION, COMBINING_CLASS, COMPATIBILITY_DECOMPOSITION, COMPOSITION,
     HANGUL_SBASE, HANGUL_SCOUNT,
 };
-use crate::value::Wtf8;
+use crate::value::{StringAllocError, Wtf8, try_wtf8_from_units, try_wtf8_to_units};
 
 /// One of the four Unicode Normalization Forms.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,30 +89,81 @@ impl Form {
 /// itself — `"\uD800".normalize() === "\uD800"`. That is what the reference does, and it is
 /// why this takes and returns [`Wtf8`] rather than `&str`.
 pub fn normalize(text: &Wtf8, form: Form) -> Wtf8 {
+    match try_normalize(text, form) {
+        Ok(text) => text,
+        Err(StringAllocError::OutOfMemory) => {
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<u8>())
+        }
+    }
+}
+
+/// The fallible form of [`normalize`], for the interpreter's `String.prototype.normalize`.
+pub(crate) fn try_normalize(text: &Wtf8, form: Form) -> Result<Wtf8, StringAllocError> {
     // Every ASCII code point is a starter with no decomposition, and no two ASCII code points
     // compose — all three are asserted where the tables are generated. So an ASCII string is
     // already in all four forms, and the common call allocates nothing.
     if text.as_bytes().is_ascii() {
-        return text.clone();
+        return Ok(text.clone());
     }
-    let mut points = text.code_point_values();
-    decompose(&mut points, form.compatibility());
+    let mut points = try_code_points(text)?;
+    try_decompose(&mut points, form.compatibility())?;
     canonical_order(&mut points);
     if form.composes() {
-        compose(&mut points);
+        try_compose(&mut points)?;
     }
-    encode(&points)
+    try_encode(&points)
+}
+
+fn try_code_points(text: &Wtf8) -> Result<Vec<u32>, StringAllocError> {
+    let units = try_wtf8_to_units(text)?;
+    let mut points = Vec::new();
+    points
+        .try_reserve(units.len())
+        .map_err(|_| StringAllocError::OutOfMemory)?;
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && units
+                .get(index + 1)
+                .is_some_and(|low| (0xDC00..=0xDFFF).contains(low))
+        {
+            points.push(
+                0x10000
+                    + ((u32::from(unit) - 0xD800) << 10)
+                    + (u32::from(units[index + 1]) - 0xDC00),
+            );
+            index += 2;
+        } else {
+            points.push(u32::from(unit));
+            index += 1;
+        }
+    }
+    Ok(points)
+}
+
+fn push_point<T>(points: &mut Vec<T>, point: T) -> Result<(), StringAllocError> {
+    if points.len() == points.capacity() {
+        points
+            .try_reserve(1)
+            .map_err(|_| StringAllocError::OutOfMemory)?;
+    }
+    points.push(point);
+    Ok(())
 }
 
 // -- decomposition ---------------------------------------------------------
 
 /// Replace every code point with its full decomposition, in place.
-fn decompose(points: &mut Vec<u32>, compatibility: bool) {
-    let mut out = Vec::with_capacity(points.len());
+fn try_decompose(points: &mut Vec<u32>, compatibility: bool) -> Result<(), StringAllocError> {
+    let mut out = Vec::new();
+    out.try_reserve(points.len())
+        .map_err(|_| StringAllocError::OutOfMemory)?;
     for &point in points.iter() {
-        expand(point, compatibility, &mut out, 0);
+        try_expand(point, compatibility, &mut out, 0)?;
     }
     *points = out;
+    Ok(())
 }
 
 /// Push the full decomposition of `point`.
@@ -120,15 +171,20 @@ fn decompose(points: &mut Vec<u32>, compatibility: bool) {
 /// `depth` only guards against a cycle in a generated table: the UCD's decomposition is
 /// acyclic and at most three steps deep, so a recursion that reaches the guard means the
 /// data is corrupt and the right answer is a loud failure rather than a hang.
-fn expand(point: u32, compatibility: bool, out: &mut Vec<u32>, depth: u32) {
+fn try_expand(
+    point: u32,
+    compatibility: bool,
+    out: &mut Vec<u32>,
+    depth: u32,
+) -> Result<(), StringAllocError> {
     debug_assert!(depth < 8, "decomposition must be acyclic");
     if let Some((lead, vowel, tail)) = hangul_decompose(point) {
-        out.push(lead);
-        out.push(vowel);
+        push_point(out, lead)?;
+        push_point(out, vowel)?;
         if let Some(tail) = tail {
-            out.push(tail);
+            push_point(out, tail)?;
         }
-        return;
+        return Ok(());
     }
     // The two mappings are disjoint — a code point has one or the other — so trying the
     // compatibility table first cannot shadow a canonical mapping.
@@ -141,11 +197,12 @@ fn expand(point: u32, compatibility: bool, out: &mut Vec<u32>, depth: u32) {
     match mapping {
         Some(members) => {
             for &member in members {
-                expand(member, compatibility, out, depth + 1);
+                try_expand(member, compatibility, out, depth + 1)?;
             }
         }
-        None => out.push(point),
+        None => push_point(out, point)?,
     }
+    Ok(())
 }
 
 fn lookup(table: &'static [(u32, &'static [u32])], point: u32) -> Option<&'static [u32]> {
@@ -206,8 +263,10 @@ fn sort_run(run: &mut [u32]) {
 /// either a starter (which became the new starter) or a mark whose class is at least as
 /// large (which is the class just recorded). So the last kept class decides, and no scan
 /// back over the marks is needed.
-fn compose(points: &mut Vec<u32>) {
-    let mut out: Vec<u32> = Vec::with_capacity(points.len());
+fn try_compose(points: &mut Vec<u32>) -> Result<(), StringAllocError> {
+    let mut out: Vec<u32> = Vec::new();
+    out.try_reserve(points.len())
+        .map_err(|_| StringAllocError::OutOfMemory)?;
     let mut starter: Option<usize> = None;
     let mut last_class: u8 = 0;
     for &point in points.iter() {
@@ -227,9 +286,10 @@ fn compose(points: &mut Vec<u32>) {
             starter = Some(out.len());
         }
         last_class = class;
-        out.push(point);
+        push_point(&mut out, point)?;
     }
     *points = out;
+    Ok(())
 }
 
 /// The composite of two code points, if they form one.
@@ -318,8 +378,21 @@ fn combining_class(point: u32) -> u8 {
 /// Above the BMP a code point becomes a surrogate pair, which [`Wtf8::from_units`] folds
 /// back into the single astral sequence the encoding requires. A lone surrogate in the input
 /// survives as itself.
-fn encode(points: &[u32]) -> Wtf8 {
-    Wtf8::from_code_points(points)
+fn try_encode(points: &[u32]) -> Result<Wtf8, StringAllocError> {
+    let mut units: Vec<u16> = Vec::new();
+    units
+        .try_reserve(points.len())
+        .map_err(|_| StringAllocError::OutOfMemory)?;
+    for &point in points {
+        if point > 0xFFFF {
+            let value = point - 0x10000;
+            push_point(&mut units, (0xD800 + (value >> 10)) as u16)?;
+            push_point(&mut units, (0xDC00 + (value & 0x3FF)) as u16)?;
+        } else {
+            push_point(&mut units, point as u16)?;
+        }
+    }
+    try_wtf8_from_units(&units)
 }
 
 #[cfg(test)]

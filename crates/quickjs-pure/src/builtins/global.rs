@@ -267,13 +267,17 @@ fn percent_encode(
     text: &crate::value::Wtf8,
     keep_reserved: bool,
 ) -> JsResult<String> {
+    // Every code point is encoded; the only code point that cannot be is a lone surrogate,
+    // which is exactly what makes the WTF-8 string fail `as_str`. Checking once up front
+    // also lets the encoder walk `str::chars` instead of `code_points`, which allocates a
+    // `Wtf8`/`Rc` per character and is itself script-sized.
+    let text = text.as_str().ok_or_else(|| uri_error(interp))?;
     let mut out = String::new();
-    for point in text.code_points() {
-        let units = point.to_units();
-        if units.len() == 1 && (0xD800..0xE000).contains(&units[0]) {
-            return Err(uri_error(interp));
-        }
-        for byte in point.as_bytes() {
+    out.try_reserve(text.len())
+        .map_err(|_| interp.out_of_memory())?;
+    for character in text.chars() {
+        let mut encoded = [0u8; 4];
+        for &byte in character.encode_utf8(&mut encoded).as_bytes() {
             let unreserved = byte.is_ascii_alphanumeric()
                 || matches!(
                     byte,
@@ -285,9 +289,12 @@ fn percent_encode(
                     b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
                 );
             if unreserved || reserved {
-                out.push(*byte as char);
+                out.push(byte as char);
             } else {
-                out.push_str(&format!("%{byte:02X}"));
+                out.try_reserve(2).map_err(|_| interp.out_of_memory())?;
+                out.push('%');
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(byte >> 4)]));
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(byte & 0xf)]));
             }
         }
     }
@@ -328,7 +335,9 @@ fn decode_percent(
     keep_reserved: bool,
 ) -> JsResult<Value> {
     let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(bytes.len())
+        .map_err(|_| interp.out_of_memory())?;
     // Each escape is held with the **span it came from**, because `decodeURI` re-emits a
     // reserved character as it was written: `decodeURI("%3b")` is `"%3b"`, keeping the
     // lower case (`S15.1.3.1_A3_T2`/`_T3`). Reformatting to upper case looked right and
@@ -345,16 +354,15 @@ fn decode_percent(
             continue;
         }
         let (byte, next) = read_escape(bytes, index).ok_or_else(|| uri_error(interp))?;
-        pending.push((byte, index, next));
+        interp.try_push(&mut pending, (byte, index, next))?;
         index = next;
     }
     flush_escapes(interp, &mut pending, &mut out, keep_reserved, bytes)?;
     // The whole thing is WTF-8 by construction: valid UTF-8 from the decoded runs, and
-    // whole sequences from the verbatim copy.
-    match crate::value::Wtf8::from_wtf8_bytes(&out) {
-        Some(decoded) => Ok(interp.string_wtf8(decoded)),
-        None => Err(uri_error(interp)),
-    }
+    // whole sequences from the verbatim copy. A verbatim sequence is as valid as it was in
+    // the input, and decoded runs and re-emitted ASCII are valid UTF-8, so validity carries
+    // over without a second, infallible validation/canonicalisation copy.
+    Ok(interp.string_wtf8(crate::value::Wtf8::from_parts(out, text.is_valid())))
 }
 
 /// Decode one run of `%XX` bytes as a UTF-8 sequence and append it.
@@ -368,7 +376,11 @@ fn flush_escapes(
     if pending.is_empty() {
         return Ok(());
     }
-    let decoded_bytes: Vec<u8> = pending.iter().map(|(byte, _, _)| *byte).collect();
+    let mut decoded_bytes = Vec::new();
+    decoded_bytes
+        .try_reserve(pending.len())
+        .map_err(|_| interp.out_of_memory())?;
+    decoded_bytes.extend(pending.iter().map(|(byte, _, _)| *byte));
     let decoded = std::str::from_utf8(&decoded_bytes).map_err(|_| uri_error(interp))?;
     let mut offset = 0;
     for character in decoded.chars() {
@@ -376,7 +388,8 @@ fn flush_escapes(
             let (_, start, end) = pending[offset];
             out.extend_from_slice(&source[start..end]);
         } else {
-            out.extend_from_slice(character.to_string().as_bytes());
+            let mut encoded = [0u8; 4];
+            out.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
         }
         offset += character.len_utf8();
     }
@@ -433,18 +446,30 @@ fn hex_digit(byte: u8) -> Option<u8> {
 /// anything wider becomes `%uXXXX`. That is why `escape("\u00FF")` is `"%FF"` — a single
 /// byte, not the UTF-8 pair `encodeURIComponent` would produce.
 fn escape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
+    let units = string_units(interp, &arg(args, 0))?;
     let mut out = String::new();
-    for unit in text.encode_utf16() {
+    out.try_reserve(units.len())
+        .map_err(|_| interp.out_of_memory())?;
+    for unit in units {
         let kept = unit < 0x80
             && (char::from(unit as u8).is_ascii_alphanumeric()
                 || matches!(unit as u8, b'@' | b'*' | b'_' | b'+' | b'-' | b'.' | b'/'));
         if kept {
             out.push(unit as u8 as char);
         } else if unit < 0x100 {
-            out.push_str(&format!("%{unit:02X}"));
+            out.try_reserve(2).map_err(|_| interp.out_of_memory())?;
+            out.push('%');
+            out.push(char::from(b"0123456789ABCDEF"[usize::from(unit >> 4)]));
+            out.push(char::from(b"0123456789ABCDEF"[usize::from(unit & 0xf)]));
         } else {
-            out.push_str(&format!("%u{unit:04X}"));
+            out.try_reserve(5).map_err(|_| interp.out_of_memory())?;
+            out.push('%');
+            out.push('u');
+            for shift in (0..4).rev() {
+                out.push(char::from(
+                    b"0123456789ABCDEF"[usize::from((unit >> (shift * 4)) & 0xf)],
+                ));
+            }
         }
     }
     Ok(interp.string(out))
@@ -455,9 +480,10 @@ fn escape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
 /// Only `%uXXXX` and `%XX` are recognised; any other `%` is left as itself rather than
 /// being a `URIError`, which is the one way this differs from `decodeURIComponent`.
 fn unescape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = arg(args, 0).to_js_string();
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let units = string_units(interp, &arg(args, 0))?;
+    let mut out: Vec<u16> = Vec::new();
+    out.try_reserve(units.len())
+        .map_err(|_| interp.out_of_memory())?;
     let mut index = 0;
     while index < units.len() {
         if units[index] != b'%' as u16 {
@@ -467,30 +493,84 @@ fn unescape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         }
         // `%uXXXX` first: its `u` would otherwise make it an invalid `%XX`.
         if units.get(index + 1) == Some(&(b'u' as u16)) {
-            if let Some(hex) = units.get(index + 2..index + 6) {
-                let digits: String = hex.iter().map(|unit| *unit as u8 as char).collect();
-                if let Ok(unit) = u16::from_str_radix(&digits, 16) {
-                    out.push(unit);
-                    index += 6;
-                    continue;
-                }
-            }
-        } else if let Some(hex) = units.get(index + 1..index + 3) {
-            let digits: String = hex.iter().map(|unit| *unit as u8 as char).collect();
-            if let Ok(byte) = u8::from_str_radix(&digits, 16) {
-                out.push(byte as u16);
-                index += 3;
+            if let Some(hex) = units.get(index + 2..index + 6)
+                && let Some(unit) = parse_hex_units(hex)
+            {
+                out.push(unit);
+                index += 6;
                 continue;
             }
+        } else if let Some(hex) = units.get(index + 1..index + 3)
+            && let Some(byte) = parse_hex_units(hex)
+        {
+            out.push(byte);
+            index += 3;
+            continue;
         }
         // Not an escape: the `%` stands for itself. `unescape("%")` is `"%"`.
         out.push(units[index]);
         index += 1;
     }
-    Ok(Value::String(js_gc::Gc::new(
-        interp.heap,
-        crate::value::JsString::from_wtf8(crate::value::Wtf8::from_units(&out)),
-    )))
+    let text = crate::value::try_wtf8_from_units(&out).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(text))
+}
+
+/// The code units [`escape`] and [`unescape`] walk, with `Value::to_js_string`'s unpaired
+/// surrogates folded to U+FFFD as before. Strings go through the fallible WTF-8 path so no
+/// script-sized copy is infallible; the conversion itself is the same one the lossy string
+/// displayed.
+fn string_units(interp: &mut Interp<'_>, value: &Value) -> JsResult<Vec<u16>> {
+    match value {
+        Value::String(text) => {
+            let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+            let mut units =
+                crate::value::try_wtf8_to_units(bytes).map_err(|_| interp.out_of_memory())?;
+            // A pair stays a pair; each unpaired high or low becomes one U+FFFD, exactly as
+            // `to_string_lossy().encode_utf16()` did.
+            let mut at = 0;
+            while at < units.len() {
+                let unit = units[at];
+                if (0xD800..0xDC00).contains(&unit) {
+                    if units
+                        .get(at + 1)
+                        .is_some_and(|low| (0xDC00..0xE000).contains(low))
+                    {
+                        at += 2;
+                        continue;
+                    }
+                    units[at] = 0xFFFD;
+                } else if (0xDC00..0xE000).contains(&unit) {
+                    units[at] = 0xFFFD;
+                }
+                at += 1;
+            }
+            Ok(units)
+        }
+        other => {
+            let text = other.to_js_string();
+            let mut units = Vec::new();
+            units
+                .try_reserve(text.len())
+                .map_err(|_| interp.out_of_memory())?;
+            units.extend(text.encode_utf16());
+            Ok(units)
+        }
+    }
+}
+
+/// Read 2 or 4 ASCII hex digits without a temporary `String` and `from_str_radix`.
+fn parse_hex_units(units: &[u16]) -> Option<u16> {
+    let mut value = 0u16;
+    for &unit in units {
+        let digit = match unit {
+            0x30..=0x39 => unit - 0x30,
+            0x41..=0x46 => unit - 0x41 + 10,
+            0x61..=0x66 => unit - 0x61 + 10,
+            _ => return None,
+        };
+        value = value.checked_mul(16)?.checked_add(digit)?;
+    }
+    Some(value)
 }
 
 /// The `URIError` a malformed percent-escape raises.

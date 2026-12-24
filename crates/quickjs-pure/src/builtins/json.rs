@@ -12,7 +12,7 @@
 use crate::builtins::{arg, define_method, install_tag};
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property, PropertyKey};
-use crate::value::{Value, number_to_string};
+use crate::value::{Value, number_to_string, try_wtf8_to_units};
 use js_gc::Gc;
 
 /// Install `JSON`.
@@ -84,7 +84,7 @@ fn stringify(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
             .into_owned(),
         _ => String::new(),
     };
-    let mut out = String::new();
+    let mut out = Buffer::new();
     let mut stack: Vec<Gc<JsObject>> = Vec::new();
     let root = make_root_holder(interp, &value)?;
     match write_value(
@@ -101,7 +101,7 @@ fn stringify(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
         &replacer,
     )? {
         // `undefined`, a function and a symbol serialise to nothing at the top level.
-        true => Ok(interp.string(out)),
+        true => Ok(interp.string(out.into_string())),
         false => Ok(Value::Undefined),
     }
 }
@@ -174,7 +174,11 @@ impl Replacer {
             // String/Number/BigInt **wrapper** is `ToString`'d as well. The wrapper arm was
             // missing, so `JSON.stringify({a: 2}, [new String("a")])` emitted `{}`.
             let text = match &element {
-                Value::String(text) => text.to_string_lossy().to_string(),
+                Value::String(text) => {
+                    let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+                    crate::value::try_wtf8_to_string_lossy(bytes)
+                        .map_err(|_| interp.out_of_memory())?
+                }
                 Value::Int(_) | Value::Float(_) | Value::BigInt(_) => {
                     interp.to_js_string(&element)?
                 }
@@ -187,7 +191,7 @@ impl Replacer {
                 _ => continue,
             };
             if !keys.contains(&text) {
-                keys.push(text);
+                interp.try_push(&mut keys, text)?;
             }
         }
         Ok(Replacer::Keys(keys))
@@ -260,19 +264,34 @@ fn unwrap_primitive_wrapper(interp: &mut Interp<'_>, value: &Value) -> JsResult<
 }
 
 /// The verbatim JSON text of a `[[IsRawJSON]]` object, if that is what `object` is.
-fn raw_json_text(interp: &Interp<'_>, object: &Gc<JsObject>) -> Option<String> {
-    let marker = interp.internal_get(object, "_is_raw_json")?;
+fn raw_json_text(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Option<String>> {
+    let Some(marker) = interp.internal_get(object, "_is_raw_json") else {
+        return Ok(None);
+    };
     if !marker.to_boolean() {
-        return None;
+        return Ok(None);
     }
-    let text = object.own_property("rawJSON")?.value?;
-    Some(text.to_js_string())
+    let Some(text) = object
+        .own_property("rawJSON")
+        .and_then(|property| property.value)
+    else {
+        return Ok(None);
+    };
+    match &text {
+        Value::String(text) => {
+            let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+            crate::value::try_wtf8_to_string_lossy(bytes)
+                .map(Some)
+                .map_err(|_| interp.out_of_memory())
+        }
+        _ => Ok(Some(text.to_js_string())),
+    }
 }
 
 /// Where the text is being written: the buffer, the indent unit and how deep the current
 /// value sits. Grouped so `write_value` keeps a readable argument list.
 struct Writer<'a> {
-    out: &'a mut String,
+    out: &'a mut Buffer,
     indent: &'a str,
     depth: usize,
     /// `SerializeJSONProperty`'s `stack`: the objects currently being serialised, root
@@ -282,6 +301,53 @@ struct Writer<'a> {
     /// Without this the recursion below ran off the *Rust* stack and aborted the whole
     /// process — no JS-level limit could stop it, because the recursion was in the host.
     stack: &'a mut Vec<Gc<JsObject>>,
+}
+
+/// A string buffer whose growth is reported instead of aborting. The writer below is
+/// recursive and builds several intermediate texts (one per object property), so every
+/// output-sized allocation is checked and turned into `InternalError`.
+struct Buffer {
+    text: String,
+}
+
+impl Buffer {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+        }
+    }
+
+    fn into_string(self) -> String {
+        self.text
+    }
+
+    fn push_str(&mut self, text: &str, interp: &mut Interp<'_>) -> JsResult<()> {
+        self.text
+            .try_reserve(text.len())
+            .map_err(|_| interp.out_of_memory())?;
+        self.text.push_str(text);
+        Ok(())
+    }
+
+    fn push(&mut self, character: char, interp: &mut Interp<'_>) -> JsResult<()> {
+        let mut bytes = [0u8; 4];
+        self.push_str(character.encode_utf8(&mut bytes), interp)
+    }
+
+    /// Write `\uXXXX` without a temporary `format!` string.
+    fn push_escape_u16(&mut self, unit: u16, interp: &mut Interp<'_>) -> JsResult<()> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = [
+            b'\\',
+            b'u',
+            HEX[((unit >> 12) & 0xf) as usize],
+            HEX[((unit >> 8) & 0xf) as usize],
+            HEX[((unit >> 4) & 0xf) as usize],
+            HEX[(unit & 0xf) as usize],
+        ];
+        let text = std::str::from_utf8(&bytes).expect("escape is ASCII");
+        self.push_str(text, interp)
+    }
 }
 
 fn write_value(
@@ -322,9 +388,9 @@ fn write_value(
     // have had their say — `JSON.stringify({toJSON: () => JSON.rawJSON(3)})` is `"3"`, and
     // a replacer that returns a rawJSON object gets the same treatment.
     if let Value::Object(object) = value
-        && let Some(text) = raw_json_text(interp, object)
+        && let Some(text) = raw_json_text(interp, object)?
     {
-        out.push_str(&text);
+        out.push_str(&text, interp)?;
         return Ok(true);
     }
     match value {
@@ -340,25 +406,29 @@ fn write_value(
         | Value::CatchOffset(_)
         | Value::ReturnAddress(_) => Ok(false),
         Value::Null => {
-            out.push_str("null");
+            out.push_str("null", interp)?;
             Ok(true)
         }
         Value::Bool(value) => {
-            out.push_str(if *value { "true" } else { "false" });
+            out.push_str(if *value { "true" } else { "false" }, interp)?;
             Ok(true)
         }
         Value::Int(_) | Value::Float(_) => {
             let number = value.to_number();
             // `NaN` and the infinities serialise as `null`.
             if number.is_finite() {
-                out.push_str(&number_to_string(number));
+                out.push_str(&number_to_string(number), interp)?;
             } else {
-                out.push_str("null");
+                out.push_str("null", interp)?;
             }
             Ok(true)
         }
         Value::String(text) => {
-            write_string(text.wtf8(), out);
+            write_string(
+                text.try_wtf8().map_err(|_| interp.out_of_memory())?,
+                out,
+                interp,
+            )?;
             Ok(true)
         }
         Value::Object(object) => {
@@ -375,7 +445,7 @@ fn write_value(
             if stack.iter().any(|seen| seen.ptr_eq(object)) {
                 return Err(interp.type_error("circular reference"));
             }
-            stack.push(object.clone());
+            interp.try_push(stack, object.clone())?;
             let result = if object.is_array() {
                 write_array(
                     interp,
@@ -472,15 +542,15 @@ fn write_array(
         },
     };
     if length == 0 {
-        out.push_str("[]");
+        out.push_str("[]", interp)?;
         return Ok(());
     }
-    out.push('[');
+    out.push('[', interp)?;
     for index in 0..length {
         if index > 0 {
-            out.push(',');
+            out.push(',', interp)?;
         }
-        newline(out, indent, depth + 1);
+        newline(out, indent, depth + 1, interp)?;
         // `[[Get]]`, not the element vector: an accessor defined on an index lives in the
         // property table and the slot it shadows is a hole, so reading the vector directly
         // printed `null` for `Object.defineProperty(a, "0", {get})`.
@@ -505,11 +575,11 @@ fn write_array(
             &index.to_string(),
             replacer,
         )? {
-            out.push_str("null");
+            out.push_str("null", interp)?;
         }
     }
-    newline(out, indent, depth);
-    out.push(']');
+    newline(out, indent, depth, interp)?;
+    out.push(']', interp)?;
     Ok(())
 }
 
@@ -537,7 +607,7 @@ fn write_object(
     // name is never visited at all.
     if let Some(list) = replacer.property_list() {
         for name in list {
-            keys.push(crate::object::PropertyKey::from(name.as_str()));
+            interp.try_push(&mut keys, crate::object::PropertyKey::from(name.as_str()))?;
         }
     }
     for key in if replacer.property_list().is_some() {
@@ -553,18 +623,27 @@ fn write_object(
             .object_get_own_property(object, &key)?
             .is_some_and(|property| property.enumerable);
         if enumerable {
-            keys.push(key);
+            interp.try_push(&mut keys, key)?;
         }
     }
     let mut written = 0usize;
-    let mut body = String::new();
+    let mut body = Buffer::new();
     for key in keys {
         // Two views of the same key: the replacer's plumbing takes a `&str` (it compares
         // against the replacer array and hands the key to a user function), while the
         // emitted JSON must keep the key's own code units — a key may hold an unpaired
         // surrogate, and flattening it here would print a different property name.
-        let key_text = key.as_str().unwrap_or_default().to_string();
-        let key_json = key.as_wtf8().cloned().unwrap_or_default();
+        let key_text = match key.as_str() {
+            Some(text) => {
+                let mut owned = String::new();
+                owned
+                    .try_reserve(text.len())
+                    .map_err(|_| interp.out_of_memory())?;
+                owned.push_str(text);
+                owned
+            }
+            None => String::new(),
+        };
         // §25.5.2.1 step 8.a is `SerializeJSONProperty(P, value)`, which begins with
         // `Get(holder, P)`: a key deleted between the snapshot and now reads as `undefined`
         // and still goes through `toJSON` and the replacer, which may put it back
@@ -573,7 +652,7 @@ fn write_object(
         let value = interp
             .get_property_key(object, &key)?
             .unwrap_or(Value::Undefined);
-        let mut piece = String::new();
+        let mut piece = Buffer::new();
         // Render the value first so an unrepresentable one can be skipped whole.
         if !write_value(
             interp,
@@ -591,39 +670,40 @@ fn write_object(
             continue;
         }
         if written > 0 {
-            body.push(',');
+            body.push(',', interp)?;
         }
-        newline(&mut body, indent, depth + 1);
-        let mut escaped = String::new();
-        write_string(&key_json, &mut escaped);
-        body.push_str(&escaped);
-        body.push(':');
+        newline(&mut body, indent, depth + 1, interp)?;
+        if let Some(key_json) = key.as_wtf8() {
+            write_string(key_json, &mut body, interp)?;
+        }
+        body.push(':', interp)?;
         if !indent.is_empty() {
-            body.push(' ');
+            body.push(' ', interp)?;
         }
-        body.push_str(&piece);
+        body.push_str(&piece.into_string(), interp)?;
         written += 1;
     }
     if written == 0 {
-        out.push_str("{}");
+        out.push_str("{}", interp)?;
         return Ok(());
     }
-    out.push('{');
-    out.push_str(&body);
-    newline(out, indent, depth);
-    out.push('}');
+    out.push('{', interp)?;
+    out.push_str(&body.into_string(), interp)?;
+    newline(out, indent, depth, interp)?;
+    out.push('}', interp)?;
     Ok(())
 }
 
 /// Emit the indentation for one level, or nothing when not pretty-printing.
-fn newline(out: &mut String, indent: &str, depth: usize) {
+fn newline(out: &mut Buffer, indent: &str, depth: usize, interp: &mut Interp<'_>) -> JsResult<()> {
     if indent.is_empty() {
-        return;
+        return Ok(());
     }
-    out.push('\n');
+    out.push('\n', interp)?;
     for _ in 0..depth {
-        out.push_str(indent);
+        out.push_str(indent, interp)?;
     }
+    Ok(())
 }
 
 /// Write `text` as a JSON string literal.
@@ -631,13 +711,17 @@ fn newline(out: &mut String, indent: &str, depth: usize) {
 /// The escapes are the spec's twenty-odd: the two mandatory ones, the two that are
 /// required for well-formed JSON in a script (`\u2028`/`\u2029`), and control
 /// characters below `0x20` as `\u00XX`.
-fn write_string(text: &crate::value::Wtf8, out: &mut String) {
-    out.push('"');
+fn write_string(
+    text: &crate::value::Wtf8,
+    out: &mut Buffer,
+    interp: &mut Interp<'_>,
+) -> JsResult<()> {
+    out.push('"', interp)?;
     // Code *units*, because a string may hold an unpaired surrogate and JSON requires one
     // to be written as `\udXXX` rather than dropped or replaced by U+FFFD. A valid pair is
     // folded back into its astral character, which is what the reference prints and what
     // keeps well-formed text readable in the output.
-    let units = text.to_units();
+    let units = try_wtf8_to_units(text).map_err(|_| interp.out_of_memory())?;
     let mut index = 0;
     while index < units.len() {
         let unit = units[index];
@@ -646,35 +730,38 @@ fn write_string(text: &crate::value::Wtf8, out: &mut String) {
             && (0xDC00..0xE000).contains(&low)
         {
             let code = 0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
-            write_char(char::from_u32(code).unwrap_or('\u{fffd}'), out);
+            write_char(char::from_u32(code).unwrap_or('\u{fffd}'), out, interp)?;
             index += 2;
             continue;
         }
         if (0xD800..0xE000).contains(&unit) {
-            out.push_str(&format!("\\u{unit:04x}"));
+            out.push_escape_u16(unit, interp)?;
             index += 1;
             continue;
         }
-        write_char(char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'), out);
+        write_char(
+            char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}'),
+            out,
+            interp,
+        )?;
         index += 1;
     }
-    out.push('"');
+    out.push('"', interp)?;
+    Ok(())
 }
 
 /// One non-surrogate code unit's escape.
-fn write_char(character: char, out: &mut String) {
+fn write_char(character: char, out: &mut Buffer, interp: &mut Interp<'_>) -> JsResult<()> {
     match character {
-        '"' => out.push_str("\\\""),
-        '\\' => out.push_str("\\\\"),
-        '\n' => out.push_str("\\n"),
-        '\r' => out.push_str("\\r"),
-        '\t' => out.push_str("\\t"),
-        '\u{8}' => out.push_str("\\b"),
-        '\u{c}' => out.push_str("\\f"),
-        c if (c as u32) < 0x20 => {
-            out.push_str(&format!("\\u{:04x}", c as u32));
-        }
-        c => out.push(c),
+        '"' => out.push_str("\\\"", interp),
+        '\\' => out.push_str("\\\\", interp),
+        '\n' => out.push_str("\\n", interp),
+        '\r' => out.push_str("\\r", interp),
+        '\t' => out.push_str("\\t", interp),
+        '\u{8}' => out.push_str("\\b", interp),
+        '\u{c}' => out.push_str("\\f", interp),
+        c if (c as u32) < 0x20 => out.push_escape_u16(c as u16, interp),
+        c => out.push(c, interp),
     }
 }
 

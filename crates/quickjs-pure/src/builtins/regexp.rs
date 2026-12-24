@@ -8,7 +8,7 @@
 //! captured groups plus `index`, `input` and (for the `d` flag) `indices`.
 
 use crate::builtins::substitution::{
-    Substitution, get_substitution, substitution_len, template_group_names,
+    Substitution, get_substitution_units, substitution_len_units, try_template_group_names,
 };
 use crate::builtins::{arg, define_method, install_species_accessor};
 use crate::interp::{Interp, JsResult};
@@ -1675,22 +1675,28 @@ fn substitute_generic(
     if let Value::Object(function) = replacement
         && function.is_callable()
     {
-        let mut args: Vec<Value> =
-            vec![interp.string_wtf8(crate::value::Wtf8::from_units(matched))];
-        args.extend(captures.iter().cloned());
-        args.push(Value::Int(position as i32));
-        args.push(interp.string_wtf8(crate::value::Wtf8::from_units(units)));
+        let matched =
+            crate::value::try_wtf8_from_units(matched).map_err(|_| interp.out_of_memory())?;
+        let mut args: Vec<Value> = interp.try_vec_with_capacity(captures.len() + 4)?;
+        interp.try_push(&mut args, interp.string_wtf8(matched))?;
+        for capture in captures {
+            interp.try_push(&mut args, capture.clone())?;
+        }
+        interp.try_push(&mut args, Value::Int(position as i32))?;
+        let whole = crate::value::try_wtf8_from_units(units).map_err(|_| interp.out_of_memory())?;
+        interp.try_push(&mut args, interp.string_wtf8(whole))?;
         // 14.c.viii: the **groups** object is the last argument — and only when
         // `Get(result, "groups")` is not `undefined`. A pattern with no names has no
         // `groups` property at all, so the callback gets 5 arguments rather than 6
         // (`Symbol.replace/fn-invoke-args` counts them).
         if !matches!(named_captures, Value::Undefined) {
-            args.push(named_captures);
+            interp.try_push(&mut args, named_captures)?;
         }
         // 14.c.ix: the *result* of the call is `ToString`-ed, keeping any unpaired surrogate
         // it produced.
         let outcome = interp.call_value(Value::Object(function.clone()), Value::Undefined, args)?;
-        return Ok(interp.checked_to_wtf8(&outcome)?.to_units());
+        let outcome = interp.checked_to_wtf8(&outcome)?;
+        return crate::value::try_wtf8_to_units(&outcome).map_err(|_| interp.out_of_memory());
     }
     let Some(template) = template else {
         // A non-callable replacement was coerced by the caller; reaching here would mean the
@@ -1713,7 +1719,7 @@ fn substitute_generic(
         // step 2.c.iii is `Get(namedCaptures, groupName)` for whatever `$<…>` says, so a
         // name the object inherits resolves too
         // (`named-groups/groups-object-subclass` puts `b` on the prototype).
-        for name in template_group_names(template) {
+        for name in try_template_group_names(template).map_err(|_| interp.out_of_memory())? {
             let value = interp
                 .get_property(groups, &name)?
                 .unwrap_or(Value::Undefined);
@@ -1721,18 +1727,29 @@ fn substitute_generic(
             // opposite rule from `$n`, and both are the reference's.
             let units = match value {
                 Value::Undefined => Vec::new(),
-                other => interp.checked_to_wtf8(&other)?.to_units(),
+                other => {
+                    let text = interp.checked_to_wtf8(&other)?;
+                    crate::value::try_wtf8_to_units(&text).map_err(|_| interp.out_of_memory())?
+                }
             };
-            named.push((name, units));
+            interp.try_push(&mut named, (name, units))?;
         }
     }
-    let mut owned: Vec<Option<Vec<u16>>> = Vec::with_capacity(captures.len() + 1);
-    owned.push(Some(matched.to_vec()));
+    let mut owned: Vec<Option<Vec<u16>>> = interp.try_vec_with_capacity(captures.len() + 1)?;
+    let mut matched_units: Vec<u16> = interp.try_vec_with_capacity(matched.len())?;
+    for unit in matched {
+        interp.try_push(&mut matched_units, *unit)?;
+    }
+    interp.try_push(&mut owned, Some(matched_units))?;
     for capture in captures {
-        owned.push(match capture {
+        let units = match capture {
             Value::Undefined => None,
-            other => Some(interp.checked_to_wtf8(other)?.to_units()),
-        });
+            other => {
+                let text = interp.checked_to_wtf8(other)?;
+                Some(crate::value::try_wtf8_to_units(&text).map_err(|_| interp.out_of_memory())?)
+            }
+        };
+        interp.try_push(&mut owned, units)?;
     }
     let substitution = Substitution {
         input: units,
@@ -1745,12 +1762,13 @@ fn substitute_generic(
     // Measure before building: `"1".repeat(2**20).replace(/(.+)/g, "$1".repeat(2**16))`
     // expands to 2**36 code units, and letting `Vec` grow that far aborts the process
     // rather than throwing the `RangeError` the reference produces.
-    let length = substitution_len(template, &substitution);
+    let points = crate::value::try_wtf8_to_units(template).map_err(|_| interp.out_of_memory())?;
+    let length = substitution_len_units(&points, &substitution);
     if length > crate::value::JS_STRING_LEN_MAX {
         return Err(interp.range_error("invalid string length"));
     }
     let mut out = interp.try_vec_with_capacity(length)?;
-    get_substitution(&mut out, template, &substitution);
+    get_substitution_units(&mut out, &points, &substitution);
     Ok(out)
 }
 

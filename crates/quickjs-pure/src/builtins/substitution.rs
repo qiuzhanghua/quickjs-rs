@@ -17,7 +17,7 @@
 //! before this existed: `String.prototype.replace` expanded only `$&`, and the regexp path
 //! dropped a `$n` naming a group past the end instead of copying it through.
 
-use crate::value::Wtf8;
+use crate::value::{StringAllocError, Wtf8, try_wtf8_from_units, try_wtf8_to_units};
 
 /// What a substitution is expanded against. Every offset is a code unit index into `input`.
 pub(crate) struct Substitution<'a> {
@@ -94,12 +94,12 @@ impl Sink for LengthSink {
     }
 }
 
-/// Append `template` to `out`, expanding every `$` sequence.
-pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substitution<'_>) {
-    walk_substitution(out, template, sub);
+/// Append a template whose code units the caller already owns.
+pub(crate) fn get_substitution_units(out: &mut Vec<u16>, points: &[u16], sub: &Substitution<'_>) {
+    walk_substitution(out, points, sub);
 }
 
-/// The number of code units [`get_substitution`] would append.
+/// The number of code units [`get_substitution_units`] would append.
 ///
 /// `RegExp.prototype[@@replace]` expands a template once per match, and the template may
 /// repeat an arbitrarily large capture (`$1`) thousands of times. Building such an output
@@ -107,13 +107,13 @@ pub(crate) fn get_substitution(out: &mut Vec<u16>, template: &Wtf8, sub: &Substi
 /// oversized result; measuring it is allocation-free and lets the caller throw a
 /// `RangeError` instead. Saturates rather than overflowing, so an oversized answer always
 /// compares greater than the string limit.
-pub(crate) fn substitution_len(template: &Wtf8, sub: &Substitution<'_>) -> usize {
+pub(crate) fn substitution_len_units(points: &[u16], sub: &Substitution<'_>) -> usize {
     let mut length = LengthSink { length: 0 };
-    walk_substitution(&mut length, template, sub);
+    walk_substitution(&mut length, points, sub);
     length.length
 }
 
-fn walk_substitution<S: Sink>(sink: &mut S, template: &Wtf8, sub: &Substitution<'_>) {
+fn walk_substitution<S: Sink>(sink: &mut S, points: &[u16], sub: &Substitution<'_>) {
     const DOLLAR: u16 = b'$' as u16;
     const AMP: u16 = b'&' as u16;
     const BACKTICK: u16 = b'`' as u16;
@@ -123,7 +123,6 @@ fn walk_substitution<S: Sink>(sink: &mut S, template: &Wtf8, sub: &Substitution<
     const ZERO: u16 = b'0' as u16;
     const NINE: u16 = b'9' as u16;
 
-    let points = template.to_units();
     let group_count = sub.captures.len().saturating_sub(1);
     let end_of_match = sub.position + sub.match_len;
     let mut at = 0usize;
@@ -224,14 +223,14 @@ fn walk_substitution<S: Sink>(sink: &mut S, template: &Wtf8, sub: &Substitution<
 /// That is what lets an inherited name resolve, and what makes `$<length>` on
 /// `groups: "123"` read the wrapper's `length`.
 ///
-/// The scan has to agree with [`get_substitution`] about which `$<` sequences are real:
+/// The scan has to agree with [`get_substitution_units`] about which `$<` sequences are real:
 /// `$<` with no `>` after it is literal, and `$$<a>` is `$` followed by literals.
-pub(crate) fn template_group_names(template: &Wtf8) -> Vec<String> {
+pub(crate) fn try_template_group_names(template: &Wtf8) -> Result<Vec<String>, StringAllocError> {
     const DOLLAR: u16 = b'$' as u16;
     const OPEN: u16 = b'<' as u16;
     const CLOSE: u16 = b'>' as u16;
-    let units = template.to_units();
-    let mut names = Vec::new();
+    let units = try_wtf8_to_units(template)?;
+    let mut names: Vec<String> = Vec::new();
     let mut at = 0usize;
     while at < units.len() {
         if units[at] != DOLLAR {
@@ -255,10 +254,19 @@ pub(crate) fn template_group_names(template: &Wtf8) -> Vec<String> {
             continue;
         };
         let close = at + 2 + offset;
-        if let Some(name) = Wtf8::from_units(&units[at + 2..close]).as_str() {
-            names.push(name.to_string());
+        let name = try_wtf8_from_units(&units[at + 2..close])?;
+        if let Some(name) = name.as_str() {
+            let mut owned = String::new();
+            owned
+                .try_reserve(name.len())
+                .map_err(|_| StringAllocError::OutOfMemory)?;
+            owned.push_str(name);
+            names
+                .try_reserve(1)
+                .map_err(|_| StringAllocError::OutOfMemory)?;
+            names.push(owned);
         }
         at = close + 1;
     }
-    names
+    Ok(names)
 }

@@ -16012,13 +16012,24 @@ impl<'a> Interp<'a> {
     pub fn to_js_string(&mut self, value: &Value) -> JsResult<String> {
         if matches!(value, Value::Object(_)) {
             let primitive = self.to_primitive(value.clone(), Hint::String)?;
-            return Ok(primitive.to_js_string());
+            return self.primitive_to_js_string(&primitive);
         }
         // `Value::to_js_string` renders a symbol as `"Symbol(desc)"`, which is what
         // `String(sym)` and `sym.toString()` need. The spec's `ToString` raises instead, so
         // callers that want that strictness call [`Interp::to_string_strict`] — putting the
         // check here broke `String(Symbol())` and 45 cases that print a symbol.
-        Ok(value.to_js_string())
+        self.primitive_to_js_string(value)
+    }
+
+    /// `ToString` for a primitive, with the string receiver copied fallibly.
+    fn primitive_to_js_string(&mut self, value: &Value) -> JsResult<String> {
+        match value {
+            Value::String(text) => {
+                let bytes = text.try_wtf8().map_err(|_| self.out_of_memory())?;
+                crate::value::try_wtf8_to_string_lossy(bytes).map_err(|_| self.out_of_memory())
+            }
+            _ => Ok(value.to_js_string()),
+        }
     }
 
     /// `ToString(value)`, with §7.1.19's symbol refusal.
@@ -16035,9 +16046,9 @@ impl<'a> Interp<'a> {
             if matches!(primitive, Value::Symbol(_)) {
                 return Err(self.type_error("cannot convert a Symbol to a string"));
             }
-            return Ok(primitive.to_js_string());
+            return self.primitive_to_js_string(&primitive);
         }
-        Ok(value.to_js_string())
+        self.primitive_to_js_string(value)
     }
 
     /// `ToString` that keeps the string's code units instead of flattening them.
@@ -16056,8 +16067,14 @@ impl<'a> Interp<'a> {
             Value::Symbol(_) => Err(Signal::Throw(
                 self.make_error("TypeError", "cannot convert symbol to string"),
             )),
-            Value::String(text) => Ok(text.wtf8().clone()),
-            other => Ok(crate::value::Wtf8::new(other.to_js_string())),
+            Value::String(text) => {
+                let bytes = text.try_wtf8().map_err(|_| self.out_of_memory())?;
+                crate::value::try_wtf8_clone(bytes).map_err(|_| self.out_of_memory())
+            }
+            other => {
+                let text = other.to_js_string();
+                crate::value::try_wtf8_from_str(&text).map_err(|_| self.out_of_memory())
+            }
         }
     }
 

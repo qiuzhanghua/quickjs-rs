@@ -6,13 +6,13 @@
 //! the two places that difference shows up (`charAt`/`charCodeAt` versus
 //! `codePointAt`) are called out where they occur.
 
-use crate::builtins::substitution::{Substitution, get_substitution, substitution_len};
+use crate::builtins::substitution::{Substitution, get_substitution_units, substitution_len_units};
 use crate::builtins::{arg, arg_integer_or, define_method};
 use crate::interp::{Interp, JsResult, WellKnown};
-use crate::normalize::{Form, normalize as normalize_text};
+use crate::normalize::{Form, try_normalize};
 use crate::object::{JsObject, Property};
+use crate::value::Value;
 use crate::value::is_js_whitespace;
-use crate::value::{Value, Wtf8};
 use js_gc::Gc;
 
 /// Install `String` and its prototype methods.
@@ -208,15 +208,18 @@ fn raw(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
     let mut units: Vec<u16> = Vec::new();
     for index in 0..length {
         let chunk = interp.read_field(&chunks, &index.to_string())?;
-        units.extend_from_slice(&interp.checked_to_wtf8(&chunk)?.to_units());
+        let chunk = interp.checked_to_wtf8(&chunk)?;
+        append_units(interp, &mut units, &chunk)?;
         if index + 1 < length
             && let Some(value) = args.get(index + 1)
         {
             // A Symbol substitution is a `TypeError` (`returns-abrupt-from-substitution-symbol`).
-            units.extend_from_slice(&interp.checked_to_wtf8(value)?.to_units());
+            let value = interp.checked_to_wtf8(value)?;
+            append_units(interp, &mut units, &value)?;
         }
     }
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&units)))
+    let text = crate::value::try_wtf8_from_units(&units).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(text))
 }
 
 fn from_char_code(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -224,17 +227,19 @@ fn from_char_code(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsRe
     // `ToNumber` runs `ToPrimitive` (so a throwing `valueOf` propagates, and a BigInt is a
     // `TypeError`), and `ToUint16` is a **modulo 2^16**, which is why `Infinity` becomes
     // `0` rather than `65535` — `as i64` saturated it (`fromCharCode/S9.7_A1`).
-    let mut units: Vec<u16> = Vec::with_capacity(args.len());
+    let mut units = interp.try_vec_with_capacity(args.len())?;
     for value in args {
-        units.push(to_uint16(interp, value)?);
+        let unit = to_uint16(interp, value)?;
+        interp.try_push(&mut units, unit)?;
     }
     // Not `String::from_utf16_lossy`: a unit with no partner is a legal JS string, and
     // replacing it with U+FFFD is exactly the bug this representation exists to avoid.
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&units)))
+    let text = crate::value::try_wtf8_from_units(&units).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(text))
 }
 
 fn from_code_point(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let mut units = Vec::with_capacity(args.len());
+    let mut units = interp.try_vec_with_capacity(args.len())?;
     for value in args {
         // §22.1.2.2 step 4.a: `? ToNumber(next)` first — a Symbol is a `TypeError` *before*
         // the range check can answer a `RangeError` (`argument-is-Symbol`), and a throwing
@@ -249,17 +254,19 @@ fn from_code_point(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsR
         // A code point in the surrogate range is not a `char`, but it is a legal argument
         // here: the spec's only rejection is the range check above.
         if (0xd800..0xe000).contains(&code) {
-            units.push(code as u16);
+            interp.try_push(&mut units, code as u16)?;
         } else {
             let mut buffer = [0u16; 2];
-            units.extend_from_slice(
-                char::from_u32(code)
-                    .unwrap_or('\u{fffd}')
-                    .encode_utf16(&mut buffer),
-            );
+            let encoded = char::from_u32(code)
+                .unwrap_or('\u{fffd}')
+                .encode_utf16(&mut buffer);
+            for unit in encoded.iter().copied() {
+                interp.try_push(&mut units, unit)?;
+            }
         }
     }
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&units)))
+    let text = crate::value::try_wtf8_from_units(&units).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(text))
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +288,9 @@ fn from_code_point(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsR
 /// two methods that do *not* come through here. Treating every method as a brand check made
 /// 116 test262 cases fail with `TypeError: String method on a non-string`.
 fn text_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<String> {
-    Ok(require_string(interp, this)?.to_string_lossy().into_owned())
+    let text = require_string(interp, this)?;
+    let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+    crate::value::try_wtf8_to_string_lossy(bytes).map_err(|_| interp.out_of_memory())
 }
 
 /// The receiver's code units without flattening an unpaired surrogate.
@@ -289,7 +298,9 @@ fn text_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<String> {
 /// The "at" family indexes code units, so it must not read through a lossy `String`: a
 /// `0xFFFD` where the string holds `0xD800` would give wrong indices.
 fn wtf8_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<crate::value::Wtf8> {
-    Ok(require_string(interp, this)?.wtf8().clone())
+    let text = require_string(interp, this)?;
+    let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+    crate::value::try_wtf8_clone(bytes).map_err(|_| interp.out_of_memory())
 }
 
 /// `RequireObjectCoercible(this)` followed by `ToString`, as the WTF-8 form.
@@ -365,14 +376,34 @@ fn generic_string(
     ))
 }
 
+/// Append `units` to `out`, reporting allocator failure instead of aborting.
+fn append_units(
+    interp: &mut Interp<'_>,
+    out: &mut Vec<u16>,
+    text: &crate::value::Wtf8,
+) -> JsResult<()> {
+    let units = crate::value::try_wtf8_to_units(text).map_err(|_| interp.out_of_memory())?;
+    append_unit_slice(interp, out, &units)
+}
+
+/// Append an existing code-unit slice to `out`, reporting allocator failure.
+fn append_unit_slice(interp: &mut Interp<'_>, out: &mut Vec<u16>, units: &[u16]) -> JsResult<()> {
+    if out.capacity() - out.len() < units.len() {
+        out.try_reserve(units.len())
+            .map_err(|_| interp.out_of_memory())?;
+    }
+    out.extend_from_slice(units);
+    Ok(())
+}
+
 /// The UTF-16 code units of `text`, which is what index arithmetic counts.
-fn units(text: &crate::value::Wtf8) -> Vec<u16> {
-    text.to_units()
+fn units(interp: &mut Interp<'_>, text: &crate::value::Wtf8) -> JsResult<Vec<u16>> {
+    crate::value::try_wtf8_to_units(text).map_err(|_| interp.out_of_memory())
 }
 
 /// Rebuild a string from code units, keeping unpaired surrogates intact.
-fn from_units(units: &[u16]) -> crate::value::Wtf8 {
-    crate::value::Wtf8::from_units(units)
+fn from_units(interp: &mut Interp<'_>, units: &[u16]) -> JsResult<crate::value::Wtf8> {
+    crate::value::try_wtf8_from_units(units).map_err(|_| interp.out_of_memory())
 }
 
 /// Normalise a possibly negative start/end index for a code-unit range.
@@ -395,13 +426,15 @@ fn clamp(index: f64, length: usize) -> usize {
 // ---------------------------------------------------------------------------
 
 fn char_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = units(&wtf8_of(interp, &this)?);
+    let text = wtf8_of(interp, &this)?;
+    let text = units(interp, &text)?;
     // A negative index is out of range, not clamped to zero: `"a".charAt(-1)` is
     // `""`, which is different from `"a".charAt(0)`.
     let Some(index) = unit_index(arg_integer_or(interp, args, 0, 0.0)? as i64, text.len()) else {
         return Ok(interp.string(String::new()));
     };
-    Ok(interp.string_wtf8(from_units(&text[index..index + 1])))
+    let text = from_units(interp, &text[index..index + 1])?;
+    Ok(interp.string_wtf8(text))
 }
 
 /// A non-negative index into a string of `length` code units, or `None`.
@@ -431,7 +464,8 @@ fn char_code_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
 }
 
 fn code_point_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = units(&wtf8_of(interp, &this)?);
+    let text = wtf8_of(interp, &this)?;
+    let text = units(interp, &text)?;
     let Some(index) = unit_index(arg_integer_or(interp, args, 0, 0.0)? as i64, text.len()) else {
         return Ok(Value::Undefined);
     };
@@ -449,7 +483,8 @@ fn code_point_at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
 }
 
 fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = units(&wtf8_of(interp, &this)?);
+    let text = wtf8_of(interp, &this)?;
+    let text = units(interp, &text)?;
     let raw = arg_integer_or(interp, args, 0, 0.0)? as i64;
     let index = if raw < 0 {
         text.len() as i64 + raw
@@ -459,7 +494,8 @@ fn at(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     if index < 0 || index as usize >= text.len() {
         return Ok(Value::Undefined);
     }
-    Ok(interp.string_wtf8(from_units(&text[index as usize..index as usize + 1])))
+    let text = from_units(interp, &text[index as usize..index as usize + 1])?;
+    Ok(interp.string_wtf8(text))
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +640,9 @@ fn locale_compare(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         }
         // Still validate the arguments the way `Construct(%Collator%)` would.
         let _ = crate::builtins::intl::locale_compare(interp, "", "", arg(args, 1), arg(args, 2))?;
-        Ok(Value::Int(match text.to_units().cmp(&other.to_units()) {
+        let left = units(interp, &text)?;
+        let right = units(interp, &other)?;
+        Ok(Value::Int(match left.cmp(&right) {
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Equal => 0,
             std::cmp::Ordering::Greater => 1,
@@ -619,9 +657,11 @@ fn locale_compare(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     #[cfg(not(feature = "intl"))]
     {
         let _ = (arg(args, 1), arg(args, 2));
-        let left = crate::normalize::normalize(&text, crate::normalize::Form::Nfc);
-        let right = crate::normalize::normalize(&other, crate::normalize::Form::Nfc);
-        Ok(Value::Int(match left.to_units().cmp(&right.to_units()) {
+        let left = try_normalize(&text, Form::Nfc).map_err(|_| interp.out_of_memory())?;
+        let right = try_normalize(&other, Form::Nfc).map_err(|_| interp.out_of_memory())?;
+        let left = units(interp, &left)?;
+        let right = units(interp, &right)?;
+        Ok(Value::Int(match left.cmp(&right) {
             std::cmp::Ordering::Less => -1,
             std::cmp::Ordering::Equal => 0,
             std::cmp::Ordering::Greater => 1,
@@ -634,7 +674,8 @@ fn locale_compare(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
 // ---------------------------------------------------------------------------
 
 fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = units(&wtf8_of(interp, &this)?);
+    let text = wtf8_of(interp, &this)?;
+    let text = units(interp, &text)?;
     let start = clamp(
         arg_integer_or(interp, args, 0, 0.0)? as i64 as f64,
         text.len(),
@@ -646,15 +687,13 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
         // (`slice/S15.5.4.13_A1_T13`).
         Some(_) => clamp(arg_integer_or(interp, args, 1, 0.0)?, text.len()),
     };
-    Ok(interp.string_wtf8(from_units(if start < end {
-        &text[start..end]
-    } else {
-        &[]
-    })))
+    let text = from_units(interp, if start < end { &text[start..end] } else { &[] })?;
+    Ok(interp.string_wtf8(text))
 }
 
 fn substring(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = units(&wtf8_of(interp, &this)?);
+    let text = wtf8_of(interp, &this)?;
+    let text = units(interp, &text)?;
     // `substring` clamps to `[0, length]` and swaps its arguments when start > end;
     // it does not accept negative indices, which is the whole difference from `slice`.
     let length = text.len() as f64;
@@ -677,11 +716,13 @@ fn substring(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
             (b as usize, a as usize)
         }
     };
-    Ok(interp.string_wtf8(from_units(&text[start..end])))
+    let text = from_units(interp, &text[start..end])?;
+    Ok(interp.string_wtf8(text))
 }
 
 fn substr(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let text = units(&wtf8_of(interp, &this)?);
+    let text = wtf8_of(interp, &this)?;
+    let text = units(interp, &text)?;
     let length = text.len();
     let start = clamp(arg_integer_or(interp, args, 0, 0.0)? as i64 as f64, length);
     let count = match args.get(1) {
@@ -689,7 +730,8 @@ fn substr(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
         Some(value) => value.to_number().max(0.0) as usize,
     };
     let end = (start + count).min(length);
-    Ok(interp.string_wtf8(from_units(&text[start..end])))
+    let text = from_units(interp, &text[start..end])?;
+    Ok(interp.string_wtf8(text))
 }
 
 /// §22.1.3.23 `String.prototype.split ( separator, limit )`.
@@ -747,8 +789,7 @@ fn split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
         }
     }
     // Step 3.
-    let text = require_string(interp, &this)?;
-    let text = text.wtf8();
+    let text = wtf8_of(interp, &this)?;
     // Step 4: `ToUint32(limit)`. Not `Value::to_number` (which is a total conversion and
     // never runs `valueOf`), and not a clamp at zero: `2**32` wraps to `0`, which is what
     // makes `"".split("", 2**32)` empty (`separator-undef-limit-zero`).
@@ -767,51 +808,84 @@ fn split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
         let array = interp.new_array(Vec::new());
         return Ok(Value::Object(array));
     }
-    let parts: Vec<Value> = match separator {
+    let mut parts: Vec<Value> = Vec::new();
+    match separator {
         // Step 7: `[S]`, including the empty string — `"".split()` is `[""]`, not `[]`.
-        None => vec![interp.string_wtf8(text.clone())],
+        None => {
+            let part = interp.string_wtf8(text.clone());
+            interp.try_push(&mut parts, part)?;
+        }
         // Step 9: one element per code point, so an astral character is not split in two.
-        Some(separator) if separator.is_empty() => text
-            .code_points()
-            .into_iter()
-            .map(|point| interp.string_wtf8(point))
-            .collect(),
+        Some(separator) if separator.is_empty() => {
+            let units = units(interp, &text)?;
+            let mut index = 0;
+            while index < units.len() {
+                let width = if (0xD800..=0xDBFF).contains(&units[index])
+                    && units
+                        .get(index + 1)
+                        .is_some_and(|low| (0xDC00..=0xDFFF).contains(low))
+                {
+                    2
+                } else {
+                    1
+                };
+                let point = from_units(interp, &units[index..index + width])?;
+                let part = interp.string_wtf8(point);
+                interp.try_push(&mut parts, part)?;
+                index += width;
+            }
+        }
         Some(separator) => {
             // Steps 10–13: a plain substring search. `slice_units` keeps unpaired
             // surrogates intact, which a `String`-based split could not.
-            let mut parts = Vec::new();
-            let length = separator.utf16_len();
-            let total = text.utf16_len();
+            let text = units(interp, &text)?;
+            let separator = units(interp, &separator)?;
+            let length = separator.len();
+            let total = text.len();
             let mut start = 0;
             let mut at = 0;
             while at + length <= total {
-                if text.slice_units(at, at + length) == separator {
-                    parts.push(interp.string_wtf8(text.slice_units(start, at)));
+                if text[at..at + length] == separator[..] {
+                    let part = from_units(interp, &text[start..at])?;
+                    let part = interp.string_wtf8(part);
+                    interp.try_push(&mut parts, part)?;
                     start = at + length;
                     at = start;
                 } else {
                     at += 1;
                 }
             }
-            parts.push(interp.string_wtf8(text.slice_units(start, total)));
-            parts
+            let part = from_units(interp, &text[start..total])?;
+            let part = interp.string_wtf8(part);
+            interp.try_push(&mut parts, part)?;
         }
+    }
+    let limited = if parts.len() <= limit as usize {
+        parts
+    } else {
+        let mut limited = Vec::new();
+        for part in parts.into_iter().take(limit as usize) {
+            interp.try_push(&mut limited, part)?;
+        }
+        limited
     };
-    let limited: Vec<Value> = parts.into_iter().take(limit as usize).collect();
     let array = interp.new_array(limited);
     Ok(Value::Object(array))
 }
 
 fn concat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    let mut text = text_of(interp, &this)?;
+    let text = wtf8_of(interp, &this)?;
+    let mut text = units(interp, &text)?;
     for value in args {
         // `ToString`, not `Value::to_js_string`: the total convertor renders an object as
         // `[object Object]` without running `ToPrimitive`, so `"".concat(Object(Symbol()))`
         // answered `[object Object]` where `Symbol.prototype.toString` should have been
         // consulted. `to_string_strict` is the spec operation (and refuses a bare symbol).
-        text.push_str(&interp.to_string_strict(value)?);
+        let piece = interp.to_string_strict(value)?;
+        append_units(interp, &mut text, &crate::value::Wtf8::new(piece))?;
     }
-    Ok(interp.string(text))
+    let text = from_units(interp, &text)?;
+    Ok(interp.string_wtf8(text))
 }
 
 /// `String.prototype.replace(searchValue, replaceValue)` — §22.1.3.18.
@@ -861,7 +935,8 @@ fn replace_shared(
             return Err(interp.type_error("cannot convert to object"));
         }
         let flags = interp.checked_to_wtf8(&flags)?;
-        if !flags.to_units().contains(&u16::from(b'g')) {
+        let flags = units(interp, &flags)?;
+        if !flags.contains(&u16::from(b'g')) {
             return Err(interp.type_error("regexp must have the 'g' flag"));
         }
     }
@@ -874,9 +949,11 @@ fn replace_shared(
     // Step 3. Now the receiver converts. Its *units* are taken, not a `String`: the loop
     // indexes code units and the output is rebuilt from them, so an unpaired surrogate has
     // to survive the round trip.
-    let text = require_string(interp, &this)?.units_cached();
+    let text = wtf8_of(interp, &this)?;
+    let text = units(interp, &text)?;
     // Step 4.
-    let pattern = interp.checked_to_wtf8(&search_value)?.to_units();
+    let pattern = interp.checked_to_wtf8(&search_value)?;
+    let pattern = units(interp, &pattern)?;
     // Step 5-6: a callable replacement is called, and only a non-callable one is converted
     // — but that conversion happens even when nothing matches
     // (`replaceValue-evaluation-order.js` counts exactly one `toString` on a receiver the
@@ -890,7 +967,11 @@ fn replace_shared(
         Some(_) => None,
         None => Some(interp.checked_to_wtf8(&replace_value)?),
     };
-    let mut out: Vec<u16> = Vec::with_capacity(text.len());
+    let template_units = match &template {
+        Some(template) => Some(units(interp, template)?),
+        None => None,
+    };
+    let mut out = interp.try_vec_with_capacity(text.len())?;
     let mut end_of_last_match = 0usize;
     let mut first = true;
     loop {
@@ -911,25 +992,28 @@ fn replace_shared(
         let Some(position) = position else {
             break;
         };
-        out.extend_from_slice(&text[end_of_last_match..position]);
+        append_unit_slice(interp, &mut out, &text[end_of_last_match..position])?;
         match (&function, &template) {
             (Some(function), _) => {
-                let matched = crate::value::Wtf8::from_units(
+                let matched = from_units(
+                    interp,
                     text.get(position..position + pattern.len())
                         .unwrap_or_default(),
-                );
+                )?;
+                let whole = from_units(interp, &text)?;
                 let result = interp.call_value(
                     function.clone(),
                     Value::Undefined,
                     vec![
                         interp.string_wtf8(matched),
                         Value::Int(position as i32),
-                        interp.string_wtf8(crate::value::Wtf8::from_units(&text)),
+                        interp.string_wtf8(whole),
                     ],
                 )?;
-                out.extend_from_slice(&interp.checked_to_wtf8(&result)?.to_units());
+                let result = interp.checked_to_wtf8(&result)?;
+                append_units(interp, &mut out, &result)?;
             }
-            (None, Some(template)) => {
+            (None, Some(_)) => {
                 let substitution = Substitution {
                     input: &text,
                     matched: text
@@ -942,11 +1026,17 @@ fn replace_shared(
                     captures: &[],
                     names: None,
                 };
-                let length = substitution_len(template, &substitution);
+                let template_units = template_units
+                    .as_deref()
+                    .expect("a string replacement has a converted template");
+                let length = substitution_len_units(template_units, &substitution);
                 if out.len().saturating_add(length) > crate::value::JS_STRING_LEN_MAX {
                     return Err(interp.range_error("invalid string length"));
                 }
-                get_substitution(&mut out, template, &substitution);
+                // Measure first, then reserve, so the walk itself never grows the buffer.
+                out.try_reserve(length)
+                    .map_err(|_| interp.out_of_memory())?;
+                get_substitution_units(&mut out, template_units, &substitution);
             }
             (None, None) => unreachable!("a replacement is either callable or converted"),
         }
@@ -958,10 +1048,16 @@ fn replace_shared(
     }
     // Nothing matched: the receiver comes back as it was, not rebuilt.
     if first {
-        return Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&text)));
+        let text = from_units(interp, &text)?;
+        return Ok(interp.string_wtf8(text));
     }
-    out.extend_from_slice(text.get(end_of_last_match..).unwrap_or_default());
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&out)))
+    append_unit_slice(
+        interp,
+        &mut out,
+        text.get(end_of_last_match..).unwrap_or_default(),
+    )?;
+    let out = from_units(interp, &out)?;
+    Ok(interp.string_wtf8(out))
 }
 
 /// `StringIndexOf` over code units, starting at `from`.
@@ -1028,8 +1124,12 @@ fn symbol_dispatch(
     if matches!(method, Value::Undefined | Value::Null) {
         return Ok(None);
     }
-    let mut call_args: Vec<Value> = vec![this.clone()];
-    call_args.extend(args.iter().skip(1).cloned());
+    let mut call_args: Vec<Value> =
+        interp.try_vec_with_capacity(1 + args.len().saturating_sub(1))?;
+    interp.try_push(&mut call_args, this.clone())?;
+    for value in args.iter().skip(1) {
+        interp.try_push(&mut call_args, value.clone())?;
+    }
     let result = interp.call_value(method, pattern, call_args)?;
     Ok(Some(result))
 }
@@ -1071,8 +1171,8 @@ fn match_all(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
                 .get_property(object, "flags")?
                 .unwrap_or(Value::Undefined);
             require_object_coercible(interp, &flags)?;
-            let flags = interp.to_js_string(&flags)?;
-            if !flags.contains('g') {
+            let flags = interp.checked_to_wtf8(&flags)?;
+            if !flags.as_str().is_some_and(|flags| flags.contains('g')) {
                 return Err(interp.type_error("regexp must have the 'g' flag"));
             }
         }
@@ -1157,7 +1257,8 @@ fn normalize(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
             }
         }
     };
-    Ok(interp.string_wtf8(normalize_text(&text, form)))
+    let text = try_normalize(&text, form).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(text))
 }
 
 /// `String.prototype.isWellFormed()` — §22.1.3.10.
@@ -1171,23 +1272,37 @@ fn is_well_formed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
 /// `String.prototype.toWellFormed()` — §22.1.3.30: every unpaired surrogate becomes U+FFFD.
 ///
 /// The replacement is per *code point*, not per code unit: a valid pair is one code point and
-/// must survive whole. Mapping the units would replace both halves of every astral character,
-/// which is why this goes through `code_point_values` rather than `to_units`.
+/// must survive whole, so a high surrogate is left alone only when the next unit is its low
+/// partner.
 fn to_well_formed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let text = wtf8_of(interp, &this)?;
     if text.is_valid() {
         // Already well-formed: nothing to replace, and no reason to rebuild the bytes.
         return Ok(interp.string_wtf8(text));
     }
-    let points: Vec<u32> = text
-        .code_point_values()
-        .iter()
-        .map(|&point| match point {
-            0xD800..=0xDFFF => 0xFFFD,
-            other => other,
-        })
-        .collect();
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_code_points(&points)))
+    let units = units(interp, &text)?;
+    let mut out = interp.try_vec_with_capacity(units.len())?;
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && units
+                .get(index + 1)
+                .is_some_and(|low| (0xDC00..=0xDFFF).contains(low))
+        {
+            interp.try_push(&mut out, unit)?;
+            interp.try_push(&mut out, units[index + 1])?;
+            index += 2;
+        } else if (0xD800..=0xDFFF).contains(&unit) {
+            interp.try_push(&mut out, 0xFFFD)?;
+            index += 1;
+        } else {
+            interp.try_push(&mut out, unit)?;
+            index += 1;
+        }
+    }
+    let text = from_units(interp, &out)?;
+    Ok(interp.string_wtf8(text))
 }
 
 /// Annex B `CreateHTML(this, tag, attribute, value)` (§B.2.3.2).
@@ -1210,19 +1325,51 @@ fn create_html(
     value: Option<&Value>,
 ) -> JsResult<Value> {
     let text = text_of(interp, this)?;
-    let mut result = format!("<{tag}");
-    if let (Some(attribute), Some(value)) = (attribute, value)
-        && !matches!(value, Value::Undefined)
-    {
-        let value = interp.to_js_string(value)?;
-        result.push_str(&format!(
-            " {attribute}=\"{}\"",
-            value.replace('"', "&quot;")
-        ));
+    let attribute_value = match (attribute, value) {
+        (Some(attribute), Some(value)) if !matches!(value, Value::Undefined) => {
+            let bytes = interp.checked_to_wtf8(value)?;
+            let text = crate::value::try_wtf8_to_string_lossy(&bytes)
+                .map_err(|_| interp.out_of_memory())?;
+            Some((attribute, text))
+        }
+        _ => None,
+    };
+    let mut needed = tag
+        .len()
+        .saturating_mul(2)
+        .saturating_add(5)
+        .saturating_add(text.len());
+    if let Some((attribute, value)) = &attribute_value {
+        needed = needed
+            .saturating_add(attribute.len())
+            .saturating_add(4)
+            // Every byte of the value can be a `"`, and each becomes `&quot;`.
+            .saturating_add(value.len().saturating_mul(6));
+    }
+    let mut result = String::new();
+    result
+        .try_reserve(needed)
+        .map_err(|_| interp.out_of_memory())?;
+    result.push('<');
+    result.push_str(tag);
+    if let Some((attribute, value)) = &attribute_value {
+        result.push(' ');
+        result.push_str(attribute);
+        result.push_str("=\"");
+        for ch in value.chars() {
+            if ch == '"' {
+                result.push_str("&quot;");
+            } else {
+                result.push(ch);
+            }
+        }
+        result.push('"');
     }
     result.push('>');
     result.push_str(&text);
-    result.push_str(&format!("</{tag}>"));
+    result.push_str("</");
+    result.push_str(tag);
+    result.push('>');
     Ok(interp.string(result))
 }
 
@@ -1294,60 +1441,123 @@ const CASE_IDENTITY_17: [u32; 8] = [
 ];
 
 fn case_mapped(interp: &mut Interp<'_>, this: Value, upper: bool) -> JsResult<Value> {
-    let units = wtf8_of(interp, &this)?.to_units();
-    let mut out = Vec::with_capacity(units.len());
-    // Rust's string mapping applies the conditional SpecialCasing rules (final sigma and
-    // friends), which a per-code-point mapping would lose. Feed it one whole run of scalar
-    // values at a time and keep lone surrogates and the Unicode-17 exceptions out of those
-    // runs, copying them through unchanged. They are unassigned or non-scalar, so neither
-    // can participate in a context-sensitive mapping.
-    let mut run = String::new();
+    let text = wtf8_of(interp, &this)?;
+    let units = units(interp, &text)?;
+    let mut out = interp.try_vec_with_capacity(units.len())?;
+    let cased =
+        quickjs_regexp::unicode::lookup("Cased").expect("the Unicode property tables define Cased");
+    let case_ignorable = quickjs_regexp::unicode::lookup("Case_Ignorable")
+        .expect("the Unicode property tables define Case_Ignorable");
     let mut index = 0;
     while index < units.len() {
-        let unit = units[index];
-        let code_point = if (0xD800..=0xDBFF).contains(&unit)
-            && index + 1 < units.len()
-            && (0xDC00..=0xDFFF).contains(&units[index + 1])
-        {
-            let low = units[index + 1];
-            index += 2;
-            0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00)
-        } else {
-            index += 1;
-            if (0xD800..=0xDFFF).contains(&unit) {
-                if !run.is_empty() {
-                    push_case_run(&mut out, &mut run, upper);
-                }
-                out.push(unit);
-                continue;
+        let (code_point, width) = code_point_at_units(&units, index);
+        let end = index + width;
+        if (0xD800..=0xDFFF).contains(&code_point) {
+            for unit in &units[index..end] {
+                interp.try_push(&mut out, *unit)?;
             }
-            u32::from(unit)
-        };
+            index = end;
+            continue;
+        }
         if CASE_IDENTITY_17.contains(&code_point) {
-            if !run.is_empty() {
-                push_case_run(&mut out, &mut run, upper);
-            }
             // These are all BMP scalar values, so one unit reproduces the code point.
-            out.push(code_point as u16);
+            interp.try_push(&mut out, code_point as u16)?;
+            index = end;
             continue;
         }
         let ch = char::from_u32(code_point).expect("surrogates were handled above");
-        run.push(ch);
+        if !upper
+            && code_point == u32::from('Σ')
+            && final_sigma(&units, index, end, cased, case_ignorable)
+        {
+            interp.try_push(&mut out, 'ς' as u16)?;
+            index = end;
+            continue;
+        }
+        let mut buffer = [0u16; 2];
+        if upper {
+            for mapped in ch.to_uppercase() {
+                for unit in mapped.encode_utf16(&mut buffer).iter().copied() {
+                    interp.try_push(&mut out, unit)?;
+                }
+            }
+        } else {
+            for mapped in ch.to_lowercase() {
+                for unit in mapped.encode_utf16(&mut buffer).iter().copied() {
+                    interp.try_push(&mut out, unit)?;
+                }
+            }
+        }
+        index = end;
     }
-    if !run.is_empty() {
-        push_case_run(&mut out, &mut run, upper);
-    }
-    Ok(interp.string_wtf8(Wtf8::from_units(&out)))
+    let text = from_units(interp, &out)?;
+    Ok(interp.string_wtf8(text))
 }
 
-fn push_case_run(out: &mut Vec<u16>, run: &mut String, upper: bool) {
-    let mapped = if upper {
-        run.to_uppercase()
+/// The scalar at `at`, or a lone surrogate on its own.
+fn code_point_at_units(units: &[u16], at: usize) -> (u32, usize) {
+    let unit = units[at];
+    if (0xD800..=0xDBFF).contains(&unit)
+        && units
+            .get(at + 1)
+            .is_some_and(|low| (0xDC00..=0xDFFF).contains(low))
+    {
+        (
+            0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(units[at + 1]) - 0xDC00),
+            2,
+        )
     } else {
-        run.to_lowercase()
+        (u32::from(unit), 1)
+    }
+}
+
+/// Whether the `Σ` spanning `start..end` has the Unicode `Final_Sigma` context.
+fn final_sigma(
+    units: &[u16],
+    start: usize,
+    end: usize,
+    cased: quickjs_regexp::unicode::Property,
+    case_ignorable: quickjs_regexp::unicode::Property,
+) -> bool {
+    let mut before = start;
+    let preceded_by_cased = loop {
+        if before == 0 {
+            break false;
+        }
+        let (code_point, previous) = code_point_before(units, before);
+        before = previous;
+        if case_ignorable.holds(code_point) {
+            continue;
+        }
+        break cased.holds(code_point);
     };
-    out.extend(mapped.encode_utf16());
-    run.clear();
+    if !preceded_by_cased {
+        return false;
+    }
+    let mut after = end;
+    while after < units.len() {
+        let (code_point, width) = code_point_at_units(units, after);
+        after += width;
+        if case_ignorable.holds(code_point) {
+            continue;
+        }
+        // A cased code point after the ignorable run makes this a medial sigma.
+        return !cased.holds(code_point);
+    }
+    true
+}
+
+fn code_point_before(units: &[u16], end: usize) -> (u32, usize) {
+    let unit = units[end - 1];
+    if (0xDC00..=0xDFFF).contains(&unit) && end >= 2 && (0xD800..=0xDBFF).contains(&units[end - 2])
+    {
+        (
+            0x10000 + ((u32::from(units[end - 2]) - 0xD800) << 10) + (u32::from(unit) - 0xDC00),
+            end - 2,
+        )
+    } else {
+        (u32::from(unit), end - 1)
+    }
 }
 
 fn to_upper_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -1408,17 +1618,23 @@ fn to_lower_case(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
 
 fn trim(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    Ok(interp.string(text.trim_matches(is_js_whitespace).to_string()))
+    let trimmed = crate::value::try_wtf8_from_str(text.trim_matches(is_js_whitespace))
+        .map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(trimmed))
 }
 
 fn trim_start(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    Ok(interp.string(text.trim_start_matches(is_js_whitespace).to_string()))
+    let trimmed = crate::value::try_wtf8_from_str(text.trim_start_matches(is_js_whitespace))
+        .map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(trimmed))
 }
 
 fn trim_end(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let text = text_of(interp, &this)?;
-    Ok(interp.string(text.trim_end_matches(is_js_whitespace).to_string()))
+    let trimmed = crate::value::try_wtf8_from_str(text.trim_end_matches(is_js_whitespace))
+        .map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(trimmed))
 }
 
 fn repeat(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1534,7 +1750,8 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
         },
         _ => return Err(interp.type_error("String.prototype.toString requires a string")),
     };
-    let text = text.wtf8().clone();
+    let bytes = text.try_wtf8().map_err(|_| interp.out_of_memory())?;
+    let text = crate::value::try_wtf8_clone(bytes).map_err(|_| interp.out_of_memory())?;
     Ok(interp.string_wtf8(text))
 }
 
