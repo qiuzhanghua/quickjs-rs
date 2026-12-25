@@ -784,7 +784,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
             let mut items = Vec::new();
             while (items.len() as f64) < size {
                 match step_source(interp, &object, &source)? {
-                    Some(value) => items.push(value),
+                    Some(value) => interp.try_push(&mut items, value)?,
                     None => break,
                 }
             }
@@ -800,7 +800,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
             let source = stored_source(&object, interp)?;
             let buffer = read_hidden(interp, &object, BUFFER)?;
             let mut items: Vec<Value> = match &buffer {
-                Value::Object(array) => array.array_elements().unwrap_or_default(),
+                Value::Object(array) => interp.try_array_elements(array)?.unwrap_or_default(),
                 _ => Vec::new(),
             };
             let allow_partial = read_hidden(interp, &object, ALLOW_PARTIAL)?.to_boolean();
@@ -814,7 +814,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 // Prime the window, then yield the first one.
                 while items.len() < size {
                     match step_source(interp, &object, &source)? {
-                        Some(value) => items.push(value),
+                        Some(value) => interp.try_push(&mut items, value)?,
                         None => {
                             exhausted = true;
                             break;
@@ -825,7 +825,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 // Slide: drop the oldest, take the next.
                 items.remove(0);
                 match step_source(interp, &object, &source)? {
-                    Some(value) => items.push(value),
+                    Some(value) => interp.try_push(&mut items, value)?,
                     None => exhausted = true,
                 }
             }
@@ -835,7 +835,8 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                     return Ok(done_result(interp));
                 }
             }
-            let stored = interp.new_array(items.clone());
+            let buffer = interp.try_clone_slice(&items)?;
+            let stored = interp.new_array(buffer);
             write_hidden(&object, BUFFER, Value::Object(stored));
             let window = interp.new_array(items);
             Ok(value_result(interp, Value::Object(window)))
@@ -876,7 +877,8 @@ fn zip_next_concat(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<Value
             write_hidden(object, DONE, Value::Bool(true));
             return Ok(done_result(interp));
         };
-        let items = array.array_elements().unwrap_or_default();
+        let items = interp.try_array_elements(&array)?;
+        let items = items.unwrap_or_default();
         if cursor >= items.len() {
             write_hidden(object, DONE, Value::Bool(true));
             return Ok(done_result(interp));
@@ -930,16 +932,17 @@ fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult
     let mut states = zip_states(interp, object, records.len())?;
     let pads = {
         let stored = read_hidden(interp, object, PADDING)?;
-        stored
-            .as_object()
-            .map(|array| array.array_elements().unwrap_or_default())
-            .unwrap_or_default()
+        match stored.as_object() {
+            Some(array) => interp.try_array_elements(array)?.unwrap_or_default(),
+            None => Vec::new(),
+        }
     };
     let count = records.len();
-    let mut values: Vec<Value> = Vec::with_capacity(count);
+    let mut values: Vec<Value> = interp.try_vec_with_capacity(count)?;
     for index in 0..count {
         if states[index] == EXHAUSTED {
-            values.push(pads.get(index).cloned().unwrap_or(Value::Undefined));
+            let pad = pads.get(index).cloned().unwrap_or(Value::Undefined);
+            interp.try_push(&mut values, pad)?;
             continue;
         }
         let stepped = match step(interp, &records[index]) {
@@ -956,7 +959,7 @@ fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult
         };
         match stepped {
             Some(value) => {
-                values.push(value);
+                interp.try_push(&mut values, value)?;
                 continue;
             }
             None => {
@@ -1013,20 +1016,21 @@ fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult
                             return Ok(done_result(interp));
                         }
                         states[index] = EXHAUSTED;
-                        values.push(pads.get(index).cloned().unwrap_or(Value::Undefined));
+                        let pad = pads.get(index).cloned().unwrap_or(Value::Undefined);
+                        interp.try_push(&mut values, pad)?;
                         continue;
                     }
                 }
             }
         }
     }
-    write_zip_states(interp, object, &states);
+    write_zip_states(interp, object, &states)?;
     let result = if keyed {
         let keys = read_hidden(interp, object, KEYS)?;
-        let names = keys
-            .as_object()
-            .map(|array| array.array_elements().unwrap_or_default())
-            .unwrap_or_default();
+        let names = match keys.as_object() {
+            Some(array) => interp.try_array_elements(array)?.unwrap_or_default(),
+            None => Vec::new(),
+        };
         // A **null** prototype, not `Object.prototype`: the result is a plain record whose
         // keys come from script data, so inheriting anything would let a key like
         // `toString` collide with a method.
@@ -1166,8 +1170,7 @@ fn close_underlying(interp: &mut Interp<'_>, object: &JsObject) -> JsResult<()> 
         // Only the sources still **open** are closed: one that already finished, or that is
         // being padded, has nothing left to release (`longest-…-close-abrupt-completion`
         // expects the finished fourth source to be left alone).
-        let mut states =
-            zip_states(interp, object, records.len()).unwrap_or_else(|_| vec![0; records.len()]);
+        let mut states = zip_states(interp, object, records.len())?;
         // `DONE` is deliberately **not** set here: while a `suspended-yield` helper closes its
         // sources its generator state is `executing`, so a source's `return` that calls back
         // into the helper must be a `TypeError` (`suspended-yield-iterator-close-calls-return`).
@@ -1340,7 +1343,7 @@ fn to_array(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
     let record = source_of(interp, &this)?;
     let mut items = Vec::new();
     while let Some(value) = step(interp, &record)? {
-        items.push(value);
+        interp.try_push(&mut items, value)?;
     }
     Ok(Value::Object(interp.new_array(items)))
 }
@@ -1464,10 +1467,10 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     while let Some(value) = step(interp, &record)? {
         // A nullish element joins as the empty string rather than "undefined".
         if matches!(value, Value::Undefined | Value::Null) {
-            parts.push(String::new());
+            interp.try_push(&mut parts, String::new())?;
         } else {
             match interp.to_js_string(&value) {
-                Ok(text) => parts.push(text),
+                Ok(text) => interp.try_push(&mut parts, text)?,
                 // `IfAbruptCloseIterator` around the element's `ToString`
                 // (`join/closes-on-contents-coercion-exception`).
                 Err(signal) => {
@@ -1727,8 +1730,8 @@ fn concat(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
     // The method itself is **not called** until iteration reaches the item
     // (`get-iterator-method-only-once` counts one property read and zero calls), so what is
     // stored is the iterable, not an iterator.
-    let mut items = Vec::with_capacity(args.len());
-    let mut methods = Vec::with_capacity(args.len());
+    let mut items = interp.try_vec_with_capacity(args.len())?;
+    let mut methods = interp.try_vec_with_capacity(args.len())?;
     let key = interp
         .realm
         .well_known_key(crate::interp::WellKnown::Iterator);
@@ -1740,11 +1743,11 @@ fn concat(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
         if !matches!(&method, Value::Object(function) if function.is_callable()) {
             return Err(interp.type_error("iterable has no iterator method"));
         }
-        items.push(item.clone());
+        interp.try_push(&mut items, item.clone())?;
         // The *method* is kept, not just the iterable: `GetIteratorDirect(iterable)` is
         // `Call(method, iterable)`, and re-reading `@@iterator` at step time is a second
         // property read (`get-iterator-method-only-once` counts one read in total).
-        methods.push(method);
+        interp.try_push(&mut methods, method)?;
     }
     let helper = iterator_object(interp, KIND_CONCAT)?;
     if let Value::Object(object) = &helper {
@@ -1823,10 +1826,10 @@ fn zip(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value>
                 return Err(signal);
             }
         };
-        records.push(record);
+        interp.try_push(&mut records, record)?;
     }
     let count = records.len();
-    let mut pads = vec![Value::Undefined; count];
+    let mut pads = interp.try_vec_filled(Value::Undefined, count)?;
     if let Some(option) = pad_option {
         // §27.1.3.1 step 6: pull one padding value per position, then close the padding
         // iterator — its `return` is called even when it never ran out
@@ -1926,18 +1929,20 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
             if !matches!(item, Value::Object(_)) {
                 return Err(interp.type_error("not an object"));
             }
-            records.push(iterator_flattenable(interp, &item, false)?);
+            let record = iterator_flattenable(interp, &item, false)?;
+            interp.try_push(&mut records, record)?;
             // The padding value is read **after** every source is collected (§27.1.3.2
             // step 6), so a throwing getter still closes all of them
             // (`zipKeyed/padding-iteration-get-abrupt-completion` expects `third return`
             // too). The key is remembered here and resolved below.
-            pads.push(Value::Undefined);
-            pad_keys.push(key.clone());
+            interp.try_push(&mut pads, Value::Undefined)?;
+            interp.try_push(&mut pad_keys, key.clone())?;
             // Kept as a `Value` so a symbol key stays a symbol in the result object.
-            keys.push(match &key {
+            let key_value = match &key {
                 crate::object::PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
                 crate::object::PropertyKey::String(text) => interp.string_wtf8(text.clone()),
-            });
+            };
+            interp.try_push(&mut keys, key_value)?;
         }
         Ok(())
     })();
@@ -1964,26 +1969,28 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
 fn zip_states(interp: &mut Interp<'_>, object: &JsObject, count: usize) -> JsResult<Vec<i32>> {
     let stored = read_hidden(interp, object, ZIP_STATES)?;
     if let Some(array) = stored.as_object() {
-        let states: Vec<i32> = array
-            .array_elements()
-            .unwrap_or_default()
-            .iter()
-            .map(|value| value.to_number() as i32)
-            .collect();
+        let elements = interp.try_array_elements(array)?.unwrap_or_default();
+        let mut states = interp.try_vec_with_capacity(elements.len())?;
+        for value in &elements {
+            interp.try_push(&mut states, value.to_number() as i32)?;
+        }
         if states.len() == count {
             return Ok(states);
         }
     }
     // A fresh zip starts with every source open.
-    let _ = interp;
-    Ok(vec![0i32; count])
+    interp.try_vec_filled(0i32, count)
 }
 
 /// Persist the states, so the next `next()` sees which sources finished.
-fn write_zip_states(interp: &mut Interp<'_>, object: &JsObject, states: &[i32]) {
-    let values: Vec<Value> = states.iter().map(|state| Value::Int(*state)).collect();
+fn write_zip_states(interp: &mut Interp<'_>, object: &JsObject, states: &[i32]) -> JsResult<()> {
+    let mut values = interp.try_vec_with_capacity(states.len())?;
+    for state in states {
+        interp.try_push(&mut values, Value::Int(*state))?;
+    }
     let array = interp.new_array(values);
     write_hidden(object, ZIP_STATES, Value::Object(array));
+    Ok(())
 }
 
 /// Close every still-open source, in reverse order.
@@ -2012,7 +2019,15 @@ fn zip_close_open(
             failure = Some(signal);
         }
     }
-    write_zip_states(interp, object, states);
+    // Persisting the state is the last thing the close does, so a refusal here is reported
+    // like any other close failure: the first abrupt completion wins, and a pending one is
+    // kept.
+    if let Err(signal) = write_zip_states(interp, object, states)
+        && failure.is_none()
+        && !pending
+    {
+        failure = Some(signal);
+    }
     failure
 }
 
@@ -2049,7 +2064,7 @@ fn finish_zip(
 ) -> JsResult<Value> {
     let helper = iterator_object(interp, kind)?;
     if let Value::Object(object) = &helper {
-        let flat = pack_records(&records);
+        let flat = pack_records(interp, &records)?;
         let list = interp.new_array(flat);
         write_hidden(object, LIST, Value::Object(list));
         write_hidden(object, MODE, Value::Int(mode));
@@ -2102,13 +2117,16 @@ fn zip_padding_option(interp: &mut Interp<'_>, options: Option<&Value>) -> JsRes
 ///
 /// Each record becomes two adjacent entries, `[object, next]`, which
 /// [`unpack_records`] reads back.
-fn pack_records(records: &[crate::interp::Iterator]) -> Vec<Value> {
-    let mut flat = Vec::with_capacity(records.len() * 2);
+fn pack_records(
+    interp: &mut Interp<'_>,
+    records: &[crate::interp::Iterator],
+) -> JsResult<Vec<Value>> {
+    let mut flat = interp.try_vec_with_capacity(records.len().saturating_mul(2))?;
     for record in records {
-        flat.push(record.object.clone());
-        flat.push(record.next.clone());
+        interp.try_push(&mut flat, record.object.clone())?;
+        interp.try_push(&mut flat, record.next.clone())?;
     }
-    flat
+    Ok(flat)
 }
 
 fn unpack_records(
@@ -2119,14 +2137,17 @@ fn unpack_records(
     let Some(array) = list.as_object().cloned() else {
         return Ok(Vec::new());
     };
-    let elements = array.array_elements().unwrap_or_default();
-    let mut records = Vec::with_capacity(elements.len() / 2);
+    let elements = interp.try_array_elements(&array)?.unwrap_or_default();
+    let mut records = interp.try_vec_with_capacity(elements.len() / 2)?;
     for pair in elements.chunks(2) {
         if let [object, next] = pair {
-            records.push(crate::interp::Iterator {
-                object: object.clone(),
-                next: next.clone(),
-            });
+            interp.try_push(
+                &mut records,
+                crate::interp::Iterator {
+                    object: object.clone(),
+                    next: next.clone(),
+                },
+            )?;
         }
     }
     Ok(records)

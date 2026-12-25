@@ -222,7 +222,8 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         // (`sm/Array/from_string`).
         let units = text.wtf8().to_units();
         for unit in units {
-            out.push(interp.string_wtf8(crate::value::Wtf8::from_units(&[unit])));
+            let element = interp.string_wtf8(crate::value::Wtf8::from_units(&[unit]));
+            interp.try_push(&mut out, element)?;
         }
         return fill_from_constructor(interp, &this, out);
     }
@@ -255,9 +256,10 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         // A `this` that is not a constructor means "the intrinsic array"; the elements are
         // collected and filled in at the end, which is the same answer with nothing
         // observable in between.
-        let mut values = Vec::with_capacity(length.min(1024));
+        let mut values = interp.try_vec_with_capacity(length.min(1024))?;
         for index in 0..length {
-            values.push(from_element(interp, &object, index, &mapper, &this_arg)?);
+            let value = from_element(interp, &object, index, &mapper, &this_arg)?;
+            interp.try_push(&mut values, value)?;
         }
         return Ok(Value::Object(interp.new_array(values)));
     };
@@ -447,7 +449,8 @@ fn close_iterator(interp: &mut Interp<'_>, iterator: &crate::interp::Iterator) -
 
 /// `Array.of(...items)`: the same "build through `this`" rule as `from`, without a source.
 fn of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
-    fill_from_constructor(interp, &this, args.to_vec())
+    let values = interp.try_clone_slice(args)?;
+    fill_from_constructor(interp, &this, values)
 }
 
 /// Build `values` into `Construct(C, «values.len()»)` when `C` is a constructor.
@@ -1596,7 +1599,7 @@ fn iterate(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Vec
                 Value::Object(array.clone()),
             ],
         )?;
-        out.push((index, value));
+        interp.try_push(&mut out, (index, value))?;
     }
     Ok(out)
 }
@@ -2217,10 +2220,13 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .iter()
         .filter(|value| matches!(value, Value::Hole))
         .count();
-    let mut current: Vec<Value> = padded
-        .into_iter()
-        .filter(|value| !matches!(value, Value::Hole))
-        .collect();
+    let padded_count = padded.len();
+    let mut current: Vec<Value> = interp.try_vec_with_capacity(padded_count)?;
+    for value in padded {
+        if !matches!(value, Value::Hole) {
+            interp.try_push(&mut current, value)?;
+        }
+    }
     match &comparator {
         Some(function) if matches!(function, Value::Object(object) if object.is_callable()) => {
             // A merge sort, because a comparator is an arbitrary JavaScript call and
@@ -2241,13 +2247,20 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
             //   runs them in the sorted order's comparison sequence. Converting every
             //   element once, left to right, before sorting makes the observable count
             //   deterministic and matches what the cases count.
-            let mut keys: Vec<(SortKey, Value)> = Vec::with_capacity(current.len());
+            let key_count = current.len();
+            let mut keys: Vec<(SortKey, Value)> = interp.try_vec_with_capacity(key_count)?;
             for value in std::mem::take(&mut current) {
                 let key = SortKey(interp.to_string_strict(&value)?);
-                keys.push((key, value));
+                interp.try_push(&mut keys, (key, value))?;
             }
             keys.sort_by(|a, b| a.0.cmp(&b.0));
-            current = keys.into_iter().map(|(_, value)| value).collect();
+            // `keys` already holds exactly what the result needs, so it is moved into the
+            // new vector with the same fallible reservation instead of `.collect()`.
+            let mut sorted = interp.try_vec_with_capacity(key_count)?;
+            for (_, value) in keys {
+                interp.try_push(&mut sorted, value)?;
+            }
+            current = sorted;
         }
         // Any other argument that is not callable is a `TypeError` (§23.1.3.30 step 4).
         Some(_) => return Err(interp.type_error("comparator is not a function")),
@@ -2388,7 +2401,7 @@ fn merge_sort(interp: &mut Interp<'_>, items: &mut Vec<Value>, comparator: &Valu
     merge_sort(interp, items, comparator)?;
     merge_sort(interp, &mut right, comparator)?;
     interp.check_memory_limit()?;
-    let mut merged = Vec::with_capacity(items.len() + right.len());
+    let mut merged = interp.try_vec_with_capacity(items.len() + right.len())?;
     let mut left_iter = std::mem::take(items).into_iter().peekable();
     let mut right_iter = right.into_iter().peekable();
     loop {
@@ -2744,9 +2757,10 @@ fn dense_elements(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResult<Ve
     // The result is an `ArrayCreate(len)`, so an absurd length is refused before
     // anything is allocated instead of looping over `2^32` empty slots.
     array_create_length(interp, length)?;
-    let mut out = Vec::with_capacity(length.min(1024));
+    let mut out = interp.try_vec_with_capacity(length.min(1024))?;
     for index in 0..length {
-        out.push(receiver_element(interp, object, index)?.unwrap_or(Value::Undefined));
+        let value = receiver_element(interp, object, index)?.unwrap_or(Value::Undefined);
+        interp.try_push(&mut out, value)?;
     }
     Ok(out)
 }
@@ -2799,13 +2813,14 @@ fn array_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
         return Err(interp.range_error("index is out of range"));
     }
     let index = index as usize;
-    let mut items = Vec::with_capacity(length.min(1024));
+    let mut items = interp.try_vec_with_capacity(length.min(1024))?;
     for position in 0..length {
-        if position == index {
-            items.push(arg(args, 1));
+        let value = if position == index {
+            arg(args, 1)
         } else {
-            items.push(receiver_element(interp, &object, position)?.unwrap_or(Value::Undefined));
-        }
+            receiver_element(interp, &object, position)?.unwrap_or(Value::Undefined)
+        };
+        interp.try_push(&mut items, value)?;
     }
     // `with`, like the rest of the change-by-copy family, uses `ArrayCreate` and never
     // consults `@@species`.
@@ -2838,13 +2853,18 @@ fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
         None => {
             // Same default comparison as `sort`: `ToString` through the interpreter, all
             // elements converted before any sorting happens. See the comment there.
-            let mut keys: Vec<(SortKey, Value)> = Vec::with_capacity(items.len());
+            let key_count = items.len();
+            let mut keys: Vec<(SortKey, Value)> = interp.try_vec_with_capacity(key_count)?;
             for value in std::mem::take(&mut items) {
                 let key = SortKey(interp.to_string_strict(&value)?);
-                keys.push((key, value));
+                interp.try_push(&mut keys, (key, value))?;
             }
             keys.sort_by(|a, b| a.0.cmp(&b.0));
-            items = keys.into_iter().map(|(_, value)| value).collect();
+            let mut sorted = interp.try_vec_with_capacity(key_count)?;
+            for (_, value) in keys {
+                interp.try_push(&mut sorted, value)?;
+            }
+            items = sorted;
         }
     }
     let result = interp.new_array_of_length(items.len());
@@ -2887,7 +2907,11 @@ fn to_spliced(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
             }
         }
     };
-    let items: Vec<Value> = args.iter().skip(2).cloned().collect();
+    let item_count = args.len().saturating_sub(2);
+    let mut items: Vec<Value> = interp.try_vec_with_capacity(item_count)?;
+    for value in args.iter().skip(2) {
+        interp.try_push(&mut items, value.clone())?;
+    }
     let remaining = length - actual_delete_count;
     if remaining
         .checked_add(items.len())

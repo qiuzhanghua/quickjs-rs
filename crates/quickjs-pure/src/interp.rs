@@ -6315,6 +6315,33 @@ impl<'a> Interp<'a> {
         Ok(values)
     }
 
+    /// `vec![value; count]`, with the same two refusals as [`Self::try_vec_with_capacity`].
+    pub(crate) fn try_vec_filled<T: Clone>(&mut self, value: T, count: usize) -> JsResult<Vec<T>> {
+        let mut values = self.try_vec_with_capacity(count)?;
+        values.resize(count, value);
+        Ok(values)
+    }
+
+    /// A copy of `slice`, with fallible reservation.
+    ///
+    /// `slice.to_vec()` reserves the whole length with a raw `Vec::with_capacity`, so a
+    /// large script-supplied argument list would abort here rather than reach the caller's
+    /// `catch`.
+    pub(crate) fn try_clone_slice<T: Clone>(&mut self, slice: &[T]) -> JsResult<Vec<T>> {
+        let mut values = self.try_vec_with_capacity(slice.len())?;
+        values.extend_from_slice(slice);
+        Ok(values)
+    }
+
+    /// [`JsObject::array_elements`] with a fallible element-vector copy.
+    ///
+    /// The public snapshot clones a script-sized `Vec<Value>` with a raw allocation; a
+    /// builtin that reads one answers `InternalError: out of memory` instead.
+    pub(crate) fn try_array_elements(&mut self, object: &JsObject) -> JsResult<Option<Vec<Value>>> {
+        let elements = self.prop_alloc(object.try_array_elements())?;
+        Ok(elements)
+    }
+
     /// Bytes of frame state the live call chain accounts for.
     pub fn stack_used(&self) -> usize {
         match self.frames.last() {
@@ -17984,7 +18011,7 @@ impl<'a> Interp<'a> {
             if done {
                 return Ok(out);
             }
-            out.push(element);
+            self.try_push(&mut out, element)?;
             if out.len() > MAX_ITEMS {
                 // Close before refusing: the walk is being abandoned, so the iterator's
                 // `return` has to run (§7.4.6). Leaving it open left a `finally` block

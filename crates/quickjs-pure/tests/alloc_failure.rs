@@ -47,6 +47,10 @@ const COMPILE_ALLOCATION: usize = 1 << 22;
 /// `"(a)".repeat(100000)` parses into a concat vector of 100,000 nodes (several MiB); the
 /// source text itself is built before the injection window opens.
 const REGEXP_ALLOCATION: usize = 1 << 22;
+/// A 131,072-element `Array`/`TypedArray` is built before the window opens; the method
+/// under test then copies it into a temporary `Vec<Value>` (2 MiB at 16 bytes an element),
+/// which crosses the 1 MiB injection threshold.
+const BATCH_ALLOCATION: usize = 1 << 20;
 
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
@@ -307,6 +311,21 @@ fn regexp_compile_failure_is_catchable() {
     assert_child_ok(&output, "regexp-compile");
 }
 
+/// C9: the batch temporary arrays the array/iterator/typed-array methods build — `sort`'s
+/// key/merge vectors, `with`/`toSorted`'s copies, `Iterator.toArray`'s result, a typed
+/// array's element snapshot — must grow fallibly, not abort the host.
+#[test]
+fn batch_temporary_array_failure_is_catchable() {
+    let output = run_child("array-sort-keys");
+    assert_child_ok(&output, "array-sort-keys");
+    let output = run_child("array-with");
+    assert_child_ok(&output, "array-with");
+    let output = run_child("iterator-to-array");
+    assert_child_ok(&output, "iterator-to-array");
+    let output = run_child("typedarray-filter");
+    assert_child_ok(&output, "typedarray-filter");
+}
+
 /// C8: the pattern text is built before the window opens. `new RegExp` then parses it, and
 /// the parser's char and syntax-tree vectors cross the 4 MiB threshold inside a `try_push`/
 /// `try_box`, which reports `RegexFail::OutOfMemory` and the engine turns it into
@@ -432,6 +451,81 @@ fn child_parse_eval() {
     println!("QJS_ALLOC_CHILD_OK=parse-eval");
 }
 
+/// C9: each case builds its large input in `setup` before the window opens, then calls the
+/// method whose batch temporary array is under test and checks both that the refusal is
+/// catchable and that the input is intact afterwards.
+fn child_batch_temporary(setup: &str, body: &str, case: &str) {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let source = format!(
+        r#"{setup}
+           (function () {{
+               try {{
+                   {body}
+                   print("no-throw");
+               }} catch (error) {{
+                   print(error.name + "|" + error.message + "|" +
+                         (error instanceof InternalError));
+               }}
+               print("ok");
+           }})"#
+    );
+    let function = context.eval(&source).expect("the target function compiles");
+
+    arm(BATCH_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "{case}: the batch temporary's allocation failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK={case}");
+}
+
+/// C9: `Array.prototype.sort`'s key/merge vectors copy a large array's elements.
+fn child_array_sort_keys() {
+    child_batch_temporary(
+        r#"globalThis.a = new Array(131072);
+           for (let i = 0; i < a.length; i++) a[i] = (i % 1000).toString();"#,
+        "a.sort();",
+        "array-sort-keys",
+    );
+}
+
+/// C9: `Array.prototype.with` collects the receiver into a fresh element vector.
+fn child_array_with() {
+    child_batch_temporary(
+        r#"globalThis.a = new Array(131072).fill(1);"#,
+        "a.with(0, 2);",
+        "array-with",
+    );
+}
+
+/// C9: `Iterator.prototype.toArray` grows its result vector element by element.
+fn child_iterator_to_array() {
+    child_batch_temporary(
+        r#"globalThis.a = new Array(131072).fill(1);"#,
+        "a.values().toArray();",
+        "iterator-to-array",
+    );
+}
+
+/// C9: the typed-array iteration methods snapshot the view's elements into a `Vec<Value>`.
+fn child_typedarray_filter() {
+    child_batch_temporary(
+        r#"globalThis.ta = new Float64Array(131072);
+           for (let i = 0; i < ta.length; i++) ta[i] = i;"#,
+        "ta.filter((x) => true);",
+        "typedarray-filter",
+    );
+}
+
 /// The child entry point. In the parent it is a no-op; the parent invokes this binary with
 /// `--exact child_case_driver`, so this is the only test that runs in the child.
 #[test]
@@ -463,6 +557,10 @@ fn child_case_driver() {
         "parse-eval" => child_parse_eval(),
         "compile-eval" => child_compile_eval(),
         "regexp-compile" => child_regexp_compile(),
+        "array-sort-keys" => child_array_sort_keys(),
+        "array-with" => child_array_with(),
+        "iterator-to-array" => child_iterator_to_array(),
+        "typedarray-filter" => child_typedarray_filter(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }

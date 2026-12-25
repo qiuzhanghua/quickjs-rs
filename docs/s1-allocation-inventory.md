@@ -1,8 +1,9 @@
 # P5 S1.1：分配点清单与失败边界（2026-12-23）
 
-**状态：S1.1 已完成，S1.2 的测试注入器已完成；S1.3 已获授权，C2 稠密数组元素、C4
-`Map`/`Set` entries 与 C5 字符串的命名载荷路径已修复并注入验证，C4 与 C5 按本节的范围
-完成。** S1.4（`Gc::new` 对象图）还没有授权，本文不把它算作已做。
+**状态：S1.1 已完成，S1.2 的测试注入器已完成；S1.3 已获授权，C2 稠密数组元素、C3 属性表、
+C4 `Map`/`Set` entries、C5 字符串、C6 词法/解析、C7 编译、C8 RegExp 与 C9 批量临时数组已
+修复并注入验证，均按本节的范围完成。** S1.4（`Gc::new` 对象图）还没有授权，本文不把它
+算作已做。
 
 这是本轮的范围声明，不是“所有分配都已审计”的证明。**不在本文的覆盖项里、或没有标为
 已覆盖的分配，不因此变成可 catch。** 没有列出的 raw `Vec` / `String` / `Box` 分配仍按未覆盖
@@ -73,7 +74,7 @@ builtin 不会 abort。
 | C6 词法/解析（源码长度驱动） | 脚本长度、token 数、AST 节点数 | **已覆盖（S1.3 C6）**：lexer/parser 的 token、字符串、AST 节点与回溯快照（`Node<T>`、`ParseFail`）全部可失败，公开 `parse_*`/`Lexer` 入口保留 `SyntaxError` 兼容并在分配失败时 abort；引擎 `eval`/`Function`/module/`evalScript` 路径改走 `*_fallible` 并把失败映射为可 catch 的 `InternalError: out of memory`。边界见 C6 记录 | **否**，AST/lexer 临时数据不在 heap | `quickjs-parse/src/{error,ast,lexer,parser,wtf8}.rs` | 已完成（按 C6 范围） |
 | C7 编译（源码长度驱动） | 函数大小、指令/常量/atom 数量 | **已覆盖（S1.3 C7）**：`Compiler` 的指令/常量/atom/变量/作用域/跳转表、AST 深拷贝（`TryClone`）、名字格式化与 `String` 缓冲全部走 `ParseFail` / `PResult` 的 fallible helper；公开 `compile_*`/`Compiler::compile` 保持 `SyntaxError` 签名与历史 abort，引擎与 `quickjs-pure` 入口改走 `*_fallible` 并映射为可 catch 的 `InternalError: out of memory`。边界见 C7 记录 | **否**，编译中间表不计；最终 `CompiledCode` 注册后计入 | `quickjs-compile/src/alloc.rs`；`compiler.rs` 的 `try_push`/`tvec!`/`try_collect_result` 等 | 已完成（按 C7 范围） |
 | C8 RegExp 模式编译与 captures | pattern 长度、输入长度、捕获组数 | **已覆盖（S1.3 C8）**：pattern 编译的 chars、语法树节点/`Box`、类区间与集合、组名表、错误文案与匹配期 captures 复制/长度表全部可失败；公开 `parse`/`Regex::compile`/`exec_at` 保持签名与历史 abort，隐藏 `*_fallible` 入口报告 `RegexFail`；引擎 `exec`/构造器/`compile`/`source`/`RegExp.escape`/`MatchInput` 等改走 fallible 并映射为可 catch 的 `InternalError: out of memory`。边界见 C8 记录 | **否**（临时数据不计；最终结果对象随后走 C1） | `quickjs-regexp/src/{alloc,parser,matcher,lib}.rs`；`builtins/regexp.rs` | 已完成（按 C8 范围） |
-| C9 Array/Iterator/TypedArray 批量临时数组 | `Array`/`Iterator` 的元素数量、参数数量 | **abort**；`with_capacity`/`to_vec`/`collect` 多为 raw | **否**（临时数组）；结果对象随后走 C1 | `builtins/array.rs:2243,2390,2746,2801`；`builtins/iterator.rs:939,2104`；`builtins/typedarray.rs:2654,2667` | 是 |
+| C9 Array/Iterator/TypedArray 批量临时数组 | `Array`/`Iterator` 的元素数量、参数数量 | **已覆盖（S1.3 C9）**：`Array`/`Iterator`/`TypedArray` 的批量临时 `Vec`（`sort` 的键/归并缓冲、`with`/`toSorted`/`toReversed`/`splice`/`flat` 的收集、`Array.of`/`from` 的参数表、`Array.from` 字符串分支、`Iterator` 的 `toArray`/`join`/`concat`/`zip`/`zipKeyed`/`chunks`/`windows` 缓冲、TypedArray 的元素快照与 `filter`/`reduce`/`find`/`copyWithin`/`with`/`toReversed`/`toSorted`/search 索引表、`ArrayBuffer.slice` 复制）改走 `Interp::try_vec_with_capacity`/`try_push`/`try_clone_slice`/`try_vec_filled`/`try_array_elements` 与 `JsObject::try_indexed_data_snapshot`，失败为可 catch 的 `InternalError` | **否**（临时数组不计；结果对象随后走 C1） | `interp.rs` 的 `try_*` helper；`object.rs:try_array_elements`/`try_indexed_data_snapshot`；`builtins/{array,iterator,typedarray}.rs` | 已完成（按 C9 范围） |
 | C10 调用帧、operand stack、参数/rest 数组 | 调用深度、参数数、数组展开长度 | **abort**；`frames`/`values` 的 push、`Vec::with_capacity(length)` 参数表都 raw | **否**；只有 stack-size 预算，没有 memory-limit 记账 | `interp.rs:1353,1359,6050,10917` | 是（需先限定范围） |
 | C11 GC/运行期内部临时量 | 堆对象数、存活对象数、回收栈 | **abort**；快照/标记栈的临时 `Vec` 都是 raw | **否** | `quickjs-gc/src/lib.rs:636` 及 `collect` 内快照/栈 | 否，单独评估 |
 | C12 固定大小/未逐点列出的 raw 分配 | 不直接由脚本长度决定，或未逐点审计 | **abort / 未验证**；任何不在上表或覆盖项里的 raw 分配都按未覆盖处理 | 视位置而定，未逐项证明 | 其余 `Vec` / `String` / `Box` / `Gc` 分配 | 先不承诺 |
@@ -426,3 +427,44 @@ API、集合语义、迭代顺序、tombstone 语义或 test262 判据。内部�
   与 `print`/错误文本格式化（C12）；`RegExp` 对象、`Rc<Regex>`、`Match` 内
   `captures: Vec<Option<..>>` 的最终 `Gc`/`Box` 属 C1/S1.4；`RegExp.prototype.[Symbol.match]`
   /`split`/`matchAll` 的其余临时 `Vec<Value>` 与字符串缓冲属 C5/C9。
+
+### C9 Array/Iterator/TypedArray 批量临时数组（2026-12-25，完成）
+
+本次修的是 `Array`/`Iterator`/`TypedArray` 方法在方法体内按脚本规模建立的临时 `Vec`；
+没有改这些方法的算法、观察顺序、错误类型或公开 API。结果对象本身的 `Gc::new` 仍在
+C1/S1.4，本类只覆盖临时数组。
+
+- `interp.rs` 在既有 `try_vec_with_capacity` / `try_push` 旁新增 crate-private 的
+  `try_vec_filled`（`vec![x; n]`）、`try_clone_slice`（`slice.to_vec()`）、
+  `try_array_elements`（`JsObject::array_elements()` 的可失败转发）；`object.rs` 新增
+  `try_array_elements` 与 `try_indexed_data_snapshot`（`vec![Hole; count]` 的占位表），
+  公开的 `array_elements` 与 `indexed_data_snapshot` 签名不变，仍委托它们并在失败时保留
+  原有 total/abort 行为。
+- `builtins/array.rs`：`Array.from` 的字符串分支、数组类分支与 `Array.of` 的参数表；
+  `sort` 的 `padded`→`current` 过滤、默认比较的 `keys` 表与展平、`merge_sort` 的 `merged`
+  缓冲；`with`、`toSorted`、`toReversed`/`dense_elements`、`splice` 的 items、
+  `iterate` 的结果表；`join` 与 `toLocaleString` 的 `parts` 已在 C5 改为 `try_*`，本类不再
+  改动。
+- `builtins/iterator.rs`：`Iterator.prototype.toArray`/`join`/`concat` 的结果与参数表；
+  `zip`/`zipKeyed` 的 `records`/`pads`/`keys`/`pad_keys`、`zip_states` 与
+  `write_zip_states`、`pack_records`/`unpack_records` 的列表快照、`chunks`/`windows` 的
+  窗口缓冲与 `Buffer` 存储、`concat` 的 `items` 快照；`close_underlying` 的
+  `zip_states` 不再用 `unwrap_or_else(|_| vec![...])` 吞掉失败。
+- `builtins/typedarray.rs`：构造器的数组快照与 array-like 的 `items`、字符串分支、
+  `Elements::to_vec`（改为返回 `JsResult<Vec<Value>>`）、`filter` 的结果表、`reduce`/
+  `find` 的索引表、`copyWithin` 的 `source` 快照、`with` 的 `items`、`toReversed`/
+  `toSorted` 的复制、search 方法的 `order` 索引表、`ArrayBuffer.prototype.slice`/
+  `transferToImmutable` 的字节复制（`try_clone_slice`）。
+- 注入回归：`alloc_failure` 新增 `batch_temporary_array_failure_is_catchable`，四个子进程
+  用例——`array-sort-keys`（131,072 元素的 `sort` 键/归并缓冲）、`array-with`（`with` 收集
+  的元素表）、`iterator-to-array`（`Iterator.prototype.toArray` 的结果增长）、
+  `typedarray-filter`（`Float64Array.prototype.filter` 的元素快照）——均在窗口打开前构建
+  输入，失败被 catch 为 `InternalError: out of memory` 并继续输出 `ok`。`alloc_failure`
+  共 25 个测试；`builtins` 238 passed / 1 ignored，其余 `quickjs-pure` 测试通过。把 `with`
+  的 items 临时改回 `Vec::with_capacity`/`push` 时该用例在子进程 SIGABRT，证明注入确实打在
+  新增的 fallible 路径上；其余路径是同一组 helper 的代码审计结论，不称为逐点注入。
+- **保留边界（不把 C9 算作覆盖这些）**：回调参数表（`vec![…]` 传给 `call_value` 的小固定
+  长度数组）、call frame 与 `values`/`frames` 增长、`collect_with_method` 的参数策略仍属
+  C10；`quickjs-pure` 的 `builtins/{object,string,map,...}.rs` 里其它临时 `Vec<Value>` 按
+  C12；`print`/错误消息格式化仍属 C12；公开的 `array_elements`/`indexed_data_snapshot`
+  直接调用时仍 abort；结果对象及其 `Gc::new` 属 C1/S1.4。

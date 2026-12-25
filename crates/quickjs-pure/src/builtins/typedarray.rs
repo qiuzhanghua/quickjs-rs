@@ -1004,7 +1004,7 @@ fn buffer_slice_to_immutable(
             // longer exists. This is the one branch `buffer_slice` has no equivalent for.
             return Err(interp.range_error("invalid array buffer length"));
         }
-        storage.bytes[first as usize..first as usize + new_length].to_vec()
+        interp.try_clone_slice(&storage.bytes[first as usize..first as usize + new_length])?
     };
     let proto = interp
         .realm
@@ -1112,7 +1112,7 @@ fn buffer_slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         if source.detached {
             return Err(interp.type_error("ArrayBuffer has already been detached"));
         }
-        source.bytes[first as usize..first as usize + new_length].to_vec()
+        interp.try_clone_slice(&source.bytes[first as usize..first as usize + new_length])?
     };
     destination.borrow_mut().bytes[..new_length].copy_from_slice(&bytes);
     Ok(Value::Object(produced_object))
@@ -1336,10 +1336,15 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                             .as_ref()
                             .is_some_and(|values| matches!(values, Value::Object(values) if values.ptr_eq(method))) =>
                 {
-                    object.array_elements().filter(|elements| {
-                        object.array_length() == Some(elements.len())
-                            && !elements.iter().any(|v| matches!(v, Value::Hole))
-                    })
+                    match interp.try_array_elements(object)? {
+                        Some(elements)
+                            if object.array_length() == Some(elements.len())
+                                && !elements.iter().any(|v| matches!(v, Value::Hole)) =>
+                        {
+                            Some(elements)
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             };
@@ -1368,17 +1373,20 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                         // property: an accessor has to run through `get_property`, which
                         // is what invokes its getter, so a table carrying one falls back
                         // to the per-index loop below.
-                        let dense = object.indexed_data_snapshot(count);
-                        let mut items = Vec::with_capacity(count.min(1024));
+                        let dense = interp.prop_alloc(object.try_indexed_data_snapshot(count))?;
+                        let mut items = interp.try_vec_with_capacity(count.min(1024))?;
                         match dense {
-                            Some(values) => items.extend(values),
+                            Some(values) => {
+                                for value in values {
+                                    interp.try_push(&mut items, value)?;
+                                }
+                            }
                             None => {
                                 for index in 0..count {
-                                    items.push(
-                                        interp
-                                            .get_property(&object, &index.to_string())?
-                                            .unwrap_or(Value::Undefined),
-                                    );
+                                    let value = interp
+                                        .get_property(&object, &index.to_string())?
+                                        .unwrap_or(Value::Undefined);
+                                    interp.try_push(&mut items, value)?;
                                 }
                             }
                         }
@@ -1503,8 +1511,12 @@ impl Elements {
     }
 
     /// Every element as it stands right now, for the methods that permute their input.
-    fn to_vec(&self) -> Vec<Value> {
-        self.iter().map(|(_, value)| value).collect()
+    fn to_vec(&self, interp: &mut Interp<'_>) -> JsResult<Vec<Value>> {
+        let mut out = interp.try_vec_with_capacity(self.length)?;
+        for (_, value) in self.iter() {
+            interp.try_push(&mut out, value)?;
+        }
+        Ok(out)
     }
 }
 
@@ -1890,7 +1902,8 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         // unit. A surrogate pair therefore becomes two lone surrogates
         // (`from/from-string`, and the mirror in `Array.from`).
         for unit in text.wtf8().to_units() {
-            items.push(interp.string_wtf8(crate::value::Wtf8::from_units(&[unit])));
+            let element = interp.string_wtf8(crate::value::Wtf8::from_units(&[unit]));
+            interp.try_push(&mut items, element)?;
         }
     } else if let Some(object) = source.as_object().cloned() {
         // `ToIndex(Get(items, "length"))` — a throwing `valueOf` there must propagate
@@ -2401,7 +2414,7 @@ fn filter(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
             this_arg.clone(),
         )?;
         if keep.to_boolean() {
-            out.push(value);
+            interp.try_push(&mut out, value)?;
         }
     }
     Ok(Value::Object(species_create(
@@ -2432,7 +2445,10 @@ fn reduce_with(
         .ok_or_else(|| interp.type_error("not a typed array"))?;
     let (elements, _) = view_parts(interp, &this, Access::Read)?;
     let callback = typed_callback(interp, args)?;
-    let mut indices: Vec<usize> = (0..elements.len()).collect();
+    let mut indices: Vec<usize> = interp.try_vec_with_capacity(elements.len())?;
+    for index in 0..elements.len() {
+        interp.try_push(&mut indices, index)?;
+    }
     if right_to_left {
         indices.reverse();
     }
@@ -2500,7 +2516,10 @@ fn find_with(
     let (elements, _) = view_parts(interp, &this, Access::Read)?;
     let callback = typed_callback(interp, args)?;
     let this_arg = crate::builtins::array::callback_this(args);
-    let mut indices: Vec<usize> = (0..elements.len()).collect();
+    let mut indices: Vec<usize> = interp.try_vec_with_capacity(elements.len())?;
+    for index in 0..elements.len() {
+        interp.try_push(&mut indices, index)?;
+    }
     if from_end {
         indices.reverse();
     }
@@ -2608,8 +2627,21 @@ fn search(
     };
     let mut order: Vec<usize> = match start {
         None => Vec::new(),
-        Some(start) if from_end => (0..=start.min(length.saturating_sub(1))).rev().collect(),
-        Some(start) => (start..length).collect(),
+        Some(_) if length == 0 => Vec::new(),
+        Some(start) => {
+            let last = start.min(length.saturating_sub(1));
+            let mut order = interp.try_vec_with_capacity(last + 1)?;
+            if from_end {
+                for index in (0..=last).rev() {
+                    interp.try_push(&mut order, index)?;
+                }
+            } else {
+                for index in start..length {
+                    interp.try_push(&mut order, index)?;
+                }
+            }
+            order
+        }
     };
     if length == 0 {
         order.clear();
@@ -2652,7 +2684,7 @@ fn reverse(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
     let (elements, element_type) = view_parts(interp, &this, Access::Write)?;
-    let mut items = elements.to_vec();
+    let mut items = elements.to_vec(interp)?;
     items.reverse();
     let elements = items;
     write_back(interp, &object, element_type, &elements)?;
@@ -2665,7 +2697,7 @@ fn sort(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         .cloned()
         .ok_or_else(|| interp.type_error("not a typed array"))?;
     let (elements, element_type) = view_parts(interp, &this, Access::Write)?;
-    let mut elements = elements.to_vec();
+    let mut elements = elements.to_vec(interp)?;
     // The buffer the comparator's run has to watch: §23.2.3.29 step 2.b checks it after
     // every `ToNumber`, so a `transfer()` inside the comparator is reported there.
     let Some((buffer, ..)) = object.typed_array_parts() else {
@@ -2712,7 +2744,7 @@ fn merge_sort_typed(
     let mut right = items.split_off(mid);
     merge_sort_typed(interp, items, comparator, buffer)?;
     merge_sort_typed(interp, &mut right, comparator, buffer)?;
-    let mut merged = Vec::with_capacity(items.len() + right.len());
+    let mut merged = interp.try_vec_with_capacity(items.len() + right.len())?;
     let mut left_iter = std::mem::take(items).into_iter().peekable();
     let mut right_iter = right.into_iter().peekable();
     loop {
@@ -2816,9 +2848,10 @@ fn copy_within(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     let count = (source_end - start).min(length_i - target).max(0) as usize;
     // A temporary, because the ranges may overlap: `copyWithin(0, 1)` would otherwise read
     // values it had already overwritten.
-    let source: Vec<Value> = (0..count)
-        .map(|offset| elements.get(start as usize + offset))
-        .collect();
+    let mut source: Vec<Value> = interp.try_vec_with_capacity(count)?;
+    for offset in 0..count {
+        interp.try_push(&mut source, elements.get(start as usize + offset))?;
+    }
     // Written straight into the buffer rather than through a value vector: the conversions
     // may have *grown* the buffer, so a destination index can legitimately be past the
     // length the method started with, and `write_element` is what knows to drop a write
@@ -2914,9 +2947,11 @@ fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     // over `k < len` — so an index that only became valid because the buffer grew matches no
     // `k` at all and changes nothing (`with/index-validated-against-current-length`, where
     // `ta.with(4, …)` on a 2-element record answers a 2-element copy).
-    let mut items: Vec<Value> = (0..len)
-        .map(|k| object.typed_array_element(k).unwrap_or(Value::Undefined))
-        .collect();
+    let mut items: Vec<Value> = interp.try_vec_with_capacity(len)?;
+    for k in 0..len {
+        let value = object.typed_array_element(k).unwrap_or(Value::Undefined);
+        interp.try_push(&mut items, value)?;
+    }
     if index < len {
         items[index] = numeric;
     }
@@ -2925,7 +2960,7 @@ fn with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
 
 fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (elements, element_type) = view_parts(interp, &this, Access::Read)?;
-    let mut items = elements.to_vec();
+    let mut items = elements.to_vec(interp)?;
     items.reverse();
     // §23.2.3.29 step 3 is `TypedArrayCreateSameType`, **not** `TypedArraySpeciesCreate`: the
     // intrinsic constructor for the element type is used directly, so `constructor` and
@@ -2937,7 +2972,8 @@ fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
 fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (elements, element_type) = view_parts(interp, &this, Access::Read)?;
     // Reuse `sort` by handing it a fresh view of the same contents.
-    let copy = new_view(interp, element_type, &elements.to_vec())?;
+    let contents = elements.to_vec(interp)?;
+    let copy = new_view(interp, element_type, &contents)?;
     sort(interp, Value::Object(copy.clone()), args)?;
     Ok(Value::Object(copy))
 }

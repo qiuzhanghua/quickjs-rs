@@ -3438,6 +3438,25 @@ impl JsObject {
         }
     }
 
+    /// The same snapshot as [`Self::array_elements`], with a fallible reservation.
+    ///
+    /// `elements.clone()` reserves the whole length with a raw `Vec::with_capacity`, so a
+    /// builtin that snapshots a script-sized array would abort rather than let the caller
+    /// turn the refusal into `InternalError: out of memory`. The public method keeps its
+    /// total signature for direct callers.
+    pub(crate) fn try_array_elements(
+        &self,
+    ) -> Result<Option<Vec<Value>>, std::collections::TryReserveError> {
+        let data = self.data.borrow();
+        let ObjectKind::Array { elements, .. } = &data.kind else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(elements.len())?;
+        out.extend(elements.iter().cloned());
+        Ok(Some(out))
+    }
+
     /// Every own key with its descriptor, array indices included.
     ///
     /// [`JsObject::own_property_keys`] answers the same question without the
@@ -4660,13 +4679,27 @@ impl JsObject {
     /// `count` indices one at a time is quadratic, and the TypedArray constructor from an
     /// array-like (`{length: 10000, 0: …}`) does exactly that.
     pub fn indexed_data_snapshot(&self, count: usize) -> Option<Vec<Value>> {
+        self.try_indexed_data_snapshot(count).ok().flatten()
+    }
+
+    /// The same snapshot as [`Self::indexed_data_snapshot`], with a fallible reservation.
+    ///
+    /// `count` comes from the source's `length`, so the placeholder vector is a script-sized
+    /// allocation: the public snapshot keeps its total signature, and the builtin that needs
+    /// the answer turns a refusal into `InternalError: out of memory`.
+    pub(crate) fn try_indexed_data_snapshot(
+        &self,
+        count: usize,
+    ) -> Result<Option<Vec<Value>>, std::collections::TryReserveError> {
         if !matches!(self.data.borrow().kind, ObjectKind::Ordinary) {
-            return None;
+            return Ok(None);
         }
         // Placeholder keeps the slot assignment below honest: a duplicate index or a hole
         // leaves one behind, and the result is then `None`.
         let missing = Value::Hole;
-        let mut out = vec![missing.clone(); count];
+        let mut out = Vec::new();
+        out.try_reserve_exact(count)?;
+        out.resize(count, missing);
         let data = self.data.borrow();
         for (key, property) in &data.props {
             let PropertyKey::String(text) = key else {
@@ -4682,18 +4715,21 @@ impl JsObject {
             // An accessor has to run through `get_property`; a `Hole` value means the
             // table has no real value to hand over.
             if property.getter.is_some() || property.setter.is_some() {
-                return None;
+                return Ok(None);
             }
-            let value = property.value.clone()?;
+            let Some(value) = property.value.clone() else {
+                return Ok(None);
+            };
             if matches!(value, Value::Hole) {
-                return None;
+                return Ok(None);
             }
             out[index] = value;
         }
-        out.iter()
+        Ok(out
+            .iter()
             .any(|value| matches!(value, Value::Hole))
             .then_some(())
-            .map_or(Some(out), |_| None)
+            .map_or(Some(out), |_| None))
     }
 }
 
