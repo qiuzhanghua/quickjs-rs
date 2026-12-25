@@ -121,8 +121,8 @@ crates published at `1.0.1`. It carries the corrected crate READMEs and bench re
 published packages. It changes no API, C ABI, engine semantics, or test262 numbers; the
 `1.0.0` evidence above remains the record for condition 5.
 
-The `1.0.2` release (2026-12-25) is the P5 S1.3 allocation-failure patch. Annotated tag
-`v1.0.2` and GitHub release
+The `1.0.2` release (2026-12-25) is the P5 S1.3 allocation-failure patch. Release commit
+`f7c00b3`, annotated tag `v1.0.2`, and GitHub release
 <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.2> are in place; all seven
 crates published at `1.0.2`. It makes the script-scaled allocations of C2–C10 (dense array
 elements, property table, `Map`/`Set` entries, string payloads, lexer/parser, compiler,

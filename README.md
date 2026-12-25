@@ -48,8 +48,8 @@
   1.0 的公开 API、C ABI、引擎语义与 test262 数字均不变；修正 crate README 的 1.0 状态、
   安装示例与 1.0.0 验收记录中的 bench 表述：① 14/14 至少 0.10×、最慢
   `property:polymorphic` 0.14×，③ 仍 exit 4（2 条低于记录值，已豁免、仅作诊断）。
-  1.0.0 的 tag 与已发布包内旧文档不可修改，本 patch 不移动它；crates.io 的最新版本
-  `1.0.1` 已携带更正的 README。发布链验证记录见 [`handoff.md`](handoff.md)。
+  1.0.0 的 tag 与已发布包内旧文档不可修改，本 patch 不移动它；crates.io 上的 `1.0.1`
+  起已携带更正的 README。发布链验证记录见 [`handoff.md`](handoff.md)。
 - 📌 **v1.0.0**（major，**已发布 2026-12-23**）—— **1.0 API 冻结后的第一个稳定版。** 冻结基线仍是
   `docs/api-surface.txt` 的 **4194 个 promised items**（1180 个内部项），没有删除、改名或
   收紧任何承诺；C ABI 的 223 个 `extern "C"` 导出不变。1.0 的五项关闭条件中，API 冻结、

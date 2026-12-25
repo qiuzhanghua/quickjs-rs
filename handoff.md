@@ -6,9 +6,9 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v1.0.2**（2026-12-25：P5 S1.3 分配失败边界 patch；annotated tag
-  `v1.0.2`；GitHub release、七个 crate 与干净安装冒烟均已校验，验证记录见下方与
-  `/tmp/v1.0.2-*.log`）。它把 C2–C10 的脚本可放大分配改为可 catch 的
+- **最后一个发布是 v1.0.2**（2026-12-25：P5 S1.3 分配失败边界 patch；发布提交 `f7c00b3`，
+  annotated tag `v1.0.2`；GitHub release、七个 crate 与干净安装冒烟均已校验，验证记录
+  见下方与 `/tmp/v1.0.2-*.log`）。它把 C2–C10 的脚本可放大分配改为可 catch 的
   `InternalError: out of memory`；公开 API（4194 promised 不变）、C ABI（223 个导出不变）
   与 test262 数字均不变（内部项 1125 → 1180），C1 `Gc::new` 与 C11/C12 仍是明确的保留
   abort 边界（[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）。
@@ -30,6 +30,18 @@
 - 工作树：v1.0.2 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；`main` 与
   `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。1.0.0 时的条件 5 与 1.0.1 的发布记录
   也都是由发布后的文档提交补上，操作相同。
+- 发布校验（2026-12-25，v1.0.2）：annotated tag `v1.0.2`（对象
+  `12a5ef0fcf058fcb5ce63bb846bf2aae99449c7a`）→ release commit
+  `f7c00b3fba508857d2b793253b777e8bd371e751`，已推到 `gh` 与 `gitee`；GitHub release
+  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.2>；七个 crate 的 crates.io
+  API 逐项确认 `1.0.2` 且未 yank（`/tmp/v1.0.2-cratesio.log`）；干净安装冒烟在独立临时项目
+  `/tmp/v1.0.2-smoke`、独立 `CARGO_HOME=/tmp/v1.0.2-cargo-home` 中只依赖 crates.io 的
+  `=1.0.2` 包（无 path），`quickjs-pure` 编译并运行通过（`2-4-6`），`quickjs-intl`
+  编译并调用通过、`quickjs-capi` 编译通过，cargo metadata 确认七个包来源均为 crates.io
+  （`/tmp/v1.0.2-install-smoke.log`）。发布中断与恢复：`release.sh` 把 tag 推到分支的
+  `branch.main.remote`（这里是 `gitee`），随后 `gh release create` 因 tag 尚未在 GitHub 上
+  而失败；手动 `git push gh main && git push gh v1.0.2` 后重跑 `release.sh`，它跳过已存在
+  的 tag/push，创建 release 并发布七个 crate，未移动或重建 tag（`/tmp/v1.0.2-release.log`）。
 - S1 整批验收（2026-12-25，随 v1.0.2 发布）：默认 `test/built-ins` 18406/18406 对
   `docs/test262-baseline.txt.gz` 差分 +0/−0、`test/language` 23740/23740 对
   `docs/test262-language-baseline.txt.gz` 差分 +0/−0；`test/staging` 1348/1384 对参考实现
@@ -44,9 +56,9 @@
   API 逐项确认 `1.0.1` 且未 yank（`/tmp/v1.0.1-cratesio.log`）；干净安装冒烟在独立临时
   项目/独立 `CARGO_HOME` 中只依赖 crates.io 的 `=1.0.1` 包（无 path），`quickjs-pure` 编译
   并运行通过，`quickjs-capi` 与 `quickjs-intl` 编译通过，cargo metadata 确认七个包来源均为
-  crates.io（`/tmp/v1.0.1-install-smoke.log`）。crates.io 的最新版本为 `1.0.1`，
+  crates.io（`/tmp/v1.0.1-install-smoke.log`）。当时 crates.io 的最新版本为 `1.0.1`，
   `quickjs-pure` 1.0.1 的 README Status 已为 `1.0 API frozen 2026-12-23.`；1.0.0 页面仍保留
-  旧 README，不能修改。
+  旧 README，不能修改。当前最新版本是 1.0.2。
 - 发布校验（2026-12-23，v1.0.0）：annotated tag `v1.0.0` → release commit `0345967`；
   GitHub release <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.0>；七个 crate
   的 crates.io API 逐项确认 `1.0.0` 且未 yank；干净安装冒烟在独立临时项目/独立
@@ -173,7 +185,7 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 | **v0.29.17** | **P3 S3：执行期与资源压力 fuzz，P3 完成**：默认 `runtime_fuzz` 用 30 个压力片段 + 96 个种子变异 case，加 4 条定向测试，覆盖内存/栈/interrupt 预算；修生成器/async 原生栈溢出、GC 深链递归释放、ArrayBuffer/TypedArray 记账与长度边界、bjson 反序列化 OOM 和 C 分配失败恢复；新增可选 `scripts/fuzz-execute.py` | `./scripts/check.sh` exit 0；bjson 10、symbols 31、gc 26（cycles 12 / deterministic 10 / trace 4）、limits 14、runtime_fuzz 5 passed；`test262`：built-ins 18406/18406、language 23740/23740、intl402 3386/3394 逐用例与 v0.29.16 +0/−0；staging 1348/1384（outcome 与 v0.29.15 基线相同，38 ours ahead、36 both-fail、parity gap 0）；1,000 case 执行 fuzz 0 findings |
 | **v0.29.18** | **P4 S1：`global:write` 收口，NFR-2 的 0.15× 阶段完成**：`put_global` 借用代码对象里固定不变的全局名，不再每次写入都克隆 `String`，普通 `var` 不再查 `lexical_consts`；没有 `with`/`eval` 环境时先走纯净全局写缓存，未命中回落完整路径。**没有引入 `unsafe`**，未改派发、取指、参数缓冲或帧缓存 | `./scripts/check.sh` exit 0；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 通过（`global:write` 428 → 330 ms、0.14× → **0.20×**，14/14 达 0.15×，③ 无回退）；`built-ins` 18406/18406、`language` 23740/23740、`intl402` 3386/3394（8 条已知 CLDR）；`staging` ours 1348/1384、ref 1310/1383，parity gap 0、ours ahead 38、both fail 36 |
 | **v0.29.19** | **P4 S2：11 条低于 0.25× 的成本测量与 no-go**：新增可重放的 records/分配/profile/成本脚本与两份 TSV，记录逐 case 的指令、周期、IPC、分配、墙钟、自耗和共享桶；按判据判 no-go，S3 未授权。**没有引擎改动**，`0.25×` 仍为 3/14 | `./scripts/check.sh` exit 0；`test262` built-ins 18406/18406、language 23740/23740、intl402 3386/3394（8 条已知 CLDR）、staging 1348/1384，四个套件逐用例与 v0.29.18 完全相同（parity gap 0）；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 本机多次 exit 4，最后一次完整运行 `dispatch:empty-loop` 0.75×（记录 0.92×）、`call:recursion` 0.16×（记录 0.20×）、`string:concat` 0.60×（记录 0.76×）低于容差下限，其余 11 条通过；v0.29.18 tag 同样重建 empty-loop 也是 0.76×，不是本版引擎回退；14/14 仍 ≥0.15×、`0.25×` 仍为 3/14 |
-| **v1.0.2** | **P5 S1.3：分配失败边界 patch**：C2 稠密数组、C3 属性表、C4 `Map`/`Set`、C5 字符串、C6 解析、C7 编译、C8 RegExp、C9 批量临时数组、C10 调用帧/参数的分配失败改为可 catch 的 `InternalError: out of memory`；公开 API/C ABI/test262 数字不变，内部项 1125 → 1180；C1 `Gc::new` 与 C11/C12 是保留 abort 边界 | 发布提交见 `git log`，annotated tag `v1.0.2`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.2)；七个 1.0.2 crate 未 yank；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；S1 整批验收：两个主套件逐用例 +0/−0、staging parity gap 0、intl402 与实验模式无新增差异；bench ① 14/14 ≥0.10×、③ exit 4；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1180 internal |
+| **v1.0.2** | **P5 S1.3：分配失败边界 patch**：C2 稠密数组、C3 属性表、C4 `Map`/`Set`、C5 字符串、C6 解析、C7 编译、C8 RegExp、C9 批量临时数组、C10 调用帧/参数的分配失败改为可 catch 的 `InternalError: out of memory`；公开 API/C ABI/test262 数字不变，内部项 1125 → 1180；C1 `Gc::new` 与 C11/C12 是保留 abort 边界 | 发布提交 `f7c00b3`，annotated tag `v1.0.2`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.2)；七个 1.0.2 crate 未 yank；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；S1 整批验收：两个主套件逐用例 +0/−0、staging parity gap 0、intl402 与实验模式无新增差异；bench ① 14/14 ≥0.10×、③ exit 4；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1180 internal |
 | **v1.0.1** | **文档修正 patch**：把 1.0.0 之后的 crate README/bench 文档更正装进发布包；没有引擎、公开 API、C ABI 或 test262 数字改动 | 发布提交 `8147aae`，annotated tag `v1.0.1`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.1)；七个 1.0.1 crate 未 yank；crates.io 最新版本 1.0.1，`quickjs-pure` 1.0.1 的 README Status 已是 `1.0 API frozen 2026-12-23.`；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1125 internal |
 | **v1.0.0** | **P5 S0：API 冻结后的第一个稳定版，条件 5 关闭**：API surface 冻结在 4194 promised / 1125 internal；C ABI 223 个导出不变；`Date.prototype.toTemporalInstant` 仅在 `temporal` + `--experimental` 可见；NFR-2 ③ 豁免为 1.0 门禁、仅作诊断 | 发布提交 `0345967`，annotated tag `v1.0.0`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.0)；七个 1.0.0 crate 未 yank；干净安装冒烟（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 cargo metadata 来源校验通过；`./scripts/check.sh` exit 0、API 4194 promised + 1125 internal、verify-claims 47/47；test262 口径与 v0.29.19 相同（built-ins 18406/18406、language 23740/23740、intl402 3386/3394、staging 1348/1384）；bench ① 14/14 ≥0.10×、最慢 0.14×，③ exit 4（2 条低于记录值）；已发布 tag/包内旧 bench 表述不可改，GitHub release notes 与 main 已更正 |
 
@@ -217,9 +229,9 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 ## 3. 下一块的优先级
 
 1.0.0 的发布门（条件 5）已完成并关闭；S0 完成记录与 S1–S4 提案见
-[`docs/p5-plan.md`](docs/p5-plan.md)；**S1.1–S1.2 已完成；S1.3 已获授权，按类修复进行中
-(C2、C3、C4、C5、C6 已完成）；S1.4 与 S2–S4 没有授权，不自动开始其中任何一批**。下面讨论的缺口仍不进
-这份提案。
+[`docs/p5-plan.md`](docs/p5-plan.md)；**S1.1–S1.3 已完成（C2–C10 全部修复并注入验证），
+S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布；S1.4 与 S2–S4 没有授权，不自动开始其中
+任何一批**。下面讨论的缺口仍不进这份提案。
 
 **分母里没有失败可聚了**——`test/language` 23740/23740。所以这一节从「修什么」变成
 「还能往哪儿走」，以及「哪些东西不许动」。
