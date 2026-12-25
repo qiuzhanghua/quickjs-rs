@@ -4481,12 +4481,13 @@ impl<'a> Interp<'a> {
             }
             Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
-        let mut code = match js_compile::compile_script_with_source(&program, source) {
+        let mut code = match js_compile::compile_script_with_source_fallible(&program, source) {
             Ok(code) => code,
-            Err(error) => {
+            Err(js_parse::ParseFail::Syntax(error)) => {
                 let message = format!("builtin source does not compile: {}", error.message);
                 return Err(Signal::Throw(self.make_error("InternalError", &message)));
             }
+            Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
         // The frame has to name something, and `<builtin>` is what a stack trace through
         // this code should say.
@@ -4653,9 +4654,9 @@ impl<'a> Interp<'a> {
             }
             Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
-        let mut compiled = match js_compile::compile_script(&program) {
+        let mut compiled = match js_compile::compile_script_fallible(&program) {
             Ok(compiled) => compiled,
-            Err(error) => {
+            Err(js_parse::ParseFail::Syntax(error)) => {
                 return Err(Signal::Throw(self.syntax_error_at(
                     file,
                     error.span.start.line,
@@ -4663,6 +4664,7 @@ impl<'a> Interp<'a> {
                     &error.message,
                 )));
             }
+            Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
         compiled.set_filename(file);
         self.run_script_with_this(compiled, this)
@@ -4767,7 +4769,7 @@ impl<'a> Interp<'a> {
             Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
         let is_eval_body = self.compiling_eval_body;
-        let mut compiled = match js_compile::compile_eval_with_private_source(
+        let mut compiled = match js_compile::compile_eval_with_private_source_fallible(
             &program,
             &private,
             async_body,
@@ -4779,7 +4781,7 @@ impl<'a> Interp<'a> {
             // A construct the compiler does not handle yet is reported the same way a
             // parse error is: it happens before anything runs, so the trace is the
             // position in the source followed by the caller.
-            Err(error) => {
+            Err(js_parse::ParseFail::Syntax(error)) => {
                 return Err(Signal::Throw(self.syntax_error_at(
                     file,
                     error.span.start.line,
@@ -4787,6 +4789,7 @@ impl<'a> Interp<'a> {
                     &error.message,
                 )));
             }
+            Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
         compiled.set_filename(file);
         Ok(compiled)

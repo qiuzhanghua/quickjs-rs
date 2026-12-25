@@ -41,6 +41,9 @@ const PAD_LENGTH: usize = 1 << 21;
 /// An eval source of `"a;".repeat(400000)` is 800 KB, so the copy into the parser's input
 /// fits below this threshold; the parser's own statement vector then grows past 2 MiB.
 const PARSE_ALLOCATION: usize = 1 << 21;
+/// The compile tables of `"x?.a?.b;".repeat(20000)` reach a 20 MiB chain vector while the
+/// parser's own tables stay under 3 MiB, so a 4 MiB threshold isolates the compile phase.
+const COMPILE_ALLOCATION: usize = 1 << 22;
 
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
@@ -293,6 +296,53 @@ fn parse_source_failure_is_catchable() {
     assert_child_ok(&output, "parse-eval");
 }
 
+/// C7: compiling a parsed program whose compiler tables outgrow the injector's threshold
+/// must throw a catchable `InternalError`, not abort the host inside the compiler.
+#[test]
+fn compile_source_failure_is_catchable() {
+    let output = run_child("compile-eval");
+    assert_child_ok(&output, "compile-eval");
+}
+
+/// C7: the source is built and parsed without the trigger armed. Optional chains keep the
+/// parser's tables under the 4 MiB threshold while the compiler's operand and constant
+/// vectors cross it, so the refusal lands in a `try_push`/`try_collect_result` inside
+/// `compile_script_fallible` and the engine turns it into `InternalError: out of memory`.
+fn child_compile_eval() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.src = "x?.a?.b;".repeat(20000);
+               (function () {
+                   try {
+                       eval(src);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(COMPILE_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the compiler's allocation failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=compile-eval");
+}
+
 /// C6: the eval source is built before the window opens, so the failing allocation is the
 /// parser's own: a 400,000-statement script's body vector grows past 2 MiB inside
 /// `try_push`, which reports `ParseFail::OutOfMemory` and the engine turns it into
@@ -361,6 +411,7 @@ fn child_case_driver() {
         "prop-growth" => child_prop_growth(),
         "prop-define" => child_prop_define(),
         "parse-eval" => child_parse_eval(),
+        "compile-eval" => child_compile_eval(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }

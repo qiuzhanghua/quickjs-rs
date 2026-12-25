@@ -678,10 +678,13 @@ impl<'a> Interp<'a> {
                 return Err(self.out_of_memory());
             }
         };
-        let mut code = match js_compile::compile_module_with_source(&program, source) {
+        let mut code = match js_compile::compile_module_with_source_fallible(&program, source) {
             Ok(code) => code,
-            Err(error) => {
+            Err(js_parse::ParseFail::Syntax(error)) => {
                 return Err(Signal::Throw(self.syntax_error_plain(&error, &loaded.name)));
+            }
+            Err(js_parse::ParseFail::OutOfMemory) => {
+                return Err(self.out_of_memory());
             }
         };
         code.set_filename(&loaded.name);

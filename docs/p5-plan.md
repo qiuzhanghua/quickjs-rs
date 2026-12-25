@@ -4,7 +4,7 @@
 
 本文写于 2026-12-23。**2026-12-23 用户明确授权了 S0 的完整发布**，S0 已完成；同日稍后
 又明确授权 **P5 S1.1–S1.2**，这两项已完成；随后授权 **S1.3 按类修复**，正在进行（C2、
-C3、C4、C5、C6 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
+C3、C4、C5、C6、C7 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
 它把 1.0.0 发布（关闭条件 5）和发布后的首批开发放在同一条线上，因为后者应当等发布门关上
 之后再做。
 
@@ -24,7 +24,7 @@ C3、C4、C5、C6 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是�
   与 C5 字符串已完成；S1.4 仍未授权。**
 
 **S0 与 S1.1–S1.2 已于 2026-12-23 获授权并完成，S1.3 已获授权并正在按类推进（C2、C3、C4、
-C5、C6 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
+C5、C6、C7 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
 
 ## 当前基线（2026-12-23）
 
@@ -252,9 +252,22 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   共 22 个测试）。`ParseFail::Syntax` 装箱后 debug 解析深度回到 150、release 1672（基线
   112/1548），`DEFAULT_MAX_DEPTH` 不变。保留边界（公开 total 入口、C12 文案、`quickjs-aot`
   构建期入口、C7 编译缓冲）见清单 C6 记录。
+- **C7 编译（2026-12-25，完成）**：`quickjs-compile` 新增内部 `alloc.rs`（`try_push` /
+  `tvec!` / `try_collect_result` / `try_format` / `try_string` / `try_map_insert` 等，统一
+  报告 `ParseFail::OutOfMemory`），`Compiler` 的指令、常量池、atom、变量/闭包/块/标签/
+  eval-site 表、`ClassPlan`、模块 meta、AST 深拷贝（`TryClone`）与名字格式化全部可失败；
+  `Function::try_clone` 的 `positions` 也改走 fallible。公开 `compile_*` 与
+  `Compiler::compile` 签名不变、分配失败仍 abort；新增 `#[doc(hidden)]` 的 `*_fallible`
+  入口，`quickjs-pure` 的 `disassemble_source`/`eval_detailed`/`eval_in`、interp 的三处
+  脚本编译、模块编译与 Function/generator 构造器改调它们并映射为可 catch 的
+  `InternalError: out of memory`。`alloc_failure` 增加
+  `compile_source_failure_is_catchable`（`compile-eval` 子进程用例，当前共 23 个测试；
+  解析表峰值 < 3 MiB，编译期向量越过 4 MiB 阈值）。保留边界（每个编译函数的
+  `Box<Function>` 单元、`number_to_string` 文案、公开 total 入口、`quickjs-aot` 构建期
+  路径）见清单 C7 记录。
 - 验收：`./scripts/check.sh` exit 0（verify-claims 47/47、api-surface 4194 promised +
   1157 internal、lang-diff 91/97、realworld 2 passed / 0 differ）。
-- **剩余**：C7 编译、C8
+- **剩余**：C8
   RegExp、C9 批量临时数组、C10 调用帧/参数；C1 仍留给 S1.4。S1 整批验收（含两个主套件、
   staging、intl402 与实验模式无新增差异）尚未完成。
 

@@ -21,6 +21,7 @@
 //! differential test compares disassembly with the reference opcode by opcode, so
 //! an unnecessary `dup` or a differently chosen short form shows up immediately.
 
+use crate::alloc::TryClone;
 use crate::bytecode::LineCol;
 use crate::bytecode::{
     ANONYMOUS_BINDING, Atom, ClosureType, ClosureVar, Constant, EvalPrivate, EvalPrivateKind,
@@ -34,7 +35,30 @@ use js_parse::Span;
 use js_parse::SyntaxError;
 use js_parse::Wtf8;
 use js_parse::ast::{self, *};
+use js_parse::{PResult, ParseFail};
 use std::collections::{HashMap, HashSet};
+
+/// A compile-time `SyntaxError` in the fallible path.
+#[inline(never)]
+fn fail(message: &str, span: Span) -> ParseFail {
+    ParseFail::Syntax(Box::new(SyntaxError::new(message, span)))
+}
+
+/// Abort the way a raw `Vec::push` / `Box::new` would have, for the total public API.
+///
+/// The promised entry points (`compile_script`, `compile_module`, `Compiler::compile`, …)
+/// keep their `Result<_, SyntaxError>` signatures, so a refusal from the internal fallible
+/// path turns into the historical `handle_alloc_error`; the hidden `*_fallible` entry points
+/// report `ParseFail::OutOfMemory` so the engine can raise its catchable `InternalError`.
+pub(crate) fn abort_on_alloc_failure<T>(result: PResult<T>) -> Result<T, SyntaxError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(ParseFail::Syntax(error)) => Err(*error),
+        Err(ParseFail::OutOfMemory) => {
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<u64>())
+        }
+    }
+}
 
 /// A label id, local to the function being compiled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,8 +160,8 @@ const PARAM_SCOPE: u64 = u64::MAX - 4;
 ///
 /// It has to be a name no source can produce, because a script may declare anything: the
 /// angle brackets keep it out of the identifier grammar, exactly like `<ret>`.
-fn using_method_name(name: &str) -> String {
-    format!("<using.method {name}>")
+fn using_method_name(name: &str) -> PResult<String> {
+    crate::alloc::try_format(format_args!("<using.method {name}>"))
 }
 
 /// The `blocks` parent sentinel for "this block has no enclosing block".
@@ -167,6 +191,34 @@ enum Op {
     AtomId(u32),
     /// A resolved slot.
     Slot(Slot),
+}
+
+impl crate::alloc::TryClone for Op {
+    fn try_clone(&self) -> PResult<Op> {
+        Ok(match self {
+            Op::Int(value) => Op::Int(*value),
+            Op::Label(label) => Op::Label(*label),
+            Op::Const(index) => Op::Const(*index),
+            Op::Atom(atom) => Op::Atom(atom.try_clone()?),
+            Op::AtomId(index) => Op::AtomId(*index),
+            Op::Slot(slot) => Op::Slot(*slot),
+        })
+    }
+}
+
+impl crate::alloc::TryClone for JumpTarget {
+    fn try_clone(&self) -> PResult<JumpTarget> {
+        Ok(JumpTarget {
+            names: self.names.try_clone()?,
+            break_label: self.break_label,
+            continue_label: self.continue_label,
+            drop_count: self.drop_count,
+            finally_label: self.finally_label,
+            is_regular_stmt: self.is_regular_stmt,
+            has_iterator: self.has_iterator,
+            is_async_iterator: self.is_async_iterator,
+        })
+    }
 }
 
 /// Where a resolved variable lives.
@@ -408,7 +460,7 @@ fn define_method_flags(kind: PropertyKind) -> i32 {
 /// The `Result` is kept because the call sites are in a `?` chain, and a key conversion
 /// that could still fail (a non-finite value from a source literal, which the lexer does
 /// not produce) belongs on the same path as the rest of a property name's errors.
-fn numeric_key_text(value: f64, _span: Span) -> Result<String, SyntaxError> {
+fn numeric_key_text(value: f64, _span: Span) -> PResult<String> {
     Ok(crate::number::number_to_string(value))
 }
 
@@ -416,7 +468,11 @@ fn numeric_key_text(value: f64, _span: Span) -> Result<String, SyntaxError> {
 ///
 /// Recurses down the left spine only: `((a || b) || c)` contributes `a`, `b`, then
 /// the caller appends `c`. A node with a different operator is one operand.
-fn collect_same_operator<'a>(op: LogicalOp, expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+fn collect_same_operator<'a>(
+    op: LogicalOp,
+    expr: &'a Expr,
+    out: &mut Vec<&'a Expr>,
+) -> PResult<()> {
     if let ExprKind::Logical {
         op: inner_op,
         left,
@@ -424,11 +480,12 @@ fn collect_same_operator<'a>(op: LogicalOp, expr: &'a Expr, out: &mut Vec<&'a Ex
     } = &expr.kind
         && *inner_op == op
     {
-        collect_same_operator(op, left, out);
-        out.push(right);
-        return;
+        collect_same_operator(op, left, out)?;
+        crate::alloc::try_push(out, right)?;
+        return Ok(());
     }
-    out.push(expr);
+    crate::alloc::try_push(out, expr)?;
+    Ok(())
 }
 
 /// The jump a logical assignment or `??` takes when the value is kept.
@@ -1018,7 +1075,7 @@ impl ClassPlan {
     /// `class C { #m(){} #x = 1 }` declares `#m` before `#x`, and a setter adds `#a<set>`
     /// immediately after `#a`. Getting this order wrong renumbers every slot in the class and
     /// the disassembly stops matching even when every instruction is right.
-    fn build(class: &Class) -> ClassPlan {
+    fn build(class: &Class) -> PResult<ClassPlan> {
         let mut plan = ClassPlan::default();
         let mut instance_keys = 0usize;
         let mut static_keys = 0usize;
@@ -1030,12 +1087,16 @@ impl ClassPlan {
                     is_static,
                     ..
                 } => {
-                    let name = format!("#{}", ident.name);
+                    let name = crate::alloc::try_format(format_args!("#{}", ident.name))?;
                     let first = !plan.uses.contains_key(&name);
                     if first {
-                        plan.bindings.push(name.clone());
-                        plan.uses.insert(
-                            name.clone(),
+                        crate::alloc::try_push(
+                            &mut plan.bindings,
+                            crate::alloc::try_string(&name)?,
+                        )?;
+                        crate::alloc::try_map_insert(
+                            &mut plan.uses,
+                            crate::alloc::try_string(&name)?,
                             PrivateUse {
                                 kind: match kind {
                                     MethodKind::Get => PrivateKind::Getter,
@@ -1044,12 +1105,15 @@ impl ClassPlan {
                                 },
                                 setter: None,
                             },
-                        );
+                        )?;
                     }
                     match kind {
                         MethodKind::Set => {
-                            let binding = format!("{name}<set>");
-                            plan.bindings.push(binding.clone());
+                            let binding = crate::alloc::try_format(format_args!("{name}<set>"))?;
+                            crate::alloc::try_push(
+                                &mut plan.bindings,
+                                crate::alloc::try_string(&binding)?,
+                            )?;
                             if let Some(use_) = plan.uses.get_mut(&name) {
                                 use_.setter = Some(binding);
                             }
@@ -1078,16 +1142,20 @@ impl ClassPlan {
                     key: PropName::Private(ident),
                     ..
                 } => {
-                    let name = format!("#{}", ident.name);
+                    let name = crate::alloc::try_format(format_args!("#{}", ident.name))?;
                     if !plan.uses.contains_key(&name) {
-                        plan.bindings.push(name.clone());
-                        plan.uses.insert(
+                        crate::alloc::try_push(
+                            &mut plan.bindings,
+                            crate::alloc::try_string(&name)?,
+                        )?;
+                        crate::alloc::try_map_insert(
+                            &mut plan.uses,
                             name,
                             PrivateUse {
                                 kind: PrivateKind::Field,
                                 setter: None,
                             },
-                        );
+                        )?;
                     }
                 }
                 ClassElement::Field {
@@ -1103,13 +1171,16 @@ impl ClassPlan {
                         instance_keys - 1
                     };
                     let binding = computed_field_binding(index_in_half, *is_static);
-                    plan.bindings.push(binding.clone());
-                    plan.computed.insert(index, binding);
+                    crate::alloc::try_push(
+                        &mut plan.bindings,
+                        crate::alloc::try_string(&binding)?,
+                    )?;
+                    crate::alloc::try_map_insert(&mut plan.computed, index, binding)?;
                 }
                 ClassElement::Field { .. } | ClassElement::StaticBlock { .. } => {}
             }
         }
-        plan
+        Ok(plan)
     }
 
     /// How a private name used inside the body compiles, or `None` if no enclosing class
@@ -1140,23 +1211,36 @@ impl Compiler {
         span: Option<(usize, usize)>,
         line: u32,
         column: u32,
-    ) -> Option<String> {
-        let source = self.source.as_ref()?;
-        let span = span?;
+    ) -> PResult<Option<String>> {
+        let Some(source) = self.source.as_ref() else {
+            return Ok(None);
+        };
+        let Some(span) = span else {
+            return Ok(None);
+        };
         let bytes = source.as_bytes();
         let start = span.0;
         let end = span.1;
         if start >= bytes.len() || end > bytes.len() || start >= end {
             let _ = (line, column);
-            return None;
+            return Ok(None);
         }
-        Some(source.get(start..end)?.to_string())
+        let Some(text) = source.get(start..end) else {
+            return Ok(None);
+        };
+        Ok(Some(crate::alloc::try_string(text)?))
     }
 }
 
 /// Compile a script.
 pub fn compile_script(program: &Program) -> Result<CompiledFunction, SyntaxError> {
-    Compiler::new(false).compile(program)
+    abort_on_alloc_failure(compile_script_fallible(program))
+}
+
+/// Compile a script, reporting an allocation refusal as [`ParseFail::OutOfMemory`].
+#[doc(hidden)]
+pub fn compile_script_fallible(program: &Program) -> PResult<CompiledFunction> {
+    Compiler::new(false).compile_fallible(program)
 }
 
 /// Compile a script, keeping its text so `Function.prototype.toString` can answer with
@@ -1169,9 +1253,18 @@ pub fn compile_script_with_source(
     program: &Program,
     source: &str,
 ) -> Result<CompiledFunction, SyntaxError> {
+    abort_on_alloc_failure(compile_script_with_source_fallible(program, source))
+}
+
+/// [`compile_script_with_source`], reporting an allocation refusal.
+#[doc(hidden)]
+pub fn compile_script_with_source_fallible(
+    program: &Program,
+    source: &str,
+) -> PResult<CompiledFunction> {
     let mut compiler = Compiler::new(false);
-    compiler.source = Some(source.to_string());
-    compiler.compile(program)
+    compiler.source = Some(crate::alloc::try_string(source)?);
+    compiler.compile_fallible(program)
 }
 
 /// [`compile_script_with_source`] for a module.
@@ -1179,9 +1272,18 @@ pub fn compile_module_with_source(
     program: &Program,
     source: &str,
 ) -> Result<CompiledFunction, SyntaxError> {
+    abort_on_alloc_failure(compile_module_with_source_fallible(program, source))
+}
+
+/// [`compile_module_with_source`], reporting an allocation refusal.
+#[doc(hidden)]
+pub fn compile_module_with_source_fallible(
+    program: &Program,
+    source: &str,
+) -> PResult<CompiledFunction> {
     let mut compiler = Compiler::new(true);
-    compiler.source = Some(source.to_string());
-    compiler.compile(program)
+    compiler.source = Some(crate::alloc::try_string(source)?);
+    compiler.compile_fallible(program)
 }
 
 /// Compile a script whose top level is the body of an `async` function.
@@ -1192,12 +1294,24 @@ pub fn compile_module_with_source(
 /// `{value: 1}` rather than to `1` — the same shape `std.evalScript(…, {async: true})`
 /// documents.
 pub fn compile_script_suspensible(program: &Program) -> Result<CompiledFunction, SyntaxError> {
-    Compiler::for_suspensible_script().compile(program)
+    abort_on_alloc_failure(compile_script_suspensible_fallible(program))
+}
+
+/// [`compile_script_suspensible`], reporting an allocation refusal.
+#[doc(hidden)]
+pub fn compile_script_suspensible_fallible(program: &Program) -> PResult<CompiledFunction> {
+    Compiler::for_suspensible_script().compile_fallible(program)
 }
 
 /// Compile a module.
 pub fn compile_module(program: &Program) -> Result<CompiledFunction, SyntaxError> {
-    Compiler::new(true).compile(program)
+    abort_on_alloc_failure(compile_module_fallible(program))
+}
+
+/// [`compile_module`], reporting an allocation refusal.
+#[doc(hidden)]
+pub fn compile_module_fallible(program: &Program) -> PResult<CompiledFunction> {
+    Compiler::new(true).compile_fallible(program)
 }
 
 /// Compile a direct `eval` body that inherits private names from its caller.
@@ -1242,7 +1356,32 @@ pub fn compile_eval_with_private(
     eval_body: bool,
     capabilities: EvalCapabilities,
 ) -> Result<CompiledFunction, SyntaxError> {
-    compile_eval_with_private_source(program, private, suspensible, eval_body, capabilities, None)
+    abort_on_alloc_failure(compile_eval_with_private_fallible(
+        program,
+        private,
+        suspensible,
+        eval_body,
+        capabilities,
+    ))
+}
+
+/// [`compile_eval_with_private`], reporting an allocation refusal.
+#[doc(hidden)]
+pub fn compile_eval_with_private_fallible(
+    program: &Program,
+    private: &[EvalPrivate],
+    suspensible: bool,
+    eval_body: bool,
+    capabilities: EvalCapabilities,
+) -> PResult<CompiledFunction> {
+    compile_eval_with_private_source_fallible(
+        program,
+        private,
+        suspensible,
+        eval_body,
+        capabilities,
+        None,
+    )
 }
 
 /// [`compile_eval_with_private`] with the original eval source, so functions created by
@@ -1255,6 +1394,26 @@ pub fn compile_eval_with_private_source(
     capabilities: EvalCapabilities,
     source: Option<&str>,
 ) -> Result<CompiledFunction, SyntaxError> {
+    abort_on_alloc_failure(compile_eval_with_private_source_fallible(
+        program,
+        private,
+        suspensible,
+        eval_body,
+        capabilities,
+        source,
+    ))
+}
+
+/// [`compile_eval_with_private_source`], reporting an allocation refusal.
+#[doc(hidden)]
+pub fn compile_eval_with_private_source_fallible(
+    program: &Program,
+    private: &[EvalPrivate],
+    suspensible: bool,
+    eval_body: bool,
+    capabilities: EvalCapabilities,
+    source: Option<&str>,
+) -> PResult<CompiledFunction> {
     let mut compiler = if suspensible {
         let mut compiler = Compiler::new(false);
         compiler.async_body = true;
@@ -1277,28 +1436,38 @@ pub fn compile_eval_with_private_source(
     // top-level `let` is a global lexical binding; only a real `eval` gets the
     // per-evaluation environment §19.2.1.3 creates.
     compiler.eval_body = eval_body;
-    compiler.source = source.map(str::to_string);
+    compiler.source = match source {
+        Some(text) => Some(crate::alloc::try_string(text)?),
+        None => None,
+    };
     if !private.is_empty() {
-        let scope: std::collections::HashMap<String, PrivateUse> = private
-            .iter()
-            .map(|entry| {
-                (
-                    entry.name.clone(),
-                    PrivateUse {
-                        kind: match entry.kind {
-                            EvalPrivateKind::Field => PrivateKind::Field,
-                            EvalPrivateKind::Method => PrivateKind::Method,
-                            EvalPrivateKind::Getter => PrivateKind::Getter,
-                            EvalPrivateKind::Setter => PrivateKind::Setter,
-                        },
-                        setter: entry.setter.clone(),
+        let mut scope: HashMap<String, PrivateUse> = HashMap::new();
+        scope
+            .try_reserve(private.len())
+            .map_err(|_| ParseFail::OutOfMemory)?;
+        for entry in private {
+            let name = crate::alloc::try_clone(entry.name.as_str())?;
+            let setter = match &entry.setter {
+                Some(text) => Some(crate::alloc::try_clone(text.as_str())?),
+                None => None,
+            };
+            crate::alloc::try_map_insert(
+                &mut scope,
+                name,
+                PrivateUse {
+                    kind: match entry.kind {
+                        EvalPrivateKind::Field => PrivateKind::Field,
+                        EvalPrivateKind::Method => PrivateKind::Method,
+                        EvalPrivateKind::Getter => PrivateKind::Getter,
+                        EvalPrivateKind::Setter => PrivateKind::Setter,
                     },
-                )
-            })
-            .collect();
-        compiler.private_scopes.push(scope);
+                    setter,
+                },
+            )?;
+        }
+        crate::alloc::try_push(&mut compiler.private_scopes, scope)?;
     }
-    compiler.compile(program)
+    compiler.compile_fallible(program)
 }
 
 impl Compiler {
@@ -1340,7 +1509,16 @@ impl Compiler {
     }
 
     /// Compile a whole program into its top-level function.
-    pub fn compile(mut self, program: &Program) -> Result<CompiledFunction, SyntaxError> {
+    pub fn compile(self, program: &Program) -> Result<CompiledFunction, SyntaxError> {
+        abort_on_alloc_failure(self.compile_fallible(program))
+    }
+
+    /// [`Compiler::compile`], reporting an allocation refusal.
+    ///
+    /// Crate-private rather than hidden-public: the promised surface keeps
+    /// `Compiler::compile`, and only the free `*_fallible` entry points above expose the
+    /// fallible path outside the crate.
+    pub(crate) fn compile_fallible(mut self, program: &Program) -> PResult<CompiledFunction> {
         let mut state = FnState::new("<eval>", FunctionKind::Normal);
         // A module body is *not* a script: it has no completion value, so no hidden
         // `<ret>` local and no `put_loc0` before each statement. What it shares with one
@@ -1368,36 +1546,40 @@ impl Compiler {
         // the script's own blocks. A function frame has no `<ret>`, which is why
         // the misalignment only showed up at the top level.
         if !self.module {
-            state.vars.push(VarDef::var("<ret>"));
-            state.var_block.push(FUNCTION_SCOPE);
+            crate::alloc::try_push(&mut state.vars, VarDef::var("<ret>"))?;
+            crate::alloc::try_push(&mut state.var_block, FUNCTION_SCOPE)?;
         }
-        self.stack.push(state);
+        crate::alloc::try_push(&mut self.stack, state)?;
         // The body is its own scope, keyed by the position of the program.
         // The script body needs a key no statement can produce. Statement keys are
         // source offsets, and the program's own start offset is `0` — which is also
         // the offset of the first statement, so a top-level `{ let x }` or
         // `for (let i …)` used to share the body's block and lose its scope.
         let body_key = SCRIPT_BODY;
-        self.push_block(body_key, NO_PARENT);
+        self.push_block(body_key, NO_PARENT)?;
         self.state().body_block = body_key;
         // A module body opens with a re-entry guard. The host evaluates a module exactly
         // once, so the guard never fires in practice — but the reference emits it, and a
         // module function called a second time (through `eval` of its own source, say)
         // must not run its body again.
-        let module_guard = self.module.then(|| self.new_label());
+        let module_guard = if self.module {
+            Some(self.new_label()?)
+        } else {
+            None
+        };
         if let Some(body) = module_guard {
             // The guard wraps the *hoisting* too: a second evaluation of the same module
             // body must not even re-create its function declarations.
-            self.emit(Opcode::PushThis, &[]);
-            self.emit_jump(Opcode::IfFalse, body, &[]);
+            self.emit(Opcode::PushThis, &[])?;
+            self.emit_jump(Opcode::IfFalse, body, &[])?;
         }
         self.hoist(&program.body, body_key)?;
         // The scope entry is what emits the hoisted `fclosure`/store pairs, so it has to
         // come before the guard's `return_undef`: the reference's jump target sits past
         // both, and a second evaluation therefore re-creates nothing.
-        self.emit_scope_enter(body_key);
+        self.emit_scope_enter(body_key)?;
         if let Some(body) = module_guard {
-            self.emit(Opcode::ReturnUndef, &[]);
+            self.emit(Opcode::ReturnUndef, &[])?;
             self.place_label(body);
         }
         // Through `stmts` rather than the loop, so a `using` region at the top level of an
@@ -1405,8 +1587,8 @@ impl Compiler {
         self.stmts(&program.body)?;
         if self.module {
             // A module has no completion value; its body simply ends.
-            self.emit(Opcode::Undefined, &[]);
-            self.emit(Opcode::ReturnAsync, &[]);
+            self.emit(Opcode::Undefined, &[])?;
+            self.emit(Opcode::ReturnAsync, &[])?;
             // Top-level `await` makes the body an async function, so the host runs it as
             // a coroutine and waits. Without this the `await` opcode would suspend in a
             // body that nothing knows how to resume — which is what "a generator body ran
@@ -1423,20 +1605,23 @@ impl Compiler {
             //
             // The shape is the reference's, byte for byte (`quickjs.c`: "wrap the return
             // value in an object so that promises can be safely returned").
-            self.emit(Opcode::Object, &[]);
-            self.emit(Opcode::Dup, &[]);
-            self.emit(Opcode::GetLoc, &[Op::Slot(Slot::Loc(0))]);
-            self.emit(Opcode::PutField, &[Op::Atom(Atom::from_text("value"))]);
-            self.emit(Opcode::Return, &[]);
+            self.emit(Opcode::Object, &[])?;
+            self.emit(Opcode::Dup, &[])?;
+            self.emit(Opcode::GetLoc, &[Op::Slot(Slot::Loc(0))])?;
+            self.emit(
+                Opcode::PutField,
+                &[Op::Atom(crate::alloc::try_atom_from_text("value")?)],
+            )?;
+            self.emit(Opcode::Return, &[])?;
             self.state().kind = FunctionKind::Async;
         } else {
             // The program's value is whatever the last expression statement stored in
             // the hidden `<ret>` local; `put_loc0`/`get_loc0` folding turns the common
             // case into a single `set_loc0`.
-            self.emit(Opcode::GetLoc, &[Op::Slot(Slot::Loc(0))]);
-            self.emit(Opcode::Return, &[]);
+            self.emit(Opcode::GetLoc, &[Op::Slot(Slot::Loc(0))])?;
+            self.emit(Opcode::Return, &[])?;
         }
-        Ok(self.finish_current())
+        self.finish_current()
     }
 
     // -- emitting ----------------------------------------------------------
@@ -1449,14 +1634,18 @@ impl Compiler {
         self.stack.last().expect("a function is being compiled")
     }
 
-    fn emit(&mut self, op: Opcode, operands: &[Op]) {
+    fn emit(&mut self, op: Opcode, operands: &[Op]) -> PResult<()> {
         self.state().label_since_insn = false;
         let pos = self.cur().cur_pos;
-        self.state().insns.push(Insn::Fixed {
-            op,
-            operands: operands.to_vec(),
-        });
-        self.state().insn_pos.push(pos);
+        crate::alloc::try_push(
+            &mut self.state().insns,
+            Insn::Fixed {
+                op,
+                operands: crate::alloc::try_clone_slice(operands)?,
+            },
+        )?;
+        crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
+        Ok(())
     }
 
     /// Reset the script's hidden return value to `undefined`.
@@ -1464,13 +1653,14 @@ impl Compiler {
     /// Called at the start of every statement that does not itself produce the
     /// program's value, which is how the reference keeps `if`/loop results from
     /// leaking into an eval result.
-    fn reset_value(&mut self) {
+    fn reset_value(&mut self) -> PResult<()> {
         if !self.cur().is_script {
-            return;
+            return Ok(());
         }
-        self.emit(Opcode::Undefined, &[]);
-        self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(0))]);
+        self.emit(Opcode::Undefined, &[])?;
+        self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(0))])?;
         self.state().leaves_value = false;
+        Ok(())
     }
 
     /// Whether `name` is a local or argument slot rather than a global.
@@ -1490,14 +1680,14 @@ impl Compiler {
     /// first", innermost outwards, and falls through to the ordinary access. The test is
     /// `in`, which is `HasProperty` — the same question the spec's Object Environment
     /// Record asks.
-    fn with_stmt(&mut self, offset: u64, object: &Expr, body: &Stmt) -> Result<(), SyntaxError> {
+    fn with_stmt(&mut self, offset: u64, object: &Expr, body: &Stmt) -> PResult<()> {
         // `with (e) s` completes with `UpdateEmpty(s, undefined)` — an *empty* body still
         // produces `undefined`, it does not inherit the previous statement's value. So
         // `eval("1; with({}){}")` is `undefined` while `eval("1; with({}){2;}")` is `2`.
         // Without this the sticky `<ret>` local leaked the `1` through, the same way it
         // would for an `if` or a loop.
-        self.reset_value();
-        let name = with_local_name(offset);
+        self.reset_value()?;
+        let name = with_local_name(offset)?;
         // The object expression is evaluated *outside* the scope this statement
         // introduces — but **inside** every enclosing one. `with (a) { with (b) {} }`
         // resolves `b` through `a` first, so taking the enclosing guards away here made
@@ -1505,12 +1695,15 @@ impl Compiler {
         // bound the inner block to `__obj` rather than to `__obj.__obj`
         // (`S13.2.2_A19_T4`).
         self.expr(object)?;
-        self.emit(Opcode::ToObject, &[]);
-        self.declare_hidden_local(&name, VarKind::With);
+        self.emit(Opcode::ToObject, &[])?;
+        self.declare_hidden_local(&name, VarKind::With)?;
         // Pushed before the store so the store itself is not guarded by an *outer*
         // `with` — the object being stored is the new one, not something to look up.
-        self.state().with_names.push(name.clone());
-        self.emit_var(VarAction::Put, &name);
+        crate::alloc::try_push(
+            &mut self.state().with_names,
+            crate::alloc::try_string(&name)?,
+        )?;
+        self.emit_var(VarAction::Put, &name)?;
         let result = self.stmt(body);
         self.state().with_names.pop();
         result
@@ -1524,9 +1717,9 @@ impl Compiler {
     /// is a compiler-internal temporary of one expression, so a plain sequence number is
     /// enough — but it must not collide with a `with` local, which it cannot because of the
     /// distinct `<pin…>` spelling.
-    fn next_with_name(&mut self) -> String {
+    fn next_with_name(&mut self) -> PResult<String> {
         self.with_seq += 1;
-        format!("<pin{}>", self.with_seq)
+        crate::alloc::try_format(format_args!("<pin{}>", self.with_seq))
     }
 
     /// Resolve a `with`-guarded binding **now**, into a hidden local, for a store later.
@@ -1538,54 +1731,61 @@ impl Compiler {
     /// `destructuring/binding/keyed-destructuring-property-reference-target-evaluation-order-
     /// with-bindings` counts the order of `has` against `get`. A store that probes at the end
     /// instead puts that `has` after both.
-    fn pin_with_binding(&mut self, name: &str) -> String {
-        let targets = self.visible_with_names(name);
-        let slot = self.next_with_name();
-        self.declare_hidden_local(&slot, VarKind::Normal);
+    fn pin_with_binding(&mut self, name: &str) -> PResult<String> {
+        let targets = self.visible_with_names(name)?;
+        let slot = self.next_with_name()?;
+        self.declare_hidden_local(&slot, VarKind::Normal)?;
         if targets.is_empty() {
-            self.emit(Opcode::Undefined, &[]);
-            self.emit_var(VarAction::Put, &slot);
-            return slot;
+            self.emit(Opcode::Undefined, &[])?;
+            self.emit_var(VarAction::Put, &slot)?;
+            return Ok(slot);
         }
-        let done = self.new_label();
+        let done = self.new_label()?;
         let saved = std::mem::replace(&mut self.state().emitting_with_guard, true);
         // Innermost object first, exactly like every other `with` guard.
         for with_local in targets.iter().rev() {
-            let next = self.new_label();
-            self.emit_var(VarAction::Get, with_local);
-            self.emit(Opcode::WithHasVar, &[Op::Atom(Atom::from_text(name))]);
-            self.emit_jump(Opcode::IfFalse, next, &[]);
-            self.emit_var(VarAction::Get, with_local);
-            self.emit_var(VarAction::Put, &slot);
-            self.emit_jump(Opcode::Goto, done, &[]);
+            let next = self.new_label()?;
+            self.emit_var(VarAction::Get, with_local)?;
+            self.emit(
+                Opcode::WithHasVar,
+                &[Op::Atom(crate::alloc::try_atom_from_text(name)?)],
+            )?;
+            self.emit_jump(Opcode::IfFalse, next, &[])?;
+            self.emit_var(VarAction::Get, with_local)?;
+            self.emit_var(VarAction::Put, &slot)?;
+            self.emit_jump(Opcode::Goto, done, &[])?;
             self.place_label(next);
         }
-        self.emit(Opcode::Undefined, &[]);
-        self.emit_var(VarAction::Put, &slot);
+        self.emit(Opcode::Undefined, &[])?;
+        self.emit_var(VarAction::Put, &slot)?;
         self.place_label(done);
         self.state().emitting_with_guard = saved;
-        slot
+        Ok(slot)
     }
 
     /// Store the value on top of the stack through a reference [`Self::pin_with_binding`]
     /// resolved: `value ->`.
-    fn store_pinned_binding(&mut self, name: &str, slot: &str) {
-        let plain = self.new_label();
-        let done = self.new_label();
-        self.emit_var(VarAction::Get, slot);
-        self.emit(Opcode::Dup, &[]);
-        self.emit(Opcode::IsUndefined, &[]);
-        self.emit_jump(Opcode::IfTrue, plain, &[]);
+    fn store_pinned_binding(&mut self, name: &str, slot: &str) -> PResult<()> {
+        let plain = self.new_label()?;
+        let done = self.new_label()?;
+        self.emit_var(VarAction::Get, slot)?;
+        self.emit(Opcode::Dup, &[])?;
+        self.emit(Opcode::IsUndefined, &[])?;
+        self.emit_jump(Opcode::IfTrue, plain, &[])?;
         // `value obj -> obj value`, which is the operand order `with_put_var` takes.
-        self.emit(Opcode::Swap, &[]);
-        self.emit(Opcode::WithPutVar, &[Op::Atom(Atom::from_text(name))]);
-        self.emit_jump(Opcode::Goto, done, &[]);
+        self.emit(Opcode::Swap, &[])?;
+        self.emit(
+            Opcode::WithPutVar,
+            &[Op::Atom(crate::alloc::try_atom_from_text(name)?)],
+        )?;
+        self.emit_jump(Opcode::Goto, done, &[])?;
         self.place_label(plain);
-        self.emit(Opcode::Drop, &[]);
+        self.emit(Opcode::Drop, &[])?;
         let saved = std::mem::replace(&mut self.state().emitting_with_guard, true);
-        self.emit_var(VarAction::Put, name);
+        self.emit_var(VarAction::Put, name)?;
         self.state().emitting_with_guard = saved;
         self.place_label(done);
+        Ok(())
     }
 
     /// Declare a hidden local that must stay a *local* even in a script.
@@ -1593,16 +1793,20 @@ impl Compiler {
     /// A script's `var` is a property of the global object, but the `with` object is not
     /// part of the source program's name space at all — it only exists for the compiler
     /// and the runtime — so it goes straight into the frame's slot list.
-    fn declare_hidden_local(&mut self, name: &str, kind: VarKind) {
+    fn declare_hidden_local(&mut self, name: &str, kind: VarKind) -> PResult<()> {
         let state = self.state();
         if state.vars.iter().any(|v| v.name == name) {
-            return;
+            return Ok(());
         }
-        state.var_block.push(FUNCTION_SCOPE);
-        state.vars.push(VarDef {
-            kind,
-            ..VarDef::var(name)
-        });
+        crate::alloc::try_push(&mut state.var_block, FUNCTION_SCOPE)?;
+        crate::alloc::try_push(
+            &mut state.vars,
+            VarDef {
+                kind,
+                ..VarDef::var(name)
+            },
+        )?;
+        Ok(())
     }
 
     /// Emit a name access, guarded by every active `with` object.
@@ -1610,21 +1814,24 @@ impl Compiler {
     /// Each guard is `get_loc <with>; push_atom_value name; in; if_false <next>` and then
     /// the read itself; the outer guards and the plain access are what the `if_false`
     /// jumps to, so the innermost object wins.
-    fn emit_with_guarded(&mut self, action: VarAction, name: &str) {
-        let names = self.visible_with_names(name);
-        let done = self.new_label();
+    fn emit_with_guarded(&mut self, action: VarAction, name: &str) -> PResult<()> {
+        let names = self.visible_with_names(name)?;
+        let done = self.new_label()?;
         let mut starts = Vec::new();
         // Innermost object first: the last `with` opened is the one that shadows the
         // others, so its guard has to be the first chance to satisfy the name.
         for with_name in names.iter().rev() {
-            let next = self.new_label();
+            let next = self.new_label()?;
             // `with_has_var` takes the object and carries the name as an atom. It is not
             // `in`: an Object Environment Record also consults `Symbol.unscopables`, so
             // `globalThis[Symbol.unscopables] = {v: true}` leaves `v` to the outer scope.
-            self.emit_var(VarAction::Get, with_name);
-            self.emit(Opcode::WithHasVar, &[Op::Atom(Atom::from_text(name))]);
-            self.emit_jump(Opcode::IfFalse, next, &[]);
-            starts.push(next);
+            self.emit_var(VarAction::Get, with_name)?;
+            self.emit(
+                Opcode::WithHasVar,
+                &[Op::Atom(crate::alloc::try_atom_from_text(name)?)],
+            )?;
+            self.emit_jump(Opcode::IfFalse, next, &[])?;
+            crate::alloc::try_push(&mut starts, next)?;
             // The operation is `with_get_var`/`with_put_var`, not a plain property access:
             // `GetBindingValue`/`SetMutableBinding` ask `HasProperty` **again** before
             // getting or setting. That second question is observable — a proxy's `has`
@@ -1636,20 +1843,27 @@ impl Compiler {
                 // A store already has its value on the stack, and `with_put_var` takes the
                 // pair in `put_field`'s order: object first, then the value.
                 VarAction::Put | VarAction::PutInit => {
-                    self.emit_var(VarAction::Get, with_name);
-                    self.emit(Opcode::Swap, &[]);
-                    self.emit(Opcode::WithPutVar, &[Op::Atom(Atom::from_text(name))]);
+                    self.emit_var(VarAction::Get, with_name)?;
+                    self.emit(Opcode::Swap, &[])?;
+                    self.emit(
+                        Opcode::WithPutVar,
+                        &[Op::Atom(crate::alloc::try_atom_from_text(name)?)],
+                    )?;
                 }
                 _ => {
-                    self.emit_var(VarAction::Get, with_name);
-                    self.emit(Opcode::WithGetVar, &[Op::Atom(Atom::from_text(name))]);
+                    self.emit_var(VarAction::Get, with_name)?;
+                    self.emit(
+                        Opcode::WithGetVar,
+                        &[Op::Atom(crate::alloc::try_atom_from_text(name)?)],
+                    )?;
                 }
             }
-            self.emit_jump(Opcode::Goto, done, &[]);
+            self.emit_jump(Opcode::Goto, done, &[])?;
             self.place_label(next);
         }
-        self.emit_var(action, name);
+        self.emit_var(action, name)?;
         self.place_label(done);
+        Ok(())
     }
 
     /// The `with` blocks that can shadow `name`, innermost last.
@@ -1658,7 +1872,7 @@ impl Compiler {
     /// opened, so those shadow it; a `with` that was already open when this function was
     /// created is outside the function's own environment, so the local wins and that
     /// block is skipped. See [`FnState::inherited_with_names`].
-    fn visible_with_names(&self, name: &str) -> Vec<String> {
+    fn visible_with_names(&self, name: &str) -> PResult<Vec<String>> {
         let state = self.cur();
         // The hidden `<with…>` locals are how the guard reaches its own objects, so they
         // must never be guarded themselves — not by their own block (which would recurse)
@@ -1666,7 +1880,7 @@ impl Compiler {
         // property called `<with>`, always answer no, and waste the chain). Source can
         // never spell these names, so exempting all of them changes nothing else.
         if state.with_names.iter().any(|hidden| hidden == name) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // Every compiler-generated local is named `<…>`, which no program can spell, so a
         // `with` object can never legitimately own one. Guarding them was a wasted
@@ -1675,18 +1889,20 @@ impl Compiler {
         // after a guard already ran, so the extra probe showed up in
         // `…-target-evaluation-order-with-bindings`'s log as `binding::<with2>`.
         if name.starts_with('<') && name.ends_with('>') {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let start = if self.is_slot(name) {
             state.inherited_with_names
         } else {
             0
         };
-        state.with_names[start..]
-            .iter()
-            .filter(|hidden| hidden.as_str() != name)
-            .cloned()
-            .collect()
+        let mut out = Vec::new();
+        for hidden in state.with_names[start..].iter() {
+            if hidden.as_str() != name {
+                crate::alloc::try_push(&mut out, crate::alloc::try_string(hidden)?)?;
+            }
+        }
+        Ok(out)
     }
 
     /// Compile `x` as a **reference** to the with object's property, resolving the object
@@ -1707,14 +1923,14 @@ impl Compiler {
     fn with_reference(
         &mut self,
         name: &str,
-        guarded: &mut dyn FnMut(&mut Self, &str) -> Result<(), SyntaxError>,
-        plain: &mut dyn FnMut(&mut Self) -> Result<(), SyntaxError>,
-    ) -> Result<(), SyntaxError> {
-        let targets = self.visible_with_names(name);
+        guarded: &mut dyn FnMut(&mut Self, &str) -> PResult<()>,
+        plain: &mut dyn FnMut(&mut Self) -> PResult<()>,
+    ) -> PResult<()> {
+        let targets = self.visible_with_names(name)?;
         if targets.is_empty() {
             return plain(self);
         }
-        let done = self.new_label();
+        let done = self.new_label()?;
         // The fallback branch runs after every guard has answered "not here", so the name
         // is definitely **not** a property of any with object. Its own accesses must not
         // be guarded again: the guard would run *after* the right-hand side and would now
@@ -1722,7 +1938,7 @@ impl Compiler {
         // §6.2.3.2 resolves `x` once, before the assignment expression runs, and the store
         // must land on the binding that resolution found
         // (`expressions/assignment/S11.13.1_A6_T3`).
-        let saved_exempt = self.exempt_put.replace(name.to_string());
+        let saved_exempt = self.exempt_put.replace(crate::alloc::try_string(name)?);
         let result = self.with_reference_inner(name, &targets, guarded, plain, done);
         self.exempt_put = saved_exempt;
         self.place_label(done);
@@ -1733,19 +1949,22 @@ impl Compiler {
         &mut self,
         name: &str,
         targets: &[String],
-        guarded: &mut dyn FnMut(&mut Self, &str) -> Result<(), SyntaxError>,
-        plain: &mut dyn FnMut(&mut Self) -> Result<(), SyntaxError>,
+        guarded: &mut dyn FnMut(&mut Self, &str) -> PResult<()>,
+        plain: &mut dyn FnMut(&mut Self) -> PResult<()>,
         done: Label,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         let Some((innermost, outer)) = targets.split_last() else {
             return plain(self);
         };
-        let next = self.new_label();
-        self.emit_var(VarAction::Get, innermost);
-        self.emit(Opcode::WithHasVar, &[Op::Atom(Atom::from_text(name))]);
-        self.emit_jump(Opcode::IfFalse, next, &[]);
+        let next = self.new_label()?;
+        self.emit_var(VarAction::Get, innermost)?;
+        self.emit(
+            Opcode::WithHasVar,
+            &[Op::Atom(crate::alloc::try_atom_from_text(name)?)],
+        )?;
+        self.emit_jump(Opcode::IfFalse, next, &[])?;
         guarded(self, innermost)?;
-        self.emit_jump(Opcode::Goto, done, &[]);
+        self.emit_jump(Opcode::Goto, done, &[])?;
         self.place_label(next);
         self.with_reference_inner(name, outer, guarded, plain, done)
     }
@@ -1761,43 +1980,53 @@ impl Compiler {
     ///
     /// Emitted as a sequence here rather than during resolution because a resolution slot
     /// holds one instruction, and this is a loop over the with objects plus a fallback.
-    fn delete_ident(&mut self, name: &str) {
-        let names = self.cur().with_names.clone();
-        let done = self.new_label();
+    fn delete_ident(&mut self, name: &str) -> PResult<()> {
+        let names = (self.cur().with_names).try_clone()?;
+        let done = self.new_label()?;
         let mut starts = Vec::new();
         if !names.is_empty() {
             self.state().emitting_with_guard = true;
             // Innermost object first, like the read/write guard: the last `with` opened is
             // the one that shadows the others.
             for with_name in names.iter().rev() {
-                let next = self.new_label();
-                self.emit_var(VarAction::Get, with_name);
-                self.emit(Opcode::WithHasVar, &[Op::Atom(Atom::from_text(name))]);
-                self.emit_jump(Opcode::IfFalse, next, &[]);
+                let next = self.new_label()?;
+                self.emit_var(VarAction::Get, with_name)?;
+                self.emit(
+                    Opcode::WithHasVar,
+                    &[Op::Atom(crate::alloc::try_atom_from_text(name)?)],
+                )?;
+                self.emit_jump(Opcode::IfFalse, next, &[])?;
                 // `delete` takes the receiver then the key.
-                self.emit_var(VarAction::Get, with_name);
-                self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_text(name))]);
-                self.emit(Opcode::Delete, &[]);
-                self.emit_jump(Opcode::Goto, done, &[]);
+                self.emit_var(VarAction::Get, with_name)?;
+                self.emit(
+                    Opcode::PushAtomValue,
+                    &[Op::Atom(crate::alloc::try_atom_from_text(name)?)],
+                )?;
+                self.emit(Opcode::Delete, &[])?;
+                self.emit_jump(Opcode::Goto, done, &[])?;
                 self.place_label(next);
-                starts.push(next);
+                crate::alloc::try_push(&mut starts, next)?;
             }
             self.state().emitting_with_guard = false;
         }
         // The fallback: not a property of any with object, so the ordinary rule applies.
         let pos = self.cur().cur_pos;
         let block = self.cur().current_block;
-        self.state().insns.push(Insn::DeleteVar {
-            name: name.to_string(),
-            block,
-        });
-        self.state().insn_pos.push(pos);
+        crate::alloc::try_push(
+            &mut self.state().insns,
+            Insn::DeleteVar {
+                name: crate::alloc::try_string(name)?,
+                block,
+            },
+        )?;
+        crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
         if !names.is_empty() {
             self.place_label(done);
         }
+        Ok(())
     }
 
-    fn emit_var(&mut self, action: VarAction, name: &str) {
+    fn emit_var(&mut self, action: VarAction, name: &str) -> PResult<()> {
         // Peephole: `put_x v` followed by `get_x v` becomes `set_x v`, which
         // stores and keeps the value in one instruction. The reference does this
         // in a post-pass; folding it at emit time keeps instruction indices
@@ -1833,7 +2062,7 @@ impl Compiler {
                 && previous_name == name
             {
                 *previous = VarAction::Set;
-                return;
+                return Ok(());
             }
         }
         // Inside a `with`, every name lookup consults the with objects first. Two names
@@ -1857,32 +2086,36 @@ impl Compiler {
             self.exempt_put = None;
         }
         let guarded = !exempt
-            && !self.visible_with_names(name).is_empty()
+            && !self.visible_with_names(name)?.is_empty()
             && matches!(action, VarAction::Get | VarAction::Put | VarAction::PutInit)
             && !self.state().emitting_with_guard;
         if guarded {
             self.state().emitting_with_guard = true;
-            self.emit_with_guarded(action, name);
+            self.emit_with_guarded(action, name)?;
             self.state().emitting_with_guard = false;
-            return;
+            return Ok(());
         }
         let block = self.cur().current_block;
         self.state().label_since_insn = false;
         let pos = self.cur().cur_pos;
         let in_params = self.cur().in_params;
-        self.state().insns.push(Insn::Var {
-            action,
-            name: name.to_string(),
-            block,
-            in_params,
-        });
-        self.state().insn_pos.push(pos);
+        crate::alloc::try_push(
+            &mut self.state().insns,
+            Insn::Var {
+                action,
+                name: crate::alloc::try_string(name)?,
+                block,
+                in_params,
+            },
+        )?;
+        crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
+        Ok(())
     }
 
-    fn new_label(&mut self) -> Label {
+    fn new_label(&mut self) -> PResult<Label> {
         let state = self.state();
-        state.labels.push(None);
-        Label(state.labels.len() as u32 - 1)
+        crate::alloc::try_push(&mut state.labels, None)?;
+        Ok(Label(state.labels.len() as u32 - 1))
     }
 
     fn place_label(&mut self, label: Label) {
@@ -1891,21 +2124,23 @@ impl Compiler {
         self.state().labels[label.0 as usize] = Some(index);
     }
 
-    fn emit_jump(&mut self, op: Opcode, label: Label, extra: &[Op]) {
-        let mut operands = vec![Op::Label(label)];
-        operands.extend_from_slice(extra);
-        self.emit(op, &operands);
+    fn emit_jump(&mut self, op: Opcode, label: Label, extra: &[Op]) -> PResult<()> {
+        let mut operands = crate::alloc::tvec![Op::Label(label)];
+        crate::alloc::try_extend_slice(&mut operands, extra)?;
+        self.emit(op, &operands)?;
+        Ok(())
     }
 
     // -- scopes ------------------------------------------------------------
 
     /// Start a new lexical scope inside `parent`.
-    fn push_block(&mut self, key: u64, parent: u64) {
+    fn push_block(&mut self, key: u64, parent: u64) -> PResult<()> {
         let state = self.state();
-        if state.block_keys.insert(key) {
-            state.blocks.push(Block { key, parent });
+        if crate::alloc::try_set_insert(&mut state.block_keys, key)? {
+            crate::alloc::try_push(&mut state.blocks, Block { key, parent })?;
         }
         state.current_block = key;
+        Ok(())
     }
 
     /// Emit the code that runs when a lexical scope is entered.
@@ -1918,7 +2153,7 @@ impl Compiler {
     /// The order is not obvious: bindings are emitted in *reverse* declaration
     /// order, because the reference walks its scope chain, which is built by
     /// prepending.
-    fn emit_scope_enter(&mut self, block: u64) {
+    fn emit_scope_enter(&mut self, block: u64) -> PResult<()> {
         // Only *this* scope's hoisted declarations are consumed here; the rest stay in the
         // list for the scope that owns them. `std::mem::take` used to empty the whole list,
         // so entering an outer scope threw away every nested block's function
@@ -1928,13 +2163,13 @@ impl Compiler {
         // in a block is also a `var` of the enclosing function), and it is what makes the
         // `for (const ctor of ctors) { function f(){} … }` shape in test262 work.
         let mut hoisted = std::mem::take(&mut self.state().hoisted);
-        let mut rest = Vec::with_capacity(hoisted.len());
+        let mut rest = crate::alloc::try_vec_with_capacity(hoisted.len())?;
         let mut mine: Vec<(HoistTarget, u32)> = Vec::new();
         for (owner, target, pool_index) in hoisted.drain(..) {
             if owner == block {
-                mine.push((target, pool_index));
+                crate::alloc::try_push(&mut mine, (target, pool_index))?;
             } else {
-                rest.push((owner, target, pool_index));
+                crate::alloc::try_push(&mut rest, (owner, target, pool_index))?;
             }
         }
         self.state().hoisted = rest;
@@ -1943,32 +2178,40 @@ impl Compiler {
             HoistTarget::Global(_) => u32::MAX,
         });
         for (target, pool_index) in mine {
-            self.emit(Opcode::Fclosure, &[Op::Const(pool_index)]);
+            self.emit(Opcode::Fclosure, &[Op::Const(pool_index)])?;
             match target {
-                HoistTarget::Arg(index) => self.emit(Opcode::PutArg, &[Op::Slot(Slot::Arg(index))]),
-                HoistTarget::Loc(index) => self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(index))]),
+                HoistTarget::Arg(index) => {
+                    self.emit(Opcode::PutArg, &[Op::Slot(Slot::Arg(index))])?
+                }
+                HoistTarget::Loc(index) => {
+                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(index))])?
+                }
                 HoistTarget::Global(name) => {
                     // A global binding lives in a reference cell, so the store
                     // goes through `put_var_ref` while reads use `get_var`.
                     let block = self.cur().current_block;
                     let pos = self.cur().cur_pos;
                     let in_params = self.cur().in_params;
-                    self.state().insns.push(Insn::Var {
-                        action: VarAction::PutRef,
-                        name,
-                        block,
-                        in_params,
-                    });
-                    self.state().insn_pos.push(pos);
+                    crate::alloc::try_push(
+                        &mut self.state().insns,
+                        Insn::Var {
+                            action: VarAction::PutRef,
+                            name,
+                            block,
+                            in_params,
+                        },
+                    )?;
+                    crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
                 }
             }
         }
-        for index in self.block_vars_reversed(block) {
+        for index in self.block_vars_reversed(block)? {
             self.emit(
                 Opcode::SetLocUninitialized,
                 &[Op::Slot(Slot::Loc(index as u32))],
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// Emit the code that runs when a lexical scope is exited.
@@ -1976,34 +2219,38 @@ impl Compiler {
     /// A captured binding has to be closed: detaching its reference cell freezes
     /// the value the binding had when the block ended, which is what a closure
     /// created inside the block must keep seeing.
-    fn emit_scope_leave(&mut self, block: u64) {
-        for index in self.block_vars_reversed(block) {
+    fn emit_scope_leave(&mut self, block: u64) -> PResult<()> {
+        for index in self.block_vars_reversed(block)? {
             if self.cur().vars[index].is_captured {
-                self.emit(Opcode::CloseLoc, &[Op::Slot(Slot::Loc(index as u32))]);
+                self.emit(Opcode::CloseLoc, &[Op::Slot(Slot::Loc(index as u32))])?;
             }
         }
+        Ok(())
     }
 
     /// Locals declared in `block`, in reverse declaration order.
-    fn block_vars_reversed(&self, block: u64) -> Vec<usize> {
+    fn block_vars_reversed(&self, block: u64) -> PResult<Vec<usize>> {
         let state = self.cur();
-        let mut out: Vec<usize> = (0..state.vars.len())
-            .filter(|index| {
-                state.var_block.get(*index).copied() == Some(block)
-                    && state.vars[*index].is_lexical
-                    // A derived constructor's `this` is lexical but is not initialised by
-                    // entering the scope: `check_ctor` proves it, so its dead-zone marker
-                    // was emitted with the constructor's own prologue.
-                    && state.vars[*index].name != "this"
-                    // A strict-mode block function declaration is lexical, but it is
-                    // initialised *by* the scope entry (`Fclosure` `PutLoc` above), so it
-                    // must not be overwritten with a dead-zone marker afterwards — that
-                    // made `{ function f(){} f() }` throw inside its own block.
-                    && !state.vars[*index].kind.is_hoisted_declaration()
-            })
-            .collect();
+        let mut out: Vec<usize> = Vec::new();
+        for index in 0..state.vars.len() {
+            if state.var_block.get(index).copied() != Some(block)
+                || !state.vars[index].is_lexical
+                // A derived constructor's `this` is lexical but is not initialised by
+                // entering the scope: `check_ctor` proves it, so its dead-zone marker
+                // was emitted with the constructor's own prologue.
+                || state.vars[index].name == "this"
+                // A strict-mode block function declaration is lexical, but it is
+                // initialised *by* the scope entry (`Fclosure` `PutLoc` above), so it
+                // must not be overwritten with a dead-zone marker afterwards — that
+                // made `{ function f(){} f() }` throw inside its own block.
+                || state.vars[index].kind.is_hoisted_declaration()
+            {
+                continue;
+            }
+            crate::alloc::try_push(&mut out, index)?;
+        }
         out.reverse();
-        out
+        Ok(out)
     }
 
     /// Declare a local, even at the top level of a script.
@@ -2011,7 +2258,7 @@ impl Compiler {
     /// A `catch` parameter is always a local: the reference puts it in the
     /// function's own variable list (`1: catch e`), never in the global object,
     /// because it only exists while the handler runs.
-    fn declare_local(&mut self, _name: &str, def: VarDef) -> u32 {
+    fn declare_local(&mut self, _name: &str, def: VarDef) -> PResult<u32> {
         let state = self.state();
         let index = state.vars.len() as u32;
         // A `catch` parameter belongs to a scope even though it is not lexical: the
@@ -2022,12 +2269,12 @@ impl Compiler {
         } else {
             0
         };
-        state.var_block.push(block);
-        state.vars.push(def);
-        index
+        crate::alloc::try_push(&mut state.var_block, block)?;
+        crate::alloc::try_push(&mut state.vars, def)?;
+        Ok(index)
     }
 
-    fn declare(&mut self, name: &str, def: VarDef) -> u32 {
+    fn declare(&mut self, name: &str, def: VarDef) -> PResult<u32> {
         if self.cur().is_module
             && self.cur().current_block == self.cur().body_block
             && !matches!(def.kind, VarKind::Using | VarKind::UsingMethod)
@@ -2049,8 +2296,8 @@ impl Compiler {
             return self.declare_module(name, &def);
         }
         if self.cur().declares_globally(&def) {
-            self.declare_global(name, &def);
-            return 0;
+            self.declare_global(name, &def)?;
+            return Ok(0);
         }
         let state = self.state();
         let index = state.vars.len() as u32;
@@ -2059,42 +2306,43 @@ impl Compiler {
         } else {
             0
         };
-        state.var_block.push(block);
-        state.vars.push(def);
-        index
+        crate::alloc::try_push(&mut state.var_block, block)?;
+        crate::alloc::try_push(&mut state.vars, def)?;
+        Ok(index)
     }
 
     /// Declare a `using` binding and its cached dispose method, returning both slots.
     ///
     /// The two are adjacent by construction, because `using_dispose` addresses the pair as
     /// `(value, value + 1)` — the reference does the same and documents the constraint.
-    fn declare_using(&mut self, name: &str) -> (u32, u32) {
+    fn declare_using(&mut self, name: &str) -> PResult<(u32, u32)> {
         let mut def = VarDef::lexical(name);
         def.kind = VarKind::Using;
         // A `using` binding is immutable, exactly like a `const`: assigning to one is a
         // `TypeError` at run time, which is what `using-invalid-assignment-*-for` assert.
         // `VarDef::lexical` leaves `is_const` false, so the store would have landed.
         def.is_const = true;
-        let value = self.declare(name, def);
-        let mut method = VarDef::lexical(using_method_name(name));
+        let value = self.declare(name, def)?;
+        let mut method = VarDef::lexical(using_method_name(name)?);
         method.kind = VarKind::UsingMethod;
-        let method_slot = self.declare(&using_method_name(name), method);
-        (value, method_slot)
+        let method_slot = self.declare(&using_method_name(name)?, method)?;
+        Ok((value, method_slot))
     }
 
     /// The slot a `using` binding's dispose method lives in.
-    fn using_method_slot(&self, name: &str) -> Option<u32> {
-        let hidden = using_method_name(name);
-        self.cur()
+    fn using_method_slot(&self, name: &str) -> PResult<Option<u32>> {
+        let hidden = using_method_name(name)?;
+        Ok(self
+            .cur()
             .vars
             .iter()
             .position(|var| var.name == hidden)
-            .map(|index| index as u32)
+            .map(|index| index as u32))
     }
 
     // -- statements --------------------------------------------------------
 
-    fn stmt(&mut self, stmt: &Stmt) -> Result<(), SyntaxError> {
+    fn stmt(&mut self, stmt: &Stmt) -> PResult<()> {
         self.stmt_labelled(stmt, &[])
     }
 
@@ -2102,7 +2350,7 @@ impl Compiler {
     ///
     /// Only a loop consumes `labels`; every other statement ignores them (the
     /// parser has already rejected a label on a statement that cannot use it).
-    fn stmt_labelled(&mut self, stmt: &Stmt, labels: &[String]) -> Result<(), SyntaxError> {
+    fn stmt_labelled(&mut self, stmt: &Stmt, labels: &[String]) -> PResult<()> {
         // Only a *top-level* expression statement supplies the program's value.
         let saved = self.cur().leaves_value;
         self.state().leaves_value =
@@ -2118,7 +2366,7 @@ impl Compiler {
         result
     }
 
-    fn stmt_inner(&mut self, stmt: &Stmt, labels: &[String]) -> Result<(), SyntaxError> {
+    fn stmt_inner(&mut self, stmt: &Stmt, labels: &[String]) -> PResult<()> {
         match &stmt.kind {
             StmtKind::Empty | StmtKind::Debugger => {}
             StmtKind::Expr(expr) => {
@@ -2140,9 +2388,9 @@ impl Compiler {
                     // A store whose value was discarded left nothing to drop.
                 } else if self.cur().is_script {
                     // The program's value lands in the hidden `<ret>` local.
-                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(0))]);
+                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(0))])?;
                 } else {
-                    self.emit(Opcode::Drop, &[]);
+                    self.emit(Opcode::Drop, &[])?;
                 }
                 // Restored last: the trailing `drop` is part of the statement, and in the
                 // reference it simply inherits whatever the expression last recorded.
@@ -2160,12 +2408,12 @@ impl Compiler {
                 // statement list, so there is nothing left to declare here.
                 let key = stmt.span.start.offset as u64;
                 let parent = self.cur().current_block;
-                self.push_block(key, parent);
-                self.emit_scope_enter(key);
+                self.push_block(key, parent)?;
+                self.emit_scope_enter(key)?;
                 // A block is where a `using` region lives, so its statements have to go
                 // through `stmts`: that is what emits the disposal epilogue.
                 self.stmts(body)?;
-                self.emit_scope_leave(key);
+                self.emit_scope_leave(key)?;
                 self.state().current_block = parent;
             }
             StmtKind::VarDecl(decl) => self.var_decl(decl)?,
@@ -2174,16 +2422,16 @@ impl Compiler {
             // the declaration copies the block's current lexical value out to the
             // enclosing variable environment. Doing that at block entry instead made
             // `with` see the copy too early and let a parameter be overwritten.
-            StmtKind::FuncDecl(func) => self.copy_annex_b_function(func),
+            StmtKind::FuncDecl(func) => self.copy_annex_b_function(func)?,
             StmtKind::If { test, cons, alt } => {
-                self.reset_value();
-                let else_label = self.new_label();
-                let end_label = self.new_label();
+                self.reset_value()?;
+                let else_label = self.new_label()?;
+                let end_label = self.new_label()?;
                 self.expr(test)?;
-                self.emit_jump(Opcode::IfFalse, else_label, &[]);
+                self.emit_jump(Opcode::IfFalse, else_label, &[])?;
                 self.stmt(cons)?;
                 if alt.is_some() {
-                    self.emit_jump(Opcode::Goto, end_label, &[]);
+                    self.emit_jump(Opcode::Goto, end_label, &[])?;
                 }
                 self.place_label(else_label);
                 if let Some(alt) = alt {
@@ -2192,30 +2440,30 @@ impl Compiler {
                 }
             }
             StmtKind::While { test, body } => {
-                self.reset_value();
-                let top = self.new_label();
-                let end = self.new_label();
+                self.reset_value()?;
+                let top = self.new_label()?;
+                let end = self.new_label()?;
                 self.place_label(top);
                 self.expr(test)?;
                 // The condition's false branch and `break` share one target,
                 // which is why a `while` loop needs only one end label.
-                self.emit_jump(Opcode::IfFalse, end, &[]);
+                self.emit_jump(Opcode::IfFalse, end, &[])?;
                 self.loop_body(body, labels, top, end)?;
-                self.emit_jump(Opcode::Goto, top, &[]);
+                self.emit_jump(Opcode::Goto, top, &[])?;
                 self.place_label(end);
             }
             StmtKind::DoWhile { body, test } => {
-                self.reset_value();
-                let top = self.new_label();
-                let cont = self.new_label();
-                let end = self.new_label();
+                self.reset_value()?;
+                let top = self.new_label()?;
+                let cont = self.new_label()?;
+                let end = self.new_label()?;
                 self.place_label(top);
                 // `continue` in a `do…while` runs the test, so it lands on `cont`
                 // rather than on the loop head.
                 self.loop_body(body, labels, cont, end)?;
                 self.place_label(cont);
                 self.expr(test)?;
-                self.emit_jump(Opcode::IfTrue, top, &[]);
+                self.emit_jump(Opcode::IfTrue, top, &[])?;
                 self.place_label(end);
             }
             StmtKind::For {
@@ -2224,11 +2472,11 @@ impl Compiler {
                 update,
                 body,
             } => {
-                self.reset_value();
+                self.reset_value()?;
                 let for_key = stmt.span.start.offset as u64;
                 let for_parent = self.cur().current_block;
-                self.push_block(for_key, for_parent);
-                self.emit_scope_enter(for_key);
+                self.push_block(for_key, for_parent)?;
+                self.emit_scope_enter(for_key)?;
                 let mut using_head = None;
                 if let Some(init) = init {
                     match &**init {
@@ -2255,7 +2503,7 @@ impl Compiler {
                             self.state().discard_value = false;
                             result?;
                             if !std::mem::take(&mut self.state().no_value) {
-                                self.emit(Opcode::Drop, &[]);
+                                self.emit(Opcode::Drop, &[])?;
                             }
                         }
                     }
@@ -2275,7 +2523,7 @@ impl Compiler {
             StmtKind::Return(value) => self.return_stmt(value.as_deref())?,
             StmtKind::Throw(expr) => {
                 self.expr(expr)?;
-                self.emit(Opcode::Throw, &[]);
+                self.emit(Opcode::Throw, &[])?;
             }
             StmtKind::Break(_) | StmtKind::Continue(_) => {
                 // Labels and loops are wired up in a later milestone; a bare
@@ -2333,7 +2581,7 @@ impl Compiler {
     /// down to and including the `catch` offset while keeping the return value on
     /// top, so the frame the finalizer sees has the same shape as on the normal
     /// path.
-    fn return_stmt(&mut self, value: Option<&Expr>) -> Result<(), SyntaxError> {
+    fn return_stmt(&mut self, value: Option<&Expr>) -> PResult<()> {
         let mut has_value = value.is_some();
         if let Some(expr) = value {
             // `return f(x)` is a tail call *only* when nothing has to happen to the
@@ -2360,7 +2608,7 @@ impl Compiler {
             if plain && self.expr_if_tail_call(expr)? {
                 // A tail call never reaches `expr`, so the direct-eval bookkeeping has to
                 // happen here as well.
-                self.note_direct_eval(expr);
+                self.note_direct_eval(expr)?;
                 return Ok(());
             }
             self.expr(expr)?;
@@ -2371,19 +2619,19 @@ impl Compiler {
         // exactly that reason ("the await must be done before handling the finally in case
         // it raises an exception").
         if has_value && self.cur().kind == FunctionKind::AsyncGenerator {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
             self.state().has_await = true;
         }
-        has_value = self.emit_unwind_for_return(has_value);
+        has_value = self.emit_unwind_for_return(has_value)?;
         // A generator or async function does not return to its caller: it either
         // finishes, and the value becomes `{value, done: true}`, or it suspends.
         // `return_async` is the "finished" half, and it reads the value off the stack
         // rather than carrying it, which is what the resume machinery expects.
         if self.cur().is_suspending() {
             if !has_value {
-                self.emit(Opcode::Undefined, &[]);
+                self.emit(Opcode::Undefined, &[])?;
             }
-            self.emit(Opcode::ReturnAsync, &[]);
+            self.emit(Opcode::ReturnAsync, &[])?;
             return Ok(());
         }
         // A derived constructor's result is `this` whenever the body does not answer an
@@ -2395,27 +2643,27 @@ impl Compiler {
         // body ran (`derived-class-return-override-with-{undefined,empty}`).
         if self.cur().ctor_kind == CtorKind::Derived {
             if !has_value {
-                self.emit_var(VarAction::Get, "this");
-                self.emit(Opcode::Return, &[]);
+                self.emit_var(VarAction::Get, "this")?;
+                self.emit(Opcode::Return, &[])?;
                 return Ok(());
             }
             // `return <expr>` is only *sometimes* `this`: `undefined` is, any other
             // primitive is a `TypeError` (raised by `construct`), and an object replaces
             // `this` outright. Which one it is can only be known at run time.
-            let keep = self.new_label();
-            self.emit(Opcode::Dup, &[]);
-            self.emit(Opcode::IsUndefined, &[]);
-            self.emit_jump(Opcode::IfFalse, keep, &[]);
-            self.emit(Opcode::Drop, &[]);
-            self.emit_var(VarAction::Get, "this");
+            let keep = self.new_label()?;
+            self.emit(Opcode::Dup, &[])?;
+            self.emit(Opcode::IsUndefined, &[])?;
+            self.emit_jump(Opcode::IfFalse, keep, &[])?;
+            self.emit(Opcode::Drop, &[])?;
+            self.emit_var(VarAction::Get, "this")?;
             self.place_label(keep);
-            self.emit(Opcode::Return, &[]);
+            self.emit(Opcode::Return, &[])?;
             return Ok(());
         }
         if has_value {
-            self.emit(Opcode::Return, &[]);
+            self.emit(Opcode::Return, &[])?;
         } else {
-            self.emit(Opcode::ReturnUndef, &[]);
+            self.emit(Opcode::ReturnUndef, &[])?;
         }
         Ok(())
     }
@@ -2431,41 +2679,45 @@ impl Compiler {
     /// * a missing `return` method is not an error, so it is tested for `undefined`/`null`;
     /// * `preserve_completion` keeps whatever was underneath (the return value of the
     ///   function being left), which is why one branch ends on `nip` and the other on `drop`.
-    fn emit_iterator_close(&mut self, is_async: bool, preserve_completion: bool) {
+    fn emit_iterator_close(&mut self, is_async: bool, preserve_completion: bool) -> PResult<()> {
         if !is_async {
             if preserve_completion {
-                self.emit(Opcode::Rot3r, &[]);
-                self.emit(Opcode::Undefined, &[]);
+                self.emit(Opcode::Rot3r, &[])?;
+                self.emit(Opcode::Undefined, &[])?;
             }
-            self.emit(Opcode::IteratorClose, &[]);
-            return;
+            self.emit(Opcode::IteratorClose, &[])?;
+            return Ok(());
         }
         if preserve_completion {
             // `iter next completion -> completion iter`
-            self.emit(Opcode::Nip, &[]);
-            self.emit(Opcode::Swap, &[]);
+            self.emit(Opcode::Nip, &[])?;
+            self.emit(Opcode::Swap, &[])?;
         } else {
             // `iter next catch_offset -> iter`
-            self.emit(Opcode::Drop, &[]);
-            self.emit(Opcode::Drop, &[]);
+            self.emit(Opcode::Drop, &[])?;
+            self.emit(Opcode::Drop, &[])?;
         }
-        let done = self.new_label();
-        let no_return = self.new_label();
-        self.emit(Opcode::Dup, &[]);
-        self.emit(Opcode::IsUndefined, &[]);
-        self.emit_jump(Opcode::IfTrue, done, &[]);
-        self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text("return"))]);
-        self.emit(Opcode::Dup, &[]);
-        self.emit(Opcode::IsUndefinedOrNull, &[]);
-        self.emit_jump(Opcode::IfTrue, no_return, &[]);
-        self.emit(Opcode::CallMethod, &[Op::Int(0)]);
-        self.emit(Opcode::Await, &[]);
+        let done = self.new_label()?;
+        let no_return = self.new_label()?;
+        self.emit(Opcode::Dup, &[])?;
+        self.emit(Opcode::IsUndefined, &[])?;
+        self.emit_jump(Opcode::IfTrue, done, &[])?;
+        self.emit(
+            Opcode::GetField2,
+            &[Op::Atom(crate::alloc::try_atom_from_text("return")?)],
+        )?;
+        self.emit(Opcode::Dup, &[])?;
+        self.emit(Opcode::IsUndefinedOrNull, &[])?;
+        self.emit_jump(Opcode::IfTrue, no_return, &[])?;
+        self.emit(Opcode::CallMethod, &[Op::Int(0)])?;
+        self.emit(Opcode::Await, &[])?;
         self.state().has_await = true;
-        self.emit_jump(Opcode::Goto, done, &[]);
+        self.emit_jump(Opcode::Goto, done, &[])?;
         self.place_label(no_return);
-        self.emit(Opcode::Drop, &[]);
+        self.emit(Opcode::Drop, &[])?;
         self.place_label(done);
-        self.emit(Opcode::Drop, &[]);
+        self.emit(Opcode::Drop, &[])?;
+        Ok(())
     }
 
     /// Emit the finalizer/iterator cleanup for leaving the current position with a
@@ -2475,8 +2727,8 @@ impl Compiler {
     /// enclosing `finally` at once, and the two used to be separate — the `yield` path
     /// simply emitted `return_async`, so `it.return()` ended the generator without ever
     /// running `finally` blocks the body was sitting inside.
-    fn emit_unwind_for_return(&mut self, mut has_value: bool) -> bool {
-        let targets = self.cur().jump_targets.clone();
+    fn emit_unwind_for_return(&mut self, mut has_value: bool) -> PResult<bool> {
+        let targets = (self.cur().jump_targets).try_clone()?;
         for target in targets.iter().rev() {
             if target.finally_label.is_none() && !target.has_iterator {
                 continue;
@@ -2484,24 +2736,24 @@ impl Compiler {
             if !has_value {
                 // The cleanup expects a value to pass through; with nothing to
                 // return, `undefined` stands in.
-                self.emit(Opcode::Undefined, &[]);
+                self.emit(Opcode::Undefined, &[])?;
                 has_value = true;
             }
-            self.emit(Opcode::NipCatch, &[]);
+            self.emit(Opcode::NipCatch, &[])?;
             if target.has_iterator {
                 // Rewind to the loop's own slots and hand the close a dummy catch offset:
                 // the loop is being abandoned, so there is nothing left to catch.
-                self.emit_iterator_close(target.is_async_iterator, true);
+                self.emit_iterator_close(target.is_async_iterator, true)?;
             } else if let Some(finally) = target.finally_label {
-                self.emit_jump(Opcode::Gosub, finally, &[]);
+                self.emit_jump(Opcode::Gosub, finally, &[])?;
             }
         }
-        has_value
+        Ok(has_value)
     }
 
     /// Compile a statement list, stopping at the first statement that cannot
     /// fall through.
-    fn stmts(&mut self, body: &[Stmt]) -> Result<(), SyntaxError> {
+    fn stmts(&mut self, body: &[Stmt]) -> PResult<()> {
         for (index, stmt) in body.iter().enumerate() {
             // A `using` declaration is not just a binding: everything after it, to the end
             // of the list, runs inside its disposal region. Compiling the rest of the list
@@ -2551,7 +2803,7 @@ impl Compiler {
     ///   ret
     /// END:
     /// ```
-    fn using_region(&mut self, stmt: &Stmt, rest: &[Stmt]) -> Result<(), SyntaxError> {
+    fn using_region(&mut self, stmt: &Stmt, rest: &[Stmt]) -> PResult<()> {
         let Some(decl) = Self::using_declaration(stmt) else {
             unreachable!("using_region is only called for a using declaration");
         };
@@ -2572,20 +2824,20 @@ impl Compiler {
         decl: &VarDecl,
         index: usize,
         rest: &[Stmt],
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         let Some(declarator) = decl.declarators.get(index) else {
             return self.stmts(rest);
         };
         // `using` binds a plain identifier and has no pattern form, which the parser
         // enforces; the region still has to know *which* slot to dispose.
         let name = match &declarator.target.kind {
-            PatternKind::Ident(ident) => Some(ident.name.clone()),
+            PatternKind::Ident(ident) => Some(crate::alloc::try_string(&ident.name)?),
             _ => None,
         };
         let single = Stmt {
             kind: StmtKind::VarDecl(VarDecl {
                 kind: decl.kind,
-                declarators: vec![declarator.clone()],
+                declarators: crate::alloc::tvec![(declarator).try_clone()?],
                 span: declarator.span,
             }),
             span: declarator.span,
@@ -2627,17 +2879,17 @@ impl Compiler {
         labels: &[String],
         for_key: u64,
         for_parent: u64,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         let Some(declarator) = decl.declarators.get(index) else {
             return self.for_loop_tail(init, test, update, body, labels, for_key, for_parent);
         };
         let name = match &declarator.target.kind {
-            PatternKind::Ident(ident) => Some(ident.name.clone()),
+            PatternKind::Ident(ident) => Some(crate::alloc::try_string(&ident.name)?),
             _ => None,
         };
         self.var_decl(&VarDecl {
             kind: decl.kind,
-            declarators: vec![declarator.clone()],
+            declarators: crate::alloc::tvec![(declarator).try_clone()?],
             span: declarator.span,
         })?;
         let Some(slot) = name.and_then(|name| self.using_value_slot(&name)) else {
@@ -2688,7 +2940,7 @@ impl Compiler {
         labels: &[String],
         for_key: u64,
         for_parent: u64,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         // A `let`/`const` in the head gets a *fresh binding per iteration*,
         // so a closure made in the body captures that iteration's value
         // instead of sharing one. The reference expresses this with
@@ -2701,7 +2953,9 @@ impl Compiler {
                 for declarator in &decl.declarators {
                     let mut idents = Vec::new();
                     declarator.target.bound_names(&mut idents);
-                    names.extend(idents.into_iter().map(|ident| ident.name));
+                    for ident in idents {
+                        crate::alloc::try_push(&mut names, ident.name)?;
+                    }
                 }
                 names
             }
@@ -2712,19 +2966,22 @@ impl Compiler {
         // the initialiser wrote into.
         for name in &loop_bindings {
             let pos = self.cur().cur_pos;
-            self.state().insns.push(Insn::CloseCaptured {
-                name: name.clone(),
-                block: for_key,
-            });
-            self.state().insn_pos.push(pos);
+            crate::alloc::try_push(
+                &mut self.state().insns,
+                Insn::CloseCaptured {
+                    name: crate::alloc::try_string(name)?,
+                    block: for_key,
+                },
+            )?;
+            crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
         }
-        let top = self.new_label();
-        let cont = self.new_label();
-        let end = self.new_label();
+        let top = self.new_label()?;
+        let cont = self.new_label()?;
+        let end = self.new_label()?;
         self.place_label(top);
         if let Some(test) = test {
             self.expr(test)?;
-            self.emit_jump(Opcode::IfFalse, end, &[]);
+            self.emit_jump(Opcode::IfFalse, end, &[])?;
         }
         // `continue` runs the update expression first, so it lands on
         // `cont`, which sits just before the update.
@@ -2736,11 +2993,14 @@ impl Compiler {
         let binding_block = for_key;
         for name in &loop_bindings {
             let pos = self.cur().cur_pos;
-            self.state().insns.push(Insn::CloseCaptured {
-                name: name.clone(),
-                block: binding_block,
-            });
-            self.state().insn_pos.push(pos);
+            crate::alloc::try_push(
+                &mut self.state().insns,
+                Insn::CloseCaptured {
+                    name: crate::alloc::try_string(name)?,
+                    block: binding_block,
+                },
+            )?;
+            crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
         }
         if let Some(update) = update {
             self.state().discard_value = true;
@@ -2748,12 +3008,12 @@ impl Compiler {
             self.state().discard_value = false;
             result?;
             if !std::mem::take(&mut self.state().no_value) {
-                self.emit(Opcode::Drop, &[]);
+                self.emit(Opcode::Drop, &[])?;
             }
         }
-        self.emit_jump(Opcode::Goto, top, &[]);
+        self.emit_jump(Opcode::Goto, top, &[])?;
         self.place_label(end);
-        self.emit_scope_leave(for_key);
+        self.emit_scope_leave(for_key)?;
         self.state().current_block = for_parent;
         Ok(())
     }
@@ -2798,19 +3058,19 @@ impl Compiler {
         value_slot: u32,
         live: bool,
         is_await_using: bool,
-        inside: impl FnOnce(&mut Self) -> Result<(), SyntaxError>,
-    ) -> Result<(), SyntaxError> {
-        let catch_label = self.new_label();
-        let end_label = self.new_label();
-        let dispose_label = self.new_label();
+        inside: impl FnOnce(&mut Self) -> PResult<()>,
+    ) -> PResult<()> {
+        let catch_label = self.new_label()?;
+        let end_label = self.new_label()?;
+        let dispose_label = self.new_label()?;
         // Entry point shared by both completions: the normal one falls into it after
         // `using_dispose_init`, the abrupt one `gosub`s straight to it with its state ready.
-        let body_label = self.new_label();
+        let body_label = self.new_label()?;
         // Where the abrupt completion enters the disposal subroutine: the state is on the
         // stack, one slot below the return address `gosub` pushes.
-        let abrupt_label = self.new_label();
+        let abrupt_label = self.new_label()?;
 
-        self.emit_jump(Opcode::Catch, catch_label, &[]);
+        self.emit_jump(Opcode::Catch, catch_label, &[])?;
         self.push_jump_target(JumpTarget {
             names: Vec::new(),
             break_label: None,
@@ -2821,16 +3081,16 @@ impl Compiler {
             is_regular_stmt: false,
             has_iterator: false,
             is_async_iterator: false,
-        });
+        })?;
         inside(self)?;
         self.pop_jump_target();
 
         if live {
-            self.emit(Opcode::Drop, &[]);
-            self.emit(Opcode::Undefined, &[]);
-            self.emit_jump(Opcode::Gosub, dispose_label, &[]);
-            self.emit(Opcode::Drop, &[]);
-            self.emit_jump(Opcode::Goto, end_label, &[]);
+            self.emit(Opcode::Drop, &[])?;
+            self.emit(Opcode::Undefined, &[])?;
+            self.emit_jump(Opcode::Gosub, dispose_label, &[])?;
+            self.emit(Opcode::Drop, &[])?;
+            self.emit_jump(Opcode::Goto, end_label, &[])?;
         }
 
         // An exception unwinds to here with the thrown value on the stack, which is exactly
@@ -2846,14 +3106,14 @@ impl Compiler {
         self.place_label(catch_label);
         if is_await_using {
             // `[thrown] -> [completion, state]`, the shape the epilogue expects on entry.
-            self.emit(Opcode::Undefined, &[]);
-            self.emit(Opcode::Swap, &[]);
-            self.emit_jump(Opcode::Gosub, abrupt_label, &[]);
+            self.emit(Opcode::Undefined, &[])?;
+            self.emit(Opcode::Swap, &[])?;
+            self.emit_jump(Opcode::Gosub, abrupt_label, &[])?;
             // Unreachable: `using_dispose_end` throws the (possibly merged) error.
-            self.emit(Opcode::Throw, &[]);
+            self.emit(Opcode::Throw, &[])?;
         } else {
-            self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))]);
-            self.emit(Opcode::Throw, &[]);
+            self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))])?;
+            self.emit(Opcode::Throw, &[])?;
         }
 
         self.place_label(dispose_label);
@@ -2869,15 +3129,15 @@ impl Compiler {
             is_regular_stmt: false,
             has_iterator: false,
             is_async_iterator: false,
-        });
-        self.emit(Opcode::UsingDisposeInit, &[]);
+        })?;
+        self.emit(Opcode::UsingDisposeInit, &[])?;
         // The normal path falls through; the abrupt one arrives here and puts its state
         // above the return address `gosub` just pushed, which is the order the body
         // expects (the state is what `using_dispose_end` pops, the address is what `ret`
         // pops).
-        self.emit_jump(Opcode::Goto, body_label, &[]);
+        self.emit_jump(Opcode::Goto, body_label, &[])?;
         self.place_label(abrupt_label);
-        self.emit(Opcode::Swap, &[]);
+        self.emit(Opcode::Swap, &[])?;
         self.place_label(body_label);
         if is_await_using {
             // `AsyncDisposableStack`'s order: call the method, **await** its result, and
@@ -2889,28 +3149,28 @@ impl Compiler {
             // The shape is the reference's `js_emit_dispose_scope`, adapted to this
             // engine's error-state protocol: `using_dispose_init` pushed the state and
             // `using_dispose_end` will consume it, so both arms have to leave it in place.
-            let catch_label = self.new_label();
-            let merged_label = self.new_label();
-            self.emit_jump(Opcode::Catch, catch_label, &[]);
+            let catch_label = self.new_label()?;
+            let merged_label = self.new_label()?;
+            self.emit_jump(Opcode::Catch, catch_label, &[])?;
             self.emit(
                 Opcode::UsingDisposeAsync,
                 &[Op::Slot(Slot::Loc(value_slot))],
-            );
-            self.emit(Opcode::Await, &[]);
+            )?;
+            self.emit(Opcode::Await, &[])?;
             // The awaited value, and the catch offset the successful path still holds.
-            self.emit(Opcode::Drop, &[]);
-            self.emit(Opcode::Drop, &[]);
-            self.emit_jump(Opcode::Goto, merged_label, &[]);
+            self.emit(Opcode::Drop, &[])?;
+            self.emit(Opcode::Drop, &[])?;
+            self.emit_jump(Opcode::Goto, merged_label, &[])?;
             self.place_label(catch_label);
-            self.emit(Opcode::UsingDisposeMerge, &[]);
+            self.emit(Opcode::UsingDisposeMerge, &[])?;
             self.place_label(merged_label);
             self.state().has_await = true;
         } else {
-            self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))]);
+            self.emit(Opcode::UsingDispose, &[Op::Slot(Slot::Loc(value_slot))])?;
         }
-        self.emit(Opcode::UsingDisposeEnd, &[]);
+        self.emit(Opcode::UsingDisposeEnd, &[])?;
         self.pop_jump_target();
-        self.emit(Opcode::Ret, &[]);
+        self.emit(Opcode::Ret, &[])?;
         self.place_label(end_label);
         Ok(())
     }
@@ -2924,10 +3184,10 @@ impl Compiler {
     /// slot 1, while `var b; let a;` gives the opposite. `var` and function
     /// declarations hoist out to the function scope; lexical names belong to the
     /// block they were written in, which `block` records.
-    fn hoist(&mut self, body: &[Stmt], block: u64) -> Result<(), SyntaxError> {
+    fn hoist(&mut self, body: &[Stmt], block: u64) -> PResult<()> {
         let saved = self.cur().current_block;
         self.state().current_block = block;
-        self.record_block_lexicals(block, body);
+        self.record_block_lexicals(block, body)?;
         let result = self.hoist_list(body);
         // Only now is every binding of this scope known, so the deferred function
         // bodies can be compiled against the finished list. Compiled at its own
@@ -2956,7 +3216,7 @@ impl Compiler {
         result
     }
 
-    fn hoist_list(&mut self, body: &[Stmt]) -> Result<(), SyntaxError> {
+    fn hoist_list(&mut self, body: &[Stmt]) -> PResult<()> {
         for stmt in body {
             self.hoist_stmt(stmt)?;
         }
@@ -2975,31 +3235,31 @@ impl Compiler {
         )
     }
 
-    fn hoist_stmt(&mut self, stmt: &Stmt) -> Result<(), SyntaxError> {
+    fn hoist_stmt(&mut self, stmt: &Stmt) -> PResult<()> {
         match &stmt.kind {
             StmtKind::VarDecl(decl) => {
                 for declarator in &decl.declarators {
                     let mut names = Vec::new();
                     declarator.target.bound_names(&mut names);
                     for name in names {
-                        let text = name.name.clone();
+                        let text = crate::alloc::try_string(&name.name)?;
                         if decl.kind == VarDeclKind::Var {
-                            let def = VarDef::var(text.clone());
-                            self.declare_var(&text, def);
+                            let def = VarDef::var((text).try_clone()?);
+                            self.declare_var(&text, def)?;
                         } else if decl.kind.is_using() {
                             // Two adjacent slots: the resource, then the dispose method
                             // snapshotted at declaration. `using_dispose` reads them as a
                             // pair `(slot, slot + 1)`, so nothing may be declared between
                             // them — which is why both are declared here, in one step,
                             // rather than the method being added at emission time.
-                            self.declare_using(&text);
+                            self.declare_using(&text)?;
                         } else {
                             let def = if decl.kind == VarDeclKind::Const {
-                                VarDef::constant(text.clone())
+                                VarDef::constant((text).try_clone()?)
                             } else {
-                                VarDef::lexical(text.clone())
+                                VarDef::lexical((text).try_clone()?)
                             };
-                            self.declare(&text, def);
+                            self.declare(&text, def)?;
                         }
                     }
                 }
@@ -3036,7 +3296,7 @@ impl Compiler {
                         // (`VarKind::FunctionDecl` is what `is_hoisted_declaration`
                         // answers true for, which keeps `emit_scope_enter` from writing a
                         // dead-zone marker over the function it just created).
-                        let mut def = VarDef::lexical(name.name.clone());
+                        let mut def = VarDef::lexical(crate::alloc::try_string(&name.name)?);
                         def.is_const = false;
                         // A generator or `async` function declaration is a different
                         // kind in the reference's dumps, so keep the distinction.
@@ -3063,7 +3323,7 @@ impl Compiler {
                         // copy for every ordinary block function.
                         let has_lexical_before = self.has_lexical_in_scope_chain(&name.name);
                         if !has_same_block_lexical {
-                            self.declare(&name.name.clone(), def);
+                            self.declare(&crate::alloc::try_string(&name.name)?, def)?;
                         }
                         // Sloppy plain block functions are *also* Annex B functions:
                         // the enclosing variable environment gets a `var` binding,
@@ -3077,17 +3337,17 @@ impl Compiler {
                         // argument value must survive. `eval('var f')` and other early
                         // errors have already been decided by the parser.
                         if self.annex_b_function_has_var(func) && !has_lexical_before {
-                            let mut def = VarDef::var(name.name.clone());
+                            let mut def = VarDef::var(crate::alloc::try_string(&name.name)?);
                             if self.cur().declares_globally(&def) {
                                 def.kind = crate::bytecode::VarKind::GlobalFunctionDecl;
                             }
-                            self.declare_var(&name.name.clone(), def);
+                            self.declare_var(&crate::alloc::try_string(&name.name)?, def)?;
                             annex_b_copy = true;
                         }
                     } else {
                         // A function declaration is a `var` binding that happens to
                         // hold a function, not a lexical one.
-                        let mut def = VarDef::var(name.name.clone());
+                        let mut def = VarDef::var(crate::alloc::try_string(&name.name)?);
                         // Marked so that an `eval` establishing it can apply
                         // `CanDeclareGlobalFunction` rather than the laxer `var` rule. Only
                         // the *global* form is marked: the kind is printed by the
@@ -3096,7 +3356,7 @@ impl Compiler {
                         if self.cur().declares_globally(&def) {
                             def.kind = crate::bytecode::VarKind::GlobalFunctionDecl;
                         }
-                        self.declare_var(&name.name.clone(), def);
+                        self.declare_var(&crate::alloc::try_string(&name.name)?, def)?;
                     }
                 }
                 // The function object is created when the scope is entered, so it
@@ -3108,14 +3368,17 @@ impl Compiler {
                 // is compiled *after* the enclosing scope finished hoisting — by then
                 // `with_names` has been popped, and a body that lost them resolved the
                 // shadowed name as a global (`staging/sm/Function/10.2.1.1.6.js`).
-                let with_names = self.cur().with_names.clone();
-                self.state()
-                    .deferred_funcs
-                    .push((owner, func.clone(), with_names, annex_b_copy));
+                let with_names = (self.cur().with_names).try_clone()?;
+                let pair = (owner, (func).try_clone()?, with_names, annex_b_copy);
+                let state = self.state();
+                crate::alloc::try_push(&mut state.deferred_funcs, pair)?;
             }
             StmtKind::ClassDecl(class) => {
                 if let Some(name) = &class.name {
-                    self.declare(&name.name.clone(), VarDef::lexical(name.name.clone()));
+                    self.declare(
+                        &crate::alloc::try_string(&name.name)?,
+                        VarDef::lexical(crate::alloc::try_string(&name.name)?),
+                    )?;
                 }
             }
             // A module's imports are bound before any of its code runs, and its exports
@@ -3139,9 +3402,9 @@ impl Compiler {
             // closure over the object, and a body compiled outside the scope resolved the
             // name as a global (`staging/sm/Function/10.2.1.1.6.js`).
             StmtKind::With { body, .. } => {
-                let name = with_local_name(stmt.span.start.offset as u64);
-                self.declare_hidden_local(&name, VarKind::With);
-                self.state().with_names.push(name);
+                let name = with_local_name(stmt.span.start.offset as u64)?;
+                self.declare_hidden_local(&name, VarKind::With)?;
+                crate::alloc::try_push(&mut self.state().with_names, name)?;
                 let result = self.hoist_stmt(body);
                 self.state().with_names.pop();
                 result?
@@ -3151,11 +3414,14 @@ impl Compiler {
                 // because `let` in the head is scoped to the loop.
                 let key = stmt.span.start.offset as u64;
                 let parent = self.cur().current_block;
-                self.push_block(key, parent);
+                self.push_block(key, parent)?;
                 if let Some(init) = init
                     && let ForInit::VarDecl(decl) = &**init
                 {
-                    self.hoist_stmt(&Stmt::new(StmtKind::VarDecl(decl.clone()), stmt.span))?;
+                    self.hoist_stmt(&Stmt::new(
+                        StmtKind::VarDecl((decl).try_clone()?),
+                        stmt.span,
+                    ))?;
                 }
                 self.hoist_stmt(body)?;
                 self.state().current_block = parent;
@@ -3163,9 +3429,12 @@ impl Compiler {
             StmtKind::ForIn { left, body, .. } | StmtKind::ForOf { left, body, .. } => {
                 let key = stmt.span.start.offset as u64;
                 let parent = self.cur().current_block;
-                self.push_block(key, parent);
+                self.push_block(key, parent)?;
                 if let ForHead::VarDecl(decl) = &**left {
-                    self.hoist_stmt(&Stmt::new(StmtKind::VarDecl(decl.clone()), stmt.span))?;
+                    self.hoist_stmt(&Stmt::new(
+                        StmtKind::VarDecl((decl).try_clone()?),
+                        stmt.span,
+                    ))?;
                 }
                 self.hoist_stmt(body)?;
                 self.state().current_block = parent;
@@ -3190,7 +3459,7 @@ impl Compiler {
                         // is never marked uninitialised.
                         let key = Self::try_block_key(stmt, TryPart::Param);
                         let parent = self.cur().current_block;
-                        self.push_block(key, parent);
+                        self.push_block(key, parent)?;
                         // A destructuring parameter binds several names, one slot each,
                         // in the order they are written. The reference declares those as
                         // `let`s rather than as one `catch` binding — its dump prints
@@ -3204,7 +3473,7 @@ impl Compiler {
                         pattern.bound_names(&mut names);
                         for name in names {
                             let def = VarDef {
-                                name: name.name.clone(),
+                                name: crate::alloc::try_string(&name.name)?,
                                 is_const: false,
                                 is_lexical: destructures,
                                 kind: if destructures {
@@ -3216,7 +3485,7 @@ impl Compiler {
                                 scope_level: 0,
                                 scope_next: None,
                             };
-                            self.declare_local(&name.name.clone(), def);
+                            self.declare_local(&crate::alloc::try_string(&name.name)?, def)?;
                         }
                         // The handler body nests inside the parameter's scope, so the
                         // body's bindings chain on to the parameter (the reference
@@ -3235,9 +3504,9 @@ impl Compiler {
             StmtKind::Switch { cases, .. } => {
                 let key = stmt.span.start.offset as u64;
                 let parent = self.cur().current_block;
-                self.push_block(key, parent);
+                self.push_block(key, parent)?;
                 for case in cases {
-                    self.record_block_lexicals(key, &case.body);
+                    self.record_block_lexicals(key, &case.body)?;
                     self.hoist_list(&case.body)?;
                 }
                 self.state().current_block = parent;
@@ -3248,13 +3517,13 @@ impl Compiler {
     }
 
     /// Hoist a nested statement list, which is its own lexical scope.
-    fn hoist_block(&mut self, key: u64, body: &[Stmt]) -> Result<(), SyntaxError> {
+    fn hoist_block(&mut self, key: u64, body: &[Stmt]) -> PResult<()> {
         if body.is_empty() {
             return Ok(());
         }
         let parent = self.cur().current_block;
-        self.push_block(key, parent);
-        self.record_block_lexicals(key, body);
+        self.push_block(key, parent)?;
+        self.record_block_lexicals(key, body)?;
         self.hoist_list(body)?;
         self.state().current_block = parent;
         Ok(())
@@ -3263,7 +3532,7 @@ impl Compiler {
     /// Remember the lexical names a statement list declares directly, before the
     /// statements are walked. Only bindings belonging to this statement list are
     /// recorded; nested blocks record their own when they are hoisted.
-    fn record_block_lexicals(&mut self, block: u64, body: &[Stmt]) {
+    fn record_block_lexicals(&mut self, block: u64, body: &[Stmt]) -> PResult<()> {
         for stmt in body {
             match &stmt.kind {
                 StmtKind::VarDecl(decl) if decl.kind != VarDeclKind::Var => {
@@ -3271,27 +3540,31 @@ impl Compiler {
                         let mut names = Vec::new();
                         declarator.target.bound_names(&mut names);
                         for name in names {
-                            self.state().block_lexicals.push((block, name.name, false));
+                            crate::alloc::try_push(
+                                &mut self.state().block_lexicals,
+                                (block, name.name, false),
+                            )?;
                         }
                     }
                 }
                 StmtKind::ClassDecl(class) => {
                     if let Some(name) = &class.name {
-                        self.state()
-                            .block_lexicals
-                            .push((block, name.name.clone(), false));
+                        let entry = (block, crate::alloc::try_string(&name.name)?, false);
+                        let state = self.state();
+                        crate::alloc::try_push(&mut state.block_lexicals, entry)?;
                     }
                 }
                 StmtKind::FuncDecl(func) if block != self.cur().body_block => {
                     if let Some(name) = &func.name {
-                        self.state()
-                            .block_lexicals
-                            .push((block, name.name.clone(), true));
+                        let entry = (block, crate::alloc::try_string(&name.name)?, true);
+                        let state = self.state();
+                        crate::alloc::try_push(&mut state.block_lexicals, entry)?;
                     }
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
     /// A block key for one part of a `try` statement.
@@ -3305,14 +3578,14 @@ impl Compiler {
     }
 
     /// Declare a `var`: it lives in the function's own scope, not the block's.
-    fn declare_var(&mut self, name: &str, def: VarDef) {
+    fn declare_var(&mut self, name: &str, def: VarDef) -> PResult<()> {
         if self.cur().is_module {
-            self.declare_module(name, &def);
-            return;
+            self.declare_module(name, &def)?;
+            return Ok(());
         }
         if self.cur().declares_globally(&def) {
-            self.declare_global(name, &def);
-            return;
+            self.declare_global(name, &def)?;
+            return Ok(());
         }
         let state = self.state();
         // Only a binding of *this* function scope counts as "already declared". A
@@ -3330,15 +3603,16 @@ impl Compiler {
                 && state.var_block.get(index).copied() == Some(FUNCTION_SCOPE)
                 && !v.is_lexical
         }) {
-            return;
+            return Ok(());
         }
         // A `var` belongs to the function scope, never to the enclosing block.
-        state.var_block.push(FUNCTION_SCOPE);
-        state.vars.push(def);
+        crate::alloc::try_push(&mut state.var_block, FUNCTION_SCOPE)?;
+        crate::alloc::try_push(&mut state.vars, def)?;
+        Ok(())
     }
 
     /// Declare `name` as a binding of the parameter scope, returning its slot.
-    fn declare_param_var(&mut self, name: &str) -> u32 {
+    fn declare_param_var(&mut self, name: &str) -> PResult<u32> {
         declare_param_var_at(self.state(), name)
     }
 
@@ -3348,7 +3622,7 @@ impl Compiler {
     /// so each points at the one declared before it and the oldest ends the chain with
     /// `-2` (`ARG_SCOPE_END`); the dump prints exactly that, and the chain is what the
     /// runtime walks when it instantiates them.
-    fn declare_param_binding(&mut self, name: &str) -> u32 {
+    fn declare_param_binding(&mut self, name: &str) -> PResult<u32> {
         let state = self.state();
         let previous = state
             .vars
@@ -3360,15 +3634,15 @@ impl Compiler {
             })
             .map(|(index, _)| index as i32);
         let index = state.vars.len() as u32;
-        state.var_block.push(PARAM_SCOPE);
+        crate::alloc::try_push(&mut state.var_block, PARAM_SCOPE)?;
         let mut def = VarDef::lexical(name);
         // A scope of its own, so the dump prints `[next:…]`. The parameter scope is not
         // the function's, and its bindings are initialised one by one rather than all at
         // once — which is exactly what the dead zone needs.
         def.scope_level = 1;
         def.scope_next = Some(previous.unwrap_or(-2));
-        state.vars.push(def);
-        index
+        crate::alloc::try_push(&mut state.vars, def)?;
+        Ok(index)
     }
 
     /// The slot of a parameter-list binding, if the list has one by that name.
@@ -3387,17 +3661,16 @@ impl Compiler {
     }
 
     /// Every parameter-list binding, in declaration order.
-    fn param_binding_names(&self) -> Vec<String> {
+    fn param_binding_names(&self) -> PResult<Vec<String>> {
         let state = self.cur();
-        state
-            .vars
-            .iter()
-            .enumerate()
-            .filter(|(index, var)| {
-                var.is_lexical && state.var_block.get(*index).copied() == Some(PARAM_SCOPE)
-            })
-            .map(|(_, var)| var.name.clone())
-            .collect()
+        let mut names = Vec::new();
+        for (index, var) in state.vars.iter().enumerate() {
+            if !var.is_lexical || state.var_block.get(index).copied() != Some(PARAM_SCOPE) {
+                continue;
+            }
+            crate::alloc::try_push(&mut names, crate::alloc::try_string(&var.name)?)?;
+        }
+        Ok(names)
     }
 
     /// The body's own binding for `name`, as opposed to the parameter's copy of it.
@@ -3421,9 +3694,9 @@ impl Compiler {
     /// They are separate bindings, which is what makes
     /// `(a = eval("var arguments = 1"), p = () => arguments) => { var arguments = 2 }`
     /// report 1 from `p` and 2 from the body.
-    fn provide_param_arguments(&mut self) {
+    fn provide_param_arguments(&mut self) -> PResult<()> {
         if !self.cur().has_parameter_expressions {
-            return;
+            return Ok(());
         }
         let mentioned = self.cur().needs_param_arguments
             || self
@@ -3432,9 +3705,9 @@ impl Compiler {
                 .iter()
                 .any(|insn| matches!(insn, Insn::Var { name, in_params: true, .. } if name == "arguments"));
         if !mentioned {
-            return;
+            return Ok(());
         }
-        let slot = self.declare_param_var("arguments");
+        let slot = self.declare_param_var("arguments")?;
         let magic = if self.cur().strict || !self.cur().simple_parameter_list {
             0
         } else {
@@ -3444,24 +3717,25 @@ impl Compiler {
             slot,
             Insn::Fixed {
                 op: Opcode::SpecialObject,
-                operands: vec![Op::Int(magic)],
+                operands: crate::alloc::tvec![Op::Int(magic)],
             },
-        );
+        )?;
+        Ok(())
     }
 
     /// [`Compiler::prepend_initialiser`] for a slot rather than a name.
-    fn prepend_initialiser_to(&mut self, slot: u32, producer: Insn) {
+    fn prepend_initialiser_to(&mut self, slot: u32, producer: Insn) -> PResult<()> {
         let current = self.stack.len() - 1;
         let init = [
             producer,
             Insn::Fixed {
                 op: Opcode::PutLoc,
-                operands: vec![Op::Slot(Slot::Loc(slot))],
+                operands: crate::alloc::tvec![Op::Slot(Slot::Loc(slot))],
             },
         ];
         let inserted = init.len();
         for (index, instruction) in init.into_iter().enumerate() {
-            self.stack[current].insns.insert(index, instruction);
+            crate::alloc::try_insert(&mut self.stack[current].insns, index, instruction)?;
         }
         // `insn_pos` is index-aligned with `insns`, so the prologue needs one entry per
         // instruction inserted or every position after it shifts. That is not cosmetic: the
@@ -3476,6 +3750,7 @@ impl Compiler {
             *placed += inserted;
         }
         self.state().label_since_insn = false;
+        Ok(())
     }
 
     /// Give the function an `arguments` binding if its body mentions one.
@@ -3488,20 +3763,20 @@ impl Compiler {
     ///
     /// `arguments` is a local, initialised at the top of the body by
     /// `special_object`; that is the reference's shape, so the disassembly agrees.
-    fn provide_arguments(&mut self) {
+    fn provide_arguments(&mut self) -> PResult<()> {
         let current = self.stack.len() - 1;
         if self.stack[current].is_script || self.stack[current].is_module {
             // A module has no `arguments` binding; referring to it is a ReferenceError,
             // which is exactly what an unbound name produces.
-            return;
+            return Ok(());
         }
         // An arrow has no `arguments` of its own: the binding belongs to the enclosing
         // function, which is why `() => arguments` sees the caller's arguments.
         if self.stack[current].is_arrow {
             if self.mentions("arguments") {
-                self.ensure_enclosing_arguments();
+                self.ensure_enclosing_arguments()?;
             }
-            return;
+            return Ok(());
         }
         // §10.2.1.3 step 24: `argumentsObjectNeeded` is false when the parameter list
         // itself binds `arguments`. `function f(arguments) { return arguments }` answers
@@ -3513,7 +3788,7 @@ impl Compiler {
             .iter()
             .any(|arg| arg.name == "arguments")
         {
-            return;
+            return Ok(());
         }
         // Only a *body* mention needs the body's binding: the parameter list has one of
         // its own (see [`Compiler::provide_param_arguments`]).
@@ -3547,7 +3822,7 @@ impl Compiler {
                 && var.needs_check()
                 && self.cur().var_block.get(index).copied() == Some(self.cur().body_block)
         }) {
-            return;
+            return Ok(());
         }
         // A direct `eval` can name `arguments` without the source ever mentioning the word,
         // and what it must then see is the caller's **own** object rather than a fresh
@@ -3560,7 +3835,7 @@ impl Compiler {
         // (`no_arguments_binding`, §19.2.1.1 step 3).
         let eval_needs_arguments = self.cur().has_direct_eval && !self.cur().no_arguments_binding;
         if !mentioned && !self.cur().needs_arguments_local && !eval_needs_arguments {
-            return;
+            return Ok(());
         }
         // The request may have come only from a parameter-list arrow, in which case the
         // parameter scope's binding already answers for it and the body needs none.
@@ -3572,7 +3847,7 @@ impl Compiler {
             && !self.body_mentions_arguments()
             && !self.cur().has_direct_eval
         {
-            return;
+            return Ok(());
         }
         // 0 is strict `arguments`, 1 is sloppy (mapped) `arguments`.
         //
@@ -3598,7 +3873,8 @@ impl Compiler {
                 arg.is_captured = true;
             }
         }
-        self.prepend_binding("arguments", magic);
+        self.prepend_binding("arguments", magic)?;
+        Ok(())
     }
 
     /// Whether a *body* instruction refers to `arguments`.
@@ -3637,10 +3913,10 @@ impl Compiler {
     /// is the closure itself and not a copy. It is a local of this function, which is
     /// what keeps `g` out of the enclosing scope.
     /// Give the function a local `this`, for an arrow inside it to capture.
-    fn provide_this_local(&mut self) {
+    fn provide_this_local(&mut self) -> PResult<()> {
         let current = self.stack.len() - 1;
         if !self.stack[current].needs_this_local || self.stack[current].has_this_prologue {
-            return;
+            return Ok(());
         }
         // A *derived constructor* already has `this` as a lexical local of its body block:
         // it sits in the dead zone until `super()` fills it. Nothing may be prepended
@@ -3659,48 +3935,50 @@ impl Compiler {
             .iter()
             .any(|var| var.name == "this" && var.is_lexical)
         {
-            return;
+            return Ok(());
         }
-        self.declare_hidden_local("this", VarKind::Normal);
+        self.declare_hidden_local("this", VarKind::Normal)?;
         self.prepend_initialiser(
             "this",
             Insn::Fixed {
                 op: Opcode::PushThis,
-                operands: vec![],
+                operands: crate::alloc::tvec![],
             },
-        );
+        )?;
+        Ok(())
     }
 
     /// Give the function a local `<home_object>`, for an arrow or a static block inside it
     /// to read through `super`.
-    fn provide_home_object_local(&mut self) {
+    fn provide_home_object_local(&mut self) -> PResult<()> {
         let current = self.stack.len() - 1;
         if !self.stack[current].needs_home_object_local {
-            return;
+            return Ok(());
         }
         if !self.stack[current]
             .vars
             .iter()
             .any(|var| var.name == HOME_OBJECT)
         {
-            self.declare_hidden_local(HOME_OBJECT, VarKind::Normal);
+            self.declare_hidden_local(HOME_OBJECT, VarKind::Normal)?;
         }
         self.prepend_initialiser(
             HOME_OBJECT,
             Insn::Fixed {
                 op: Opcode::SpecialObject,
-                operands: vec![Op::Int(4)],
+                operands: crate::alloc::tvec![Op::Int(4)],
             },
-        );
+        )?;
+        Ok(())
     }
 
-    fn provide_self_name(&mut self) {
+    fn provide_self_name(&mut self) -> PResult<()> {
         let current = self.stack.len() - 1;
-        let Some(name) = self.stack[current].self_name.clone() else {
-            return;
+        let Some(name) = (self.stack[current].self_name).try_clone()? else {
+            return Ok(());
         };
         if self.stack[current].self_name_initialized {
-            return;
+            return Ok(());
         }
         // Either the body refers to the name, or a nested function already forced the
         // binding into existence while being resolved. A direct `eval` can name it
@@ -3725,29 +4003,31 @@ impl Compiler {
             .iter()
             .any(|v| v.name == name && !v.is_lexical && v.kind != VarKind::FunctionName);
         if shadowed {
-            return;
+            return Ok(());
         }
         let created_lazily = self.stack[current]
             .vars
             .iter()
             .any(|v| v.name == name && v.kind == VarKind::FunctionName);
         if !created_lazily && !self.mentions(&name) && !self.stack[current].has_direct_eval {
-            return;
+            return Ok(());
         }
         self.stack[current].self_name_initialized = true;
-        self.prepend_binding_with(&name, 2, VarKind::FunctionName);
+        self.prepend_binding_with(&name, 2, VarKind::FunctionName)?;
+        Ok(())
     }
 
     /// Insert `special_object magic` plus the store to `name` at the top of the body.
     ///
     /// Prepending shifts every label that has been placed, so they are all moved by
     /// the number of instructions inserted.
-    fn prepend_binding(&mut self, name: &str, magic: i32) {
-        self.prepend_binding_with(name, magic, VarKind::Normal);
+    fn prepend_binding(&mut self, name: &str, magic: i32) -> PResult<()> {
+        self.prepend_binding_with(name, magic, VarKind::Normal)?;
+        Ok(())
     }
 
     /// [`Compiler::prepend_binding`] for a binding that is more than a plain local.
-    fn prepend_binding_with(&mut self, name: &str, magic: i32, kind: VarKind) {
+    fn prepend_binding_with(&mut self, name: &str, magic: i32, kind: VarKind) -> PResult<()> {
         let current = self.stack.len() - 1;
         // A function-expression's own name is immutable in strict mode, which is what
         // makes `f = 1` inside a strict body throw instead of being dropped.
@@ -3759,11 +4039,11 @@ impl Compiler {
                 is_const,
                 ..VarDef::var(name)
             },
-        );
+        )?;
         let init = [
             Insn::Fixed {
                 op: Opcode::SpecialObject,
-                operands: vec![Op::Int(magic)],
+                operands: crate::alloc::tvec![Op::Int(magic)],
             },
             Insn::Var {
                 // An initialisation, not an assignment: sloppy mode drops stores to a
@@ -3774,14 +4054,14 @@ impl Compiler {
                 } else {
                     VarAction::Put
                 },
-                name: name.to_string(),
+                name: crate::alloc::try_string(name)?,
                 block: 0,
                 in_params: false,
             },
         ];
         let inserted = init.len();
         for (index, instruction) in init.into_iter().enumerate() {
-            self.stack[current].insns.insert(index, instruction);
+            crate::alloc::try_insert(&mut self.stack[current].insns, index, instruction)?;
         }
         // `insn_pos` is index-aligned with `insns`, so the prologue needs one entry per
         // instruction inserted or every position after it shifts. That is not cosmetic: the
@@ -3798,6 +4078,7 @@ impl Compiler {
         // A store sits at the insertion point now, so the `put`/`get` fold must not
         // reach across it.
         self.stack[current].label_since_insn = true;
+        Ok(())
     }
 
     /// Record a top-level script declaration as a global.
@@ -3805,7 +4086,7 @@ impl Compiler {
     /// A script's top-level `var`/`let`/`function` create properties of the
     /// global object, not slots in the script's frame, so they show up as closure
     /// variables instead.
-    fn declare_global(&mut self, name: &str, def: &VarDef) {
+    fn declare_global(&mut self, name: &str, def: &VarDef) -> PResult<()> {
         let state = self.state();
         if let Some(existing) = state.closure_vars.iter_mut().find(|c| c.name == name) {
             // The name was already referenced, from a function compiled before this
@@ -3821,16 +4102,20 @@ impl Compiler {
                 existing.is_function_decl =
                     def.kind == crate::bytecode::VarKind::GlobalFunctionDecl;
             }
-            return;
+            return Ok(());
         }
-        state.closure_vars.push(ClosureVar {
-            name: name.to_string(),
-            is_const: def.is_const,
-            is_lexical: def.is_lexical,
-            is_function_decl: def.kind == crate::bytecode::VarKind::GlobalFunctionDecl,
-            closure_type: ClosureType::GlobalDecl,
-            var_idx: 0,
-        });
+        crate::alloc::try_push(
+            &mut state.closure_vars,
+            ClosureVar {
+                name: crate::alloc::try_string(name)?,
+                is_const: def.is_const,
+                is_lexical: def.is_lexical,
+                is_function_decl: def.kind == crate::bytecode::VarKind::GlobalFunctionDecl,
+                closure_type: ClosureType::GlobalDecl,
+                var_idx: 0,
+            },
+        )?;
+        Ok(())
     }
 
     /// Record a module-level declaration as a module variable.
@@ -3840,7 +4125,7 @@ impl Compiler {
     /// *who fills the cell*: the module record does, before the body runs, and an import
     /// points its cell at the exporting module's, which is what makes bindings live and
     /// cycles work.
-    fn declare_module(&mut self, name: &str, def: &VarDef) -> u32 {
+    fn declare_module(&mut self, name: &str, def: &VarDef) -> PResult<u32> {
         let state = self.state();
         if let Some(existing) = state.closure_vars.iter_mut().find(|c| c.name == name) {
             // The name may have been referenced before this declaration was hoisted,
@@ -3851,17 +4136,20 @@ impl Compiler {
                 existing.is_const = def.is_const;
                 existing.is_lexical = def.is_lexical;
             }
-            return 0;
+            return Ok(0);
         }
-        state.closure_vars.push(ClosureVar {
-            name: name.to_string(),
-            is_const: def.is_const,
-            is_lexical: def.is_lexical,
-            is_function_decl: false,
-            closure_type: ClosureType::ModuleDecl,
-            var_idx: 0,
-        });
-        0
+        crate::alloc::try_push(
+            &mut state.closure_vars,
+            ClosureVar {
+                name: crate::alloc::try_string(name)?,
+                is_const: def.is_const,
+                is_lexical: def.is_lexical,
+                is_function_decl: false,
+                closure_type: ClosureType::ModuleDecl,
+                var_idx: 0,
+            },
+        )?;
+        Ok(0)
     }
 
     /// Declare a module variable and answer its closure-variable index.
@@ -3869,42 +4157,46 @@ impl Compiler {
     /// [`Compiler::declare_module`] answers `0` because its callers want a *slot*, and a
     /// module variable is not one. The import table needs the real index instead, because
     /// that is the position the host writes the cell into.
-    fn declare_module_var(&mut self, name: &str, def: &VarDef) -> u32 {
-        self.declare_module(name, def);
-        self.cur()
+    fn declare_module_var(&mut self, name: &str, def: &VarDef) -> PResult<u32> {
+        self.declare_module(name, def)?;
+        Ok(self
+            .cur()
             .closure_vars
             .iter()
             .position(|c| c.name == name)
             .map(|index| index as u32)
-            .unwrap_or(0)
+            .unwrap_or(0))
     }
 
     /// Declare one imported binding as a module variable.
     ///
     /// Returns the closure-variable index, which is what the import table records: the
     /// host writes the exporter's cell into that slot before the body runs.
-    fn declare_import(&mut self, name: &str, is_const: bool) -> u32 {
+    fn declare_import(&mut self, name: &str, is_const: bool) -> PResult<u32> {
         let state = self.state();
         if let Some(index) = state.closure_vars.iter().position(|c| c.name == name) {
             // Keep the slot, fix the kind: the name may already have been referenced.
             state.closure_vars[index].closure_type = ClosureType::ModuleImport;
             state.closure_vars[index].is_const = is_const;
-            return index as u32;
+            return Ok(index as u32);
         }
-        state.closure_vars.push(ClosureVar {
-            name: name.to_string(),
-            // An imported binding cannot be assigned: `x = 1` on an import is a
-            // `TypeError` at run time, which the const flag is what produces.
-            is_const: true,
-            // Lexical, so reads go through `get_var_ref_check`: before linking has filled
-            // the cell an import is in its dead zone, and reading it there must say so
-            // rather than answer `undefined`.
-            is_lexical: true,
-            is_function_decl: false,
-            closure_type: ClosureType::ModuleImport,
-            var_idx: 0,
-        });
-        state.closure_vars.len() as u32 - 1
+        crate::alloc::try_push(
+            &mut state.closure_vars,
+            ClosureVar {
+                name: crate::alloc::try_string(name)?,
+                // An imported binding cannot be assigned: `x = 1` on an import is a
+                // `TypeError` at run time, which the const flag is what produces.
+                is_const: true,
+                // Lexical, so reads go through `get_var_ref_check`: before linking has filled
+                // the cell an import is in its dead zone, and reading it there must say so
+                // rather than answer `undefined`.
+                is_lexical: true,
+                is_function_decl: false,
+                closure_type: ClosureType::ModuleImport,
+                var_idx: 0,
+            },
+        )?;
+        Ok(state.closure_vars.len() as u32 - 1)
     }
 
     /// Emit the code an `export` needs.
@@ -3913,7 +4205,7 @@ impl Compiler {
     /// binding is declared elsewhere. The expression is stored into the hidden
     /// `*default*` variable rather than returned, because the module body has no value
     /// to speak of.
-    fn export_stmt(&mut self, decl: &ExportDecl) -> Result<(), SyntaxError> {
+    fn export_stmt(&mut self, decl: &ExportDecl) -> PResult<()> {
         match &decl.kind {
             ExportKind::Declaration(stmt) => self.stmt(stmt),
             ExportKind::Default(expr) => {
@@ -3924,15 +4216,15 @@ impl Compiler {
                     && class.name.is_some()
                 {
                     self.stmt(&Stmt {
-                        kind: StmtKind::ClassDecl(class.clone()),
+                        kind: StmtKind::ClassDecl((class).try_clone()?),
                         span: expr.span,
                     })?;
                     let Some(name) = &class.name else {
                         return Ok(());
                     };
-                    self.emit_var(VarAction::Get, &name.name);
-                    let index = self.declare_export_default();
-                    self.emit(Opcode::PutVarRef, &[Op::Slot(Slot::VarRef(index))]);
+                    self.emit_var(VarAction::Get, &name.name)?;
+                    let index = self.declare_export_default()?;
+                    self.emit(Opcode::PutVarRef, &[Op::Slot(Slot::VarRef(index))])?;
                     return Ok(());
                 }
                 // A named default function/class is already a module binding; the export
@@ -3950,9 +4242,9 @@ impl Compiler {
                 // by `SetFunctionName`, exactly as `var f = function(){}` is named `f`. The
                 // name is observable — `imported.default.name` — and without this an
                 // anonymous `export default class {}` arrived with the empty name.
-                self.set_name_if_anonymous(expr, &Wtf8::new("default"));
-                let index = self.declare_export_default();
-                self.emit(Opcode::PutVarRef, &[Op::Slot(Slot::VarRef(index))]);
+                self.set_name_if_anonymous(expr, &Wtf8::new("default"))?;
+                let index = self.declare_export_default()?;
+                self.emit(Opcode::PutVarRef, &[Op::Slot(Slot::VarRef(index))])?;
                 Ok(())
             }
             ExportKind::Named { .. } | ExportKind::All { .. } => Ok(()),
@@ -3967,7 +4259,7 @@ impl Compiler {
     /// of its own that the host never fills (every module function would then see a
     /// different `import.meta`). The nested function reaches the body's binding through the
     /// ordinary closure chain.
-    fn declare_import_meta_binding(&mut self) {
+    fn declare_import_meta_binding(&mut self) -> PResult<()> {
         let current = self.stack.len() - 1;
         let state = &mut self.stack[0];
         if !state
@@ -3975,18 +4267,22 @@ impl Compiler {
             .iter()
             .any(|var| var.name == IMPORT_META_BINDING)
         {
-            state.closure_vars.push(ClosureVar {
-                name: IMPORT_META_BINDING.to_string(),
-                is_const: true,
-                is_lexical: true,
-                is_function_decl: false,
-                closure_type: ClosureType::ModuleDecl,
-                var_idx: 0,
-            });
+            crate::alloc::try_push(
+                &mut state.closure_vars,
+                ClosureVar {
+                    name: crate::alloc::try_string(IMPORT_META_BINDING)?,
+                    is_const: true,
+                    is_lexical: true,
+                    is_function_decl: false,
+                    closure_type: ClosureType::ModuleDecl,
+                    var_idx: 0,
+                },
+            )?;
         }
         // The read itself is an ordinary closure read: `resolve_slot` walks out to the
         // body and produces a `Ref` entry, which is what links a nested function to it.
         let _ = current;
+        Ok(())
     }
 
     /// A module name as the string it denotes.
@@ -4003,17 +4299,21 @@ impl Compiler {
     /// binding's cell will be filled before the body runs. The cell lands in the module's
     /// environment at a fixed index, and the host fills it from the exporter's cell —
     /// which is why a cyclic import can bind before the other module has evaluated.
-    fn hoist_import(&mut self, decl: &ImportDecl) -> Result<(), SyntaxError> {
-        let request = self.module_request(&decl.source, &decl.attributes, decl.phase);
+    fn hoist_import(&mut self, decl: &ImportDecl) -> PResult<()> {
+        let request = self.module_request(&decl.source, &decl.attributes, decl.phase)?;
         for specifier in &decl.specifiers {
             let (local, name, is_star) = match specifier {
-                ImportSpecifier::Default(ident) => {
-                    (ident.name.clone(), "default".to_string(), false)
+                ImportSpecifier::Default(ident) => (
+                    crate::alloc::try_string(&ident.name)?,
+                    crate::alloc::try_string("default")?,
+                    false,
+                ),
+                ImportSpecifier::Namespace(ident) => {
+                    (crate::alloc::try_string(&ident.name)?, String::new(), true)
                 }
-                ImportSpecifier::Namespace(ident) => (ident.name.clone(), String::new(), true),
                 ImportSpecifier::Named { imported, local } => (
-                    local.name.clone(),
-                    Self::module_name_text(imported).to_string(),
+                    (local.name).try_clone()?,
+                    crate::alloc::try_string(Self::module_name_text(imported))?,
                     false,
                 ),
             };
@@ -4022,17 +4322,23 @@ impl Compiler {
             // module variable and the host stores the namespace object in that cell.
             let var_idx = if is_star {
                 // `const`: a namespace object is a value, and the binding is immutable.
-                self.declare_module_var(&local, &VarDef::constant(local.clone()))
+                self.declare_module_var(
+                    &local,
+                    &VarDef::constant(crate::alloc::try_string(&local)?),
+                )?
             } else {
-                self.declare_import(&local, true)
+                self.declare_import(&local, true)?
             };
-            self.module_meta().imports.push(ImportEntry {
-                module: request,
-                name,
-                var_idx,
-                is_star,
-                phase: decl.phase,
-            });
+            crate::alloc::try_push(
+                &mut self.module_meta().imports,
+                ImportEntry {
+                    module: request,
+                    name,
+                    var_idx,
+                    is_star,
+                    phase: decl.phase,
+                },
+            )?;
         }
         Ok(())
     }
@@ -4040,17 +4346,17 @@ impl Compiler {
     /// Record what an `export` offers, declaring the binding it exports.
     ///
     /// `export var x = 1` is a declaration like any other; only the table entry is extra.
-    fn hoist_export(&mut self, decl: &ExportDecl) -> Result<(), SyntaxError> {
+    fn hoist_export(&mut self, decl: &ExportDecl) -> PResult<()> {
         match &decl.kind {
             ExportKind::Declaration(stmt) => {
                 // The inner declaration keeps its own hoisting, then every name it binds
                 // becomes an export of the same name.
                 self.hoist_stmt(stmt)?;
                 let mut names = Vec::new();
-                Self::declared_names(stmt, &mut names);
+                Self::declared_names(stmt, &mut names)?;
                 for name in names {
-                    let var_idx = self.module_binding_index(&name);
-                    self.exports_local(&name, var_idx);
+                    let var_idx = self.module_binding_index(&name)?;
+                    self.exports_local(&name, var_idx)?;
                 }
             }
             ExportKind::Default(expr) => {
@@ -4060,16 +4366,19 @@ impl Compiler {
                 if let ExprKind::Function(func) = &expr.kind
                     && let Some(name) = &func.name
                 {
-                    let text = name.name.clone();
+                    let text = crate::alloc::try_string(&name.name)?;
                     self.hoist_stmt(&Stmt {
-                        kind: StmtKind::FuncDecl(func.clone()),
+                        kind: StmtKind::FuncDecl((func).try_clone()?),
                         span: expr.span,
                     })?;
-                    let var_idx = self.module_binding_index(&text);
-                    self.module_meta().exports.push(ExportEntry::Local {
-                        export_name: "default".to_string(),
-                        var_idx,
-                    });
+                    let var_idx = self.module_binding_index(&text)?;
+                    crate::alloc::try_push(
+                        &mut self.module_meta().exports,
+                        ExportEntry::Local {
+                            export_name: crate::alloc::try_string("default")?,
+                            var_idx,
+                        },
+                    )?;
                     return Ok(());
                 }
                 if let ExprKind::Class(class) = &expr.kind
@@ -4087,11 +4396,11 @@ impl Compiler {
                     // declaration either. `imported.default` came out `undefined` and `Foo`
                     // was not in scope inside its own module.
                     self.hoist_stmt(&Stmt {
-                        kind: StmtKind::ClassDecl(class.clone()),
+                        kind: StmtKind::ClassDecl((class).try_clone()?),
                         span: expr.span,
                     })?;
-                    let var_idx = self.declare_export_default();
-                    self.exports_local("default", var_idx);
+                    let var_idx = self.declare_export_default()?;
+                    self.exports_local("default", var_idx)?;
                     return Ok(());
                 }
                 // An **anonymous** `export default function(){}` (or generator, async
@@ -4110,25 +4419,31 @@ impl Compiler {
                 if let ExprKind::Function(func) = &expr.kind
                     && func.name.is_none()
                 {
-                    let var_idx = self.declare_export_default();
-                    let mut named = (**func).clone();
+                    let var_idx = self.declare_export_default()?;
+                    let mut named = (**func).try_clone()?;
                     named.name = Some(Ident::new("default"));
                     let function = self.compile_function(&named)?;
-                    let pool_index = self.push_constant(Constant::Function(Box::new(function)));
-                    let target = self.hoist_target("*default*");
+                    let pool_index = self.push_constant(Constant::Function(Box::new(function)))?;
+                    let target = self.hoist_target("*default*")?;
                     let block = self.cur().current_block;
-                    self.state().hoisted.push((block, target, pool_index));
-                    self.module_meta().exports.push(ExportEntry::Local {
-                        export_name: "default".to_string(),
-                        var_idx,
-                    });
+                    crate::alloc::try_push(&mut self.state().hoisted, (block, target, pool_index))?;
+                    crate::alloc::try_push(
+                        &mut self.module_meta().exports,
+                        ExportEntry::Local {
+                            export_name: crate::alloc::try_string("default")?,
+                            var_idx,
+                        },
+                    )?;
                     return Ok(());
                 }
-                let var_idx = self.declare_export_default();
-                self.module_meta().exports.push(ExportEntry::Local {
-                    export_name: "default".to_string(),
-                    var_idx,
-                });
+                let var_idx = self.declare_export_default()?;
+                crate::alloc::try_push(
+                    &mut self.module_meta().exports,
+                    ExportEntry::Local {
+                        export_name: crate::alloc::try_string("default")?,
+                        var_idx,
+                    },
+                )?;
             }
             ExportKind::Named {
                 specifiers,
@@ -4136,19 +4451,29 @@ impl Compiler {
                 attributes,
             } => match source {
                 Some(source) => {
-                    let request = self.module_request(source, attributes, ImportPhase::Evaluation);
+                    let request =
+                        self.module_request(source, attributes, ImportPhase::Evaluation)?;
                     for specifier in specifiers {
-                        self.module_meta().exports.push(ExportEntry::Indirect {
-                            export_name: Self::module_name_text(&specifier.exported).to_string(),
-                            module: request,
-                            import_name: Self::module_name_text(&specifier.local).to_string(),
-                        });
+                        crate::alloc::try_push(
+                            &mut self.module_meta().exports,
+                            ExportEntry::Indirect {
+                                export_name: crate::alloc::try_string(Self::module_name_text(
+                                    &specifier.exported,
+                                ))?,
+                                module: request,
+                                import_name: crate::alloc::try_string(Self::module_name_text(
+                                    &specifier.local,
+                                ))?,
+                            },
+                        )?;
                     }
                 }
                 None => {
                     for specifier in specifiers {
-                        let local = Self::module_name_text(&specifier.local).to_string();
-                        let export_name = Self::module_name_text(&specifier.exported).to_string();
+                        let local =
+                            crate::alloc::try_string(Self::module_name_text(&specifier.local))?;
+                        let export_name =
+                            crate::alloc::try_string(Self::module_name_text(&specifier.exported))?;
                         // `export { x }` where `x` is itself an **import** re-exports the
                         // binding the import names, not a binding of this module
                         // (§16.2.1.6.3: a local export whose local name is imported resolves
@@ -4157,12 +4482,13 @@ impl Compiler {
                         // bindings, and the name was reported ambiguous
                         // (`import-and-export-propagates-binding`;
                         // `namespace-unambiguous-if-import-star-as-and-export`).
-                        let closure_names: Vec<String> = self
-                            .cur()
-                            .closure_vars
-                            .iter()
-                            .map(|var| var.name.clone())
-                            .collect();
+                        let mut closure_names: Vec<String> = Vec::new();
+                        for var in self.cur().closure_vars.iter() {
+                            crate::alloc::try_push(
+                                &mut closure_names,
+                                crate::alloc::try_string(&var.name)?,
+                            )?;
+                        }
                         let forwarded = self
                             .module_meta()
                             .imports
@@ -4172,29 +4498,43 @@ impl Compiler {
                                     .get(entry.var_idx as usize)
                                     .is_some_and(|name| *name == local)
                             })
-                            .map(|entry| (entry.module, entry.name.clone(), entry.is_star))
+                            .map(|entry| {
+                                Ok((
+                                    entry.module,
+                                    crate::alloc::try_string(&entry.name)?,
+                                    entry.is_star,
+                                ))
+                            });
+                        let forwarded = crate::alloc::try_collect_result(forwarded)?
+                            .into_iter()
                             .find(|(_, name, is_star)| !is_star || name.is_empty());
                         if let Some((request, name, is_star)) = forwarded {
                             // A namespace import has no export *name* of its own; the
                             // resolution is `{ [[Module]]: m, [[BindingName]]: namespace }`,
                             // which is what the marker below records.
                             let import_name = if is_star {
-                                "*namespace*".to_string()
+                                crate::alloc::try_string("*namespace*")?
                             } else {
                                 name
                             };
-                            self.module_meta().exports.push(ExportEntry::Indirect {
-                                export_name,
-                                module: request,
-                                import_name,
-                            });
+                            crate::alloc::try_push(
+                                &mut self.module_meta().exports,
+                                ExportEntry::Indirect {
+                                    export_name,
+                                    module: request,
+                                    import_name,
+                                },
+                            )?;
                             continue;
                         }
-                        let var_idx = self.module_binding_index(&local);
-                        self.module_meta().exports.push(ExportEntry::Local {
-                            export_name,
-                            var_idx,
-                        });
+                        let var_idx = self.module_binding_index(&local)?;
+                        crate::alloc::try_push(
+                            &mut self.module_meta().exports,
+                            ExportEntry::Local {
+                                export_name,
+                                var_idx,
+                            },
+                        )?;
                     }
                 }
             },
@@ -4203,18 +4543,25 @@ impl Compiler {
                 exported,
                 attributes,
             } => {
-                let request = self.module_request(source, attributes, ImportPhase::Evaluation);
+                let request = self.module_request(source, attributes, ImportPhase::Evaluation)?;
                 match exported {
                     Some(name) => {
-                        self.module_meta().exports.push(ExportEntry::StarAs {
-                            export_name: Self::module_name_text(name).to_string(),
-                            module: request,
-                        });
+                        crate::alloc::try_push(
+                            &mut self.module_meta().exports,
+                            ExportEntry::StarAs {
+                                export_name: crate::alloc::try_string(Self::module_name_text(
+                                    name,
+                                ))?,
+                                module: request,
+                            },
+                        )?;
                     }
                     None => {
-                        self.module_meta()
-                            .exports
-                            .push(ExportEntry::Star { module: request });
+                        let meta = self.module_meta();
+                        crate::alloc::try_push(
+                            &mut meta.exports,
+                            ExportEntry::Star { module: request },
+                        )?;
                     }
                 }
             }
@@ -4223,27 +4570,30 @@ impl Compiler {
     }
 
     /// The names a declaration binds, which is what `export <decl>` exports.
-    fn declared_names(stmt: &Stmt, out: &mut Vec<String>) {
+    fn declared_names(stmt: &Stmt, out: &mut Vec<String>) -> PResult<()> {
         match &stmt.kind {
             StmtKind::VarDecl(decl) => {
                 for declarator in &decl.declarators {
                     let mut names = Vec::new();
                     declarator.target.bound_names(&mut names);
-                    out.extend(names.into_iter().map(|name| name.name));
+                    for name in names {
+                        crate::alloc::try_push(out, name.name)?;
+                    }
                 }
             }
             StmtKind::FuncDecl(func) => {
                 if let Some(name) = &func.name {
-                    out.push(name.name.clone());
+                    crate::alloc::try_push(out, crate::alloc::try_string(&name.name)?)?;
                 }
             }
             StmtKind::ClassDecl(class) => {
                 if let Some(name) = &class.name {
-                    out.push(name.name.clone());
+                    crate::alloc::try_push(out, crate::alloc::try_string(&name.name)?)?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// The closure-variable index of a module binding, declaring it if the name was
@@ -4251,22 +4601,26 @@ impl Compiler {
     ///
     /// `export { x }` where `x` is not declared in the module is a link-time
     /// `SyntaxError`, not a compile-time one, so the slot still has to exist.
-    fn module_binding_index(&mut self, name: &str) -> u32 {
+    fn module_binding_index(&mut self, name: &str) -> PResult<u32> {
         if let Some(index) = self.cur().closure_vars.iter().position(|c| c.name == name) {
-            return index as u32;
+            return Ok(index as u32);
         }
-        self.declare_module_var(name, &VarDef::lexical(name.to_string()))
+        self.declare_module_var(name, &VarDef::lexical(crate::alloc::try_string(name)?))
     }
 
-    fn exports_local(&mut self, export_name: &str, var_idx: u32) {
-        self.module_meta().exports.push(ExportEntry::Local {
-            export_name: export_name.to_string(),
-            var_idx,
-        });
+    fn exports_local(&mut self, export_name: &str, var_idx: u32) -> PResult<()> {
+        crate::alloc::try_push(
+            &mut self.module_meta().exports,
+            ExportEntry::Local {
+                export_name: crate::alloc::try_string(export_name)?,
+                var_idx,
+            },
+        )?;
+        Ok(())
     }
 
     /// The hidden `*default*` binding `export default <expr>` stores into.
-    fn declare_export_default(&mut self) -> u32 {
+    fn declare_export_default(&mut self) -> PResult<u32> {
         const DEFAULT: &str = "*default*";
         if let Some(index) = self
             .cur()
@@ -4274,9 +4628,12 @@ impl Compiler {
             .iter()
             .position(|c| c.name == DEFAULT)
         {
-            return index as u32;
+            return Ok(index as u32);
         }
-        self.declare_module_var(DEFAULT, &VarDef::lexical(DEFAULT.to_string()))
+        self.declare_module_var(
+            DEFAULT,
+            &VarDef::lexical(crate::alloc::try_string(DEFAULT)?),
+        )
     }
 
     /// The module tables, which only the top-level state has.
@@ -4297,11 +4654,13 @@ impl Compiler {
         specifier: &str,
         attributes: &[ImportAttribute],
         phase: ImportPhase,
-    ) -> u32 {
-        let attributes: Vec<(String, String)> = attributes
-            .iter()
-            .map(|attribute| (attribute.key.clone(), attribute.value.clone()))
-            .collect();
+    ) -> PResult<u32> {
+        let mut attributes_out: Vec<(String, String)> = Vec::new();
+        for attribute in attributes.iter() {
+            let pair = ((attribute.key).try_clone()?, (attribute.value).try_clone()?);
+            crate::alloc::try_push(&mut attributes_out, pair)?;
+        }
+        let attributes = attributes_out;
         let meta = self.module_meta();
         // De-duplicated on the specifier *and* the phase: one module can be asked for twice,
         // once eagerly and once deferred, and the two answers are different objects.
@@ -4310,14 +4669,17 @@ impl Compiler {
                 && request.attributes == attributes
                 && request.phase == phase
         }) {
-            return index as u32;
+            return Ok(index as u32);
         }
-        meta.requests.push(ModuleRequest {
-            specifier: specifier.to_string(),
-            attributes,
-            phase,
-        });
-        meta.requests.len() as u32 - 1
+        crate::alloc::try_push(
+            &mut meta.requests,
+            ModuleRequest {
+                specifier: crate::alloc::try_string(specifier)?,
+                attributes,
+                phase,
+            },
+        )?;
+        Ok(meta.requests.len() as u32 - 1)
     }
 
     /// Compile a loop body with a `break`/`continue` target pushed for it.
@@ -4327,9 +4689,9 @@ impl Compiler {
         labels: &[String],
         continue_label: Label,
         break_label: Label,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         self.push_jump_target(JumpTarget {
-            names: labels.to_vec(),
+            names: crate::alloc::try_copy_slice(labels)?,
             break_label: Some(break_label),
             continue_label: Some(continue_label),
             // A loop leaves nothing of its own on the value stack.
@@ -4338,21 +4700,22 @@ impl Compiler {
             is_regular_stmt: false,
             has_iterator: false,
             is_async_iterator: false,
-        });
+        })?;
         let result = self.stmt(body);
         self.pop_jump_target();
         result
     }
 
-    fn push_jump_target(&mut self, target: JumpTarget) {
-        self.state().jump_targets.push(target);
+    fn push_jump_target(&mut self, target: JumpTarget) -> PResult<()> {
+        crate::alloc::try_push(&mut self.state().jump_targets, target)?;
+        Ok(())
     }
 
     fn pop_jump_target(&mut self) {
         self.state().jump_targets.pop();
     }
 
-    fn control_transfer(&mut self, stmt: &Stmt) -> Result<(), SyntaxError> {
+    fn control_transfer(&mut self, stmt: &Stmt) -> PResult<()> {
         let (label, is_break) = match &stmt.kind {
             StmtKind::Break(label) => (label.as_ref(), true),
             StmtKind::Continue(label) => (label.as_ref(), false),
@@ -4362,7 +4725,7 @@ impl Compiler {
         // Walk outward from the innermost construct. Everything considered before
         // the match is a construct control is leaving, and leaving it has a cost:
         // its stack slots go, and its finalizer runs.
-        let targets = self.cur().jump_targets.clone();
+        let targets = (self.cur().jump_targets).try_clone()?;
         for target in targets.iter().rev() {
             let destination = match (label, is_break) {
                 // An unlabelled `break` skips a labelled non-loop statement: `break`
@@ -4378,7 +4741,7 @@ impl Compiler {
             };
 
             if let Some(destination) = destination {
-                self.emit_jump(Opcode::Goto, destination, &[]);
+                self.emit_jump(Opcode::Goto, destination, &[])?;
                 return Ok(());
             }
 
@@ -4387,25 +4750,25 @@ impl Compiler {
             // again below.
             let mut remaining = target.drop_count;
             if target.has_iterator {
-                self.emit_iterator_close(target.is_async_iterator, false);
+                self.emit_iterator_close(target.is_async_iterator, false)?;
                 remaining = remaining.saturating_sub(3);
             }
             for _ in 0..remaining {
-                self.emit(Opcode::Drop, &[]);
+                self.emit(Opcode::Drop, &[])?;
             }
             if let Some(finally) = target.finally_label {
                 // The finalizer runs as a subroutine and is handed a dummy return
                 // value, which is dropped afterwards to keep the stack the depth it
                 // had before.
-                self.emit(Opcode::Undefined, &[]);
-                self.emit_jump(Opcode::Gosub, finally, &[]);
-                self.emit(Opcode::Drop, &[]);
+                self.emit(Opcode::Undefined, &[])?;
+                self.emit_jump(Opcode::Gosub, finally, &[])?;
+                self.emit(Opcode::Drop, &[])?;
             }
         }
 
         // The parser rejects a break/continue with no target, so reaching here
         // means the compiler's own bookkeeping is wrong.
-        Err(SyntaxError::new(
+        Err(fail(
             if is_break {
                 "break has no enclosing loop or switch"
             } else {
@@ -4421,21 +4784,21 @@ impl Compiler {
     /// that loop's targets, so the chain is collected and handed to the loop. A
     /// label on a non-loop statement only provides a `break` target, because
     /// `continue` may not target it.
-    fn labeled(&mut self, label: &Ident, body: &Stmt, stmt: &Stmt) -> Result<(), SyntaxError> {
-        let mut names = vec![label.name.clone()];
+    fn labeled(&mut self, label: &Ident, body: &Stmt, stmt: &Stmt) -> PResult<()> {
+        let mut names = crate::alloc::tvec![crate::alloc::try_string(&label.name)?];
         let mut inner = body;
         while let StmtKind::Labeled {
             label: next,
             body: deeper,
         } = &inner.kind
         {
-            names.push(next.name.clone());
+            crate::alloc::try_push(&mut names, crate::alloc::try_string(&next.name)?)?;
             inner = deeper;
         }
         if Self::is_loop(inner) {
             return self.stmt_labelled(inner, &names);
         }
-        let end = self.new_label();
+        let end = self.new_label()?;
         self.push_jump_target(JumpTarget {
             names,
             break_label: Some(end),
@@ -4445,7 +4808,7 @@ impl Compiler {
             is_regular_stmt: true,
             has_iterator: false,
             is_async_iterator: false,
-        });
+        })?;
         let result = self.stmt(inner);
         self.pop_jump_target();
         result?;
@@ -4478,23 +4841,18 @@ impl Compiler {
     /// the end of the switch when there is no `default`. That failure path can point
     /// backwards (`default` written first), so the runs and their labels are worked
     /// out before any code is emitted.
-    fn switch(
-        &mut self,
-        discriminant: &Expr,
-        cases: &[SwitchCase],
-        stmt: &Stmt,
-    ) -> Result<(), SyntaxError> {
-        self.reset_value();
+    fn switch(&mut self, discriminant: &Expr, cases: &[SwitchCase], stmt: &Stmt) -> PResult<()> {
+        self.reset_value()?;
         // The discriminant is evaluated outside the switch's block scope, before
         // any `case` clause exists.
         self.expr(discriminant)?;
 
         let switch_key = stmt.span.start.offset as u64;
         let switch_parent = self.cur().current_block;
-        self.push_block(switch_key, switch_parent);
-        self.emit_scope_enter(switch_key);
+        self.push_block(switch_key, switch_parent)?;
+        self.emit_scope_enter(switch_key)?;
 
-        let break_label = self.new_label();
+        let break_label = self.new_label()?;
         self.push_jump_target(JumpTarget {
             names: Vec::new(),
             break_label: Some(break_label),
@@ -4507,7 +4865,7 @@ impl Compiler {
             is_regular_stmt: false,
             has_iterator: false,
             is_async_iterator: false,
-        });
+        })?;
 
         // Runs of tests. `case 1: case 2: body` is one run: the empty clause hands
         // its label to the clause after it, so both tests reach the same body.
@@ -4523,15 +4881,21 @@ impl Compiler {
                 {
                     last += 1;
                 }
-                runs.push((scan, last));
+                crate::alloc::try_push(&mut runs, (scan, last))?;
                 scan = last + 1;
             } else {
                 scan += 1;
             }
         }
 
-        let body_labels: Vec<Label> = cases.iter().map(|_| self.new_label()).collect();
-        let run_labels: Vec<Label> = runs.iter().map(|_| self.new_label()).collect();
+        let mut body_labels: Vec<Label> = Vec::new();
+        for _ in cases.iter() {
+            crate::alloc::try_push(&mut body_labels, self.new_label()?)?;
+        }
+        let mut run_labels: Vec<Label> = Vec::new();
+        for _ in runs.iter() {
+            crate::alloc::try_push(&mut run_labels, self.new_label()?)?;
+        }
         let default_at = cases.iter().position(|case| case.test.is_none());
         // Where the last run sends control when nothing matched.
         let miss_target = match default_at {
@@ -4544,20 +4908,20 @@ impl Compiler {
         // the default body is the entry point.
         let mut entry = None;
         if default_at == Some(0) && !runs.is_empty() {
-            self.emit_jump(Opcode::Goto, run_labels[0], &[]);
+            self.emit_jump(Opcode::Goto, run_labels[0], &[])?;
             entry = Some(run_labels[0]);
         }
 
         let mut index = 0;
         let mut run = 0;
-        let result = (|| -> Result<(), SyntaxError> {
+        let result = (|| -> PResult<()> {
             while index < cases.len() {
                 if cases[index].test.is_some() {
                     let (first, last) = runs[run];
                     // Reaching these tests from the preceding body is a
                     // fallthrough, which continues inside the body and skips them.
                     if index > 0 {
-                        self.emit_jump(Opcode::Goto, body_labels[index], &[]);
+                        self.emit_jump(Opcode::Goto, body_labels[index], &[])?;
                     }
                     if let Some(label) = entry.take() {
                         self.place_label(label);
@@ -4566,18 +4930,18 @@ impl Compiler {
 
                     for (offset, case) in cases[first..=last].iter().enumerate() {
                         let test = case.test.as_ref().unwrap();
-                        self.emit(Opcode::Dup, &[]);
+                        self.emit(Opcode::Dup, &[])?;
                         self.expr(test)?;
-                        self.emit(Opcode::StrictEq, &[]);
+                        self.emit(Opcode::StrictEq, &[])?;
                         if first + offset < last {
-                            self.emit_jump(Opcode::IfTrue, body_labels[index], &[]);
+                            self.emit_jump(Opcode::IfTrue, body_labels[index], &[])?;
                         } else {
                             // Hand over to the next run's tests, or give up.
                             let next = match runs.get(run + 1) {
                                 Some(_) => run_labels[run + 1],
                                 None => miss_target,
                             };
-                            self.emit_jump(Opcode::IfFalse, next, &[]);
+                            self.emit_jump(Opcode::IfFalse, next, &[])?;
                         }
                     }
 
@@ -4601,11 +4965,11 @@ impl Compiler {
         if result.is_ok() {
             self.place_label(break_label);
             // Discard the discriminant now that no test needs it.
-            self.emit(Opcode::Drop, &[]);
+            self.emit(Opcode::Drop, &[])?;
         }
 
         self.pop_jump_target();
-        self.emit_scope_leave(switch_key);
+        self.emit_scope_leave(switch_key)?;
         self.state().current_block = switch_parent;
         result
     }
@@ -4647,18 +5011,18 @@ impl Compiler {
         block: &[Stmt],
         handler: Option<&CatchClause>,
         finalizer: Option<&[Stmt]>,
-    ) -> Result<(), SyntaxError> {
-        let catch_label = self.new_label();
-        let catch2_label = self.new_label();
-        let finally_label = self.new_label();
-        let end_label = self.new_label();
+    ) -> PResult<()> {
+        let catch_label = self.new_label()?;
+        let catch2_label = self.new_label()?;
+        let finally_label = self.new_label()?;
+        let end_label = self.new_label()?;
 
-        self.emit_jump(Opcode::Catch, catch_label, &[]);
+        self.emit_jump(Opcode::Catch, catch_label, &[])?;
         // `set_eval_ret_undefined` in the reference, and in the reference's *order*: after
         // the handler edge, before the body. Both forms are unobservable here (`undefined`
         // cannot throw), but the dump is compared byte for byte against `qjsc-dump`, so the
         // order is part of the contract (`crates/quickjs-compile/tests/disasm_diff.rs`).
-        self.reset_value();
+        self.reset_value()?;
 
         // The guarded block. `break` may not target it, so its entry exists purely
         // to unwind: a jump out has to discard the catch offset and run the
@@ -4672,14 +5036,14 @@ impl Compiler {
             is_regular_stmt: false,
             has_iterator: false,
             is_async_iterator: false,
-        });
+        })?;
 
         let block_key = Self::try_block_key(stmt, TryPart::Block);
         let block_parent = self.cur().current_block;
-        self.push_block(block_key, block_parent);
-        self.emit_scope_enter(block_key);
+        self.push_block(block_key, block_parent)?;
+        self.emit_scope_enter(block_key)?;
         self.stmts(block)?;
-        self.emit_scope_leave(block_key);
+        self.emit_scope_leave(block_key)?;
         self.state().current_block = block_parent;
         // A guarded block that ends in a `return`/`throw` never reaches the
         // epilogue, so the reference does not emit one.
@@ -4687,11 +5051,11 @@ impl Compiler {
         let block_live = !block.last().is_some_and(Self::terminates);
 
         if block_live {
-            self.emit(Opcode::Drop, &[]);
-            self.emit(Opcode::Undefined, &[]);
-            self.emit_jump(Opcode::Gosub, finally_label, &[]);
-            self.emit(Opcode::Drop, &[]);
-            self.emit_jump(Opcode::Goto, end_label, &[]);
+            self.emit(Opcode::Drop, &[])?;
+            self.emit(Opcode::Undefined, &[])?;
+            self.emit_jump(Opcode::Gosub, finally_label, &[])?;
+            self.emit(Opcode::Drop, &[])?;
+            self.emit_jump(Opcode::Goto, end_label, &[])?;
         }
 
         if let Some(handler) = handler {
@@ -4706,13 +5070,13 @@ impl Compiler {
                     // is the unchecked `put_loc` — the same one a plain `catch (e)` uses.
                     let param_key = Self::try_block_key(stmt, TryPart::Param);
                     let param_parent = self.cur().current_block;
-                    self.push_block(param_key, param_parent);
+                    self.push_block(param_key, param_parent)?;
                     self.destructure(pattern, Some(VarDeclKind::Var))?;
                     self.state().current_block = param_parent;
                 }
-                None => self.emit(Opcode::Drop, &[]),
+                None => self.emit(Opcode::Drop, &[])?,
             }
-            self.emit_jump(Opcode::Catch, catch2_label, &[]);
+            self.emit_jump(Opcode::Catch, catch2_label, &[])?;
             // §14.15.3: the catch block's completion starts from **empty**, so an exception
             // thrown by the `try` block must not leave its own completion behind. Without
             // this reset `eval("try { 1; throw 2 } catch (e) { }")` answered `1` where the
@@ -4723,7 +5087,7 @@ impl Compiler {
             // after the catch-block handler edge, before the body. Its bytecode has these
             // two instructions and ours did not, which is how the bug was noticed — the
             // dump tool that ships with this CLI compared the two.
-            self.reset_value();
+            self.reset_value()?;
 
             self.push_jump_target(JumpTarget {
                 names: Vec::new(),
@@ -4734,35 +5098,35 @@ impl Compiler {
                 is_regular_stmt: false,
                 has_iterator: false,
                 is_async_iterator: false,
-            });
+            })?;
             let catch_key = Self::try_block_key(stmt, TryPart::Catch);
             let catch_parent = self.cur().current_block;
-            self.push_block(catch_key, catch_parent);
-            self.emit_scope_enter(catch_key);
+            self.push_block(catch_key, catch_parent)?;
+            self.emit_scope_enter(catch_key)?;
             self.stmts(&handler.body)?;
-            self.emit_scope_leave(catch_key);
+            self.emit_scope_leave(catch_key)?;
             self.state().current_block = catch_parent;
             self.pop_jump_target();
             let handler_live = !handler.body.last().is_some_and(Self::terminates);
 
             if handler_live {
-                self.emit(Opcode::Drop, &[]);
-                self.emit(Opcode::Undefined, &[]);
-                self.emit_jump(Opcode::Gosub, finally_label, &[]);
-                self.emit(Opcode::Drop, &[]);
-                self.emit_jump(Opcode::Goto, end_label, &[]);
+                self.emit(Opcode::Drop, &[])?;
+                self.emit(Opcode::Undefined, &[])?;
+                self.emit_jump(Opcode::Gosub, finally_label, &[])?;
+                self.emit(Opcode::Drop, &[])?;
+                self.emit_jump(Opcode::Goto, end_label, &[])?;
             }
 
             // An error raised inside the handler still has to run the finalizer.
             self.place_label(catch2_label);
-            self.emit_jump(Opcode::Gosub, finally_label, &[]);
-            self.emit(Opcode::Throw, &[]);
+            self.emit_jump(Opcode::Gosub, finally_label, &[])?;
+            self.emit(Opcode::Throw, &[])?;
         } else {
             // `try`/`finally` with no handler: the finalizer runs, then the error
             // keeps propagating.
             self.place_label(catch_label);
-            self.emit_jump(Opcode::Gosub, finally_label, &[]);
-            self.emit(Opcode::Throw, &[]);
+            self.emit_jump(Opcode::Gosub, finally_label, &[])?;
+            self.emit(Opcode::Throw, &[])?;
         }
 
         self.place_label(finally_label);
@@ -4778,7 +5142,7 @@ impl Compiler {
             is_regular_stmt: false,
             has_iterator: false,
             is_async_iterator: false,
-        });
+        })?;
         // §14.15.3 step 7: a finalizer that completes **normally** is discarded — the
         // `try` block's completion is what the statement answers. Only an abrupt exit from
         // the finalizer (`break`, `return`, a throw) replaces it, and that path jumps out
@@ -4788,16 +5152,16 @@ impl Compiler {
         // catch { } finally { 5; }')` answered `5` where the spec says `undefined`
         // (`cptn-finally-skip-catch`, `completion-values`).
         let saved_completion = if finalizer.is_some() && self.completion_slot().is_some() {
-            self.declare_hidden_local("<finally.ret>", VarKind::Normal);
-            self.emit_var(VarAction::Get, "<ret>");
-            self.emit_var(VarAction::Put, "<finally.ret>");
+            self.declare_hidden_local("<finally.ret>", VarKind::Normal)?;
+            self.emit_var(VarAction::Get, "<ret>")?;
+            self.emit_var(VarAction::Put, "<finally.ret>")?;
             // And the body starts from *empty*, because an abrupt exit from the finalizer
             // keeps whatever the finalizer itself produced: `finally { break; }` answers
             // `undefined`, not the `try` block's value, while `finally { 42; break; }`
             // answers `42`. §14.15.3's `UpdateEmpty(F, undefined)` is what fills the empty
             // one in.
-            self.emit(Opcode::Undefined, &[]);
-            self.emit_var(VarAction::Put, "<ret>");
+            self.emit(Opcode::Undefined, &[])?;
+            self.emit_var(VarAction::Put, "<ret>")?;
             true
         } else {
             false
@@ -4805,20 +5169,20 @@ impl Compiler {
         if let Some(finalizer) = finalizer {
             let finally_key = Self::try_block_key(stmt, TryPart::Finally);
             let finally_parent = self.cur().current_block;
-            self.push_block(finally_key, finally_parent);
-            self.emit_scope_enter(finally_key);
+            self.push_block(finally_key, finally_parent)?;
+            self.emit_scope_enter(finally_key)?;
             self.stmts(finalizer)?;
-            self.emit_scope_leave(finally_key);
+            self.emit_scope_leave(finally_key)?;
             self.state().current_block = finally_parent;
         }
         if saved_completion {
             // The finalizer's own statements have already run, so restoring now is what
             // discards a normal completion.
-            self.emit_var(VarAction::Get, "<finally.ret>");
-            self.emit_var(VarAction::Put, "<ret>");
+            self.emit_var(VarAction::Get, "<finally.ret>")?;
+            self.emit_var(VarAction::Put, "<ret>")?;
         }
         self.pop_jump_target();
-        self.emit(Opcode::Ret, &[]);
+        self.emit(Opcode::Ret, &[])?;
         self.place_label(end_label);
         Ok(())
     }
@@ -4867,13 +5231,13 @@ impl Compiler {
         body: &Stmt,
         kind: ForLoopKind,
         labels: &[String],
-    ) -> Result<(), SyntaxError> {
-        self.reset_value();
+    ) -> PResult<()> {
+        self.reset_value()?;
 
         let loop_key = stmt.span.start.offset as u64;
         let loop_parent = self.cur().current_block;
-        self.push_block(loop_key, loop_parent);
-        self.emit_scope_enter(loop_key);
+        self.push_block(loop_key, loop_parent)?;
+        self.emit_scope_enter(loop_key)?;
 
         // Annex B.3.5's legacy `for (var x = init in obj)` evaluates the initializer
         // once, before the iterated expression. The binding itself is already hoisted;
@@ -4898,32 +5262,35 @@ impl Compiler {
         // `ReferenceError` (`for-in/scope-head-lex-{open,close}`, and the `for-of` twins).
         // Handing the *iteration* a fresh cell is what separates the two, and it is the
         // same `CloseLoc` the end of every body already emits.
-        for name in Self::loop_binding_names(left) {
+        for name in Self::loop_binding_names(left)? {
             let pos = self.cur().cur_pos;
-            self.state().insns.push(Insn::CloseCaptured {
-                name,
-                block: loop_key,
-            });
-            self.state().insn_pos.push(pos);
+            crate::alloc::try_push(
+                &mut self.state().insns,
+                Insn::CloseCaptured {
+                    name,
+                    block: loop_key,
+                },
+            )?;
+            crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
         }
 
-        let next = self.new_label();
-        let test = self.new_label();
-        let break_target = self.new_label();
+        let next = self.new_label()?;
+        let test = self.new_label()?;
+        let break_target = self.new_label()?;
 
         let has_iterator = matches!(kind, ForLoopKind::Of | ForLoopKind::AwaitOf);
         match kind {
-            ForLoopKind::In => self.emit(Opcode::ForInStart, &[]),
-            ForLoopKind::Of => self.emit(Opcode::ForOfStart, &[]),
-            ForLoopKind::AwaitOf => self.emit(Opcode::ForAwaitOfStart, &[]),
+            ForLoopKind::In => self.emit(Opcode::ForInStart, &[])?,
+            ForLoopKind::Of => self.emit(Opcode::ForOfStart, &[])?,
+            ForLoopKind::AwaitOf => self.emit(Opcode::ForAwaitOfStart, &[])?,
         }
-        self.emit_jump(Opcode::Goto, test, &[]);
+        self.emit_jump(Opcode::Goto, test, &[])?;
 
         self.push_jump_target(JumpTarget {
             // `outer: for (x of xs) … break outer` needs the name here. Without it the
             // loop had no label to break to, and the compiler reported "break has no
             // enclosing loop" for a loop that was plainly enclosing it.
-            names: labels.to_vec(),
+            names: crate::alloc::try_copy_slice(labels)?,
             break_label: Some(break_target),
             continue_label: Some(test),
             // Passing through the loop has to dispose of its record. A `for`/`of`
@@ -4933,7 +5300,7 @@ impl Compiler {
             is_regular_stmt: false,
             has_iterator,
             is_async_iterator: matches!(kind, ForLoopKind::AwaitOf),
-        });
+        })?;
 
         self.place_label(next);
         self.bind_loop_variable(left)?;
@@ -4942,7 +5309,7 @@ impl Compiler {
         // once the loop is laid out, but it is not decoration: a label between the
         // store and the body is why `put_loc v; get_loc v` does *not* fold into
         // `set_loc v` when the body starts by reading the loop variable.
-        let body_label = self.new_label();
+        let body_label = self.new_label()?;
         self.place_label(body_label);
         // `for (using x of …)` disposes once per iteration, so the body is a disposal
         // region rather than the whole loop: the resource is the element that this
@@ -4976,29 +5343,32 @@ impl Compiler {
         // The position is the *end* of the body, not the start: closing before the body
         // would leave the closures pointing at the cell the next `put_loc` overwrites, and
         // `for (const x of [1,2,3]) fs.push(() => x)` answered `2,3,3` instead of `1,2,3`.
-        for name in Self::loop_binding_names(left) {
+        for name in Self::loop_binding_names(left)? {
             let pos = self.cur().cur_pos;
-            self.state().insns.push(Insn::CloseCaptured {
-                name,
-                block: loop_key,
-            });
-            self.state().insn_pos.push(pos);
+            crate::alloc::try_push(
+                &mut self.state().insns,
+                Insn::CloseCaptured {
+                    name,
+                    block: loop_key,
+                },
+            )?;
+            crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
         }
         self.place_label(test);
         match kind {
-            ForLoopKind::In => self.emit(Opcode::ForInNext, &[]),
-            ForLoopKind::Of => self.emit(Opcode::ForOfNext, &[Op::Int(0)]),
+            ForLoopKind::In => self.emit(Opcode::ForInNext, &[])?,
+            ForLoopKind::Of => self.emit(Opcode::ForOfNext, &[Op::Int(0)])?,
             ForLoopKind::AwaitOf => {
                 // The reference's shape: step, `await` the result, then unpack it.
-                self.emit(Opcode::ForAwaitOfNext, &[Op::Int(0)]);
-                self.emit(Opcode::Await, &[]);
+                self.emit(Opcode::ForAwaitOfNext, &[Op::Int(0)])?;
+                self.emit(Opcode::Await, &[])?;
                 self.state().has_await = true;
-                self.emit(Opcode::IteratorGetValueDone, &[]);
+                self.emit(Opcode::IteratorGetValueDone, &[])?;
             }
         }
-        self.emit_jump(Opcode::IfFalse, next, &[]);
+        self.emit_jump(Opcode::IfFalse, next, &[])?;
         // The loop is finished; `for_xx_next` left an `undefined` behind.
-        self.emit(Opcode::Drop, &[]);
+        self.emit(Opcode::Drop, &[])?;
 
         self.pop_jump_target();
         self.place_label(break_target);
@@ -5006,36 +5376,38 @@ impl Compiler {
             // A loop that ran to completion finds its iterator slot already cleared (see
             // `iterator_get_value_done`), so this closes only an iterator abandoned by a
             // `break` that jumped here.
-            self.emit_iterator_close(matches!(kind, ForLoopKind::AwaitOf), false);
+            self.emit_iterator_close(matches!(kind, ForLoopKind::AwaitOf), false)?;
         } else {
-            self.emit(Opcode::Drop, &[]);
+            self.emit(Opcode::Drop, &[])?;
         }
 
-        self.emit_scope_leave(loop_key);
+        self.emit_scope_leave(loop_key)?;
         self.state().current_block = loop_parent;
         Ok(())
     }
 
     /// The names a `for (let … of/in …)` head declares, which need a fresh cell per
     /// iteration. An assignment head (`for (x of …)`) declares nothing, so it is empty.
-    fn loop_binding_names(left: &ForHead) -> Vec<String> {
+    fn loop_binding_names(left: &ForHead) -> PResult<Vec<String>> {
         let ForHead::VarDecl(decl) = left else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if decl.kind == VarDeclKind::Var {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut names = Vec::new();
         for declarator in &decl.declarators {
             let mut idents = Vec::new();
             declarator.target.bound_names(&mut idents);
-            names.extend(idents.into_iter().map(|ident| ident.name));
+            for ident in idents {
+                crate::alloc::try_push(&mut names, ident.name)?;
+            }
         }
-        names
+        Ok(names)
     }
 
     /// Store the value `for_xx_next` left on the stack into the loop variable.
-    fn bind_loop_variable(&mut self, left: &ForHead) -> Result<(), SyntaxError> {
+    fn bind_loop_variable(&mut self, left: &ForHead) -> PResult<()> {
         // A declaration *initialises* the binding, which is what takes a `let` out of
         // the temporal dead zone, so the store is the unchecked form. Assigning to a
         // binding declared elsewhere is an ordinary write and keeps its check.
@@ -5052,15 +5424,15 @@ impl Compiler {
                     && decl.kind.is_using()
                 {
                     let method_slot = self
-                        .using_method_slot(&name.name)
+                        .using_method_slot(&name.name)?
                         .expect("a using binding was declared during hoisting");
                     self.emit(
                         Opcode::UsingCheck,
                         &[Op::Int(if decl.kind.is_await_using() { 1 } else { 0 })],
-                    );
-                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(method_slot))]);
+                    )?;
+                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(method_slot))])?;
                 }
-                self.emit_var(action, &name.name);
+                self.emit_var(action, &name.name)?;
                 Ok(())
             }
             // Every other target stores through the same path an assignment pattern
@@ -5076,7 +5448,7 @@ impl Compiler {
         }
     }
 
-    fn var_decl(&mut self, decl: &VarDecl) -> Result<(), SyntaxError> {
+    fn var_decl(&mut self, decl: &VarDecl) -> PResult<()> {
         for declarator in &decl.declarators {
             let Some(init) = &declarator.init else {
                 // `var x;` stays `undefined`. A lexical binding is different: it
@@ -5088,7 +5460,7 @@ impl Compiler {
                     // with no initialiser is a syntax error, but `let [a] = []` still
                     // needs `a` to be initialised from an empty source, which the
                     // pattern does on its own.
-                    self.emit(Opcode::Undefined, &[]);
+                    self.emit(Opcode::Undefined, &[])?;
                     self.destructure(&declarator.target, Some(decl.kind))?;
                 }
                 continue;
@@ -5105,9 +5477,9 @@ impl Compiler {
                     // block, which the object environment never captures, so it keeps the
                     // plain path.
                     if decl.kind == VarDeclKind::Var
-                        && !self.visible_with_names(&name.name).is_empty()
+                        && !self.visible_with_names(&name.name)?.is_empty()
                     {
-                        let plain_name = name.name.clone();
+                        let plain_name = crate::alloc::try_string(&name.name)?;
                         self.with_reference(
                             &plain_name,
                             &mut |compiler, with_local| {
@@ -5122,15 +5494,15 @@ impl Compiler {
                             },
                             &mut |compiler| {
                                 compiler.expr(init)?;
-                                compiler.set_name_if_anonymous(init, &Wtf8::new(&name.name));
-                                compiler.emit_var(VarAction::Put, &name.name);
+                                compiler.set_name_if_anonymous(init, &Wtf8::new(&name.name))?;
+                                compiler.emit_var(VarAction::Put, &name.name)?;
                                 Ok(())
                             },
                         )?;
                         continue;
                     }
                     self.expr(init)?;
-                    self.set_name_if_anonymous(init, &Wtf8::new(&name.name));
+                    self.set_name_if_anonymous(init, &Wtf8::new(&name.name))?;
                     if decl.kind.is_using() {
                         // `using_check` validates the value and snapshots its dispose
                         // method: `value -> value, method`. The snapshot is what makes a
@@ -5138,21 +5510,21 @@ impl Compiler {
                         // is what keeps the body from running at all when the value is not
                         // disposable.
                         let method_slot = self
-                            .using_method_slot(&name.name)
+                            .using_method_slot(&name.name)?
                             .expect("a using binding was declared during hoisting");
                         self.emit(
                             Opcode::UsingCheck,
                             &[Op::Int(if decl.kind.is_await_using() { 1 } else { 0 })],
-                        );
-                        self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(method_slot))]);
-                        self.emit_var(VarAction::PutInit, &name.name);
+                        )?;
+                        self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(method_slot))])?;
+                        self.emit_var(VarAction::PutInit, &name.name)?;
                         continue;
                     }
                     // A declaration statement produces no value, so nothing is
                     // duplicated onto the stack.
                     match decl.kind {
-                        VarDeclKind::Var => self.emit_var(VarAction::Put, &name.name),
-                        _ => self.emit_var(VarAction::PutInit, &name.name),
+                        VarDeclKind::Var => self.emit_var(VarAction::Put, &name.name)?,
+                        _ => self.emit_var(VarAction::PutInit, &name.name)?,
                     }
                 }
                 _ => {
@@ -5177,18 +5549,14 @@ impl Compiler {
     /// The value is consumed. An assignment expression's own result is the right-hand
     /// side, which the caller keeps separately — the spec does not make the pattern's
     /// last store produce it.
-    fn destructure(
-        &mut self,
-        pattern: &Pattern,
-        decl: Option<VarDeclKind>,
-    ) -> Result<(), SyntaxError> {
+    fn destructure(&mut self, pattern: &Pattern, decl: Option<VarDeclKind>) -> PResult<()> {
         match &pattern.kind {
             PatternKind::Ident(name) => {
                 match decl {
                     Some(VarDeclKind::Var) | None => {
-                        self.emit_var(VarAction::Put, &name.name);
+                        self.emit_var(VarAction::Put, &name.name)?;
                     }
-                    Some(_) => self.emit_var(VarAction::PutInit, &name.name),
+                    Some(_) => self.emit_var(VarAction::PutInit, &name.name)?,
                 }
                 Ok(())
             }
@@ -5200,11 +5568,11 @@ impl Compiler {
                 // present fall **through** to a single store both paths share. The
                 // alternatives — branching to the store on each side — need a second store
                 // and a jump between them, which is what the dump used to show.
-                let has_value = self.new_label();
-                self.emit(Opcode::Dup, &[]);
-                self.emit(Opcode::IsUndefined, &[]);
-                self.emit_jump(Opcode::IfFalse, has_value, &[]);
-                self.emit(Opcode::Drop, &[]);
+                let has_value = self.new_label()?;
+                self.emit(Opcode::Dup, &[])?;
+                self.emit(Opcode::IsUndefined, &[])?;
+                self.emit_jump(Opcode::IfFalse, has_value, &[])?;
+                self.emit(Opcode::Drop, &[])?;
                 self.expr(default)?;
                 // `var {f = function(){}} = {}` names the function `f`, like a plain
                 // `var f = function(){}` does. Both pattern forms do it:
@@ -5213,7 +5581,7 @@ impl Compiler {
                 // `[f = () => {}] = []` also leaves `f.name === "f"`. A member target has
                 // no name to give, which is why only an identifier qualifies.
                 if let PatternKind::Ident(name) = &target.kind {
-                    self.set_name_if_anonymous(default, &Wtf8::new(&name.name));
+                    self.set_name_if_anonymous(default, &Wtf8::new(&name.name))?;
                 }
                 self.place_label(has_value);
                 self.destructure(target, decl)
@@ -5229,15 +5597,15 @@ impl Compiler {
                 // lifts the value over them — the same order `assign_super` uses, only
                 // without a right-hand side to evaluate.
                 if matches!(member.object.unparen().kind, ExprKind::SuperProp) {
-                    self.super_base();
+                    self.super_base()?;
                     match &member.property {
                         MemberProp::Ident(name) => self.emit(
                             Opcode::PushAtomValue,
-                            &[Op::Atom(Atom::from_text(&name.name))],
-                        ),
+                            &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                        )?,
                         MemberProp::Computed(index) => self.expr(index)?,
                         MemberProp::Private(_) => {
-                            return Err(SyntaxError::new(
+                            return Err(fail(
                                 "private fields are not supported by the compiler yet",
                                 member.span,
                             ));
@@ -5247,8 +5615,8 @@ impl Compiler {
                     // a pattern element's value is consumed by its own store and nothing is
                     // kept, and there are only four values on the stack so `insert4` would
                     // read one below them.
-                    self.emit(Opcode::Rot4l, &[]);
-                    self.emit(Opcode::PutSuperValue, &[]);
+                    self.emit(Opcode::Rot4l, &[])?;
+                    self.emit(Opcode::PutSuperValue, &[])?;
                     return Ok(());
                 }
                 // An assignment pattern may store into a property. The value is on the
@@ -5260,32 +5628,33 @@ impl Compiler {
                         // `value obj` -> `obj value`, the order `put_field` takes.
                         // Nothing needs to be left behind: a pattern element's value is
                         // consumed by its own store.
-                        self.emit(Opcode::Swap, &[]);
-                        self.emit(Opcode::PutField, &[Op::Atom(Atom::from_text(&name.name))]);
+                        self.emit(Opcode::Swap, &[])?;
+                        self.emit(
+                            Opcode::PutField,
+                            &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                        )?;
                     }
                     MemberProp::Computed(index) => {
                         self.expr(index)?;
                         // `value obj key` -> `obj key value`.
-                        self.emit(Opcode::Rot3l, &[]);
-                        self.emit(Opcode::PutArrayEl, &[]);
+                        self.emit(Opcode::Rot3l, &[])?;
+                        self.emit(Opcode::PutArrayEl, &[])?;
                     }
                     MemberProp::Private(name) => {
                         // `value obj` -> `obj value`, and the store half of the assignment is
                         // the same one `obj.#x = value` uses — only without `insert2`,
                         // because a pattern element's value is not wanted back.
-                        let binding = format!("#{}", name.name);
+                        let binding = crate::alloc::try_format(format_args!("#{}", name.name))?;
                         let (kind, setter) = self.private_use(&binding, member.span)?;
-                        self.emit(Opcode::Swap, &[]);
+                        self.emit(Opcode::Swap, &[])?;
                         self.private_store(&binding, kind, setter.as_deref())?;
                     }
                 }
                 Ok(())
             }
             PatternKind::Rest(inner) => self.destructure(inner, decl),
-            PatternKind::Invalid(expr) => {
-                Err(SyntaxError::new("invalid assignment target", expr.span))
-            }
-            _ => Err(SyntaxError::new(
+            PatternKind::Invalid(expr) => Err(fail("invalid assignment target", expr.span)),
+            _ => Err(fail(
                 "this destructuring target is not supported by the compiler yet",
                 pattern.span,
             )),
@@ -5311,7 +5680,7 @@ impl Compiler {
         elements: &[Option<PatternElement>],
         rest: &Option<Node<RestElement>>,
         decl: Option<VarDeclKind>,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         // The iterator protocol is the same one `for (… of …)` uses, so a destructuring
         // pattern accepts any iterable and closes the iterator when the pattern ends
         // early. `for_of_next` pushes the value and a `done` flag; the flag comes off
@@ -5335,8 +5704,8 @@ impl Compiler {
             is_regular_stmt: false,
             has_iterator: true,
             is_async_iterator: false,
-        });
-        self.emit(Opcode::ForOfStart, &[]);
+        })?;
+        self.emit(Opcode::ForOfStart, &[])?;
         for element in elements {
             match element {
                 Some(PatternElement::Pattern(pattern)) => {
@@ -5345,28 +5714,28 @@ impl Compiler {
                         // told how many values are in the way.
                         Some(member) => {
                             let extra = self.prepare_member_target(member)?;
-                            self.emit(Opcode::ForOfNext, &[Op::Int(extra)]);
-                            self.emit(Opcode::Drop, &[]);
+                            self.emit(Opcode::ForOfNext, &[Op::Int(extra)])?;
+                            self.emit(Opcode::Drop, &[])?;
                             self.destructure_prepared(pattern, member)?;
                         }
                         None => {
-                            self.emit(Opcode::ForOfNext, &[Op::Int(0)]);
-                            self.emit(Opcode::Drop, &[]);
+                            self.emit(Opcode::ForOfNext, &[Op::Int(0)])?;
+                            self.emit(Opcode::Drop, &[])?;
                             self.destructure(pattern, decl)?;
                         }
                     }
                 }
                 Some(PatternElement::Property { span, .. }) => {
-                    return Err(SyntaxError::new(
+                    return Err(fail(
                         "a property pattern is not a valid array element",
                         *span,
                     ));
                 }
                 // An elision skips the value, which is already on the stack.
                 None => {
-                    self.emit(Opcode::ForOfNext, &[Op::Int(0)]);
-                    self.emit(Opcode::Drop, &[]);
-                    self.emit(Opcode::Drop, &[]);
+                    self.emit(Opcode::ForOfNext, &[Op::Int(0)])?;
+                    self.emit(Opcode::Drop, &[])?;
+                    self.emit(Opcode::Drop, &[])?;
                 }
             }
         }
@@ -5383,25 +5752,25 @@ impl Compiler {
                 Some(member) => 2 + self.prepare_member_target(member)?,
                 None => 2,
             };
-            self.emit(Opcode::ArrayFrom, &[Op::Int(0)]);
-            self.emit(Opcode::Push0, &[]);
-            let top = self.new_label();
+            self.emit(Opcode::ArrayFrom, &[Op::Int(0)])?;
+            self.emit(Opcode::Push0, &[])?;
+            let top = self.new_label()?;
             self.place_label(top);
-            self.emit(Opcode::ForOfNext, &[Op::Int(extra)]);
-            let done = self.new_label();
-            self.emit_jump(Opcode::IfTrue, done, &[]);
-            self.emit(Opcode::DefineArrayEl, &[]);
-            self.emit(Opcode::Inc, &[]);
-            self.emit_jump(Opcode::Goto, top, &[]);
+            self.emit(Opcode::ForOfNext, &[Op::Int(extra)])?;
+            let done = self.new_label()?;
+            self.emit_jump(Opcode::IfTrue, done, &[])?;
+            self.emit(Opcode::DefineArrayEl, &[])?;
+            self.emit(Opcode::Inc, &[])?;
+            self.emit_jump(Opcode::Goto, top, &[])?;
             self.place_label(done);
-            self.emit(Opcode::Drop, &[]);
-            self.emit(Opcode::Drop, &[]);
+            self.emit(Opcode::Drop, &[])?;
+            self.emit(Opcode::Drop, &[])?;
             match prepared {
                 Some(member) => self.store_member_value(member)?,
                 None => self.destructure_rest(rest, decl)?,
             }
         }
-        self.emit(Opcode::IteratorClose, &[]);
+        self.emit(Opcode::IteratorClose, &[])?;
         self.pop_jump_target();
         Ok(())
     }
@@ -5439,22 +5808,22 @@ impl Compiler {
 
     /// Push a member target's reference — the object, and the key when the property is
     /// computed — and answer how many values that put above the iterator record.
-    fn prepare_member_target(&mut self, member: &ast::MemberPattern) -> Result<i32, SyntaxError> {
+    fn prepare_member_target(&mut self, member: &ast::MemberPattern) -> PResult<i32> {
         // `[super.x] = it`: the base is the home object's prototype, so it is pushed the
         // same way `assign_super` pushes it and `put_super_value` consumes it.
         if matches!(member.object.unparen().kind, ExprKind::SuperProp) {
-            self.super_base();
+            self.super_base()?;
             // `put_super_value` takes `receiver proto key value`, and the key is a stack
             // value there rather than an operand — so unlike the ordinary forms, a named
             // property pushes its key too. Three values go above the iterator record.
             match &member.property {
                 MemberProp::Ident(name) => self.emit(
                     Opcode::PushAtomValue,
-                    &[Op::Atom(Atom::from_text(&name.name))],
-                ),
+                    &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                )?,
                 MemberProp::Computed(index) => self.expr(index)?,
                 MemberProp::Private(_) => {
-                    return Err(SyntaxError::new(
+                    return Err(fail(
                         "private fields are not supported by the compiler yet",
                         member.span,
                     ));
@@ -5478,28 +5847,31 @@ impl Compiler {
     /// `put_field` and `put_array_el` take, so no reordering is needed here. The `swap` and
     /// `rot3l` in [`Compiler::destructure`]'s member case exist only because *it* starts
     /// with the value already on the stack.
-    fn store_member_value(&mut self, member: &ast::MemberPattern) -> Result<(), SyntaxError> {
+    fn store_member_value(&mut self, member: &ast::MemberPattern) -> PResult<()> {
         // `proto key value` is the order `put_super_value` takes, and it is the same order
         // `prepare_member_target` left for the ordinary forms — so no reordering here.
         if matches!(member.object.unparen().kind, ExprKind::SuperProp) {
             return match &member.property {
-                MemberProp::Private(_) => Err(SyntaxError::new(
+                MemberProp::Private(_) => Err(fail(
                     "private fields are not supported by the compiler yet",
                     member.span,
                 )),
                 _ => {
-                    self.emit(Opcode::PutSuperValue, &[]);
+                    self.emit(Opcode::PutSuperValue, &[])?;
                     Ok(())
                 }
             };
         }
         match &member.property {
             MemberProp::Ident(name) => {
-                self.emit(Opcode::PutField, &[Op::Atom(Atom::from_text(&name.name))]);
+                self.emit(
+                    Opcode::PutField,
+                    &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                )?;
             }
-            MemberProp::Computed(_) => self.emit(Opcode::PutArrayEl, &[]),
+            MemberProp::Computed(_) => self.emit(Opcode::PutArrayEl, &[])?,
             MemberProp::Private(name) => {
-                let binding = format!("#{}", name.name);
+                let binding = crate::alloc::try_format(format_args!("#{}", name.name))?;
                 let (kind, setter) = self.private_use(&binding, member.span)?;
                 self.private_store(&binding, kind, setter.as_deref())?;
             }
@@ -5516,13 +5888,13 @@ impl Compiler {
         &mut self,
         pattern: &Pattern,
         member: &ast::MemberPattern,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         if let PatternKind::Assign { default, .. } = &pattern.kind {
-            let has_value = self.new_label();
-            self.emit(Opcode::Dup, &[]);
-            self.emit(Opcode::IsUndefined, &[]);
-            self.emit_jump(Opcode::IfFalse, has_value, &[]);
-            self.emit(Opcode::Drop, &[]);
+            let has_value = self.new_label()?;
+            self.emit(Opcode::Dup, &[])?;
+            self.emit(Opcode::IsUndefined, &[])?;
+            self.emit_jump(Opcode::IfFalse, has_value, &[])?;
+            self.emit(Opcode::Drop, &[])?;
             self.expr(default)?;
             self.place_label(has_value);
         }
@@ -5536,10 +5908,10 @@ impl Compiler {
         rest: &Option<Node<RestElement>>,
         decl: Option<VarDeclKind>,
         pattern: &Pattern,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         // `ToObject` is what refuses `null`/`undefined`, and it also puts the source
         // aside for the rest element below.
-        self.emit(Opcode::ToObject, &[]);
+        self.emit(Opcode::ToObject, &[])?;
         let mut taken: Vec<Wtf8> = Vec::new();
         // A computed key's *value* is only known at run time, so with a rest element the
         // exclusion list cannot be an `ArrayFrom` over literal atoms. It becomes a hidden
@@ -5549,9 +5921,9 @@ impl Compiler {
         let needs_key_log = rest.is_some() && computed_key_count(properties) > 0;
         let key_log = if needs_key_log {
             let name = "<rest_exclude>";
-            self.declare_hidden_local(name, VarKind::Normal);
-            self.emit(Opcode::ArrayFrom, &[Op::Int(0)]);
-            self.emit_var(VarAction::Put, name);
+            self.declare_hidden_local(name, VarKind::Normal)?;
+            self.emit(Opcode::ArrayFrom, &[Op::Int(0)])?;
+            self.emit_var(VarAction::Put, name)?;
             Some(name)
         } else {
             None
@@ -5561,7 +5933,7 @@ impl Compiler {
                 key, value, span, ..
             }) = property
             else {
-                return Err(SyntaxError::new(
+                return Err(fail(
                     "a bare pattern is not a valid object property",
                     properties
                         .iter()
@@ -5604,12 +5976,15 @@ impl Compiler {
                 match key {
                     PropName::Literal(literal) => {
                         let name = self.property_key_text(literal, *span)?;
-                        taken.push(name.clone());
+                        crate::alloc::try_push(&mut taken, crate::alloc::try_wtf8(&name)?)?;
                         if let Some(log) = &key_log {
-                            self.emit_var(VarAction::Get, log);
-                            self.push_number(slot as f64);
-                            self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&name))]);
-                            self.emit(Opcode::PutArrayEl, &[]);
+                            self.emit_var(VarAction::Get, log)?;
+                            self.push_number(slot as f64)?;
+                            self.emit(
+                                Opcode::PushAtomValue,
+                                &[Op::Atom(crate::alloc::try_atom_from_wtf8(&name)?)],
+                            )?;
+                            self.emit(Opcode::PutArrayEl, &[])?;
                         }
                         if is_super {
                             // `super` needs the receiver, prototype and target key below
@@ -5617,30 +5992,33 @@ impl Compiler {
                             // source on the stack and lift it over the three reference
                             // values before reading, exactly like the ordinary member
                             // target does with its object and key.
-                            self.emit(Opcode::Dup, &[]);
-                            self.super_base();
+                            self.emit(Opcode::Dup, &[])?;
+                            self.super_base()?;
                             match &member.property {
                                 MemberProp::Ident(name) => self.emit(
                                     Opcode::PushAtomValue,
-                                    &[Op::Atom(Atom::from_text(&name.name))],
-                                ),
+                                    &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                                )?,
                                 MemberProp::Computed(index) => self.expr(index)?,
                                 MemberProp::Private(_) => {
-                                    return Err(SyntaxError::new(
+                                    return Err(fail(
                                         "private fields are not supported by the compiler yet",
                                         member.span,
                                     ));
                                 }
                             }
-                            self.emit(Opcode::Rot4l, &[]);
-                            self.emit(Opcode::GetField, &[Op::Atom(Atom::from_wtf8(&name))]);
+                            self.emit(Opcode::Rot4l, &[])?;
+                            self.emit(
+                                Opcode::GetField,
+                                &[Op::Atom(crate::alloc::try_atom_from_wtf8(&name)?)],
+                            )?;
                         } else {
-                            self.emit(Opcode::Dup, &[]);
+                            self.emit(Opcode::Dup, &[])?;
                             self.expr(&member.object)?;
                             if let Some(index) = computed {
                                 self.expr(index)?;
                             }
-                            self.emit(Opcode::Rot3l, &[]);
+                            self.emit(Opcode::Rot3l, &[])?;
                             match computed {
                                 // The name is a string atom already, so `get_array_el`'s
                                 // `ToPropertyKey` is a no-op — but it stringifies in the *read*,
@@ -5648,13 +6026,14 @@ impl Compiler {
                                 Some(_) => {
                                     self.emit(
                                         Opcode::PushAtomValue,
-                                        &[Op::Atom(Atom::from_wtf8(&name))],
-                                    );
-                                    self.emit(Opcode::GetArrayEl, &[]);
+                                        &[Op::Atom(crate::alloc::try_atom_from_wtf8(&name)?)],
+                                    )?;
+                                    self.emit(Opcode::GetArrayEl, &[])?;
                                 }
-                                None => {
-                                    self.emit(Opcode::GetField, &[Op::Atom(Atom::from_wtf8(&name))])
-                                }
+                                None => self.emit(
+                                    Opcode::GetField,
+                                    &[Op::Atom(crate::alloc::try_atom_from_wtf8(&name)?)],
+                                )?,
                             }
                         }
                     }
@@ -5664,29 +6043,29 @@ impl Compiler {
                         // (`…-evaluation-order` logs "source-key-tostring" before
                         // "target"). The source is copied before the name so that the copy
                         // lands *under* it, ready to be rotated up under the reference.
-                        self.emit(Opcode::Dup, &[]);
+                        self.emit(Opcode::Dup, &[])?;
                         self.expr(index)?;
-                        self.emit(Opcode::ToPropkey, &[]);
+                        self.emit(Opcode::ToPropkey, &[])?;
                         if let Some(log) = &key_log {
-                            taken.push(Wtf8::default());
+                            crate::alloc::try_push(&mut taken, Wtf8::default())?;
                             // Logging consumes a copy of the source key; keep the one the
                             // property read below still needs.
-                            self.emit(Opcode::Dup, &[]);
-                            self.emit_var(VarAction::Get, log);
-                            self.push_number(slot as f64);
-                            self.emit(Opcode::Rot3l, &[]);
-                            self.emit(Opcode::PutArrayEl, &[]);
+                            self.emit(Opcode::Dup, &[])?;
+                            self.emit_var(VarAction::Get, log)?;
+                            self.push_number(slot as f64)?;
+                            self.emit(Opcode::Rot3l, &[])?;
+                            self.emit(Opcode::PutArrayEl, &[])?;
                         }
                         if is_super {
-                            self.super_base();
+                            self.super_base()?;
                             match &member.property {
                                 MemberProp::Ident(name) => self.emit(
                                     Opcode::PushAtomValue,
-                                    &[Op::Atom(Atom::from_text(&name.name))],
-                                ),
+                                    &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                                )?,
                                 MemberProp::Computed(index) => self.expr(index)?,
                                 MemberProp::Private(_) => {
-                                    return Err(SyntaxError::new(
+                                    return Err(fail(
                                         "private fields are not supported by the compiler yet",
                                         member.span,
                                     ));
@@ -5696,23 +6075,23 @@ impl Compiler {
                             // duplicate), source key, and the three super reference
                             // values. Two left rotations bring `source key` back to the
                             // top for `get_array_el`, leaving the reference underneath.
-                            self.emit(Opcode::Rot5l, &[]);
-                            self.emit(Opcode::Rot5l, &[]);
-                            self.emit(Opcode::GetArrayEl, &[]);
+                            self.emit(Opcode::Rot5l, &[])?;
+                            self.emit(Opcode::Rot5l, &[])?;
+                            self.emit(Opcode::GetArrayEl, &[])?;
                         } else {
                             self.expr(&member.object)?;
                             match computed {
                                 Some(index) => {
                                     self.expr(index)?;
-                                    self.emit(Opcode::Swap2, &[]);
+                                    self.emit(Opcode::Swap2, &[])?;
                                 }
-                                None => self.emit(Opcode::Rot3r, &[]),
+                                None => self.emit(Opcode::Rot3r, &[])?,
                             }
-                            self.emit(Opcode::GetArrayEl, &[]);
+                            self.emit(Opcode::GetArrayEl, &[])?;
                         }
                     }
                     PropName::Private(_) => {
-                        return Err(SyntaxError::new(
+                        return Err(fail(
                             "private fields are not supported by the compiler yet",
                             value.span,
                         ));
@@ -5730,7 +6109,9 @@ impl Compiler {
             let mut pinned: Option<(String, String)> = match (decl, &value.kind) {
                 (Some(VarDeclKind::Var), PatternKind::Assign { target, .. }) => {
                     match &target.kind {
-                        PatternKind::Ident(name) => Some((name.name.clone(), String::new())),
+                        PatternKind::Ident(name) => {
+                            Some((crate::alloc::try_string(&name.name)?, String::new()))
+                        }
                         _ => None,
                     }
                 }
@@ -5742,30 +6123,33 @@ impl Compiler {
             // consumes the value tolerates that. See [`reads_with_get_field2`].
             let nested = reads_with_get_field2(decl, value);
             if !nested {
-                self.emit(Opcode::Dup, &[]);
+                self.emit(Opcode::Dup, &[])?;
             }
             let slot = taken.len();
             match key {
                 PropName::Literal(literal) => {
                     let name = self.property_key_text(literal, *span)?;
-                    taken.push(name.clone());
+                    crate::alloc::try_push(&mut taken, crate::alloc::try_wtf8(&name)?)?;
                     if let Some(log) = &key_log {
                         // `arr index key -> arr`: the key is written into the log before
                         // the read, so the order of observable operations is unchanged.
-                        self.emit_var(VarAction::Get, log);
-                        self.push_number(slot as f64);
-                        self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&name))]);
-                        self.emit(Opcode::PutArrayEl, &[]);
+                        self.emit_var(VarAction::Get, log)?;
+                        self.push_number(slot as f64)?;
+                        self.emit(
+                            Opcode::PushAtomValue,
+                            &[Op::Atom(crate::alloc::try_atom_from_wtf8(&name)?)],
+                        )?;
+                        self.emit(Opcode::PutArrayEl, &[])?;
                     }
-                    self.pin_pending_binding(&mut pinned);
+                    self.pin_pending_binding(&mut pinned)?;
                     self.emit(
                         if nested {
                             Opcode::GetField2
                         } else {
                             Opcode::GetField
                         },
-                        &[Op::Atom(Atom::from_wtf8(&name))],
-                    );
+                        &[Op::Atom(crate::alloc::try_atom_from_wtf8(&name)?)],
+                    )?;
                 }
                 PropName::Computed(index) => {
                     self.expr(index)?;
@@ -5773,22 +6157,22 @@ impl Compiler {
                     // the exclusion log. The index is a compile-time constant, so no counter
                     // local is needed.
                     if let Some(log) = &key_log {
-                        taken.push(Wtf8::default());
-                        self.emit(Opcode::Dup, &[]);
-                        self.emit_var(VarAction::Get, log);
-                        self.emit(Opcode::Swap, &[]);
-                        self.push_number(slot as f64);
-                        self.emit(Opcode::Swap, &[]);
-                        self.emit(Opcode::PutArrayEl, &[]);
+                        crate::alloc::try_push(&mut taken, Wtf8::default())?;
+                        self.emit(Opcode::Dup, &[])?;
+                        self.emit_var(VarAction::Get, log)?;
+                        self.emit(Opcode::Swap, &[])?;
+                        self.push_number(slot as f64)?;
+                        self.emit(Opcode::Swap, &[])?;
+                        self.emit(Opcode::PutArrayEl, &[])?;
                     }
                     // `ToPropertyKey` belongs to `PropertyName`, which the spec evaluates
                     // *before* the target's reference — so the coercion is done here when a
                     // binding has to be pinned between the two. `get_array_el`'s own
                     // `ToPropertyKey` on an already-converted key is the identity.
                     if pinned.is_some() {
-                        self.emit(Opcode::ToPropkey, &[]);
+                        self.emit(Opcode::ToPropkey, &[])?;
                     }
-                    self.pin_pending_binding(&mut pinned);
+                    self.pin_pending_binding(&mut pinned)?;
                     // `get_array_el2`, not `get_array_el`, when `nested`: the source has to
                     // survive for the pattern's *next* property, and `nested` is exactly the
                     // case where the `dup` above was skipped because the read was expected to
@@ -5805,10 +6189,10 @@ impl Compiler {
                             Opcode::GetArrayEl
                         },
                         &[],
-                    );
+                    )?;
                 }
                 PropName::Private(_) => {
-                    return Err(SyntaxError::new(
+                    return Err(fail(
                         "private fields are not supported by the compiler yet",
                         value.span,
                     ));
@@ -5829,36 +6213,40 @@ impl Compiler {
             Some(rest) => {
                 // `target src exclude`: the exclusion list is an array of the keys the
                 // literal part already took, so the rest object gets only the others.
-                self.emit(Opcode::Object, &[]);
-                self.emit(Opcode::Swap, &[]);
+                self.emit(Opcode::Object, &[])?;
+                self.emit(Opcode::Swap, &[])?;
                 match &key_log {
                     // Built while walking the pattern; see `needs_key_log`.
                     Some(log) => {
-                        self.emit_var(VarAction::Get, log);
+                        self.emit_var(VarAction::Get, log)?;
                     }
                     None => {
                         for name in &taken {
-                            self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(name))]);
+                            self.emit(
+                                Opcode::PushAtomValue,
+                                &[Op::Atom(crate::alloc::try_atom_from_wtf8(name)?)],
+                            )?;
                         }
-                        self.emit(Opcode::ArrayFrom, &[Op::Int(taken.len() as i32)]);
+                        self.emit(Opcode::ArrayFrom, &[Op::Int(taken.len() as i32)])?;
                     }
                 }
-                self.emit(Opcode::CopyDataProperties, &[Op::Int(COPY_ALL_PROPERTIES)]);
-                self.emit(Opcode::Drop, &[]);
-                self.emit(Opcode::Drop, &[]);
+                self.emit(Opcode::CopyDataProperties, &[Op::Int(COPY_ALL_PROPERTIES)])?;
+                self.emit(Opcode::Drop, &[])?;
+                self.emit(Opcode::Drop, &[])?;
                 self.destructure_rest(rest, decl)?;
             }
             // The source was only kept for a rest element.
-            None => self.emit(Opcode::Drop, &[]),
+            None => self.emit(Opcode::Drop, &[])?,
         }
         Ok(())
     }
 
     /// Resolve the pending `with`-guarded binding, if the pattern element has one.
-    fn pin_pending_binding(&mut self, pinned: &mut Option<(String, String)>) {
+    fn pin_pending_binding(&mut self, pinned: &mut Option<(String, String)>) -> PResult<()> {
         if let Some((name, slot)) = pinned {
-            *slot = self.pin_with_binding(name);
+            *slot = self.pin_with_binding(name)?;
         }
+        Ok(())
     }
 
     /// `target = default` where the target's reference is already pinned: the default test
@@ -5869,37 +6257,33 @@ impl Compiler {
         target: &Pattern,
         name: &str,
         slot: &str,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         let PatternKind::Assign { default, .. } = &value.kind else {
-            self.store_pinned_binding(name, slot);
+            self.store_pinned_binding(name, slot)?;
             return Ok(());
         };
-        let has_value = self.new_label();
-        self.emit(Opcode::Dup, &[]);
-        self.emit(Opcode::IsUndefined, &[]);
-        self.emit_jump(Opcode::IfFalse, has_value, &[]);
-        self.emit(Opcode::Drop, &[]);
+        let has_value = self.new_label()?;
+        self.emit(Opcode::Dup, &[])?;
+        self.emit(Opcode::IsUndefined, &[])?;
+        self.emit_jump(Opcode::IfFalse, has_value, &[])?;
+        self.emit(Opcode::Drop, &[])?;
         self.expr(default)?;
         if let PatternKind::Ident(bound) = &target.kind {
-            self.set_name_if_anonymous(default, &Wtf8::new(&bound.name));
+            self.set_name_if_anonymous(default, &Wtf8::new(&bound.name))?;
         }
         self.place_label(has_value);
-        self.store_pinned_binding(name, slot);
+        self.store_pinned_binding(name, slot)?;
         Ok(())
     }
 
     /// The pattern a rest element binds, as a target [`Self::destructure`] takes.
-    fn destructure_rest(
-        &mut self,
-        rest: &RestElement,
-        decl: Option<VarDeclKind>,
-    ) -> Result<(), SyntaxError> {
+    fn destructure_rest(&mut self, rest: &RestElement, decl: Option<VarDeclKind>) -> PResult<()> {
         match rest {
             RestElement::Pattern(pattern) => self.destructure(pattern, decl),
             // `[...a.b] = c` stores into a property.
             RestElement::Member(member) => {
                 let pattern = Pattern {
-                    kind: PatternKind::Member(member.clone()),
+                    kind: PatternKind::Member((member).try_clone()?),
                     span: member.span,
                 };
                 self.destructure(&pattern, decl)
@@ -5913,17 +6297,17 @@ impl Compiler {
     /// A declaration is visible before the statement that declares it, so the
     /// code that creates the function object belongs at the top of the enclosing
     /// scope, not at the declaration.
-    fn func_decl(&mut self, func: &ast::Function, annex_b_copy: bool) -> Result<(), SyntaxError> {
+    fn func_decl(&mut self, func: &ast::Function, annex_b_copy: bool) -> PResult<()> {
         let name = func.name.as_ref().expect("a declaration has a name");
         let function = self.compile_function(func)?;
-        let pool_index = self.push_constant(Constant::Function(Box::new(function)));
-        let target = self.hoist_target(&name.name);
+        let pool_index = self.push_constant(Constant::Function(Box::new(function)))?;
+        let target = self.hoist_target(&name.name)?;
         let block = self.cur().current_block;
-        self.state().hoisted.push((block, target, pool_index));
+        crate::alloc::try_push(&mut self.state().hoisted, (block, target, pool_index))?;
         if annex_b_copy {
-            self.state()
-                .annex_b_copies
-                .push((func.span.start.offset as u64, pool_index));
+            let entry = (func.span.start.offset as u64, pool_index);
+            let state = self.state();
+            crate::alloc::try_push(&mut state.annex_b_copies, entry)?;
         }
         Ok(())
     }
@@ -6004,9 +6388,9 @@ impl Compiler {
     /// The block has its own lexical function binding, instantiated at block entry.
     /// The outer `var` binding exists from the start but is undefined until this copy
     /// runs, and the copy bypasses any enclosing `with`.
-    fn copy_annex_b_function(&mut self, func: &ast::Function) {
+    fn copy_annex_b_function(&mut self, func: &ast::Function) -> PResult<()> {
         let Some(name) = func.name.as_ref() else {
-            return;
+            return Ok(());
         };
         let Some(pool_index) = self
             .cur()
@@ -6015,7 +6399,7 @@ impl Compiler {
             .find(|(offset, _)| *offset == func.span.start.offset as u64)
             .map(|(_, pool_index)| *pool_index)
         else {
-            return;
+            return Ok(());
         };
         let owner = self.cur().current_block;
         let duplicate = self
@@ -6031,15 +6415,15 @@ impl Compiler {
             // With duplicate declarations the shared lexical binding may already
             // hold the later function, while the reference copies the first
             // declaration's own object. Create that object again for the copy.
-            self.emit(Opcode::Fclosure, &[Op::Const(pool_index)]);
-        } else if let Some(index) = local_slot_index(self.cur(), &name.name, owner) {
+            self.emit(Opcode::Fclosure, &[Op::Const(pool_index)])?;
+        } else if let Some(index) = local_slot_index(self.cur(), &name.name, owner)? {
             // A single declaration is copied by reading the block's lexical binding.
             // It holds the very object the declaration just produced, so a reference
             // taken inside the block (`outerX = x`) and the copied outer binding are
             // the same function object, as the Annex B tests require.
-            self.emit(Opcode::GetLocCheck, &[Op::Slot(Slot::Loc(index as u32))]);
+            self.emit(Opcode::GetLocCheck, &[Op::Slot(Slot::Loc(index as u32))])?;
         } else {
-            self.emit(Opcode::Fclosure, &[Op::Const(pool_index)]);
+            self.emit(Opcode::Fclosure, &[Op::Const(pool_index)])?;
         }
         // The variable-environment binding is either a function-scope local (the
         // usual case) or a script global. Resolving from the body block skips the
@@ -6058,17 +6442,21 @@ impl Compiler {
             })
             .map(|(index, _)| index as u32);
         if let Some(index) = target {
-            self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(index))]);
-            return;
+            self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(index))])?;
+            return Ok(());
         }
         let pos = self.cur().cur_pos;
-        self.state().insns.push(Insn::Var {
-            action: VarAction::PutRef,
-            name: name.name.clone(),
-            block: body_block,
-            in_params: false,
-        });
-        self.state().insn_pos.push(pos);
+        crate::alloc::try_push(
+            &mut self.state().insns,
+            Insn::Var {
+                action: VarAction::PutRef,
+                name: crate::alloc::try_string(&name.name)?,
+                block: body_block,
+                in_params: false,
+            },
+        )?;
+        crate::alloc::try_push(&mut self.state().insn_pos, pos)?;
+        Ok(())
     }
 
     /// Where a name lives, for a hoisted declaration.
@@ -6084,7 +6472,7 @@ impl Compiler {
     ///
     /// The same mistake was made in `resolve_slot` and in `declare_var` (see handoff
     /// §6.5b (3)); "find a binding by name" always needs the scope in the answer.
-    fn hoist_target(&self, name: &str) -> HoistTarget {
+    fn hoist_target(&self, name: &str) -> PResult<HoistTarget> {
         let state = self.cur();
         let block = state.current_block;
         // The innermost binding of this name that belongs to the block being hoisted.
@@ -6106,13 +6494,13 @@ impl Compiler {
             })
             .map(|(index, _)| index)
         {
-            return HoistTarget::Loc(index as u32);
+            return Ok(HoistTarget::Loc(index as u32));
         }
         if let Some(index) = state.args.iter().position(|a| a.name == name) {
-            return HoistTarget::Arg(index as u32);
+            return Ok(HoistTarget::Arg(index as u32));
         }
         // A global function declaration is not a slot at all.
-        HoistTarget::Global(name.to_string())
+        Ok(HoistTarget::Global(crate::alloc::try_string(name)?))
     }
 
     // -- expressions -------------------------------------------------------
@@ -6123,7 +6511,7 @@ impl Compiler {
     /// otherwise, and it is restored on the way out so a parent's own instructions —
     /// which are emitted *after* its children — are blamed on the parent. Without the
     /// restore the `add` in `a + b` would inherit `b`'s position instead of the `+`.
-    fn expr(&mut self, expr: &Expr) -> Result<(), SyntaxError> {
+    fn expr(&mut self, expr: &Expr) -> PResult<()> {
         // `discard_value` belongs to the *statement* that is about to be compiled, so it
         // may only be honoured by that statement's own top-level expression. Taking it here
         // is what enforces that: `f(x = 1)` sets it for the call, and the assignment inside
@@ -6159,7 +6547,7 @@ impl Compiler {
         // Note a direct `eval` call before compiling it, because the *whole* function
         // is affected: an eval can name any binding the function declares, so every one
         // of them has to live in a cell for a closure it creates to capture it.
-        self.note_direct_eval(expr);
+        self.note_direct_eval(expr)?;
         let result = self.expr_inner(expr);
         self.discard_root = false;
         self.state().cur_pos = saved;
@@ -6172,11 +6560,12 @@ impl Compiler {
     /// resolves names from a string at run time, so the only chance to pin down *which*
     /// slot a name means is here. Visibility is the lexical rule: a binding counts when
     /// its block is the current block, an enclosing one, or the function scope.
-    fn materialize_eval_sites(&mut self) {
+    fn materialize_eval_sites(&mut self) -> PResult<()> {
         let pending = std::mem::take(&mut self.state().pending_eval_sites);
         for (span, site_block, in_params, private, arguments_allowed) in pending {
-            self.resolve_eval_site(span, site_block, in_params, private, arguments_allowed);
+            self.resolve_eval_site(span, site_block, in_params, private, arguments_allowed)?;
         }
+        Ok(())
     }
 
     /// Resolve the bindings visible at one `eval` call.
@@ -6187,7 +6576,7 @@ impl Compiler {
         site_in_params: bool,
         private_names: Vec<EvalPrivate>,
         arguments_allowed: bool,
-    ) {
+    ) -> PResult<()> {
         /// How near a binding is: function distance first, then block depth, then the
         /// later declaration (which shadows the earlier one in the same block).
         type ScopePriority = (usize, usize, std::cmp::Reverse<u32>);
@@ -6208,7 +6597,7 @@ impl Compiler {
         // `provide_self_name` yet, and that call already declares the name when the body
         // holds a direct eval.
         for state in self.stack.iter_mut().take(deepest) {
-            let Some(self_name) = state.self_name.clone() else {
+            let Some(self_name) = (state.self_name).try_clone()? else {
                 continue;
             };
             // A function-scope `var`/function declaration of the same name is a *different*
@@ -6224,14 +6613,17 @@ impl Compiler {
                 continue;
             }
             let is_const = state.strict;
-            state.var_block.push(FUNCTION_SCOPE);
-            state.vars.push(VarDef {
-                kind: VarKind::FunctionName,
-                // In strict mode the name is immutable, so a store raises; sloppy mode
-                // drops the store instead (see `variable_instruction`).
-                is_const,
-                ..VarDef::var(&self_name)
-            });
+            crate::alloc::try_push(&mut state.var_block, FUNCTION_SCOPE)?;
+            crate::alloc::try_push(
+                &mut state.vars,
+                VarDef {
+                    kind: VarKind::FunctionName,
+                    // In strict mode the name is immutable, so a store raises; sloppy mode
+                    // drops the store instead (see `variable_instruction`).
+                    is_const,
+                    ..VarDef::var(&self_name)
+                },
+            )?;
         }
 
         // `(sort key, binding)`, where a smaller key wins. The whole scope chain is
@@ -6263,7 +6655,7 @@ impl Compiler {
             // block can start at source offset zero.
             let mut live: Vec<(u64, usize)> = Vec::new();
             if !params_only {
-                live.push((here, 0));
+                crate::alloc::try_push(&mut live, (here, 0))?;
             }
             let mut block = here;
             while !params_only
@@ -6275,7 +6667,8 @@ impl Compiler {
                     .filter(|parent| *parent != NO_PARENT)
                     .filter(|parent| parent != &block)
             {
-                live.push((parent, live.len()));
+                let index = live.len();
+                crate::alloc::try_push(&mut live, (parent, index))?;
                 block = parent;
             }
             let depth_of = |key: u64| {
@@ -6288,17 +6681,20 @@ impl Compiler {
                     .unwrap_or(live.len())
             };
             for (index, arg) in state.args.iter().enumerate() {
-                bindings.push((
-                    (owner as usize, live.len(), std::cmp::Reverse(index as u32)),
-                    EvalVisible {
-                        name: arg.name.clone(),
-                        is_arg: true,
-                        index: index as u32,
-                        owner,
-                        captured: false,
-                        read_only: 0,
-                    },
-                ));
+                crate::alloc::try_push(
+                    &mut bindings,
+                    (
+                        (owner as usize, live.len(), std::cmp::Reverse(index as u32)),
+                        EvalVisible {
+                            name: crate::alloc::try_string(&arg.name)?,
+                            is_arg: true,
+                            index: index as u32,
+                            owner,
+                            captured: false,
+                            read_only: 0,
+                        },
+                    ),
+                )?;
             }
             // A parameter list cannot see the body, so a body `var` is not a binding the
             // eval can name: `(a = eval("var c = 1"), p = () => c) => { var c = 2 }` must
@@ -6327,36 +6723,47 @@ impl Compiler {
                 {
                     continue;
                 }
-                bindings.push((
+                crate::alloc::try_push(
+                    &mut bindings,
                     (
-                        owner as usize,
-                        depth_of(block),
-                        std::cmp::Reverse(index as u32),
+                        (
+                            owner as usize,
+                            depth_of(block),
+                            std::cmp::Reverse(index as u32),
+                        ),
+                        EvalVisible {
+                            name: crate::alloc::try_string(&var.name)?,
+                            is_arg: false,
+                            index: index as u32,
+                            owner,
+                            captured: false,
+                            read_only: 0,
+                        },
                     ),
-                    EvalVisible {
-                        name: var.name.clone(),
-                        is_arg: false,
-                        index: index as u32,
-                        owner,
-                        captured: false,
-                        read_only: 0,
-                    },
-                ));
+                )?;
             }
         }
         // Innermost function first, then innermost block, then the later declaration
         // (which shadows the earlier one within a block).
         bindings.sort_by_key(|(priority, _)| *priority);
-        let bindings = bindings.into_iter().map(|(_, visible)| visible).collect();
-        self.state().eval_sites.push(EvalSite {
-            line: span.start.line,
-            column: span.start.column,
-            end_line: span.end.line,
-            end_column: span.end.column,
-            bindings,
-            private_names,
-            arguments_allowed,
-        });
+        let mut visible_bindings = Vec::new();
+        for (_, visible) in bindings {
+            crate::alloc::try_push(&mut visible_bindings, visible)?;
+        }
+        let bindings = visible_bindings;
+        crate::alloc::try_push(
+            &mut self.state().eval_sites,
+            EvalSite {
+                line: span.start.line,
+                column: span.start.column,
+                end_line: span.end.line,
+                end_column: span.end.column,
+                bindings,
+                private_names,
+                arguments_allowed,
+            },
+        )?;
+        Ok(())
     }
 
     /// The private names visible from the compiler's current position, innermost last.
@@ -6365,26 +6772,29 @@ impl Compiler {
     /// (§15.10.2). Flattened with the **first** occurrence winning as the scopes are walked
     /// outermost-first, so a nested class's `#x` shadows an outer class's — the same
     /// shadowing `ClassPlan::find` gives a use site inside the body.
-    fn visible_private_names(&self) -> Vec<EvalPrivate> {
+    fn visible_private_names(&self) -> PResult<Vec<EvalPrivate>> {
         let mut out: Vec<EvalPrivate> = Vec::new();
         for scope in &self.private_scopes {
             for (name, use_) in scope {
                 if out.iter().any(|entry| &entry.name == name) {
                     continue;
                 }
-                out.push(EvalPrivate {
-                    name: name.clone(),
-                    kind: match use_.kind {
-                        PrivateKind::Field => EvalPrivateKind::Field,
-                        PrivateKind::Method => EvalPrivateKind::Method,
-                        PrivateKind::Getter => EvalPrivateKind::Getter,
-                        PrivateKind::Setter => EvalPrivateKind::Setter,
+                crate::alloc::try_push(
+                    &mut out,
+                    EvalPrivate {
+                        name: crate::alloc::try_string(name)?,
+                        kind: match use_.kind {
+                            PrivateKind::Field => EvalPrivateKind::Field,
+                            PrivateKind::Method => EvalPrivateKind::Method,
+                            PrivateKind::Getter => EvalPrivateKind::Getter,
+                            PrivateKind::Setter => EvalPrivateKind::Setter,
+                        },
+                        setter: (use_.setter).try_clone()?,
                     },
-                    setter: use_.setter.clone(),
-                });
+                )?;
             }
         }
-        out
+        Ok(out)
     }
 
     /// Whether `expr` is `eval(...)` — the direct form, which sees the caller's scope.
@@ -6398,9 +6808,9 @@ impl Compiler {
     /// entirely. Missing the tail-call path is not hypothetical — it is why
     /// `class C { #m; f() { return eval("this.#m") } }` still failed after the private
     /// names were otherwise wired through.
-    fn note_direct_eval(&mut self, expr: &Expr) {
+    fn note_direct_eval(&mut self, expr: &Expr) -> PResult<()> {
         if !Self::is_direct_eval(expr) {
-            return;
+            return Ok(());
         }
         // Every enclosing function is affected too: the eval sees the whole scope chain,
         // and a closure it creates can capture a binding of any of them.
@@ -6415,7 +6825,7 @@ impl Compiler {
         // are materialised: materialisation happens once the whole function is compiled, by
         // which point every class scope has been popped and the answer would always be
         // empty.
-        let private = self.visible_private_names();
+        let private = self.visible_private_names()?;
         // An arrow has no `arguments` of its own and inherits the restriction from the
         // nearest real function: `x = () => { () => eval('arguments') }` is still a
         // class field initializer's arrow, and still has no `arguments` to see.
@@ -6440,15 +6850,13 @@ impl Compiler {
             // eval site while it is being compiled, which is before the enclosing method
             // gets its locals, so the binding would otherwise be missing from the site's
             // table. Same two steps `home_object` takes for a written `super`.
-            self.declare_at(target, HOME_OBJECT);
+            self.declare_at(target, HOME_OBJECT)?;
         }
-        self.state().pending_eval_sites.push((
-            expr.span,
-            block,
-            in_params,
-            private,
-            arguments_allowed,
-        ));
+        crate::alloc::try_push(
+            &mut self.state().pending_eval_sites,
+            (expr.span, block, in_params, private, arguments_allowed),
+        )?;
+        Ok(())
     }
 
     fn is_direct_eval(expr: &Expr) -> bool {
@@ -6468,22 +6876,22 @@ impl Compiler {
         )
     }
 
-    fn expr_inner(&mut self, expr: &Expr) -> Result<(), SyntaxError> {
+    fn expr_inner(&mut self, expr: &Expr) -> PResult<()> {
         match &expr.kind {
-            ExprKind::Number(value) => self.push_number(*value),
-            ExprKind::Bool(true) => self.emit(Opcode::PushTrue, &[]),
-            ExprKind::Bool(false) => self.emit(Opcode::PushFalse, &[]),
-            ExprKind::Null => self.emit(Opcode::Null, &[]),
-            ExprKind::String(text) => self.push_string(text),
-            ExprKind::BigInt { digits, radix } => self.push_bigint(digits, *radix),
-            ExprKind::Ident(name) => self.emit_var(VarAction::Get, &name.name),
-            ExprKind::This => self.this_expression(),
-            ExprKind::NewTarget => self.new_target_expression(),
+            ExprKind::Number(value) => self.push_number(*value)?,
+            ExprKind::Bool(true) => self.emit(Opcode::PushTrue, &[])?,
+            ExprKind::Bool(false) => self.emit(Opcode::PushFalse, &[])?,
+            ExprKind::Null => self.emit(Opcode::Null, &[])?,
+            ExprKind::String(text) => self.push_string(text)?,
+            ExprKind::BigInt { digits, radix } => self.push_bigint(digits, *radix)?,
+            ExprKind::Ident(name) => self.emit_var(VarAction::Get, &name.name)?,
+            ExprKind::This => self.this_expression()?,
+            ExprKind::NewTarget => self.new_target_expression()?,
             ExprKind::Paren(inner) => self.expr(inner)?,
             ExprKind::Binary { op, left, right } => {
                 self.expr(left)?;
                 self.expr(right)?;
-                self.emit(binary_opcode(*op), &[]);
+                self.emit(binary_opcode(*op), &[])?;
             }
             ExprKind::Logical { op, left, right } => self.logical(*op, left, right)?,
             ExprKind::Unary {
@@ -6508,20 +6916,20 @@ impl Compiler {
                     && negated >= -(i32::MAX as f64)
                     && negated < 0.0
                 {
-                    self.push_number(negated);
+                    self.push_number(negated)?;
                 } else {
-                    self.push_number(value);
-                    self.emit(Opcode::Neg, &[]);
+                    self.push_number(value)?;
+                    self.emit(Opcode::Neg, &[])?;
                 }
             }
             ExprKind::Unary { op, argument } => self.unary(*op, argument)?,
             ExprKind::Conditional { test, cons, alt } => {
-                let else_label = self.new_label();
-                let end_label = self.new_label();
+                let else_label = self.new_label()?;
+                let end_label = self.new_label()?;
                 self.expr(test)?;
-                self.emit_jump(Opcode::IfFalse, else_label, &[]);
+                self.emit_jump(Opcode::IfFalse, else_label, &[])?;
                 self.expr(cons)?;
-                self.emit_jump(Opcode::Goto, end_label, &[]);
+                self.emit_jump(Opcode::Goto, end_label, &[])?;
                 self.place_label(else_label);
                 self.expr(alt)?;
                 self.place_label(end_label);
@@ -6539,7 +6947,7 @@ impl Compiler {
                 for (index, item) in items.iter().enumerate() {
                     self.expr(item)?;
                     if index + 1 != items.len() {
-                        self.emit(Opcode::Drop, &[]);
+                        self.emit(Opcode::Drop, &[])?;
                     }
                 }
             }
@@ -6556,19 +6964,19 @@ impl Compiler {
                 // constructor twice, once as the target and once as `new.target`,
                 // which is what makes `new.target === C` inside the body.
                 self.expr(callee)?;
-                self.emit(Opcode::Dup, &[]);
+                self.emit(Opcode::Dup, &[])?;
                 let args = arguments.as_deref().unwrap_or(&[]);
                 if Self::has_spread(args) {
                     // `C C array`: the duplicated callee is already both the target
                     // and `new.target`, so no reordering is needed before `apply 1`.
                     self.argument_array(args)?;
-                    self.emit(Opcode::Apply, &[Op::Int(1)]);
+                    self.emit(Opcode::Apply, &[Op::Int(1)])?;
                     return Ok(());
                 }
                 for argument in args {
                     self.expr(argument)?;
                 }
-                self.emit(Opcode::CallConstructor, &[Op::Int(args.len() as i32)]);
+                self.emit(Opcode::CallConstructor, &[Op::Int(args.len() as i32)])?;
             }
             ExprKind::Class(class) => self.class_definition(class, true)?,
             ExprKind::SuperCall(arguments) => self.super_call(arguments)?,
@@ -6592,8 +7000,12 @@ impl Compiler {
                 // fall back to the default flags instead of inventing a second message.
                 let flags_parsed = quickjs_regexp::Flags::parse(flags).unwrap_or_default();
                 let parsed = quickjs_regexp::parse(pattern, flags_parsed).map_err(|error| {
-                    SyntaxError::new(
-                        format!("invalid regular expression: {}", error.message),
+                    fail(
+                        &crate::alloc::try_format(format_args!(
+                            "invalid regular expression: {}",
+                            error.message
+                        ))
+                        .unwrap_or_default(),
                         expr.span,
                     )
                 })?;
@@ -6605,19 +7017,19 @@ impl Compiler {
                 // the object. A dedicated opcode (rather than a call to the constructor) is
                 // what the reference does too, so that a literal never goes through the
                 // public `RegExp` function and its string-coercion rules.
-                self.push_string(&Wtf8::new(pattern));
-                self.push_string(&Wtf8::new(flags));
-                self.emit(Opcode::Regexp, &[]);
+                self.push_string(&Wtf8::new(pattern))?;
+                self.push_string(&Wtf8::new(flags))?;
+                self.emit(Opcode::Regexp, &[])?;
             }
             ExprKind::Arrow(func) => {
                 let function = self.compile_function(func)?;
-                let index = self.push_constant(Constant::Function(Box::new(function)));
-                self.emit(Opcode::Fclosure, &[Op::Const(index)]);
+                let index = self.push_constant(Constant::Function(Box::new(function)))?;
+                self.emit(Opcode::Fclosure, &[Op::Const(index)])?;
             }
             ExprKind::Function(func) => {
                 let function = self.compile_function_with_name(func, true)?;
-                let index = self.push_constant(Constant::Function(Box::new(function)));
-                self.emit(Opcode::Fclosure, &[Op::Const(index)]);
+                let index = self.push_constant(Constant::Function(Box::new(function)))?;
+                self.emit(Opcode::Fclosure, &[Op::Const(index)])?;
             }
             // `import.meta`: the host fills a per-module object at link time.
             ExprKind::ImportMeta => {
@@ -6628,8 +7040,8 @@ impl Compiler {
                 // (`expressions/import.meta/distinct-for-each-module`). Reading it through
                 // `special_object 6` consulted the dynamically innermost module instead,
                 // which is the caller's.
-                self.declare_import_meta_binding();
-                self.emit_var(VarAction::Get, IMPORT_META_BINDING);
+                self.declare_import_meta_binding()?;
+                self.emit_var(VarAction::Get, IMPORT_META_BINDING)?;
             }
             // `import("x")` compiles to a two-slot push followed by one opcode: the
             // specifier, then the options object. Both are evaluated, in that order, because
@@ -6640,16 +7052,16 @@ impl Compiler {
                 match options {
                     Some(options) => self.expr(options)?,
                     None => {
-                        self.emit(Opcode::Undefined, &[]);
+                        self.emit(Opcode::Undefined, &[])?;
                     }
                 }
                 // The phase is the opcode, not an operand: `import(x)` and `import.defer(x)`
                 // have the same stack shape, and a separate instruction keeps the ordinary
                 // form byte-identical to the reference's.
                 match phase {
-                    ImportPhase::Evaluation => self.emit(Opcode::Import, &[]),
-                    ImportPhase::Defer => self.emit(Opcode::ImportDefer, &[]),
-                    ImportPhase::Source => self.emit(Opcode::ImportSource, &[]),
+                    ImportPhase::Evaluation => self.emit(Opcode::Import, &[])?,
+                    ImportPhase::Defer => self.emit(Opcode::ImportDefer, &[])?,
+                    ImportPhase::Source => self.emit(Opcode::ImportSource, &[])?,
                 }
             }
             ExprKind::PrivateIn { name, object } => {
@@ -6659,11 +7071,14 @@ impl Compiler {
                 // is a brand check — both live in `private_in`, so the compiler emits the
                 // same instruction for either.
                 self.expr(object)?;
-                self.emit_var(VarAction::Get, &format!("#{}", name.name));
-                self.emit(Opcode::PrivateIn, &[]);
+                self.emit_var(
+                    VarAction::Get,
+                    &crate::alloc::try_format(format_args!("#{}", name.name))?,
+                )?;
+                self.emit(Opcode::PrivateIn, &[])?;
             }
             _ => {
-                return Err(SyntaxError::new(
+                return Err(fail(
                     "this expression form is not supported by the compiler yet",
                     expr.span,
                 ));
@@ -6675,14 +7090,14 @@ impl Compiler {
     /// Build one array holding the evaluated call arguments, which is how a call
     /// containing a spread is compiled: the reference does the same, building the
     /// list on the stack and handing it to `apply`.
-    fn argument_array(&mut self, arguments: &[Expr]) -> Result<(), SyntaxError> {
-        let elements: Vec<Option<ArrayElement>> = arguments
-            .iter()
-            .map(|argument| match &argument.unparen().kind {
-                ExprKind::Spread(inner) => Some(ArrayElement::Spread(inner.clone())),
-                _ => Some(ArrayElement::Expr(Node::from(argument.clone()))),
-            })
-            .collect();
+    fn argument_array(&mut self, arguments: &[Expr]) -> PResult<()> {
+        let elements: Vec<Option<ArrayElement>> =
+            crate::alloc::try_collect_result(arguments.iter().map(|argument| {
+                match &argument.unparen().kind {
+                    ExprKind::Spread(inner) => Ok(Some(ArrayElement::Spread((inner).try_clone()?))),
+                    _ => Ok(Some(ArrayElement::Expr(node((argument).try_clone()?)?))),
+                }
+            }))?;
         self.array_literal(&elements, Span::default())
     }
 
@@ -6706,28 +7121,39 @@ impl Compiler {
     /// chunk always lands where a value is pushed and `push_atom_value` is the
     /// instruction the reference uses for it; the empty first chunk has its own
     /// zero-byte form.
-    fn template_literal(&mut self, template: &TemplateLiteral) -> Result<(), SyntaxError> {
+    fn template_literal(&mut self, template: &TemplateLiteral) -> PResult<()> {
         let first = template.quasis.first();
-        match first.and_then(|quasi| quasi.cooked.clone()) {
+        let first_cooked = match first {
+            Some(quasi) => (quasi.cooked).try_clone()?,
+            None => None,
+        };
+        match first_cooked {
             Some(text) if !text.is_empty() => {
-                self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&text))]);
+                self.emit(
+                    Opcode::PushAtomValue,
+                    &[Op::Atom(crate::alloc::try_atom_from_wtf8(&text)?)],
+                )?;
             }
             // Either the template begins with a substitution, or the chunk is
             // empty — in both cases the chain needs a string to start from.
-            _ => self.emit(Opcode::PushEmptyString, &[]),
+            _ => self.emit(Opcode::PushEmptyString, &[])?,
         }
         for (index, expression) in template.expressions.iter().enumerate() {
             self.expr(expression)?;
-            self.emit(Opcode::ToPropkey, &[]);
-            self.emit(Opcode::Add, &[]);
-            if let Some(text) = template
-                .quasis
-                .get(index + 1)
-                .and_then(|quasi| quasi.cooked.clone())
+            self.emit(Opcode::ToPropkey, &[])?;
+            self.emit(Opcode::Add, &[])?;
+            let chunk_cooked = match template.quasis.get(index + 1) {
+                Some(quasi) => (quasi.cooked).try_clone()?,
+                None => None,
+            };
+            if let Some(text) = chunk_cooked
                 && !text.is_empty()
             {
-                self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(&text))]);
-                self.emit(Opcode::Add, &[]);
+                self.emit(
+                    Opcode::PushAtomValue,
+                    &[Op::Atom(crate::alloc::try_atom_from_wtf8(&text)?)],
+                )?;
+                self.emit(Opcode::Add, &[])?;
             }
         }
         Ok(())
@@ -6762,18 +7188,18 @@ impl Compiler {
     /// reuses it, while this builds one per evaluation, which only `tag` code that
     /// compares template objects across calls could tell apart.
     /// A fresh template site id. See [`Constant::Template`].
-    fn tagged_template(&mut self, tag: &Expr, quasi: &TemplateLiteral) -> Result<(), SyntaxError> {
-        let cooked = quasi
-            .quasis
-            .iter()
-            .map(|chunk| chunk.cooked.clone())
-            .collect();
-        let raw = quasi.quasis.iter().map(|chunk| chunk.raw.clone()).collect();
+    fn tagged_template(&mut self, tag: &Expr, quasi: &TemplateLiteral) -> PResult<()> {
+        let cooked = crate::alloc::try_collect_result(
+            quasi.quasis.iter().map(|chunk| (chunk.cooked).try_clone()),
+        )?;
+        let raw = crate::alloc::try_collect_result(
+            quasi.quasis.iter().map(|chunk| (chunk.raw).try_clone()),
+        )?;
         let index = self.push_constant(Constant::Template {
             site: next_template_site(),
             cooked,
             raw,
-        });
+        })?;
         let count = quasi.expressions.len() + 1;
         // `o.m`…`` passes `o` as `this`, exactly as `o.m(…)` does.
         if let ExprKind::Member {
@@ -6783,40 +7209,39 @@ impl Compiler {
             self.expr(object)?;
             match property {
                 MemberProp::Ident(name) => {
-                    self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text(&name.name))]);
+                    self.emit(
+                        Opcode::GetField2,
+                        &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                    )?;
                 }
                 MemberProp::Computed(key) => {
                     self.expr(key)?;
-                    self.emit(Opcode::GetArrayEl2, &[]);
+                    self.emit(Opcode::GetArrayEl2, &[])?;
                 }
                 MemberProp::Private(name) => {
-                    let binding = format!("#{}", name.name);
+                    let binding = crate::alloc::try_format(format_args!("#{}", name.name))?;
                     let (kind, _) = self.private_use(&binding, tag.span)?;
                     self.private_callee(&binding, kind)?;
                 }
             }
-            self.emit(Opcode::PushConst, &[Op::Const(index)]);
+            self.emit(Opcode::PushConst, &[Op::Const(index)])?;
             for expression in &quasi.expressions {
                 self.expr(expression)?;
             }
-            self.emit(Opcode::CallMethod, &[Op::Int(count as i32)]);
+            self.emit(Opcode::CallMethod, &[Op::Int(count as i32)])?;
             return Ok(());
         }
         self.expr(tag)?;
-        self.emit(Opcode::PushConst, &[Op::Const(index)]);
+        self.emit(Opcode::PushConst, &[Op::Const(index)])?;
         for expression in &quasi.expressions {
             self.expr(expression)?;
         }
-        self.emit(Opcode::Call, &[Op::Int(count as i32)]);
+        self.emit(Opcode::Call, &[Op::Int(count as i32)])?;
         Ok(())
     }
 
-    fn object_literal(
-        &mut self,
-        properties: &[ObjectProperty],
-        span: Span,
-    ) -> Result<(), SyntaxError> {
-        self.emit(Opcode::Object, &[]);
+    fn object_literal(&mut self, properties: &[ObjectProperty], span: Span) -> PResult<()> {
+        self.emit(Opcode::Object, &[])?;
         for property in properties {
             match property {
                 ObjectProperty::Spread(value) => {
@@ -6825,10 +7250,10 @@ impl Compiler {
                     // Flag bit 1 copies symbols, bits 2/5 pick the source and the
                     // exclusion list by stack offset.
                     self.expr(spread_argument(value))?;
-                    self.emit(Opcode::Null, &[]);
-                    self.emit(Opcode::CopyDataProperties, &[Op::Int(COPY_ALL_PROPERTIES)]);
-                    self.emit(Opcode::Drop, &[]);
-                    self.emit(Opcode::Drop, &[]);
+                    self.emit(Opcode::Null, &[])?;
+                    self.emit(Opcode::CopyDataProperties, &[Op::Int(COPY_ALL_PROPERTIES)])?;
+                    self.emit(Opcode::Drop, &[])?;
+                    self.emit(Opcode::Drop, &[])?;
                 }
                 ObjectProperty::Property {
                     key,
@@ -6841,20 +7266,20 @@ impl Compiler {
                         self.expr(key_expr)?;
                         match kind {
                             PropertyKind::Value => {
-                                self.emit(Opcode::ToPropkey, &[]);
+                                self.emit(Opcode::ToPropkey, &[])?;
                                 self.expr(value)?;
-                                self.set_name_if_anonymous_computed(value);
-                                self.emit(Opcode::DefineArrayEl, &[]);
+                                self.set_name_if_anonymous_computed(value)?;
+                                self.emit(Opcode::DefineArrayEl, &[])?;
                                 // `define_array_el` leaves the object and the key;
                                 // the key is no longer needed.
-                                self.emit(Opcode::Drop, &[]);
+                                self.emit(Opcode::Drop, &[])?;
                             }
                             PropertyKind::Method | PropertyKind::Get | PropertyKind::Set => {
                                 self.emit_method_function(value)?;
                                 self.emit(
                                     Opcode::DefineMethodComputed,
                                     &[Op::Int(define_method_flags(*kind))],
-                                );
+                                )?;
                             }
                         }
                     }
@@ -6866,10 +7291,10 @@ impl Compiler {
                                 self.emit(
                                     Opcode::DefineMethod,
                                     &[
-                                        Op::Atom(Atom::from_wtf8(&name)),
+                                        Op::Atom(crate::alloc::try_atom_from_wtf8(&name)?),
                                         Op::Int(define_method_flags(*kind)),
                                     ],
-                                );
+                                )?;
                             }
                             PropertyKind::Value => {
                                 self.expr(value)?;
@@ -6877,19 +7302,19 @@ impl Compiler {
                                 // creating a property; the shorthand `{__proto__}`
                                 // is an ordinary property and does not.
                                 if name == "__proto__" && !shorthand {
-                                    self.emit(Opcode::SetProto, &[]);
+                                    self.emit(Opcode::SetProto, &[])?;
                                 } else {
-                                    self.set_name_if_anonymous(value, &name);
+                                    self.set_name_if_anonymous(value, &name)?;
                                     self.emit(
                                         Opcode::DefineField,
-                                        &[Op::Atom(Atom::from_wtf8(&name))],
-                                    );
+                                        &[Op::Atom(crate::alloc::try_atom_from_wtf8(&name)?)],
+                                    )?;
                                 }
                             }
                         }
                     }
                     PropName::Private(_) => {
-                        return Err(SyntaxError::new(
+                        return Err(fail(
                             "private names are not valid in object literals",
                             *property_span,
                         ));
@@ -6907,7 +7332,7 @@ impl Compiler {
     /// legal in its body and in an `eval` inside it, exactly as in a class method. Marking
     /// it here is what carries that to [`Function::super_allowed`], which is a *lexical*
     /// property of the function rather than something the run-time stack can answer.
-    fn emit_method_function(&mut self, value: &Expr) -> Result<(), SyntaxError> {
+    fn emit_method_function(&mut self, value: &Expr) -> PResult<()> {
         let saved = self.state().method_pending;
         self.state().method_pending = true;
         let result = self.expr(value);
@@ -6920,9 +7345,9 @@ impl Compiler {
     /// String keys are used as written. A numeric key is converted the way
     /// `ToString` would convert it, because the atom is made from that spelling:
     /// `{ 1e2: x }` and `{ 0x10: x }` both become `define_field 100` / `16`.
-    fn property_key_text(&self, key: &PropKey, span: Span) -> Result<Wtf8, SyntaxError> {
+    fn property_key_text(&self, key: &PropKey, span: Span) -> PResult<Wtf8> {
         match key {
-            PropKey::Str(text) => Ok(text.clone()),
+            PropKey::Str(text) => Ok((text).try_clone()?),
             PropKey::Num(value) => numeric_key_text(*value, span).map(Wtf8::new),
         }
     }
@@ -6935,8 +7360,8 @@ impl Compiler {
     /// jumps to it. The parser hands us the extent of that spine as an
     /// [`ExprKind::OptionalChain`] wrapper around the outermost link, which is
     /// exactly the scope the label has to cover.
-    fn optional_chain(&mut self, inner: &Expr) -> Result<(), SyntaxError> {
-        let end = self.new_label();
+    fn optional_chain(&mut self, inner: &Expr) -> PResult<()> {
+        let end = self.new_label()?;
         self.chain_link(inner, end)?;
         self.place_label(end);
         Ok(())
@@ -6948,15 +7373,15 @@ impl Compiler {
     /// it in [`ExprKind::OptionalChain`] — so there is no guard and no label; one is
     /// still created because [`Self::chain_link`] takes it, and placing it at the
     /// end is a no-op that keeps a single code path.
-    fn chain_link_top(&mut self, expr: &Expr) -> Result<(), SyntaxError> {
-        let end = self.new_label();
+    fn chain_link_top(&mut self, expr: &Expr) -> PResult<()> {
+        let end = self.new_label()?;
         self.chain_link(expr, end)?;
         self.place_label(end);
         Ok(())
     }
 
     /// One link of a chain, where `end` is the label a `?.` guard jumps to.
-    fn chain_link(&mut self, expr: &Expr, end: Label) -> Result<(), SyntaxError> {
+    fn chain_link(&mut self, expr: &Expr, end: Label) -> PResult<()> {
         // A call in the middle of a chain never reaches [`Compiler::expr`]: `expr` hands
         // the outermost `Member` to `chain_link_top`, which walks the links itself. A
         // direct `eval` there is still a direct call — `eval("x").length` sees the
@@ -6964,7 +7389,7 @@ impl Compiler {
         // silently downgraded it to an *indirect* one: the eval got the global
         // environment, no bindings were in scope, and `eval("x").length` on a local
         // raised `ReferenceError: 'x' is not defined` while `(eval("x")).length` worked.
-        self.note_direct_eval(expr);
+        self.note_direct_eval(expr)?;
         match &expr.kind {
             ExprKind::Member {
                 object,
@@ -6975,46 +7400,49 @@ impl Compiler {
                 // prototype and keeps `this` as the receiver, so it cannot go through
                 // `chain_link` and the ordinary field read.
                 if matches!(object.unparen().kind, ExprKind::SuperProp) {
-                    self.super_base();
+                    self.super_base()?;
                     match property {
                         MemberProp::Ident(name) => self.emit(
                             Opcode::PushAtomValue,
-                            &[Op::Atom(Atom::from_text(&name.name))],
-                        ),
+                            &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                        )?,
                         MemberProp::Computed(index) => self.expr(index)?,
                         MemberProp::Private(_) => {
-                            return Err(SyntaxError::new(
+                            return Err(fail(
                                 "private fields are not supported by the compiler yet",
                                 expr.span,
                             ));
                         }
                     }
-                    self.emit(Opcode::GetSuperValue, &[]);
+                    self.emit(Opcode::GetSuperValue, &[])?;
                     return Ok(());
                 }
                 self.chain_link(object, end)?;
                 if *optional {
-                    self.optional_guard(end);
+                    self.optional_guard(end)?;
                 }
                 match property {
                     // `.length` has its own opcode. The reference emits it for every
                     // object, not just arrays, so a name-based rule is right and
                     // cheaper than the generic field read.
                     MemberProp::Ident(name) if name.name == "length" => {
-                        self.emit(Opcode::GetLength, &[]);
+                        self.emit(Opcode::GetLength, &[])?;
                     }
                     MemberProp::Ident(name) => {
-                        self.emit(Opcode::GetField, &[Op::Atom(Atom::from_text(&name.name))]);
+                        self.emit(
+                            Opcode::GetField,
+                            &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                        )?;
                     }
                     MemberProp::Computed(index) => {
                         self.expr(index)?;
-                        self.emit(Opcode::GetArrayEl, &[]);
+                        self.emit(Opcode::GetArrayEl, &[])?;
                     }
                     MemberProp::Private(name) => {
                         // The binding comes from the class scope, so a read from outside the
                         // class cannot name it at all. `?.` checks the object, not the field:
                         // `o?.#x` guards on `o` being nullish.
-                        let binding = format!("#{}", name.name);
+                        let binding = crate::alloc::try_format(format_args!("#{}", name.name))?;
                         let (kind, _) = self.private_use(&binding, expr.span)?;
                         self.private_load(&binding, kind, expr.span)?;
                     }
@@ -7043,15 +7471,15 @@ impl Compiler {
                     // calls it with `this`, so the receiver goes under the read instead of
                     // being replaced by it.
                     if matches!(object.unparen().kind, ExprKind::SuperProp) {
-                        self.super_base();
+                        self.super_base()?;
                         match property {
                             MemberProp::Ident(name) => self.emit(
                                 Opcode::PushAtomValue,
-                                &[Op::Atom(Atom::from_text(&name.name))],
-                            ),
+                                &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                            )?,
                             MemberProp::Computed(index) => self.expr(index)?,
                             MemberProp::Private(_) => {
-                                return Err(SyntaxError::new(
+                                return Err(fail(
                                     "private fields are not supported by the compiler yet",
                                     expr.span,
                                 ));
@@ -7059,37 +7487,38 @@ impl Compiler {
                         }
                         // The two-output form would drop the receiver; this one replaces
                         // the prototype and the key, leaving `this` underneath.
-                        self.emit(Opcode::GetArrayEl, &[]);
+                        self.emit(Opcode::GetArrayEl, &[])?;
                         if Self::has_spread(arguments) {
                             self.argument_array(arguments)?;
-                            self.emit(Opcode::Perm3, &[]);
-                            self.emit(Opcode::Apply, &[Op::Int(0)]);
+                            self.emit(Opcode::Perm3, &[])?;
+                            self.emit(Opcode::Apply, &[Op::Int(0)])?;
                             return Ok(());
                         }
                         for argument in arguments {
                             self.expr(argument)?;
                         }
-                        self.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)]);
+                        self.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)])?;
                         return Ok(());
                     }
                     self.chain_link(object, end)?;
                     if *member_optional {
-                        self.optional_guard(end);
+                        self.optional_guard(end)?;
                     }
                     match property {
-                        MemberProp::Ident(name) => {
-                            self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text(&name.name))])
-                        }
+                        MemberProp::Ident(name) => self.emit(
+                            Opcode::GetField2,
+                            &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                        )?,
                         MemberProp::Computed(index) => {
                             self.expr(index)?;
                             // The key is not needed after the read, so this is the
                             // two-output form: object, value.
-                            self.emit(Opcode::GetArrayEl2, &[]);
+                            self.emit(Opcode::GetArrayEl2, &[])?;
                         }
                         MemberProp::Private(name) => {
                             // The receiver is already under the callee, which is exactly the
                             // shape `call_method` and `apply` want — so nothing is dropped.
-                            let binding = format!("#{}", name.name);
+                            let binding = crate::alloc::try_format(format_args!("#{}", name.name))?;
                             let (kind, _) = self.private_use(&binding, expr.span)?;
                             self.private_callee(&binding, kind)?;
                         }
@@ -7100,20 +7529,20 @@ impl Compiler {
                         // stack and one `undefined` takes their place. This has to happen
                         // before the arguments, which a short-circuited call must not
                         // evaluate.
-                        self.optional_call_guard(end);
+                        self.optional_call_guard(end)?;
                     }
                     if Self::has_spread(arguments) {
                         // Stack is `obj func`; the array goes on top, then `perm3`
                         // reorders to the `func this array` that `apply` wants.
                         self.argument_array(arguments)?;
-                        self.emit(Opcode::Perm3, &[]);
-                        self.emit(Opcode::Apply, &[Op::Int(0)]);
+                        self.emit(Opcode::Perm3, &[])?;
+                        self.emit(Opcode::Apply, &[Op::Int(0)])?;
                         return Ok(());
                     }
                     for argument in arguments {
                         self.expr(argument)?;
                     }
-                    self.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)]);
+                    self.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)])?;
                     return Ok(());
                 }
                 // `(a?.b)()` keeps `a` as the receiver: the reference reads the method
@@ -7127,49 +7556,50 @@ impl Compiler {
                         optional: member_optional,
                     } = &inner.unparen().kind
                 {
-                    let call = self.new_label();
+                    let call = self.new_label()?;
                     // A guard target of its own: the outer `end` skips the whole
                     // expression, and a short-circuited receiver still has to reach the
                     // call so that calling it throws.
-                    let short = self.new_label();
+                    let short = self.new_label()?;
                     self.chain_link(object, end)?;
                     if *member_optional {
-                        self.optional_guard(short);
+                        self.optional_guard(short)?;
                     }
                     match property {
-                        MemberProp::Ident(name) => {
-                            self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text(&name.name))])
-                        }
+                        MemberProp::Ident(name) => self.emit(
+                            Opcode::GetField2,
+                            &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                        )?,
                         MemberProp::Computed(index) => {
                             self.expr(index)?;
-                            self.emit(Opcode::GetArrayEl2, &[]);
+                            self.emit(Opcode::GetArrayEl2, &[])?;
                         }
                         MemberProp::Private(name) => {
-                            let binding = format!("#{}", name.name);
+                            let binding = crate::alloc::try_format(format_args!("#{}", name.name))?;
                             let (kind, _) = self.private_use(&binding, expr.span)?;
                             self.private_callee(&binding, kind)?;
                         }
                     }
-                    self.emit_jump(Opcode::Goto, call, &[]);
+                    self.emit_jump(Opcode::Goto, call, &[])?;
                     self.place_label(short);
-                    self.emit(Opcode::Undefined, &[]);
+                    self.emit(Opcode::Undefined, &[])?;
                     self.place_label(call);
                     if *optional {
                         // Without this, `(a?.b)?.()` calls the `undefined` placeholder
                         // instead of short-circuiting, while the non-optional `(a?.b)()`
                         // deliberately keeps the throw.
-                        self.optional_call_guard(end);
+                        self.optional_call_guard(end)?;
                     }
                     if Self::has_spread(arguments) {
                         self.argument_array(arguments)?;
-                        self.emit(Opcode::Perm3, &[]);
-                        self.emit(Opcode::Apply, &[Op::Int(0)]);
+                        self.emit(Opcode::Perm3, &[])?;
+                        self.emit(Opcode::Apply, &[Op::Int(0)])?;
                         return Ok(());
                     }
                     for argument in arguments {
                         self.expr(argument)?;
                     }
-                    self.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)]);
+                    self.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)])?;
                     return Ok(());
                 }
                 // `with (o) { f() }` calls `o.f` **with `o` as `this`**: §13.3.6.1 asks the
@@ -7179,10 +7609,10 @@ impl Compiler {
                 // (`expressions/call/with-base-obj`).
                 if let ExprKind::Ident(name) = &callee.unparen().kind
                     && !Self::has_spread(arguments)
-                    && !self.visible_with_names(&name.name).is_empty()
+                    && !self.visible_with_names(&name.name)?.is_empty()
                 {
-                    let plain_name = name.name.clone();
-                    let callee_name = name.name.clone();
+                    let plain_name = crate::alloc::try_string(&name.name)?;
+                    let callee_name = crate::alloc::try_string(&name.name)?;
                     self.with_reference(
                         &plain_name,
                         &mut |compiler, with_local| {
@@ -7193,16 +7623,17 @@ impl Compiler {
                             // ran with `undefined` (sloppy mode then substituted the global
                             // object, which is why the bug showed up as `this` being
                             // `globalThis`).
-                            compiler.emit_var(VarAction::Get, with_local);
-                            compiler.emit_var(VarAction::Get, with_local);
+                            compiler.emit_var(VarAction::Get, with_local)?;
+                            compiler.emit_var(VarAction::Get, with_local)?;
                             compiler.emit(
                                 Opcode::WithGetVar,
-                                &[Op::Atom(Atom::from_text(&callee_name))],
-                            );
+                                &[Op::Atom(crate::alloc::try_atom_from_text(&callee_name)?)],
+                            )?;
                             for argument in arguments {
                                 compiler.expr(argument)?;
                             }
-                            compiler.emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)]);
+                            compiler
+                                .emit(Opcode::CallMethod, &[Op::Int(arguments.len() as i32)])?;
                             Ok(())
                         },
                         &mut |compiler| {
@@ -7211,12 +7642,12 @@ impl Compiler {
                             // in between, and the reference was resolved before that.
                             let saved =
                                 std::mem::replace(&mut compiler.state().emitting_with_guard, true);
-                            compiler.emit_var(VarAction::Get, &callee_name);
+                            compiler.emit_var(VarAction::Get, &callee_name)?;
                             compiler.state().emitting_with_guard = saved;
                             for argument in arguments {
                                 compiler.expr(argument)?;
                             }
-                            compiler.emit(Opcode::Call, &[Op::Int(arguments.len() as i32)]);
+                            compiler.emit(Opcode::Call, &[Op::Int(arguments.len() as i32)])?;
                             Ok(())
                         },
                     )?;
@@ -7224,15 +7655,15 @@ impl Compiler {
                 }
                 self.chain_link(callee, end)?;
                 if *optional {
-                    self.optional_guard(end);
+                    self.optional_guard(end)?;
                 }
                 if Self::has_spread(arguments) {
                     // `func array -> func undefined array`, which is the plain-call
                     // form of `apply`: the receiver is `undefined`.
                     self.argument_array(arguments)?;
-                    self.emit(Opcode::Undefined, &[]);
-                    self.emit(Opcode::Swap, &[]);
-                    self.emit(Opcode::Apply, &[Op::Int(0)]);
+                    self.emit(Opcode::Undefined, &[])?;
+                    self.emit(Opcode::Swap, &[])?;
+                    self.emit(Opcode::Apply, &[Op::Int(0)])?;
                     return Ok(());
                 }
                 for argument in arguments {
@@ -7241,7 +7672,7 @@ impl Compiler {
                 if Self::is_direct_eval(expr) {
                     self.state().cur_pos = expr.op_pos.or(Some(expr.span.start));
                 }
-                self.emit(Opcode::Call, &[Op::Int(arguments.len() as i32)]);
+                self.emit(Opcode::Call, &[Op::Int(arguments.len() as i32)])?;
                 Ok(())
             }
             _ => self.expr(expr),
@@ -7253,7 +7684,7 @@ impl Compiler {
     /// `tail_call` reuses the current frame instead of pushing a new one, so a
     /// tail-recursive function runs in constant stack space. It also has to be the
     /// *last* thing the function does, which is why only a `return` reaches here.
-    fn expr_if_tail_call(&mut self, expr: &Expr) -> Result<bool, SyntaxError> {
+    fn expr_if_tail_call(&mut self, expr: &Expr) -> PResult<bool> {
         let ExprKind::Call {
             callee,
             arguments,
@@ -7272,7 +7703,7 @@ impl Compiler {
         if Self::has_spread(arguments) {
             return Ok(false);
         }
-        let end = self.new_label();
+        let end = self.new_label()?;
         if let ExprKind::Member {
             object,
             property,
@@ -7282,38 +7713,39 @@ impl Compiler {
             // `super.m()` in tail position is still an ordinary method call with `this`
             // as the receiver; only the read of the method differs.
             if matches!(object.unparen().kind, ExprKind::SuperProp) {
-                self.super_base();
+                self.super_base()?;
                 match property {
                     MemberProp::Ident(name) => self.emit(
                         Opcode::PushAtomValue,
-                        &[Op::Atom(Atom::from_text(&name.name))],
-                    ),
+                        &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                    )?,
                     MemberProp::Computed(index) => self.expr(index)?,
                     MemberProp::Private(_) => return Ok(false),
                 }
-                self.emit(Opcode::GetArrayEl, &[]);
+                self.emit(Opcode::GetArrayEl, &[])?;
                 for argument in arguments {
                     self.expr(argument)?;
                 }
-                self.emit(Opcode::TailCallMethod, &[Op::Int(arguments.len() as i32)]);
+                self.emit(Opcode::TailCallMethod, &[Op::Int(arguments.len() as i32)])?;
                 self.place_label(end);
                 return Ok(true);
             }
             self.chain_link(object, end)?;
             match property {
-                MemberProp::Ident(name) => {
-                    self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text(&name.name))])
-                }
+                MemberProp::Ident(name) => self.emit(
+                    Opcode::GetField2,
+                    &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                )?,
                 MemberProp::Computed(index) => {
                     self.expr(index)?;
-                    self.emit(Opcode::GetArrayEl2, &[]);
+                    self.emit(Opcode::GetArrayEl2, &[])?;
                 }
                 MemberProp::Private(_) => return Ok(false),
             }
             for argument in arguments {
                 self.expr(argument)?;
             }
-            self.emit(Opcode::TailCallMethod, &[Op::Int(arguments.len() as i32)]);
+            self.emit(Opcode::TailCallMethod, &[Op::Int(arguments.len() as i32)])?;
             self.place_label(end);
             return Ok(true);
         }
@@ -7324,29 +7756,30 @@ impl Compiler {
         // the global object (`staging/sm/Function/10.2.1.1.6.js`). Bailing out here hands
         // the call back to the ordinary path, which builds the `with_reference` receiver.
         if let ExprKind::Ident(name) = &callee.unparen().kind
-            && !self.visible_with_names(&name.name).is_empty()
+            && !self.visible_with_names(&name.name)?.is_empty()
         {
             return Ok(false);
         }
         for argument in arguments {
             self.expr(argument)?;
         }
-        self.emit(Opcode::TailCall, &[Op::Int(arguments.len() as i32)]);
+        self.emit(Opcode::TailCall, &[Op::Int(arguments.len() as i32)])?;
         self.place_label(end);
         Ok(true)
     }
 
     /// The `?.` guard: keep the value if it is neither null nor undefined,
     /// otherwise replace it with `undefined` and leave the whole chain.
-    fn optional_guard(&mut self, end: Label) {
-        let cont = self.new_label();
-        self.emit(Opcode::Dup, &[]);
-        self.emit(Opcode::IsUndefinedOrNull, &[]);
-        self.emit_jump(Opcode::IfFalse, cont, &[]);
-        self.emit(Opcode::Drop, &[]);
-        self.emit(Opcode::Undefined, &[]);
-        self.emit_jump(Opcode::Goto, end, &[]);
+    fn optional_guard(&mut self, end: Label) -> PResult<()> {
+        let cont = self.new_label()?;
+        self.emit(Opcode::Dup, &[])?;
+        self.emit(Opcode::IsUndefinedOrNull, &[])?;
+        self.emit_jump(Opcode::IfFalse, cont, &[])?;
+        self.emit(Opcode::Drop, &[])?;
+        self.emit(Opcode::Undefined, &[])?;
+        self.emit_jump(Opcode::Goto, end, &[])?;
         self.place_label(cont);
+        Ok(())
     }
 
     /// Optional call guard for a method call, whose stack already holds `receiver callee`.
@@ -7354,40 +7787,42 @@ impl Compiler {
     /// The receiver has to disappear on the short-circuit path too: otherwise the chain
     /// result would sit on top of a stale base and every later instruction would see the
     /// wrong stack shape.
-    fn optional_call_guard(&mut self, end: Label) {
-        let cont = self.new_label();
-        self.emit(Opcode::Dup, &[]);
-        self.emit(Opcode::IsUndefinedOrNull, &[]);
-        self.emit_jump(Opcode::IfFalse, cont, &[]);
-        self.emit(Opcode::Drop, &[]);
-        self.emit(Opcode::Drop, &[]);
-        self.emit(Opcode::Undefined, &[]);
-        self.emit_jump(Opcode::Goto, end, &[]);
+    fn optional_call_guard(&mut self, end: Label) -> PResult<()> {
+        let cont = self.new_label()?;
+        self.emit(Opcode::Dup, &[])?;
+        self.emit(Opcode::IsUndefinedOrNull, &[])?;
+        self.emit_jump(Opcode::IfFalse, cont, &[])?;
+        self.emit(Opcode::Drop, &[])?;
+        self.emit(Opcode::Drop, &[])?;
+        self.emit(Opcode::Undefined, &[])?;
+        self.emit_jump(Opcode::Goto, end, &[])?;
         self.place_label(cont);
+        Ok(())
     }
 
-    fn push_number(&mut self, value: f64) {
+    fn push_number(&mut self, value: f64) -> PResult<()> {
         // `push_N` / `push_i8` / `push_i32` cover small integers; everything else
         // goes into the constant pool.
         if value == value.trunc() && value.abs() <= i32::MAX as f64 {
             let int = value as i32;
             if (-1..=7).contains(&int) {
-                self.emit(Opcode::PushI32, &[Op::Int(int)]);
-                return;
+                self.emit(Opcode::PushI32, &[Op::Int(int)])?;
+                return Ok(());
             }
             if (-128..=127).contains(&int) {
-                self.emit(Opcode::PushI8, &[Op::Int(int)]);
-                return;
+                self.emit(Opcode::PushI8, &[Op::Int(int)])?;
+                return Ok(());
             }
             if (-32768..=32767).contains(&int) {
-                self.emit(Opcode::PushI16, &[Op::Int(int)]);
-                return;
+                self.emit(Opcode::PushI16, &[Op::Int(int)])?;
+                return Ok(());
             }
-            self.emit(Opcode::PushI32, &[Op::Int(int)]);
-            return;
+            self.emit(Opcode::PushI32, &[Op::Int(int)])?;
+            return Ok(());
         }
-        let index = self.push_constant(Constant::Number(value));
-        self.emit(Opcode::PushConst, &[Op::Const(index)]);
+        let index = self.push_constant(Constant::Number(value))?;
+        self.emit(Opcode::PushConst, &[Op::Const(index)])?;
+        Ok(())
     }
 
     /// Push a `BigInt` literal.
@@ -7395,27 +7830,32 @@ impl Compiler {
     /// A value that fits an `i32` uses the immediate form, which is what the reference
     /// emits too; anything larger goes into the constant pool, because the operand of
     /// `push_bigint` is only four bytes wide.
-    fn push_bigint(&mut self, digits: &str, radix: u32) {
+    fn push_bigint(&mut self, digits: &str, radix: u32) -> PResult<()> {
         if radix == 10
             && let Ok(value) = digits.parse::<i64>()
             && (i32::MIN as i64..=i32::MAX as i64).contains(&value)
         {
-            self.emit(Opcode::PushBigintI32, &[Op::Int(value as i32)]);
-            return;
+            self.emit(Opcode::PushBigintI32, &[Op::Int(value as i32)])?;
+            return Ok(());
         }
         let index = self.push_constant(Constant::BigInt {
-            digits: digits.to_string(),
+            digits: crate::alloc::try_string(digits)?,
             radix,
-        });
-        self.emit(Opcode::PushConst, &[Op::Const(index)]);
+        })?;
+        self.emit(Opcode::PushConst, &[Op::Const(index)])?;
+        Ok(())
     }
 
-    fn push_string(&mut self, text: &Wtf8) {
+    fn push_string(&mut self, text: &Wtf8) -> PResult<()> {
         if text.is_empty() {
-            self.emit(Opcode::PushEmptyString, &[]);
-            return;
+            self.emit(Opcode::PushEmptyString, &[])?;
+            return Ok(());
         }
-        self.emit(Opcode::PushAtomValue, &[Op::Atom(Atom::from_wtf8(text))]);
+        self.emit(
+            Opcode::PushAtomValue,
+            &[Op::Atom(crate::alloc::try_atom_from_wtf8(text)?)],
+        )?;
+        Ok(())
     }
 
     /// Name an anonymous function from the binding it is assigned to.
@@ -7423,9 +7863,9 @@ impl Compiler {
     /// `var f = function(){}` produces a function whose `name` is `f`, which the
     /// runtime cannot know without being told: the function object is created
     /// before the store. `set_name` carries the name across.
-    fn set_name_if_anonymous(&mut self, value: &Expr, name: &Wtf8) {
+    fn set_name_if_anonymous(&mut self, value: &Expr, name: &Wtf8) -> PResult<()> {
         if !value.is_anonymous_function_definition() {
-            return;
+            return Ok(());
         }
         // A class cannot use `set_name`, because its static field initialisers have already
         // run by the time the store happens and they can see `this.name`:
@@ -7435,15 +7875,19 @@ impl Compiler {
         // (`class-name-static-initializer-anonymous`).
         if matches!(value.unparen().kind, ExprKind::Class(_)) {
             if let Some(index) = self.last_define_class() {
-                let atom = Atom::from_wtf8(name);
+                let atom = crate::alloc::try_atom_from_wtf8(name)?;
                 if let Some(Insn::Fixed { operands, .. }) = self.state().insns.get_mut(index) {
                     // `define_class <atom> <flags>`: the name is operand 0.
                     operands[0] = Op::Atom(atom);
                 }
             }
-            return;
+            return Ok(());
         }
-        self.emit(Opcode::SetName, &[Op::Atom(Atom::from_wtf8(name))]);
+        self.emit(
+            Opcode::SetName,
+            &[Op::Atom(crate::alloc::try_atom_from_wtf8(name)?)],
+        )?;
+        Ok(())
     }
 
     /// The index of the most recent `define_class` in this function's instruction stream.
@@ -7465,10 +7909,11 @@ impl Compiler {
 
     /// The same, for a computed key: the name comes from the value on the stack
     /// rather than from an atom, so a different instruction carries it.
-    fn set_name_if_anonymous_computed(&mut self, value: &Expr) {
+    fn set_name_if_anonymous_computed(&mut self, value: &Expr) -> PResult<()> {
         if value.is_anonymous_function_definition() {
-            self.emit(Opcode::SetNameComputed, &[]);
+            self.emit(Opcode::SetNameComputed, &[])?;
         }
+        Ok(())
     }
 
     /// Compile a function body that exists only in the compiler's head — a class's
@@ -7482,8 +7927,8 @@ impl Compiler {
         name: &str,
         strict: bool,
         span: Span,
-        body: impl FnOnce(&mut Self) -> Result<(), SyntaxError>,
-    ) -> Result<CompiledFunction, SyntaxError> {
+        body: impl FnOnce(&mut Self) -> PResult<()>,
+    ) -> PResult<CompiledFunction> {
         self.compile_synthetic_function_reporting(name, strict, span, None, body)
     }
 
@@ -7500,26 +7945,26 @@ impl Compiler {
         strict: bool,
         span: Span,
         reported: Option<Span>,
-        body: impl FnOnce(&mut Self) -> Result<(), SyntaxError>,
-    ) -> Result<CompiledFunction, SyntaxError> {
-        let mut state = FnState::new(name.to_string(), FunctionKind::Normal);
+        body: impl FnOnce(&mut Self) -> PResult<()>,
+    ) -> PResult<CompiledFunction> {
+        let mut state = FnState::new(crate::alloc::try_string(name)?, FunctionKind::Normal);
         let reported = reported.unwrap_or(span);
         state.span = Some((reported.start.offset as usize, reported.end.offset as usize));
         state.strict = strict;
         state.created_in_block = self.cur().current_block;
-        state.with_names = self.cur().with_names.clone();
+        state.with_names = (self.cur().with_names).try_clone()?;
         state.line = span.start.line;
         state.column = span.start.column;
         let depth = self.stack.len();
-        self.stack.push(state);
+        crate::alloc::try_push(&mut self.stack, state)?;
         let body_key = span.start.offset as u64;
-        self.push_block(body_key, NO_PARENT);
+        self.push_block(body_key, NO_PARENT)?;
         self.state().body_block = body_key;
         let result = (|| {
-            self.emit_scope_enter(body_key);
+            self.emit_scope_enter(body_key)?;
             body(self)?;
-            if self.end_is_reachable() {
-                self.emit(Opcode::ReturnUndef, &[]);
+            if self.end_is_reachable()? {
+                self.emit(Opcode::ReturnUndef, &[])?;
             }
             Ok(())
         })();
@@ -7527,7 +7972,7 @@ impl Compiler {
             self.stack.truncate(depth);
             return result.map(|()| unreachable!());
         }
-        Ok(self.finish_current())
+        self.finish_current()
     }
 
     /// The implicit return of a class constructor.
@@ -7535,19 +7980,20 @@ impl Compiler {
     /// A constructor that falls off the end initialises its instance fields first, and a
     /// derived one returns `this` — which is what makes `new D()` the object `super()`
     /// built rather than `undefined`.
-    fn emit_class_constructor_tail(&mut self) {
+    fn emit_class_constructor_tail(&mut self) -> PResult<()> {
         match self.cur().ctor_kind {
-            CtorKind::None => self.emit(Opcode::ReturnUndef, &[]),
+            CtorKind::None => self.emit(Opcode::ReturnUndef, &[])?,
             // Nothing to install: a base constructor did it in its prologue and a derived
             // one at each `super()` site, which is where `this` first exists.
-            CtorKind::Base => self.emit(Opcode::ReturnUndef, &[]),
+            CtorKind::Base => self.emit(Opcode::ReturnUndef, &[])?,
             CtorKind::Derived => {
                 // `get_loc_check` rather than `get_loc`: reaching the end without ever
                 // running `super()` is a ReferenceError, not `undefined`.
-                self.emit_var(VarAction::Get, "this");
-                self.emit(Opcode::Return, &[]);
+                self.emit_var(VarAction::Get, "this")?;
+                self.emit(Opcode::Return, &[])?;
             }
         }
+        Ok(())
     }
 
     /// `yield expr` / `yield* expr`.
@@ -7564,11 +8010,7 @@ impl Compiler {
     ///
     /// A `throw` never reaches here: the interpreter unwinds instead (see
     /// `Interp::resume_generator`), so the `return_async` arm only ever carries `return`.
-    fn yield_expression(
-        &mut self,
-        argument: Option<&Expr>,
-        delegate: bool,
-    ) -> Result<(), SyntaxError> {
+    fn yield_expression(&mut self, argument: Option<&Expr>, delegate: bool) -> PResult<()> {
         if delegate {
             return self.yield_star(argument);
         }
@@ -7579,23 +8021,23 @@ impl Compiler {
         let is_async = self.cur().kind == FunctionKind::AsyncGenerator;
         match argument {
             Some(value) => self.expr(value)?,
-            None => self.emit(Opcode::Undefined, &[]),
+            None => self.emit(Opcode::Undefined, &[])?,
         }
         if is_async {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
             self.state().has_await = true;
         }
-        self.emit(Opcode::Yield, &[]);
-        let resume = self.new_label();
-        self.emit_jump(Opcode::IfFalse, resume, &[]);
+        self.emit(Opcode::Yield, &[])?;
+        let resume = self.new_label()?;
+        self.emit_jump(Opcode::IfFalse, resume, &[])?;
         // `return(v)` resumed us. It is a `return` from the *body's* point of view, so it
         // runs the same cleanup chain: without it, `it.return()` inside `try { yield }`
         // finished the generator and never ran the `finally`.
         if is_async {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
         }
-        self.emit_unwind_for_return(true);
-        self.emit(Opcode::ReturnAsync, &[]);
+        self.emit_unwind_for_return(true)?;
+        self.emit(Opcode::ReturnAsync, &[])?;
         self.place_label(resume);
         // Nothing is emitted here: the value the caller passed to `next` *is* the value
         // of the `yield` expression, so `var x = yield 1` stores it and `yield 1;` drops
@@ -7613,11 +8055,11 @@ impl Compiler {
     ///
     /// The stack is `iter next catch value` throughout, `catch` being the offset
     /// `for_of_start` pushed; the `nip`s at the end uncover the value that is returned.
-    fn yield_star(&mut self, argument: Option<&Expr>) -> Result<(), SyntaxError> {
+    fn yield_star(&mut self, argument: Option<&Expr>) -> PResult<()> {
         match argument {
             Some(value) => self.expr(value)?,
             // The parser rejects a bare `yield*`, so this is unreachable in practice.
-            None => return Err(SyntaxError::new("yield* needs an operand", Span::default())),
+            None => return Err(fail("yield* needs an operand", Span::default())),
         }
         // `for await of` is the same protocol as `for of` with two differences that matter
         // here: the iterator comes from `@@asyncIterator` with a `@@iterator` fallback, and
@@ -7630,25 +8072,28 @@ impl Compiler {
                 Opcode::ForOfStart
             },
             &[],
-        );
-        self.emit(Opcode::Drop, &[]);
-        self.emit(Opcode::Undefined, &[]);
-        self.emit(Opcode::Undefined, &[]);
-        let next = self.new_label();
-        let resume = self.new_label();
-        let finished = self.new_label();
-        let rethrow = self.new_label();
-        let throw_no_method = self.new_label();
-        let done = self.new_label();
+        )?;
+        self.emit(Opcode::Drop, &[])?;
+        self.emit(Opcode::Undefined, &[])?;
+        self.emit(Opcode::Undefined, &[])?;
+        let next = self.new_label()?;
+        let resume = self.new_label()?;
+        let finished = self.new_label()?;
+        let rethrow = self.new_label()?;
+        let throw_no_method = self.new_label()?;
+        let done = self.new_label()?;
         self.place_label(next);
-        self.emit(Opcode::IteratorNext, &[]);
+        self.emit(Opcode::IteratorNext, &[])?;
         if is_async {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
             self.state().has_await = true;
         }
-        self.emit(Opcode::IteratorCheckObject, &[]);
-        self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text("done"))]);
-        self.emit_jump(Opcode::IfTrue, done, &[]);
+        self.emit(Opcode::IteratorCheckObject, &[])?;
+        self.emit(
+            Opcode::GetField2,
+            &[Op::Atom(crate::alloc::try_atom_from_text("done")?)],
+        )?;
+        self.emit_jump(Opcode::IfTrue, done, &[])?;
         // The suspension. `resume` is both the label the return path jumps back to in order
         // to yield one more value and where the caller's answer arrives, as the value
         // followed by the magic number.
@@ -7658,84 +8103,99 @@ impl Compiler {
         // generator awaits and re-wraps whatever it yields.
         self.place_label(resume);
         if is_async {
-            self.emit(Opcode::GetField, &[Op::Atom(Atom::from_text("value"))]);
-            self.emit(Opcode::AsyncYieldStar, &[]);
+            self.emit(
+                Opcode::GetField,
+                &[Op::Atom(crate::alloc::try_atom_from_text("value")?)],
+            )?;
+            self.emit(Opcode::AsyncYieldStar, &[])?;
         } else {
-            self.emit(Opcode::YieldStar, &[]);
+            self.emit(Opcode::YieldStar, &[])?;
         }
-        self.emit(Opcode::Dup, &[]);
-        self.emit_jump(Opcode::IfTrue, rethrow, &[]);
-        self.emit(Opcode::Drop, &[]);
-        self.emit_jump(Opcode::Goto, next, &[]);
+        self.emit(Opcode::Dup, &[])?;
+        self.emit_jump(Opcode::IfTrue, rethrow, &[])?;
+        self.emit(Opcode::Drop, &[])?;
+        self.emit_jump(Opcode::Goto, next, &[])?;
 
         // `return(v)` / `throw(e)`: `2 === magic` tells them apart.
         self.place_label(rethrow);
-        self.emit(Opcode::PushI32, &[Op::Int(2)]);
-        self.emit(Opcode::StrictEq, &[]);
-        self.emit_jump(Opcode::IfTrue, throw_no_method, &[]);
+        self.emit(Opcode::PushI32, &[Op::Int(2)])?;
+        self.emit(Opcode::StrictEq, &[])?;
+        self.emit_jump(Opcode::IfTrue, throw_no_method, &[])?;
         // A `return` closes the inner iterator; if it had none, the delegate simply
         // finishes with the requested value. In an async generator both the call and its
         // result are awaited, because the inner `return` may itself be async.
         if is_async {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
         }
-        self.emit(Opcode::IteratorCall, &[Op::Int(0)]);
-        self.emit_jump(Opcode::IfTrue, finished, &[]);
+        self.emit(Opcode::IteratorCall, &[Op::Int(0)])?;
+        self.emit_jump(Opcode::IfTrue, finished, &[])?;
         if is_async {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
         }
-        self.emit(Opcode::IteratorCheckObject, &[]);
-        self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text("done"))]);
-        self.emit_jump(Opcode::IfFalse, resume, &[]);
-        self.emit(Opcode::GetField, &[Op::Atom(Atom::from_text("value"))]);
+        self.emit(Opcode::IteratorCheckObject, &[])?;
+        self.emit(
+            Opcode::GetField2,
+            &[Op::Atom(crate::alloc::try_atom_from_text("done")?)],
+        )?;
+        self.emit_jump(Opcode::IfFalse, resume, &[])?;
+        self.emit(
+            Opcode::GetField,
+            &[Op::Atom(crate::alloc::try_atom_from_text("value")?)],
+        )?;
         self.place_label(finished);
-        self.emit(Opcode::Nip, &[]);
-        self.emit(Opcode::Nip, &[]);
-        self.emit(Opcode::Nip, &[]);
+        self.emit(Opcode::Nip, &[])?;
+        self.emit(Opcode::Nip, &[])?;
+        self.emit(Opcode::Nip, &[])?;
         // This is the delegate finishing on the caller's `return(v)`, so it is a `return`
         // from the body's point of view: `emit_return(s, TRUE)` in the reference, which
         // awaits the value in an async generator and then runs the same `finally`/iterator
         // unwinding a written `return` would. Skipping the unwinding made
         // `try { yield* xs } finally { … }` return early and leave the `finally` unrun.
         if is_async {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
         }
-        self.emit_unwind_for_return(true);
-        self.emit(Opcode::ReturnAsync, &[]);
+        self.emit_unwind_for_return(true)?;
+        self.emit(Opcode::ReturnAsync, &[])?;
 
         // `throw(e)`: forward it into the inner iterator.
         self.place_label(throw_no_method);
-        self.emit(Opcode::IteratorCall, &[Op::Int(1)]);
-        let no_throw = self.new_label();
-        self.emit_jump(Opcode::IfTrue, no_throw, &[]);
+        self.emit(Opcode::IteratorCall, &[Op::Int(1)])?;
+        let no_throw = self.new_label()?;
+        self.emit_jump(Opcode::IfTrue, no_throw, &[])?;
         if is_async {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
         }
-        self.emit(Opcode::IteratorCheckObject, &[]);
-        self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text("done"))]);
-        self.emit_jump(Opcode::IfFalse, resume, &[]);
-        self.emit_jump(Opcode::Goto, done, &[]);
+        self.emit(Opcode::IteratorCheckObject, &[])?;
+        self.emit(
+            Opcode::GetField2,
+            &[Op::Atom(crate::alloc::try_atom_from_text("done")?)],
+        )?;
+        self.emit_jump(Opcode::IfFalse, resume, &[])?;
+        self.emit_jump(Opcode::Goto, done, &[])?;
         // No `throw` method: close the iterator, then report the spec's TypeError. The
         // `if_true` before the `await` is the reference's shape — the flag it consumes is
         // what `iterator_call` leaves behind, and a close that *did* find no `return`
         // method has nothing to await.
         self.place_label(no_throw);
-        self.emit(Opcode::IteratorCall, &[Op::Int(2)]);
-        let no_close = self.new_label();
-        self.emit_jump(Opcode::IfTrue, no_close, &[]);
+        self.emit(Opcode::IteratorCall, &[Op::Int(2)])?;
+        let no_close = self.new_label()?;
+        self.emit_jump(Opcode::IfTrue, no_close, &[])?;
         if is_async {
-            self.emit(Opcode::Await, &[]);
+            self.emit(Opcode::Await, &[])?;
         }
         self.place_label(no_close);
-        self.emit(Opcode::ThrowError, &[Op::Atom(Atom::Null), Op::Int(4)]);
+        self.emit(Opcode::ThrowError, &[Op::Atom(Atom::Null), Op::Int(4)])?;
 
         // The inner iterator finished: the delegate's value is the `yield*` expression's
         // value, so it is left on the stack for whatever consumes it.
         self.place_label(done);
-        self.emit(Opcode::GetField, &[Op::Atom(Atom::from_text("value"))]);
-        self.emit(Opcode::Nip, &[]);
-        self.emit(Opcode::Nip, &[]);
-        self.emit(Opcode::Nip, &[]);
+        self.emit(
+            Opcode::GetField,
+            &[Op::Atom(crate::alloc::try_atom_from_text("value")?)],
+        )?;
+        self.emit(Opcode::Nip, &[])?;
+        self.emit(Opcode::Nip, &[])?;
+        self.emit(Opcode::Nip, &[])?;
         Ok(())
     }
 
@@ -7746,9 +8206,9 @@ impl Compiler {
     /// body; an `if_false`/`return_async` pair here would be an instruction sequence the
     /// reference never emits, and a `for await` loop — which reaches `await` through the
     /// same opcode — would then spill a value the loop's unpacking does not expect.
-    fn await_expression(&mut self, argument: &Expr) -> Result<(), SyntaxError> {
+    fn await_expression(&mut self, argument: &Expr) -> PResult<()> {
         self.expr(argument)?;
-        self.emit(Opcode::Await, &[]);
+        self.emit(Opcode::Await, &[])?;
         self.state().has_await = true;
         Ok(())
     }
@@ -7758,10 +8218,11 @@ impl Compiler {
     /// Everything `super` does needs both. A *read* starts at the prototype but reports
     /// to the receiver (so a getter sees `this`), and a *call* reads the method off the
     /// prototype but calls it with the receiver.
-    fn super_base(&mut self) {
-        self.this_expression();
-        self.home_object();
-        self.emit(Opcode::GetSuper, &[]);
+    fn super_base(&mut self) -> PResult<()> {
+        self.this_expression()?;
+        self.home_object()?;
+        self.emit(Opcode::GetSuper, &[])?;
+        Ok(())
     }
 
     /// `[[HomeObject]]` as `super` sees it.
@@ -7773,16 +8234,17 @@ impl Compiler {
     ///
     /// The name matches what the reference stores, so the disassembly agrees; it is not a
     /// name any program can write.
-    fn home_object(&mut self) {
+    fn home_object(&mut self) -> PResult<()> {
         if !self.cur().is_arrow {
-            self.emit(Opcode::SpecialObject, &[Op::Int(4)]);
-            return;
+            self.emit(Opcode::SpecialObject, &[Op::Int(4)])?;
+            return Ok(());
         }
         if let Some(target) = self.enclosing_function() {
             self.state_at(target).needs_home_object_local = true;
-            self.declare_at(target, HOME_OBJECT);
+            self.declare_at(target, HOME_OBJECT)?;
         }
-        self.emit_var(VarAction::Get, HOME_OBJECT);
+        self.emit_var(VarAction::Get, HOME_OBJECT)?;
+        Ok(())
     }
 
     /// `super(args)`: construct the parent class and adopt the result as `this`.
@@ -7790,27 +8252,27 @@ impl Compiler {
     /// The parent is the prototype of the constructor that is running, which is exactly
     /// what `extends` set up. `new.target` is passed through unchanged so that
     /// `new.target` inside the parent is the class actually being constructed.
-    fn super_call(&mut self, arguments: &[Expr]) -> Result<(), SyntaxError> {
-        self.active_func_expression();
-        self.emit(Opcode::GetSuper, &[]);
-        self.new_target_expression();
+    fn super_call(&mut self, arguments: &[Expr]) -> PResult<()> {
+        self.active_func_expression()?;
+        self.emit(Opcode::GetSuper, &[])?;
+        self.new_target_expression()?;
         if Self::has_spread(arguments) {
             self.argument_array(arguments)?;
-            self.emit(Opcode::Apply, &[Op::Int(1)]);
+            self.emit(Opcode::Apply, &[Op::Int(1)])?;
         } else {
             for argument in arguments {
                 self.expr(argument)?;
             }
-            self.emit(Opcode::CallConstructor, &[Op::Int(arguments.len() as i32)]);
+            self.emit(Opcode::CallConstructor, &[Op::Int(arguments.len() as i32)])?;
         }
         // The value stays on the stack: `super()` is an expression, and a derived
         // constructor's `this` may only be initialised once.
-        self.emit(Opcode::Dup, &[]);
-        self.emit_var(VarAction::PutInitChecked, "this");
+        self.emit(Opcode::Dup, &[])?;
+        self.emit_var(VarAction::PutInitChecked, "this")?;
         // Instance fields are installed here, not at the top of the body: a derived
         // constructor has no `this` to install them on until `super()` returns. The
         // reference emits the same call at every `super()` site.
-        self.call_field_initialiser();
+        self.call_field_initialiser()?;
         Ok(())
     }
 
@@ -7819,15 +8281,16 @@ impl Compiler {
     /// The reference materialises the receiver into a local rather than reading
     /// `push_this` inline, because `super()` in a derived constructor *replaces* `this`
     /// and a field initialiser has to see the final value.
-    fn begin_this_local(&mut self) {
-        self.declare_hidden_local("this", VarKind::Normal);
-        self.emit(Opcode::PushThis, &[]);
-        self.emit_var(VarAction::Put, "this");
+    fn begin_this_local(&mut self) -> PResult<()> {
+        self.declare_hidden_local("this", VarKind::Normal)?;
+        self.emit(Opcode::PushThis, &[])?;
+        self.emit_var(VarAction::Put, "this")?;
         // The store is already at the top of the body, so `provide_this_local` has
         // nothing left to prepend. Without this the initialiser ended up with
         // `push_this; put_loc0 this` twice whenever the class also held a field
         // initialiser whose body read `this` through an arrow.
         self.state().has_this_prologue = true;
+        Ok(())
     }
 
     /// Compile a constructor the class wrote.
@@ -7840,7 +8303,7 @@ impl Compiler {
         &mut self,
         func: &ast::Function,
         has_heritage: bool,
-    ) -> Result<CompiledFunction, SyntaxError> {
+    ) -> PResult<CompiledFunction> {
         let saved = self.cur().ctor_kind;
         self.state().class_ctor_pending = Some(if has_heritage {
             CtorKind::Derived
@@ -7863,7 +8326,7 @@ impl Compiler {
         &mut self,
         class: &Class,
         has_heritage: bool,
-    ) -> Result<CompiledFunction, SyntaxError> {
+    ) -> PResult<CompiledFunction> {
         self.compile_synthetic_function_reporting(
             "",
             true,
@@ -7878,28 +8341,28 @@ impl Compiler {
                 if has_heritage {
                     // A derived constructor's `this` does not exist until `super()` returns,
                     // so it starts in the dead zone and `init_ctor` fills it.
-                    compiler.declare("this", VarDef::lexical("this"));
+                    compiler.declare("this", VarDef::lexical("this"))?;
                     compiler.emit(
                         Opcode::SetLocUninitialized,
                         &[Op::Slot(Slot::Loc(compiler.cur().vars.len() as u32 - 1))],
-                    );
-                    compiler.emit(Opcode::InitCtor, &[]);
+                    )?;
+                    compiler.emit(Opcode::InitCtor, &[])?;
                     compiler.emit(
                         Opcode::PutLocCheckInit,
                         &[Op::Slot(Slot::Loc(compiler.cur().vars.len() as u32 - 1))],
-                    );
+                    )?;
                 } else {
-                    compiler.begin_this_local();
-                    compiler.emit(Opcode::CheckCtor, &[]);
+                    compiler.begin_this_local()?;
+                    compiler.emit(Opcode::CheckCtor, &[])?;
                 }
-                compiler.call_field_initialiser();
+                compiler.call_field_initialiser()?;
                 // A derived constructor returns `this`, the object `super()` built. Without
                 // this the implicit constructor fell through to `return_undef`, and `new B()`
                 // handed back the empty object `construct` had made instead of the one the
                 // parent constructor initialised.
                 if has_heritage {
-                    compiler.emit_var(VarAction::Get, "this");
-                    compiler.emit(Opcode::Return, &[]);
+                    compiler.emit_var(VarAction::Get, "this")?;
+                    compiler.emit(Opcode::Return, &[])?;
                 }
                 Ok(())
             },
@@ -7911,16 +8374,17 @@ impl Compiler {
     /// A class with no instance fields leaves the binding `undefined`, and calling it
     /// would throw; the reference emits the same guard rather than branching at compile
     /// time because a class can be extended by a subclass whose fields still have to run.
-    fn call_field_initialiser(&mut self) {
-        let skip = self.new_label();
-        self.emit_var(VarAction::Get, "<class_fields_init>");
-        self.emit(Opcode::Dup, &[]);
-        self.emit_jump(Opcode::IfFalse, skip, &[]);
-        self.emit_var(VarAction::Get, "this");
-        self.emit(Opcode::Swap, &[]);
-        self.emit(Opcode::CallMethod, &[Op::Int(0)]);
+    fn call_field_initialiser(&mut self) -> PResult<()> {
+        let skip = self.new_label()?;
+        self.emit_var(VarAction::Get, "<class_fields_init>")?;
+        self.emit(Opcode::Dup, &[])?;
+        self.emit_jump(Opcode::IfFalse, skip, &[])?;
+        self.emit_var(VarAction::Get, "this")?;
+        self.emit(Opcode::Swap, &[])?;
+        self.emit(Opcode::CallMethod, &[Op::Int(0)])?;
         self.place_label(skip);
-        self.emit(Opcode::Drop, &[]);
+        self.emit(Opcode::Drop, &[])?;
+        Ok(())
     }
 
     /// The function that defines one class's fields on `this`, and runs its static blocks.
@@ -7940,7 +8404,7 @@ impl Compiler {
         span: Span,
         instance: bool,
         add_brand: bool,
-    ) -> Result<CompiledFunction, SyntaxError> {
+    ) -> PResult<CompiledFunction> {
         self.compile_synthetic_function("", true, span, |compiler| {
             // A field initialiser and a static block are not functions, so neither has an
             // `arguments` of its own; see `FnState::no_arguments_binding`.
@@ -7970,7 +8434,7 @@ impl Compiler {
                 let current = compiler.stack.len() - 1;
                 compiler.stack[current].needs_home_object_local = true;
             }
-            compiler.begin_this_local();
+            compiler.begin_this_local()?;
             if instance {
                 // `this` gets the brand the prototype created, before any field is defined —
                 // which is what makes `#m()` usable from inside a field initialiser.
@@ -7980,16 +8444,16 @@ impl Compiler {
                 // the class has private methods; either way the branch folds, but the *mark*
                 // it leaves (a `goto`) is what keeps the `put_loc`/`get_loc` pair around the
                 // `this` local from being fused into a `set_loc`.
-                let skip = compiler.new_label();
+                let skip = compiler.new_label()?;
                 if add_brand {
-                    compiler.emit(Opcode::PushTrue, &[]);
+                    compiler.emit(Opcode::PushTrue, &[])?;
                 } else {
-                    compiler.emit(Opcode::PushFalse, &[]);
+                    compiler.emit(Opcode::PushFalse, &[])?;
                 }
-                compiler.emit_jump(Opcode::IfFalse, skip, &[]);
-                compiler.emit_var(VarAction::Get, "this");
-                compiler.emit_var(VarAction::Get, HOME_OBJECT);
-                compiler.emit(Opcode::AddBrand, &[]);
+                compiler.emit_jump(Opcode::IfFalse, skip, &[])?;
+                compiler.emit_var(VarAction::Get, "this")?;
+                compiler.emit_var(VarAction::Get, HOME_OBJECT)?;
+                compiler.emit(Opcode::AddBrand, &[])?;
                 compiler.place_label(skip);
             }
             for item in items {
@@ -8003,10 +8467,10 @@ impl Compiler {
                         // static name, `define_array_el` for a key that is only known at run
                         // time (`obj key value`), `define_private_field` for `#x`, and a
                         // computed key is read from its binding rather than recomputed.
-                        compiler.emit_var(VarAction::Get, "this");
+                        compiler.emit_var(VarAction::Get, "this")?;
                         match key {
                             FieldKey::Private(binding) | FieldKey::Computed(binding) => {
-                                compiler.emit_var(VarAction::Get, binding);
+                                compiler.emit_var(VarAction::Get, binding)?;
                             }
                             FieldKey::Literal(_) => {}
                         }
@@ -8020,49 +8484,52 @@ impl Compiler {
                                 match key {
                                     FieldKey::Literal(literal) => {
                                         let text = compiler.property_key_text(literal, span)?;
-                                        compiler.set_name_if_anonymous(value, &text);
+                                        compiler.set_name_if_anonymous(value, &text)?;
                                     }
                                     FieldKey::Private(binding) => {
-                                        compiler.set_name_if_anonymous(value, &Wtf8::new(binding));
+                                        compiler
+                                            .set_name_if_anonymous(value, &Wtf8::new(binding))?;
                                     }
                                     // The key is a value on the stack, and `set_name_computed`
                                     // is exactly the instruction for that.
                                     FieldKey::Computed(_) => {
-                                        compiler.set_name_if_anonymous_computed(value);
+                                        compiler.set_name_if_anonymous_computed(value)?;
                                     }
                                 }
                             }
-                            None => compiler.emit(Opcode::Undefined, &[]),
+                            None => compiler.emit(Opcode::Undefined, &[])?,
                         }
                         match key {
                             FieldKey::Literal(literal) => {
                                 let text = compiler.property_key_text(literal, span)?;
-                                compiler
-                                    .emit(Opcode::DefineField, &[Op::Atom(Atom::from_wtf8(&text))]);
+                                compiler.emit(
+                                    Opcode::DefineField,
+                                    &[Op::Atom(crate::alloc::try_atom_from_wtf8(&text)?)],
+                                )?;
                             }
                             FieldKey::Computed(_) => {
-                                compiler.emit(Opcode::DefineArrayEl, &[]);
+                                compiler.emit(Opcode::DefineArrayEl, &[])?;
                                 // `define_array_el` leaves `obj key`; the key is consumed by
                                 // the copy the pattern machinery wants, so both go.
-                                compiler.emit(Opcode::Drop, &[]);
+                                compiler.emit(Opcode::Drop, &[])?;
                             }
                             FieldKey::Private(_) => {
-                                compiler.emit(Opcode::DefinePrivateField, &[]);
+                                compiler.emit(Opcode::DefinePrivateField, &[])?;
                             }
                         }
-                        compiler.emit(Opcode::Drop, &[]);
+                        compiler.emit(Opcode::Drop, &[])?;
                     }
                     StaticInitItem::Block { body, body_start } => {
                         let block = compiler.compile_static_block(body, *body_start)?;
-                        let index = compiler.push_constant(Constant::Function(Box::new(block)));
+                        let index = compiler.push_constant(Constant::Function(Box::new(block)))?;
                         // `this fclosure`, so `call_method` finds the receiver below the
                         // callee: the block runs with `this` bound to the class.
-                        compiler.emit(Opcode::Fclosure, &[Op::Const(index)]);
-                        compiler.emit_var(VarAction::Get, "this");
-                        compiler.emit(Opcode::Swap, &[]);
-                        compiler.emit(Opcode::CallMethod, &[Op::Int(0)]);
+                        compiler.emit(Opcode::Fclosure, &[Op::Const(index)])?;
+                        compiler.emit_var(VarAction::Get, "this")?;
+                        compiler.emit(Opcode::Swap, &[])?;
+                        compiler.emit(Opcode::CallMethod, &[Op::Int(0)])?;
                         // Nothing the block evaluates is wanted; its effects are the point.
-                        compiler.emit(Opcode::Drop, &[]);
+                        compiler.emit(Opcode::Drop, &[])?;
                     }
                 }
             }
@@ -8084,7 +8551,7 @@ impl Compiler {
         &mut self,
         body: &[Stmt],
         body_start: Position,
-    ) -> Result<CompiledFunction, SyntaxError> {
+    ) -> PResult<CompiledFunction> {
         let mut state = FnState::new(String::new(), FunctionKind::Normal);
         // Class bodies are strict, so a static block is too.
         state.strict = true;
@@ -8092,23 +8559,23 @@ impl Compiler {
         // so `this` and `super` come from the initialiser that calls it.
         state.is_arrow = true;
         state.created_in_block = self.cur().current_block;
-        state.with_names = self.cur().with_names.clone();
+        state.with_names = (self.cur().with_names).try_clone()?;
         state.line = body_start.line;
         state.column = body_start.column;
         let depth = self.stack.len();
-        self.stack.push(state);
+        crate::alloc::try_push(&mut self.stack, state)?;
         let body_key = body_start.offset as u64;
-        self.push_block(body_key, NO_PARENT);
+        self.push_block(body_key, NO_PARENT)?;
         self.state().body_block = body_key;
         let result = (|| {
             self.hoist(body, body_key)?;
-            self.emit_scope_enter(body_key);
+            self.emit_scope_enter(body_key)?;
             // A static block is a statement list like any other, so `using` declarations
             // inside it need the same disposal regions as a normal block (`call-dispose-
             // methods.js` covers one).
             self.stmts(body)?;
-            if self.end_is_reachable() {
-                self.emit(Opcode::ReturnUndef, &[]);
+            if self.end_is_reachable()? {
+                self.emit(Opcode::ReturnUndef, &[])?;
             }
             Ok(())
         })();
@@ -8116,7 +8583,7 @@ impl Compiler {
             self.stack.truncate(depth);
             return result.map(|()| unreachable!());
         }
-        Ok(self.finish_current())
+        self.finish_current()
     }
 
     /// Compile a class, leaving the constructor on the stack when `keep`.
@@ -8127,7 +8594,7 @@ impl Compiler {
     /// `define_class` turns `parent ctor` into `ctor proto`, then the members are defined
     /// on the top of the stack: the prototype for instance members, the constructor
     /// itself for `static` ones, which is why a static member costs an extra `swap`.
-    fn class_definition(&mut self, class: &Class, keep: bool) -> Result<(), SyntaxError> {
+    fn class_definition(&mut self, class: &Class, keep: bool) -> PResult<()> {
         // "classes are parsed and executed in strict mode" — and *everything* a class
         // definition evaluates is part of that, not just the method bodies: the heritage
         // clause and every computed key run in strict code even when the class sits in
@@ -8146,18 +8613,21 @@ impl Compiler {
     }
 
     /// [`Compiler::class_definition`], with the enclosing function already in strict mode.
-    fn class_definition_inner(&mut self, class: &Class, keep: bool) -> Result<(), SyntaxError> {
+    fn class_definition_inner(&mut self, class: &Class, keep: bool) -> PResult<()> {
         let parent_block = self.cur().current_block;
         let key = class.span.start.offset as u64;
-        self.push_block(key, parent_block);
-        let name = class.name.as_ref().map(|ident| ident.name.clone());
+        self.push_block(key, parent_block)?;
+        let name = match class.name.as_ref() {
+            Some(ident) => Some(crate::alloc::try_string(&ident.name)?),
+            None => None,
+        };
         // The class's own name is bound inside the body, so `class E { static F(){ return E } }`
         // resolves `E` without a global lookup. An *unnamed* class expression has no such
         // binding, and `define_class` is handed the empty name.
         if let Some(name) = &name {
-            self.declare(name, VarDef::constant(name.clone()));
+            self.declare(name, VarDef::constant(crate::alloc::try_string(name)?))?;
         }
-        self.emit_scope_enter(key);
+        self.emit_scope_enter(key)?;
 
         // The heritage clause is evaluated **inside** the class's own scope.
         //
@@ -8177,7 +8647,7 @@ impl Compiler {
         let _ = parent_block;
         match &class.super_class {
             Some(parent) => self.expr(parent)?,
-            None => self.emit(Opcode::Undefined, &[]),
+            None => self.emit(Opcode::Undefined, &[])?,
         }
         let has_heritage = class.super_class.is_some();
 
@@ -8200,26 +8670,41 @@ impl Compiler {
         //
         // All of them are declared *before* `<class_fields_init>`, in member order, because
         // that is when the reference's parser creates them.
-        let plan = ClassPlan::build(class);
+        let plan = ClassPlan::build(class)?;
         // The body's private names are visible from here to the end of the class, and shadow
         // any outer class's of the same spelling. Pushed *before* the constructor is compiled
         // — it is compiled first because `define_class` consumes it, but its body can name
         // `#x` like any other member's.
-        self.private_scopes.push(plan.uses.clone());
-        let mut class_slots: Vec<u32> = Vec::with_capacity(plan.bindings.len());
+        let mut uses = HashMap::new();
+        for (key, value) in &plan.uses {
+            let key = crate::alloc::try_string(key)?;
+            let value = PrivateUse {
+                kind: value.kind,
+                setter: value.setter.try_clone()?,
+            };
+            crate::alloc::try_map_insert(&mut uses, key, value)?;
+        }
+        crate::alloc::try_push(&mut self.private_scopes, uses)?;
+        let mut class_slots: Vec<u32> = crate::alloc::try_vec_with_capacity(plan.bindings.len())?;
         for binding in &plan.bindings {
-            class_slots.push(self.declare(binding, VarDef::constant(binding.clone())));
+            crate::alloc::try_push(
+                &mut class_slots,
+                self.declare(
+                    binding.as_str(),
+                    VarDef::constant(crate::alloc::try_string(binding.as_str())?),
+                )?,
+            )?;
         }
         let fci = self.declare(
             "<class_fields_init>",
             VarDef::constant("<class_fields_init>"),
-        );
+        )?;
         // Dead-zone marks in reverse slot order, which is how `enter_scope` emits a scope's
         // lexical bindings — so `<class_fields_init>` (the highest) is marked first and the
         // members' bindings follow in reverse.
-        self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(fci))]);
+        self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(fci))])?;
         for slot in class_slots.iter().rev() {
-            self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(*slot))]);
+            self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(*slot))])?;
         }
 
         // Every private **field** gets its symbol here, before a single element is
@@ -8255,12 +8740,12 @@ impl Compiler {
                     ..
                 } = element
                 {
-                    let binding = format!("#{}", ident.name);
+                    let binding = crate::alloc::try_format(format_args!("#{}", ident.name))?;
                     self.emit(
                         Opcode::PrivateSymbol,
-                        &[Op::Atom(Atom::from_text(&binding))],
-                    );
-                    self.emit_var(VarAction::PutInit, &binding);
+                        &[Op::Atom(crate::alloc::try_atom_from_text(&binding)?)],
+                    )?;
+                    self.emit_var(VarAction::PutInit, &binding)?;
                 }
             }
         }
@@ -8292,15 +8777,17 @@ impl Compiler {
         // method has taken a slot. Emitting the members first and the constant second is how
         // the numbering comes out the same; the instruction itself stays where it is.
         let ctor_insn = self.cur().insns.len();
-        self.emit(Opcode::Fclosure, &[Op::Const(CTOR_INDEX_PLACEHOLDER)]);
+        self.emit(Opcode::Fclosure, &[Op::Const(CTOR_INDEX_PLACEHOLDER)])?;
         let flags = if has_heritage { 1 } else { 0 };
         self.emit(
             Opcode::DefineClass,
             &[
-                Op::Atom(Atom::from_text(name.as_deref().unwrap_or(""))),
+                Op::Atom(crate::alloc::try_atom_from_text(
+                    name.as_deref().unwrap_or(""),
+                )?),
                 Op::Int(flags),
             ],
-        );
+        )?;
 
         // Instance fields and static fields are two different functions: the first runs
         // per instance from the constructor, the second runs once, here.
@@ -8321,7 +8808,7 @@ impl Compiler {
                     // `static(x)` is a *method* named `static`, not a static method; the
                     // parser already decided which by putting it in `kind`.
                     if *is_static {
-                        self.emit(Opcode::Swap, &[]);
+                        self.emit(Opcode::Swap, &[])?;
                     }
                     // A computed key is evaluated *here*, before the method's closure
                     // exists, and stays under it: `define_method_computed` pops
@@ -8343,8 +8830,8 @@ impl Compiler {
                     self.state().method_pending = true;
                     let function = self.compile_function_with_name(func, true)?;
                     self.state().method_pending = saved_method;
-                    let index = self.push_constant(Constant::Function(Box::new(function)));
-                    self.emit(Opcode::Fclosure, &[Op::Const(index)]);
+                    let index = self.push_constant(Constant::Function(Box::new(function)))?;
+                    self.emit(Opcode::Fclosure, &[Op::Const(index)])?;
                     match member_key {
                         // A private method is not a property of the prototype: it is a
                         // closure in the class scope, which is why nothing outside can reach
@@ -8352,39 +8839,42 @@ impl Compiler {
                         // function its `name` (`#m`), which an accessor does not get — the
                         // reference leaves that commented out.
                         PropName::Private(ident) => {
-                            let name = format!("#{}", ident.name);
+                            let name = crate::alloc::try_format(format_args!("#{}", ident.name))?;
                             // `set_home_object` first: the brand check reads the function's
                             // home object, and for a method that is the prototype.
-                            self.emit(Opcode::SetHomeObject, &[]);
+                            self.emit(Opcode::SetHomeObject, &[])?;
                             let binding = if *kind == MethodKind::Set {
-                                format!("{name}<set>")
+                                crate::alloc::try_format(format_args!("{name}<set>"))?
                             } else {
-                                name.clone()
+                                crate::alloc::try_string(&name)?
                             };
                             if *kind == MethodKind::Method {
-                                self.emit(Opcode::SetName, &[Op::Atom(Atom::from_text(&name))]);
+                                self.emit(
+                                    Opcode::SetName,
+                                    &[Op::Atom(crate::alloc::try_atom_from_text(&name)?)],
+                                )?;
                             }
-                            self.emit_var(VarAction::PutInit, &binding);
+                            self.emit_var(VarAction::PutInit, &binding)?;
                         }
                         PropName::Computed(_) => {
                             self.emit(
                                 Opcode::DefineMethodComputed,
                                 &[Op::Int(class_method_flags(*kind))],
-                            );
+                            )?;
                         }
                         PropName::Literal(literal) => {
                             let text = self.property_key_text(literal, *span)?;
                             self.emit(
                                 Opcode::DefineMethod,
                                 &[
-                                    Op::Atom(Atom::from_wtf8(&text)),
+                                    Op::Atom(crate::alloc::try_atom_from_wtf8(&text)?),
                                     Op::Int(class_method_flags(*kind)),
                                 ],
-                            );
+                            )?;
                         }
                     }
                     if *is_static {
-                        self.emit(Opcode::Swap, &[]);
+                        self.emit(Opcode::Swap, &[])?;
                     }
                 }
                 ClassElement::Field {
@@ -8401,18 +8891,19 @@ impl Compiler {
                     // whose `toString` has a side effect must not run again per instance.
                     let key = match field_key {
                         PropName::Private(ident) => {
-                            let binding = format!("#{}", ident.name);
+                            let binding =
+                                crate::alloc::try_format(format_args!("#{}", ident.name))?;
                             if !has_computed_key {
                                 if *is_static {
-                                    self.emit(Opcode::Swap, &[]);
+                                    self.emit(Opcode::Swap, &[])?;
                                 }
                                 self.emit(
                                     Opcode::PrivateSymbol,
-                                    &[Op::Atom(Atom::from_text(&binding))],
-                                );
-                                self.emit_var(VarAction::PutInit, &binding);
+                                    &[Op::Atom(crate::alloc::try_atom_from_text(&binding)?)],
+                                )?;
+                                self.emit_var(VarAction::PutInit, &binding)?;
                                 if *is_static {
-                                    self.emit(Opcode::Swap, &[]);
+                                    self.emit(Opcode::Swap, &[])?;
                                 }
                             }
                             FieldKey::Private(binding)
@@ -8424,36 +8915,45 @@ impl Compiler {
                                 .cloned()
                                 .expect("every computed key got a binding");
                             if *is_static {
-                                self.emit(Opcode::Swap, &[]);
+                                self.emit(Opcode::Swap, &[])?;
                             }
                             self.expr(expression)?;
-                            self.emit(Opcode::ToPropkey, &[]);
-                            self.emit_var(VarAction::PutInit, &binding);
+                            self.emit(Opcode::ToPropkey, &[])?;
+                            self.emit_var(VarAction::PutInit, &binding)?;
                             if *is_static {
-                                self.emit(Opcode::Swap, &[]);
+                                self.emit(Opcode::Swap, &[])?;
                             }
                             FieldKey::Computed(binding)
                         }
                         PropName::Literal(literal) => FieldKey::Literal(literal),
                     };
                     if *is_static {
-                        static_items.push(StaticInitItem::Field(key, value.as_deref()));
+                        crate::alloc::try_push(
+                            &mut static_items,
+                            StaticInitItem::Field(key, value.as_deref()),
+                        )?;
                     } else {
-                        instance_fields.push(StaticInitItem::Field(key, value.as_deref()));
+                        crate::alloc::try_push(
+                            &mut instance_fields,
+                            StaticInitItem::Field(key, value.as_deref()),
+                        )?;
                     }
                 }
                 ClassElement::StaticBlock {
                     body, body_start, ..
-                } => static_items.push(StaticInitItem::Block {
-                    body,
-                    body_start: *body_start,
-                }),
+                } => crate::alloc::try_push(
+                    &mut static_items,
+                    StaticInitItem::Block {
+                        body,
+                        body_start: *body_start,
+                    },
+                )?,
             }
         }
 
         // Now that every member has its slot, the constructor can have the next one and the
         // `fclosure` above can name it.
-        let ctor_index = self.push_constant(Constant::Function(Box::new(ctor)));
+        let ctor_index = self.push_constant(Constant::Function(Box::new(ctor)))?;
         match self.state().insns.get_mut(ctor_insn) {
             Some(Insn::Fixed { operands, .. }) => {
                 operands[0] = Op::Const(ctor_index);
@@ -8461,7 +8961,7 @@ impl Compiler {
             // `emit` always pushes exactly one `Insn::Fixed`, so this cannot happen; failing
             // loudly beats emitting a `fclosure` of slot 4294967295.
             _ => {
-                return Err(SyntaxError::new(
+                return Err(fail(
                     "the class constructor's fclosure went missing",
                     class.span,
                 ));
@@ -8473,10 +8973,10 @@ impl Compiler {
         // first time) and adds it to `obj` — here `obj` is `null`, so only the prototype's
         // copy is created. The prototype is on top of the stack at this point.
         if plan.instance_brand {
-            self.emit(Opcode::Dup, &[]);
-            self.emit(Opcode::Null, &[]);
-            self.emit(Opcode::Swap, &[]);
-            self.emit(Opcode::AddBrand, &[]);
+            self.emit(Opcode::Dup, &[])?;
+            self.emit(Opcode::Null, &[])?;
+            self.emit(Opcode::Swap, &[])?;
+            self.emit(Opcode::AddBrand, &[])?;
         }
 
         // `<class_fields_init>` holds the instance initialiser, or `undefined` when the
@@ -8485,7 +8985,7 @@ impl Compiler {
         // A class with private *methods* but no fields still needs one, because adding the
         // brand to each new instance is the initialiser's job.
         if instance_fields.is_empty() && !plan.instance_brand {
-            self.emit(Opcode::Undefined, &[]);
+            self.emit(Opcode::Undefined, &[])?;
         } else {
             let initialiser = self.compile_field_initialiser(
                 &instance_fields,
@@ -8493,22 +8993,22 @@ impl Compiler {
                 true,
                 plan.instance_brand,
             )?;
-            let index = self.push_constant(Constant::Function(Box::new(initialiser)));
-            self.emit(Opcode::Fclosure, &[Op::Const(index)]);
+            let index = self.push_constant(Constant::Function(Box::new(initialiser)))?;
+            self.emit(Opcode::Fclosure, &[Op::Const(index)])?;
             // `set_home_object` reads `obj func`, so the prototype stays where it is.
-            self.emit(Opcode::SetHomeObject, &[]);
+            self.emit(Opcode::SetHomeObject, &[])?;
         }
-        self.emit_var(VarAction::PutInit, "<class_fields_init>");
+        self.emit_var(VarAction::PutInit, "<class_fields_init>")?;
         // The prototype has done its job: every instance member is defined on it. What
         // is left under it is the constructor.
-        self.emit(Opcode::Drop, &[]);
+        self.emit(Opcode::Drop, &[])?;
 
         // The static brand, for `static #m() {}`: same opcode, but the home object is the
         // constructor itself, so the symbol lands on the class and the class carries it.
         if plan.static_brand {
-            self.emit(Opcode::Dup, &[]);
-            self.emit(Opcode::Dup, &[]);
-            self.emit(Opcode::AddBrand, &[]);
+            self.emit(Opcode::Dup, &[])?;
+            self.emit(Opcode::Dup, &[])?;
+            self.emit(Opcode::AddBrand, &[])?;
         }
 
         // The class binding is initialised *before* static fields run, so a static field
@@ -8521,23 +9021,23 @@ impl Compiler {
         // which made `var x = class {}` assign `undefined` and put a bogus global store in
         // the instruction stream.
         if let Some(name) = &name {
-            self.emit_var(VarAction::SetInit, name);
+            self.emit_var(VarAction::SetInit, name)?;
         }
         if !static_items.is_empty() {
             // The static half has no brand prologue of its own: the constructor got its
             // brand above, before this runs.
             let initialiser =
                 self.compile_field_initialiser(&static_items, class.span, false, false)?;
-            let index = self.push_constant(Constant::Function(Box::new(initialiser)));
-            self.emit(Opcode::Dup, &[]);
-            self.emit(Opcode::Fclosure, &[Op::Const(index)]);
-            self.emit(Opcode::SetHomeObject, &[]);
-            self.emit(Opcode::CallMethod, &[Op::Int(0)]);
-            self.emit(Opcode::Drop, &[]);
+            let index = self.push_constant(Constant::Function(Box::new(initialiser)))?;
+            self.emit(Opcode::Dup, &[])?;
+            self.emit(Opcode::Fclosure, &[Op::Const(index)])?;
+            self.emit(Opcode::SetHomeObject, &[])?;
+            self.emit(Opcode::CallMethod, &[Op::Int(0)])?;
+            self.emit(Opcode::Drop, &[])?;
         }
         // The body is over, and with it this class's private names.
         let _ = self.private_scopes.pop();
-        self.emit_scope_leave(key);
+        self.emit_scope_leave(key)?;
         self.state().current_block = parent_block;
         if keep {
             // A class *expression* is its own value; the class-scope binding was only
@@ -8545,12 +9045,13 @@ impl Compiler {
             return Ok(());
         }
         // A declaration stores into the binding the enclosing statement declared.
-        self.emit_var(VarAction::PutInit, &name.unwrap_or_default());
+        self.emit_var(VarAction::PutInit, &name.unwrap_or_default())?;
         Ok(())
     }
 
-    fn push_this(&mut self) {
-        self.emit(Opcode::PushThis, &[]);
+    fn push_this(&mut self) -> PResult<()> {
+        self.emit(Opcode::PushThis, &[])?;
+        Ok(())
     }
 
     /// `this`, which an arrow does not have of its own.
@@ -8559,7 +9060,7 @@ impl Compiler {
     /// `push_this` at the top of its body, and the arrow then reads it as a captured
     /// variable. That is why `(() => this)()` inside `f` yields `f`'s receiver even when
     /// the arrow is called with none.
-    fn this_expression(&mut self) {
+    fn this_expression(&mut self) -> PResult<()> {
         // In a direct `eval` body `this` is a *name* rather than a value of the frame:
         // §19.2.1 runs the eval'd code with the caller's environments, so `this` resolves
         // through them and is re-read every time it is mentioned. Compiling it to
@@ -8571,19 +9072,19 @@ impl Compiler {
         // value, which is what makes `let a = eval("()=>this"); super(); a()` work
         // (`staging/sm/class/derivedConstructorArrowEvalSuperCall.js`).
         if self.cur().is_eval_body {
-            self.emit_var(VarAction::Get, "this");
-            return;
+            self.emit_var(VarAction::Get, "this")?;
+            return Ok(());
         }
         // In a class constructor `this` is a local: a derived constructor only gets one
         // when `super()` returns, and reading the raw receiver would give the *outer*
         // one instead.
         if self.cur().ctor_kind != CtorKind::None {
-            self.emit_var(VarAction::Get, "this");
-            return;
+            self.emit_var(VarAction::Get, "this")?;
+            return Ok(());
         }
         if !self.cur().is_arrow {
-            self.push_this();
-            return;
+            self.push_this()?;
+            return Ok(());
         }
         // An arrow at the **top level** of a script or module has no enclosing function,
         // but it still inherits `this` — the script's or module's own. Falling through to
@@ -8599,25 +9100,27 @@ impl Compiler {
         // An arrow inside an eval body is the same case as the eval body itself: the name
         // lookup is what stays live, and a local here would capture the value instead.
         if self.state_at(target).is_eval_body {
-            self.emit_var(VarAction::Get, "this");
-            return;
+            self.emit_var(VarAction::Get, "this")?;
+            return Ok(());
         }
         self.state_at(target).needs_this_local = true;
-        self.declare_at(target, "this");
-        self.emit_var(VarAction::Get, "this");
+        self.declare_at(target, "this")?;
+        self.emit_var(VarAction::Get, "this")?;
+        Ok(())
     }
 
     /// `new.target`, which an arrow likewise does not own.
-    fn new_target_expression(&mut self) {
+    fn new_target_expression(&mut self) -> PResult<()> {
         if !self.cur().is_arrow {
-            self.emit(Opcode::SpecialObject, &[Op::Int(3)]);
-            return;
+            self.emit(Opcode::SpecialObject, &[Op::Int(3)])?;
+            return Ok(());
         }
         if let Some(target) = self.enclosing_function() {
             self.state_at(target).needs_new_target_local = true;
-            self.declare_at(target, NEW_TARGET);
+            self.declare_at(target, NEW_TARGET)?;
         }
-        self.emit_var(VarAction::Get, NEW_TARGET);
+        self.emit_var(VarAction::Get, NEW_TARGET)?;
+        Ok(())
     }
 
     /// `this.active_func`: the function `super()` resolves against.
@@ -8625,65 +9128,68 @@ impl Compiler {
     /// In a constructor or a method that is the function being run, so the special object
     /// answers directly. In an arrow it is whatever the enclosing function saw, read out of
     /// a closure variable — see [`FnState::needs_active_func_local`].
-    fn active_func_expression(&mut self) {
+    fn active_func_expression(&mut self) -> PResult<()> {
         if !self.cur().is_arrow {
-            self.emit(Opcode::SpecialObject, &[Op::Int(2)]);
-            return;
+            self.emit(Opcode::SpecialObject, &[Op::Int(2)])?;
+            return Ok(());
         }
         if let Some(target) = self.enclosing_function() {
             self.state_at(target).needs_active_func_local = true;
-            self.declare_at(target, ACTIVE_FUNC);
+            self.declare_at(target, ACTIVE_FUNC)?;
         }
-        self.emit_var(VarAction::Get, ACTIVE_FUNC);
+        self.emit_var(VarAction::Get, ACTIVE_FUNC)?;
+        Ok(())
     }
 
     /// Give the function a local `<active_func>`, for an arrow inside it to capture.
-    fn provide_active_func_local(&mut self) {
+    fn provide_active_func_local(&mut self) -> PResult<()> {
         let current = self.stack.len() - 1;
         if !self.stack[current].needs_active_func_local {
-            return;
+            return Ok(());
         }
         if !self.stack[current]
             .vars
             .iter()
             .any(|var| var.name == ACTIVE_FUNC)
         {
-            self.declare_hidden_local(ACTIVE_FUNC, VarKind::Normal);
+            self.declare_hidden_local(ACTIVE_FUNC, VarKind::Normal)?;
         }
         self.prepend_initialiser(
             ACTIVE_FUNC,
             Insn::Fixed {
                 op: Opcode::SpecialObject,
-                operands: vec![Op::Int(2)],
+                operands: crate::alloc::tvec![Op::Int(2)],
             },
-        );
+        )?;
+        Ok(())
     }
 
     /// Give the function a local `new.target`, for an arrow inside it to capture.
-    fn provide_new_target_local(&mut self) {
+    fn provide_new_target_local(&mut self) -> PResult<()> {
         let current = self.stack.len() - 1;
         if !self.stack[current].needs_new_target_local {
-            return;
+            return Ok(());
         }
         if !self.stack[current]
             .vars
             .iter()
             .any(|var| var.name == NEW_TARGET)
         {
-            self.declare_hidden_local(NEW_TARGET, VarKind::Normal);
+            self.declare_hidden_local(NEW_TARGET, VarKind::Normal)?;
         }
         self.prepend_initialiser(
             NEW_TARGET,
             Insn::Fixed {
                 op: Opcode::SpecialObject,
-                operands: vec![Op::Int(3)],
+                operands: crate::alloc::tvec![Op::Int(3)],
             },
-        );
+        )?;
+        Ok(())
     }
 
     /// `arguments` reached from an arrow, which likewise belongs to the enclosing
     /// function.
-    fn ensure_enclosing_arguments(&mut self) {
+    fn ensure_enclosing_arguments(&mut self) -> PResult<()> {
         // An arrow created in a parameter list needs the *parameter* scope's
         // `arguments`, not the body's: the two are separate bindings and the arrow was
         // born before the body existed.
@@ -8697,7 +9203,7 @@ impl Compiler {
             // (`eval-code/direct/arrow-fn-body-cntns-arguments-…` asserts
             // `globalThis.arguments` is unchanged).
             if self.stack[target].is_script || self.stack[target].is_module {
-                return;
+                return Ok(());
             }
             self.state_at(target).needs_arguments_local = true;
             if from_params {
@@ -8705,10 +9211,11 @@ impl Compiler {
                 // Declare it now, not at the enclosing function's `finish_current`: the
                 // arrow resolves its own `arguments` before that runs, and a binding that
                 // does not exist yet resolves as a global.
-                declare_param_var_at(&mut self.stack[target], "arguments");
+                declare_param_var_at(&mut self.stack[target], "arguments")?;
             }
-            self.declare_at(target, "arguments");
+            self.declare_at(target, "arguments")?;
         }
+        Ok(())
     }
 
     /// The innermost enclosing frame that is a real function — an arrow inherits from it
@@ -8733,24 +9240,25 @@ impl Compiler {
     }
 
     /// Declare a `var` binding directly in a specific frame.
-    fn declare_at(&mut self, index: usize, name: &str) {
+    fn declare_at(&mut self, index: usize, name: &str) -> PResult<()> {
         let state = &mut self.stack[index];
         if state.vars.iter().any(|var| var.name == name) {
-            return;
+            return Ok(());
         }
-        state.var_block.push(FUNCTION_SCOPE);
-        state.vars.push(VarDef::var(name));
+        crate::alloc::try_push(&mut state.var_block, FUNCTION_SCOPE)?;
+        crate::alloc::try_push(&mut state.vars, VarDef::var(name))?;
+        Ok(())
     }
 
     /// Prepend `<value-producing insn>; put <name>` to the body, which is how a binding
     /// the reference calls a `special_object` gets initialised on entry.
-    fn prepend_initialiser(&mut self, name: &str, producer: Insn) {
+    fn prepend_initialiser(&mut self, name: &str, producer: Insn) -> PResult<()> {
         let current = self.stack.len() - 1;
         let init = [
             producer,
             Insn::Var {
                 action: VarAction::Put,
-                name: name.to_string(),
+                name: crate::alloc::try_string(name)?,
                 block: 0,
                 // A prologue initialiser runs before the body proper, but it is body
                 // code: `this` and `arguments` are provided for it, not by it.
@@ -8759,7 +9267,7 @@ impl Compiler {
         ];
         let inserted = init.len();
         for (index, instruction) in init.into_iter().enumerate() {
-            self.stack[current].insns.insert(index, instruction);
+            crate::alloc::try_insert(&mut self.stack[current].insns, index, instruction)?;
         }
         // `insn_pos` is index-aligned with `insns`, so the prologue needs one entry per
         // instruction inserted or every position after it shifts. That is not cosmetic: the
@@ -8774,13 +9282,14 @@ impl Compiler {
             *placed += inserted;
         }
         self.stack[current].label_since_insn = true;
+        Ok(())
     }
 
-    fn push_constant(&mut self, constant: Constant) -> u32 {
+    fn push_constant(&mut self, constant: Constant) -> PResult<u32> {
         let state = self.state();
         let index = state.cpool.len() as u32;
-        state.cpool.push(constant);
-        index
+        crate::alloc::try_push(&mut state.cpool, constant)?;
+        Ok(index)
     }
 
     /// Compile `a && b`, `a || b`, `a ?? b`.
@@ -8792,36 +9301,36 @@ impl Compiler {
     ///
     /// A *different* operator starts its own chain: `(a || b) && c` keeps the inner
     /// `||`'s label, because the inner chain really does end before `&&` begins.
-    fn logical(&mut self, op: LogicalOp, left: &Expr, right: &Expr) -> Result<(), SyntaxError> {
+    fn logical(&mut self, op: LogicalOp, left: &Expr, right: &Expr) -> PResult<()> {
         let mut operands = Vec::new();
-        collect_same_operator(op, left, &mut operands);
-        operands.push(right);
+        collect_same_operator(op, left, &mut operands)?;
+        crate::alloc::try_push(&mut operands, right)?;
 
-        let end = self.new_label();
+        let end = self.new_label()?;
         // Every operand but the last decides whether the chain stops here.
         let last = operands.pop().expect("the right operand is always present");
         for operand in operands {
             self.expr(operand)?;
-            self.emit(Opcode::Dup, &[]);
+            self.emit(Opcode::Dup, &[])?;
             match op {
-                LogicalOp::And => self.emit_jump(Opcode::IfFalse, end, &[]),
-                LogicalOp::Or => self.emit_jump(Opcode::IfTrue, end, &[]),
+                LogicalOp::And => self.emit_jump(Opcode::IfFalse, end, &[])?,
+                LogicalOp::Or => self.emit_jump(Opcode::IfTrue, end, &[])?,
                 // `??` cannot reuse the truthiness jumps: `0 ?? b` is `0` while
                 // `0 || b` is `b`. The dedicated test keeps the value unless it is
                 // null-ish, so the jump is taken on `false`.
                 LogicalOp::Coalesce => {
-                    self.emit(Opcode::IsUndefinedOrNull, &[]);
-                    self.emit_jump(Opcode::IfFalse, end, &[]);
+                    self.emit(Opcode::IsUndefinedOrNull, &[])?;
+                    self.emit_jump(Opcode::IfFalse, end, &[])?;
                 }
             }
-            self.emit(Opcode::Drop, &[]);
+            self.emit(Opcode::Drop, &[])?;
         }
         self.expr(last)?;
         self.place_label(end);
         Ok(())
     }
 
-    fn unary(&mut self, op: UnaryOp, argument: &Expr) -> Result<(), SyntaxError> {
+    fn unary(&mut self, op: UnaryOp, argument: &Expr) -> PResult<()> {
         match op {
             UnaryOp::Typeof => {
                 // `typeof x` must not throw on an undeclared name — and parentheses do not
@@ -8831,11 +9340,11 @@ impl Compiler {
                 // `"undefined"` instead of throwing
                 // (`eval-code/direct/var-env-func-strict-caller` is where it showed up).
                 if let ExprKind::Ident(name) = &argument.unparen().kind {
-                    self.emit_var(VarAction::GetUndef, &name.name);
+                    self.emit_var(VarAction::GetUndef, &name.name)?;
                 } else {
                     self.expr(argument)?;
                 }
-                self.emit(Opcode::Typeof, &[]);
+                self.emit(Opcode::Typeof, &[])?;
             }
             UnaryOp::Delete => {
                 // `delete obj.prop` really deletes, and answers whether it could.
@@ -8858,30 +9367,30 @@ impl Compiler {
                         optional,
                     } = &inner.unparen().kind
                 {
-                    let end = self.new_label();
-                    let done = self.new_label();
+                    let end = self.new_label()?;
+                    let done = self.new_label()?;
                     self.chain_link(object, end)?;
                     if *optional {
-                        self.optional_guard(end);
+                        self.optional_guard(end)?;
                     }
                     match property {
                         MemberProp::Ident(name) => self.emit(
                             Opcode::PushAtomValue,
-                            &[Op::Atom(Atom::from_text(&name.name))],
-                        ),
+                            &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                        )?,
                         MemberProp::Computed(index) => self.expr(index)?,
                         MemberProp::Private(_) => {
-                            return Err(SyntaxError::new(
+                            return Err(fail(
                                 "deleting a private field is not allowed",
                                 argument.span,
                             ));
                         }
                     }
-                    self.emit(Opcode::Delete, &[]);
-                    self.emit_jump(Opcode::Goto, done, &[]);
+                    self.emit(Opcode::Delete, &[])?;
+                    self.emit_jump(Opcode::Goto, done, &[])?;
                     self.place_label(end);
-                    self.emit(Opcode::Drop, &[]);
-                    self.emit(Opcode::PushTrue, &[]);
+                    self.emit(Opcode::Drop, &[])?;
+                    self.emit(Opcode::PushTrue, &[])?;
                     self.place_label(done);
                     return Ok(());
                 }
@@ -8895,21 +9404,21 @@ impl Compiler {
                     // throws (`staging/sm/class/superPropDelete.js` asserts exactly
                     // that), so the key cannot be skipped just because the result is
                     // known to be an error.
-                    self.super_base();
+                    self.super_base()?;
                     match property {
                         MemberProp::Ident(name) => self.emit(
                             Opcode::PushAtomValue,
-                            &[Op::Atom(Atom::from_text(&name.name))],
-                        ),
+                            &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                        )?,
                         MemberProp::Computed(index) => self.expr(index)?,
                         MemberProp::Private(_) => {
-                            return Err(SyntaxError::new(
+                            return Err(fail(
                                 "deleting a private field is not allowed",
                                 argument.span,
                             ));
                         }
                     }
-                    self.emit(Opcode::ThrowError, &[Op::Atom(Atom::Null), Op::Int(3)]);
+                    self.emit(Opcode::ThrowError, &[Op::Atom(Atom::Null), Op::Int(3)])?;
                     return Ok(());
                 }
                 // Parentheses are transparent to `delete`: `(x)` is still a Reference to
@@ -8927,21 +9436,21 @@ impl Compiler {
                             MemberProp::Ident(name) => {
                                 self.emit(
                                     Opcode::PushAtomValue,
-                                    &[Op::Atom(Atom::from_text(&name.name))],
-                                );
+                                    &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                                )?;
                             }
                             MemberProp::Computed(index) => self.expr(index)?,
                             MemberProp::Private(_) => {
-                                return Err(SyntaxError::new(
+                                return Err(fail(
                                     "deleting a private field is not allowed",
                                     argument.span,
                                 ));
                             }
                         }
-                        self.emit(Opcode::Delete, &[]);
+                        self.emit(Opcode::Delete, &[])?;
                     }
                     ExprKind::Ident(name) => {
-                        self.delete_ident(&name.name);
+                        self.delete_ident(&name.name)?;
                     }
                     // §13.5.1.2 step 2: an operand that is **not** a Reference Record
                     // answers `true` — there is nothing to delete, and "nothing needed
@@ -8958,31 +9467,31 @@ impl Compiler {
                     // module named "false".
                     _ => {
                         self.expr(argument)?;
-                        self.emit(Opcode::Drop, &[]);
-                        self.emit(Opcode::PushTrue, &[]);
+                        self.emit(Opcode::Drop, &[])?;
+                        self.emit(Opcode::PushTrue, &[])?;
                     }
                 }
             }
             UnaryOp::Void => {
                 self.expr(argument)?;
-                self.emit(Opcode::Drop, &[]);
-                self.emit(Opcode::Undefined, &[]);
+                self.emit(Opcode::Drop, &[])?;
+                self.emit(Opcode::Undefined, &[])?;
             }
             UnaryOp::Minus => {
                 self.expr(argument)?;
-                self.emit(Opcode::Neg, &[]);
+                self.emit(Opcode::Neg, &[])?;
             }
             UnaryOp::Plus => {
                 self.expr(argument)?;
-                self.emit(Opcode::Plus, &[]);
+                self.emit(Opcode::Plus, &[])?;
             }
             UnaryOp::Not => {
                 self.expr(argument)?;
-                self.emit(Opcode::Lnot, &[]);
+                self.emit(Opcode::Lnot, &[])?;
             }
             UnaryOp::BitNot => {
                 self.expr(argument)?;
-                self.emit(Opcode::Not, &[]);
+                self.emit(Opcode::Not, &[])?;
             }
         }
         Ok(())
@@ -9009,53 +9518,53 @@ impl Compiler {
         value: &Expr,
         keep: bool,
         names_it: bool,
-    ) -> Result<(), SyntaxError> {
-        let atom = Atom::from_text(&name.name);
+    ) -> PResult<()> {
+        let atom = crate::alloc::try_atom_from_text(&name.name)?;
         self.state().cur_pos = Some(name.span.start);
         match op {
             AssignOp::Assign => {
                 self.expr(value)?;
                 if names_it {
-                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name))?;
                 }
                 if keep {
-                    self.emit(Opcode::Dup, &[]);
+                    self.emit(Opcode::Dup, &[])?;
                 }
                 self.state().no_value = !keep;
-                self.emit_var(VarAction::Get, with_local);
-                self.emit(Opcode::Swap, &[]);
-                self.emit(Opcode::WithPutVar, &[Op::Atom(atom)]);
+                self.emit_var(VarAction::Get, with_local)?;
+                self.emit(Opcode::Swap, &[])?;
+                self.emit(Opcode::WithPutVar, &[Op::Atom(atom)])?;
             }
             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
-                let (keep_label, end) = (self.new_label(), self.new_label());
-                self.emit_var(VarAction::Get, with_local);
-                self.emit(Opcode::Dup, &[]);
-                self.emit(Opcode::WithGetVar, &[Op::Atom(atom.clone())]);
+                let (keep_label, end) = (self.new_label()?, self.new_label()?);
+                self.emit_var(VarAction::Get, with_local)?;
+                self.emit(Opcode::Dup, &[])?;
+                self.emit(Opcode::WithGetVar, &[Op::Atom((atom).try_clone()?)])?;
                 // `obj value` — the object stays underneath for the store.
-                self.emit(Opcode::Dup, &[]);
-                self.emit_logical_test(op);
-                self.emit_jump(logical_jump(op), keep_label, &[]);
-                self.emit(Opcode::Drop, &[]);
+                self.emit(Opcode::Dup, &[])?;
+                self.emit_logical_test(op)?;
+                self.emit_jump(logical_jump(op), keep_label, &[])?;
+                self.emit(Opcode::Drop, &[])?;
                 self.expr(value)?;
-                self.emit(Opcode::Insert2, &[]);
-                self.emit(Opcode::WithPutVar, &[Op::Atom(atom)]);
-                self.emit_jump(Opcode::Goto, end, &[]);
+                self.emit(Opcode::Insert2, &[])?;
+                self.emit(Opcode::WithPutVar, &[Op::Atom(atom)])?;
+                self.emit_jump(Opcode::Goto, end, &[])?;
                 self.place_label(keep_label);
-                self.emit(Opcode::Nip, &[]);
+                self.emit(Opcode::Nip, &[])?;
                 self.place_label(end);
             }
             _ => {
-                self.emit_var(VarAction::Get, with_local);
-                self.emit(Opcode::Dup, &[]);
-                self.emit(Opcode::WithGetVar, &[Op::Atom(atom.clone())]);
+                self.emit_var(VarAction::Get, with_local)?;
+                self.emit(Opcode::Dup, &[])?;
+                self.emit(Opcode::WithGetVar, &[Op::Atom((atom).try_clone()?)])?;
                 self.expr(value)?;
                 self.state().cur_pos = Some(name.span.start);
-                self.emit(compound_opcode(op), &[]);
+                self.emit(compound_opcode(op), &[])?;
                 self.state().no_value = !keep;
                 if keep {
-                    self.emit(Opcode::Insert2, &[]);
+                    self.emit(Opcode::Insert2, &[])?;
                 }
-                self.emit(Opcode::WithPutVar, &[Op::Atom(atom)]);
+                self.emit(Opcode::WithPutVar, &[Op::Atom(atom)])?;
             }
         }
         Ok(())
@@ -9068,19 +9577,19 @@ impl Compiler {
         name: &Ident,
         op: UpdateOp,
         prefix: bool,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         let instruction = match (op, prefix) {
             (UpdateOp::Increment, true) => Opcode::Inc,
             (UpdateOp::Increment, false) => Opcode::PostInc,
             (UpdateOp::Decrement, true) => Opcode::Dec,
             (UpdateOp::Decrement, false) => Opcode::PostDec,
         };
-        let atom = Atom::from_text(&name.name);
+        let atom = crate::alloc::try_atom_from_text(&name.name)?;
         self.state().cur_pos = Some(name.span.start);
-        self.emit_var(VarAction::Get, with_local);
-        self.emit(Opcode::Dup, &[]);
-        self.emit(Opcode::WithGetVar, &[Op::Atom(atom.clone())]);
-        self.emit(instruction, &[]);
+        self.emit_var(VarAction::Get, with_local)?;
+        self.emit(Opcode::Dup, &[])?;
+        self.emit(Opcode::WithGetVar, &[Op::Atom((atom).try_clone()?)])?;
+        self.emit(instruction, &[])?;
         self.emit(
             if prefix {
                 Opcode::Insert2
@@ -9088,8 +9597,8 @@ impl Compiler {
                 Opcode::Perm3
             },
             &[],
-        );
-        self.emit(Opcode::WithPutVar, &[Op::Atom(atom)]);
+        )?;
+        self.emit(Opcode::WithPutVar, &[Op::Atom(atom)])?;
         Ok(())
     }
 
@@ -9101,7 +9610,7 @@ impl Compiler {
         value: &Expr,
         discard: bool,
         names_it: bool,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         // `discard` was taken by [`Compiler::expr`] for the expression the statement asked
         // about, so it is set only when this assignment *is* that expression.
         let keep = !discard;
@@ -9139,21 +9648,21 @@ impl Compiler {
         let pinned =
             self.cur().eval_can_declare || (self.cur().strict && !self.is_slot(&name.name));
         if pinned {
-            self.emit_var(VarAction::MakeRef, &name.name);
+            self.emit_var(VarAction::MakeRef, &name.name)?;
         }
         match op {
             AssignOp::Assign => {
                 self.expr(value)?;
                 if names_it {
-                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name))?;
                 }
                 if pinned {
                     // `[ref, v] -> [v, ref, v] -> [v]`, the same `insert2` fold the
                     // member stores use.
                     if keep {
-                        self.emit(Opcode::Insert2, &[]);
+                        self.emit(Opcode::Insert2, &[])?;
                     }
-                    self.emit(Opcode::PutRefValue, &[]);
+                    self.emit(Opcode::PutRefValue, &[])?;
                     self.state().no_value = !keep;
                     self.state().cur_pos = saved;
                     return Ok(());
@@ -9166,13 +9675,13 @@ impl Compiler {
                 // the store into an unrelated later read.
                 let slot = self.is_slot(&name.name);
                 if keep || !slot {
-                    self.emit(Opcode::Dup, &[]);
+                    self.emit(Opcode::Dup, &[])?;
                 }
                 self.state().no_value = !keep && slot;
-                self.emit_var(VarAction::Put, &name.name);
+                self.emit_var(VarAction::Put, &name.name)?;
             }
             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
-                let (keep_label, end) = (self.new_label(), self.new_label());
+                let (keep_label, end) = (self.new_label()?, self.new_label()?);
                 // The pinned read leaves `[ref, v]`, so the branch that skips the store has
                 // to `nip` the reference away; the branch that *stores* has already consumed
                 // it, so the two cannot share one `nip` at the join point — a shared one ate
@@ -9184,30 +9693,30 @@ impl Compiler {
                         VarAction::Get
                     },
                     &name.name,
-                );
+                )?;
                 self.state().cur_pos = saved;
-                self.emit(Opcode::Dup, &[]);
-                self.emit_logical_test(op);
-                self.emit_jump(logical_jump(op), keep_label, &[]);
-                self.emit(Opcode::Drop, &[]);
+                self.emit(Opcode::Dup, &[])?;
+                self.emit_logical_test(op)?;
+                self.emit_jump(logical_jump(op), keep_label, &[])?;
+                self.emit(Opcode::Drop, &[])?;
                 self.expr(value)?;
                 // `x ||= function(){}` is a `NamedEvaluation` of the right-hand side, so the
                 // function is named `x` — the same rule plain assignment follows
                 // (`lgcl-*-namedevaluation-function`).
                 if names_it {
-                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name));
+                    self.set_name_if_anonymous(value, &Wtf8::new(&name.name))?;
                 }
                 if pinned {
-                    self.emit(Opcode::Insert2, &[]);
-                    self.emit(Opcode::PutRefValue, &[]);
+                    self.emit(Opcode::Insert2, &[])?;
+                    self.emit(Opcode::PutRefValue, &[])?;
                 } else {
-                    self.emit(Opcode::Dup, &[]);
-                    self.emit_var(VarAction::Put, &name.name);
+                    self.emit(Opcode::Dup, &[])?;
+                    self.emit_var(VarAction::Put, &name.name)?;
                 }
-                self.emit_jump(Opcode::Goto, end, &[]);
+                self.emit_jump(Opcode::Goto, end, &[])?;
                 self.place_label(keep_label);
                 if pinned {
-                    self.emit(Opcode::Nip, &[]);
+                    self.emit(Opcode::Nip, &[])?;
                 }
                 self.place_label(end);
             }
@@ -9219,16 +9728,16 @@ impl Compiler {
                         VarAction::Get
                     },
                     &name.name,
-                );
+                )?;
                 self.expr(value)?;
                 self.state().cur_pos = saved;
-                self.emit(compound_opcode(op), &[]);
+                self.emit(compound_opcode(op), &[])?;
                 if pinned {
-                    self.emit(Opcode::Insert2, &[]);
-                    self.emit(Opcode::PutRefValue, &[]);
+                    self.emit(Opcode::Insert2, &[])?;
+                    self.emit(Opcode::PutRefValue, &[])?;
                 } else {
-                    self.emit(Opcode::Dup, &[]);
-                    self.emit_var(VarAction::Put, &name.name);
+                    self.emit(Opcode::Dup, &[])?;
+                    self.emit_var(VarAction::Put, &name.name)?;
                 }
             }
         }
@@ -9257,7 +9766,7 @@ impl Compiler {
         target: &Pattern,
         value: &Expr,
         discard: bool,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         // `discard` was taken by [`Compiler::expr`] for the expression the statement asked
         // about, so it is set only when this assignment *is* that expression.
         let keep = !discard;
@@ -9272,8 +9781,8 @@ impl Compiler {
                 // keeps that resolution for both halves — see [`Compiler::with_assign`].
                 // Plain `=` needs it just as much as `+=`: `x = (delete env.x, 0)` must
                 // resolve `x` before the right-hand side deletes it.
-                let plain_name = name.name.clone();
-                if !self.visible_with_names(&plain_name).is_empty() {
+                let plain_name = crate::alloc::try_string(&name.name)?;
+                if !self.visible_with_names(&plain_name)?.is_empty() {
                     return self.with_reference(
                         &plain_name,
                         &mut |compiler, with_local| {
@@ -9304,7 +9813,7 @@ impl Compiler {
                 self.expr(&member.object)?;
                 match &member.property {
                     MemberProp::Ident(property) => {
-                        let atom = Atom::from_text(&property.name);
+                        let atom = crate::alloc::try_atom_from_text(&property.name)?;
                         match op {
                             AssignOp::Assign => {
                                 self.expr(value)?;
@@ -9313,38 +9822,38 @@ impl Compiler {
                                 // statement to drop.
                                 self.state().no_value = !keep;
                                 if keep {
-                                    self.emit(Opcode::Insert2, &[]);
+                                    self.emit(Opcode::Insert2, &[])?;
                                 }
-                                self.emit(Opcode::PutField, &[Op::Atom(atom.clone())]);
+                                self.emit(Opcode::PutField, &[Op::Atom((atom).try_clone()?)])?;
                             }
                             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
                                 // `get_field2` leaves the object under the value, so
                                 // the keep path has an object to dispose of. The store
                                 // path must jump *over* that cleanup: falling into it
                                 // would `nip` a stack that only holds the value.
-                                let (keep_label, end) = (self.new_label(), self.new_label());
-                                self.emit(Opcode::GetField2, &[Op::Atom(atom.clone())]);
-                                self.emit(Opcode::Dup, &[]);
-                                self.emit_logical_test(op);
-                                self.emit_jump(logical_jump(op), keep_label, &[]);
-                                self.emit(Opcode::Drop, &[]);
+                                let (keep_label, end) = (self.new_label()?, self.new_label()?);
+                                self.emit(Opcode::GetField2, &[Op::Atom((atom).try_clone()?)])?;
+                                self.emit(Opcode::Dup, &[])?;
+                                self.emit_logical_test(op)?;
+                                self.emit_jump(logical_jump(op), keep_label, &[])?;
+                                self.emit(Opcode::Drop, &[])?;
                                 self.expr(value)?;
-                                self.emit(Opcode::Insert2, &[]);
-                                self.emit(Opcode::PutField, &[Op::Atom(atom.clone())]);
-                                self.emit_jump(Opcode::Goto, end, &[]);
+                                self.emit(Opcode::Insert2, &[])?;
+                                self.emit(Opcode::PutField, &[Op::Atom((atom).try_clone()?)])?;
+                                self.emit_jump(Opcode::Goto, end, &[])?;
                                 self.place_label(keep_label);
-                                self.emit(Opcode::Nip, &[]);
+                                self.emit(Opcode::Nip, &[])?;
                                 self.place_label(end);
                             }
                             _ => {
-                                self.emit(Opcode::GetField2, &[Op::Atom(atom.clone())]);
+                                self.emit(Opcode::GetField2, &[Op::Atom((atom).try_clone()?)])?;
                                 self.expr(value)?;
-                                self.emit(compound_opcode(op), &[]);
+                                self.emit(compound_opcode(op), &[])?;
                                 self.state().no_value = !keep;
                                 if keep {
-                                    self.emit(Opcode::Insert2, &[]);
+                                    self.emit(Opcode::Insert2, &[])?;
                                 }
-                                self.emit(Opcode::PutField, &[Op::Atom(atom.clone())]);
+                                self.emit(Opcode::PutField, &[Op::Atom((atom).try_clone()?)])?;
                             }
                         }
                     }
@@ -9355,36 +9864,36 @@ impl Compiler {
                                 self.expr(value)?;
                                 self.state().no_value = !keep;
                                 if keep {
-                                    self.emit(Opcode::Insert3, &[]);
+                                    self.emit(Opcode::Insert3, &[])?;
                                 }
-                                self.emit(Opcode::PutArrayEl, &[]);
+                                self.emit(Opcode::PutArrayEl, &[])?;
                             }
                             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
-                                let (keep_label, end) = (self.new_label(), self.new_label());
-                                self.emit(Opcode::GetArrayEl3, &[]);
-                                self.emit(Opcode::Dup, &[]);
-                                self.emit_logical_test(op);
-                                self.emit_jump(logical_jump(op), keep_label, &[]);
-                                self.emit(Opcode::Drop, &[]);
+                                let (keep_label, end) = (self.new_label()?, self.new_label()?);
+                                self.emit(Opcode::GetArrayEl3, &[])?;
+                                self.emit(Opcode::Dup, &[])?;
+                                self.emit_logical_test(op)?;
+                                self.emit_jump(logical_jump(op), keep_label, &[])?;
+                                self.emit(Opcode::Drop, &[])?;
                                 self.expr(value)?;
-                                self.emit(Opcode::Insert3, &[]);
-                                self.emit(Opcode::PutArrayEl, &[]);
-                                self.emit_jump(Opcode::Goto, end, &[]);
+                                self.emit(Opcode::Insert3, &[])?;
+                                self.emit(Opcode::PutArrayEl, &[])?;
+                                self.emit_jump(Opcode::Goto, end, &[])?;
                                 self.place_label(keep_label);
                                 // Both the object and the index are left over.
-                                self.emit(Opcode::Nip, &[]);
-                                self.emit(Opcode::Nip, &[]);
+                                self.emit(Opcode::Nip, &[])?;
+                                self.emit(Opcode::Nip, &[])?;
                                 self.place_label(end);
                             }
                             _ => {
-                                self.emit(Opcode::GetArrayEl3, &[]);
+                                self.emit(Opcode::GetArrayEl3, &[])?;
                                 self.expr(value)?;
-                                self.emit(compound_opcode(op), &[]);
+                                self.emit(compound_opcode(op), &[])?;
                                 self.state().no_value = !keep;
                                 if keep {
-                                    self.emit(Opcode::Insert3, &[]);
+                                    self.emit(Opcode::Insert3, &[])?;
                                 }
-                                self.emit(Opcode::PutArrayEl, &[]);
+                                self.emit(Opcode::PutArrayEl, &[])?;
                             }
                         }
                     }
@@ -9396,39 +9905,39 @@ impl Compiler {
                         // The reference emits `insert2` whether or not the value is wanted,
                         // so this does too: the copy left behind is the assignment expression's
                         // value, and a discarded one is simply never read.
-                        let binding = format!("#{}", name.name);
+                        let binding = crate::alloc::try_format(format_args!("#{}", name.name))?;
                         let (kind, setter) = self.private_use(&binding, member.span)?;
                         match op {
                             AssignOp::Assign => {
                                 self.expr(value)?;
                                 if keep {
-                                    self.emit(Opcode::Insert2, &[]);
+                                    self.emit(Opcode::Insert2, &[])?;
                                 }
                                 self.private_store(&binding, kind, setter.as_deref())?;
                                 self.state().no_value = !keep;
                             }
                             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
-                                let (keep_label, end) = (self.new_label(), self.new_label());
-                                self.emit(Opcode::Dup, &[]);
+                                let (keep_label, end) = (self.new_label()?, self.new_label()?);
+                                self.emit(Opcode::Dup, &[])?;
                                 self.private_load(&binding, kind, member.span)?;
-                                self.emit(Opcode::Dup, &[]);
-                                self.emit_logical_test(op);
-                                self.emit_jump(logical_jump(op), keep_label, &[]);
-                                self.emit(Opcode::Drop, &[]);
+                                self.emit(Opcode::Dup, &[])?;
+                                self.emit_logical_test(op)?;
+                                self.emit_jump(logical_jump(op), keep_label, &[])?;
+                                self.emit(Opcode::Drop, &[])?;
                                 self.expr(value)?;
-                                self.emit(Opcode::Insert2, &[]);
+                                self.emit(Opcode::Insert2, &[])?;
                                 self.private_store(&binding, kind, setter.as_deref())?;
-                                self.emit_jump(Opcode::Goto, end, &[]);
+                                self.emit_jump(Opcode::Goto, end, &[])?;
                                 self.place_label(keep_label);
-                                self.emit(Opcode::Nip, &[]);
+                                self.emit(Opcode::Nip, &[])?;
                                 self.place_label(end);
                             }
                             _ => {
-                                self.emit(Opcode::Dup, &[]);
+                                self.emit(Opcode::Dup, &[])?;
                                 self.private_load(&binding, kind, member.span)?;
                                 self.expr(value)?;
-                                self.emit(compound_opcode(op), &[]);
-                                self.emit(Opcode::Insert2, &[]);
+                                self.emit(compound_opcode(op), &[])?;
+                                self.emit(Opcode::Insert2, &[])?;
                                 self.private_store(&binding, kind, setter.as_deref())?;
                             }
                         }
@@ -9442,13 +9951,13 @@ impl Compiler {
             PatternKind::Array { .. } | PatternKind::Object { .. } => {
                 self.expr(value)?;
                 if keep {
-                    self.emit(Opcode::Dup, &[]);
+                    self.emit(Opcode::Dup, &[])?;
                 }
                 self.destructure(target, None)?;
                 self.state().no_value = !keep;
                 Ok(())
             }
-            _ => Err(SyntaxError::new(
+            _ => Err(fail(
                 "this assignment target is not supported by the compiler yet",
                 target.span,
             )),
@@ -9462,23 +9971,18 @@ impl Compiler {
     /// the prototype run with `this`, and the key has to survive until the store, which is
     /// why a compound form converts it to a property key once and `dup3`s rather than
     /// evaluating it twice.
-    fn assign_super(
-        &mut self,
-        member: &MemberPattern,
-        op: AssignOp,
-        value: &Expr,
-    ) -> Result<(), SyntaxError> {
+    fn assign_super(&mut self, member: &MemberPattern, op: AssignOp, value: &Expr) -> PResult<()> {
         let saved = self.cur().cur_pos;
         self.state().cur_pos = member.op_pos.or(Some(member.span.start));
-        self.super_base();
+        self.super_base()?;
         match &member.property {
             MemberProp::Ident(property) => self.emit(
                 Opcode::PushAtomValue,
-                &[Op::Atom(Atom::from_text(&property.name))],
-            ),
+                &[Op::Atom(crate::alloc::try_atom_from_text(&property.name)?)],
+            )?,
             MemberProp::Computed(index) => self.expr(index)?,
             MemberProp::Private(_) => {
-                return Err(SyntaxError::new(
+                return Err(fail(
                     "private fields are not supported by the compiler yet",
                     member.span,
                 ));
@@ -9489,37 +9993,37 @@ impl Compiler {
                 // The key is only converted once, by `put_super_value` itself, so a
                 // computed key's `toString` runs exactly once.
                 self.expr(value)?;
-                self.emit(Opcode::Insert4, &[]);
-                self.emit(Opcode::PutSuperValue, &[]);
+                self.emit(Opcode::Insert4, &[])?;
+                self.emit(Opcode::PutSuperValue, &[])?;
             }
             AssignOp::And | AssignOp::Or | AssignOp::Coalesce => {
-                let (keep_label, end) = (self.new_label(), self.new_label());
-                self.emit(Opcode::ToPropkey, &[]);
-                self.emit(Opcode::Dup3, &[]);
-                self.emit(Opcode::GetSuperValue, &[]);
-                self.emit(Opcode::Dup, &[]);
-                self.emit_logical_test(op);
-                self.emit_jump(logical_jump(op), keep_label, &[]);
-                self.emit(Opcode::Drop, &[]);
+                let (keep_label, end) = (self.new_label()?, self.new_label()?);
+                self.emit(Opcode::ToPropkey, &[])?;
+                self.emit(Opcode::Dup3, &[])?;
+                self.emit(Opcode::GetSuperValue, &[])?;
+                self.emit(Opcode::Dup, &[])?;
+                self.emit_logical_test(op)?;
+                self.emit_jump(logical_jump(op), keep_label, &[])?;
+                self.emit(Opcode::Drop, &[])?;
                 self.expr(value)?;
-                self.emit(Opcode::Insert4, &[]);
-                self.emit(Opcode::PutSuperValue, &[]);
-                self.emit_jump(Opcode::Goto, end, &[]);
+                self.emit(Opcode::Insert4, &[])?;
+                self.emit(Opcode::PutSuperValue, &[])?;
+                self.emit_jump(Opcode::Goto, end, &[])?;
                 self.place_label(keep_label);
                 // The prototype and the key are still under the value that was read.
-                self.emit(Opcode::Nip, &[]);
-                self.emit(Opcode::Nip, &[]);
-                self.emit(Opcode::Nip, &[]);
+                self.emit(Opcode::Nip, &[])?;
+                self.emit(Opcode::Nip, &[])?;
+                self.emit(Opcode::Nip, &[])?;
                 self.place_label(end);
             }
             _ => {
-                self.emit(Opcode::ToPropkey, &[]);
-                self.emit(Opcode::Dup3, &[]);
-                self.emit(Opcode::GetSuperValue, &[]);
+                self.emit(Opcode::ToPropkey, &[])?;
+                self.emit(Opcode::Dup3, &[])?;
+                self.emit(Opcode::GetSuperValue, &[])?;
                 self.expr(value)?;
-                self.emit(compound_opcode(op), &[]);
-                self.emit(Opcode::Insert4, &[]);
-                self.emit(Opcode::PutSuperValue, &[]);
+                self.emit(compound_opcode(op), &[])?;
+                self.emit(Opcode::Insert4, &[])?;
+                self.emit(Opcode::PutSuperValue, &[])?;
             }
         }
         // No `drop` here for a discarded value. `insert4` keeps a copy of the value, so it
@@ -9535,10 +10039,11 @@ impl Compiler {
     ///
     /// `??=` needs a real opcode rather than a truthiness jump: `0 ??= b` must
     /// assign, while `0 ||= b` must not.
-    fn emit_logical_test(&mut self, op: AssignOp) {
+    fn emit_logical_test(&mut self, op: AssignOp) -> PResult<()> {
         if op == AssignOp::Coalesce {
-            self.emit(Opcode::IsUndefinedOrNull, &[]);
+            self.emit(Opcode::IsUndefinedOrNull, &[])?;
         }
+        Ok(())
     }
 
     /// The private name `#name` this use site resolves against.
@@ -9546,19 +10051,20 @@ impl Compiler {
     /// The parser has already rejected a name no enclosing class declares, so a miss here
     /// means the compiler lost track of a class scope — which is worth a real error rather
     /// than an `unwrap`.
-    fn private_use(
-        &self,
-        binding: &str,
-        span: Span,
-    ) -> Result<(PrivateKind, Option<String>), SyntaxError> {
-        ClassPlan::find(self, binding)
-            .map(|use_| (use_.kind, use_.setter.clone()))
-            .ok_or_else(|| {
-                SyntaxError::new(
-                    format!("the private name '{binding}' is out of scope here"),
-                    span,
-                )
-            })
+    fn private_use(&self, binding: &str, span: Span) -> PResult<(PrivateKind, Option<String>)> {
+        let found = match ClassPlan::find(self, binding) {
+            Some(use_) => Some((use_.kind, (use_.setter).try_clone()?)),
+            None => None,
+        };
+        found.ok_or_else(|| {
+            fail(
+                &crate::alloc::try_format(format_args!(
+                    "the private name '{binding}' is out of scope here"
+                ))
+                .unwrap_or_default(),
+                span,
+            )
+        })
     }
 
     /// `obj.#name` as a value: `obj` is on the stack, the value replaces it.
@@ -9566,48 +10072,46 @@ impl Compiler {
     /// The three readable kinds take three different instructions, because a private name
     /// holds three different things — a symbol, a method function, a getter function — and
     /// only the first one is a property read at all.
-    fn private_load(
-        &mut self,
-        binding: &str,
-        kind: PrivateKind,
-        span: Span,
-    ) -> Result<(), SyntaxError> {
+    fn private_load(&mut self, binding: &str, kind: PrivateKind, span: Span) -> PResult<()> {
         match kind {
             PrivateKind::Field => {
-                self.emit_var(VarAction::Get, binding);
-                self.emit(Opcode::GetPrivateField, &[]);
+                self.emit_var(VarAction::Get, binding)?;
+                self.emit(Opcode::GetPrivateField, &[])?;
             }
             PrivateKind::Method => {
-                self.emit_var(VarAction::Get, binding);
-                self.emit(Opcode::CheckBrand, &[]);
+                self.emit_var(VarAction::Get, binding)?;
+                self.emit(Opcode::CheckBrand, &[])?;
                 // `check_brand` reads `obj func` and leaves both; the method itself is what
                 // `this.#m` evaluates to.
-                self.emit(Opcode::Nip, &[]);
+                self.emit(Opcode::Nip, &[])?;
             }
             PrivateKind::Getter => {
-                self.emit_var(VarAction::Get, binding);
-                self.emit(Opcode::CheckBrand, &[]);
-                self.emit(Opcode::CallMethod, &[Op::Int(0)]);
+                self.emit_var(VarAction::Get, binding)?;
+                self.emit(Opcode::CheckBrand, &[])?;
+                self.emit(Opcode::CallMethod, &[Op::Int(0)])?;
             }
             // `#a` is declared but never filled when only a setter exists, so reading it is
             // the same refusal as assigning to a `const`. The reference reports it with the
             // generic read-only wording and leaves the better message as a `XXX`.
             PrivateKind::Setter => self.emit(
                 Opcode::ThrowError,
-                &[Op::Atom(Atom::from_text(binding)), Op::Int(0)],
-            ),
+                &[
+                    Op::Atom(crate::alloc::try_atom_from_text(binding)?),
+                    Op::Int(0),
+                ],
+            )?,
         }
         let _ = span;
         Ok(())
     }
 
     /// `obj.#name(...)`: like [`Self::private_load`], but the receiver stays under the callee.
-    fn private_callee(&mut self, binding: &str, kind: PrivateKind) -> Result<(), SyntaxError> {
+    fn private_callee(&mut self, binding: &str, kind: PrivateKind) -> PResult<()> {
         match kind {
             // A method *is* the callee, so only the check goes in between.
             PrivateKind::Method => {
-                self.emit_var(VarAction::Get, binding);
-                self.emit(Opcode::CheckBrand, &[]);
+                self.emit_var(VarAction::Get, binding)?;
+                self.emit(Opcode::CheckBrand, &[])?;
             }
             _ => self.private_load(binding, kind, Span::default())?,
         }
@@ -9626,42 +10130,45 @@ impl Compiler {
         binding: &str,
         kind: PrivateKind,
         setter: Option<&str>,
-    ) -> Result<(), SyntaxError> {
+    ) -> PResult<()> {
         match kind {
             PrivateKind::Field => {
-                self.emit_var(VarAction::Get, binding);
-                self.emit(Opcode::PutPrivateField, &[]);
+                self.emit_var(VarAction::Get, binding)?;
+                self.emit(Opcode::PutPrivateField, &[])?;
             }
             PrivateKind::Method | PrivateKind::Getter | PrivateKind::Setter => match setter {
                 Some(setter) => {
-                    self.emit_var(VarAction::Get, setter);
+                    self.emit_var(VarAction::Get, setter)?;
                     // `obj func value` -> `value obj func` for the check, and back again for
                     // the call, which wants `obj func arg`.
-                    self.emit(Opcode::Swap, &[]);
-                    self.emit(Opcode::Rot3r, &[]);
-                    self.emit(Opcode::CheckBrand, &[]);
-                    self.emit(Opcode::Rot3l, &[]);
-                    self.emit(Opcode::CallMethod, &[Op::Int(1)]);
+                    self.emit(Opcode::Swap, &[])?;
+                    self.emit(Opcode::Rot3r, &[])?;
+                    self.emit(Opcode::CheckBrand, &[])?;
+                    self.emit(Opcode::Rot3l, &[])?;
+                    self.emit(Opcode::CallMethod, &[Op::Int(1)])?;
                     // The setter's return value is discarded; the assignment's own value is
                     // whatever the caller left underneath.
-                    self.emit(Opcode::Drop, &[]);
+                    self.emit(Opcode::Drop, &[])?;
                 }
                 None => self.emit(
                     Opcode::ThrowError,
-                    &[Op::Atom(Atom::from_text(binding)), Op::Int(0)],
-                ),
+                    &[
+                        Op::Atom(crate::alloc::try_atom_from_text(binding)?),
+                        Op::Int(0),
+                    ],
+                )?,
             },
         }
         Ok(())
     }
 
-    fn update(&mut self, op: UpdateOp, argument: &Expr, prefix: bool) -> Result<(), SyntaxError> {
+    fn update(&mut self, op: UpdateOp, argument: &Expr, prefix: bool) -> PResult<()> {
         // `x++` inside a `with` is a read-modify-write of a *property*, so the object is
         // resolved once for both halves. See [`Compiler::with_reference`].
         let unparened = argument.unparen();
         if let ExprKind::Ident(ident) = &unparened.kind {
-            let name = ident.name.clone();
-            if !self.visible_with_names(&name).is_empty() {
+            let name = crate::alloc::try_string(&ident.name)?;
+            if !self.visible_with_names(&name)?.is_empty() {
                 return self.with_reference(
                     &name,
                     &mut |compiler, with_local| compiler.with_update(with_local, ident, op, prefix),
@@ -9672,12 +10179,7 @@ impl Compiler {
         self.update_plain(op, argument, prefix)
     }
 
-    fn update_plain(
-        &mut self,
-        op: UpdateOp,
-        argument: &Expr,
-        prefix: bool,
-    ) -> Result<(), SyntaxError> {
+    fn update_plain(&mut self, op: UpdateOp, argument: &Expr, prefix: bool) -> PResult<()> {
         let instruction = match (op, prefix) {
             (UpdateOp::Increment, true) => Opcode::Inc,
             (UpdateOp::Increment, false) => Opcode::PostInc,
@@ -9713,25 +10215,25 @@ impl Compiler {
         {
             let _ = self.cur().leaves_value;
             self.state().cur_pos = Some(argument.span.start);
-            self.super_base();
+            self.super_base()?;
             match property {
                 MemberProp::Ident(name) => self.emit(
                     Opcode::PushAtomValue,
-                    &[Op::Atom(Atom::from_text(&name.name))],
-                ),
+                    &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                )?,
                 MemberProp::Computed(index) => self.expr(index)?,
                 MemberProp::Private(_) => {
-                    return Err(SyntaxError::new(
+                    return Err(fail(
                         "private fields are not supported by the compiler yet",
                         argument.span,
                     ));
                 }
             }
-            self.emit(Opcode::ToPropkey, &[]);
-            self.emit(Opcode::Dup3, &[]);
-            self.emit(Opcode::GetSuperValue, &[]);
+            self.emit(Opcode::ToPropkey, &[])?;
+            self.emit(Opcode::Dup3, &[])?;
+            self.emit(Opcode::GetSuperValue, &[])?;
             // `get_super_value` consumed the copy, so the stack is `recv proto keyp val`.
-            self.emit(instruction, &[]);
+            self.emit(instruction, &[])?;
             // → `recv proto keyp old new`; `perm4` turns that into `old recv proto keyp new`
             // for a postfix update, so the old value survives as the expression's result.
             // A prefix update needs `new` under the store instead (`insert4`), exactly like
@@ -9743,8 +10245,8 @@ impl Compiler {
                     Opcode::Perm5
                 },
                 &[],
-            );
-            self.emit(Opcode::PutSuperValue, &[]);
+            )?;
+            self.emit(Opcode::PutSuperValue, &[])?;
             return Ok(());
         }
         if let ExprKind::Member {
@@ -9766,8 +10268,11 @@ impl Compiler {
             self.expr(object)?;
             match property {
                 MemberProp::Ident(name) => {
-                    self.emit(Opcode::GetField2, &[Op::Atom(Atom::from_text(&name.name))]);
-                    self.emit(instruction, &[]);
+                    self.emit(
+                        Opcode::GetField2,
+                        &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                    )?;
+                    self.emit(instruction, &[])?;
                     self.emit(
                         if prefix {
                             Opcode::Insert2
@@ -9775,13 +10280,16 @@ impl Compiler {
                             Opcode::Perm3
                         },
                         &[],
-                    );
-                    self.emit(Opcode::PutField, &[Op::Atom(Atom::from_text(&name.name))]);
+                    )?;
+                    self.emit(
+                        Opcode::PutField,
+                        &[Op::Atom(crate::alloc::try_atom_from_text(&name.name)?)],
+                    )?;
                 }
                 MemberProp::Computed(index) => {
                     self.expr(index)?;
-                    self.emit(Opcode::GetArrayEl3, &[]);
-                    self.emit(instruction, &[]);
+                    self.emit(Opcode::GetArrayEl3, &[])?;
+                    self.emit(instruction, &[])?;
                     self.emit(
                         if prefix {
                             Opcode::Insert3
@@ -9789,18 +10297,18 @@ impl Compiler {
                             Opcode::Perm4
                         },
                         &[],
-                    );
-                    self.emit(Opcode::PutArrayEl, &[]);
+                    )?;
+                    self.emit(Opcode::PutArrayEl, &[])?;
                 }
                 MemberProp::Private(name) => {
                     // The receiver is duplicated and the read keeps it, exactly as `get_field2`
                     // does for a public field: `obj val` -> `post_inc` -> `obj old new` ->
                     // `perm3` -> `old obj new` -> store.
-                    let binding = format!("#{}", name.name);
+                    let binding = crate::alloc::try_format(format_args!("#{}", name.name))?;
                     let (kind, setter) = self.private_use(&binding, argument.span)?;
-                    self.emit(Opcode::Dup, &[]);
+                    self.emit(Opcode::Dup, &[])?;
                     self.private_load(&binding, kind, argument.span)?;
-                    self.emit(instruction, &[]);
+                    self.emit(instruction, &[])?;
                     self.emit(
                         if prefix {
                             Opcode::Insert2
@@ -9808,14 +10316,14 @@ impl Compiler {
                             Opcode::Perm3
                         },
                         &[],
-                    );
+                    )?;
                     self.private_store(&binding, kind, setter.as_deref())?;
                 }
             }
             return Ok(());
         }
         let ExprKind::Ident(name) = &argument.kind else {
-            return Err(SyntaxError::new(
+            return Err(fail(
                 "increment of a non-variable is not supported by the compiler yet",
                 argument.span,
             ));
@@ -9827,12 +10335,12 @@ impl Compiler {
         // The instruction is equivalent either way; matching the reference matters more
         // than saving two instructions.
         let _ = !std::mem::take(&mut self.state().discard_value);
-        self.emit_var(VarAction::Get, &name.name);
-        self.emit(instruction, &[]);
+        self.emit_var(VarAction::Get, &name.name)?;
+        self.emit(instruction, &[])?;
         if prefix {
-            self.emit(Opcode::Dup, &[]);
+            self.emit(Opcode::Dup, &[])?;
         }
-        self.emit_var(VarAction::Put, &name.name);
+        self.emit_var(VarAction::Put, &name.name)?;
         Ok(())
     }
 
@@ -9852,11 +10360,7 @@ impl Compiler {
     ///
     /// So `[1,,3]` and `[1,2,3]` are not two spellings of one program: the hole
     /// forces phase 2, and `[...a]` forces phase 3.
-    fn array_literal(
-        &mut self,
-        elements: &[Option<ArrayElement>],
-        span: Span,
-    ) -> Result<(), SyntaxError> {
+    fn array_literal(&mut self, elements: &[Option<ArrayElement>], span: Span) -> PResult<()> {
         let _ = span;
         let mut index: u32 = 0;
         let mut cursor = 0usize;
@@ -9870,7 +10374,7 @@ impl Compiler {
             index += 1;
             cursor += 1;
         }
-        self.emit(Opcode::ArrayFrom, &[Op::Int(index as i32)]);
+        self.emit(Opcode::ArrayFrom, &[Op::Int(index as i32)])?;
 
         // Phase 2: explicit indices, up to the first spread.
         let mut need_length = false;
@@ -9881,7 +10385,7 @@ impl Compiler {
             need_length = true;
             if let Some(ArrayElement::Expr(expression)) = element {
                 self.expr(expression)?;
-                self.emit_define_index(index);
+                self.emit_define_index(index)?;
                 need_length = false;
             }
             index += 1;
@@ -9891,9 +10395,12 @@ impl Compiler {
         if cursor >= elements.len() {
             if need_length {
                 // `define_field` cannot set `length`, which is not configurable.
-                self.emit(Opcode::Dup, &[]);
-                self.push_number(index as f64);
-                self.emit(Opcode::PutField, &[Op::Atom(Atom::from_text("length"))]);
+                self.emit(Opcode::Dup, &[])?;
+                self.push_number(index as f64)?;
+                self.emit(
+                    Opcode::PutField,
+                    &[Op::Atom(crate::alloc::try_atom_from_text("length")?)],
+                )?;
             }
             return Ok(());
         }
@@ -9904,47 +10411,53 @@ impl Compiler {
         // first spread still has to be reflected in `length`, and only the final
         // check can do it because the array is not finished until the tail is
         // appended.
-        self.push_number(index as f64);
+        self.push_number(index as f64)?;
         while let Some(element) = elements.get(cursor) {
             match element {
                 Some(ArrayElement::Spread(expression)) => {
                     // `append` copies an iterable and leaves the next index behind,
                     // so no `inc` is needed here.
                     self.expr(spread_argument(expression))?;
-                    self.emit(Opcode::Append, &[]);
+                    self.emit(Opcode::Append, &[])?;
                 }
                 None | Some(ArrayElement::Expr(_)) => {
                     need_length = true;
                     if let Some(ArrayElement::Expr(expression)) = element {
                         self.expr(expression)?;
-                        self.emit(Opcode::DefineArrayEl, &[]);
+                        self.emit(Opcode::DefineArrayEl, &[])?;
                         need_length = false;
                     }
-                    self.emit(Opcode::Inc, &[]);
+                    self.emit(Opcode::Inc, &[])?;
                 }
             }
             cursor += 1;
         }
         if need_length {
-            self.emit(Opcode::Dup1, &[]);
-            self.emit(Opcode::PutField, &[Op::Atom(Atom::from_text("length"))]);
+            self.emit(Opcode::Dup1, &[])?;
+            self.emit(
+                Opcode::PutField,
+                &[Op::Atom(crate::alloc::try_atom_from_text("length")?)],
+            )?;
         } else {
-            self.emit(Opcode::Drop, &[]);
+            self.emit(Opcode::Drop, &[])?;
         }
         Ok(())
     }
 
     /// `define_field` with an array-index atom, which is how phase 2 stores elements.
-    fn emit_define_index(&mut self, index: u32) {
+    fn emit_define_index(&mut self, index: u32) -> PResult<()> {
         self.emit(
             Opcode::DefineField,
-            &[Op::Atom(Atom::from_text(&index.to_string()))],
-        );
+            &[Op::Atom(crate::alloc::try_atom_from_text(
+                &crate::alloc::try_format(format_args!("{index}"))?,
+            )?)],
+        )?;
+        Ok(())
     }
 
     // -- functions ---------------------------------------------------------
 
-    fn compile_function(&mut self, func: &ast::Function) -> Result<CompiledFunction, SyntaxError> {
+    fn compile_function(&mut self, func: &ast::Function) -> PResult<CompiledFunction> {
         self.compile_function_with_name(func, false)
     }
 
@@ -9958,7 +10471,7 @@ impl Compiler {
         &mut self,
         func: &ast::Function,
         is_expression: bool,
-    ) -> Result<CompiledFunction, SyntaxError> {
+    ) -> PResult<CompiledFunction> {
         let kind = match (func.is_generator, func.is_async) {
             (false, false) => FunctionKind::Normal,
             (true, false) => FunctionKind::Generator,
@@ -9966,10 +10479,10 @@ impl Compiler {
             (true, true) => FunctionKind::AsyncGenerator,
         };
         let mut state = FnState::new(
-            func.name
-                .as_ref()
-                .map(|n| n.name.clone())
-                .unwrap_or_default(),
+            match func.name.as_ref() {
+                Some(n) => crate::alloc::try_string(&n.name)?,
+                None => String::new(),
+            },
             kind,
         );
         // The function's own mode, recorded by the parser. Inheriting the enclosing
@@ -9980,7 +10493,7 @@ impl Compiler {
         // chain names the enclosing `<with>` locals, which resolve outward into closure
         // variables exactly like any other captured binding.
         state.inherited_with_names = self.cur().with_names.len();
-        state.with_names = self.cur().with_names.clone();
+        state.with_names = (self.cur().with_names).try_clone()?;
         state.is_arrow = func.is_arrow;
         // Known before the body is compiled, so an lvalue can decide whether to pin its
         // reference before emitting the read. See [`FnState::eval_can_declare`].
@@ -10012,7 +10525,10 @@ impl Compiler {
                 target = inner;
             }
             if let PatternKind::Ident(name) = &target.kind {
-                state.parameter_names.push(name.name.clone());
+                crate::alloc::try_push(
+                    &mut state.parameter_names,
+                    crate::alloc::try_string(&name.name)?,
+                )?;
             }
         }
         // A function born inside a parameter list inherits the prohibition: it must not
@@ -10050,7 +10566,10 @@ impl Compiler {
         // A named *expression* binds its own name; a declaration's name is already
         // bound in the enclosing scope.
         state.self_name = if is_expression && !func.is_arrow {
-            func.name.as_ref().map(|n| n.name.clone())
+            match func.name.as_ref() {
+                Some(n) => Some(crate::alloc::try_string(&n.name)?),
+                None => None,
+            }
         } else {
             None
         };
@@ -10096,13 +10615,16 @@ impl Compiler {
                     // place in `args` — the runtime reads it by index — but loses the name,
                     // exactly as a pattern parameter's slot has none.
                     if let Some(earlier) = state.args.iter_mut().find(|arg| arg.name == name.name) {
-                        earlier.name = ANONYMOUS_BINDING.to_string();
+                        earlier.name = crate::alloc::try_string(ANONYMOUS_BINDING)?;
                     }
-                    state.args.push(VarDef::var(name.name.clone()));
+                    crate::alloc::try_push(
+                        &mut state.args,
+                        VarDef::var(crate::alloc::try_string(&name.name)?),
+                    )?;
                 }
                 None => {
-                    state.args.push(VarDef::var(ANONYMOUS_BINDING));
-                    prologue.push((index, param.clone()));
+                    crate::alloc::try_push(&mut state.args, VarDef::var(ANONYMOUS_BINDING))?;
+                    crate::alloc::try_push(&mut prologue, (index, (param).try_clone()?))?;
                 }
             }
         }
@@ -10120,7 +10642,7 @@ impl Compiler {
         state.defined_args = defined_args;
         state.param_prologue = prologue;
         let depth = self.stack.len();
-        self.stack.push(state);
+        crate::alloc::try_push(&mut self.stack, state)?;
         let result = self.compile_function_body(func);
         if result.is_err() {
             // A failed compile must not leave its `FnState` behind. Every caller
@@ -10132,10 +10654,7 @@ impl Compiler {
     }
 
     /// The body of a function, with its frame already pushed.
-    fn compile_function_body(
-        &mut self,
-        func: &ast::Function,
-    ) -> Result<CompiledFunction, SyntaxError> {
+    fn compile_function_body(&mut self, func: &ast::Function) -> PResult<CompiledFunction> {
         let body_key = func.params_span.end.offset as u64;
         // Where the body begins, in source order. The runtime needs this to tell a
         // closure created by a default expression from one the body creates — the two see
@@ -10143,7 +10662,7 @@ impl Compiler {
         // instruction shuffling that building the frame does. Positions are in source
         // order, so a comparison answers it.
         self.state().body_start = (func.params_span.end.line, func.params_span.end.column);
-        self.push_block(body_key, NO_PARENT);
+        self.push_block(body_key, NO_PARENT)?;
         self.state().body_block = body_key;
         // An arrow with an expression body has no statements; the expression is
         // its `return`. Building the statement here keeps one code path below, and
@@ -10152,7 +10671,7 @@ impl Compiler {
         // wrong function, which surfaces as an unrelated underflow later.
         let concise = match &func.body {
             js_parse::ast::FunctionBody::Expr(value) => Some(Stmt::new(
-                StmtKind::Return(Some(Node::from((**value).clone()))),
+                StmtKind::Return(Some(Node::from((**value).try_clone()?))),
                 value.span,
             )),
             js_parse::ast::FunctionBody::Block(_) => None,
@@ -10162,7 +10681,7 @@ impl Compiler {
             None => func
                 .body
                 .statements()
-                .ok_or_else(|| SyntaxError::new("unsupported function body", func.span))?,
+                .ok_or_else(|| fail("unsupported function body", func.span))?,
         };
         let prologue = std::mem::take(&mut self.state().param_prologue);
         let has_param_scope = self.cur().has_parameter_expressions;
@@ -10182,8 +10701,8 @@ impl Compiler {
                     if declared.contains(&name.name) {
                         continue;
                     }
-                    declared.push(name.name.clone());
-                    self.declare_param_binding(&name.name);
+                    crate::alloc::try_push(&mut declared, crate::alloc::try_string(&name.name)?)?;
+                    self.declare_param_binding(&name.name)?;
                 }
             }
         }
@@ -10195,7 +10714,10 @@ impl Compiler {
             let mut names = Vec::new();
             pattern.bound_names(&mut names);
             for name in names {
-                self.declare_var(&name.name.clone(), VarDef::var(name.name.clone()));
+                self.declare_var(
+                    &crate::alloc::try_string(&name.name)?,
+                    VarDef::var(crate::alloc::try_string(&name.name)?),
+                )?;
             }
         }
         self.hoist(body, body_key)?;
@@ -10205,27 +10727,27 @@ impl Compiler {
         match self.cur().ctor_kind {
             CtorKind::None => {}
             CtorKind::Base => {
-                self.begin_this_local();
-                self.emit(Opcode::CheckCtor, &[]);
+                self.begin_this_local()?;
+                self.emit(Opcode::CheckCtor, &[])?;
                 // Instance fields are installed at the top of a base constructor's body,
                 // before any statement — `class C { x = 1; constructor() { this.x } }` sees
                 // `1`. This used to be emitted at the *tail*, which made every field read
                 // `undefined` inside the constructor that declared it.
-                self.call_field_initialiser();
+                self.call_field_initialiser()?;
             }
             CtorKind::Derived => {
-                self.declare("this", VarDef::lexical("this"));
+                self.declare("this", VarDef::lexical("this"))?;
                 let slot = self.cur().vars.len() as u32 - 1;
-                self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(slot))]);
-                self.emit(Opcode::CheckCtor, &[]);
+                self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(slot))])?;
+                self.emit(Opcode::CheckCtor, &[])?;
             }
         }
         // Entering the parameter list: everything it binds starts in the dead zone.
         // The order is the reference's — it walks the scope chain, which is prepended, so
         // the bindings come out newest first.
-        for name in self.param_binding_names().into_iter().rev() {
+        for name in self.param_binding_names()?.into_iter().rev() {
             if let Some(slot) = self.param_binding_slot(&name) {
-                self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(slot))]);
+                self.emit(Opcode::SetLocUninitialized, &[Op::Slot(Slot::Loc(slot))])?;
             }
         }
         // The whole parameter list is one scope, and nothing in the body exists yet, so
@@ -10245,11 +10767,11 @@ impl Compiler {
                 match &pattern.kind {
                     // `...rest` collects what is left rather than reading one slot.
                     PatternKind::Rest(inner) => {
-                        self.emit(Opcode::Rest, &[Op::Int(index as i32)]);
+                        self.emit(Opcode::Rest, &[Op::Int(index as i32)])?;
                         self.destructure(inner, Some(kind))?;
                     }
                     _ => {
-                        self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))]);
+                        self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))])?;
                         self.destructure(pattern, Some(kind))?;
                     }
                 }
@@ -10263,39 +10785,39 @@ impl Compiler {
             };
             let target = self.param_binding_slot(&name.name);
             if matches!(param.kind, PatternKind::Rest(_)) {
-                self.emit(Opcode::Rest, &[Op::Int(index as i32)]);
+                self.emit(Opcode::Rest, &[Op::Int(index as i32)])?;
                 if let Some(slot) = target {
-                    self.emit(Opcode::SetLoc, &[Op::Slot(Slot::Loc(slot))]);
+                    self.emit(Opcode::SetLoc, &[Op::Slot(Slot::Loc(slot))])?;
                 }
                 // `put_arg` rather than `set_arg`: the array is the last thing on the
                 // stack and nothing keeps it. Named by hand because a name in the
                 // parameter list resolves to the parameter binding, and this store has to
                 // reach the *argument* — that is what the body reads.
-                self.emit(Opcode::PutArg, &[Op::Slot(Slot::Arg(index as u32))]);
+                self.emit(Opcode::PutArg, &[Op::Slot(Slot::Arg(index as u32))])?;
                 continue;
             }
             if let PatternKind::Assign { default, .. } = &param.kind {
-                self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))]);
-                let has_value = self.new_label();
-                self.emit(Opcode::Dup, &[]);
-                self.emit(Opcode::IsUndefined, &[]);
-                self.emit_jump(Opcode::IfFalse, has_value, &[]);
-                self.emit(Opcode::Drop, &[]);
+                self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))])?;
+                let has_value = self.new_label()?;
+                self.emit(Opcode::Dup, &[])?;
+                self.emit(Opcode::IsUndefined, &[])?;
+                self.emit_jump(Opcode::IfFalse, has_value, &[])?;
+                self.emit(Opcode::Drop, &[])?;
                 self.expr(default)?;
-                self.set_name_if_anonymous(default, &Wtf8::new(&name.name));
+                self.set_name_if_anonymous(default, &Wtf8::new(&name.name))?;
                 // The argument slot keeps the substituted value, because the *body* reads
                 // the slot rather than the parameter binding — so this store is named
                 // explicitly, like the rest parameter's.
-                self.emit(Opcode::SetArg, &[Op::Slot(Slot::Arg(index as u32))]);
+                self.emit(Opcode::SetArg, &[Op::Slot(Slot::Arg(index as u32))])?;
                 self.place_label(has_value);
                 if let Some(slot) = target {
-                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(slot))]);
+                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(slot))])?;
                 }
                 continue;
             }
             if let Some(slot) = target {
-                self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))]);
-                self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(slot))]);
+                self.emit(Opcode::GetArg, &[Op::Slot(Slot::Arg(index as u32))])?;
+                self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(slot))])?;
             }
         }
         // Copy the parameter scope into the body. A plain parameter needs nothing: the
@@ -10314,8 +10836,8 @@ impl Compiler {
                     let Some(body) = self.body_var_slot(&name.name) else {
                         continue;
                     };
-                    self.emit(Opcode::GetLocCheck, &[Op::Slot(Slot::Loc(slot))]);
-                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(body))]);
+                    self.emit(Opcode::GetLocCheck, &[Op::Slot(Slot::Loc(slot))])?;
+                    self.emit(Opcode::PutLoc, &[Op::Slot(Slot::Loc(body))])?;
                 }
             }
         }
@@ -10324,7 +10846,7 @@ impl Compiler {
         // Entering the body's own scope comes *after* the parameter list: the body's
         // `let`s are not in existence while the defaults run, and the reference emits
         // their `set_loc_uninitialized` only once the parameters are bound.
-        self.emit_scope_enter(body_key);
+        self.emit_scope_enter(body_key)?;
         // A generator starts suspended: `initial_yield` parks the body so that creating one
         // runs no body code until the first `next()`.
         //
@@ -10341,28 +10863,28 @@ impl Compiler {
         // body before it started, which is not fixable at run time: the suspension looks
         // exactly like a real `await`.
         if self.cur().kind.is_generator() {
-            self.emit(Opcode::InitialYield, &[]);
+            self.emit(Opcode::InitialYield, &[])?;
         }
         // Through `stmts`: the body is a block, and a `using` declaration in it is a
         // disposal region.
         self.stmts(body)?;
         // The implicit return only exists if control can actually get here: an
         // infinite loop never falls off the end.
-        if self.end_is_reachable() {
+        if self.end_is_reachable()? {
             if self.cur().is_suspending() {
                 // Falling off the end finishes the generator with `undefined`, and the
                 // value is what tells the resume machinery "completed" rather than
                 // "suspended".
-                self.emit(Opcode::Undefined, &[]);
-                self.emit(Opcode::ReturnAsync, &[]);
+                self.emit(Opcode::Undefined, &[])?;
+                self.emit(Opcode::ReturnAsync, &[])?;
             } else {
-                self.emit_class_constructor_tail();
+                self.emit_class_constructor_tail()?;
             }
         }
         // Resolution runs while this function is still on the stack: capturing a
         // variable from an enclosing function means reaching into that
         // function's state, which requires the whole chain to be present.
-        Ok(self.finish_current())
+        self.finish_current()
     }
 
     /// Move the bindings an `eval` can see of *enclosing* functions into this
@@ -10383,10 +10905,10 @@ impl Compiler {
     /// Runs after [`Compiler::materialize_eval_sites`], because the answer needs the
     /// final site tables: a `let` written *after* the eval-containing function in the
     /// enclosing body has to be visible, and its slot is not known before that.
-    fn forward_eval_captures(&mut self) {
+    fn forward_eval_captures(&mut self) -> PResult<()> {
         let current = self.stack.len() - 1;
         if self.stack[current].eval_sites.is_empty() {
-            return;
+            return Ok(());
         }
         /// One binding to forward, with everything phase 2 needs.
         struct Wanted {
@@ -10458,24 +10980,27 @@ impl Compiler {
                     };
                     (var.is_const, var.needs_check(), read_only)
                 };
-                wanted.push(Wanted {
-                    name: binding.name.clone(),
-                    owner_level,
-                    index,
-                    is_arg,
-                    is_const,
-                    is_lexical,
-                    read_only,
-                });
+                crate::alloc::try_push(
+                    &mut wanted,
+                    Wanted {
+                        name: (binding.name).try_clone()?,
+                        owner_level,
+                        index,
+                        is_arg,
+                        is_const,
+                        is_lexical,
+                        read_only,
+                    },
+                )?;
             }
         }
         if wanted.is_empty() {
-            return;
+            return Ok(());
         }
         // Phase 2: capture in the declaring frame, then forward outward. The first step
         // names the slot directly (`arg 0` / `loc 3`); each later one is a `Ref` to the
         // level before, because a function can only reach its own parent's frame.
-        let mut forwarded: Vec<(String, u32)> = Vec::with_capacity(wanted.len());
+        let mut forwarded: Vec<(String, u32)> = crate::alloc::try_vec_with_capacity(wanted.len())?;
         for item in &wanted {
             if item.is_arg {
                 if let Some(arg) = self.stack[item.owner_level]
@@ -10516,10 +11041,13 @@ impl Compiler {
                     item.is_lexical,
                     kind,
                     previous.1,
-                );
+                )?;
                 previous = (kind, final_index);
             }
-            forwarded.push((item.name.clone(), final_index));
+            crate::alloc::try_push(
+                &mut forwarded,
+                (crate::alloc::try_string(&item.name)?, final_index),
+            )?;
         }
         // Retarget every site entry the forwarding covers. `owner` is set to `0` because
         // it no longer means anything: `captured` is what the runtime reads.
@@ -10543,6 +11071,7 @@ impl Compiler {
                     .unwrap_or(0);
             }
         }
+        Ok(())
     }
 
     /// Put every binding of a function that contains a direct `eval` into a cell.
@@ -10572,25 +11101,25 @@ impl Compiler {
     /// A walk over the control-flow graph, using labels as instruction indices.
     /// The reference does the same thing to decide whether an implicit
     /// `return_undef` is needed.
-    fn end_is_reachable(&self) -> bool {
+    fn end_is_reachable(&self) -> PResult<bool> {
         let state = self.cur();
-        reachable_instructions(state, state.insns.len())[state.insns.len()]
+        Ok(reachable_instructions(state, state.insns.len())?[state.insns.len()])
     }
 
     /// Resolve and assemble the function on top of the compiler stack, then pop
     /// it.
-    fn finish_current(&mut self) -> CompiledFunction {
-        self.provide_param_arguments();
-        self.provide_arguments();
-        self.provide_this_local();
-        self.provide_new_target_local();
-        self.provide_home_object_local();
-        self.provide_active_func_local();
-        self.provide_self_name();
-        self.materialize_eval_sites();
-        self.forward_eval_captures();
+    fn finish_current(&mut self) -> PResult<CompiledFunction> {
+        self.provide_param_arguments()?;
+        self.provide_arguments()?;
+        self.provide_this_local()?;
+        self.provide_new_target_local()?;
+        self.provide_home_object_local()?;
+        self.provide_active_func_local()?;
+        self.provide_self_name()?;
+        self.materialize_eval_sites()?;
+        self.forward_eval_captures()?;
         self.capture_everything_for_eval();
-        let (mut resolved, resolved_pos) = resolve(&mut self.stack);
+        let (mut resolved, resolved_pos) = resolve(&mut self.stack)?;
         // Captured bindings need a reference cell; the count goes in the header so
         // the runtime knows how many cells to allocate on entry.
         let current = self.stack.len() - 1;
@@ -10606,12 +11135,12 @@ impl Compiler {
                 .count();
         self.stack[current].var_ref_count = captured as u32;
         // The scope chain is only final now that every binding is known.
-        rebuild_scope_chain(&mut self.stack[current]);
+        rebuild_scope_chain(&mut self.stack[current])?;
         let (code, stack_size, positions) =
-            assemble(&mut resolved, &resolved_pos, &mut self.stack[current]);
+            assemble(&mut resolved, &resolved_pos, &mut self.stack[current])?;
         let _ = &mut resolved;
         let mut state = self.stack.pop().expect("a function is being compiled");
-        CompiledFunction {
+        Ok(CompiledFunction {
             name: state.name,
             kind: state.kind,
             strict: state.strict,
@@ -10636,13 +11165,13 @@ impl Compiler {
             stack_size,
             var_ref_count: state.var_ref_count,
             positions,
-            source: self.function_source(state.span, state.line, state.column),
+            source: self.function_source(state.span, state.line, state.column)?,
             line: state.line,
             column: state.column,
             filename: None,
             eval_sites: state.eval_sites,
             module: state.module.take().map(Box::new),
-        }
+        })
     }
 }
 
@@ -10655,21 +11184,23 @@ impl Compiler {
 ///
 /// The links cannot be filled in while hoisting: `{ let a } let b` needs `a` to
 /// point at `b`, which is declared later in the source but earlier in the chain.
-fn rebuild_scope_chain(state: &mut FnState) {
+fn rebuild_scope_chain(state: &mut FnState) -> PResult<()> {
     // Block key -> level. Level 0 is the function scope, keyed by the sentinel so a
     // real block that happens to start at offset zero keeps its own level instead of
     // being merged into the function scope.
-    let mut levels: Vec<u64> = vec![FUNCTION_SCOPE];
+    let mut levels: Vec<u64> = crate::alloc::tvec![FUNCTION_SCOPE];
     // Parent keys by level, filled alongside `levels`; the parents are resolved to
     // levels once every block is registered.
-    let mut parent_keys: Vec<u64> = vec![FUNCTION_SCOPE];
-    let mut level_by_key: HashMap<u64, usize> = HashMap::with_capacity(state.blocks.len() + 1);
-    level_by_key.insert(FUNCTION_SCOPE, 0);
+    let mut parent_keys: Vec<u64> = crate::alloc::tvec![FUNCTION_SCOPE];
+    let mut level_by_key: HashMap<u64, usize> =
+        crate::alloc::try_map_with_capacity(state.blocks.len() + 1)?;
+    crate::alloc::try_map_insert(&mut level_by_key, FUNCTION_SCOPE, 0)?;
     for block in &state.blocks {
-        if let std::collections::hash_map::Entry::Vacant(entry) = level_by_key.entry(block.key) {
-            entry.insert(levels.len());
-            levels.push(block.key);
-            parent_keys.push(block.parent);
+        if !level_by_key.contains_key(&block.key) {
+            let level = levels.len();
+            crate::alloc::try_map_insert(&mut level_by_key, block.key, level)?;
+            crate::alloc::try_push(&mut levels, block.key)?;
+            crate::alloc::try_push(&mut parent_keys, block.parent)?;
         }
     }
     let level_of = |key: u64| -> usize { level_by_key.get(&key).copied().unwrap_or(0) };
@@ -10681,16 +11212,16 @@ fn rebuild_scope_chain(state: &mut FnState) {
     };
 
     // Own bindings per level, in declaration order.
-    let mut own: Vec<Vec<usize>> = vec![Vec::new(); levels.len()];
-    let keys: Vec<u64> = (0..state.vars.len())
-        .map(|index| {
-            state
-                .var_block
-                .get(index)
-                .copied()
-                .unwrap_or(FUNCTION_SCOPE)
-        })
-        .collect();
+    let mut own: Vec<Vec<usize>> = crate::alloc::tvec![Vec::new(); levels.len()];
+    let mut keys: Vec<u64> = Vec::new();
+    for index in 0..state.vars.len() {
+        let key = state
+            .var_block
+            .get(index)
+            .copied()
+            .unwrap_or(FUNCTION_SCOPE);
+        crate::alloc::try_push(&mut keys, key)?;
+    }
     for (index, key) in keys.into_iter().enumerate() {
         // The parameter scope is not a block: it is a level of its own with no parent,
         // assigned below. Letting it land in level 0 would chain the body's bindings onto
@@ -10705,20 +11236,23 @@ fn rebuild_scope_chain(state: &mut FnState) {
         // reference prints `let y [next:1]` with `e` at 1.
         if state.vars[index].is_lexical || state.vars[index].kind == crate::bytecode::VarKind::Catch
         {
-            own[level].push(index);
+            crate::alloc::try_push(&mut own[level], index)?;
         }
     }
 
     // A scope's chain is its own bindings in reverse declaration order followed
     // by the enclosing scope's chain.
-    let mut head = vec![-1i32; levels.len()];
+    let mut head = crate::alloc::tvec![-1i32; levels.len()];
     for level in 0..levels.len() {
         let inherited = if level == 0 {
             -1
         } else {
             head[parent_level(level)]
         };
-        let chain: Vec<usize> = own[level].iter().rev().copied().collect();
+        let mut chain: Vec<usize> = Vec::new();
+        for index in own[level].iter().rev() {
+            crate::alloc::try_push(&mut chain, *index)?;
+        }
         head[level] = chain.first().map_or(inherited, |first| *first as i32);
         for (position, &index) in chain.iter().enumerate() {
             let next = chain
@@ -10745,6 +11279,7 @@ fn rebuild_scope_chain(state: &mut FnState) {
         state.vars[index].scope_next = Some(previous.map_or(-2, |previous| previous as i32));
         previous = Some(index);
     }
+    Ok(())
 }
 
 /// This is where names become slots and where the temporal dead zone shows up in
@@ -10762,37 +11297,38 @@ type ResolvedInsn = Option<(Opcode, Vec<Op>)>;
 /// A resolved instruction paired with its position, which is what `assemble` consumes.
 type PositionedInsn = (Opcode, Vec<Op>);
 
-fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) {
+fn resolve(stack: &mut [FnState]) -> PResult<(Vec<ResolvedInsn>, Vec<Option<Position>>)> {
     let current = stack.len() - 1;
     // Dead-code elimination, on the symbolic form where labels are still
     // instruction indices. A `break` inside a loop leaves the trailing `goto`
     // unreachable, and a `return` leaves everything after it unreachable; the
     // reference drops both. Doing it here means the emitter never has to think
     // about reachability.
-    strip_empty_gosubs(stack, current);
-    eliminate_dead_code(stack, current);
+    strip_empty_gosubs(stack, current)?;
+    eliminate_dead_code(stack, current)?;
     let insns = std::mem::take(&mut stack[current].insns);
     // One entry per instruction, carried alongside: `insn_pos` is index-aligned with
     // `insns`, and every arm below pushes exactly one instruction, so the positions
     // stay aligned with `out`.
     let positions = std::mem::take(&mut stack[current].insn_pos);
-    let mut out: Vec<Option<(Opcode, Vec<Op>)>> = Vec::with_capacity(insns.len());
-    let mut out_pos: Vec<Option<Position>> = Vec::with_capacity(insns.len());
+    let mut out: Vec<Option<(Opcode, Vec<Op>)>> = crate::alloc::try_vec_with_capacity(insns.len())?;
+    let mut out_pos: Vec<Option<Position>> = crate::alloc::try_vec_with_capacity(insns.len())?;
     for (index, insn) in insns.iter().enumerate() {
         let pos = positions.get(index).copied().flatten();
-        out_pos.push(pos);
+        crate::alloc::try_push(&mut out_pos, pos)?;
         match insn {
             Insn::Fixed { op, operands } => {
-                let operands = operands
-                    .iter()
-                    .map(|operand| match operand {
-                        Op::Atom(atom) => {
-                            Op::AtomId(intern_atom_value(&mut stack[current], atom.clone()))
-                        }
-                        other => other.clone(),
-                    })
-                    .collect();
-                out.push(Some((*op, operands)));
+                let operands =
+                    crate::alloc::try_collect_result(operands.iter().map(
+                        |operand| match operand {
+                            Op::Atom(atom) => {
+                                let atom = atom.try_clone()?;
+                                Ok(Op::AtomId(intern_atom_value(&mut stack[current], atom)?))
+                            }
+                            other => other.try_clone(),
+                        },
+                    ))?;
+                crate::alloc::try_push(&mut out, Some((*op, operands)))?;
             }
             Insn::Var {
                 action,
@@ -10805,7 +11341,7 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                 // a later parameter is `get_loc_check` on an uninitialised slot — and it
                 // is also what keeps an assignment made inside a default away from the
                 // body, which sees a separate environment.
-                let slot = resolve_slot(stack, current, name, *block, *in_params);
+                let slot = resolve_slot(stack, current, name, *block, *in_params)?;
                 // A store to the name of a named function expression is special: the
                 // reference drops it in sloppy mode and throws in strict mode, because
                 // the binding is immutable but only *checked* when the body is strict.
@@ -10814,34 +11350,37 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                 // the store in the arrow too, not just in the function that owns the
                 // binding. Reaching the owner means walking the chain of closure
                 // entries, which is what `self_name_binding` does.
-                let self_name = matches!(action, VarAction::Put | VarAction::Set)
-                    .then(|| {
-                        // A local of this function is the common case and needs no
-                        // chain walk; only an access that resolves elsewhere can be
-                        // pointing at an enclosing function's name binding.
-                        if let Slot::Loc(index) = slot {
-                            stack[current]
-                                .vars
-                                .get(index as usize)
-                                .filter(|var| var.kind == VarKind::FunctionName)
-                                .map(|var| var.is_const)
-                        } else {
-                            self_name_binding(stack, current, name, *block)
-                        }
-                    })
-                    .flatten();
-                if let Some(is_const) = self_name {
-                    out.push(Some(if is_const {
-                        (
-                            Opcode::ThrowError,
-                            vec![
-                                Op::AtomId(intern_atom(&mut stack[current], name)),
-                                Op::Int(0),
-                            ],
-                        )
+                let self_name = if matches!(action, VarAction::Put | VarAction::Set) {
+                    // A local of this function is the common case and needs no
+                    // chain walk; only an access that resolves elsewhere can be
+                    // pointing at an enclosing function's name binding.
+                    if let Slot::Loc(index) = slot {
+                        stack[current]
+                            .vars
+                            .get(index as usize)
+                            .filter(|var| var.kind == VarKind::FunctionName)
+                            .map(|var| var.is_const)
                     } else {
-                        (Opcode::Drop, Vec::new())
-                    }));
+                        self_name_binding(stack, current, name, *block)?
+                    }
+                } else {
+                    None
+                };
+                if let Some(is_const) = self_name {
+                    crate::alloc::try_push(
+                        &mut out,
+                        Some(if is_const {
+                            (
+                                Opcode::ThrowError,
+                                crate::alloc::tvec![
+                                    Op::AtomId(intern_atom(&mut stack[current], name)?),
+                                    Op::Int(0),
+                                ],
+                            )
+                        } else {
+                            (Opcode::Drop, Vec::new())
+                        }),
+                    )?;
                     continue;
                 }
                 if *action == VarAction::MakeRef {
@@ -10865,21 +11404,21 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                         _ => {}
                     }
                 }
-                let (opcode, mut operands) = variable_instruction(stack, current, *action, slot);
+                let (opcode, mut operands) = variable_instruction(stack, current, *action, slot)?;
                 if *action == VarAction::MakeRef {
                     // Operand 0 is the placeholder `variable_instruction` could not fill
                     // in; the name is in hand here, and it has to be *interned* — this arm
                     // bypasses `Insn::Fixed`, which is where `Op::Atom` normally becomes an
                     // `Op::AtomId`.
-                    operands[0] = Op::AtomId(intern_atom(&mut stack[current], name));
+                    operands[0] = Op::AtomId(intern_atom(&mut stack[current], name)?);
                 }
-                out.push(Some((opcode, operands)));
+                crate::alloc::try_push(&mut out, Some((opcode, operands)))?;
             }
             Insn::CloseCaptured { name, block } => {
                 // The block matters: a loop variable is scoped to the `for` head's own
                 // block, so resolving it against block 0 would miss it entirely and
                 // silently emit nothing.
-                let slot = resolve_slot(stack, current, name, *block, false);
+                let slot = resolve_slot(stack, current, name, *block, false)?;
                 // Only a local with a reference cell has anything to close. A global
                 // or a never-captured local resolves to no instruction at all, which
                 // keeps the bytecode identical to the reference's.
@@ -10889,9 +11428,12 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                         .get(index as usize)
                         .is_some_and(|v| v.is_captured)
                 {
-                    out.push(Some((Opcode::CloseLoc, vec![Op::Slot(slot)])));
+                    crate::alloc::try_push(
+                        &mut out,
+                        Some((Opcode::CloseLoc, crate::alloc::tvec![Op::Slot(slot)])),
+                    )?;
                 } else {
-                    out.push(None);
+                    crate::alloc::try_push(&mut out, None)?;
                 }
             }
             Insn::DeleteVar { name, block } => {
@@ -10906,21 +11448,24 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
                 // `eval("var x; delete x")` answer `false`
                 // (`eval-code/direct/var-env-var-init-local-new-delete`).
                 if matches!(
-                    resolve_slot(stack, current, name, *block, false),
+                    resolve_slot(stack, current, name, *block, false)?,
                     Slot::Global(_) | Slot::GlobalDecl(_)
                 ) {
-                    let atom = intern_atom(&mut stack[current], name);
-                    out.push(Some((Opcode::DeleteVar, vec![Op::AtomId(atom)])));
+                    let atom = intern_atom(&mut stack[current], name)?;
+                    crate::alloc::try_push(
+                        &mut out,
+                        Some((Opcode::DeleteVar, crate::alloc::tvec![Op::AtomId(atom)])),
+                    )?;
                 } else {
-                    out.push(Some((Opcode::PushFalse, Vec::new())));
+                    crate::alloc::try_push(&mut out, Some((Opcode::PushFalse, Vec::new())))?;
                 }
             }
-            Insn::Dead => out.push(None),
+            Insn::Dead => crate::alloc::try_push(&mut out, None)?,
         }
     }
     // Which label (if any) sits on each instruction, so the jump patterns can
     // tell whether they would cross a jump target.
-    let mut label_at: Vec<Option<u32>> = vec![None; out.len() + 1];
+    let mut label_at: Vec<Option<u32>> = crate::alloc::tvec![None; out.len() + 1];
     for (id, placed) in stack[current].labels.iter().enumerate() {
         if let Some(index) = *placed
             && index < label_at.len()
@@ -10936,8 +11481,8 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
         }
         eprintln!("label_at: {label_at:?}");
     }
-    peephole(&mut out, &label_at, &stack[current].labels);
-    (out, out_pos)
+    peephole(&mut out, &label_at, &stack[current].labels)?;
+    Ok((out, out_pos))
 }
 
 /// Find where `name` lives, capturing it in an enclosing function when needed.
@@ -10954,7 +11499,7 @@ fn resolve(stack: &mut [FnState]) -> (Vec<ResolvedInsn>, Vec<Option<Position>>) 
 /// parent's entry, which is why `function f(){ g(); }` shows `[global_ref0]`
 /// rather than `[global]`.
 /// The lexical blocks enclosing `block`, innermost first.
-fn block_chain(state: &FnState, block: u64) -> Vec<u64> {
+fn block_chain(state: &FnState, block: u64) -> PResult<Vec<u64>> {
     let mut chain = Vec::new();
     let mut current = Some(block);
     while let Some(key) = current {
@@ -10964,10 +11509,10 @@ fn block_chain(state: &FnState, block: u64) -> Vec<u64> {
         if key == NO_PARENT || chain.contains(&key) {
             break;
         }
-        chain.push(key);
+        crate::alloc::try_push(&mut chain, key)?;
         current = state.blocks.iter().find(|b| b.key == key).map(|b| b.parent);
     }
-    chain
+    Ok(chain)
 }
 
 /// The `const`-ness of a named function expression's own name, if `name` resolves to one.
@@ -10975,35 +11520,55 @@ fn block_chain(state: &FnState, block: u64) -> Vec<u64> {
 /// The binding may be several functions away: an arrow nested in `function myfunc`
 /// reaches `myfunc` through a chain of closure entries, so finding out *what* it names
 /// means following `Ref` entries down and then reading the owning function's var table.
-fn self_name_binding(stack: &[FnState], current: usize, name: &str, block: u64) -> Option<bool> {
-    let state = stack.get(current)?;
+fn self_name_binding(
+    stack: &[FnState],
+    current: usize,
+    name: &str,
+    block: u64,
+) -> PResult<Option<bool>> {
+    let Some(state) = stack.get(current) else {
+        return Ok(None);
+    };
     // A parameter shadows everything and is never a function-expression name.
     if state.args.iter().any(|arg| arg.name == name) {
-        return None;
+        return Ok(None);
     }
     // A local of this very function: the answer is in its var table.
-    if let Some(index) = local_slot_index(state, name, block) {
-        let var = state.vars.get(index)?;
-        return (var.kind == VarKind::FunctionName).then_some(var.is_const);
+    if let Some(index) = local_slot_index(state, name, block)? {
+        let Some(var) = state.vars.get(index) else {
+            return Ok(None);
+        };
+        return Ok((var.kind == VarKind::FunctionName).then_some(var.is_const));
     }
     // Otherwise the name lives further out, and the closure entry says how to get
     // there. `Local` names the owner's slot directly; `Ref` names the next level's
     // closure entry, so the walk continues downwards.
     let mut level = current;
-    let mut index = state
+    let Some(mut index) = state
         .closure_vars
         .iter()
-        .position(|closure| closure.name == name)?;
+        .position(|closure| closure.name == name)
+    else {
+        return Ok(None);
+    };
     loop {
-        let state = stack.get(level)?;
-        let closure = state.closure_vars.get(index)?;
+        let Some(state) = stack.get(level) else {
+            return Ok(None);
+        };
+        let Some(closure) = state.closure_vars.get(index) else {
+            return Ok(None);
+        };
         match closure.closure_type {
             ClosureType::Local => {
-                let owner = stack.get(level.checked_sub(1)?)?;
-                let var = owner.vars.get(closure.var_idx as usize)?;
-                return (var.kind == VarKind::FunctionName).then_some(var.is_const);
+                let Some(owner) = level.checked_sub(1).and_then(|level| stack.get(level)) else {
+                    return Ok(None);
+                };
+                let Some(var) = owner.vars.get(closure.var_idx as usize) else {
+                    return Ok(None);
+                };
+                return Ok((var.kind == VarKind::FunctionName).then_some(var.is_const));
             }
-            ClosureType::Arg => return None,
+            ClosureType::Arg => return Ok(None),
             ClosureType::Ref => {
                 level -= 1;
                 index = closure.var_idx as usize;
@@ -11013,31 +11578,31 @@ fn self_name_binding(stack: &[FnState], current: usize, name: &str, block: u64) 
             | ClosureType::GlobalDecl
             | ClosureType::GlobalRef
             | ClosureType::ModuleDecl
-            | ClosureType::ModuleImport => return None,
+            | ClosureType::ModuleImport => return Ok(None),
         }
     }
 }
 
 /// The index of `name`'s binding in `state`, looked up the way [`resolve_slot`] does.
-fn local_slot_index(state: &FnState, name: &str, block: u64) -> Option<usize> {
-    block_chain(state, block).into_iter().find_map(|scope| {
+fn local_slot_index(state: &FnState, name: &str, block: u64) -> PResult<Option<usize>> {
+    Ok(block_chain(state, block)?.into_iter().find_map(|scope| {
         state.vars.iter().enumerate().find_map(|(index, var)| {
             (var.name == name && state.var_block.get(index).copied() == Some(scope))
                 .then_some(index)
         })
-    })
+    }))
 }
 
 /// Declare `name` as a binding of `state`'s parameter scope, returning its slot.
-fn declare_param_var_at(state: &mut FnState, name: &str) -> u32 {
+fn declare_param_var_at(state: &mut FnState, name: &str) -> PResult<u32> {
     if let Some(index) = state.vars.iter().enumerate().position(|(index, var)| {
         var.name == name && state.var_block.get(index).copied() == Some(PARAM_SCOPE)
     }) {
-        return index as u32;
+        return Ok(index as u32);
     }
-    state.var_block.push(PARAM_SCOPE);
-    state.vars.push(VarDef::var(name));
-    state.vars.len() as u32 - 1
+    crate::alloc::try_push(&mut state.var_block, PARAM_SCOPE)?;
+    crate::alloc::try_push(&mut state.vars, VarDef::var(name))?;
+    Ok(state.vars.len() as u32 - 1)
 }
 
 /// The name a parameter binds straight from its argument slot, if it has one.
@@ -11121,7 +11686,7 @@ fn resolve_slot(
     name: &str,
     block: u64,
     in_params: bool,
-) -> Slot {
+) -> PResult<Slot> {
     // The parameter list's own bindings. They are consulted first because they shadow
     // the argument slots they were copied from: `function f(a = 1, p = () => a)` keeps
     // `a` in the parameter scope, so a closure made there reads the parameter even after
@@ -11136,7 +11701,7 @@ fn resolve_slot(
                     && stack[current].var_block.get(index).copied() == Some(PARAM_SCOPE)
             })
     {
-        return Slot::Loc(index as u32);
+        return Ok(Slot::Loc(index as u32));
     }
     // A name can be bound more than once: two `catch` parameters in nested
     // handlers are two slots. The binding that wins is the one whose scope encloses
@@ -11148,7 +11713,7 @@ fn resolve_slot(
     // The block walk comes *before* the argument slots, because a block may shadow a
     // parameter: `function f(a){ { let a = 2 } }` writes the inner `a`, and the argument
     // slot is only the answer once nothing nearer claims the name.
-    let chain = block_chain(&stack[current], block);
+    let chain = block_chain(&stack[current], block)?;
     for scope in &chain {
         let found = stack[current]
             .vars
@@ -11159,13 +11724,13 @@ fn resolve_slot(
             })
             .map(|(index, _)| index);
         if let Some(index) = found {
-            return Slot::Loc(index as u32);
+            return Ok(Slot::Loc(index as u32));
         }
     }
     // A parameter, which is neither block-scoped nor a plain function-scope `var`: it has
     // its own slot, and `var` of the same name in the body is the same binding.
     if let Some(index) = stack[current].args.iter().position(|a| a.name == name) {
-        return Slot::Arg(index as u32);
+        return Ok(Slot::Arg(index as u32));
     }
     // Function-scope bindings — `var` and function declarations — are recorded with
     // the sentinel block `0`, which no real scope uses, so the walk above cannot see
@@ -11187,14 +11752,17 @@ fn resolve_slot(
         })
         .map(|(index, _)| index);
     if let Some(index) = function_scoped {
-        return Slot::Loc(index as u32);
+        return Ok(Slot::Loc(index as u32));
     }
     if let Some(index) = stack[current]
         .closure_vars
         .iter()
         .position(|c| c.name == name)
     {
-        return slot_for_closure(&stack[current].closure_vars[index], index as u32);
+        return Ok(slot_for_closure(
+            &stack[current].closure_vars[index],
+            index as u32,
+        ));
     }
 
     for owner in (0..current).rev() {
@@ -11216,7 +11784,7 @@ fn resolve_slot(
         let created_in_params = stack
             .get(owner + 1)
             .is_some_and(|child| child.created_in_params);
-        let mut visible_blocks = block_chain(&stack[owner], entry);
+        let mut visible_blocks = block_chain(&stack[owner], entry)?;
         if created_in_params {
             let body = stack[owner].body_block;
             visible_blocks.retain(|block| *block != body);
@@ -11315,14 +11883,17 @@ fn resolve_slot(
             // caught the same way, which is why `provide_self_name` only has to add
             // the prologue.
             let strict = stack[owner].strict;
-            stack[owner].var_block.push(FUNCTION_SCOPE);
-            stack[owner].vars.push(VarDef {
-                kind: VarKind::FunctionName,
-                // In strict mode the name is immutable, so a store raises; sloppy
-                // mode drops the store instead (see `variable_instruction`).
-                is_const: strict,
-                ..VarDef::var(name)
-            });
+            crate::alloc::try_push(&mut stack[owner].var_block, FUNCTION_SCOPE)?;
+            crate::alloc::try_push(
+                &mut stack[owner].vars,
+                VarDef {
+                    kind: VarKind::FunctionName,
+                    // In strict mode the name is immutable, so a store raises; sloppy
+                    // mode drops the store instead (see `variable_instruction`).
+                    is_const: strict,
+                    ..VarDef::var(name)
+                },
+            )?;
             let index = stack[owner].vars.len() as u32 - 1;
             Some(Found::Local(ClosureType::Local, index, strict, false))
         } else if let Some(index) = stack[owner]
@@ -11391,18 +11962,21 @@ fn resolve_slot(
                 (ClosureType::Arg | ClosureType::Local, level) if level == owner + 1 => previous.0,
                 _ => ClosureType::Ref,
             };
-            let index = ensure_closure(stack, level, name, is_const, is_lexical, kind, previous.1);
+            let index = ensure_closure(stack, level, name, is_const, is_lexical, kind, previous.1)?;
             previous = (kind, index);
         }
         let index = previous.1;
-        return slot_for_closure(&stack[current].closure_vars[index as usize], index);
+        return Ok(slot_for_closure(
+            &stack[current].closure_vars[index as usize],
+            index,
+        ));
     }
 
     // Declared nowhere: a dynamic global lookup, which sloppy mode may satisfy by
     // creating a property. The top-level function holds the entry.
     let mut previous = (
         ClosureType::Global,
-        ensure_closure(stack, 0, name, false, false, ClosureType::Global, 0),
+        ensure_closure(stack, 0, name, false, false, ClosureType::Global, 0)?,
     );
     for level in 1..=current {
         let index = ensure_closure(
@@ -11413,10 +11987,10 @@ fn resolve_slot(
             false,
             ClosureType::GlobalRef,
             previous.1,
-        );
+        )?;
         previous = (ClosureType::GlobalRef, index);
     }
-    Slot::Global(previous.1)
+    Ok(Slot::Global(previous.1))
 }
 
 /// What an outward search turned up.
@@ -11438,25 +12012,28 @@ fn ensure_closure(
     is_lexical: bool,
     closure_type: ClosureType,
     var_idx: u32,
-) -> u32 {
+) -> PResult<u32> {
     if let Some(index) = stack[level]
         .closure_vars
         .iter()
         .position(|c| c.name == name)
     {
-        return index as u32;
+        return Ok(index as u32);
     }
-    stack[level].closure_vars.push(ClosureVar {
-        name: name.to_string(),
-        is_const,
-        is_lexical,
-        // Only a declaration in the script's own scope can be one, and that path records
-        // it directly (`declare_global`); a capture of it forwards the name, not the kind.
-        is_function_decl: false,
-        closure_type,
-        var_idx: var_idx as u16,
-    });
-    stack[level].closure_vars.len() as u32 - 1
+    crate::alloc::try_push(
+        &mut stack[level].closure_vars,
+        ClosureVar {
+            name: crate::alloc::try_string(name)?,
+            is_const,
+            is_lexical,
+            // Only a declaration in the script's own scope can be one, and that path records
+            // it directly (`declare_global`); a capture of it forwards the name, not the kind.
+            is_function_decl: false,
+            closure_type,
+            var_idx: var_idx as u16,
+        },
+    )?;
+    Ok(stack[level].closure_vars.len() as u32 - 1)
 }
 
 fn slot_for_closure(closure: &ClosureVar, index: u32) -> Slot {
@@ -11483,7 +12060,7 @@ fn variable_instruction(
     current: usize,
     action: VarAction,
     slot: Slot,
-) -> (Opcode, Vec<Op>) {
+) -> PResult<(Opcode, Vec<Op>)> {
     let lexical = match slot {
         Slot::Loc(index) => stack[current]
             .vars
@@ -11495,7 +12072,7 @@ fn variable_instruction(
             .is_some_and(|c| c.is_lexical),
         _ => false,
     };
-    let operand = vec![Op::Slot(slot)];
+    let operand = crate::alloc::tvec![Op::Slot(slot)];
     // `make_*_ref` carries the name as well as the slot: the reference's runtime resolution
     // consults the names a direct `eval` has declared in this frame, which is a by-name
     // question, so the atom cannot be dropped. `variable_instruction` never sees the name, so
@@ -11512,24 +12089,27 @@ fn variable_instruction(
         | Slot::Global(index)
         | Slot::GlobalDecl(index) => index,
     };
-    let ref_operand = vec![Op::AtomId(0), Op::Int(ref_slot as i32)];
-    match (action, slot) {
+    let ref_operand = crate::alloc::tvec![Op::AtomId(0), Op::Int(ref_slot as i32)];
+    Ok(match (action, slot) {
         (VarAction::Get, Slot::Loc(index)) => (
             if lexical {
                 Opcode::GetLocCheck
             } else {
                 Opcode::GetLoc
             },
-            vec![Op::Slot(Slot::Loc(index))],
+            crate::alloc::tvec![Op::Slot(Slot::Loc(index))],
         ),
-        (VarAction::Get, Slot::Arg(index)) => (Opcode::GetArg, vec![Op::Slot(Slot::Arg(index))]),
+        (VarAction::Get, Slot::Arg(index)) => (
+            Opcode::GetArg,
+            crate::alloc::tvec![Op::Slot(Slot::Arg(index))],
+        ),
         (VarAction::Get, Slot::VarRef(index)) => (
             if lexical {
                 Opcode::GetVarRefCheck
             } else {
                 Opcode::GetVarRef
             },
-            vec![Op::Slot(Slot::VarRef(index))],
+            crate::alloc::tvec![Op::Slot(Slot::VarRef(index))],
         ),
         (VarAction::Get, Slot::Global(_)) => (Opcode::GetVar, operand),
         (VarAction::Get, Slot::GlobalDecl(_)) => (Opcode::GetVar, operand),
@@ -11545,7 +12125,7 @@ fn variable_instruction(
             } else {
                 Opcode::GetLoc
             },
-            vec![Op::Slot(Slot::Loc(index))],
+            crate::alloc::tvec![Op::Slot(Slot::Loc(index))],
         ),
         (VarAction::GetUndef, Slot::Arg(_)) => (Opcode::GetArg, operand),
         (VarAction::GetUndef, Slot::VarRef(index)) => (
@@ -11554,7 +12134,7 @@ fn variable_instruction(
             } else {
                 Opcode::GetVarRef
             },
-            vec![Op::Slot(Slot::VarRef(index))],
+            crate::alloc::tvec![Op::Slot(Slot::VarRef(index))],
         ),
         (VarAction::GetUndef, Slot::Global(_) | Slot::GlobalDecl(_)) => {
             (Opcode::GetVarUndef, operand)
@@ -11625,13 +12205,14 @@ fn variable_instruction(
         (VarAction::MakeRef, Slot::Loc(_)) => (Opcode::MakeLocRef, ref_operand),
         (VarAction::MakeRef, Slot::Arg(_)) => (Opcode::MakeArgRef, ref_operand),
         (VarAction::MakeRef, Slot::VarRef(_)) => (Opcode::MakeVarRefRef, ref_operand),
-        (VarAction::MakeRef, Slot::Global(_) | Slot::GlobalDecl(_)) => {
-            (Opcode::MakeVarRef, vec![ref_operand[0].clone()])
-        }
+        (VarAction::MakeRef, Slot::Global(_) | Slot::GlobalDecl(_)) => (
+            Opcode::MakeVarRef,
+            crate::alloc::tvec![(ref_operand[0]).try_clone()?],
+        ),
         // Reading through a reference does not consult the binding at all — the reference
         // already points at it — so the slot plays no part.
         (VarAction::GetRef, _) => (Opcode::GetRefValue, Vec::new()),
-    }
+    })
 }
 
 /// The instruction-rewriting pass.
@@ -11644,8 +12225,8 @@ fn peephole(
     insns: &mut [Option<(Opcode, Vec<Op>)>],
     label_at: &[Option<u32>],
     placed: &[Option<usize>],
-) {
-    fold_dup_patterns(insns, label_at);
+) -> PResult<()> {
+    fold_dup_patterns(insns, label_at)?;
 
     // `drop` before `return_undef` is dead: the return discards the whole frame
     // anyway. This runs *after* the `dup` folds, because a `dup; put; drop` there
@@ -11675,17 +12256,17 @@ fn peephole(
     // reference sees: `code_match` reads the bytecode buffer as it was on entry to
     // the pass, so a rule never observes what an earlier rule removed. Gathering
     // every deletion first and applying them together reproduces that.
-    let snapshot: Vec<Option<Opcode>> = insns
-        .iter()
-        .map(|entry| entry.as_ref().map(|(op, _)| *op))
-        .collect();
+    let mut snapshot: Vec<Option<Opcode>> = Vec::new();
+    for entry in insns.iter() {
+        crate::alloc::try_push(&mut snapshot, entry.as_ref().map(|(op, _)| *op))?;
+    }
     // The next instruction that is still there. Holes left by dead-code
     // elimination are not instructions, so a rule looks past them.
     let next_op = |index: usize| -> Option<usize> {
         (index + 1..snapshot.len()).find(|position| snapshot[*position].is_some())
     };
 
-    let mut doomed = vec![false; insns.len()];
+    let mut doomed = crate::alloc::tvec![false; insns.len()];
     for index in 0..insns.len() {
         // A constant pushed only to be dropped does nothing at all. This is what a
         // comma expression with a literal left operand compiles to — `(0, f)()` — and
@@ -11734,7 +12315,7 @@ fn peephole(
     // a conditional even though folding leaves it pointing at the next
     // instruction.
     for (index, entry) in insns.iter_mut().enumerate() {
-        let Some((op, operands)) = entry.clone() else {
+        let Some((op, operands)) = (entry).try_clone()? else {
             continue;
         };
         if !matches!(op, Opcode::IfTrue | Opcode::IfFalse) {
@@ -11749,21 +12330,21 @@ fn peephole(
     }
 
     // A constant condition is decided here rather than at run time.
-    fold_constant_conditions(insns, label_at);
+    fold_constant_conditions(insns, label_at)?;
     // The conditional folding below is about pairs of *real* branches, so it runs
     // before a jump to the next instruction is dropped: `do { … if (c) continue }
     // while (t)` puts `continue` exactly on the condition, and the reference inverts
     // the branch first and only then notices the jump goes nowhere.
-    fold_conditional_jumps(insns, label_at, placed);
+    fold_conditional_jumps(insns, label_at, placed)?;
 
     // A jump whose destination is the very next instruction does nothing, which is
     // what constant folding leaves behind for `while (1) { … }`.
-    remove_jump_to_next(insns, placed);
+    remove_jump_to_next(insns, placed)?;
 
     // `put_x(n) get_x(n)` -> `set_x(n)`, which is what a declaration followed by
     // a use of the same variable boils down to.
     for index in 0..insns.len() {
-        let Some((put_op, _)) = insns[index].clone() else {
+        let Some((put_op, _)) = (insns[index]).try_clone()? else {
             continue;
         };
         if !is_foldable_put(put_op) {
@@ -11785,6 +12366,7 @@ fn peephole(
         insns[index] = Some((set_form_of(put_op), get_operands));
         insns[index + 1] = None;
     }
+    Ok(())
 }
 
 /// Drop `gosub`s that call an empty subroutine.
@@ -11794,7 +12376,7 @@ fn peephole(
 /// finalizer plumbing: the finalizer block is empty, its first instruction is
 /// `ret`, and every `gosub` to it disappears — leaving the `ret` unreachable, which
 /// [`eliminate_dead_code`] then removes.
-fn strip_empty_gosubs(stack: &mut [FnState], current: usize) {
+fn strip_empty_gosubs(stack: &mut [FnState], current: usize) -> PResult<()> {
     let state = &stack[current];
     let mut targets = Vec::new();
     for insn in &state.insns {
@@ -11803,29 +12385,30 @@ fn strip_empty_gosubs(stack: &mut [FnState], current: usize) {
             && let Some(id) = label_id(operands)
             && let Some(target) = state.labels.get(id as usize).copied().flatten()
         {
-            targets.push(target);
+            crate::alloc::try_push(&mut targets, target)?;
         }
     }
-    let empty: Vec<usize> = targets
-        .into_iter()
-        .filter(|target| {
-            stack[current]
-                .insns
-                .get(*target)
-                .map(|insn| {
-                    matches!(
-                        insn,
-                        Insn::Fixed {
-                            op: Opcode::Ret,
-                            ..
-                        }
-                    )
-                })
-                .unwrap_or(false)
-        })
-        .collect();
+    let mut empty: Vec<usize> = Vec::new();
+    for target in targets {
+        let is_ret = stack[current]
+            .insns
+            .get(target)
+            .map(|insn| {
+                matches!(
+                    insn,
+                    Insn::Fixed {
+                        op: Opcode::Ret,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(false);
+        if is_ret {
+            crate::alloc::try_push(&mut empty, target)?;
+        }
+    }
     if empty.is_empty() {
-        return;
+        return Ok(());
     }
     for insn in stack[current].insns.iter_mut() {
         if let Insn::Fixed { op, operands } = insn
@@ -11837,16 +12420,18 @@ fn strip_empty_gosubs(stack: &mut [FnState], current: usize) {
             *insn = Insn::Dead;
         }
     }
+    Ok(())
 }
 
 /// Replace unreachable instructions with [`Insn::Dead`].
-fn eliminate_dead_code(stack: &mut [FnState], current: usize) {
-    let reachable = reachable_instructions(&stack[current], stack[current].insns.len());
+fn eliminate_dead_code(stack: &mut [FnState], current: usize) -> PResult<()> {
+    let reachable = reachable_instructions(&stack[current], stack[current].insns.len())?;
     for (index, insn) in stack[current].insns.iter_mut().enumerate() {
         if !reachable[index] {
             *insn = Insn::Dead;
         }
     }
+    Ok(())
 }
 
 /// Mark every instruction index reachable from the entry, plus the index one past
@@ -11855,9 +12440,9 @@ fn eliminate_dead_code(stack: &mut [FnState], current: usize) {
 /// `seen[len]` answers "can control reach the end of this function", and the
 /// entries before it identify dead code. Both DCE and the implicit-return decision
 /// read the same result, which keeps them from disagreeing.
-fn reachable_instructions(state: &FnState, count: usize) -> Vec<bool> {
-    let mut seen = vec![false; count + 1];
-    let mut worklist = vec![0usize];
+fn reachable_instructions(state: &FnState, count: usize) -> PResult<Vec<bool>> {
+    let mut seen = crate::alloc::tvec![false; count + 1];
+    let mut worklist = crate::alloc::tvec![0usize];
     while let Some(index) = worklist.pop() {
         if index > count || seen[index] {
             continue;
@@ -11871,7 +12456,7 @@ fn reachable_instructions(state: &FnState, count: usize) -> Vec<bool> {
             // A variable access never transfers control, and a removed
             // instruction is only reachable if it is already marked.
             Insn::Var { .. } | Insn::CloseCaptured { .. } | Insn::DeleteVar { .. } | Insn::Dead => {
-                worklist.push(index + 1);
+                crate::alloc::try_push(&mut worklist, index + 1)?;
                 continue;
             }
         };
@@ -11895,32 +12480,34 @@ fn reachable_instructions(state: &FnState, count: usize) -> Vec<bool> {
             // it, or dead-code elimination would delete every handler.
             Opcode::Catch => {
                 if let Some(target) = placed_label(state, operands) {
-                    worklist.push(target);
+                    crate::alloc::try_push(&mut worklist, target)?;
                 }
-                worklist.push(index + 1);
+                crate::alloc::try_push(&mut worklist, index + 1)?;
             }
             // A `gosub` calls a subroutine and then continues, so both edges count.
             Opcode::Gosub => {
                 if let Some(target) = placed_label(state, operands) {
-                    worklist.push(target);
+                    crate::alloc::try_push(&mut worklist, target)?;
                 }
-                worklist.push(index + 1);
+                crate::alloc::try_push(&mut worklist, index + 1)?;
             }
             Opcode::Goto => {
                 if let Some(target) = placed_label(state, operands) {
-                    worklist.push(target);
+                    crate::alloc::try_push(&mut worklist, target)?;
                 }
             }
             Opcode::IfTrue | Opcode::IfFalse => {
                 if let Some(target) = placed_label(state, operands) {
-                    worklist.push(target);
+                    crate::alloc::try_push(&mut worklist, target)?;
                 }
-                worklist.push(index + 1);
+                crate::alloc::try_push(&mut worklist, index + 1)?;
             }
-            _ => worklist.push(index + 1),
+            _ => {
+                crate::alloc::try_push(&mut worklist, index + 1)?;
+            }
         }
     }
-    seen
+    Ok(seen)
 }
 
 /// The instruction index a jump operand points at, resolved through the label
@@ -11980,9 +12567,12 @@ fn constant_truth(op: Opcode, operands: &[Op]) -> Option<bool> {
 ///
 /// Two instructions become one, so the slot the test occupied is left empty rather
 /// than shifting everything after it: labels have already been resolved to indices.
-fn fold_constant_conditions(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &[Option<u32>]) {
+fn fold_constant_conditions(
+    insns: &mut [Option<(Opcode, Vec<Op>)>],
+    label_at: &[Option<u32>],
+) -> PResult<()> {
     for index in 0..insns.len() {
-        let Some((push_op, push_operands)) = insns[index].clone() else {
+        let Some((push_op, push_operands)) = (insns[index]).try_clone()? else {
             continue;
         };
         let Some(truth) = constant_truth(push_op, &push_operands) else {
@@ -12010,7 +12600,7 @@ fn fold_constant_conditions(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &
         };
         insns[index] = if taken {
             // The branch is always taken, so it becomes an unconditional jump.
-            Some((Opcode::Goto, vec![destination]))
+            Some((Opcode::Goto, crate::alloc::tvec![destination]))
         } else {
             // The branch never runs: both instructions disappear and control falls
             // through to what came after.
@@ -12018,6 +12608,7 @@ fn fold_constant_conditions(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &
         };
         insns[index + 1] = None;
     }
+    Ok(())
 }
 
 /// Remove a jump whose destination is the instruction right after it.
@@ -12025,9 +12616,12 @@ fn fold_constant_conditions(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &
 /// Folding a constant condition leaves these behind often: `while (1) { ... }` turns
 /// its test into nothing, and the loop-end jump then points at the following
 /// instruction. The reference drops them, so `stack_size` and the listing agree.
-fn remove_jump_to_next(insns: &mut [Option<(Opcode, Vec<Op>)>], placed: &[Option<usize>]) {
+fn remove_jump_to_next(
+    insns: &mut [Option<(Opcode, Vec<Op>)>],
+    placed: &[Option<usize>],
+) -> PResult<()> {
     for index in 0..insns.len() {
-        let Some((op, operands)) = insns[index].clone() else {
+        let Some((op, operands)) = (insns[index]).try_clone()? else {
             continue;
         };
         if !is_goto(op) {
@@ -12043,15 +12637,16 @@ fn remove_jump_to_next(insns: &mut [Option<(Opcode, Vec<Op>)>], placed: &[Option
             insns[index] = None;
         }
     }
+    Ok(())
 }
 
 fn fold_conditional_jumps(
     insns: &mut [Option<(Opcode, Vec<Op>)>],
     label_at: &[Option<u32>],
     placed: &[Option<usize>],
-) {
+) -> PResult<()> {
     for index in 0..insns.len() {
-        let Some((op, operands)) = insns[index].clone() else {
+        let Some((op, operands)) = (insns[index]).try_clone()? else {
             continue;
         };
         let inverted = match op {
@@ -12079,9 +12674,10 @@ fn fold_conditional_jumps(
         let Some(destination) = next_operands.first().cloned() else {
             continue;
         };
-        insns[index] = Some((inverted, vec![destination]));
+        insns[index] = Some((inverted, crate::alloc::tvec![destination]));
         insns[index + 1] = None;
     }
+    Ok(())
 }
 
 /// Whether a jump target is placed at this instruction index.
@@ -12089,7 +12685,10 @@ fn is_label_at(label_at: &[Option<u32>], index: usize) -> bool {
     label_at.get(index).copied().flatten().is_some()
 }
 
-fn fold_dup_patterns(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &[Option<u32>]) {
+fn fold_dup_patterns(
+    insns: &mut [Option<(Opcode, Vec<Op>)>],
+    label_at: &[Option<u32>],
+) -> PResult<()> {
     // `dup put_x(n)` -> `set_x(n)`
     // `dup put_x(n) drop` -> `put_x(n)`
     // `dup put_x(n) drop get_x(n)` -> `set_x(n)`
@@ -12100,7 +12699,7 @@ fn fold_dup_patterns(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &[Option
         if is_label_at(label_at, index + 1) {
             continue;
         }
-        let Some((put_op, put_operands)) = insns[index + 1].clone() else {
+        let Some((put_op, put_operands)) = (insns[index + 1]).try_clone()? else {
             continue;
         };
         if !is_foldable_put(put_op) {
@@ -12113,7 +12712,7 @@ fn fold_dup_patterns(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &[Option
         let mut end = index + 2;
         if is_label_at(label_at, end) {
             // The `put` has to stay as it is; only the `dup` can be folded.
-            insns[index] = Some((set_form_of(put_op), vec![Op::Slot(slot)]));
+            insns[index] = Some((set_form_of(put_op), crate::alloc::tvec![Op::Slot(slot)]));
             insns[index + 1] = None;
             continue;
         }
@@ -12137,11 +12736,12 @@ fn fold_dup_patterns(insns: &mut [Option<(Opcode, Vec<Op>)>], label_at: &[Option
                 end += 1;
             }
         }
-        insns[index] = Some((new_op, vec![Op::Slot(slot)]));
+        insns[index] = Some((new_op, crate::alloc::tvec![Op::Slot(slot)]));
         for entry in &mut insns[index + 1..end] {
             *entry = None;
         }
     }
+    Ok(())
 }
 
 fn opcode_at(insns: &[Option<(Opcode, Vec<Op>)>], index: usize) -> Option<Opcode> {
@@ -12186,8 +12786,8 @@ fn get_form_of(op: Opcode) -> Opcode {
 /// Everything the reference interns goes through `JS_NewAtomStr`, including plain
 /// identifiers, so the array-index rule applies here rather than at the handful of
 /// call sites that build property keys.
-fn intern_atom(state: &mut FnState, name: &str) -> u32 {
-    intern_atom_value(state, Atom::from_text(name))
+fn intern_atom(state: &mut FnState, name: &str) -> PResult<u32> {
+    intern_atom_value(state, crate::alloc::try_atom_from_text(name)?)
 }
 
 /// [`intern_atom`] for an operand that is already an [`Atom`].
@@ -12195,14 +12795,14 @@ fn intern_atom(state: &mut FnState, name: &str) -> u32 {
 /// Separate because `Atom::Null` has no text form: going through `Display` turned it into
 /// the *string* `"null"`, which is what `throw_error` printed and what a `delete super.x`
 /// would have looked up.
-fn intern_atom_value(state: &mut FnState, atom: Atom) -> u32 {
+fn intern_atom_value(state: &mut FnState, atom: Atom) -> PResult<u32> {
     if let Some(&index) = state.atom_indices.get(&atom) {
-        return index;
+        return Ok(index);
     }
     let index = state.atoms.len() as u32;
-    state.atoms.push(atom.clone());
-    state.atom_indices.insert(atom, index);
-    index
+    crate::alloc::try_push(&mut state.atoms, (atom).try_clone()?)?;
+    crate::alloc::try_map_insert(&mut state.atom_indices, atom, index)?;
+    Ok(index)
 }
 
 fn binary_opcode(op: BinaryOp) -> Opcode {
@@ -12260,20 +12860,20 @@ fn assemble(
     insns: &mut [Option<(Opcode, Vec<Op>)>],
     insn_pos: &[Option<Position>],
     state: &mut FnState,
-) -> (Vec<u8>, u32, Vec<LineCol>) {
+) -> PResult<(Vec<u8>, u32, Vec<LineCol>)> {
     // Compaction: surviving instructions in order, plus the index mapping.
     //
     // `spans` runs parallel to `kept` and is compacted in lock step with it, at every
     // point below where instructions are removed — otherwise a stack trace would point
     // at the wrong source line as soon as dead-code elimination kicked in.
-    let mut kept: Vec<(Opcode, Vec<Op>)> = Vec::with_capacity(insns.len());
-    let mut spans: Vec<Option<Position>> = Vec::with_capacity(insns.len());
-    let mut original_to_kept: Vec<Option<usize>> = vec![None; insns.len()];
+    let mut kept: Vec<(Opcode, Vec<Op>)> = crate::alloc::try_vec_with_capacity(insns.len())?;
+    let mut spans: Vec<Option<Position>> = crate::alloc::try_vec_with_capacity(insns.len())?;
+    let mut original_to_kept: Vec<Option<usize>> = crate::alloc::tvec![None; insns.len()];
     for (original, entry) in insns.iter_mut().enumerate() {
         if let Some((op, operands)) = entry.take() {
             original_to_kept[original] = Some(kept.len());
-            kept.push((op, operands));
-            spans.push(insn_pos.get(original).copied().flatten());
+            crate::alloc::try_push(&mut kept, (op, operands))?;
+            crate::alloc::try_push(&mut spans, insn_pos.get(original).copied().flatten())?;
         }
     }
 
@@ -12290,10 +12890,10 @@ fn assemble(
     // anything.
     let existing = state.labels.len();
     let base = kept.len();
-    let mut index_label: Vec<Label> = Vec::with_capacity(kept.len() + 1);
+    let mut index_label: Vec<Label> = crate::alloc::try_vec_with_capacity(kept.len() + 1)?;
     for offset in 0..=kept.len() {
-        state.labels.push(Some(0));
-        index_label.push(Label((existing + offset) as u32));
+        crate::alloc::try_push(&mut state.labels, Some(0))?;
+        crate::alloc::try_push(&mut index_label, Label((existing + offset) as u32))?;
     }
     // Point each pre-allocated label at its instruction, reusing the count from
     // `original_to_kept` so the mapping survives compaction.
@@ -12313,7 +12913,7 @@ fn assemble(
 
     // Resolve every label to a kept index once; the placement table maps labels
     // to original indices, so a second hop lands in kept space.
-    let mut label_kept: Vec<Option<usize>> = vec![None; state.labels.len()];
+    let mut label_kept: Vec<Option<usize>> = crate::alloc::tvec![None; state.labels.len()];
     for (id, placed) in state.labels.iter().enumerate() {
         let Some(original) = placed else { continue };
         label_kept[id] = if *original == usize::MAX {
@@ -12333,7 +12933,7 @@ fn assemble(
     // instruction alive here; the per-instruction labels allocated above belong to
     // this pass, not to the program.
     loop {
-        let mut references = vec![false; kept.len() + 1];
+        let mut references = crate::alloc::tvec![false; kept.len() + 1];
         for (_, operands) in &kept {
             if let Some(target) = target_kept_index(operands, &label_kept)
                 && target < references.len()
@@ -12341,7 +12941,7 @@ fn assemble(
                 references[target] = true;
             }
         }
-        let mut doomed = vec![false; kept.len()];
+        let mut doomed = crate::alloc::tvec![false; kept.len()];
         let mut any = false;
         for (index, (op, _)) in kept.iter().enumerate() {
             if !is_transfer(*op) {
@@ -12358,17 +12958,20 @@ fn assemble(
         if !any {
             break;
         }
-        (kept, spans) = drop_instructions(kept, spans, &mut label_kept, &doomed);
+        (kept, spans) = drop_instructions(kept, spans, &mut label_kept, &doomed)?;
     }
 
     // A label that lands on an unconditional jump stands for wherever that jump
     // goes, so retarget it once and every jump to the label follows for free.
     // This is what makes `continue` in a `for` head reach the loop top instead of
     // stopping at the update's trailing jump.
-    let folded: Vec<Option<usize>> = label_kept
-        .iter()
-        .map(|slot| slot.map(|target| follow_jump_chain(&kept, &label_kept, target)))
-        .collect();
+    let mut folded: Vec<Option<usize>> = Vec::new();
+    for slot in label_kept.iter() {
+        crate::alloc::try_push(
+            &mut folded,
+            slot.map(|target| follow_jump_chain(&kept, &label_kept, target)),
+        )?;
+    }
     label_kept = folded;
 
     // Jump cleanup, in compacted index space. Two rewrites the reference also
@@ -12377,7 +12980,7 @@ fn assemble(
     //   * a jump to a jump is redirected to its final destination.
     // The second can expose the first, so this repeats until it settles.
     loop {
-        let mut delete = vec![false; kept.len()];
+        let mut delete = crate::alloc::tvec![false; kept.len()];
         let mut changed = false;
         for index in 0..kept.len() {
             let (op, operands) = &kept[index];
@@ -12402,7 +13005,7 @@ fn assemble(
             } else if target != immediate {
                 // Redirect to the end of the chain.
                 let label = index_label[target];
-                kept[index].1 = vec![Op::Label(label)];
+                kept[index].1 = crate::alloc::tvec![Op::Label(label)];
                 changed = true;
             }
         }
@@ -12413,16 +13016,17 @@ fn assemble(
             break;
         }
         // Drop the deleted instructions and renumber everything.
-        let mut next: Vec<(Opcode, Vec<Op>)> = Vec::with_capacity(kept.len());
-        let mut next_spans: Vec<Option<Position>> = Vec::with_capacity(kept.len());
-        let mut moved: Vec<Option<usize>> = vec![None; kept.len()];
+        let mut next: Vec<(Opcode, Vec<Op>)> = crate::alloc::try_vec_with_capacity(kept.len())?;
+        let mut next_spans: Vec<Option<Position>> =
+            crate::alloc::try_vec_with_capacity(kept.len())?;
+        let mut moved: Vec<Option<usize>> = crate::alloc::tvec![None; kept.len()];
         for (old, entry) in kept.into_iter().enumerate() {
             if delete[old] {
                 continue;
             }
             moved[old] = Some(next.len());
-            next.push(entry);
-            next_spans.push(spans[old]);
+            crate::alloc::try_push(&mut next, entry)?;
+            crate::alloc::try_push(&mut next_spans, spans[old])?;
         }
         for (id, slot) in label_kept.iter_mut().enumerate() {
             let Some(old) = *slot else { continue };
@@ -12448,7 +13052,7 @@ fn assemble(
     // what the reference's reference counts amount to: once a jump has been folded
     // away the label it named is unreferenced, even though the program still has a
     // label there.
-    let mut references = vec![false; kept.len() + 1];
+    let mut references = crate::alloc::tvec![false; kept.len() + 1];
     let _ = real_labels;
     for (_, operands) in &kept {
         if let Some(target) = target_kept_index(operands, &label_kept)
@@ -12483,18 +13087,18 @@ fn assemble(
 
     // Choose an opcode for each instruction and its size, so label offsets can be
     // computed.
-    let chosen = choose_opcodes(&kept, &label_kept);
-    let offsets = instruction_offsets(&chosen);
+    let chosen = choose_opcodes(&kept, &label_kept)?;
+    let offsets = instruction_offsets(&chosen)?;
     let offset = *offsets.last().unwrap_or(&0);
 
-    let mut code = Vec::with_capacity(offset);
+    let mut code = crate::alloc::try_vec_with_capacity(offset)?;
     for (position, (_, operands)) in kept.iter().enumerate() {
         let op = chosen[position];
-        code.push(op as u8);
-        let operands = retarget_labels(operands, &label_kept, kept.len());
-        encode_operands(&mut code, op, &operands, offsets[position], &offsets);
+        crate::alloc::try_push(&mut code, op as u8)?;
+        let operands = retarget_labels(operands, &label_kept, kept.len())?;
+        encode_operands(&mut code, op, &operands, offsets[position], &offsets)?;
     }
-    let stack_size = compute_stack_size(&code);
+    let stack_size = compute_stack_size(&code)?;
     // Keep only the offsets where the position actually changes: a run of
     // instructions on one line is one table entry, and the runtime binary searches
     // the table for the frame's pc.
@@ -12505,7 +13109,7 @@ fn assemble(
     // (`function`, `async`, a method's property name). An instruction before the first
     // recorded operator therefore reports the function's own start, which is what makes a
     // `using` epilogue with a plain initialiser report `1:2` rather than nothing at all.
-    let mut positions: Vec<LineCol> = vec![LineCol {
+    let mut positions: Vec<LineCol> = crate::alloc::tvec![LineCol {
         pc: 0,
         line: state.line,
         column: state.column,
@@ -12521,13 +13125,16 @@ fn assemble(
             // Already the seed entry above.
             continue;
         }
-        positions.push(LineCol {
-            pc: offsets[index] as u32,
-            line: pos.line,
-            column: pos.column,
-        });
+        crate::alloc::try_push(
+            &mut positions,
+            LineCol {
+                pc: offsets[index] as u32,
+                line: pos.line,
+                column: pos.column,
+            },
+        )?;
     }
-    (code, stack_size, positions)
+    Ok((code, stack_size, positions))
 }
 
 /// Whether an instruction always transfers control away, so anything after it in the
@@ -12554,17 +13161,17 @@ fn drop_instructions(
     spans: Vec<Option<Position>>,
     label_kept: &mut [Option<usize>],
     doomed: &[bool],
-) -> (Vec<PositionedInsn>, Vec<Option<Position>>) {
-    let mut result: Vec<(Opcode, Vec<Op>)> = Vec::with_capacity(kept.len());
-    let mut result_spans: Vec<Option<Position>> = Vec::with_capacity(kept.len());
-    let mut moved: Vec<Option<usize>> = vec![None; kept.len()];
+) -> PResult<(Vec<PositionedInsn>, Vec<Option<Position>>)> {
+    let mut result: Vec<(Opcode, Vec<Op>)> = crate::alloc::try_vec_with_capacity(kept.len())?;
+    let mut result_spans: Vec<Option<Position>> = crate::alloc::try_vec_with_capacity(kept.len())?;
+    let mut moved: Vec<Option<usize>> = crate::alloc::tvec![None; kept.len()];
     for (old, entry) in kept.into_iter().enumerate() {
         if doomed.get(old).copied().unwrap_or(false) {
             continue;
         }
         moved[old] = Some(result.len());
-        result.push(entry);
-        result_spans.push(spans[old]);
+        crate::alloc::try_push(&mut result, entry)?;
+        crate::alloc::try_push(&mut result_spans, spans[old])?;
     }
     for slot in label_kept.iter_mut() {
         let Some(old) = *slot else { continue };
@@ -12575,7 +13182,7 @@ fn drop_instructions(
                 .or(Some(result.len())),
         };
     }
-    (result, result_spans)
+    Ok((result, result_spans))
 }
 
 fn is_goto(op: Opcode) -> bool {
@@ -12615,10 +13222,14 @@ fn follow_jump_chain(
 }
 
 /// Rewrite label operands from label ids to kept instruction indices.
-fn retarget_labels(operands: &[Op], label_kept: &[Option<usize>], kept_len: usize) -> Vec<Op> {
-    operands
-        .iter()
-        .map(|operand| match operand {
+fn retarget_labels(
+    operands: &[Op],
+    label_kept: &[Option<usize>],
+    kept_len: usize,
+) -> PResult<Vec<Op>> {
+    let mut out: Vec<Op> = Vec::new();
+    for operand in operands {
+        let op = match operand {
             Op::Label(label) => {
                 let target = label_kept
                     .get(label.0 as usize)
@@ -12627,9 +13238,11 @@ fn retarget_labels(operands: &[Op], label_kept: &[Option<usize>], kept_len: usiz
                     .unwrap_or(kept_len);
                 Op::Label(Label(target as u32))
             }
-            other => other.clone(),
-        })
-        .collect()
+            other => other.try_clone()?,
+        };
+        crate::alloc::try_push(&mut out, op)?;
+    }
+    Ok(out)
 }
 
 /// Encode the resolved instruction stream, choosing short forms where possible.
@@ -12644,12 +13257,12 @@ fn retarget_labels(operands: &[Op], label_kept: &[Option<usize>], kept_len: usiz
 ///
 /// Instructions that pop a variable number of values (`call`, `array_from`, …)
 /// encode that count in their operand, which is added to the static `n_pop`.
-fn compute_stack_size(code: &[u8]) -> u32 {
-    let mut depth_at = vec![u16::MAX; code.len()];
+fn compute_stack_size(code: &[u8]) -> PResult<u32> {
+    let mut depth_at = crate::alloc::tvec![u16::MAX; code.len()];
     // Each entry carries the enclosing `catch` levels, innermost last, because
     // `nip_catch` needs them: it rewinds the stack to just above the innermost catch
     // offset and forgets that level.
-    let mut worklist: Vec<(usize, u32, Vec<u32>)> = vec![(0, 0, Vec::new())];
+    let mut worklist: Vec<(usize, u32, Vec<u32>)> = crate::alloc::tvec![(0, 0, Vec::new())];
     let mut max_depth = 0u32;
 
     while let Some((pc, depth, catch_levels)) = worklist.pop() {
@@ -12706,14 +13319,17 @@ fn compute_stack_size(code: &[u8]) -> u32 {
         match op {
             Opcode::Goto | Opcode::Goto8 | Opcode::Goto16 => {
                 if let Some(target) = target {
-                    worklist.push((target, depth, catch_levels));
+                    crate::alloc::try_push(&mut worklist, (target, depth, catch_levels))?;
                 }
             }
             Opcode::IfFalse | Opcode::IfFalse8 | Opcode::IfTrue | Opcode::IfTrue8 => {
                 if let Some(target) = target {
-                    worklist.push((target, depth, catch_levels.clone()));
+                    crate::alloc::try_push(
+                        &mut worklist,
+                        (target, depth, (catch_levels).try_clone()?),
+                    )?;
                 }
-                worklist.push((next, depth, catch_levels));
+                crate::alloc::try_push(&mut worklist, (next, depth, catch_levels))?;
             }
             // A `catch` records an exception edge to the handler. The handler is
             // entered with the thrown value on top of the stack, in the slot the
@@ -12725,20 +13341,26 @@ fn compute_stack_size(code: &[u8]) -> u32 {
                     // The handler is protected by the *enclosing* catch, not by this
                     // one: an error raised inside it is what the handler's own
                     // `catch` catches.
-                    worklist.push((target, depth, catch_levels.clone()));
+                    crate::alloc::try_push(
+                        &mut worklist,
+                        (target, depth, (catch_levels).try_clone()?),
+                    )?;
                 }
-                catch_levels.push(depth_before);
-                worklist.push((next, depth, catch_levels));
+                crate::alloc::try_push(&mut catch_levels, depth_before)?;
+                crate::alloc::try_push(&mut worklist, (next, depth, catch_levels))?;
             }
             // A `for`/`of` loop keeps its own catch offset, and `nip_catch` has to
             // rewind past it too. Its level sits one slot higher than a `catch`'s:
             // the iterator and next-method slots occupy the offset's place.
             Opcode::ForOfStart | Opcode::ForAwaitOfStart => {
                 if let Some(target) = target {
-                    worklist.push((target, depth, catch_levels.clone()));
+                    crate::alloc::try_push(
+                        &mut worklist,
+                        (target, depth, (catch_levels).try_clone()?),
+                    )?;
                 }
-                catch_levels.push(depth_before + 1);
-                worklist.push((next, depth, catch_levels));
+                crate::alloc::try_push(&mut catch_levels, depth_before + 1)?;
+                crate::alloc::try_push(&mut worklist, (next, depth, catch_levels))?;
             }
             // `gosub` calls a subroutine with the return address on top. The opcode
             // table records no push for it — `ret` is what pops the slot — so the
@@ -12746,9 +13368,12 @@ fn compute_stack_size(code: &[u8]) -> u32 {
             // instruction is being computed.
             Opcode::Gosub => {
                 if let Some(target) = target {
-                    worklist.push((target, depth + 1, catch_levels.clone()));
+                    crate::alloc::try_push(
+                        &mut worklist,
+                        (target, depth + 1, (catch_levels).try_clone()?),
+                    )?;
                 }
-                worklist.push((next, depth, catch_levels));
+                crate::alloc::try_push(&mut worklist, (next, depth, catch_levels))?;
             }
             // `ret` goes back to a `gosub`; nothing here follows it.
             Opcode::Ret
@@ -12756,10 +13381,12 @@ fn compute_stack_size(code: &[u8]) -> u32 {
             | Opcode::ReturnUndef
             | Opcode::Throw
             | Opcode::ThrowError => {}
-            _ => worklist.push((next, depth, catch_levels)),
+            _ => {
+                crate::alloc::try_push(&mut worklist, (next, depth, catch_levels))?;
+            }
         }
     }
-    max_depth
+    Ok(max_depth)
 }
 
 /// Record the stack depth on entry to `pc`, keeping the deeper value if the
@@ -12827,15 +13454,15 @@ fn choose_short_form(op: Opcode, operands: &[Op]) -> Opcode {
 }
 
 /// The byte offset each instruction will start at, plus the total code size.
-fn instruction_offsets(chosen: &[Opcode]) -> Vec<usize> {
-    let mut offsets = Vec::with_capacity(chosen.len() + 1);
+fn instruction_offsets(chosen: &[Opcode]) -> PResult<Vec<usize>> {
+    let mut offsets = crate::alloc::try_vec_with_capacity(chosen.len() + 1)?;
     let mut offset = 0usize;
     for op in chosen {
-        offsets.push(offset);
+        crate::alloc::try_push(&mut offsets, offset)?;
         offset += op.size() as usize;
     }
-    offsets.push(offset);
-    offsets
+    crate::alloc::try_push(&mut offsets, offset)?;
+    Ok(offsets)
 }
 
 /// Pick an encoding for every instruction, shrinking a jump to its 8-bit form only when
@@ -12851,11 +13478,14 @@ fn instruction_offsets(chosen: &[Opcode]) -> Vec<usize> {
 /// bytecode, and the VM treats running off the end as a return. That is how a nested loop
 /// with four closures in its body simply stopped, with no error and no output past the
 /// first iteration.
-fn choose_opcodes(kept: &[(Opcode, Vec<Op>)], label_kept: &[Option<usize>]) -> Vec<Opcode> {
-    let mut chosen: Vec<Opcode> = kept
-        .iter()
-        .map(|(op, operands)| choose_short_form(*op, operands))
-        .collect();
+fn choose_opcodes(
+    kept: &[(Opcode, Vec<Op>)],
+    label_kept: &[Option<usize>],
+) -> PResult<Vec<Opcode>> {
+    let mut chosen: Vec<Opcode> = Vec::new();
+    for (op, operands) in kept.iter() {
+        crate::alloc::try_push(&mut chosen, choose_short_form(*op, operands))?;
+    }
     // A jump the compiler emitted in its widest form, and the forms it may shrink to.
     let candidates = |op: Opcode| match op {
         Opcode::Goto => Some((Opcode::Goto8, Opcode::Goto16, true)),
@@ -12864,7 +13494,7 @@ fn choose_opcodes(kept: &[(Opcode, Vec<Op>)], label_kept: &[Option<usize>]) -> V
         _ => None,
     };
     loop {
-        let offsets = instruction_offsets(&chosen);
+        let offsets = instruction_offsets(&chosen)?;
         let mut changed = false;
         for index in 0..kept.len() {
             let (op, operands) = &kept[index];
@@ -12898,7 +13528,7 @@ fn choose_opcodes(kept: &[(Opcode, Vec<Op>)], label_kept: &[Option<usize>]) -> V
             }
         }
         if !changed {
-            return chosen;
+            return Ok(chosen);
         }
     }
 }
@@ -12909,10 +13539,10 @@ fn encode_operands(
     operands: &[Op],
     position: usize,
     offsets: &[usize],
-) {
+) -> PResult<()> {
     use crate::opcode::OpFormat::*;
     let info = op.info();
-    let write_slot = |code: &mut Vec<u8>, slot: Slot| {
+    let write_slot = |code: &mut Vec<u8>, slot: Slot| -> PResult<()> {
         let index = match slot {
             Slot::Arg(i)
             | Slot::Loc(i)
@@ -12920,13 +13550,13 @@ fn encode_operands(
             | Slot::Global(i)
             | Slot::GlobalDecl(i) => i,
         };
-        code.extend_from_slice(&(index as u16).to_be_bytes());
+        crate::alloc::try_extend_slice(code, &(index as u16).to_be_bytes())
     };
     match info.format {
         None | NoneInt | NoneLoc | NoneArg | NoneVarRef | Npopx => {}
         U8 | Const8 => {
             if let Some(value) = operands.first().and_then(operand_uint) {
-                code.push(value as u8);
+                crate::alloc::try_push(code, value as u8)?;
             }
         }
         // The narrow slot forms (`inc_loc8` and friends) take a slot operand just
@@ -12940,42 +13570,42 @@ fn encode_operands(
                     | Slot::Global(i)
                     | Slot::GlobalDecl(i) => *i,
                 };
-                code.push(index as u8);
+                crate::alloc::try_push(code, index as u8)?;
             }
         }
         I8 => {
             if let Some(value) = operands.first().and_then(operand_int) {
-                code.push(value as i8 as u8);
+                crate::alloc::try_push(code, value as i8 as u8)?;
             }
         }
         U16 | Npop => {
             if let Some(value) = operands.first().and_then(operand_int) {
-                code.extend_from_slice(&(value as u16).to_be_bytes());
+                crate::alloc::try_extend_slice(code, &(value as u16).to_be_bytes())?;
             }
         }
         I16 => {
             if let Some(value) = operands.first().and_then(operand_int) {
-                code.extend_from_slice(&(value as i16 as u16).to_be_bytes());
+                crate::alloc::try_extend_slice(code, &(value as i16 as u16).to_be_bytes())?;
             }
         }
         I32 => {
             if let Some(value) = operands.first().and_then(operand_int) {
-                code.extend_from_slice(&value.to_be_bytes());
+                crate::alloc::try_extend_slice(code, &value.to_be_bytes())?;
             }
         }
         U32 | Const => {
             if let Some(value) = operands.first().and_then(operand_uint) {
-                code.extend_from_slice(&value.to_be_bytes());
+                crate::alloc::try_extend_slice(code, &value.to_be_bytes())?;
             }
         }
         Loc | Arg | VarRef => {
             if let Some(Op::Slot(slot)) = operands.first() {
-                write_slot(code, *slot);
+                write_slot(code, *slot)?;
             }
         }
         Atom | AtomU8 | AtomU16 | AtomLabelU8 | AtomLabelU16 => {
             if let Some(Op::AtomId(index)) = operands.first() {
-                code.extend_from_slice(&index.to_be_bytes());
+                crate::alloc::try_extend_slice(code, &index.to_be_bytes())?;
             }
             // The trailing immediate means different things per format, and the
             // atom forms that carry a *label* have to resolve it like any other
@@ -12983,12 +13613,12 @@ fn encode_operands(
             match info.format {
                 AtomU8 | AtomLabelU8 => {
                     if let Some(value) = operands.get(1).and_then(operand_uint) {
-                        code.push(value as u8);
+                        crate::alloc::try_push(code, value as u8)?;
                     }
                 }
                 AtomU16 | AtomLabelU16 => {
                     if let Some(value) = operands.get(1).and_then(operand_uint) {
-                        code.extend_from_slice(&(value as u16).to_be_bytes());
+                        crate::alloc::try_extend_slice(code, &(value as u16).to_be_bytes())?;
                     }
                 }
                 _ => {}
@@ -12997,7 +13627,7 @@ fn encode_operands(
         NpopU16 => {
             for operand in operands.iter().take(2) {
                 if let Some(value) = operand_uint(operand) {
-                    code.extend_from_slice(&(value as u16).to_be_bytes());
+                    crate::alloc::try_extend_slice(code, &(value as u16).to_be_bytes())?;
                 }
             }
         }
@@ -13006,24 +13636,30 @@ fn encode_operands(
                 // Labels were already remapped to kept-instruction indices.
                 let Some(&target) = offsets.get(label.0 as usize) else {
                     debug_assert!(false, "label {} is past the end", label.0);
-                    return;
+                    return Ok(());
                 };
                 let relative = target as i64 - (position as i64 + 1);
                 match info.format {
-                    Label8 => code.push(relative as i8 as u8),
-                    Label16 => code.extend_from_slice(&(relative as i16 as u16).to_be_bytes()),
+                    Label8 => crate::alloc::try_push(code, relative as i8 as u8)?,
+                    Label16 => {
+                        crate::alloc::try_extend_slice(
+                            code,
+                            &(relative as i16 as u16).to_be_bytes(),
+                        )?;
+                    }
                     // `label_u16` stores the target followed by an unrelated u16.
                     LabelU16 => {
-                        code.extend_from_slice(&(relative as i32).to_be_bytes());
+                        crate::alloc::try_extend_slice(code, &(relative as i32).to_be_bytes())?;
                         if let Some(value) = operands.get(1).and_then(operand_uint) {
-                            code.extend_from_slice(&(value as u16).to_be_bytes());
+                            crate::alloc::try_extend_slice(code, &(value as u16).to_be_bytes())?;
                         }
                     }
-                    _ => code.extend_from_slice(&(relative as i32).to_be_bytes()),
+                    _ => crate::alloc::try_extend_slice(code, &(relative as i32).to_be_bytes())?,
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn operand_int(op: &Op) -> Option<i32> {
@@ -13073,6 +13709,6 @@ fn computed_key_count(properties: &[Option<PatternElement>]) -> usize {
 /// hoisting, which runs before the block's own code is emitted, and its body still has to
 /// guard `with`-shadowed names against this local. The reference numbers these in source
 /// order, which the offset reproduces.
-fn with_local_name(offset: u64) -> String {
-    format!("<with{offset}>")
+fn with_local_name(offset: u64) -> PResult<String> {
+    crate::alloc::try_format(format_args!("<with{offset}>"))
 }

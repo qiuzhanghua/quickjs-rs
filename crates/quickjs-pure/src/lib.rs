@@ -236,12 +236,15 @@ pub fn disassemble_source(
         js_parse::ParseFail::Syntax(error) => Error::syntax(&error, name),
         js_parse::ParseFail::OutOfMemory => Error::OutOfMemory,
     })?;
-    let mut code = if as_module {
-        js_compile::compile_module_with_source(&program, source)
+    let compiled = if as_module {
+        js_compile::compile_module_with_source_fallible(&program, source)
     } else {
-        js_compile::compile_script_with_source(&program, source)
-    }
-    .map_err(|error| Error::syntax(&error, name))?;
+        js_compile::compile_script_with_source_fallible(&program, source)
+    };
+    let mut code = compiled.map_err(|fail| match fail {
+        js_parse::ParseFail::Syntax(error) => Error::syntax(&error, name),
+        js_parse::ParseFail::OutOfMemory => Error::OutOfMemory,
+    })?;
     // The dump prints positions, and the file name is the host's to supply — the parser
     // never sees it. Same call the two eval paths make for the same reason.
     code.set_filename(name);
@@ -715,8 +718,15 @@ impl<'rt> Context<'rt> {
             }
             js_parse::ParseFail::OutOfMemory => EvalError::OutOfMemory,
         })?;
-        let mut code = js_compile::compile_script_with_source(&program, source)
-            .map_err(|error| EvalError::Syntax(Error::syntax(&error, name).to_string()))?;
+        let mut code =
+            js_compile::compile_script_with_source_fallible(&program, source).map_err(|fail| {
+                match fail {
+                    js_parse::ParseFail::Syntax(error) => {
+                        EvalError::Syntax(Error::syntax(&error, name).to_string())
+                    }
+                    js_parse::ParseFail::OutOfMemory => EvalError::OutOfMemory,
+                }
+            })?;
         code.set_filename(name);
         let interp = self.interp();
         match interp.run_script(code) {
@@ -744,8 +754,13 @@ impl<'rt> Context<'rt> {
             js_parse::ParseFail::OutOfMemory => Error::OutOfMemory,
         })?;
         let mut code =
-            js_compile::compile_script_with_source(&program, source).map_err(|error| {
-                Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>"))
+            js_compile::compile_script_with_source_fallible(&program, source).map_err(|fail| {
+                match fail {
+                    js_parse::ParseFail::Syntax(error) => {
+                        Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>"))
+                    }
+                    js_parse::ParseFail::OutOfMemory => Error::OutOfMemory,
+                }
             })?;
         // Position information travels with the code, but the file name is the host's
         // to supply — the parser never sees it.

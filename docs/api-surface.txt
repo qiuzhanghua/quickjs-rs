@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4194 promised, 1157 internal, 5351 reachable.
+// Totals: 4194 promised, 1173 internal, 5367 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -183,7 +183,7 @@ quickjs_regexp::unicode::string_property | fn(name: &str) -> Option<&[&[u32]]>
 ## internal (0 items)
 
 
-# quickjs-parse (lib `js_parse`) — 241 promised, 366 internal
+# quickjs-parse (lib `js_parse`) — 241 promised, 368 internal
 
 ## promised (241 items)
 
@@ -429,12 +429,14 @@ js_parse::wtf8::Wtf8::to_units() | fn(&self) -> Vec<u16>
 js_parse::wtf8::Wtf8::unit_at() | fn(&self, index: usize) -> Option<Wtf8>
 js_parse::wtf8::Wtf8::utf16_len() | fn(&self) -> usize
 
-## internal (366 items)
+## internal (368 items)
 
 js_parse::PResult | type std::result::Result<T, ParseFail>
 js_parse::ParseFail | enum
 js_parse::ParseFail::OutOfMemory | variant
 js_parse::ParseFail::Syntax | variant
+js_parse::TryClone | trait
+js_parse::TryClone::try_clone() | fn(&self) -> PResult<Self>
 js_parse::ast | mod
 js_parse::ast::ArrayElement | enum
 js_parse::ast::ArrayElement::Expr | variant
@@ -798,7 +800,7 @@ js_parse::parser::regex_literal_spans | fn(src: &str) -> crate::error::Result<Ve
 js_parse::parser::regex_literal_spans_fallible | fn(src: &str) -> PResult<Vec<(u32, u32)>>
 js_parse::regex_literal_spans_fallible | fn(src: &str) -> PResult<Vec<(u32, u32)>>
 
-# quickjs-compile (lib `js_compile`) — 597 promised, 342 internal
+# quickjs-compile (lib `js_compile`) — 597 promised, 356 internal
 
 ## promised (597 items)
 
@@ -1400,8 +1402,15 @@ js_compile::serialize::deserialize | fn(bytes: &[u8]) -> Result<crate::bytecode:
 js_compile::serialize::serialize | fn(function: &crate::bytecode::Function) -> Vec<u8>
 js_compile::serialize::serialize_with | fn(function: &crate::bytecode::Function, options: Options) -> Vec<u8>
 
-## internal (342 items)
+## internal (356 items)
 
+js_compile::compile_eval_with_private_fallible | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities) -> js_parse::PResult<crate::bytecode::Function>
+js_compile::compile_eval_with_private_source_fallible | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities, source: Option<&str>) -> js_parse::PResult<crate::bytecode::Function>
+js_compile::compile_module_fallible | fn(program: &Program) -> js_parse::PResult<crate::bytecode::Function>
+js_compile::compile_module_with_source_fallible | fn(program: &Program, source: &str) -> js_parse::PResult<crate::bytecode::Function>
+js_compile::compile_script_fallible | fn(program: &Program) -> js_parse::PResult<crate::bytecode::Function>
+js_compile::compile_script_suspensible_fallible | fn(program: &Program) -> js_parse::PResult<crate::bytecode::Function>
+js_compile::compile_script_with_source_fallible | fn(program: &Program, source: &str) -> js_parse::PResult<crate::bytecode::Function>
 js_compile::compiler | mod
 js_compile::compiler::Compiler | struct
 js_compile::compiler::Compiler::compile() | fn(self, program: &Program) -> Result<CompiledFunction, SyntaxError>
@@ -1414,12 +1423,19 @@ js_compile::compiler::EvalCapabilities::NONE() | assoc const EvalCapabilities
 js_compile::compiler::IMPORT_META_BINDING | const &str
 js_compile::compiler::Label | tuple struct
 js_compile::compiler::compile_eval_with_private | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_eval_with_private_fallible | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities) -> js_parse::PResult<crate::bytecode::Function>
 js_compile::compiler::compile_eval_with_private_source | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities, source: Option<&str>) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_eval_with_private_source_fallible | fn(program: &Program, private: &[crate::bytecode::EvalPrivate], suspensible: bool, eval_body: bool, capabilities: EvalCapabilities, source: Option<&str>) -> js_parse::PResult<crate::bytecode::Function>
 js_compile::compiler::compile_module | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_module_fallible | fn(program: &Program) -> js_parse::PResult<crate::bytecode::Function>
 js_compile::compiler::compile_module_with_source | fn(program: &Program, source: &str) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_module_with_source_fallible | fn(program: &Program, source: &str) -> js_parse::PResult<crate::bytecode::Function>
 js_compile::compiler::compile_script | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_script_fallible | fn(program: &Program) -> js_parse::PResult<crate::bytecode::Function>
 js_compile::compiler::compile_script_suspensible | fn(program: &Program) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_script_suspensible_fallible | fn(program: &Program) -> js_parse::PResult<crate::bytecode::Function>
 js_compile::compiler::compile_script_with_source | fn(program: &Program, source: &str) -> Result<crate::bytecode::Function, js_parse::SyntaxError>
+js_compile::compiler::compile_script_with_source_fallible | fn(program: &Program, source: &str) -> js_parse::PResult<crate::bytecode::Function>
 js_compile::compiler::disassemble | fn(function: &crate::bytecode::Function) -> String
 js_compile::opcode | mod
 js_compile::opcode::OP_COUNT | const u8

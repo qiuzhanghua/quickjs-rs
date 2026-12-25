@@ -47,12 +47,12 @@ itself was **authorized and completed on 2026-12-23**. Verification is recorded 
    |---|---|---|
    | `quickjs-pure` | 1616 | 74 |
    | `quickjs-intl` | 1313 | 0 |
-   | `quickjs-compile` | 597 | 342 |
+   | `quickjs-compile` | 597 | 356 |
    | `quickjs-capi` | 284 | 375 |
-   | `quickjs-parse` | 241 | 366 |
+   | `quickjs-parse` | 241 | 368 |
    | `quickjs-regexp` | 98 | 0 |
    | `quickjs-gc` | 45 | 0 |
-   | **total** | **4194** | **1157** |
+   | **total** | **4194** | **1173** |
 
    `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
    (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1313

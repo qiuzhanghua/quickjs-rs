@@ -41,7 +41,7 @@
   1.0.0 的 tag 与已发布包内旧文档不可修改，本 patch 不移动它；crates.io 的最新版本
   `1.0.1` 已携带更正的 README。发布链验证记录见 [`handoff.md`](handoff.md)。
 - 📌 **v1.0.0**（major，**已发布 2026-12-23**）—— **1.0 API 冻结后的第一个稳定版。** 冻结基线仍是
-  `docs/api-surface.txt` 的 **4194 个 promised items**（1157 个内部项），没有删除、改名或
+  `docs/api-surface.txt` 的 **4194 个 promised items**（1173 个内部项），没有删除、改名或
   收紧任何承诺；C ABI 的 223 个 `extern "C"` 导出不变。1.0 的五项关闭条件中，API 冻结、
   NFR-2 ③ 正式豁免（**仍未通过，失败记录保留**）、`Date.prototype.toTemporalInstant`
   与 scope exclusions 已关闭，发布链由本版执行并已完成验证；annotated tag `v1.0.0`、

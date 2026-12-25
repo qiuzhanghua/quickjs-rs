@@ -432,9 +432,13 @@ fn generator_function_constructor(
             }
             js_parse::ParseFail::OutOfMemory => interp.out_of_memory(),
         })?;
-        let compiled = js_compile::compile_script(&program).map_err(|error| {
-            crate::interp::Signal::Throw(interp.make_error("SyntaxError", &error.message))
-        })?;
+        let compiled =
+            js_compile::compile_script_fallible(&program).map_err(|fail| match fail {
+                js_parse::ParseFail::Syntax(error) => {
+                    crate::interp::Signal::Throw(interp.make_error("SyntaxError", &error.message))
+                }
+                js_parse::ParseFail::OutOfMemory => interp.out_of_memory(),
+            })?;
         // A generator function is a function object, so the compiled closure *is* the
         // answer. `new_native_ctor` deliberately does not pre-read `NewTarget.prototype`:
         // a parse error has to be reported before that getter runs. Only now, after the

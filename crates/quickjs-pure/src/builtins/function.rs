@@ -172,8 +172,12 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         }
         js_parse::ParseFail::OutOfMemory => interp.out_of_memory(),
     })?;
-    let compiled = js_compile::compile_script(&program)
-        .map_err(|error| Signal::Throw(interp.make_error("SyntaxError", &error.message)))?;
+    let compiled = js_compile::compile_script_fallible(&program).map_err(|fail| match fail {
+        js_parse::ParseFail::Syntax(error) => {
+            Signal::Throw(interp.make_error("SyntaxError", &error.message))
+        }
+        js_parse::ParseFail::OutOfMemory => interp.out_of_memory(),
+    })?;
     // The script's own last expression is the function literal, so running it yields
     // the closure. That reuses the whole compile-and-run path instead of duplicating
     // the constant-pool plumbing here.

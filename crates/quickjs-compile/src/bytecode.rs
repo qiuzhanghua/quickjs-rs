@@ -98,7 +98,7 @@ impl fmt::Display for Atom {
 ///
 /// Canonical means no sign, no leading zeros and no other characters, so `"10"`
 /// qualifies while `"007"`, `"-0"` and `"1e2"` do not.
-fn canonical_array_index(text: &str) -> Option<u32> {
+pub(crate) fn canonical_array_index(text: &str) -> Option<u32> {
     // `2^31 - 1` has ten digits, which bounds how long a canonical index can be.
     if text.is_empty() || text.len() > 10 {
         return None;

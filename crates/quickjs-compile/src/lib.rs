@@ -18,6 +18,7 @@
 /// The compiled representation. `bytecode::Function` is the type the engine embeds
 /// (`CompiledCode::code`), so this one is part of the promise by necessity rather than by
 /// intent — see the `internal` section of `docs/api-surface.txt` for what is not.
+mod alloc;
 pub mod bytecode;
 pub mod disasm;
 pub mod number;
@@ -39,6 +40,15 @@ pub use compiler::{
     Compiler, EvalCapabilities, IMPORT_META_BINDING, compile_eval_with_private,
     compile_eval_with_private_source, compile_module, compile_module_with_source, compile_script,
     compile_script_suspensible, compile_script_with_source, disassemble,
+};
+/// Fallible counterparts of the entry points above, for the engine's allocation-failure
+/// boundary. Not part of the promise: the promised signatures keep `SyntaxError` and turn an
+/// allocation refusal into the historical abort.
+#[doc(hidden)]
+pub use compiler::{
+    compile_eval_with_private_fallible, compile_eval_with_private_source_fallible,
+    compile_module_fallible, compile_module_with_source_fallible, compile_script_fallible,
+    compile_script_suspensible_fallible, compile_script_with_source_fallible,
 };
 pub use number::number_to_string;
 pub use opcode::{OpFormat, OpInfo, Opcode};

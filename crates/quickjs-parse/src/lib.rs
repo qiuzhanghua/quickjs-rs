@@ -164,6 +164,7 @@ pub fn is_module_source(source: &str) -> bool {
     false
 }
 
+mod ast_try_clone;
 mod error;
 mod lexer;
 /// The parser's own configuration. The *entry points* (`parse_script` and friends) are
@@ -180,7 +181,7 @@ pub use error::{LexError, ParseError, Result, SyntaxError};
 /// boundary. Not part of the promise: the promised signatures keep `SyntaxError` and turn an
 /// allocation refusal into the historical abort.
 #[doc(hidden)]
-pub use error::{PResult, ParseFail};
+pub use error::{PResult, ParseFail, TryClone};
 pub use lexer::Lexer;
 pub use parser::{
     EvalContext, Parser, parse_eval_script, parse_eval_script_in, parse_expression, parse_module,
