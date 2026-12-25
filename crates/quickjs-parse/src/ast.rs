@@ -15,6 +15,79 @@ use crate::token::{Position, Punct, Span};
 use crate::wtf8::Wtf8;
 use std::fmt;
 
+/// A fallible heap cell for one AST node.
+///
+/// The tree used to be a plain `Box<…>` tree, and `Box::new` aborts the host when the
+/// allocator refuses a node. A script whose *length* decides how many nodes exist therefore
+/// had an abort window that the script itself could open. Every child slot is a `Node<T>`
+/// instead: [`Node::try_new`] reserves the single element fallibly and reports
+/// [`ParseFail::OutOfMemory`](crate::error::ParseFail::OutOfMemory), so the parser can turn
+/// it into the engine's catchable `InternalError`.
+///
+/// The layout is the same as `Box<T>` (one pointer) and the deref shapes are the same, so
+/// the compiler's `&Expr` / match code did not have to change.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Node<T>(Box<[T; 1]>);
+
+impl<T> Node<T> {
+    /// Allocate a node cell, reporting an allocation refusal instead of aborting.
+    #[inline(never)]
+    pub fn try_new(value: T) -> crate::error::PResult<Node<T>> {
+        let mut cell: Vec<T> = Vec::new();
+        if cell.try_reserve_exact(1).is_err() {
+            return Err(crate::error::ParseFail::OutOfMemory);
+        }
+        cell.push(value);
+        let boxed: Box<[T]> = cell.into_boxed_slice();
+        match Box::<[T; 1]>::try_from(boxed) {
+            Ok(array) => Ok(Node(array)),
+            // Not reachable: `try_reserve_exact(1)` plus one push gives a one-element slice.
+            Err(_) => Err(crate::error::ParseFail::OutOfMemory),
+        }
+    }
+
+    /// Take the value out of the node.
+    pub fn into_inner(self) -> T {
+        let [value] = *self.0;
+        value
+    }
+}
+
+impl<T> std::ops::Deref for Node<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0[0]
+    }
+}
+
+impl<T> std::ops::DerefMut for Node<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0[0]
+    }
+}
+
+impl<T> AsRef<T> for Node<T> {
+    fn as_ref(&self) -> &T {
+        &self.0[0]
+    }
+}
+
+impl<T> From<T> for Node<T> {
+    /// Test/tooling shorthand; production parsing goes through [`Node::try_new`].
+    fn from(value: T) -> Node<T> {
+        match Node::try_new(value) {
+            Ok(node) => node,
+            Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<T>()),
+        }
+    }
+}
+
+/// Allocate an AST child node, propagating an allocation refusal.
+#[inline(never)]
+pub fn node<T>(value: T) -> crate::error::PResult<Node<T>> {
+    Node::try_new(value)
+}
+
 /// A whole program: a script or a module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -96,97 +169,97 @@ pub enum StmtKind {
     /// `{ ... }`
     Block(Vec<Stmt>),
     /// `expr;`
-    Expr(Box<Expr>),
+    Expr(Node<Expr>),
     /// `if (test) cons else alt`
     If {
         /// Condition.
-        test: Box<Expr>,
+        test: Node<Expr>,
         /// Then branch.
-        cons: Box<Stmt>,
+        cons: Node<Stmt>,
         /// Else branch.
-        alt: Option<Box<Stmt>>,
+        alt: Option<Node<Stmt>>,
     },
     /// `do body while (test);`
     DoWhile {
         /// Loop body.
-        body: Box<Stmt>,
+        body: Node<Stmt>,
         /// Loop condition.
-        test: Box<Expr>,
+        test: Node<Expr>,
     },
     /// `while (test) body`
     While {
         /// Loop condition.
-        test: Box<Expr>,
+        test: Node<Expr>,
         /// Loop body.
-        body: Box<Stmt>,
+        body: Node<Stmt>,
     },
     /// `for (init; test; update) body`
     For {
         /// `null` for `for (;;)`, otherwise a var/let/const declaration or an
         /// expression.
-        init: Option<Box<ForInit>>,
+        init: Option<Node<ForInit>>,
         /// Loop condition.
-        test: Option<Box<Expr>>,
+        test: Option<Node<Expr>>,
         /// Per-iteration update expression.
-        update: Option<Box<Expr>>,
+        update: Option<Node<Expr>>,
         /// Loop body.
-        body: Box<Stmt>,
+        body: Node<Stmt>,
     },
     /// `for (decl|lhs in expr) body`
     ForIn {
         /// Left-hand side.
-        left: Box<ForHead>,
+        left: Node<ForHead>,
         /// Enumerated object.
-        right: Box<Expr>,
+        right: Node<Expr>,
         /// Loop body.
-        body: Box<Stmt>,
+        body: Node<Stmt>,
     },
     /// `for (decl|lhs of expr) body`, plus `for await (…)`
     ForOf {
         /// Whether `await` was present.
         is_await: bool,
         /// Left-hand side.
-        left: Box<ForHead>,
+        left: Node<ForHead>,
         /// Iterated value.
-        right: Box<Expr>,
+        right: Node<Expr>,
         /// Loop body.
-        body: Box<Stmt>,
+        body: Node<Stmt>,
     },
     /// `continue;` / `continue label;`
     Continue(Option<Ident>),
     /// `break;` / `break label;`
     Break(Option<Ident>),
     /// `return;` / `return expr;`
-    Return(Option<Box<Expr>>),
+    Return(Option<Node<Expr>>),
     /// `with (obj) body`
     With {
         /// Object to put on the scope chain.
-        object: Box<Expr>,
+        object: Node<Expr>,
         /// Statement executed inside the `with`.
-        body: Box<Stmt>,
+        body: Node<Stmt>,
     },
     /// `label: stmt`
     Labeled {
         /// Label name.
         label: Ident,
         /// Labelled statement.
-        body: Box<Stmt>,
+        body: Node<Stmt>,
     },
     /// `switch (disc) { cases }`
     Switch {
         /// Discriminant.
-        discriminant: Box<Expr>,
+        discriminant: Node<Expr>,
         /// Cases in source order.
         cases: Vec<SwitchCase>,
     },
     /// `throw expr;`
-    Throw(Box<Expr>),
+    Throw(Node<Expr>),
     /// `try { } catch (e) { } finally { }`
     Try {
         /// Guarded block.
         block: Vec<Stmt>,
         /// Catch clause, if present.
-        handler: Option<Box<CatchClause>>,
+        handler: Option<Node<CatchClause>>,
         /// Finalizer block, if present.
         finalizer: Option<Vec<Stmt>>,
     },
@@ -195,20 +268,20 @@ pub enum StmtKind {
     /// `var`/`let`/`const` declaration.
     VarDecl(VarDecl),
     /// `function` declaration.
-    FuncDecl(Box<Function>),
+    FuncDecl(Node<Function>),
     /// `class` declaration.
-    ClassDecl(Box<Class>),
+    ClassDecl(Node<Class>),
     /// `import` declaration (modules only).
-    Import(Box<ImportDecl>),
+    Import(Node<ImportDecl>),
     /// `export` declaration (modules only).
-    Export(Box<ExportDecl>),
+    Export(Node<ExportDecl>),
 }
 
 /// One `case`/`default` clause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchCase {
     /// Case selector; `None` for `default`.
-    pub test: Option<Box<Expr>>,
+    pub test: Option<Node<Expr>>,
     /// Statements of the clause.
     pub body: Vec<Stmt>,
     /// Source range of the whole clause.
@@ -232,7 +305,7 @@ pub enum ForInit {
     /// `for (var i = 0; …)`
     VarDecl(VarDecl),
     /// `for (i = 0; …)`
-    Expr(Box<Expr>),
+    Expr(Node<Expr>),
 }
 
 /// The left-hand side of a `for-in`/`for-of` head.
@@ -241,7 +314,7 @@ pub enum ForHead {
     /// `for (let x of …)`, including single-declarator declarations.
     VarDecl(VarDecl),
     /// `for (x of …)`, `for ([a, b] of …)`, `for (obj.x of …)`.
-    Assign(Box<Pattern>),
+    Assign(Node<Pattern>),
 }
 
 /// `var`/`let`/`const`.
@@ -309,7 +382,7 @@ pub struct Declarator {
     /// Bound names.
     pub target: Pattern,
     /// Initialiser.
-    pub init: Option<Box<Expr>>,
+    pub init: Option<Node<Expr>>,
     /// Source range.
     pub span: Span,
 }
@@ -372,7 +445,7 @@ pub enum FunctionBody {
     /// `{ … }`
     Block(Vec<Stmt>),
     /// An arrow's expression body (no braces).
-    Expr(Box<Expr>),
+    Expr(Node<Expr>),
 }
 
 impl FunctionBody {
@@ -391,7 +464,7 @@ pub struct Class {
     /// Class name: required for declarations, optional for expressions.
     pub name: Option<Ident>,
     /// `extends` clause.
-    pub super_class: Option<Box<Expr>>,
+    pub super_class: Option<Node<Expr>>,
     /// Members, in source order.
     pub elements: Vec<ClassElement>,
     /// Source range.
@@ -452,7 +525,7 @@ pub enum ClassElement {
         /// Which kind of method this is.
         kind: MethodKind,
         /// The method itself.
-        func: Box<Function>,
+        func: Node<Function>,
         /// Source range.
         span: Span,
     },
@@ -463,7 +536,7 @@ pub enum ClassElement {
         /// `static`
         is_static: bool,
         /// Initialiser expression.
-        value: Option<Box<Expr>>,
+        value: Option<Node<Expr>>,
         /// Source range.
         span: Span,
     },
@@ -500,7 +573,7 @@ pub enum PropName {
     /// `{ "1e2": x }` needs the string.
     Literal(PropKey),
     /// `[expr]`
-    Computed(Box<Expr>),
+    Computed(Node<Expr>),
     /// `#name` (classes only).
     Private(Ident),
 }
@@ -568,6 +641,48 @@ impl Pattern {
         Pattern { kind, span }
     }
 
+    /// Collect every name bound by this pattern, in source order, fallibly.
+    ///
+    /// The parser's declaration-conflict tables grow with this list, so the collection
+    /// has to report an allocation refusal rather than aborting; `bound_names` is the
+    /// historical total signature for callers that treat an allocation failure as fatal.
+    #[doc(hidden)]
+    pub fn try_bound_names(&self, out: &mut Vec<Ident>) -> crate::error::PResult<()> {
+        match &self.kind {
+            PatternKind::Ident(id) => {
+                let cloned = Ident {
+                    name: crate::error::try_string(&id.name)?,
+                    span: id.span,
+                };
+                crate::error::try_push(out, cloned)
+            }
+            PatternKind::Array { elements, rest, .. }
+            | PatternKind::Object {
+                properties: elements,
+                rest,
+                ..
+            } => {
+                for element in elements.iter().flatten() {
+                    match element {
+                        PatternElement::Pattern(p) => p.try_bound_names(out)?,
+                        PatternElement::Property { value, .. } => value.try_bound_names(out)?,
+                    }
+                }
+                if let Some(rest) = rest {
+                    match &**rest {
+                        RestElement::Pattern(p) => p.try_bound_names(out)?,
+                        RestElement::Member(m) => m.try_bound_names(out)?,
+                    }
+                }
+                Ok(())
+            }
+            PatternKind::Assign { target, .. } => target.try_bound_names(out),
+            PatternKind::Rest(target) => target.try_bound_names(out),
+            PatternKind::Invalid(_) => Ok(()),
+            PatternKind::Member(m) => m.try_bound_names(out),
+        }
+    }
+
     /// Collect every name bound by this pattern, in source order.
     pub fn bound_names(&self, out: &mut Vec<Ident>) {
         match &self.kind {
@@ -609,31 +724,31 @@ pub enum PatternKind {
         /// Element patterns; `None` for an elision (`,,`).
         elements: Vec<Option<PatternElement>>,
         /// Trailing rest element.
-        rest: Option<Box<RestElement>>,
+        rest: Option<Node<RestElement>>,
     },
     /// `{ a, b: c, [k]: d, ...rest }`
     Object {
         /// Properties, in source order.
         properties: Vec<Option<PatternElement>>,
         /// Trailing rest element.
-        rest: Option<Box<RestElement>>,
+        rest: Option<Node<RestElement>>,
     },
     /// `target = default`
     Assign {
         /// Pattern being defaulted.
-        target: Box<Pattern>,
+        target: Node<Pattern>,
         /// Default value expression.
-        default: Box<Expr>,
+        default: Node<Expr>,
     },
     /// `obj.prop` / `obj[k]` — only valid as an assignment target, never as a
     /// binding pattern.
-    Member(Box<MemberPattern>),
+    Member(Node<MemberPattern>),
     /// `...target` — a rest element of a parameter list or pattern.
-    Rest(Box<Pattern>),
+    Rest(Node<Pattern>),
     /// An assignment target that is not assignable (`a() = 1`). QuickJS rejects
     /// this at run time rather than at parse time, so the compiler has to raise
     /// the error while evaluating the expression.
-    Invalid(Box<Expr>),
+    Invalid(Node<Expr>),
 }
 
 /// An element of an array or object pattern.
@@ -660,14 +775,14 @@ pub enum RestElement {
     /// `...rest` where `rest` is a binding/assignment pattern.
     Pattern(Pattern),
     /// `...[a, b]` style member target inside an assignment pattern.
-    Member(Box<MemberPattern>),
+    Member(Node<MemberPattern>),
 }
 
 /// A member expression used as an assignment target.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemberPattern {
     /// Object being accessed.
-    pub object: Box<Expr>,
+    pub object: Node<Expr>,
     /// Property selector.
     pub property: MemberProp,
     /// Source range.
@@ -685,6 +800,12 @@ impl MemberPattern {
     /// Member targets never bind names; provided so patterns can be walked
     /// uniformly.
     pub fn bound_names(&self, _out: &mut Vec<Ident>) {}
+
+    /// Fallible counterpart of [`MemberPattern::bound_names`], which binds nothing.
+    #[doc(hidden)]
+    pub fn try_bound_names(&self, _out: &mut Vec<Ident>) -> crate::error::PResult<()> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -797,24 +918,24 @@ pub enum ExprKind {
     /// `{ a, b: c, ...d }`
     Object(Vec<ObjectProperty>),
     /// `function name() {}`
-    Function(Box<Function>),
+    Function(Node<Function>),
     /// `(params) => body`
-    Arrow(Box<Function>),
+    Arrow(Node<Function>),
     /// `class { }`
-    Class(Box<Class>),
+    Class(Node<Class>),
     /// `` `a${b}c` ``
-    Template(Box<TemplateLiteral>),
+    Template(Node<TemplateLiteral>),
     /// `` tag`a${b}c` ``
     TaggedTemplate {
         /// Tag function.
-        tag: Box<Expr>,
+        tag: Node<Expr>,
         /// Template parts.
-        quasi: Box<TemplateLiteral>,
+        quasi: Node<TemplateLiteral>,
     },
     /// `a.b`, `a[b]`, `a?.b`, `super.x`
     Member {
         /// Base object.
-        object: Box<Expr>,
+        object: Node<Expr>,
         /// Selector.
         property: MemberProp,
         /// Whether `?.` was used.
@@ -823,7 +944,7 @@ pub enum ExprKind {
     /// `f(args)`
     Call {
         /// Callee.
-        callee: Box<Expr>,
+        callee: Node<Expr>,
         /// Arguments.
         arguments: Vec<Expr>,
         /// Whether `?.()` was used.
@@ -832,7 +953,7 @@ pub enum ExprKind {
     /// `new C(args)` / `new C`
     New {
         /// Constructor.
-        callee: Box<Expr>,
+        callee: Node<Expr>,
         /// Arguments; `None` for `new C` without a list.
         arguments: Option<Vec<Expr>>,
     },
@@ -851,7 +972,7 @@ pub enum ExprKind {
     /// The third field is the phase. `import.defer(x)` has no options bag at all — its
     /// grammar is `import.defer ( AssignmentExpression )` — so a non-`Evaluation` phase
     /// always pairs with `None`.
-    ImportCall(Box<Expr>, Option<Box<Expr>>, ImportPhase),
+    ImportCall(Node<Expr>, Option<Node<Expr>>, ImportPhase),
     /// `super()` — only valid in a derived constructor.
     SuperCall(Vec<Expr>),
     /// `super.x` / `super[x]` base (never standalone).
@@ -861,14 +982,14 @@ pub enum ExprKind {
         /// Operator.
         op: UnaryOp,
         /// Operand.
-        argument: Box<Expr>,
+        argument: Node<Expr>,
     },
     /// `++x`, `x--`
     Update {
         /// Operator.
         op: UpdateOp,
         /// Operand.
-        argument: Box<Expr>,
+        argument: Node<Expr>,
         /// Whether the operator came before the operand.
         prefix: bool,
     },
@@ -877,9 +998,9 @@ pub enum ExprKind {
         /// Operator.
         op: BinaryOp,
         /// Left operand.
-        left: Box<Expr>,
+        left: Node<Expr>,
         /// Right operand.
-        right: Box<Expr>,
+        right: Node<Expr>,
     },
     /// `a && b`, `a || b`, `a ?? b` (kept separate for mixing rules and
     /// short-circuit code generation).
@@ -887,53 +1008,53 @@ pub enum ExprKind {
         /// Operator.
         op: LogicalOp,
         /// Left operand.
-        left: Box<Expr>,
+        left: Node<Expr>,
         /// Right operand.
-        right: Box<Expr>,
+        right: Node<Expr>,
     },
     /// `a ? b : c`
     Conditional {
         /// Condition.
-        test: Box<Expr>,
+        test: Node<Expr>,
         /// Consequent.
-        cons: Box<Expr>,
+        cons: Node<Expr>,
         /// Alternate.
-        alt: Box<Expr>,
+        alt: Node<Expr>,
     },
     /// `target op= value`
     Assign {
         /// Assignment operator.
         op: AssignOp,
         /// Assignment target (converted from the cover grammar).
-        target: Box<Pattern>,
+        target: Node<Pattern>,
         /// Right-hand side.
-        value: Box<Expr>,
+        value: Node<Expr>,
     },
     /// `(expr)` — kept as a node so that early errors can tell `(a ?? b) || c`
     /// (legal) from `a ?? b || c` (SyntaxError), and `(a) = 1` from `(a, b) = 1`.
-    Paren(Box<Expr>),
+    Paren(Node<Expr>),
     /// `(a, b, c)`
     Sequence(Vec<Expr>),
     /// `yield expr` / `yield* expr`
     Yield {
         /// Operand; `None` for `yield;`.
-        argument: Option<Box<Expr>>,
+        argument: Option<Node<Expr>>,
         /// Whether `yield*` was used.
         delegate: bool,
     },
     /// `await expr`
-    Await(Box<Expr>),
+    Await(Node<Expr>),
     /// `...expr` — only valid in call arguments, arrays and object literals.
-    Spread(Box<Expr>),
+    Spread(Node<Expr>),
     /// A member/call chain that contains at least one `?.`. Compiling the
     /// wrapper short-circuits the whole spine when a link's base is nullish.
-    OptionalChain(Box<Expr>),
+    OptionalChain(Node<Expr>),
     /// `#x in obj`
     PrivateIn {
         /// Private name.
         name: Ident,
         /// Tested object.
-        object: Box<Expr>,
+        object: Node<Expr>,
     },
 }
 
@@ -941,9 +1062,9 @@ pub enum ExprKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrayElement {
     /// An ordinary element.
-    Expr(Box<Expr>),
+    Expr(Node<Expr>),
     /// `...iterable`
-    Spread(Box<Expr>),
+    Spread(Node<Expr>),
 }
 
 /// What an object-literal property does with its value.
@@ -972,7 +1093,7 @@ pub enum ObjectProperty {
         /// Property key.
         key: PropName,
         /// Value expression; for `get`/`set` it is the function.
-        value: Box<Expr>,
+        value: Node<Expr>,
         /// Whether this stores a value or defines an accessor/method.
         kind: PropertyKind,
         /// Whether the source used shorthand (`{a}` / `{a = 1}`).
@@ -981,7 +1102,7 @@ pub enum ObjectProperty {
         span: Span,
     },
     /// `...spread`
-    Spread(Box<Expr>),
+    Spread(Node<Expr>),
 }
 
 /// A template literal: `quasis.len() == expressions.len() + 1`.
@@ -1014,7 +1135,7 @@ pub enum MemberProp {
     /// `.name`
     Ident(Ident),
     /// `[expr]`
-    Computed(Box<Expr>),
+    Computed(Node<Expr>),
     /// `.#name`
     Private(Ident),
 }
@@ -1421,9 +1542,9 @@ pub struct ExportDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExportKind {
     /// `export var/let/const/function/class …`
-    Declaration(Box<Stmt>),
+    Declaration(Node<Stmt>),
     /// `export default expr` / `export default function …` / `export default class …`
-    Default(Box<Expr>),
+    Default(Node<Expr>),
     /// `export { a, b as c }` / `export { a } from "m"`
     Named {
         /// Exported bindings.

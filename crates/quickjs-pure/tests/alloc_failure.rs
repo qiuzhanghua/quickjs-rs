@@ -38,6 +38,9 @@ const COLLECTION_ALLOCATION: usize = 1 << 18;
 /// each) is 1.25 MiB and crosses the injection threshold.
 const PROP_ALLOCATION: usize = 1 << 20;
 const PAD_LENGTH: usize = 1 << 21;
+/// An eval source of `"a;".repeat(400000)` is 800 KB, so the copy into the parser's input
+/// fits below this threshold; the parser's own statement vector then grows past 2 MiB.
+const PARSE_ALLOCATION: usize = 1 << 21;
 
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
@@ -282,6 +285,53 @@ fn property_table_growth_failure_is_catchable() {
     assert_child_ok(&output, "prop-define");
 }
 
+/// C6: `eval` of a source whose parser tables outgrow the injector's threshold must throw a
+/// catchable `InternalError`, not abort the host inside the parser or lexer.
+#[test]
+fn parse_source_failure_is_catchable() {
+    let output = run_child("parse-eval");
+    assert_child_ok(&output, "parse-eval");
+}
+
+/// C6: the eval source is built before the window opens, so the failing allocation is the
+/// parser's own: a 400,000-statement script's body vector grows past 2 MiB inside
+/// `try_push`, which reports `ParseFail::OutOfMemory` and the engine turns it into
+/// `InternalError: out of memory` that the script can catch.
+fn child_parse_eval() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.src = "a;".repeat(400000);
+               (function () {
+                   try {
+                       eval(src);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(PARSE_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the parser's allocation failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=parse-eval");
+}
+
 /// The child entry point. In the parent it is a no-op; the parent invokes this binary with
 /// `--exact child_case_driver`, so this is the only test that runs in the child.
 #[test]
@@ -310,6 +360,7 @@ fn child_case_driver() {
         "collection-growth" => child_collection_growth(),
         "prop-growth" => child_prop_growth(),
         "prop-define" => child_prop_define(),
+        "parse-eval" => child_parse_eval(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }

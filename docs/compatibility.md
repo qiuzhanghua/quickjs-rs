@@ -49,10 +49,10 @@ itself was **authorized and completed on 2026-12-23**. Verification is recorded 
    | `quickjs-intl` | 1313 | 0 |
    | `quickjs-compile` | 597 | 342 |
    | `quickjs-capi` | 284 | 375 |
-   | `quickjs-parse` | 241 | 334 |
+   | `quickjs-parse` | 241 | 366 |
    | `quickjs-regexp` | 98 | 0 |
    | `quickjs-gc` | 45 | 0 |
-   | **total** | **4194** | **1125** |
+   | **total** | **4194** | **1157** |
 
    `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
    (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1313
@@ -66,7 +66,7 @@ itself was **authorized and completed on 2026-12-23**. Verification is recorded 
    changing a returned error type, or adding a variant to an enum not marked
    `#[non_exhaustive]`. The C ABI has the same rule — see “The C ABI” below.
 
-   The `internal` half is the engine's mechanics: the AST (`js_parse::ast`, 311 items — a
+   The `internal` half is the engine's mechanics: the AST (`js_parse::ast`, 318 items — a
    frozen AST would mean "this language will never gain syntax"), the instruction set
    (`js_compile::opcode`), the compiler's state machine, the VM's `Insn`/`Fused`, and in
    `quickjs-capi` everything that is not the C layout itself — `cdefs` (struct offsets the

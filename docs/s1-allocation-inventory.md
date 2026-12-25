@@ -70,7 +70,7 @@ builtin 不会 abort。
 | C3 对象属性表 `props` | 大量属性键；对象属性表增长 | **已覆盖（S1.3 C3）**：脚本可达的属性插入走 `try_define_key` / `try_define_data_key` / `try_create_data_key_fallible` / `try_create_data_property_key`，增长前先 `try_reserve`，失败为可 catch 的 `InternalError`。公开的 `define_key`/`define_data_key`/`try_create_data_key`/`create_data_property_key` 签名不变，仍保留 abort 兼容行为；引擎初始化阶段的原型/内建方法安装仍用公开的 total 入口 | **不计入 heap**（`memory.rs` 单独加回报告）；本类不改记账 | `object.rs` 的 `try_define_key` / `try_create_data_key_fallible`；`interp.rs:prop_alloc` | 已完成（按 C3 范围） |
 | C4 `Map` / `Set` entries | 大量 `set/add`、集合运算、迭代器结果 | **已覆盖（S1.3 C4）**：Map/Set 方法先取得可失败 entries/slots 快照，重建与结果集合也走可失败分配；失败为可 catch 的 `InternalError`。公开 `collection_*` 与 `set_collection` 仍保留兼容的 total/abort 语义 | 重建时把 slots 整体移回对象；快照与增长先 `try_reserve`/`try_push`，失败不改原集合 | `object.rs` 的 `try_collection_entries` / `try_collection_slots` / `try_set_collection`；`builtins/map.rs` | 已完成（按 C4 范围） |
 | C5 字符串载荷与字符串 builtin | 字符串长度、repeat/pad、replace、JSON.stringify、Base64、字符串拼接/转换 | **已覆盖（S1.3 C5）**：字符串拼接/转换、repeat/pad、slice/replace/split/case/normalize、fromCharCode/raw、JSON.stringify、Base64、escape/URI 编码与解码均走 fallible helper 并映射为 `InternalError`；边界见 C5 记录（运行时 parser、RegExp、批量数组、非字符串 total 转换与 `Gc::new` 不在本类） | 最终字符串 bytes 在 `Gc` 后计入；中间 buffer 不计 | `value.rs` 的 `try_wtf8_*`；`builtins/{string,json,base64,global}.rs`；`quickjs-parse/src/wtf8.rs:162,190` | 已完成（按 C5 范围） |
-| C6 词法/解析（源码长度驱动） | 脚本长度、token 数、AST 节点数 | **abort**；`Vec` 增长与 `Box::new` 节点都是 raw | **否**，AST/lexer 临时数据不在 heap | `quickjs-parse/src/lexer.rs:207,656,957`；`parser.rs` 中大量 `Box::new` / `Vec` 节点 | 是 |
+| C6 词法/解析（源码长度驱动） | 脚本长度、token 数、AST 节点数 | **已覆盖（S1.3 C6）**：lexer/parser 的 token、字符串、AST 节点与回溯快照（`Node<T>`、`ParseFail`）全部可失败，公开 `parse_*`/`Lexer` 入口保留 `SyntaxError` 兼容并在分配失败时 abort；引擎 `eval`/`Function`/module/`evalScript` 路径改走 `*_fallible` 并把失败映射为可 catch 的 `InternalError: out of memory`。边界见 C6 记录 | **否**，AST/lexer 临时数据不在 heap | `quickjs-parse/src/{error,ast,lexer,parser,wtf8}.rs` | 已完成（按 C6 范围） |
 | C7 编译（源码长度驱动） | 函数大小、指令/常量/atom 数量 | **abort**；`Compiler` 的 `insns`/`atoms`/`cpool` 等是 `Vec::new` + push | 最终 `CompiledCode` 注册后计入；中间表不计 | `quickjs-compile/src/compiler.rs:800-866,10779,12269` | 是 |
 | C8 RegExp 模式编译与 captures | pattern 长度、输入长度、捕获组数 | **abort**；`chars.collect`、captures/临时 units 的 `Vec::with_capacity` 都 raw | **否**（除最终结果外的临时数据） | `quickjs-regexp/src/parser.rs:84`；`builtins/regexp.rs:507,543,1606,1729` | 是 |
 | C9 Array/Iterator/TypedArray 批量临时数组 | `Array`/`Iterator` 的元素数量、参数数量 | **abort**；`with_capacity`/`to_vec`/`collect` 多为 raw | **否**（临时数组）；结果对象随后走 C1 | `builtins/array.rs:2243,2390,2746,2801`；`builtins/iterator.rs:939,2104`；`builtins/typedarray.rs:2654,2667` | 是 |
@@ -289,3 +289,46 @@ API、集合语义、迭代顺序、tombstone 语义或 test262 判据。内部�
   分配）属于字符串载荷，见 C5；`props` 表本身不计入 heap 记账（`memory.rs` 单独加回报告），
   本类未改记账；`Object.defineProperty` 等路径上的描述符对象构造、`Object.keys` 的
   `Vec<Wtf8>` 等临时数组属于 C9/C10；`print`/错误消息格式化仍在 C12。
+
+### C6 词法/解析（2026-12-25，完成）
+
+本次修的是源码长度驱动的 lexer/parser 分配；没有改语法、错误文案、`DEFAULT_MAX_DEPTH`
+或公开入口的签名与返回类型。
+
+- 新增内部 `ParseFail`（`Syntax(SyntaxError)` / `OutOfMemory`，其中 `SyntaxError` 装箱以
+  保持 `PResult<T>` 与旧 `Result<T>` 同尺寸）与 `PResult<T>`；`error.rs` 提供
+  `try_push` / `try_vec1` / `try_string` / `try_push_str` / `try_push_char` /
+  `try_extend_units` / `try_format` / `try_copy_slice` / `TryClone` 等 helper。公开的
+  `parse_script` 等包装函数与 `Lexer::{next_token, tokenize, re_scan_*}` 通过
+  `abort_on_alloc_failure` 保留历史 abort 行为；`Parser::{new,new_suspensible,parse_program}`
+  保持 `crate::error::Result<_>`（即 `Result<_, SyntaxError>`）。
+- AST 的子节点从 `Box<T>` 改为 `Node<T>`（单元素 `Box<[T;1]>`，布局与 `Box` 相同）：
+  `Node::try_new` 先 `try_reserve_exact(1)`，`node(value)` 在解析路径传播失败，
+  `From<T>` 仅供测试/工具走历史 abort。`Pattern::try_bound_names` 与
+  `MemberPattern::try_bound_names` 提供可失败版本，`bound_names` 保留 total 签名。
+- `Lexer` 的标识符、数字/模板/字符串 cooked 与 raw、regex 字面量、模板续扫描以及
+  `Wtf8::try_from_units` 都改为可失败；`Parser` 的 token 克隆、错误消息、标签/私有名/作用域
+  表、回溯 `Snapshot` 深拷贝（`TryClone`）与各语句/表达式 `Vec` 都走 `try_push`。
+  `quickjs-compile` 只做了 `Node<T>` 的类型适配（`deferred_funcs`、`for_*` 参数、
+  `destructure_*`、声明类型两处 `Node::from`），编译缓冲的可失败化仍属 C7。
+- 引擎接入：`crates/quickjs-pure/src/lib.rs`（`disassemble_source`、`eval_detailed`、
+  `eval_in`）、`interp.rs`（`eval_builtin_source`、`eval_script_with_this`、
+  `compile_global_script`）、`module.rs` 的模块编译、`builtins/function.rs` 与
+  `builtins/generator.rs` 的动态构造器都改调 `*_fallible`；`ParseFail::OutOfMemory` 映射为
+  `InternalError: out of memory`（`Signal::Throw(out_of_memory())` 或 `Error::OutOfMemory` /
+  `EvalError::OutOfMemory`）。`builtins/global.rs` 的 `eval_source_text` 源码复制与
+  placeholder 构建改为可失败，`regex_literal_spans` 改走 fallible 版本。
+- 注入回归：`alloc_failure` 新增 `parse_source_failure_is_catchable`（子进程用例
+  `parse-eval`：`eval("a;".repeat(400000))`，窗口在源码构造之后打开，失败落在 parser 的
+  语句 `Vec` 扩容，脚本 catch 到 `InternalError|out of memory|true` 并继续输出 `ok`）；
+  `alloc_failure` 共 22 个测试全部通过。
+- 栈深度：`ParseFail` 装箱后，debug 深度（4 MiB 线程栈）从改动前的 112 回到 150、release
+  （8 MiB）从基线 1548 回到 1672；`DEFAULT_MAX_DEPTH`（debug 120 / release 600）不变，
+  `nesting_beyond_the_limit_is_a_syntax_error_not_a_crash` 与
+  `deeply_nested_input` 通过。改动中途一度因 `SyntaxError` 直接内联进 `PResult` 使
+  `parse_*` 栈帧变大使 debug 深度掉到 98（测试栈溢出），装箱是为此修复。
+- **保留边界（不把 C6 算作覆盖这些）**：公开 `Lexer`/`Parser`/`parse_*` 与
+  `Parser::new` 等仍是 total 兼容入口（直接调用时分配失败仍 abort）；`TokenKind::describe`
+  与 `computed_field_binding` 等错误/调试文案的 `format!` 仍属 C12；`quickjs-aot` 的打包
+  入口直接调用公开 `parse_script`/`parse_module`（构建期工具，不在 JS 引擎路径）；编译阶段
+  （`quickjs-compile`）的缓冲属 C7；AST 节点与 token 的最终 `Gc`/对象图仍属 C1/S1.4。

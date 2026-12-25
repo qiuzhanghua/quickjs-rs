@@ -669,10 +669,13 @@ impl<'a> Interp<'a> {
         // Same shape as a script's compile error: the message, then `at <file>:<line>:<col>`
         // unless the reference reports this one without a position. The file name is *not*
         // part of the message — it belongs on the `at` line only.
-        let program = match js_parse::parse_module(source) {
+        let program = match js_parse::parse_module_fallible(source) {
             Ok(program) => program,
-            Err(error) => {
+            Err(js_parse::ParseFail::Syntax(error)) => {
                 return Err(Signal::Throw(self.syntax_error_plain(&error, &loaded.name)));
+            }
+            Err(js_parse::ParseFail::OutOfMemory) => {
+                return Err(self.out_of_memory());
             }
         };
         let mut code = match js_compile::compile_module_with_source(&program, source) {

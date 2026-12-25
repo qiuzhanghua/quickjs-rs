@@ -266,6 +266,44 @@ impl Wtf8 {
         }
     }
 
+    /// [`Wtf8::from_units`], but reporting an allocation refusal instead of aborting.
+    ///
+    /// The lexer builds every string literal and template chunk through this, because the
+    /// source text decides how large the result is: a literal past what the allocator can
+    /// supply must surface as the engine's catchable error, not as a process abort.
+    pub(crate) fn try_from_units(units: &[u16]) -> Option<Wtf8> {
+        // A code unit encodes to at most three bytes (a surrogate), and a pair of surrogates
+        // to four, so `3 * len` is an upper bound that never reallocates.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes
+            .try_reserve_exact(units.len().saturating_mul(3))
+            .ok()?;
+        let mut valid = true;
+        let mut index = 0;
+        while index < units.len() {
+            let unit = units[index];
+            match units.get(index + 1) {
+                Some(&low) if is_high(unit) && is_low(low) => {
+                    push_code_point(&mut bytes, combine(unit, low));
+                    index += 2;
+                }
+                _ if is_surrogate(unit) => {
+                    valid = false;
+                    push_surrogate(&mut bytes, unit);
+                    index += 1;
+                }
+                _ => {
+                    push_code_point(&mut bytes, unit as u32);
+                    index += 1;
+                }
+            }
+        }
+        Some(Wtf8 {
+            bytes: Bytes::Owned(std::rc::Rc::new(bytes)),
+            valid,
+        })
+    }
+
     /// The text, when it is valid UTF-8.
     ///
     /// `None` only for a string containing an unpaired surrogate — there is no `&str` for

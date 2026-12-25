@@ -176,11 +176,23 @@ mod unicode_id;
 mod unicode_id_tables;
 
 pub use error::{LexError, ParseError, Result, SyntaxError};
+/// Fallible counterparts of the entry points above, for the engine's allocation-failure
+/// boundary. Not part of the promise: the promised signatures keep `SyntaxError` and turn an
+/// allocation refusal into the historical abort.
+#[doc(hidden)]
+pub use error::{PResult, ParseFail};
 pub use lexer::Lexer;
 pub use parser::{
     EvalContext, Parser, parse_eval_script, parse_eval_script_in, parse_expression, parse_module,
     parse_script, parse_script_strict, parse_suspensible_global_eval, parse_suspensible_script,
     regex_literal_spans,
+};
+#[doc(hidden)]
+pub use parser::{
+    parse_eval_script_fallible, parse_eval_script_in_fallible, parse_expression_fallible,
+    parse_module_fallible, parse_script_fallible, parse_script_strict_fallible,
+    parse_suspensible_global_eval_fallible, parse_suspensible_script_fallible,
+    regex_literal_spans_fallible,
 };
 
 /// Parser configuration constants and helpers.

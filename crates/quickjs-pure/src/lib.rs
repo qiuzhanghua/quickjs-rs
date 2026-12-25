@@ -225,14 +225,17 @@ pub fn disassemble_source(
     as_module: bool,
     strict: bool,
 ) -> Result<String> {
-    let program = if as_module {
-        js_parse::parse_module(source)
+    let parsed = if as_module {
+        js_parse::parse_module_fallible(source)
     } else if strict {
-        js_parse::parse_script_strict(source)
+        js_parse::parse_script_strict_fallible(source)
     } else {
-        js_parse::parse_script(source)
-    }
-    .map_err(|error| Error::syntax(&error, name))?;
+        js_parse::parse_script_fallible(source)
+    };
+    let program = parsed.map_err(|fail| match fail {
+        js_parse::ParseFail::Syntax(error) => Error::syntax(&error, name),
+        js_parse::ParseFail::OutOfMemory => Error::OutOfMemory,
+    })?;
     let mut code = if as_module {
         js_compile::compile_module_with_source(&program, source)
     } else {
@@ -706,8 +709,12 @@ impl<'rt> Context<'rt> {
         source: &str,
         name: &str,
     ) -> std::result::Result<Value, EvalError> {
-        let program = js_parse::parse_script(source)
-            .map_err(|error| EvalError::Syntax(Error::syntax(&error, name).to_string()))?;
+        let program = js_parse::parse_script_fallible(source).map_err(|fail| match fail {
+            js_parse::ParseFail::Syntax(error) => {
+                EvalError::Syntax(Error::syntax(&error, name).to_string())
+            }
+            js_parse::ParseFail::OutOfMemory => EvalError::OutOfMemory,
+        })?;
         let mut code = js_compile::compile_script_with_source(&program, source)
             .map_err(|error| EvalError::Syntax(Error::syntax(&error, name).to_string()))?;
         code.set_filename(name);
@@ -723,12 +730,19 @@ impl<'rt> Context<'rt> {
     }
 
     fn eval_in(&mut self, source: &str, strict: bool) -> Result<Value> {
-        let program = if strict {
-            js_parse::parse_script_strict(source)
+        let script_name = self
+            .script_name
+            .clone()
+            .unwrap_or_else(|| "<input>".to_string());
+        let parsed = if strict {
+            js_parse::parse_script_strict_fallible(source)
         } else {
-            js_parse::parse_script(source)
-        }
-        .map_err(|error| Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>")))?;
+            js_parse::parse_script_fallible(source)
+        };
+        let program = parsed.map_err(|fail| match fail {
+            js_parse::ParseFail::Syntax(error) => Error::syntax(&error, &script_name),
+            js_parse::ParseFail::OutOfMemory => Error::OutOfMemory,
+        })?;
         let mut code =
             js_compile::compile_script_with_source(&program, source).map_err(|error| {
                 Error::syntax(&error, self.script_name.as_deref().unwrap_or("<input>"))

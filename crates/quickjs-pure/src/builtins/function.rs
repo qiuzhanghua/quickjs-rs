@@ -166,8 +166,12 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     // `//` comment, which would otherwise swallow the closing paren
     // (`Function.js` passes exactly that).
     let source = format!("(function({params}\n) {{\n{body}\n}})");
-    let program = js_parse::parse_script(&source)
-        .map_err(|error| Signal::Throw(interp.make_error("SyntaxError", &error.message.clone())))?;
+    let program = js_parse::parse_script_fallible(&source).map_err(|fail| match fail {
+        js_parse::ParseFail::Syntax(error) => {
+            Signal::Throw(interp.make_error("SyntaxError", &error.message.clone()))
+        }
+        js_parse::ParseFail::OutOfMemory => interp.out_of_memory(),
+    })?;
     let compiled = js_compile::compile_script(&program)
         .map_err(|error| Signal::Throw(interp.make_error("SyntaxError", &error.message)))?;
     // The script's own last expression is the function literal, so running it yields

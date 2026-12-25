@@ -755,7 +755,7 @@ struct FnState {
     /// `function f(){ return t } var t`, `t` is not declared yet when `f` is compiled,
     /// so the read resolved to a *global* instead of the enclosing `var`. Hoisting the
     /// names first and the bodies second is what removes that dependence.
-    deferred_funcs: Vec<(u64, Box<ast::Function>, Vec<String>, bool)>,
+    deferred_funcs: Vec<(u64, Node<ast::Function>, Vec<String>, bool)>,
     /// Constant-pool indices of Annex B block functions that own the copy-out at
     /// their declaration, keyed by the declaration's source position.
     ///
@@ -2620,9 +2620,9 @@ impl Compiler {
         &mut self,
         decl: &VarDecl,
         index: usize,
-        init: &Option<Box<ForInit>>,
-        test: &Option<Box<Expr>>,
-        update: &Option<Box<Expr>>,
+        init: &Option<Node<ForInit>>,
+        test: &Option<Node<Expr>>,
+        update: &Option<Node<Expr>>,
         body: &Stmt,
         labels: &[String],
         for_key: u64,
@@ -2681,9 +2681,9 @@ impl Compiler {
     #[allow(clippy::too_many_arguments)]
     fn for_loop_tail(
         &mut self,
-        init: &Option<Box<ForInit>>,
-        test: &Option<Box<Expr>>,
-        update: &Option<Box<Expr>>,
+        init: &Option<Node<ForInit>>,
+        test: &Option<Node<Expr>>,
+        update: &Option<Node<Expr>>,
         body: &Stmt,
         labels: &[String],
         for_key: u64,
@@ -5309,7 +5309,7 @@ impl Compiler {
     fn destructure_array(
         &mut self,
         elements: &[Option<PatternElement>],
-        rest: &Option<Box<RestElement>>,
+        rest: &Option<Node<RestElement>>,
         decl: Option<VarDeclKind>,
     ) -> Result<(), SyntaxError> {
         // The iterator protocol is the same one `for (… of …)` uses, so a destructuring
@@ -5533,7 +5533,7 @@ impl Compiler {
     fn destructure_object(
         &mut self,
         properties: &[Option<PatternElement>],
-        rest: &Option<Box<RestElement>>,
+        rest: &Option<Node<RestElement>>,
         decl: Option<VarDeclKind>,
         pattern: &Pattern,
     ) -> Result<(), SyntaxError> {
@@ -6680,7 +6680,7 @@ impl Compiler {
             .iter()
             .map(|argument| match &argument.unparen().kind {
                 ExprKind::Spread(inner) => Some(ArrayElement::Spread(inner.clone())),
-                _ => Some(ArrayElement::Expr(Box::new(argument.clone()))),
+                _ => Some(ArrayElement::Expr(Node::from(argument.clone()))),
             })
             .collect();
         self.array_literal(&elements, Span::default())
@@ -10152,7 +10152,7 @@ impl Compiler {
         // wrong function, which surfaces as an unrelated underflow later.
         let concise = match &func.body {
             js_parse::ast::FunctionBody::Expr(value) => Some(Stmt::new(
-                StmtKind::Return(Some(Box::new((**value).clone()))),
+                StmtKind::Return(Some(Node::from((**value).clone()))),
                 value.span,
             )),
             js_parse::ast::FunctionBody::Block(_) => None,

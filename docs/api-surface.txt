@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4194 promised, 1125 internal, 5319 reachable.
+// Totals: 4194 promised, 1157 internal, 5351 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -183,7 +183,7 @@ quickjs_regexp::unicode::string_property | fn(name: &str) -> Option<&[&[u32]]>
 ## internal (0 items)
 
 
-# quickjs-parse (lib `js_parse`) — 241 promised, 334 internal
+# quickjs-parse (lib `js_parse`) — 241 promised, 366 internal
 
 ## promised (241 items)
 
@@ -429,8 +429,12 @@ js_parse::wtf8::Wtf8::to_units() | fn(&self) -> Vec<u16>
 js_parse::wtf8::Wtf8::unit_at() | fn(&self, index: usize) -> Option<Wtf8>
 js_parse::wtf8::Wtf8::utf16_len() | fn(&self) -> usize
 
-## internal (334 items)
+## internal (366 items)
 
+js_parse::PResult | type std::result::Result<T, ParseFail>
+js_parse::ParseFail | enum
+js_parse::ParseFail::OutOfMemory | variant
+js_parse::ParseFail::Syntax | variant
 js_parse::ast | mod
 js_parse::ast::ArrayElement | enum
 js_parse::ast::ArrayElement::Expr | variant
@@ -491,14 +495,14 @@ js_parse::ast::Class.body_end | field crate::token::Position
 js_parse::ast::Class.elements | field Vec<ClassElement>
 js_parse::ast::Class.name | field Option<Ident>
 js_parse::ast::Class.span | field crate::token::Span
-js_parse::ast::Class.super_class | field Option<Box<Expr>>
+js_parse::ast::Class.super_class | field Option<Node<Expr>>
 js_parse::ast::Class::has_own_name() | fn(&self) -> bool
 js_parse::ast::ClassElement | enum
 js_parse::ast::ClassElement::Field | variant
 js_parse::ast::ClassElement::Method | variant
 js_parse::ast::ClassElement::StaticBlock | variant
 js_parse::ast::Declarator | struct
-js_parse::ast::Declarator.init | field Option<Box<Expr>>
+js_parse::ast::Declarator.init | field Option<Node<Expr>>
 js_parse::ast::Declarator.span | field crate::token::Span
 js_parse::ast::Declarator.target | field Pattern
 js_parse::ast::ExportDecl | struct
@@ -609,11 +613,12 @@ js_parse::ast::LogicalOp::Coalesce | variant
 js_parse::ast::LogicalOp::Or | variant
 js_parse::ast::LogicalOp::as_str() | fn(self) -> &str
 js_parse::ast::MemberPattern | struct
-js_parse::ast::MemberPattern.object | field Box<Expr>
+js_parse::ast::MemberPattern.object | field Node<Expr>
 js_parse::ast::MemberPattern.op_pos | field Option<crate::token::Position>
 js_parse::ast::MemberPattern.property | field MemberProp
 js_parse::ast::MemberPattern.span | field crate::token::Span
 js_parse::ast::MemberPattern::bound_names() | fn(&self, _out: &mut Vec<Ident>)
+js_parse::ast::MemberPattern::try_bound_names() | fn(&self, _out: &mut Vec<Ident>) -> crate::error::PResult<()>
 js_parse::ast::MemberProp | enum
 js_parse::ast::MemberProp::Computed | variant
 js_parse::ast::MemberProp::Ident | variant
@@ -627,6 +632,9 @@ js_parse::ast::ModuleName | enum
 js_parse::ast::ModuleName::Ident | variant
 js_parse::ast::ModuleName::Str | variant
 js_parse::ast::ModuleName::as_str() | fn(&self) -> &str
+js_parse::ast::Node | tuple struct
+js_parse::ast::Node::into_inner() | fn(self) -> T
+js_parse::ast::Node::try_new() | fn(value: T) -> crate::error::PResult<Node<T>>
 js_parse::ast::ObjectProperty | enum
 js_parse::ast::ObjectProperty::Property | variant
 js_parse::ast::ObjectProperty::Spread | variant
@@ -635,6 +643,7 @@ js_parse::ast::Pattern.kind | field PatternKind
 js_parse::ast::Pattern.span | field crate::token::Span
 js_parse::ast::Pattern::bound_names() | fn(&self, out: &mut Vec<Ident>)
 js_parse::ast::Pattern::new() | fn(kind: PatternKind, span: Span) -> Pattern
+js_parse::ast::Pattern::try_bound_names() | fn(&self, out: &mut Vec<Ident>) -> crate::error::PResult<()>
 js_parse::ast::PatternElement | enum
 js_parse::ast::PatternElement::Pattern | variant
 js_parse::ast::PatternElement::Property | variant
@@ -707,7 +716,7 @@ js_parse::ast::StmtKind::With | variant
 js_parse::ast::SwitchCase | struct
 js_parse::ast::SwitchCase.body | field Vec<Stmt>
 js_parse::ast::SwitchCase.span | field crate::token::Span
-js_parse::ast::SwitchCase.test | field Option<Box<Expr>>
+js_parse::ast::SwitchCase.test | field Option<Node<Expr>>
 js_parse::ast::TemplateChunk | struct
 js_parse::ast::TemplateChunk.cooked | field Option<crate::wtf8::Wtf8>
 js_parse::ast::TemplateChunk.raw | field String
@@ -743,6 +752,15 @@ js_parse::ast::VarDeclKind::is_await_using() | fn(self) -> bool
 js_parse::ast::VarDeclKind::is_lexical() | fn(self) -> bool
 js_parse::ast::VarDeclKind::is_using() | fn(self) -> bool
 js_parse::ast::computed_field_binding | fn(index: usize, is_static: bool) -> String
+js_parse::ast::node | fn(value: T) -> crate::error::PResult<Node<T>>
+js_parse::parse_eval_script_fallible | fn(src: &str, strict: bool) -> PResult<Program>
+js_parse::parse_eval_script_in_fallible | fn(src: &str, strict: bool, context: EvalContext) -> PResult<Program>
+js_parse::parse_expression_fallible | fn(src: &str) -> PResult<Expr>
+js_parse::parse_module_fallible | fn(src: &str) -> PResult<Program>
+js_parse::parse_script_fallible | fn(src: &str) -> PResult<Program>
+js_parse::parse_script_strict_fallible | fn(src: &str) -> PResult<Program>
+js_parse::parse_suspensible_global_eval_fallible | fn(src: &str, strict: bool) -> PResult<Program>
+js_parse::parse_suspensible_script_fallible | fn(src: &str) -> PResult<Program>
 js_parse::parser | mod
 js_parse::parser::DEFAULT_MAX_DEPTH | const u32
 js_parse::parser::EvalContext | struct
@@ -751,20 +769,34 @@ js_parse::parser::EvalContext.in_derived_constructor | field bool
 js_parse::parser::EvalContext.in_method | field bool
 js_parse::parser::EvalContext.new_target_allowed | field bool
 js_parse::parser::EvalContext.private_names | field Vec<String>
+js_parse::parser::PResult | type std::result::Result<T, ParseFail>
+js_parse::parser::ParseFail | enum
+js_parse::parser::ParseFail::OutOfMemory | variant
+js_parse::parser::ParseFail::Syntax | variant
 js_parse::parser::Parser | struct
 js_parse::parser::Parser::new() | fn(src: &str, module: bool) -> Result<Parser<'a>>
 js_parse::parser::Parser::new_suspensible() | fn(src: &str) -> Result<Parser<'a>>
 js_parse::parser::Parser::parse_program() | fn(&mut self) -> Result<Program>
 js_parse::parser::Parser::set_max_depth() | fn(&mut self, depth: u32)
 js_parse::parser::parse_eval_script | fn(src: &str, strict: bool) -> crate::error::Result<Program>
+js_parse::parser::parse_eval_script_fallible | fn(src: &str, strict: bool) -> PResult<Program>
 js_parse::parser::parse_eval_script_in | fn(src: &str, strict: bool, context: EvalContext) -> crate::error::Result<Program>
+js_parse::parser::parse_eval_script_in_fallible | fn(src: &str, strict: bool, context: EvalContext) -> PResult<Program>
 js_parse::parser::parse_expression | fn(src: &str) -> crate::error::Result<Expr>
+js_parse::parser::parse_expression_fallible | fn(src: &str) -> PResult<Expr>
 js_parse::parser::parse_module | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parser::parse_module_fallible | fn(src: &str) -> PResult<Program>
 js_parse::parser::parse_script | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parser::parse_script_fallible | fn(src: &str) -> PResult<Program>
 js_parse::parser::parse_script_strict | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parser::parse_script_strict_fallible | fn(src: &str) -> PResult<Program>
 js_parse::parser::parse_suspensible_global_eval | fn(src: &str, strict: bool) -> crate::error::Result<Program>
+js_parse::parser::parse_suspensible_global_eval_fallible | fn(src: &str, strict: bool) -> PResult<Program>
 js_parse::parser::parse_suspensible_script | fn(src: &str) -> crate::error::Result<Program>
+js_parse::parser::parse_suspensible_script_fallible | fn(src: &str) -> PResult<Program>
 js_parse::parser::regex_literal_spans | fn(src: &str) -> crate::error::Result<Vec<(u32, u32)>>
+js_parse::parser::regex_literal_spans_fallible | fn(src: &str) -> PResult<Vec<(u32, u32)>>
+js_parse::regex_literal_spans_fallible | fn(src: &str) -> PResult<Vec<(u32, u32)>>
 
 # quickjs-compile (lib `js_compile`) — 597 promised, 342 internal
 

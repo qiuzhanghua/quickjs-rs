@@ -21,7 +21,7 @@ fn expr(src: &str) -> Expr {
 
 fn expr_stmt(src: &str) -> Expr {
     match stmt(src).kind {
-        StmtKind::Expr(expr) => *expr,
+        StmtKind::Expr(expr) => expr.into_inner(),
         other => panic!("{src:?}: expected an expression statement, got {other:?}"),
     }
 }

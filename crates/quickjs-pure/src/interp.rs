@@ -4473,12 +4473,13 @@ impl<'a> Interp<'a> {
     ///   `SyntaxError` with a position: a malformed builtin source is this crate's bug,
     ///   and it should not look like the user wrote something wrong.
     pub fn eval_builtin_source(&mut self, source: &str) -> JsResult<Value> {
-        let program = match js_parse::parse_script(source) {
+        let program = match js_parse::parse_script_fallible(source) {
             Ok(program) => program,
-            Err(error) => {
+            Err(js_parse::ParseFail::Syntax(error)) => {
                 let message = format!("builtin source does not parse: {error}");
                 return Err(Signal::Throw(self.make_error("InternalError", &message)));
             }
+            Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
         let mut code = match js_compile::compile_script_with_source(&program, source) {
             Ok(code) => code,
@@ -4640,9 +4641,9 @@ impl<'a> Interp<'a> {
         file: &str,
         this: Value,
     ) -> JsResult<Value> {
-        let program = match js_parse::parse_script(source) {
+        let program = match js_parse::parse_script_fallible(source) {
             Ok(program) => program,
-            Err(error) => {
+            Err(js_parse::ParseFail::Syntax(error)) => {
                 return Err(Signal::Throw(self.syntax_error_at(
                     file,
                     error.span.start.line,
@@ -4650,6 +4651,7 @@ impl<'a> Interp<'a> {
                     &error.message,
                 )));
             }
+            Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
         let mut compiled = match js_compile::compile_script(&program) {
             Ok(compiled) => compiled,
@@ -4744,13 +4746,13 @@ impl<'a> Interp<'a> {
         // may `await` — so the two flags are independent and the reference sets both from
         // the eval type rather than from the caller.
         let parsed = if async_body {
-            js_parse::parse_suspensible_global_eval(source, strict)
+            js_parse::parse_suspensible_global_eval_fallible(source, strict)
         } else {
-            js_parse::parse_eval_script_in(source, strict, context)
+            js_parse::parse_eval_script_in_fallible(source, strict, context)
         };
         let program = match parsed {
             Ok(program) => program,
-            Err(error) => {
+            Err(js_parse::ParseFail::Syntax(error)) => {
                 // The message is bare: the position lives in `fileName`,
                 // `lineNumber`, `columnNumber` and the stack frame above, which is where
                 // the reference puts it. An `invalid source: L:C: ` prefix made
@@ -4762,6 +4764,7 @@ impl<'a> Interp<'a> {
                     &error.message,
                 )));
             }
+            Err(js_parse::ParseFail::OutOfMemory) => return Err(self.out_of_memory()),
         };
         let is_eval_body = self.compiling_eval_body;
         let mut compiled = match js_compile::compile_eval_with_private_source(

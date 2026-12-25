@@ -426,8 +426,11 @@ fn generator_function_constructor(
         // The newline before `)` keeps a trailing `//` in the parameter text from
         // swallowing it; see `Function`'s constructor.
         let source = format!("({prefix}({params}\n) {{\n{body}\n}})");
-        let program = js_parse::parse_script(&source).map_err(|error| {
-            crate::interp::Signal::Throw(interp.make_error("SyntaxError", &error.message))
+        let program = js_parse::parse_script_fallible(&source).map_err(|fail| match fail {
+            js_parse::ParseFail::Syntax(error) => {
+                crate::interp::Signal::Throw(interp.make_error("SyntaxError", &error.message))
+            }
+            js_parse::ParseFail::OutOfMemory => interp.out_of_memory(),
         })?;
         let compiled = js_compile::compile_script(&program).map_err(|error| {
             crate::interp::Signal::Throw(interp.make_error("SyntaxError", &error.message))

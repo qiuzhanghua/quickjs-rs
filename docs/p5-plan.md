@@ -4,7 +4,7 @@
 
 本文写于 2026-12-23。**2026-12-23 用户明确授权了 S0 的完整发布**，S0 已完成；同日稍后
 又明确授权 **P5 S1.1–S1.2**，这两项已完成；随后授权 **S1.3 按类修复**，正在进行（C2、
-C3、C4、C5 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
+C3、C4、C5、C6 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
 它把 1.0.0 发布（关闭条件 5）和发布后的首批开发放在同一条线上，因为后者应当等发布门关上
 之后再做。
 
@@ -24,7 +24,7 @@ C3、C4、C5 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案
   与 C5 字符串已完成；S1.4 仍未授权。**
 
 **S0 与 S1.1–S1.2 已于 2026-12-23 获授权并完成，S1.3 已获授权并正在按类推进（C2、C3、C4、
-C5 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
+C5、C6 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
 
 ## 当前基线（2026-12-23）
 
@@ -242,9 +242,19 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   路径不转换，见 C3 保留边界。`alloc_failure` 增加
   `property_table_growth_failure_is_catchable`（两个子进程用例：赋值与 `defineProperty`，
   当前共 21 个测试）；`builtins` 238 passed / 1 ignored。属性表不计入 heap 记账这一点未改。
+- **C6 词法/解析（2026-12-25，完成）**：lexer/parser 改为内部可失败的 `ParseFail` /
+  `PResult` 路径，token 克隆、错误文案、字符串/模板/数字缓冲、AST 节点（`Node<T>` 取代
+  子节点的 `Box<T>`）、标签/私有名/作用域表与回溯 `Snapshot` 深拷贝全部在增长前
+  `try_reserve`；公开 `parse_*`/`Lexer` 入口保持 `SyntaxError` 签名与历史 abort 行为，引擎的
+  `eval`/`Function`/generator 构造器/模块编译/`evalScript` 路径改走 `*_fallible`，失败映射为
+  可 catch 的 `InternalError: out of memory`。`quickjs-compile` 只做 `Node<T>` 类型适配；
+  `alloc_failure` 增加 `parse_source_failure_is_catchable`（`parse-eval` 子进程用例，当前
+  共 22 个测试）。`ParseFail::Syntax` 装箱后 debug 解析深度回到 150、release 1672（基线
+  112/1548），`DEFAULT_MAX_DEPTH` 不变。保留边界（公开 total 入口、C12 文案、`quickjs-aot`
+  构建期入口、C7 编译缓冲）见清单 C6 记录。
 - 验收：`./scripts/check.sh` exit 0（verify-claims 47/47、api-surface 4194 promised +
-  1125 internal、lang-diff 91/97、realworld 2 passed / 0 differ）。
-- **剩余**：C6/C7 解析/编译、C8
+  1157 internal、lang-diff 91/97、realworld 2 passed / 0 differ）。
+- **剩余**：C7 编译、C8
   RegExp、C9 批量临时数组、C10 调用帧/参数；C1 仍留给 S1.4。S1 整批验收（含两个主套件、
   staging、intl402 与实验模式无新增差异）尚未完成。
 

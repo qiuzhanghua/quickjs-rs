@@ -122,7 +122,7 @@ fn js_print(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
 /// wrong for a direct eval that closes over local variables.
 fn eval(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let source = match args.first() {
-        Some(Value::String(text)) => eval_source_text(text.wtf8()),
+        Some(Value::String(text)) => eval_source_text(interp, text.wtf8())?,
         // Anything that is not a string is returned unchanged, per the spec.
         Some(other) => return Ok(other.clone()),
         None => return Ok(Value::Undefined),
@@ -140,8 +140,8 @@ fn eval(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value
 /// turned `/\\uD83D<raw DC38>/u` into `/\uD83D\uDC38/u`, which matched a pair where the
 /// spec requires no match. Inside those literals spell the code unit as a braced escape
 /// instead: `\u{DC38}` does not pair with `\uD83D`.
-fn eval_source_text(text: &crate::value::Wtf8) -> String {
-    let units = text.to_units();
+fn eval_source_text(interp: &mut Interp<'_>, text: &crate::value::Wtf8) -> JsResult<String> {
+    let units = crate::value::try_wtf8_to_units(text).map_err(|_| interp.out_of_memory())?;
     let mut has_lone = false;
     for (index, unit) in units.iter().enumerate() {
         if (0xD800..=0xDBFF).contains(unit) {
@@ -157,7 +157,9 @@ fn eval_source_text(text: &crate::value::Wtf8) -> String {
         }
     }
     if !has_lone {
-        return text.to_source_text().into_owned();
+        let mut source = String::new();
+        push_str_fallible(interp, &mut source, &text.to_source_text())?;
+        return Ok(source);
     }
 
     // A three-byte placeholder keeps every byte offset identical to the escaped source the
@@ -171,22 +173,32 @@ fn eval_source_text(text: &crate::value::Wtf8) -> String {
         {
             let low = units[index + 1];
             let point = 0x10000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
-            placeholder.push(char::from_u32(point).expect("a surrogate pair is a scalar value"));
+            let ch = char::from_u32(point).expect("a surrogate pair is a scalar value");
+            push_fallible(interp, &mut placeholder, ch)?;
             index += 2;
         } else if (0xD800..=0xDFFF).contains(&unit) {
-            placeholder.push('\u{FDD0}');
+            push_fallible(interp, &mut placeholder, '\u{FDD0}')?;
             index += 1;
         } else {
-            placeholder.push(char::from_u32(unit as u32).expect("a non-surrogate is a scalar"));
+            let ch = char::from_u32(unit as u32).expect("a non-surrogate is a scalar");
+            push_fallible(interp, &mut placeholder, ch)?;
             index += 1;
         }
     }
 
-    let Ok(spans) = js_parse::regex_literal_spans(&placeholder) else {
-        return text.to_source_text().into_owned();
+    let spans = match js_parse::regex_literal_spans_fallible(&placeholder) {
+        Ok(spans) => spans,
+        Err(js_parse::ParseFail::OutOfMemory) => return Err(interp.out_of_memory()),
+        Err(js_parse::ParseFail::Syntax(_)) => {
+            let mut source = String::new();
+            push_str_fallible(interp, &mut source, &text.to_source_text())?;
+            return Ok(source);
+        }
     };
     if spans.is_empty() {
-        return text.to_source_text().into_owned();
+        let mut source = String::new();
+        push_str_fallible(interp, &mut source, &text.to_source_text())?;
+        return Ok(source);
     }
 
     let mut source = String::new();
@@ -200,30 +212,47 @@ fn eval_source_text(text: &crate::value::Wtf8) -> String {
             let low = units[index + 1];
             let point = 0x10000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
             let ch = char::from_u32(point).expect("a surrogate pair is a scalar value");
-            source.push(ch);
+            push_fallible(interp, &mut source, ch)?;
             offset += ch.len_utf8();
             index += 2;
         } else if (0xD800..=0xDFFF).contains(&unit) {
             let in_unicode_regexp = spans
                 .iter()
                 .any(|(start, end)| (*start as usize) <= offset && offset < *end as usize);
-            if in_unicode_regexp {
-                source.push_str(&format!("\\u{{{unit:04X}}}"));
+            let escaped = if in_unicode_regexp {
+                format!("\\u{{{unit:04X}}}")
             } else {
-                source.push_str(&format!("\\u{unit:04X}"));
-            }
+                format!("\\u{unit:04X}")
+            };
+            push_str_fallible(interp, &mut source, &escaped)?;
             // The parser will see the placeholder there; offsets are compared against that
             // text, whose lone surrogates also occupy three bytes.
             offset += 3;
             index += 1;
         } else {
             let ch = char::from_u32(unit as u32).expect("a non-surrogate is a scalar");
-            source.push(ch);
+            push_fallible(interp, &mut source, ch)?;
             offset += ch.len_utf8();
             index += 1;
         }
     }
-    source
+    Ok(source)
+}
+
+/// Append one `char` to a source-building buffer, reporting `InternalError: out of memory`.
+fn push_fallible(interp: &mut Interp<'_>, out: &mut String, c: char) -> JsResult<()> {
+    let mut buffer = [0u8; 4];
+    push_str_fallible(interp, out, c.encode_utf8(&mut buffer))
+}
+
+/// Append a `&str` to a source-building buffer, reporting `InternalError: out of memory`.
+fn push_str_fallible(interp: &mut Interp<'_>, out: &mut String, text: &str) -> JsResult<()> {
+    if out.capacity() - out.len() < text.len() {
+        let grow = text.len().max(out.capacity()).max(16);
+        out.try_reserve(grow).map_err(|_| interp.out_of_memory())?;
+    }
+    out.push_str(text);
+    Ok(())
 }
 
 /// Collect unreachable cycles and drain the finalizer queue.

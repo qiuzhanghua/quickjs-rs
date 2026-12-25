@@ -12,7 +12,10 @@
 //! Positions are byte offsets plus 1-based line/UTF-16 column numbers, which is
 //! what `SyntaxError` locations report.
 
-use crate::error::{LexError, Result};
+use crate::error::{
+    LexError, PResult, ParseFail, Result, abort_on_alloc_failure, try_extend_units, try_push_char,
+    try_push_str, try_push_units_char,
+};
 use crate::token::{
     BigIntLiteral, Keyword, NumberLiteral, Position, Punct, Span, TemplateKind, TemplateToken,
     Token, TokenKind,
@@ -180,6 +183,11 @@ impl<'a> Lexer<'a> {
 
     /// Scan the next token.
     pub fn next_token(&mut self) -> Result<Token> {
+        abort_on_alloc_failure(self.try_next_token())
+    }
+
+    /// Scan the next token, reporting an allocation refusal instead of aborting.
+    pub(crate) fn try_next_token(&mut self) -> PResult<Token> {
         self.legacy_octal = false;
         self.saw_escape = false;
         let newline_before = self.skip_trivia()?;
@@ -203,12 +211,17 @@ impl<'a> Lexer<'a> {
 
     /// Scan every remaining token (tests and tooling; the parser drives the
     /// lexer one token at a time).
-    pub fn tokenize(mut self) -> Result<Vec<Token>> {
+    pub fn tokenize(self) -> Result<Vec<Token>> {
+        abort_on_alloc_failure(self.try_tokenize())
+    }
+
+    /// Scan every remaining token, reporting an allocation refusal instead of aborting.
+    pub(crate) fn try_tokenize(mut self) -> PResult<Vec<Token>> {
         let mut out = Vec::new();
         loop {
-            let token = self.next_token()?;
+            let token = self.try_next_token()?;
             let done = token.is_eof();
-            out.push(token);
+            crate::error::try_push(&mut out, token)?;
             if done {
                 return Ok(out);
             }
@@ -257,15 +270,15 @@ impl<'a> Lexer<'a> {
         self.column = position.column;
     }
 
-    fn error(&self, message: impl Into<String>, start: Position) -> LexError {
-        LexError::new(message, Span::new(start, self.position()))
+    fn error(&self, message: impl Into<String>, start: Position) -> ParseFail {
+        LexError::new(message, Span::new(start, self.position())).into()
     }
 
     // -- trivia ------------------------------------------------------------
 
     /// Skip whitespace, line terminators and comments; report whether a line
     /// terminator was crossed.
-    fn skip_trivia(&mut self) -> Result<bool> {
+    fn skip_trivia(&mut self) -> PResult<bool> {
         let mut newline = false;
         // A hashbang line is only allowed at offset 0 (Annex B / ES2023).
         if self.pos == 0 && self.src.starts_with("#!") {
@@ -333,7 +346,7 @@ impl<'a> Lexer<'a> {
 
     // -- tokens ------------------------------------------------------------
 
-    fn scan_token(&mut self, c: char) -> Result<TokenKind> {
+    fn scan_token(&mut self, c: char) -> PResult<TokenKind> {
         if is_id_start(c) || c == '\\' {
             return self.scan_identifier();
         }
@@ -353,7 +366,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn scan_punct(&mut self, c: char) -> Result<TokenKind> {
+    fn scan_punct(&mut self, c: char) -> PResult<TokenKind> {
         let start = self.position();
         for (text, punct) in PUNCTUATORS {
             if !self.src[self.pos..].starts_with(text) {
@@ -371,15 +384,18 @@ impl<'a> Lexer<'a> {
             }
             return Ok(TokenKind::Punct(*punct));
         }
-        Err(self.error(
-            format!("unexpected character '{}'", c.escape_debug()),
-            start,
-        ))
+        let mut message = String::new();
+        try_push_str(&mut message, "unexpected character '")?;
+        for escaped in c.escape_debug() {
+            try_push_char(&mut message, escaped)?;
+        }
+        try_push_char(&mut message, '\'')?;
+        Err(self.error(message, start))
     }
 
     // -- identifiers -------------------------------------------------------
 
-    fn scan_identifier(&mut self) -> Result<TokenKind> {
+    fn scan_identifier(&mut self) -> PResult<TokenKind> {
         let start = self.position();
         let mut name = String::new();
         let mut first = true;
@@ -409,7 +425,7 @@ impl<'a> Lexer<'a> {
             } else {
                 break;
             };
-            name.push(ch);
+            try_push_char(&mut name, ch)?;
             first = false;
         }
         if name.is_empty() {
@@ -430,7 +446,7 @@ impl<'a> Lexer<'a> {
 
     // -- numbers -----------------------------------------------------------
 
-    fn scan_number(&mut self) -> Result<TokenKind> {
+    fn scan_number(&mut self) -> PResult<TokenKind> {
         let start = self.position();
         // Radix prefixes.
         if self.peek_byte() == Some(b'0') {
@@ -473,17 +489,17 @@ impl<'a> Lexer<'a> {
         }
         if self.peek_char() == Some('.') {
             has_fraction = true;
-            digits.push('.');
+            try_push_char(&mut digits, '.')?;
             self.bump();
             let _ = self.scan_digits(10, &mut digits, start)?;
         }
         if matches!(self.peek_char(), Some('e') | Some('E')) {
             has_exponent = true;
-            digits.push('e');
+            try_push_char(&mut digits, 'e')?;
             self.bump();
             if matches!(self.peek_char(), Some('+') | Some('-')) {
                 let sign = self.peek_char().expect("checked above");
-                digits.push(sign);
+                try_push_char(&mut digits, sign)?;
                 self.bump();
             }
             let mut exponent = String::new();
@@ -491,7 +507,7 @@ impl<'a> Lexer<'a> {
             if count == 0 {
                 return Err(self.error("invalid number literal", start));
             }
-            digits.push_str(&exponent);
+            try_push_str(&mut digits, &exponent)?;
         }
         if self.peek_char() == Some('n') {
             if has_fraction || has_exponent {
@@ -507,7 +523,7 @@ impl<'a> Lexer<'a> {
 
     /// `0` followed by more digits: legacy octal (`017`) or a
     /// NonOctalDecimalIntegerLiteral (`019`), both Annex B.
-    fn scan_legacy_number(&mut self, start: Position) -> Result<TokenKind> {
+    fn scan_legacy_number(&mut self, start: Position) -> PResult<TokenKind> {
         let mut text = String::new();
         let mut all_octal = true;
         while let Some(c) = self.peek_char() {
@@ -517,7 +533,7 @@ impl<'a> Lexer<'a> {
             if c > '7' {
                 all_octal = false;
             }
-            text.push(c);
+            try_push_char(&mut text, c)?;
             self.bump();
         }
         if matches!(self.peek_char(), Some('.') | Some('e') | Some('E')) && !all_octal {
@@ -533,22 +549,22 @@ impl<'a> Lexer<'a> {
             let mut digits = String::from("0");
             let mut rest = String::new();
             self.scan_digits(10, &mut rest, start)?;
-            digits.push_str(&rest);
+            try_push_str(&mut digits, &rest)?;
             let mut has_fraction = false;
             let mut has_exponent = false;
             if self.peek_char() == Some('.') {
                 has_fraction = true;
-                digits.push('.');
+                try_push_char(&mut digits, '.')?;
                 self.bump();
                 self.scan_digits(10, &mut digits, start)?;
             }
             if matches!(self.peek_char(), Some('e') | Some('E')) {
                 has_exponent = true;
-                digits.push('e');
+                try_push_char(&mut digits, 'e')?;
                 self.bump();
                 if matches!(self.peek_char(), Some('+') | Some('-')) {
                     let sign = self.peek_char().expect("checked above");
-                    digits.push(sign);
+                    try_push_char(&mut digits, sign)?;
                     self.bump();
                 }
                 let mut exponent = String::new();
@@ -556,7 +572,7 @@ impl<'a> Lexer<'a> {
                 if count == 0 {
                     return Err(self.error("invalid number literal", start));
                 }
-                digits.push_str(&exponent);
+                try_push_str(&mut digits, &exponent)?;
             }
             if self.peek_char() == Some('n') {
                 if has_fraction || has_exponent || text.len() > 1 {
@@ -597,7 +613,7 @@ impl<'a> Lexer<'a> {
         digits: String,
         radix: u32,
         start: Position,
-    ) -> Result<TokenKind> {
+    ) -> PResult<TokenKind> {
         if self.peek_char() == Some('n') {
             self.bump();
             self.ensure_literal_boundary(start)?;
@@ -610,7 +626,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scan digits of `radix`, accepting `_` separators. Returns the digit count.
-    fn scan_digits(&mut self, radix: u32, out: &mut String, start: Position) -> Result<usize> {
+    fn scan_digits(&mut self, radix: u32, out: &mut String, start: Position) -> PResult<usize> {
         let mut count = 0;
         let mut last_was_separator = false;
         loop {
@@ -623,7 +639,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 }
                 Some(c) if c.is_digit(radix) && c.is_ascii() => {
-                    out.push(c);
+                    try_push_char(out, c)?;
                     count += 1;
                     last_was_separator = false;
                     self.bump();
@@ -639,7 +655,7 @@ impl<'a> Lexer<'a> {
 
     /// A numeric literal may not be directly followed by an identifier start or
     /// a digit (`1abc`, `3in`).
-    fn ensure_literal_boundary(&self, start: Position) -> Result<()> {
+    fn ensure_literal_boundary(&self, start: Position) -> PResult<()> {
         match self.peek_char() {
             Some(c) if is_id_start(c) || c.is_ascii_digit() => {
                 Err(self.error("invalid number literal", start))
@@ -650,7 +666,7 @@ impl<'a> Lexer<'a> {
 
     // -- strings -----------------------------------------------------------
 
-    fn scan_string(&mut self, quote: char) -> Result<TokenKind> {
+    fn scan_string(&mut self, quote: char) -> PResult<TokenKind> {
         let start = self.position();
         self.bump(); // opening quote
         let mut out: Vec<u16> = Vec::new();
@@ -662,7 +678,10 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 // Pairing and canonicalisation are `Wtf8`'s job, not the lexer's: the
                 // accumulator is plain code units, so a lone surrogate is simply held.
-                return Ok(TokenKind::String(Wtf8::from_units(&out)));
+                let Some(text) = Wtf8::try_from_units(&out) else {
+                    return Err(ParseFail::OutOfMemory);
+                };
+                return Ok(TokenKind::String(text));
             }
             // §12.9.4: "All code points may appear literally in a string literal except
             // for the closing quote code points, U+005C, U+000D and U+000A." U+2028 and
@@ -677,7 +696,7 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 self.scan_escape(&mut out, start, EscapeContext::String)?;
             } else {
-                push_char_units(&mut out, c);
+                try_push_units_char(&mut out, c)?;
                 self.bump();
             }
         }
@@ -687,7 +706,11 @@ impl<'a> Lexer<'a> {
     ///
     /// Returning the raw value rather than a `char` is what lets the caller pair a
     /// high half with the low half that follows it.
-    fn scan_unicode_escape_body(&mut self, start: Position, context: EscapeContext) -> Result<u32> {
+    fn scan_unicode_escape_body(
+        &mut self,
+        start: Position,
+        context: EscapeContext,
+    ) -> PResult<u32> {
         if self.peek_char() == Some('{') {
             self.bump();
             let mut value: u32 = 0;
@@ -745,7 +768,7 @@ impl<'a> Lexer<'a> {
         out: &mut Vec<u16>,
         start: Position,
         context: EscapeContext,
-    ) -> Result<()> {
+    ) -> PResult<()> {
         self.scan_escape_inner(out, start, context)
     }
 
@@ -759,14 +782,18 @@ impl<'a> Lexer<'a> {
     ///
     /// A `\u{…}` escape is a whole code point and may be above the BMP, so it becomes a
     /// surrogate pair of its own.
-    fn push_code_unit(&mut self, out: &mut Vec<u16>, value: u32) {
-        if value > 0xffff {
+    fn push_code_unit(&mut self, out: &mut Vec<u16>, value: u32) -> PResult<()> {
+        let mut buffer = [0u16; 2];
+        let units: &[u16] = if value > 0xffff {
             let value = value - 0x10000;
-            out.push(0xd800 + (value >> 10) as u16);
-            out.push(0xdc00 + (value & 0x3ff) as u16);
+            buffer[0] = 0xd800 + (value >> 10) as u16;
+            buffer[1] = 0xdc00 + (value & 0x3ff) as u16;
+            &buffer[..2]
         } else {
-            out.push(value as u16);
-        }
+            buffer[0] = value as u16;
+            &buffer[..1]
+        };
+        try_extend_units(out, units)
     }
 
     fn scan_escape_inner(
@@ -774,19 +801,19 @@ impl<'a> Lexer<'a> {
         out: &mut Vec<u16>,
         start: Position,
         context: EscapeContext,
-    ) -> Result<()> {
+    ) -> PResult<()> {
         let Some(c) = self.bump() else {
             return Err(self.error("unexpected end of string", start));
         };
         match c {
-            'n' => push_char_units(out, '\n'),
-            'r' => push_char_units(out, '\r'),
-            't' => push_char_units(out, '\t'),
-            'b' => push_char_units(out, '\u{8}'),
-            'f' => push_char_units(out, '\u{c}'),
-            'v' => push_char_units(out, '\u{b}'),
+            'n' => try_push_units_char(out, '\n')?,
+            'r' => try_push_units_char(out, '\r')?,
+            't' => try_push_units_char(out, '\t')?,
+            'b' => try_push_units_char(out, '\u{8}')?,
+            'f' => try_push_units_char(out, '\u{c}')?,
+            'v' => try_push_units_char(out, '\u{b}')?,
             '0' if !self.peek_char().is_some_and(|c| c.is_ascii_digit()) => {
-                push_char_units(out, '\0')
+                try_push_units_char(out, '\0')?
             }
             '0' => {
                 // A template's `\01` is a `NotEscapeSequence`, not an
@@ -818,7 +845,7 @@ impl<'a> Lexer<'a> {
                         _ => break,
                     }
                 }
-                out.push(value as u16);
+                try_extend_units(out, &[value as u16])?;
             }
             'x' => {
                 let mut value = 0u32;
@@ -833,11 +860,11 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
-                out.push(value as u16);
+                try_extend_units(out, &[value as u16])?;
             }
             'u' => {
                 let unit = self.scan_unicode_escape_body(start, context)?;
-                self.push_code_unit(out, unit);
+                self.push_code_unit(out, unit)?;
             }
             c if is_line_terminator(c) => {
                 // Escaped line terminator: contributes nothing (line
@@ -876,7 +903,7 @@ impl<'a> Lexer<'a> {
                         _ => break,
                     }
                 }
-                out.push(value as u16);
+                try_extend_units(out, &[value as u16])?;
             }
             '8' | '9' => {
                 // A template's `\01` is a `NotEscapeSequence`, not an
@@ -897,15 +924,15 @@ impl<'a> Lexer<'a> {
                         start,
                     ));
                 }
-                out.push(c as u16);
+                try_extend_units(out, &[c as u16])?;
             }
-            other => push_char_units(out, other),
+            other => try_push_units_char(out, other)?,
         }
         Ok(())
     }
 
     /// The error for a `\u` escape that cannot be decoded.
-    fn bad_unicode_escape(&self, context: EscapeContext, start: Position) -> LexError {
+    fn bad_unicode_escape(&self, context: EscapeContext, start: Position) -> ParseFail {
         match context {
             // One wording, because the reference has one: both a string literal and a
             // template escape fail in `lre_parse_escape` and report the same message.
@@ -916,7 +943,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn invalid_escape(&self, context: EscapeContext, start: Position) -> LexError {
+    fn invalid_escape(&self, context: EscapeContext, start: Position) -> ParseFail {
         match context {
             // The reference reports a template escape failure with the *string* wording:
             // both go through `lre_parse_escape`, which has one message.
@@ -933,6 +960,11 @@ impl<'a> Lexer<'a> {
     ///
     /// `brace` is the position of that `}` (the parser keeps the token span).
     pub fn re_scan_template_continue(&mut self, brace: Position) -> Result<Token> {
+        abort_on_alloc_failure(self.try_re_scan_template_continue(brace))
+    }
+
+    /// `re_scan_template_continue`, reporting an allocation refusal instead of aborting.
+    pub(crate) fn try_re_scan_template_continue(&mut self, brace: Position) -> PResult<Token> {
         let start = brace;
         self.reset_to(brace);
         debug_assert_eq!(self.peek_char(), Some('}'));
@@ -952,7 +984,7 @@ impl<'a> Lexer<'a> {
         &mut self,
         chunk_start: Position,
         opening: bool,
-    ) -> Result<TemplateToken> {
+    ) -> PResult<TemplateToken> {
         let content_start = self.pos;
         let mut cooked: Vec<u16> = Vec::new();
         let mut valid_escape = true;
@@ -986,8 +1018,8 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     let mut scratch: Vec<u16> = Vec::new();
                     match self.scan_escape(&mut scratch, chunk_start, EscapeContext::Template) {
-                        Ok(()) => cooked.extend_from_slice(&scratch),
-                        Err(_) => {
+                        Ok(()) => try_extend_units(&mut cooked, &scratch)?,
+                        Err(ParseFail::Syntax(_)) => {
                             // Invalid escapes are legal in tagged templates,
                             // where `cooked` becomes `undefined`. The raw text
                             // still has to be recorded, so re-scan verbatim.
@@ -1003,6 +1035,7 @@ impl<'a> Lexer<'a> {
                                 self.bump();
                             }
                         }
+                        Err(ParseFail::OutOfMemory) => return Err(ParseFail::OutOfMemory),
                     }
                 }
                 c if is_line_terminator(c) => {
@@ -1013,13 +1046,13 @@ impl<'a> Lexer<'a> {
                     // (`tv-line-terminator-sequence`).
                     self.bump();
                     if matches!(c, '\n' | '\r') {
-                        push_char_units(&mut cooked, '\n');
+                        try_push_units_char(&mut cooked, '\n')?;
                     } else {
-                        push_char_units(&mut cooked, c);
+                        try_push_units_char(&mut cooked, c)?;
                     }
                 }
                 other => {
-                    push_char_units(&mut cooked, other);
+                    try_push_units_char(&mut cooked, other)?;
                     self.bump();
                 }
             }
@@ -1033,13 +1066,28 @@ impl<'a> Lexer<'a> {
         // `\r\n` and a lone `\r` both become `\n`. The source slice still holds the
         // original bytes, so `String.raw` of a template written with CRLF answered CRLF
         // where the reference answers LF (`String/raw/special-characters`).
-        let raw = self.src[content_start..content_end]
-            .replace("\r\n", "\n")
-            .replace('\r', "\n");
+        let source = &self.src[content_start..content_end];
+        let mut raw = String::new();
+        raw.try_reserve_exact(source.len())
+            .map_err(|_| ParseFail::OutOfMemory)?;
+        let mut chars = source.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                raw.push('\n');
+            } else {
+                raw.push(c);
+            }
+        }
         Ok(TemplateToken {
             kind,
             cooked: if valid_escape {
-                Some(Wtf8::from_units(&cooked))
+                let Some(text) = Wtf8::try_from_units(&cooked) else {
+                    return Err(ParseFail::OutOfMemory);
+                };
+                Some(text)
             } else {
                 None
             },
@@ -1052,6 +1100,11 @@ impl<'a> Lexer<'a> {
     /// Re-scan the token starting at `start` (the `/`) as a regular expression
     /// literal. Called by the parser when it expects an expression.
     pub fn re_scan_regex(&mut self, start: Position) -> Result<Token> {
+        abort_on_alloc_failure(self.try_re_scan_regex(start))
+    }
+
+    /// `re_scan_regex`, reporting an allocation refusal instead of aborting.
+    pub(crate) fn try_re_scan_regex(&mut self, start: Position) -> PResult<Token> {
         self.reset_to(start);
         debug_assert_eq!(self.peek_char(), Some('/'));
         self.bump(); // opening slash
@@ -1066,11 +1119,11 @@ impl<'a> Lexer<'a> {
             }
             match c {
                 '\\' => {
-                    pattern.push(c);
+                    try_push_char(&mut pattern, c)?;
                     self.bump();
                     match self.peek_char() {
                         Some(next) if !is_line_terminator(next) => {
-                            pattern.push(next);
+                            try_push_char(&mut pattern, next)?;
                             self.bump();
                         }
                         _ => return Err(self.error("unexpected end of regexp", start)),
@@ -1078,12 +1131,12 @@ impl<'a> Lexer<'a> {
                 }
                 '[' => {
                     in_class = true;
-                    pattern.push(c);
+                    try_push_char(&mut pattern, c)?;
                     self.bump();
                 }
                 ']' => {
                     in_class = false;
-                    pattern.push(c);
+                    try_push_char(&mut pattern, c)?;
                     self.bump();
                 }
                 '/' if !in_class => {
@@ -1091,7 +1144,7 @@ impl<'a> Lexer<'a> {
                     break;
                 }
                 _ => {
-                    pattern.push(c);
+                    try_push_char(&mut pattern, c)?;
                     self.bump();
                 }
             }
@@ -1099,7 +1152,7 @@ impl<'a> Lexer<'a> {
         let mut flags = String::new();
         while let Some(c) = self.peek_char() {
             if is_id_continue(c) {
-                flags.push(c);
+                try_push_char(&mut flags, c)?;
                 self.bump();
             } else {
                 break;
@@ -1190,14 +1243,4 @@ pub(crate) fn radix_digits_to_f64(digits: &str, radix: u32) -> f64 {
         value = value * radix as f64 + digit as f64;
     }
     value
-}
-
-/// Append a `char` as its UTF-16 code units.
-///
-/// The accumulators in this file collect *code units*, not `char`s: that is what a JS
-/// string is, and it is the only representation in which an unpaired surrogate — which
-/// `"\uD800"` and `"\u{...}"` half-pairs produce — is expressible at all.
-fn push_char_units(out: &mut Vec<u16>, c: char) {
-    let mut buffer = [0u16; 2];
-    out.extend_from_slice(c.encode_utf16(&mut buffer));
 }
