@@ -177,7 +177,7 @@ fn constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     // Filling only `_value` left `new String("ab").length` `undefined` and made every
     // `Array.prototype` method called on a box see an array-like of length 0.
     if let (Value::Object(object), Value::String(text)) = (&this, &value) {
-        interp.init_string_wrapper(object, text);
+        interp.init_string_wrapper(object, text)?;
         return Ok(this);
     }
     Ok(value)

@@ -352,7 +352,9 @@ fn get_own_property_descriptors(
             continue;
         };
         let descriptor = describe(interp, &property);
-        result.define_key(&key, Property::with_attributes(descriptor, true, true));
+        interp.prop_alloc(
+            result.try_define_key(&key, Property::with_attributes(descriptor, true, true)),
+        )?;
     }
     Ok(Value::Object(result))
 }
@@ -399,15 +401,19 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         )?;
         // `ToPropertyKey`, so a symbol key stays a symbol and `1` becomes `"1"`.
         let key = interp.property_key(&key)?;
-        let bucket = match result.own_property_key(&key) {
-            Some(existing) => existing.value.unwrap_or(Value::Undefined),
-            None => {
-                let bucket = interp.new_array(Vec::new());
-                let bucket = Value::Object(bucket);
-                result.define_key(&key, Property::with_attributes(bucket.clone(), true, true));
-                bucket
-            }
-        };
+        let bucket =
+            match result.own_property_key(&key) {
+                Some(existing) => existing.value.unwrap_or(Value::Undefined),
+                None => {
+                    let bucket = interp.new_array(Vec::new());
+                    let bucket = Value::Object(bucket);
+                    interp.prop_alloc(result.try_define_key(
+                        &key,
+                        Property::with_attributes(bucket.clone(), true, true),
+                    ))?;
+                    bucket
+                }
+            };
         if let Value::Object(array) = &bucket {
             let length = array.array_length().unwrap_or(0);
             interp.array_alloc(array.try_array_set(interp.heap, length, value))?;
@@ -1239,22 +1245,24 @@ pub fn define_property_on(
                 // `{set}` descriptor would have kept our getter and `arguments[0]` would
                 // still have answered the parameter.
                 object.drop_mapped_argument(index as usize);
-                object.define_key(
+                let getter = interp
+                    .get_property(&descriptor, "get")?
+                    .filter(|v| !matches!(v, Value::Undefined));
+                let setter = interp
+                    .get_property(&descriptor, "set")?
+                    .filter(|v| !matches!(v, Value::Undefined));
+                interp.prop_alloc(object.try_define_key(
                     &key,
                     Property {
-                        getter: interp
-                            .get_property(&descriptor, "get")?
-                            .filter(|v| !matches!(v, Value::Undefined)),
-                        setter: interp
-                            .get_property(&descriptor, "set")?
-                            .filter(|v| !matches!(v, Value::Undefined)),
+                        getter,
+                        setter,
                         value: None,
                         writable: false,
                         enumerable: property.enumerable,
                         configurable: property.configurable,
                         descriptor_fields: None,
                     },
-                );
+                ))?;
                 return Ok(true);
             }
             // `{writable: false}` ends the alias; the index freezes at the parameter's
@@ -1281,7 +1289,7 @@ pub fn define_property_on(
                     .unwrap_or(Value::Undefined),
             };
             object.drop_mapped_argument(index as usize);
-            object.define_key(
+            interp.prop_alloc(object.try_define_key(
                 &key,
                 Property {
                     value: Some(value),
@@ -1290,7 +1298,7 @@ pub fn define_property_on(
                     configurable: property.configurable,
                     ..Property::default()
                 },
-            );
+            ))?;
             return Ok(true);
         }
         // A non-configurable index may only be redefined compatibly, and the alias must
@@ -1322,7 +1330,7 @@ pub fn define_property_on(
             .unwrap_or_else(|| Property::accessor(None, None));
         accessor.enumerable = property.enumerable;
         accessor.configurable = property.configurable;
-        object.define_key(&key, accessor);
+        interp.prop_alloc(object.try_define_key(&key, accessor))?;
         return Ok(true);
     }
     // A module namespace answers `[[DefineOwnProperty]]` itself (§10.4.6.6), and it has to
@@ -1779,7 +1787,7 @@ fn from_entries(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResu
             Ok((key, value)) => {
                 // `CreateDataPropertyOrThrow`, so a key of `"__proto__"` becomes an own
                 // property rather than replacing the prototype.
-                object.define_key(&key, Property::data(value));
+                interp.prop_alloc(object.try_define_key(&key, Property::data(value)))?;
             }
             Err(signal) => {
                 let _ = close_iterator(interp, &iterator);

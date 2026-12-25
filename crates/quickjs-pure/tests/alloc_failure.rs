@@ -34,6 +34,9 @@ const BIG_ALLOCATION: usize = 1 << 20;
 /// A collection snapshot of 8192 slots is large enough to cross this threshold while the
 /// setup cost of building the Set stays reasonable.
 const COLLECTION_ALLOCATION: usize = 1 << 18;
+/// A property table of 8192 entries is 640 KiB; the next doubling (16384 entries, 80 bytes
+/// each) is 1.25 MiB and crosses the injection threshold.
+const PROP_ALLOCATION: usize = 1 << 20;
 const PAD_LENGTH: usize = 1 << 21;
 
 #[global_allocator]
@@ -268,6 +271,17 @@ fn collection_growth_failure_is_catchable() {
     assert_child_ok(&output, "collection-growth");
 }
 
+/// C3: growing an object's property table past the injector's threshold must be catchable.
+/// Both the assignment path (`OrdinarySet`) and `Object.defineProperty` go through the
+/// fallible `try_define_key`.
+#[test]
+fn property_table_growth_failure_is_catchable() {
+    let output = run_child("prop-growth");
+    assert_child_ok(&output, "prop-growth");
+    let output = run_child("prop-define");
+    assert_child_ok(&output, "prop-define");
+}
+
 /// The child entry point. In the parent it is a no-op; the parent invokes this binary with
 /// `--exact child_case_driver`, so this is the only test that runs in the child.
 #[test]
@@ -294,6 +308,8 @@ fn child_case_driver() {
         "escape-growth" => child_escape_growth(),
         "uri-encode" => child_uri_encode(),
         "collection-growth" => child_collection_growth(),
+        "prop-growth" => child_prop_growth(),
+        "prop-define" => child_prop_define(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }
@@ -968,6 +984,88 @@ fn child_collection_growth() {
         "the Set slot snapshot failure must be catchable and leave the Set unchanged"
     );
     println!("QJS_ALLOC_CHILD_OK=collection-growth");
+}
+
+/// C3: an object whose property table doubles past 1 MiB must report a catchable
+/// `InternalError` from `o[key] = value`, leave the table at its previous size, and accept
+/// further properties once the injection window is over.
+fn child_prop_growth() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.o = {};
+               for (let i = 0; i < 8192; i++) o["k" + i] = i;
+               (function () {
+                   try {
+                       for (let i = 8192; i < 20000; i++) o["k" + i] = i;
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print(Object.keys(o).length + "|" + o.k0 + "|" + o.k8191 + "|" +
+                         ("k8192" in o));
+                   o.k20000 = 1;
+                   print(o.k20000);
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(PROP_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\n8192|0|8191|false\n1\n",
+        "the property-table growth failure must be catchable and leave the table unchanged"
+    );
+    println!("QJS_ALLOC_CHILD_OK=prop-growth");
+}
+
+/// C3: the `Object.defineProperty` (`[[DefineOwnProperty]]`) path shares the same fallible
+/// insertion, so a refused growth is a catchable `InternalError` there too.
+fn child_prop_define() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.o = {};
+               for (let i = 0; i < 8192; i++) o["k" + i] = i;
+               (function () {
+                   try {
+                       for (let i = 8192; i < 20000; i++) {
+                           Object.defineProperty(o, "k" + i, {value: i, configurable: true});
+                       }
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print(Object.keys(o).length + "|" + o.k8191 + "|" + ("k8192" in o));
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(PROP_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\n8192|8191|false\n",
+        "Object.defineProperty growth failure must be catchable and leave the table unchanged"
+    );
+    println!("QJS_ALLOC_CHILD_OK=prop-define");
 }
 
 /// A call that only makes small allocations must leave the trigger armed. This is the

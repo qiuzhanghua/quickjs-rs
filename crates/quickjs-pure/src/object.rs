@@ -43,6 +43,21 @@ fn abort_on_array_alloc_failure<T>(result: Result<T, ArrayAllocError>) -> T {
     }
 }
 
+/// Abort in the historical way when a public property-table method cannot allocate.
+///
+/// The public `define*` methods have total signatures (they predate the fallible
+/// engine-internal counterparts); the crate-private `try_define*` /
+/// `try_create_data_key_fallible` pair reports the refusal instead so a script can catch
+/// `InternalError: out of memory`.
+fn abort_on_prop_alloc_failure<T>(result: Result<T, std::collections::TryReserveError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => {
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<(PropertyKey, Property)>())
+        }
+    }
+}
+
 fn try_resize_elements(elements: &mut Vec<Value>, needed: usize) -> Result<(), ArrayAllocError> {
     if needed > elements.len() {
         elements
@@ -4020,14 +4035,23 @@ impl JsObject {
     /// non-writable `prototype` where §15.7.14's `DefineMethod` throws
     /// (`static-method-non-configurable-err` and its three siblings).
     pub fn create_data_property_key(&self, key: &PropertyKey, property: Property) -> bool {
+        abort_on_prop_alloc_failure(self.try_create_data_property_key(key, property))
+    }
+
+    /// The fallible form of [`Self::create_data_property_key`].
+    pub(crate) fn try_create_data_property_key(
+        &self,
+        key: &PropertyKey,
+        property: Property,
+    ) -> Result<bool, std::collections::TryReserveError> {
         if let Some(existing) = self.own_property_key(key)
             && !existing.configurable
             && (existing.is_accessor() || !existing.writable)
         {
-            return false;
+            return Ok(false);
         }
-        self.define_key(key, property);
-        true
+        self.try_define_key(key, property)?;
+        Ok(true)
     }
 
     /// `CreateDataProperty` for the case that dominates object-literal evaluation: an
@@ -4039,22 +4063,45 @@ impl JsObject {
     /// three separate calls cost three borrow/unborrow pairs per literal field, which is
     /// measurable at a million literals.
     pub fn try_create_data_key(&self, key: &PropertyKey, value: Value) -> bool {
+        abort_on_prop_alloc_failure(self.try_create_data_key_fallible(key, value))
+    }
+
+    /// The fallible form of [`Self::try_create_data_key`]: the same fast path, but a
+    /// property-table growth the allocator refuses is reported instead of aborting.
+    pub(crate) fn try_create_data_key_fallible(
+        &self,
+        key: &PropertyKey,
+        value: Value,
+    ) -> Result<bool, std::collections::TryReserveError> {
         let mut data = self.data.borrow_mut();
         if !data.extensible || !matches!(data.kind, ObjectKind::Ordinary) {
-            return false;
+            return Ok(false);
         }
         if data.props.iter().any(|(existing, _)| existing == key) {
-            return false;
+            return Ok(false);
+        }
+        if data.props.len() == data.props.capacity() {
+            data.props.try_reserve(1)?;
         }
         data.props.push((key.clone(), Property::data(value)));
         data.bump_props();
-        true
+        Ok(true)
     }
 
     /// Define or replace an own property under an arbitrary key — `[[DefineOwnProperty]]`
     /// with no validation. Use [`Self::create_data_property_key`] where the spec asks for
     /// `CreateDataProperty` and can fail.
     pub fn define_key(&self, key: &PropertyKey, property: Property) {
+        abort_on_prop_alloc_failure(self.try_define_key(key, property));
+    }
+
+    /// The fallible form of [`Self::define_key`], for engine call sites that have to turn
+    /// an allocator refusal into a catchable `InternalError`.
+    pub(crate) fn try_define_key(
+        &self,
+        key: &PropertyKey,
+        property: Property,
+    ) -> Result<(), std::collections::TryReserveError> {
         let mut data = self.data.borrow_mut();
         match data.props.iter_mut().find(|(existing, _)| existing == key) {
             // Replacing the value cannot change the *answer* (the key is the same), but
@@ -4064,10 +4111,14 @@ impl JsObject {
                 data.bump_props();
             }
             None => {
+                if data.props.len() == data.props.capacity() {
+                    data.props.try_reserve(1)?;
+                }
                 data.props.push((key.clone(), property));
                 data.bump_props();
             }
         }
+        Ok(())
     }
 
     /// Define or replace an own property under a string key.
@@ -4086,6 +4137,15 @@ impl JsObject {
     /// Define an own data property under `key`.
     pub fn define_data_key(&self, key: &PropertyKey, value: Value) {
         self.define_key(key, Property::data(value));
+    }
+
+    /// The fallible form of [`Self::define_data_key`].
+    pub(crate) fn try_define_data_key(
+        &self,
+        key: &PropertyKey,
+        value: Value,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_define_key(key, Property::data(value))
     }
 
     /// Store a value into an existing own data property, keeping its attributes.

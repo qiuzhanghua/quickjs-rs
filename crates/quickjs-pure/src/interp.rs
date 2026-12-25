@@ -3199,11 +3199,15 @@ impl<'a> Interp<'a> {
             let property = Property::with_attributes(value, true, true);
             match &key {
                 Value::Symbol(symbol) => {
-                    result.define_key(&PropertyKey::Symbol(symbol.clone()), property);
+                    self.prop_alloc(
+                        result.try_define_key(&PropertyKey::Symbol(symbol.clone()), property),
+                    )?;
                 }
                 other => {
                     let text = self.to_js_string(other)?;
-                    result.define_key(&PropertyKey::from(text.as_str()), property);
+                    self.prop_alloc(
+                        result.try_define_key(&PropertyKey::from(text.as_str()), property),
+                    )?;
                 }
             }
         }
@@ -4205,7 +4209,7 @@ impl<'a> Interp<'a> {
                 }
                 // Past the dense limit the element lives in the table like any property.
                 object.note_element_descriptor();
-                object.define_key(key, property);
+                self.prop_alloc(object.try_define_key(key, property))?;
                 // A sparse store past the dense limit still extends `length`, which is what
                 // `a[a.length] = v` relies on — but only extends: shortening would delete
                 // the sparse properties above the index, including this one.
@@ -4220,7 +4224,7 @@ impl<'a> Interp<'a> {
             // descriptor: `Object.defineProperty(a, "0", {get(){…}}); a[0] = 1` used to
             // replace the accessor with a plain data property.
             object.note_element_descriptor();
-            object.define_key(key, property);
+            self.prop_alloc(object.try_define_key(key, property))?;
             // The slot stays, so `length` does not shrink; a hole is not an element, so
             // the table entry is now what a read finds.
             self.array_alloc(object.try_array_set(self.heap, index as usize, Value::Hole))?;
@@ -4233,7 +4237,7 @@ impl<'a> Interp<'a> {
             }
             return Ok(true);
         }
-        object.define_key(key, property);
+        self.prop_alloc(object.try_define_key(key, property))?;
         Ok(true)
     }
 
@@ -6257,6 +6261,19 @@ impl<'a> Interp<'a> {
     pub(crate) fn array_alloc<T>(
         &mut self,
         result: Result<T, crate::object::ArrayAllocError>,
+    ) -> JsResult<T> {
+        result.map_err(|_| self.out_of_memory())
+    }
+
+    /// Turn a property-table growth failure into the script-visible `InternalError`.
+    ///
+    /// Property insertion goes through [`JsObject::try_define_key`] and
+    /// [`JsObject::try_create_data_key_fallible`] so an object that grows past what the
+    /// host can allocate (an object literal built in a loop, `Object.defineProperty`,
+    /// `Object.assign`, `Reflect.set`) answers a catchable error instead of aborting.
+    pub(crate) fn prop_alloc<T>(
+        &mut self,
+        result: Result<T, std::collections::TryReserveError>,
     ) -> JsResult<T> {
         result.map_err(|_| self.out_of_memory())
     }
@@ -8369,7 +8386,9 @@ impl<'a> Interp<'a> {
                 // constant time by keeping the index as an ordinary property. The store
                 // used to be *dropped* here, leaving `length` at 0: a silent wrong answer
                 // to a legal program.
-                object.define_key(key, Property::with_attributes(value, true, true));
+                self.prop_alloc(
+                    object.try_define_key(key, Property::with_attributes(value, true, true)),
+                )?;
                 // Extend, never shorten: the index may be *inside* the current length (a
                 // huge `length` with a sparse store), and shortening would delete the
                 // sparse properties above it — including the one just stored.
@@ -8506,7 +8525,7 @@ impl<'a> Interp<'a> {
                 DeleteFailure::Ignore => Ok(()),
             };
         }
-        object.define_data_key(key, value);
+        self.prop_alloc(object.try_define_data_key(key, value))?;
         Ok(())
     }
 
@@ -10499,10 +10518,10 @@ impl<'a> Interp<'a> {
                 // `length` is writable and configurable but neither enumerable nor a
                 // plain data property: `Object.keys(arguments)` lists the indices only,
                 // which is how `{...arguments}` copies them without the length.
-                object.define(
-                    "length",
+                self.prop_alloc(object.try_define_key(
+                    &PropertyKey::from("length"),
                     Property::with_attributes(Value::Int(args.len() as i32), true, false),
-                );
+                ))?;
                 // `magic == 1` is sloppy mode, where each index is *mapped* to the
                 // parameter it came from (ES §10.4.4): writing `arguments[0]` has to
                 // change `a`, and assigning `a` has to change `arguments[0]`.
@@ -10561,16 +10580,19 @@ impl<'a> Interp<'a> {
                         Some(cell) => {
                             let getter = self.new_mapped_arguments_accessor(cell.clone(), false);
                             let setter = self.new_mapped_arguments_accessor(cell, true);
-                            object.define(
-                                &index.to_string(),
+                            self.prop_alloc(object.try_define_key(
+                                &PropertyKey::from(index.to_string()),
                                 Property::accessor_with(
                                     Some(Value::Object(getter)),
                                     Some(Value::Object(setter)),
                                     true,
                                 ),
-                            );
+                            ))?;
                         }
-                        None => object.define_data(&index.to_string(), value),
+                        None => self.prop_alloc(
+                            object
+                                .try_define_data_key(&PropertyKey::from(index.to_string()), value),
+                        )?,
                     }
                 }
                 // §10.4.4.6: an *unmapped* (strict) arguments object gets a
@@ -10593,12 +10615,15 @@ impl<'a> Interp<'a> {
                 if magic == 1 {
                     let callee = self.frame().callee.clone();
                     // `{ DontEnum }`: `for (var x in arguments)` must not list it.
-                    object.define("callee", Property::with_attributes(callee, true, false));
+                    self.prop_alloc(object.try_define_key(
+                        &PropertyKey::from("callee"),
+                        Property::with_attributes(callee, true, false),
+                    ))?;
                 } else if let Some(thrower) = self.realm.throw_type_error.clone()
                     && object.own_property("callee").is_none()
                 {
-                    object.define(
-                        "callee",
+                    self.prop_alloc(object.try_define_key(
+                        &PropertyKey::from("callee"),
                         Property {
                             getter: Some(Value::Object(thrower.clone())),
                             setter: Some(Value::Object(thrower)),
@@ -10606,7 +10631,7 @@ impl<'a> Interp<'a> {
                             configurable: false,
                             ..Property::default()
                         },
-                    );
+                    ))?;
                 }
                 // An arguments object is iterable: `[...arguments]` and
                 // `for (const a of arguments)` both work, through the *array* iterator
@@ -10619,10 +10644,10 @@ impl<'a> Interp<'a> {
                     .own_property("values")
                     .and_then(|property| property.value);
                 if let Some(values) = values {
-                    object.define_key(
+                    self.prop_alloc(object.try_define_key(
                         &iterator_key,
                         Property::with_attributes(values, true, false),
-                    );
+                    ))?;
                 }
                 Ok(Value::Object(object))
             }
@@ -14793,7 +14818,7 @@ impl<'a> Interp<'a> {
                 };
                 self.set_function_name_wtf8(&function, &accessor_prefixed(&name, b));
                 if let Some(array) = object.as_object()
-                    && !define_function_property(array, &key, function, b)
+                    && !self.prop_alloc(define_function_property(array, &key, function, b))?
                 {
                     return Err(self.type_error("property is not configurable"));
                 }
@@ -14828,7 +14853,7 @@ impl<'a> Interp<'a> {
                     }
                 }
                 if let Some(array) = object.as_object()
-                    && !define_function_property(array, &key, function, a)
+                    && !self.prop_alloc(define_function_property(array, &key, function, a))?
                 {
                     return Err(self.type_error("property is not configurable"));
                 }
@@ -16514,7 +16539,7 @@ impl<'a> Interp<'a> {
                 &format!("private class field '{name}' already exists"),
             )));
         }
-        target.define_data_key(&key, value);
+        self.prop_alloc(target.try_define_data_key(&key, value))?;
         Ok(())
     }
 
@@ -16633,7 +16658,7 @@ impl<'a> Interp<'a> {
             // which made every object literal pay a `[[GetOwnProperty]]` plus a full
             // `[[DefineOwnProperty]]` per field. `{a:1,b:2}` in a loop measured 271 → 409 ms
             // per million (v0.14.2 → v0.17.45, `object:allocate` 0.19x → 0.12x).
-            if target.try_create_data_key(key, value.clone()) {
+            if self.prop_alloc(target.try_create_data_key_fallible(key, value.clone()))? {
                 return Ok(());
             }
             // `CreateDataProperty` cannot reshape a non-configurable own property: its
@@ -16948,24 +16973,25 @@ impl<'a> Interp<'a> {
         &mut self,
         object: &Gc<JsObject>,
         text: &Gc<crate::value::JsString>,
-    ) {
-        object.define(
-            "length",
+    ) -> JsResult<()> {
+        self.prop_alloc(object.try_define_key(
+            &PropertyKey::from("length"),
             Property::with_attributes(Value::Int(text.utf16_len() as i32), false, false),
-        );
+        ))?;
         for index in 0..text.utf16_len() {
             if let Some(unit) = text.wtf8().unit_at(index) {
-                object.define(
-                    &index.to_string(),
+                self.prop_alloc(object.try_define_key(
+                    &PropertyKey::String(crate::value::Wtf8::new(index.to_string())),
                     // Own, non-writable, enumerable, non-configurable — §10.4.3.4.
                     Property::with_attributes(self.string_wtf8(unit), false, true),
-                );
+                ))?;
             }
         }
-        object.define_key(
+        self.prop_alloc(object.try_define_key(
             &self.internal_slot("_value"),
             Property::with_attributes(Value::String(text.clone()), false, false),
-        );
+        ))?;
+        Ok(())
     }
 
     /// `ToObject`: box a primitive, refuse `undefined` and `null`.
@@ -16979,7 +17005,7 @@ impl<'a> Interp<'a> {
             Value::Object(object) => return Ok(object.clone()),
             Value::String(text) => {
                 let object = self.new_object(self.realm.string_proto.clone());
-                self.init_string_wrapper(&object, text);
+                self.init_string_wrapper(&object, text)?;
                 return Ok(object);
             }
             Value::Int(_) | Value::Float(_) => (self.realm.number_proto.clone(), value.clone()),
@@ -17027,7 +17053,7 @@ impl<'a> Interp<'a> {
         };
         object.set_proto(prototype);
         if let Value::String(text) = value {
-            self.init_string_wrapper(object, text);
+            self.init_string_wrapper(object, text)?;
             return Ok(());
         }
         self.internal_set(object, "_value", value.clone());
@@ -17608,7 +17634,7 @@ impl<'a> Interp<'a> {
                 // Untaken keys are the string's indices, which are code units.
                 for index in 0..text.utf16_len() {
                     if let Some(unit) = text.wtf8().unit_at(index) {
-                        target.define_data(&index.to_string(), self.string_wtf8(unit));
+                        self.record_data(target, &index.to_string(), self.string_wtf8(unit))?;
                     }
                 }
                 return Ok(());
@@ -17654,7 +17680,7 @@ impl<'a> Interp<'a> {
             let value = self
                 .get_property_key(source, &as_key)?
                 .unwrap_or(Value::Undefined);
-            target.define_data_key(&as_key, value);
+            self.prop_alloc(target.try_define_data_key(&as_key, value))?;
         }
         Ok(())
     }
@@ -17725,11 +17751,11 @@ impl<'a> Interp<'a> {
             );
             ordered.extend(rest);
             for (index, key) in ordered.into_iter().enumerate() {
-                record.define_data(&index.to_string(), self.key_value(&key));
+                self.record_data(&record, &index.to_string(), self.key_value(&key))?;
             }
-            record.define_data("__index", Value::Int(0));
+            self.record_data(&record, "__index", Value::Int(0))?;
             // The mark that makes `for_in_advance` re-ask the proxy per key.
-            record.define_data("__proxy", Value::Object(object.clone()));
+            self.record_data(&record, "__proxy", Value::Object(object.clone()))?;
             return Ok(record);
         }
         if let Value::Object(object) = value {
@@ -17806,18 +17832,24 @@ impl<'a> Interp<'a> {
             }
         }
         for (index, key) in keys.into_iter().enumerate() {
-            record.define_data(&index.to_string(), self.string_wtf8(key));
+            self.record_data(&record, &index.to_string(), self.string_wtf8(key))?;
         }
-        record.define_data("__index", Value::Int(0));
+        self.record_data(&record, "__index", Value::Int(0))?;
         // The object the walk started from, so `for_in_advance` can ask again whether a
         // key is still a live enumerable property. `EnumerateObjectProperties` asks
         // `[[GetOwnProperty]]` as the loop *reaches* each key, which is why deleting a
         // property before its turn drops it from the rest of the iteration
         // (`S12.6.4_A7_T2`: `for (var k in o) { delete o.b; … }` must not visit `b`).
         if let Value::Object(object) = value {
-            record.define_data("__target", Value::Object(object.clone()));
+            self.record_data(&record, "__target", Value::Object(object.clone()))?;
         }
         Ok(record)
+    }
+
+    /// Add one entry to a `for…in` record object, with the property-table growth mapped to
+    /// the script-visible `InternalError`.
+    fn record_data(&mut self, record: &Gc<JsObject>, key: &str, value: Value) -> JsResult<()> {
+        self.prop_alloc(record.try_define_data_key(&PropertyKey::from(key), value))
     }
 
     /// The next key of a `for…in` record, `None` when the loop is done.
@@ -19208,7 +19240,7 @@ fn define_function_property(
     key: &PropertyKey,
     function: Value,
     flags: u32,
-) -> bool {
+) -> Result<bool, std::collections::TryReserveError> {
     let enumerable = flags & 4 != 0;
     let kind = flags & 3;
     let existing = object.own_property_key(key);
@@ -19240,7 +19272,7 @@ fn define_function_property(
             ..Property::default()
         },
     };
-    object.create_data_property_key(key, property)
+    object.try_create_data_property_key(key, property)
 }
 
 // ---------------------------------------------------------------------------

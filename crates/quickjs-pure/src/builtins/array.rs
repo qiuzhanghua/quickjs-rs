@@ -2343,10 +2343,10 @@ fn store_or_throw(
     if array.element_is_locked(index as u32) {
         return Err(interp.type_error(format!("'{index}' is read-only")));
     }
-    array.define_key(
+    interp.prop_alloc(array.try_define_key(
         &crate::object::PropertyKey::from(index.to_string()),
         crate::object::Property::with_attributes(value, true, true),
-    );
+    ))?;
     // `push` always appends, but the shared sparse path must not shorten a `length` that is
     // already larger than `index + 1`: that would delete the sparse properties above it.
     if index + 1 > array.array_length().unwrap_or(0) {

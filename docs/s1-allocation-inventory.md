@@ -67,7 +67,7 @@ builtin 不会 abort。
 |---|---|---|---|---|---|
 | C1 `Gc::new` 对象图 / `Box` | JS 每创建一个对象、字符串、闭包、编译对象；源码长度也会放大 | **abort**；`Gc::new` 用 `Box::new`，没有 fallible 入口 | 分配成功后才 `register`，不预检 | `crates/quickjs-gc/src/lib.rs:867`；`Gc::new` 被 `value.rs`、`interp.rs`、`object.rs` 大量调用 | **否，留给 S1.4** |
 | C2 稠密数组元素 `Vec<Value>` | `a.length`、索引写入、`push`、`new Array(n)` | **已覆盖（S1.3 C2）**；JS 可达路径改走 `try_array_set`/`try_array_store`/`try_array_push*`，失败为可 catch 的 `InternalError`。公开的 `array_set`/`array_store`/`array_push`/`array_push_hole` 签名不变，仍保留 abort 兼容行为（仅外部直接调用者如 C ABI `bjson`）；`Interp::new_array` 直接移入 `Vec`，不再先建空数组再逐个写入 | 增长后 `charge_capacity`；`try_reserve` 在扩容前执行，失败不改 `length` | `object.rs` 的 `array_*` / `try_array_*`；`interp.rs:array_alloc` | 已修 |
-| C3 对象属性表 `props` | 大量属性键；对象属性表增长 | **abort**；`data.props.push` 无 fallible 入口 | **不计入 heap**（`memory.rs` 单独加回报告） | `object.rs:3880,3888` | 是 |
+| C3 对象属性表 `props` | 大量属性键；对象属性表增长 | **已覆盖（S1.3 C3）**：脚本可达的属性插入走 `try_define_key` / `try_define_data_key` / `try_create_data_key_fallible` / `try_create_data_property_key`，增长前先 `try_reserve`，失败为可 catch 的 `InternalError`。公开的 `define_key`/`define_data_key`/`try_create_data_key`/`create_data_property_key` 签名不变，仍保留 abort 兼容行为；引擎初始化阶段的原型/内建方法安装仍用公开的 total 入口 | **不计入 heap**（`memory.rs` 单独加回报告）；本类不改记账 | `object.rs` 的 `try_define_key` / `try_create_data_key_fallible`；`interp.rs:prop_alloc` | 已完成（按 C3 范围） |
 | C4 `Map` / `Set` entries | 大量 `set/add`、集合运算、迭代器结果 | **已覆盖（S1.3 C4）**：Map/Set 方法先取得可失败 entries/slots 快照，重建与结果集合也走可失败分配；失败为可 catch 的 `InternalError`。公开 `collection_*` 与 `set_collection` 仍保留兼容的 total/abort 语义 | 重建时把 slots 整体移回对象；快照与增长先 `try_reserve`/`try_push`，失败不改原集合 | `object.rs` 的 `try_collection_entries` / `try_collection_slots` / `try_set_collection`；`builtins/map.rs` | 已完成（按 C4 范围） |
 | C5 字符串载荷与字符串 builtin | 字符串长度、repeat/pad、replace、JSON.stringify、Base64、字符串拼接/转换 | **已覆盖（S1.3 C5）**：字符串拼接/转换、repeat/pad、slice/replace/split/case/normalize、fromCharCode/raw、JSON.stringify、Base64、escape/URI 编码与解码均走 fallible helper 并映射为 `InternalError`；边界见 C5 记录（运行时 parser、RegExp、批量数组、非字符串 total 转换与 `Gc::new` 不在本类） | 最终字符串 bytes 在 `Gc` 后计入；中间 buffer 不计 | `value.rs` 的 `try_wtf8_*`；`builtins/{string,json,base64,global}.rs`；`quickjs-parse/src/wtf8.rs:162,190` | 已完成（按 C5 范围） |
 | C6 词法/解析（源码长度驱动） | 脚本长度、token 数、AST 节点数 | **abort**；`Vec` 增长与 `Box::new` 节点都是 raw | **否**，AST/lexer 临时数据不在 heap | `quickjs-parse/src/lexer.rs:207,656,957`；`parser.rs` 中大量 `Box::new` / `Vec` 节点 | 是 |
@@ -246,3 +246,46 @@ API、集合语义、迭代顺序、tombstone 语义或 test262 判据。内部�
   约束，列为 C12 保留边界；`quickjs-parse/src/wtf8.rs` 的公开 raw 构造方法、C ABI 与
   `Intl` locale 数据也不在本类；所有结果对象的最终 `Gc::new` 仍属 C1/S1.4。上述路径仍可能
   abort，不能由 C5 的完成推断为可 catch。
+
+### C3 对象属性表 `props`（2026-12-24，完成）
+
+本次修的是脚本可控的属性表增长；没有改公开 API、属性顺序、描述符合并、数组稀疏回退语义、
+`ARRAY_ELEMENT_LIMIT` 或 heap 记账。属性表仍按插入顺序线性存放 `(PropertyKey, Property)`，
+只是扩容前先问分配器。
+
+- `object.rs` 新增 crate-private 的 `try_define_key` / `try_define_data_key` /
+  `try_create_data_key_fallible` / `try_create_data_property_key`，在 `props` 满容量时先
+  `try_reserve(1)` 再 `push`，失败返回 `TryReserveError`；公开的 `define_key`、
+  `define_data_key`、`try_create_data_key`、`create_data_property_key` 委托到它们并在失败时
+  保留原来的 `handle_alloc_error` abort 行为。`define_key` 的替换分支（键已存在）不增长，
+  仍不失败。
+- `interp.rs` 新增 `Interp::prop_alloc`，与 `array_alloc` 并列，把属性表增长失败映射为可
+  catch 的 `InternalError: out of memory`。脚本可达的插入点已全部转换：
+  `object_define_own_property` 的三处 `define_key`（数组稀疏索引、非普通元素、普通属性）；
+  `set_property_with_key_receiver_aware` 的数组超限索引与 `OrdinarySet` 第 3 步新建属性；
+  `define_field` 的对象字面量快速路径（`try_create_data_key_fallible`）；`DefineMethod` /
+  `DefineMethodComputed` 的 `define_function_property`；`define_private_field`；
+  `init_string_wrapper`（`new String(x)` / `ToObject` 的字符串索引，改为返回 `JsResult<()>`）；
+  `keyed_result_object`（`Object.groupBy` 等）；`special_object` 的 `arguments` 对象的
+  `length`/索引/`callee`/`Symbol.iterator`；`copy_properties`（对象展开与 rest）；
+  `for_in_record` 的键记录对象（新增 `record_data` helper）。
+- `builtins/object.rs` 的 `getOwnPropertyDescriptors`、`groupBy` 桶、`arguments` 映射索引的
+  描述符改写、`fromEntries`；`builtins/array.rs` 的稀疏 `push` 回退；`builtins/iterator.rs`
+  的 keyed `zip` 结果对象都改走 `try_define_key` / `try_define_data_key` 并映射失败。
+- 注入回归：`alloc_failure` 新增 `property_table_growth_failure_is_catchable`，两个子进程
+  用例——`prop-growth`（`o["k" + i] = i` 循环触发 8192→16384 条、80 字节/条 = 1.25 MiB 的
+  扩容）与 `prop-define`（`Object.defineProperty` 同一路径）。二者都断言 catch 到
+  `InternalError: out of memory`、属性表保持原来的 8192 项且失败键不存在、后续属性写入仍
+  正常。`alloc_failure` 共 21 个测试；`builtins` 238 passed / 1 ignored，`basics` 7 passed。
+  其余属性插入点是同一组 helper 的代码审计结论，不称为逐点注入。
+- **C3 完成判据**：脚本可达路径上的对象属性表增长已走可失败入口，失败可被脚本 catch；没有
+  新增公开 API 或改变属性语义；现有测试与 `./scripts/check.sh` 全绿。
+- **保留边界（不把 C3 算作覆盖这些）**：公开的 `define_key` / `define_data_key` /
+  `try_create_data_key` / `create_data_property_key` 仍是 total 兼容入口；引擎初始化时构建
+  原型、构造函数与内建方法（`builtins/*.rs` 的 `install`、`interp.rs` 的 realm 初始化、
+  `error` 对象的 `stack`/`message`、Promise 状态对象、迭代器 `done_result`/`value_result`
+  等每次调用构造的固定几个属性）仍直接调用公开入口，规模不随脚本数据增长，失败仍按历史行为
+  abort——`Gc::new` 本身也仍在 C1/S1.4；`PropertyKey` 的字符串克隆（`Wtf8::new` 的 `Rc`
+  分配）属于字符串载荷，见 C5；`props` 表本身不计入 heap 记账（`memory.rs` 单独加回报告），
+  本类未改记账；`Object.defineProperty` 等路径上的描述符对象构造、`Object.keys` 的
+  `Vec<Wtf8>` 等临时数组属于 C9/C10；`print`/错误消息格式化仍在 C12。
