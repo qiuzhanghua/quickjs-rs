@@ -213,7 +213,7 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
 
 fn call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let new_this = arg(args, 0);
-    let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
+    let rest = interp.try_clone_slice(&args[1.min(args.len())..])?;
     interp.call_value(this, new_this, rest)
 }
 

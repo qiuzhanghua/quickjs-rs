@@ -451,6 +451,91 @@ fn child_parse_eval() {
     println!("QJS_ALLOC_CHILD_OK=parse-eval");
 }
 
+/// C10: the call-frame argument tables — `Function.prototype.apply`'s
+/// `CreateListFromArrayLike`, a frame's extra-argument copy, the `arguments`/`...rest`
+/// copy and the shared value stack's growth — must fail catchably, not abort the host.
+#[test]
+fn call_frame_argument_failure_is_catchable() {
+    let output = run_child("apply-args");
+    assert_child_ok(&output, "apply-args");
+    let output = run_child("frame-args-overflow");
+    assert_child_ok(&output, "frame-args-overflow");
+    let output = run_child("rest-arguments");
+    assert_child_ok(&output, "rest-arguments");
+}
+
+/// C10: each case builds its large input in `setup` before the window opens, then makes the
+/// call whose argument/frame allocation is under test.
+fn child_call_argument(setup: &str, body: &str, fail_after: usize, case: &str) {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let source = format!(
+        r#"{setup}
+           (function () {{
+               try {{
+                   {body}
+                   print("no-throw");
+               }} catch (error) {{
+                   print(error.name + "|" + error.message + "|" +
+                         (error instanceof InternalError));
+               }}
+               print("ok");
+           }})"#
+    );
+    let function = context.eval(&source).expect("the target function compiles");
+
+    arm(BATCH_ALLOCATION, fail_after);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "{case}: the call frame's allocation failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK={case}");
+}
+
+/// C10: `f.apply(null, big)` builds the argument list with `CreateListFromArrayLike`.
+fn child_apply_args() {
+    child_call_argument(
+        r#"globalThis.big = new Array(131072).fill(1);
+           globalThis.f = function () { return 1; };"#,
+        "f.apply(null, big);",
+        0,
+        "apply-args",
+    );
+}
+
+/// C10: after the argument list itself is allowed, the frame copies the extra arguments
+/// into its `passed_overflow` buffer.
+fn child_frame_args_overflow() {
+    child_call_argument(
+        r#"globalThis.big = new Array(131072).fill(1);
+           globalThis.f = function () { return 1; };"#,
+        "f.apply(null, big);",
+        1,
+        "frame-args-overflow",
+    );
+}
+
+/// C10: the `...rest` parameter's copy of the passed arguments. The apply argument list and
+/// the frame's extra-argument copy are both allowed to succeed (`fail_after = 2`), so the
+/// refusal lands on the `try_passed`/`rest_arguments` copy the rest binding is built from.
+fn child_rest_arguments() {
+    child_call_argument(
+        r#"globalThis.big = new Array(131072).fill(1);
+           globalThis.f = function (...r) { return r.length; };"#,
+        "f.apply(null, big);",
+        2,
+        "rest-arguments",
+    );
+}
+
 /// C9: each case builds its large input in `setup` before the window opens, then calls the
 /// method whose batch temporary array is under test and checks both that the refusal is
 /// catchable and that the input is intact afterwards.
@@ -561,6 +646,9 @@ fn child_case_driver() {
         "array-with" => child_array_with(),
         "iterator-to-array" => child_iterator_to_array(),
         "typedarray-filter" => child_typedarray_filter(),
+        "apply-args" => child_apply_args(),
+        "frame-args-overflow" => child_frame_args_overflow(),
+        "rest-arguments" => child_rest_arguments(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }

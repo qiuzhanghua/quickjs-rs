@@ -1,9 +1,9 @@
 # P5 S1.1：分配点清单与失败边界（2026-12-23）
 
 **状态：S1.1 已完成，S1.2 的测试注入器已完成；S1.3 已获授权，C2 稠密数组元素、C3 属性表、
-C4 `Map`/`Set` entries、C5 字符串、C6 词法/解析、C7 编译、C8 RegExp 与 C9 批量临时数组已
-修复并注入验证，均按本节的范围完成。** S1.4（`Gc::new` 对象图）还没有授权，本文不把它
-算作已做。
+C4 `Map`/`Set` entries、C5 字符串、C6 词法/解析、C7 编译、C8 RegExp、C9 批量临时数组与
+C10 调用帧/参数已修复并注入验证，均按本节的范围完成。** S1.4（`Gc::new` 对象图）还没有
+授权，本文不把它算作已做。
 
 这是本轮的范围声明，不是“所有分配都已审计”的证明。**不在本文的覆盖项里、或没有标为
 已覆盖的分配，不因此变成可 catch。** 没有列出的 raw `Vec` / `String` / `Box` 分配仍按未覆盖
@@ -75,7 +75,7 @@ builtin 不会 abort。
 | C7 编译（源码长度驱动） | 函数大小、指令/常量/atom 数量 | **已覆盖（S1.3 C7）**：`Compiler` 的指令/常量/atom/变量/作用域/跳转表、AST 深拷贝（`TryClone`）、名字格式化与 `String` 缓冲全部走 `ParseFail` / `PResult` 的 fallible helper；公开 `compile_*`/`Compiler::compile` 保持 `SyntaxError` 签名与历史 abort，引擎与 `quickjs-pure` 入口改走 `*_fallible` 并映射为可 catch 的 `InternalError: out of memory`。边界见 C7 记录 | **否**，编译中间表不计；最终 `CompiledCode` 注册后计入 | `quickjs-compile/src/alloc.rs`；`compiler.rs` 的 `try_push`/`tvec!`/`try_collect_result` 等 | 已完成（按 C7 范围） |
 | C8 RegExp 模式编译与 captures | pattern 长度、输入长度、捕获组数 | **已覆盖（S1.3 C8）**：pattern 编译的 chars、语法树节点/`Box`、类区间与集合、组名表、错误文案与匹配期 captures 复制/长度表全部可失败；公开 `parse`/`Regex::compile`/`exec_at` 保持签名与历史 abort，隐藏 `*_fallible` 入口报告 `RegexFail`；引擎 `exec`/构造器/`compile`/`source`/`RegExp.escape`/`MatchInput` 等改走 fallible 并映射为可 catch 的 `InternalError: out of memory`。边界见 C8 记录 | **否**（临时数据不计；最终结果对象随后走 C1） | `quickjs-regexp/src/{alloc,parser,matcher,lib}.rs`；`builtins/regexp.rs` | 已完成（按 C8 范围） |
 | C9 Array/Iterator/TypedArray 批量临时数组 | `Array`/`Iterator` 的元素数量、参数数量 | **已覆盖（S1.3 C9）**：`Array`/`Iterator`/`TypedArray` 的批量临时 `Vec`（`sort` 的键/归并缓冲、`with`/`toSorted`/`toReversed`/`splice`/`flat` 的收集、`Array.of`/`from` 的参数表、`Array.from` 字符串分支、`Iterator` 的 `toArray`/`join`/`concat`/`zip`/`zipKeyed`/`chunks`/`windows` 缓冲、TypedArray 的元素快照与 `filter`/`reduce`/`find`/`copyWithin`/`with`/`toReversed`/`toSorted`/search 索引表、`ArrayBuffer.slice` 复制）改走 `Interp::try_vec_with_capacity`/`try_push`/`try_clone_slice`/`try_vec_filled`/`try_array_elements` 与 `JsObject::try_indexed_data_snapshot`，失败为可 catch 的 `InternalError` | **否**（临时数组不计；结果对象随后走 C1） | `interp.rs` 的 `try_*` helper；`object.rs:try_array_elements`/`try_indexed_data_snapshot`；`builtins/{array,iterator,typedarray}.rs` | 已完成（按 C9 范围） |
-| C10 调用帧、operand stack、参数/rest 数组 | 调用深度、参数数、数组展开长度 | **abort**；`frames`/`values` 的 push、`Vec::with_capacity(length)` 参数表都 raw | **否**；只有 stack-size 预算，没有 memory-limit 记账 | `interp.rs:1353,1359,6050,10917` | 是（需先限定范围） |
+| C10 调用帧、operand stack、参数/rest 数组 | 调用深度、参数数、数组展开长度 | **已覆盖（S1.3 C10）**：调用帧的 `values`/`frames` 增长、`cells`、参数表（`array_like_to_args`/`list_from_array_like`）、`arguments`/`...rest` 的 `try_passed` 拷贝、`passed_overflow` 的 `take_values`、spread 的 `pop_n` 拆栈、`Function.prototype.call` 的 rest、闭包 `cells`、生成器 `DetachedFrame::attach` 与恢复栈增长、模块包的 `pairs` 都改走 `try_reserve*`/`try_vec_with_capacity`/`try_push`/`reserve`，失败为可 catch 的 `InternalError`（调用深度本身仍由 `stack_limit` 报 `stack overflow`，与此无关） | **否**；只有 stack-size 预算，未新增 memory-limit 记账 | `interp.rs` 的 `push_frame`/`take_values`/`try_reserve_values`/`passed_arguments`/`rest_arguments`/`pop_n`/`array_like_to_args`/`list_from_array_like`；`builtins/function.rs` | 已完成（按 C10 范围） |
 | C11 GC/运行期内部临时量 | 堆对象数、存活对象数、回收栈 | **abort**；快照/标记栈的临时 `Vec` 都是 raw | **否** | `quickjs-gc/src/lib.rs:636` 及 `collect` 内快照/栈 | 否，单独评估 |
 | C12 固定大小/未逐点列出的 raw 分配 | 不直接由脚本长度决定，或未逐点审计 | **abort / 未验证**；任何不在上表或覆盖项里的 raw 分配都按未覆盖处理 | 视位置而定，未逐项证明 | 其余 `Vec` / `String` / `Box` / `Gc` 分配 | 先不承诺 |
 
@@ -468,3 +468,42 @@ C1/S1.4，本类只覆盖临时数组。
   C10；`quickjs-pure` 的 `builtins/{object,string,map,...}.rs` 里其它临时 `Vec<Value>` 按
   C12；`print`/错误消息格式化仍属 C12；公开的 `array_elements`/`indexed_data_snapshot`
   直接调用时仍 abort；结果对象及其 `Gc::new` 属 C1/S1.4。
+
+### C10 调用帧、operand stack、参数/rest 数组（2026-12-25，完成）
+
+本次修的是每次调用按“参数个数”建立的临时缓冲和共享值栈/帧栈的增长；没有改调用语义、
+帧布局、`stack_limit`/`max_frames`、`arguments` 映射规则或公开 API。调用深度仍按原有
+`stack_limit` 报 `stack overflow`，本类只把分配失败变成可 catch 的 `InternalError`。
+
+- `interp.rs` 新增 `Frame::try_passed`（`arguments`/`...rest` 的传参拷贝）、
+  `Interp::passed_arguments`、`Interp::rest_arguments`、`Interp::try_reserve_values` 与
+  只问分配器的 `Interp::try_vec_alloc`；`take_values` 在复用池容量不足时先
+  `try_reserve_exact` 再 `resize`；`pop_n` 先预留再把栈尾拷出、最后 `truncate`（不再走
+  `split_off` 的 raw 分配）。调用帧/参数表不走 `reserve`（不计 heap 记账）：它们的上限是
+  `stack_limit`，`--memory-limit` 下 `catch` 里的 `print` 仍需能调用。
+- `push_frame`：`FrameArgs::Owned`/`Stack` 的追加参数与 `passed_overflow` 走可失败路径；
+  帧的 `cells` 改 `try_vec_alloc`/`try_push`；把参数/局部变量/操作数区一次性 `resize`
+  之前先 `try_reserve_values`，`frames` 在 push 前 `try_reserve(1)`。
+- 参数表：`array_like_to_args`（`apply`/`Reflect.apply`/spread 的 `CreateListFromArrayLike`）
+  与 `list_from_array_like`（`proxy ownKeys` 列表）改 `try_vec_alloc`/`try_push`；
+  `Function.prototype.call` 的 rest 改 `try_clone_slice`；`ownKeys` 的键表
+  `Vec<PropertyKey>`、闭包环境的 `cells`（global 与 `closure()` 两处）改可失败；
+  `AsyncDisposableStack.dispose_async_all` 的 `pairs` 改可失败。
+- 生成器/异步帧：`DetachedFrame::attach` 返回 `Result<Frame, TryReserveError>`，恢复时把
+  帧重新装回共享栈与 `frames` 前预留；`step_generator` 恢复值/魔数入 `detached.slots`
+  前 `try_reserve(2)`。
+- 注入回归：`alloc_failure` 新增 `call_frame_argument_failure_is_catchable`，三个子进程
+  用例——`apply-args`（`f.apply(null, big)` 的参数表 `CreateListFromArrayLike`）、
+  `frame-args-overflow`（允许参数表后再让帧的 `passed_overflow` 失败）、
+  `rest-arguments`（再放开帧拷贝，让 `...rest` 的 `try_passed` 拷贝失败）——均 catch 到
+  `InternalError: out of memory`。`alloc_failure` 共 26 个测试；把 `src` 的 C10 改动
+  stash 掉后该用例在子进程 SIGABRT，证明注入确实命中新增的 fallible 路径。`builtins`
+  238 passed / 1 ignored，其余 `quickjs-pure` 测试通过；`quickjs-cli` 的 `limits` 14 个
+  测试通过（初版在调用帧上误用 `reserve`，`--memory-limit 1M` 下 `catch` 里的 `print`
+  自身报 OOM，改为只问分配器的 `try_vec_alloc`/`try_reserve_exact` 后恢复）。
+- **保留边界（不把 C10 算作覆盖这些）**：`interp.rs` 的 `Vec::with_capacity`/`collect`
+  仍在若干调用路径之外（`print`/错误消息/描述、`Module` 解析表、`live` 句柄表、`order`
+  帧排序表等）按 C12 处理；`new_generator`/`new_async_function` 最后的
+  `Gc::new(GeneratorState)` 等对象图仍属 C1/S1.4；`try_stack` 里的每指令 `values.push`
+  依赖帧入口已预留的操作数区，只有帧内深度超预期才会增长；`stack_limit`/`max_frames`
+  仍决定深度拒绝（`stack overflow`），未并入 heap 记账。

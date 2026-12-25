@@ -4,7 +4,7 @@
 
 本文写于 2026-12-23。**2026-12-23 用户明确授权了 S0 的完整发布**，S0 已完成；同日稍后
 又明确授权 **P5 S1.1–S1.2**，这两项已完成；随后授权 **S1.3 按类修复**，正在进行（C2、
-C3、C4、C5、C6、C7、C8、C9 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
+C3、C4、C5、C6、C7、C8、C9、C10 已完成）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
 它把 1.0.0 发布（关闭条件 5）和发布后的首批开发放在同一条线上，因为后者应当等发布门关上
 之后再做。
 
@@ -21,10 +21,10 @@ C3、C4、C5、C6、C7、C8、C9 已完成，其余 C 类继续）。**S1.4 与 
   验证）；它不改引擎、API 或 C ABI，**不属于 S1–S4**。
 - **S1.1–S1.2 于 2026-12-23 获授权并完成**：分配点清单、测试注入器与保留边界见
   `docs/s1-allocation-inventory.md`。**S1.3 随后获授权，C2 稠密数组元素、C3 属性表、C4 `Map`/`Set`、
-  C5 字符串、C6 词法/解析、C7 编译、C8 RegExp 与 C9 批量临时数组已完成；S1.4 仍未授权。**
+  C5 字符串、C6 词法/解析、C7 编译、C8 RegExp、C9 批量临时数组与 C10 调用帧/参数已完成；S1.4 仍未授权。**
 
 **S0 与 S1.1–S1.2 已于 2026-12-23 获授权并完成，S1.3 已获授权并正在按类推进（C2、C3、C4、
-C5、C6、C7、C8、C9 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
+C5、C6、C7、C8、C9、C10 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
 
 ## 当前基线（2026-12-23）
 
@@ -292,8 +292,20 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   最终 `Gc`）见清单 C9 记录。
 - 验收：`./scripts/check.sh` exit 0（verify-claims 47/47、api-surface 4194 promised +
   1180 internal、lang-diff 91/97、realworld 2 passed / 0 differ）。
-- **剩余**：C10 调用帧/参数；C1 仍留给 S1.4。S1 整批验收（含两个主套件、staging、
-  intl402 与实验模式无新增差异）尚未完成。
+- **C10 调用帧/参数（2026-12-25，完成）**：`Frame::try_passed` 让 `arguments`/`...rest`
+  的传参拷贝可失败；`push_frame` 的 `passed_overflow`/`cells`/`values` 增长与
+  `frames.try_reserve(1)`、`take_values` 的复用池增长、`pop_n` 拆栈、`array_like_to_args`/
+  `list_from_array_like` 参数表、`Function.prototype.call` 的 rest、闭包 `cells`、生成器
+  `DetachedFrame::attach` 与 `slots.try_reserve(2)`、`dispose_async_all` 的 `pairs` 全部
+  走可失败分配，失败映射为可 catch 的 `InternalError: out of memory`。调用深度仍由
+  `stack_limit` 报 `stack overflow`。`alloc_failure` 增加
+  `call_frame_argument_failure_is_catchable`（`apply-args`、`frame-args-overflow`、
+  `rest-arguments` 三个子进程用例，当前共 26 个测试）；`builtins` 238 passed / 1 ignored。
+  保留边界见清单 C10 记录。
+- 验收：`./scripts/check.sh` exit 0（verify-claims 47/47、api-surface 4194 promised +
+  1180 internal、lang-diff 91/97、realworld 2 passed / 0 differ）。
+- **剩余**：S1.3 列出的 C 类（C2–C10）已全部完成；C1 仍留给 S1.4。S1 整批验收（含两个
+  主套件、staging、intl402 与实验模式无新增差异）尚未完成。
 
 ## S2 — 大索引数组的溢出表示（提案）
 

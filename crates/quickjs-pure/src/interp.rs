@@ -665,15 +665,28 @@ impl Frame {
     /// The values the caller actually passed, which is what `arguments` exposes.
     ///
     /// Borrowed from the shared value stack in the common case; see
-    /// [`Self::passed_overflow`].
-    fn passed(&self, values: &[Value]) -> Vec<Value> {
+    /// [`Self::passed_overflow`]. The copy is fallible because the count comes from the
+    /// call's argument count: `arguments`/`...rest` on a call with a huge argument list
+    /// would otherwise allocate the whole vector with `Vec::with_capacity`.
+    fn try_passed(
+        &self,
+        values: &[Value],
+    ) -> Result<Vec<Value>, std::collections::TryReserveError> {
+        let mut out = Vec::new();
         match &self.passed_overflow {
-            Some(values) => values.as_ref().clone(),
-            None => values
-                .get(self.values_base..self.values_base + self.passed_count)
-                .unwrap_or(&[])
-                .to_vec(),
+            Some(overflow) => {
+                out.try_reserve_exact(overflow.len())?;
+                out.extend(overflow.iter().cloned());
+            }
+            None => {
+                let passed = values
+                    .get(self.values_base..self.values_base + self.passed_count)
+                    .unwrap_or(&[]);
+                out.try_reserve_exact(passed.len())?;
+                out.extend(passed.iter().cloned());
+            }
         }
+        Ok(out)
     }
 
     /// The decoded instructions of the function this frame runs.
@@ -726,15 +739,18 @@ impl DetachedFrame {
     /// Put the frame's slots back at the top of the shared stack and reconnect the offsets.
     ///
     /// The frame must not already be live; `values` is the caller's stack, so the generator
-    /// frame's operand stack starts above whatever the resumer left there.
-    fn attach(self, values: &mut Vec<Value>) -> Frame {
+    /// frame's operand stack starts above whatever the resumer left there. The growth is
+    /// fallible because the parked frame's slot count can come from script-sized argument
+    /// and local counts.
+    fn attach(self, values: &mut Vec<Value>) -> Result<Frame, std::collections::TryReserveError> {
         let mut frame = self.frame;
         let args = frame.bytecode.code.code.args.len();
         let vars = frame.bytecode.code.code.vars.len();
         frame.values_base = values.len();
         frame.operand_base = frame.values_base + args + vars;
+        values.try_reserve(self.slots.len())?;
         values.extend(self.slots);
-        frame
+        Ok(frame)
     }
 }
 
@@ -5695,7 +5711,7 @@ impl<'a> Interp<'a> {
             }
             self.check_global_lexical_free(&closure_var.name)?;
         }
-        let mut cells = Vec::with_capacity(closure_vars.len());
+        let mut cells = self.try_vec_alloc(closure_vars.len())?;
         for closure_var in closure_vars {
             let cell = match closure_var.closure_type {
                 ClosureType::GlobalDecl | ClosureType::ModuleDecl | ClosureType::ModuleImport
@@ -5965,7 +5981,7 @@ impl<'a> Interp<'a> {
             FrameArgs::Owned(mut args) => {
                 let passed = args.len();
                 let passed_overflow = if passed > arg_count {
-                    let mut values = self.take_values(passed, Value::Undefined);
+                    let mut values = self.take_values(passed, Value::Undefined)?;
                     values[..passed].clone_from_slice(&args[..passed]);
                     Some(values)
                 } else {
@@ -5976,6 +5992,7 @@ impl<'a> Interp<'a> {
                     args.truncate(arg_count);
                 }
                 let values_base = self.values.len();
+                self.try_reserve_values(values_base + arg_count)?;
                 self.values.extend(args);
                 (passed, values_base, passed_overflow, 0)
             }
@@ -5990,22 +6007,24 @@ impl<'a> Interp<'a> {
                 let passed = count;
                 let values_base = self.values.len() - count;
                 let passed_overflow = if passed > arg_count {
-                    let mut values = self.take_values(passed, Value::Undefined);
+                    let mut values = self.take_values(passed, Value::Undefined)?;
                     values[..passed]
                         .clone_from_slice(&self.values[values_base..values_base + passed]);
                     Some(values)
                 } else {
                     None
                 };
+                self.try_reserve_values(values_base + arg_count)?;
                 self.values
                     .resize(values_base + arg_count, Value::Undefined);
                 (passed, values_base, passed_overflow, discard_below)
             }
         };
         let cell_count = bytecode.code.code.var_ref_count as usize;
-        let mut cells = Vec::with_capacity(cell_count);
+        let mut cells = self.try_vec_alloc(cell_count)?;
         for _ in 0..cell_count {
-            cells.push(self.new_cell(Value::Undefined));
+            let cell = self.new_cell(Value::Undefined);
+            self.try_push(&mut cells, cell)?;
         }
         // A captured argument lives in its cell, not in the argument slot, so the
         // incoming value has to be moved there before the body runs.
@@ -6048,7 +6067,11 @@ impl<'a> Interp<'a> {
         // an existing allocation instead of making one.
         let operand_base = values_base + arg_count + bytecode.code.code.vars.len();
         let values_end = operand_base + stack_depth;
+        self.try_reserve_values(values_end)?;
         self.values.resize(values_end, Value::Undefined);
+        self.frames
+            .try_reserve(1)
+            .map_err(|_| self.out_of_memory())?;
         self.frames.push(Frame {
             bytecode,
             this,
@@ -6100,17 +6123,39 @@ impl<'a> Interp<'a> {
     /// A value buffer of `len` slots, from the recycle pool when there is one.
     ///
     /// `clear` then `resize` reuses the capacity, so a warm pool allocates nothing.
-    fn take_values(&mut self, len: usize, fill: Value) -> Vec<Value> {
+    fn take_values(&mut self, len: usize, fill: Value) -> JsResult<Vec<Value>> {
         // A frame with no locals asks for nothing, and that is most frames: taking a
         // buffer out of the pool, clearing it and resizing it to zero is four operations
         // and a pool pop for an empty `Vec`, which is free to construct.
         if len == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut buffer = self.free_values.pop().unwrap_or_default();
         buffer.clear();
+        // `len` is a call's argument count; a spread call can make it arbitrarily large.
+        // Only the allocator is asked (not `reserve`): a call frame is not heap-accounted,
+        // and its budget is the `stack_limit`, which is what rejects a runaway call.
+        if buffer.capacity() < len {
+            buffer
+                .try_reserve_exact(len)
+                .map_err(|_| self.out_of_memory())?;
+        }
         buffer.resize(len, fill);
-        buffer
+        Ok(buffer)
+    }
+
+    /// Grow `values` to hold `len` slots, before a `resize`/`extend` that would otherwise
+    /// abort on a script-sized call frame.
+    ///
+    /// Only the allocator is asked: frame slots are not heap-accounted, and a call with a
+    /// huge argument list is stopped by the `stack_limit` (`stack overflow`) first.
+    fn try_reserve_values(&mut self, len: usize) -> JsResult<()> {
+        if len <= self.values.capacity() {
+            return Ok(());
+        }
+        self.values
+            .try_reserve(len - self.values.len())
+            .map_err(|_| self.out_of_memory())
     }
 
     /// Pop a finished frame and recycle its extra-argument buffer, if it had one.
@@ -6315,6 +6360,20 @@ impl<'a> Interp<'a> {
         Ok(values)
     }
 
+    /// An empty `Vec` with room for `capacity` values, asking only the allocator.
+    ///
+    /// For the call-frame tables, which are not heap-accounted: their bound is the
+    /// `stack_limit`, so a call near `--memory-limit` must still be able to run and
+    /// return. `Vec::with_capacity` aborts on an allocator refusal; this turns it into
+    /// the catchable error without consulting `reserve`.
+    pub(crate) fn try_vec_alloc<T>(&mut self, capacity: usize) -> JsResult<Vec<T>> {
+        let mut values: Vec<T> = Vec::new();
+        values
+            .try_reserve_exact(capacity)
+            .map_err(|_| self.out_of_memory())?;
+        Ok(values)
+    }
+
     /// `vec![value; count]`, with the same two refusals as [`Self::try_vec_with_capacity`].
     pub(crate) fn try_vec_filled<T: Clone>(&mut self, value: T, count: usize) -> JsResult<Vec<T>> {
         let mut values = self.try_vec_with_capacity(count)?;
@@ -6331,6 +6390,31 @@ impl<'a> Interp<'a> {
         let mut values = self.try_vec_with_capacity(slice.len())?;
         values.extend_from_slice(slice);
         Ok(values)
+    }
+
+    /// The arguments the innermost frame was called with, as a `JsResult`.
+    ///
+    /// `arguments` and `...rest` both need this copy, and its length is the call's
+    /// argument count, which a spread call can drive arbitrarily high.
+    pub(crate) fn passed_arguments(&mut self) -> JsResult<Vec<Value>> {
+        let frame = self.frame();
+        let values = &self.values;
+        let copied = frame.try_passed(values);
+        self.prop_alloc(copied)
+    }
+
+    /// The arguments from `from` on, for a `...rest` parameter.
+    pub(crate) fn rest_arguments(&mut self, from: usize) -> JsResult<Vec<Value>> {
+        let frame = self.frame();
+        let values = &self.values;
+        let copied = frame.try_passed(values);
+        let all = self.prop_alloc(copied)?;
+        let count = all.len().saturating_sub(from);
+        let mut out = self.try_vec_with_capacity(count)?;
+        for value in all.into_iter().skip(from) {
+            self.try_push(&mut out, value)?;
+        }
+        Ok(out)
     }
 
     /// [`JsObject::array_elements`] with a fallible element-vector copy.
@@ -9075,7 +9159,7 @@ impl<'a> Interp<'a> {
         };
         // `CreateListFromArrayLike` with the string-or-symbol restriction.
         let list = self.list_from_array_like(&result, true)?;
-        let mut keys: Vec<PropertyKey> = Vec::with_capacity(list.len());
+        let mut keys: Vec<PropertyKey> = self.try_vec_with_capacity(list.len())?;
         for value in list {
             let key = self.propkey(&value)?;
             if keys.contains(&key) {
@@ -9083,7 +9167,7 @@ impl<'a> Interp<'a> {
                     "proxy 'ownKeys' returned the duplicate key '{key}'"
                 )));
             }
-            keys.push(key);
+            self.try_push(&mut keys, key)?;
         }
         // The invariants are stated over `target.[[OwnPropertyKeys]]()` and
         // `target.[[GetOwnProperty]](key)`, so both have to dispatch: a proxy target's own
@@ -9789,19 +9873,19 @@ impl<'a> Interp<'a> {
             return Err(self.type_error("invalid array-like length"));
         }
         let length = length as usize;
-        let mut items = Vec::with_capacity(length.min(1024));
+        let mut items = self.try_vec_alloc(length.min(1024))?;
         for index in 0..length {
             let item = self
                 .get_property(&object, &index.to_string())?
                 .unwrap_or(Value::Undefined);
             if keys_only && matches!(&item, Value::Symbol(_)) {
-                items.push(item);
+                self.try_push(&mut items, item)?;
                 continue;
             }
             if keys_only && !matches!(&item, Value::String(_)) {
                 return Err(self.type_error("proxy 'ownKeys' must return strings and symbols"));
             }
-            items.push(item);
+            self.try_push(&mut items, item)?;
         }
         Ok(items)
     }
@@ -10540,7 +10624,7 @@ impl<'a> Interp<'a> {
     fn special_object(&mut self, magic: u32) -> JsResult<Value> {
         match magic {
             0 | 1 => {
-                let args = self.frame().passed(&self.values);
+                let args = self.passed_arguments()?;
                 let proto = self.realm.object_proto.clone();
                 let object = self.new_object(Some(proto));
                 // The marker `Object.prototype.toString` needs: an arguments object is an
@@ -10569,31 +10653,36 @@ impl<'a> Interp<'a> {
                 // `Object.getOwnPropertyDescriptor`, which `own_property_key` arranges;
                 // the getter/setter pair is only the plumbing underneath.
                 let mapped_cells: Vec<Option<Gc<Cell>>> = if magic == 1 {
+                    let arg_len = self.frame().bytecode.code.code.args.len();
+                    // Reserved up front, so the fills below cannot allocate while the frame
+                    // is borrowed.
+                    let mut cells = self.try_vec_alloc(arg_len)?;
                     let frame = self.frame();
-                    frame
+                    for (arg, cell) in frame
                         .bytecode
                         .code
                         .code
                         .args
                         .iter()
                         .zip(frame.bytecode.code.arg_cell.iter())
-                        .map(|(arg, cell)| {
-                            // §10.4.4.2 walks the parameter names **backwards** when it
-                            // builds `mappedNames`, so a repeated name belongs to its last
-                            // occurrence and the earlier slots map nothing. The compiler
-                            // marks those by dropping the name (see
-                            // `compile_function_with_name`), which is the only way an
-                            // argument slot is anonymous in a *simple* parameter list.
-                            let named = arg.name != js_compile::bytecode::ANONYMOUS_BINDING;
-                            named
-                                .then(|| {
-                                    (*cell >= 0)
-                                        .then(|| frame.cells.get(*cell as usize).cloned())
-                                        .flatten()
-                                })
-                                .flatten()
-                        })
-                        .collect()
+                    {
+                        // §10.4.4.2 walks the parameter names **backwards** when it
+                        // builds `mappedNames`, so a repeated name belongs to its last
+                        // occurrence and the earlier slots map nothing. The compiler
+                        // marks those by dropping the name (see
+                        // `compile_function_with_name`), which is the only way an
+                        // argument slot is anonymous in a *simple* parameter list.
+                        let named = arg.name != js_compile::bytecode::ANONYMOUS_BINDING;
+                        let mapped = named
+                            .then(|| {
+                                (*cell >= 0)
+                                    .then(|| frame.cells.get(*cell as usize).cloned())
+                                    .flatten()
+                            })
+                            .flatten();
+                        cells.push(mapped);
+                    }
+                    cells
                 } else {
                     Vec::new()
                 };
@@ -10602,9 +10691,10 @@ impl<'a> Interp<'a> {
                 // properties the spec describes instead of the accessors that
                 // implement the aliasing.
                 if magic == 1 {
-                    let mut table: Vec<Option<Gc<Cell>>> = Vec::with_capacity(mapped_cells.len());
+                    let mut table: Vec<Option<Gc<Cell>>> =
+                        self.try_vec_alloc(mapped_cells.len())?;
                     for cell in &mapped_cells {
-                        table.push(cell.clone());
+                        self.try_push(&mut table, cell.clone())?;
                     }
                     object.set_mapped_arguments(table);
                 }
@@ -10980,10 +11070,11 @@ impl<'a> Interp<'a> {
             return Ok(Vec::new());
         }
         let length = (length as usize).min(1_000_000);
-        let mut args = Vec::with_capacity(length);
+        let mut args = self.try_vec_alloc(length)?;
         for index in 0..length {
             let element = self.get_property(&object, &index.to_string())?;
-            args.push(element.unwrap_or(Value::Undefined));
+            let element = element.unwrap_or(Value::Undefined);
+            self.try_push(&mut args, element)?;
         }
         Ok(args)
     }
@@ -11308,10 +11399,10 @@ impl<'a> Interp<'a> {
         // why `stack.use(null); stack.disposeAsync()` settles one microtask later rather than
         // in the tick it was called from (`disposeAsync/explicit-await-for-null`).
         let needs_await = !resources.is_empty();
-        let mut pairs = Vec::with_capacity(resources.len());
+        let mut pairs = self.try_vec_alloc(resources.len())?;
         for (value, method) in resources {
             let pair = self.new_array(vec![value, method]);
-            pairs.push(Value::Object(pair));
+            self.try_push(&mut pairs, Value::Object(pair))?;
         }
         let remaining = self.new_array(pairs);
         self.dispose_step(
@@ -11715,6 +11806,12 @@ impl<'a> Interp<'a> {
         let Some(mut detached) = state.frame.take() else {
             return Ok((Value::Undefined, true, false, None));
         };
+        // The resumption value and its magic number are appended below; the parked slot
+        // vector may be exactly full, so make room before pushing.
+        detached
+            .slots
+            .try_reserve(2)
+            .map_err(|_| self.out_of_memory())?;
         // `next(v)` and `return(v)` re-enter the `yield` with the value *and* the magic
         // number that says which method resumed it; the emitted `if_false` branches on
         // the magic. `initial_yield` reads neither, and a `throw` does not resume at all.
@@ -11752,7 +11849,11 @@ impl<'a> Interp<'a> {
         state.phase = GeneratorPhase::Executing;
 
         let depth = self.frames.len();
-        let frame = detached.attach(&mut self.values);
+        let attached = detached.attach(&mut self.values);
+        let frame = self.prop_alloc(attached)?;
+        self.frames
+            .try_reserve(1)
+            .map_err(|_| self.out_of_memory())?;
         self.frames.push(frame);
         // A `throw` unwinds from where the frame parked, exactly as if the exception had
         // happened at the `yield`.
@@ -11905,7 +12006,7 @@ impl<'a> Interp<'a> {
             )?;
             return Ok(None);
         }
-        let args = self.pop_n(argc);
+        let args = self.pop_n(argc)?;
         if discard_below != 0 {
             let keep = self.values.len() - discard_below as usize;
             self.values.truncate(keep);
@@ -13324,14 +13425,24 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn pop_n(&mut self, count: usize) -> Vec<Value> {
+    fn pop_n(&mut self, count: usize) -> JsResult<Vec<Value>> {
         let frame = self.frame();
         let start = self
             .values
             .len()
             .saturating_sub(count)
             .max(frame.operand_base);
-        self.values.split_off(start)
+        let popped = self.values.len() - start;
+        // `split_off` allocates the tail into a fresh vector; a spread call made `count`
+        // script-sized. Copy first, truncate after, so the only allocation is the one
+        // reserved here. Only the allocator is asked: call arguments are not
+        // heap-accounted.
+        let mut out = Vec::new();
+        out.try_reserve_exact(popped)
+            .map_err(|_| self.out_of_memory())?;
+        out.extend(self.values[start..].iter().cloned());
+        self.values.truncate(start);
+        Ok(out)
     }
 
     #[inline]
@@ -13581,10 +13692,8 @@ impl<'a> Interp<'a> {
                 // `...rest` in a parameter list: the arguments from index `a` on, as a
                 // real array. It takes nothing off the stack — the arguments are in the
                 // frame, not on it.
-                let frame = self.frame();
                 let from = a as usize;
-                let collected: Vec<Value> =
-                    frame.passed(&self.values).into_iter().skip(from).collect();
+                let collected = self.rest_arguments(from)?;
                 let array = self.new_array(collected);
                 self.push(Value::Object(array));
             }
@@ -13684,7 +13793,7 @@ impl<'a> Interp<'a> {
                 };
                 let parent = callee.proto().map_or(Value::Null, Value::Object);
                 let new_target = self.frame().new_target.clone();
-                let args = self.frame().passed(&self.values);
+                let args = self.passed_arguments()?;
                 let result = self.construct(parent, new_target, args)?;
                 self.push(result);
             }
@@ -14213,7 +14322,7 @@ impl<'a> Interp<'a> {
                 // constructor is `new.target`; this milestone does not expose it,
                 // so the extra copy is simply consumed here.
                 let argc = a as usize;
-                let args = self.pop_n(argc);
+                let args = self.pop_n(argc)?;
                 let new_target = self.pop();
                 let callee = self.pop();
                 let result = self.construct(callee, new_target, args)?;
@@ -14257,7 +14366,7 @@ impl<'a> Interp<'a> {
                 } else {
                     self.argc_operand(op, a)
                 };
-                let args = self.pop_n(argc);
+                let args = self.pop_n(argc)?;
                 let callee = self.pop();
                 let this = if op == TailCallMethod {
                     self.pop()
@@ -14941,7 +15050,7 @@ impl<'a> Interp<'a> {
             // -- arrays -----------------------------------------------------
             ArrayFrom => {
                 let count = a as usize;
-                let elements = self.pop_n(count);
+                let elements = self.pop_n(count)?;
                 let array = self.new_array(elements);
                 self.push(Value::Object(array));
             }
@@ -15524,7 +15633,7 @@ impl<'a> Interp<'a> {
                 self.make_error("InternalError", "fclosure of a non-function"),
             ));
         };
-        let mut cells = Vec::with_capacity(function.closure_vars.len());
+        let mut cells = self.try_vec_alloc(function.closure_vars.len())?;
         for closure_var in &function.closure_vars {
             let cell = match closure_var.closure_type {
                 ClosureType::Arg => {
