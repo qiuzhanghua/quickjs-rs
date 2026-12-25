@@ -34,6 +34,16 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v1.0.2**（patch，**分配失败边界版**）—— **P5 S1.3 把脚本可放大的系统性分配改成可 catch 的 `InternalError`。**
+  C2 稠密数组、C3 属性表、C4 `Map`/`Set`、C5 字符串、C6 解析、C7 编译、C8 RegExp、
+  C9 批量临时数组、C10 调用帧/参数的分配失败不再是宿主 abort；生效范围与保留边界
+  （C1 `Gc::new`、C11/C12）见 [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)。
+  公开 API 4194 promised 不变、C ABI 223 个导出不变、test262 数字不变（内部项
+  1125→1180）。S1 整批验收通过：默认 `built-ins` 18406/18406、`language` 23740/23740
+  逐用例 +0/−0，`staging` 1348/1384（parity gap 0），feature 全开 + `--experimental` 的
+  `built-ins` 23040/23040、`staging` 1350/1387、`intl402` 3386/3394 均无新增差异；bench
+  ① 14/14 至少 0.10×（最慢 `call:recursion` 0.14×），③ 仍 exit 4（2 条低于记录值，已豁免、
+  仅作诊断）。发布链验证记录见 [`handoff.md`](handoff.md)。
 - 📌 **v1.0.1**（patch，**已发布 2026-12-23**）—— **1.0.1 把 1.0.0 之后的文档更正装进发布包。**
   1.0 的公开 API、C ABI、引擎语义与 test262 数字均不变；修正 crate README 的 1.0 状态、
   安装示例与 1.0.0 验收记录中的 bench 表述：① 14/14 至少 0.10×、最慢

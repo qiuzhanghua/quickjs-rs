@@ -6,25 +6,38 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v1.0.1**（2026-12-23：文档修正 patch；发布提交 `8147aae`，annotated tag
-  `v1.0.1`；GitHub release、七个 crate 与干净安装冒烟均已校验）。它把 1.0.0 之后的文档
-  更正装进发布包，不改引擎、公开 API、C ABI 或 test262 数字；**1.0.0 仍是第一个稳定版**
-  （发布提交 `0345967`，annotated tag `v1.0.0`，条件 5 于 2026-12-23 关闭）。最终 bench
-  ① 14/14 至少 0.10×，最慢 `property:polymorphic` 0.14×；③ **未通过**
-  （`bench.sh --assert` exit 4，2 条低于记录值：`dispatch:empty-loop` 0.76× / 记录 0.92×、
-  `string:concat` 0.55× / 记录 0.76×；v0.29.18 tag 同样重建 empty-loop 也是 0.76×，记录
-  基线在当前机器状态/链接布局下不可复现）；**2026-12-23 决定：NFR-2 ③ 正式豁免为 1.0 门禁，
-  仅作诊断**（失败历史保留，见 `docs/requirements.md` §4；v0.29.19 的 3 条失败记录保留在
-  `CHANGELOG.md`）；
+- **最后一个发布是 v1.0.2**（2026-12-25：P5 S1.3 分配失败边界 patch；annotated tag
+  `v1.0.2`；GitHub release、七个 crate 与干净安装冒烟均已校验，验证记录见下方与
+  `/tmp/v1.0.2-*.log`）。它把 C2–C10 的脚本可放大分配改为可 catch 的
+  `InternalError: out of memory`；公开 API（4194 promised 不变）、C ABI（223 个导出不变）
+  与 test262 数字均不变（内部项 1125 → 1180），C1 `Gc::new` 与 C11/C12 仍是明确的保留
+  abort 边界（[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）。
+  **1.0.0 仍是第一个稳定版**（发布提交 `0345967`，annotated tag `v1.0.0`，条件 5 于
+  2026-12-23 关闭）；1.0.1 是文档修正 patch。bench（2026-12-25 验收）① 14/14 至少 0.10×，
+  最慢 `call:recursion` 0.14×、最快 `dispatch:empty-loop` 0.81×；③ **未通过**
+  （`bench.sh --assert` exit 4，2 条低于记录值：`array:push` 0.16× / 记录 0.20×、
+  `call:recursion` 0.14× / 记录 0.20×）；**2026-12-23 决定：NFR-2 ③ 正式豁免为 1.0 门禁，
+  仅作诊断**（失败历史保留，见 `docs/requirements.md` §4；`docs/m12-plan.md` 的记录值表
+  未改动）；
   两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1348/1384**
-- **1.0 状态（2026-12-23）**：API 已冻结（基线 4194 promised items，
+- **1.0 状态（2026-12-25）**：API 已冻结（基线 4194 promised items，
   `docs/compatibility.md`）；五项关闭条件**已全部关闭**。发布链（第五项）于 2026-12-23
-  获授权并完成验证，版本已发布为 `1.0.0`；`1.0.1` 是同日的文档修正 patch，已发布并验证。
-- 工作树：1.0.1 发布提交 `8147aae`（tag 指向它）之后是记录发布验证的单独文档提交；
-  `main` 与 `gh/main` 一致，不移动 `v1.0.1` tag。1.0.0 时的条件 5 也是由发布后的文档提交
-  关闭，操作相同。
+  获授权并完成验证，版本已发布为 `1.0.0`；`1.0.1` 是文档修正 patch；`1.0.2` 是 P5 S1.3
+  分配失败边界 patch，三者均已发布并验证。**P5：S0、S1.1–S1.3 已完成，S1 整批验收于
+  2026-12-25 通过；S1.4 与 S2–S4 未授权。**
+- 工作树：v1.0.2 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；`main` 与
+  `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。1.0.0 时的条件 5 与 1.0.1 的发布记录
+  也都是由发布后的文档提交补上，操作相同。
+- S1 整批验收（2026-12-25，随 v1.0.2 发布）：默认 `test/built-ins` 18406/18406 对
+  `docs/test262-baseline.txt.gz` 差分 +0/−0、`test/language` 23740/23740 对
+  `docs/test262-language-baseline.txt.gz` 差分 +0/−0；`test/staging` 1348/1384 对参考实现
+  （1310/1383）parity gap 仍为 0；feature 全开 + `--experimental` 的 `built-ins`
+  23040/23040、`staging` 1350/1387（37 fail：36 wrong + 1 hang）、`intl402` 3386/3394（8 条
+  已知 CLDR）无新增差异；bench ① 14/14 至少 0.10×、③ exit 4 仅作诊断；outcome 与日志在
+  `/tmp/s1accept/`。`alloc_failure` 26 个测试通过，记录见 `docs/s1-allocation-inventory.md`
+  与 `docs/p5-plan.md` 的 S1 整批验收记录。
 - 发布校验（2026-12-23，v1.0.1）：annotated tag `v1.0.1`（对象
   `e577fe3d1208a3c3ea130f28e8ff0fd9ad0198a6`）→ release commit `8147aae`；GitHub release
   <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.1>；七个 crate 的 crates.io
@@ -85,7 +98,8 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 **用户于 2026-12-23 明确授权完整 S0 发布**，发布提交 `0345967` 把版本、依赖 pin 与文档升到
 `1.0.0`，随后推送、运行 `scripts/release.sh` 并完成 tag、GitHub release、7 个 crate 与干净
 安装的验证。条件 5 由紧随其后的单独文档提交关闭。1.0.1 文档修正 patch 随后发布
-（发布提交 `8147aae`，annotated tag `v1.0.1`），`CHANGELOG` 顶部是 `## v1.0.1` 段。
+（发布提交 `8147aae`，annotated tag `v1.0.1`）。**P5 S1.1–S1.3 随后获授权并完成，S1 整批
+验收于 2026-12-25 通过，随 v1.0.2 发布**，`CHANGELOG` 顶部是 `## v1.0.2` 段。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -159,6 +173,7 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 | **v0.29.17** | **P3 S3：执行期与资源压力 fuzz，P3 完成**：默认 `runtime_fuzz` 用 30 个压力片段 + 96 个种子变异 case，加 4 条定向测试，覆盖内存/栈/interrupt 预算；修生成器/async 原生栈溢出、GC 深链递归释放、ArrayBuffer/TypedArray 记账与长度边界、bjson 反序列化 OOM 和 C 分配失败恢复；新增可选 `scripts/fuzz-execute.py` | `./scripts/check.sh` exit 0；bjson 10、symbols 31、gc 26（cycles 12 / deterministic 10 / trace 4）、limits 14、runtime_fuzz 5 passed；`test262`：built-ins 18406/18406、language 23740/23740、intl402 3386/3394 逐用例与 v0.29.16 +0/−0；staging 1348/1384（outcome 与 v0.29.15 基线相同，38 ours ahead、36 both-fail、parity gap 0）；1,000 case 执行 fuzz 0 findings |
 | **v0.29.18** | **P4 S1：`global:write` 收口，NFR-2 的 0.15× 阶段完成**：`put_global` 借用代码对象里固定不变的全局名，不再每次写入都克隆 `String`，普通 `var` 不再查 `lexical_consts`；没有 `with`/`eval` 环境时先走纯净全局写缓存，未命中回落完整路径。**没有引入 `unsafe`**，未改派发、取指、参数缓冲或帧缓存 | `./scripts/check.sh` exit 0；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 通过（`global:write` 428 → 330 ms、0.14× → **0.20×**，14/14 达 0.15×，③ 无回退）；`built-ins` 18406/18406、`language` 23740/23740、`intl402` 3386/3394（8 条已知 CLDR）；`staging` ours 1348/1384、ref 1310/1383，parity gap 0、ours ahead 38、both fail 36 |
 | **v0.29.19** | **P4 S2：11 条低于 0.25× 的成本测量与 no-go**：新增可重放的 records/分配/profile/成本脚本与两份 TSV，记录逐 case 的指令、周期、IPC、分配、墙钟、自耗和共享桶；按判据判 no-go，S3 未授权。**没有引擎改动**，`0.25×` 仍为 3/14 | `./scripts/check.sh` exit 0；`test262` built-ins 18406/18406、language 23740/23740、intl402 3386/3394（8 条已知 CLDR）、staging 1348/1384，四个套件逐用例与 v0.29.18 完全相同（parity gap 0）；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 本机多次 exit 4，最后一次完整运行 `dispatch:empty-loop` 0.75×（记录 0.92×）、`call:recursion` 0.16×（记录 0.20×）、`string:concat` 0.60×（记录 0.76×）低于容差下限，其余 11 条通过；v0.29.18 tag 同样重建 empty-loop 也是 0.76×，不是本版引擎回退；14/14 仍 ≥0.15×、`0.25×` 仍为 3/14 |
+| **v1.0.2** | **P5 S1.3：分配失败边界 patch**：C2 稠密数组、C3 属性表、C4 `Map`/`Set`、C5 字符串、C6 解析、C7 编译、C8 RegExp、C9 批量临时数组、C10 调用帧/参数的分配失败改为可 catch 的 `InternalError: out of memory`；公开 API/C ABI/test262 数字不变，内部项 1125 → 1180；C1 `Gc::new` 与 C11/C12 是保留 abort 边界 | 发布提交见 `git log`，annotated tag `v1.0.2`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.2)；七个 1.0.2 crate 未 yank；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；S1 整批验收：两个主套件逐用例 +0/−0、staging parity gap 0、intl402 与实验模式无新增差异；bench ① 14/14 ≥0.10×、③ exit 4；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1180 internal |
 | **v1.0.1** | **文档修正 patch**：把 1.0.0 之后的 crate README/bench 文档更正装进发布包；没有引擎、公开 API、C ABI 或 test262 数字改动 | 发布提交 `8147aae`，annotated tag `v1.0.1`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.1)；七个 1.0.1 crate 未 yank；crates.io 最新版本 1.0.1，`quickjs-pure` 1.0.1 的 README Status 已是 `1.0 API frozen 2026-12-23.`；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1125 internal |
 | **v1.0.0** | **P5 S0：API 冻结后的第一个稳定版，条件 5 关闭**：API surface 冻结在 4194 promised / 1125 internal；C ABI 223 个导出不变；`Date.prototype.toTemporalInstant` 仅在 `temporal` + `--experimental` 可见；NFR-2 ③ 豁免为 1.0 门禁、仅作诊断 | 发布提交 `0345967`，annotated tag `v1.0.0`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.0)；七个 1.0.0 crate 未 yank；干净安装冒烟（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 cargo metadata 来源校验通过；`./scripts/check.sh` exit 0、API 4194 promised + 1125 internal、verify-claims 47/47；test262 口径与 v0.29.19 相同（built-ins 18406/18406、language 23740/23740、intl402 3386/3394、staging 1348/1384）；bench ① 14/14 ≥0.10×、最慢 0.14×，③ exit 4（2 条低于记录值）；已发布 tag/包内旧 bench 表述不可改，GitHub release notes 与 main 已更正 |
 
@@ -176,10 +191,10 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > 的新方向，再按 S2 的判据重新立项。**0.5× 不在 P4**。
 > NFR-2 ② 离散度已于 2026-12-21 放弃，不再作为验收项。P2 用 `test/staging`
 > 的参考对齐做尺子，不进入两个主套件的发布基线。
-> **1.0.1 文档修正 patch 已发布并完成验证；条件 5 已关闭。** 发布门与 1.0 后事项见
-> [`docs/p5-plan.md`](docs/p5-plan.md)：S0 已完成；**P5 S1.1–S1.2（分配点清单 + 测试注入器）
-> 已完成，S1.3 已获授权并正在按类推进（C2 稠密数组元素、C3 属性表、C4 `Map`/`Set`、C5 字符串、
-> C6 词法/解析已完成并注入验证）**，S1.4 与 S2–S4 仍未授权。
+> **v1.0.2（P5 S1.3 分配失败边界 patch）已发布并完成验证；条件 5 已关闭。** 发布门与 1.0 后
+> 事项见 [`docs/p5-plan.md`](docs/p5-plan.md)：S0 已完成；**P5 S1.1–S1.3（分配点清单 + 测试
+> 注入器 + C2–C10 按类修复）已完成，S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布**；
+> S1.4（`Gc::new`）与 S2–S4 仍未授权。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
@@ -869,10 +884,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 - [x] **P5 S1.1–S1.2：分配点清单与测试注入器**（[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）
   —— 2026-12-23 授权并完成；默认引擎 14 个显式 fallible 入口，C1–C12 未覆盖/保留边界；
   `alloc_failure` 父子进程注入器；仅 `padStart` 第一个 buffer 实测，不修引擎。
-- [~] **P5 S1.3**：按类修复已获授权，进行中。**C2 稠密数组元素、C3 属性表、C4 `Map`/`Set`、
-  C5 字符串已完成并注入验证**（`alloc_failure` 共 21 个测试；C3 的 `prop-growth` /
-  `prop-define` 覆盖属性表扩容，C4 的 `collection-growth` 覆盖集合 slots 快照，C5 有 15 个
-  直接用例）；剩余 C6–C10。
+- [x] **P5 S1.3 + S1 整批验收**：C2–C10 已完成并注入验证（`alloc_failure` 共 26 个测试）；
+  2026-12-25 整批验收通过并随 v1.0.2 发布（两个主套件逐用例 +0/−0、staging parity gap 0、
+  intl402 与实验模式无新增差异、bench ① 14/14 ≥0.10×、③ exit 4 仅作诊断）。
   每类完成后的记录见
   [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) 与
   [`docs/p5-plan.md`](docs/p5-plan.md)。

@@ -1,3 +1,49 @@
+## v1.0.2 — 2026-12-25
+
+**1.0.2：P5 S1.3 的分配失败边界 patch。** 把脚本长度/元素个数/参数个数可放大的系统性
+分配从“分配器失败直接 abort 宿主”改为“脚本可 catch 的 `InternalError: out of memory`”。
+S1.1–S1.2 的清单、测试注入器与 S1.3 C2–C10 的逐类修复都在本版发布包内；公开 API（4194
+promised 不变）、C ABI（223 个导出不变）、test262 数字不变。**patch**。
+
+### 为什么
+
+1.0 的公开承诺里没有“所有分配都变成 JS 异常”，但 1.0 之后用户授权了 P5 S1：先把 JS
+可达的分配点列成清单（`docs/s1-allocation-inventory.md`），再用测试专用注入器证明每条
+失败路径真的能变成可 catch 的 `InternalError`（`crates/quickjs-pure/tests/alloc_failure.rs`），
+按类把脚本能一次放大的分配改成可失败。C1 `Gc::new`（对象图）与 C11/C12（GC 内部临时量、
+未逐点审计的 raw 分配）**仍是明确的保留 abort 边界**；本文不写“绝对不会 OOM”。
+
+### 改了什么
+
+- **S1.1 清单 + S1.2 注入器**：`docs/s1-allocation-inventory.md` 按 C1–C12 记录每个分配的
+  脚本可控性、失败行为与 heap 记账；`alloc_failure` 用测试二进制私有的分配器在子进程里
+  注入失败（生产库不链接、无运行期开关、无新 `unsafe`）。
+- **S1.3 C2–C10 按类修复**（各提交已在 `main`，细节见 `docs/s1-allocation-inventory.md`）：
+  C2 稠密数组元素、C3 对象属性表、C4 `Map`/`Set` entries、C5 字符串载荷与字符串 builtin、
+  C6 词法/解析（`ParseFail`/`PResult`）、C7 编译（`quickjs-compile/src/alloc.rs`）、
+  C8 RegExp 模式编译与 captures、C9 `Array`/`Iterator`/`TypedArray` 批量临时数组、
+  C10 调用帧/操作数栈/参数表/`...rest`。
+- 公开入口的签名与历史 abort 兼容行为保持不变；新增的 fallible 入口都是内部路径或
+  `#[doc(hidden)]`，所以 promised API 仍是 **4194**，内部项从 1125 增至 **1180**。
+  `docs/api-surface.txt` 未改，没有放宽任何 skip 判据或分母。
+- 版本与内部依赖 pin 从 1.0.1 升到 1.0.2；五个 crate README 的安装示例同步。
+
+### 验收
+
+- S1 整批验收（2026-12-25）：默认 `test/built-ins` **18406/18406**、`test/language`
+  **23740/23740**，逐用例对 `docs/test262-baseline.txt.gz` /
+  `docs/test262-language-baseline.txt.gz` 差分 **+0/−0**；`test/staging`
+  **1348/1384**（parity gap 0，38 ours ahead、36 both-fail 不变）；feature 全开 +
+  `--experimental` 时 `built-ins` **23040/23040**、`staging` **1350/1387**（37 fail：
+  36 wrong + 1 hang）、`intl402` **3386/3394**（8 条已知 CLDR 数据缺口），均无新增差异。
+- bench：① 14/14 至少 0.10×（最慢 `call:recursion` 0.14×，最快
+  `dispatch:empty-loop` 0.81×）；③ 仍 **exit 4**，`array:push` 0.16× / 记录 0.20、
+  `call:recursion` 0.14× / 记录 0.20 两条低于记录值，按豁免规则仅作诊断，不写成通过。
+- `./scripts/check.sh` exit 0；`verify-claims` 47/47、`api-surface` 4194 promised +
+  1180 internal；`alloc_failure` 共 26 个测试通过。
+- 1.0.2 的 tag、GitHub release、七个 crate 的 1.0.2 tarball 与干净安装验证由发布流程执行，
+  结果记录在 `handoff.md`。
+
 ## v1.0.1 — 2026-12-23
 
 **1.0.1：文档修正 patch。** 1.0 的公开 API、C ABI、引擎语义与 test262 数字均不变；本版
