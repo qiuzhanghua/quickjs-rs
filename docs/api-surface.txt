@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4194 promised, 1173 internal, 5367 reachable.
+// Totals: 4194 promised, 1180 internal, 5374 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -77,7 +77,7 @@ js_gc::WeakGc::upgrade() | fn(&self) -> Option<Gc<T>>
 ## internal (0 items)
 
 
-# quickjs-regexp (lib `quickjs_regexp`) — 98 promised, 0 internal
+# quickjs-regexp (lib `quickjs_regexp`) — 98 promised, 7 internal
 
 ## promised (98 items)
 
@@ -180,8 +180,15 @@ quickjs_regexp::unicode::is_id_start | fn(c: char) -> bool
 quickjs_regexp::unicode::lookup | fn(name: &str) -> Option<Property>
 quickjs_regexp::unicode::string_property | fn(name: &str) -> Option<&[&[u32]]>
 
-## internal (0 items)
+## internal (7 items)
 
+quickjs_regexp::RResult | type std::result::Result<T, RegexFail>
+quickjs_regexp::RegexFail | enum
+quickjs_regexp::RegexFail::OutOfMemory | variant
+quickjs_regexp::RegexFail::Syntax | variant
+quickjs_regexp::compile_fallible | fn(source: &str, flags: Flags) -> RResult<Regex>
+quickjs_regexp::exec_fallible_at | fn(regex: &Regex, input: &[u32], from: usize) -> RResult<Option<Match>>
+quickjs_regexp::parse_fallible | fn(source: &str, flags: crate::Flags) -> super::RResult<Parsed>
 
 # quickjs-parse (lib `js_parse`) — 241 promised, 368 internal
 

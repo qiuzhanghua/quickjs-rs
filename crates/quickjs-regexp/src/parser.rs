@@ -11,7 +11,8 @@
 //! `char`s, which is already code-point granular. That matches the common cases and is
 //! documented as a limitation rather than pretended away.
 
-use super::{ClassSet, Modifiers, Node, set_has_strings};
+use super::{ClassSet, Modifiers, Node, RResult, RegexFail, set_has_strings};
+use crate::alloc::{self, rvec};
 
 /// The punctuators a `v`-mode character class reserves for doubling.
 ///
@@ -78,10 +79,16 @@ struct Parser {
 
 /// Parse `source` with `flags`.
 pub fn parse(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError> {
+    crate::abort_on_alloc_failure(parse_fallible(source, flags))
+}
+
+/// [`parse`], reporting an allocation refusal.
+#[doc(hidden)]
+pub fn parse_fallible(source: &str, flags: crate::Flags) -> RResult<Parsed> {
     // `u` is the one flag the *syntax* depends on: it decides whether the Annex B
     // liberties below are allowed at all.
     let mut parser = Parser {
-        chars: source.chars().collect(),
+        chars: alloc::try_chars(source)?,
         pos: 0,
         groups: 0,
         names: Vec::new(),
@@ -94,7 +101,7 @@ pub fn parse(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError> 
     // Every group name in the pattern, collected **before** the parse proper: `\k<name>`
     // may name a group that appears later in the source, so the reference has to be
     // resolvable before its target is reached.
-    let (names, groups) = scan_group_names(&parser.chars);
+    let (names, groups) = scan_group_names(&parser.chars)?;
     parser.forward_names = names;
     parser.forward_group_count = groups;
     let node = parser.disjunction(0)?;
@@ -122,7 +129,7 @@ pub fn parse(source: &str, flags: crate::Flags) -> Result<Parsed, PatternError> 
 /// Code units are collected first and joined afterwards, so a surrogate pair written as two
 /// `\uXXXX` escapes is one character — `(?<\ud835\udcd1>…)` names the same group as
 /// `(?<𝓓>…)`.
-fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
+fn read_name_at(chars: &[char], start: usize) -> RResult<(Option<String>, usize)> {
     let mut units: Vec<u16> = Vec::new();
     let mut index = start;
     while let Some(c) = chars.get(index) {
@@ -173,17 +180,17 @@ fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
                 break;
             };
             if scalar <= 0xFFFF {
-                units.push(scalar as u16);
+                alloc::try_push(&mut units, scalar as u16)?;
             } else if let Some(c) = char::from_u32(scalar) {
                 let mut buffer = [0u16; 2];
                 for unit in c.encode_utf16(&mut buffer) {
-                    units.push(*unit);
+                    alloc::try_push(&mut units, *unit)?;
                 }
             } else {
                 // `\u{110000}` is past the last code point: no `IdentifierName` can be
                 // spelled with it, so the name is invalid rather than merely short
                 // (`invalid-non-id-start-groupspecifier-9-u`).
-                return (String::new(), start);
+                return Ok((None, start));
             }
             index = cursor;
             continue;
@@ -196,14 +203,14 @@ fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
         }
         let mut buffer = [0u16; 2];
         for unit in c.encode_utf16(&mut buffer) {
-            units.push(*unit);
+            alloc::try_push(&mut units, *unit)?;
         }
         index += 1;
     }
     // A lone surrogate has no `IdentifierName` spelling, so the name ends there and the
     // caller reports it. `String::from_utf16` refuses exactly that case.
     let Ok(decoded) = String::from_utf16(&units) else {
-        return (String::new(), start);
+        return Ok((None, start));
     };
     // Truncating here was a silent misparse. A *literal* character stops the loop above
     // before it is pushed, so everything that reaches this point was pushed because it
@@ -221,11 +228,11 @@ fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
             crate::unicode::is_id_continue(c)
         };
         if !ok {
-            return (String::new(), start);
+            return Ok((None, start));
         }
-        name.push(c);
+        alloc::try_push_char(&mut name, c)?;
     }
-    (name, index)
+    Ok((Some(name), index))
 }
 
 /// Every `(?<name>…)` in `chars`, with the capture index it gets.
@@ -233,7 +240,7 @@ fn read_name_at(chars: &[char], start: usize) -> (String, usize) {
 /// A forward scan rather than a second parser: it only has to count capturing groups and
 /// recognise the one construct that names them, and it walks the same way the parser does —
 /// escapes and `[…]` classes are skipped so a `\(` or a `[(?<a>)]` is not miscounted.
-fn scan_group_names(chars: &[char]) -> (Vec<(String, usize)>, usize) {
+fn scan_group_names(chars: &[char]) -> RResult<(Vec<(String, usize)>, usize)> {
     let mut names = Vec::new();
     let mut groups = 0usize;
     let mut index = 0usize;
@@ -258,22 +265,41 @@ fn scan_group_names(chars: &[char]) -> (Vec<(String, usize)>, usize) {
                     groups += 1;
                 }
                 if named {
-                    let (name, _) = read_name_at(chars, index + 3);
-                    names.push((name, groups));
+                    let (name, _) = read_name_at(chars, index + 3)?;
+                    let name = name.unwrap_or_default();
+                    alloc::try_push(&mut names, (name, groups))?;
                 }
             }
             _ => {}
         }
         index += 1;
     }
-    (names, groups)
+    Ok((names, groups))
 }
 
 impl Parser {
-    fn error(&self, message: &str) -> PatternError {
-        PatternError {
-            message: message.to_string(),
-            position: self.pos,
+    /// A syntax error at the current position.
+    ///
+    /// Building the message is itself an allocation of pattern-length text, so a refusal
+    /// while copying it reports `OutOfMemory` rather than aborting.
+    fn error(&self, message: &str) -> RegexFail {
+        match alloc::try_string(message) {
+            Ok(message) => RegexFail::Syntax(PatternError {
+                message,
+                position: self.pos,
+            }),
+            Err(fail) => fail,
+        }
+    }
+
+    /// A syntax error from a formatted message, allocated fallibly.
+    fn error_fmt(&self, args: std::fmt::Arguments<'_>) -> RegexFail {
+        match alloc::try_format(args) {
+            Ok(message) => RegexFail::Syntax(PatternError {
+                message,
+                position: self.pos,
+            }),
+            Err(fail) => fail,
         }
     }
 
@@ -290,10 +316,10 @@ impl Parser {
     }
 
     /// `alternative ('|' alternative)*`
-    fn disjunction(&mut self, depth: usize) -> Result<Node, PatternError> {
-        let mut branches = vec![self.alternative(depth)?];
+    fn disjunction(&mut self, depth: usize) -> RResult<Node> {
+        let mut branches = rvec![self.alternative(depth)?];
         while self.eat('|') {
-            branches.push(self.alternative(depth)?);
+            alloc::try_push(&mut branches, self.alternative(depth)?)?;
         }
         if branches.len() == 1 {
             Ok(branches.pop().expect("one branch"))
@@ -302,7 +328,7 @@ impl Parser {
         }
     }
 
-    fn alternative(&mut self, depth: usize) -> Result<Node, PatternError> {
+    fn alternative(&mut self, depth: usize) -> RResult<Node> {
         let mut items = Vec::new();
         while let Some(c) = self.peek() {
             if c == '|' || c == ')' {
@@ -311,12 +337,12 @@ impl Parser {
             let term = self.term(depth)?;
             // A quantifier binds to the term just parsed, not to the whole alternative.
             let term = self.quantifier(term)?;
-            items.push(term);
+            alloc::try_push(&mut items, term)?;
         }
         Ok(Node::Concat(items))
     }
 
-    fn term(&mut self, depth: usize) -> Result<Node, PatternError> {
+    fn term(&mut self, depth: usize) -> RResult<Node> {
         let c = self
             .peek()
             .ok_or_else(|| self.error("unexpected end of pattern"))?;
@@ -367,14 +393,14 @@ impl Parser {
     /// part of a real construct, so `/a]/u` is a `SyntaxError`. Reporting it is what the
     /// reference does, and a pattern that silently means something different under `u` than
     /// the spec says is worse than one that refuses to compile.
-    fn annex_b_char(&self, c: char) -> Result<u32, PatternError> {
+    fn annex_b_char(&self, c: char) -> RResult<u32> {
         if self.unicode && matches!(c, '{' | '}' | ']') {
-            return Err(self.error(&format!("lone '{c}' in unicode mode")));
+            return Err(self.error_fmt(format_args!("lone '{c}' in unicode mode")));
         }
         Ok(c as u32)
     }
 
-    fn quantifier(&mut self, term: Node) -> Result<Node, PatternError> {
+    fn quantifier(&mut self, term: Node) -> RResult<Node> {
         let (min, max) = match self.peek() {
             Some('*') => {
                 self.pos += 1;
@@ -416,7 +442,7 @@ impl Parser {
             return Err(self.error("nothing to repeat"));
         }
         Ok(Node::Repeat {
-            node: Box::new(term),
+            node: alloc::try_box(term)?,
             min,
             max,
             greedy,
@@ -424,7 +450,7 @@ impl Parser {
     }
 
     /// `{n}`, `{n,}` or `{n,m}`, or `None` when the brace is not a quantifier.
-    fn counted_quantifier(&mut self) -> Result<Option<(u32, Option<u32>)>, PatternError> {
+    fn counted_quantifier(&mut self) -> RResult<Option<(u32, Option<u32>)>> {
         let start = self.pos;
         self.pos += 1;
         let min = self.number()?;
@@ -458,7 +484,7 @@ impl Parser {
         Ok(Some((min, Some(max))))
     }
 
-    fn number(&mut self) -> Result<Option<u32>, PatternError> {
+    fn number(&mut self) -> RResult<Option<u32>> {
         let start = self.pos;
         while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
             self.pos += 1;
@@ -466,7 +492,7 @@ impl Parser {
         if self.pos == start {
             return Ok(None);
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
+        let text = alloc::try_chars_to_string(&self.chars[start..self.pos])?;
         // `MV of DecimalDigits` is an arbitrary-precision integer, and a count past `2^32`
         // simply never matches a string this engine can hold. Clamping keeps
         // `new RegExp("b{" + Number.MAX_SAFE_INTEGER + "}")` compilable, which
@@ -493,7 +519,7 @@ impl Parser {
     /// The early error §22.2.1.1 is that no code point may appear in both halves:
     /// `(?ims-m:…)` is a `SyntaxError`, not "add `m` and then remove it". A duplicate
     /// *within* one half (`(?ii:…)`) is one too.
-    fn modifier_group(&mut self, depth: usize) -> Result<Option<Node>, PatternError> {
+    fn modifier_group(&mut self, depth: usize) -> RResult<Option<Node>> {
         let start = self.pos;
         let (add, remove) = self.modifier_flags()?;
         if !self.eat(':') {
@@ -508,19 +534,19 @@ impl Parser {
             index: None,
             name: None,
             modifiers: Some(modifiers),
-            node: Box::new(inner),
+            node: alloc::try_box(inner)?,
         }))
     }
 
     /// The `RegularExpressionFlags` on either side of the `-`, each rejected if it repeats
     /// a letter.
-    fn modifier_flags(&mut self) -> Result<(String, String), PatternError> {
+    fn modifier_flags(&mut self) -> RResult<(String, String)> {
         let mut add = String::new();
         while let Some(c @ ('i' | 'm' | 's')) = self.peek() {
             if add.contains(c) {
                 return Err(self.error("duplicate regular expression flag"));
             }
-            add.push(c);
+            alloc::try_push_char(&mut add, c)?;
             self.pos += 1;
         }
         let mut remove = String::new();
@@ -529,14 +555,14 @@ impl Parser {
                 if remove.contains(c) {
                     return Err(self.error("duplicate regular expression flag"));
                 }
-                remove.push(c);
+                alloc::try_push_char(&mut remove, c)?;
                 self.pos += 1;
             }
         }
         Ok((add, remove))
     }
 
-    fn group(&mut self, depth: usize) -> Result<Node, PatternError> {
+    fn group(&mut self, depth: usize) -> RResult<Node> {
         self.pos += 1; // '('
         if self.eat('?') {
             // `(?ims-ims:…)` — the ES2025 "regexp-modifiers" group. Recognised before the
@@ -555,7 +581,7 @@ impl Parser {
                         index: None,
                         name: None,
                         modifiers: None,
-                        node: Box::new(inner),
+                        node: alloc::try_box(inner)?,
                     });
                 }
                 Some('=') => {
@@ -563,7 +589,7 @@ impl Parser {
                     let inner = self.disjunction(depth + 1)?;
                     self.expect_close()?;
                     return Ok(Node::Look {
-                        node: Box::new(inner),
+                        node: alloc::try_box(inner)?,
                         ahead: true,
                         negated: false,
                     });
@@ -573,7 +599,7 @@ impl Parser {
                     let inner = self.disjunction(depth + 1)?;
                     self.expect_close()?;
                     return Ok(Node::Look {
-                        node: Box::new(inner),
+                        node: alloc::try_box(inner)?,
                         ahead: true,
                         negated: true,
                     });
@@ -588,7 +614,7 @@ impl Parser {
                             let inner = self.disjunction(depth + 1)?;
                             self.expect_close()?;
                             return Ok(Node::Look {
-                                node: Box::new(inner),
+                                node: alloc::try_box(inner)?,
                                 ahead: false,
                                 negated: false,
                             });
@@ -598,7 +624,7 @@ impl Parser {
                             let inner = self.disjunction(depth + 1)?;
                             self.expect_close()?;
                             return Ok(Node::Look {
-                                node: Box::new(inner),
+                                node: alloc::try_box(inner)?,
                                 ahead: false,
                                 negated: true,
                             });
@@ -611,14 +637,17 @@ impl Parser {
                             self.expect_close_after_name()?;
                             self.groups += 1;
                             let index = self.groups;
-                            self.names_with_index.push((name.clone(), index));
+                            alloc::try_push(
+                                &mut self.names_with_index,
+                                (alloc::try_string(&name)?, index),
+                            )?;
                             let inner = self.disjunction(depth + 1)?;
                             self.expect_close()?;
                             return Ok(Node::Group {
                                 index: Some(index),
                                 name: Some(name),
                                 modifiers: None,
-                                node: Box::new(inner),
+                                node: alloc::try_box(inner)?,
                             });
                         }
                     }
@@ -634,7 +663,7 @@ impl Parser {
             index: Some(index),
             name: None,
             modifiers: None,
-            node: Box::new(inner),
+            node: alloc::try_box(inner)?,
         })
     }
 
@@ -647,36 +676,39 @@ impl Parser {
     /// `SyntaxError`, not a working pattern with an odd key.
     /// The name inside a `\k<…>` reference, which must not be registered — it is a use,
     /// not a declaration. `group_name` would reject it as a duplicate.
-    fn reference_name(&mut self) -> Result<String, PatternError> {
-        let (name, end) = read_name_at(&self.chars, self.pos);
+    fn reference_name(&mut self) -> RResult<String> {
+        let (name, end) = read_name_at(&self.chars, self.pos)?;
         self.pos = end;
-        if name.is_empty() || !self.eat('>') {
+        let Some(name) = name.filter(|name| !name.is_empty()) else {
+            return Err(self.error("invalid group name"));
+        };
+        if !self.eat('>') {
             return Err(self.error("invalid group name"));
         }
         Ok(name)
     }
 
-    fn group_name(&mut self) -> Result<String, PatternError> {
-        let (name, end) = read_name_at(&self.chars, self.pos);
+    fn group_name(&mut self) -> RResult<String> {
+        let (name, end) = read_name_at(&self.chars, self.pos)?;
         self.pos = end;
         // `read_name_at` answers with an empty name for every spelling that is not a
         // `RegExpIdentifierName` — no name at all, a leading digit, an escape decoding to
         // a non-identifier character, a code point past the end. One message for all of
         // them, because the reference has one: `invalid group name`.
-        if name.is_empty() {
+        let Some(name) = name.filter(|name| !name.is_empty()) else {
             return Err(self.error("invalid group name"));
-        }
+        };
         if self.names.contains(&name) {
             // Duplicate names are a `SyntaxError` in every flag mode; the reference says
             // `duplicate group name`.
             return Err(self.error("duplicate group name"));
         }
-        self.names.push(name.clone());
+        alloc::try_push(&mut self.names, alloc::try_string(&name)?)?;
         Ok(name)
     }
 
     /// `>` after a group name, which `group_name` stops in front of.
-    fn expect_close_after_name(&mut self) -> Result<(), PatternError> {
+    fn expect_close_after_name(&mut self) -> RResult<()> {
         if self.eat('>') {
             return Ok(());
         }
@@ -687,7 +719,7 @@ impl Parser {
         Err(self.error("invalid group name"))
     }
 
-    fn expect_close(&mut self) -> Result<(), PatternError> {
+    fn expect_close(&mut self) -> RResult<()> {
         if self.eat(')') {
             return Ok(());
         }
@@ -696,7 +728,7 @@ impl Parser {
     }
 
     /// An escape outside a character class.
-    fn atom_escape(&mut self) -> Result<Node, PatternError> {
+    fn atom_escape(&mut self) -> RResult<Node> {
         self.pos += 1; // '\'
         let c = self
             .peek()
@@ -713,7 +745,7 @@ impl Parser {
             // Inside an alternative these are just the characters.
             'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
                 self.pos += 1;
-                Ok(Node::Class(class_for(c).0, class_for(c).1))
+                Ok(Node::Class(class_for(c)?.0, class_for(c)?.1))
             }
             'p' | 'P' => {
                 self.pos += 1;
@@ -724,7 +756,7 @@ impl Parser {
                 while matches!(self.peek(), Some(d) if d.is_ascii_digit()) {
                     self.pos += 1;
                 }
-                let text: String = self.chars[start..self.pos].iter().collect();
+                let text = alloc::try_chars_to_string(&self.chars[start..self.pos])?;
                 let index: usize = text.parse().map_err(|_| self.error("bad backreference"))?;
                 // §22.2.1.1 has no `DecimalEscape` for a number past the capture count in
                 // Unicode mode — `\1` with no group is a `SyntaxError`, where Annex B reads
@@ -792,7 +824,7 @@ impl Parser {
     /// The property escapes are part of the strict (`u`) grammar: without `u`, `\p` is an
     /// identity escape for the letter `p` and the `{…}` that follows is ordinary text. That
     /// is why the flag is checked here rather than the construct being rejected outright.
-    fn property_escape(&mut self, negated: bool) -> Result<Node, PatternError> {
+    fn property_escape(&mut self, negated: bool) -> RResult<Node> {
         if !self.unicode {
             // Annex B: `\p` is an identity escape for `p`, and the `{…}` that follows is
             // read as ordinary text. The `p` is already consumed.
@@ -812,20 +844,20 @@ impl Parser {
         if !self.eat('}') {
             return Err(self.error("expecting '}' after property name"));
         }
-        let name: String = self.chars[start..self.pos - 1].iter().collect();
+        let name = alloc::try_chars_to_string(&self.chars[start..self.pos - 1])?;
         // A property *of strings* first: it is `v`-only, so with `u` the same name has to
         // fall through to the "invalid Unicode property" error below rather than being
         // accepted.
         if self.sets
             && let Some(set) = self.string_property_set(&name, negated)?
         {
-            return Ok(Node::Set(Box::new(set)));
+            return Ok(Node::Set(alloc::try_box(set)?));
         }
         // The name has to resolve to a real property, or the pattern is a `SyntaxError`.
         // Answering "the empty set" instead would turn a typo into a pattern that silently
         // never matches, which test262 checks in 163 cases.
         let kind = super::unicode::lookup(&name)
-            .ok_or_else(|| self.error(&format!("invalid Unicode property '{name}'")))?;
+            .ok_or_else(|| self.error_fmt(format_args!("invalid Unicode property '{name}'")))?;
         Ok(Node::Property { kind, negated })
     }
 
@@ -834,22 +866,18 @@ impl Parser {
     /// `RGI_Emoji` resolves to a union of the six real tables rather than to a seventh
     /// table: the grammar defines it that way, so a disagreement is impossible by
     /// construction.
-    fn string_property_set(
-        &self,
-        name: &str,
-        negated: bool,
-    ) -> Result<Option<ClassSet>, PatternError> {
+    fn string_property_set(&self, name: &str, negated: bool) -> RResult<Option<ClassSet>> {
         let members = if name == "RGI_Emoji" {
-            Some(
-                super::unicode::RGI_EMOJI_MEMBERS
-                    .iter()
-                    .map(|member| {
-                        super::unicode::string_property(member).expect("member table exists")
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            Some(alloc::try_collect(
+                super::unicode::RGI_EMOJI_MEMBERS.iter().map(|member| {
+                    super::unicode::string_property(member).expect("member table exists")
+                }),
+            )?)
         } else {
-            super::unicode::string_property(name).map(|table| vec![table])
+            match super::unicode::string_property(name) {
+                Some(table) => Some(rvec![table]),
+                None => None,
+            }
         };
         let Some(members) = members else {
             return Ok(None);
@@ -863,12 +891,9 @@ impl Parser {
         Ok(Some(if members.len() == 1 {
             ClassSet::Sequences(members[0])
         } else {
-            ClassSet::Union(
-                members
-                    .into_iter()
-                    .map(ClassSet::Sequences)
-                    .collect::<Vec<_>>(),
-            )
+            ClassSet::Union(alloc::try_collect(
+                members.into_iter().map(ClassSet::Sequences),
+            )?)
         }))
     }
 
@@ -878,7 +903,7 @@ impl Parser {
     /// [`Parser::atom_escape`]'s fallback, which is why `\b` means backspace here: outside a
     /// class it never gets this far, because `atom_escape` reads it as a word boundary
     /// first.
-    fn escape_char(&mut self, c: char, in_class: bool) -> Result<u32, PatternError> {
+    fn escape_char(&mut self, c: char, in_class: bool) -> RResult<u32> {
         Ok(match c {
             'b' => 0x08,
             'n' => 0x0A,
@@ -912,7 +937,7 @@ impl Parser {
                 while matches!(self.peek(), Some(c) if c != '}') {
                     self.pos += 1;
                 }
-                let digits: String = self.chars[start..self.pos].iter().collect();
+                let digits = alloc::try_chars_to_string(&self.chars[start..self.pos])?;
                 if !self.eat('}') {
                     return Err(self.error("expecting '}' after \\u{"));
                 }
@@ -1017,7 +1042,7 @@ impl Parser {
     /// The grammar is a list of operands joined either by juxtaposition (union) or by `&&`
     /// / `--`. Mixing the two operators at one level is a `SyntaxError`, which is why the
     /// operator is remembered and checked rather than folded left to right.
-    fn set_class(&mut self) -> Result<Node, PatternError> {
+    fn set_class(&mut self) -> RResult<Node> {
         self.pos += 1; // '['
         let negated = self.eat('^');
         let mut operands: Vec<ClassSet> = Vec::new();
@@ -1030,7 +1055,7 @@ impl Parser {
                 self.pos += 1;
                 break;
             }
-            operands.push(self.set_operand()?);
+            alloc::try_push(&mut operands, self.set_operand()?)?;
             // `&&` and `--` are the only operators; anything else continues the union.
             let next_op = if self.starts_with("&&") {
                 self.pos += 2;
@@ -1063,9 +1088,11 @@ impl Parser {
                 let Some(first) = iter.next() else {
                     return Err(self.error("empty character class"));
                 };
-                iter.fold(first, |left, right| {
-                    ClassSet::Difference(Box::new(left), Box::new(right))
-                })
+                let mut left = first;
+                for right in iter {
+                    left = ClassSet::Difference(alloc::try_box(left)?, alloc::try_box(right)?);
+                }
+                left
             }
         };
         let set = if negated {
@@ -1076,11 +1103,11 @@ impl Parser {
                     "negated character class may not contain strings longer than one character",
                 ));
             }
-            ClassSet::Negated(Box::new(set))
+            ClassSet::Negated(alloc::try_box(set)?)
         } else {
             set
         };
-        Ok(Node::Set(Box::new(set)))
+        Ok(Node::Set(alloc::try_box(set)?))
     }
 
     /// One operand of a `v`-mode class: a nested class, an escape, a `\q{…}` set, or a
@@ -1094,7 +1121,7 @@ impl Parser {
         self.chars.get(self.pos + 1).copied() == Some(c)
     }
 
-    fn set_operand(&mut self) -> Result<ClassSet, PatternError> {
+    fn set_operand(&mut self) -> RResult<ClassSet> {
         let c = self
             .peek()
             .ok_or_else(|| self.error("unterminated character class"))?;
@@ -1150,7 +1177,7 @@ impl Parser {
 
     /// Continue a `v`-mode operand after its first character, turning it into a range when
     /// a single `-` follows.
-    fn set_range_from(&mut self, lo: u32) -> Result<ClassSet, PatternError> {
+    fn set_range_from(&mut self, lo: u32) -> RResult<ClassSet> {
         // `-` starts a range only when it is a single dash: `--` is the subtraction
         // operator and belongs to the caller.
         if self.peek() == Some('-') && !self.starts_with("--") {
@@ -1179,7 +1206,7 @@ impl Parser {
     }
 
     /// An escape inside a `v`-mode class.
-    fn set_escape(&mut self) -> Result<ClassSet, PatternError> {
+    fn set_escape(&mut self) -> RResult<ClassSet> {
         self.pos += 1; // '\\'
         let c = self
             .peek()
@@ -1201,7 +1228,7 @@ impl Parser {
             }
             'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
                 self.pos += 1;
-                let (negated, ranges) = class_for(c);
+                let (negated, ranges) = class_for(c)?;
                 Ok(ClassSet::Predefined { negated, ranges })
             }
             _ => {
@@ -1215,7 +1242,7 @@ impl Parser {
     }
 
     /// `\q{a|bc}`: a set of strings, each of which may be several characters long.
-    fn string_disjunction(&mut self) -> Result<ClassSet, PatternError> {
+    fn string_disjunction(&mut self) -> RResult<ClassSet> {
         if !self.eat('{') {
             return Err(self.error("expecting '{' after \\q"));
         }
@@ -1232,18 +1259,18 @@ impl Parser {
                             .peek()
                             .ok_or_else(|| self.error("\\ at end of pattern"))?;
                         self.pos += 1;
-                        member.push(self.escape_char(escape, true)?);
+                        alloc::try_push(&mut member, self.escape_char(escape, true)?)?;
                     }
                     Some(character) => {
                         self.pos += 1;
-                        member.push(character as u32);
+                        alloc::try_push(&mut member, character as u32)?;
                     }
                 }
             }
             if member.is_empty() {
                 return Err(self.error("empty string in \\q{…}"));
             }
-            members.push(member);
+            alloc::try_push(&mut members, member)?;
             if self.eat('|') {
                 continue;
             }
@@ -1266,7 +1293,7 @@ impl Parser {
         true
     }
 
-    fn character_class(&mut self) -> Result<Node, PatternError> {
+    fn character_class(&mut self) -> RResult<Node> {
         self.pos += 1; // '['
         let negated = self.eat('^');
         let mut ranges: Vec<(u32, u32)> = Vec::new();
@@ -1325,35 +1352,38 @@ impl Parser {
                 }
             }
             if let ClassAtom::Nested(_) = atom {
-                properties.push(atom.as_set());
+                alloc::try_push(&mut properties, atom.as_set()?)?;
             } else {
-                atom.push_into(&mut ranges);
+                atom.push_into(&mut ranges)?;
             }
         }
         if properties.is_empty() {
             return Ok(Node::Class(negated, ranges));
         }
-        let mut members: Vec<ClassSet> = ranges
-            .into_iter()
-            .map(|(lo, hi)| {
+        let mut members: Vec<ClassSet> = alloc::try_vec_with_capacity(ranges.len())?;
+        for (lo, hi) in ranges {
+            alloc::try_push(
+                &mut members,
                 if lo == hi {
                     ClassSet::Char(lo)
                 } else {
                     ClassSet::Range(lo, hi)
-                }
-            })
-            .collect();
-        members.extend(properties);
+                },
+            )?;
+        }
+        for property in properties {
+            alloc::try_push(&mut members, property)?;
+        }
         let set = ClassSet::Union(members);
-        Ok(Node::Set(Box::new(if negated {
-            ClassSet::Negated(Box::new(set))
+        Ok(Node::Set(alloc::try_box(if negated {
+            ClassSet::Negated(alloc::try_box(set)?)
         } else {
             set
-        })))
+        })?))
     }
 
     /// One class atom: a single character, a range, or a whole built-in class.
-    fn class_atom(&mut self) -> Result<ClassAtom, PatternError> {
+    fn class_atom(&mut self) -> RResult<ClassAtom> {
         let c = self
             .peek()
             .ok_or_else(|| self.error("unterminated character class"))?;
@@ -1368,7 +1398,7 @@ impl Parser {
         match e {
             'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
                 self.pos += 1;
-                let (negated, ranges) = class_for(e);
+                let (negated, ranges) = class_for(e)?;
                 if negated {
                     // `[\D]` means "not a digit". A negated escape inside a class is a
                     // *nested set*, not a range list — `ClassSet::Predefined` carries the
@@ -1422,29 +1452,26 @@ impl ClassAtom {
         }
     }
 
-    fn push_into(&self, out: &mut Vec<(u32, u32)>) {
+    fn push_into(&self, out: &mut Vec<(u32, u32)>) -> RResult<()> {
         match self {
-            ClassAtom::Range(lo, hi) => out.push((*lo, *hi)),
-            ClassAtom::Set(ranges) => out.extend_from_slice(ranges),
+            ClassAtom::Range(lo, hi) => alloc::try_push(out, (*lo, *hi)),
+            ClassAtom::Set(ranges) => alloc::try_extend_slice(out, ranges),
             // A property is not a range, so it never lands in the range list; the caller
             // notices it separately and builds a [`ClassSet`] instead.
-            ClassAtom::Nested(_) => {}
+            ClassAtom::Nested(_) => Ok(()),
         }
     }
 
     /// This atom as a set member.
-    fn as_set(&self) -> ClassSet {
-        match self {
+    fn as_set(&self) -> RResult<ClassSet> {
+        Ok(match self {
             ClassAtom::Range(lo, hi) if lo == hi => ClassSet::Char(*lo),
             ClassAtom::Range(lo, hi) => ClassSet::Range(*lo, *hi),
-            ClassAtom::Set(ranges) => ClassSet::Union(
-                ranges
-                    .iter()
-                    .map(|(lo, hi)| ClassSet::Range(*lo, *hi))
-                    .collect(),
-            ),
-            ClassAtom::Nested(set) => set.clone(),
-        }
+            ClassAtom::Set(ranges) => ClassSet::Union(alloc::try_collect(
+                ranges.iter().map(|(lo, hi)| ClassSet::Range(*lo, *hi)),
+            )?),
+            ClassAtom::Nested(set) => crate::clone_set(set)?,
+        })
     }
 }
 
@@ -1472,19 +1499,19 @@ pub fn is_space(cp: u32) -> bool {
     SPACE.iter().any(|(lo, hi)| (*lo..=*hi).contains(&cp))
 }
 
-fn class_for(c: char) -> (bool, Vec<(u32, u32)>) {
+fn class_for(c: char) -> RResult<(bool, Vec<(u32, u32)>)> {
     /// `\d` is `[0-9]` and `\w` is `[0-9A-Z_a-z]` — the *ASCII* sets, in both grammars.
     /// The Unicode-aware `\w` that `u`/`v` imply is expressed through `\p{…}` instead.
     const DIGIT: &[(u32, u32)] = &[(0x30, 0x39)];
     const WORD: &[(u32, u32)] = &[(0x30, 0x39), (0x41, 0x5A), (0x5F, 0x5F), (0x61, 0x7A)];
-    match c {
-        'd' => (false, DIGIT.to_vec()),
-        'D' => (true, DIGIT.to_vec()),
-        'w' => (false, WORD.to_vec()),
-        'W' => (true, WORD.to_vec()),
-        's' => (false, SPACE.to_vec()),
-        _ => (true, SPACE.to_vec()),
-    }
+    Ok(match c {
+        'd' => (false, alloc::try_clone_slice(DIGIT)?),
+        'D' => (true, alloc::try_clone_slice(DIGIT)?),
+        'w' => (false, alloc::try_clone_slice(WORD)?),
+        'W' => (true, alloc::try_clone_slice(WORD)?),
+        's' => (false, alloc::try_clone_slice(SPACE)?),
+        _ => (true, alloc::try_clone_slice(SPACE)?),
+    })
 }
 
 /// Turn the two flag strings of `(?add-remove:…)` into [`Modifiers`].
@@ -1492,21 +1519,25 @@ fn class_for(c: char) -> (bool, Vec<(u32, u32)>) {
 /// The early error is on the *pair*: a letter in both halves, or in neither position that
 /// makes sense, is a `SyntaxError`. `(?ims-:…)` is legal — the `-` with nothing after it
 /// removes nothing.
-fn combine_modifiers(add: &str, remove: &str) -> Result<Modifiers, PatternError> {
+fn combine_modifiers(add: &str, remove: &str) -> RResult<Modifiers> {
     // Both halves empty is an early error (`(?-:a)`), because the `-` then separates
     // nothing from nothing — the grammar is `RegularExpressionFlags - RegularExpressionFlags`
     // with at least one nonterminal having to match something.
     if add.is_empty() && remove.is_empty() {
-        return Err(PatternError {
-            message: "invalid regular expression: modifiers cannot both be empty".to_string(),
+        return Err(RegexFail::Syntax(PatternError {
+            message: alloc::try_string(
+                "invalid regular expression: modifiers cannot both be empty",
+            )?,
             position: 0,
-        });
+        }));
     }
     if let Some(shared) = add.chars().find(|c| remove.contains(*c)) {
-        return Err(PatternError {
-            message: format!("invalid regular expression: '{shared}' is both added and removed"),
+        return Err(RegexFail::Syntax(PatternError {
+            message: alloc::try_format(format_args!(
+                "invalid regular expression: '{shared}' is both added and removed"
+            ))?,
             position: 0,
-        });
+        }));
     }
     let mut modifiers = Modifiers::default();
     for c in add.chars() {

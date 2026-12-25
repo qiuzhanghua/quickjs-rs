@@ -159,14 +159,19 @@ fn escape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
         return Err(interp.type_error("not a string"));
     }
     let source = interp.checked_to_wtf8(&arg)?.code_point_values();
-    let mut out: Vec<u32> = Vec::with_capacity(source.len());
+    let mut out: Vec<u32> = interp.try_vec_with_capacity(source.len())?;
     for (position, cp) in source.iter().enumerate() {
         // `escaped` is empty exactly at the first code point, since every branch below
         // emits at least one code unit.
         let leading = position == 0;
-        encode_for_regexp_escape(*cp, leading, &mut out);
+        let mut scratch = Vec::with_capacity(2);
+        encode_for_regexp_escape(*cp, leading, &mut scratch);
+        for unit in scratch {
+            interp.try_push(&mut out, unit)?;
+        }
     }
-    Ok(interp.string_wtf8(points_to_wtf8(&out)))
+    let text = points_to_wtf8(interp, &out)?;
+    Ok(interp.string_wtf8(text))
 }
 
 /// The per-code-point half of `RegExp.escape`: `EncodeForRegExpEscape`, plus the leading
@@ -401,13 +406,14 @@ fn compile(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
         }) else {
             return Err(invalid_pattern(interp, String::new(), "flags"));
         };
-        let regex = match Regex::compile(
-            &compile_text(&source, parsed.unicode || parsed.unicode_sets),
-            parsed,
-        ) {
+        let text = compile_text(interp, &source, parsed.unicode || parsed.unicode_sets)?;
+        let regex = match quickjs_regexp::compile_fallible(&text, parsed) {
             Ok(regex) => std::rc::Rc::new(regex),
-            // The reference reports the engine's own message, not a generic one.
-            Err(error) => return Err(invalid_pattern(interp, error.message, "")),
+            Err(quickjs_regexp::RegexFail::Syntax(error)) => {
+                // The reference reports the engine's own message, not a generic one.
+                return Err(invalid_pattern(interp, error.message, ""));
+            }
+            Err(quickjs_regexp::RegexFail::OutOfMemory) => return Err(interp.out_of_memory()),
         };
         (regex, source, parsed.as_flag_string())
     };
@@ -477,7 +483,7 @@ pub fn exec_on(
     } else {
         0
     };
-    let input = MatchInput::new(&data.regex, text);
+    let input = MatchInput::new(interp, &data.regex, text)?;
     // A `lastIndex` inside a surrogate pair has no character of its own; it belongs to the
     // character that contains it, which is the same as rounding down to a unit boundary —
     // what the reference does, and what makes `/(?:)/gu` with `lastIndex = 1` on `"🐱"`
@@ -489,7 +495,13 @@ pub fn exec_on(
         return Ok(Value::Null);
     }
     let start = input.position(start);
-    let found = data.regex.exec_at(&input.units, start);
+    let found =
+        quickjs_regexp::exec_fallible_at(&data.regex, &input.units, start).map_err(|fail| {
+            match fail {
+                quickjs_regexp::RegexFail::OutOfMemory => interp.out_of_memory(),
+                quickjs_regexp::RegexFail::Syntax(_) => interp.out_of_memory(),
+            }
+        })?;
     let Some(found) = found else {
         if sticky_or_global {
             interp.set_property(object, "lastIndex", Value::Int(0))?;
@@ -504,12 +516,16 @@ pub fn exec_on(
     }
     // The result array: the whole match, then one element per group. A group that did not
     // participate is `undefined`, not a hole.
-    let mut elements: Vec<Value> = Vec::with_capacity(found.captures.len());
+    let mut elements: Vec<Value> = interp.try_vec_with_capacity(found.captures.len())?;
     for capture in &found.captures {
-        elements.push(match capture {
-            Some((start, end)) => interp.string_wtf8(input.slice(*start, *end)),
+        let element = match capture {
+            Some((start, end)) => {
+                let text = input.slice(interp, *start, *end)?;
+                interp.string_wtf8(text)
+            }
             None => Value::Undefined,
-        });
+        };
+        interp.try_push(&mut elements, element)?;
     }
     let array = interp.new_array(elements);
     let index = input.offset(found.start);
@@ -531,7 +547,10 @@ pub fn exec_on(
         let groups = interp.new_object(None);
         for (name, index) in &data.regex.names {
             let value = match found.captures.get(*index).copied().flatten() {
-                Some((start, end)) => interp.string_wtf8(input.slice(start, end)),
+                Some((start, end)) => {
+                    let text = input.slice(interp, start, end)?;
+                    interp.string_wtf8(text)
+                }
                 None => Value::Undefined,
             };
             interp.create_named_data_property_or_throw(&groups, name, value)?;
@@ -540,9 +559,9 @@ pub fn exec_on(
     };
     interp.create_named_data_property_or_throw(&array, "groups", groups)?;
     if data.regex.flags.has_indices {
-        let mut pairs = Vec::with_capacity(found.captures.len());
+        let mut pairs = interp.try_vec_with_capacity(found.captures.len())?;
         for capture in &found.captures {
-            pairs.push(match capture {
+            let pair = match capture {
                 Some((start, end)) => {
                     let (start, end) = (input.offset(*start), input.offset(*end));
                     let pair =
@@ -550,7 +569,8 @@ pub fn exec_on(
                     Value::Object(pair)
                 }
                 None => Value::Undefined,
-            });
+            };
+            interp.try_push(&mut pairs, pair)?;
         }
         let indices = interp.new_array(pairs);
         // §22.2.7.2 steps 19–23: when the pattern has names, `indices` carries its own
@@ -608,21 +628,39 @@ struct MatchInput {
 }
 
 impl MatchInput {
-    fn new(regex: &quickjs_regexp::Regex, text: &crate::value::Wtf8) -> Self {
+    fn new(
+        interp: &mut Interp<'_>,
+        regex: &quickjs_regexp::Regex,
+        text: &crate::value::Wtf8,
+    ) -> JsResult<Self> {
+        let units_len = text.utf16_len();
         if regex.per_code_unit() {
-            let units: Vec<u32> = text.to_units().into_iter().map(u32::from).collect();
-            let unit_start = (0..=units.len()).collect();
-            Self { units, unit_start }
+            let raw = text.to_units();
+            interp.reserve(units_len.saturating_mul(4))?;
+            let mut units: Vec<u32> = interp.try_vec_with_capacity(raw.len())?;
+            for unit in &raw {
+                interp.try_push(&mut units, u32::from(*unit))?;
+            }
+            let mut unit_start: Vec<usize> = interp.try_vec_with_capacity(units.len() + 1)?;
+            for index in 0..=units.len() {
+                interp.try_push(&mut unit_start, index)?;
+            }
+            Ok(Self { units, unit_start })
         } else {
-            let units = text.code_point_values();
-            let mut unit_start = Vec::with_capacity(units.len() + 1);
+            let raw = text.code_point_values();
+            interp.reserve(raw.len().saturating_mul(8))?;
+            let mut units: Vec<u32> = interp.try_vec_with_capacity(raw.len())?;
+            for point in &raw {
+                interp.try_push(&mut units, *point)?;
+            }
+            let mut unit_start: Vec<usize> = interp.try_vec_with_capacity(units.len() + 1)?;
             let mut count = 0;
             for point in &units {
-                unit_start.push(count);
+                interp.try_push(&mut unit_start, count)?;
                 count += if *point > 0xFFFF { 2 } else { 1 };
             }
-            unit_start.push(count);
-            Self { units, unit_start }
+            interp.try_push(&mut unit_start, count)?;
+            Ok(Self { units, unit_start })
         }
     }
 
@@ -652,24 +690,29 @@ impl MatchInput {
     /// Built through UTF-16 so that a lone surrogate survives: collecting code points into a
     /// `String` would turn one into U+FFFD, and then `exec` would report different text than
     /// the input it was given.
-    fn slice(&self, start: usize, end: usize) -> crate::value::Wtf8 {
-        points_to_wtf8(self.units.get(start..end).unwrap_or_default())
+    fn slice(
+        &self,
+        interp: &mut Interp<'_>,
+        start: usize,
+        end: usize,
+    ) -> JsResult<crate::value::Wtf8> {
+        points_to_wtf8(interp, self.units.get(start..end).unwrap_or_default())
     }
 }
 
 /// Code points (or code units) to WTF-8, keeping a lone surrogate instead of replacing it.
-fn points_to_wtf8(points: &[u32]) -> crate::value::Wtf8 {
-    let mut units = Vec::with_capacity(points.len());
+fn points_to_wtf8(interp: &mut Interp<'_>, points: &[u32]) -> JsResult<crate::value::Wtf8> {
+    let mut units: Vec<u16> = interp.try_vec_with_capacity(points.len())?;
     for point in points {
         if *point > 0xFFFF {
             let value = point - 0x10000;
-            units.push(0xD800 + (value >> 10) as u16);
-            units.push(0xDC00 + (value & 0x3FF) as u16);
+            interp.try_push(&mut units, 0xD800 + (value >> 10) as u16)?;
+            interp.try_push(&mut units, 0xDC00 + (value & 0x3FF) as u16)?;
         } else {
-            units.push(*point as u16);
+            interp.try_push(&mut units, *point as u16)?;
         }
     }
-    crate::value::Wtf8::from_units(&units)
+    Ok(crate::value::Wtf8::from_units(&units))
 }
 
 /// `RegExp.prototype.test(string)`.
@@ -711,11 +754,12 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
         .get_property(&object, "flags")?
         .unwrap_or(Value::Undefined);
     let flags = interp.to_js_string(&flags)?;
-    let mut out = String::with_capacity(source.len() + flags.len() + 2);
+    let mut out = crate::value::try_string_with_capacity(source.len() + flags.len() + 2)
+        .map_err(|_| interp.out_of_memory())?;
     out.push('/');
-    out.push_str(&source);
+    crate::value::try_string_push(&mut out, &source).map_err(|_| interp.out_of_memory())?;
     out.push('/');
-    out.push_str(&flags);
+    crate::value::try_string_push(&mut out, &flags).map_err(|_| interp.out_of_memory())?;
     Ok(interp.string(out))
 }
 
@@ -726,7 +770,8 @@ fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
         return Ok(interp.string("(?:)"));
     }
     let data = data_of(interp, &this)?;
-    Ok(interp.string_wtf8(escaped_source(&data.source)))
+    let escaped = try_escaped_source(&data.source).map_err(|_| interp.out_of_memory())?;
+    Ok(interp.string_wtf8(escaped))
 }
 
 /// §22.2.6.13 `EscapeRegExpPattern`, plus the "empty answers `(?:)`" rule that both the
@@ -742,12 +787,26 @@ fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
 /// non-ASCII included — a surrogate pair survives as the pair, which is what `source/value-u`
 /// re-parses.
 pub(crate) fn escaped_source(source: &crate::value::Wtf8) -> crate::value::Wtf8 {
+    match try_escaped_source(source) {
+        Ok(text) => text,
+        Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<u64>()),
+    }
+}
+
+/// [`escaped_source`], reporting an allocation refusal instead of aborting.
+///
+/// The output is up to twice the pattern length (every `/` gains a backslash), so it is
+/// built through fallible growth; `print` and the interpreter's error text keep the total
+/// wrapper above.
+pub(crate) fn try_escaped_source(
+    source: &crate::value::Wtf8,
+) -> Result<crate::value::Wtf8, crate::value::StringAllocError> {
     // An empty pattern reports `(?:)` so that `/` + source + `/` parses again.
     if source.is_empty() {
-        return crate::value::Wtf8::new("(?:)");
+        return Ok(crate::value::Wtf8::new("(?:)"));
     }
     let units = source.to_units();
-    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut out: Vec<u16> = Vec::new();
     // Which characters to escape depends on what is already there. `source` is the pattern
     // *as written*, so `new RegExp("\\/")` — whose text is `\/` — already has its slash
     // escaped and must not get a second backslash. Escaping unconditionally turned
@@ -766,6 +825,13 @@ pub(crate) fn escaped_source(source: &crate::value::Wtf8) -> crate::value::Wtf8 
         // text `\` + newline, whose last backslash already escapes the newline — so the
         // answer is `\n`, not `\\n` (`staging/sm/RegExp/escape.js`). The same holds for `\r`
         // and the two separators.
+        // Every branch below emits at most six code units; reserving that up front makes
+        // the pushes infallible without growing mid-unit.
+        if out.capacity() - out.len() < 6 {
+            let grow = out.capacity().max(16);
+            out.try_reserve(grow)
+                .map_err(|_| crate::value::StringAllocError::OutOfMemory)?;
+        }
         if escaped {
             match unit {
                 0x000A => out.push(u16::from(b'n')),
@@ -802,7 +868,7 @@ pub(crate) fn escaped_source(source: &crate::value::Wtf8) -> crate::value::Wtf8 
         }
         escaped = unit == u16::from(b'\\');
     }
-    crate::value::Wtf8::from_units(&out)
+    Ok(crate::value::Wtf8::from_units(&out))
 }
 
 /// The text handed to [`Regex::compile`], which reads `char`s and so cannot hold a lone
@@ -814,12 +880,17 @@ pub(crate) fn escaped_source(source: &crate::value::Wtf8) -> crate::value::Wtf8 
 /// has to become `\u{XXXX}`, which is a standalone code-unit atom and never pairs. The
 /// reference accepts these too: `new RegExp("\ud800", "u")` compiles there and reports
 /// `.source` as `"\ud800"`.
-fn compile_text(source: &crate::value::Wtf8, unicode: bool) -> String {
+fn compile_text(
+    interp: &mut Interp<'_>,
+    source: &crate::value::Wtf8,
+    unicode: bool,
+) -> JsResult<String> {
     if let Some(text) = source.as_str() {
-        return text.to_string();
+        return crate::value::try_owned_string(text).map_err(|_| interp.out_of_memory());
     }
     let units = source.to_units();
-    let mut out = String::with_capacity(units.len());
+    let mut out =
+        crate::value::try_string_with_capacity(units.len()).map_err(|_| interp.out_of_memory())?;
     let mut index = 0;
     while index < units.len() {
         let unit = units[index];
@@ -834,11 +905,13 @@ fn compile_text(source: &crate::value::Wtf8, unicode: bool) -> String {
             }
             // A lone surrogate has no `char`, so it is spelled as its escape.
             (lone @ 0xD800..=0xDFFF, _) => {
-                if unicode {
-                    out.push_str(&format!("\\u{{{lone:04X}}}"));
+                let escape = if unicode {
+                    format!("\\u{{{lone:04X}}}")
                 } else {
-                    out.push_str(&format!("\\u{lone:04X}"));
-                }
+                    format!("\\u{lone:04X}")
+                };
+                crate::value::try_string_push(&mut out, &escape)
+                    .map_err(|_| interp.out_of_memory())?;
                 index += 1;
             }
             (unit, _) => {
@@ -847,7 +920,7 @@ fn compile_text(source: &crate::value::Wtf8, unicode: bool) -> String {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// `RegExp.prototype.flags` — §22.2.4.8.
@@ -1603,7 +1676,7 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         // 14.b.vi–vii: each capture is `Get`, then `ToString` when defined. A missing capture
         // stays `undefined` in the list (it is an argument for a functional replacer, and the
         // empty string for `$n`).
-        let mut captures: Vec<Value> = Vec::with_capacity(captures_count);
+        let mut captures: Vec<Value> = interp.try_vec_with_capacity(captures_count)?;
         for i in 1..=captures_count {
             let capture = interp
                 .get_property(hit, &i.to_string())?
@@ -1615,7 +1688,7 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
                     interp.string_wtf8(crate::value::Wtf8::from_units(&units))
                 }
             };
-            captures.push(capture);
+            interp.try_push(&mut captures, capture)?;
         }
         // 14.b.viii: the groups object is read after all capture conversions, and before
         // either dispatch path.
@@ -1814,15 +1887,14 @@ fn initialise(
     let Some(parsed) = Flags::parse(flags) else {
         return Err(invalid_pattern(interp, String::new(), "flags"));
     };
-    let regex = match Regex::compile(
-        &compile_text(source, parsed.unicode || parsed.unicode_sets),
-        parsed,
-    ) {
+    let text = compile_text(interp, source, parsed.unicode || parsed.unicode_sets)?;
+    let regex = match quickjs_regexp::compile_fallible(&text, parsed) {
         Ok(regex) => regex,
-        Err(error) => {
+        Err(quickjs_regexp::RegexFail::Syntax(error)) => {
             // The reference reports the engine's own message, not a generic one.
             return Err(invalid_pattern(interp, error.message, ""));
         }
+        Err(quickjs_regexp::RegexFail::OutOfMemory) => return Err(interp.out_of_memory()),
     };
     object.set_regexp(RegExpData {
         regex: std::rc::Rc::new(regex),

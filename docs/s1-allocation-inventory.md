@@ -72,7 +72,7 @@ builtin 不会 abort。
 | C5 字符串载荷与字符串 builtin | 字符串长度、repeat/pad、replace、JSON.stringify、Base64、字符串拼接/转换 | **已覆盖（S1.3 C5）**：字符串拼接/转换、repeat/pad、slice/replace/split/case/normalize、fromCharCode/raw、JSON.stringify、Base64、escape/URI 编码与解码均走 fallible helper 并映射为 `InternalError`；边界见 C5 记录（运行时 parser、RegExp、批量数组、非字符串 total 转换与 `Gc::new` 不在本类） | 最终字符串 bytes 在 `Gc` 后计入；中间 buffer 不计 | `value.rs` 的 `try_wtf8_*`；`builtins/{string,json,base64,global}.rs`；`quickjs-parse/src/wtf8.rs:162,190` | 已完成（按 C5 范围） |
 | C6 词法/解析（源码长度驱动） | 脚本长度、token 数、AST 节点数 | **已覆盖（S1.3 C6）**：lexer/parser 的 token、字符串、AST 节点与回溯快照（`Node<T>`、`ParseFail`）全部可失败，公开 `parse_*`/`Lexer` 入口保留 `SyntaxError` 兼容并在分配失败时 abort；引擎 `eval`/`Function`/module/`evalScript` 路径改走 `*_fallible` 并把失败映射为可 catch 的 `InternalError: out of memory`。边界见 C6 记录 | **否**，AST/lexer 临时数据不在 heap | `quickjs-parse/src/{error,ast,lexer,parser,wtf8}.rs` | 已完成（按 C6 范围） |
 | C7 编译（源码长度驱动） | 函数大小、指令/常量/atom 数量 | **已覆盖（S1.3 C7）**：`Compiler` 的指令/常量/atom/变量/作用域/跳转表、AST 深拷贝（`TryClone`）、名字格式化与 `String` 缓冲全部走 `ParseFail` / `PResult` 的 fallible helper；公开 `compile_*`/`Compiler::compile` 保持 `SyntaxError` 签名与历史 abort，引擎与 `quickjs-pure` 入口改走 `*_fallible` 并映射为可 catch 的 `InternalError: out of memory`。边界见 C7 记录 | **否**，编译中间表不计；最终 `CompiledCode` 注册后计入 | `quickjs-compile/src/alloc.rs`；`compiler.rs` 的 `try_push`/`tvec!`/`try_collect_result` 等 | 已完成（按 C7 范围） |
-| C8 RegExp 模式编译与 captures | pattern 长度、输入长度、捕获组数 | **abort**；`chars.collect`、captures/临时 units 的 `Vec::with_capacity` 都 raw | **否**（除最终结果外的临时数据） | `quickjs-regexp/src/parser.rs:84`；`builtins/regexp.rs:507,543,1606,1729` | 是 |
+| C8 RegExp 模式编译与 captures | pattern 长度、输入长度、捕获组数 | **已覆盖（S1.3 C8）**：pattern 编译的 chars、语法树节点/`Box`、类区间与集合、组名表、错误文案与匹配期 captures 复制/长度表全部可失败；公开 `parse`/`Regex::compile`/`exec_at` 保持签名与历史 abort，隐藏 `*_fallible` 入口报告 `RegexFail`；引擎 `exec`/构造器/`compile`/`source`/`RegExp.escape`/`MatchInput` 等改走 fallible 并映射为可 catch 的 `InternalError: out of memory`。边界见 C8 记录 | **否**（临时数据不计；最终结果对象随后走 C1） | `quickjs-regexp/src/{alloc,parser,matcher,lib}.rs`；`builtins/regexp.rs` | 已完成（按 C8 范围） |
 | C9 Array/Iterator/TypedArray 批量临时数组 | `Array`/`Iterator` 的元素数量、参数数量 | **abort**；`with_capacity`/`to_vec`/`collect` 多为 raw | **否**（临时数组）；结果对象随后走 C1 | `builtins/array.rs:2243,2390,2746,2801`；`builtins/iterator.rs:939,2104`；`builtins/typedarray.rs:2654,2667` | 是 |
 | C10 调用帧、operand stack、参数/rest 数组 | 调用深度、参数数、数组展开长度 | **abort**；`frames`/`values` 的 push、`Vec::with_capacity(length)` 参数表都 raw | **否**；只有 stack-size 预算，没有 memory-limit 记账 | `interp.rs:1353,1359,6050,10917` | 是（需先限定范围） |
 | C11 GC/运行期内部临时量 | 堆对象数、存活对象数、回收栈 | **abort**；快照/标记栈的临时 `Vec` 都是 raw | **否** | `quickjs-gc/src/lib.rs:636` 及 `collect` 内快照/栈 | 否，单独评估 |
@@ -381,3 +381,48 @@ API、集合语义、迭代顺序、tombstone 语义或 test262 判据。内部�
   `number_to_string`，属 C12 文案路径；公开 total `compile_*` 与 `Compiler::compile`
   直接调用时仍 abort；`quickjs-aot` 的打包入口直接调用公开 `compile_*`（构建期工具，不在
   JS 引擎路径）；编译结果的最终 `Gc` 对象图仍属 C1/S1.4。
+
+### C8 RegExp 模式编译与 captures（2026-12-25，完成）
+
+本次修的是 pattern 长度与输入长度驱动的 RegExp 分配；没有改正则语法、错误文案、匹配语义
+或公开入口的签名与返回类型。
+
+- `quickjs-regexp` 新增内部 `alloc.rs`（`try_push` / `try_vec_with_capacity` / `try_box` /
+  `try_string` / `try_push_str` / `try_push_char` / `try_format` / `try_chars` /
+  `try_chars_to_string` / `try_clone_slice` / `try_extend_slice` / `try_collect`）与
+  `#[doc(hidden)]` 的 `RegexFail { Syntax(PatternError), OutOfMemory }` / `RResult<T>`。
+- parser：`source.chars().collect()` 改成 `try_chars`；`Box<Node>` 改成 `try_box`；分支/
+  序列/区间/类原子/`\q{…}` 成员/组名/属性表等所有 pattern 长度表走 fallible；`ClassSet`
+  的深拷贝独立成 `clone_set`（`#[derive(Clone)]` 会 raw 分配）；错误消息的 `to_string` /
+  `format!` 改成 `try_string` / `try_format`；`class_for` 的 `to_vec` 改成
+  `try_clone_slice`。
+- matcher：capture 寄存器与它的每次复制（组进入、重复迭代重置、lookaround）经
+  `try_reserve_exact` / `clone_caps`，分配失败记在 matcher 的 `failed` 标志上，`exec`
+  收尾时报告 `RegexFail::OutOfMemory`（continuation 是 `-> bool`，不能直接返回错误，所以
+  以"无匹配"回卷再检查标志）；`v` 模式的 length 列表改走 `new_lengths`/`push_length`；
+  `property_holds` 的 4 元素候选表从 `Vec` 改成栈数组。
+- 公开入口：`parse`、`Regex::compile`、`Regex::exec_at` 签名不变，分配失败经
+  `abort_on_alloc_failure` 还原为历史 `handle_alloc_error`；`#[doc(hidden)]` 的
+  `parse_fallible`、`compile_fallible`、`exec_fallible_at` 返回 `RResult`（自由函数，
+  不用 inherent 方法，避免 surface 把它算成 promised）。
+- 引擎接入（`quickjs-pure/src/builtins/regexp.rs`）：`RegExp` 构造器与
+  `RegExp.prototype.compile` 改调 `compile_fallible`，`compile_text` 的字符串缓冲可失败
+  （新增 `value.rs` 的 `try_string_with_capacity` / `try_string_push` / `try_owned_string`）；
+  `exec_on` 的 `MatchInput`（units/unit_start）、capture 结果数组、`indices` pairs 与
+  `points_to_wtf8` 改走 `Interp::try_vec_with_capacity` / `try_push` / `reserve`；
+  `exec_at` 改调 `exec_fallible_at`；`RegExp.prototype.[Symbol.replace]` 的 captures 表
+  走 `try_vec_with_capacity`/`try_push`；`toString` 与 `escaped_source`
+  （`try_escaped_source`，`print` 与错误文本仍用 total 包装）的输出缓冲可失败；
+  `RegExp.escape` 的输出缓冲走 fallible。`RegexFail::OutOfMemory` 映射为
+  `InternalError: out of memory`。
+- 注入回归：`alloc_failure` 新增 `regexp_compile_failure_is_catchable`（子进程用例
+  `regexp-compile`：pattern `"(a)".repeat(100000)` 在窗口打开前构造，`new RegExp(pat)`
+  的语法树向量越过 4 MiB 阈值，脚本 catch 到 `InternalError|out of memory|true` 并继续
+  输出 `ok`）；`alloc_failure` 共 24 个测试全部通过；`quickjs-regexp` 测试通过。
+- **保留边界（不把 C8 算作覆盖这些）**：公开 `parse`/`Regex::compile`/`Regex::exec_at`
+  直接调用时仍 abort；`Wtf8::to_units` / `code_point_values` / `to_source_text`（在
+  `quickjs-parse` 的 `Wtf8` 上）与 `value.rs` 的 `Wtf8::to_units` 缓存仍是 total 兼容
+  入口，`MatchInput` 只把它们的结果拷入自己的 fallible 向量；`PatternError` 的 `Debug`
+  与 `print`/错误文本格式化（C12）；`RegExp` 对象、`Rc<Regex>`、`Match` 内
+  `captures: Vec<Option<..>>` 的最终 `Gc`/`Box` 属 C1/S1.4；`RegExp.prototype.[Symbol.match]`
+  /`split`/`matchAll` 的其余临时 `Vec<Value>` 与字符串缓冲属 C5/C9。

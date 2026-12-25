@@ -199,6 +199,31 @@ fn wtf8_bytes_have_surrogate(bytes: &[u8]) -> bool {
 /// The encoding rule is the same as [`Wtf8::concat`]: a high surrogate at the end of
 /// `left` and a low surrogate at the start of `right` fold into the astral code point they
 /// spell. Building the bytes directly lets the growth be `try_reserve`d.
+/// A fresh `String` with room for `capacity` bytes, reporting refusal instead of aborting.
+pub(crate) fn try_string_with_capacity(capacity: usize) -> Result<String, StringAllocError> {
+    let mut out = String::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|_| array_alloc_error())?;
+    Ok(out)
+}
+
+/// Append to a `String`, reserving fallibly when it is full.
+pub(crate) fn try_string_push(out: &mut String, text: &str) -> Result<(), StringAllocError> {
+    if out.capacity() - out.len() < text.len() {
+        let grow = text.len().max(out.capacity()).max(16);
+        out.try_reserve(grow).map_err(|_| array_alloc_error())?;
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+/// A copy of `text` as an owned `String`, reporting refusal instead of aborting.
+pub(crate) fn try_owned_string(text: &str) -> Result<String, StringAllocError> {
+    let mut out = try_string_with_capacity(text.len())?;
+    out.push_str(text);
+    Ok(out)
+}
+
 pub(crate) fn try_wtf8_concat(left: &Wtf8, right: &Wtf8) -> Result<Wtf8, StringAllocError> {
     let a = left.as_bytes();
     let b = right.as_bytes();

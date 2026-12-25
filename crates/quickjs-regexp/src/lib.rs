@@ -20,6 +20,7 @@
 //! Unicode property escapes (`\p{…}`) *are* implemented, from tables generated out of the
 //! Unicode Character Database by `scripts/gen-unicode-tables.py`.
 
+mod alloc;
 mod matcher;
 mod parser;
 pub mod unicode;
@@ -29,6 +30,57 @@ mod casefolding_tables;
 
 pub use matcher::{Anchoring, Captures, Match};
 pub use parser::parse;
+/// The fallible counterparts of [`parse`] and [`Regex::compile`], for the engine's
+/// allocation-failure boundary. Not part of the promise: the promised signatures keep
+/// `PatternError` and turn an allocation refusal into the historical abort.
+#[doc(hidden)]
+pub use parser::parse_fallible;
+
+/// Why compiling a pattern failed: an ordinary syntax error, or an allocation refusal on a
+/// pattern-length-driven table.
+///
+/// The public [`Regex::compile`] and [`parse`] keep their `PatternError` signatures and
+/// turn `OutOfMemory` into the historical abort; the hidden `*_fallible` entry points report
+/// it, so the engine can raise its catchable `InternalError: out of memory`.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub enum RegexFail {
+    /// The pattern is not valid, with the engine's message and offset.
+    Syntax(parser::PatternError),
+    /// A pattern-length-driven allocation was refused by the allocator.
+    OutOfMemory,
+}
+
+/// Result type of the fallible internal path (see [`RegexFail`]).
+#[doc(hidden)]
+pub type RResult<T> = std::result::Result<T, RegexFail>;
+
+/// [`Regex::compile`], reporting an allocation refusal.
+///
+/// A free function rather than a hidden inherent method because the API-surface walk
+/// classifies free functions (like [`parse_fallible`]) as internal; the promised
+/// `Regex::compile` signature stays as frozen.
+#[doc(hidden)]
+pub fn compile_fallible(source: &str, flags: Flags) -> RResult<Regex> {
+    Regex::compile_fallible(source, flags)
+}
+
+/// [`Regex::exec_at`], reporting an allocation refusal.
+#[doc(hidden)]
+pub fn exec_fallible_at(regex: &Regex, input: &[u32], from: usize) -> RResult<Option<Match>> {
+    regex.exec_fallible_at(input, from)
+}
+
+/// Turn an allocation refusal into the abort the total public entry points have always had.
+pub(crate) fn abort_on_alloc_failure<T>(result: RResult<T>) -> Result<T, parser::PatternError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(RegexFail::Syntax(error)) => Err(error),
+        Err(RegexFail::OutOfMemory) => {
+            std::alloc::handle_alloc_error(std::alloc::Layout::new::<u64>())
+        }
+    }
+}
 
 /// The flags a pattern was compiled with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -363,18 +415,24 @@ pub struct Regex {
 impl Regex {
     /// Compile `source` with `flags`.
     pub fn compile(source: &str, flags: Flags) -> Result<Regex, parser::PatternError> {
+        abort_on_alloc_failure(Regex::compile_fallible(source, flags))
+    }
+
+    /// [`Regex::compile`], reporting an allocation refusal.
+    pub(crate) fn compile_fallible(source: &str, flags: Flags) -> RResult<Regex> {
         // A pattern without `u`/`v` is a sequence of UTF-16 **code units**, not code points:
         // `(?:😀)+` binds `+` to the low surrogate alone, and `[😀]` is a two-unit class.
         // The parser reads `char`s, which cannot hold a lone surrogate and which read an
         // astral character as one atom, so that view is spelled out first — see
         // [`code_unit_source`].
         let parsed = if flags.unicode || flags.unicode_sets {
-            parser::parse(source, flags)?
+            parser::parse_fallible(source, flags)?
         } else {
-            parser::parse(&code_unit_source(source), flags)?
+            let text = code_unit_source(source)?;
+            parser::parse_fallible(&text, flags)?
         };
         Ok(Regex {
-            source: source.to_string(),
+            source: alloc::try_string(source)?,
             flags,
             node: parsed.node,
             groups: parsed.groups,
@@ -402,6 +460,11 @@ impl Regex {
     /// `input` and `from` are in the unit [`Regex::per_code_unit`] describes, and `from` has
     /// to fall on a boundary of that kind.
     pub fn exec_at(&self, input: &[u32], from: usize) -> Option<Match> {
+        abort_on_alloc_failure(self.exec_fallible_at(input, from)).unwrap_or(None)
+    }
+
+    /// [`Regex::exec_at`], reporting an allocation refusal.
+    pub(crate) fn exec_fallible_at(&self, input: &[u32], from: usize) -> RResult<Option<Match>> {
         let anchoring = if self.flags.sticky {
             Anchoring::At(from)
         } else {
@@ -409,6 +472,52 @@ impl Regex {
         };
         matcher::exec(&self.node, self.groups, self.flags, input, from, anchoring)
     }
+}
+
+/// A deep copy of a `v`-mode set, allocated fallibly.
+///
+/// The parser clones a nested set into its parent's union; `#[derive(Clone)]` on
+/// [`ClassSet`] would call `handle_alloc_error` on a pattern-long chain of sets.
+pub(crate) fn clone_set(set: &ClassSet) -> RResult<ClassSet> {
+    Ok(match set {
+        ClassSet::Char(c) => ClassSet::Char(*c),
+        ClassSet::Range(lo, hi) => ClassSet::Range(*lo, *hi),
+        ClassSet::Property { kind, negated } => ClassSet::Property {
+            kind: *kind,
+            negated: *negated,
+        },
+        ClassSet::Predefined { negated, ranges } => ClassSet::Predefined {
+            negated: *negated,
+            ranges: alloc::try_clone_slice(ranges)?,
+        },
+        ClassSet::Strings(members) => {
+            let mut out = alloc::try_vec_with_capacity(members.len())?;
+            for member in members {
+                alloc::try_push(&mut out, alloc::try_clone_slice(member)?)?;
+            }
+            ClassSet::Strings(out)
+        }
+        ClassSet::Sequences(members) => ClassSet::Sequences(members),
+        ClassSet::Union(operands) => {
+            let mut out = alloc::try_vec_with_capacity(operands.len())?;
+            for operand in operands {
+                alloc::try_push(&mut out, clone_set(operand)?)?;
+            }
+            ClassSet::Union(out)
+        }
+        ClassSet::Intersection(operands) => {
+            let mut out = alloc::try_vec_with_capacity(operands.len())?;
+            for operand in operands {
+                alloc::try_push(&mut out, clone_set(operand)?)?;
+            }
+            ClassSet::Intersection(out)
+        }
+        ClassSet::Difference(left, right) => ClassSet::Difference(
+            alloc::try_box(clone_set(left)?)?,
+            alloc::try_box(clone_set(right)?)?,
+        ),
+        ClassSet::Negated(inner) => ClassSet::Negated(alloc::try_box(clone_set(inner)?)?),
+    })
 }
 
 /// `source` rewritten so that every astral code point is read as its two code units.
@@ -426,8 +535,10 @@ impl Regex {
 ///   the low surrogate alone.
 /// * Inside a class the same escape cannot open a group, so the backslash is simply dropped:
 ///   `[\😀]` and `[😀]` are the same two-unit class.
-fn code_unit_source(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
+fn code_unit_source(source: &str) -> RResult<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(source.len())
+        .map_err(|_| RegexFail::OutOfMemory)?;
     let mut escaped = false;
     let mut in_class = false;
     for c in source.chars() {
@@ -442,12 +553,12 @@ fn code_unit_source(source: &str) -> String {
                 out.pop();
                 if !in_class {
                     out.push_str("(?:");
-                    push_code_units(c as u32, &mut out);
+                    push_code_units(c as u32, &mut out)?;
                     out.push(')');
                     continue;
                 }
             }
-            push_code_units(c as u32, &mut out);
+            push_code_units(c as u32, &mut out)?;
             continue;
         }
         if !backslash_before {
@@ -459,15 +570,16 @@ fn code_unit_source(source: &str) -> String {
         }
         out.push(c);
     }
-    out
+    Ok(out)
 }
 
 /// `\uNNNN\uNNNN` for an astral code point's surrogate pair.
-fn push_code_units(value: u32, out: &mut String) {
+fn push_code_units(value: u32, out: &mut String) -> RResult<()> {
     let offset = value - 0x10000;
     for unit in [0xD800 + (offset >> 10), 0xDC00 + (offset & 0x3FF)] {
-        out.push_str(&format!("\\u{unit:04x}"));
+        alloc::try_push_str(out, &alloc::try_format(format_args!("\\u{unit:04x}"))?)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

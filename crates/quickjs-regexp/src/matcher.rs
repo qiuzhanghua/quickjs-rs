@@ -7,7 +7,9 @@
 //! passed by shared reference and copied when a group is entered, rather than mutated in
 //! place: a branch that fails must not leave its captures behind.
 
-use super::{ClassSet, Flags, Node, PropertyKind, set_has_strings, set_max_length};
+use super::{
+    ClassSet, Flags, Node, PropertyKind, RResult, RegexFail, set_has_strings, set_max_length,
+};
 
 /// Capture register: `caps[0]` is the whole match, `caps[n]` is group `n`.
 pub type Captures = Vec<Option<(usize, usize)>>;
@@ -40,10 +42,11 @@ pub fn exec(
     input: &[u32],
     from: usize,
     anchoring: Anchoring,
-) -> Option<Match> {
+) -> RResult<Option<Match>> {
     let matcher = Matcher {
         input,
         flags,
+        failed: std::cell::Cell::new(false),
         budget: std::cell::Cell::new(input.len().saturating_mul(BUDGET_PER_CHAR) + 4096),
     };
     let starts: Box<dyn Iterator<Item = usize>> = match anchoring {
@@ -54,10 +57,18 @@ pub fn exec(
         if start > input.len() {
             break;
         }
-        let caps: Captures = vec![None; groups + 1];
+        // The capture register is sized by the pattern's group count, so it is allocated
+        // fallibly; every later copy of it goes through `clone_caps`, which records a
+        // refusal on the matcher and unwinds as "no match".
+        let mut caps: Captures = Vec::new();
+        caps.try_reserve_exact(groups + 1)
+            .map_err(|_| RegexFail::OutOfMemory)?;
+        caps.resize(groups + 1, None);
         let mut found = None;
         let mut record = |end: usize, caps: &Captures| {
-            let mut caps = caps.clone();
+            let Some(mut caps) = matcher.clone_caps(caps) else {
+                return false;
+            };
             caps[0] = Some((start, end));
             found = Some(Match {
                 start,
@@ -68,18 +79,22 @@ pub fn exec(
             // the match, because alternatives and greedy repeats are tried in order.
             true
         };
-        if matcher.seq(
+        let hit = matcher.seq(
             flags,
             std::slice::from_ref(node),
             start,
             &caps,
             &mut record,
             FORWARD,
-        ) {
-            return found;
+        );
+        if matcher.failed.get() {
+            return Err(RegexFail::OutOfMemory);
+        }
+        if hit {
+            return Ok(found);
         }
     }
-    None
+    Ok(None)
 }
 
 struct Matcher<'a> {
@@ -102,6 +117,12 @@ struct Matcher<'a> {
     /// on a pattern that needed more, but it is a *contained* wrong answer: the alternative
     /// is a process that dies mid-test-suite.
     budget: std::cell::Cell<usize>,
+    /// Set when a fallible allocation inside the match was refused.
+    ///
+    /// The continuation is a plain `-> bool`, so a refusal is recorded here and the
+    /// search unwinds as "no match"; [`exec`] checks this flag and reports
+    /// [`RegexFail::OutOfMemory`] instead of a missed match.
+    failed: std::cell::Cell<bool>,
 }
 
 /// `+1`: characters are consumed left to right. `-1`: right to left.
@@ -135,6 +156,19 @@ const BACKWARD: i32 = -1;
 const BUDGET_PER_CHAR: usize = 256;
 
 impl Matcher<'_> {
+    /// Copy a capture register, or record an allocation refusal and answer `None`.
+    fn clone_caps(&self, caps: &Captures) -> Option<Captures> {
+        let mut out: Captures = Vec::new();
+        if out.try_reserve_exact(caps.len()).is_err() {
+            self.failed.set(true);
+            return None;
+        }
+        for capture in caps {
+            out.push(*capture);
+        }
+        Some(out)
+    }
+
     fn at(&self, position: usize) -> Option<u32> {
         self.input.get(position).copied()
     }
@@ -213,6 +247,31 @@ impl Matcher<'_> {
         lengths
     }
 
+    /// A length list with room for `capacity` entries, recorded on refusal.
+    ///
+    /// `set_lengths` runs inside the `-> bool` continuation, so a refusal cannot be
+    /// returned: it is recorded on the matcher and [`exec`] reports it as
+    /// [`RegexFail::OutOfMemory`].
+    fn new_lengths(&self, capacity: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        if out.try_reserve_exact(capacity).is_err() {
+            self.failed.set(true);
+        }
+        out
+    }
+
+    /// Append to a length list, recording a refusal instead of aborting.
+    fn push_length(&self, out: &mut Vec<usize>, length: usize) {
+        if out.len() == out.capacity() {
+            let grow = out.capacity().max(16);
+            if out.try_reserve(grow).is_err() {
+                self.failed.set(true);
+                return;
+            }
+        }
+        out.push(length);
+    }
+
     fn set_lengths_unsorted(&self, flags: Flags, set: &ClassSet, position: usize) -> Vec<usize> {
         match set {
             ClassSet::Char(expected) => match self.at(position) {
@@ -240,23 +299,36 @@ impl Matcher<'_> {
                 }
                 None => Vec::new(),
             },
-            ClassSet::Strings(members) => members
-                .iter()
-                .filter(|member| self.matches_sequence(flags, member, position))
-                .map(|member| member.len())
-                .collect(),
+            ClassSet::Strings(members) => {
+                let mut out = self.new_lengths(members.len().min(8));
+                for member in members {
+                    if self.matches_sequence(flags, member, position) {
+                        self.push_length(&mut out, member.len());
+                    }
+                }
+                out
+            }
             // A property of strings matches exactly like `\q{…}`: every member is checked
             // at this position and the matching lengths become the candidates. Nothing is
             // special-cased for emoji, which is the point of representing it this way.
-            ClassSet::Sequences(members) => members
-                .iter()
-                .filter(|member| self.matches_sequence(flags, member, position))
-                .map(|member| member.len())
-                .collect(),
-            ClassSet::Union(operands) => operands
-                .iter()
-                .flat_map(|operand| self.set_lengths_unsorted(flags, operand, position))
-                .collect(),
+            ClassSet::Sequences(members) => {
+                let mut out = self.new_lengths(members.len().min(8));
+                for member in members.iter() {
+                    if self.matches_sequence(flags, member, position) {
+                        self.push_length(&mut out, member.len());
+                    }
+                }
+                out
+            }
+            ClassSet::Union(operands) => {
+                let mut out = self.new_lengths(operands.len());
+                for operand in operands {
+                    for length in self.set_lengths_unsorted(flags, operand, position) {
+                        self.push_length(&mut out, length);
+                    }
+                }
+                out
+            }
             ClassSet::Intersection(operands) => {
                 let mut iter = operands.iter();
                 let Some(first) = iter.next() else {
@@ -311,29 +383,33 @@ impl Matcher<'_> {
     /// case-closed first and only then complemented, so `a` stays inside). The test suite
     /// pins both, so the dialect decides.
     fn property_holds(&self, flags: Flags, kind: PropertyKind, negated: bool, c: u32) -> bool {
-        let mut candidates = vec![c];
+        // Four candidates at most, on the stack: no pattern- or input-length growth here.
+        let mut candidates = [c; 4];
+        let mut count = 1;
         if flags.ignore_case {
-            candidates.push(self.fold(flags, c));
+            candidates[count] = self.fold(flags, c);
+            count += 1;
             if let Some(ch) = char::from_u32(c) {
                 if let Some(upper) = ch.to_uppercase().next() {
-                    candidates.push(upper as u32);
+                    candidates[count] = upper as u32;
+                    count += 1;
                 }
                 if let Some(lower) = ch.to_lowercase().next() {
-                    candidates.push(lower as u32);
+                    candidates[count] = lower as u32;
+                    count += 1;
                 }
             }
         }
+        let candidates = &candidates[..count];
         if flags.unicode_sets {
             // `v`: close over case, then negate.
-            let holds = candidates
-                .into_iter()
-                .any(|candidate| kind.holds(candidate));
+            let holds = candidates.iter().any(|candidate| kind.holds(*candidate));
             holds != negated
         } else {
             // `u`: negate each variant, then ask whether any answers yes.
             candidates
-                .into_iter()
-                .any(|candidate| kind.holds(candidate) != negated)
+                .iter()
+                .any(|candidate| kind.holds(*candidate) != negated)
         }
     }
 
@@ -540,7 +616,9 @@ impl Matcher<'_> {
                             position,
                             caps,
                             &mut |end, inner| {
-                                let mut inner = inner.clone();
+                                let Some(mut inner) = self.clone_caps(inner) else {
+                                    return false;
+                                };
                                 if let Some(slot) = inner.get_mut(*index) {
                                     // The range is recorded in increasing order whatever the
                                     // direction: under `BACKWARD` `end` is the *smaller* index,
@@ -635,18 +713,21 @@ impl Matcher<'_> {
                     position,
                     caps,
                     &mut |_, inner| {
-                        captured = Some(inner.clone());
-                        true
+                        captured = self.clone_caps(inner);
+                        captured.is_some()
                     },
                     body_direction,
                 );
                 // Either way the assertion consumes nothing, so the outer continuation sees
                 // `position` again; only the captures move.
                 match (found, negated) {
-                    (true, false) => {
-                        let inner = captured.unwrap_or_else(|| caps.clone());
-                        k(position, &inner)
-                    }
+                    (true, false) => match captured {
+                        Some(inner) => k(position, &inner),
+                        None => match self.clone_caps(caps) {
+                            Some(inner) => k(position, &inner),
+                            None => false,
+                        },
+                    },
                     (true, true) => false,
                     (false, _) => {
                         if *negated {
@@ -668,13 +749,15 @@ impl Matcher<'_> {
     /// direction.
     fn set_lengths_backward(&self, flags: Flags, set: &ClassSet, position: usize) -> Vec<usize> {
         let longest = set_max_length(set).min(position);
-        let mut lengths: Vec<usize> = (0..=longest)
-            .rev()
-            .filter(|length| {
-                self.set_lengths_unsorted(flags, set, position - length)
-                    .contains(length)
-            })
-            .collect();
+        let mut lengths = self.new_lengths(0);
+        for length in (0..=longest).rev() {
+            if self
+                .set_lengths_unsorted(flags, set, position - length)
+                .contains(&length)
+            {
+                self.push_length(&mut lengths, length);
+            }
+        }
         lengths.sort_unstable_by(|a, b| b.cmp(a));
         lengths.dedup();
         lengths
@@ -771,7 +854,9 @@ impl Matcher<'_> {
             // did not participate: `/(z)((a+)?(b+)?(c))*/.exec("zaacbbbcac")` left group 4
             // as `bbb` from iteration two instead of resetting it to `undefined` in the
             // final `ac`.
-            let mut entry = caps.clone();
+            let Some(mut entry) = self.clone_caps(caps) else {
+                return false;
+            };
             if let Some((low, high)) = inner_groups(node) {
                 for slot in entry.iter_mut().take(high + 1).skip(low) {
                     *slot = None;

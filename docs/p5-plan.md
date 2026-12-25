@@ -4,7 +4,7 @@
 
 本文写于 2026-12-23。**2026-12-23 用户明确授权了 S0 的完整发布**，S0 已完成；同日稍后
 又明确授权 **P5 S1.1–S1.2**，这两项已完成；随后授权 **S1.3 按类修复**，正在进行（C2、
-C3、C4、C5、C6、C7 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
+C3、C4、C5、C6、C7、C8 已完成，其余 C 类继续）。**S1.4 与 S2–S4 仍是提案，尚未授权。**
 它把 1.0.0 发布（关闭条件 5）和发布后的首批开发放在同一条线上，因为后者应当等发布门关上
 之后再做。
 
@@ -24,7 +24,7 @@ C3、C4、C5、C6、C7 已完成，其余 C 类继续）。**S1.4 与 S2–S4 �
   与 C5 字符串已完成；S1.4 仍未授权。**
 
 **S0 与 S1.1–S1.2 已于 2026-12-23 获授权并完成，S1.3 已获授权并正在按类推进（C2、C3、C4、
-C5、C6、C7 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
+C5、C6、C7、C8 完成）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
 
 ## 当前基线（2026-12-23）
 
@@ -265,10 +265,20 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   解析表峰值 < 3 MiB，编译期向量越过 4 MiB 阈值）。保留边界（每个编译函数的
   `Box<Function>` 单元、`number_to_string` 文案、公开 total 入口、`quickjs-aot` 构建期
   路径）见清单 C7 记录。
+- **C8 RegExp（2026-12-25，完成）**：`quickjs-regexp` 新增内部 `alloc.rs` 与
+  `#[doc(hidden)]` 的 `RegexFail`/`RResult`；parser 的 chars、`Box<Node>`、分支/区间/类
+  原子/组名/错误文案全部可失败，matcher 的 capture 寄存器与复制、`v` 模式 length 列表、
+  `property_holds` 候选表改走 fallible/栈数组；公开 `parse`/`Regex::compile`/
+  `Regex::exec_at` 签名不变（失败仍 abort），`parse_fallible`/`compile_fallible`/
+  `exec_fallible_at` 返回 `RResult`。`quickjs-pure` 的 `RegExp` 构造器、`compile`、
+  `exec_on`（`MatchInput`、结果数组、`indices`、`points_to_wtf8`）、`[Symbol.replace]`
+  captures 表、`toString`/`escaped_source`、`RegExp.escape` 改走 fallible 并映射为可
+  catch 的 `InternalError: out of memory`。`alloc_failure` 增加
+  `regexp_compile_failure_is_catchable`（`regexp-compile` 子进程用例，当前共 24 个测试）。
+  保留边界（公开 total 入口、`Wtf8` 的 total 转换、C12 文案、最终 `Gc`）见清单 C8 记录。
 - 验收：`./scripts/check.sh` exit 0（verify-claims 47/47、api-surface 4194 promised +
-  1157 internal、lang-diff 91/97、realworld 2 passed / 0 differ）。
-- **剩余**：C8
-  RegExp、C9 批量临时数组、C10 调用帧/参数；C1 仍留给 S1.4。S1 整批验收（含两个主套件、
+  1180 internal、lang-diff 91/97、realworld 2 passed / 0 differ）。
+- **剩余**：C9 批量临时数组、C10 调用帧/参数；C1 仍留给 S1.4。S1 整批验收（含两个主套件、
   staging、intl402 与实验模式无新增差异）尚未完成。
 
 ## S2 — 大索引数组的溢出表示（提案）

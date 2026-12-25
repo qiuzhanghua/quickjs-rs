@@ -44,6 +44,9 @@ const PARSE_ALLOCATION: usize = 1 << 21;
 /// The compile tables of `"x?.a?.b;".repeat(20000)` reach a 20 MiB chain vector while the
 /// parser's own tables stay under 3 MiB, so a 4 MiB threshold isolates the compile phase.
 const COMPILE_ALLOCATION: usize = 1 << 22;
+/// `"(a)".repeat(100000)` parses into a concat vector of 100,000 nodes (several MiB); the
+/// source text itself is built before the injection window opens.
+const REGEXP_ALLOCATION: usize = 1 << 22;
 
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
@@ -296,6 +299,53 @@ fn parse_source_failure_is_catchable() {
     assert_child_ok(&output, "parse-eval");
 }
 
+/// C8: compiling a pattern whose syntax tree outgrows the injector's threshold must throw
+/// a catchable `InternalError`, not abort the host inside the regexp parser.
+#[test]
+fn regexp_compile_failure_is_catchable() {
+    let output = run_child("regexp-compile");
+    assert_child_ok(&output, "regexp-compile");
+}
+
+/// C8: the pattern text is built before the window opens. `new RegExp` then parses it, and
+/// the parser's char and syntax-tree vectors cross the 4 MiB threshold inside a `try_push`/
+/// `try_box`, which reports `RegexFail::OutOfMemory` and the engine turns it into
+/// `InternalError: out of memory`.
+fn child_regexp_compile() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"globalThis.pat = "(a)".repeat(100000);
+               (function () {
+                   try {
+                       new RegExp(pat);
+                       print("no-throw");
+                   } catch (error) {
+                       print(error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError));
+                   }
+                   print("ok");
+               })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(REGEXP_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "the regexp compiler's allocation failure must be catchable"
+    );
+    println!("QJS_ALLOC_CHILD_OK=regexp-compile");
+}
+
 /// C7: compiling a parsed program whose compiler tables outgrow the injector's threshold
 /// must throw a catchable `InternalError`, not abort the host inside the compiler.
 #[test]
@@ -412,6 +462,7 @@ fn child_case_driver() {
         "prop-define" => child_prop_define(),
         "parse-eval" => child_parse_eval(),
         "compile-eval" => child_compile_eval(),
+        "regexp-compile" => child_regexp_compile(),
         "no-noise" => child_no_noise(),
         other => panic!("unknown child case: {other}"),
     }
