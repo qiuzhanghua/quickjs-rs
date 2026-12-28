@@ -42,11 +42,12 @@ usage: scripts/release.sh [--dry-run] [--github-only] [--notes FILE]
   --notes FILE    release body; defaults to the version's CHANGELOG section
 
 Preflight (always):
-  * the tree is clean, on the default branch, and level with the remote
+  * the tree is clean, on the default branch, and level with every release remote
+    (the branch's remote, e.g. gitee, and the remote whose URL is github.com)
   * Cargo.toml's version and the top CHANGELOG entry are the same version
   * that version has no local or remote tag yet, or is already half-released
   * CHANGELOG has a section for it (that is the release body)
-Then: tag -> push -> GitHub release -> publish.sh --upload.
+Then: tag -> push (main + tag to every release remote) -> GitHub release -> publish.sh --upload.
 Re-running resumes: whatever already exists is skipped, not duplicated.
 USAGE
 }
@@ -85,15 +86,53 @@ tag="v$version"
 
 say "== preflight (version $version, tag $tag)"
 
-# The remote is discovered rather than assumed. This repository's only remote is named
-# `gh`, not `origin` — hardcoding `origin` made every push fail with "does not appear to
-# be a git repository", which reads like a credentials problem and is not one.
+# The push remote is discovered rather than assumed: this repository pushes `main` to
+# its branch remote (`gitee` here, not `origin`), and hardcoding `origin` made every push
+# fail with "does not appear to be a git repository", which reads like a credentials
+# problem and is not one.
 remote=$(git config --get "branch.$(git rev-parse --abbrev-ref HEAD).remote" 2>/dev/null || true)
 if [[ -z "$remote" ]] || [[ "$remote" == "." ]]; then
     remote=$(git remote | head -1)
 fi
 [[ -n "$remote" ]] || die "no git remote configured"
-say "   remote: $remote"
+
+# The GitHub remote is a separate question. `gh release create` creates the release on
+# GitHub against the tag *there*, so a tag pushed only to the branch remote (Gitee) is
+# invisible to it. v1.0.2 hit exactly that: the push went to `branch.main.remote`
+# (`gitee`), `gh release create` failed because GitHub had never seen the tag, and the
+# release had to be resumed by hand after `git push gh main v1.0.2`. So find the remote
+# whose URL is github.com, independently of where the branch pushes, and make the push
+# step cover both.
+is_github_url() {
+    case "$1" in
+        git@github.com:*|ssh://git@github.com/*|https://github.com/*|http://github.com/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+github_remote=""
+for r in $(git remote); do
+    url=$(git remote get-url "$r" 2>/dev/null || true)
+    if is_github_url "$url"; then
+        # `gh` wins when several remotes point at GitHub; otherwise the first one found.
+        if [[ -z "$github_remote" || "$r" == "gh" ]]; then
+            github_remote=$r
+        fi
+    fi
+done
+[[ -n "$github_remote" ]] || die "no remote points at github.com (needed for the GitHub release)"
+github_url=$(git remote get-url "$github_remote")
+github_slug=$(printf '%s' "$github_url" | sed -E \
+    -e 's#^git@github\.com:##' -e 's#^ssh://git@github\.com/##' \
+    -e 's#^https?://github\.com/##' -e 's#\.git$##')
+[[ "$github_slug" == */* ]] || die "cannot read owner/repo from GitHub remote $github_remote ($github_url)"
+
+# Every remote a release touches: the branch remote and the GitHub remote, once each.
+push_remotes=("$remote")
+if [[ "$github_remote" != "$remote" ]]; then
+    push_remotes+=("$github_remote")
+fi
+say "   push remote  : $remote"
+say "   GitHub remote: $github_remote ($github_slug)"
 
 # A release is cut from a clean tree on the default branch. Both halves matter: an
 # untracked file means the tarball nobody can reproduce, and a release from a feature
@@ -134,19 +173,29 @@ top_changelog=$(grep -m1 -oE '^## v[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | sed 's
     || die "CHANGELOG's newest section is $top_changelog, not $tag (bump it, or fix Cargo.toml)"
 say "   CHANGELOG section found ($(printf '%s' "$section" | wc -l | tr -d ' ') lines)"
 
-# Everything the tag will point at must already be pushed: the release is created against
-# the remote commit, and a tag pushed for a commit the remote does not have fails late.
-if git rev-parse --verify --quiet "$remote/main" >/dev/null 2>&1; then
-    ahead=$(git rev-list --count "$remote/main"..HEAD 2>/dev/null || echo 0)
-    [[ "$ahead" == "0" ]] || die "$ahead commit(s) not pushed; push main before releasing"
-fi
+# Everything the tag will point at must already be pushed to every release remote: the
+# release is created against the remote commit, and a tag pushed for a commit a remote
+# does not have fails late. Each remote is checked on its own, because `main` can be
+# level on one and behind on the other.
+for r in "${push_remotes[@]}"; do
+    if git rev-parse --verify --quiet "$r/main" >/dev/null 2>&1; then
+        ahead=$(git rev-list --count "$r/main"..HEAD 2>/dev/null || echo 0)
+        [[ "$ahead" == "0" ]] || die "$ahead commit(s) not pushed to $r; push main before releasing"
+    fi
+done
 
 # Where each step stands. A half-released version is a normal state to resume from, so
 # these are reported rather than treated as errors.
 local_tag=$(git rev-parse --verify --quiet "refs/tags/$tag" || true)
-remote_tag=$(git ls-remote --tags "$remote" "refs/tags/$tag" 2>/dev/null | awk '{print $1}' || true)
+tag_on() {
+    git ls-remote --tags "$1" "refs/tags/$tag" 2>/dev/null | awk '{print $1}' || true
+}
 has_release=0
-gh release view "$tag" >/dev/null 2>&1 && has_release=1 || true
+# `--repo "$github_slug"` names the GitHub repository explicitly instead of letting `gh`
+# pick a default remote: with `gitee` as the branch remote, which remote `gh` prefers is
+# not something the release should depend on.
+gh_release_args=(--repo "$github_slug")
+gh release view "$tag" "${gh_release_args[@]}" >/dev/null 2>&1 && has_release=1 || true
 # The registry probe has to tolerate a network that is simply unavailable: `cargo search`
 # failing must not read as "not published yet" and cause a duplicate upload. `--limit 1`
 # keeps it to one index request.
@@ -165,7 +214,10 @@ tag_state() {
     fi
 }
 say "   tag (local)     : $(tag_state "$local_tag")"
-say "   tag (remote)    : $(tag_state "$remote_tag")"
+for r in "${push_remotes[@]}"; do
+    label="tag ($r)"
+    printf '   %-16s: %s\n' "$label" "$(tag_state "$(tag_on "$r")")"
+done
 say "   GitHub release  : $([[ $has_release -eq 1 ]] && echo exists || echo absent)"
 say "   crates.io       : $([[ $on_registry -eq 1 ]] && echo "quickjs-capi $version already published" || echo absent)"
 
@@ -206,12 +258,17 @@ fi
 # ---------------------------------------------------------------------------
 
 say "== push"
-if [[ -n "$remote_tag" ]]; then
-    say "   $tag already on the remote, skipping"
-else
-    run git push "$remote" main
-    run git push "$remote" "$tag"
-fi
+# Push main and the tag to every release remote, each checked on its own: resuming after
+# a half-finished run pushes only what that remote is still missing. Both git pushes
+# finish before the GitHub release below is created, so the tag exists there first.
+for r in "${push_remotes[@]}"; do
+    if [[ -n "$(tag_on "$r")" ]]; then
+        say "   $tag already on $r, skipping"
+    else
+        run git push "$r" main
+        run git push "$r" "$tag"
+    fi
+done
 
 # ---------------------------------------------------------------------------
 # 3. GitHub release
@@ -249,7 +306,7 @@ else
         trap 'rm -f "$tmp"' EXIT
         printf '%s\n' "$body" > "$tmp"
         say "   creating release: $title"
-        gh release create "$tag" --title "$title" --notes-file "$tmp"
+        gh release create "$tag" "${gh_release_args[@]}" --title "$title" --notes-file "$tmp"
     fi
 fi
 

@@ -42,6 +42,16 @@
   `branch.main.remote`（这里是 `gitee`），随后 `gh release create` 因 tag 尚未在 GitHub 上
   而失败；手动 `git push gh main && git push gh v1.0.2` 后重跑 `release.sh`，它跳过已存在
   的 tag/push，创建 release 并发布七个 crate，未移动或重建 tag（`/tmp/v1.0.2-release.log`）。
+- `release.sh` 双远端修复（2026-12-25，v1.0.2 之后）：根因是脚本只认 `branch.main.remote`
+  （`gitee`），把 tag 只推到 Gitee 后再调 `gh release create`，GitHub 上还没有那个 tag。
+  现在脚本独立发现 URL 指向 `github.com` 的远端（`gh` 优先，找不到就报错退出），
+  `main` 与 tag 都推到分支远端和 GitHub 远端两个（各自的 tag 状态单独探测，重跑时只补
+  缺的那个），`gh release view/create` 一律带 `--repo <owner/repo>`；preflight 对每个远端
+  单独检查"main 没落后的 commit"。验证：沙盒里用两枚裸仓库当 `gitee`/`gh`、stub `gh`
+  记录调用，覆盖了正常首发（两个远端都出现 `refs/tags/v1.0.2`，且 `gh release create`
+  在推送之后）、只推了 gitee 的中断恢复（只推 `gh` 再建 release）、全部已存在时的幂等重跑
+  （不 push 不建 release）、`main` 落后于远端时拒绝发布、GitHub 远端不叫 `gh` 时仍能发现；
+  真实仓库 `./scripts/release.sh --dry-run` 输出见提交说明。
 - S1 整批验收（2026-12-25，随 v1.0.2 发布）：默认 `test/built-ins` 18406/18406 对
   `docs/test262-baseline.txt.gz` 差分 +0/−0、`test/language` 23740/23740 对
   `docs/test262-language-baseline.txt.gz` 差分 +0/−0；`test/staging` 1348/1384 对参考实现
@@ -518,7 +528,11 @@ no case fell below its recorded value (NFR-2 3)
 **（1）"提交了"不等于"发布了"。** v0.17.38 的 commit 落在本地，push / tag / release /
 crates.io 一步都没做，用户直接问"v0.17.38 又没发？"。**每轮的最后一步必须是
 `./scripts/release.sh`**，它会在 preflight 里检查"有 commit 没 push"并**拒绝往下走**——
-所以顺序只能是 commit → `git push gh main` → `release.sh`。`release.sh` 可从任意中断点重跑。
+而且检查的是**每一个发布远端**（分支远端 `gitee` 与 GitHub 远端 `gh`，各自独立）：
+v1.0.2 的 tag 只推到了分支远端，`gh release create` 便因 GitHub 上没有该 tag 而失败。
+所以顺序只能是 commit → `git push gitee main && git push gh main` → `release.sh`
+（脚本自己也会把 `main` 与 tag 推到两个远端，但 preflight 在推之前先检查，落后就拒绝）。
+`release.sh` 可从任意中断点重跑，已在一个远端上的 tag 会跳过、只补缺的那个。
 
 **（2）`Option<Option<T>>` 的 `is_some()` 永远为真。** `eval_caller` 是
 `Option<Option<usize>>`，外层 `Some` 只表示"字段被写过"。问 `is_some()` 判断"有没有调用者"
@@ -803,9 +817,9 @@ EOF
 ./scripts/bench.sh --assert
 BENCH_REPEAT=3 ./scripts/bench.sh --assert
 
-# 发布：一条命令做完全部四步（tag、push、GitHub release、crates.io 七个 crate）
-# 前置：工作树干净、已在 main 上、**且 commit 已经 push**（否则 preflight 拒绝）
-git push gh main && ./scripts/release.sh
+# 发布：一条命令做完全部四步（tag、push 到 gitee+gh、GitHub release、crates.io 七个 crate）
+# 前置：工作树干净、已在 main 上、**且 commit 已推到每个远端**（否则 preflight 拒绝）
+git push gitee main && git push gh main && ./scripts/release.sh
 ./scripts/release.sh --dry-run         # 只打印计划，不动任何东西
 ```
 
@@ -841,7 +855,7 @@ git push gh main && ./scripts/release.sh
 5. `Cargo.toml` + `crates/quickjs-capi/Cargo.toml` 一起升版本（`check-versions.py` 会验）；
    五个 `crates/*/README.md` 里的版本串一起改
 6. 再跑一次 `check.sh`（`verify-claims.py` 会核对 README 里的 **47** 个数字）
-7. `git commit` → **`git push gh main`** → `./scripts/release.sh`
+7. `git commit` → **`git push gitee main && git push gh main`** → `./scripts/release.sh`
    （这一条做 tag、push tag、GitHub release、crates.io 七次上传；**只 commit 不发版 = 没做完**，
    见 §6.5b（1）。`release.sh` 可重跑）
 8. 七个 crate 全部 `Published` 才算完；`gh release list | head -1` 与
