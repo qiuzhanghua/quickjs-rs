@@ -51,7 +51,10 @@
   记录调用，覆盖了正常首发（两个远端都出现 `refs/tags/v1.0.2`，且 `gh release create`
   在推送之后）、只推了 gitee 的中断恢复（只推 `gh` 再建 release）、全部已存在时的幂等重跑
   （不 push 不建 release）、`main` 落后于远端时拒绝发布、GitHub 远端不叫 `gh` 时仍能发现；
-  真实仓库 `./scripts/release.sh --dry-run` 输出见提交说明。
+  真实仓库 `./scripts/release.sh --dry-run` exit 0：`push remote: gitee`、
+  `GitHub remote: gh (qiuzhanghua/quickjs-rs)`，tag 在 local/gitee/gh 三处均为
+  `exists (12a5ef0)`，GitHub release 与 crates.io 1.0.2 均已存在，push 与 release 段全部
+  skip，未改动任何东西（`/tmp/release-sh-dryrun.log`）。
 - S1 整批验收（2026-12-25，随 v1.0.2 发布）：默认 `test/built-ins` 18406/18406 对
   `docs/test262-baseline.txt.gz` 差分 +0/−0、`test/language` 23740/23740 对
   `docs/test262-language-baseline.txt.gz` 差分 +0/−0；`test/staging` 1348/1384 对参考实现
