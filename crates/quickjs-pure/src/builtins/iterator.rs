@@ -1044,9 +1044,11 @@ fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult
                 Value::String(text) => crate::object::PropertyKey::String(text.wtf8().clone()),
                 other => crate::object::PropertyKey::from(other.to_js_string()),
             };
-            interp.prop_alloc(
-                entry.try_define_key(&key, Property::with_attributes(value, true, true)),
-            )?;
+            interp.prop_alloc(entry.try_define_key(
+                interp.heap,
+                &key,
+                Property::with_attributes(value, true, true),
+            ))?;
         }
         Value::Object(entry)
     } else {

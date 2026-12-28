@@ -352,9 +352,11 @@ fn get_own_property_descriptors(
             continue;
         };
         let descriptor = describe(interp, &property);
-        interp.prop_alloc(
-            result.try_define_key(&key, Property::with_attributes(descriptor, true, true)),
-        )?;
+        interp.prop_alloc(result.try_define_key(
+            interp.heap,
+            &key,
+            Property::with_attributes(descriptor, true, true),
+        ))?;
     }
     Ok(Value::Object(result))
 }
@@ -401,19 +403,19 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         )?;
         // `ToPropertyKey`, so a symbol key stays a symbol and `1` becomes `"1"`.
         let key = interp.property_key(&key)?;
-        let bucket =
-            match result.own_property_key(&key) {
-                Some(existing) => existing.value.unwrap_or(Value::Undefined),
-                None => {
-                    let bucket = interp.new_array(Vec::new());
-                    let bucket = Value::Object(bucket);
-                    interp.prop_alloc(result.try_define_key(
-                        &key,
-                        Property::with_attributes(bucket.clone(), true, true),
-                    ))?;
-                    bucket
-                }
-            };
+        let bucket = match result.own_property_key(&key) {
+            Some(existing) => existing.value.unwrap_or(Value::Undefined),
+            None => {
+                let bucket = interp.new_array(Vec::new());
+                let bucket = Value::Object(bucket);
+                interp.prop_alloc(result.try_define_key(
+                    interp.heap,
+                    &key,
+                    Property::with_attributes(bucket.clone(), true, true),
+                ))?;
+                bucket
+            }
+        };
         if let Value::Object(array) = &bucket {
             let length = array.array_length().unwrap_or(0);
             interp.array_alloc(array.try_array_set(interp.heap, length, value))?;
@@ -1252,6 +1254,7 @@ pub fn define_property_on(
                     .get_property(&descriptor, "set")?
                     .filter(|v| !matches!(v, Value::Undefined));
                 interp.prop_alloc(object.try_define_key(
+                    interp.heap,
                     &key,
                     Property {
                         getter,
@@ -1290,6 +1293,7 @@ pub fn define_property_on(
             };
             object.drop_mapped_argument(index as usize);
             interp.prop_alloc(object.try_define_key(
+                interp.heap,
                 &key,
                 Property {
                     value: Some(value),
@@ -1330,7 +1334,7 @@ pub fn define_property_on(
             .unwrap_or_else(|| Property::accessor(None, None));
         accessor.enumerable = property.enumerable;
         accessor.configurable = property.configurable;
-        interp.prop_alloc(object.try_define_key(&key, accessor))?;
+        interp.prop_alloc(object.try_define_key(interp.heap, &key, accessor))?;
         return Ok(true);
     }
     // A module namespace answers `[[DefineOwnProperty]]` itself (§10.4.6.6), and it has to
@@ -1787,7 +1791,11 @@ fn from_entries(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResu
             Ok((key, value)) => {
                 // `CreateDataPropertyOrThrow`, so a key of `"__proto__"` becomes an own
                 // property rather than replacing the prototype.
-                interp.prop_alloc(object.try_define_key(&key, Property::data(value)))?;
+                interp.prop_alloc(object.try_define_key(
+                    interp.heap,
+                    &key,
+                    Property::data(value),
+                ))?;
             }
             Err(signal) => {
                 let _ = close_iterator(interp, &iterator);

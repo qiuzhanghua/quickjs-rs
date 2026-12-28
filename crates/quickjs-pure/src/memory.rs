@@ -155,11 +155,18 @@ pub fn compute(heap: &Heap) -> (MemoryUsage, ClassCensus) {
         if let Some(object) = value.downcast_ref::<JsObject>() {
             usage.obj_count += 1;
             usage.obj_size += width_of::<JsObject>() as i64;
+            // P5 S2: an array's indices at or above `ARRAY_ELEMENT_LIMIT` live in its
+            // overflow map rather than in `props`; they are own properties all the same,
+            // and the row has to count them. Their bytes are already inside
+            // `heap.allocated_bytes()` (the engine charges the heap on every overflow
+            // insert), so they belong in `prop_size` but not in `prop_bytes`, which is
+            // the part added back on top of the heap total.
+            let overflow_bytes = object.overflow_bytes() as i64;
             usage.prop_count += object.props_len() as i64;
             // A property slot is a key and a `Property`; capacity rather than length,
             // because that is what the allocator is holding.
             let slots = (object.props_capacity() * width_of::<(PropertyKey, Property)>()) as i64;
-            usage.prop_size += slots;
+            usage.prop_size += slots + overflow_bytes;
             prop_bytes += slots;
             classify(object, &mut usage, &mut census);
         } else if let Some(text) = value.downcast_ref::<JsString>() {

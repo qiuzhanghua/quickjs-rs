@@ -2081,11 +2081,7 @@ impl<'a> Interp<'a> {
                 PropertyKey::Symbol(symbol) if symbol.is_private() => {}
                 PropertyKey::Symbol(_) => symbols.push(key),
                 PropertyKey::String(_) => match key.as_str().and_then(array_index) {
-                    Some(index) => {
-                        if !numeric.contains(&index) {
-                            numeric.push(index);
-                        }
-                    }
+                    Some(index) => numeric.push(index),
                     None => strings.push(key),
                 },
             }
@@ -2108,6 +2104,7 @@ impl<'a> Interp<'a> {
             strings.insert(0, PropertyKey::from("length"));
         }
         numeric.sort_unstable();
+        numeric.dedup();
         let mut keys: Vec<PropertyKey> = numeric
             .into_iter()
             .map(|index| PropertyKey::from(index.to_string()))
@@ -3215,15 +3212,19 @@ impl<'a> Interp<'a> {
             let property = Property::with_attributes(value, true, true);
             match &key {
                 Value::Symbol(symbol) => {
-                    self.prop_alloc(
-                        result.try_define_key(&PropertyKey::Symbol(symbol.clone()), property),
-                    )?;
+                    self.prop_alloc(result.try_define_key(
+                        self.heap,
+                        &PropertyKey::Symbol(symbol.clone()),
+                        property,
+                    ))?;
                 }
                 other => {
                     let text = self.to_js_string(other)?;
-                    self.prop_alloc(
-                        result.try_define_key(&PropertyKey::from(text.as_str()), property),
-                    )?;
+                    self.prop_alloc(result.try_define_key(
+                        self.heap,
+                        &PropertyKey::from(text.as_str()),
+                        property,
+                    ))?;
                 }
             }
         }
@@ -4219,13 +4220,13 @@ impl<'a> Interp<'a> {
                 // and the alternative was worse: the store used to be *dropped* and the
                 // length left at 0, which is a silent wrong answer.
                 let value = property.value.clone().unwrap_or(Value::Undefined);
-                object.delete_key(key);
+                object.delete_key_accounted(self.heap, key);
                 if self.array_alloc(object.try_array_set(self.heap, index as usize, value))? {
                     return Ok(true);
                 }
                 // Past the dense limit the element lives in the table like any property.
                 object.note_element_descriptor();
-                self.prop_alloc(object.try_define_key(key, property))?;
+                self.prop_alloc(object.try_define_key(self.heap, key, property))?;
                 // A sparse store past the dense limit still extends `length`, which is what
                 // `a[a.length] = v` relies on — but only extends: shortening would delete
                 // the sparse properties above the index, including this one.
@@ -4240,7 +4241,7 @@ impl<'a> Interp<'a> {
             // descriptor: `Object.defineProperty(a, "0", {get(){…}}); a[0] = 1` used to
             // replace the accessor with a plain data property.
             object.note_element_descriptor();
-            self.prop_alloc(object.try_define_key(key, property))?;
+            self.prop_alloc(object.try_define_key(self.heap, key, property))?;
             // The slot stays, so `length` does not shrink; a hole is not an element, so
             // the table entry is now what a read finds.
             self.array_alloc(object.try_array_set(self.heap, index as usize, Value::Hole))?;
@@ -4253,7 +4254,7 @@ impl<'a> Interp<'a> {
             }
             return Ok(true);
         }
-        self.prop_alloc(object.try_define_key(key, property))?;
+        self.prop_alloc(object.try_define_key(self.heap, key, property))?;
         Ok(true)
     }
 
@@ -8503,9 +8504,11 @@ impl<'a> Interp<'a> {
                 // constant time by keeping the index as an ordinary property. The store
                 // used to be *dropped* here, leaving `length` at 0: a silent wrong answer
                 // to a legal program.
-                self.prop_alloc(
-                    object.try_define_key(key, Property::with_attributes(value, true, true)),
-                )?;
+                self.prop_alloc(object.try_define_key(
+                    self.heap,
+                    key,
+                    Property::with_attributes(value, true, true),
+                ))?;
                 // Extend, never shorten: the index may be *inside* the current length (a
                 // huge `length` with a sparse store), and shortening would delete the
                 // sparse properties above it — including the one just stored.
@@ -8642,7 +8645,7 @@ impl<'a> Interp<'a> {
                 DeleteFailure::Ignore => Ok(()),
             };
         }
-        self.prop_alloc(object.try_define_data_key(key, value))?;
+        self.prop_alloc(object.try_define_data_key(self.heap, key, value))?;
         Ok(())
     }
 
@@ -8854,7 +8857,7 @@ impl<'a> Interp<'a> {
             // An accessor defined on an index lives in the property table rather than the
             // element vector, so both have to be cleared: `delete` after
             // `Object.defineProperty(a, "1", {get})` used to leave the getter answering.
-            object.delete_key(key);
+            object.delete_key_accounted(self.heap, key);
             // A hole rather than a shift: `delete a[0]` leaves `length` alone and the
             // index stops answering `in`.
             // §10.4.4.2 step 3: a *successful* delete of a mapped index ends the alias,
@@ -8874,7 +8877,7 @@ impl<'a> Interp<'a> {
         }
         // The same for an object that is not an array: only a delete that actually
         // removed the property ends the alias.
-        let deleted = object.delete_key(key);
+        let deleted = object.delete_key_accounted(self.heap, key);
         if deleted && let Some(index) = mapped_index {
             object.drop_mapped_argument(index as usize);
         }
@@ -10636,6 +10639,7 @@ impl<'a> Interp<'a> {
                 // plain data property: `Object.keys(arguments)` lists the indices only,
                 // which is how `{...arguments}` copies them without the length.
                 self.prop_alloc(object.try_define_key(
+                    self.heap,
                     &PropertyKey::from("length"),
                     Property::with_attributes(Value::Int(args.len() as i32), true, false),
                 ))?;
@@ -10704,6 +10708,7 @@ impl<'a> Interp<'a> {
                             let getter = self.new_mapped_arguments_accessor(cell.clone(), false);
                             let setter = self.new_mapped_arguments_accessor(cell, true);
                             self.prop_alloc(object.try_define_key(
+                                self.heap,
                                 &PropertyKey::from(index.to_string()),
                                 Property::accessor_with(
                                     Some(Value::Object(getter)),
@@ -10712,10 +10717,11 @@ impl<'a> Interp<'a> {
                                 ),
                             ))?;
                         }
-                        None => self.prop_alloc(
-                            object
-                                .try_define_data_key(&PropertyKey::from(index.to_string()), value),
-                        )?,
+                        None => self.prop_alloc(object.try_define_data_key(
+                            self.heap,
+                            &PropertyKey::from(index.to_string()),
+                            value,
+                        ))?,
                     }
                 }
                 // §10.4.4.6: an *unmapped* (strict) arguments object gets a
@@ -10739,6 +10745,7 @@ impl<'a> Interp<'a> {
                     let callee = self.frame().callee.clone();
                     // `{ DontEnum }`: `for (var x in arguments)` must not list it.
                     self.prop_alloc(object.try_define_key(
+                        self.heap,
                         &PropertyKey::from("callee"),
                         Property::with_attributes(callee, true, false),
                     ))?;
@@ -10746,6 +10753,7 @@ impl<'a> Interp<'a> {
                     && object.own_property("callee").is_none()
                 {
                     self.prop_alloc(object.try_define_key(
+                        self.heap,
                         &PropertyKey::from("callee"),
                         Property {
                             getter: Some(Value::Object(thrower.clone())),
@@ -10768,6 +10776,7 @@ impl<'a> Interp<'a> {
                     .and_then(|property| property.value);
                 if let Some(values) = values {
                     self.prop_alloc(object.try_define_key(
+                        self.heap,
                         &iterator_key,
                         Property::with_attributes(values, true, false),
                     ))?;
@@ -14960,7 +14969,9 @@ impl<'a> Interp<'a> {
                 };
                 self.set_function_name_wtf8(&function, &accessor_prefixed(&name, b));
                 if let Some(array) = object.as_object()
-                    && !self.prop_alloc(define_function_property(array, &key, function, b))?
+                    && !self.prop_alloc(define_function_property(
+                        self.heap, array, &key, function, b,
+                    ))?
                 {
                     return Err(self.type_error("property is not configurable"));
                 }
@@ -14995,7 +15006,9 @@ impl<'a> Interp<'a> {
                     }
                 }
                 if let Some(array) = object.as_object()
-                    && !self.prop_alloc(define_function_property(array, &key, function, a))?
+                    && !self.prop_alloc(define_function_property(
+                        self.heap, array, &key, function, a,
+                    ))?
                 {
                     return Err(self.type_error("property is not configurable"));
                 }
@@ -16681,7 +16694,7 @@ impl<'a> Interp<'a> {
                 &format!("private class field '{name}' already exists"),
             )));
         }
-        self.prop_alloc(target.try_define_data_key(&key, value))?;
+        self.prop_alloc(target.try_define_data_key(self.heap, &key, value))?;
         Ok(())
     }
 
@@ -17117,12 +17130,14 @@ impl<'a> Interp<'a> {
         text: &Gc<crate::value::JsString>,
     ) -> JsResult<()> {
         self.prop_alloc(object.try_define_key(
+            self.heap,
             &PropertyKey::from("length"),
             Property::with_attributes(Value::Int(text.utf16_len() as i32), false, false),
         ))?;
         for index in 0..text.utf16_len() {
             if let Some(unit) = text.wtf8().unit_at(index) {
                 self.prop_alloc(object.try_define_key(
+                    self.heap,
                     &PropertyKey::String(crate::value::Wtf8::new(index.to_string())),
                     // Own, non-writable, enumerable, non-configurable — §10.4.3.4.
                     Property::with_attributes(self.string_wtf8(unit), false, true),
@@ -17130,6 +17145,7 @@ impl<'a> Interp<'a> {
             }
         }
         self.prop_alloc(object.try_define_key(
+            self.heap,
             &self.internal_slot("_value"),
             Property::with_attributes(Value::String(text.clone()), false, false),
         ))?;
@@ -17822,7 +17838,7 @@ impl<'a> Interp<'a> {
             let value = self
                 .get_property_key(source, &as_key)?
                 .unwrap_or(Value::Undefined);
-            self.prop_alloc(target.try_define_data_key(&as_key, value))?;
+            self.prop_alloc(target.try_define_data_key(self.heap, &as_key, value))?;
         }
         Ok(())
     }
@@ -17991,7 +18007,7 @@ impl<'a> Interp<'a> {
     /// Add one entry to a `for…in` record object, with the property-table growth mapped to
     /// the script-visible `InternalError`.
     fn record_data(&mut self, record: &Gc<JsObject>, key: &str, value: Value) -> JsResult<()> {
-        self.prop_alloc(record.try_define_data_key(&PropertyKey::from(key), value))
+        self.prop_alloc(record.try_define_data_key(self.heap, &PropertyKey::from(key), value))
     }
 
     /// The next key of a `for…in` record, `None` when the loop is done.
@@ -19378,6 +19394,7 @@ fn symbol_key_name(key: &PropertyKey) -> crate::value::Wtf8 {
 /// `undefined`. The reference passes `JS_PROP_HAS_GET`/`JS_PROP_HAS_SET` to
 /// `JS_DefineProperty`, which leaves the other half alone.
 fn define_function_property(
+    heap: &js_gc::Heap,
     object: &Gc<JsObject>,
     key: &PropertyKey,
     function: Value,
@@ -19414,7 +19431,7 @@ fn define_function_property(
             ..Property::default()
         },
     };
-    object.try_create_data_property_key(key, property)
+    object.try_create_data_property_key(heap, key, property)
 }
 
 // ---------------------------------------------------------------------------

@@ -2357,6 +2357,7 @@ fn store_or_throw(
         return Err(interp.type_error(format!("'{index}' is read-only")));
     }
     interp.prop_alloc(array.try_define_key(
+        interp.heap,
         &crate::object::PropertyKey::from(index.to_string()),
         crate::object::Property::with_attributes(value, true, true),
     ))?;

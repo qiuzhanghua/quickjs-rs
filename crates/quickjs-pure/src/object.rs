@@ -2889,6 +2889,15 @@ pub struct ObjectData {
     pub proto: Option<Gc<JsObject>>,
     /// Properties in definition order, string and symbol keys interleaved.
     pub props: Vec<(PropertyKey, Property)>,
+    /// Array indices at or above [`ARRAY_ELEMENT_LIMIT`], keyed by index in ascending
+    /// order (P5 S2).
+    ///
+    /// Only arrays use this; every other object keeps numeric keys in `props`. It exists
+    /// because a high index in `props` is found by a linear scan, so a loop of such stores
+    /// was quadratic. `BTreeMap` gives O(log n) lookup, insertion and deletion, and its
+    /// iteration order is the ascending numeric order `OwnPropertyKeys` requires. Crate-
+    /// private so it is not part of the promised API surface.
+    pub(crate) overflow: std::collections::BTreeMap<u32, Property>,
     /// What kind of object this is.
     pub kind: ObjectKind,
     /// Whether new properties may be added. `Object.preventExtensions`, `seal` and
@@ -3006,6 +3015,9 @@ impl ObjectData {
     /// The `props` scan that [`JsObject::has_indexed_own_property`] memoizes. Kept as its own
     /// method so the debug assertion there can compare the memo against the truth.
     fn scan_indexed_own_property(&self) -> bool {
+        if !self.overflow.is_empty() {
+            return true;
+        }
         self.props.iter().any(|(key, _)| match key {
             PropertyKey::String(text) => text
                 .as_str()
@@ -3040,6 +3052,11 @@ impl Trace for ObjectData {
             key.trace(tracer);
             property.trace(tracer);
         }
+        // An overflow entry's value can hold objects and accessors, so the collector has
+        // to see them too; the `u32` key is not a GC value.
+        for property in self.overflow.values() {
+            property.trace(tracer);
+        }
         // A mapped `arguments` index writes through to its cell, so the cell is
         // reachable from here and has to be kept alive with the object.
         if let Some(mapped) = &self.mapped_arguments {
@@ -3068,6 +3085,7 @@ impl JsObject {
             data: RefCell::new(ObjectData {
                 proto,
                 props: Vec::new(),
+                overflow: std::collections::BTreeMap::new(),
                 kind,
                 extensible: true,
                 elements_writable: true,
@@ -3465,15 +3483,27 @@ impl JsObject {
     pub fn property_entries(&self) -> Vec<(PropertyKey, Property)> {
         let data = self.data.borrow();
         let mut out: Vec<(PropertyKey, Property)> = data.props.to_vec();
+        // P5 S2: indices at or above the dense limit live in the overflow map; present them
+        // as ordinary data-property entries, skipping any index the legacy `props` table
+        // already shadows. Only `props` is scanned for the shadow — the `out` vector this
+        // loop appends to is not: scanning it made an array with N overflow entries O(N²),
+        // which `Object.keys` on such an array promptly was.
+        for (index, property) in &data.overflow {
+            let key = PropertyKey::from(index.to_string());
+            if !data.props.iter().any(|(existing, _)| *existing == key) {
+                out.push((key, property.clone()));
+            }
+        }
         // An array's elements live in their own vector rather than the property table, so
-        // they have to be synthesized — with the attributes an ordinary element has.
+        // they have to be synthesized — with the attributes an ordinary element has. Same
+        // rule: the only entries that can shadow a dense index are the ones in `props`.
         if let ObjectKind::Array { elements, .. } = &data.kind {
             for (index, element) in elements.iter().enumerate() {
                 if matches!(element, Value::Hole) {
                     continue;
                 }
                 let key = PropertyKey::from(index.to_string());
-                if !out.iter().any(|(existing, _)| *existing == key) {
+                if !data.props.iter().any(|(existing, _)| *existing == key) {
                     out.push((key, Property::data(element.clone())));
                 }
             }
@@ -3770,7 +3800,12 @@ impl JsObject {
     pub fn array_set_length(&self, heap: &js_gc::Heap, new_length: usize) -> bool {
         let mut data = self.data.borrow_mut();
         let (is_array, dropped) = {
-            let ObjectData { kind, props, .. } = &mut *data;
+            let ObjectData {
+                kind,
+                props,
+                overflow,
+                ..
+            } = &mut *data;
             match kind {
                 ObjectKind::Array { elements, length } => {
                     let before = elements.capacity();
@@ -3784,6 +3819,11 @@ impl JsObject {
                         // [`Self::array_set`]), so without this `x[4294967294] = 1; x.length = 2`
                         // left the value readable — `S15.4.5.2_A3_T4` is that case.
                         dropped = drop_sparse_indices(props, new_length);
+                        // The indices that moved out of the property table into the overflow
+                        // map (P5 S2) are dropped the same way, in one split, and their heap
+                        // charge goes back with them.
+                        let removed = drop_overflow_above(heap, overflow, new_length);
+                        dropped |= removed;
                     }
                     *length = new_length;
                     charge_capacity::<Value>(heap, before, elements.capacity());
@@ -3807,7 +3847,12 @@ impl JsObject {
     pub fn array_truncate(&self, heap: &js_gc::Heap, new_length: usize) -> bool {
         let mut data = self.data.borrow_mut();
         let (is_array, dropped) = {
-            let ObjectData { kind, props, .. } = &mut *data;
+            let ObjectData {
+                kind,
+                props,
+                overflow,
+                ..
+            } = &mut *data;
             match kind {
                 ObjectKind::Array { elements, length } => {
                     let before = elements.capacity();
@@ -3818,6 +3863,8 @@ impl JsObject {
                     if new_length < *length {
                         *length = new_length;
                         dropped = drop_sparse_indices(props, new_length);
+                        let removed = drop_overflow_above(heap, overflow, new_length);
+                        dropped |= removed;
                     }
                     charge_capacity::<Value>(heap, before, elements.capacity());
                     (true, dropped)
@@ -3834,10 +3881,16 @@ impl JsObject {
     /// The own data property `key`, if there is one.
     pub fn own_property_key(&self, key: &PropertyKey) -> Option<Property> {
         let data = self.data.borrow();
-        data.props
+        let property = data
+            .props
             .iter()
             .find(|(existing, _)| existing == key)
-            .map(|(_, property)| property.clone())
+            .map(|(_, property)| property.clone());
+        if property.is_some() {
+            return property;
+        }
+        let index = overflow_index(key)?;
+        data.overflow.get(&index).cloned()
     }
 
     /// The reference cell behind a mapped `arguments` index, if there is one.
@@ -3974,7 +4027,11 @@ impl JsObject {
     /// deleting *any* property moves it, which is what makes a stale entry a miss rather
     /// than a wrong answer.
     pub fn props_len(&self) -> usize {
-        self.data.borrow().props.len()
+        let data = self.data.borrow();
+        // P5 S2: the overflow map holds own properties too, and the inline cache uses
+        // this as its "nothing was added that could shadow" guard — an overflow insert
+        // that left the count unchanged would leave a cached inherited hit stale.
+        data.props.len() + data.overflow.len()
     }
 
     /// The property table's allocated slot count.
@@ -4034,7 +4091,10 @@ impl JsObject {
     /// Whether the object has an own property `key`.
     pub fn has_own_key(&self, key: &PropertyKey) -> bool {
         let data = self.data.borrow();
-        data.props.iter().any(|(existing, _)| existing == key)
+        if data.props.iter().any(|(existing, _)| existing == key) {
+            return true;
+        }
+        overflow_index(key).is_some_and(|index| data.overflow.contains_key(&index))
     }
 
     /// Whether the object has an own property `name`.
@@ -4054,12 +4114,22 @@ impl JsObject {
     /// non-writable `prototype` where §15.7.14's `DefineMethod` throws
     /// (`static-method-non-configurable-err` and its three siblings).
     pub fn create_data_property_key(&self, key: &PropertyKey, property: Property) -> bool {
-        abort_on_prop_alloc_failure(self.try_create_data_property_key(key, property))
+        abort_on_prop_alloc_failure(self.try_create_data_property_key_inner(None, key, property))
     }
 
     /// The fallible form of [`Self::create_data_property_key`].
     pub(crate) fn try_create_data_property_key(
         &self,
+        heap: &js_gc::Heap,
+        key: &PropertyKey,
+        property: Property,
+    ) -> Result<bool, std::collections::TryReserveError> {
+        self.try_create_data_property_key_inner(Some(heap), key, property)
+    }
+
+    fn try_create_data_property_key_inner(
+        &self,
+        heap: Option<&js_gc::Heap>,
         key: &PropertyKey,
         property: Property,
     ) -> Result<bool, std::collections::TryReserveError> {
@@ -4069,7 +4139,7 @@ impl JsObject {
         {
             return Ok(false);
         }
-        self.try_define_key(key, property)?;
+        self.try_define_key_inner(heap, key, property)?;
         Ok(true)
     }
 
@@ -4111,17 +4181,55 @@ impl JsObject {
     /// with no validation. Use [`Self::create_data_property_key`] where the spec asks for
     /// `CreateDataProperty` and can fail.
     pub fn define_key(&self, key: &PropertyKey, property: Property) {
-        abort_on_prop_alloc_failure(self.try_define_key(key, property));
+        abort_on_prop_alloc_failure(self.try_define_key_inner(None, key, property));
     }
 
     /// The fallible form of [`Self::define_key`], for engine call sites that have to turn
     /// an allocator refusal into a catchable `InternalError`.
     pub(crate) fn try_define_key(
         &self,
+        heap: &js_gc::Heap,
+        key: &PropertyKey,
+        property: Property,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_define_key_inner(Some(heap), key, property)
+    }
+
+    fn try_define_key_inner(
+        &self,
+        heap: Option<&js_gc::Heap>,
         key: &PropertyKey,
         property: Property,
     ) -> Result<(), std::collections::TryReserveError> {
         let mut data = self.data.borrow_mut();
+        // P5 S2: on an array, an index at or above `ARRAY_ELEMENT_LIMIT` goes into the
+        // ordered overflow map instead of the linearly scanned `props`. Replacing an
+        // existing key keeps its slot, as before. Non-arrays keep every key in `props`.
+        //
+        // Only a call site that holds the heap may create an overflow entry: every entry
+        // is charged to the heap, and the total entry points (`define_key`,
+        // `create_data_property_key`) have no heap, so they keep such a key in `props`
+        // exactly as before S2. An uncharged entry would be subtracted at free time
+        // without ever having been added.
+        if matches!(data.kind, ObjectKind::Array { .. })
+            && let Some(heap) = heap
+            && let Some(index) = overflow_index(key)
+        {
+            let in_props = data.props.iter().position(|(existing, _)| existing == key);
+            if let Some(position) = in_props {
+                data.props[position].1 = property;
+                data.bump_props();
+                return Ok(());
+            }
+            if let Some(slot) = data.overflow.get_mut(&index) {
+                *slot = property;
+            } else {
+                data.overflow.insert(index, property);
+                heap.adjust_payload(OVERFLOW_ENTRY_BYTES as isize);
+            }
+            data.bump_props();
+            return Ok(());
+        }
         match data.props.iter_mut().find(|(existing, _)| existing == key) {
             // Replacing the value cannot change the *answer* (the key is the same), but
             // bumping anyway keeps one rule instead of two: every table mutation bumps.
@@ -4161,10 +4269,11 @@ impl JsObject {
     /// The fallible form of [`Self::define_data_key`].
     pub(crate) fn try_define_data_key(
         &self,
+        heap: &js_gc::Heap,
         key: &PropertyKey,
         value: Value,
     ) -> Result<(), std::collections::TryReserveError> {
-        self.try_define_key(key, Property::data(value))
+        self.try_define_key(heap, key, Property::data(value))
     }
 
     /// Store a value into an existing own data property, keeping its attributes.
@@ -4180,8 +4289,17 @@ impl JsObject {
     /// Store a value into an existing own data property under `key`.
     pub fn write_value_key(&self, key: &PropertyKey, value: Value) -> bool {
         let mut data = self.data.borrow_mut();
-        let Some((_, property)) = data.props.iter_mut().find(|(existing, _)| existing == key)
-        else {
+        if let Some((_, property)) = data.props.iter_mut().find(|(existing, _)| existing == key) {
+            if property.is_accessor() || !property.writable {
+                return false;
+            }
+            property.value = Some(value);
+            return true;
+        }
+        let Some(index) = overflow_index(key) else {
+            return false;
+        };
+        let Some(property) = data.overflow.get_mut(&index) else {
             return false;
         };
         if property.is_accessor() || !property.writable {
@@ -4198,6 +4316,10 @@ impl JsObject {
 
     /// Delete an own property under `key`.
     pub fn delete_key(&self, key: &PropertyKey) -> bool {
+        self.delete_key_inner(None, key)
+    }
+
+    fn delete_key_inner(&self, heap: Option<&js_gc::Heap>, key: &PropertyKey) -> bool {
         let mut data = self.data.borrow_mut();
         match data.props.iter().position(|(existing, _)| existing == key) {
             Some(index) => {
@@ -4209,8 +4331,38 @@ impl JsObject {
                     false
                 }
             }
-            None => true,
+            None => {
+                let Some(index) = overflow_index(key) else {
+                    return true;
+                };
+                let Some(property) = data.overflow.get(&index) else {
+                    return true;
+                };
+                if !property.configurable {
+                    return false;
+                }
+                data.overflow.remove(&index);
+                if let Some(heap) = heap {
+                    heap.adjust_payload(-(OVERFLOW_ENTRY_BYTES as isize));
+                }
+                data.bump_props();
+                true
+            }
         }
+    }
+
+    /// Delete an own property, charging the heap back when it was an overflow entry.
+    ///
+    /// The engine's `[[Delete]]` uses this. The public [`Self::delete_key`] has no heap:
+    /// it still removes an overflow entry (so script-visible semantics agree either way)
+    /// but cannot give the charge back, which is why every engine path goes through here.
+    pub(crate) fn delete_key_accounted(&self, heap: &js_gc::Heap, key: &PropertyKey) -> bool {
+        self.delete_key_inner(Some(heap), key)
+    }
+
+    /// Bytes the overflow map holds, by the same modelled slot size charged to the heap.
+    pub(crate) fn overflow_bytes(&self) -> usize {
+        self.data.borrow().overflow.len() * OVERFLOW_ENTRY_BYTES
     }
 
     /// Whether new properties may be added.
@@ -4320,13 +4472,23 @@ impl JsObject {
             }
         }
         let data = self.data.borrow();
-        data.props
+        let prop_max = data
+            .props
             .iter()
             .filter_map(|(key, _)| {
                 let index = key.as_str().and_then(array_index)? as usize;
                 (index >= from && index < below).then_some(index)
             })
-            .max()
+            .max();
+        // P5 S2: an index at or above `ARRAY_ELEMENT_LIMIT` lives in the overflow map
+        // rather than in `props`; the map is ordered, so the answer in range is its last
+        // entry below `below` (O(log n)).
+        let lower = u32::try_from(from).unwrap_or(u32::MAX);
+        let overflow_max = data.overflow.range(lower..).rev().find_map(|(index, _)| {
+            let index = *index as usize;
+            (index < below).then_some(index)
+        });
+        prop_max.max(overflow_max)
     }
 
     /// The lowest index at or above `from` whose element cannot be deleted.
@@ -4343,13 +4505,25 @@ impl JsObject {
             return self.first_present_at_or_above(from);
         }
         let data = self.data.borrow();
-        data.props
+        let prop_min = data
+            .props
             .iter()
             .filter_map(|(key, property)| {
                 let index = key.as_str().and_then(array_index)? as usize;
                 (index >= from && !property.configurable).then_some(index)
             })
-            .min()
+            .min();
+        // P5 S2: the overflow map is ordered by index, so its first non-configurable entry
+        // at or above `from` is found with a range walk (O(log n + scanned entries)).
+        let lower = u32::try_from(from).unwrap_or(u32::MAX);
+        let overflow_min = data
+            .overflow
+            .range(lower..)
+            .find_map(|(index, property)| (!property.configurable).then_some(*index as usize));
+        match (prop_min, overflow_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The lowest own element at or above `from`, if there is one.
@@ -4367,13 +4541,26 @@ impl JsObject {
 
     fn lowest_table_index_at_or_above(&self, from: usize) -> Option<usize> {
         let data = self.data.borrow();
-        data.props
+        let prop_min = data
+            .props
             .iter()
             .filter_map(|(key, _)| {
                 let index = key.as_str().and_then(array_index)? as usize;
                 (index >= from).then_some(index)
             })
-            .min()
+            .min();
+        // P5 S2: the overflow map is sorted by index, so its first entry at or above `from`
+        // is the lowest one, in O(log n) with `BTreeMap::range`.
+        let lower = u32::try_from(from).unwrap_or(u32::MAX);
+        let overflow_min = data
+            .overflow
+            .range(lower..)
+            .next()
+            .map(|(index, _)| *index as usize);
+        match (prop_min, overflow_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The highest index in `from..below` whose element cannot be deleted.
@@ -4389,13 +4576,29 @@ impl JsObject {
             return self.last_present_at_or_above(from, below);
         }
         let data = self.data.borrow();
-        data.props
+        let prop_max = data
+            .props
             .iter()
             .filter_map(|(key, property)| {
                 let index = key.as_str().and_then(array_index)? as usize;
                 (index >= from && index < below && !property.configurable).then_some(index)
             })
-            .max()
+            .max();
+        // P5 S2: the overflow map is ordered, so the highest non-configurable entry below
+        // `below` is found walking back from the upper bound.
+        let lower = u32::try_from(from).unwrap_or(u32::MAX);
+        let overflow_max = data
+            .overflow
+            .range(lower..)
+            .rev()
+            .find_map(|(index, property)| {
+                let index = *index as usize;
+                (index < below && !property.configurable).then_some(index)
+            });
+        match (prop_max, overflow_max) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Whether a store at `index` would be rejected.
@@ -4419,23 +4622,34 @@ impl JsObject {
     /// The own property *names*, in definition order. Symbol keys are excluded:
     /// `Object.keys` and `for…in` cannot see them.
     pub fn own_keys(&self) -> Vec<crate::value::Wtf8> {
-        self.data
-            .borrow()
+        let data = self.data.borrow();
+        let mut out: Vec<crate::value::Wtf8> = data
             .props
             .iter()
             .filter_map(|(key, _)| key.as_wtf8().cloned())
-            .collect()
+            .collect();
+        // P5 S2: overflow indices are own string keys too, in ascending index order.
+        for index in data.overflow.keys() {
+            out.push(crate::value::Wtf8::new(index.to_string()));
+        }
+        out
     }
 
     /// The own *enumerable* property names, in definition order.
     pub fn own_enumerable_keys(&self) -> Vec<crate::value::Wtf8> {
-        self.data
-            .borrow()
+        let data = self.data.borrow();
+        let mut out: Vec<crate::value::Wtf8> = data
             .props
             .iter()
             .filter(|(_, property)| property.enumerable)
             .filter_map(|(key, _)| key.as_wtf8().cloned())
-            .collect()
+            .collect();
+        for (index, property) in &data.overflow {
+            if property.enumerable {
+                out.push(crate::value::Wtf8::new(index.to_string()));
+            }
+        }
+        out
     }
 
     /// The own symbol keys, in definition order, for `Object.getOwnPropertySymbols`.
@@ -4459,6 +4673,11 @@ impl JsObject {
         let data = self.data.borrow();
         let mut strings: Vec<PropertyKey> = Vec::new();
         let mut symbols: Vec<PropertyKey> = Vec::new();
+        // P5 S2: the overflow map is keyed by index and sorted, so emitting it before the
+        // string keys keeps integer-like keys ahead of strings as the caller expects.
+        for index in data.overflow.keys() {
+            strings.push(PropertyKey::from(index.to_string()));
+        }
         for (key, _) in &data.props {
             if let PropertyKey::Symbol(symbol) = key {
                 // A class-private name is not an own key for any observable purpose.
@@ -4482,12 +4701,15 @@ impl JsObject {
     /// first. That is not observable from a script except through such a dump, which is
     /// why this is a separate accessor rather than a change to `own_property_keys`.
     pub fn own_property_keys_in_definition_order(&self) -> Vec<PropertyKey> {
-        self.data
-            .borrow()
-            .props
-            .iter()
-            .map(|(key, _)| key.clone())
-            .collect()
+        let data = self.data.borrow();
+        let mut out: Vec<PropertyKey> = data.props.iter().map(|(key, _)| key.clone()).collect();
+        // P5 S2: overflow entries are kept in index order rather than definition order;
+        // the definition order of a high index is not observable through the array paths,
+        // which sort numeric keys, so ascending order is the order reported here.
+        for index in data.overflow.keys() {
+            out.push(PropertyKey::from(index.to_string()));
+        }
+        out
     }
 
     /// The prototype chain, starting with the prototypes of this object.
@@ -4605,6 +4827,43 @@ pub fn lookup_key_above(
 /// [`lookup_key`] for a string key.
 pub fn lookup(object: &Gc<JsObject>, name: &str) -> Option<(Gc<JsObject>, Property)> {
     lookup_key(object, &PropertyKey::from(name))
+}
+
+/// The array index `key` names when that index belongs in the overflow map, i.e. it is at
+/// or above [`ARRAY_ELEMENT_LIMIT`].
+fn overflow_index(key: &PropertyKey) -> Option<u32> {
+    let index = key.as_str().and_then(array_index)?;
+    (index as usize >= ARRAY_ELEMENT_LIMIT).then_some(index)
+}
+
+/// Modelled bytes of one overflow-map entry: a `u32` key and a [`Property`].
+///
+/// `BTreeMap`'s real node overhead is not observable, so this is the same "slot" model the
+/// property-table report uses (`props_capacity() * size_of::<(PropertyKey, Property)>()`).
+/// The heap charge and the `-d` report use this one constant so they cannot disagree.
+pub(crate) const OVERFLOW_ENTRY_BYTES: usize = std::mem::size_of::<(u32, Property)>();
+
+/// Drop overflow entries at or above `length`, charging the heap back for them.
+///
+/// `BTreeMap::split_off` is O(log n + removed), and the split-off map is the exact set to
+/// charge for. Answers whether anything was dropped.
+fn drop_overflow_above(
+    heap: &js_gc::Heap,
+    overflow: &mut std::collections::BTreeMap<u32, Property>,
+    length: usize,
+) -> bool {
+    let boundary = u32::try_from(length).unwrap_or(u32::MAX);
+    if boundary == u32::MAX {
+        // Every array index is below `u32::MAX` (that value is the length sentinel), so
+        // there is nothing at or above `length`.
+        return false;
+    }
+    let removed = overflow.split_off(&boundary);
+    if removed.is_empty() {
+        return false;
+    }
+    heap.adjust_payload(-((removed.len() * OVERFLOW_ENTRY_BYTES) as isize));
+    true
 }
 
 /// The largest array index that may be *stored*, i.e. the largest dense vector this engine
@@ -4784,6 +5043,10 @@ impl Trace for JsObject {
         match &data.kind {
             ObjectKind::Array { elements, .. } => {
                 total += elements.capacity() * std::mem::size_of::<Value>();
+                // P5 S2: the overflow map's entries are array storage too, and every
+                // insert/remove already adjusted by this same quantity, so the subtraction
+                // at free time takes back exactly what was added.
+                total += data.overflow.len() * OVERFLOW_ENTRY_BYTES;
             }
             ObjectKind::Collection { entries, .. } => {
                 total += entries.capacity() * std::mem::size_of::<Option<(Value, Value)>>();
