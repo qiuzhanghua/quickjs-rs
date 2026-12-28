@@ -26,7 +26,11 @@
   `docs/compatibility.md`）；五项关闭条件**已全部关闭**。发布链（第五项）于 2026-12-23
   获授权并完成验证，版本已发布为 `1.0.0`；`1.0.1` 是文档修正 patch；`1.0.2` 是 P5 S1.3
   分配失败边界 patch，三者均已发布并验证。**P5：S0、S1.1–S1.3 已完成，S1 整批验收于
-  2026-12-25 通过；S1.4 与 S2–S4 未授权。**
+  2026-12-25 通过；2026-12-28 授权“按计划依次做”后，S1.4 spike 已完成（需公开
+  `Gc::try_new`，本批不实施，见 `docs/api-proposal-gc-try-new.md`），S2 溢出存储已完成
+  （见 `docs/s2-overflow-design.md` 与 `docs/p5-plan.md` S2 完成记录），S4 test262 重钉
+  试跑与分类已完成、决定**不换 pin**（见 `docs/s4-test262-repin-trial.md`）；S3 仍是提案，
+  未授权。**
 - 工作树：v1.0.2 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；`main` 与
   `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。1.0.0 时的条件 5 与 1.0.1 的发布记录
   也都是由发布后的文档提交补上，操作相同。
@@ -219,7 +223,15 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > **v1.0.2（P5 S1.3 分配失败边界 patch）已发布并完成验证；条件 5 已关闭。** 发布门与 1.0 后
 > 事项见 [`docs/p5-plan.md`](docs/p5-plan.md)：S0 已完成；**P5 S1.1–S1.3（分配点清单 + 测试
 > 注入器 + C2–C10 按类修复）已完成，S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布**；
-> S1.4（`Gc::new`）与 S2–S4 仍未授权。
+> 2026-12-28：**S1.4 spike 已完成**（需新增公开 `Gc::try_new`，本批不实施，提案见
+> `docs/api-proposal-gc-try-new.md`）、**S2 已完成**（数组超限索引走 `BTreeMap` 溢出表并纳入
+> heap 记账；N=16000 高索引写入 1816 ms → 23 ms，`--memory-limit` 现在会抛可 catch 的
+> `InternalError: out of memory`；`test/built-ins` 18406/18406、`test/language` 23740/23740
+> 不变，bench ① 14/14 通过、③ exit 4 同两条历史豁免）、**S4 试跑与分类已完成，不换 pin**
+> （新 checkout `3bdf15a6`：built-ins 18490/18506、language 23893/23895，7 条真失败待单独
+> 立项修，其中 `substr` 的 `length` 转换缺陷含一个脚本可触发的 panic；
+> `docs/s4-test262-repin-trial.md`）。**S3（可选 feature clippy 矩阵 + `Interp::execute`
+> 体积守卫）仍是提案，未授权。** 没有版本号变更或发布动作。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
@@ -243,8 +255,9 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 
 1.0.0 的发布门（条件 5）已完成并关闭；S0 完成记录与 S1–S4 提案见
 [`docs/p5-plan.md`](docs/p5-plan.md)；**S1.1–S1.3 已完成（C2–C10 全部修复并注入验证），
-S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布；S1.4 与 S2–S4 没有授权，不自动开始其中
-任何一批**。下面讨论的缺口仍不进这份提案。
+S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布；2026-12-28 授权后 S1.4 spike、S2 与 S4
+试跑/分类也已完成（S2 已实现，S1.4 提案不实施，S4 决定不换 pin）；S3 仍是提案，未授权，
+不自动开始**。下面讨论的缺口仍不进这份提案。
 
 **分母里没有失败可聚了**——`test/language` 23740/23740。所以这一节从「修什么」变成
 「还能往哪儿走」，以及「哪些东西不许动」。
@@ -919,9 +932,24 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   每类完成后的记录见
   [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) 与
   [`docs/p5-plan.md`](docs/p5-plan.md)。
-- [ ] **P5 S1.4**：`Gc::new` 对象图 spike 尚未授权。
-- [ ] **P5 S2–S4 提案**（[`docs/p5-plan.md`](docs/p5-plan.md)）：S2 大索引数组、S3 可选
-  feature/`Interp::execute` 体积门禁、S4 test262 重钉试验尚未授权。
+- [x] **P5 S1.4：`Gc::new` 对象图 spike**（2026-12-28）—— 完成，结论是需要新增公开
+  `Gc::try_new`（约 692 个构造点），**本批不实施**，提案见
+  [`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md)、记录见
+  [`docs/s1.4-gc-spike.md`](docs/s1.4-gc-spike.md)。
+- [x] **P5 S2：大索引数组溢出存储**（2026-12-28）—— `ObjectData.overflow: BTreeMap<u32, Property>`
+  用于 `>= ARRAY_ELEMENT_LIMIT` 的数组索引，读写删/枚举/截断/`seal`/`freeze` 全部走溢出表，
+  新建条目按 `OVERFLOW_ENTRY_BYTES` 计入 heap 与 `-d` 报告；新增
+  `crates/quickjs-pure/tests/overflow_array.rs`（10 个测试）。记录见
+  [`docs/p5-plan.md`](docs/p5-plan.md) S2 完成记录与 [`docs/s2-overflow-design.md`](docs/s2-overflow-design.md)。
+- [x] **P5 S4：test262 重钉试跑与分类**（2026-12-28）—— 隔离 checkout `3bdf15a6` 上
+  built-ins 18490/18506、language 23893/23895，0 回退；分类出 7 条真失败、11 条两边都失败、
+  12 条新增 SKIP；**决定不换 pin**（仍为 `380d42b7`），见
+  [`docs/s4-test262-repin-trial.md`](docs/s4-test262-repin-trial.md)。
+- [ ] **P5 S3 提案**（[`docs/p5-plan.md`](docs/p5-plan.md)）：可选 feature clippy 矩阵与
+  `Interp::execute` 体积守卫，尚未授权。
+- [ ] **S4 的 7 条真失败修复**（单独决定）：`substr` `length` 转换（含 panic）、
+  `groupBy` 的 `IteratorClose`、`Iterator.prototype.drop` 取值时机、Array `Reflect.set`
+  不可扩展返回值；未授权。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见

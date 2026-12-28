@@ -4,7 +4,9 @@
 C3 属性表、C4 `Map`/`Set` entries、C5 字符串、C6 词法/解析、C7 编译、C8 RegExp、C9 批量
 临时数组与 C10 调用帧/参数已修复并注入验证，均按本节的范围完成。S1 整批验收于 2026-12-25
 通过并随 v1.0.2 发布（记录见 [`p5-plan.md`](p5-plan.md) 的 S1 整批验收记录）。**
-S1.4（`Gc::new` 对象图）还没有授权，本文不把它算作已做。
+S1.4（`Gc::new` 对象图）spike 于 2026-12-28 完成（[`s1.4-gc-spike.md`](s1.4-gc-spike.md)）：
+技术上可行但需要新增公开 `Gc::try_new`，本批不实施；C1 仍是明确的保留 abort 边界，
+API 提案见 [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md)。
 
 这是本轮的范围声明，不是“所有分配都已审计”的证明。**不在本文的覆盖项里、或没有标为
 已覆盖的分配，不因此变成可 catch。** 没有列出的 raw `Vec` / `String` / `Box` 分配仍按未覆盖
@@ -67,7 +69,7 @@ builtin 不会 abort。
 
 | 类 | 脚本控制 | 当前失败行为 | heap 记账 | 代表点 | S1.3? |
 |---|---|---|---|---|---|
-| C1 `Gc::new` 对象图 / `Box` | JS 每创建一个对象、字符串、闭包、编译对象；源码长度也会放大 | **abort**；`Gc::new` 用 `Box::new`，没有 fallible 入口 | 分配成功后才 `register`，不预检 | `crates/quickjs-gc/src/lib.rs:867`；`Gc::new` 被 `value.rs`、`interp.rs`、`object.rs` 大量调用 | **否，留给 S1.4** |
+| C1 `Gc::new` 对象图 / `Box` | JS 每创建一个对象、字符串、闭包、编译对象；源码长度也会放大 | **保留 abort 边界**；`Gc::new` 用 `Box::new`，没有 fallible 入口。S1.4 spike（2026-12-28）结论：要覆盖需新增公开 `Gc::try_new` 并改 692 个构造点，本批不实施，提案见 `api-proposal-gc-try-new.md` | 分配成功后才 `register`，不预检 | `crates/quickjs-gc/src/lib.rs:867`；`Gc::new` 被 `value.rs`、`interp.rs`、`object.rs` 大量调用 | 否，S1.4 spike 完成，未实施 |
 | C2 稠密数组元素 `Vec<Value>` | `a.length`、索引写入、`push`、`new Array(n)` | **已覆盖（S1.3 C2）**；JS 可达路径改走 `try_array_set`/`try_array_store`/`try_array_push*`，失败为可 catch 的 `InternalError`。公开的 `array_set`/`array_store`/`array_push`/`array_push_hole` 签名不变，仍保留 abort 兼容行为（仅外部直接调用者如 C ABI `bjson`）；`Interp::new_array` 直接移入 `Vec`，不再先建空数组再逐个写入 | 增长后 `charge_capacity`；`try_reserve` 在扩容前执行，失败不改 `length` | `object.rs` 的 `array_*` / `try_array_*`；`interp.rs:array_alloc` | 已修 |
 | C3 对象属性表 `props` | 大量属性键；对象属性表增长 | **已覆盖（S1.3 C3）**：脚本可达的属性插入走 `try_define_key` / `try_define_data_key` / `try_create_data_key_fallible` / `try_create_data_property_key`，增长前先 `try_reserve`，失败为可 catch 的 `InternalError`。公开的 `define_key`/`define_data_key`/`try_create_data_key`/`create_data_property_key` 签名不变，仍保留 abort 兼容行为；引擎初始化阶段的原型/内建方法安装仍用公开的 total 入口 | **不计入 heap**（`memory.rs` 单独加回报告）；本类不改记账 | `object.rs` 的 `try_define_key` / `try_create_data_key_fallible`；`interp.rs:prop_alloc` | 已完成（按 C3 范围） |
 | C4 `Map` / `Set` entries | 大量 `set/add`、集合运算、迭代器结果 | **已覆盖（S1.3 C4）**：Map/Set 方法先取得可失败 entries/slots 快照，重建与结果集合也走可失败分配；失败为可 catch 的 `InternalError`。公开 `collection_*` 与 `set_collection` 仍保留兼容的 total/abort 语义 | 重建时把 slots 整体移回对象；快照与增长先 `try_reserve`/`try_push`，失败不改原集合 | `object.rs` 的 `try_collection_entries` / `try_collection_slots` / `try_set_collection`；`builtins/map.rs` | 已完成（按 C4 范围） |
@@ -508,3 +510,19 @@ C1/S1.4，本类只覆盖临时数组。
   `Gc::new(GeneratorState)` 等对象图仍属 C1/S1.4；`try_stack` 里的每指令 `values.push`
   依赖帧入口已预留的操作数区，只有帧内深度超预期才会增长；`stack_limit`/`max_frames`
   仍决定深度拒绝（`stack overflow`），未并入 heap 记账。
+
+## S1.4 完成记录（C1 spike，2026-12-28）
+
+- 已完成 `Gc::new` 对象图的有限时间 spike，记录在
+  [`s1.4-gc-spike.md`](s1.4-gc-spike.md)，可重放模型在
+  [`spikes/s1_4_gc_box.rs`](spikes/s1_4_gc_box.rs)；API 提案单独在
+  [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md)。
+- 结论：盒分配改可失败技术上可行，失败不变量在模型里成立（失败后 `live`/`allocated`/槽位
+  不变、值恰好丢弃一次，`alloc+null` 与 `Box::new` 同为 9.63 ns/次）；“构造前按预算预留”
+  不可行；`Box::try_new` 在 rustc 1.100.1 仍 unstable。引擎里有 44 处直接 `Gc::new` 与 645 处
+  经构造函数间接调用（共 692 处），落地必须新增公开 `Gc::try_new` 并改这些入口，属公开
+  API 变更，本批不批准、不实施。
+- C1 的准确保留边界：`--memory-limit` 下对象分配循环仍由 `check_memory` 给可 catch 的
+  `InternalError: out of memory`（实测 `let a=[]; for(;;)a.push({x:1})` 在 `--memory-limit 8M`
+  下 catch 到并存活），但分配器真正返回 null 时 `Gc::new` 仍 abort；不写成“不会 OOM abort”。
+- 本批没有修改 `quickjs-gc`、`docs/api-surface.txt`、`ARRAY_ELEMENT_LIMIT` 或 test262 skip。

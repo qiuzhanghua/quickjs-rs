@@ -5,7 +5,10 @@
 本文写于 2026-12-23。**2026-12-23 用户明确授权了 S0 的完整发布**，S0 已完成；同日稍后
 又明确授权 **P5 S1.1–S1.2**，这两项已完成；随后授权 **S1.3 按类修复**，C2、C3、C4、C5、
 C6、C7、C8、C9、C10 已完成，**S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布**。
-**S1.4 与 S2–S4 仍是提案，尚未授权。**
+**2026-12-28 用户授权“按计划依次做”，S1.4 spike 已完成（结论见
+[`s1.4-gc-spike.md`](s1.4-gc-spike.md) 与 [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md)：
+需要新增公开 `Gc::try_new`，本批不实施，C1 仍是保留 abort 边界）；S2 已完成，S4 试跑与分类完成（不换 pin），
+S3 不在本次授权范围。**
 它把 1.0.0 发布（关闭条件 5）和发布后的首批开发放在同一条线上，因为后者应当等发布门关上
 之后再做。
 
@@ -23,10 +26,11 @@ C6、C7、C8、C9、C10 已完成，**S1 整批验收于 2026-12-25 通过并随
 - **S1.1–S1.2 于 2026-12-23 获授权并完成**：分配点清单、测试注入器与保留边界见
   `docs/s1-allocation-inventory.md`。**S1.3 随后获授权，C2 稠密数组元素、C3 属性表、C4 `Map`/`Set`、
   C5 字符串、C6 词法/解析、C7 编译、C8 RegExp、C9 批量临时数组与 C10 调用帧/参数已完成；
-  S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布；S1.4 仍未授权。**
+  S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布；S1.4 spike 于 2026-12-28 完成。**
 
 **S0 与 S1.1–S1.2 已于 2026-12-23 获授权并完成，S1.3 已获授权并完成，S1 整批验收已通过
-（2026-12-25，随 v1.0.2 发布）。S1.4 与 S2–S4 仍是提案，本文件不构成其中任何一批的授权。**
+（2026-12-25，随 v1.0.2 发布）。S1.4 spike 于 2026-12-28 完成（结论见
+[`s1.4-gc-spike.md`](s1.4-gc-spike.md)）；S2 于同日完成，S4 试跑与分类于同日完成（不换 pin），S3 仍是提案。**
 
 ## 当前基线（2026-12-23）
 
@@ -49,10 +53,10 @@ C6、C7、C8、C9、C10 已完成，**S1 整批验收于 2026-12-25 通过并随
 | 阶段 | 主题 | 建议状态 |
 |---|---|---|
 | S0 | 关闭 1.0 条件 5：把已冻结的候选发布为 **1.0.0** | **已完成 2026-12-23** |
-| S1 | 分配失败边界：把脚本可控分配的系统性 abort 窗口缩到我方明确列出的范围 | **S1.1–S1.3 已完成，整批验收 2026-12-25 通过，随 v1.0.2 发布**；S1.4（`Gc`）未授权 |
-| S2 | 大索引数组：超限索引的溢出表示与内存记账，先测后改 | 提案 |
+| S1 | 分配失败边界：把脚本可控分配的系统性 abort 窗口缩到我方明确列出的范围 | **S1.1–S1.3 已完成，整批验收 2026-12-25 通过，随 v1.0.2 发布**；S1.4 spike 已完成（2026-12-28，结论见 [`s1.4-gc-spike.md`](s1.4-gc-spike.md)，需公开 `Gc::try_new`，本批不实施；提案 [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md)） |
+| S2 | 大索引数组：超限索引的溢出表示与内存记账，先测后改 | **已完成 2026-12-28**（S2.1–S2.4，记录见本节 S2 完成记录与 [`s2-overflow-design.md`](s2-overflow-design.md)） |
 | S3 | 两个工程门禁：可选 feature 的 clippy，以及 `Interp::execute` 体积守卫 | 提案 |
-| S4 | test262 重钉：先在隔离 checkout 试跑和分类，再决定是否修、是否换 pin | 提案；先试验，不预承诺 |
+| S4 | test262 重钉：先在隔离 checkout 试跑和分类，再决定是否修、是否换 pin | **试跑与分类已完成 2026-12-28，不换 pin**（记录见本文 S4 完成记录与 [`s4-test262-repin-trial.md`](s4-test262-repin-trial.md)）；后续是否修是单独的决定 |
 
 S1、S2、S3 相互独立，可按授权顺序调整。S4 依赖一次完整的试跑，放在 S3 之后更稳妥：
 S3 的 feature 门禁会先让可选构建的检查可信。S0 是它们共同建议的起点，但不是技术依赖；
@@ -129,7 +133,7 @@ S3 的 feature 门禁会先让可选构建的检查可信。S0 是它们共同�
 - 已发布包与 tag 内的旧 README、源码注释及 bench 表述不可修改，只能在 `main` 修正；
   GitHub release notes 中的 bench 错误已更正。
 
-## S1 — 分配失败边界（S1.1–S1.3 已完成，整批验收通过；S1.4 未授权）
+## S1 — 分配失败边界（S1.1–S1.3 已完成，整批验收通过；S1.4 spike 已完成，未实施）
 
 ### 问题
 
@@ -201,8 +205,9 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   只做小分配的调用不会消耗注入窗口。
 - 生产库/API：没有新增全局分配器、运行期开关或公开 API，没有修改引擎语义、
   `ARRAY_ELEMENT_LIMIT`、heap 记账或 test262 skip；`./scripts/check.sh` exit 0。
-- **S1 整批验收仍未完成**：S1.3 仍在进行、S1.4 未授权，C1 的 `Gc::new` 仍是明确的保留
-  abort 边界。当时只有 padStart 的第一个 buffer 经过注入实测，其余分类是代码审计。
+- **S1 整批验收仍未完成**（S1.1–S1.2 完成当时的状态）：S1.3 仍在进行，C1 的 `Gc::new` 仍是
+  明确的保留 abort 边界。当时只有 padStart 的第一个 buffer 经过注入实测，其余分类是代码
+  审计。S1.3 与整批验收见下方记录。
 
 ### S1.3 完成记录（C2–C10 已完成）
 
@@ -327,9 +332,26 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   bjson 宿主路径）仍是明确的 abort 边界，见 `docs/s1-allocation-inventory.md`。
 - 门禁：`./scripts/check.sh` exit 0（日志 `/tmp/v1.0.2-check.log`）；`verify-claims` 47/47、
   `api-surface` 4194 promised + 1180 internal（promised 不变）、`git diff --check` 通过。
-- **S1 整批验收通过，随 v1.0.2 发布；S1.4 与 S2–S4 既未授权，也未开始。**
+- **S1 整批验收通过，随 v1.0.2 发布。** S1.4 spike 随后于 2026-12-28 获授权并完成，见
+  [`s1.4-gc-spike.md`](s1.4-gc-spike.md)。
 
-## S2 — 大索引数组的溢出表示（提案）
+### S1.4 完成记录（2026-12-28）
+
+- **范围**：`Gc::new` 的 `Box` 能否改成可失败分配、能否构造前预留下、失败后引用计数与
+  `Heap` 不变量能否保持；不改引擎、不动 API。
+- **结论**：技术上可行；失败不变量在模型 spike
+  （[`spikes/s1_4_gc_box.rs`](spikes/s1_4_gc_box.rs)）里得到验证（盒分配失败与登记失败都不
+  改 `live`/`allocated`/槽位，值被丢弃一次；`alloc+null 检查` 与 `Box::new` 同为 9.63 ns/次）；
+  “先查预算”不可行；`Box::try_new` 在 rustc 1.100.1 仍 unstable。引擎里直接 `Gc::new` 44 处、
+  经 `.string()`/`.new_object()` 等构造函数间接调用 645 处（共 692 处），要落地必须新增
+  公开 `Gc::try_new` 并改构造函数签名或加隐藏 `try_*` 变体。
+- **决定**：本批不实施；C1 仍是明确的保留 abort 边界（`--memory-limit` 下对象循环仍可由
+  `check_memory` 给可 catch 的 `InternalError`，但分配器真正返回 null 时仍 abort，不写成
+  “不会 OOM abort”）。API 提案已单独写成
+  [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md)，未批准、未改
+  `docs/api-surface.txt`（promised 4194 不变）。
+
+## S2 — 大索引数组的溢出表示（已完成 2026-12-28）
 
 ### 问题
 
@@ -379,6 +401,67 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
 - 降低 `ARRAY_ELEMENT_LIMIT`、把溢出条目塞进另一个同样线性扫描的表，都是已经知道会
   重现问题或只是改名的路线，不采用。
 
+### S2 完成记录（2026-12-28，S2.1–S2.4）
+
+**范围：只改超限索引（`>= ARRAY_ELEMENT_LIMIT = 1 << 24`）的数组存储与记账；稠密路径、
+`ARRAY_ELEMENT_LIMIT`、普通对象属性表、`props` 的类型与公开 API 均未改。**
+
+- **S2.1 复现**（见 [`s2-overflow-design.md`](s2-overflow-design.md) §S2.1）：
+  `a[(1<<24)+1+i] = i`，N=2000/4000/8000/16000 墙钟 39/124/459/1816 ms（3.2×–4.0×）；
+  `--memory-limit 2M` 下 15000 次高索引写入完整跑完、exit 0，`-d` 看不到它；
+  N=100000 时 74.66 s。
+- **S2.2 设计**（同上 §S2.2）：`ObjectData.overflow: BTreeMap<u32, Property>`（`pub(crate)`，
+  不进 promised API）；按索引有序、`range`/`split_off` 为 O(log n)，属性描述符仍是完整
+  `Property`，不新增第二套属性类型；与 `props` 同名数值键的兼容规则、`OwnPropertyKeys`
+  顺序、`seal`/`freeze`/`preventExtensions`、`length` 截断与字符串属性的区分逐项记录。
+- **S2.3 记账**：`OVERFLOW_ENTRY_BYTES = size_of::<(u32, Property)>()` 作为建模槽位大小，
+  同时用于 heap 记账与 `-d` 报告（两者不会各说各话）。全部引擎写入口改为带 `&Heap` 的
+  `try_define_key` / `try_define_data_key` / `try_create_data_property_key` /
+  `define_function_property`（共 24 处调用点），新建溢出条目
+  `heap.adjust_payload(+OVERFLOW_ENTRY_BYTES)`；`delete_key_accounted` 删除与
+  `array_set_length`/`array_truncate` 的 `drop_overflow_above`（`split_off`）按移除条数退回；
+  `JsObject::external_bytes` 的 Array 分支加上 `overflow.len() * OVERFLOW_ENTRY_BYTES`，
+  使 register/释放与增量记账对称；`JsObject::props_len` 把溢出条目计入（内联缓存的
+  “没有新增属性”守卫不会漏掉它）。**公开的 total 入口**（`define_key`、
+  `create_data_property_key`、`delete_key` 等不带 heap 的 API）签名不变且不创建溢出条目
+  （`try_define_key_inner` 只在 `heap: Some` 时走溢出表），因此不存在“记账时没加、释放时
+  却被减”的条目；脚本可达的全部写/删入口都经带 heap 的入口。`-d` 的 `properties` 行把
+  溢出条目计入 `prop_count` 与 `prop_size`，但不加入 `malloc_size` 的 `prop_bytes` 补项
+  （它们已在 `heap.allocated_bytes()` 内，不重复计数）。
+- **S2.4 实现与回归**：
+  - 读/查/枚举/查找全部不线性扫描溢出表：`own_property_key`、`has_own_key`、
+    `write_value_key`、`property_entries`、`own_keys`/`own_enumerable_keys`/
+    `own_property_keys`/`own_property_keys_in_definition_order`、
+    `first/last_present_at_or_above`、`first/last_undeletable_at_or_above`、
+    `lowest_table_index_at_or_above`、`scan_indexed_own_property`。
+  - 修掉两处随溢出条目出现的二次形状：`property_entries` 追加时扫 `out`（改扫 `props`）、
+    `object_own_property_keys` 的 `numeric.contains`（改 `sort + dedup`）。
+  - 新增 [`crates/quickjs-pure/tests/overflow_array.rs`](../crates/quickjs-pure/tests/overflow_array.rs)
+    10 个测试：`OwnPropertyKeys`/`Object.keys`/`for…in`/`JSON` 顺序、空洞与 `delete`、
+    `length` 截断、访问器与属性描述符、`seal`/`freeze`/`preventExtensions`、非规范数字串
+    与字符串属性共存、写入与枚举的非二次增长（N=2000 vs 8000）、`--memory-limit 4M` 下
+    200000 次高索引写入被 catch 为 `InternalError: out of memory` 且脚本存活、`-d`
+    `prop_count` 精确 +100 且 `properties` 行不超过总计、反复写入/删除/截断后报告仍自洽。
+  - 同机前后微基准（`/tmp/s21_bench.js`，`--release` 的 `qjs`，`Date.now()`）：
+    N=2000/4000/8000/16000 墙钟 **3 / 6 / 9 / 23 ms**（改前 39 / 124 / 459 / 1816 ms），
+    RSS 9060/9360/9808/10700 KB（改前 12064/12952/14032 KB）；`Object.keys` N=2000→32000
+    为 2/2/3/6/11 ms；`malloc` 次数 N=2000→16000 为 22618→108949（近似线性，改前
+    23342→107342，同为线性；瓶颈原是线性查找）。`--memory-limit 4M` 下 20 万次写入在
+    16,837,052 长度处抛出可 catch 的 `InternalError: out of memory`、exit 0，改前 15 万次
+    就完整跑完且 exit 0。
+  - 验收：`./scripts/check.sh` exit 0（日志 `/tmp/s2-check.log`）；`api-surface.py --check`
+    4194 promised + 1180 internal 不变；`verify-claims.py` 47/47；`git diff --check` 干净。
+    默认 `test/built-ins` 18406/18406、`test/language` 23740/23740；`test/staging`
+    1348/1384（36 fail，与 v1.0.2 基线相同）；`QJS_EXPERIMENTAL=1` 的 `intl402`
+    3386/3394（8 条已知 CLDR 缺口）、`built-ins` 23040/23040、`staging` 1350/1387
+    （37 fail，与基线相同）。
+  - `BENCH_REPEAT=3 ./scripts/bench.sh --assert`：**① 14/14 通过**（最低
+    `property:polymorphic` 0.15×，最高 `dispatch:empty-loop` 0.76×，`array:indexed`
+    0.16×、`array:push` 0.17×、`array:map` 0.16×、`object:allocate` 0.32×）；**③ exit 4**
+    （2 条低于记录值：`dispatch:empty-loop` 0.76× / 记录 0.92×、`string:concat` 0.62× /
+    记录 0.76×，与 1.0.0 验收时记录的同样是这两条；③ 已豁免为 1.0 门禁、仅作诊断，**不
+    写成通过**）。
+
 ## S3 — 可选 feature 门禁与 `Interp::execute` 体积守卫（提案）
 
 这一批不改变引擎行为，目标是把两个已经出现过的“看不到”变成能失败的检查。
@@ -417,7 +500,7 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
 验收：要么有在门禁中运行、并且能对超额增长失败的检查；要么有可重放的测量和“不设硬门禁”
 的书面理由。无论哪种，后续修改循环体时都要留下实际测量的说明。
 
-## S4 — test262 重钉试验（提案，先试跑再决定）
+## S4 — test262 重钉试验（试跑与分类已完成 2026-12-28；不换 pin）
 
 现在的 100% 是**对钉住的 test262 提交** `380d42b73e` 的 100%。新测试、新的提案和新的
 规范文字不在里面。S4 不是立即换 pin，更不是追着把每个新提案都实现；它只回答“从旧 pin
@@ -452,6 +535,32 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
 与基线一致、全部门禁通过。若不换，也必须留下分类结果、决定和理由，避免下一次重新做
 同样的试跑。
 
+### S4 完成记录（2026-12-28，不换 pin）
+
+逐条分类与决定见 [`s4-test262-repin-trial.md`](s4-test262-repin-trial.md)。摘要：
+
+- 隔离 checkout `/tmp/test262-new` @ `3bdf15a6e251c469fea90cc613486b84272785a7`
+  （2026-12-20 提交），现有基线 checkout（`380d42b7`）与 pin 未动。
+- 新 pin：`test/built-ins` **18490/18506**（16 FAIL、5502 SKIP）——新增 112 个文件：
+  84 PASS / 16 FAIL / 12 SKIP；`test/language` **23893/23895**（2 FAIL、92 SKIP）——
+  新增 155 个文件：153 PASS / 2 FAIL / 0 SKIP。**逐用例对比 0 回退**，无文件删除。
+- 分类：**真失败 7 条**（参考实现通过）——
+  `Array/length/set-index-non-extensible.js`（不可扩展数组 `Reflect.set` 应返回 `false`）、
+  `Iterator/prototype/drop/does-not-get-value-of-dropped-results.js`（`drop` 读取了被丢弃
+  结果的 `value`）、`Map|Object/groupBy/*` 3 条（回调抛错 / `ToPropertyKey` 抛错时未关闭
+  迭代器）、`String/prototype/substr/{length-to-int-err,start-and-length-as-numbers}.js`
+  （老 bug：未用 `ToIntegerOrInfinity(length)`，负数/小数 `length` 会在
+  `builtins/string.rs:733` 的 `text[start..end]` **panic**）；**两边都失败 11 条**——
+  `Array/prototype/sort/precise-length-1-no-access.js`、8 条
+  `RegExp/buffer-boundaries/*`（新提案 `regexp-buffer-boundaries`，runner 无 feature 标签
+  故记 FAIL）、2 条 `language/statements/continue/labeled-continue-label-set*.js`（新规范
+  label-set 检查，参考实现同样报 SyntaxError）；**新增 SKIP 12 条**（9 条
+  `Atomics/*/revalidate-range.js`、`SharedArrayBuffer/prototype/slice/zero-length-buffer.js`、
+  2 条 `Temporal/*`，均为未承诺 feature）。
+- **决定：不换 pin。** 理由：7 条真失败尚未修（含 1 个脚本可触发的 panic，均不是本轮
+  S1.4/S2 引入）、新测试含未承诺新提案且要表达为跳过需先审查 runner 判据。修复这 7 条是
+  后续单独的决定/批次；旧 pin 的数字与 `docs/test262-status.md`、基线文件保持不变。
+
 ## P5 明确不排期的事
 
 | 项目 | 为什么不在 P5 |
@@ -465,9 +574,11 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
 
 ## 建议的下一步
 
-1. **S0、S1.1–S1.3 已完成，S1 整批验收通过并随 v1.0.2 发布。** 下一步若继续 S1，只剩
-   S1.4 的 `Gc` spike，需单独决定授权；它不能和已完成的 S1.3 捆绑，也不因为 S1.3 完成而
-   自动开始。
-2. S2–S4 仍按批讨论；S4 是独立的测试集试验，不自动变成换 pin 或实现新提案。
-3. 在这期间，保持 `docs/api-surface.txt`、test262 跳过判据和 NFR-2 的历史记录不动。
+1. **S0、S1.1–S1.3 已完成，S1 整批验收通过并随 v1.0.2 发布；2026-12-28 又完成了
+   S1.4 spike（提案，不实施）、S2（已实现）与 S4 试跑/分类（不换 pin）。**
+2. 下一步的候选都是单独决定：S1.4 的公开 `Gc::try_new` 是否实施；S3（可选 feature
+   clippy 矩阵 + `Interp::execute` 体积守卫）；S4 分类出的 7 条真失败是否立项修（其中
+   `substr` 的 `length` 转换缺陷含脚本可触发的 panic）；都未授权，不自动开始。
+3. S4 是独立的测试集试验，不自动变成换 pin 或实现新提案。
+4. 在这期间，保持 `docs/api-surface.txt`、test262 跳过判据和 NFR-2 的历史记录不动。
    任何新增公开 API、分母变化或发布动作都单独决定。
