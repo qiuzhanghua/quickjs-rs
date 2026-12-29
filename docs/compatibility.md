@@ -140,6 +140,17 @@ C11/C12 remain declared abort boundaries — see
 exports), and no test262 number; the `1.0.0` evidence above remains the record for
 condition 5.
 
+The `1.1.0` release (2026-12-29) is the P5 wrap-up **minor**: it adds public API — `js_gc::Gc::try_new`
+and `#[non_exhaustive] GcAllocError` (approved separately in
+[`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md)) — plus the overflow storage for
+large-index arrays, two engineering gates, and seven test262 fixes from the re-pin trial (the
+pin stays `380d42b7`). A minor is what the promise above allows here: the 1.0 compatibility rule
+forbids *removing, renaming or tightening* promised items without a major version, and this
+release changes none of the 4194 promised items from 1.0.0 — it only adds. The promised count is
+now **4197** and the internal half 1230 (was 1180); the C ABI is still 223 exports, and the
+test262 numbers are unchanged from `1.0.2`. `Gc::new` (C1) and C11/C12 remain declared abort
+boundaries. The release is verified in [`../handoff.md`](../handoff.md).
+
 The older NFR-9 debug-surface item is closed as well: `-T`/`--trace` was wired to
 the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.
 It prints the reference compiler's own text, and
@@ -151,17 +162,17 @@ file.
 
 ## The crates, and what each one is for
 
-The initial 1.0 release was `1.0.0` on 2026-12-23; the current 1.0 patch is `1.0.2`.
+The initial 1.0 release was `1.0.0` on 2026-12-23; the current release is `1.1.0`.
 
-| crate | current 1.0 patch | what it is |
+| crate | current release | what it is |
 |---|---|---|
-| [`quickjs-pure`](https://crates.io/crates/quickjs-pure) | **1.0.2** | the engine; the crate almost everyone wants |
-| [`quickjs-capi`](https://crates.io/crates/quickjs-capi) | **1.0.2** | the C ABI, for hosts written in C or bound from Go/Python |
-| [`quickjs-regexp`](https://crates.io/crates/quickjs-regexp) | **1.0.2** | `RegExp`; usable alone, and the reason the compiler can validate a literal |
-| [`quickjs-parse`](https://crates.io/crates/quickjs-parse) | **1.0.2** | lexer, AST and parser |
-| [`quickjs-compile`](https://crates.io/crates/quickjs-compile) | **1.0.2** | AST to bytecode |
-| [`quickjs-gc`](https://crates.io/crates/quickjs-gc) | **1.0.2** | reference counting with cycle collection |
-| [`quickjs-intl`](https://crates.io/crates/quickjs-intl) | **1.0.2** | the locale and `Temporal` data layer; the one crate allowed a third-party dependency, and **both features are off by default** |
+| [`quickjs-pure`](https://crates.io/crates/quickjs-pure) | **1.1.0** | the engine; the crate almost everyone wants |
+| [`quickjs-capi`](https://crates.io/crates/quickjs-capi) | **1.1.0** | the C ABI, for hosts written in C or bound from Go/Python |
+| [`quickjs-regexp`](https://crates.io/crates/quickjs-regexp) | **1.1.0** | `RegExp`; usable alone, and the reason the compiler can validate a literal |
+| [`quickjs-parse`](https://crates.io/crates/quickjs-parse) | **1.1.0** | lexer, AST and parser |
+| [`quickjs-compile`](https://crates.io/crates/quickjs-compile) | **1.1.0** | AST to bytecode |
+| [`quickjs-gc`](https://crates.io/crates/quickjs-gc) | **1.1.0** | reference counting with cycle collection |
+| [`quickjs-intl`](https://crates.io/crates/quickjs-intl) | **1.1.0** | the locale and `Temporal` data layer; the one crate allowed a third-party dependency, and **both features are off by default** |
 | `quickjs-host` | no — not published | the `std`/`os` module layer of the CLI |
 | `quickjs-aot` | no — not published | ahead-of-time bytecode, unfinished |
 | `quickjs-cli` | no — not published | the `qjs` stand-in |

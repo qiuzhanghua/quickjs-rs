@@ -14,7 +14,7 @@
 - 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
 - 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15、S2 在 v0.29.16、S3 在 v0.29.17 完成）
 - 🎯 P4 的拆解与验收：[`docs/p4-plan.md`](docs/p4-plan.md)（NFR-2 的 0.15× 收口；S1 在 v0.29.18 完成，S2 对 11 条低于 0.25× 的用例做成本测量，v0.29.19 判定 no-go、S3 未授权；NFR-2 ③ 于 2026-12-23 正式豁免为 1.0 门禁，仅作诊断）
-- 🧱 P5 的拆解与记录：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，已完成；S1.1–S1.3 随 v1.0.2 发布；S1.4 `Gc::try_new` 已按提案落地；S2 大索引数组溢出存储已完成；S3 可选 feature clippy 矩阵与 `Interp::execute` 体积门禁已完成；S4 test262 重钉试跑已完成、不换 pin，试跑发现的 7 条真失败已修。S1 清单见 [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）
+- 🧱 P5 的拆解与记录：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，已完成；S1.1–S1.3 随 v1.0.2 发布；S1.4 `Gc::try_new`、S2 大索引数组溢出存储、S3 可选 feature clippy 矩阵与 `Interp::execute` 体积门禁、S4 test262 重钉试跑与 7 条真失败修复均随 **v1.1.0** 发布（不换 pin）；S1 清单见 [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）
 
 > **1.0 状态（2026-12-23）**：API 已冻结（1.0.0 时的基线 4194 个 promised items；S1.4 按
 > 单独批准的提案新增 `Gc::try_new` / `GcAllocError`，现为 4197 promised / 1230 internal，见
@@ -35,6 +35,19 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **v1.1.0**（minor，**P5 收尾版**）—— **新增 `Gc::try_new` / `GcAllocError`，大索引数组改走溢出表，两个工程门禁与 7 条 test262 真失败修复。**
+  `js_gc::Gc::try_new(heap, value) -> Result<Gc<T>, GcAllocError>` 与 `#[non_exhaustive] enum
+  GcAllocError { BoxAllocation, HeapRegistry }` 按 [`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md)
+  落地；引擎里的对象盒构造走隐藏的 `try_*` 构造点，分配失败是可 catch 的
+  `InternalError: out of memory`；`Gc::new` 签名不变。promised API 4194 → **4197**、internal
+  1180 → **1230**，已承诺项一项未删改（所以本版取 minor），C ABI 的 223 个导出不变；`Gc::new`
+  与 C11/C12 仍是 [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) 列出的保留
+  abort 边界。`>= ARRAY_ELEMENT_LIMIT` 的数组索引存进 `ObjectData.overflow` 并按条目计入 heap，
+  纳入 `--memory-limit`。门禁新增 `intl`/`temporal`/`intl,temporal` 三个 clippy 组合与
+  `scripts/execute-size.py` 的 +2% 符号字节门禁。test262 重钉试跑决定**不换 pin**（仍是
+  `380d42b7`），试跑发现的 7 条真失败已修；默认 `built-ins` 18406/18406、`language` 23740/23740、
+  `staging` 1348/1384（parity gap 0）、`intl402` 3386/3394 逐用例不变。发布链验证记录见
+  [`handoff.md`](handoff.md)。
 - 📌 **v1.0.2**（patch，**分配失败边界版**）—— **P5 S1.3 把脚本可放大的系统性分配改成可 catch 的 `InternalError`。**
   C2 稠密数组、C3 属性表、C4 `Map`/`Set`、C5 字符串、C6 解析、C7 编译、C8 RegExp、
   C9 批量临时数组、C10 调用帧/参数的分配失败不再是宿主 abort；生效范围与保留边界

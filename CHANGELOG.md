@@ -1,7 +1,12 @@
-## 未发布（1.0.2 之后，main）
+## v1.1.0 — 2026-12-29
 
-**P5 收尾：S1.4 `Gc::try_new`、S2 大索引数组溢出存储、S3 两个工程门禁、S4 的 7 条 test262
-真失败。** 没有版本号变更，没有发布动作，test262 pin 仍是 `380d42b7`。
+**1.1.0：P5 收尾——`Gc::try_new`、大索引数组溢出存储、两个工程门禁与 7 条 test262 真失败修复。**
+
+**minor**：这是 1.0 之后第一个带公开 API 增量的版本。1.0 的兼容承诺只禁止在没有 major 的
+情况下删除、改名或收紧已承诺项；本版**只新增** `Gc::try_new` 与 `GcAllocError`（按
+[`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md) 单独批准的提案），
+已承诺的 4194 项签名、语义与 C ABI 的 223 个导出一项未动，所以按兼容规则取 minor。
+test262 pin 仍是 `380d42b7`，两个主套件与 `staging`/`intl402` 的逐用例结果不变。
 
 ### 改了什么
 
@@ -24,13 +29,14 @@
   附加组合（加默认共四个），CI 新增 `clippy-features` 矩阵 job；`scripts/execute-size.py` +
   `scripts/execute-size.txt` 把 release 二进制里 `Interp::{execute, execute_bytecode,
   execute_fused, execute_instruction}` 的符号字节数（rustc 1.100.1：471 / 10406 / 2766 /
-  44163）做成 +2% 硬门禁，超限 exit 1 并打印旧值/新值/如何重录。
+  44181）做成 +2% 硬门禁，超限 exit 1 并打印旧值/新值/如何重录。
 - **S4 真失败修复**：`String.prototype.substr` 的 `length` 改 `ToIntegerOrInfinity` 并夹取
   （修 `''.substr(0, {valueOf(){throw}})` 不转换与 `'abc'.substr(1, Infinity)` 的 panic）；
   `Reflect.set` 对不可扩展数组答 `false`（`set_property_with_key_receiver_aware` 改
   `JsResult<bool>`）；`Object|Map.groupBy` 的回调/`ToPropertyKey` 抛错走
   `IfAbruptCloseIterator`；`Iterator.prototype.drop` 不读被丢弃结果的 `value`。新增
   `crates/quickjs-pure/tests/s4_fixes.rs`（4 个测试）。
+- 版本与内部依赖 pin 从 1.0.2 升到 1.1.0；五个 crate README 的安装示例同步。
 
 ### 验收
 
@@ -42,6 +48,9 @@
   `FAIL → PASS`。
 - `./scripts/check.sh` exit 0（含新 `execute-size.py` 门禁）；`verify-claims` 47/47；
   `api-surface.py --check` 4197 promised + 1230 internal。
+- 发布：annotated tag `v1.1.0`、[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.0)、
+  七个 crate 的 `1.1.0` 与干净安装冒烟的校验记录写在 [`handoff.md`](handoff.md) §0 与 §2
+  （由发布后的单独文档提交补上）。
 
 ## v1.0.2 — 2026-12-25
 

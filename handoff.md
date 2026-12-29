@@ -6,14 +6,19 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v1.0.2**（2026-12-25：P5 S1.3 分配失败边界 patch；发布提交 `f7c00b3`，
-  annotated tag `v1.0.2`；GitHub release、七个 crate 与干净安装冒烟均已校验，验证记录
-  见下方与 `/tmp/v1.0.2-*.log`）。它把 C2–C10 的脚本可放大分配改为可 catch 的
-  `InternalError: out of memory`；公开 API（v1.0.2 发布时 4194 promised 不变；此后 S1.4 按
-  单独批准的提案新增 `Gc::try_new`/`GcAllocError`，现为 4197 promised / 1230 internal）、
-  C ABI（223 个导出不变）
-  与 test262 数字均不变（内部项 1125 → 1180），C1 `Gc::new` 与 C11/C12 仍是明确的保留
-  abort 边界（[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）。
+- **最后一个发布是 v1.1.0**（2026-12-29：P5 收尾 **minor**；annotated tag `v1.1.0`；GitHub
+  release、七个 crate 与干净安装冒烟均已校验，验证记录见下方与 `/tmp/v1.1.0-*.log`）。它把
+  2026-12-28/29 完成的 S1.4 `Gc::try_new`（按提案新增 `Gc::try_new` / `GcAllocError`，
+  promised 4194 → **4197**、internal 1180 → **1230**）、S2 大索引数组溢出存储、S3.1/S3.2
+  两个工程门禁与 S4 test262 重钉试跑里修掉的 7 条真失败一起发布；是 1.0 之后**第一个带公开
+  API 增量的版本**，取 minor 的理由是兼容承诺只禁止删除/改名/收紧已承诺项，本版只新增
+  （见 `docs/compatibility.md`）。C ABI（223 个导出不变）与 test262 数字均不变（pin 仍是
+  `380d42b7`），C1 `Gc::new` 与 C11/C12 仍是明确的保留 abort 边界
+  （[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）。
+- 上一个发布 **v1.0.2**（2026-12-25：P5 S1.3 分配失败边界 patch；发布提交 `f7c00b3`，
+  annotated tag `v1.0.2`；发布校验记录见下方与 `/tmp/v1.0.2-*.log`）把 C2–C10 的脚本可放大
+  分配改为可 catch 的 `InternalError: out of memory`；当时公开 API 4194 promised 不变、
+  C ABI 223 个导出不变、test262 数字不变（内部项 1125 → 1180）。
   **1.0.0 仍是第一个稳定版**（发布提交 `0345967`，annotated tag `v1.0.0`，条件 5 于
   2026-12-23 关闭）；1.0.1 是文档修正 patch。bench（2026-12-25 验收）① 14/14 至少 0.10×，
   最慢 `call:recursion` 0.14×、最快 `dispatch:empty-loop` 0.81×；③ **未通过**
@@ -28,15 +33,15 @@
   `docs/compatibility.md`；S1.4 落地后为 4197 / 1230）；五项关闭条件**已全部关闭**。
   发布链（第五项）于 2026-12-23
   获授权并完成验证，版本已发布为 `1.0.0`；`1.0.1` 是文档修正 patch；`1.0.2` 是 P5 S1.3
-  分配失败边界 patch，三者均已发布并验证。**P5：S0、S1.1–S1.3 已完成，S1 整批验收于
+  分配失败边界 patch；`1.1.0` 是 P5 收尾 minor，四者均已发布并验证。**P5：S0、S1.1–S1.3 已完成，S1 整批验收于
   2026-12-25 通过；2026-12-28 授权“按计划依次做”后，S1.4 已按提案落地（公开
   `Gc::try_new`，见 `docs/api-proposal-gc-try-new.md`），S2 溢出存储已完成
   （见 `docs/s2-overflow-design.md` 与 `docs/p5-plan.md` S2 完成记录），S4 test262 重钉
   试跑与分类已完成、决定**不换 pin**（见 `docs/s4-test262-repin-trial.md`）；S3.1/S3.2
-  于 2026-12-29 完成。**
-- 工作树：v1.0.2 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；`main` 与
-  `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。1.0.0 时的条件 5 与 1.0.1 的发布记录
-  也都是由发布后的文档提交补上，操作相同。
+  于 2026-12-29 完成。P5 的 S0–S4 到此全部完成，随 v1.1.0 发布。**
+- 工作树：v1.1.0 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；`main` 与
+  `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。1.0.0 时的条件 5 与 1.0.1/1.0.2 的
+  发布记录也都由发布后的文档提交补上，操作相同。
 - 发布校验（2026-12-25，v1.0.2）：annotated tag `v1.0.2`（对象
   `12a5ef0fcf058fcb5ce63bb846bf2aae99449c7a`）→ release commit
   `f7c00b3fba508857d2b793253b777e8bd371e751`，已推到 `gh` 与 `gitee`；GitHub release
@@ -78,7 +83,7 @@
   并运行通过，`quickjs-capi` 与 `quickjs-intl` 编译通过，cargo metadata 确认七个包来源均为
   crates.io（`/tmp/v1.0.1-install-smoke.log`）。当时 crates.io 的最新版本为 `1.0.1`，
   `quickjs-pure` 1.0.1 的 README Status 已为 `1.0 API frozen 2026-12-23.`；1.0.0 页面仍保留
-  旧 README，不能修改。当前最新版本是 1.0.2。
+  旧 README，不能修改。当前最新版本是 1.1.0。
 - 发布校验（2026-12-23，v1.0.0）：annotated tag `v1.0.0` → release commit `0345967`；
   GitHub release <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.0>；七个 crate
   的 crates.io API 逐项确认 `1.0.0` 且未 yank；干净安装冒烟在独立临时项目/独立
@@ -130,8 +135,9 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 **用户于 2026-12-23 明确授权完整 S0 发布**，发布提交 `0345967` 把版本、依赖 pin 与文档升到
 `1.0.0`，随后推送、运行 `scripts/release.sh` 并完成 tag、GitHub release、7 个 crate 与干净
 安装的验证。条件 5 由紧随其后的单独文档提交关闭。1.0.1 文档修正 patch 随后发布
-（发布提交 `8147aae`，annotated tag `v1.0.1`）。**P5 S1.1–S1.3 随后获授权并完成，S1 整批
-验收于 2026-12-25 通过，随 v1.0.2 发布**，`CHANGELOG` 顶部是 `## v1.0.2` 段。
+（发布提交 `8147aae`，annotated tag `v1.0.1`）。**P5 S1.3 随后获授权并完成，S1 整批
+验收于 2026-12-25 通过，随 v1.0.2 发布**；2026-12-28/29 完成的 S1.4、S2、S3、S4 随
+**v1.1.0** 发布，`CHANGELOG` 顶部是 `## v1.1.0` 段（P5 到此全部完成）。
 
 ## 2. 当前数字（已实测，非估算）
 
@@ -205,6 +211,7 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 | **v0.29.17** | **P3 S3：执行期与资源压力 fuzz，P3 完成**：默认 `runtime_fuzz` 用 30 个压力片段 + 96 个种子变异 case，加 4 条定向测试，覆盖内存/栈/interrupt 预算；修生成器/async 原生栈溢出、GC 深链递归释放、ArrayBuffer/TypedArray 记账与长度边界、bjson 反序列化 OOM 和 C 分配失败恢复；新增可选 `scripts/fuzz-execute.py` | `./scripts/check.sh` exit 0；bjson 10、symbols 31、gc 26（cycles 12 / deterministic 10 / trace 4）、limits 14、runtime_fuzz 5 passed；`test262`：built-ins 18406/18406、language 23740/23740、intl402 3386/3394 逐用例与 v0.29.16 +0/−0；staging 1348/1384（outcome 与 v0.29.15 基线相同，38 ours ahead、36 both-fail、parity gap 0）；1,000 case 执行 fuzz 0 findings |
 | **v0.29.18** | **P4 S1：`global:write` 收口，NFR-2 的 0.15× 阶段完成**：`put_global` 借用代码对象里固定不变的全局名，不再每次写入都克隆 `String`，普通 `var` 不再查 `lexical_consts`；没有 `with`/`eval` 环境时先走纯净全局写缓存，未命中回落完整路径。**没有引入 `unsafe`**，未改派发、取指、参数缓冲或帧缓存 | `./scripts/check.sh` exit 0；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 通过（`global:write` 428 → 330 ms、0.14× → **0.20×**，14/14 达 0.15×，③ 无回退）；`built-ins` 18406/18406、`language` 23740/23740、`intl402` 3386/3394（8 条已知 CLDR）；`staging` ours 1348/1384、ref 1310/1383，parity gap 0、ours ahead 38、both fail 36 |
 | **v0.29.19** | **P4 S2：11 条低于 0.25× 的成本测量与 no-go**：新增可重放的 records/分配/profile/成本脚本与两份 TSV，记录逐 case 的指令、周期、IPC、分配、墙钟、自耗和共享桶；按判据判 no-go，S3 未授权。**没有引擎改动**，`0.25×` 仍为 3/14 | `./scripts/check.sh` exit 0；`test262` built-ins 18406/18406、language 23740/23740、intl402 3386/3394（8 条已知 CLDR）、staging 1348/1384，四个套件逐用例与 v0.29.18 完全相同（parity gap 0）；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 本机多次 exit 4，最后一次完整运行 `dispatch:empty-loop` 0.75×（记录 0.92×）、`call:recursion` 0.16×（记录 0.20×）、`string:concat` 0.60×（记录 0.76×）低于容差下限，其余 11 条通过；v0.29.18 tag 同样重建 empty-loop 也是 0.76×，不是本版引擎回退；14/14 仍 ≥0.15×、`0.25×` 仍为 3/14 |
+| **v1.1.0** | **P5 收尾 minor**：按提案新增公开 `Gc::try_new` / `GcAllocError`（promised 4194 → **4197**、internal 1180 → **1230**）；`>= ARRAY_ELEMENT_LIMIT` 的数组索引改存 `ObjectData.overflow: BTreeMap` 并计入 heap 与 `--memory-limit`；`scripts/check.sh` 增 `intl`/`temporal`/`intl,temporal` 三个 clippy 组合 + CI `clippy-features` 矩阵 job、`scripts/execute-size.py` 的 +2% 符号字节硬门禁；修 S4 test262 重钉试跑里的 7 条真失败（`substr` length 转换与 panic、`Reflect.set` 不可扩展数组、`Object|Map.groupBy` 迭代器关闭、`Iterator.prototype.drop`），**不换 pin**。C ABI 223 个导出与 test262 数字不变 | annotated tag `v1.1.0`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.0)；七个 1.1.0 crate 未 yank；干净安装冒烟与 metadata 来源校验通过；默认 `built-ins` 18406/18406、`language` 23740/23740、`staging` 1348/1384（parity gap 0）、`intl402` 3386/3394 逐用例不变；隔离 checkout 3bdf15a6 重跑只有那 7 条 FAIL→PASS；bench ① 14/14 ≥0.10×、③ exit 4（豁免、仅作诊断）；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4197 promised + 1230 internal |
 | **v1.0.2** | **P5 S1.3：分配失败边界 patch**：C2 稠密数组、C3 属性表、C4 `Map`/`Set`、C5 字符串、C6 解析、C7 编译、C8 RegExp、C9 批量临时数组、C10 调用帧/参数的分配失败改为可 catch 的 `InternalError: out of memory`；公开 API/C ABI/test262 数字不变，内部项 1125 → 1180；C1 `Gc::new` 与 C11/C12 是保留 abort 边界 | 发布提交 `f7c00b3`，annotated tag `v1.0.2`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.2)；七个 1.0.2 crate 未 yank；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；S1 整批验收：两个主套件逐用例 +0/−0、staging parity gap 0、intl402 与实验模式无新增差异；bench ① 14/14 ≥0.10×、③ exit 4；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1180 internal |
 | **v1.0.1** | **文档修正 patch**：把 1.0.0 之后的 crate README/bench 文档更正装进发布包；没有引擎、公开 API、C ABI 或 test262 数字改动 | 发布提交 `8147aae`，annotated tag `v1.0.1`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.1)；七个 1.0.1 crate 未 yank；crates.io 最新版本 1.0.1，`quickjs-pure` 1.0.1 的 README Status 已是 `1.0 API frozen 2026-12-23.`；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1125 internal |
 | **v1.0.0** | **P5 S0：API 冻结后的第一个稳定版，条件 5 关闭**：API surface 冻结在 4194 promised / 1125 internal；C ABI 223 个导出不变；`Date.prototype.toTemporalInstant` 仅在 `temporal` + `--experimental` 可见；NFR-2 ③ 豁免为 1.0 门禁、仅作诊断 | 发布提交 `0345967`，annotated tag `v1.0.0`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.0)；七个 1.0.0 crate 未 yank；干净安装冒烟（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 cargo metadata 来源校验通过；`./scripts/check.sh` exit 0、API 4194 promised + 1125 internal、verify-claims 47/47；test262 口径与 v0.29.19 相同（built-ins 18406/18406、language 23740/23740、intl402 3386/3394、staging 1348/1384）；bench ① 14/14 ≥0.10×、最慢 0.14×，③ exit 4（2 条低于记录值）；已发布 tag/包内旧 bench 表述不可改，GitHub release notes 与 main 已更正 |
@@ -240,7 +247,8 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > `clippy-features` 矩阵 job）与 S3.2（`Interp::execute` 体积守卫，硬门禁）已完成**，并
 > 按用户决定修掉了 S4 的 7 条真失败（四处改动 + `tests/s4_fixes.rs`；同一 checkout 重跑
 > built-ins 18497/18506、language 23893/23895，逐用例只有那 7 条 FAIL→PASS；**仍不换
-> pin**）——见 `docs/p5-plan.md` S3 / S4 记录。没有版本号变更或发布动作。
+> pin**）——见 `docs/p5-plan.md` S3 / S4 记录。这批改动已随 **v1.1.0** 发布（发布提交与验证
+> 记录见 §2 的版本表与 §0）。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
@@ -926,6 +934,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   **S1 完成**（v0.29.18：`global:write` 0.14× → 0.20×，14/14 达到 0.15×，③ 无回退）。
   **S2 完成**（v0.29.19）：对 11 条低于 0.25× 的用例完成可复现成本测量并写 go/no-go；
   **判定 no-go，S3 未授权**。P4 固定清单到此结束。NFR-2 ② 已放弃；0.5× 不在 P4。
+- [x] **P5 收尾发布 v1.1.0**（2026-12-29）—— S1.4 + S2 + S3.1/S3.2 + S4 的 7 条真失败随本版
+  发布；发布提交与 annotated tag `v1.1.0`、GitHub release、七个 crate 的 1.1.0 与干净安装
+  冒烟、`./scripts/check.sh` exit 0 均已验证，记录见 §0/§2。
 - [x] **P5 S0：1.0.0 发布门**（[`docs/p5-plan.md`](docs/p5-plan.md)）—— 2026-12-23 授权并
   完成；发布提交 `0345967`、annotated tag `v1.0.0`、GitHub release、七个 crate 与干净
   安装冒烟均已验证，条件 5 关闭。
@@ -1145,14 +1156,17 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `<!-- nfr2-baseline Linux-x86_64 -->`（v0.17.47 口径），换机器必须重测并追加，别沿用。
   **当前这台 macOS arm64 上没有它自己的表**——`bench.sh --assert` 会回退到 Linux 那张，
   两个平台的数字不可比，要当真就得重测一张。
-- **稠密数组仍是 O(index) 的存储代价**：越过 `ARRAY_ELEMENT_LIMIT`（`2^24`）的索引
-  存成普通属性（正确，但属性表是线性扫描，成批写入会退化成 O(n²)）。参考实现用哈希表。
-  这是已登记的表示层缺口（`docs/test262-status.md` 4.22 末尾）。
+- **大索引数组已改走溢出表（v1.1.0，P5 S2）**：`>= ARRAY_ELEMENT_LIMIT` 的索引存进
+  `ObjectData.overflow: BTreeMap<u32, Property>`，按 `OVERFLOW_ENTRY_BYTES` 计入 heap 与 `-d`，
+  `--memory-limit` 现在会让 20 万次高索引写入抛可 catch 的 `InternalError: out of memory`；
+  N=16000 高索引写入 1816 ms → 23 ms。设计取舍见 `docs/s2-overflow-design.md`，回归在
+  `crates/quickjs-pure/tests/overflow_array.rs`。
 - **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— **窗口缩小了，
   没有关掉**。v0.25.0 起部分脚本可控容器走 `Interp::try_*`（先问 `--memory-limit`，再
   `try_reserve`，答 `InternalError: out of memory`）；**当前覆盖与未覆盖的完整清单见
   [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)**。仍会 abort 的包括
-  `Gc::new` 那一层（`Box` 失败仍走 `handle_alloc_error`）、以及任何没接上可失败入口的
+  `Gc::new`（签名为 1.0 承诺保持不变，委托 `Gc::try_new` 后 abort；需要可失败请直接用
+  `Gc::try_new`，v1.1.0 新增）、以及任何没接上可失败入口的
   `Vec`/`String`/`Box` 增长；`Array.sort` / `TypedArray` 的批量临时数组仍在审计。**S1.3 已完成 C2
   稠密数组元素扩容**：JS 可达的索引写入/`push`/
   `new Array` 走 `try_*`，失败为可 catch 的 `InternalError`；公开数组方法的外部直接调用
