@@ -149,7 +149,10 @@ forbids *removing, renaming or tightening* promised items without a major versio
 release changes none of the 4194 promised items from 1.0.0 — it only adds. The promised count is
 now **4197** and the internal half 1230 (was 1180); the C ABI is still 223 exports, and the
 test262 numbers are unchanged from `1.0.2`. `Gc::new` (C1) and C11/C12 remain declared abort
-boundaries. The release is verified in [`../handoff.md`](../handoff.md).
+boundaries. Release commit `907effd`, annotated tag `v1.1.0`, and GitHub release
+<https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.0> are in place; all seven crates
+are published at `1.1.0` and a clean-install smoke passed
+(see [`../handoff.md`](../handoff.md)).
 
 The older NFR-9 debug-surface item is closed as well: `-T`/`--trace` was wired to
 the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.

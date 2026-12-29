@@ -48,9 +48,9 @@ test262 pin 仍是 `380d42b7`，两个主套件与 `staging`/`intl402` 的逐用
   `FAIL → PASS`。
 - `./scripts/check.sh` exit 0（含新 `execute-size.py` 门禁）；`verify-claims` 47/47；
   `api-surface.py --check` 4197 promised + 1230 internal。
-- 发布：annotated tag `v1.1.0`、[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.0)、
-  七个 crate 的 `1.1.0` 与干净安装冒烟的校验记录写在 [`handoff.md`](handoff.md) §0 与 §2
-  （由发布后的单独文档提交补上）。
+- 发布：发布提交 `907effd`，annotated tag `v1.1.0`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.0)；
+  七个 crate 的 `1.1.0` 均未 yank，干净安装冒烟与 metadata 来源校验通过，验证记录见
+  [`handoff.md`](handoff.md) §0 与 §2。
 
 ## v1.0.2 — 2026-12-25
 
