@@ -64,7 +64,7 @@ syntax error instead of overflowing the stack.
 <!-- generated:capability -->
 | | measured | value |
 |---|---|---|
-| test262 `test/language` (syntax, early errors, evaluation) | runnable | **23740/23740** (100.0%) |
+| test262 `test/language` (syntax, early errors, evaluation) | runnable | **23893/23895** (99.99%) |
 <!-- /generated:capability -->
 
 ## Status

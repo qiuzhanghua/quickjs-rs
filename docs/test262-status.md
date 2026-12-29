@@ -1,7 +1,7 @@
 # test262 现状（基线测量）
 
-测量时间：**v0.14.1 发布前重新冻结基线（2026-12-03）**；v0.13.1 那次是 2026-12-02，
-**v0.14.0 没有重新冻结**（那一版不测 test262，见下面的「当前可运行通过率」）
+测量时间：**换 pin 后的整套基线重录（2026-12-29，test262 `3bdf15a6`）**；上一版是
+2026-12-03 的 v0.14.1 冻结（test262 `380d42b7`），v0.14.0 那一版不测 test262
 
 > 第 2 节的数字与入库的 `docs/test262-baseline.txt.gz` 是**同一份测量**，`scripts/verify-claims.py`
 > 拿它们俩互相校验，所以两者必须一起改。
@@ -13,7 +13,7 @@
 原基线：2026-11-22（提交 `4a30079`，最后一轮修复到 `93ecc32`，均在 v0.4.0 之后）
 
 **可复现**：逐用例结果已入库为 `docs/test262-baseline.txt.gz`（首行是 test262 提交号，其后
-23896 行 `PASS`/`FAIL`/`SKIP` + 用例名 + 跳过原因）。任何一次新跑都能和它做集合差分：
+24008 行 `PASS`/`FAIL`/`SKIP` + 用例名 + 跳过原因）。任何一次新跑都能和它做集合差分：
 
 ```sh
 TEST262_OUTCOMES=/tmp/now.txt ./scripts/test262.sh
@@ -65,19 +65,28 @@ test262 是标准自己的套件，`requirements.md` 本来就把"test262 对应
 
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
-| 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18406（100%）** | **23740（100%）** |
-| 可运行中失败 | **0** | **0** |
-| 跳过——引擎没这个功能 | 5202 | 70 |
+| 用例总数 | 24008 | 23987 |
+| **可运行中通过** | **18497（99.95%）** | **23893（99.99%）** |
+| 可运行中失败 | **9** | **2** |
+| 跳过——引擎没这个功能 | 5214 | 70 |
 | 跳过——runner 没这个能力 | 287 | 22 |
 | 跳过——用例与它自己引的规范矛盾 | 1 | 0 |
+
+> **这 9 条与 2 条都在换 pin 带来的新文件里，而且参考实现 `oracle/quickjs-master/qjs`
+> 在同一条上同样失败**（`3bdf15a6` 上逐条复核过）：8 条是 `RegExp/buffer-boundaries` 的新提案
+> `regexp-buffer-boundaries`（`\A` `\z` `\Z`，runner 还没有这个 feature 标签，所以记 FAIL
+> 而不是 SKIP）、1 条 `Array/prototype/sort/precise-length-1-no-access.js`（`length == 1` 的
+> 精确排序不得读下标 0）；language 的 2 条是 `labeled-continue-label-set{,-nested}.js`
+> （新规范的 label set，参考同样报 `SyntaxError: break/continue label not found`）。
+> **没有一条是我们单独失败**；旧 pin 的 18406 + 23740 条在 pin 换过之后逐条仍是 PASS
+> （0 回退）。下表的“100%”是上一版（`380d42b7`）的口径，原文保留在下面作为历史。
 
 > **这一节以前只报 `test/built-ins`，却把结论写成「全量 test262 99.99%」。** 那不是数字错，
 > 是口径错：`test/language` 有 24115 个文件，一个都没跑过，而 `test/built-ins` 的 100% 读起来
 > 像语言也实现了。实测之后它是 94.5%（1311 条失败）。两个数字现在都在页面上，且都不许
 > 单独引用——相加会让强的一半替弱的一半背书，这正是上一版做过的事。
 
-> 这一版的数字在 **Linux**、test262 `380d42b7` 上重测。
+> 这一版的数字在 **Linux**、test262 `3bdf15a6` 上重测（pin 从 `380d42b7` 换过来，换 pin 的整套基线重录见 §4.73）。
 >
 > **那条长期存在的「macOS 恒比 Linux 多 1 条」没有了。** 它记的是
 > `Array/S15.4_A1.1_T10`：macOS 上 `ulimit -v` 静默失效，那条用例本来就 PASS，Linux 上限制
@@ -113,19 +122,25 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 跳过不是"通过"，所以它单列。按原因：
 
+按原因的 **built-ins** 那一列（test262 `3bdf15a6`，2026-12-29）：
+
 | 原因 | 数量 |
 |---|---|
-| `feature:Temporal` | 4634 |
-| `feature:SharedArrayBuffer` | 215 |
+| `feature:Temporal` | 4636 |
+| `feature:SharedArrayBuffer` | 216 |
 | `runner: $262.createRealm` 未实现 | 167 |
 | `runner: $262.agent` 未实现 | 112 |
+| `feature:Atomics`（含 `.waitAsync` 48、`.pause` 5） | 286 |
 | `feature:ShadowRealm` | 61 |
-| `feature:Atomics`（含 `.waitAsync` 48、`.pause` 5） | 277 |
 | `feature:regexp-duplicate-named-groups` | 15 |
 | `runner: $262` 在模块用例中不可用（`AbstractModuleSource`） | 8 |
 | 用例与它自己引的规范矛盾（`test262-defect`，§4.69） | 1 |
 
-`runner:` 那 287 条是**本 runner 的缺口，不是引擎的**。Temporal（4634，含 8 条 Date）
+`language` 那 70 条 feature 跳过是 `tail-call-optimization` 34、`decorators` 24、
+`import-bytes` 5、`lone-surrogate-in-source-text` 4、`SharedArrayBuffer` 2、
+`source-phase-imports` 1；runner 22 条是 `$262.createRealm` 19 + `AbstractModuleSource` 3。
+
+`runner:` 那 287 条是**本 runner 的缺口，不是引擎的**。Temporal（4636，含 8 条 Date）
 占了跳过的 84%，这些用例需要编译期 `temporal` feature 与运行期 `--experimental`，默认构建
 不开启；M13 实现了 Temporal 命名空间，本轮补上 Date 方法，但默认门禁仍不解锁。这只是把
 "被 feature 挡住的"与"做了但坏了"分开。
@@ -149,13 +164,40 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 （`QJS_EXPERIMENTAL=1 ./scripts/test262.sh intl402`），而门禁用的默认构建里 `Intl`/`Temporal`
 都是 `undefined`。它们的数字记在这里，基线不动。
 
-`intl402`（M14 的范围，test262 `380d42b7`）：
+`intl402`（M14 的范围，test262 `3bdf15a6`，2026-12-29；`QJS_EXPERIMENTAL=1`）：
 
 | | 可运行 | 通过 | 失败 |
 |---|---|---|---|
-| 整个 `intl402` | 3394 | **3386** | 8 |
-| `intl402/Temporal/` 目录（M13 的范围） | 2051 | **2051** | 0 |
-| 目录外（M14 的范围） | 1343 | **1335** | 8 |
+| 整个 `intl402` | 3425（+11 skip） | **3402** | 23 |
+| `intl402/Temporal/` 目录（M13 的范围） | 2071 | **2063** | 8 |
+| 目录外（M14 的范围） | 1354（+11 skip） | **1339** | 15 |
+
+换 pin 前（`380d42b7`）是 3386/3394，余 8 条全是 ICU4X 2.4 缺的 CLDR 数据。换 pin 之后
+分母从 3394 涨到 3425（`intl402` 新增 31 个文件，21 PASS / 10 FAIL），**失败从 8 条变成
+23 条**，按来源分成三组：
+
+- **旧文件 + 新断言（5 条，`M`）**：`intl402/Temporal/{PlainDate,PlainDateTime,PlainMonthDay,
+  PlainYearMonth,ZonedDateTime}/from/islamic.js` 各加了一条 `Temporal.X.from("1500-01-01[u-ca=islamic]")`
+  应抛 `RangeError` 的断言。我们答的是 `Temporal` 接受 `islamic` 的字符串式日历标注（旧断言
+  用属性袋，那个路径是对的）；参考实现同样失败（`islamic-rgsa` 的姊妹测试它倒过了）。
+- **新文件里的失败（10 条）**：`NumberFormat/prototype/format/{intl-mathematical-bounds,
+  bound-format-stored-in-instance}.js`、`DateTimeFormat/prototype/format/bound-format-stored-in-instance.js`、
+  `Locale/prototype/getNumberingSystems/selected-outputs.js`、`PluralRules/prototype/select/{bigint,
+  string-rounding-mode}.js`、`selectRange/bigint.js`、`Temporal/ZonedDateTime/prototype/{equals,
+  since,until}/equal-time-zones-matching-*.js`。其中 **6 条参考实现同样失败**
+  （`DateTimeFormat/.../bound-format-stored-in-instance`、`getNumberingSystems/selected-outputs`、
+  `intl-mathematical-bounds`、`PluralRules/select/{bigint,string-rounding-mode}`、
+  `selectRange/bigint`），真正只有我们失败的 **4 条**是 `NumberFormat/.../bound-format-stored-in-instance`
+  与 3 条 `ZonedDateTime` 等时区分支。
+- **旧的 8 条 CLDR 缺口原样保留**（见下面的表）。
+
+对参考实现逐条分类（同一 `3bdf15a6`、`QJS_EXPERIMENTAL=1`）：参考 **31 fail**、我们 23 fail，
+**两边都失败 6 条**（都在新文件里），**只有我们失败（parity gap）17 条** = 换 pin 前就记着的
+8 条 CLDR 缺口（`NumberFormat.formatRange{,ToParts}` 3、`DateTimeFormat.formatRange{,ToParts}` 2、
+`Locale.getCalendars/region-priority` 1、`Locale.getTimeZones{,Sorted}` 2）+ 5 条 `islamic`
+（新增的字符串式日历断言）+ 3 条 `ZonedDateTime/equal-time-zones` + 1 条
+`NumberFormat/.../bound-format-stored-in-instance`（format getter 每次返回同一个绑定函数）。
+**这些是 pin 换了以后才看见的，不是新的引擎回退**：旧 pin 的 3386 条逐条仍 PASS。
 
 **M14 F 期在 v0.25.0 收口**：`Intl.Locale-info` 的七个 `getX` 落地
 （`getWeekInfo` / `getTextInfo` / `getHourCycles` / `getNumberingSystems` / `getCalendars` /
@@ -171,7 +213,8 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 toLocaleString` 走它——于是 **`intl402/Temporal` 2051/2051**，两个 Temporal 套件合起来
 **6677/6677**，与 test262 的用例总数相等（参考实现是 6664）。
 
-余下 **8** 条，每一条都指向 ICU4X 2.4 没有的那份 CLDR 数据，不是算法写错：
+换 pin 之前余下的 **8** 条（`380d42b7` 口径），每一条都指向 ICU4X 2.4 没有的那份
+CLDR 数据，不是算法写错；`3bdf15a6` 上这 8 条原样保留，另加 15 条（上面三组）：
 
 | 数量 | 用例 | 真因 |
 |---|---|---|
@@ -186,13 +229,13 @@ toLocaleString` 走它——于是 **`intl402/Temporal` 2051/2051**，两个 Tem
 
 **分母在 M13 A 期前后跳变过一次，读历史数字时要当心。** v0.22.0 记的是「958/1272」，
 那是 `Temporal` 还按 feature 跳过时的数；A 期接上 `temporal` feature 之后那 2051 条立刻
-进入可运行集，所以现在是 3394。**通过数只从 958 涨到 991（+1 `Instant` 的
+进入可运行集（现在 `3bdf15a6` 上是 3425）。**通过数只从 958 涨到 991（+1 `Instant` 的
 `toLocaleString`、+32 条带 Temporal feature 的），分母却涨了近三倍**——百分比从 75% 掉到
 29%，而引擎没变差。这是「解锁跳过条目」第三次以这种方式改变聚合指标（前两次见下面的
 跳过表段），所以这两个套件的数字**按 area 报，不报总百分比**。
 
-**基线文件不动**：它记的是**默认构建**（没有 `intl`/`temporal` feature）的 `test/built-ins`
-与 `test/language`，Temporal 那 4634 条在那边仍然是 `feature:Temporal` 跳过。所以
+**基线文件仍只记默认构建**：它记的是没有 `intl`/`temporal` feature 的 `test/built-ins`
+与 `test/language`，Temporal 那 4636 条在那边仍然是 `feature:Temporal` 跳过。所以
 `docs/test262-baseline.txt.gz` 与上面这张表**不同源**，`scripts/verify-claims.py` 只把
 §2 那两行和基线互校。
 
@@ -200,12 +243,22 @@ M14 的四个 D 期 area 都是 100%（`Collator` 64/64、`PluralRules` 52/52、
 `RelativeTimeFormat` 79/79）；`DateTimeFormat` 已经是 243/245（那 64 条带
 `features: [Temporal]` 的用例随 M13 B/D/E 期转绿了）。
 
-**实验模式（`QJS_EXPERIMENTAL=1`）下的同一把尺子**：2026-12-23 实测 `built-ins`
-**23040/23040**（0 fail、856 unsupported）。此前 `23032/23040` 的 8 条
-`Date/prototype/toTemporalInstant/*` 已全部通过；`Date.prototype.toTemporalInstant`
-在安装 `Temporal` 全局后定义到 `Date.prototype`，arity 为 0。`staging` 同次实测
-**1350/1387**（37 fail、100 skip），逐用例对参考实现分类后的 parity gap 是 **0**。这些
-数字同样不进默认基线；该方法只在 `temporal` feature 编译且运行期加 `--experimental` 时
+**实验模式（`QJS_EXPERIMENTAL=1`）下的同一把尺子**：换 pin 后（`3bdf15a6`，2026-12-29）
+实测 `built-ins` **23108/23142**（34 fail、866 unsupported）。换 pin 前（`380d42b7`，
+2026-12-23）是 23040/23040，此前 `Date/prototype/toTemporalInstant/*` 的 8 条已全部通过；
+`Date.prototype.toTemporalInstant` 在安装 `Temporal` 全局后定义到 `Date.prototype`，arity 为 0。
+`staging` 换 pin 后同次实测 **1350/1387**（37 fail：36 wrong + 1 hang，100 skip），与
+`380d42b7` 上逐用例完全相同，parity gap 仍是 **0**。
+换 pin 后的 34 条 fail 由三块组成：9 条 `RegExp/buffer-boundaries` + `Array/prototype/sort/
+precise-length-1-no-access`（默认构建同样失败，参考实现同样失败）、以及 **`Temporal` 的 25 条**。
+`built-ins/Temporal` 的分母 4626 → 4628（2 个新文件），另有 **11 个旧文件加了新断言**，25 条
+fail 全在这 11 个里：13 条只有我们失败（字符串里非法 IANA 时区标注 `[Bad/IANA/00]` / `[?]`
+没被拒绝、`rounding` 的字符串边界、missing-month 先于 out-of-range 的 TypeError/RangeError
+顺序、`MonthDay` 与时间的消歧），12 条我们与参考都失败；参考实现（`QJS_EXPERIMENTAL=1`）在
+同一目录 **4614/4628**（14 fail），即参考比我们多过的 2 条是
+`ZonedDateTime/prototype/{since,until}/rounding-at-limits.js`。
+`intl402/Temporal` 同次实测 **2063/2071**（8 fail，换 pin 前 2051/2051），参考 2058/2071（13 fail）。
+这些数字同样不进默认基线；该方法只在 `temporal` feature 编译且运行期加 `--experimental` 时
 存在，默认构建和默认运行期（即使编译了 feature 但不加 `--experimental`）下仍然没有它。
 
 
@@ -213,9 +266,10 @@ M14 的四个 D 期 area 都是 100%（`Collator` 64/64、`PluralRules` 52/52、
 
 按部件（仅可运行，取自 `docs/test262-baseline.txt.gz`，与第 2 节同一份测量）：
 
-**没有失败面。** `test/built-ins` 的可运行集 18406 条全过，64 个部件各自 0 失败
-（最大的五个是 Object 3409、Array 3067、RegExp 1854、TypedArray 1445、String 1218）。
-`test/language` 的 23740 条同样全过。
+**失败面只有换 pin 带进来的 11 条**（`3bdf15a6`，参考实现同败，见 §2 的边框说明）：
+`test/built-ins` 9 条 = 8 条 `RegExp/buffer-boundaries` + 1 条 `Array/prototype/sort/
+precise-length-1-no-access.js`；`test/language` 2 条 = `labeled-continue-label-set{,-nested}.js`。
+其余 18497 + 23893 条可运行用例全过。`380d42b7` 上是 18406/18406 与 23740/23740、无失败面。
 
 下面两张表是**历史记录**，写的是失败面曾经的样子；它们在 v0.18.1 归零之后就只作参照，
 不再描述当前状态。要判断某个形态是否还在，重跑 `TEST262_SIGNATURES=1`。
@@ -5264,3 +5318,103 @@ handler」的情况一个 `InternalError` 而不是悄悄把帧栈吃空。修�
 `returning_from_a_finally_closes_the_for_of_iterator`、
 `assigning_to_a_primitive_uses_the_primitive_as_receiver`（均在
 `crates/quickjs-pure/tests/builtins.rs`）。
+
+### 4.73 换 pin 的整套基线重录：test262 `380d42b7` → `3bdf15a6`（2026-12-29）
+
+P5 S4 的试跑与分类（[`s4-test262-repin-trial.md`](s4-test262-repin-trial.md)）判定不换 pin，
+7 条真失败随后修掉；**换 pin 本身是一个单独的决定，2026-12-29 由用户决定换、并把整套基线
+重录**。与 P2 里“清零 parity gap”那种逐条修复不同，这一次**没有改引擎**：所有变化都来自
+上游测试集，两组基线文件与文档数字按新的 checkout 重新量。
+
+**换的是哪一个提交。** 仓库里的 `tc39/test262` 从 `380d42b73e`（detached）切到
+`3bdf15a6e251c469fea90cc613486b84272785a7`（2026-12-20；上游 HEAD 2026-12-29 取到它）。
+checkout 仍是**完整克隆**（不是 sparse），`harness/` 43 个 `.js`、`test/built-ins` 24011
+个文件、`test/language` 24271 个、`test/staging` 1495 个、`test/intl402` 3436 个全在。
+两次 `qjs`/`test262` 都重新 `cargo build --release`（构建不是从旧二进制拿的）。
+`TEST262_PINNED_COMMIT` 未设置（`scripts/test262.sh` 只在显式给出时才校验），`test262.sh`
+打印的 `${TEST262_COMMIT}` 现在是 `3bdf15a6e2`。
+
+**跳过判据一条没动。** `MISSING_FEATURES`、`KNOWN_TEST262_DEFECTS`、`runner_gap` 的
+needle、`unimplemented_syntax` 的 `PROPOSALS` 都是原样：新提案
+`regexp-buffer-boundaries` 不在 `MISSING_FEATURES` 里，所以那 8 条是 **FAIL** 而不是 SKIP；
+`decorators`/`tail-call-optimization` 等旧条目原样。**没有为了换 pin 放宽任何一条**。
+
+#### 默认构建（两个主套件，进基线）
+
+| 套件 | `380d42b7` | `3bdf15a6` | 差值 | 新增文件里 PASS / FAIL / SKIP |
+|---|---|---|---|---|
+| `test/built-ins` | 18406 PASS / 0 FAIL / 5490 SKIP（23896） | **18497 / 9 / 5502（24008）** | +91 PASS / +9 FAIL / +12 SKIP | 112 个新文件：91 / 9 / 12 |
+| `test/language` | 23740 PASS / 0 FAIL / 92 SKIP（23832） | **23893 / 2 / 92（23987）** | +153 PASS / +2 FAIL | 155 个新文件：153 / 2 / 0 |
+
+- 上游在两次 checkout 之间改动 365 个文件：built-ins `A 112 / M 23`（另有 15 个从上个位置
+  移来的 `R100` 计在 112 里）、language `A 156`、staging `M 8`、intl402 `A 31 / M 14`
+  （`-M` 跟随改名）。**没有删除**。
+- **逐用例比较：0 回退。** 旧 pin 能跑的 18406 + 23740 条在 `3bdf15a6` 上全部仍是 PASS；
+  23 个被改过的 built-ins 老文件（如 `Atomics/exchange/bad-range.js`、`Date/prototype/
+  toISOString/*`、`String/prototype/matchAll/regexp-matchAll-not-callable.js`）的结果也没有一条
+  变化。`./scripts/test262-diff.py` 对旧基线只报告“112 / 155 only in the current run”，
+  `+0 fixed / −0 regressed`。
+- **这 11 条 FAIL 没有一条是我们单独失败**——参考实现 `oracle/quickjs-master/qjs` 在同一批
+  文件上同样失败：
+  - `RegExp/buffer-boundaries` 8 条（`slash-*` 6 + `syntax/u-mode.js`、`syntax/v-mode.js`）：
+    新提案 `\A` `\z` `\Z`；我们与参考都报语法错（参考是 `SyntaxError: invalid escape sequence
+    in regular expression`，我们是 `invalid regular expression: invalid escape`）；
+  - `Array/prototype/sort/precise-length-1-no-access.js` 1 条：`length == 1` 的精确排序不得读
+    下标 0，我们与参考都读了两次；
+  - `language/statements/continue/labeled-continue-label-set{,-nested}.js` 2 条：新规范的
+    label set（`a: b: for(…) { continue a; }`），我们报 `SyntaxError: continue must be inside
+    loop (label 'a')`，参考报 `SyntaxError: break/continue label not found`。
+- 新增 SKIP 12 条全是引擎侧的旧 feature 桶：`Atomics/*/revalidate-range.js` 9、`SharedArrayBuffer
+  /prototype/slice/zero-length-buffer.js` 1、`Temporal/*` 2（默认构建）。注意 `feature:Atomics`
+  从 277 涨到 **286**（+9），`SharedArrayBuffer` 215 → **216**，`Temporal` 4634 → **4636**。
+
+#### 不进基线的三块（`QJS_EXPERIMENTAL=1`，仅记录）
+
+| 口径 | `380d42b7` | `3bdf15a6` | 参考实现（`3bdf15a6`） |
+|---|---|---|---|
+| `test/staging`（默认构建） | 1348/1384（36 fail、103 skip） | **1348/1384**（36 fail、103 skip） | 1310/1383（73 fail），parity gap 0、ours ahead 38、both fail 36 |
+| 实验模式 `test/built-ins` | 23040/23040（0 fail、856 skip） | **23108/23142**（34 fail、866 skip） | `test/built-ins/Temporal` 4614/4628（14 fail） |
+| 实验模式 `test/staging` | 1350/1387（37 fail：36 wrong + 1 hang） | **1350/1387**（同上） | — |
+| `test/intl402` | 3386/3394（8 fail） | **3402/3425**（23 fail、11 skip） | 3394/3425（31 fail） |
+| ├ `intl402/Temporal` | 2051/2051 | **2063/2071**（8 fail） | 2058/2071（13 fail） |
+| └ 目录外 | 1335/1343（8 fail） | **1339/1354**（15 fail、11 skip） | 1336/1354（18 fail） |
+| `built-ins/Temporal`（=上表 34 里的 25 条那一块） | 4626/4626 | **4603/4628**（25 fail） | 4614/4628（14 fail） |
+
+- **staging 默认与实验模式两边都逐用例完全相同**（`test262-diff.py` 对 `/tmp/s2-staging.txt`
+  与 `/tmp/s2-exp-staging.txt` 均 `+0 / −0`）：上游那 8 个被改的 staged 文件不影响结果。
+- 实验模式 `built-ins` 的 34 条 = 上面 9 条两边同败 + **`Temporal` 25 条**。`Temporal` 的 25 条
+  全在 11 个被改过的旧文件里（2 个新文件 `skip-balance.js` / `argument-plaindate-limits.js`
+  在实验模式下都 **PASS**）。按 `TemporalHelpers` 里新加的字符串（`120000`、`11-18[?]`、
+  `1976-11[?]` 等）分三类：`argument-string-invalid` / `fields-string` 的非法 IANA 时区标注
+  （12 条，两边同败）、`time-designator-required-for-disambiguation` 的 `MonthDay` 与时间消歧
+  （8 条，我们报 `RangeError: Time is ambiguous with MonthDay`，参考通过）、
+  `calendarresolvefields-error-ordering` 的 TypeError 先于 RangeError（3 条，参考通过）、
+  `Duration/from/argument-duration-out-of-range`（1 条 2^64−1，参考通过）、
+  `ZonedDateTime/prototype/{since,until}/rounding-at-limits`（**只有参考失败** 2 条）。
+  只有我们失败的 13 条是 pin 带来的、**不是回退**（旧 pin 上 4626 条逐条仍 PASS）。
+- `intl402` 的 23 条：8 条老 CLDR 缺口（`NumberFormat.formatRange{,ToParts}` 3、
+  `DateTimeFormat.formatRange{,ToParts}/temporal-objects-resolved-time-zone` 2、
+  `Locale.getCalendars/region-priority` 1、`Locale.getTimeZones{,output-array-sorted}` 2）
+  + 5 条 `Temporal/…/from/islamic.js` 新加字符串式日历断言 + 6 条参考同样失败的新文件
+  （`bound-format-stored-in-instance` 2 里的 DateTimeFormat 那个、`getNumberingSystems/
+  selected-outputs`、`intl-mathematical-bounds`、`PluralRules` 的 3 条 bigint/rounding）
+  + 4 条只有我们失败（`NumberFormat/…/bound-format-stored-in-instance`、
+  `ZonedDateTime/prototype/{equals,since,until}/equal-time-zones-matching-*`）。
+  17 条 parity gap，31 条参考失败，6 条 both-fail。
+
+#### 换 pin 之后重录了什么
+
+- `docs/test262-baseline.txt.gz`（24008 行 + `# test262 3bdf15a6e2` 首行）与
+  `docs/test262-language-baseline.txt.gz`（23987 行 + 同首行），都由 `scripts/test262.sh`
+  的 `--outcomes` 直接产出（文件首行由脚本写入 test262 短 SHA），再用 `mtime=0` 的
+  `gzip.GzipFile` 重压（否则每次生成都是二进制 diff）。
+  - 首行来自 `TEST262_OUTCOMES` 文件的第一行，**不是**手抄；`scripts/test262.sh` 把
+    `# test262 <short-sha>` 写进去。
+- 旧 pin 的存档没有进仓库（旧基线 gz 被替换；旧数字保留在本文 §2 的边框、`CHANGELOG`
+  的 v1.1.0 段与 `docs/s4-test262-repin-trial.md`）。
+- `scripts/gen-capability-report.py` 的百分比从一位小数改成**两位**：一位小数会把
+  18497/18506 与 23893/23895 都印成 `100.0%`，而实际上各有 9 条和 2 条可运行失败。
+  `scripts/verify-claims.py` 对 `docs/compatibility.md` 的通过率也改成按文档公布的小数位
+  取整比较（以前固定一位），否则两位小数的 `99.95%` 与 `99.99%` 会被判错。
+- 新增的 11 条 FAIL **不**写进 `KNOWN_TEST262_DEFECTS`（那是“用例与规范矛盾”的证据桶，
+  这 11 条不是）；它们留在 FAIL 里，逐条原因写在本节。

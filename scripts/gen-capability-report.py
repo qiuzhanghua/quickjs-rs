@@ -196,7 +196,11 @@ def capi():
 
 
 def pct(passed, total):
-    return "—" if total == 0 else f"{100.0 * passed / total:.1f}%"
+    # Two decimals, not one: after the test262 re-pin `test/built-ins` is 18497/18506 and
+    # `test/language` 23893/23895. One decimal printed both as "100.0%" while nine and two
+    # runnable cases fail, which is the exact kind of rounding that turns a measured number
+    # into a false claim. The counts are printed next to the percentage either way.
+    return "—" if total == 0 else f"{100.0 * passed / total:.2f}%"
 
 
 def conformance_rows(t, lang):

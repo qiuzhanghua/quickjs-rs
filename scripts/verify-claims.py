@@ -376,12 +376,16 @@ def main():
             )
             if published is None:
                 continue
+            # Compare at the precision the document publishes: the re-pin left 9 and 2
+            # runnable failures, so a one-decimal "100.0%" would round a real failure away.
+            # The decimals of the published number set how the measurement is rounded.
+            digits = len(published.group(1).split(".")[1]) if "." in published.group(1) else 0
             percent = float(published.group(1))
-            measured = round(100.0 * passing / runnable, 1) if runnable else 100.0
+            measured = round(100.0 * passing / runnable, digits) if runnable else 100.0
             check(
                 f"compatibility {label} 通过率",
-                f"{percent:.1f}",
-                f"{measured:.1f}",
+                f"{percent:.{digits}f}",
+                f"{measured:.{digits}f}",
                 where="docs/compatibility.md",
             )
 

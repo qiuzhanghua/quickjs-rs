@@ -33,8 +33,8 @@ outlives its symbol. The gaps are named and reasoned below.
 | exported symbols | reference's own list | **223** |
 | verdicts | exact / partial / refusing | **196 / 17 / 10** |
 | header | `include/quickjs.h` in this package | **shipped** |
-| engine behind the ABI, `test/built-ins` | test262 runnable | **18406/18406** (100.0%) |
-| engine behind the ABI, `test/language` | test262 runnable | **23740/23740** (100.0%) |
+| engine behind the ABI, `test/built-ins` | test262 runnable | **18497/18506** (99.95%) |
+| engine behind the ABI, `test/language` | test262 runnable | **23893/23895** (99.99%) |
 <!-- /generated:capability -->
 
 ## Why this is not a shim
@@ -247,12 +247,3 @@ For an interrupt — "this script has run too long" — install the handler with
 *catchable* here (the reference makes it uncatchable), and a `catch` around the call therefore
 behaves differently. `JS_SetUncatchableException` is accepted and does nothing, which is
 honest rather than silent: a *pending* exception is already past every script `catch`.
-
-<!-- generated:capability -->
-| | measured | value |
-|---|---|---|
-| exported symbols | reference's own list | **146** |
-| verdicts | exact / partial / refusing | **120 / 15 / 11** |
-| header | `include/quickjs.h` in this package | **shipped** |
-| engine conformance behind the ABI | test262 runnable | **18351/18351** (100.0%) |
-<!-- /generated:capability -->

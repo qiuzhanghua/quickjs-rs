@@ -16,29 +16,29 @@ aggregate would let the stronger half carry the weaker one — which is what a p
 
 | | count |
 |---|---|
-| passing | **18406** |
-| failing | **0** |
-| runnable (the denominator) | **18406** |
-| skipped — engine feature absent | 5202 |
+| passing | **18497** |
+| failing | **9** |
+| runnable (the denominator) | **18506** |
+| skipped — engine feature absent | 5214 |
 | skipped — runner capability absent | 287 |
 | skipped — test contradicts its own spec citation | 1 |
-| total | 23896 |
+| total | 24008 |
 
-Pass rate over the runnable set: **100.0%**.
+Pass rate over the runnable set: **99.95%**.
 
 ### `test/language`
 
 | | count |
 |---|---|
-| passing | **23740** |
-| failing | **0** |
-| runnable (the denominator) | **23740** |
+| passing | **23893** |
+| failing | **2** |
+| runnable (the denominator) | **23895** |
 | skipped — engine feature absent | 70 |
 | skipped — runner capability absent | 22 |
 | skipped — test contradicts its own spec citation | 0 |
-| total | 23832 |
+| total | 23987 |
 
-Pass rate over the runnable set: **100.0%**.
+Pass rate over the runnable set: **99.99%**.
 
 ### Why each skip is not a pass
 
@@ -50,9 +50,9 @@ reference interpreter's default build, or deliberately out of scope:
 
 | feature | cases |
 |---|---|
-| `Temporal` | 4634 |
-| `Atomics` | 224 |
-| `SharedArrayBuffer` | 215 |
+| `Temporal` | 4636 |
+| `Atomics` | 233 |
+| `SharedArrayBuffer` | 216 |
 | `ShadowRealm` | 61 |
 | `Atomics.waitAsync` | 48 |
 | `regexp-duplicate-named-groups` | 15 |

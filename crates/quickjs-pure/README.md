@@ -35,8 +35,8 @@ Not a feature list — two measurements, both reproducible on your machine:
 <!-- generated:capability -->
 | | measured | value |
 |---|---|---|
-| conformance | test262 `test/built-ins` (the standard library) | **18406/18406** (100.0%) |
-| conformance | test262 `test/language` (the language) | **23740/23740** (100.0%) |
+| conformance | test262 `test/built-ins` (the standard library) | **18497/18506** (99.95%) |
+| conformance | test262 `test/language` (the language) | **23893/23895** (99.99%) |
 | surface | properties of intrinsics the reference has | **802/802** in scope |
 
 Both conformance rows are test262, and they are deliberately separate. `test/built-ins`

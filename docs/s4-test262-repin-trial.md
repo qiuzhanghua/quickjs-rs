@@ -1,5 +1,9 @@
 # P5 S4：test262 重钉试验的分类结果与决定（2026-12-28）
 
+> **后记（2026-12-29）**：7 条真失败修掉之后，用户单独决定**换 pin**（`380d42b7` →
+> `3bdf15a6`）并整套基线重录。本页下面的“不换 pin”决定与试跑数字保留为当时的历史；
+> 换 pin 的结果见本页末节与 [`test262-status.md`](test262-status.md) §4.73。
+
 **决定：不换 pin。** 现有基线仍是 test262 `380d42b73e`；本轮只在隔离 checkout 里试跑了
 新上游提交、逐条分类，没有改动现有 checkout、基线文件、`docs/test262-status.md`、
 `docs/test262-baseline.txt.gz` / `docs/test262-language-baseline.txt.gz`、runner 的跳过判据
@@ -91,6 +95,25 @@
 `test/language` **23893/23895**（2 FAIL，仍是参考实现同败的 label-set 两条），逐用例
 diff 只有那 7 条 `FAIL → PASS`。**pin 仍为 `380d42b73e`**，本文件上面两节记录的试跑
 数字（18490/18506、23893/23895）按当时日期保留；是否换 pin 仍是单独的决定。
+
+## 后续：2026-12-29 决定换 pin 并重录整套基线
+
+**用户在同日单独决定换 pin**：仓库里的 `tc39/test262` 从 `380d42b73e` 切到
+`3bdf15a6e251c469fea90cc613486b84272785a7`，`docs/test262-baseline.txt.gz` 与
+`docs/test262-language-baseline.txt.gz` 按新 checkout 重录（首行 `# test262 3bdf15a6e2`），
+`docs/test262-status.md` §4.73、`docs/capability-report.md`、README 与 handoff 的数字一并实测
+更新。**没有引擎改动，跳过判据一条没动**（`regexp-buffer-boundaries` 仍不在
+`MISSING_FEATURES` 里，那 8 条记 FAIL 而不是 SKIP）；本文件上面记录的“不换 pin”决定与试跑
+数字保留为当时的历史。
+
+- 默认构建：`test/built-ins` **18497/18506**（9 FAIL）、`test/language` **23893/23895**
+  （2 FAIL），逐用例对旧 pin 的基线 **+0 / −0**（0 回退），11 条 FAIL 全是参考实现同败的
+  新文件。
+- 不进基线：`staging` 1348/1384（parity gap 0，逐用例与旧 pin 相同）；`QJS_EXPERIMENTAL=1`
+  下 `built-ins` 23108/23142、`staging` 1350/1387、`intl402` 3402/3425、
+  `built-ins/Temporal` 4603/4628、`intl402/Temporal` 2063/2071。
+- 完整的逐条分类、按 feature 的跳过表与重录清单见 [`test262-status.md`](test262-status.md)
+  §4.73。
 
 ## 复现
 

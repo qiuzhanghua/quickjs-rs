@@ -27,14 +27,30 @@
 >
 > | 套件 | 覆盖 | 可运行通过 |
 > |---|---|---|
-> | `test/built-ins` | 标准库 | **18406/18406（100%）** |
-> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23740/23740（100%）** |
+> | `test/built-ins` | 标准库 | **18497/18506（99.95%）** |
+> | `test/language` | 语言本身（解析、作用域、闭包、类、`async`） | **23893/23895（99.99%）** |
+>
+> 上面是换 pin 后（test262 `3bdf15a6`，2026-12-29）的数字；换 pin 前（`380d42b7`）是
+> 18406/18406 与 23740/23740。这 9 条与 2 条可运行失败都在新 pin 带来的新文件里，参考实现
+> 同一条上也失败（逐条见 [`docs/test262-status.md`](docs/test262-status.md) §4.73）。
 >
 > 下面每一条历史记录里的「全量 test262」都指 **`test/built-ins`**，不是两个套件之和。
 > 这一版之前只跑 `built-ins` 却把结论写成「全量」，`test/language` 的 24115 个文件一个都
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
+- 📌 **未发布（v1.1.0 之后，main）** —— **test262 pin 换到 `3bdf15a6` 并整套基线重录。**
+  没有引擎改动，也没有版本号变更：变化的全部来自上游测试集。`test/built-ins`
+  **18497/18506**、`test/language` **23893/23895**（换 pin 前是 18406/18406 与 23740/23740，
+  逐用例比较 **0 回退**）。11 条可运行失败全在 pin 带来的新文件里，参考实现
+  `oracle/quickjs-master/qjs` 在同一条上同样失败：8 条 `RegExp/buffer-boundaries`
+  （新提案 `regexp-buffer-boundaries`）、1 条 `Array/prototype/sort/precise-length-1-no-access.js`、
+  2 条 `language/statements/continue/labeled-continue-label-set*.js`。跳过判据一条没动。
+  两份基线 gz 以 `mtime=0` 重压并把首行写成 `# test262 3bdf15a6e2`；`docs/capability-report.md`
+  与五个 crate README 重新生成（百分比改为两位小数，一位会把 18497/18506 印成 100.0%）。
+  不进基线的那几块同次重测：`staging` 1348/1384（parity gap 0）、实验模式 `built-ins`
+  23108/23142、`intl402` 3402/3425、`built-ins/Temporal` 4603/4628。逐条分类见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.73。
 - 📌 **v1.1.0**（minor，**P5 收尾版**）—— **新增 `Gc::try_new` / `GcAllocError`，大索引数组改走溢出表，两个工程门禁与 7 条 test262 真失败修复。**
   `js_gc::Gc::try_new(heap, value) -> Result<Gc<T>, GcAllocError>` 与 `#[non_exhaustive] enum
   GcAllocError { BoxAllocation, HeapRegistry }` 按 [`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md)
@@ -1463,7 +1479,7 @@ cargo run -p qjs -- --help    # 与上游 qjs --help 逐字节一致
 
 第三个输出 `+N fixed / -M regressed`，按**用例名**求集合差而不是比总数——总数相同的
 两次运行完全可能是一次回归加一次修好互相抵消。基线已入库
-（`docs/test262-baseline.txt.gz`，23896 行逐用例结果 + 首行的 test262 提交号），遇到任何回归脚本返回非零。
+（`docs/test262-baseline.txt.gz`，24008 行逐用例结果 + 首行的 test262 提交号 `3bdf15a6e2`；`language` 那份 23987 行），遇到任何回归脚本返回非零。
 
 ```sh
 TEST262_GROUP=1 ./scripts/test262.sh        # 按部件看失败分布

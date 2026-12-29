@@ -1,3 +1,29 @@
+## 未发布（v1.1.0 之后，main）
+
+**test262 pin 从 `380d42b7` 换到 `3bdf15a6`，整套基线重录。** 没有引擎改动、没有版本号
+变更、跳过判据一条没动：变化的全部来自上游测试集。
+
+- 默认构建 `test/built-ins` **18497/18506**（9 FAIL、5502 SKIP、24008 总）、`test/language`
+  **23893/23895**（2 FAIL、92 SKIP、23987 总）；换 pin 前是 18406/18406 与 23740/23740，
+  逐用例对旧基线 **+0 / −0**（0 回退，无文件删除；built-ins 多 112 条、language 多 155 条）。
+- 11 条可运行失败全在 pin 带来的新文件里，参考实现 `oracle/quickjs-master/qjs` 同一条上
+  同样失败：8 条 `RegExp/buffer-boundaries`（新提案 `regexp-buffer-boundaries`，runner
+  还没有该 feature 标签故记 FAIL 而非 SKIP）、1 条
+  `Array/prototype/sort/precise-length-1-no-access.js`、2 条
+  `language/statements/continue/labeled-continue-label-set{,-nested}.js`（新规范 label set）。
+- 不进基线的那几块同次重测：默认 `test/staging` **1348/1384**（parity gap 0，逐用例与旧 pin
+  相同）；`QJS_EXPERIMENTAL=1` 下 `test/built-ins` **23108/23142**（34 FAIL、866 skip，其中
+  `built-ins/Temporal` 4603/4628）、`test/staging` **1350/1387**、`test/intl402`
+  **3402/3425**（23 FAIL、11 skip；`intl402/Temporal` 2063/2071）。
+- 重录：`docs/test262-baseline.txt.gz` / `docs/test262-language-baseline.txt.gz` 首行
+  `# test262 3bdf15a6e2`，用 `mtime=0` 的 gzip 重压；`docs/test262-status.md`（新增 §4.73、
+  §2 / §2.1 / 跳过表按新 checkout 重写）、`docs/capability-report.md` 与五个 crate README
+  重新生成（百分比从一位小数改成两位，否则 18497/18506 会被印成 100.0%）、
+  `scripts/gen-capability-report.py` 与 `scripts/verify-claims.py` 随之按两位小数校验。
+  README、`docs/compatibility.md`、`docs/p5-plan.md`、`docs/s4-test262-repin-trial.md`、
+  `docs/requirements.md` 与 `handoff.md` 的数字一并更新。
+- 逐条分类与完整记录见 [`docs/test262-status.md`](docs/test262-status.md) §4.73。
+
 ## v1.1.0 — 2026-12-29
 
 **1.1.0：P5 收尾——`Gc::try_new`、大索引数组溢出存储、两个工程门禁与 7 条 test262 真失败修复。**

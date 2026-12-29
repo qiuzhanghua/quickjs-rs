@@ -19,7 +19,7 @@ quickjs-regexp = "1.1.0"
 <!-- generated:capability -->
 | | measured | value |
 |---|---|---|
-| test262 `RegExp` | runnable | **1854/1854** (100.0%) |
+| test262 `RegExp` | runnable | **1864/1872** (99.57%) |
 | intrinsic surface | properties the reference has, engine-wide | **802/802** in scope |
 
 The one `RegExp` feature the suite skips, and why it is skipped rather than
@@ -36,10 +36,12 @@ the count says so. Every other skipped case in the suite belongs to an unrelated
 area and is listed in `docs/capability-report.md`.
 <!-- /generated:capability -->
 
-`RegExp` is one area where the count is complete rather than representative: the suite has no
-case the engine cannot run, so 100% means every specified behaviour, including the ones that
-are easy to skip — `lookbehind`, `v`-mode set algebra, the string properties, and the
-`d`-flag match indices.
+`RegExp` is one area where the count is nearly complete rather than representative: the suite
+has no case the engine cannot run. The 8 failures are one new proposal,
+`regexp-buffer-boundaries` (`\A`, `\z`, `\Z`), which is not implemented here **or** in the C
+reference the compatibility target is pinned to — they are counted, not skipped. Everything
+else passes, including the parts that are easy to skip — `lookbehind`, `v`-mode set algebra,
+the string properties, and the `d`-flag match indices.
 
 ## The parts that are not obvious
 

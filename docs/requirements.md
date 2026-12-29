@@ -1,6 +1,6 @@
 # quickjs-rs 需求分析（纯 Rust 重写 QuickJS）
 
-> 状态：**1.0 的范围与 API 已冻结（2026-12-23），1.0.0 已于 2026-12-23 发布，条件 5 已关闭**；当前最后发布为 v1.1.0（2026-12-29 P5 收尾 minor：按提案新增 `Gc::try_new` / `GcAllocError`，大索引数组改走溢出表并纳入 heap 记账，新增 clippy feature 矩阵与 `Interp::execute` 体积门禁，修 S4 test262 试跑的 7 条真失败、不换 pin；公开 API 4194 → 4197 promised、internal 1180 → 1230，C ABI 223 个导出不变、test262 数字不变）。
+> 状态：**1.0 的范围与 API 已冻结（2026-12-23），1.0.0 已于 2026-12-23 发布，条件 5 已关闭**；当前最后发布为 v1.1.0（2026-12-29 P5 收尾 minor：按提案新增 `Gc::try_new` / `GcAllocError`，大索引数组改走溢出表并纳入 heap 记账，新增 clippy feature 矩阵与 `Interp::execute` 体积门禁，修 S4 test262 试跑的 7 条真失败；公开 API 4194 → 4197 promised、internal 1180 → 1230，C ABI 223 个导出不变；发布时 test262 口径不变）。**v1.1.0 之后（未发布，main）**：test262 pin 从 `380d42b7` 换到 `3bdf15a6`，没有引擎改动、跳过判据一条没动，整套基线重录——`test/built-ins` **18497/18506**（9 FAIL）、`test/language` **23893/23895**（2 FAIL），11 条失败全在新文件里、参考实现同败，逐用例 0 回退；见 `docs/test262-status.md` §4.73。
 > M0–M6 的原始 v1.0 范围（能执行 JS 与 ES 模块）早已完成，后续范围与里程碑以本文各节及
 > `docs/compatibility.md` 为准。NFR-2 ③ 已于 2026-12-23 正式豁免为 1.0 门禁，仅作诊断（见 §4）。
 > 上游基线：`https://github.com/bellard/quickjs` `master`，`VERSION = 2026-06-04`

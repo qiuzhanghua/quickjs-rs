@@ -19,8 +19,12 @@ was approved and made under the "additions remain allowed" rule above: P5 S1.4 a
 grew 1180 → 1230 with the `#[doc(hidden)]` `try_*` constructors the engine routes through).
 Nothing promised was renamed, removed or tightened.
 
-The engine is not the reason 1.0 waited. Both test262 suites are at 100% of what the runner can
-execute (`test/built-ins` 18406, `test/language` 23740), and the C ABI is 223 `extern "C"`
+The engine is not the reason 1.0 waited. Both test262 suites are effectively complete —
+`test/built-ins` **18497/18506** and `test/language` **23893/23895** on the test262 pin the
+baseline is measured on (`3bdf15a6`, swapped from `380d42b7` on 2026-12-29; at the 1.0.0 cut it
+was 18406 and 23740 on `380d42b7`). The 9 + 2 runnable failures all come from files that pin
+brought in and the C reference fails the same ones (see
+[`test262-status.md`](test262-status.md) §4.73) — and the C ABI is 223 `extern "C"`
 exports with a per-symbol verdict: the reference's 211 `JS_*` symbols, plus 11 `js_*` allocator
 entry points and `JS_IsException`. What used to hold 1.0 back — naming the promised surface and
 deciding what to do about one non-functional measurement — is resolved below. The release
@@ -281,9 +285,10 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   `getHourCycles`, `getNumberingSystems`, `getTextInfo`, `getTimeZones`, `getWeekInfo` — in
   v0.25.0. The locale data is ICU4X `compiled_data` — statically linked, no runtime files,
   no C. M14's E and F phases are closed: `Segmenter` **77/77**, `DisplayNames` **56/56**,
-  `DurationFormat` **110/110**, and `intl402` at **3386/3394**.
-  What is *still* not promised is the remaining **8**, and every one of them is a piece of
-  CLDR data ICU4X 2.4 does not ship rather than a wrong answer:
+  `DurationFormat` **110/110**, and `intl402` at **3402/3425** (23 failures on the current
+  test262 pin `3bdf15a6`; at v0.25.0 it was 3386/3394 with 8 failures on `380d42b7`).
+  What is *still* not promised is the original **8** CLDR-data gaps, and every one of them is a
+  piece of CLDR data ICU4X 2.4 does not ship rather than a wrong answer:
   `NumberFormat.prototype.formatRange{,ToParts}` **3** (no number-range patterns: separator,
   `~{0}`, affix collapsing); `DateTimeFormat.prototype.formatRange{,ToParts}` on a pair of
   Temporal objects **2** (ICU4X's time-range pattern drops `second` when only the hour
@@ -293,18 +298,23 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   Three of the seven `Locale-info` methods answer a **shorter list than CLDR would** for the
   same reason, never a wrong one, and `getTimeZones` answers `undefined`.
   Those are listed with their reasons in [`test262-status.md`](test262-status.md) §2.1 — they
-  are runnable failures, counted and reported, not hidden.
+  are runnable failures, counted and reported, not hidden. The pin swap added 15 more intl402
+  failures (5 new string-form `islamic` calendar assertions in old files, 6 new-file tests the
+  reference also fails, 4 new-file tests only this engine fails); they are listed in §2.1 and
+  §4.73 and are not part of the promise either way.
 - **`Temporal` — the same two switches.** `temporal` is a compile-time feature, off by
   default, and the namespace needs `--experimental` at run time; the reference does not build
   it by default either. With both on it is implemented rather than stubbed — the whole
   `Temporal` namespace: `Instant`, `Now`, `Duration`, the five `Plain*` types and
-  `ZonedDateTime` (**M13 A–F, v0.23.0**), with `test/built-ins/Temporal` at **4626/4626** and
-  `test/intl402/Temporal` at **2051/2051**. That is **6677/6677 = 100%** — the reference
-  itself only passes 6664, and the 13 cases it fails all pass here. The last one,
+  `ZonedDateTime` (**M13 A–F, v0.23.0**), with `test/built-ins/Temporal` at **4603/4628** and
+  `test/intl402/Temporal` at **2063/2071** on the current pin `3bdf15a6` (the v0.23.0–v0.25.0
+  record on `380d42b7` was **4626/4626** and **2051/2051**, i.e. **6677/6677 = 100%**, against
+  the reference's 6664; the pin swap added test files and assertions — the 25 + 8 failures are
+  enumerated in [`test262-status.md`](test262-status.md) §4.73). The last one,
   `Duration.prototype.toLocaleString`, went green with `Intl.DurationFormat` in v0.24.0.
   `Date.prototype.toTemporalInstant` joined on 2026-12-23 under the same two switches; it is
   the Date-side entry point, not part of the `Temporal` namespace. Because it is a feature,
-  the default-build test262 numbers still skip all **4634** feature-gated cases (**4626** under
+  the default-build test262 numbers still skip all **4636** feature-gated cases (**4628** under
   `Temporal` plus the eight Date method tests), which is one of the reasons
   [`test262-status.md`](test262-status.md) §2.1 reports those two suites per area instead of as
   a percentage: unlocking a feature moves the denominator, not the engine.
@@ -352,8 +362,11 @@ it is stale.
 Two test262 suites are reported separately and never summed, because they are at very
 different places and an aggregate would let the stronger one carry the weaker:
 
-- `test/built-ins` — the standard library, **100%** of what the runner can execute;
-- `test/language` — the language itself, **100%**; what is left is the skip list, and every
+- `test/built-ins` — the standard library, **99.95%** of what the runner can execute
+  (18497/18506; 9 runnable failures, every one of them a new file that the C reference fails
+  the same way);
+- `test/language` — the language itself, **99.99%** (23893/23895; 2 runnable failures, the
+  label-set test the C reference also fails); what is left is the skip list, and every
   entry on it has a reason (see [`test262-status.md`](test262-status.md) and the v0.17.44
   section of the changelog).
 
@@ -405,7 +418,8 @@ that a reader who diffs a dump by hand knows which ones are old news:
    function entry (`locals: 0: var this` / `push_this` / `put_loc0 this` / `get_loc0 this`),
    because in its model `this` must be a binding that a closure or an `eval` can capture. Ours
    reads it straight from the frame (`push_this` at the use site), which is this engine's own
-   frame design and not a semantic difference: `test/language` is 100%, including the
+   frame design and not a semantic difference: `test/language` passes every runnable test
+   except the two new label-set cases the reference fails as well, including all the
    method/`this`/closure cases.
 2. **A hidden local's name.** Where a top-level `finally` saves the completion value, we park
    it in a local named `<finally.ret>`; the reference uses a second local also called `<ret>`.

@@ -9,7 +9,10 @@ C6、C7、C8、C9、C10 已完成，**S1 整批验收于 2026-12-25 通过并随
 [`s1.4-gc-spike.md`](s1.4-gc-spike.md) 与 [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md)：
 需要新增公开 `Gc::try_new`），随后 S1.4 按提案批准落地（`Gc::try_new` + `GcAllocError`，
 `docs/api-surface.txt` 重录为 4197 promised / 1230 internal）；S2 已完成，S4 试跑与分类
-完成（不换 pin），S3.1 与 S3.2 已完成（2026-12-29）。S4 试跑里发现的 7 条真失败已修（不换 pin）。
+完成（不换 pin），S3.1 与 S3.2 已完成（2026-12-29）。S4 试跑里发现的 7 条真失败已修。
+**2026-12-29 用户单独决定换 test262 pin：`380d42b7` → `3bdf15a6`，整套基线重录**
+（`built-ins` 18497/18506、`language` 23893/23895，逐用例 0 回退；没有改引擎、跳过判据
+一条没动，见 [`test262-status.md`](test262-status.md) §4.73）。
 **S0–S4 到此全部完成；S1.4、S2、S3、S4 的改动随 v1.1.0 发布（2026-12-29，P5 收尾
 minor）**——取 minor 因为只新增公开项，兼容承诺只禁止删除、改名或收紧，见
 [`compatibility.md`](compatibility.md)。**
@@ -40,11 +43,25 @@ minor）**——取 minor 因为只新增公开项，兼容承诺只禁止删除
 **S0 与 S1.1–S1.2 已于 2026-12-23 获授权并完成，S1.3 已获授权并完成，S1 整批验收已通过
 （2026-12-25，随 v1.0.2 发布）。S1.4 spike 于 2026-12-28 完成（结论见
 [`s1.4-gc-spike.md`](s1.4-gc-spike.md)），S1.4 实施与 S2 于同日完成，S4 试跑与分类于同日
-完成（不换 pin），S3.1 与 S3.2 于 2026-12-29 完成。**
+完成（当时不换 pin），S3.1 与 S3.2 于 2026-12-29 完成；同日换 pin 到 `3bdf15a6` 并重录基线。**
 
-## 当前基线（2026-12-23）
+## 当前基线（2026-12-29）
 
-这些是用来判断“有没有回退”的底座，不是百分比的总和：
+这些是用来判断“有没有回退”的底座，不是百分比的总和。
+
+**2026-12-29 换 pin 之后（test262 `3bdf15a6`，现在的口径）**：
+
+| 口径 | 当前数字 |
+|---|---|
+| 默认构建，`test/built-ins` | **18497/18506**（9 FAIL，全在新文件、参考实现同败） |
+| 默认构建，`test/language` | **23893/23895**（2 FAIL，参考实现同败） |
+| 默认构建，`test/staging` | **1348/1384**，parity gap 0（与旧 pin 逐用例相同） |
+| feature 全开 + `--experimental`，`test/built-ins` | **23108/23142**（34 FAIL、866 skip；其中 `built-ins/Temporal` 4603/4628） |
+| feature 全开 + `--experimental`，`test/staging` | **1350/1387**（37 fail：36 wrong + 1 hang；100 skip），parity gap 0 |
+| feature 全开 + `--experimental`，`test/intl402` | **3402/3425**（23 FAIL、11 skip；`intl402/Temporal` 2063/2071） |
+
+逐条分类见 [`docs/test262-status.md`](test262-status.md) §4.73。下面是换 pin 之前
+（`380d42b7`，2026-12-23 口径）的基线，保留作为历史：
 
 | 口径 | 当前数字 |
 |---|---|
@@ -66,7 +83,7 @@ minor）**——取 minor 因为只新增公开项，兼容承诺只禁止删除
 | S1 | 分配失败边界：把脚本可控分配的系统性 abort 窗口缩到我方明确列出的范围 | **S1.1–S1.3 已完成，整批验收 2026-12-25 通过，随 v1.0.2 发布**；S1.4 spike 与实施已完成（2026-12-28 按 [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md) 落地公开 `Gc::try_new` / `GcAllocError`，api-surface 4197 promised / 1230 internal；记录见本节 S1.4 实施记录） |
 | S2 | 大索引数组：超限索引的溢出表示与内存记账，先测后改 | **已完成 2026-12-28**（S2.1–S2.4，记录见本节 S2 完成记录与 [`s2-overflow-design.md`](s2-overflow-design.md)） |
 | S3 | 两个工程门禁：可选 feature 的 clippy，以及 `Interp::execute` 体积守卫 | **已完成 2026-12-29**（S3.1 四组合 clippy + CI 矩阵 job；S3.2 `scripts/execute-size.py` 体积门禁与基线，见本节 S3 完成记录） |
-| S4 | test262 重钉：先在隔离 checkout 试跑和分类，再决定是否修、是否换 pin | **试跑与分类已完成 2026-12-28，不换 pin**；**7 条真失败已于 2026-12-29 修复**（四处改动 + `tests/s4_fixes.rs`；同一 checkout 18497/18506 与 23893/23895，逐用例只有那 7 条 FAIL→PASS；pin 仍为 `380d42b7`）。记录见本文 S4 记录与 [`s4-test262-repin-trial.md`](s4-test262-repin-trial.md) |
+| S4 | test262 重钉：先在隔离 checkout 试跑和分类，再决定是否修、是否换 pin | **试跑与分类已完成 2026-12-28（当时决定不换 pin）**；**7 条真失败已于 2026-12-29 修复**（四处改动 + `tests/s4_fixes.rs`）；**同日用户单独决定换 pin：`380d42b7` → `3bdf15a6`，整套基线重录**（`built-ins` 18497/18506、`language` 23893/23895，逐用例 0 回退；没有改引擎、跳过判据一条没动）。记录见本文 S4 记录、[`s4-test262-repin-trial.md`](s4-test262-repin-trial.md) 与 [`test262-status.md`](test262-status.md) §4.73 |
 
 S1、S2、S3 相互独立，可按授权顺序调整。S4 依赖一次完整的试跑，放在 S3 之后更稳妥：
 S3 的 feature 门禁会先让可选构建的检查可信。S0 是它们共同建议的起点，但不是技术依赖；
@@ -699,6 +716,31 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   门禁）；`verify-claims.py` 47/47；`api-surface.py --check` 4197 promised + 1230 internal；
   `git diff --check` 干净；`cargo fmt --all -- --check` 通过。
 
+### S4 换 pin 落地（2026-12-29，test262 `380d42b7` → `3bdf15a6`）
+
+试跑时（2026-12-28）决定不换 pin，7 条真失败修掉之后用户在 2026-12-29 **单独决定换**，
+并整套基线重录。**没有引擎改动**：变化的全部来自上游测试集。
+
+- 仓库里的 `tc39/test262` 切到 `3bdf15a6e251c469fea90cc613486b84272785a7`（完整克隆，
+  `harness/` 43 个 `.js`、`test/built-ins` 24011、`test/language` 24271、`test/staging` 1495、
+  `test/intl402` 3436 全在）。
+- 默认构建：`test/built-ins` **18497/18506**（9 FAIL、5502 SKIP、24008 总）、
+  `test/language` **23893/23895**（2 FAIL、92 SKIP、23987 总）；对旧基线的逐用例差分为
+  **+0 / −0**（`scripts/test262-diff.py`：只有 112 / 155 条“only in current”）。11 条 FAIL
+  全在新文件、参考实现同败：8 条 `RegExp/buffer-boundaries`（新提案
+  `regexp-buffer-boundaries`）、`Array/prototype/sort/precise-length-1-no-access.js`、
+  2 条 `language/statements/continue/labeled-continue-label-set{,-nested}.js`。
+- 不进基线的那几块（同次实测）：`test/staging` 默认 **1348/1384**（parity gap 0，与旧 pin
+  逐用例相同）；`QJS_EXPERIMENTAL=1` 下 `test/built-ins` **23108/23142**（34 FAIL、866 skip，
+  其中 `built-ins/Temporal` 4603/4628）、`test/staging` **1350/1387**、`test/intl402`
+  **3402/3425**（23 FAIL、11 skip；`intl402/Temporal` 2063/2071）。
+- 跳过判据一条没动（`regexp-buffer-boundaries` 不在 `MISSING_FEATURES` 里，所以那 8 条记
+  FAIL 而不是 SKIP）；`docs/test262-baseline.txt.gz` /
+  `docs/test262-language-baseline.txt.gz` 首行 `# test262 3bdf15a6e2`，`mtime=0` 重压；
+  `docs/capability-report.md` 与五个 crate README 重新生成（百分比改为两位小数）。
+- 逐条分类与全部数字见 [`docs/test262-status.md`](test262-status.md) §4.73；决定与试跑
+  过程的记录见 [`s4-test262-repin-trial.md`](s4-test262-repin-trial.md)。
+
 ## P5 明确不排期的事
 
 | 项目 | 为什么不在 P5 |
@@ -715,9 +757,9 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
 1. **P5 S0–S4 已全部完成**：S0 发布门（v1.0.0）、S1.1–S1.3（随 v1.0.2 发布）、S1.4
    （公开 `Gc::try_new` 按提案落地，4197 promised）、S2（大索引数组溢出表）、
    S3.1/S3.2（clippy 四组合 + `Interp::execute` 体积门禁）、S4（试跑分类、7 条真失败已修、
-   **不换 pin**）。
-2. 仍开着的单独决定：是否换 test262 pin（新 checkout 上还剩 11 条两边都失败与 12 条新增
-   SKIP，换 pin 还要更新 `test262-status.md`、基线与 README/handoff 数字）；
-   `regexp-buffer-boundaries`/label-set 这类新提案要不要立项；`intl402` 余下 8 条 CLDR 数据；
+   **2026-12-29 换 pin 到 `3bdf15a6` 并整套基线重录**，见 [`test262-status.md`](test262-status.md) §4.73）。
+2. 仍开着的单独决定：`regexp-buffer-boundaries`/label-set 这类新提案要不要立项（换 pin 后
+   它们是 8 + 2 条可运行失败、参考实现同样失败，没有进跳过表）；`intl402` 在 `3bdf15a6`
+   上余 23 条（8 条老 CLDR 缺口 + 15 条新文件/新断言，17 条 parity gap）要不要逐条修；
    版本号与发布动作。都不自动开始。
 3. 保持 `docs/api-surface.txt`、test262 跳过判据和 NFR-2 的历史记录，除非单独决定。

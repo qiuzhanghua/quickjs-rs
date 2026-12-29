@@ -13,8 +13,11 @@
   promised 4194 → **4197**、internal 1180 → **1230**）、S2 大索引数组溢出存储、S3.1/S3.2
   两个工程门禁与 S4 test262 重钉试跑里修掉的 7 条真失败一起发布；是 1.0 之后**第一个带公开
   API 增量的版本**，取 minor 的理由是兼容承诺只禁止删除/改名/收紧已承诺项，本版只新增
-  （见 `docs/compatibility.md`）。C ABI（223 个导出不变）与 test262 数字均不变（pin 仍是
-  `380d42b7`），C1 `Gc::new` 与 C11/C12 仍是明确的保留 abort 边界
+  （见 `docs/compatibility.md`）。C ABI（223 个导出不变）与发布时的 test262 数字均不变
+  （发布时 pin 仍是 `380d42b7`）。**发布后的单独决定（2026-12-29）：test262 pin 换到
+  `3bdf15a6` 并整套基线重录**——`built-ins` 18497/18506、`language` 23893/23895（11 条可运行
+  失败全在新文件里、参考实现同败），没有引擎改动，见下与 `docs/test262-status.md` §4.73。
+  C1 `Gc::new` 与 C11/C12 仍是明确的保留 abort 边界
   （[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）。
 - 上一个发布 **v1.0.2**（2026-12-25：P5 S1.3 分配失败边界 patch；发布提交 `f7c00b3`，
   annotated tag `v1.0.2`；发布校验记录见下方与 `/tmp/v1.0.2-*.log`）把 C2–C10 的脚本可放大
@@ -27,9 +30,10 @@
   `call:recursion` 0.14× / 记录 0.20×）；**2026-12-23 决定：NFR-2 ③ 正式豁免为 1.0 门禁，
   仅作诊断**（失败历史保留，见 `docs/requirements.md` §4；`docs/m12-plan.md` 的记录值表
   未改动）；
-  两个主套件 `test/built-ins` **18406/18406**、
+  发布时两个主套件 `test/built-ins` **18406/18406**、
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
-  `test/staging` **1348/1384**
+  `test/staging` **1348/1384**（pin `380d42b7`）。**现在（pin `3bdf15a6`，2026-12-29）是
+  `built-ins` 18497/18506、`language` 23893/23895、`staging` 1348/1384、`intl402` 3402/3425**
 - **1.0 状态（2026-12-25）**：API 已冻结（基线 4194 promised items，
   `docs/compatibility.md`；S1.4 落地后为 4197 / 1230）；五项关闭条件**已全部关闭**。
   发布链（第五项）于 2026-12-23
@@ -38,10 +42,15 @@
   2026-12-25 通过；2026-12-28 授权“按计划依次做”后，S1.4 已按提案落地（公开
   `Gc::try_new`，见 `docs/api-proposal-gc-try-new.md`），S2 溢出存储已完成
   （见 `docs/s2-overflow-design.md` 与 `docs/p5-plan.md` S2 完成记录），S4 test262 重钉
-  试跑与分类已完成、决定**不换 pin**（见 `docs/s4-test262-repin-trial.md`）；S3.1/S3.2
+  试跑与分类已完成（当时决定不换 pin，见 `docs/s4-test262-repin-trial.md`）；S3.1/S3.2
   于 2026-12-29 完成。P5 的 S0–S4 到此全部完成，随 v1.1.0 发布。**
-- 工作树：v1.1.0 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；`main` 与
-  `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。1.0.0 时的条件 5 与 1.0.1/1.0.2 的
+- **v1.1.0 之后（未发布，main）：2026-12-29 用户单独决定换 test262 pin
+  `380d42b7` → `3bdf15a6`，整套基线重录。** 没有引擎改动、跳过判据一条没动；默认
+  `built-ins` **18497/18506**（9 FAIL）、`language` **23893/23895**（2 FAIL），11 条失败
+  全在新文件、参考实现同败，逐用例 0 回退。逐条见 `docs/test262-status.md` §4.73。
+- 工作树：v1.1.0 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；**其后是换 pin
+  的文档提交**（未发布，不含引擎改动）。`main` 与 `gh/main`、`gitee/main` 一致，不移动
+  任何已发布 tag。1.0.0 时的条件 5 与 1.0.1/1.0.2 的
   发布记录也都由发布后的文档提交补上，操作相同。
 - 发布校验（2026-12-29，v1.1.0）：annotated tag `v1.1.0`（对象
   `a46e7dce0ac2a250a0ad997a9cd07f6888d541e2`）→ release commit
@@ -115,7 +124,8 @@
 - 远端：`gh` = `git@github.com:qiuzhanghua/quickjs-rs.git`
 
 > **这台 Linux 上现在有 `target/release`，也有 `tc39/test262` 的完整 checkout**
-> （pin 在 `380d42b73e`，`harness/` 与 `test/harness/` 都在）——v0.26.0 之后的数字
+> （pin 在 **`3bdf15a6`**（2026-12-29 从 `380d42b7` 换过来），`harness/` 与 `test/temporalHelpers`
+> 等 43 个 harness 文件都在，完整克隆不是 sparse）——v0.26.0 之后的数字
 > 都是在这里量的。
 > `scripts/verify-claims.py` **47 个数字全对**。新机器照 §5.1 重建。
 
@@ -161,10 +171,18 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 
 | | `test/built-ins`（标准库） | `test/language`（语言本身） |
 |---|---|---|
-| 用例总数 | 23896 | 23832 |
-| **可运行中通过** | **18406（100%）** | **23740（100%）** |
-| 可运行中失败 | **0** | **0** |
-| 跳过 | 5490 | 92 |
+| 用例总数 | 24008 | 23987 |
+| **可运行中通过** | **18497（99.95%）** | **23893（99.99%）** |
+| 可运行中失败 | **9** | **2** |
+| 跳过 | 5502 | 92 |
+
+这 9 + 2 条可运行失败全部来自 2026-12-29 换 pin（`380d42b7` → `3bdf15a6`）带进来的新文件，
+**参考实现 `oracle/quickjs-master/qjs` 在同一条上同样失败**：8 条 `RegExp/buffer-boundaries`
+（新提案 `regexp-buffer-boundaries`，runner 没有该 feature 标签故记 FAIL 而非 SKIP）、1 条
+`Array/prototype/sort/precise-length-1-no-access.js`、2 条
+`language/statements/continue/labeled-continue-label-set*.js`。逐条分类、旧 pin 的 18406 +
+23740 逐用例 0 回退、以及不进基线的 `staging`/`intl402`/实验模式数字都在
+`docs/test262-status.md` §4.73。
 
 ```bash
 # 两个数字的来源（都要跑，别只跑一个）
@@ -172,14 +190,16 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 ./target/release/test262 --root $T262 --dir test/language   --show-failures 0 --outcomes /tmp/la.txt
 ```
 
-`test/built-ins` 从 v0.17.15 起一直是 100%，**任何一轮都不能把它弄红**。真值校验器是
-`scripts/verify-claims.py`，它拿 README 里发布的数字与这两个 gz 基线对账。
+`test/built-ins` 从 v0.17.15 到换 pin 前（`380d42b7`）一直是 100%，**任何一轮都不能把它
+弄红**；换 pin 后（`3bdf15a6`）是 18497/18506，9 条失败全是新文件、参考同败（见上）。
+真值校验器是 `scripts/verify-claims.py`，它拿 README 里发布的数字与这两个 gz 基线对账。
 
 ### 从 v0.17.44 到 `main`：语言套件收口之后，范围扩到 `Intl` 与 `Temporal`
 
-`test/language` 在 v0.17.44 就到了 **23740/23740**，此后再没有失败用例可修。之后的 38 个
-提交一个失败都没修（因为分母里没有），做的是三件事：把承诺面量出来、把 `Intl` 接上、
-把 `Temporal` 接上。
+`test/language` 在 v0.17.44 就到了 **23740/23740**，此后到换 pin 前没有失败用例可修。
+之后的 38 个提交一个失败都没修（因为分母里没有），做的是三件事：把承诺面量出来、把
+`Intl` 接上、把 `Temporal` 接上。换 pin 后（`3bdf15a6`）是 23893/23895，2 条失败是新的
+label-set 用例、参考同败。
 
 | 版本 | 是什么 | 数字 |
 |---|---|---|
@@ -187,6 +207,7 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 | v0.17.45–v0.17.49 | 工具与性能，语义一行没动：`-T` 从"解析了从来没读过"变成真的跟踪；NFR-2 两处回归；`object:allocate` 剩下的 13%；`qjs --dump-bytecode`（NFR-9 收尾，当天抓到 `catch` 块没重置完成值）；realm 里两段 JS 改成 build 时预编译字节码（`-e '1+1'` 32.8M → **8.0M** 条指令） | 两个套件不动 |
 | v0.18.0 | **承诺面第一次被量出来**：`scripts/api-surface.py` + `docs/api-surface.txt` + `check.sh --check`，快照切成 **2768 promised / 1109 internal**，32 个 enum 加 `#[non_exhaustive]`（14 个故意不加） | — |
 | v0.18.1 | **不可变 `ArrayBuffer` 提案整族**：三个属性 + `IsImmutableBuffer` 的九处拒绝 + C ABI 两个入口 | `built-ins` 18351 → **18406** |
+| 换 pin（未发布，2026-12-29） | **test262 `380d42b7` → `3bdf15a6`**，整套基线重录；没有引擎改动、跳过判据一条没动 | `built-ins` 18406/18406 → **18497/18506**（9 FAIL，参考同败）、`language` 23740/23740 → **23893/23895**（2 FAIL，参考同败）；逐用例 0 回退 |
 | v0.19.0 | M14 期 0：`Intl` 进范围。**这一版没有任何 ECMA-402 行为**，落的是地基与开关；版本号跳 0.19 是因为 **MSRV 1.85 → 1.100** | — |
 | v0.20.0 / v0.20.1 | M14 A 期：`Intl` + `Intl.Locale` 可用；补 locale 敏感大小写与两个真 bug | — |
 | v0.21.0 | M14 B 期：`Intl.NumberFormat` 2/250 → **246/250** | `intl402` 412 → 464 |
@@ -263,11 +284,14 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > `clippy-features` 矩阵 job）与 S3.2（`Interp::execute` 体积守卫，硬门禁）已完成**，并
 > 按用户决定修掉了 S4 的 7 条真失败（四处改动 + `tests/s4_fixes.rs`；同一 checkout 重跑
 > built-ins 18497/18506、language 23893/23895，逐用例只有那 7 条 FAIL→PASS；**仍不换
-> pin**）——见 `docs/p5-plan.md` S3 / S4 记录。这批改动已随 **v1.1.0** 发布（发布提交与验证
+> pin**，换 pin 是其后 2026-12-29 的单独决定，见 §0）——见 `docs/p5-plan.md` S3 / S4 记录。
+> 这批改动已随 **v1.1.0** 发布（发布提交与验证
 > 记录见 §2 的版本表与 §0）。
 >
-> M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
-> `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
+> M13 与 M14（0/A–F）都已收口——换 pin 前（`380d42b7`）是 `built-ins/Temporal` 4626/4626、
+> `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**；**换 pin 后（`3bdf15a6`，2026-12-29）
+> 是 `built-ins/Temporal` 4603/4628、`intl402/Temporal` 2063/2071、`intl402` 3402/3425**，新增
+> 的失败逐条列在 `docs/test262-status.md` §4.73。原来余下 **8** 条，**全部**是
 > ICU4X 2.4 没有的 CLDR 数据，不是算法写错：`NumberFormat.formatRange*` **3**（没有
 > number-range patterns：分隔符 / `~{0}` / 前后缀折叠）、`DateTimeFormat.formatRange*`
 > 的时间区间模式丢 `second` **2**、`Locale.getCalendars/region-priority` **1**（只有
@@ -275,14 +299,16 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > 要动它们只能自己生成 CLDR 子集，而那是 `docs/m14-plan.md` §6 写死不做的。
 > **不要**为了凑数去放宽跳过判据（§3.2）。
 >
-> **实验模式是另一组数字**：`QJS_EXPERIMENTAL=1` 下，2026-12-23 实测 `built-ins`
-> **23040/23040**（0 fail、856 unsupported），`staging` **1350/1387**（37 fail：36 wrong +
+> **实验模式是另一组数字**：`QJS_EXPERIMENTAL=1` 下，2026-12-23（`380d42b7`）实测
+> `built-ins` **23040/23040**（0 fail、856 unsupported）；**换 pin 后（`3bdf15a6`，2026-12-29）
+> 是 23108/23142**（34 fail、866 unsupported；失败的 9 条与默认构建重合 + `Temporal` 25 条，
+> 参考同目录 4614/4628）。`staging` 两次都是 **1350/1387**（37 fail：36 wrong +
 > 1 hang，100 skip），对参考实现逐用例分类的 **parity gap 0**（38 ours ahead、37 both fail）。
 > 原先 `built-ins` 的 8 条 `Date/prototype/toTemporalInstant/*` 已随
 > `Date.prototype.toTemporalInstant` 实现而通过（需要 `temporal` feature 编译并加
 > `--experimental`；默认构建与默认运行期仍不暴露该方法）。这些数字**不进入默认口径的发布
-> 数字**（默认构建 `test/built-ins` 18406/18406，5490 unsupported；`staging` 默认
-> 1348/1384，parity gap 0）。
+> 数字**（默认构建在 `3bdf15a6` 上是 `test/built-ins` 18497/18506、5502 unsupported；
+> `staging` 默认 1348/1384，parity gap 0）。
 
 ## 3. 下一块的优先级
 
@@ -292,8 +318,10 @@ S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布；2026-12-28 授权后 
 S2 与 S4 试跑/分类也已完成（S2 已实现，S4 决定不换 pin）；S3.1 与 S3.2 于 2026-12-29 完成。**
 下面讨论的缺口仍不进这份提案。
 
-**分母里没有失败可聚了**——`test/language` 23740/23740。所以这一节从「修什么」变成
-「还能往哪儿走」，以及「哪些东西不许动」。
+**分母里没有（我们自己的）失败可聚了**——`380d42b7` 上 `test/language` 23740/23740；
+`3bdf15a6` 上 23893/23895，那 2 条是参考同败的新 label-set 用例，`built-ins` 的 9 条同理
+（见 §2 与 `docs/test262-status.md` §4.73）。所以这一节从「修什么」变成「还能往哪儿走」，
+以及「哪些东西不许动」。
 
 ### 3.1 已知缺口（都在跳过表里，不是 bug）
 
@@ -301,13 +329,14 @@ S2 与 S4 试跑/分类也已完成（S2 已实现，S4 决定不换 pin）；S3
 |---|---|---|---|
 | 正则字面量里的孤立代理项 | 4 | eval 源码在引擎里是 `&str`，孤立代理项只能写成 `\uXXXX`；而 `RegExp.source` 报告「照写的样子」 | lexer / `Program` 的源码类型（wtf8 化），影响面大 |
 | `import source x from "m"` | 1 | 提案语法，参考实现同样拒绝 | 等提案，或先实现 source-phase 模块 |
-| `Temporal`（**只在默认构建里**） | 4634 | **不是缺口**：M13 已收口（`built-ins/Temporal` **4626/4626**、`intl402/Temporal` **2051/2051**），只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
+| `Temporal`（**只在默认构建里**） | 4636 | **不是缺口**：`3bdf15a6` 上实验模式是 `built-ins/Temporal` **4603/4628**、`intl402/Temporal` **2063/2071**（失败逐条见 `docs/test262-status.md` §4.73；`380d42b7` 上曾是 4626/4626 与 2051/2051），只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
 | `decorator`（`@`） | 20 | 提案语法，引擎与参考都不支持 | 等提案 |
-| `feature:Atomics` 277 + `feature:SharedArrayBuffer` 215 | 492 | 单线程、无共享内存 | 需要线程模型 |
+| `feature:Atomics` 286 + `feature:SharedArrayBuffer` 216 | 502 | 单线程、无共享内存 | 需要线程模型 |
 | `$262.createRealm` 等 runner 能力 | 22+ | 单 realm | host 层 |
 
 > **跳过条数按 feature 报，不按路径报**：同名路径匹配会多算（例如 `Atomics` 出现在 389 条
-> 跳过用例的路径里，但 `feature:Atomics` 只有 277 条）。要新数字就去 `docs/test262-status.md`
+> 跳过用例的路径里，但 `feature:Atomics` 只有 233 条，`3bdf15a6` 上 286 条）。要新数字就去
+> `docs/test262-status.md`
 > 的跳过表拿，别现算。
 
 > 这张表**只列引擎侧的**。`runner:` 那 287 条（`$262.createRealm` 167、`$262.agent` 112、
@@ -427,7 +456,7 @@ S2 与 S4 试跑/分类也已完成（S2 已实现，S4 决定不换 pin）；S3
 | **C ABI 门禁** | macOS 上 `m15-capi.sh` 的四个模式**全部 SKIPPED**（它要 ELF：`libquickjs.so`、`nm -D`、`-rdynamic`）；Linux 上**会真跑** | 这是好事，但意味着 `check.sh` 第一次可能报出 macOS 上从没验过的错。**先单独跑** `./scripts/m15-capi.sh`、`--exports`、`--embed`，再跑整套 |
 | **`ulimit -v`** | macOS 上**静默失效**，所以 `Array/S15.4_A1.1_T10` 那条一直 PASS；Linux 上真的生效 | v0.17.41 起两个平台不再有差（那条用例的真因已修，见 §3.3）。但差分仍请**逐用例**比对，别直接比通过数 |
 | **性能基线** | `bench.sh --assert` 读的是 `docs/m12-plan.md` 里**最后一个** `<!-- nfr2-baseline -->` 表 | 换了机器必须重测并在 `docs/m12-plan.md` 追加一张新表。沿用 macOS 的记录值 → 闸门永远红或永远绿 |
-| **test262 checkout** | `/tmp` 会被清空（这台 Linux 上曾经整块消失，clone 回来时大了 3 条） | 重新 clone 后 `git rev-parse --short HEAD` 必须仍是 `380d42b7`，否则数字不可比。`test262.sh` 会打印这句 |
+| **test262 checkout** | `/tmp` 会被清空（这台 Linux 上曾经整块消失，clone 回来时大了 3 条） | 重新 clone 后 `git rev-parse --short HEAD` 必须仍是 **`3bdf15a6`**（2026-12-29 从 `380d42b7` 换过来），否则数字不可比。`test262.sh` 会打印这句 |
 
 **这次（换 Linux）除了下表，第一件事是 §10 里那条 NFR-2 的测量**：2026-12-16 的两个 spike
 （[`docs/spikes/`](docs/spikes/README.md)）已经把范围收窄到「每条记录的 2.3× 在臂体里、不在
@@ -456,12 +485,14 @@ git log --oneline -1              # 本文档写作时是 v0.23.0 的提交（M1
 
 # test262：**两台机器现在都要自己 clone**。/tmp 会被清空，而且清空之后可能留下一个只剩
 # 空目录的壳（本机 macOS 上的 /tmp/test262-380d42b7 就是这样：没有 .git、没有 harness）。
-# 判据不是"目录在不在"，是下面这条 rev-parse 答不答得出 380d42b7。
+# 判据不是"目录在不在"，是下面这条 rev-parse 答不答得出 3bdf15a6。
+# 注意 sparse-checkout 只给了 built-ins/language；staging、intl402 与 harness/test/harness
+# 也要（QJS_EXPERIMENTAL=1 的 intl402/Temporal 与 staging 都跑得到），所以下面列全。
 git clone --depth 1 --filter=blob:none --sparse \
     https://github.com/tc39/test262 /tmp/test262
-git -C /tmp/test262 sparse-checkout set harness test/built-ins test/language
-git -C /tmp/test262 checkout 380d42b7        # 基线钉在这个提交上，否则分母会漂
-git -C /tmp/test262 rev-parse --short HEAD   # 必须答 380d42b7
+git -C /tmp/test262 sparse-checkout set harness test/built-ins test/language test/staging test/intl402
+git -C /tmp/test262 checkout 3bdf15a6        # 基线钉在这个提交上，否则分母会漂
+git -C /tmp/test262 rev-parse --short HEAD   # 必须答 3bdf15a6
 ls /tmp/test262/harness                      # 空壳在这里现形
 
 ./scripts/setup-oracle.sh         # 必需，且需要网络一次 + C 工具链
@@ -825,8 +856,8 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 ## 8. 常用命令
 
 `T262` 是 test262 的根。**这台 macOS 上现在有完整 checkout**：仓库里的 `tc39/test262`
-（完整克隆，pin 在 `380d42b73e`，`harness/` 与 `test/harness/` 都在），
-`export T262=$PWD/tc39/test262` 即可。换机器就按 §5.1 clone 并 `checkout 380d42b7`。
+（完整克隆，pin 在 `3bdf15a6`，`harness/` 与 `test/harness/` 都在），
+`export T262=$PWD/tc39/test262` 即可。换机器就按 §5.1 clone 并 `checkout 3bdf15a6`。
 
 ```bash
 export T262=/tmp/test262          # ← 换机器第一件事
@@ -887,7 +918,8 @@ git push gitee main && git push gh main && ./scripts/release.sh
 
 1. 改代码 → `cargo fmt --all`
 2. 全量两个套件 → `python3 scripts/test262-diff.py /tmp/la.txt` 确认 **−0 回归**
-   （有回归先修，不要带着发；`built-ins` 必须仍是 18406/18406）
+   （有回归先修，不要带着发；当前 pin `3bdf15a6` 上 `built-ins` 18497/18506、`language`
+   23893/23895，逐用例对基线 +0/−0）
 3. `./scripts/check.sh` → exit 0（**换了机器第一次之前先 `cargo fetch`**，否则 `intl` 那棵树
    会以 `--offline` 失败，见 §6.5g；macOS 上还会多一条 NFR-7 的 `core-foundation-sys` 误报）
 4. 更新**五份**文档，数字**必须来自实测**：
@@ -1004,6 +1036,14 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   built-ins **18497/18506**（9 FAIL 全为两边都失败）、language **23893/23895**（2 FAIL
   仍为两边都失败），逐用例只有那 7 条 `FAIL → PASS`。记录见
   [`docs/p5-plan.md`](docs/p5-plan.md) “S4 真失败修复”。
+- [x] **换 test262 pin：`380d42b7` → `3bdf15a6`，整套基线重录**（2026-12-29，v1.1.0 之后
+  的单独决定；未发布）—— 仓库 checkout 切到 `3bdf15a6e2`（完整克隆），两份基线 gz 重录
+  （首行 `# test262 3bdf15a6e2`、`mtime=0`），`docs/test262-status.md` 新增 §4.73 并重写
+  §2/§2.1/跳过表，`docs/capability-report.md` 与五个 crate README 重新生成（百分比两位小数），
+  README/compatibility/p5-plan/s4-trial/requirements/CHANGELOG/handoff 数字同步。**没有引擎
+  改动、跳过判据一条没动**；默认 `built-ins` **18497/18506**、`language` **23893/23895**，
+  逐用例 0 回退，11 条 FAIL 参考实现同败；`staging` 1348/1384、实验模式 `built-ins`
+  23108/23142、`intl402` 3402/3425、`built-ins/Temporal` 4603/4628。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见
