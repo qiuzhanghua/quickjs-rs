@@ -23,8 +23,10 @@ minor）**——取 minor 因为只新增公开项，兼容承诺只禁止删除
   crate 的 1.0.0 与干净安装冒烟均已完成验证。
 - API 已冻结：1.0.0 时的基线是 **4194 个 promised items**（SHA-256
   `b7028bf1091abe7ea5bd18208090774b736b20665dcc4171284a38bff2c5e2b4`）；S1.4 按单独的
-  API 提案新增 `Gc::try_new` 与 `GcAllocError` 并重录快照，现为 **4197 promised / 1230
-  internal**（SHA-256 `2ead051333b1e3d087488d379d393186c1159a2d163110de8153291b653a6476`）。
+  API 提案新增 `Gc::try_new` 与 `GcAllocError` 并重录快照，为 **4197 promised / 1230
+  internal**（SHA-256 `2ead051333b1e3d087488d379d393186c1159a2d163110de8153291b653a6476`）；
+  2026-12-29 的 `intl402` 修复又加了 13 个 `#[doc(hidden)]` 跨 crate 助手，现为 **4197 promised
+  / 1243 internal**（SHA-256 `401a7a70389ef515392dffda69b562a77ed70c1f8a481818f7a50db29d90d84b`）。
   除此之外本文不修改承诺面：没有删除、改名或收紧任何已承诺项。
 - 1.0 的五项关闭条件已全部关闭；**第五项“发布链”于 2026-12-23 获授权并完成**。
 - P4 的固定清单已经结束：S1 于 v0.29.18 完成，S2 于 v0.29.19 判定 no-go，**S3 未授权**；
@@ -58,7 +60,7 @@ minor）**——取 minor 因为只新增公开项，兼容承诺只禁止删除
 | 默认构建，`test/staging` | **1348/1384**，parity gap 0（与旧 pin 逐用例相同） |
 | feature 全开 + `--experimental`，`test/built-ins` | **23108/23142**（34 FAIL、866 skip；其中 `built-ins/Temporal` 4603/4628） |
 | feature 全开 + `--experimental`，`test/staging` | **1350/1387**（37 fail：36 wrong + 1 hang；100 skip），parity gap 0 |
-| feature 全开 + `--experimental`，`test/intl402` | **3402/3425**（23 FAIL、11 skip；`intl402/Temporal` 2063/2071） |
+| feature 全开 + `--experimental`，`test/intl402` | **3416/3425**（9 FAIL、11 skip；`intl402/Temporal` **2071/2071**）——换 pin 首测 3402/3425（23 FAIL），其后修掉 15 条（§4.74） |
 
 逐条分类见 [`docs/test262-status.md`](test262-status.md) §4.73。下面是换 pin 之前
 （`380d42b7`，2026-12-23 口径）的基线，保留作为历史：
@@ -733,7 +735,8 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
 - 不进基线的那几块（同次实测）：`test/staging` 默认 **1348/1384**（parity gap 0，与旧 pin
   逐用例相同）；`QJS_EXPERIMENTAL=1` 下 `test/built-ins` **23108/23142**（34 FAIL、866 skip，
   其中 `built-ins/Temporal` 4603/4628）、`test/staging` **1350/1387**、`test/intl402`
-  **3402/3425**（23 FAIL、11 skip；`intl402/Temporal` 2063/2071）。
+  3402/3425（23 FAIL、11 skip；`intl402/Temporal` 2063/2071）——**随后 §4.74 修掉 15 条，
+  现为 3416/3425、`intl402/Temporal` 2071/2071**。
 - 跳过判据一条没动（`regexp-buffer-boundaries` 不在 `MISSING_FEATURES` 里，所以那 8 条记
   FAIL 而不是 SKIP）；`docs/test262-baseline.txt.gz` /
   `docs/test262-language-baseline.txt.gz` 首行 `# test262 3bdf15a6e2`，`mtime=0` 重压；

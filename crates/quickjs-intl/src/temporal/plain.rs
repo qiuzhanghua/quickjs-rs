@@ -104,6 +104,31 @@ fn reject_intl_only_alias(text: &str) -> Result<(), TemporalError> {
     Ok(())
 }
 
+/// Refuse a `[u-ca=islamic]` annotation in an IXDTF string before `temporal_rs` parses it.
+///
+/// The string path (`PlainDate.from(string)`, `ZonedDateTime.from(string)`) goes straight to
+/// `temporal_rs`'s parser, which silently rewrites the alias; the property-bag path reaches
+/// [`calendar_like`] and is refused there. This covers the string path.
+///
+/// # Errors
+///
+/// `RangeError` for an `islamic` calendar annotation.
+pub(crate) fn reject_intl_only_annotation(text: &str) -> Result<(), TemporalError> {
+    for part in text.split('[').skip(1) {
+        let Some(annotation) = part.split(']').next() else {
+            continue;
+        };
+        let mut fields = annotation.split('=');
+        let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("u-ca") {
+            reject_intl_only_alias(value)?;
+        }
+    }
+    Ok(())
+}
+
 /// A calendar, from anything the *property bag* or an annotation accepts: an identifier, or an
 /// ISO date/time/year-month/month-day string whose calendar annotation (or absence) names it.
 ///
@@ -112,16 +137,7 @@ fn reject_intl_only_alias(text: &str) -> Result<(), TemporalError> {
 /// `RangeError` when neither grammar accepts the text.
 pub fn calendar_like(text: &str) -> Result<Calendar, TemporalError> {
     reject_intl_only_alias(text)?;
-    // An ISO string may carry the alias in its annotation: `[u-ca=islamic]`.
-    if text.contains("[") {
-        for part in text.split('[').skip(1) {
-            if let Some(rest) = part.strip_prefix("u-ca=")
-                && let Some(name) = rest.split(']').next()
-            {
-                reject_intl_only_alias(name)?;
-            }
-        }
-    }
+    reject_intl_only_annotation(text)?;
     Calendar::from_str(text).ours()
 }
 
@@ -351,6 +367,7 @@ impl PlainDate {
     /// `RangeError` when the string is not an ISO date (or is one outside the range).
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
+        reject_intl_only_annotation(text)?;
         temporal_rs::PlainDate::from_str(text)
             .map(|inner| Self { inner })
             .ours()
@@ -728,6 +745,7 @@ impl PlainTime {
     /// `RangeError` for a string that is not a time.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
+        reject_intl_only_annotation(text)?;
         temporal_rs::PlainTime::from_str(text)
             .map(|inner| Self { inner })
             .ours()
@@ -994,6 +1012,7 @@ impl PlainDateTime {
     /// `RangeError` for a string that is not an ISO date-time.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
+        reject_intl_only_annotation(text)?;
         temporal_rs::PlainDateTime::from_str(text)
             .map(|inner| Self { inner })
             .ours()
@@ -1390,6 +1409,7 @@ impl PlainYearMonth {
     /// `RangeError` for a string that is not a year-month.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
+        reject_intl_only_annotation(text)?;
         temporal_rs::PlainYearMonth::from_str(text)
             .map(|inner| Self { inner })
             .ours()
@@ -1666,6 +1686,7 @@ impl PlainMonthDay {
     /// `RangeError` for a string that is not a month-day.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
+        reject_intl_only_annotation(text)?;
         temporal_rs::PlainMonthDay::from_str(text)
             .map(|inner| Self { inner })
             .ours()
@@ -1809,6 +1830,35 @@ mod tests {
         assert!(calendar_id("iSo8601").is_ok());
         assert!(calendar_id("2020-01-01").is_err());
         assert!(calendar_like("2020-01-01").is_ok());
+    }
+
+    #[test]
+    fn islamic_alias_is_refused_on_every_string_path() {
+        // `islamic` is an Intl fallback alias: the property-bag path refuses it in
+        // `calendar_like`, and each IXDTF string parser has to refuse it too rather than
+        // letting `temporal_rs` rewrite it to `islamic-civil`.
+        assert!(calendar_id("islamic").is_err());
+        assert!(calendar_id("ISLAMIC").is_err());
+        assert!(calendar_like("2020-01-01[u-ca=islamic]").is_err());
+        let annotated = "2020-01-01T00:00:00[u-ca=islamic]";
+        assert!(PlainDate::from_str("2020-01-01[u-ca=islamic]").is_err());
+        assert!(PlainDateTime::from_str(annotated).is_err());
+        assert!(PlainTime::from_str("00:00:00[u-ca=islamic]").is_err());
+        assert!(PlainYearMonth::from_str("2020-01[u-ca=islamic]").is_err());
+        assert!(PlainMonthDay::from_str("01-01[u-ca=islamic]").is_err());
+        assert!(crate::temporal::Instant::from_str("2020-01-01T00:00:00Z[u-ca=islamic]").is_err());
+        assert!(
+            crate::temporal::ZonedDateTime::from_str(
+                "2020-01-01T00:00:00Z[UTC][u-ca=islamic]",
+                temporal_rs::options::Disambiguation::Compatible,
+                temporal_rs::options::OffsetDisambiguation::Reject,
+            )
+            .is_err()
+        );
+        assert!(super::super::relative_to_from_str("2020-01-01[u-ca=islamic]").is_err());
+        // The sibling spellings stay accepted.
+        assert!(PlainDate::from_str("2020-01-01[u-ca=islamic-civil]").is_ok());
+        assert!(PlainDate::from_str("2020-01-01[u-ca=gregory]").is_ok());
     }
 
     #[test]

@@ -27,10 +27,12 @@
 //! `1.0` are different numbers to CLDR's rules.
 
 use js_gc::Gc;
+use quickjs_intl::intl::number::format::Dec;
 use quickjs_intl::intl::number::options::{Digits, Notation, RoundingMode, Style};
 use quickjs_intl::intl::plural::{self, Operands, RuleType};
 
 use super::canonicalize_locale_list;
+use super::mathematical::{IntlMv, MvValue, to_intl_mv};
 use crate::builtins::arg;
 use crate::interp::{Interp, JsResult};
 use crate::object::{JsObject, Property};
@@ -686,13 +688,13 @@ fn plural_categories(interp: &mut Interp<'_>, locale: &str, bag: &Gc<JsObject>) 
 /// §17.3.3 `Intl.PluralRules.prototype.select`.
 fn select(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (locale, bag) = this_plural_rules(interp, &this)?;
-    let value = interp.to_js_number(&arg(args, 0))?;
+    let value = to_intl_mv(interp, &arg(args, 0))?;
     // §17.5.2: a non-finite value is "other", without any further work.
-    if !value.is_finite() {
+    if value.is_non_finite() {
         return interp.box_alloc(interp.try_string("other"));
     }
     let rules = plural::PluralRules::for_locale(&locale, rule_type_of(&bag));
-    let operands = operands_of(&locale, &bag, value);
+    let operands = operands_of(&locale, &bag, &value);
     let Some(operands) = operands else {
         return interp.box_alloc(interp.try_string("other"));
     };
@@ -708,15 +710,15 @@ fn select_range(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     if matches!(start_arg, Value::Undefined) || matches!(end_arg, Value::Undefined) {
         return Err(interp.type_error("selectRange requires two arguments"));
     }
-    let start = interp.to_js_number(&start_arg)?;
-    let end = interp.to_js_number(&end_arg)?;
+    let start = to_intl_mv(interp, &start_arg)?;
+    let end = to_intl_mv(interp, &end_arg)?;
     // §17.5.4 step 1: a NaN in either argument is a `RangeError`.
     if start.is_nan() || end.is_nan() {
         return Err(interp.range_error("selectRange arguments must not be NaN"));
     }
     let rules = plural::PluralRules::for_locale(&locale, rule_type_of(&bag));
-    let start_operands = operands_of(&locale, &bag, start);
-    let end_operands = operands_of(&locale, &bag, end);
+    let start_operands = operands_of(&locale, &bag, &start);
+    let end_operands = operands_of(&locale, &bag, &end);
     let (Some(start_operands), Some(end_operands)) = (start_operands, end_operands) else {
         return interp.box_alloc(interp.try_string("other"));
     };
@@ -734,7 +736,7 @@ fn select_range(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
 }
 
 /// The plural operands of `value` under this formatter's options.
-fn operands_of(locale: &str, bag: &Gc<JsObject>, value: f64) -> Option<Operands> {
+fn operands_of(locale: &str, bag: &Gc<JsObject>, value: &IntlMv) -> Option<Operands> {
     let shape = bag
         .own_property("digits")
         .and_then(|p| p.value)
@@ -806,21 +808,44 @@ fn operands_of(locale: &str, bag: &Gc<JsObject>, value: f64) -> Option<Operands>
         "compact" => Notation::Compact,
         _ => Notation::Standard,
     };
-    let exponent = exponent_for(locale, notation, value);
-    match notation {
-        Notation::Standard => {
-            plural::operands_for(value, &digits, rounding_mode, rounding_increment, 0)
-        }
-        Notation::Scientific => {
-            plural::operands_for_scaled_notation(value, &digits, rounding_mode, exponent, 1)
-        }
-        Notation::Engineering => {
-            plural::operands_for_scaled_notation(value, &digits, rounding_mode, exponent, 3)
-        }
-        Notation::Compact => {
-            plural::operands_for_compact(locale, value, &digits, rounding_mode, rounding_increment)
-        }
-    }
+    let MvValue::Decimal(dec) = &value.value else {
+        return None;
+    };
+    let exponent = exponent_for(locale, notation, dec);
+    Some(match notation {
+        Notation::Standard => plural::operands_for_dec(
+            dec,
+            value.negative,
+            &digits,
+            rounding_mode,
+            rounding_increment,
+            0,
+        ),
+        Notation::Scientific => plural::operands_for_scaled_notation_dec(
+            dec,
+            value.negative,
+            &digits,
+            rounding_mode,
+            exponent,
+            1,
+        ),
+        Notation::Engineering => plural::operands_for_scaled_notation_dec(
+            dec,
+            value.negative,
+            &digits,
+            rounding_mode,
+            exponent,
+            3,
+        ),
+        Notation::Compact => plural::operands_for_compact_dec(
+            locale,
+            dec,
+            value.negative,
+            &digits,
+            rounding_mode,
+            rounding_increment,
+        ),
+    })
 }
 
 /// The power of ten the value is scaled by under `notation`.
@@ -833,46 +858,16 @@ fn operands_of(locale: &str, bag: &Gc<JsObject>, value: f64) -> Option<Operands>
 /// The exponent is **signed**, because CLDR's rules read it that way: `0.5` under
 /// scientific notation is `5E-1`, and `e = -1` is outside `0..5`, which is what makes
 /// `fr` answer `"many"` there.
-fn exponent_for(locale: &str, notation: Notation, value: f64) -> i32 {
+fn exponent_for(locale: &str, notation: Notation, dec: &Dec) -> i32 {
     match notation {
         Notation::Standard => 0,
-        Notation::Scientific => {
-            if value == 0.0 {
-                0
-            } else {
-                // The exponent of the leading digit. `log10` is off by one at the
-                // powers of ten (`1000` gives `2.999…`), so the magnitude is computed
-                // from the value's own decimal expansion instead.
-                magnitude_of(value)
-            }
-        }
-        Notation::Engineering => {
-            if value == 0.0 {
-                0
-            } else {
-                magnitude_of(value).div_euclid(3) * 3
-            }
-        }
+        Notation::Scientific => dec.decimal_magnitude(),
+        Notation::Engineering => dec.decimal_magnitude().div_euclid(3) * 3,
         Notation::Compact => {
             // The compact exponent comes with the significand.
-            let (_, _, exponent) = plural::compact_significand(locale, value);
+            let (_, _, exponent) = plural::compact_significand_dec(locale, dec);
             exponent
         }
-    }
-}
-
-/// The decimal exponent of the leading digit of `value`: `1000` is `3`, `0.5` is `-1`.
-fn magnitude_of(value: f64) -> i32 {
-    let magnitude = value.abs().log10().floor();
-    // `log10` is exact for the powers of ten in binary, but `1000.0` still gives
-    // `2.9999999999999996` on some platforms; the correction is one step.
-    let magnitude = magnitude as i32;
-    if value.abs() >= 10f64.powi(magnitude + 1) {
-        magnitude + 1
-    } else if value.abs() < 10f64.powi(magnitude) {
-        magnitude - 1
-    } else {
-        magnitude
     }
 }
 

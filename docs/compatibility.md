@@ -9,15 +9,17 @@ nobody can rely on.
 **The 1.0 API is frozen as of 2026-12-23, and 1.0.0 was released on that date.** The
 frozen baseline is [`api-surface.txt`](api-surface.txt): **4197 promised
 items**, SHA-256
-`2ead051333b1e3d087488d379d393186c1159a2d163110de8153291b653a6476`. The freeze took effect
+`401a7a70389ef515392dffda69b562a77ed70c1f8a481818f7a50db29d90d84b` (at the 1.0.0 cut it was
+`b7028bf1…` with 4194; S1.4 was `2ead0513…`). The freeze took effect
 that day; **there is no further quiet period to wait out**. Additions remain allowed, but
 removing, renaming, or tightening a promised item now needs a major version.
 
 The frozen count was **4194** at the 1.0.0 cut (SHA-256 `b7028bf1…`). One post-1.0 addition
 was approved and made under the "additions remain allowed" rule above: P5 S1.4 added
 `Gc::try_new`, `GcAllocError` and its two variants (4194 → 4197 promised; the internal half
-grew 1180 → 1230 with the `#[doc(hidden)]` `try_*` constructors the engine routes through).
-Nothing promised was renamed, removed or tightened.
+grew 1180 → 1230 with the `#[doc(hidden)]` `try_*` constructors the engine routes through;
+`intl402` fixes after the test262 pin swap added 13 more internal items in `quickjs-intl`,
+1230 → 1243, all `#[doc(hidden)]`). Nothing promised was renamed, removed or tightened.
 
 The engine is not the reason 1.0 waited. Both test262 suites are effectively complete —
 `test/built-ins` **18497/18506** and `test/language` **23893/23895** on the test262 pin the
@@ -56,13 +58,13 @@ itself was **authorized and completed on 2026-12-23**. Verification is recorded 
    | crate | promised | internal |
    |---|---|---|
    | `quickjs-pure` | 1615 | 124 |
-   | `quickjs-intl` | 1313 | 0 |
+   | `quickjs-intl` | 1313 | 13 |
    | `quickjs-compile` | 597 | 356 |
    | `quickjs-capi` | 284 | 375 |
    | `quickjs-parse` | 241 | 368 |
    | `quickjs-regexp` | 98 | 7 |
    | `quickjs-gc` | 49 | 0 |
-   | **total** | **4197** | **1230** |
+   | **total** | **4197** | **1243** |
 
    `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
    (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1313
@@ -285,8 +287,10 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   `getHourCycles`, `getNumberingSystems`, `getTextInfo`, `getTimeZones`, `getWeekInfo` — in
   v0.25.0. The locale data is ICU4X `compiled_data` — statically linked, no runtime files,
   no C. M14's E and F phases are closed: `Segmenter` **77/77**, `DisplayNames` **56/56**,
-  `DurationFormat` **110/110**, and `intl402` at **3402/3425** (23 failures on the current
-  test262 pin `3bdf15a6`; at v0.25.0 it was 3386/3394 with 8 failures on `380d42b7`).
+  `DurationFormat` **110/110**, and `intl402` at **3416/3425** (9 failures on the current
+  test262 pin `3bdf15a6`; the pin swap first landed at 3402/3425 with 23, the 15 it brought
+  are fixed — see [`test262-status.md`](test262-status.md) §4.74; at v0.25.0 it was 3386/3394
+  with 8 failures on `380d42b7`).
   What is *still* not promised is the original **8** CLDR-data gaps, and every one of them is a
   piece of CLDR data ICU4X 2.4 does not ship rather than a wrong answer:
   `NumberFormat.prototype.formatRange{,ToParts}` **3** (no number-range patterns: separator,
@@ -298,19 +302,22 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   Three of the seven `Locale-info` methods answer a **shorter list than CLDR would** for the
   same reason, never a wrong one, and `getTimeZones` answers `undefined`.
   Those are listed with their reasons in [`test262-status.md`](test262-status.md) §2.1 — they
-  are runnable failures, counted and reported, not hidden. The pin swap added 15 more intl402
-  failures (5 new string-form `islamic` calendar assertions in old files, 6 new-file tests the
-  reference also fails, 4 new-file tests only this engine fails); they are listed in §2.1 and
-  §4.73 and are not part of the promise either way.
+  are runnable failures, counted and reported, not hidden. One more joined them on the pin
+  swap: `Locale.prototype.getNumberingSystems/selected-outputs` **1** (`ar`'s default
+  numbering system; the reference fails it too). The other 15 intl402 failures the pin swap
+  brought (5 new string-form `islamic` calendar assertions in old files, 6 new-file tests the
+  reference also fails, 4 new-file tests only this engine failed) were fixed on 2026-12-29
+  (§4.74), so the remaining set is those 9. They are not part of the promise either way.
 - **`Temporal` — the same two switches.** `temporal` is a compile-time feature, off by
   default, and the namespace needs `--experimental` at run time; the reference does not build
   it by default either. With both on it is implemented rather than stubbed — the whole
   `Temporal` namespace: `Instant`, `Now`, `Duration`, the five `Plain*` types and
   `ZonedDateTime` (**M13 A–F, v0.23.0**), with `test/built-ins/Temporal` at **4603/4628** and
-  `test/intl402/Temporal` at **2063/2071** on the current pin `3bdf15a6` (the v0.23.0–v0.25.0
+  `test/intl402/Temporal` at **2071/2071** on the current pin `3bdf15a6` (the v0.23.0–v0.25.0
   record on `380d42b7` was **4626/4626** and **2051/2051**, i.e. **6677/6677 = 100%**, against
-  the reference's 6664; the pin swap added test files and assertions — the 25 + 8 failures are
-  enumerated in [`test262-status.md`](test262-status.md) §4.73). The last one,
+  the reference's 6664; the pin swap added test files and assertions, the 8 intl402/Temporal
+  failures it landed with are fixed in [`test262-status.md`](test262-status.md) §4.74 — the
+  25 in `built-ins/Temporal` are enumerated in §4.73). The last one,
   `Duration.prototype.toLocaleString`, went green with `Intl.DurationFormat` in v0.24.0.
   `Date.prototype.toTemporalInstant` joined on 2026-12-23 under the same two switches; it is
   the Date-side entry point, not part of the `Temporal` namespace. Because it is a feature,

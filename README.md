@@ -17,7 +17,7 @@
 - 🧱 P5 的拆解与记录：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，已完成；S1.1–S1.3 随 v1.0.2 发布；S1.4 `Gc::try_new`、S2 大索引数组溢出存储、S3 可选 feature clippy 矩阵与 `Interp::execute` 体积门禁、S4 test262 重钉试跑与 7 条真失败修复均随 **v1.1.0** 发布（不换 pin）；S1 清单见 [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）
 
 > **1.0 状态（2026-12-23）**：API 已冻结（1.0.0 时的基线 4194 个 promised items；S1.4 按
-> 单独批准的提案新增 `Gc::try_new` / `GcAllocError`，现为 4197 promised / 1230 internal，见
+> 单独批准的提案新增 `Gc::try_new` / `GcAllocError`，现为 4197 promised / 1243 internal，见
 > [`docs/compatibility.md`](docs/compatibility.md)），**1.0.0 已发布并完成验证，1.0.1
 > 文档修正 patch 也已发布并验证**：annotated tag `v1.0.0`、`v1.0.1`，GitHub release、七个
 > crate 的 1.0.1 与干净安装冒烟均已核实，条件 5 于 2026-12-23 关闭；1.0.1 不改引擎、公开
@@ -50,7 +50,12 @@
   与五个 crate README 重新生成（百分比改为两位小数，一位会把 18497/18506 印成 100.0%）。
   不进基线的那几块同次重测：`staging` 1348/1384（parity gap 0）、实验模式 `built-ins`
   23108/23142、`intl402` 3402/3425、`built-ins/Temporal` 4603/4628。逐条分类见
-  [`docs/test262-status.md`](docs/test262-status.md) §4.73。
+  [`docs/test262-status.md`](docs/test262-status.md) §4.73。**随后修掉 pin 带来的 15 条
+  `intl402` 失败**（`[[BoundFormat]]` 缓存、IXDTF 字符串路径拒绝 `islamic` 标注、
+  `ZonedDateTime.equals` 对四个 split legacy zone 按名字比较、`PluralRules`/`NumberFormat`
+  的精确十进制 `ToIntlMathematicalValue`）：`intl402` **3416/3425**（`intl402/Temporal`
+  **2071/2071**），余 9 条是 ICU4X 缺的 CLDR 数据；promised 仍 4197、internal 1230 → 1243
+  （`#[doc(hidden)]` 跨 crate 助手）。见 §4.74。
 - 📌 **v1.1.0**（minor，**P5 收尾版**）—— **新增 `Gc::try_new` / `GcAllocError`，大索引数组改走溢出表，两个工程门禁与 7 条 test262 真失败修复。**
   `js_gc::Gc::try_new(heap, value) -> Result<Gc<T>, GcAllocError>` 与 `#[non_exhaustive] enum
   GcAllocError { BoxAllocation, HeapRegistry }` 按 [`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md)

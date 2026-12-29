@@ -48,6 +48,10 @@
   `380d42b7` → `3bdf15a6`，整套基线重录。** 没有引擎改动、跳过判据一条没动；默认
   `built-ins` **18497/18506**（9 FAIL）、`language` **23893/23895**（2 FAIL），11 条失败
   全在新文件、参考实现同败，逐用例 0 回退。逐条见 `docs/test262-status.md` §4.73。
+  **其后（同一未发布段）修掉 pin 带来的 15 条 `intl402` 失败**：`intl402` 3402 → **3416/3425**
+  （`intl402/Temporal` **2071/2071**），余 9 条 = 8 条 ICU4X CLDR 数据缺口 + 1 条参考实现同败的
+  `Locale.getNumberingSystems/selected-outputs`；internal 1230 → **1243**（promised 4197 不变）。
+  五处改动与验收见 `docs/test262-status.md` §4.74。
 - 工作树：v1.1.0 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；**其后是换 pin
   的文档提交**（未发布，不含引擎改动）。`main` 与 `gh/main`、`gitee/main` 一致，不移动
   任何已发布 tag。1.0.0 时的条件 5 与 1.0.1/1.0.2 的
@@ -272,7 +276,8 @@ label-set 用例、参考同败。
 > 注入器 + C2–C10 按类修复）已完成，S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布**；
 > 2026-12-28：**S1.4 已按提案落地**（公开 `Gc::try_new` + `GcAllocError`，引擎改走隐藏
 > `try_*` / `Interp::box_alloc`，分配失败是可 catch 的 `InternalError: out of memory`；
-> `docs/api-surface.txt` 重录为 **4197 promised / 1230 internal**，SHA-256 `2ead0513…`；
+> `docs/api-surface.txt` 重录为 **4197 promised / 1230 internal**（`intl402` 修复后又加 13 个
+> `#[doc(hidden)]` 跨 crate 助手，现为 **1243 internal**，promised 仍 4197），SHA-256 见快照；
 > 残余 abort 边界见 `docs/s1-allocation-inventory.md` C1）、**S2 已完成**（数组超限索引走
 > `BTreeMap` 溢出表并纳入
 > heap 记账；N=16000 高索引写入 1816 ms → 23 ms，`--memory-limit` 现在会抛可 catch 的
@@ -290,7 +295,9 @@ label-set 用例、参考同败。
 >
 > M13 与 M14（0/A–F）都已收口——换 pin 前（`380d42b7`）是 `built-ins/Temporal` 4626/4626、
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**；**换 pin 后（`3bdf15a6`，2026-12-29）
-> 是 `built-ins/Temporal` 4603/4628、`intl402/Temporal` 2063/2071、`intl402` 3402/3425**，新增
+> 是 `built-ins/Temporal` 4603/4628、`intl402/Temporal` 2063/2071、`intl402` 3402/3425**（其后
+> 修掉 pin 带来的 15 条 `intl402` 失败，现 `intl402` **3416/3425**、`intl402/Temporal`
+> **2071/2071**，见 `docs/test262-status.md` §4.74）**，新增
 > 的失败逐条列在 `docs/test262-status.md` §4.73。原来余下 **8** 条，**全部**是
 > ICU4X 2.4 没有的 CLDR 数据，不是算法写错：`NumberFormat.formatRange*` **3**（没有
 > number-range patterns：分隔符 / `~{0}` / 前后缀折叠）、`DateTimeFormat.formatRange*`
@@ -832,7 +839,7 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 | 下一轮修什么、为什么这么排 | [`docs/plan-next.md`](docs/plan-next.md)（**已标为历史排期表**，当前的排期看 `docs/m13-plan.md` / `docs/m14-plan.md`） |
 | **M13 的 `Temporal` 工期与门禁** | [`docs/m13-plan.md`](docs/m13-plan.md)（A 期 537/538、门禁 95%；§10.6 是工期实测与估计相反的那一段） |
 | **M14 的 `Intl` 工期、分期门禁、area 归属** | [`docs/m14-plan.md`](docs/m14-plan.md)（§5.6 写明"只看目录名会分错"——64 条 `DateTimeFormat` 失败属于 M13） |
-| **承诺面（哪些 pub 项算 API）** | [`docs/api-surface.txt`](docs/api-surface.txt)（4197 promised / 1230 internal；1.0.0 时为 4194/1125，S1.4 新增 `Gc::try_new`/`GcAllocError`），生成与校验是 `scripts/api-surface.py --check` |
+| **承诺面（哪些 pub 项算 API）** | [`docs/api-surface.txt`](docs/api-surface.txt)（4197 promised / **1243** internal；1.0.0 时为 4194/1125，S1.4 新增 `Gc::try_new`/`GcAllocError` 到 1230，`intl402` 修复再加 13 个 `#[doc(hidden)]` 跨 crate 助手），生成与校验是 `scripts/api-surface.py --check` |
 | Windows 方案的每一步与验收口径 | [`docs/m16-plan.md`](docs/m16-plan.md)（方案 C；§6 第 3 条与 §9.1 是口径） |
 | 宿主层缺口（`std`/`os`） | [`docs/test262-status.md`](docs/test262-status.md) §4.37 / §4.38；测试头注释见 `crates/quickjs-host/tests/` |
 | `std`/`os` 怎么设计的、fd 多路为什么分层 | [`docs/m9-plan.md`](docs/m9-plan.md) |
@@ -1007,7 +1014,8 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `GcAllocError` + `Heap::try_register`（`crates/quickjs-gc/tests/try_new.rs`）、引擎改走
   隐藏 `try_*` 与 `Interp::box_alloc` → 可 catch 的 `InternalError: out of memory`、
   `alloc_failure` 新增对象盒拒绝用例、`docs/api-surface.txt` 重录 **4197 promised / 1230
-  internal**（SHA-256 `2ead051333b1e3d087488d379d393186c1159a2d163110de8153291b653a6476`）。
+  internal**（当时 SHA-256 `2ead0513…`；2026-12-29 的 `intl402` 修复再加 13 个 internal
+  助手，现为 1243，SHA-256 `401a7a70…`）。
   残余 abort 边界（total helper、`Drop for Gc`/`Heap::collect` 的 C11）见
   [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) C1 行。
 - [x] **P5 S2：大索引数组溢出存储**（2026-12-28）—— `ObjectData.overflow: BTreeMap<u32, Property>`
@@ -1036,6 +1044,17 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   built-ins **18497/18506**（9 FAIL 全为两边都失败）、language **23893/23895**（2 FAIL
   仍为两边都失败），逐用例只有那 7 条 `FAIL → PASS`。记录见
   [`docs/p5-plan.md`](docs/p5-plan.md) “S4 真失败修复”。
+- [x] **`intl402` 换 pin 带来的 15 条失败修复**（2026-12-29，未发布）——五处改动：
+  `NumberFormat`/`DateTimeFormat` 的 `get format` 缓存 `[[BoundFormat]]`；`Temporal` 的 IXDTF
+  字符串路径拒绝 `[u-ca=islamic]`（`quickjs-intl/src/temporal/plain.rs` 的
+  `reject_intl_only_annotation`，单测 `islamic_alias_is_refused_on_every_string_path`）；
+  `ZonedDateTime::equals` 对 `EST5EDT`/`CST6CDT`/`MST7MDT`/`PST8PDT` 四个 split legacy zone
+  按名字比较（`SPLIT_LEGACY_ZONES`）；`PluralRules` 与 `NumberFormat` 的
+  `ToIntlMathematicalValue` 精确十进制/BigInt 路径（新增
+  `quickjs-pure/src/builtins/intl/mathematical.rs`，`quickjs-intl` 的 `Dec` 助手与
+  `operands_for_*_dec`）。`intl402` **3416/3425**（`intl402/Temporal` **2071/2071**），余 9 条
+  是 ICU4X CLDR 缺口；promised 仍 4197、internal 1230 → **1243**。记录见
+  `docs/test262-status.md` §4.74。
 - [x] **换 test262 pin：`380d42b7` → `3bdf15a6`，整套基线重录**（2026-12-29，v1.1.0 之后
   的单独决定；未发布）—— 仓库 checkout 切到 `3bdf15a6e2`（完整克隆），两份基线 gz 重录
   （首行 `# test262 3bdf15a6e2`、`mtime=0`），`docs/test262-status.md` 新增 §4.73 并重写
@@ -1043,7 +1062,8 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   README/compatibility/p5-plan/s4-trial/requirements/CHANGELOG/handoff 数字同步。**没有引擎
   改动、跳过判据一条没动**；默认 `built-ins` **18497/18506**、`language` **23893/23895**，
   逐用例 0 回退，11 条 FAIL 参考实现同败；`staging` 1348/1384、实验模式 `built-ins`
-  23108/23142、`intl402` 3402/3425、`built-ins/Temporal` 4603/4628。
+  23108/23142、`intl402` 3402/3425（其后修掉 15 条，现 **3416/3425**，§4.74）、
+  `built-ins/Temporal` 4603/4628。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见

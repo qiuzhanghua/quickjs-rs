@@ -71,6 +71,7 @@ impl RelativeTo {
 /// `RangeError` when the text is not an ISO date, date-time or zoned date-time, or when the
 /// date it names is outside the representable range.
 pub fn relative_to_from_str(text: &str) -> Result<RelativeTo, TemporalError> {
+    plain::reject_intl_only_annotation(text)?;
     // The `compiled_data` wrapper, not the `_with_provider` form: `TZ_PROVIDER` is private to
     // `temporal_rs`, and this function is exactly what the public wrapper exists for.
     let inner =

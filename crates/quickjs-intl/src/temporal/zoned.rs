@@ -30,6 +30,13 @@ use temporal_rs::provider::TransitionDirection;
 use super::error::{IntoOurResult, TemporalError};
 use super::now::{IsoFields, ZonedFields};
 
+/// The US backward-compatibility zone names that tzdata 2026d made separate zones again
+/// while `timezone_provider`'s 2025c identifier table still lists them as links.
+///
+/// Two names from this list are only the same zone when they are the *same*
+/// name; see [`ZonedDateTime::equals`].
+const SPLIT_LEGACY_ZONES: [&str; 4] = ["EST5EDT", "CST6CDT", "MST7MDT", "PST8PDT"];
+
 /// `Temporal.ZonedDateTime`: an exact instant, the zone it is read in, and a calendar.
 #[derive(Debug, Clone)]
 pub struct ZonedDateTime {
@@ -90,6 +97,7 @@ impl ParsedZoned {
     /// `RangeError` when the text is not an IXDTF zoned date-time, names an unknown zone,
     /// or carries an annotated calendar that does not parse.
     pub fn parse(text: &str) -> Result<Self, TemporalError> {
+        super::plain::reject_intl_only_annotation(text)?;
         temporal_rs::parsed_intermediates::ParsedZonedDateTime::from_utf8(text.as_bytes())
             .map(|inner| Self { inner })
             .ours()
@@ -161,6 +169,7 @@ impl ZonedDateTime {
         disambiguation: Disambiguation,
         offset_option: OffsetDisambiguation,
     ) -> Result<Self, TemporalError> {
+        super::plain::reject_intl_only_annotation(text)?;
         temporal_rs::ZonedDateTime::from_utf8(text.as_bytes(), disambiguation, offset_option)
             .map(|inner| Self { inner })
             .ours()
@@ -490,11 +499,33 @@ impl ZonedDateTime {
 
     /// `equals`: same instant *and* same zone *and* same calendar.
     ///
+    /// The right answer needs `TimeZoneEquals`, which compares *primary identifiers*. The
+    /// identifier table baked into `timezone_provider` is tzdata 2025c, while the zone data
+    /// the binary resolves transitions from (`jiff-tzdb`) is newer: tzdata 2026d made the four
+    /// US backward-compatibility names (`EST5EDT`, `CST6CDT`, `MST7MDT`, `PST8PDT`) separate
+    /// zones again, but the 2025c table still links them to their region zones. That made
+    /// `EST5EDT` "equal" to `America/New_York` while the two answer different offsets before
+    /// 1967 — and give different day-rounded durations across the 1966-04-24 transition
+    /// (`intl402/Temporal/…/equal-time-zones-matching-{offsets,durations}.js`). The four are
+    /// therefore compared by name, and the offsets at the shared instant have to agree too:
+    /// two zones with different offset histories are not the same zone.
+    ///
     /// # Errors
     ///
     /// `RangeError` when the zones cannot be compared.
     pub fn equals(&self, other: &Self) -> Result<bool, TemporalError> {
-        self.inner.equals(&other.inner).ours()
+        if !self.inner.equals(&other.inner).ours()? {
+            return Ok(false);
+        }
+        let one = self.time_zone_id();
+        let two = other.time_zone_id();
+        if SPLIT_LEGACY_ZONES
+            .iter()
+            .any(|zone| one.eq_ignore_ascii_case(zone) || two.eq_ignore_ascii_case(zone))
+        {
+            return Ok(one.eq_ignore_ascii_case(&two));
+        }
+        Ok(self.inner.offset() == other.inner.offset())
     }
 
     /// `compare`: instant order only — the static one takes no zone into account.

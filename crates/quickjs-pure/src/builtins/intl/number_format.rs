@@ -15,6 +15,7 @@
 //!   at construction; `format` never touches the bag again. That is why `resolvedOptions()`
 //!   can answer from the same slot the formatter uses.
 
+use super::mathematical::{IntlMv, MvValue, to_intl_mv};
 use super::{arg, canonicalize_locale_list};
 use crate::interp::{Interp, JsResult, Signal};
 use crate::object::{JsObject, Property, PropertyKey};
@@ -25,6 +26,8 @@ use js_gc::Gc;
 const SLOT_LOCALE: &str = "_nf_locale";
 /// The internal slot holding the resolved options as a plain object.
 const SLOT_OPTIONS: &str = "_nf_options";
+/// The internal slot holding the cached `[[BoundFormat]]` function.
+const SLOT_BOUND_FORMAT: &str = "_nf_bound_format";
 
 /// Install `Intl.NumberFormat` plus its prototype into `intl`.
 pub fn install(interp: &mut Interp<'_>, intl: &Gc<JsObject>, object_proto: &Gc<JsObject>) {
@@ -83,21 +86,27 @@ pub fn install(interp: &mut Interp<'_>, intl: &Gc<JsObject>, object_proto: &Gc<J
 
 /// `§15.3.3`'s `get format`: a bound function closed over the instance.
 ///
-/// The spec makes `format` a fresh function object per instance, bound to that instance, so
-/// `const {format} = new Intl.NumberFormat(); format(1)` works. Handing back a function whose
-/// `this` is captured is the observable part; storing it on the instance would make
-/// `format === format` trivially true, which the suite does not test but which would differ
-/// from the spec's "new function each time".
+/// The bound function is created once per instance and cached in `[[BoundFormat]]`
+/// (`bound-format-stored-in-instance.js`: `nf.format === nf.format`, while two formatters
+/// never share a function).
 fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     // Validate the receiver first: `NumberFormat.prototype.format` read off the prototype
     // itself is a `TypeError` (`this-value-numberformat-prototype.js`).
-    this_number_format(interp, &this)?;
+    let instance = number_format_instance(interp, &this)?;
+    // §15.3.3 step 4: reuse the stored bound function when there is one.
+    if let Some(bound) = interp.internal_get(&instance, SLOT_BOUND_FORMAT) {
+        return Ok(bound);
+    }
     // §15.3.3: `format` is a **bound function** — the same machinery `Function.prototype.bind`
     // uses, so `typeof f.format` is `"function"`, `f.format.name` is `"bound format"`, and
     // `f.format(1)` works with any `this`. Building a plain closure instead would make
     // `f.format.call(null, 1)` a `TypeError`, which the suite checks.
     let target = interp.box_alloc(interp.try_new_native("", 1, format_call))?;
-    let bound = interp.new_bound(Value::Object(target), this, Vec::new())?;
+    let bound = interp.new_bound(
+        Value::Object(target),
+        Value::Object(instance.clone()),
+        Vec::new(),
+    )?;
     // §15.3.3: the bound function's `name` is `""` and its `length` is `1` — both are
     // asserted by `format-function-name.js` / `format-function-length.js`, and neither is
     // what `BoundFunctionCreate` would derive from a target called `"format"`.
@@ -111,6 +120,7 @@ fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
         "name",
         Property::configurable_only(interp.box_alloc(interp.try_string(""))?),
     );
+    interp.internal_set(&instance, SLOT_BOUND_FORMAT, Value::Object(bound.clone()));
     Ok(Value::Object(bound))
 }
 
@@ -120,65 +130,54 @@ fn format_call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     let (locale, options) = this_number_format(interp, &this)?;
     // `numberFormat.format(bigint)` is legal: `FormatNumeric` takes an
     // `IntlMathematicalValue`, and `returns-same-results-as-NumberFormat.js` compares the two
-    // entry points on a BigInt input.
-    if let Value::BigInt(big) = &arg(args, 0) {
-        let text = big.to_radix_string(10);
-        let (negative, digits) = match text.strip_prefix('-') {
-            Some(rest) => (true, rest.to_string()),
-            None => (false, text),
-        };
-        // Format through *this instance's* options, not a fresh default formatter: the point
-        // is that `nf.format(5n)` and `(5n).toLocaleString(locales, options)` agree when
-        // handed the same arguments.
-        let (intl_options, symbols) = bridge(&locale, &options);
-        let out = quickjs_intl::intl::number::format_integer_digits(
-            &digits,
-            negative,
-            &intl_options,
-            &symbols,
-        );
-        return interp.box_alloc(interp.try_string(out.text));
-    }
-    // A **String** keeps its decimal precision: `ToIntlMathematicalValue` parses it into a
-    // mathematical value rather than a double, so `format("123.44501")` sees `123.44501` and
-    // not the nearest `f64` (whose exact expansion is `123.44501000000000045...`). The
-    // `format-fraction-digits*.js` suites feed strings and compare against that precision.
-    if let Value::String(text) = &arg(args, 0) {
-        let text = text.to_string_lossy().into_owned();
-        if let Some((negative, digits)) = split_decimal(&text) {
-            let (intl_options, symbols) = bridge(&locale, &options);
-            let out = quickjs_intl::intl::number::format_integer_digits(
-                &digits,
-                negative,
-                &intl_options,
-                &symbols,
-            );
-            return interp.box_alloc(interp.try_string(out.text));
-        }
+    // entry points on a BigInt input. A **String** keeps its decimal precision for the same
+    // reason: `ToIntlMathematicalValue` parses it into a mathematical value rather than a
+    // double, so `format("123.44501")` sees `123.44501` and not the nearest `f64` (whose
+    // exact expansion is `123.44501000000000045...`). A value whose `RoundMVResult` is
+    // infinity is replaced by that infinity (`intl-mathematical-bounds.js`).
+    if matches!(arg(args, 0), Value::BigInt(_) | Value::String(_)) {
+        let mv = to_intl_mv(interp, &arg(args, 0))?;
+        let text = format_mv(interp, &locale, &options, &mv)?;
+        return interp.box_alloc(interp.try_string(text));
     }
     let number = interp.to_js_number(&arg(args, 0))?;
     let text = format_value(interp, &locale, &options, number)?;
     interp.box_alloc(interp.try_string(text))
 }
 
-/// Split a decimal string into its sign and its unsigned digits, rejecting anything that is
-/// not a plain decimal number.
-///
-/// Returns `None` for `"Infinity"`, `"NaN"` and junk, so the caller falls back to `ToNumber`
-/// and the ordinary `f64` path handles them.
-fn split_decimal(text: &str) -> Option<(bool, String)> {
-    let trimmed = text.trim();
-    let (negative, rest) = match trimmed.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
-    };
-    if rest.is_empty()
-        || !rest.chars().all(|c| c.is_ascii_digit() || c == '.')
-        || rest.matches('.').count() > 1
-    {
-        return None;
+/// Render an [`IntlMv`] through the exact digit pipeline: a decimal keeps every digit, and
+/// the non-finite values go through the ordinary `format_number` path so their locale text
+/// matches what a number argument produces.
+fn format_mv(
+    interp: &mut Interp<'_>,
+    locale: &str,
+    options: &Value,
+    mv: &IntlMv,
+) -> JsResult<String> {
+    match &mv.value {
+        MvValue::Decimal(dec) => {
+            let text = dec.to_plain_string();
+            let (intl_options, symbols) = bridge(locale, options);
+            let out = quickjs_intl::intl::number::format_integer_digits(
+                &text,
+                mv.negative,
+                &intl_options,
+                &symbols,
+            );
+            Ok(out.text)
+        }
+        MvValue::Infinity => format_value(
+            interp,
+            locale,
+            options,
+            if mv.negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            },
+        ),
+        MvValue::NaN => format_value(interp, locale, options, f64::NAN),
     }
-    Some((negative, rest.to_string()))
 }
 
 /// `§15.3.2` — `Intl.NumberFormat.supportedLocalesOf`.
@@ -1214,6 +1213,26 @@ fn this_number_format(interp: &mut Interp<'_>, this: &Value) -> JsResult<(String
     Ok((locale.to_js_string(), options))
 }
 
+/// The object that carries the `[[InitializedNumberFormat]]` slots for a receiver: the
+/// object itself, or, for a legacy chained receiver, the instance behind
+/// `%Intl%.[[FallbackSymbol]]`.
+fn number_format_instance(interp: &mut Interp<'_>, this: &Value) -> JsResult<Gc<JsObject>> {
+    let Value::Object(object) = this else {
+        return Err(interp.type_error("not an Intl.NumberFormat"));
+    };
+    if interp.internal_get(object, SLOT_LOCALE).is_some() {
+        return Ok(object.clone());
+    }
+    let symbol = fallback_symbol(interp);
+    let fallback = interp.get_property_key(object, &PropertyKey::Symbol(symbol))?;
+    match fallback {
+        Some(Value::Object(inner)) if interp.internal_get(&inner, SLOT_LOCALE).is_some() => {
+            Ok(inner)
+        }
+        _ => Err(interp.type_error("not an Intl.NumberFormat")),
+    }
+}
+
 /// `§15.3.6` — `formatToParts`.
 ///
 /// `ToIntlMathematicalValue` is the same conversion `format` does, so a **string** or
@@ -1223,30 +1242,28 @@ fn this_number_format(interp: &mut Interp<'_>, this: &Value) -> JsResult<(String
 /// own test oracle reads the parts, so the two views of the same number disagreed.
 fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (locale, options) = this_number_format(interp, &this)?;
-    if let Some((negative, digits)) = exact_digits(&arg(args, 0)) {
-        return format_parts_from_decimal(interp, &locale, &options, negative, &digits);
+    if matches!(arg(args, 0), Value::BigInt(_) | Value::String(_)) {
+        let mv = to_intl_mv(interp, &arg(args, 0))?;
+        return match &mv.value {
+            MvValue::Decimal(dec) => {
+                let digits = dec.to_plain_string();
+                format_parts_from_decimal(interp, &locale, &options, mv.negative, &digits)
+            }
+            MvValue::Infinity => format_parts(
+                interp,
+                &locale,
+                &options,
+                if mv.negative {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                },
+            ),
+            MvValue::NaN => format_parts(interp, &locale, &options, f64::NAN),
+        };
     }
     let number = interp.to_js_number(&arg(args, 0))?;
     format_parts(interp, &locale, &options, number)
-}
-
-/// The exact decimal digits of an argument, when it has any: a `BigInt`, or a `String` that
-/// spells a plain decimal number.
-///
-/// `None` for everything else, including `"Infinity"` and `"NaN"` — those go down the ordinary
-/// `ToNumber` path, which is where they are rendered.
-fn exact_digits(value: &Value) -> Option<(bool, String)> {
-    match value {
-        Value::BigInt(big) => {
-            let text = big.to_radix_string(10);
-            Some(match text.strip_prefix('-') {
-                Some(rest) => (true, rest.to_string()),
-                None => (false, text),
-            })
-        }
-        Value::String(text) => split_decimal(&text.to_string_lossy()),
-        _ => None,
-    }
 }
 
 /// `§15.3.7` — `formatRange`.

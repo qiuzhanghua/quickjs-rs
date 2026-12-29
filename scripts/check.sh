@@ -40,6 +40,13 @@ cargo test --offline
 echo "== cargo test --features intl"
 cargo test --offline --features intl -p quickjs-intl -p quickjs-pure
 
+# The same argument one combination further: `intl` alone leaves `Temporal` out, and
+# `crates/quickjs-pure/tests/intl402_fixes.rs` — the five fixes for what the test262 pin
+# swap exposed (`docs/test262-status.md` §4.74) — needs both namespaces at once, so a gate
+# that stopped at `--features intl` would compile it to nothing and still print green.
+echo "== cargo test --features intl,temporal"
+cargo test --offline --features intl,temporal -p quickjs-intl -p quickjs-pure
+
 # NFR-7: the engine has no third-party crates, the host layer has only the agreed ones.
 # A requirement nobody checks is a requirement nobody has, and this one decides whether the
 # interpreter can be embedded without dragging an async runtime along.

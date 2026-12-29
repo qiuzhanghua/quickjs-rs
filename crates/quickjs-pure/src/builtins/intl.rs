@@ -33,6 +33,7 @@ mod date_time_format;
 mod display_names;
 mod duration_format;
 mod list_format;
+mod mathematical;
 mod number_format;
 mod plural_rules;
 mod relative_time_format;

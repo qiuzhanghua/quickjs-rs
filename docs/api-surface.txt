@@ -20,7 +20,7 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4197 promised, 1230 internal, 5427 reachable.
+// Totals: 4197 promised, 1243 internal, 5440 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
@@ -3519,7 +3519,7 @@ quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
 quickjs::value::Value::try_string() | fn(heap: &js_gc::Heap, text: impl Into<String>) -> Result<Value, js_gc::GcAllocError>
 quickjs::value::Value::try_string_wtf8() | fn(heap: &js_gc::Heap, text: Wtf8) -> Result<Value, js_gc::GcAllocError>
 
-# quickjs-intl (lib `quickjs_intl`) — 1313 promised, 0 internal
+# quickjs-intl (lib `quickjs_intl`) — 1313 promised, 13 internal
 
 ## promised (1313 items)
 
@@ -4837,8 +4837,21 @@ quickjs_intl::temporal::zoned::ZonedFieldsInput.time | field temporal_rs::partia
 quickjs_intl::temporal::zoned::parse_offset | fn(text: &str) -> Result<temporal_rs::UtcOffset, super::error::TemporalError>
 quickjs_intl::temporal::zoned::time_zone_from_str | fn(text: &str) -> Result<temporal_rs::TimeZone, super::error::TemporalError>
 
-## internal (0 items)
+## internal (13 items)
 
+quickjs_intl::intl::number::format::Dec::decimal_magnitude() | fn(&self) -> i32
+quickjs_intl::intl::number::format::Dec::digits() | fn(&self) -> &str
+quickjs_intl::intl::number::format::Dec::exp() | fn(&self) -> i32
+quickjs_intl::intl::number::format::Dec::from_digits_exp() | fn(digits: &str, exp: i32) -> Self
+quickjs_intl::intl::number::format::Dec::is_zero() | fn(&self) -> bool
+quickjs_intl::intl::number::format::Dec::to_plain_string() | fn(&self) -> String
+quickjs_intl::intl::number::format::rounded_digits_dec | fn(value: &Dec, negative: bool, options: &super::options::Digits, rounding_mode: super::options::RoundingMode, rounding_increment: u32) -> (String, String)
+quickjs_intl::intl::number::format::rounded_notation_digits_dec | fn(value: &Dec, negative: bool, exponent: i32, mantissa_digits: u8, min_fraction: u8, max_fraction: u8, rounding_mode: super::options::RoundingMode) -> (String, String)
+quickjs_intl::intl::number::format::rounded_scaled_digits_dec | fn(dec: &Dec, negative: bool, exponent: i32, options: &super::options::Digits, rounding_mode: super::options::RoundingMode, rounding_increment: u32) -> (String, String)
+quickjs_intl::intl::plural::compact_significand_dec | fn(locale: &str, value: &super::number::format::Dec) -> (String, String, i32)
+quickjs_intl::intl::plural::operands_for_compact_dec | fn(locale: &str, value: &super::number::format::Dec, negative: bool, digits: &super::number::options::Digits, rounding_mode: super::number::options::RoundingMode, rounding_increment: u32) -> Operands
+quickjs_intl::intl::plural::operands_for_dec | fn(value: &super::number::format::Dec, negative: bool, digits: &super::number::options::Digits, rounding_mode: super::number::options::RoundingMode, rounding_increment: u32, exponent: i32) -> Operands
+quickjs_intl::intl::plural::operands_for_scaled_notation_dec | fn(value: &super::number::format::Dec, negative: bool, digits: &super::number::options::Digits, rounding_mode: super::number::options::RoundingMode, exponent: i32, mantissa_digits: u8) -> Operands
 
 # quickjs-capi (lib `quickjs`) — 284 promised, 375 internal
 

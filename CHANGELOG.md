@@ -22,7 +22,16 @@
   `scripts/gen-capability-report.py` 与 `scripts/verify-claims.py` 随之按两位小数校验。
   README、`docs/compatibility.md`、`docs/p5-plan.md`、`docs/s4-test262-repin-trial.md`、
   `docs/requirements.md` 与 `handoff.md` 的数字一并更新。
-- 逐条分类与完整记录见 [`docs/test262-status.md`](docs/test262-status.md) §4.73。
+- 随后修掉 pin 带来的 **15 条 `intl402` 失败**：`Intl.NumberFormat` /
+  `Intl.DateTimeFormat` 的 `get format` 把绑定函数缓存在实例里（`[[BoundFormat]]`）；
+  `Temporal` 的 IXDTF 字符串路径拒绝 `[u-ca=islamic]` 标注；`ZonedDateTime.prototype.equals`
+  对 `EST5EDT`/`CST6CDT`/`MST7MDT`/`PST8PDT` 四个 split legacy zone 按名字比较；
+  `Intl.PluralRules` 与 `Intl.NumberFormat` 接受 BigInt 与字符串的**精确十进制**
+  `ToIntlMathematicalValue`（含 `2^1024` 中点溢出）。`intl402` **3416/3425**（`intl402/Temporal`
+  **2071/2071**），余 9 条是 ICU4X 缺的 CLDR 数据；默认两个主套件与 `built-ins/Temporal`
+  不受影响。promised 仍 4197，internal 1230 → **1243**（13 个 `#[doc(hidden)]` 跨 crate 助手）。
+  记录见 [`docs/test262-status.md`](docs/test262-status.md) §4.74。
+- 逐条分类与完整记录见 [`docs/test262-status.md`](docs/test262-status.md) §4.73 / §4.74。
 
 ## v1.1.0 — 2026-12-29
 

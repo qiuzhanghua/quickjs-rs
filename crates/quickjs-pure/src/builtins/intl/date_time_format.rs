@@ -27,6 +27,8 @@ use js_gc::Gc;
 
 /// The internal slot holding the resolved locale tag (`"en-US-u-ca-iso8601"`).
 const SLOT_LOCALE: &str = "_dtf_locale";
+/// The internal slot holding the cached `[[BoundFormat]]` function.
+const SLOT_BOUND_FORMAT: &str = "_dtf_bound_format";
 /// The internal slot holding the resolved format settings, as a plain object.
 const SLOT_OPTIONS: &str = "_dtf_options";
 /// The internal slot holding the resolved time zone identifier (`"America/New_York"`).
@@ -134,14 +136,23 @@ pub fn install(interp: &mut Interp<'_>, intl: &Gc<JsObject>, object_proto: &Gc<J
     );
 }
 
-/// §11.3.3's `get format`: a bound function closed over the instance.
+/// §11.3.3's `get format`: a bound function closed over the instance, cached in
+/// `[[BoundFormat]]` (`bound-format-stored-in-instance.js`).
 fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     // §11.3.3 step 3: `? RequireInternalSlot(dtf, [[InitializedDateTimeFormat]])`. Reading the
     // getter off the prototype itself is a `TypeError`
     // (`this-value-datetimeformat-prototype.js`).
-    this_date_time_format(interp, &this)?;
+    let instance = date_time_format_instance(interp, &this)?;
+    // §11.3.3 step 4: reuse the stored bound function when there is one.
+    if let Some(bound) = interp.internal_get(&instance, SLOT_BOUND_FORMAT) {
+        return Ok(bound);
+    }
     let target = interp.box_alloc(interp.try_new_native("", 1, format_call))?;
-    let bound = interp.new_bound(Value::Object(target), this, Vec::new())?;
+    let bound = interp.new_bound(
+        Value::Object(target),
+        Value::Object(instance.clone()),
+        Vec::new(),
+    )?;
     // `format-function-{name,length}.js` assert `length` is 1 and `name` is `""`, and
     // `format-function-property-order.js` asserts `length` is defined *before* `name`.
     bound.define("length", Property::configurable_only(Value::Int(1)));
@@ -149,7 +160,27 @@ fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
         "name",
         Property::configurable_only(interp.box_alloc(interp.try_string(""))?),
     );
+    interp.internal_set(&instance, SLOT_BOUND_FORMAT, Value::Object(bound.clone()));
     Ok(Value::Object(bound))
+}
+
+/// The object carrying the `[[InitializedDateTimeFormat]]` slots: the receiver itself or,
+/// for a legacy chained receiver, the instance behind `%Intl%.[[FallbackSymbol]]`.
+fn date_time_format_instance(interp: &mut Interp<'_>, this: &Value) -> JsResult<Gc<JsObject>> {
+    let Value::Object(object) = this else {
+        return Err(interp.type_error("not an Intl.DateTimeFormat"));
+    };
+    if interp.internal_get(object, SLOT_LOCALE).is_some() {
+        return Ok(object.clone());
+    }
+    let symbol = super::number_format::fallback_symbol(interp);
+    let fallback = interp.get_property_key(object, &PropertyKey::Symbol(symbol))?;
+    match fallback {
+        Some(Value::Object(inner)) if interp.internal_get(&inner, SLOT_LOCALE).is_some() => {
+            Ok(inner)
+        }
+        _ => Err(interp.type_error("not an Intl.DateTimeFormat")),
+    }
 }
 
 /// The body behind `get format`.

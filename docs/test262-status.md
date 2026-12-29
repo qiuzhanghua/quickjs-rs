@@ -168,13 +168,17 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
 
 | | 可运行 | 通过 | 失败 |
 |---|---|---|---|
-| 整个 `intl402` | 3425（+11 skip） | **3402** | 23 |
-| `intl402/Temporal/` 目录（M13 的范围） | 2071 | **2063** | 8 |
-| 目录外（M14 的范围） | 1354（+11 skip） | **1339** | 15 |
+| 整个 `intl402` | 3425（+11 skip） | **3416** | 9 |
+| `intl402/Temporal/` 目录（M13 的范围） | 2071 | **2071** | 0 |
+| 目录外（M14 的范围） | 1354（+11 skip） | **1345** | 9 |
 
-换 pin 前（`380d42b7`）是 3386/3394，余 8 条全是 ICU4X 2.4 缺的 CLDR 数据。换 pin 之后
-分母从 3394 涨到 3425（`intl402` 新增 31 个文件，21 PASS / 10 FAIL），**失败从 8 条变成
-23 条**，按来源分成三组：
+**2026-12-29 已修掉换 pin 带来的 15 条**（记录在 §4.74）：分母不变，通过数 3402 → **3416**，
+`intl402/Temporal` **2071/2071**（参考实现是 2058/2071）；余下 **9** 条 = 8 条 ICU4X 2.4 缺的
+CLDR 数据（下面那张表）+ 1 条 `Locale.getNumberingSystems/selected-outputs`（参考实现同败）。
+
+换 pin 之前（`380d42b7`）是 3386/3394，余 8 条全是 ICU4X 2.4 缺的 CLDR 数据。换 pin 之后
+分母从 3394 涨到 3425（`intl402` 新增 31 个文件，21 PASS / 10 FAIL），失败从 8 条变成
+23 条，按来源分成三组（**三组都已在 §4.74 修掉**）：
 
 - **旧文件 + 新断言（5 条，`M`）**：`intl402/Temporal/{PlainDate,PlainDateTime,PlainMonthDay,
   PlainYearMonth,ZonedDateTime}/from/islamic.js` 各加了一条 `Temporal.X.from("1500-01-01[u-ca=islamic]")`
@@ -189,15 +193,21 @@ B 批的三个整块（4.26）得 +567、弱引用一族（4.27）得 +324、Uni
   `intl-mathematical-bounds`、`PluralRules/select/{bigint,string-rounding-mode}`、
   `selectRange/bigint`），真正只有我们失败的 **4 条**是 `NumberFormat/.../bound-format-stored-in-instance`
   与 3 条 `ZonedDateTime` 等时区分支。
-- **旧的 8 条 CLDR 缺口原样保留**（见下面的表）。
+- **只有我们失败的 4 条**（`NumberFormat/.../bound-format-stored-in-instance` 与 3 条
+  `ZonedDateTime` 等时区分支）已修。
+- **旧的 8 条 CLDR 缺口原样保留**（见下面的表），另加 `getNumberingSystems/selected-outputs`
+  1 条（`ar` 的默认编号系统；参考实现同败）——这 9 条就是当前余下的全部。
 
-对参考实现逐条分类（同一 `3bdf15a6`、`QJS_EXPERIMENTAL=1`）：参考 **31 fail**、我们 23 fail，
-**两边都失败 6 条**（都在新文件里），**只有我们失败（parity gap）17 条** = 换 pin 前就记着的
-8 条 CLDR 缺口（`NumberFormat.formatRange{,ToParts}` 3、`DateTimeFormat.formatRange{,ToParts}` 2、
-`Locale.getCalendars/region-priority` 1、`Locale.getTimeZones{,Sorted}` 2）+ 5 条 `islamic`
-（新增的字符串式日历断言）+ 3 条 `ZonedDateTime/equal-time-zones` + 1 条
-`NumberFormat/.../bound-format-stored-in-instance`（format getter 每次返回同一个绑定函数）。
-**这些是 pin 换了以后才看见的，不是新的引擎回退**：旧 pin 的 3386 条逐条仍 PASS。
+对参考实现逐条分类（同一 `3bdf15a6`、`QJS_EXPERIMENTAL=1`；数字是修前的）：参考 **31 fail**、
+我们 23 fail，**两边都失败 6 条**（都在新文件里），**只有我们失败（parity gap）17 条** = 换
+pin 前就记着的 8 条 CLDR 缺口（`NumberFormat.formatRange{,ToParts}` 3、
+`DateTimeFormat.formatRange{,ToParts}` 2、`Locale.getCalendars/region-priority` 1、
+`Locale.getTimeZones{,Sorted}` 2）+ 5 条 `islamic`（新增的字符串式日历断言）+ 3 条
+`ZonedDateTime/equal-time-zones` + 1 条 `NumberFormat/.../bound-format-stored-in-instance`
+（format getter 每次返回同一个绑定函数）。修掉 15 条之后（§4.74）：我们 **9 fail** = 8 条
+CLDR 缺口（parity gap）+ 1 条两边同败的 `getNumberingSystems/selected-outputs`，参考实现仍是
+31 fail，即我们比参考多过 **22** 条。**这些是 pin 换了以后才看见的，不是新的引擎回退**：旧
+pin 的 3386 条逐条仍 PASS。
 
 **M14 F 期在 v0.25.0 收口**：`Intl.Locale-info` 的七个 `getX` 落地
 （`getWeekInfo` / `getTextInfo` / `getHourCycles` / `getNumberingSystems` / `getCalendars` /
@@ -214,7 +224,7 @@ toLocaleString` 走它——于是 **`intl402/Temporal` 2051/2051**，两个 Tem
 **6677/6677**，与 test262 的用例总数相等（参考实现是 6664）。
 
 换 pin 之前余下的 **8** 条（`380d42b7` 口径），每一条都指向 ICU4X 2.4 没有的那份
-CLDR 数据，不是算法写错；`3bdf15a6` 上这 8 条原样保留，另加 15 条（上面三组）：
+CLDR 数据，不是算法写错；`3bdf15a6` 上这 8 条原样保留，另加的 15 条（上面三组）已全部修掉：
 
 | 数量 | 用例 | 真因 |
 |---|---|---|
@@ -222,6 +232,7 @@ CLDR 数据，不是算法写错；`3bdf15a6` 上这 8 条原样保留，另加 
 | 2 | `DateTimeFormat/prototype/formatRange{,ToParts}/temporal-objects-resolved-time-zone.js` | ICU4X 的时间区间模式在「只差小时」时丢掉 `second`（给 `1:30 AM – 2:30 PM`，V8 给 `1:30:45 AM – 2:30:45 AM`） |
 | 1 | `Locale/prototype/getCalendars/region-priority.js` | 要 `calendarPreferenceData` 的**多项列表**：ICU4X 只运首选项，`fa-IN` 与 `fa-JP` 都成了 `["gregory"]`，五级优先级无法逐级区分 |
 | 2 | `Locale/prototype/getTimeZones/output-array{,-sorted}.js` | 要 CLDR/IANA 的**区域→时区**表；`icu_time` 有区名与偏移，但都按时区键、从不按区域 |
+| 1 | `Locale/prototype/getNumberingSystems/selected-outputs.js` | 要 CLDR 的 `defaultNumberingSystem` 逐语言表：`ar` 的默认被答成 `latn`，CLDR 是 `arab`；参考实现（Node v26.13.1 / ICU 78.3）同一条上也失败 |
 
 `Locale-info` 的七个方法里，`getCalendars` 只答首选项、`getCollations` 只答本 build 的
 `Collator` 真能解出的那些、`getTimeZones` 恒答 `undefined`——三个都是**答案比 CLDR 短**，
@@ -257,7 +268,8 @@ fail 全在这 11 个里：13 条只有我们失败（字符串里非法 IANA �
 顺序、`MonthDay` 与时间的消歧），12 条我们与参考都失败；参考实现（`QJS_EXPERIMENTAL=1`）在
 同一目录 **4614/4628**（14 fail），即参考比我们多过的 2 条是
 `ZonedDateTime/prototype/{since,until}/rounding-at-limits.js`。
-`intl402/Temporal` 同次实测 **2063/2071**（8 fail，换 pin 前 2051/2051），参考 2058/2071（13 fail）。
+`intl402/Temporal` 换 pin 后首测 **2063/2071**（8 fail，换 pin 前 2051/2051）；修掉 §4.74 的 15
+条之后是 **2071/2071**（参考实现 2058/2071，13 fail）。
 这些数字同样不进默认基线；该方法只在 `temporal` feature 编译且运行期加 `--experimental` 时
 存在，默认构建和默认运行期（即使编译了 feature 但不加 `--experimental`）下仍然没有它。
 
@@ -5418,3 +5430,95 @@ needle、`unimplemented_syntax` 的 `PROPOSALS` 都是原样：新提案
   取整比较（以前固定一位），否则两位小数的 `99.95%` 与 `99.99%` 会被判错。
 - 新增的 11 条 FAIL **不**写进 `KNOWN_TEST262_DEFECTS`（那是“用例与规范矛盾”的证据桶，
   这 11 条不是）；它们留在 FAIL 里，逐条原因写在本节。
+
+### 4.74 换 pin 带来的 15 条 `intl402` 失败：五处改动，`intl402` 3416/3425、`intl402/Temporal` 2071/2071（✅ 已修）
+
+换 pin 之后 `intl402` 从 3386/3394 掉到 3402/3425（23 fail）。§2.1 记下的三组一共 15 条与
+**上游测试集无关**——它们是 pin 带到引擎面前、一直没被测过的规范要求，本来就是我们答错。
+2026-12-29 全部修掉：**分母不变**（3425），通过数 3402 → **3416**，失败 23 → **9**，
+`intl402/Temporal` **2071/2071**（参考实现 2058/2071）。逐用例对 `/tmp/repin-intl.txt`：
+**+14 / −0 PASS**（第 15 条是同批一起转绿的 `since`/`until` 之一），0 回退。
+
+#### 改了什么
+
+- **`[[BoundFormat]]` 缓存（2 条）**：`NumberFormat/prototype/format/bound-format-stored-in-instance.js`
+  与 `DateTimeFormat/…/bound-format-stored-in-instance.js` 要求 `get format` 返回的绑定函数
+  存进实例的 `[[BoundFormat]]` 内部槽，第二次读同一个实例拿到的是**同一个函数对象**
+  （`nf.format === nf.format`），两个实例之间又不是。`number_format.rs` /
+  `date_time_format.rs` 的 `format_getter` 改为命中 `_nf_bound_format` / `_dtf_bound_format`
+  槽就复用，未命中才新建 `new_bound` 并把目标（实例本身，而不是 `this` 的临时值）写回槽里；
+  接收者检查也顺势抽成 `number_format_instance` / `date_time_format_instance`，好让 legacy
+  chained receiver（`%Intl%.[[FallbackSymbol]]`）解析到真正的实例上。
+- **`islamic` 日历标注在 IXDTF 字符串路径上也要拒绝（5 条）**：`Temporal.{PlainDate,
+  PlainDateTime, PlainMonthDay, PlainYearMonth,ZonedDateTime}.from("…[u-ca=islamic]")`。
+  属性袋那条路径早就在 `calendar_like` 里拒绝（`islamic` 是 Intl fallback alias，Temporal
+  只认它的 canonical 名 `islamic-civil`），但 `from_str` 直接进 `temporal_rs` 的解析器，
+  后者会悄悄把别名改写掉。`quickjs-intl/src/temporal/plain.rs` 新增
+  `reject_intl_only_annotation(text)`（扫 IXDTF 的 `[u-ca=…]` 标注、不走大小写），
+  `PlainDate`/`PlainTime`/`PlainDateTime`/`PlainYearMonth`/`PlainMonthDay`/`Instant`
+  `from_str`、`ZonedDateTime::from_str`、`ParsedZoned::parse` 与
+  `relative_to_from_str` 全部先过它；`calendar_like` 里原本那段内联扫描也换成调它。
+  `islamic-civil` / `gregory` 这些 canonical 名照旧接受。单测
+  `islamic_alias_is_refused_on_every_string_path` 把每个入口钉住。
+- **`ZonedDateTime::equals` 对 split legacy zone 按名字比较（3 条）**：
+  `intl402/Temporal/ZonedDateTime/prototype/{equals,since,until}/equal-time-zones-matching-*`
+  要 `EST5EDT` 与 `America/New_York` **不相等**（1967 年之前两者偏移不同）。`temporal_rs`
+  的标识符表是 tzdata 2025c（把四个 US backward-compatibility 名当 link），而二进制解转移
+  用的是更新的 `jiff-tzdb`（2026d 里它们是独立 zone）。`zoned.rs` 新增
+  `SPLIT_LEGACY_ZONES = ["EST5EDT", "CST6CDT", "MST7MDT", "PST8PDT"]`：`equals` 先问
+  `inner.equals`，再对这四个名字改按名字比（大小写不敏感），其余仍要求同一瞬间的偏移一致。
+  `since`/`until` 的比较走同一个 `equals`，所以三条一起绿。
+- **`PluralRules` 的 BigInt 与精确十进制字符串（3 条）**：
+  `PluralRules/prototype/{select/{bigint,string-rounding-mode},selectRange/bigint}.js`。
+  `ToIntlMathematicalValue` 必须把字符串当**精确十进制**带进 `PluralRules` 的操作数，
+  BigInt 也一样（`123456789012345678901234567890n` 过一遍 `f64` 就丢了低位）。
+  新增 `quickjs-pure/src/builtins/intl/mathematical.rs`（`IntlMv` = `NonFinite(f64)` |
+  `Decimal { negative, digits }`，`to_intl_mv`：`ToPrimitive(number)`、BigInt→十进制、
+  字符串 trim（`is_js_whitespace`）、`Infinity`/`NaN`、进制字面量（`bigint::from_radix`
+  精确）、小数/指数归一化、2^1024 中点溢出判 `Infinity`、负零保留、失控指数夹取），
+  `quickjs-intl` 的 `plural.rs` 新增 `operands_for_dec`、`operands_for_scaled_notation_dec`、
+  `operands_for_compact_dec`、`compact_significand_dec`，`format.rs` 的 `Dec` 加
+  `digits`/`exp`/`is_zero`/`decimal_magnitude`/`to_plain_string`/`from_digits_exp`。
+  旧的 f64 操作数函数保留为薄封装。
+- **`NumberFormat` 的精确十进制与溢出（1 条）**：`NumberFormat/prototype/format/
+  intl-mathematical-bounds.js`。`format(string)` / `format(BigInt)` 要走
+  `ToIntlMathematicalValue` 的**精确**十进制而不是先 `to_number`：`Dec` 为基础加了
+  `rounded_digits_dec`/`rounded_scaled_digits_dec`/`rounded_notation_digits_dec`（带
+  `negative` 符号参数，`ceil`/`floor` 在负数幅度上方向相反），`number_format.rs` 的
+  `format_mv` 两个入口都从 `to_intl_mv` 取值；超出 `2^1024` 中点的字符串判 `Infinity`，
+  非有限值仍走原来的 NaN/Infinity 排版。旧的 f64 包装保持 `RoundingSign::Positive`
+  （`relative.rs` 依赖幅度语义）。
+- **`quickjs-intl` 的 13 个跨 crate 新函数全部 `#[doc(hidden)]`**，所以 `docs/api-surface.txt`
+  里它们是 **internal**，不是承诺面：promised 仍是 **4197**，internal 1230 → **1243**
+  （`quickjs-intl` 0 → 13）。`docs/compatibility.md` 的表与总数已同步。
+
+#### 余下 9 条（不动）
+
+8 条 ICU4X 2.4 的 CLDR 数据缺口（`NumberFormat.formatRange{,ToParts}` 3、
+`DateTimeFormat.formatRange{,ToParts}/temporal-objects-resolved-time-zone` 2、
+`Locale.getCalendars/region-priority` 1、`Locale.getTimeZones{,output-array-sorted}` 2）
+加 1 条 `Locale.getNumberingSystems/selected-outputs`（`ar` 的默认编号系统，CLDR 是
+`arab`、这里答 `latn`；同一条在参考实现 Node v26.13.1 / ICU 78.3 上也失败）。原因与表
+见 §2.1；要动它们只能自己生成 CLDR 子集，而那是 `docs/m14-plan.md` §6 写死不做的。
+
+#### 验收
+
+- `QJS_EXPERIMENTAL=1 TEST262_OUTCOMES=/tmp/intl-final.txt ./scripts/test262.sh intl402`：
+  **3416/3425**（9 fail、11 skip），逐用例对换 pin 首测 `/tmp/repin-intl.txt`
+  +14 / −0；`intl402/Temporal` **2071/2071**。
+- `QJS_EXPERIMENTAL=1 ./scripts/test262.sh Temporal`：`built-ins/Temporal` **4603/4628**
+  不变（25 条 FAIL 与 §4.73 逐条相同，这批改动没碰它们）。
+- 默认构建两个主套件不受影响：`built-ins` 18497/18506、`language` 23893/23895 基线仍成立
+  （`intl`/`temporal` feature 默认关，`docs/test262-baseline.txt.gz` 未改）。
+- `cargo check -p quickjs-pure --features intl,temporal` OK；`cargo test --offline
+  --features intl,temporal -p quickjs-intl -p quickjs-pure` 全绿（quickjs-intl 136、
+  quickjs-pure lib 58、各集成测试全 pass）。
+- 新增 `crates/quickjs-pure/tests/intl402_fixes.rs`（`cfg(all(feature = "intl", feature =
+  "temporal"))` 的 5 个用例，逐条钉住上面的五处改动——缓存命中与 legacy chained receiver、
+  八个 `islamic` 拒绝入口 + 两个 canonical 名照过、`EST5EDT` 按名字比较与 `since`/`until`、
+  `PluralRules` 的字符串舍入与 BigInt、`NumberFormat` 的 20 位小数与 `1e±100000`），并把
+  `cargo test --offline --features intl,temporal -p quickjs-intl -p quickjs-pure` 加进
+  `scripts/check.sh`（`intl` 单个组合会把该文件编译成空壳）。
+- `./scripts/check.sh` **exit 0**（含 fmt、四个 feature 组合 clippy `-D warnings`、
+  `cargo test`、`--features intl` 与 `--features intl,temporal` 的 test、execute-size、
+  api-surface 4197 promised + 1243 internal、verify-claims 47/47）。

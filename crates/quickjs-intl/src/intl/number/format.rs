@@ -60,6 +60,20 @@ impl Dec {
         }
     }
 
+    /// The exact value `digits × 10^exp`, where `digits` is ASCII digits.
+    ///
+    /// The string form of a decimal literal with an exponent becomes this directly, without
+    /// expanding it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_digits_exp(digits: &str, exp: i32) -> Self {
+        let mut value = Self::from_scaled_digits(digits, 0);
+        if !value.is_zero() {
+            value.exp = value.exp.saturating_add(exp);
+        }
+        value
+    }
+
     /// The exact value of a non-negative decimal string (`"1234.5"`, `"0.001"`).
     ///
     /// Exact, because the string already *is* decimal: no rounding happens on the way in.
@@ -113,12 +127,63 @@ impl Dec {
         }
     }
 
-    fn len(&self) -> usize {
-        self.digits.len()
+    /// The significant digits of the value, with no leading or trailing zeros (`"0"` for
+    /// zero).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn digits(&self) -> &str {
+        &self.digits
     }
 
-    fn is_zero(&self) -> bool {
+    /// The power of ten `digits` is multiplied by.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn exp(&self) -> i32 {
+        self.exp
+    }
+
+    /// Whether the value is zero.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
         self.digits == "0"
+    }
+
+    /// The decimal exponent of the leading digit: `1.5` is `0`, `150` is `2`. Zero answers
+    /// `0`, which is the exponent the formatters use for a zero value.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn decimal_magnitude(&self) -> i32 {
+        if self.is_zero() {
+            0
+        } else {
+            self.exp + self.digits.len() as i32 - 1
+        }
+    }
+
+    /// The value written out in plain decimal (`"1234.5"`, `"0.001"`), with no exponent.
+    ///
+    /// This is the inverse of [`Dec::from_decimal_str`]: the text can be handed to
+    /// [`format_integer_digits`] or parsed back without loss. Zero is `"0"`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn to_plain_string(&self) -> String {
+        if self.is_zero() {
+            return "0".into();
+        }
+        // `with_fraction` pads to the requested number of fraction digits and drops anything
+        // below it; `-exp` is exactly how many fraction digits the value has, so nothing is
+        // dropped and nothing is added.
+        let (int, frac) = self.with_fraction((-self.exp).max(0));
+        if frac.is_empty() {
+            int
+        } else {
+            format!("{int}.{frac}")
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.digits.len()
     }
 
     /// Split into `(integer, fraction)` with the decimal point `point` places from the right.
@@ -798,7 +863,33 @@ pub fn rounded_notation_digits(
     max_fraction: u8,
     rounding_mode: RoundingMode,
 ) -> (String, String) {
-    let mut dec = Dec::from_f64(value);
+    rounded_notation_digits_dec(
+        &Dec::from_f64(value),
+        false,
+        exponent,
+        mantissa_digits,
+        min_fraction,
+        max_fraction,
+        rounding_mode,
+    )
+}
+
+/// [`rounded_notation_digits`] for an exact decimal value.
+///
+/// `negative` is the sign of the original value, which the rounding mode has to see:
+/// `ceil` rounds a negative magnitude toward zero and a positive one away from it.
+#[doc(hidden)]
+#[must_use]
+pub fn rounded_notation_digits_dec(
+    value: &Dec,
+    negative: bool,
+    exponent: i32,
+    mantissa_digits: u8,
+    min_fraction: u8,
+    max_fraction: u8,
+    rounding_mode: RoundingMode,
+) -> (String, String) {
+    let mut dec = value.clone();
     dec.exp += exponent;
     let total = u32::from(mantissa_digits) + u32::from(max_fraction);
     let (rounded, _) = to_raw_precision(
@@ -806,7 +897,7 @@ pub fn rounded_notation_digits(
         mantissa_digits.max(1),
         total.min(255) as u8,
         rounding_mode,
-        RoundingSign::Positive,
+        rounding_sign(negative),
     );
     let mut digits = rounded;
     while digits.len() < mantissa_digits.max(1) as usize {
@@ -845,20 +936,39 @@ pub fn rounded_scaled_digits(
     rounding_mode: RoundingMode,
     rounding_increment: u32,
 ) -> (String, String) {
-    let mut dec = Dec::from_f64(value);
+    rounded_scaled_digits_dec(
+        &Dec::from_f64(value),
+        false,
+        exponent,
+        options,
+        rounding_mode,
+        rounding_increment,
+    )
+}
+
+/// [`rounded_scaled_digits`] for an exact decimal value.
+///
+/// `negative` is the sign of the *original* value, which the rounding mode has to see:
+/// `ceil` rounds a negative magnitude toward zero and a positive one away from it.
+#[doc(hidden)]
+#[must_use]
+pub fn rounded_scaled_digits_dec(
+    dec: &Dec,
+    negative: bool,
+    exponent: i32,
+    options: &super::options::Digits,
+    rounding_mode: RoundingMode,
+    rounding_increment: u32,
+) -> (String, String) {
+    let mut dec = dec.clone();
     dec.exp += exponent;
+    let sign = rounding_sign(negative);
     match options {
-        Digits::Fraction { min, max } => to_raw_fixed(
-            dec,
-            *min,
-            *max,
-            rounding_increment,
-            rounding_mode,
-            RoundingSign::Positive,
-        ),
+        Digits::Fraction { min, max } => {
+            to_raw_fixed(dec, *min, *max, rounding_increment, rounding_mode, sign)
+        }
         Digits::Significant { min, max } => {
-            let (digits, exponent) =
-                to_raw_precision(dec, *min, *max, rounding_mode, RoundingSign::Positive);
+            let (digits, exponent) = to_raw_precision(dec, *min, *max, rounding_mode, sign);
             let (int, frac, _) = significant_to_fixed(&digits, exponent);
             (int, frac)
         }
@@ -884,15 +994,10 @@ pub fn rounded_scaled_digits(
                 *max_fraction,
                 1,
                 rounding_mode,
-                RoundingSign::Positive,
+                sign,
             );
-            let (sd, se) = to_raw_precision(
-                dec,
-                *min_significant,
-                *max_significant,
-                rounding_mode,
-                RoundingSign::Positive,
-            );
+            let (sd, se) =
+                to_raw_precision(dec, *min_significant, *max_significant, rounding_mode, sign);
             let (si, sf, _) = significant_to_fixed(&sd, se);
             if more_precision_picks_fraction(more, &rank_dec, *max_fraction, *max_significant) {
                 (fi, ff)
@@ -901,6 +1006,26 @@ pub fn rounded_scaled_digits(
             }
         }
     }
+}
+
+/// [`rounded_digits`] for an exact decimal value.
+#[doc(hidden)]
+#[must_use]
+pub fn rounded_digits_dec(
+    value: &Dec,
+    negative: bool,
+    options: &super::options::Digits,
+    rounding_mode: RoundingMode,
+    rounding_increment: u32,
+) -> (String, String) {
+    rounded_scaled_digits_dec(
+        value,
+        negative,
+        0,
+        options,
+        rounding_mode,
+        rounding_increment,
+    )
 }
 
 /// Format `value` per `options`. `symbols` supplies the locale-dependent strings.

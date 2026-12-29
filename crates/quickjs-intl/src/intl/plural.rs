@@ -394,10 +394,36 @@ pub fn operands_for(
     if !value.is_finite() {
         return None;
     }
+    Some(operands_for_dec(
+        &super::number::format::Dec::from_f64(value.abs()),
+        false,
+        digits,
+        rounding_mode,
+        rounding_increment,
+        exponent,
+    ))
+}
+
+/// The plural operands of an **exact** decimal value.
+///
+/// The exact counterpart of [`operands_for`]: the value is never rounded to an `f64`
+/// first, so a decimal string like `"1.0000000000000001"` keeps the digits that make it
+/// differ from `1`. `negative` is the sign the rounding mode sees (`ceil`/`floor`).
+#[doc(hidden)]
+#[must_use]
+pub fn operands_for_dec(
+    value: &super::number::format::Dec,
+    negative: bool,
+    digits: &Digits,
+    rounding_mode: RoundingMode,
+    rounding_increment: u32,
+    exponent: i32,
+) -> Operands {
     // The value is scaled *first* and rounded second, which is what §16.5.12's
     // `ComputeExponent` does: under scientific notation `1000` is `1`.
-    let (mantissa_int, mantissa_frac) = super::number::format::rounded_scaled_digits(
-        value.abs(),
+    let (mantissa_int, mantissa_frac) = super::number::format::rounded_scaled_digits_dec(
+        value,
+        negative,
         exponent,
         digits,
         rounding_mode,
@@ -406,7 +432,7 @@ pub fn operands_for(
     // …and the operands are then scaled *back*, so that they describe the value the
     // caller passed in: `1E3` is `1000` with `e = 3`.
     let (int_digits, frac_digits) = scale_back(&mantissa_int, &mantissa_frac, exponent);
-    Some(operands_from_digits(&int_digits, &frac_digits, exponent))
+    operands_from_digits(&int_digits, &frac_digits, exponent)
 }
 
 /// The plural operands of `value` under the scientific or engineering notation.
@@ -429,14 +455,36 @@ pub fn operands_for_scaled_notation(
     if !value.is_finite() {
         return None;
     }
+    Some(operands_for_scaled_notation_dec(
+        &super::number::format::Dec::from_f64(value.abs()),
+        false,
+        digits,
+        rounding_mode,
+        exponent,
+        mantissa_digits,
+    ))
+}
+
+/// [`operands_for_scaled_notation`] for an exact decimal value.
+#[doc(hidden)]
+#[must_use]
+pub fn operands_for_scaled_notation_dec(
+    value: &super::number::format::Dec,
+    negative: bool,
+    digits: &Digits,
+    rounding_mode: RoundingMode,
+    exponent: i32,
+    mantissa_digits: u8,
+) -> Operands {
     // The mantissa's digit budget: the digits before the point, plus the fraction
     // digits the options allow.
     let (min, max) = match digits {
         Digits::Fraction { min, max } => (*min, *max),
         _ => (0, 3),
     };
-    let (int_part, frac_part) = super::number::format::rounded_notation_digits(
-        value.abs(),
+    let (int_part, frac_part) = super::number::format::rounded_notation_digits_dec(
+        value,
+        negative,
         exponent,
         mantissa_digits,
         min,
@@ -444,7 +492,7 @@ pub fn operands_for_scaled_notation(
         rounding_mode,
     );
     let (int_digits, frac_digits) = scale_back(&int_part, &frac_part, exponent);
-    Some(operands_from_digits(&int_digits, &frac_digits, exponent))
+    operands_from_digits(&int_digits, &frac_digits, exponent)
 }
 
 /// The compact notation's significand and exponent for `value`.
@@ -462,7 +510,24 @@ pub fn operands_for_scaled_notation(
 #[must_use]
 pub fn compact_significand(locale: &str, value: f64) -> (String, String, i32) {
     let magnitude = value.abs();
-    if magnitude == 0.0 || !magnitude.is_finite() {
+    if !magnitude.is_finite() {
+        return ("0".into(), String::new(), 0);
+    }
+    compact_significand_dec(locale, &super::number::format::Dec::from_f64(magnitude))
+}
+
+/// [`compact_significand`] for an exact decimal value.
+///
+/// The compact tables only need the leading digit's magnitude, so the exact value is handed
+/// to ICU4X as its significant digits plus a decimal exponent — no expansion of a long
+/// integer to all its zeros.
+#[doc(hidden)]
+#[must_use]
+pub fn compact_significand_dec(
+    locale: &str,
+    value: &super::number::format::Dec,
+) -> (String, String, i32) {
+    if value.is_zero() {
         return ("0".into(), String::new(), 0);
     }
     let Ok(parsed) = locale.parse::<icu::locale::Locale>() else {
@@ -475,7 +540,16 @@ pub fn compact_significand(locale: &str, value: f64) -> (String, String, i32) {
     ) else {
         return ("0".into(), String::new(), 0);
     };
-    let Ok(decimal) = icu::decimal::input::Decimal::from_str(&format!("{magnitude}")) else {
+    // The compact tables saturate far below `i16`, so the exponent of the leading digit only
+    // needs to be right inside the range they cover.
+    let magnitude = value.decimal_magnitude().clamp(-30000, 30000);
+    let digits = value.digits();
+    let text = if digits.len() == 1 {
+        format!("{}e{magnitude}", digits)
+    } else {
+        format!("{}.{}e{magnitude}", &digits[..1], &digits[1..])
+    };
+    let Ok(decimal) = icu::decimal::input::Decimal::from_str(&text) else {
         return ("0".into(), String::new(), 0);
     };
     // The magnitude of the value's leading digit, and the compact exponent for it.
@@ -537,14 +611,36 @@ pub fn operands_for_compact(
     if !value.is_finite() {
         return None;
     }
+    Some(operands_for_compact_dec(
+        locale,
+        &super::number::format::Dec::from_f64(value.abs()),
+        false,
+        digits,
+        rounding_mode,
+        rounding_increment,
+    ))
+}
+
+/// [`operands_for_compact`] for an exact decimal value.
+#[doc(hidden)]
+#[must_use]
+pub fn operands_for_compact_dec(
+    locale: &str,
+    value: &super::number::format::Dec,
+    negative: bool,
+    digits: &Digits,
+    rounding_mode: RoundingMode,
+    rounding_increment: u32,
+) -> Operands {
     // The exponent comes from the compact tables, with the formatter's own carry.
-    let (_, _, exponent) = compact_significand(locale, value);
+    let (_, _, exponent) = compact_significand_dec(locale, value);
     // The digits are the *unscaled* value's, rounded the way the compact formatter
     // rounds: to the compact precision, which is the significant-digit form when the
     // options ask for one and the fraction form otherwise.
     let (int_digits, frac_digits) = match digits {
-        Digits::Fraction { min, max } => super::number::format::rounded_digits(
-            value.abs(),
+        Digits::Fraction { min, max } => super::number::format::rounded_digits_dec(
+            value,
+            negative,
             &Digits::Fraction {
                 min: *min,
                 max: *max,
@@ -552,8 +648,9 @@ pub fn operands_for_compact(
             rounding_mode,
             rounding_increment,
         ),
-        Digits::Significant { min, max } => super::number::format::rounded_digits(
-            value.abs(),
+        Digits::Significant { min, max } => super::number::format::rounded_digits_dec(
+            value,
+            negative,
             &Digits::Significant {
                 min: *min,
                 max: *max,
@@ -568,8 +665,9 @@ pub fn operands_for_compact(
             min_significant,
             max_significant,
             ..
-        } => super::number::format::rounded_digits(
-            value.abs(),
+        } => super::number::format::rounded_digits_dec(
+            value,
+            negative,
             &Digits::Significant {
                 min: *min_significant,
                 max: *max_significant,
@@ -581,8 +679,9 @@ pub fn operands_for_compact(
             min_significant,
             max_significant,
             ..
-        } => super::number::format::rounded_digits(
-            value.abs(),
+        } => super::number::format::rounded_digits_dec(
+            value,
+            negative,
             &Digits::Significant {
                 min: *min_significant,
                 max: *max_significant,
@@ -591,7 +690,7 @@ pub fn operands_for_compact(
             rounding_increment,
         ),
     };
-    Some(operands_from_digits(&int_digits, &frac_digits, exponent))
+    operands_from_digits(&int_digits, &frac_digits, exponent)
 }
 
 /// The compact exponent for a magnitude, or zero when the magnitude is out of range.

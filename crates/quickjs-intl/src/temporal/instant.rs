@@ -220,6 +220,7 @@ impl FromStr for Instant {
     /// A full IXDTF parse, including offsets and `[TimeZone]` annotations — the annotation is
     /// checked for consistency but discarded, because an `Instant` has no zone.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        super::plain::reject_intl_only_annotation(s)?;
         temporal_rs::Instant::from_str(s)
             .map(|inner| Self { inner })
             .ours()
