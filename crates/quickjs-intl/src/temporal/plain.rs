@@ -349,6 +349,7 @@ impl PlainDate {
     /// # Errors
     ///
     /// `RangeError` when the string is not an ISO date (or is one outside the range).
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
         temporal_rs::PlainDate::from_str(text)
             .map(|inner| Self { inner })
@@ -725,6 +726,7 @@ impl PlainTime {
     /// # Errors
     ///
     /// `RangeError` for a string that is not a time.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
         temporal_rs::PlainTime::from_str(text)
             .map(|inner| Self { inner })
@@ -990,6 +992,7 @@ impl PlainDateTime {
     /// # Errors
     ///
     /// `RangeError` for a string that is not an ISO date-time.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
         temporal_rs::PlainDateTime::from_str(text)
             .map(|inner| Self { inner })
@@ -1385,6 +1388,7 @@ impl PlainYearMonth {
     /// # Errors
     ///
     /// `RangeError` for a string that is not a year-month.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
         temporal_rs::PlainYearMonth::from_str(text)
             .map(|inner| Self { inner })
@@ -1660,6 +1664,7 @@ impl PlainMonthDay {
     /// # Errors
     ///
     /// `RangeError` for a string that is not a month-day.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
         temporal_rs::PlainMonthDay::from_str(text)
             .map(|inner| Self { inner })

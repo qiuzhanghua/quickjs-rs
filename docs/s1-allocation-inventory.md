@@ -4,9 +4,10 @@
 C3 属性表、C4 `Map`/`Set` entries、C5 字符串、C6 词法/解析、C7 编译、C8 RegExp、C9 批量
 临时数组与 C10 调用帧/参数已修复并注入验证，均按本节的范围完成。S1 整批验收于 2026-12-25
 通过并随 v1.0.2 发布（记录见 [`p5-plan.md`](p5-plan.md) 的 S1 整批验收记录）。**
-S1.4（`Gc::new` 对象图）spike 于 2026-12-28 完成（[`s1.4-gc-spike.md`](s1.4-gc-spike.md)）：
-技术上可行但需要新增公开 `Gc::try_new`，本批不实施；C1 仍是明确的保留 abort 边界，
-API 提案见 [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md)。
+S1.4（`Gc::new` 对象图）spike 于 2026-12-28 完成（[`s1.4-gc-spike.md`](s1.4-gc-spike.md)），
+随后按批准的 [`api-proposal-gc-try-new.md`](api-proposal-gc-try-new.md) 实施：`Gc::try_new`
++ 隐藏 `try_*` 构造点 + `alloc_failure` 的 box 拒绝回归；C1 从“保留 abort 边界”改为
+**已覆盖（按 C1 范围）**，残余边界见下表与 S1.4 记录。
 
 这是本轮的范围声明，不是“所有分配都已审计”的证明。**不在本文的覆盖项里、或没有标为
 已覆盖的分配，不因此变成可 catch。** 没有列出的 raw `Vec` / `String` / `Box` 分配仍按未覆盖
@@ -69,7 +70,7 @@ builtin 不会 abort。
 
 | 类 | 脚本控制 | 当前失败行为 | heap 记账 | 代表点 | S1.3? |
 |---|---|---|---|---|---|
-| C1 `Gc::new` 对象图 / `Box` | JS 每创建一个对象、字符串、闭包、编译对象；源码长度也会放大 | **保留 abort 边界**；`Gc::new` 用 `Box::new`，没有 fallible 入口。S1.4 spike（2026-12-28）结论：要覆盖需新增公开 `Gc::try_new` 并改 692 个构造点，本批不实施，提案见 `api-proposal-gc-try-new.md` | 分配成功后才 `register`，不预检 | `crates/quickjs-gc/src/lib.rs:867`；`Gc::new` 被 `value.rs`、`interp.rs`、`object.rs` 大量调用 | 否，S1.4 spike 完成，未实施 |
+| C1 `Gc::new` 对象图 / `Box` | JS 每创建一个对象、字符串、闭包、编译对象；源码长度也会放大 | **已覆盖（S1.4，2026-12-28 实施）**：`quickjs-gc` 新增公开 `Gc::try_new` + `#[non_exhaustive] GcAllocError`（`BoxAllocation` / `HeapRegistry`），`Heap::try_register` 的槽位增长先 `try_reserve`；`Gc::new` 签名不变、委托并在 `Err` 时 abort。`quickjs-pure` 的构造点改走隐藏 `try_*` 变体 + `Interp::box_alloc` 映射为可 catch 的 `InternalError: out of memory`。**仍保留的边界**：引擎初始化/原型安装与少数 total helper（`make_error`、`part_object`、`iterator_result` 等，见 S1.4 记录）仍是 total abort；`Drop for Gc` 的 `pending_releases.push` 与 `Heap::collect` 的快照/标记栈属 C11 | 分配与注册失败都不改 `live`/`allocated`/`boxes`，`value` 恰好 drop 一次（`tests/try_new.rs`） | `quickjs-gc/src/lib.rs` 的 `try_new`/`try_register`；`quickjs-pure` 的 `try_string*`/`try_new_object`/`try_new_native*` 等；`interp.rs:box_alloc` | 已完成（S1.4，按 C1 范围） |
 | C2 稠密数组元素 `Vec<Value>` | `a.length`、索引写入、`push`、`new Array(n)` | **已覆盖（S1.3 C2）**；JS 可达路径改走 `try_array_set`/`try_array_store`/`try_array_push*`，失败为可 catch 的 `InternalError`。公开的 `array_set`/`array_store`/`array_push`/`array_push_hole` 签名不变，仍保留 abort 兼容行为（仅外部直接调用者如 C ABI `bjson`）；`Interp::new_array` 直接移入 `Vec`，不再先建空数组再逐个写入 | 增长后 `charge_capacity`；`try_reserve` 在扩容前执行，失败不改 `length` | `object.rs` 的 `array_*` / `try_array_*`；`interp.rs:array_alloc` | 已修 |
 | C3 对象属性表 `props` | 大量属性键；对象属性表增长 | **已覆盖（S1.3 C3）**：脚本可达的属性插入走 `try_define_key` / `try_define_data_key` / `try_create_data_key_fallible` / `try_create_data_property_key`，增长前先 `try_reserve`，失败为可 catch 的 `InternalError`。公开的 `define_key`/`define_data_key`/`try_create_data_key`/`create_data_property_key` 签名不变，仍保留 abort 兼容行为；引擎初始化阶段的原型/内建方法安装仍用公开的 total 入口 | **不计入 heap**（`memory.rs` 单独加回报告）；本类不改记账 | `object.rs` 的 `try_define_key` / `try_create_data_key_fallible`；`interp.rs:prop_alloc` | 已完成（按 C3 范围） |
 | C4 `Map` / `Set` entries | 大量 `set/add`、集合运算、迭代器结果 | **已覆盖（S1.3 C4）**：Map/Set 方法先取得可失败 entries/slots 快照，重建与结果集合也走可失败分配；失败为可 catch 的 `InternalError`。公开 `collection_*` 与 `set_collection` 仍保留兼容的 total/abort 语义 | 重建时把 slots 整体移回对象；快照与增长先 `try_reserve`/`try_push`，失败不改原集合 | `object.rs` 的 `try_collection_entries` / `try_collection_slots` / `try_set_collection`；`builtins/map.rs` | 已完成（按 C4 范围） |
@@ -84,11 +85,13 @@ builtin 不会 abort。
 
 ## 边界说明
 
-- C1 是全局保留边界：即使 S1.3 修了某个大 buffer，它最终仍要构造 `Gc<JsObject>` /
-  `Gc<JsString>`；`Gc::new` 失败仍 abort。S1.3 的注入回归必须用大小阈值或计数把失败打在
-  目标 buffer 上，不能把“整个 builtin 不 abort”当成验收结论。
-- S1.4 如需给 `Gc` 增加 `try_new` 一类入口，属于公开 API 变更，必须单独提出、不能在本批
-  顺手加。当前不存在这样的 API。
+- C1 在 S1.4 之前是“全局保留边界”：即使修了某个大 buffer，它最终仍要构造
+  `Gc<JsObject>` / `Gc<JsString>`，`Gc::new` 失败即 abort。S1.4 之后构造点改走
+  `Gc::try_new` / 隐藏 `try_*`，残余范围见 C1 行；C11/C12 仍是保留边界。S1.3 在那之前
+  的注入回归必须用大小阈值或计数把失败打在目标 buffer 上，不能把“整个 builtin 不 abort”
+  当成验收结论——这条对 S1.4 的回归同样成立：`box-refusal` 只拒绝那次 box 分配。
+- S1.4 新增的 `Gc::try_new` + `GcAllocError` 是一次公开 API 变更（promised 4194 → 4197），
+  按批准单独落地，不是随补丁夹带；`docs/api-surface.txt` 已重录。
 - 以下路径不在 S1.1 的审计范围，仍视为**未覆盖的第三方/宿主边界**，不能算作已修复：
   - `quickjs-intl` 在 `intl` / `temporal` feature 下的 ICU4X / `temporal_rs` 分配；
   - `quickjs-host` 的 `std`/`os` 宿主层分配；

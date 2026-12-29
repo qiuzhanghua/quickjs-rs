@@ -46,7 +46,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
-use std::alloc::{Layout, dealloc};
+use std::alloc::{Layout, alloc, dealloc};
 use std::any::Any;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
@@ -648,7 +648,13 @@ impl Heap {
         self.allocated.get()
     }
 
-    fn register(&self, h: NonNull<Header>) {
+    /// Register a freshly allocated box, answering `false` when the registry cannot grow.
+    ///
+    /// No counter and no header field is written until the registry slot is secured: a
+    /// failed registration leaves `boxes`, `free_slots`, `live` and `allocated` exactly as
+    /// they were, which is what lets [`Gc::try_new`] hand the caller an error instead of
+    /// aborting.
+    fn try_register(&self, h: NonNull<Header>) -> bool {
         let mut boxes = self.boxes.borrow_mut();
         let slot = match self.free_slots.borrow_mut().pop() {
             Some(slot) => {
@@ -656,6 +662,11 @@ impl Heap {
                 slot
             }
             None => {
+                // `try_reserve` precedes every write: a refusal here leaves the registry
+                // and every counter untouched.
+                if boxes.try_reserve(1).is_err() {
+                    return false;
+                }
                 boxes.push(Some(h));
                 boxes.len() - 1
             }
@@ -677,6 +688,7 @@ impl Heap {
             address: h.as_ptr() as usize,
             bytes,
         });
+        true
     }
 
     fn deregister(&self, h: NonNull<Header>) {
@@ -853,6 +865,20 @@ unsafe fn dealloc_box(h: NonNull<Header>) {
 // Gc
 // ---------------------------------------------------------------------------
 
+/// Why [`Gc::try_new`] could not build a handle.
+///
+/// The two variants are the two allocations on the path: the object box itself, and the
+/// heap's slot registry. Both leave the heap exactly as it was — no counter moves, no slot
+/// is taken, and the value is dropped once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GcAllocError {
+    /// The `GcBox<T>` allocation returned null.
+    BoxAllocation,
+    /// The heap's registry of live boxes could not grow.
+    HeapRegistry,
+}
+
 /// A strong, reference-counted handle to a heap value.
 ///
 /// `Gc<T>` is a pointer-sized handle: cloning is cheap, [`Deref`] gives `&T`,
@@ -864,34 +890,71 @@ pub struct Gc<T: Trace + 'static> {
 
 impl<T: Trace + 'static> Gc<T> {
     /// Allocate `value` on `heap` and return a handle to it.
+    ///
+    /// Total: when the allocator refuses, this aborts through the standard allocation-error
+    /// handler, the way `Box::new` always has. A caller that has to turn a refusal into an
+    /// error uses [`Gc::try_new`].
     pub fn new(heap: &Heap, value: T) -> Gc<T> {
-        let boxed = Box::new(GcBox {
-            header: Header {
-                strong: Cell::new(1),
-                weak: Cell::new(0),
-                gc_refs: Cell::new(1),
-                marked: Cell::new(false),
-                slot: Cell::new(usize::MAX),
-                heap: NonNull::from(heap),
-                trace_fn: trace_impl::<T>,
-                drop_fn: drop_impl::<T>,
-                visit_fn: visit_impl::<T>,
-                payload_fn: payload_impl::<T>,
-                size: std::mem::size_of::<GcBox<T>>(),
-                align: std::mem::align_of::<GcBox<T>>(),
-            },
-            value: UnsafeCell::new(Some(value)),
-        });
-        // `Box::into_non_null` instead of `NonNull::new_unchecked(Box::into_raw(..))`: the
-        // non-null claim is the compiler's rather than a `// SAFETY:` comment, and this is
-        // one fewer `unsafe` block in a crate that is on NFR-6's whitelist.
-        let ptr = Box::into_non_null(boxed);
-        let gc = Gc { ptr };
-        heap.register(gc.header());
+        match Gc::try_new(heap, value) {
+            Ok(gc) => gc,
+            Err(_) => std::alloc::handle_alloc_error(Layout::new::<GcBox<T>>()),
+        }
+    }
+
+    /// Allocate `value` on `heap`, answering an error when the allocator refuses.
+    ///
+    /// The two allocations on the path are the box itself and the heap's registry slot; a
+    /// refusal at either one leaves the heap untouched — `live_count`, `used_bytes` and the
+    /// slot table do not move, and `value` is dropped exactly once.
+    pub fn try_new(heap: &Heap, value: T) -> Result<Gc<T>, GcAllocError> {
+        let layout = Layout::new::<GcBox<T>>();
+        // SAFETY: `GcBox<T>` holds a `Header`, so `layout` has non-zero size as `alloc`
+        // requires. The allocation is freed with this same layout on every failure path
+        // below, or by `dealloc_box` once the box is registered.
+        let raw = unsafe { alloc(layout) as *mut GcBox<T> };
+        let Some(raw) = NonNull::new(raw) else {
+            // `value` drops here, exactly once; nothing in the heap was written.
+            return Err(GcAllocError::BoxAllocation);
+        };
+        // SAFETY: `raw` is a fresh allocation of exactly `GcBox<T>`'s layout and holds no
+        // initialised bytes, so the write initialises it without owing a drop.
+        unsafe {
+            raw.as_ptr().write(GcBox {
+                header: Header {
+                    strong: Cell::new(1),
+                    weak: Cell::new(0),
+                    gc_refs: Cell::new(1),
+                    marked: Cell::new(false),
+                    slot: Cell::new(usize::MAX),
+                    heap: NonNull::from(heap),
+                    trace_fn: trace_impl::<T>,
+                    drop_fn: drop_impl::<T>,
+                    visit_fn: visit_impl::<T>,
+                    payload_fn: payload_impl::<T>,
+                    size: std::mem::size_of::<GcBox<T>>(),
+                    align: std::mem::align_of::<GcBox<T>>(),
+                },
+                value: UnsafeCell::new(Some(value)),
+            });
+        }
+        // The header pointer is built by hand rather than through a `Gc`: a handle has a
+        // `Drop` that would release a box the registry never took.
+        // SAFETY: `Header` is the first field of `GcBox<T>` (`#[repr(C)]`).
+        let header = unsafe { NonNull::new_unchecked(raw.as_ptr().cast::<Header>()) };
+        if !heap.try_register(header) {
+            // Take the value out before freeing: it is dropped once, here, and the box
+            // itself is freed with the layout it was allocated with.
+            let taken = unsafe { (*raw.as_ptr()).value.get().as_mut() }.and_then(Option::take);
+            drop(taken);
+            // SAFETY: the allocation came from `alloc(layout)` above, was never registered
+            // and no handle to it exists.
+            unsafe { dealloc(raw.as_ptr() as *mut u8, layout) };
+            return Err(GcAllocError::HeapRegistry);
+        }
         if heap.live_count() > heap.threshold() {
             heap.collect();
         }
-        gc
+        Ok(Gc { ptr: raw })
     }
 
     /// The heap this value lives on.

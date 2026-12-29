@@ -20,13 +20,13 @@
 // An item lands in `internal` when it or any ancestor is `#[doc(hidden)]`, so the
 // classification follows the code instead of a second list that could disagree.
 //
-// Totals: 4194 promised, 1180 internal, 5374 reachable.
+// Totals: 4197 promised, 1230 internal, 5427 reachable.
 //
 // Format: `path | kind and signature [markers]`.
 
-# quickjs-gc (lib `js_gc`) — 45 promised, 0 internal
+# quickjs-gc (lib `js_gc`) — 49 promised, 0 internal
 
-## promised (45 items)
+## promised (49 items)
 
 js_gc::AllocEvent | enum
 js_gc::AllocEvent::Allocate | variant
@@ -45,7 +45,11 @@ js_gc::Gc::identity() | fn(&self) -> usize
 js_gc::Gc::new() | fn(heap: &Heap, value: T) -> Gc<T>
 js_gc::Gc::ptr_eq() | fn(&self, other: &Gc<T>) -> bool
 js_gc::Gc::strong_count() | fn(&self) -> usize
+js_gc::Gc::try_new() | fn(heap: &Heap, value: T) -> Result<Gc<T>, GcAllocError>
 js_gc::Gc::upgrades_to() | fn(&self, other: &WeakGc<T>) -> bool
+js_gc::GcAllocError | enum [non_exhaustive]
+js_gc::GcAllocError::BoxAllocation | variant
+js_gc::GcAllocError::HeapRegistry | variant
 js_gc::Heap | struct
 js_gc::Heap::adjust_payload() | fn(&self, delta: isize)
 js_gc::Heap::allocated_bytes() | fn(&self) -> usize
@@ -1768,9 +1772,9 @@ js_compile::opcode::TempOpcode::SetClassName | variant
 js_compile::opcode::TempOpcode::info() | fn(self) -> OpInfo
 js_compile::opcode::TempOpcode::name() | fn(self) -> &str
 
-# quickjs-pure (lib `quickjs`) — 1616 promised, 74 internal
+# quickjs-pure (lib `quickjs`) — 1615 promised, 124 internal
 
-## promised (1616 items)
+## promised (1615 items)
 
 quickjs::AllocEvent | re-export of js_gc::AllocEvent
 quickjs::AllocTrace | re-export of js_gc::AllocTrace
@@ -2512,7 +2516,6 @@ quickjs::builtins::temporal::plain::is_temporal_object | fn(interp: &crate::inte
 quickjs::builtins::temporal::plain::is_temporal_plain | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
 quickjs::builtins::temporal::plain::is_zoned_date_time | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> bool
 quickjs::builtins::temporal::plain::iso_fields_millis | fn(fields: quickjs_intl::temporal::IsoFields) -> f64
-quickjs::builtins::temporal::plain::kind_of_value | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<Kind>
 quickjs::builtins::temporal::plain::plain_millis | fn(interp: &crate::interp::Interp<'_>, value: &crate::value::Value) -> Option<(f64, quickjs_intl::intl::datetime::TemporalKind)>
 quickjs::builtins::temporal::zoned | mod
 quickjs::builtins::this_object | fn(interp: &mut crate::interp::Interp<'_>, this: &crate::value::Value) -> crate::interp::JsResult<js_gc::Gc<crate::object::JsObject>>
@@ -3389,8 +3392,33 @@ quickjs::value::number_to_string_for_print | fn(value: f64) -> String
 quickjs::value::string_to_number | fn(text: &str) -> f64
 quickjs::value::to_int32 | fn(value: f64) -> i32
 
-## internal (74 items)
+## internal (124 items)
 
+quickjs::Interp::try_bigint() | fn(&self, value: crate::bigint::BigInt) -> Result<Value, js_gc::GcAllocError>
+quickjs::Interp::try_bigint_from_i128() | fn(&self, value: i128) -> Result<Value, js_gc::GcAllocError>
+quickjs::Interp::try_builtin_function() | fn(&self, name: &str, length: u32, callable: Callable) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_make_promise_object() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_array() | fn(&self, elements: Vec<Value>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_array_of_length() | fn(&self, length: usize) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_cell() | fn(&self, value: Value) -> Result<Gc<Cell>, js_gc::GcAllocError>
+quickjs::Interp::try_new_host_ctor() | fn(&self, name: impl Into<String>, length: u32, func: crate::object::HostFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_host_function() | fn(&self, name: impl Into<String>, length: u32, func: crate::object::HostFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_iterator_prototype() | fn(&mut self, tag: &str, next: crate::object::NativeFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_native() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_native_constructor() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_native_ctor() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_object() | fn(&self, proto: Option<Gc<JsObject>>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_proxy() | fn(&self, target: Gc<JsObject>, handler: Value) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_new_revoker() | fn(&self, slots: crate::object::ProxyRef) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Interp::try_string() | fn(&self, text: impl Into<String>) -> Result<Value, js_gc::GcAllocError>
+quickjs::Interp::try_string_wtf8() | fn(&self, text: crate::value::Wtf8) -> Result<Value, js_gc::GcAllocError>
+quickjs::JsObject::try_array() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, capacity: usize) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::JsObject::try_function() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, callable: Callable) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::JsObject::try_host_object() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, class_id: ClassId, class: Rc<ClassDef>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::JsObject::try_ordinary() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::JsObject::try_proxy() | fn(heap: &js_gc::Heap, target: Gc<JsObject>, handler: Value) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::Value::try_string() | fn(heap: &js_gc::Heap, text: impl Into<String>) -> Result<Value, js_gc::GcAllocError>
+quickjs::Value::try_string_wtf8() | fn(heap: &js_gc::Heap, text: Wtf8) -> Result<Value, js_gc::GcAllocError>
 quickjs::insn | mod
 quickjs::insn::Fused | enum
 quickjs::insn::Fused::AddArgLoc | variant
@@ -3413,6 +3441,24 @@ quickjs::insn::Insn.op | field js_compile::Opcode
 quickjs::insn::Insn::width() | fn(&self) -> usize
 quickjs::insn::predecode | fn(code: &[u8]) -> Vec<Insn>
 quickjs::insn::predecode_with_capture | fn(code: &[u8], loc_cell: &[i32], arg_cell: &[i32]) -> Vec<Insn>
+quickjs::interp::Interp::try_bigint() | fn(&self, value: crate::bigint::BigInt) -> Result<Value, js_gc::GcAllocError>
+quickjs::interp::Interp::try_bigint_from_i128() | fn(&self, value: i128) -> Result<Value, js_gc::GcAllocError>
+quickjs::interp::Interp::try_builtin_function() | fn(&self, name: &str, length: u32, callable: Callable) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_make_promise_object() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_array() | fn(&self, elements: Vec<Value>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_array_of_length() | fn(&self, length: usize) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_cell() | fn(&self, value: Value) -> Result<Gc<Cell>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_host_ctor() | fn(&self, name: impl Into<String>, length: u32, func: crate::object::HostFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_host_function() | fn(&self, name: impl Into<String>, length: u32, func: crate::object::HostFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_iterator_prototype() | fn(&mut self, tag: &str, next: crate::object::NativeFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_native() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_native_constructor() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_native_ctor() | fn(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_object() | fn(&self, proto: Option<Gc<JsObject>>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_proxy() | fn(&self, target: Gc<JsObject>, handler: Value) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_new_revoker() | fn(&self, slots: crate::object::ProxyRef) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::interp::Interp::try_string() | fn(&self, text: impl Into<String>) -> Result<Value, js_gc::GcAllocError>
+quickjs::interp::Interp::try_string_wtf8() | fn(&self, text: crate::value::Wtf8) -> Result<Value, js_gc::GcAllocError>
 quickjs::normalize | mod
 quickjs::normalize::Form | enum
 quickjs::normalize::Form::Nfc | variant
@@ -3448,6 +3494,11 @@ quickjs::object::HostData | struct
 quickjs::object::HostData.class | field std::rc::Rc<ClassDef>
 quickjs::object::HostData.class_id | field ClassId
 quickjs::object::HostData.opaque | field Opaque
+quickjs::object::JsObject::try_array() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, capacity: usize) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::object::JsObject::try_function() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, callable: Callable) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::object::JsObject::try_host_object() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, class_id: ClassId, class: Rc<ClassDef>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::object::JsObject::try_ordinary() | fn(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Result<Gc<JsObject>, js_gc::GcAllocError>
+quickjs::object::JsObject::try_proxy() | fn(heap: &js_gc::Heap, target: Gc<JsObject>, handler: Value) -> Result<Gc<JsObject>, js_gc::GcAllocError>
 quickjs::object::LocalVars | struct
 quickjs::object::LocalVars::contains() | fn(&self, name: &str) -> bool
 quickjs::object::LocalVars::declare() | fn(&self, name: &str, phase: u8, cell: Gc<Cell>) -> Gc<Cell>
@@ -3465,6 +3516,8 @@ quickjs::object::ProxyState.callable | field bool
 quickjs::object::ProxyState.constructible | field bool
 quickjs::object::ProxyState.handler | field Option<crate::value::Value>
 quickjs::object::ProxyState.target | field Option<js_gc::Gc<JsObject>>
+quickjs::value::Value::try_string() | fn(heap: &js_gc::Heap, text: impl Into<String>) -> Result<Value, js_gc::GcAllocError>
+quickjs::value::Value::try_string_wtf8() | fn(heap: &js_gc::Heap, text: Wtf8) -> Result<Value, js_gc::GcAllocError>
 
 # quickjs-intl (lib `quickjs_intl`) — 1313 promised, 0 internal
 

@@ -340,7 +340,9 @@ fn make_collection(
             } else {
                 interp.realm.map_proto.clone()
             };
-            interp.new_object(proto.or(Some(interp.realm.object_proto.clone())))
+            interp.box_alloc(
+                interp.try_new_object(proto.or(Some(interp.realm.object_proto.clone()))),
+            )?
         }
     };
     object
@@ -456,7 +458,8 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         return Err(interp.type_error("not a function"));
     }
     let proto = interp.realm.map_proto.clone();
-    let result = interp.new_object(proto.or(Some(interp.realm.object_proto.clone())));
+    let result = interp
+        .box_alloc(interp.try_new_object(proto.or(Some(interp.realm.object_proto.clone()))))?;
     result
         .try_set_collection(interp.heap, Vec::new(), false)
         .map_err(|_| interp.out_of_memory())?;
@@ -468,11 +471,21 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         if done {
             break;
         }
-        let key = interp.call_value(
+        // §24.1.2.4 step 6.e–f (`GroupBy`): the callback call is `IfAbruptCloseIterator`,
+        // so a callback throw closes the iterator (`callback-throws-closes-iterator.js`).
+        // The remaining body steps cannot throw from script code, so the close covers the
+        // callback call, which is the only abrupt completion `GroupBy` names.
+        let key = match interp.call_value(
             callback.clone(),
             Value::Undefined,
             vec![value.clone(), Value::Int(index)],
-        )?;
+        ) {
+            Ok(key) => key,
+            Err(signal) => {
+                let _ = interp.close_iterator_after_throw(&iterator);
+                return Err(signal);
+            }
+        };
         // One mutable pass over the entries: find the bucket by `SameValueZero`, else
         // start a new one at the end.
         let mut entries = result
@@ -485,7 +498,7 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         let position = match slot {
             Some(position) => position,
             None => {
-                let bucket = Value::Object(interp.new_array(Vec::new()));
+                let bucket = Value::Object(interp.box_alloc(interp.try_new_array(Vec::new()))?);
                 interp.try_push(&mut entries, (key, bucket))?;
                 entries.len() - 1
             }
@@ -659,7 +672,7 @@ fn set_record(interp: &mut Interp<'_>, value: &Value) -> JsResult<SetRecord> {
     let Some(object) = value.as_object().cloned() else {
         return Err(interp.type_error("the argument is not a set-like object"));
     };
-    let key = interp.property_key(&interp.string("size"))?;
+    let key = interp.property_key(&interp.box_alloc(interp.try_string("size"))?)?;
     let size = interp.get_property_key(&object, &key)?;
     let size = match size {
         None | Some(Value::Undefined) => {
@@ -680,13 +693,13 @@ fn set_record(interp: &mut Interp<'_>, value: &Value) -> JsResult<SetRecord> {
             number
         }
     };
-    let key = interp.property_key(&interp.string("has"))?;
+    let key = interp.property_key(&interp.box_alloc(interp.try_string("has"))?)?;
     let has = interp.get_property_key(&object, &key)?;
     let has = match has {
         Some(value) if value.as_object().is_some_and(|object| object.is_callable()) => value,
         _ => return Err(interp.type_error("the argument's has property is not callable")),
     };
-    let key = interp.property_key(&interp.string("keys"))?;
+    let key = interp.property_key(&interp.box_alloc(interp.try_string("keys"))?)?;
     let keys = interp.get_property_key(&object, &key)?;
     let keys = match keys {
         Some(value) if value.as_object().is_some_and(|object| object.is_callable()) => value,
@@ -794,7 +807,8 @@ fn receiver_keys_until(
 /// A fresh `Set` holding `keys`, which every "answer with a new set" method needs.
 fn set_of(interp: &mut Interp<'_>, keys: Vec<Value>) -> JsResult<Value> {
     let proto = interp.realm.set_proto.clone();
-    let object = interp.new_object(proto.or(Some(interp.realm.object_proto.clone())));
+    let object = interp
+        .box_alloc(interp.try_new_object(proto.or(Some(interp.realm.object_proto.clone()))))?;
     let mut entries: Entries = interp.try_vec_with_capacity(keys.len())?;
     for key in keys {
         // A key that arrived through `keys()` was never normalised — a `Set` built here has
@@ -1175,8 +1189,11 @@ fn collection_iterator(
     tag: &str,
 ) -> JsResult<Value> {
     let (object, _) = entries_of_method(interp, this)?;
-    let proto = interp.new_iterator_prototype(tag, collection_iterator_next);
-    let iterator = interp.new_object(Some(proto));
+    let proto = {
+        let result = interp.try_new_iterator_prototype(tag, collection_iterator_next);
+        interp.box_alloc(result)?
+    };
+    let iterator = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     interp.internal_set(&iterator, "_iterated_collection", Value::Object(object));
     interp.internal_set(&iterator, "_iterated_index", Value::Int(0));
     interp.internal_set(&iterator, "_iterated_kind", Value::Int(kind as i32));
@@ -1241,7 +1258,7 @@ fn collection_iterator_next(
                 } else {
                     vec![key.clone(), value.clone()]
                 };
-                Value::Object(interp.new_array(pair))
+                Value::Object(interp.box_alloc(interp.try_new_array(pair))?)
             }
         };
         return interp.iterator_result(result, false);

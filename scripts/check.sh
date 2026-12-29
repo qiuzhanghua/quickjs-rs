@@ -16,6 +16,17 @@ if [ "${1:-}" != "--fast" ]; then
     cargo fmt --all -- --check
     echo "== cargo clippy -D warnings"
     cargo clippy --all-targets --offline -- -D warnings
+    # P5 S3.1: `intl` and `temporal` are off by default, so the run above sees one feature
+    # combination. The three others each had warnings that no gate could see — a dead
+    # function that only one combination calls, a field read only under the other feature,
+    # the `from_str` trait lint on the ICU-backed enums. All four are checked rather than
+    # one default plus one experimental, and none is dropped silently: adding a feature
+    # combination is a change to this list.
+    echo "== cargo clippy -D warnings (feature combinations: intl, temporal, both)"
+    for combo in intl temporal intl,temporal; do
+        echo "   --features $combo"
+        cargo clippy --workspace --all-targets --offline --features "$combo" -- -D warnings
+    done
 fi
 
 echo "== cargo test"
@@ -32,6 +43,16 @@ cargo test --offline --features intl -p quickjs-intl -p quickjs-pure
 # NFR-7: the engine has no third-party crates, the host layer has only the agreed ones.
 # A requirement nobody checks is a requirement nobody has, and this one decides whether the
 # interpreter can be embedded without dragging an async runtime along.
+# P5 S3.2: `Interp::execute` is one giant `match`; its layout is shared by every opcode,
+# so a line added to one arm slows down programs that never run it (v0.17.47: 3-6% on
+# cases with no property access at all) and nothing noticed. The size of the dispatch
+# loop in the release binary is stable byte-for-byte across rebuilds and moves when an
+# arm grows, so it is gated here at +2% (scripts/execute-size.txt carries the baseline
+# and the compiler version it was recorded with; the script prints how to re-record and
+# skips loudly where `nm`/ELF symbols are unavailable).
+echo "== scripts/execute-size.py (Interp::execute hot-path layout)"
+python3 ./scripts/execute-size.py
+
 echo "== scripts/check-unsafe.sh (NFR-6)"
 ./scripts/check-unsafe.sh
 

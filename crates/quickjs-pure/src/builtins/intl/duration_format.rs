@@ -133,32 +133,44 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     let fallback = interp.realm.duration_format_proto.clone();
     let object = match &fallback {
         Some(proto) => interp.new_ctor_instance(proto.clone())?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
 
-    let units = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let units = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     for (index, unit) in UNITS.iter().enumerate() {
         units.define(
             unit,
             Property::with_attributes(
-                interp.string(resolved.unit_styles[index].clone()),
+                interp.box_alloc(interp.try_string(resolved.unit_styles[index].clone()))?,
                 true,
                 true,
             ),
         );
         units.define(
             &format!("{unit}Display"),
-            Property::with_attributes(interp.string(resolved.displays[index].clone()), true, true),
+            Property::with_attributes(
+                interp.box_alloc(interp.try_string(resolved.displays[index].clone()))?,
+                true,
+                true,
+            ),
         );
     }
 
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(resolved.locale.clone()));
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(resolved.locale.clone()))?,
+    );
     interp.internal_set(
         &object,
         SLOT_NUMBERING_SYSTEM,
-        interp.string(resolved.numbering_system.clone()),
+        interp.box_alloc(interp.try_string(resolved.numbering_system.clone()))?,
     );
-    interp.internal_set(&object, SLOT_STYLE, interp.string(resolved.style.clone()));
+    interp.internal_set(
+        &object,
+        SLOT_STYLE,
+        interp.box_alloc(interp.try_string(resolved.style.clone()))?,
+    );
     interp.internal_set(&object, SLOT_UNITS, Value::Object(units));
     interp.internal_set(
         &object,
@@ -441,6 +453,7 @@ fn this_duration_format(interp: &mut Interp<'_>, this: &Value) -> JsResult<Resol
 /// compares the two entry points directly. This is the shared half: the options are read the
 /// same way, the record comes from the same `ToDurationRecord`, and the parts are the same
 /// `PartitionDurationFormatPattern`.
+#[cfg(feature = "temporal")]
 pub fn format_duration_for_to_locale_string(
     interp: &mut Interp<'_>,
     duration: Value,
@@ -454,7 +467,7 @@ pub fn format_duration_for_to_locale_string(
     for part in parts {
         text.push_str(&part.value);
     }
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// §1.1.3 `Intl.DurationFormat.prototype.format`.
@@ -466,7 +479,7 @@ fn format(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     for part in parts {
         text.push_str(&part.value);
     }
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// §1.1.4 `Intl.DurationFormat.prototype.formatToParts`.
@@ -474,17 +487,26 @@ fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
     let resolved = this_duration_format(interp, &this)?;
     let record = to_duration_record(interp, &arg(args, 0))?;
     let parts = partition(interp, &resolved, &record)?;
-    let elements: Vec<Value> = parts
-        .into_iter()
-        .map(|part| {
-            let object = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let mut elements: Vec<Value> = Vec::new();
+    for part in parts {
+        {
+            let object =
+                interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
             object.define(
                 "type",
-                Property::with_attributes(interp.string(part.kind), true, true),
+                Property::with_attributes(
+                    interp.box_alloc(interp.try_string(part.kind))?,
+                    true,
+                    true,
+                ),
             );
             object.define(
                 "value",
-                Property::with_attributes(interp.string(part.value), true, true),
+                Property::with_attributes(
+                    interp.box_alloc(interp.try_string(part.value))?,
+                    true,
+                    true,
+                ),
             );
             // `[[Unit]]` is only on the parts that came from a `NumberFormat`: the ":" and
             // the list separators have no unit, and `formatToParts`' comparer reads `unit`
@@ -492,33 +514,49 @@ fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
             if let Some(unit) = part.unit {
                 object.define(
                     "unit",
-                    Property::with_attributes(interp.string(unit), true, true),
+                    Property::with_attributes(
+                        interp.box_alloc(interp.try_string(unit))?,
+                        true,
+                        true,
+                    ),
                 );
             }
-            Value::Object(object)
-        })
-        .collect();
-    Ok(Value::Object(interp.new_array(elements)))
+            elements.push(Value::Object(object));
+        }
+    }
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(elements))?,
+    ))
 }
 
 /// §1.1.5 `Intl.DurationFormat.prototype.resolvedOptions`.
 fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let resolved = this_duration_format(interp, &this)?;
-    let object = interp.new_object(Some(interp.realm.object_proto.clone()));
-    let mut put = |name: &str, value: Value| {
+    let object =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
+    let put = |name: &str, value: Value| {
         object.define(name, Property::with_attributes(value, true, true));
     };
-    put("locale", interp.string(resolved.locale.clone()));
+    put(
+        "locale",
+        interp.box_alloc(interp.try_string(resolved.locale.clone()))?,
+    );
     put(
         "numberingSystem",
-        interp.string(resolved.numbering_system.clone()),
+        interp.box_alloc(interp.try_string(resolved.numbering_system.clone()))?,
     );
-    put("style", interp.string(resolved.style.clone()));
+    put(
+        "style",
+        interp.box_alloc(interp.try_string(resolved.style.clone()))?,
+    );
     for (index, unit) in UNITS.iter().enumerate() {
-        put(unit, interp.string(resolved.unit_styles[index].clone()));
+        put(
+            unit,
+            interp.box_alloc(interp.try_string(resolved.unit_styles[index].clone()))?,
+        );
         put(
             &format!("{unit}Display"),
-            interp.string(resolved.displays[index].clone()),
+            interp.box_alloc(interp.try_string(resolved.displays[index].clone()))?,
         );
     }
     if let Some(digits) = resolved.fractional_digits {
@@ -872,17 +910,24 @@ fn partition(
                 UnitValue::Number(_) => None,
             };
 
-            let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
-            let mut put = |name: &str, value: Value| {
+            let bag =
+                interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
+            let put = |name: &str, value: Value| {
                 bag.define(name, Property::with_attributes(value, true, true));
             };
             put(
                 "numberingSystem",
-                interp.string(resolved.numbering_system.clone()),
+                interp.box_alloc(interp.try_string(resolved.numbering_system.clone()))?,
             );
-            put("signDisplay", interp.string(sign_display));
+            put(
+                "signDisplay",
+                interp.box_alloc(interp.try_string(sign_display))?,
+            );
             if truncate {
-                put("roundingMode", interp.string("trunc"));
+                put(
+                    "roundingMode",
+                    interp.box_alloc(interp.try_string("trunc"))?,
+                );
             }
             if let Some(maximum) = maximum_fraction {
                 put("maximumFractionDigits", Value::Int(maximum as i32));
@@ -894,9 +939,9 @@ fn partition(
                 put("minimumIntegerDigits", Value::Int(2));
             }
             if style != "numeric" && style != "2-digit" {
-                put("style", interp.string("unit"));
-                put("unit", interp.string(singular));
-                put("unitDisplay", interp.string(style));
+                put("style", interp.box_alloc(interp.try_string("unit"))?);
+                put("unit", interp.box_alloc(interp.try_string(singular))?);
+                put("unitDisplay", interp.box_alloc(interp.try_string(style))?);
             } else {
                 put("useGrouping", Value::Bool(false));
                 // `FormatNumericSeconds`: once a preceding time unit is on screen the

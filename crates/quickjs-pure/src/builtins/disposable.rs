@@ -217,7 +217,7 @@ fn constructor(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
                 .disposable_stack_proto
                 .clone()
                 .unwrap_or_else(|| interp.realm.object_proto.clone());
-            interp.new_object(Some(proto))
+            interp.box_alloc(interp.try_new_object(Some(proto)))?
         }
     };
     // Which kind this is follows from the prototype the object was built with, so the same
@@ -287,7 +287,7 @@ fn adopt(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     // `Symbol.dispose` is given a disposer that does. The wrapper *is* the resource as far
     // as disposal is concerned — it is passed as both the receiver and the method — which is
     // how it can carry the callback and the value without capturing them.
-    let callable = interp.new_native("onDispose", 1, adopt_callback);
+    let callable = interp.box_alloc(interp.try_new_native("onDispose", 1, adopt_callback))?;
     callable.define(
         "_adopts",
         Property::with_attributes(value.clone(), false, false),
@@ -370,7 +370,7 @@ fn move_(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Valu
         interp.realm.disposable_stack_proto.clone()
     }
     .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let fresh = interp.new_object(Some(proto));
+    let fresh = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     fresh.set_disposable_stack(moved);
     Ok(Value::Object(fresh))
 }

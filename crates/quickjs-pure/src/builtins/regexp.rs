@@ -171,7 +171,7 @@ fn escape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
         }
     }
     let text = points_to_wtf8(interp, &out)?;
-    Ok(interp.string_wtf8(text))
+    interp.box_alloc(interp.try_string_wtf8(text))
 }
 
 /// The per-code-point half of `RegExp.escape`: `EncodeForRegExpEscape`, plus the leading
@@ -298,9 +298,9 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
             let Some(data) = object.regexp() else {
                 return Err(interp.type_error("a RegExp object lost its internal slot"));
             };
-            let source = interp.string_wtf8(data.source.clone());
+            let source = interp.box_alloc(interp.try_string_wtf8(data.source.clone()))?;
             let flags = if matches!(flags, Value::Undefined) {
-                interp.string(data.flags.clone())
+                interp.box_alloc(interp.try_string(data.flags.clone()))?
             } else {
                 flags
             };
@@ -521,15 +521,15 @@ pub fn exec_on(
         let element = match capture {
             Some((start, end)) => {
                 let text = input.slice(interp, *start, *end)?;
-                interp.string_wtf8(text)
+                interp.box_alloc(interp.try_string_wtf8(text))?
             }
             None => Value::Undefined,
         };
         interp.try_push(&mut elements, element)?;
     }
-    let array = interp.new_array(elements);
+    let array = interp.box_alloc(interp.try_new_array(elements))?;
     let index = input.offset(found.start);
-    let input_value = interp.string_wtf8(text.clone());
+    let input_value = interp.box_alloc(interp.try_string_wtf8(text.clone()))?;
     // `CreateDataPropertyOrThrow`, not `Set`: §22.2.7.2 step 18 defines these, so a
     // `groups`/`index` accessor installed on `Array.prototype` is never consulted — which is
     // exactly what `named-groups/groups-object` counts.
@@ -544,12 +544,12 @@ pub fn exec_on(
     let groups = if data.regex.names.is_empty() {
         Value::Undefined
     } else {
-        let groups = interp.new_object(None);
+        let groups = interp.box_alloc(interp.try_new_object(None))?;
         for (name, index) in &data.regex.names {
             let value = match found.captures.get(*index).copied().flatten() {
                 Some((start, end)) => {
                     let text = input.slice(interp, start, end)?;
-                    interp.string_wtf8(text)
+                    interp.box_alloc(interp.try_string_wtf8(text))?
                 }
                 None => Value::Undefined,
             };
@@ -565,14 +565,17 @@ pub fn exec_on(
                 Some((start, end)) => {
                     let (start, end) = (input.offset(*start), input.offset(*end));
                     let pair =
-                        interp.new_array(vec![Value::Int(start as i32), Value::Int(end as i32)]);
+                        interp.box_alloc(interp.try_new_array(vec![
+                            Value::Int(start as i32),
+                            Value::Int(end as i32),
+                        ]))?;
                     Value::Object(pair)
                 }
                 None => Value::Undefined,
             };
             interp.try_push(&mut pairs, pair)?;
         }
-        let indices = interp.new_array(pairs);
+        let indices = interp.box_alloc(interp.try_new_array(pairs))?;
         // §22.2.7.2 steps 19–23: when the pattern has names, `indices` carries its own
         // `groups` object with the same shape as the match's — null prototype, each name
         // mapped to `[start, end]` (or `undefined` for a group that did not participate).
@@ -581,7 +584,7 @@ pub fn exec_on(
         let groups_value = if data.regex.names.is_empty() {
             Value::Undefined
         } else {
-            let groups_indices = interp.new_object(None);
+            let groups_indices = interp.box_alloc(interp.try_new_object(None))?;
             for (name, index) in &data.regex.names {
                 let value = match found.captures.get(*index).copied().flatten() {
                     Some((start, end)) => {
@@ -760,18 +763,18 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
     crate::value::try_string_push(&mut out, &source).map_err(|_| interp.out_of_memory())?;
     out.push('/');
     crate::value::try_string_push(&mut out, &flags).map_err(|_| interp.out_of_memory())?;
-    Ok(interp.string(out))
+    interp.box_alloc(interp.try_string(out))
 }
 
 fn source(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     // §22.2.6.13: `RegExp.prototype` has no pattern, and the spec has it answer `"(?:)"`
     // rather than throw — which is also what keeps `/` + source + `/` re-parseable.
     if is_regexp_prototype(interp, &this) {
-        return Ok(interp.string("(?:)"));
+        return interp.box_alloc(interp.try_string("(?:)"));
     }
     let data = data_of(interp, &this)?;
     let escaped = try_escaped_source(&data.source).map_err(|_| interp.out_of_memory())?;
-    Ok(interp.string_wtf8(escaped))
+    interp.box_alloc(interp.try_string_wtf8(escaped))
 }
 
 /// §22.2.6.13 `EscapeRegExpPattern`, plus the "empty answers `(?:)`" rule that both the
@@ -955,7 +958,7 @@ fn flags(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Valu
             out.push(letter);
         }
     }
-    Ok(interp.string(out))
+    interp.box_alloc(interp.try_string(out))
 }
 
 fn data_of(interp: &mut Interp<'_>, this: &Value) -> JsResult<RegExpData> {
@@ -1032,7 +1035,7 @@ fn symbol_match(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         return Err(interp.type_error("Symbol.match called on a non-object"));
     };
     let text = interp.checked_to_wtf8(&arg(args, 0))?;
-    let text_value = interp.string_wtf8(text.clone());
+    let text_value = interp.box_alloc(interp.try_string_wtf8(text.clone()))?;
     // §22.2.7.2 step 3 reads `flags` **before** it decides anything, and reads it once:
     // `global` and `unicode` are parsed out of that string rather than read as their own
     // properties. Reading `global`/`unicode` directly made `flags-tostring-error` and
@@ -1063,7 +1066,7 @@ fn symbol_match(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         // `"𠮷".match(/./g)` answered two replacement characters instead of the two halves.
         let matched = interp.checked_to_wtf8(&matched)?;
         let empty = matched.is_empty();
-        results.push(interp.string_wtf8(matched));
+        results.push(interp.box_alloc(interp.try_string_wtf8(matched))?);
         if empty {
             // An empty match leaves `lastIndex` where it was, so it is advanced by one
             // position — a code point rather than a unit under `u`.
@@ -1078,7 +1081,9 @@ fn symbol_match(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     if results.is_empty() {
         return Ok(Value::Null);
     }
-    Ok(Value::Object(interp.new_array(results)))
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(results))?,
+    ))
 }
 
 /// §22.2.7.3 `RegExp.prototype [ @@matchAll ] ( string )`.
@@ -1117,7 +1122,10 @@ fn symbol_match_all(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
     let matcher = interp.construct(
         constructor,
         default_constructor,
-        vec![Value::Object(object.clone()), interp.string(flags.clone())],
+        vec![
+            Value::Object(object.clone()),
+            interp.box_alloc(interp.try_string(flags.clone()))?,
+        ],
     )?;
     let Some(matcher) = matcher.as_object().cloned() else {
         return Err(interp.type_error("species constructor did not answer an object"));
@@ -1472,7 +1480,10 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     let splitter = interp.construct(
         constructor.clone(),
         constructor,
-        vec![Value::Object(object), interp.string(sticky_flags)],
+        vec![
+            Value::Object(object),
+            interp.box_alloc(interp.try_string(sticky_flags))?,
+        ],
     )?;
     // `SpeciesCreate` answering a primitive would be a `TypeError` further down (the clone
     // has to carry a `lastIndex`); failing here names the real cause.
@@ -1486,19 +1497,23 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     };
     let mut parts: Vec<Value> = Vec::new();
     if limit == 0 {
-        return Ok(Value::Object(interp.new_array(parts)));
+        return Ok(Value::Object(
+            interp.box_alloc(interp.try_new_array(parts))?,
+        ));
     }
     let size = units.len();
     // 13. An empty subject still asks `exec` once — `"".split(/x/)` is `[""]`, but
     // `"".split(/(?:)/)` is `[]` because that match *succeeds*, so the algorithm returns
     // the (still empty) array instead of falling through to the tail.
     if size == 0 {
-        let subject = interp.string_wtf8(text.clone());
+        let subject = interp.box_alloc(interp.try_string_wtf8(text.clone()))?;
         let result = regexp_exec(interp, &splitter, &subject)?;
         if matches!(result, Value::Null) {
-            parts.push(interp.string_wtf8(text));
+            parts.push(interp.box_alloc(interp.try_string_wtf8(text))?);
         }
-        return Ok(Value::Object(interp.new_array(parts)));
+        return Ok(Value::Object(
+            interp.box_alloc(interp.try_new_array(parts))?,
+        ));
     }
     let mut last = 0usize;
     let mut scan = 0usize;
@@ -1507,7 +1522,7 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         // 14.a. `lastIndex` is written before every `exec`, through the property system so
         // that a clone with a setter (or a subclass) observes the write.
         interp.set_property(&splitter_object, "lastIndex", Value::Int(scan as i32))?;
-        let subject = interp.string_wtf8(text.clone());
+        let subject = interp.box_alloc(interp.try_string_wtf8(text.clone()))?;
         let result = regexp_exec(interp, &splitter, &subject)?;
         let Value::Object(hit) = &result else {
             // 14.b. No match here: step the search position and try again.
@@ -1532,9 +1547,13 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         }
         // 14.c.iv-v. Accept the piece before the match, then every capture group as-is (a
         // group that did not participate stays `undefined`).
-        parts.push(interp.string_wtf8(crate::value::Wtf8::from_units(&units[last..scan])));
+        parts.push(interp.box_alloc(
+            interp.try_string_wtf8(crate::value::Wtf8::from_units(&units[last..scan])),
+        )?);
         if parts.len() as u32 == limit {
-            return Ok(Value::Object(interp.new_array(parts)));
+            return Ok(Value::Object(
+                interp.box_alloc(interp.try_new_array(parts))?,
+            ));
         }
         last = end;
         // 14.c.vi is `LengthOfArrayLike(z)` — the `length` *property*, so a hand-made `exec`
@@ -1549,7 +1568,9 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
                 .unwrap_or(Value::Undefined);
             parts.push(capture);
             if parts.len() as u32 == limit {
-                return Ok(Value::Object(interp.new_array(parts)));
+                return Ok(Value::Object(
+                    interp.box_alloc(interp.try_new_array(parts))?,
+                ));
             }
         }
         // 14.c.vii. The search resumes at `p`, **not** at the end of the match.
@@ -1557,8 +1578,12 @@ fn symbol_split(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     }
     // 15. The tail, clamped in case `lastIndex` ran past the end of the subject.
     let last = last.min(size);
-    parts.push(interp.string_wtf8(crate::value::Wtf8::from_units(&units[last..])));
-    Ok(Value::Object(interp.new_array(parts)))
+    parts.push(
+        interp.box_alloc(interp.try_string_wtf8(crate::value::Wtf8::from_units(&units[last..])))?,
+    );
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(parts))?,
+    ))
 }
 
 /// `RegExp.prototype[Symbol.replace]` — §22.2.6.11, the half `String.prototype.replace` and
@@ -1621,7 +1646,7 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     // and advance `lastIndex`.
     let mut results: Vec<Value> = Vec::new();
     loop {
-        let subject = interp.string_wtf8(text.clone());
+        let subject = interp.box_alloc(interp.try_string_wtf8(text.clone()))?;
         let result = regexp_exec(interp, &matcher, &subject)?;
         let Value::Object(hit) = &result else {
             break;
@@ -1645,7 +1670,7 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         interp.set_property(&object, "lastIndex", Value::Float(next))?;
     }
     if results.is_empty() {
-        return Ok(interp.string_wtf8(text));
+        return interp.box_alloc(interp.try_string_wtf8(text));
     }
     // 14. Assemble.
     let mut out: Vec<u16> = Vec::new();
@@ -1685,7 +1710,8 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
                 Value::Undefined => Value::Undefined,
                 other => {
                     let units = interp.checked_to_wtf8(&other)?.to_units();
-                    interp.string_wtf8(crate::value::Wtf8::from_units(&units))
+                    interp
+                        .box_alloc(interp.try_string_wtf8(crate::value::Wtf8::from_units(&units)))?
                 }
             };
             interp.try_push(&mut captures, capture)?;
@@ -1724,7 +1750,7 @@ fn symbol_replace(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     if next_source_position < units.len() {
         out.extend_from_slice(&units[next_source_position..]);
     }
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_units(&out)))
+    interp.box_alloc(interp.try_string_wtf8(crate::value::Wtf8::from_units(&out)))
 }
 
 /// Expand one match of `RegExp.prototype[@@replace]`.
@@ -1751,13 +1777,16 @@ fn substitute_generic(
         let matched =
             crate::value::try_wtf8_from_units(matched).map_err(|_| interp.out_of_memory())?;
         let mut args: Vec<Value> = interp.try_vec_with_capacity(captures.len() + 4)?;
-        interp.try_push(&mut args, interp.string_wtf8(matched))?;
+        interp.try_push(
+            &mut args,
+            interp.box_alloc(interp.try_string_wtf8(matched))?,
+        )?;
         for capture in captures {
             interp.try_push(&mut args, capture.clone())?;
         }
         interp.try_push(&mut args, Value::Int(position as i32))?;
         let whole = crate::value::try_wtf8_from_units(units).map_err(|_| interp.out_of_memory())?;
-        interp.try_push(&mut args, interp.string_wtf8(whole))?;
+        interp.try_push(&mut args, interp.box_alloc(interp.try_string_wtf8(whole))?)?;
         // 14.c.viii: the **groups** object is the last argument — and only when
         // `Get(result, "groups")` is not `undefined`. A pattern with no names has no
         // `groups` property at all, so the callback gets 5 arguments rather than 6
@@ -1853,7 +1882,7 @@ pub fn new_regexp(
     flags: &str,
 ) -> JsResult<Gc<JsObject>> {
     let prototype = default_prototype(interp);
-    let object = interp.new_object(Some(prototype));
+    let object = interp.box_alloc(interp.try_new_object(Some(prototype)))?;
     initialise(interp, object, source, flags)
 }
 

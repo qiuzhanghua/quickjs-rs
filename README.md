@@ -14,9 +14,10 @@
 - 🧩 P2 的拆解与验收：[`docs/p2-plan.md`](docs/p2-plan.md)（`test/staging` 的 parity gap 按失败签名分 C1–C7；C1–C7 已分别在 v0.29.7、v0.29.8、v0.29.9、v0.29.10、v0.29.11、v0.29.12、v0.29.14 完成，v0.29.14 后 parity gap 清零）
 - 🛡️ P3 的拆解与验收：[`docs/p3-plan.md`](docs/p3-plan.md)（稳定性、panic 边界与 fuzz：S1 Rust 宿主回调 / 解析器，S2 C ABI，S3 执行期与资源压力；S1 在 v0.29.15、S2 在 v0.29.16、S3 在 v0.29.17 完成）
 - 🎯 P4 的拆解与验收：[`docs/p4-plan.md`](docs/p4-plan.md)（NFR-2 的 0.15× 收口；S1 在 v0.29.18 完成，S2 对 11 条低于 0.25× 的用例做成本测量，v0.29.19 判定 no-go、S3 未授权；NFR-2 ③ 于 2026-12-23 正式豁免为 1.0 门禁，仅作诊断）
-- 🧱 P5 的拆解与提案：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，已获授权并完成；**S1.1–S1.2 已完成分配点清单与测试注入器**；S1.3–S1.4 与 S2–S4 仍是提案，尚未授权。S1–S4 包括分配失败边界、大索引数组、可选 feature/体积门禁与 test262 重钉试验；S1 清单见 [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）
+- 🧱 P5 的拆解与记录：[`docs/p5-plan.md`](docs/p5-plan.md)（S0 是 1.0.0 发布门，已完成；S1.1–S1.3 随 v1.0.2 发布；S1.4 `Gc::try_new` 已按提案落地；S2 大索引数组溢出存储已完成；S3 可选 feature clippy 矩阵与 `Interp::execute` 体积门禁已完成；S4 test262 重钉试跑已完成、不换 pin，试跑发现的 7 条真失败已修。S1 清单见 [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）
 
-> **1.0 状态（2026-12-23）**：API 已冻结（基线 4194 个 promised items，见
+> **1.0 状态（2026-12-23）**：API 已冻结（1.0.0 时的基线 4194 个 promised items；S1.4 按
+> 单独批准的提案新增 `Gc::try_new` / `GcAllocError`，现为 4197 promised / 1230 internal，见
 > [`docs/compatibility.md`](docs/compatibility.md)），**1.0.0 已发布并完成验证，1.0.1
 > 文档修正 patch 也已发布并验证**：annotated tag `v1.0.0`、`v1.0.1`，GitHub release、七个
 > crate 的 1.0.1 与干净安装冒烟均已核实，条件 5 于 2026-12-23 关闭；1.0.1 不改引擎、公开

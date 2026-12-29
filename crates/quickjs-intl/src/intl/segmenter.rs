@@ -37,6 +37,7 @@ pub enum Granularity {
 impl Granularity {
     /// Parse the option's string value; `None` for anything outside the spec's three.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Option<Granularity> {
         match text {
             "grapheme" => Some(Granularity::Grapheme),

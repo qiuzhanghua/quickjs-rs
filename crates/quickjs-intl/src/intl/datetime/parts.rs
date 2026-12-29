@@ -440,7 +440,7 @@ pub fn collapse_shared(
     }
 
     // A field that only one side carries is shared when both instants agree on it.
-    fn value_of<'a>(side: &'a [DateTimePart], kind: PartType) -> Option<&'a str> {
+    fn value_of(side: &[DateTimePart], kind: PartType) -> Option<&str> {
         side.iter()
             .find(|part| part.kind == kind)
             .map(|part| part.value.as_str())

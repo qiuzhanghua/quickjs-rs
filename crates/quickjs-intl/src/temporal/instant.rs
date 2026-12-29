@@ -226,6 +226,61 @@ impl FromStr for Instant {
     }
 }
 
+impl Instant {
+    /// Wrap an already-built `temporal_rs` instant.
+    ///
+    /// Used by `ZonedDateTime.prototype.toInstant`, which has one in hand and would
+    /// otherwise round-trip it through `i128` and back through the range check.
+    #[must_use]
+    pub fn from_rs(inner: temporal_rs::Instant) -> Self {
+        Self { inner }
+    }
+
+    /// `Temporal.Instant.prototype.toZonedDateTimeISO` (§5.3.28).
+    ///
+    /// A real `ZonedDateTime` since phase D: the phases before it answered the nine ISO
+    /// fields plus the zone's identifier and offset, which was enough to build a
+    /// recognisable object and nothing more.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the zone cannot be resolved for this instant.
+    pub fn to_zoned_iso(
+        &self,
+        time_zone: temporal_rs::TimeZone,
+    ) -> Result<super::ZonedDateTime, TemporalError> {
+        let zoned = self.inner.to_zoned_date_time_iso(time_zone).ours()?;
+        Ok(super::ZonedDateTime::from_rs(zoned))
+    }
+}
+
+impl Instant {
+    /// The `[[EpochNanoseconds]]` a `ZonedDateTime` carries, for `ToTemporalInstant`'s fast
+    /// path (§8.5.1 step 1.b).
+    ///
+    /// Named here rather than in a `zoned_date_time` module because phase A's only use of a
+    /// `ZonedDateTime` is this one conversion: it delivers an instant, and the rest of the
+    /// type stays on the binding side until phase D.
+    #[must_use]
+    pub fn from_zoned_epoch_nanoseconds(nanoseconds: i128) -> Option<Self> {
+        temporal_rs::Instant::try_new(nanoseconds)
+            .ok()
+            .map(|inner| Self { inner })
+    }
+
+    /// `Temporal.ZonedDateTime` from an instant, a time zone and the ISO calendar.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the zone cannot be resolved for this instant.
+    pub fn to_zoned_iso_with_epoch(
+        &self,
+        time_zone: temporal_rs::TimeZone,
+    ) -> Result<super::ZonedDateTime, TemporalError> {
+        self.to_zoned_iso(time_zone)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,60 +355,5 @@ mod tests {
     fn malformed_input_is_an_error() {
         assert!("not a date".parse::<Instant>().is_err());
         assert!("".parse::<Instant>().is_err());
-    }
-}
-
-impl Instant {
-    /// Wrap an already-built `temporal_rs` instant.
-    ///
-    /// Used by `ZonedDateTime.prototype.toInstant`, which has one in hand and would
-    /// otherwise round-trip it through `i128` and back through the range check.
-    #[must_use]
-    pub fn from_rs(inner: temporal_rs::Instant) -> Self {
-        Self { inner }
-    }
-
-    /// `Temporal.Instant.prototype.toZonedDateTimeISO` (§5.3.28).
-    ///
-    /// A real `ZonedDateTime` since phase D: the phases before it answered the nine ISO
-    /// fields plus the zone's identifier and offset, which was enough to build a
-    /// recognisable object and nothing more.
-    ///
-    /// # Errors
-    ///
-    /// `RangeError` when the zone cannot be resolved for this instant.
-    pub fn to_zoned_iso(
-        &self,
-        time_zone: temporal_rs::TimeZone,
-    ) -> Result<super::ZonedDateTime, TemporalError> {
-        let zoned = self.inner.to_zoned_date_time_iso(time_zone).ours()?;
-        Ok(super::ZonedDateTime::from_rs(zoned))
-    }
-}
-
-impl Instant {
-    /// The `[[EpochNanoseconds]]` a `ZonedDateTime` carries, for `ToTemporalInstant`'s fast
-    /// path (§8.5.1 step 1.b).
-    ///
-    /// Named here rather than in a `zoned_date_time` module because phase A's only use of a
-    /// `ZonedDateTime` is this one conversion: it delivers an instant, and the rest of the
-    /// type stays on the binding side until phase D.
-    #[must_use]
-    pub fn from_zoned_epoch_nanoseconds(nanoseconds: i128) -> Option<Self> {
-        temporal_rs::Instant::try_new(nanoseconds)
-            .ok()
-            .map(|inner| Self { inner })
-    }
-
-    /// `Temporal.ZonedDateTime` from an instant, a time zone and the ISO calendar.
-    ///
-    /// # Errors
-    ///
-    /// `RangeError` when the zone cannot be resolved for this instant.
-    pub fn to_zoned_iso_with_epoch(
-        &self,
-        time_zone: temporal_rs::TimeZone,
-    ) -> Result<super::ZonedDateTime, TemporalError> {
-        self.to_zoned_iso(time_zone)
     }
 }

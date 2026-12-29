@@ -1,3 +1,48 @@
+## 未发布（1.0.2 之后，main）
+
+**P5 收尾：S1.4 `Gc::try_new`、S2 大索引数组溢出存储、S3 两个工程门禁、S4 的 7 条 test262
+真失败。** 没有版本号变更，没有发布动作，test262 pin 仍是 `380d42b7`。
+
+### 改了什么
+
+- **S1.4 `Gc::try_new`**（按 [`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md)
+  批准落地）：`js_gc::Gc::try_new(heap, value) -> Result<Gc<T>, GcAllocError>` 与
+  `#[non_exhaustive] enum GcAllocError { BoxAllocation, HeapRegistry }`；`Heap::register` 改
+  `try_register`（`try_reserve` 先于任何状态写入）；`Gc::new` 签名不变，委托后 abort。
+  `quickjs-pure` 加隐藏 `#[doc(hidden)]` 的 `try_*` 构造点，引擎里的对象盒构造改走它们，
+  失败为可 catch 的 `InternalError: out of memory`（`alloc_failure` 新增对象盒拒绝用例）。
+  **promised API 4194 → 4197**（`Gc::try_new`、`GcAllocError` + 两个 variant），internal
+  1180 → 1230（隐藏 `try_*`）；`docs/api-surface.txt` 重录，SHA-256
+  `2ead051333b1e3d087488d379d393186c1159a2d163110de8153291b653a6476`。C1 的残余 abort 边界
+  （total helper、`Drop for Gc`/`Heap::collect` 的 C11）仍写在 `docs/s1-allocation-inventory.md`。
+- **S2 大索引数组**：`>= ARRAY_ELEMENT_LIMIT` 的数组索引改存
+  `ObjectData.overflow: BTreeMap<u32, Property>`，按 `OVERFLOW_ENTRY_BYTES` 计入 heap 与 `-d`；
+  新增 `crates/quickjs-pure/tests/overflow_array.rs`（10 个测试）。N=16000 高索引写入
+  1816 ms → 23 ms；`--memory-limit 4M` 下 20 万次写入抛出可 catch 的
+  `InternalError: out of memory`。
+- **S3 门禁**：`scripts/check.sh` 的 clippy 段跑 `intl`/`temporal`/`intl,temporal` 三个
+  附加组合（加默认共四个），CI 新增 `clippy-features` 矩阵 job；`scripts/execute-size.py` +
+  `scripts/execute-size.txt` 把 release 二进制里 `Interp::{execute, execute_bytecode,
+  execute_fused, execute_instruction}` 的符号字节数（rustc 1.100.1：471 / 10406 / 2766 /
+  44163）做成 +2% 硬门禁，超限 exit 1 并打印旧值/新值/如何重录。
+- **S4 真失败修复**：`String.prototype.substr` 的 `length` 改 `ToIntegerOrInfinity` 并夹取
+  （修 `''.substr(0, {valueOf(){throw}})` 不转换与 `'abc'.substr(1, Infinity)` 的 panic）；
+  `Reflect.set` 对不可扩展数组答 `false`（`set_property_with_key_receiver_aware` 改
+  `JsResult<bool>`）；`Object|Map.groupBy` 的回调/`ToPropertyKey` 抛错走
+  `IfAbruptCloseIterator`；`Iterator.prototype.drop` 不读被丢弃结果的 `value`。新增
+  `crates/quickjs-pure/tests/s4_fixes.rs`（4 个测试）。
+
+### 验收
+
+- 默认 `test/built-ins` **18406/18406**、`test/language` **23740/23740**，逐用例对
+  `docs/test262-baseline.txt.gz` / `docs/test262-language-baseline.txt.gz` 差分 **+0/−0**
+  （pin 未动，重新取 `380d42b7` 的 tarball 跑出同一结果）。
+- 隔离 checkout `3bdf15a6`（不换 pin）：`built-ins` 18490/18506 → **18497/18506**（9 FAIL
+  全是“两边都失败”）、`language` 23893/23895（2 FAIL 仍为两边都失败），逐用例只有那 7 条
+  `FAIL → PASS`。
+- `./scripts/check.sh` exit 0（含新 `execute-size.py` 门禁）；`verify-claims` 47/47；
+  `api-surface.py --check` 4197 promised + 1230 internal。
+
 ## v1.0.2 — 2026-12-25
 
 **1.0.2：P5 S1.3 的分配失败边界 patch。** 把脚本长度/元素个数/参数个数可放大的系统性

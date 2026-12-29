@@ -304,16 +304,20 @@ pub(super) fn new_plain(
         Err(_) => Value::Float(value as f64),
     })
     .collect();
-    let array = interp.new_array(elements);
+    let array = interp.box_alloc(interp.try_new_array(elements))?;
     let default_proto = prototype_for(interp, kind.proto_slot());
     let object = match default_proto {
         Some(proto) => interp.new_ctor_instance(proto)?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
     interp.internal_set(&object, kind.slot(), Value::Object(array));
     interp.internal_set(&object, SLOT_KIND, Value::Int(kind_tag(kind)));
     if kind.has_calendar() {
-        interp.internal_set(&object, SLOT_CALENDAR, interp.string(calendar));
+        interp.internal_set(
+            &object,
+            SLOT_CALENDAR,
+            interp.box_alloc(interp.try_string(calendar))?,
+        );
     }
     Ok(Value::Object(object))
 }
@@ -1924,10 +1928,8 @@ impl Bag {
         for (index, value) in self.time.iter().enumerate() {
             let Some(value) = value else { continue };
             let raw = clock_of(value);
-            if raw < 0 {
-                if reject {
-                    return Err(interp.range_error("time field out of range"));
-                }
+            if raw < 0 && reject {
+                return Err(interp.range_error("time field out of range"));
             }
             let clock = raw.max(0);
             let wide = || Some(clock.min(i64::from(u16::MAX)) as u16);
@@ -1962,10 +1964,10 @@ fn read_round_options(
             // A *fresh* object with only `smallestUnit` on it, so a polluted
             // `Object.prototype` cannot contribute `roundingIncrement`
             // (`string-shorthand-no-object-prototype-pollution.js`).
-            let bag = interp.new_object(None);
+            let bag = interp.box_alloc(interp.try_new_object(None))?;
             bag.define(
                 "smallestUnit",
-                Property::with_attributes(interp.string(text), true, true),
+                Property::with_attributes(interp.box_alloc(interp.try_string(text))?, true, true),
             );
             Some(bag)
         }
@@ -2105,7 +2107,7 @@ fn get_month_code(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
         Kind::MonthDay => taken.month_day(interp)?.month_code(),
         Kind::Time => return Err(interp.type_error("not a Temporal type with a monthCode")),
     };
-    Ok(interp.string(code.as_str()))
+    interp.box_alloc(interp.try_string(code.as_str()))
 }
 
 fn get_day(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -2184,7 +2186,7 @@ fn get_calendar_id(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsR
     if !taken.kind.has_calendar() {
         return Err(interp.type_error("Temporal.PlainTime has no calendarId"));
     }
-    Ok(interp.string(taken.calendar))
+    interp.box_alloc(interp.try_string(taken.calendar))
 }
 
 fn get_era(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -2197,7 +2199,7 @@ fn get_era(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Va
         Kind::Time => return Err(interp.type_error("not a Temporal type with an era")),
     };
     Ok(match era {
-        Some(text) => interp.string(text),
+        Some(text) => interp.box_alloc(interp.try_string(text))?,
         None => Value::Undefined,
     })
 }
@@ -2433,19 +2435,21 @@ fn render(
             let rounding = super::read_to_string_rounding(interp, &holder, "PlainTime")?;
             let text = taken.time(interp)?.to_iso_string(rounding.to_rs());
             let text = text.map_err(|error| throw(interp, error))?;
-            Ok(interp.string(text))
+            interp.box_alloc(interp.try_string(text))
         }
         Kind::Date => {
             let display = read_calendar_name(interp, &holder)?;
-            Ok(interp.string(taken.date(interp)?.to_iso_string(display)))
+            interp.box_alloc(interp.try_string(taken.date(interp)?.to_iso_string(display)))
         }
         Kind::YearMonth => {
             let display = read_calendar_name(interp, &holder)?;
-            Ok(interp.string(taken.year_month(interp)?.to_iso_string(display)))
+            Ok(interp
+                .box_alloc(interp.try_string(taken.year_month(interp)?.to_iso_string(display)))?)
         }
         Kind::MonthDay => {
             let display = read_calendar_name(interp, &holder)?;
-            Ok(interp.string(taken.month_day(interp)?.to_iso_string(display)))
+            Ok(interp
+                .box_alloc(interp.try_string(taken.month_day(interp)?.to_iso_string(display)))?)
         }
         Kind::DateTime => {
             let display = read_calendar_name(interp, &holder)?;
@@ -2454,7 +2458,7 @@ fn render(
                 .date_time(interp)?
                 .to_iso_string(rounding.to_rs(), display);
             let text = text.map_err(|error| throw(interp, error))?;
-            Ok(interp.string(text))
+            interp.box_alloc(interp.try_string(text))
         }
     }
 }
@@ -2608,7 +2612,7 @@ pub(crate) fn range_formattable(
 ///
 /// `Intl.DateTimeFormat`'s `SameTemporalType` needs to *name* the type (not just agree that it
 /// is one), and a `ZonedDateTime` is deliberately not one of the five.
-pub fn kind_of_value(interp: &Interp<'_>, value: &Value) -> Option<Kind> {
+pub(crate) fn kind_of_value(interp: &Interp<'_>, value: &Value) -> Option<Kind> {
     let Value::Object(object) = value else {
         return None;
     };
@@ -2720,6 +2724,7 @@ pub fn iso_fields_millis(fields: quickjs_intl::temporal::IsoFields) -> f64 {
 /// `TypeError` the reference would never raise is the honest answer.
 fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let taken = parts(interp, &this)?;
+    #[cfg_attr(not(feature = "intl"), allow(unused_variables))]
     let fields = taken.fields();
     #[cfg(feature = "intl")]
     {
@@ -2743,7 +2748,7 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             locales,
             options,
         )?;
-        Ok(interp.string(text))
+        interp.box_alloc(interp.try_string(text))
     }
     #[cfg(not(feature = "intl"))]
     {
@@ -2906,24 +2911,24 @@ fn to_temporal_time(interp: &mut Interp<'_>, value: &Value) -> JsResult<Parts> {
             }
             _ => {}
         }
-        if let Some(Value::Object(array)) = interp.internal_get(object, super::SLOT_ISO_FIELDS) {
-            if let Some(elements) = array.array_elements() {
-                let mut iso = [0i64; 9];
-                for (slot, field) in iso.iter_mut().zip(elements) {
-                    *slot = match field {
-                        Value::Int(small) => i64::from(small),
-                        Value::Float(large) => large as i64,
-                        _ => 0,
-                    };
-                }
-                let taken = Parts {
-                    kind: Kind::Time,
-                    iso,
-                    calendar: String::from("iso8601"),
+        if let Some(Value::Object(array)) = interp.internal_get(object, super::SLOT_ISO_FIELDS)
+            && let Some(elements) = array.array_elements()
+        {
+            let mut iso = [0i64; 9];
+            for (slot, field) in iso.iter_mut().zip(elements) {
+                *slot = match field {
+                    Value::Int(small) => i64::from(small),
+                    Value::Float(large) => large as i64,
+                    _ => 0,
                 };
-                let projected = project(interp, Kind::Time, &taken)?;
-                return parts(interp, &projected);
             }
+            let taken = Parts {
+                kind: Kind::Time,
+                iso,
+                calendar: String::from("iso8601"),
+            };
+            let projected = project(interp, Kind::Time, &taken)?;
+            return parts(interp, &projected);
         }
     }
     if let Value::String(text) = value {

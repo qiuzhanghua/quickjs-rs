@@ -40,6 +40,15 @@ pub enum Signal {
 /// What an execution step produced.
 pub type JsResult<T> = std::result::Result<T, Signal>;
 
+/// Abort on a failed object-box allocation in a total constructor.
+///
+/// The promised `Value::string` / `Interp::new_object` family keeps its total signature and
+/// aborts here, the way `Box::new` always has; the engine's own paths use the hidden
+/// `try_*` variants and turn the refusal into a catchable `InternalError` instead.
+fn out_of_memory_abort<T>() -> T {
+    std::alloc::handle_alloc_error(std::alloc::Layout::new::<T>())
+}
+
 /// The result of one instruction.
 enum Step {
     /// Keep executing the current frame.
@@ -1891,7 +1900,16 @@ impl<'a> Interp<'a> {
     /// A new string value.
     /// A `BigInt` value from a computed big integer.
     pub fn bigint(&self, value: crate::bigint::BigInt) -> Value {
-        Value::BigInt(Gc::new(self.heap, value))
+        match self.try_bigint(value) {
+            Ok(value) => value,
+            Err(_) => out_of_memory_abort::<Value>(),
+        }
+    }
+
+    /// [`Interp::bigint`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_bigint(&self, value: crate::bigint::BigInt) -> Result<Value, js_gc::GcAllocError> {
+        Ok(Value::BigInt(Gc::try_new(self.heap, value)?))
     }
 
     /// A `BigInt` value from an `i128`, which is what `Temporal`'s epoch nanoseconds are.
@@ -1903,20 +1921,56 @@ impl<'a> Interp<'a> {
         self.bigint(crate::bigint::BigInt::from_i128(value))
     }
 
+    /// [`Interp::bigint_from_i128`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_bigint_from_i128(&self, value: i128) -> Result<Value, js_gc::GcAllocError> {
+        self.try_bigint(crate::bigint::BigInt::from_i128(value))
+    }
+
     /// A string value from bytes that are already WTF-8, which is how a string with an
     /// unpaired surrogate reaches a `Value`.
     pub fn string_wtf8(&self, text: crate::value::Wtf8) -> Value {
-        Value::string_wtf8(self.heap, text)
+        match self.try_string_wtf8(text) {
+            Ok(value) => value,
+            Err(_) => out_of_memory_abort::<Value>(),
+        }
+    }
+
+    /// [`Interp::string_wtf8`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_string_wtf8(&self, text: crate::value::Wtf8) -> Result<Value, js_gc::GcAllocError> {
+        Value::try_string_wtf8(self.heap, text)
     }
 
     /// A new string value, from text that is valid UTF-8.
     pub fn string(&self, text: impl Into<String>) -> Value {
-        Value::string(self.heap, text)
+        match self.try_string(text) {
+            Ok(value) => value,
+            Err(_) => out_of_memory_abort::<Value>(),
+        }
+    }
+
+    /// [`Interp::string`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_string(&self, text: impl Into<String>) -> Result<Value, js_gc::GcAllocError> {
+        Value::try_string(self.heap, text)
     }
 
     /// A new ordinary object with the given prototype.
     pub fn new_object(&self, proto: Option<Gc<JsObject>>) -> Gc<JsObject> {
-        JsObject::ordinary(self.heap, proto)
+        match self.try_new_object(proto) {
+            Ok(object) => object,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_object`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_object(
+        &self,
+        proto: Option<Gc<JsObject>>,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        JsObject::try_ordinary(self.heap, proto)
     }
 
     // -- host classes -------------------------------------------------------
@@ -2004,24 +2058,38 @@ impl<'a> Interp<'a> {
         tag: &str,
         next: crate::object::NativeFn,
     ) -> Gc<JsObject> {
+        match self.try_new_iterator_prototype(tag, next) {
+            Ok(proto) => proto,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_iterator_prototype`], answering an error when a box cannot be
+    /// allocated.
+    #[doc(hidden)]
+    pub fn try_new_iterator_prototype(
+        &mut self,
+        tag: &str,
+        next: crate::object::NativeFn,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
         if let Some(existing) = self.realm.iterator_protos.get(tag) {
-            return existing.clone();
+            return Ok(existing.clone());
         }
         let parent = self.realm.iterator_proto.clone();
-        let proto = self.new_object(parent);
-        let next = self.new_native("next", 0, next);
+        let proto = JsObject::try_ordinary(self.heap, parent)?;
+        let next = self.try_new_native("next", 0, next)?;
         proto.define(
             "next",
             Property::with_attributes(Value::Object(next), true, false),
         );
         let key = self.realm.well_known_key(WellKnown::Iterator);
-        let identity = self.new_native("[Symbol.iterator]", 0, self_iterator);
+        let identity = self.try_new_native("[Symbol.iterator]", 0, self_iterator)?;
         proto.define_key(
             &key,
             Property::with_attributes(Value::Object(identity), true, false),
         );
         let tag_key = self.realm.well_known_key(WellKnown::ToStringTag);
-        let tag_value = self.string(tag);
+        let tag_value = self.try_string(tag)?;
         // `{ writable: false, enumerable: false, configurable: true }` — `with_attributes`
         // cannot express that pair, and `RegExpStringIteratorPrototype/Symbol.toStringTag`
         // checks it.
@@ -2029,7 +2097,7 @@ impl<'a> Interp<'a> {
         self.realm
             .iterator_protos
             .insert(tag.to_string(), proto.clone());
-        proto
+        Ok(proto)
     }
 
     /// `[[OwnPropertyKeys]]`, with the `ownKeys` trap when there is one.
@@ -2144,13 +2212,26 @@ impl<'a> Interp<'a> {
     /// `OrdinaryCreateFromConstructor`, so a throwing `prototype` getter on `new.target` is an
     /// exception rather than a reason to fall back (`Promise/get-prototype-abrupt`).
     pub fn make_promise_object(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Gc<JsObject> {
-        let promise = JsObject::ordinary(heap, proto);
+        match Interp::try_make_promise_object(heap, proto) {
+            Ok(promise) => promise,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::make_promise_object`], answering an error when the box cannot be
+    /// allocated.
+    #[doc(hidden)]
+    pub fn try_make_promise_object(
+        heap: &js_gc::Heap,
+        proto: Option<Gc<JsObject>>,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        let promise = JsObject::try_ordinary(heap, proto)?;
         promise.with_mut(|data| {
             data.kind = ObjectKind::Promise(std::rc::Rc::new(std::cell::RefCell::new(
                 crate::object::PromiseState::default(),
             )));
         });
-        promise
+        Ok(promise)
     }
 
     /// Fulfil `promise`, unless it has already settled.
@@ -2262,18 +2343,18 @@ impl<'a> Interp<'a> {
             let (promise, resolve, reject) = self.new_promise_capability();
             return Ok((Value::Object(promise), resolve, reject));
         }
-        let state = self.new_object(Some(self.realm.object_proto.clone()));
+        let state = self.box_alloc(self.try_new_object(Some(self.realm.object_proto.clone())))?;
         // §27.2.1.5 `NewPromiseCapability`: `CreateBuiltinFunction(executor, 2, "", …)` —
         // the executor takes `(resolve, reject)`, so its `length` is 2. It was 1 here,
         // which only a *custom* constructor can observe, and none of the combinator tests
         // looked until `allKeyed/ctx-ctor-constructed.js` asserted it.
-        let executor = self.builtin_function(
+        let executor = self.box_alloc(self.try_builtin_function(
             "",
             2,
             Callable::CapabilityExecutor {
                 state: state.clone(),
             },
-        );
+        ))?;
         let promise = self.construct(
             Value::Object(object.clone()),
             Value::Object(object),
@@ -2383,7 +2464,8 @@ impl<'a> Interp<'a> {
             Ok(value) => {
                 // `{ value }` is a plain object, so resolving with it adopts nothing even
                 // when the completion value is itself a promise.
-                let wrapped = self.new_object(Some(self.realm.object_proto.clone()));
+                let wrapped =
+                    self.box_alloc(self.try_new_object(Some(self.realm.object_proto.clone())))?;
                 self.set_property(&wrapped, "value", value)?;
                 self.call_value(resolve, Value::Undefined, vec![Value::Object(wrapped)])?;
             }
@@ -2405,7 +2487,7 @@ impl<'a> Interp<'a> {
     /// timer table, where the collector already scans it.
     pub fn sleep_async(&mut self, delay_ms: f64) -> JsResult<Value> {
         let (promise, resolve, _reject) = self.new_promise_capability();
-        let resolve = self.new_host_function(
+        let resolve = self.box_alloc(self.try_new_host_function(
             "resolve",
             1,
             Box::new(
@@ -2414,7 +2496,7 @@ impl<'a> Interp<'a> {
                     interp.call_value(resolve.clone(), Value::Undefined, vec![value])
                 },
             ),
-        );
+        ))?;
         // The timer keeps the resolver alive: it is a property of the timer entry, and the
         // timer table is part of what the collector walks.
         self.schedule_timer(Value::Object(resolve), delay_ms);
@@ -3007,9 +3089,16 @@ impl<'a> Interp<'a> {
                 // with `JsObject::function` left `length` at 0, which a test reads straight
                 // off the function (`finally/resolved-observable-then-calls-argument`
                 // requires `resolve.length === 1` for the pair handed to a thenable).
-                let resolve =
-                    self.builtin_function("", 1, Callable::PromiseResolve(promise.clone()));
-                let reject = self.builtin_function("", 1, Callable::PromiseReject(promise.clone()));
+                let resolve = self.box_alloc(self.try_builtin_function(
+                    "",
+                    1,
+                    Callable::PromiseResolve(promise.clone()),
+                ))?;
+                let reject = self.box_alloc(self.try_builtin_function(
+                    "",
+                    1,
+                    Callable::PromiseReject(promise.clone()),
+                ))?;
                 // §27.2.2.2 step 1: the job builds a **fresh** pair of resolving functions,
                 // so the one-shot record starts over. Without the reset the pair above was
                 // already spent by the `resolve` that queued this job, and a thenable that
@@ -3140,12 +3229,13 @@ impl<'a> Interp<'a> {
             // `allSettled` (and its keyed twin) never rejects; each slot records what
             // happened.
             1 | 5 => {
-                let record = self.new_object(Some(self.realm.object_proto.clone()));
+                let record =
+                    self.box_alloc(self.try_new_object(Some(self.realm.object_proto.clone())))?;
                 if fulfilled {
-                    record.define_data("status", self.string("fulfilled"));
+                    record.define_data("status", self.box_alloc(self.try_string("fulfilled"))?);
                     record.define_data("value", value);
                 } else {
-                    record.define_data("status", self.string("rejected"));
+                    record.define_data("status", self.box_alloc(self.try_string("rejected"))?);
                     record.define_data("reason", value);
                 }
                 self.array_alloc(results.try_array_set(self.heap, index, Value::Object(record)))?;
@@ -3198,9 +3288,9 @@ impl<'a> Interp<'a> {
         values: &Gc<JsObject>,
     ) -> JsResult<Value> {
         let Some(keys) = keys.and_then(|value| value.as_object().cloned()) else {
-            return Ok(Value::Object(self.new_object(None)));
+            return Ok(Value::Object(self.box_alloc(self.try_new_object(None))?));
         };
-        let result = self.new_object(None);
+        let result = self.box_alloc(self.try_new_object(None))?;
         let count = values.array_length().unwrap_or(0);
         for index in 0..count {
             let Some(key) = keys.array_get(index) else {
@@ -3266,7 +3356,7 @@ impl<'a> Interp<'a> {
         this: Value,
     ) -> JsResult<Value> {
         let promise = self.new_promise();
-        let bytes = Gc::new(self.heap, BytecodeFunction { code, env });
+        let bytes = self.box_alloc(Gc::try_new(self.heap, BytecodeFunction { code, env }))?;
         let coroutine = self.new_coroutine_from(bytes, this, Vec::new(), Value::Undefined)?;
         if let Err(Signal::Throw(reason)) =
             self.drive_async(&coroutine, &promise, ResumeKind::Start, Value::Undefined)
@@ -3321,7 +3411,8 @@ impl<'a> Interp<'a> {
             // protocol, and the object is not reachable from script.
             is_async: false,
         };
-        let coroutine = self.new_object(Some(self.realm.generator_proto.clone()));
+        let coroutine =
+            self.box_alloc(self.try_new_object(Some(self.realm.generator_proto.clone())))?;
         coroutine.with_mut(|data| {
             data.kind = ObjectKind::Generator(Box::new(state));
         });
@@ -4260,28 +4351,62 @@ impl<'a> Interp<'a> {
 
     /// Build a proxy object over `target`, with its traps read from `handler`.
     pub fn new_proxy(&self, target: Gc<JsObject>, handler: Value) -> Gc<JsObject> {
-        JsObject::proxy(self.heap, target, handler)
+        match self.try_new_proxy(target, handler) {
+            Ok(object) => object,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_proxy`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_proxy(
+        &self,
+        target: Gc<JsObject>,
+        handler: Value,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        JsObject::try_proxy(self.heap, target, handler)
     }
 
     /// The `revoke` function for a proxy's slots.
     pub fn new_revoker(&self, slots: crate::object::ProxyRef) -> Gc<JsObject> {
-        let revoke = JsObject::function(
+        match self.try_new_revoker(slots) {
+            Ok(function) => function,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_revoker`], answering an error when a box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_revoker(
+        &self,
+        slots: crate::object::ProxyRef,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        let revoke = JsObject::try_function(
             self.heap,
             Some(self.realm.function_proto.clone()),
             Callable::Revoker(slots),
-        );
+        )?;
         // §27.2.1.2 `Proxy.revocable` steps 6–7: the revoker is built with `length` 0 and
         // `name` `""`, and both are **own** properties, `length` first. Leaving them to be
         // inherited from `Function.prototype` reads the same but fails the three cases that
         // check the own-property list (`revocation-function-{length,name,property-order}`).
         revoke.define("length", Property::name_or_length(Value::Int(0)));
-        revoke.define("name", Property::name_or_length(self.string("")));
-        revoke
+        revoke.define("name", Property::name_or_length(self.try_string("")?));
+        Ok(revoke)
     }
 
     /// A new array.
     pub fn new_array(&self, elements: Vec<Value>) -> Gc<JsObject> {
-        JsObject::array_from_elements(self.heap, Some(self.realm.array_proto.clone()), elements)
+        match self.try_new_array(elements) {
+            Ok(array) => array,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_array`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_array(&self, elements: Vec<Value>) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        JsObject::try_array_from_elements(self.heap, Some(self.realm.array_proto.clone()), elements)
     }
 
     /// A new native function object.
@@ -4299,21 +4424,35 @@ impl<'a> Interp<'a> {
         length: u32,
         func: NativeFn,
     ) -> Gc<JsObject> {
-        let function = JsObject::function(
+        match self.try_new_native_ctor(name, length, func) {
+            Ok(function) => function,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_native_ctor`], answering an error when a box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_native_ctor(
+        &self,
+        name: impl Into<String>,
+        length: u32,
+        func: NativeFn,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        let function = JsObject::try_function(
             self.heap,
             Some(self.realm.function_proto.clone()),
             Callable::Native {
                 func,
                 own_instance: true,
             },
-        );
+        )?;
         function.set_constructible(true);
         function.define(
             "length",
             Property::name_or_length(Value::Int(length as i32)),
         );
-        function.define("name", Property::name_or_length(self.string(name)));
-        function
+        function.define("name", Property::name_or_length(self.try_string(name)?));
+        Ok(function)
     }
 
     /// A native constructor that lets `new` build the instance first.
@@ -4328,9 +4467,24 @@ impl<'a> Interp<'a> {
         length: u32,
         func: NativeFn,
     ) -> Gc<JsObject> {
-        let function = self.new_native(name, length, func);
+        match self.try_new_native_constructor(name, length, func) {
+            Ok(function) => function,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_native_constructor`], answering an error when a box cannot be
+    /// allocated.
+    #[doc(hidden)]
+    pub fn try_new_native_constructor(
+        &self,
+        name: impl Into<String>,
+        length: u32,
+        func: NativeFn,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        let function = self.try_new_native(name, length, func)?;
         function.set_constructible(true);
-        function
+        Ok(function)
     }
 
     /// A new host function object: a native closure that carries its own state.
@@ -4345,6 +4499,20 @@ impl<'a> Interp<'a> {
         length: u32,
         func: crate::object::HostFn,
     ) -> Gc<JsObject> {
+        match self.try_new_host_function(name, length, func) {
+            Ok(function) => function,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_host_function`], answering an error when a box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_host_function(
+        &self,
+        name: impl Into<String>,
+        length: u32,
+        func: crate::object::HostFn,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
         self.new_host_inner(name.into(), length, func, false)
     }
 
@@ -4356,11 +4524,25 @@ impl<'a> Interp<'a> {
         length: u32,
         func: crate::object::HostFn,
     ) -> Gc<JsObject> {
-        let function = self.new_host_inner(name.into(), length, func, true);
+        match self.try_new_host_ctor(name, length, func) {
+            Ok(function) => function,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_host_ctor`], answering an error when a box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_host_ctor(
+        &self,
+        name: impl Into<String>,
+        length: u32,
+        func: crate::object::HostFn,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        let function = self.new_host_inner(name.into(), length, func, true)?;
         function.set_constructible(true);
         // A constructor needs a `prototype` for `new` and for `instanceof`; the body
         // installs its own methods on it, so it starts as a plain object.
-        let proto = JsObject::ordinary(self.heap, Some(self.realm.object_proto.clone()));
+        let proto = JsObject::try_ordinary(self.heap, Some(self.realm.object_proto.clone()))?;
         function.define(
             "prototype",
             Property {
@@ -4371,7 +4553,7 @@ impl<'a> Interp<'a> {
                 ..Property::default()
             },
         );
-        function
+        Ok(function)
     }
 
     fn new_host_inner(
@@ -4380,21 +4562,21 @@ impl<'a> Interp<'a> {
         length: u32,
         func: crate::object::HostFn,
         own_instance: bool,
-    ) -> Gc<JsObject> {
-        let function = JsObject::function(
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        let function = JsObject::try_function(
             self.heap,
             Some(self.realm.function_proto.clone()),
             Callable::Host {
                 func: std::rc::Rc::new(std::cell::RefCell::new(func)),
                 own_instance,
             },
-        );
+        )?;
         function.define(
             "length",
             Property::name_or_length(Value::Int(length as i32)),
         );
-        function.define("name", Property::name_or_length(self.string(name)));
-        function
+        function.define("name", Property::name_or_length(self.try_string(name)?));
+        Ok(function)
     }
 
     /// A callable object with the `length`/`name` a built-in function has, in that order.
@@ -4407,26 +4589,54 @@ impl<'a> Interp<'a> {
     /// The attributes are the spec's for a built-in: not writable, not enumerable,
     /// configurable.
     pub fn builtin_function(&self, name: &str, length: u32, callable: Callable) -> Gc<JsObject> {
+        match self.try_builtin_function(name, length, callable) {
+            Ok(function) => function,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::builtin_function`], answering an error when a box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_builtin_function(
+        &self,
+        name: &str,
+        length: u32,
+        callable: Callable,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
         let function =
-            JsObject::function(self.heap, Some(self.realm.function_proto.clone()), callable);
+            JsObject::try_function(self.heap, Some(self.realm.function_proto.clone()), callable)?;
         function.define(
             "length",
             Property::name_or_length(Value::Int(length as i32)),
         );
-        function.define("name", Property::name_or_length(self.string(name)));
-        function
+        function.define("name", Property::name_or_length(self.try_string(name)?));
+        Ok(function)
     }
 
     /// A new native function object.
     pub fn new_native(&self, name: impl Into<String>, length: u32, func: NativeFn) -> Gc<JsObject> {
-        let function = JsObject::function(
+        match self.try_new_native(name, length, func) {
+            Ok(function) => function,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_native`], answering an error when a box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_native(
+        &self,
+        name: impl Into<String>,
+        length: u32,
+        func: NativeFn,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        let function = JsObject::try_function(
             self.heap,
             Some(self.realm.function_proto.clone()),
             Callable::Native {
                 func,
                 own_instance: false,
             },
-        );
+        )?;
         // `length` before `name`: `FunctionCreate` sets `[[ParameterCount]]` first, and
         // `Object.getOwnPropertyNames` reports insertion order, so the reference lists
         // `length,name` and this listed `name,length`. A bytecode function already gets it
@@ -4435,8 +4645,8 @@ impl<'a> Interp<'a> {
             "length",
             Property::name_or_length(Value::Int(length as i32)),
         );
-        function.define("name", Property::name_or_length(self.string(name)));
-        function
+        function.define("name", Property::name_or_length(self.try_string(name)?));
+        Ok(function)
     }
 
     /// A new bound function.
@@ -4468,7 +4678,16 @@ impl<'a> Interp<'a> {
 
     /// A new reference cell.
     pub fn new_cell(&self, value: Value) -> Gc<Cell> {
-        Gc::new(self.heap, Cell::new(value))
+        match self.try_new_cell(value) {
+            Ok(cell) => cell,
+            Err(_) => out_of_memory_abort::<Gc<Cell>>(),
+        }
+    }
+
+    /// [`Interp::new_cell`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_new_cell(&self, value: Value) -> Result<Gc<Cell>, js_gc::GcAllocError> {
+        Gc::try_new(self.heap, Cell::new(value))
     }
 
     // -- running ------------------------------------------------------------
@@ -4509,7 +4728,7 @@ impl<'a> Interp<'a> {
         // The frame has to name something, and `<builtin>` is what a stack trace through
         // this code should say.
         code.set_filename("<builtin>");
-        let compiled = Gc::new(self.heap, CompiledCode::new(code));
+        let compiled = self.box_alloc(Gc::try_new(self.heap, CompiledCode::new(code)))?;
         let closure_vars = compiled.code.closure_vars.clone();
         let env = self.global_env(&closure_vars)?;
         let this = Value::Object(self.realm.global.clone());
@@ -4545,7 +4764,7 @@ impl<'a> Interp<'a> {
             "a builtin blob must name `<builtin>`: a stack trace and \
              `Function.prototype.toString` both read it"
         );
-        let compiled = Gc::new(self.heap, CompiledCode::new(code));
+        let compiled = self.box_alloc(Gc::try_new(self.heap, CompiledCode::new(code)))?;
         let closure_vars = compiled.code.closure_vars.clone();
         let env = self.global_env(&closure_vars)?;
         let this = Value::Object(self.realm.global.clone());
@@ -4569,7 +4788,7 @@ impl<'a> Interp<'a> {
     /// where reusing the eval path made `JS_EvalThis` leave the variable environment in a
     /// state the next script evaluation tripped over.
     pub fn run_script_with_this(&mut self, code: CompiledFunction, this: Value) -> JsResult<Value> {
-        let compiled = Gc::new(self.heap, CompiledCode::new(code));
+        let compiled = self.box_alloc(Gc::try_new(self.heap, CompiledCode::new(code)))?;
         let closure_vars = compiled.code.closure_vars.clone();
         let env = self.global_env(&closure_vars)?;
         let callee = Value::Undefined;
@@ -5146,7 +5365,7 @@ impl<'a> Interp<'a> {
             None
         };
         let eval_cells = self.eval_cells_for(&bindings);
-        let caller_scope = Gc::new(self.heap, EvalScope::new(outer));
+        let caller_scope = self.box_alloc(Gc::try_new(self.heap, EvalScope::new(outer)))?;
         for (name, cell) in eval_cells {
             caller_scope.insert(name, cell);
         }
@@ -5172,7 +5391,7 @@ impl<'a> Interp<'a> {
                     let cell = frame.bytecode.code.loc_cell.get(slot).copied()?;
                     frame.cells.get(usize::try_from(cell).ok()?).cloned()
                 })
-                .unwrap_or_else(|| self.new_cell(this.clone()));
+                .map_or_else(|| self.box_alloc(self.try_new_cell(this.clone())), Ok)?;
             caller_scope.insert("this".to_string(), this_cell);
         }
         // `this` is not an ordinary binding of the eval'd code — §19.2.1 runs it in the
@@ -5196,20 +5415,27 @@ impl<'a> Interp<'a> {
         // binding only in `caller_scope` would be invisible to a strict eval — which is
         // every eval inside a class constructor. No `var this` can exist, so nothing can
         // collide with it.
-        let this_cell = direct.then(|| {
-            this_index
-                .and_then(|index| {
-                    let frame = self.frames.get(index)?;
-                    let slot = constructor_this_local(frame)?;
-                    let cell = frame.bytecode.code.loc_cell.get(slot).copied()?;
-                    frame.cells.get(usize::try_from(cell).ok()?).cloned()
-                })
-                .unwrap_or_else(|| self.new_cell(this.clone()))
-        });
+        let this_cell = if direct {
+            let existing = this_index.and_then(|index| {
+                let frame = self.frames.get(index)?;
+                let slot = constructor_this_local(frame)?;
+                let cell = frame.bytecode.code.loc_cell.get(slot).copied()?;
+                frame.cells.get(usize::try_from(cell).ok()?).cloned()
+            });
+            Some(match existing {
+                Some(cell) => cell,
+                None => self.box_alloc(self.try_new_cell(this.clone()))?,
+            })
+        } else {
+            None
+        };
         let eval_scope = if code_strict {
             // A strict eval gets a variable environment of its own, laid over the scopes it
             // can still see.
-            let scope = Gc::new(self.heap, EvalScope::new(Some(caller_scope.clone())));
+            let scope = self.box_alloc(Gc::try_new(
+                self.heap,
+                EvalScope::new(Some(caller_scope.clone())),
+            ))?;
             self.eval_scope.push(scope.clone());
             scope
         } else {
@@ -5315,7 +5541,7 @@ impl<'a> Interp<'a> {
         // `eval("var g = 5; (() => g)")` answer `5`.
         let previous_eval_scope = self.active_eval_scope.replace(eval_scope);
         let previous_eval_this = std::mem::replace(&mut self.eval_this, this_cell);
-        let compiled = Gc::new(self.heap, CompiledCode::new(code));
+        let compiled = self.box_alloc(Gc::try_new(self.heap, CompiledCode::new(code)))?;
         let closure_vars = compiled.code.closure_vars.clone();
         // Everything below runs with the eval's environment installed, so *every* exit —
         // including the error paths — has to put the caller's back. Splitting the run out
@@ -5734,17 +5960,17 @@ impl<'a> Interp<'a> {
                     self.declare_var_global(&closure_var.name, closure_var.is_function_decl);
                     // The cell is a placeholder that nothing indexes; it cannot be
                     // omitted because the slot has to hold something.
-                    self.new_cell(Value::Undefined)
+                    self.box_alloc(self.try_new_cell(Value::Undefined))?
                 }
                 _ => {
                     // An undeclared global is read by name; the cell is a
                     // placeholder that nothing indexes.
-                    self.new_cell(Value::Undefined)
+                    self.box_alloc(self.try_new_cell(Value::Undefined))?
                 }
             };
             cells.push(cell);
         }
-        Ok(Gc::new(
+        self.box_alloc(Gc::try_new(
             self.heap,
             ClosureEnv {
                 cells,
@@ -5764,7 +5990,7 @@ impl<'a> Interp<'a> {
         args: Vec<Value>,
         callee: Value,
     ) -> JsResult<Value> {
-        let bytecode = Gc::new(self.heap, BytecodeFunction { code, env });
+        let bytecode = self.box_alloc(Gc::try_new(self.heap, BytecodeFunction { code, env }))?;
         self.execute_bytecode(bytecode, this, args, callee)
     }
 
@@ -6024,7 +6250,7 @@ impl<'a> Interp<'a> {
         let cell_count = bytecode.code.code.var_ref_count as usize;
         let mut cells = self.try_vec_alloc(cell_count)?;
         for _ in 0..cell_count {
-            let cell = self.new_cell(Value::Undefined);
+            let cell = self.box_alloc(self.try_new_cell(Value::Undefined))?;
             self.try_push(&mut cells, cell)?;
         }
         // A captured argument lives in its cell, not in the argument slot, so the
@@ -6061,7 +6287,11 @@ impl<'a> Interp<'a> {
             && bytecode.code.code.eval_sites
                 .iter()
                 .any(|site| (site.line, site.column) < bytecode.code.code.body_start))
-        .then(|| Gc::new(self.heap, LocalVars::new()));
+        .then(|| Gc::try_new(self.heap, LocalVars::new()));
+        let local_vars = match local_vars {
+            Some(vars) => Some(self.box_alloc(vars)?),
+            None => None,
+        };
         // The frame's args, locals and operand stack are three consecutive slices of the
         // shared stack. The arguments are already in place; appending locals and the
         // operand region is the only remaining per-call `Vec` work, and it usually grows
@@ -6301,7 +6531,7 @@ impl<'a> Interp<'a> {
     /// container that cannot be allocated must get a catchable error instead, so the
     /// script-sized allocations go through [`Self::try_vec_with_capacity`] and
     /// [`Self::reserve`] rather than through the panicking constructors.
-    pub(crate) fn out_of_memory(&mut self) -> Signal {
+    pub(crate) fn out_of_memory(&self) -> Signal {
         Signal::Throw(self.make_error("InternalError", "out of memory"))
     }
 
@@ -6311,7 +6541,7 @@ impl<'a> Interp<'a> {
     /// that asks for an array the host cannot back gets a catchable error instead of
     /// an abort. This is the single conversion point used by the engine call sites.
     pub(crate) fn array_alloc<T>(
-        &mut self,
+        &self,
         result: Result<T, crate::object::ArrayAllocError>,
     ) -> JsResult<T> {
         result.map_err(|_| self.out_of_memory())
@@ -6324,9 +6554,20 @@ impl<'a> Interp<'a> {
     /// host can allocate (an object literal built in a loop, `Object.defineProperty`,
     /// `Object.assign`, `Reflect.set`) answers a catchable error instead of aborting.
     pub(crate) fn prop_alloc<T>(
-        &mut self,
+        &self,
         result: Result<T, std::collections::TryReserveError>,
     ) -> JsResult<T> {
+        result.map_err(|_| self.out_of_memory())
+    }
+
+    /// Turn a refused object-box allocation into the script-visible `InternalError`.
+    ///
+    /// This is the single conversion point for the hidden `try_*` constructors, the same
+    /// way [`Self::array_alloc`] and [`Self::prop_alloc`] are for element and property
+    /// growth. A box the allocator refuses is a script that asked for one object too many,
+    /// and it must be catchable like every other allocation refusal — C1 was the last one
+    /// that aborted instead.
+    pub(crate) fn box_alloc<T>(&self, result: Result<T, js_gc::GcAllocError>) -> JsResult<T> {
         result.map_err(|_| self.out_of_memory())
     }
 
@@ -6872,7 +7113,7 @@ impl<'a> Interp<'a> {
         name: &str,
     ) -> JsResult<Option<Value>> {
         for object in objects {
-            let key = self.string(name.to_string());
+            let key = self.box_alloc(self.try_string(name.to_string()))?;
             if self.has_property(&key, &Value::Object(object.clone()))? {
                 return Ok(Some(self.read_field(&Value::Object(object), name)?));
             }
@@ -7223,7 +7464,7 @@ impl<'a> Interp<'a> {
             // Writing an undeclared lexical global is a `ReferenceError` in strict
             // mode and a silent global creation otherwise; creating the cell here
             // keeps both paths from losing the value.
-            let cell = self.new_cell(value);
+            let cell = self.box_alloc(self.try_new_cell(value))?;
             self.realm.globals.insert(name.to_string(), cell);
             return Ok(());
         }
@@ -7680,7 +7921,7 @@ impl<'a> Interp<'a> {
         if !lexical && let Some(scope) = self.eval_scope.last() {
             match scope.get_own(&name) {
                 Some(cell) => cell.set(value),
-                None => scope.insert(name, self.new_cell(value)),
+                None => scope.insert(name, self.box_alloc(self.try_new_cell(value))?),
             }
             return Ok(());
         }
@@ -7700,7 +7941,7 @@ impl<'a> Interp<'a> {
                 cell.set(value);
                 return Ok(());
             }
-            let cell = self.new_cell(value);
+            let cell = self.box_alloc(self.try_new_cell(value))?;
             self.realm.globals.insert(name, cell);
             return Ok(());
         }
@@ -8131,7 +8372,7 @@ impl<'a> Interp<'a> {
                 Some(self.realm.object_proto.clone()),
             )
         };
-        let proto = self.new_object(parent_proto);
+        let proto = self.box_alloc(self.try_new_object(parent_proto))?;
         function.set_proto(parent_ctor);
         // A class is not callable without `new`, and its `prototype` is not writable —
         // both follow from being a class and are what `class A {}; A()` throws on.
@@ -8237,7 +8478,12 @@ impl<'a> Interp<'a> {
         value: Value,
         on_failure: DeleteFailure,
     ) -> JsResult<()> {
+        // `set_property_with_key_receiver_aware` answers the `[[Set]]` boolean; with
+        // `DeleteFailure::Throw` a refusal is already an error, so the only `false` this
+        // can see is the sloppy-mode `Ignore` one, which the total store reports as a
+        // silent success.
         self.set_property_with_key_receiver_aware(object, key, value, on_failure)
+            .map(|_| ())
     }
 
     /// [`Interp::set_property_with_key`], for a receiver that *is* the object.
@@ -8255,7 +8501,7 @@ impl<'a> Interp<'a> {
         key: &PropertyKey,
         value: Value,
         on_failure: DeleteFailure,
-    ) -> JsResult<()> {
+    ) -> JsResult<bool> {
         // §10.4.6.7: a module namespace's `[[Set]]` **always** returns false — for an
         // exported name, for a name that is not exported, and for `@@toStringTag` alike.
         // Nothing about the receiver or the value changes that, so the whole operation is
@@ -8267,7 +8513,7 @@ impl<'a> Interp<'a> {
         // assignment stopped throwing (`await-ns-set-strict`).
         if object.module_namespace_marker() {
             return match on_failure {
-                DeleteFailure::Ignore => Ok(()),
+                DeleteFailure::Ignore => Ok(false),
                 DeleteFailure::Throw => Err(self.type_error(format!(
                     "cannot assign to property '{key}' of a module namespace object"
                 ))),
@@ -8279,7 +8525,8 @@ impl<'a> Interp<'a> {
             let receiver = Value::Object(object.clone());
             if let Some(accepted) = self.proxy_set(object, key, value.clone(), &receiver)? {
                 return match (accepted, on_failure) {
-                    (true, _) | (false, DeleteFailure::Ignore) => Ok(()),
+                    (true, _) => Ok(true),
+                    (false, DeleteFailure::Ignore) => Ok(false),
                     (false, DeleteFailure::Throw) => {
                         Err(self.type_error(format!("proxy 'set' refused to write '{key}'")))
                     }
@@ -8292,7 +8539,8 @@ impl<'a> Interp<'a> {
             let receiver = Value::Object(object.clone());
             if let Some(accepted) = exotic.set_property(self, object, key, &value, &receiver)? {
                 return match (accepted, on_failure) {
-                    (true, _) | (false, DeleteFailure::Ignore) => Ok(()),
+                    (true, _) => Ok(true),
+                    (false, DeleteFailure::Ignore) => Ok(false),
                     (false, DeleteFailure::Throw) => {
                         Err(self.type_error(format!("property '{key}' is read-only")))
                     }
@@ -8336,7 +8584,7 @@ impl<'a> Interp<'a> {
             // only then answer the `&'static str` refusal, which is one step too late.
             if object.typed_array_is_immutable() {
                 return match on_failure {
-                    DeleteFailure::Ignore => Ok(()),
+                    DeleteFailure::Ignore => Ok(false),
                     DeleteFailure::Throw => Err(self.type_error("ArrayBuffer is immutable")),
                 };
             }
@@ -8350,7 +8598,7 @@ impl<'a> Interp<'a> {
             {
                 return Err(self.type_error(reason));
             }
-            return Ok(());
+            return Ok(true);
         }
         if let Some(text) = text
             && let Some(index) = array_index(text)
@@ -8364,13 +8612,14 @@ impl<'a> Interp<'a> {
                     return match existing.setter.clone() {
                         Some(setter) if !matches!(setter, Value::Undefined) => {
                             let receiver = Value::Object(object.clone());
-                            self.call_value(setter, receiver, vec![value]).map(|_| ())
+                            self.call_value(setter, receiver, vec![value])?;
+                            Ok(true)
                         }
                         _ => match on_failure {
                             DeleteFailure::Throw => Err(self.type_error(format!(
                                 "cannot set property '{text}', it has only a getter"
                             ))),
-                            DeleteFailure::Ignore => Ok(()),
+                            DeleteFailure::Ignore => Ok(false),
                         },
                     };
                 }
@@ -8379,7 +8628,7 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Throw => {
                             Err(self.type_error(format!("'{text}' is read-only")))
                         }
-                        DeleteFailure::Ignore => Ok(()),
+                        DeleteFailure::Ignore => Ok(false),
                     };
                 }
             }
@@ -8390,7 +8639,7 @@ impl<'a> Interp<'a> {
                 {
                     return match on_failure {
                         DeleteFailure::Throw => Err(self.type_error("'length' is read-only")),
-                        DeleteFailure::Ignore => Ok(()),
+                        DeleteFailure::Ignore => Ok(false),
                     };
                 }
                 // Adding an index past the end makes the array longer, which a
@@ -8402,7 +8651,7 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Throw => Err(self.type_error(format!(
                             "cannot add property '{key}', object is not extensible"
                         ))),
-                        DeleteFailure::Ignore => Ok(()),
+                        DeleteFailure::Ignore => Ok(false),
                     };
                 }
                 // Filling a hole creates an own element where there was none, which a
@@ -8418,7 +8667,7 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Throw => Err(self.type_error(format!(
                             "cannot add property '{key}', object is not extensible"
                         ))),
-                        DeleteFailure::Ignore => Ok(()),
+                        DeleteFailure::Ignore => Ok(false),
                     };
                 }
                 if object.element_is_locked(index) {
@@ -8426,7 +8675,7 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Throw => {
                             Err(self.type_error(format!("'{key}' is read-only")))
                         }
-                        DeleteFailure::Ignore => Ok(()),
+                        DeleteFailure::Ignore => Ok(false),
                     };
                 }
                 // The element vector is only half of `[[Set]]` for an index: the
@@ -8450,13 +8699,13 @@ impl<'a> Interp<'a> {
                     let accepted =
                         self.ordinary_set_with_receiver(&proto, &receiver, key, value, on_failure)?;
                     return if accepted {
-                        Ok(())
+                        Ok(true)
                     } else {
                         match on_failure {
                             DeleteFailure::Throw => {
                                 Err(self.type_error(format!("'{key}' is read-only")))
                             }
-                            DeleteFailure::Ignore => Ok(()),
+                            DeleteFailure::Ignore => Ok(false),
                         }
                     };
                 }
@@ -8475,18 +8724,18 @@ impl<'a> Interp<'a> {
                                         DeleteFailure::Throw => Err(self.type_error(format!(
                                             "cannot set property '{text}', it has only a getter"
                                         ))),
-                                        DeleteFailure::Ignore => Ok(()),
+                                        DeleteFailure::Ignore => Ok(false),
                                     };
                                 }
                             }
-                            return Ok(());
+                            return Ok(true);
                         }
                         property if !property.writable => {
                             return match on_failure {
                                 DeleteFailure::Throw => {
                                     Err(self.type_error(format!("'{text}' is read-only")))
                                 }
-                                DeleteFailure::Ignore => Ok(()),
+                                DeleteFailure::Ignore => Ok(false),
                             };
                         }
                         _ => {}
@@ -8497,7 +8746,7 @@ impl<'a> Interp<'a> {
                     index as usize,
                     value.clone(),
                 ))? {
-                    return Ok(());
+                    return Ok(true);
                 }
                 // Past the dense limit the slot is too far out to be worth one `Value`
                 // per hole — `a[2**32 - 2] = 1` is legal and the reference answers it in
@@ -8515,7 +8764,7 @@ impl<'a> Interp<'a> {
                 if index as usize + 1 > object.array_length().unwrap_or(0) {
                     object.array_set_length(self.heap, index as usize + 1);
                 }
-                return Ok(());
+                return Ok(true);
             }
         }
         if text == Some("length") && object.is_array() {
@@ -8539,7 +8788,7 @@ impl<'a> Interp<'a> {
             if !object.length_writable() {
                 return match on_failure {
                     DeleteFailure::Throw => Err(self.type_error("'length' is read-only")),
-                    DeleteFailure::Ignore => Ok(()),
+                    DeleteFailure::Ignore => Ok(false),
                 };
             }
             {
@@ -8558,11 +8807,11 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Throw => {
                             Err(self.type_error(format!("cannot delete property '{blocked}'")))
                         }
-                        DeleteFailure::Ignore => Ok(()),
+                        DeleteFailure::Ignore => Ok(false),
                     };
                 }
                 object.array_set_length(self.heap, length);
-                return Ok(());
+                return Ok(true);
             }
         }
         // §10.1.9 `OrdinarySet`, and the *order* of these three steps is the whole
@@ -8592,7 +8841,7 @@ impl<'a> Interp<'a> {
                     Some(setter) => {
                         let receiver = Value::Object(object.clone());
                         self.call_value(setter, receiver, vec![value])?;
-                        Ok(())
+                        Ok(true)
                     }
                     // §10.1.9.2 step 3: an accessor with no setter refuses the write.
                     // Sloppy code swallows that refusal, strict code raises — the same
@@ -8604,7 +8853,7 @@ impl<'a> Interp<'a> {
                         DeleteFailure::Throw => {
                             Err(self.type_error(format!("'{key}' is read-only")))
                         }
-                        DeleteFailure::Ignore => Ok(()),
+                        DeleteFailure::Ignore => Ok(false),
                     },
                 };
             }
@@ -8612,14 +8861,14 @@ impl<'a> Interp<'a> {
             if !property.writable {
                 return match on_failure {
                     DeleteFailure::Throw => Err(self.type_error(format!("'{key}' is read-only"))),
-                    DeleteFailure::Ignore => Ok(()),
+                    DeleteFailure::Ignore => Ok(false),
                 };
             }
             // An existing writable own property keeps its attributes: only the value
             // moves. Redefining instead would reset them, which is how a
             // non-configurable global `var` used to become deletable.
             if object.write_value_key(key, value.clone()) {
-                return Ok(());
+                return Ok(true);
             }
         }
         // Step 2: hand the store to the prototype, with `object` as the receiver.
@@ -8628,11 +8877,11 @@ impl<'a> Interp<'a> {
             let accepted =
                 self.ordinary_set_with_receiver(&proto, &receiver, key, value, on_failure)?;
             return if accepted {
-                Ok(())
+                Ok(true)
             } else {
                 match on_failure {
                     DeleteFailure::Throw => Err(self.type_error(format!("'{key}' is read-only"))),
-                    DeleteFailure::Ignore => Ok(()),
+                    DeleteFailure::Ignore => Ok(false),
                 }
             };
         }
@@ -8642,11 +8891,11 @@ impl<'a> Interp<'a> {
                 DeleteFailure::Throw => Err(self.type_error(format!(
                     "cannot add property {key}, object is not extensible"
                 ))),
-                DeleteFailure::Ignore => Ok(()),
+                DeleteFailure::Ignore => Ok(false),
             };
         }
         self.prop_alloc(object.try_define_data_key(self.heap, key, value))?;
-        Ok(())
+        Ok(true)
     }
 
     /// §10.1.9 `OrdinarySet(O, P, V, Receiver)` when `Receiver` may not be `O`.
@@ -8710,8 +8959,7 @@ impl<'a> Interp<'a> {
                 return Ok(false);
             }
             if matches!(receiver, Value::Object(other) if other.ptr_eq(object)) {
-                self.set_property_with_key_receiver_aware(object, key, value, on_failure)?;
-                return Ok(true);
+                return self.set_property_with_key_receiver_aware(object, key, value, on_failure);
             }
             if !typed_array_index_is_valid(object, numeric) {
                 return Ok(true);
@@ -9409,7 +9657,7 @@ impl<'a> Interp<'a> {
         let Some((_target, handler)) = self.proxy_parts(object)? else {
             return Err(self.type_error("not a proxy"));
         };
-        let descriptor = self.new_object(None);
+        let descriptor = self.box_alloc(self.try_new_object(None))?;
         descriptor.define_data("configurable", Value::Bool(false));
         if frozen && !current.is_accessor() {
             descriptor.define_data("writable", Value::Bool(false));
@@ -9724,7 +9972,7 @@ impl<'a> Interp<'a> {
         };
         // The trap gets the arguments as one array, which is the shape the spec passes
         // and the shape `apply` traps are written against (`args[0]` is the first one).
-        let arguments = self.new_array(args.clone());
+        let arguments = self.box_alloc(self.try_new_array(args.clone()))?;
         let this_for_trap = this.clone();
         let Some(result) = self.proxy_trap(
             &handler,
@@ -9754,7 +10002,7 @@ impl<'a> Interp<'a> {
         if !target.is_callable() {
             return Err(self.type_error("proxy target is not a constructor"));
         }
-        let arguments = self.new_array(args.clone());
+        let arguments = self.box_alloc(self.try_new_array(args.clone()))?;
         let Some(result) = self.proxy_trap(
             &handler,
             "construct",
@@ -10386,7 +10634,7 @@ impl<'a> Interp<'a> {
                 // `resolved-observable-then-calls-argument` reads off the thunk while it has
                 // `Promise.prototype.then` replaced. `JsObject::function` on its own gives a
                 // function with no `length` at all.
-                let thunk = self.builtin_function("", 0, thunk);
+                let thunk = self.box_alloc(self.try_builtin_function("", 0, thunk))?;
                 let then = self.read_field(&resolved, "then")?;
                 if !matches!(&then, Value::Object(object) if object.is_callable()) {
                     return Err(self.type_error("then is not a function"));
@@ -10629,12 +10877,16 @@ impl<'a> Interp<'a> {
             0 | 1 => {
                 let args = self.passed_arguments()?;
                 let proto = self.realm.object_proto.clone();
-                let object = self.new_object(Some(proto));
+                let object = self.box_alloc(self.try_new_object(Some(proto)))?;
                 // The marker `Object.prototype.toString` needs: an arguments object is an
                 // ordinary object apart from reporting `[object Arguments]`, and that has
                 // no `Symbol.toStringTag` of its own. Set before the indices so it does not
                 // show up ahead of them in a key listing anyway — it is non-enumerable.
-                self.internal_set(&object, "_class", self.string("Arguments"));
+                self.internal_set(
+                    &object,
+                    "_class",
+                    self.box_alloc(self.try_string("Arguments"))?,
+                );
                 // `length` is writable and configurable but neither enumerable nor a
                 // plain data property: `Object.keys(arguments)` lists the indices only,
                 // which is how `{...arguments}` copies them without the length.
@@ -10947,7 +11199,8 @@ impl<'a> Interp<'a> {
         // (`async-disposal-from-sync-method-returning-a-promise.js`). A small bound native
         // does the call with the resource as `this` and returns `undefined`.
         if await_form && !from_async {
-            let discard = self.new_native("usingDispose", 1, using_dispose_sync);
+            let discard =
+                self.box_alloc(self.try_new_native("usingDispose", 1, using_dispose_sync))?;
             let bound = JsObject::function(
                 self.heap,
                 Some(self.realm.function_proto.clone()),
@@ -11149,7 +11402,7 @@ impl<'a> Interp<'a> {
         // `%GeneratorPrototype%` as its *direct* prototype put `next` one level too high in
         // the chain and made `Object.getPrototypeOf(g()) === g.prototype` false.
         let proto = self.generator_instance_proto(&object, default_proto)?;
-        let generator = self.new_object(Some(proto));
+        let generator = self.box_alloc(self.try_new_object(Some(proto)))?;
         generator.with_mut(|data| {
             data.kind = ObjectKind::Generator(Box::new(state));
         });
@@ -11410,10 +11663,10 @@ impl<'a> Interp<'a> {
         let needs_await = !resources.is_empty();
         let mut pairs = self.try_vec_alloc(resources.len())?;
         for (value, method) in resources {
-            let pair = self.new_array(vec![value, method]);
+            let pair = self.box_alloc(self.try_new_array(vec![value, method]))?;
             self.try_push(&mut pairs, Value::Object(pair))?;
         }
-        let remaining = self.new_array(pairs);
+        let remaining = self.box_alloc(self.try_new_array(pairs))?;
         self.dispose_step(
             &remaining,
             &promise,
@@ -11444,7 +11697,7 @@ impl<'a> Interp<'a> {
                 // still has to happen. Re-entering this same step past an already-fulfilled
                 // promise is exactly one tick, and it keeps the folding of `error` in one place.
                 if needs_await && !awaited {
-                    let finished = self.new_array(Vec::new());
+                    let finished = self.box_alloc(self.try_new_array(Vec::new()))?;
                     let thunk = JsObject::function(
                         self.heap,
                         Some(self.realm.function_proto.clone()),
@@ -11760,7 +12013,7 @@ impl<'a> Interp<'a> {
 
     /// The `{value, done}` object an iterator method answers with.
     pub fn iterator_result(&mut self, value: Value, done: bool) -> JsResult<Value> {
-        let result = self.new_object(Some(self.realm.object_proto.clone()));
+        let result = self.box_alloc(self.try_new_object(Some(self.realm.object_proto.clone())))?;
         result.define_data("value", value);
         result.define_data("done", Value::Bool(done));
         Ok(Value::Object(result))
@@ -12160,7 +12413,7 @@ impl<'a> Interp<'a> {
                     }
                 }
             };
-            Value::Object(self.new_object(prototype))
+            Value::Object(self.box_alloc(self.try_new_object(prototype))?)
         };
         // `new.target` inside the body is the constructor that was written, so a bound
         // function's target sees itself rather than the bound wrapper.
@@ -12661,7 +12914,7 @@ impl<'a> Interp<'a> {
             // `x += "literal"` and `x += y`: the two shapes that can append in place.
             Fused::AddAtomLoc => {
                 let text = self.atom_wtf8(insn.b as usize);
-                let right = self.string_wtf8(text);
+                let right = self.box_alloc(self.try_string_wtf8(text))?;
                 self.add_into_loc(slot, right)?;
             }
             Fused::AddLocLoc => {
@@ -13495,16 +13748,18 @@ impl<'a> Interp<'a> {
                 // The immediate form of a `BigInt` literal; the reference has the same
                 // split between this and a constant-pool entry.
                 let value = crate::bigint::BigInt::from_i64(a as i64);
-                self.push(self.bigint(value));
+                self.push(self.box_alloc(self.try_bigint(value))?);
             }
             PushTrue => self.push(Value::Bool(true)),
             PushFalse => self.push(Value::Bool(false)),
-            PushEmptyString => self.push(self.string("")),
+            PushEmptyString => self.push(self.box_alloc(self.try_string(""))?),
             Undefined => self.push(Value::Undefined),
             Null => self.push(Value::Null),
             Object => {
                 let proto = self.realm.object_proto.clone();
-                self.push(Value::Object(self.new_object(Some(proto))));
+                self.push(Value::Object(
+                    self.box_alloc(self.try_new_object(Some(proto)))?,
+                ));
             }
             PushThis => {
                 let this = self.current_this();
@@ -13516,7 +13771,7 @@ impl<'a> Interp<'a> {
             }
             PushAtomValue => {
                 let text = self.atom_wtf8(a as usize);
-                self.push(self.string_wtf8(text));
+                self.push(self.box_alloc(self.try_string_wtf8(text))?);
             }
             Dup => {
                 let value = self.peek(0);
@@ -13703,7 +13958,7 @@ impl<'a> Interp<'a> {
                 // frame, not on it.
                 let from = a as usize;
                 let collected = self.rest_arguments(from)?;
-                let array = self.new_array(collected);
+                let array = self.box_alloc(self.try_new_array(collected))?;
                 self.push(Value::Object(array));
             }
 
@@ -13831,7 +14086,7 @@ impl<'a> Interp<'a> {
                     .unwrap_or(-1);
                 if index >= 0 {
                     let current = self.frame().cells[index as usize].get();
-                    let fresh = self.new_cell(current);
+                    let fresh = self.box_alloc(self.try_new_cell(current))?;
                     if let Some(cell) = self.frame_mut().cells.get_mut(index as usize) {
                         *cell = fresh;
                     }
@@ -14035,13 +14290,13 @@ impl<'a> Interp<'a> {
                     // A bigint negates exactly, however wide it is.
                     Value::BigInt(big) => {
                         let negated = big.negate();
-                        self.push(self.bigint(negated));
+                        self.push(self.box_alloc(self.try_bigint(negated))?);
                     }
                     other => {
                         let value = self.numeric_operand(other)?;
                         if let Value::BigInt(big) = &value {
                             let negated = big.negate();
-                            self.push(self.bigint(negated));
+                            self.push(self.box_alloc(self.try_bigint(negated))?);
                         } else {
                             self.push(negate(value));
                         }
@@ -14086,13 +14341,13 @@ impl<'a> Interp<'a> {
                     // `~x` on a bigint is `-x - 1`, exact at any width.
                     Value::BigInt(big) => {
                         let inverted = big.bitnot();
-                        self.push(self.bigint(inverted));
+                        self.push(self.box_alloc(self.try_bigint(inverted))?);
                     }
                     other => {
                         let value = self.numeric_operand(other)?;
                         if let Value::BigInt(big) = &value {
                             let inverted = big.bitnot();
-                            self.push(self.bigint(inverted));
+                            self.push(self.box_alloc(self.try_bigint(inverted))?);
                         } else {
                             self.push(Value::Int(!value.to_int32()));
                         }
@@ -14139,7 +14394,7 @@ impl<'a> Interp<'a> {
             }
             Typeof => {
                 let value = self.pop();
-                self.push(self.string(value.type_of()));
+                self.push(self.box_alloc(self.try_string(value.type_of()))?);
             }
             ToObject => {
                 // A destructuring *object* pattern starts here, which is why
@@ -14414,7 +14669,10 @@ impl<'a> Interp<'a> {
                 // symbol each time it is evaluated, which is why the compiler evaluates it
                 // once (at class definition) and stores it in a class-scope binding.
                 let name = self.atom_text(a as usize);
-                let symbol = Gc::new(self.heap, crate::value::JsSymbol::new_private(&name));
+                let symbol = self.box_alloc(Gc::try_new(
+                    self.heap,
+                    crate::value::JsSymbol::new_private(&name),
+                ))?;
                 self.push(Value::Symbol(symbol));
             }
             GetPrivateField => {
@@ -14541,7 +14799,9 @@ impl<'a> Interp<'a> {
                     // into the target of a destructuring assignment.
                     self.push(match &key {
                         PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
-                        PropertyKey::String(text) => self.string_wtf8(text.clone()),
+                        PropertyKey::String(text) => {
+                            self.box_alloc(self.try_string_wtf8(text.clone()))?
+                        }
                     });
                 }
                 self.push(value);
@@ -14730,7 +14990,7 @@ impl<'a> Interp<'a> {
                         }
                     }
                 };
-                let object = self.new_object(None);
+                let object = self.box_alloc(self.try_new_object(None))?;
                 object.set_reference(target);
                 self.push(Value::Object(object));
             }
@@ -15044,7 +15304,7 @@ impl<'a> Interp<'a> {
                 let value = self.pop();
                 let key = match self.propkey(&value)? {
                     PropertyKey::Symbol(symbol) => Value::Symbol(symbol),
-                    PropertyKey::String(text) => self.string_wtf8(text),
+                    PropertyKey::String(text) => self.box_alloc(self.try_string_wtf8(text))?,
                 };
                 self.push(key);
             }
@@ -15064,7 +15324,7 @@ impl<'a> Interp<'a> {
             ArrayFrom => {
                 let count = a as usize;
                 let elements = self.pop_n(count)?;
-                let array = self.new_array(elements);
+                let array = self.box_alloc(self.try_new_array(elements))?;
                 self.push(Value::Object(array));
             }
             Append => {
@@ -15096,7 +15356,7 @@ impl<'a> Interp<'a> {
                 let record = match record {
                     Some(record) => record,
                     // A record with no keys: one `for_in_next` reports done.
-                    None => self.new_object(None),
+                    None => self.box_alloc(self.try_new_object(None))?,
                 };
                 self.push(Value::Object(record));
             }
@@ -15107,7 +15367,7 @@ impl<'a> Interp<'a> {
                 let record = self.peek(0);
                 match self.for_in_advance(&record)? {
                     Some(key) => {
-                        let text = self.string(key);
+                        let text = self.box_alloc(self.try_string(key))?;
                         self.push(text);
                         self.push(Value::Bool(false));
                     }
@@ -15492,10 +15752,10 @@ impl<'a> Interp<'a> {
         let constant = self.frame().bytecode.code.code.cpool.get(index).cloned();
         Ok(match &constant {
             Some(Constant::Number(number)) => Value::Float(*number),
-            Some(Constant::String(text)) => self.string_wtf8(text.clone()),
+            Some(Constant::String(text)) => self.box_alloc(self.try_string_wtf8(text.clone()))?,
             Some(Constant::BigInt { digits, radix }) => {
                 match crate::bigint::BigInt::from_radix(digits, *radix) {
-                    Some(big) => self.bigint(big),
+                    Some(big) => self.box_alloc(self.try_bigint(big))?,
                     // A literal the parser accepted is always parseable; a failure here
                     // would be a compiler bug, so it reads as an `InternalError`.
                     None => {
@@ -15529,17 +15789,21 @@ impl<'a> Interp<'a> {
                 {
                     return Ok(Value::Object(cached));
                 }
-                let cooked_values: Vec<Value> = cooked
-                    .iter()
-                    .map(|chunk| match chunk {
-                        Some(text) => self.string_wtf8(text.clone()),
+                let mut cooked_values: Vec<Value> = Vec::new();
+                for chunk in cooked.iter() {
+                    let value = match chunk {
+                        Some(text) => self.box_alloc(self.try_string_wtf8(text.clone()))?,
                         None => Value::Undefined,
-                    })
-                    .collect();
-                let raw_values: Vec<Value> =
-                    raw.iter().map(|text| self.string(text.clone())).collect();
-                let raw_array = self.new_array(raw_values);
-                let template = self.new_array(cooked_values);
+                    };
+                    cooked_values.push(value);
+                }
+                let mut raw_values: Vec<Value> = Vec::new();
+                for text in raw.iter() {
+                    let value = self.box_alloc(self.try_string(text.clone()))?;
+                    raw_values.push(value);
+                }
+                let raw_array = self.box_alloc(self.try_new_array(raw_values))?;
+                let template = self.box_alloc(self.try_new_array(cooked_values))?;
                 template.define(
                     "raw",
                     Property::with_attributes(Value::Object(raw_array.clone()), false, false),
@@ -15692,7 +15956,7 @@ impl<'a> Interp<'a> {
             let cell = match self.realm.globals.get(&name) {
                 Some(cell) => cell.clone(),
                 None => {
-                    let cell = self.new_cell(Value::Undefined);
+                    let cell = self.box_alloc(self.try_new_cell(Value::Undefined))?;
                     self.realm.globals.insert(name.clone(), cell.clone());
                     cell
                 }
@@ -15710,7 +15974,7 @@ impl<'a> Interp<'a> {
         let function_kind = function.kind;
         let constructible =
             !function.is_arrow && function_kind == js_compile::bytecode::FunctionKind::Normal;
-        let code = Gc::new(self.heap, CompiledCode::new(*function));
+        let code = self.box_alloc(Gc::try_new(self.heap, CompiledCode::new(*function)))?;
         // A closure built inside an `eval` inherits the eval's view of the enclosing
         // bindings, so it can still read them once the eval has returned.
         let eval_scope = self
@@ -15722,7 +15986,7 @@ impl<'a> Interp<'a> {
         // shared; only the phase bounds which of them are visible.
         let local_vars = self.visible_local_vars().map(|(vars, _)| vars);
         let local_phase = if self.in_parameter_list() { 0 } else { 1 };
-        let env = Gc::new(
+        let env = self.box_alloc(Gc::try_new(
             self.heap,
             ClosureEnv {
                 cells,
@@ -15730,7 +15994,7 @@ impl<'a> Interp<'a> {
                 local_vars,
                 local_phase,
             },
-        );
+        ))?;
         // A generator or async function inherits from `%GeneratorFunction.prototype%` or
         // `%AsyncFunction.prototype%`, not straight from `Function.prototype`. That link is
         // the only thing that carries `Symbol.toStringTag`, so without it
@@ -15757,7 +16021,9 @@ impl<'a> Interp<'a> {
         let object = JsObject::function(
             self.heap,
             proto,
-            Callable::Bytecode(Gc::new(self.heap, BytecodeFunction { code, env })),
+            Callable::Bytecode(
+                self.box_alloc(Gc::try_new(self.heap, BytecodeFunction { code, env }))?,
+            ),
         );
         object.set_constructible(constructible);
         object.define(
@@ -15766,7 +16032,10 @@ impl<'a> Interp<'a> {
         );
         // Defined even when empty: `(function(){}).name` is `""`, not absent, and a test
         // that checks the own-property descriptor fails if the property is missing.
-        object.define("name", Property::name_or_length(self.string(name)));
+        object.define(
+            "name",
+            Property::name_or_length(self.box_alloc(self.try_string(name))?),
+        );
         // Only a function that can be constructed has a `prototype`: §10.2.5 makes it
         // when `[[Construct]]` is created, so an async function and an arrow function have
         // none of their own. Installing it unconditionally gave `Array.fromAsync` (an async
@@ -15824,13 +16093,13 @@ impl<'a> Interp<'a> {
         if let Value::BigInt(big) = &value {
             let one = crate::bigint::BigInt::from_i64(1);
             let next = if up { big.add(&one) } else { big.sub(&one) };
-            return Ok((value, self.bigint(next)));
+            return Ok((value, self.box_alloc(self.try_bigint(next))?));
         }
         let old = self.numeric_operand(value)?;
         if let Value::BigInt(big) = &old {
             let one = crate::bigint::BigInt::from_i64(1);
             let next = if up { big.add(&one) } else { big.sub(&one) };
-            return Ok((old, self.bigint(next)));
+            return Ok((old, self.box_alloc(self.try_bigint(next))?));
         }
         let new = if up {
             increment(old.clone())
@@ -15934,7 +16203,7 @@ impl<'a> Interp<'a> {
                             self.make_error("RangeError", "BigInt is too large to allocate"),
                         ));
                     }
-                    return Ok(self.bigint(if a.is_negative() {
+                    return self.box_alloc(self.try_bigint(if a.is_negative() {
                         crate::bigint::BigInt::from_i64(-1)
                     } else {
                         crate::bigint::BigInt::zero()
@@ -15964,7 +16233,7 @@ impl<'a> Interp<'a> {
                 )));
             }
         };
-        Ok(self.bigint(result))
+        self.box_alloc(self.try_bigint(result))
     }
 
     /// `<`, `<=`, `>`, `>=`, which accept a `BigInt` and a Number alongside each other.
@@ -16093,7 +16362,9 @@ impl<'a> Interp<'a> {
                         self.make_error("InternalError", "string too long"),
                     ));
                 };
-                self.push(Value::String(Gc::new(self.heap, joined)));
+                self.push(Value::String(
+                    self.box_alloc(Gc::try_new(self.heap, joined))?,
+                ));
                 return Ok(());
             }
             // At least one operand was not a string, so `ToString` it. This rejects a
@@ -16104,7 +16375,7 @@ impl<'a> Interp<'a> {
             // join canonical, so `"\uD800" + "\uDC00"` equals `"\u{10000}"`.
             let text =
                 crate::value::try_wtf8_concat(&left, &right).map_err(|_| self.out_of_memory())?;
-            self.push(self.string_wtf8(text));
+            self.push(self.box_alloc(self.try_string_wtf8(text))?);
             return Ok(());
         }
         // The two numeric types never mix, and `+` is no exception: `1n + 1` is an error,
@@ -16156,7 +16427,7 @@ impl<'a> Interp<'a> {
                     Hint::Number => "number",
                     Hint::Default => "default",
                 };
-                let hint = self.string(hint);
+                let hint = self.box_alloc(self.try_string(hint))?;
                 let result = self.call_value(
                     Value::Object(function),
                     Value::Object(object.clone()),
@@ -16300,7 +16571,7 @@ impl<'a> Interp<'a> {
         };
         if element.is_bigint() {
             let big = crate::builtins::bigint::to_bigint(self, &primitive)?;
-            Ok(Value::BigInt(Gc::new(self.heap, big)))
+            Ok(Value::BigInt(self.box_alloc(Gc::try_new(self.heap, big))?))
         } else {
             // `ToNumber` refuses a BigInt and a Symbol rather than answering `NaN`.
             Ok(Value::Float(self.to_js_number(&primitive)?))
@@ -16608,7 +16879,7 @@ impl<'a> Interp<'a> {
                 }
                 if let Some(index) = array_index(text) {
                     return Ok(match value.wtf8().unit_at(index as usize) {
-                        Some(unit) => self.string_wtf8(unit),
+                        Some(unit) => self.box_alloc(self.try_string_wtf8(unit))?,
                         None => Value::Undefined,
                     });
                 }
@@ -16751,10 +17022,10 @@ impl<'a> Interp<'a> {
         let symbol = match home_object.private_brand() {
             Some(symbol) => symbol,
             None => {
-                let symbol = Gc::new(
+                let symbol = self.box_alloc(Gc::try_new(
                     self.heap,
                     crate::value::JsSymbol::new_private(BRAND_DESCRIPTION),
-                );
+                ))?;
                 home_object.set_private_brand(symbol.clone());
                 symbol
             }
@@ -17140,7 +17411,11 @@ impl<'a> Interp<'a> {
                     self.heap,
                     &PropertyKey::String(crate::value::Wtf8::new(index.to_string())),
                     // Own, non-writable, enumerable, non-configurable — §10.4.3.4.
-                    Property::with_attributes(self.string_wtf8(unit), false, true),
+                    Property::with_attributes(
+                        self.box_alloc(self.try_string_wtf8(unit))?,
+                        false,
+                        true,
+                    ),
                 ))?;
             }
         }
@@ -17162,7 +17437,8 @@ impl<'a> Interp<'a> {
         let (prototype, primitive) = match value {
             Value::Object(object) => return Ok(object.clone()),
             Value::String(text) => {
-                let object = self.new_object(self.realm.string_proto.clone());
+                let object =
+                    self.box_alloc(self.try_new_object(self.realm.string_proto.clone()))?;
                 self.init_string_wrapper(&object, text)?;
                 return Ok(object);
             }
@@ -17183,7 +17459,7 @@ impl<'a> Interp<'a> {
             }
             _ => (None, value.clone()),
         };
-        let object = self.new_object(prototype);
+        let object = self.box_alloc(self.try_new_object(prototype))?;
         self.internal_set(&object, "_value", primitive);
         Ok(object)
     }
@@ -17668,8 +17944,7 @@ impl<'a> Interp<'a> {
             }
             let same = matches!(&receiver, Value::Object(other) if other.ptr_eq(object));
             if same {
-                self.set_property_with_key_receiver_aware(object, key, value, on_failure)?;
-                return Ok(true);
+                return self.set_property_with_key_receiver_aware(object, key, value, on_failure);
             }
             if !typed_array_index_is_valid(object, numeric) {
                 return Ok(true);
@@ -17723,8 +17998,7 @@ impl<'a> Interp<'a> {
             }
         }
         // Otherwise it is an ordinary create-or-write into `object` itself.
-        self.set_property_with_key_receiver_aware(object, key, value, on_failure)?;
-        Ok(true)
+        self.set_property_with_key_receiver_aware(object, key, value, on_failure)
     }
 
     /// `[[IsExtensible]]`, with the proxy trap when there is one.
@@ -17792,7 +18066,11 @@ impl<'a> Interp<'a> {
                 // Untaken keys are the string's indices, which are code units.
                 for index in 0..text.utf16_len() {
                     if let Some(unit) = text.wtf8().unit_at(index) {
-                        self.record_data(target, &index.to_string(), self.string_wtf8(unit))?;
+                        self.record_data(
+                            target,
+                            &index.to_string(),
+                            self.box_alloc(self.try_string_wtf8(unit))?,
+                        )?;
                     }
                 }
                 return Ok(());
@@ -17880,7 +18158,7 @@ impl<'a> Interp<'a> {
     /// string keys in insertion order. A shadowed key only appears once, and a key that
     /// is a non-enumerable own property anywhere nearer is skipped entirely.
     fn for_in_record(&mut self, value: &Value) -> JsResult<Gc<JsObject>> {
-        let record = self.new_object(None);
+        let record = self.box_alloc(self.try_new_object(None))?;
         let mut keys: Vec<crate::value::Wtf8> = Vec::new();
         // A proxy supplies its own key list, and — the reason this is not just another
         // branch of the ordinary walk — *re-decides* whether each key is enumerable as
@@ -17990,7 +18268,11 @@ impl<'a> Interp<'a> {
             }
         }
         for (index, key) in keys.into_iter().enumerate() {
-            self.record_data(&record, &index.to_string(), self.string_wtf8(key))?;
+            self.record_data(
+                &record,
+                &index.to_string(),
+                self.box_alloc(self.try_string_wtf8(key))?,
+            )?;
         }
         self.record_data(&record, "__index", Value::Int(0))?;
         // The object the walk started from, so `for_in_advance` can ask again whether a
@@ -18180,7 +18462,7 @@ impl<'a> Interp<'a> {
     /// `default_proto` otherwise.
     pub fn new_ctor_instance(&mut self, default_proto: Gc<JsObject>) -> JsResult<Gc<JsObject>> {
         let proto = self.ctor_prototype(default_proto)?;
-        Ok(self.new_object(Some(proto)))
+        self.box_alloc(self.try_new_object(Some(proto)))
     }
 
     /// An **array** whose prototype comes from `new.target`.
@@ -18384,7 +18666,7 @@ impl<'a> Interp<'a> {
             if length > ARRAY_CREATE_LIMIT {
                 return Err(interp.range_error("invalid array length"));
             }
-            Ok(interp.new_array_of_length(length))
+            interp.box_alloc(interp.try_new_array_of_length(length))
         };
         let Some(object) = original.as_object().cloned() else {
             return default(self);
@@ -18398,7 +18680,7 @@ impl<'a> Interp<'a> {
             return default(self);
         };
         let species = match constructor {
-            Value::Undefined => return Ok(self.new_array_of_length(length)),
+            Value::Undefined => return self.box_alloc(self.try_new_array_of_length(length)),
             Value::Object(constructor) if self.is_intrinsic_array(&constructor) => {
                 return default(self);
             }
@@ -18455,9 +18737,22 @@ impl<'a> Interp<'a> {
 
     /// A fresh `length`-hole array with the intrinsic prototype.
     pub fn new_array_of_length(&self, length: usize) -> Gc<JsObject> {
-        let array = JsObject::array(self.heap, Some(self.realm.array_proto.clone()), 0);
+        match self.try_new_array_of_length(length) {
+            Ok(array) => array,
+            Err(_) => out_of_memory_abort::<Gc<JsObject>>(),
+        }
+    }
+
+    /// [`Interp::new_array_of_length`], answering an error when the box cannot be
+    /// allocated.
+    #[doc(hidden)]
+    pub fn try_new_array_of_length(
+        &self,
+        length: usize,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        let array = JsObject::try_array(self.heap, Some(self.realm.array_proto.clone()), 0)?;
         array.array_set_length(self.heap, length);
-        array
+        Ok(array)
     }
 
     /// Whether this call is a construction, i.e. `new.target` is defined.
@@ -18741,7 +19036,7 @@ impl<'a> Interp<'a> {
 
     /// §7.4.6 `IteratorClose` where an error is already propagating, so the `return` result
     /// (and anything raised while obtaining or calling it) cannot replace it.
-    fn close_iterator_after_throw(&mut self, iterator: &Iterator) -> JsResult<()> {
+    pub(crate) fn close_iterator_after_throw(&mut self, iterator: &Iterator) -> JsResult<()> {
         let _ = (|| -> JsResult<()> {
             let method = self.read_field(&iterator.object, "return")?;
             if matches!(method, Value::Undefined | Value::Null) {
@@ -18770,6 +19065,32 @@ impl<'a> Interp<'a> {
             let index = self.values.len() - 1 - slot;
             self.values[index] = Value::Undefined;
         }
+    }
+
+    /// `IteratorStep` and `IteratorComplete` without `IteratorValue`: advance one step and
+    /// report whether it is done, **without reading `value` off the result object**.
+    ///
+    /// `Iterator.prototype.drop` is the caller that needs it: §27.1.5.2 discards the first
+    /// `limit` results with `IteratorStep`, not `IteratorStepValue`, so a `value` getter on
+    /// a dropped result must never run (`drop/does-not-get-value-of-dropped-results.js`
+    /// counts the reads). Going through [`Interp::iterator_step`] read it anyway.
+    pub(crate) fn iterator_step_without_value(&mut self, iterator: &Iterator) -> JsResult<bool> {
+        if let Value::Object(object) = &iterator.next
+            && object.is_callable()
+        {
+            let result =
+                self.call_value(iterator.next.clone(), iterator.object.clone(), Vec::new())?;
+            let Some(result) = result.as_object().cloned() else {
+                return Err(self.type_error("iterator result is not an object"));
+            };
+            return Ok(self
+                .get_property(&result, "done")?
+                .is_some_and(|value| value.to_boolean()));
+        }
+        Err(Signal::Throw(self.make_error(
+            "TypeError",
+            "iterator's next method is not callable",
+        )))
     }
 
     pub(crate) fn iterator_step(&mut self, iterator: &Iterator) -> JsResult<(Value, bool)> {
@@ -19148,7 +19469,7 @@ impl<'a> Interp<'a> {
             // `Uninitialized` rather than `Undefined`: the binding exists but is not
             // readable until its initialiser runs, and that is what `let x` before
             // `x = 1` has to observe.
-            let cell = self.new_cell(Value::Uninitialized);
+            let cell = self.box_alloc(self.try_new_cell(Value::Uninitialized))?;
             self.realm.globals.insert(name.to_string(), cell);
             self.realm.declared.push(name.to_string());
         }

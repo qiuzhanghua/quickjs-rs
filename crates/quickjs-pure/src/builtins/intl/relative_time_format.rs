@@ -84,9 +84,13 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     let fallback = interp.realm.relative_time_format_proto.clone();
     let object = match &fallback {
         Some(proto) => interp.new_ctor_instance(proto.clone())?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(locale));
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(locale))?,
+    );
     interp.internal_set(&object, SLOT_OPTIONS, Value::Object(options));
     Ok(Value::Object(object))
 }
@@ -141,14 +145,23 @@ fn read_options(
 
     let resolved = resolve_locale(&requested, numbering_system, style, numeric);
 
-    let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let bag = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     let put = |name: &str, value: Value| {
         bag.define(name, Property::with_attributes(value, true, true));
     };
     // §17.3.5's table, in order: `locale` comes from the slot, then these three.
-    put("style", interp.string(resolved.style.as_str()));
-    put("numeric", interp.string(resolved.numeric.as_str()));
-    put("numberingSystem", interp.string(resolved.numbering_system));
+    put(
+        "style",
+        interp.box_alloc(interp.try_string(resolved.style.as_str()))?,
+    );
+    put(
+        "numeric",
+        interp.box_alloc(interp.try_string(resolved.numeric.as_str()))?,
+    );
+    put(
+        "numberingSystem",
+        interp.box_alloc(interp.try_string(resolved.numbering_system))?,
+    );
     Ok((resolved.tag, bag))
 }
 
@@ -334,7 +347,7 @@ fn partition(
 fn format(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let parts = partition(interp, &this, args)?;
     let text: String = parts.into_iter().map(|part| part.value).collect();
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// §17.3.4 `Intl.RelativeTimeFormat.prototype.formatToParts`.
@@ -344,29 +357,44 @@ fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
     // The `unit` field is the *canonical singular* spelling, which `unit-plural.js` compares
     // between `"day"` and `"days"`.
     let unit = Unit::from_str(&raw).map(Unit::as_str).unwrap_or("second");
-    let elements = parts
-        .into_iter()
-        .map(|part| {
-            let object = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let mut elements: Vec<Value> = Vec::new();
+    for part in parts {
+        {
+            let object =
+                interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
             object.define(
                 "type",
-                Property::with_attributes(interp.string(part.kind.as_str()), true, true),
+                Property::with_attributes(
+                    interp.box_alloc(interp.try_string(part.kind.as_str()))?,
+                    true,
+                    true,
+                ),
             );
             object.define(
                 "value",
-                Property::with_attributes(interp.string(part.value), true, true),
+                Property::with_attributes(
+                    interp.box_alloc(interp.try_string(part.value))?,
+                    true,
+                    true,
+                ),
             );
             // §17.3.4 step 4.d: only the number's parts carry a `unit`; the literals do not.
             if part.kind != quickjs_intl::intl::relative::PartType::Literal {
                 object.define(
                     "unit",
-                    Property::with_attributes(interp.string(unit), true, true),
+                    Property::with_attributes(
+                        interp.box_alloc(interp.try_string(unit))?,
+                        true,
+                        true,
+                    ),
                 );
             }
-            Value::Object(object)
-        })
-        .collect();
-    Ok(Value::Object(interp.new_array(elements)))
+            elements.push(Value::Object(object));
+        }
+    }
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(elements))?,
+    ))
 }
 
 /// §17.3.5 `Intl.RelativeTimeFormat.prototype.resolvedOptions`.
@@ -378,11 +406,12 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     let Some(Value::Object(bag)) = interp.internal_get(object, SLOT_OPTIONS) else {
         return Err(interp.type_error("not an Intl.RelativeTimeFormat"));
     };
-    let resolved = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let resolved =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     let put = |name: &str, value: Value| {
         resolved.define(name, Property::with_attributes(value, true, true));
     };
-    put("locale", interp.string(locale));
+    put("locale", interp.box_alloc(interp.try_string(locale))?);
     for name in ["style", "numeric", "numberingSystem"] {
         let value = bag
             .own_property(name)

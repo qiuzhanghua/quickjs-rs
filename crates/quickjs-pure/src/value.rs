@@ -946,13 +946,34 @@ pub enum Value {
 impl Value {
     /// A string value on `heap`.
     pub fn string(heap: &js_gc::Heap, text: impl Into<String>) -> Value {
-        Value::String(Gc::new(heap, JsString::new(text)))
+        match Value::try_string(heap, text) {
+            Ok(value) => value,
+            Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<Value>()),
+        }
+    }
+
+    /// [`Value::string`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_string(
+        heap: &js_gc::Heap,
+        text: impl Into<String>,
+    ) -> Result<Value, js_gc::GcAllocError> {
+        Ok(Value::String(Gc::try_new(heap, JsString::new(text))?))
     }
 
     /// A string from bytes that are already WTF-8, which is how a string containing an
     /// unpaired surrogate reaches a `Value`.
     pub fn string_wtf8(heap: &js_gc::Heap, text: Wtf8) -> Value {
-        Value::String(Gc::new(heap, JsString::from_wtf8(text)))
+        match Value::try_string_wtf8(heap, text) {
+            Ok(value) => value,
+            Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<Value>()),
+        }
+    }
+
+    /// [`Value::string_wtf8`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_string_wtf8(heap: &js_gc::Heap, text: Wtf8) -> Result<Value, js_gc::GcAllocError> {
+        Ok(Value::String(Gc::try_new(heap, JsString::from_wtf8(text))?))
     }
 
     /// The number as a double, widening an [`Value::Int`].

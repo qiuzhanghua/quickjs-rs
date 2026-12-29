@@ -1,7 +1,11 @@
-# API 提案：`Gc::try_new` 及构造函数可失败入口（未批准，未实施）
+# API 提案：`Gc::try_new` 及构造函数可失败入口（已批准，已实施）
 
-**状态：提案。本提案不改变任何代码或 `docs/api-surface.txt`。只有单独批准后才能进入实现，
-且不能作为补丁版本夹带的改动。** 依据见 [`s1.4-gc-spike.md`](s1.4-gc-spike.md)。
+**状态：2026-12-28 获批准并落地（S1.4 实施）。** 实施摘要：`quickjs-gc` 的
+`Gc::try_new` / `GcAllocError` / `Heap::try_register` + `tests/try_new.rs`；`quickjs-pure`
+的隐藏 `try_*` 构造点与引擎调用点迁移（`Interp::box_alloc` 边界）；`alloc_failure.rs` 的
+`box-refusal` / `box-recovery` 子进程回归；`docs/api-surface.txt` 重录（promised 4194 →
+4197，internal 1180 → 1230）；`compatibility.md` 计数同步。残余边界与测量见
+[`p5-plan.md`](p5-plan.md) 的 S1.4 实施记录。依据见 [`s1.4-gc-spike.md`](s1.4-gc-spike.md)。
 
 ## 为什么不能用内部路径解决
 
@@ -50,7 +54,8 @@ js_gc::GcAllocError | enum { BoxAllocation, HeapRegistry }
 | `JsObject::array_from_elements`（已 `pub(crate)`） | 改为返回 `Result` 或新增 `try_*` |
 
 合计：promised 面只增 `Gc::try_new` + `GcAllocError` 两项；其余 645+ 个调用点通过隐藏
-`try_*` 迁移，`docs/api-surface.txt` 的 internal 数量会上升，promised 从 4194 变为 4196。
+`try_*` 迁移，`docs/api-surface.txt` 的 internal 数量会上升，promised 从 4194 变为 4196
+（实际落地时为 **4197**：`GcAllocError` 带 `#[non_exhaustive]` 且两个 variant 各算一项）。
 
 ## 实施步骤（批准后才做，单独一批）
 

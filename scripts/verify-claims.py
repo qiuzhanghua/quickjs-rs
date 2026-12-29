@@ -451,7 +451,7 @@ def main():
 
         written = re.search(r"([A-Za-z-]+) of the promised enums carry it", text)
         if written:
-            words = {"thirty-seven": 37, "thirty-two": 32}
+            words = {"thirty-eight": 38, "thirty-seven": 37, "thirty-two": 32}
             number = int(written.group(1)) if written.group(1).isdigit() else words.get(
                 written.group(1).lower()
             )

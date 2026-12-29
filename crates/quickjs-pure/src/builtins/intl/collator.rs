@@ -92,12 +92,15 @@ fn compare_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
     {
         return Ok(bound);
     }
-    let target = interp.new_native("", 2, compare_call);
+    let target = interp.box_alloc(interp.try_new_native("", 2, compare_call))?;
     let bound = interp.new_bound(Value::Object(target), this.clone(), Vec::new())?;
     // `compare/compare-function-{length,name}.js`: `length` is 2, `name` is `""`, and
     // `compare-function-property-order.js` asserts `length` is defined before `name`.
     bound.define("length", Property::configurable_only(Value::Int(2)));
-    bound.define("name", Property::configurable_only(interp.string("")));
+    bound.define(
+        "name",
+        Property::configurable_only(interp.box_alloc(interp.try_string(""))?),
+    );
     if let Value::Object(object) = &this {
         interp.internal_set(object, SLOT_COMPARE, Value::Object(bound.clone()));
     }
@@ -133,9 +136,13 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     let fallback = interp.realm.collator_proto.clone();
     let object = match &fallback {
         Some(proto) => interp.new_ctor_instance(proto.clone())?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(locale));
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(locale))?,
+    );
     interp.internal_set(&object, SLOT_OPTIONS, Value::Object(bag));
     Ok(Value::Object(object))
 }
@@ -160,7 +167,7 @@ fn read_options(
         Value::Null => return Err(interp.type_error("options must not be null")),
         _ => Some(interp.object_from(&options)?),
     };
-    let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let bag = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
 
     // `GetOption` in the spec's order.
     let usage = if enum_option(interp, &holder, "usage", &["sort", "search"])?.as_deref()
@@ -209,15 +216,27 @@ fn read_options(
     let put = |name: &str, value: Value| {
         bag.define(name, Property::with_attributes(value, true, true));
     };
-    put("usage", interp.string(resolved.usage));
-    put("sensitivity", interp.string(resolved.sensitivity.as_str()));
+    put(
+        "usage",
+        interp.box_alloc(interp.try_string(resolved.usage))?,
+    );
+    put(
+        "sensitivity",
+        interp.box_alloc(interp.try_string(resolved.sensitivity.as_str()))?,
+    );
     put(
         "ignorePunctuation",
         Value::Bool(resolved.ignore_punctuation),
     );
-    put("collation", interp.string(resolved.collation));
+    put(
+        "collation",
+        interp.box_alloc(interp.try_string(resolved.collation))?,
+    );
     put("numeric", Value::Bool(resolved.numeric));
-    put("caseFirst", interp.string(resolved.case_first.as_str()));
+    put(
+        "caseFirst",
+        interp.box_alloc(interp.try_string(resolved.case_first.as_str()))?,
+    );
     Ok((resolved.tag, bag))
 }
 
@@ -487,13 +506,14 @@ fn collator_key(locale: &str, bag: &Gc<JsObject>) -> CollatorKey {
 /// §10.3.5 `Intl.Collator.prototype.resolvedOptions`.
 fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (locale, bag) = this_collator(interp, &this)?;
-    let resolved = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let resolved =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     // `resolvedOptions/basic.js` asserts `{writable: true, enumerable: true, configurable:
     // true}` on every key and that a fresh object comes back each call.
     let put = |name: &str, value: Value| {
         resolved.define(name, Property::with_attributes(value, true, true));
     };
-    put("locale", interp.string(locale));
+    put("locale", interp.box_alloc(interp.try_string(locale))?);
     for name in [
         "usage",
         "sensitivity",

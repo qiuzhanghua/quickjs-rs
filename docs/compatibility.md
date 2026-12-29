@@ -7,11 +7,17 @@ nobody can rely on.
 ## Is this 1.0?
 
 **The 1.0 API is frozen as of 2026-12-23, and 1.0.0 was released on that date.** The
-frozen baseline is [`api-surface.txt`](api-surface.txt): **4194 promised
+frozen baseline is [`api-surface.txt`](api-surface.txt): **4197 promised
 items**, SHA-256
-`b7028bf1091abe7ea5bd18208090774b736b20665dcc4171284a38bff2c5e2b4`. The freeze took effect
+`2ead051333b1e3d087488d379d393186c1159a2d163110de8153291b653a6476`. The freeze took effect
 that day; **there is no further quiet period to wait out**. Additions remain allowed, but
 removing, renaming, or tightening a promised item now needs a major version.
+
+The frozen count was **4194** at the 1.0.0 cut (SHA-256 `b7028bf1…`). One post-1.0 addition
+was approved and made under the "additions remain allowed" rule above: P5 S1.4 added
+`Gc::try_new`, `GcAllocError` and its two variants (4194 → 4197 promised; the internal half
+grew 1180 → 1230 with the `#[doc(hidden)]` `try_*` constructors the engine routes through).
+Nothing promised was renamed, removed or tightened.
 
 The engine is not the reason 1.0 waited. Both test262 suites are at 100% of what the runner can
 execute (`test/built-ins` 18406, `test/language` 23740), and the C ABI is 223 `extern "C"`
@@ -29,7 +35,7 @@ itself was **authorized and completed on 2026-12-23**. Verification is recorded 
 1. **The `pub` surface is named, measured, gated, and frozen. — closed 2026-12-23.**
    [`api-surface.txt`](api-surface.txt) is the surface, computed by
    `scripts/api-surface.py` from rustdoc's JSON and checked by `scripts/check.sh`. Whatever a
-   number here says, that file is the truth. The freeze applies to those 4194 promised items
+   number here says, that file is the truth. The freeze applies to those promised items
    immediately; it does not wait for another quiet release.
 
    **The numbers this item used to carry were wrong**, and the way they were wrong is the
@@ -45,14 +51,14 @@ itself was **authorized and completed on 2026-12-23**. Verification is recorded 
 
    | crate | promised | internal |
    |---|---|---|
-   | `quickjs-pure` | 1616 | 74 |
+   | `quickjs-pure` | 1615 | 124 |
    | `quickjs-intl` | 1313 | 0 |
    | `quickjs-compile` | 597 | 356 |
    | `quickjs-capi` | 284 | 375 |
    | `quickjs-parse` | 241 | 368 |
    | `quickjs-regexp` | 98 | 7 |
-   | `quickjs-gc` | 45 | 0 |
-   | **total** | **4194** | **1180** |
+   | `quickjs-gc` | 49 | 0 |
+   | **total** | **4197** | **1230** |
 
    `quickjs-intl` joined the snapshot with M14. It is the one crate allowed third-party code
    (ICU4X, plus `temporal_rs`) and **both of its features are off by default**, so its 1313
@@ -187,12 +193,15 @@ and each has its own promise.
 
 #### Which enums are `#[non_exhaustive]`, and why the rest are not
 
-Thirty-seven of the promised enums carry it (32 when the snapshot was first cut; five more
-since); the snapshot records which
+Thirty-eight of the promised enums carry it (32 when the snapshot was first cut; six more
+since — the newest is `js_gc::GcAllocError`, added with `Gc::try_new` in P5 S1.4); the
+snapshot records which
 (`[non_exhaustive]` in `api-surface.txt`). The split is not "mechanical versus important" —
 it is **whether a caller can act on a variant it has never heard of**:
 
-- **Marked: the variant is a report.** `js_parse::TokenKind`, `Punct`, `Keyword`,
+- **Marked: the variant is a report.** `js_gc::GcAllocError` (`BoxAllocation` /
+  `HeapRegistry` — a caller that has to name a failure is deciding what to log, not what to
+  run), `js_parse::TokenKind`, `Punct`, `Keyword`,
   `js_compile::Opcode`, `js_compile::bytecode::Constant`, `quickjs::Error`,
   `quickjs::interp::Job`… A caller switches on these to describe or classify what the engine
   did, and an unrecognised case has an honest default (`_ => "unknown"`, `_ => return Err`).

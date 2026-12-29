@@ -155,6 +155,7 @@ impl ZonedDateTime {
     ///
     /// `RangeError` when the text is not an IXDTF zoned date-time, names an unknown zone, or
     /// its offset disagrees with the zone under `offset: "reject"`.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(
         text: &str,
         disambiguation: Disambiguation,

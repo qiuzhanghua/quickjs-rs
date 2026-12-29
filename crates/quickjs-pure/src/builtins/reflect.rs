@@ -254,7 +254,7 @@ fn own_keys(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         .iter()
         .map(|key| interp.key_value(key))
         .collect();
-    let array = interp.new_array(keys);
+    let array = interp.box_alloc(interp.try_new_array(keys))?;
     Ok(Value::Object(array))
 }
 
@@ -273,7 +273,8 @@ fn get_own_property_descriptor(
     let Some(property) = interp.object_get_own_property(&object, &key)? else {
         return Ok(Value::Undefined);
     };
-    let descriptor = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let descriptor =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     if property.is_accessor() {
         descriptor.define_data("get", property.getter.unwrap_or(Value::Undefined));
         descriptor.define_data("set", property.setter.unwrap_or(Value::Undefined));

@@ -259,9 +259,13 @@ fn instant_construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> J
     let proto = prototype_for(interp, SLOT_REALM_INSTANT_PROTO);
     let object = match proto {
         Some(proto) => interp.new_ctor_instance(proto)?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
-    interp.internal_set(&object, SLOT_EPOCH_NS, interp.bigint_from_i128(nanoseconds));
+    interp.internal_set(
+        &object,
+        SLOT_EPOCH_NS,
+        interp.box_alloc(interp.try_bigint_from_i128(nanoseconds))?,
+    );
     Ok(Value::Object(object))
 }
 
@@ -303,10 +307,14 @@ fn this_instant(interp: &Interp<'_>, this: &Value) -> JsResult<i128> {
 pub(crate) fn new_instant(interp: &mut Interp<'_>, nanoseconds: i128) -> JsResult<Value> {
     let proto = prototype_for(interp, SLOT_REALM_INSTANT_PROTO);
     let object = match proto {
-        Some(proto) => interp.new_object(Some(proto)),
-        None => interp.new_object(None),
+        Some(proto) => interp.box_alloc(interp.try_new_object(Some(proto)))?,
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
-    interp.internal_set(&object, SLOT_EPOCH_NS, interp.bigint_from_i128(nanoseconds));
+    interp.internal_set(
+        &object,
+        SLOT_EPOCH_NS,
+        interp.box_alloc(interp.try_bigint_from_i128(nanoseconds))?,
+    );
     Ok(Value::Object(object))
 }
 
@@ -344,7 +352,7 @@ fn instant_epoch_nanoseconds(
     _args: &[Value],
 ) -> JsResult<Value> {
     let nanoseconds = this_instant(interp, &this)?;
-    Ok(interp.bigint_from_i128(nanoseconds))
+    interp.box_alloc(interp.try_bigint_from_i128(nanoseconds))
 }
 
 fn instant_value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -362,7 +370,7 @@ fn instant_to_json(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsR
     let nanoseconds = this_instant(interp, &this)?;
     let instant = to_rs_instant(interp, nanoseconds)?;
     let text = instant.to_json().map_err(|error| throw(interp, error))?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// `Temporal.Instant.prototype.toLocaleString(locales, options)`.
@@ -375,6 +383,7 @@ fn instant_to_locale_string(
     this: Value,
     args: &[Value],
 ) -> JsResult<Value> {
+    #[cfg_attr(not(feature = "intl"), allow(unused_variables))]
     let nanoseconds = this_instant(interp, &this)?;
     #[cfg(feature = "intl")]
     {
@@ -387,7 +396,7 @@ fn instant_to_locale_string(
             crate::builtins::intl::Required::Any,
             crate::builtins::intl::Defaults::All,
         )?;
-        Ok(interp.string(text))
+        interp.box_alloc(interp.try_string(text))
     }
     #[cfg(not(feature = "intl"))]
     {
@@ -399,6 +408,7 @@ fn instant_to_locale_string(
 }
 
 /// Truncating epoch-nanoseconds to epoch-milliseconds, the `Number` a formatter takes.
+#[cfg(feature = "intl")]
 fn instant_millis(nanoseconds: i128) -> f64 {
     // `Instant` truncates toward the epoch, which for a negative value is a floor of the
     // scaled division — `div_euclid` is the wrong one there.
@@ -791,7 +801,7 @@ fn instant_to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
     let text = instant
         .to_iso_string(time_zone, options)
         .map_err(|error| throw(interp, error))?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 fn instant_round(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -820,10 +830,10 @@ fn instant_round(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResu
                     interp.range_error("smallestUnit must be a time unit for Temporal.Instant")
                 );
             }
-            let bag = interp.new_object(None);
+            let bag = interp.box_alloc(interp.try_new_object(None))?;
             bag.define(
                 "smallestUnit",
-                Property::with_attributes(interp.string(text), true, true),
+                Property::with_attributes(interp.box_alloc(interp.try_string(text))?, true, true),
             );
             Some(bag)
         }
@@ -1218,14 +1228,14 @@ fn new_duration_from_fields(interp: &mut Interp<'_>, fields: [i128; 10]) -> JsRe
             }
         })
         .collect();
-    let array = interp.new_array(elements);
+    let array = interp.box_alloc(interp.try_new_array(elements))?;
     // `new_ctor_instance` honours `new.target.prototype`, which is what makes
     // `class CustomDuration extends Temporal.Duration` an instance of its own class
     // (`subclass.js`); outside a construction it is the intrinsic prototype.
     let proto = prototype_for(interp, SLOT_REALM_DURATION_PROTO);
     let object = match proto {
         Some(proto) => interp.new_ctor_instance(proto)?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
     interp.internal_set(&object, SLOT_DURATION_FIELDS, Value::Object(array));
     Ok(Value::Object(object))
@@ -1399,7 +1409,7 @@ fn duration_to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> J
     let text = duration
         .to_iso_string_with(options)
         .map_err(|error| throw(interp, error))?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// `Temporal.Duration.prototype.toString(options)`: `fractionalSecondDigits`, `roundingMode`,
@@ -1476,7 +1486,7 @@ fn duration_to_json(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     let text = duration
         .to_iso_string()
         .map_err(|error| throw(interp, error))?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// `Temporal.Duration.prototype.toLocaleString`.
@@ -1493,12 +1503,12 @@ fn duration_to_locale_string(
     let _ = this_duration(interp, &this)?;
     #[cfg(feature = "intl")]
     {
-        return crate::builtins::intl::format_duration_for_to_locale_string(
+        crate::builtins::intl::format_duration_for_to_locale_string(
             interp,
             this,
             arg(args, 0),
             arg(args, 1),
-        );
+        )
     }
     #[cfg(not(feature = "intl"))]
     {
@@ -1537,8 +1547,8 @@ fn duration_round(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     let holder = match &raw {
         Value::Undefined => return Err(interp.type_error("round() needs an argument")),
         Value::String(text) => {
-            let options = interp.new_object(None);
-            let unit = interp.string(text.to_string_lossy().into_owned());
+            let options = interp.box_alloc(interp.try_new_object(None))?;
+            let unit = interp.box_alloc(interp.try_string(text.to_string_lossy().into_owned()))?;
             options.define("smallestUnit", Property::with_attributes(unit, true, true));
             Some(options)
         }
@@ -1684,8 +1694,8 @@ fn duration_total(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     let options = match &raw {
         Value::Undefined => return Err(interp.type_error("options is required for total()")),
         Value::String(text) => {
-            let object = interp.new_object(None);
-            let unit = interp.string(text.to_string_lossy().into_owned());
+            let object = interp.box_alloc(interp.try_new_object(None))?;
+            let unit = interp.box_alloc(interp.try_string(text.to_string_lossy().into_owned()))?;
             object.define("unit", Property::with_attributes(unit, true, true));
             Some(object)
         }
@@ -1836,7 +1846,7 @@ fn now_instant(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResu
 }
 
 fn now_time_zone_id(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    Ok(interp.string(Now::time_zone_id()))
+    interp.box_alloc(interp.try_string(Now::time_zone_id()))
 }
 
 fn now_plain_date_iso(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {

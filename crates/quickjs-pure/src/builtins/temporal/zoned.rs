@@ -133,27 +133,27 @@ pub(crate) fn new_zoned(interp: &mut Interp<'_>, zoned: &IntlZoned) -> JsResult<
         Err(_) => Value::Float(value as f64),
     })
     .collect();
-    let array = interp.new_array(elements);
+    let array = interp.box_alloc(interp.try_new_array(elements))?;
     let default_proto = prototype_for(interp, SLOT_REALM_ZONED_PROTO);
     let object = match default_proto {
         Some(proto) => interp.new_ctor_instance(proto)?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
     interp.internal_set(&object, super::SLOT_ISO_FIELDS, Value::Object(array));
     interp.internal_set(
         &object,
         super::SLOT_TIME_ZONE,
-        interp.string(zoned.time_zone_id()),
+        interp.box_alloc(interp.try_string(zoned.time_zone_id()))?,
     );
     interp.internal_set(
         &object,
         super::SLOT_ZONED_CALENDAR,
-        interp.string(zoned.calendar_id()),
+        interp.box_alloc(interp.try_string(zoned.calendar_id()))?,
     );
     interp.internal_set(
         &object,
         super::SLOT_ZONED_EPOCH_NS,
-        interp.bigint_from_i128(zoned.epoch_nanoseconds()),
+        interp.box_alloc(interp.try_bigint_from_i128(zoned.epoch_nanoseconds()))?,
     );
     Ok(Value::Object(object))
 }
@@ -639,7 +639,7 @@ fn compare(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Va
 
 fn get_epoch_nanoseconds(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let taken = parts(interp, &this)?;
-    Ok(interp.bigint_from_i128(taken.epoch_ns))
+    interp.box_alloc(interp.try_bigint_from_i128(taken.epoch_ns))
 }
 
 fn get_epoch_milliseconds(
@@ -653,12 +653,12 @@ fn get_epoch_milliseconds(
 
 fn get_time_zone_id(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let taken = parts(interp, &this)?;
-    Ok(interp.string(taken.time_zone))
+    interp.box_alloc(interp.try_string(taken.time_zone))
 }
 
 fn get_calendar_id(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let taken = parts(interp, &this)?;
-    Ok(interp.string(taken.calendar))
+    interp.box_alloc(interp.try_string(taken.calendar))
 }
 
 /// One of the nine **local ISO** fields, read from the cached slot.
@@ -715,7 +715,7 @@ fn get_nanosecond(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
 }
 
 fn get_offset(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
-    Ok(interp.string(zoned_of(interp, &this)?.offset()))
+    interp.box_alloc(interp.try_string(zoned_of(interp, &this)?.offset()))
 }
 
 fn get_offset_nanoseconds(
@@ -730,7 +730,7 @@ fn get_offset_nanoseconds(
 
 fn get_era(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     match zoned_of(interp, &this)?.era() {
-        Some(era) => Ok(interp.string(era)),
+        Some(era) => interp.box_alloc(interp.try_string(era)),
         None => Ok(Value::Undefined),
     }
 }
@@ -744,7 +744,7 @@ fn get_era_year(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResu
 
 fn get_month_code(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let code = zoned_of(interp, &this)?.month_code();
-    Ok(interp.string(code.as_str()))
+    interp.box_alloc(interp.try_string(code.as_str()))
 }
 
 fn get_in_leap_year(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -851,8 +851,8 @@ fn round(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
     let holder = match &raw {
         Value::Undefined => return Err(interp.type_error("round() needs an argument")),
         Value::String(text) => {
-            let options = interp.new_object(None);
-            let unit = interp.string(text.to_string_lossy().into_owned());
+            let options = interp.box_alloc(interp.try_new_object(None))?;
+            let unit = interp.box_alloc(interp.try_string(text.to_string_lossy().into_owned()))?;
             options.define("smallestUnit", Property::with_attributes(unit, true, true));
             Some(options)
         }
@@ -1256,7 +1256,7 @@ fn render(interp: &mut Interp<'_>, this: &Value, options: Option<Gc<JsObject>>) 
             rounding.to_rs(),
         )
         .map_err(|error| throw(interp, error))?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 fn to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1278,6 +1278,7 @@ fn value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
 /// An `Intl`-dependent method: without the `intl` feature there is nothing to format with,
 /// and the honest answer is the `TypeError` the reference would never raise.
 fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
+    #[cfg_attr(not(feature = "intl"), allow(unused_variables))]
     let zoned = zoned_of(interp, &this)?;
     #[cfg(feature = "intl")]
     {
@@ -1290,7 +1291,7 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             arg(args, 0),
             arg(args, 1),
         )?;
-        Ok(interp.string(text))
+        interp.box_alloc(interp.try_string(text))
     }
     #[cfg(not(feature = "intl"))]
     {

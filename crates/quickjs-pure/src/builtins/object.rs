@@ -132,7 +132,9 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     match args.first() {
         None | Some(Value::Undefined) | Some(Value::Null) => {
             let proto = interp.realm.object_proto.clone();
-            Ok(Value::Object(interp.new_object(Some(proto))))
+            Ok(Value::Object(
+                interp.box_alloc(interp.try_new_object(Some(proto)))?,
+            ))
         }
         Some(value @ Value::Object(_)) => Ok(value.clone()),
         Some(primitive) => {
@@ -191,8 +193,8 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     // Steps 1–2: `undefined` and `null` are answered before `ToObject`, which would throw.
     match &this {
-        Value::Undefined => return Ok(interp.string("[object Undefined]")),
-        Value::Null => return Ok(interp.string("[object Null]")),
+        Value::Undefined => return interp.box_alloc(interp.try_string("[object Undefined]")),
+        Value::Null => return interp.box_alloc(interp.try_string("[object Null]")),
         _ => {}
     }
     // Step 3.
@@ -207,9 +209,9 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
     // unwrapped — `symbol-tag-string-builtin` guards exactly that.
     if let Some(Value::String(tag)) = interp.get_property_key(&object, &key)? {
         let tag = tag.to_string_lossy().into_owned();
-        return Ok(interp.string(format!("[object {tag}]")));
+        return interp.box_alloc(interp.try_string(format!("[object {tag}]")));
     }
-    Ok(interp.string(format!("[object {builtin}]")))
+    interp.box_alloc(interp.try_string(format!("[object {builtin}]")))
 }
 
 /// Steps 4–14 of §20.1.3.6: the tag a value has when nothing overrides it.
@@ -346,7 +348,7 @@ fn get_own_property_descriptors(
     // copying that choice here answered `null` where the test reads `Object.prototype`
     // (`getOwnPropertyDescriptors/normal-object`).
     let prototype = interp.realm.object_proto.clone();
-    let result = interp.new_object(Some(prototype));
+    let result = interp.box_alloc(interp.try_new_object(Some(prototype)))?;
     for key in interp.object_own_property_keys(&object)? {
         let Some(property) = interp.object_get_own_property(&object, &key)? else {
             continue;
@@ -388,7 +390,7 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
     if !matches!(&callback, Value::Object(object) if object.is_callable()) {
         return Err(interp.type_error("not a function"));
     }
-    let result = interp.new_object(None);
+    let result = interp.box_alloc(interp.try_new_object(None))?;
     let iterator = interp.get_iterator(&items)?;
     let mut index = 0i32;
     loop {
@@ -396,30 +398,42 @@ fn group_by(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         if done {
             break;
         }
-        let key = interp.call_value(
-            callback.clone(),
-            Value::Undefined,
-            vec![value.clone(), Value::Int(index)],
-        )?;
-        // `ToPropertyKey`, so a symbol key stays a symbol and `1` becomes `"1"`.
-        let key = interp.property_key(&key)?;
-        let bucket = match result.own_property_key(&key) {
-            Some(existing) => existing.value.unwrap_or(Value::Undefined),
-            None => {
-                let bucket = interp.new_array(Vec::new());
-                let bucket = Value::Object(bucket);
-                interp.prop_alloc(result.try_define_key(
-                    interp.heap,
-                    &key,
-                    Property::with_attributes(bucket.clone(), true, true),
-                ))?;
-                bucket
+        // §24.2.2.2 step 6.e–f: the callback call and `ToPropertyKey` are both
+        // `IfAbruptCloseIterator`, so a throw from either leaves through `return` on the
+        // iterator (`callback-throws-closes-iterator`,
+        // `invalid-property-key-closes-iterator`). The error that already happened wins
+        // over anything `return` raises.
+        let outcome = (|| -> JsResult<()> {
+            let key = interp.call_value(
+                callback.clone(),
+                Value::Undefined,
+                vec![value.clone(), Value::Int(index)],
+            )?;
+            // `ToPropertyKey`, so a symbol key stays a symbol and `1` becomes `"1"`.
+            let key = interp.property_key(&key)?;
+            let bucket = match result.own_property_key(&key) {
+                Some(existing) => existing.value.unwrap_or(Value::Undefined),
+                None => {
+                    let bucket = interp.box_alloc(interp.try_new_array(Vec::new()))?;
+                    let bucket = Value::Object(bucket);
+                    interp.prop_alloc(result.try_define_key(
+                        interp.heap,
+                        &key,
+                        Property::with_attributes(bucket.clone(), true, true),
+                    ))?;
+                    bucket
+                }
+            };
+            if let Value::Object(array) = &bucket {
+                let length = array.array_length().unwrap_or(0);
+                interp.array_alloc(array.try_array_set(interp.heap, length, value))?;
+                array.array_set_length(interp.heap, length + 1);
             }
-        };
-        if let Value::Object(array) = &bucket {
-            let length = array.array_length().unwrap_or(0);
-            interp.array_alloc(array.try_array_set(interp.heap, length, value))?;
-            array.array_set_length(interp.heap, length + 1);
+            Ok(())
+        })();
+        if let Err(signal) = outcome {
+            let _ = interp.close_iterator_after_throw(&iterator);
+            return Err(signal);
         }
         index += 1;
     }
@@ -602,7 +616,7 @@ fn keys(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value
         .iter()
         .map(|key| interp.key_value(key))
         .collect();
-    let array = interp.new_array(keys);
+    let array = interp.box_alloc(interp.try_new_array(keys))?;
     Ok(Value::Object(array))
 }
 
@@ -681,7 +695,7 @@ fn values(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
             out.push(found);
         }
     }
-    let array = interp.new_array(out);
+    let array = interp.box_alloc(interp.try_new_array(out))?;
     Ok(Value::Object(array))
 }
 
@@ -699,11 +713,11 @@ fn entries(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Va
         }
         if let Some(found) = interp.get_property_key(&object, &key)? {
             let name = interp.key_value(&key);
-            let pair = interp.new_array(vec![name, found]);
+            let pair = interp.box_alloc(interp.try_new_array(vec![name, found]))?;
             out.push(Value::Object(pair));
         }
     }
-    let array = interp.new_array(out);
+    let array = interp.box_alloc(interp.try_new_array(out))?;
     Ok(Value::Object(array))
 }
 
@@ -752,7 +766,7 @@ fn create(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
             )));
         }
     };
-    let object = interp.new_object(proto);
+    let object = interp.box_alloc(interp.try_new_object(proto))?;
     // The second argument, `PropertiesFromDescriptors`, was read and then dropped: the
     // object came out empty and `Object.create(null, {a: {value: 1}})` had no `a` at all.
     // Five test262 cases depend on it just in the Iterator area, because a
@@ -924,7 +938,7 @@ fn define_properties(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> J
             continue;
         };
         let key_value = match &key {
-            PropertyKey::String(text) => interp.string_wtf8(text.clone()),
+            PropertyKey::String(text) => interp.box_alloc(interp.try_string_wtf8(text.clone()))?,
             PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
         };
         pending.push((key_value, descriptor));
@@ -1468,7 +1482,7 @@ fn get_own_property_names(
         .filter(|key| !key.is_symbol())
         .map(|key| interp.key_value(key))
         .collect();
-    let array = interp.new_array(names);
+    let array = interp.box_alloc(interp.try_new_array(names))?;
     Ok(Value::Object(array))
 }
 
@@ -1490,7 +1504,7 @@ fn get_own_property_symbols(
         .filter(|key| key.is_symbol())
         .map(|key| interp.key_value(&key))
         .collect();
-    let array = interp.new_array(symbols);
+    let array = interp.box_alloc(interp.try_new_array(symbols))?;
     Ok(Value::Object(array))
 }
 
@@ -1510,7 +1524,7 @@ fn get_own_property_descriptor(
         return Ok(Value::Undefined);
     };
     let proto = interp.realm.object_proto.clone();
-    let descriptor = interp.new_object(Some(proto));
+    let descriptor = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     if property.is_accessor() {
         descriptor.define_data("get", property.getter.unwrap_or(Value::Undefined));
         descriptor.define_data("set", property.setter.unwrap_or(Value::Undefined));
@@ -1762,7 +1776,7 @@ fn is(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> 
 /// the tests exist — the iterator was never closed when an entry's key or value threw.
 fn from_entries(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let proto = interp.realm.object_proto.clone();
-    let object = interp.new_object(Some(proto));
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     let iterable = arg(args, 0);
     let iterator = interp.get_iterator(&iterable)?;
     loop {

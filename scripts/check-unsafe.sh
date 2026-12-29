@@ -93,6 +93,14 @@ allowed="$allowed
 crates/quickjs-pure/tests/alloc_failure.rs
 "
 
+# `crates/quickjs-gc/tests/try_new.rs` is S1.4's `Gc::try_new` regression. It uses the same
+# test-only `GlobalAlloc` wrapper as `alloc_failure.rs` — the only way to make the box and
+# registry allocations return null on cue — and is likewise compiled only into that
+# integration test, never into the library.
+allowed="$allowed
+crates/quickjs-gc/tests/try_new.rs
+"
+
 # The four host exceptions, each with its argument in the file itself:
 #
 #   env.rs    — `setenv(3)` has no safe wrapper in any available crate.

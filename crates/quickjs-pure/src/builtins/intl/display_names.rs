@@ -76,10 +76,14 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     let fallback = interp.realm.display_names_proto.clone();
     let object = match &fallback {
         Some(proto) => interp.new_ctor_instance(proto.clone())?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
     let bag = options_bag(interp, options);
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(locale));
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(locale))?,
+    );
     interp.internal_set(&object, SLOT_OPTIONS, Value::Object(bag));
     Ok(Value::Object(object))
 }
@@ -87,7 +91,7 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
 /// The four resolved options as an ordinary object, in `resolvedOptions`' order.
 fn options_bag(interp: &Interp<'_>, options: Options) -> Gc<JsObject> {
     let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
-    let mut put = |name: &str, text: &str| {
+    let put = |name: &str, text: &str| {
         bag.define(
             name,
             Property::with_attributes(interp.string(text), true, true),
@@ -249,7 +253,7 @@ fn of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let display = DisplayNames::try_new(&locale, options)
         .map_err(|_| interp.type_error("no display name data"))?;
     match display.of(&code) {
-        Ok(Some(name)) => Ok(interp.string(name)),
+        Ok(Some(name)) => interp.box_alloc(interp.try_string(name)),
         Ok(None) => Ok(Value::Undefined),
         // A code that does not match the production for this type is a `RangeError`
         // (`of/type-*-invalid.js`), not a `TypeError`.
@@ -260,18 +264,28 @@ fn of(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
 /// §12.3.4 `Intl.DisplayNames.prototype.resolvedOptions`.
 fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (locale, options) = this_display_names(interp, &this)?;
-    let resolved = interp.new_object(Some(interp.realm.object_proto.clone()));
-    let mut put = |name: &str, value: Value| {
+    let resolved =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
+    let put = |name: &str, value: Value| {
         resolved.define(name, Property::with_attributes(value, true, true));
     };
     // Table 6's order: `locale`, `style`, `type`, `fallback`, `languageDisplay`.
-    put("locale", interp.string(locale));
-    put("style", interp.string(options.style.as_str()));
-    put("type", interp.string(options.type_.as_str()));
-    put("fallback", interp.string(options.fallback.as_str()));
+    put("locale", interp.box_alloc(interp.try_string(locale))?);
+    put(
+        "style",
+        interp.box_alloc(interp.try_string(options.style.as_str()))?,
+    );
+    put(
+        "type",
+        interp.box_alloc(interp.try_string(options.type_.as_str()))?,
+    );
+    put(
+        "fallback",
+        interp.box_alloc(interp.try_string(options.fallback.as_str()))?,
+    );
     put(
         "languageDisplay",
-        interp.string(options.language_display.as_str()),
+        interp.box_alloc(interp.try_string(options.language_display.as_str()))?,
     );
     Ok(Value::Object(resolved))
 }

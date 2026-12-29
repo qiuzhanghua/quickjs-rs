@@ -284,11 +284,12 @@ fn define_getter(
 /// and `get-locale.js` checks the elements are the canonical strings, not the inputs.
 fn get_canonical_locales(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let locales = canonicalize_locale_list(interp, arg(args, 0))?;
-    let elements = locales
-        .into_iter()
-        .map(|text| interp.string(text))
-        .collect();
-    let array = interp.new_array(elements);
+    let mut elements: Vec<Value> = Vec::new();
+    for text in locales {
+        let value = interp.box_alloc(interp.try_string(text))?;
+        elements.push(value);
+    }
+    let array = interp.box_alloc(interp.try_new_array(elements))?;
     Ok(Value::Object(array))
 }
 
@@ -320,8 +321,14 @@ fn supported_values_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) ->
     let Some(values) = quickjs_intl::intl::available::supported_values(&key) else {
         return Err(interp.range_error(format!("{key:?} is not a supportedValuesOf key")));
     };
-    let elements = values.into_iter().map(|text| interp.string(text)).collect();
-    Ok(Value::Object(interp.new_array(elements)))
+    let mut elements: Vec<Value> = Vec::new();
+    for text in values {
+        let value = interp.box_alloc(interp.try_string(text))?;
+        elements.push(value);
+    }
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(elements))?,
+    ))
 }
 
 /// `FilterLocales` with an explicit "has data" predicate.
@@ -585,7 +592,11 @@ fn locale_constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> 
     // `subclassing.js` asserts: a getter on `NewTarget.prototype` must not run before a bad
     // tag has already thrown.
     let object = interp.new_ctor_instance(locale_proto.clone())?;
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(id.clone()));
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(id.clone()))?,
+    );
     Ok(Value::Object(object))
 }
 
@@ -874,7 +885,7 @@ fn getter_string(
 /// the ECMA-402 answer and not a placeholder.
 fn getter_keyword(interp: &mut Interp<'_>, this: Value, key: &str) -> JsResult<Value> {
     let id = this_locale(interp, &this)?;
-    Ok(interp.string(id.keyword(key).unwrap_or("").to_string()))
+    interp.box_alloc(interp.try_string(id.keyword(key).unwrap_or("").to_string()))
 }
 
 fn base_name(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -921,7 +932,7 @@ fn first_day_of_week(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> J
     // rather than `undefined`. `undefined` is reserved for an *absent* keyword.
     let keywords = id.keywords();
     Ok(match keywords.iter().find(|(key, _)| key == "fw") {
-        Some((_, value)) => interp.string(value.clone()),
+        Some((_, value)) => interp.box_alloc(interp.try_string(value.clone()))?,
         None => Value::Undefined,
     })
 }
@@ -996,9 +1007,9 @@ fn get_time_zones(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
 /// `Intl.Locale.prototype.getTextInfo` — `{direction}`, with the key present either way.
 fn get_text_info(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let id = this_locale(interp, &this)?;
-    let info = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let info = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     let direction = match quickjs_intl::intl::locale_info::text_direction(id.as_str()) {
-        Some(text) => interp.string(text),
+        Some(text) => interp.box_alloc(interp.try_string(text))?,
         None => Value::Undefined,
     };
     // `output-object-keys.js` asserts `Reflect.ownKeys` is exactly `['direction']`, with
@@ -1016,7 +1027,8 @@ fn get_week_info(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
     let Some(info) = quickjs_intl::intl::locale_info::week_info(id.as_str()) else {
         return Ok(Value::Undefined);
     };
-    let object = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let object =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     object.define(
         "firstDay",
         Property::with_attributes(Value::Int(i32::from(info.first_day)), true, true),
@@ -1026,7 +1038,7 @@ fn get_week_info(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
         .iter()
         .map(|day| Value::Int(i32::from(*day)))
         .collect();
-    let weekend = Value::Object(interp.new_array(weekend));
+    let weekend = Value::Object(interp.box_alloc(interp.try_new_array(weekend))?);
     object.define("weekend", Property::with_attributes(weekend, true, true));
     Ok(Value::Object(object))
 }
@@ -1039,7 +1051,7 @@ fn string_array(interp: &Interp<'_>, items: Vec<String>) -> Value {
 
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let id = this_locale(interp, &this)?;
-    Ok(interp.string(id.to_string()))
+    interp.box_alloc(interp.try_string(id.to_string()))
 }
 
 /// `Intl.Locale.prototype.maximize` — returns a **new `Intl.Locale`**, not a string.
@@ -1067,8 +1079,8 @@ fn new_locale_value(interp: &mut Interp<'_>, tag: String) -> JsResult<Value> {
         .locale_proto
         .clone()
         .ok_or_else(|| interp.type_error("Intl.Locale.prototype is missing"))?;
-    let object = interp.new_object(Some(proto));
-    let slot = interp.string(tag);
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
+    let slot = interp.box_alloc(interp.try_string(tag))?;
     interp.internal_set(&object, SLOT_LOCALE, slot);
     Ok(Value::Object(object))
 }

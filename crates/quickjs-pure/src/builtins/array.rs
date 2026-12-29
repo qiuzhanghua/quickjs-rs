@@ -222,7 +222,8 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         // (`sm/Array/from_string`).
         let units = text.wtf8().to_units();
         for unit in units {
-            let element = interp.string_wtf8(crate::value::Wtf8::from_units(&[unit]));
+            let element = interp
+                .box_alloc(interp.try_string_wtf8(crate::value::Wtf8::from_units(&[unit])))?;
             interp.try_push(&mut out, element)?;
         }
         return fill_from_constructor(interp, &this, out);
@@ -261,7 +262,9 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
             let value = from_element(interp, &object, index, &mapper, &this_arg)?;
             interp.try_push(&mut values, value)?;
         }
-        return Ok(Value::Object(interp.new_array(values)));
+        return Ok(Value::Object(
+            interp.box_alloc(interp.try_new_array(values))?,
+        ));
     };
     for index in 0..length {
         let value = from_element(interp, &object, index, &mapper, &this_arg)?;
@@ -351,7 +354,7 @@ fn from_iterable(
         Some(constructor) => {
             interp.construct(constructor.clone(), constructor.clone(), Vec::new())?
         }
-        None => Value::Object(interp.new_array(Vec::new())),
+        None => Value::Object(interp.box_alloc(interp.try_new_array(Vec::new()))?),
     };
     let Some(object) = result.as_object().cloned() else {
         return Err(interp.type_error("constructor did not answer an object"));
@@ -467,7 +470,7 @@ fn fill_from_constructor(
         _ => None,
     };
     let Some(constructor) = constructor else {
-        let array = interp.new_array(values);
+        let array = interp.box_alloc(interp.try_new_array(values))?;
         return Ok(Value::Object(array));
     };
     let created = interp.construct(
@@ -1023,7 +1026,7 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         joined_length.saturating_add(separator.len().saturating_mul(length.saturating_sub(1)));
     interp.reserve(joined_length)?;
     let joined = crate::value::try_join(&parts, &separator).map_err(|_| interp.out_of_memory())?;
-    Ok(interp.string(joined))
+    interp.box_alloc(interp.try_string(joined))
 }
 
 /// §23.1.3.33 `Array.prototype.toString ( )`.
@@ -1264,7 +1267,7 @@ pub(crate) fn string_iterator(interp: &mut Interp<'_>, this: Value) -> JsResult<
                 Value::String(text) => text,
                 // Everything else is rendered, then read back out of the resulting string
                 // value: this keeps the `Wtf8` without a second conversion API.
-                other => match interp.string(other.to_js_string()) {
+                other => match interp.box_alloc(interp.try_string(other.to_js_string()))? {
                     Value::String(text) => text,
                     _ => unreachable!("interp.string always answers a string"),
                 },
@@ -1302,8 +1305,11 @@ fn make_iterator(
     // array-like up front, but an iterator must not, because
     // `Array.prototype.keys.call({length: 2**32 + 1})` is legal and only advances a
     // few steps before `break`.
-    let proto = interp.new_iterator_prototype(tag, next);
-    let object = interp.new_object(Some(proto));
+    let proto = {
+        let result = interp.try_new_iterator_prototype(tag, next);
+        interp.box_alloc(result)?
+    };
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     // **Internal slots**, not properties: `[[IteratedArrayLike]]`, `[[ArrayLikeNextIndex]]`
     // and `[[ArrayLikeIterationKind]]`. §23.1.5.2.1 step 3 is
     // `If O does not have all of those internal slots, throw a TypeError`, and two test262
@@ -1371,7 +1377,7 @@ fn string_iterator_next(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -
         (text.unit_at(index).expect("the unit is there"), index + 1)
     };
     interp.internal_set(&object, "_iterated_index", Value::Int(next_index as i32));
-    let value = interp.string_wtf8(element);
+    let value = interp.box_alloc(interp.try_string_wtf8(element))?;
     interp.iterator_result(value, false)
 }
 
@@ -1550,7 +1556,7 @@ fn check_integer_limit(interp: &mut Interp<'_>, length: usize, count: usize) -> 
 fn element_at(interp: &mut Interp<'_>, source: &Value, index: usize) -> JsResult<Value> {
     if let Value::String(text) = source {
         return Ok(match text.wtf8().unit_at(index) {
-            Some(unit) => interp.string_wtf8(unit),
+            Some(unit) => interp.box_alloc(interp.try_string_wtf8(unit))?,
             None => Value::Undefined,
         });
     }
@@ -2776,7 +2782,7 @@ fn to_reversed(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResul
     // The limit check is `ArrayCreate`'s, done first so a bad `length` never reaches a
     // getter.
     array_create_length(interp, length)?;
-    let result = interp.new_array_of_length(length);
+    let result = interp.box_alloc(interp.try_new_array_of_length(length))?;
     // §23.1.3.34 reads the source **descending**: `k` runs from `len - 1` down to 0, and the
     // results are written to `len - k - 1`. So a getter on `a[2]` runs first, and the write
     // to `result[0]` happens before `a[1]` is read. Reading ascending and then reversing the
@@ -2825,7 +2831,7 @@ fn array_with(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
     }
     // `with`, like the rest of the change-by-copy family, uses `ArrayCreate` and never
     // consults `@@species`.
-    let result = interp.new_array_of_length(items.len());
+    let result = interp.box_alloc(interp.try_new_array_of_length(items.len()))?;
     for (position, value) in items.into_iter().enumerate() {
         interp.create_data_property_or_throw(&result, position, value)?;
     }
@@ -2868,7 +2874,7 @@ fn to_sorted(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
             items = sorted;
         }
     }
-    let result = interp.new_array_of_length(items.len());
+    let result = interp.box_alloc(interp.try_new_array_of_length(items.len()))?;
     for (index, value) in items.into_iter().enumerate() {
         interp.create_data_property_or_throw(&result, index, value)?;
     }
@@ -2923,7 +2929,7 @@ fn to_spliced(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<
     let new_length = remaining + items.len();
     // `ArrayCreate`'s own bound, which is the smaller of the two.
     array_create_length(interp, new_length)?;
-    let result = interp.new_array_of_length(new_length);
+    let result = interp.box_alloc(interp.try_new_array_of_length(new_length))?;
     // The discarded range is never read, which is the point of
     // `discarded-element-not-read`: a getter on a deleted index must not run.
     // Plain `Get` per index, **not** `HasProperty`: a hole becomes an own `undefined`, and an
@@ -3007,7 +3013,7 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
         interp.try_push(&mut parts, text)?;
     }
     let joined = crate::value::try_join(&parts, ",").map_err(|_| interp.out_of_memory())?;
-    Ok(interp.string(joined))
+    interp.box_alloc(interp.try_string(joined))
 }
 
 /// The `@@unscopables` list: `Object.create(null)` with `true` at each method name.

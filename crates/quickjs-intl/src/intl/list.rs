@@ -55,6 +55,7 @@ impl ListType {
 
     /// Parse a `GetOption`-validated value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         Some(match value {
             "conjunction" => Self::Conjunction,
@@ -89,6 +90,7 @@ impl ListStyle {
 
     /// Parse a `GetOption`-validated value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         Some(match value {
             "long" => Self::Long,

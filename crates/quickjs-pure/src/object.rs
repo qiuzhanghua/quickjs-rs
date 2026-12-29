@@ -3108,7 +3108,19 @@ impl JsObject {
 
     /// An ordinary object with the given prototype.
     pub fn ordinary(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>) -> Gc<JsObject> {
-        Gc::new(heap, JsObject::new(ObjectKind::Ordinary, proto))
+        match JsObject::try_ordinary(heap, proto) {
+            Ok(object) => object,
+            Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<JsObject>()),
+        }
+    }
+
+    /// [`JsObject::ordinary`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_ordinary(
+        heap: &js_gc::Heap,
+        proto: Option<Gc<JsObject>>,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        Gc::try_new(heap, JsObject::new(ObjectKind::Ordinary, proto))
     }
 
     /// An array with the given prototype and initial capacity.
@@ -3117,7 +3129,23 @@ impl JsObject {
     /// The length starts at 0: `capacity` is a `Vec` hint, not a length. Callers that want
     /// holes use [`Self::array_set_length`], which no longer allocates them.
     pub fn array(heap: &js_gc::Heap, proto: Option<Gc<JsObject>>, capacity: usize) -> Gc<JsObject> {
-        Gc::new(
+        match JsObject::try_array(heap, proto, capacity) {
+            Ok(object) => object,
+            Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<JsObject>()),
+        }
+    }
+
+    /// [`JsObject::array`], answering an error when the box cannot be allocated.
+    ///
+    /// The element vector's own growth is a separate allocation through
+    /// `Vec::with_capacity`, so a huge `capacity` is still the caller's to reserve.
+    #[doc(hidden)]
+    pub fn try_array(
+        heap: &js_gc::Heap,
+        proto: Option<Gc<JsObject>>,
+        capacity: usize,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        Gc::try_new(
             heap,
             JsObject::new(
                 ObjectKind::Array {
@@ -3132,16 +3160,16 @@ impl JsObject {
     /// An array from an existing dense element vector, without a second allocation.
     ///
     /// The internal constructor avoids the `Vec::with_capacity` + per-element
-    /// `array_set` copy that [`crate::Interp::new_array`] used to do. Failure of the
-    /// (already allocated) vector is no longer possible here; the result box itself is
-    /// still C1 / S1.4.
-    pub(crate) fn array_from_elements(
+    /// `array_set` copy that [`crate::Interp::new_array`] used to do. The element vector is
+    /// already allocated; the box it goes into is what this can still fail on, which is why
+    /// it answers `Result` rather than aborting.
+    pub(crate) fn try_array_from_elements(
         heap: &js_gc::Heap,
         proto: Option<Gc<JsObject>>,
         elements: Vec<Value>,
-    ) -> Gc<JsObject> {
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
         let length = elements.len();
-        Gc::new(
+        Gc::try_new(
             heap,
             JsObject::new(ObjectKind::Array { elements, length }, proto),
         )
@@ -3158,7 +3186,21 @@ impl JsObject {
         class_id: ClassId,
         class: Rc<ClassDef>,
     ) -> Gc<JsObject> {
-        Gc::new(
+        match JsObject::try_host_object(heap, proto, class_id, class) {
+            Ok(object) => object,
+            Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<JsObject>()),
+        }
+    }
+
+    /// [`JsObject::host_object`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_host_object(
+        heap: &js_gc::Heap,
+        proto: Option<Gc<JsObject>>,
+        class_id: ClassId,
+        class: Rc<ClassDef>,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        Gc::try_new(
             heap,
             JsObject::new(
                 ObjectKind::HostClass(Box::new(HostData {
@@ -3234,7 +3276,20 @@ impl JsObject {
         proto: Option<Gc<JsObject>>,
         callable: Callable,
     ) -> Gc<JsObject> {
-        Gc::new(heap, JsObject::new(ObjectKind::Function(callable), proto))
+        match JsObject::try_function(heap, proto, callable) {
+            Ok(object) => object,
+            Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<JsObject>()),
+        }
+    }
+
+    /// [`JsObject::function`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_function(
+        heap: &js_gc::Heap,
+        proto: Option<Gc<JsObject>>,
+        callable: Callable,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
+        Gc::try_new(heap, JsObject::new(ObjectKind::Function(callable), proto))
     }
 
     /// Run `f` with the object's data borrowed.
@@ -3329,11 +3384,24 @@ impl JsObject {
     /// the target through the `getPrototypeOf` trap, so copying the target's prototype
     /// here would be a second, disagreeing source of truth.
     pub fn proxy(heap: &js_gc::Heap, target: Gc<JsObject>, handler: Value) -> Gc<JsObject> {
+        match JsObject::try_proxy(heap, target, handler) {
+            Ok(object) => object,
+            Err(_) => std::alloc::handle_alloc_error(std::alloc::Layout::new::<JsObject>()),
+        }
+    }
+
+    /// [`JsObject::proxy`], answering an error when the box cannot be allocated.
+    #[doc(hidden)]
+    pub fn try_proxy(
+        heap: &js_gc::Heap,
+        target: Gc<JsObject>,
+        handler: Value,
+    ) -> Result<Gc<JsObject>, js_gc::GcAllocError> {
         // Read callability from the target *now*: it is the one moment the answer is
         // available, and it outlives revocation.
         let callable = target.is_callable();
         let constructible = target.is_constructor();
-        Gc::new(
+        Gc::try_new(
             heap,
             JsObject::new(
                 ObjectKind::Proxy(std::rc::Rc::new(std::cell::RefCell::new(ProxyState {

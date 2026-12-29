@@ -364,6 +364,7 @@ const RANGES_21: &[(&str, &str, &str)] = &[("zero", "one", "zero"), ("zero", "tw
 const RANGES_21_LOCALES: &[&str] = &["ar"];
 
 /// The cardinal rule sets, with the locales each serves.
+#[allow(clippy::type_complexity)]
 pub(crate) static CARDINAL_RULES: &[(&[(&str, Option<&str>)], &[&str])] = &[
     (CARDINAL_0, CARDINAL_0_LOCALES),
     (CARDINAL_1, CARDINAL_1_LOCALES),
@@ -407,6 +408,7 @@ pub(crate) static CARDINAL_RULES: &[(&[(&str, Option<&str>)], &[&str])] = &[
 ];
 
 /// The ordinal rule sets, with the locales each serves.
+#[allow(clippy::type_complexity)]
 pub(crate) static ORDINAL_RULES: &[(&[(&str, Option<&str>)], &[&str])] = &[
     (ORDINAL_0, ORDINAL_0_LOCALES),
     (ORDINAL_1, ORDINAL_1_LOCALES),
@@ -439,6 +441,7 @@ pub(crate) static ORDINAL_RULES: &[(&[(&str, Option<&str>)], &[&str])] = &[
 ];
 
 /// The plural *range* tables, with the locales each serves.
+#[allow(clippy::type_complexity)]
 pub(crate) static RANGE_TABLES: &[(&[(&str, &str, &str)], &[&str])] = &[
     (RANGES_0, RANGES_0_LOCALES),
     (RANGES_1, RANGES_1_LOCALES),

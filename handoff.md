@@ -9,7 +9,9 @@
 - **最后一个发布是 v1.0.2**（2026-12-25：P5 S1.3 分配失败边界 patch；发布提交 `f7c00b3`，
   annotated tag `v1.0.2`；GitHub release、七个 crate 与干净安装冒烟均已校验，验证记录
   见下方与 `/tmp/v1.0.2-*.log`）。它把 C2–C10 的脚本可放大分配改为可 catch 的
-  `InternalError: out of memory`；公开 API（4194 promised 不变）、C ABI（223 个导出不变）
+  `InternalError: out of memory`；公开 API（v1.0.2 发布时 4194 promised 不变；此后 S1.4 按
+  单独批准的提案新增 `Gc::try_new`/`GcAllocError`，现为 4197 promised / 1230 internal）、
+  C ABI（223 个导出不变）
   与 test262 数字均不变（内部项 1125 → 1180），C1 `Gc::new` 与 C11/C12 仍是明确的保留
   abort 边界（[`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md)）。
   **1.0.0 仍是第一个稳定版**（发布提交 `0345967`，annotated tag `v1.0.0`，条件 5 于
@@ -23,14 +25,15 @@
   `test/language` **23740/23740，0 失败**，`intl402` **3386/3394**，
   `test/staging` **1348/1384**
 - **1.0 状态（2026-12-25）**：API 已冻结（基线 4194 promised items，
-  `docs/compatibility.md`）；五项关闭条件**已全部关闭**。发布链（第五项）于 2026-12-23
+  `docs/compatibility.md`；S1.4 落地后为 4197 / 1230）；五项关闭条件**已全部关闭**。
+  发布链（第五项）于 2026-12-23
   获授权并完成验证，版本已发布为 `1.0.0`；`1.0.1` 是文档修正 patch；`1.0.2` 是 P5 S1.3
   分配失败边界 patch，三者均已发布并验证。**P5：S0、S1.1–S1.3 已完成，S1 整批验收于
-  2026-12-25 通过；2026-12-28 授权“按计划依次做”后，S1.4 spike 已完成（需公开
-  `Gc::try_new`，本批不实施，见 `docs/api-proposal-gc-try-new.md`），S2 溢出存储已完成
+  2026-12-25 通过；2026-12-28 授权“按计划依次做”后，S1.4 已按提案落地（公开
+  `Gc::try_new`，见 `docs/api-proposal-gc-try-new.md`），S2 溢出存储已完成
   （见 `docs/s2-overflow-design.md` 与 `docs/p5-plan.md` S2 完成记录），S4 test262 重钉
-  试跑与分类已完成、决定**不换 pin**（见 `docs/s4-test262-repin-trial.md`）；S3 仍是提案，
-  未授权。**
+  试跑与分类已完成、决定**不换 pin**（见 `docs/s4-test262-repin-trial.md`）；S3.1/S3.2
+  于 2026-12-29 完成。**
 - 工作树：v1.0.2 发布提交（tag 指向它）之后是记录发布验证的单独文档提交；`main` 与
   `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。1.0.0 时的条件 5 与 1.0.1 的发布记录
   也都是由发布后的文档提交补上，操作相同。
@@ -223,15 +226,21 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 > **v1.0.2（P5 S1.3 分配失败边界 patch）已发布并完成验证；条件 5 已关闭。** 发布门与 1.0 后
 > 事项见 [`docs/p5-plan.md`](docs/p5-plan.md)：S0 已完成；**P5 S1.1–S1.3（分配点清单 + 测试
 > 注入器 + C2–C10 按类修复）已完成，S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布**；
-> 2026-12-28：**S1.4 spike 已完成**（需新增公开 `Gc::try_new`，本批不实施，提案见
-> `docs/api-proposal-gc-try-new.md`）、**S2 已完成**（数组超限索引走 `BTreeMap` 溢出表并纳入
+> 2026-12-28：**S1.4 已按提案落地**（公开 `Gc::try_new` + `GcAllocError`，引擎改走隐藏
+> `try_*` / `Interp::box_alloc`，分配失败是可 catch 的 `InternalError: out of memory`；
+> `docs/api-surface.txt` 重录为 **4197 promised / 1230 internal**，SHA-256 `2ead0513…`；
+> 残余 abort 边界见 `docs/s1-allocation-inventory.md` C1）、**S2 已完成**（数组超限索引走
+> `BTreeMap` 溢出表并纳入
 > heap 记账；N=16000 高索引写入 1816 ms → 23 ms，`--memory-limit` 现在会抛可 catch 的
 > `InternalError: out of memory`；`test/built-ins` 18406/18406、`test/language` 23740/23740
 > 不变，bench ① 14/14 通过、③ exit 4 同两条历史豁免）、**S4 试跑与分类已完成，不换 pin**
-> （新 checkout `3bdf15a6`：built-ins 18490/18506、language 23893/23895，7 条真失败待单独
-> 立项修，其中 `substr` 的 `length` 转换缺陷含一个脚本可触发的 panic；
-> `docs/s4-test262-repin-trial.md`）。**S3（可选 feature clippy 矩阵 + `Interp::execute`
-> 体积守卫）仍是提案，未授权。** 没有版本号变更或发布动作。
+> （新 checkout `3bdf15a6`：built-ins 18490/18506、language 23893/23895；分类出 7 条真失败，
+> 其中 `substr` 的 `length` 转换缺陷含一个脚本可触发的 panic；
+> `docs/s4-test262-repin-trial.md`）。**2026-12-29：S3.1（四个 feature 组合的 clippy + CI
+> `clippy-features` 矩阵 job）与 S3.2（`Interp::execute` 体积守卫，硬门禁）已完成**，并
+> 按用户决定修掉了 S4 的 7 条真失败（四处改动 + `tests/s4_fixes.rs`；同一 checkout 重跑
+> built-ins 18497/18506、language 23893/23895，逐用例只有那 7 条 FAIL→PASS；**仍不换
+> pin**）——见 `docs/p5-plan.md` S3 / S4 记录。没有版本号变更或发布动作。
 >
 > M13 与 M14（0/A–F）都已收口——`built-ins/Temporal` 4626/4626、
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**。余下 **8** 条，**全部**是
@@ -255,9 +264,9 @@ S2（对 11 条低于 0.25× 的用例做成本测量并给 go/no-go，v0.29.19 
 
 1.0.0 的发布门（条件 5）已完成并关闭；S0 完成记录与 S1–S4 提案见
 [`docs/p5-plan.md`](docs/p5-plan.md)；**S1.1–S1.3 已完成（C2–C10 全部修复并注入验证），
-S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布；2026-12-28 授权后 S1.4 spike、S2 与 S4
-试跑/分类也已完成（S2 已实现，S1.4 提案不实施，S4 决定不换 pin）；S3 仍是提案，未授权，
-不自动开始**。下面讨论的缺口仍不进这份提案。
+S1 整批验收于 2026-12-25 通过并随 v1.0.2 发布；2026-12-28 授权后 S1.4（已落地 `Gc::try_new`）、
+S2 与 S4 试跑/分类也已完成（S2 已实现，S4 决定不换 pin）；S3.1 与 S3.2 于 2026-12-29 完成。**
+下面讨论的缺口仍不进这份提案。
 
 **分母里没有失败可聚了**——`test/language` 23740/23740。所以这一节从「修什么」变成
 「还能往哪儿走」，以及「哪些东西不许动」。
@@ -768,7 +777,7 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 | 下一轮修什么、为什么这么排 | [`docs/plan-next.md`](docs/plan-next.md)（**已标为历史排期表**，当前的排期看 `docs/m13-plan.md` / `docs/m14-plan.md`） |
 | **M13 的 `Temporal` 工期与门禁** | [`docs/m13-plan.md`](docs/m13-plan.md)（A 期 537/538、门禁 95%；§10.6 是工期实测与估计相反的那一段） |
 | **M14 的 `Intl` 工期、分期门禁、area 归属** | [`docs/m14-plan.md`](docs/m14-plan.md)（§5.6 写明"只看目录名会分错"——64 条 `DateTimeFormat` 失败属于 M13） |
-| **承诺面（哪些 pub 项算 API）** | [`docs/api-surface.txt`](docs/api-surface.txt)（4194 promised / 1125 internal），生成与校验是 `scripts/api-surface.py --check` |
+| **承诺面（哪些 pub 项算 API）** | [`docs/api-surface.txt`](docs/api-surface.txt)（4197 promised / 1230 internal；1.0.0 时为 4194/1125，S1.4 新增 `Gc::try_new`/`GcAllocError`），生成与校验是 `scripts/api-surface.py --check` |
 | Windows 方案的每一步与验收口径 | [`docs/m16-plan.md`](docs/m16-plan.md)（方案 C；§6 第 3 条与 §9.1 是口径） |
 | 宿主层缺口（`std`/`os`） | [`docs/test262-status.md`](docs/test262-status.md) §4.37 / §4.38；测试头注释见 `crates/quickjs-host/tests/` |
 | `std`/`os` 怎么设计的、fd 多路为什么分层 | [`docs/m9-plan.md`](docs/m9-plan.md) |
@@ -932,10 +941,16 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   每类完成后的记录见
   [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) 与
   [`docs/p5-plan.md`](docs/p5-plan.md)。
-- [x] **P5 S1.4：`Gc::new` 对象图 spike**（2026-12-28）—— 完成，结论是需要新增公开
-  `Gc::try_new`（约 692 个构造点），**本批不实施**，提案见
-  [`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md)、记录见
-  [`docs/s1.4-gc-spike.md`](docs/s1.4-gc-spike.md)。
+- [x] **P5 S1.4：`Gc::new` 对象图 spike 与实施**（2026-12-28）—— spike 结论是需要新增公开
+  `Gc::try_new`（约 692 个构造点），见
+  [`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md) 与
+  [`docs/s1.4-gc-spike.md`](docs/s1.4-gc-spike.md)；同日按提案批准落地：`Gc::try_new` +
+  `GcAllocError` + `Heap::try_register`（`crates/quickjs-gc/tests/try_new.rs`）、引擎改走
+  隐藏 `try_*` 与 `Interp::box_alloc` → 可 catch 的 `InternalError: out of memory`、
+  `alloc_failure` 新增对象盒拒绝用例、`docs/api-surface.txt` 重录 **4197 promised / 1230
+  internal**（SHA-256 `2ead051333b1e3d087488d379d393186c1159a2d163110de8153291b653a6476`）。
+  残余 abort 边界（total helper、`Drop for Gc`/`Heap::collect` 的 C11）见
+  [`docs/s1-allocation-inventory.md`](docs/s1-allocation-inventory.md) C1 行。
 - [x] **P5 S2：大索引数组溢出存储**（2026-12-28）—— `ObjectData.overflow: BTreeMap<u32, Property>`
   用于 `>= ARRAY_ELEMENT_LIMIT` 的数组索引，读写删/枚举/截断/`seal`/`freeze` 全部走溢出表，
   新建条目按 `OVERFLOW_ENTRY_BYTES` 计入 heap 与 `-d` 报告；新增
@@ -945,11 +960,23 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   built-ins 18490/18506、language 23893/23895，0 回退；分类出 7 条真失败、11 条两边都失败、
   12 条新增 SKIP；**决定不换 pin**（仍为 `380d42b7`），见
   [`docs/s4-test262-repin-trial.md`](docs/s4-test262-repin-trial.md)。
-- [ ] **P5 S3 提案**（[`docs/p5-plan.md`](docs/p5-plan.md)）：可选 feature clippy 矩阵与
-  `Interp::execute` 体积守卫，尚未授权。
-- [ ] **S4 的 7 条真失败修复**（单独决定）：`substr` `length` 转换（含 panic）、
-  `groupBy` 的 `IteratorClose`、`Iterator.prototype.drop` 取值时机、Array `Reflect.set`
-  不可扩展返回值；未授权。
+- [x] **P5 S3：可选 feature clippy 矩阵与 `Interp::execute` 体积守卫**（2026-12-29）——
+  S3.1 修掉只在 `intl`/`temporal` 下出现的告警，`check.sh` 跑四个组合、CI 新增
+  `clippy-features` 矩阵 job；S3.2 新增 `scripts/execute-size.py` + 基线
+  `scripts/execute-size.txt`（release `qjs` 里 `execute_instruction` 44163 / `execute_bytecode`
+  10406 / `execute_fused` 2766 / `execute` 471 字节，rustc 1.100.1，容差 +2%，超限 exit 1
+  并打印旧值/新值/如何重录）。记录见 [`docs/p5-plan.md`](docs/p5-plan.md) S3 完成记录。
+- [x] **P5 S4：7 条真失败修复**（2026-12-29，用户决定顺手修；**仍不换 pin**，基线
+  checkout/基线文件/跳过判据都没动）——四处改动：`substr` 的 `length` 用
+  `ToIntegerOrInfinity` 并夹取（修 `''.substr(0,{valueOf(){throw}})` 不转换与
+  `'abc'.substr(1, Infinity)` 的 panic）、`set_property_with_key_receiver_aware` 改
+  `JsResult<bool>` 让 `Reflect.set` 对不可扩展数组答 `false`、`Object|Map.groupBy` 的
+  回调/`ToPropertyKey` 抛错走 `IfAbruptCloseIterator`、`Iterator.prototype.drop` 用
+  `iterator_step_without_value` 不读被丢弃结果的 `value`。新增
+  `crates/quickjs-pure/tests/s4_fixes.rs`（4 个测试）。隔离 checkout `3bdf15a6` 重跑：
+  built-ins **18497/18506**（9 FAIL 全为两边都失败）、language **23893/23895**（2 FAIL
+  仍为两边都失败），逐用例只有那 7 条 `FAIL → PASS`。记录见
+  [`docs/p5-plan.md`](docs/p5-plan.md) “S4 真失败修复”。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见
@@ -1080,8 +1107,15 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `property:method-call` 0.15×、`global:write` 0.20×。NFR-2 的 0.15× 阶段 14/14 于
   v0.29.18 完成；距离 0.25× 的 11 条由 P4 S2 测量，v0.29.19 判 no-go、S3 未授权，见
   `docs/p4-plan.md` 与 `docs/requirements.md` §4
-- [ ] **`Interp::execute` 的体积预算**（§6.5e（2））：它没有测试守着。往循环体里加东西
-  之后，`--assert` 里"不相干的用例慢 5%"是唯一的信号，而它要被单独跑
+- [x] ~~**`Interp::execute` 的体积预算**（§6.5e（2））~~ —— 2026-12-29 P5 S3.2 落地硬门禁：
+  `scripts/execute-size.py` + `scripts/execute-size.txt`，量 release `qjs` 里
+  `Interp::{execute, execute_bytecode, execute_fused, execute_instruction}` 的 ELF 符号
+  字节数（rustc 1.100.1：471 / 10406 / 2766 / 44163，重复构建逐字节相同；nightly 1.102
+  漂 ~−0.9%；容差 +2%）。灵敏度实测：`fast_field_get` 改 `#[inline(always)]` 让
+  `execute_bytecode` +729（+7.0%，v0.17.47 的形状），`Nop` 臂体加一段真实代码 +53，
+  无关改动 0。超限 exit 1 并打印旧值/新值/差值/百分比与 `--record` 说明；`nm` 缺失或
+  二进制无符号时大声跳过。**往循环体里加代码后先跑它**，它只量体积；速度是否真的变了仍
+  只能靠 `bench.sh` ①③ 与 `perf stat` 指令数
 - [x] ~~**凡按元素个数循环的 builtin 都缺 `check_memory_limit()`**~~ —— v0.25.0 补完
   （`Array`/`TypedArray`/`String` 十几个方法，见上面那条）。剩下的长尾是**没有**按元素
   个数循环、但一次分配很大的地方（`String.prototype.replace` 的展开、`JSON.stringify`

@@ -467,15 +467,9 @@ fn category_candidates(
         id: DataIdentifierBorrowed::for_marker_attributes_and_locale(&attributes, &data_locale),
         ..Default::default()
     };
-    let core = load_marker(
-        request.clone(),
-        &operands(plural),
-        locale,
-        category,
-        Marker::Core,
-    );
+    let core = load_marker(request, &operands(plural), locale, category, Marker::Core);
     let extended = load_marker(
-        request.clone(),
+        request,
         &operands(plural),
         locale,
         category,
@@ -508,7 +502,7 @@ fn load_marker(
             $(
                 if let Ok(response) = <icu::experimental::provider::Baked as DataProvider<$ty>>::load(
                     &icu::experimental::provider::Baked,
-                    request.clone(),
+                    request,
                 ) {
                     let elements = response.payload.get();
                     let pattern = match plural_rules(locale) {

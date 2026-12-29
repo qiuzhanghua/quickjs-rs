@@ -32,7 +32,7 @@ use crate::value::Value;
 pub fn build(interp: &mut Interp<'_>) -> JsResult<Value> {
     // `$performThen` exists only while the prelude runs: it captures the helper into a
     // closure variable, and the global is gone afterwards so no script can see it.
-    let helper = interp.new_native("$performThen", 3, perform_then_helper);
+    let helper = interp.box_alloc(interp.try_new_native("$performThen", 3, perform_then_helper))?;
     let global = interp.realm.global.clone();
     global.define_data("$performThen", Value::Object(helper));
     let evaluated = interp.eval_builtin_bytecode(builtin_bytecode::ASYNC_FROM_SYNC);

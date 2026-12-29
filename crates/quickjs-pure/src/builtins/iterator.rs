@@ -496,7 +496,7 @@ fn helper(
         .iterator_helper_proto
         .clone()
         .ok_or_else(|| interp.type_error("iterator helpers are not installed"))?;
-    let object = interp.new_object(Some(proto));
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     let hidden = |value: Value| Property::with_attributes(value, true, false);
     object.define(SOURCE, hidden(source.object));
     object.define(SOURCE_NEXT, hidden(source.next));
@@ -707,9 +707,24 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
             let source = stored_source(&object, interp)?;
             let mut left = read_hidden(interp, &object, REMAINING)?.to_number();
             while left > 0.0 {
-                if step_source(interp, &object, &source)?.is_none() {
+                // §27.1.5.2 step 11.b: the dropped results go through `IteratorStep`, not
+                // `IteratorStepValue` — `value` is never read off them. A throwing `next`
+                // still propagates untouched, which `step_source` does by marking the
+                // helper done when the *iterator itself* fails.
+                if !matches!(&source.next, Value::Object(function) if function.is_callable()) {
                     write_hidden(&object, DONE, Value::Bool(true));
-                    return Ok(done_result(interp));
+                    return Err(interp.type_error("not a function"));
+                }
+                match interp.iterator_step_without_value(&source) {
+                    Ok(true) => {
+                        write_hidden(&object, DONE, Value::Bool(true));
+                        return Ok(done_result(interp));
+                    }
+                    Ok(false) => {}
+                    Err(signal) => {
+                        write_hidden(&object, DONE, Value::Bool(true));
+                        return Err(signal);
+                    }
                 }
                 left -= 1.0;
             }
@@ -792,7 +807,7 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 write_hidden(&object, DONE, Value::Bool(true));
                 return Ok(done_result(interp));
             }
-            let array = interp.new_array(items);
+            let array = interp.box_alloc(interp.try_new_array(items))?;
             Ok(value_result(interp, Value::Object(array)))
         }
         KIND_WINDOWS => {
@@ -836,9 +851,9 @@ fn helper_step(interp: &mut Interp<'_>, this: &Value, _args: &[Value]) -> JsResu
                 }
             }
             let buffer = interp.try_clone_slice(&items)?;
-            let stored = interp.new_array(buffer);
+            let stored = interp.box_alloc(interp.try_new_array(buffer))?;
             write_hidden(&object, BUFFER, Value::Object(stored));
-            let window = interp.new_array(items);
+            let window = interp.box_alloc(interp.try_new_array(items))?;
             Ok(value_result(interp, Value::Object(window)))
         }
         KIND_CONCAT => zip_next_concat(interp, &object),
@@ -1034,7 +1049,7 @@ fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult
         // A **null** prototype, not `Object.prototype`: the result is a plain record whose
         // keys come from script data, so inheriting anything would let a key like
         // `toString` collide with a method.
-        let entry = interp.new_object(None);
+        let entry = interp.box_alloc(interp.try_new_object(None))?;
         for (index, value) in values.into_iter().enumerate() {
             let Some(name) = names.get(index).cloned() else {
                 continue;
@@ -1052,7 +1067,7 @@ fn zip_next(interp: &mut Interp<'_>, object: &JsObject, keyed: bool) -> JsResult
         }
         Value::Object(entry)
     } else {
-        let array = interp.new_array(values);
+        let array = interp.box_alloc(interp.try_new_array(values))?;
         Value::Object(array)
     };
     Ok(value_result(interp, result))
@@ -1347,7 +1362,9 @@ fn to_array(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<V
     while let Some(value) = step(interp, &record)? {
         interp.try_push(&mut items, value)?;
     }
-    Ok(Value::Object(interp.new_array(items)))
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(items))?,
+    ))
 }
 
 fn for_each(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1482,7 +1499,7 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
             }
         }
     }
-    Ok(interp.string(parts.join(&separator)))
+    interp.box_alloc(interp.try_string(parts.join(&separator)))
 }
 
 fn includes(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1620,7 +1637,7 @@ fn into_iterator(interp: &mut Interp<'_>, value: Value) -> JsResult<Value> {
         .iterator_wrap_proto
         .clone()
         .ok_or_else(|| interp.type_error("iterator helpers are not installed"))?;
-    let object = interp.new_object(Some(proto));
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     object.define(
         SOURCE,
         Property::with_attributes(record.object, true, false),
@@ -1753,9 +1770,9 @@ fn concat(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
     }
     let helper = iterator_object(interp, KIND_CONCAT)?;
     if let Value::Object(object) = &helper {
-        let list = interp.new_array(items);
+        let list = interp.box_alloc(interp.try_new_array(items))?;
         write_hidden(object, LIST, Value::Object(list));
-        let method_list = interp.new_array(methods);
+        let method_list = interp.box_alloc(interp.try_new_array(methods))?;
         write_hidden(object, LIST_METHODS, Value::Object(method_list));
         write_hidden(object, CURSOR, Value::Int(0));
         write_hidden(object, CURSOR_INNER, Value::Undefined);
@@ -1773,7 +1790,7 @@ fn iterator_object(interp: &mut Interp<'_>, kind: i32) -> JsResult<Value> {
         .iterator_helper_proto
         .clone()
         .ok_or_else(|| interp.type_error("iterator helpers are not installed"))?;
-    let object = interp.new_object(Some(proto));
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     write_hidden(&object, KIND, Value::Int(kind));
     write_hidden(&object, DONE, Value::Bool(false));
     Ok(Value::Object(object))
@@ -1942,7 +1959,9 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
             // Kept as a `Value` so a symbol key stays a symbol in the result object.
             let key_value = match &key {
                 crate::object::PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
-                crate::object::PropertyKey::String(text) => interp.string_wtf8(text.clone()),
+                crate::object::PropertyKey::String(text) => {
+                    interp.box_alloc(interp.try_string_wtf8(text.clone()))?
+                }
             };
             interp.try_push(&mut keys, key_value)?;
         }
@@ -1990,7 +2009,7 @@ fn write_zip_states(interp: &mut Interp<'_>, object: &JsObject, states: &[i32]) 
     for state in states {
         interp.try_push(&mut values, Value::Int(*state))?;
     }
-    let array = interp.new_array(values);
+    let array = interp.box_alloc(interp.try_new_array(values))?;
     write_hidden(object, ZIP_STATES, Value::Object(array));
     Ok(())
 }
@@ -2067,13 +2086,13 @@ fn finish_zip(
     let helper = iterator_object(interp, kind)?;
     if let Value::Object(object) = &helper {
         let flat = pack_records(interp, &records)?;
-        let list = interp.new_array(flat);
+        let list = interp.box_alloc(interp.try_new_array(flat))?;
         write_hidden(object, LIST, Value::Object(list));
         write_hidden(object, MODE, Value::Int(mode));
-        let pads = interp.new_array(pads);
+        let pads = interp.box_alloc(interp.try_new_array(pads))?;
         write_hidden(object, PADDING, Value::Object(pads));
         if let Some(keys) = keys {
-            let keys = interp.new_array(keys);
+            let keys = interp.box_alloc(interp.try_new_array(keys))?;
             write_hidden(object, KEYS, Value::Object(keys));
         }
     }
@@ -2157,7 +2176,7 @@ fn unpack_records(
 
 /// §27.1.3.1's getter: `"Iterator"`, whatever the receiver is.
 fn iterator_tag_getter(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    Ok(interp.string("Iterator"))
+    interp.box_alloc(interp.try_string("Iterator"))
 }
 
 /// §27.1.3.1's setter: `SetterThatIgnoresPrototypeProperties`.

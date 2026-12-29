@@ -74,8 +74,16 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         None => interp.realm.promise_proto.clone(),
     };
     let promise = Interp::make_promise_object(interp.heap, proto);
-    let resolve = interp.builtin_function("", 1, Callable::PromiseResolve(promise.clone()));
-    let reject = interp.builtin_function("", 1, Callable::PromiseReject(promise.clone()));
+    let resolve = interp.box_alloc(interp.try_builtin_function(
+        "",
+        1,
+        Callable::PromiseResolve(promise.clone()),
+    ))?;
+    let reject = interp.box_alloc(interp.try_builtin_function(
+        "",
+        1,
+        Callable::PromiseReject(promise.clone()),
+    ))?;
     let reject_value = Value::Object(reject.clone());
     // Step 9–10: a throw from the executor goes to the *resolving function*, not to the state
     // machine directly — so it is a no-op once the executor has already settled the promise by
@@ -119,7 +127,7 @@ fn then(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
     let (result, resolve, reject) = interp.new_promise_capability_for(&species)?;
     // The user's handlers ride on the shims rather than on `perform_then`, because
     // `perform_then` settles the engine's own derived promise — which nobody can see here.
-    let fulfilled = interp.builtin_function(
+    let fulfilled = interp.box_alloc(interp.try_builtin_function(
         "",
         1,
         Callable::ThenShim {
@@ -128,8 +136,8 @@ fn then(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
             reject: reject.clone(),
             fulfilled: true,
         },
-    );
-    let rejected = interp.builtin_function(
+    ))?;
+    let rejected = interp.box_alloc(interp.try_builtin_function(
         "",
         1,
         Callable::ThenShim {
@@ -138,7 +146,7 @@ fn then(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
             reject,
             fulfilled: false,
         },
-    );
+    ))?;
     interp.perform_then(
         &promise,
         Some(Value::Object(fulfilled)),
@@ -193,7 +201,7 @@ fn finally(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
         return interp.call_value(then, this, vec![on_finally.clone(), on_finally]);
     }
     let callback = callable(args.first());
-    let on_fulfilled = interp.builtin_function(
+    let on_fulfilled = interp.box_alloc(interp.try_builtin_function(
         "",
         1,
         Callable::FinallyShim {
@@ -201,8 +209,8 @@ fn finally(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
             fulfilled: true,
             constructor: constructor.clone(),
         },
-    );
-    let on_rejected = interp.builtin_function(
+    ))?;
+    let on_rejected = interp.box_alloc(interp.try_builtin_function(
         "",
         1,
         Callable::FinallyShim {
@@ -210,7 +218,7 @@ fn finally(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
             fulfilled: false,
             constructor,
         },
-    );
+    ))?;
     // `Invoke(promise, "then", «thenFinally, catchFinally»)`: the `then` read is observable
     // — `rejected-observable-then-calls-PromiseResolve` replaces it and counts the calls.
     let then = interp.read_field(&this, "then")?;
@@ -342,8 +350,8 @@ fn perform_combinator(
     let iterator = interp.get_iterator(iterable)?;
     // The results array is `ArrayCreate(0)` grown per element, not a species array: the
     // spec builds it with the intrinsic, so a species override cannot change it.
-    let results = interp.new_array(Vec::new());
-    let state = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let results = interp.box_alloc(interp.try_new_array(Vec::new()))?;
+    let state = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     // `remainingElementsCount`, and it starts at **1**, not 0: the reference's initial 1 is
     // its own "the loop is still running" marker and is removed after the loop. Starting at
     // 0 made a synchronous settle during the first attach reach 0 and resolve early —
@@ -367,7 +375,7 @@ fn perform_combinator(
     state.define_data("kind", Value::Int(kind_value));
     // `alreadyCalled` per element, as a plain array: index `i` is true once element `i` has
     // settled, and the second settlement of one element is ignored.
-    let done = interp.new_array(Vec::new());
+    let done = interp.box_alloc(interp.try_new_array(Vec::new()))?;
     state.define_data("done", Value::Object(done));
     let mut index = 0usize;
     loop {
@@ -404,25 +412,29 @@ fn perform_combinator(
             //   function the thenable receives by identity);
             // * `allSettled` needs a per-element function on **both** sides — every
             //   element reports its own outcome.
-            let per_element = |interp: &mut Interp<'_>, fulfilled: bool| {
-                interp.builtin_function(
-                    "",
-                    1,
-                    Callable::CombinatorSettle {
-                        state: state.clone(),
-                        index,
-                        fulfilled,
-                    },
-                )
-            };
+            let per_element =
+                |interp: &mut Interp<'_>, fulfilled: bool| -> JsResult<Gc<JsObject>> {
+                    let result = interp.try_builtin_function(
+                        "",
+                        1,
+                        Callable::CombinatorSettle {
+                            state: state.clone(),
+                            index,
+                            fulfilled,
+                        },
+                    );
+                    interp.box_alloc(result)
+                };
             let (on_fulfilled, on_rejected) = match kind {
                 // `all` creates the *fulfilled* element function and shares the reject;
                 // `any` is the mirror image — shared resolve, per-element rejected.
-                CombinatorKind::All => (Value::Object(per_element(interp, true)), reject.clone()),
-                CombinatorKind::Any => (resolve.clone(), Value::Object(per_element(interp, false))),
+                CombinatorKind::All => (Value::Object(per_element(interp, true)?), reject.clone()),
+                CombinatorKind::Any => {
+                    (resolve.clone(), Value::Object(per_element(interp, false)?))
+                }
                 _ => (
-                    Value::Object(per_element(interp, true)),
-                    Value::Object(per_element(interp, false)),
+                    Value::Object(per_element(interp, true)?),
+                    Value::Object(per_element(interp, false)?),
                 ),
             };
             interp.invoke_then(next_promise, on_fulfilled, on_rejected)
@@ -514,9 +526,9 @@ fn perform_keyed(
     // `keys` and `values` are parallel arrays, exactly as the reference builds them: the
     // keys are collected once so the result object's order is the input's order, not the
     // order the elements happen to settle in (`key-order-preserved.js`).
-    let keys = interp.new_array(Vec::new());
-    let values = interp.new_array(Vec::new());
-    let state = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let keys = interp.box_alloc(interp.try_new_array(Vec::new()))?;
+    let values = interp.box_alloc(interp.try_new_array(Vec::new()))?;
+    let state = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     state.define_data("remaining", Value::Int(1));
     state.define_data("keys", Value::Object(keys.clone()));
     state.define_data("results", Value::Object(values.clone()));
@@ -530,7 +542,7 @@ fn perform_keyed(
             _ => 4,
         }),
     );
-    let done = interp.new_array(Vec::new());
+    let done = interp.box_alloc(interp.try_new_array(Vec::new()))?;
     state.define_data("done", Value::Object(done));
 
     let mut index = 0usize;
@@ -548,13 +560,13 @@ fn perform_keyed(
                 .unwrap_or(Value::Undefined);
             let key_value = match &key {
                 crate::object::PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
-                other => interp.string(other.as_str().unwrap_or_default()),
+                other => interp.box_alloc(interp.try_string(other.as_str().unwrap_or_default()))?,
             };
             interp.array_alloc(keys.try_array_set(interp.heap, index, key_value))?;
             interp.array_alloc(values.try_array_set(interp.heap, index, Value::Undefined))?;
             let next_promise =
                 interp.call_value(resolve_method.clone(), constructor.clone(), vec![element])?;
-            let fulfilled = interp.builtin_function(
+            let fulfilled = interp.box_alloc(interp.try_builtin_function(
                 "",
                 1,
                 Callable::CombinatorSettle {
@@ -562,9 +574,9 @@ fn perform_keyed(
                     index,
                     fulfilled: true,
                 },
-            );
+            ))?;
             let rejected = if kind == CombinatorKind::AllSettledKeyed {
-                Value::Object(interp.builtin_function(
+                Value::Object(interp.box_alloc(interp.try_builtin_function(
                     "",
                     1,
                     Callable::CombinatorSettle {
@@ -572,7 +584,7 @@ fn perform_keyed(
                         index,
                         fulfilled: false,
                     },
-                ))
+                ))?)
             } else {
                 // `Promise.allKeyed` rejects the result outright, so the rejection handler
                 // *is* the capability's reject — there is no per-element wrapper to build.
@@ -692,7 +704,8 @@ fn with_resolvers(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
         Value::Object(promise) => promise,
         _ => return Err(interp.type_error("promise capability is not an object")),
     };
-    let result = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let result =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     result.define_data("promise", Value::Object(promise));
     result.define_data("resolve", resolve);
     result.define_data("reject", reject);

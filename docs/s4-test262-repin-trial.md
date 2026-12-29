@@ -80,6 +80,18 @@
 3. 本轮的目标是“回答多了什么、哪些是真 bug”，答案已经完整（上表逐条）。等 7 条真失败
    的修复批次决定并落地后，再单独提出换 pin 与新基线。
 
+## 后续：7 条真失败已修（2026-12-29，仍不换 pin）
+
+用户决定顺手修掉这 7 条；四处改动（`substr` 的 `length` 转换与 panic、`Reflect.set` 对
+不可扩展数组的拒绝、`groupBy` 两处的 `IfAbruptCloseIterator`、`Iterator.prototype.drop`
+不读被丢弃结果的 `value`）与回归测试
+`crates/quickjs-pure/tests/s4_fixes.rs` 的细节见
+[`p5-plan.md`](p5-plan.md) §“S4 真失败修复”。同一隔离 checkout `3bdf15a6` 重跑：
+`test/built-ins` **18497/18506**（9 FAIL，全是“两边都失败”的 9 条；真失败 7 → 0）、
+`test/language` **23893/23895**（2 FAIL，仍是参考实现同败的 label-set 两条），逐用例
+diff 只有那 7 条 `FAIL → PASS`。**pin 仍为 `380d42b73e`**，本文件上面两节记录的试跑
+数字（18490/18506、23893/23895）按当时日期保留；是否换 pin 仍是单独的决定。
+
 ## 复现
 
 ```sh

@@ -107,13 +107,17 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     let fallback = interp.realm.segmenter_proto.clone();
     let object = match &fallback {
         Some(proto) => interp.new_ctor_instance(proto.clone())?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(locale));
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(locale))?,
+    );
     interp.internal_set(
         &object,
         SLOT_GRANULARITY,
-        interp.string(granularity.as_str()),
+        interp.box_alloc(interp.try_string(granularity.as_str()))?,
     );
     Ok(Value::Object(object))
 }
@@ -241,13 +245,13 @@ fn segment(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Val
     // §18.3.3 step 3: `ToString(string)` that keeps the code units — a `Symbol` is a
     // `TypeError`, and `undefined` becomes the String `"undefined"` (`segment-tostring.js`).
     let text = interp.checked_to_wtf8(&arg(args, 0))?;
-    let text = interp.string_wtf8(text);
+    let text = interp.box_alloc(interp.try_string_wtf8(text))?;
     let proto = interp
         .realm
         .segments_proto
         .clone()
         .ok_or_else(|| interp.type_error("Intl.Segmenter.prototype is missing"))?;
-    let segments = interp.new_object(Some(proto));
+    let segments = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     interp.internal_set(&segments, SLOT_SEGMENTS_SEGMENTER, this);
     interp.internal_set(&segments, SLOT_SEGMENTS_STRING, text);
     Ok(Value::Object(segments))
@@ -308,7 +312,7 @@ fn segments_iterator(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> J
         .segment_iterator_proto
         .clone()
         .ok_or_else(|| interp.type_error("Intl.Segmenter.prototype is missing"))?;
-    let iterator = interp.new_object(Some(proto));
+    let iterator = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     interp.internal_set(&iterator, SLOT_ITERATOR_SEGMENTS, Value::Object(segments));
     interp.internal_set(&iterator, SLOT_ITERATOR_INDEX, Value::Int(0));
     Ok(Value::Object(iterator))
@@ -428,11 +432,15 @@ fn to_integer_or_infinity(interp: &mut Interp<'_>, value: &Value) -> JsResult<f6
 /// (`verifyProperty(options, "lineBreakStyle", undefined)` with `hasOwnProperty` false).
 fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (locale, granularity) = this_segmenter(interp, &this)?;
-    let resolved = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let resolved =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     let put = |name: &str, value: Value| {
         resolved.define(name, Property::with_attributes(value, true, true));
     };
-    put("locale", interp.string(locale));
-    put("granularity", interp.string(granularity.as_str()));
+    put("locale", interp.box_alloc(interp.try_string(locale))?);
+    put(
+        "granularity",
+        interp.box_alloc(interp.try_string(granularity.as_str()))?,
+    );
     Ok(Value::Object(resolved))
 }

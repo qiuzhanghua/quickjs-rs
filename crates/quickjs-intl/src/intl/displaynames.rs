@@ -57,6 +57,7 @@ pub enum Type {
 impl Type {
     /// Parse the option's string value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Option<Type> {
         match text {
             "language" => Some(Type::Language),
@@ -97,6 +98,7 @@ pub enum Style {
 impl Style {
     /// Parse the option's string value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Option<Style> {
         match text {
             "long" => Some(Style::Long),
@@ -140,6 +142,7 @@ pub enum Fallback {
 impl Fallback {
     /// Parse the option's string value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Option<Fallback> {
         match text {
             "code" => Some(Fallback::Code),
@@ -170,6 +173,7 @@ pub enum LanguageDisplay {
 impl LanguageDisplay {
     /// Parse the option's string value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Option<LanguageDisplay> {
         match text {
             "dialect" => Some(LanguageDisplay::Dialect),
@@ -238,6 +242,7 @@ impl DisplayNames {
     /// The `Result` is for the ICU4X data load; with `compiled_data` it cannot fail for a
     /// well-formed locale, and the binding treats a failure as "no names" rather than as an
     /// error the script can see.
+    #[allow(clippy::result_unit_err)]
     pub fn try_new(locale: &str, options: Options) -> Result<Self, ()> {
         let Ok(parsed) = locale.parse::<Locale>() else {
             return Err(());

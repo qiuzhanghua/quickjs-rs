@@ -333,19 +333,19 @@ impl DateTimeFormatterBundle {
     pub fn resolved(&self) -> ResolvedFields {
         let components = self.components();
         let fields = ResolvedFields {
-            weekday: components.weekday.map(|width| text_name(width)),
-            era: components.era.map(|width| text_name(width)),
-            year: components.year.map(|width| year_name(width)),
-            month: components.month.map(|width| month_name(width)),
-            day: components.day.map(|width| day_name(width)),
+            weekday: components.weekday.map(text_name),
+            era: components.era.map(text_name),
+            year: components.year.map(year_name),
+            month: components.month.map(month_name),
+            day: components.day.map(day_name),
             // ICU4X 2.4 has no flexible day period, so the component bag never reports one.
             // The request is what is left, and it is what `resolvedOptions` should echo.
             day_period: self.options.day_period,
-            hour: components.hour.map(|width| numeric_name(width)),
-            minute: components.minute.map(|width| numeric_name(width)),
-            second: components.second.map(|width| numeric_name(width)),
-            fractional_second_digits: components.subsecond.map(|width| fraction_digits(width)),
-            time_zone_name: components.time_zone_name.map(|width| zone_name(width)),
+            hour: components.hour.map(numeric_name),
+            minute: components.minute.map(numeric_name),
+            second: components.second.map(numeric_name),
+            fractional_second_digits: components.subsecond.map(fraction_digits),
+            time_zone_name: components.time_zone_name.map(zone_name),
             // §11.3.2 step 5: `hourCycle`/`hour12` exist only when the pattern has an hour,
             // and in `dateStyle`-only mode there is none. An explicitly resolved cycle is
             // reported as-is: ICU4X has no `h24` (it formats it as `h23`), so reading the

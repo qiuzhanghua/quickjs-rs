@@ -96,7 +96,7 @@ fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
     // uses, so `typeof f.format` is `"function"`, `f.format.name` is `"bound format"`, and
     // `f.format(1)` works with any `this`. Building a plain closure instead would make
     // `f.format.call(null, 1)` a `TypeError`, which the suite checks.
-    let target = interp.new_native("", 1, format_call);
+    let target = interp.box_alloc(interp.try_new_native("", 1, format_call))?;
     let bound = interp.new_bound(Value::Object(target), this, Vec::new())?;
     // §15.3.3: the bound function's `name` is `""` and its `length` is `1` — both are
     // asserted by `format-function-name.js` / `format-function-length.js`, and neither is
@@ -107,7 +107,10 @@ fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
     // three attributes, and `format-function-property-order.js` asserts `length` is
     // defined **before** `name`.
     bound.define("length", Property::configurable_only(Value::Int(1)));
-    bound.define("name", Property::configurable_only(interp.string("")));
+    bound.define(
+        "name",
+        Property::configurable_only(interp.box_alloc(interp.try_string(""))?),
+    );
     Ok(Value::Object(bound))
 }
 
@@ -134,7 +137,7 @@ fn format_call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
             &intl_options,
             &symbols,
         );
-        return Ok(interp.string(out.text));
+        return interp.box_alloc(interp.try_string(out.text));
     }
     // A **String** keeps its decimal precision: `ToIntlMathematicalValue` parses it into a
     // mathematical value rather than a double, so `format("123.44501")` sees `123.44501` and
@@ -150,12 +153,12 @@ fn format_call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
                 &intl_options,
                 &symbols,
             );
-            return Ok(interp.string(out.text));
+            return interp.box_alloc(interp.try_string(out.text));
         }
     }
     let number = interp.to_js_number(&arg(args, 0))?;
     let text = format_value(interp, &locale, &options, number)?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// Split a decimal string into its sign and its unsigned digits, rejecting anything that is
@@ -198,8 +201,13 @@ fn supported_locales_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -
 fn construct(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (tag, options) = read_options(interp, arg(args, 0), arg(args, 1))?;
 
-    let object = interp.new_object(interp.realm.number_format_proto.clone());
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(tag));
+    let object =
+        interp.box_alloc(interp.try_new_object(interp.realm.number_format_proto.clone()))?;
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(tag))?,
+    );
     interp.internal_set(&object, SLOT_OPTIONS, Value::Object(options));
     chain_number_format(interp, object, this)
 }
@@ -432,7 +440,7 @@ pub(super) fn read_options(
 ) -> JsResult<(String, Gc<JsObject>)> {
     // §9.2.1: `CanonicalizeLocaleList` runs before the options bag is touched at all.
     let requested = canonicalize_locale_list(interp, locales)?;
-    let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let bag = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     let holder = match &options {
         Value::Undefined => None,
         Value::Object(object) => Some(object.clone()),
@@ -450,7 +458,11 @@ pub(super) fn read_options(
     let (tag, numbering_system) = resolve_locale(interp, &requested, requested_nu)?;
     bag.define(
         "numberingSystem",
-        Property::with_attributes(interp.string(numbering_system), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(numbering_system))?,
+            true,
+            true,
+        ),
     );
 
     // §15.5.1 `SetNumberFormatUnitOptions`. The order inside it is observable: `currency` is
@@ -471,7 +483,11 @@ pub(super) fn read_options(
         }
         bag.define(
             "currency",
-            Property::with_attributes(interp.string(text.to_ascii_uppercase()), true, true),
+            Property::with_attributes(
+                interp.box_alloc(interp.try_string(text.to_ascii_uppercase()))?,
+                true,
+                true,
+            ),
         );
     }
     if style_name == "currency" && bag.own_property("currency").is_none() {
@@ -498,7 +514,7 @@ pub(super) fn read_options(
         }
         bag.define(
             "unit",
-            Property::with_attributes(interp.string(text), true, true),
+            Property::with_attributes(interp.box_alloc(interp.try_string(text))?, true, true),
         );
     }
     if style_name == "unit" && bag.own_property("unit").is_none() {
@@ -723,7 +739,11 @@ fn resolve_digit_options(
 
     bag.define(
         SLOT_ROUNDING_TYPE,
-        Property::with_attributes(interp.string(rounding_type), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(rounding_type))?,
+            true,
+            true,
+        ),
     );
     Ok(())
 }
@@ -786,7 +806,7 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
                 // The two lower-case spellings are *valid* input that resolve to the
                 // notation-dependent default, so they are kept verbatim and mapped later
                 // (in `resolvedOptions` / `to_intl_options`) where the notation is known.
-                "true" | "false" => return Ok(interp.string(text)),
+                "true" | "false" => return interp.box_alloc(interp.try_string(text)),
                 // An empty string is the falsy-string case, not a bad enum value.
                 "" => return Ok(Value::Bool(false)),
                 _ => {
@@ -795,7 +815,7 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
                     )));
                 }
             };
-            return Ok(interp.string(normalised.unwrap_or_default()));
+            return interp.box_alloc(interp.try_string(normalised.unwrap_or_default()));
         }
         // `ToBoolean` is the next test, and it is what makes `0`/`null`/`""` mean "no
         // grouping" rather than an error.
@@ -821,7 +841,7 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
                 allowed.join(", ")
             )));
         }
-        return Ok(interp.string(text));
+        return interp.box_alloc(interp.try_string(text));
     }
 
     match name {
@@ -836,7 +856,7 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
                     interp.range_error(format!("{text:?} is not a well-formed currency code"))
                 );
             }
-            Ok(interp.string(text.to_ascii_uppercase()))
+            interp.box_alloc(interp.try_string(text.to_ascii_uppercase()))
         }
         // `numberingSystem` and `unit` are `GetOption(…, "string", empty, undefined)`: the
         // *type* is unchecked but the *value* is not. `unit`'s grammar check needs the value
@@ -849,11 +869,11 @@ fn read_one(interp: &mut Interp<'_>, name: &str, value: Value) -> JsResult<Value
                     "{text:?} is not a valid Unicode numbering system type"
                 )));
             }
-            Ok(interp.string(text))
+            interp.box_alloc(interp.try_string(text))
         }
         "unit" => {
             let text = interp.to_string_strict(&value)?;
-            Ok(interp.string(text))
+            interp.box_alloc(interp.try_string(text))
         }
         // The numeric digit options, each with its own bounds. `SetNumberFormatDigitOptions`
         // reads them through `GetNumberOption`, which is a `ToNumber` followed by a
@@ -915,7 +935,8 @@ fn bounded(
 /// the conditionality part of the contract, not cosmetic.
 fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (locale, options) = this_number_format(interp, &this)?;
-    let resolved = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let resolved =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
 
     if !cfg!(feature = "intl") {
         return Ok(Value::Object(resolved));
@@ -944,11 +965,10 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     let put = |key: &str, value: Value| {
         resolved.define(key, Property::with_attributes(value, true, true));
     };
-    let put_text = |key: &str, value: &str| {
-        resolved.define(
-            key,
-            Property::with_attributes(interp.string(value), true, true),
-        );
+    let put_text = |interp: &mut Interp<'_>, key: &str, value: &str| -> JsResult<()> {
+        let value = interp.box_alloc(interp.try_string(value))?;
+        resolved.define(key, Property::with_attributes(value, true, true));
+        Ok(())
     };
     let put_number = |key: &str, value: f64| {
         resolved.define(
@@ -957,15 +977,16 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
         );
     };
 
-    put_text("locale", &locale);
+    put_text(interp, "locale", &locale)?;
     // The resolved numbering system, not the symbol table's: `ResolveLocale` is what the spec
     // reports, and a locale whose default is `latn` must answer `latn` even if the symbols
     // came from elsewhere.
     put_text(
+        interp,
         "numberingSystem",
         &text("numberingSystem").unwrap_or_else(|| "latn".into()),
-    );
-    put_text("style", style_name(&number_options));
+    )?;
+    put_text(interp, "style", style_name(&number_options))?;
 
     // Style-specific keys, in §15.3.4's order (currency before unit).
     match &number_options.style {
@@ -974,16 +995,16 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
             display,
             sign,
         } => {
-            put_text("currency", code);
-            put_text("currencyDisplay", currency_display_name(*display));
-            put_text("currencySign", currency_sign_name(*sign));
+            put_text(interp, "currency", code)?;
+            put_text(interp, "currencyDisplay", currency_display_name(*display))?;
+            put_text(interp, "currencySign", currency_sign_name(*sign))?;
         }
         quickjs_intl::intl::number::Style::Unit {
             identifier,
             display,
         } => {
-            put_text("unit", identifier);
-            put_text("unitDisplay", unit_display_name(*display));
+            put_text(interp, "unit", identifier)?;
+            put_text(interp, "unitDisplay", unit_display_name(*display))?;
         }
         quickjs_intl::intl::number::Style::Decimal | quickjs_intl::intl::number::Style::Percent => {
         }
@@ -1034,17 +1055,18 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     };
     match data("useGrouping") {
         Some(Value::Bool(false)) => put("useGrouping", Value::Bool(false)),
-        Some(Value::Bool(true)) => put_text("useGrouping", "always"),
+        Some(Value::Bool(true)) => put_text(interp, "useGrouping", "always")?,
         Some(Value::String(s)) => {
             let text = s.to_string_lossy().into_owned();
             match text.as_str() {
-                "true" | "false" => put_text("useGrouping", default_grouping),
-                _ => put_text("useGrouping", &text),
+                "true" | "false" => put_text(interp, "useGrouping", default_grouping)?,
+                _ => put_text(interp, "useGrouping", &text)?,
             }
         }
-        _ => put_text("useGrouping", default_grouping),
+        _ => put_text(interp, "useGrouping", default_grouping)?,
     }
     put_text(
+        interp,
         "notation",
         match number_options.notation {
             quickjs_intl::intl::number::options::Notation::Standard => "standard",
@@ -1052,18 +1074,20 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
             quickjs_intl::intl::number::options::Notation::Engineering => "engineering",
             quickjs_intl::intl::number::options::Notation::Compact => "compact",
         },
-    );
+    )?;
     // Only for `compact`; `compactDisplay.js` asserts the key is *absent* otherwise.
     if matches!(
         number_options.notation,
         quickjs_intl::intl::number::options::Notation::Compact
     ) {
         put_text(
+            interp,
             "compactDisplay",
             &text("compactDisplay").unwrap_or_else(|| "short".into()),
-        );
+        )?;
     }
     put_text(
+        interp,
         "signDisplay",
         match number_options.sign_display {
             quickjs_intl::intl::number::options::SignDisplay::Auto => "auto",
@@ -1072,13 +1096,14 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
             quickjs_intl::intl::number::options::SignDisplay::ExceptZero => "exceptZero",
             quickjs_intl::intl::number::options::SignDisplay::Negative => "negative",
         },
-    );
+    )?;
     // `Intl.NumberFormatV3`: always present, so the key order tail matches `allKeys`.
     put_number(
         "roundingIncrement",
         number("roundingIncrement").unwrap_or(1.0),
     );
     put_text(
+        interp,
         "roundingMode",
         match number_options.rounding_mode {
             quickjs_intl::intl::number::options::RoundingMode::Ceil => "ceil",
@@ -1091,19 +1116,21 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
             quickjs_intl::intl::number::options::RoundingMode::HalfTrunc => "halfTrunc",
             quickjs_intl::intl::number::options::RoundingMode::HalfEven => "halfEven",
         },
-    );
+    )?;
     put_text(
+        interp,
         "roundingPriority",
         match rounding_type.as_str() {
             "morePrecision" => "morePrecision",
             "lessPrecision" => "lessPrecision",
             _ => "auto",
         },
-    );
+    )?;
     put_text(
+        interp,
         "trailingZeroDisplay",
         &text("trailingZeroDisplay").unwrap_or_else(|| "auto".into()),
-    );
+    )?;
 
     let _ = put;
     Ok(Value::Object(resolved))
@@ -1231,10 +1258,10 @@ fn format_range(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     check_range(interp, start, end)?;
     if start == end {
         let text = format_value(interp, &locale, &options, start)?;
-        return Ok(interp.string(text));
+        return interp.box_alloc(interp.try_string(text));
     }
     let (text, _) = format_pair(interp, &locale, &options, start, end)?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 fn format_range_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1338,7 +1365,9 @@ pub(super) fn format_parts(
         .iter()
         .map(|part| part_object(interp, part_kind(part.kind), &part.value))
         .collect();
-    Ok(Value::Object(interp.new_array(elements)))
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(elements))?,
+    ))
 }
 
 /// `formatToParts` for a number given as an **exact decimal string**.
@@ -1367,7 +1396,9 @@ pub(super) fn format_parts_from_decimal(
         .iter()
         .map(|part| part_object(interp, part_kind(part.kind), &part.value))
         .collect();
-    Ok(Value::Object(interp.new_array(elements)))
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(elements))?,
+    ))
 }
 
 #[cfg(not(feature = "intl"))]
@@ -1378,9 +1409,9 @@ fn format_parts_from_decimal(
     _negative: bool,
     digits: &str,
 ) -> JsResult<Value> {
-    Ok(Value::Object(
-        interp.new_array(vec![part_object(interp, "integer", digits)]),
-    ))
+    Ok(Value::Object(interp.box_alloc(interp.try_new_array(
+        vec![part_object(interp, "integer", digits)],
+    ))?))
 }
 
 #[cfg(not(feature = "intl"))]
@@ -1390,11 +1421,9 @@ fn format_parts(
     _options: &Value,
     number: f64,
 ) -> JsResult<Value> {
-    Ok(Value::Object(interp.new_array(vec![part_object(
-        interp,
-        "integer",
-        &number.to_string(),
-    )])))
+    Ok(Value::Object(interp.box_alloc(interp.try_new_array(
+        vec![part_object(interp, "integer", &number.to_string())],
+    ))?))
 }
 
 fn part_object(interp: &mut Interp<'_>, kind: &str, value: &str) -> Value {
@@ -1432,7 +1461,10 @@ fn format_pair(
     for part in &second.parts {
         elements.push(part_object(interp, part_kind(part.kind), &part.value));
     }
-    Ok((text, Value::Object(interp.new_array(elements))))
+    Ok((
+        text,
+        Value::Object(interp.box_alloc(interp.try_new_array(elements))?),
+    ))
 }
 
 #[cfg(not(feature = "intl"))]
@@ -1446,7 +1478,10 @@ fn format_pair(
     let separator = "\u{2013}";
     let text = format!("{start}{separator}{end}");
     let elements = vec![part_object(interp, "literal", &text)];
-    Ok((text, Value::Object(interp.new_array(elements))))
+    Ok((
+        text,
+        Value::Object(interp.box_alloc(interp.try_new_array(elements))?),
+    ))
 }
 
 #[cfg(feature = "intl")]

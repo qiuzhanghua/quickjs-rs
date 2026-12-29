@@ -80,18 +80,30 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     let fallback = interp.realm.list_format_proto.clone();
     let object = match &fallback {
         Some(proto) => interp.new_ctor_instance(proto.clone())?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
-    let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let bag = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     bag.define(
         "type",
-        Property::with_attributes(interp.string(type_.as_str()), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(type_.as_str()))?,
+            true,
+            true,
+        ),
     );
     bag.define(
         "style",
-        Property::with_attributes(interp.string(style.as_str()), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(style.as_str()))?,
+            true,
+            true,
+        ),
     );
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(locale));
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(locale))?,
+    );
     interp.internal_set(&object, SLOT_OPTIONS, Value::Object(bag));
     Ok(Value::Object(object))
 }
@@ -263,7 +275,7 @@ fn format(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     let (locale, type_, style) = this_list_format(interp, &this)?;
     let list = string_list_from_iterable(interp, &arg(args, 0))?;
     let text = quickjs_intl::intl::list::format_to_string(&locale, type_, style, &list);
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// §13.3.4 `Intl.ListFormat.prototype.formatToParts`.
@@ -271,39 +283,54 @@ fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
     let (locale, type_, style) = this_list_format(interp, &this)?;
     let list = string_list_from_iterable(interp, &arg(args, 0))?;
     let parts = quickjs_intl::intl::list::format(&locale, type_, style, &list);
-    let elements: Vec<Value> = parts
-        .into_iter()
-        .map(|part| {
-            let object = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let mut elements: Vec<Value> = Vec::new();
+    for part in parts {
+        {
+            let object =
+                interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
             object.define(
                 "type",
                 Property::with_attributes(
-                    interp.string(if part.element { "element" } else { "literal" }),
+                    interp.box_alloc(interp.try_string(if part.element {
+                        "element"
+                    } else {
+                        "literal"
+                    }))?,
                     true,
                     true,
                 ),
             );
             object.define(
                 "value",
-                Property::with_attributes(interp.string(part.value), true, true),
+                Property::with_attributes(
+                    interp.box_alloc(interp.try_string(part.value))?,
+                    true,
+                    true,
+                ),
             );
-            Value::Object(object)
-        })
-        .collect();
-    Ok(Value::Object(interp.new_array(elements)))
+            elements.push(Value::Object(object));
+        }
+    }
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_array(elements))?,
+    ))
 }
 
 /// §13.3.5 `Intl.ListFormat.prototype.resolvedOptions`.
 fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (locale, type_, style) = this_list_format(interp, &this)?;
-    let resolved = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let resolved =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     // §13.3.5's table, in order (`resolvedOptions/order.js`), every key
     // `{writable: true, enumerable: true, configurable: true}`.
     let put = |name: &str, value: Value| {
         resolved.define(name, Property::with_attributes(value, true, true));
     };
-    put("locale", interp.string(locale));
-    put("type", interp.string(type_.as_str()));
-    put("style", interp.string(style.as_str()));
+    put("locale", interp.box_alloc(interp.try_string(locale))?);
+    put("type", interp.box_alloc(interp.try_string(type_.as_str()))?);
+    put(
+        "style",
+        interp.box_alloc(interp.try_string(style.as_str()))?,
+    );
     Ok(Value::Object(resolved))
 }

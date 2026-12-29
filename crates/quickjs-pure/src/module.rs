@@ -710,7 +710,7 @@ impl<'a> Interp<'a> {
             .map(|meta| (**meta).clone())
             .unwrap_or_default();
         let closure_vars = code.closure_vars.clone();
-        let compiled = Gc::new(self.heap, CompiledCode::new(code));
+        let compiled = self.box_alloc(Gc::try_new(self.heap, CompiledCode::new(code)))?;
         // One cell per closure variable. A lexical binding starts in its dead zone and a
         // `var` as `undefined`; an import's cell is *replaced* during linking by the
         // exporter's, which is what makes it live.
@@ -721,10 +721,10 @@ impl<'a> Interp<'a> {
             } else {
                 Value::Undefined
             };
-            cells.push(self.new_cell(initial));
+            cells.push(self.box_alloc(self.try_new_cell(initial))?);
         }
         let dependencies = vec![None; meta.requests.len()];
-        let record = Gc::new(
+        let record = self.box_alloc(Gc::try_new(
             self.heap,
             ModuleRecord::new(ModuleInner {
                 name: name.to_string(),
@@ -749,7 +749,7 @@ impl<'a> Interp<'a> {
                 import_meta: None,
                 star_cells: BTreeMap::new(),
             }),
-        );
+        ))?;
         self.install_import_meta(&record)?;
         // And the binding `import.meta` actually reads. The object is per *module*, so it
         // has to reach every function compiled into this body through a closure variable
@@ -796,7 +796,7 @@ impl<'a> Interp<'a> {
                         self.make_error("InternalError", "JSON.parse is not installed"),
                     ));
                 };
-                let text = self.string(&text);
+                let text = self.box_alloc(self.try_string(&text))?;
                 match self.call_value(parse, Value::Object(json), vec![text]) {
                     Ok(value) => value,
                     Err(Signal::Throw(reason)) => {
@@ -813,7 +813,7 @@ impl<'a> Interp<'a> {
                 // Taken as UTF-8 with replacement: a text file that is not valid UTF-8
                 // still has to become a string.
                 let text = String::from_utf8_lossy(&loaded.source).to_string();
-                self.string(&text)
+                self.box_alloc(self.try_string(&text))?
             }
             ModuleKind::Bytes => {
                 let numbers: Vec<Value> = loaded
@@ -821,7 +821,7 @@ impl<'a> Interp<'a> {
                     .iter()
                     .map(|byte| Value::Int(*byte as i32))
                     .collect();
-                let elements = self.new_array(numbers);
+                let elements = self.box_alloc(self.try_new_array(numbers))?;
                 let Some(Value::Object(ctor)) = self.global_value("Uint8Array") else {
                     return Err(Signal::Throw(
                         self.make_error("InternalError", "Uint8Array is not installed"),
@@ -837,8 +837,8 @@ impl<'a> Interp<'a> {
                 unreachable!("handled by `compile_module_record`")
             }
         };
-        let cell = self.new_cell(value.clone());
-        let record = Gc::new(
+        let cell = self.box_alloc(self.try_new_cell(value.clone()))?;
+        let record = self.box_alloc(Gc::try_new(
             self.heap,
             ModuleRecord::new(ModuleInner {
                 name: loaded.name.clone(),
@@ -872,7 +872,7 @@ impl<'a> Interp<'a> {
                 import_meta: None,
                 star_cells: BTreeMap::new(),
             }),
-        );
+        ))?;
         Ok(record)
     }
 
@@ -891,8 +891,8 @@ impl<'a> Interp<'a> {
         // `ToString` cannot find a `toString` through a prototype. Giving it
         // `Object.prototype` (as this did) made that conversion succeed and the import ask
         // for a module named "[object Object]".
-        let meta = self.new_object(None);
-        let url = self.string(record.with(|r| r.url.clone()));
+        let meta = self.box_alloc(self.try_new_object(None))?;
+        let url = self.box_alloc(self.try_string(record.with(|r| r.url.clone())))?;
         // Only the two properties the reference defines; a script can add its own.
         meta.define_data("url", url);
         meta.define_data("main", Value::Bool(false));
@@ -1091,7 +1091,7 @@ impl<'a> Interp<'a> {
         } else {
             self.module_namespace(module)?
         };
-        let cell = self.new_cell(namespace);
+        let cell = self.box_alloc(self.try_new_cell(namespace))?;
         module.with_mut(|r| r.star_cells.insert(key.to_string(), cell.clone()));
         Ok(cell)
     }
@@ -1270,7 +1270,7 @@ impl<'a> Interp<'a> {
                         });
                     }
                     let namespace = self.star_namespace(module, name)?;
-                    let cell = self.new_cell(namespace);
+                    let cell = self.box_alloc(self.try_new_cell(namespace))?;
                     module.with_mut(|r| r.star_cells.insert(name.to_string(), cell.clone()));
                     return Ok(Resolution::Cell {
                         cell,
@@ -1424,7 +1424,7 @@ impl<'a> Interp<'a> {
         // `null` and `ns instanceof Object` is `false`, which test262 asserts directly in
         // both namespace families. Handing it `object_proto` also leaked every `Object.prototype`
         // member into the namespace, so `ns.hasOwnProperty` answered a function.
-        let namespace = self.new_object(None);
+        let namespace = self.box_alloc(self.try_new_object(None))?;
         namespace.set_module_namespace();
         // The object is published **before** it is filled, because its own contents can name
         // it: `export * as ns from "./this-very-module.js"` makes the namespace contain
@@ -1472,11 +1472,11 @@ impl<'a> Interp<'a> {
         // one says "Deferred Module" — the one visible difference between the two objects,
         // and what a test can use to tell them apart.
         let tag_key = self.realm.well_known_key(WellKnown::ToStringTag);
-        let tag = self.string(if deferred {
+        let tag = self.box_alloc(self.try_string(if deferred {
             "Deferred Module"
         } else {
             "Module"
-        });
+        }))?;
         namespace.define_key(&tag_key, Property::with_attributes(tag, false, false));
         self.object_prevent_extensions(&namespace)?;
         if deferred {

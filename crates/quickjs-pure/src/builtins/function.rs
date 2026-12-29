@@ -200,13 +200,20 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         // function's `name` has, so `verifyConfigurable(Function(), 'name')` passes
         // (`instance-name`). `with_attributes(value, false, false)` ties `configurable` to
         // `writable` and made it non-configurable.
-        object.define("name", Property::name_or_length(interp.string("anonymous")));
+        object.define(
+            "name",
+            Property::name_or_length(interp.box_alloc(interp.try_string("anonymous"))?),
+        );
         // §20.2.1.1 step 27: the text `toString` must report is **synthesised**, not the
         // source we compiled. The parameters and body are joined with a newline before `)`
         // and around the body, which is what `Function.js` compares against verbatim —
         // comments included, because they are part of the strings the caller passed.
         let text = dynamic_source_text("function", &params, &body);
-        interp.internal_set(object, "_source_text", interp.string(text));
+        interp.internal_set(
+            object,
+            "_source_text",
+            interp.box_alloc(interp.try_string(text))?,
+        );
     }
     Ok(function)
 }
@@ -300,7 +307,10 @@ fn bind(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         _ => String::new(),
     };
     let text = format!("bound {name}");
-    bound.define("name", Property::name_or_length(interp.string(text)));
+    bound.define(
+        "name",
+        Property::name_or_length(interp.box_alloc(interp.try_string(text))?),
+    );
     Ok(Value::Object(bound))
 }
 
@@ -369,9 +379,9 @@ fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<
     // a native, bound or host function has no source behind it, and those are exactly
     // the ones the spec lets answer the `[native code]` form.
     if let Some(text) = source_text(interp, &this)? {
-        return Ok(interp.string(text));
+        return interp.box_alloc(interp.try_string(text));
     }
-    Ok(interp.string(format!("function {name}() {{\n    [native code]\n}}")))
+    interp.box_alloc(interp.try_string(format!("function {name}() {{\n    [native code]\n}}")))
 }
 
 /// The original source text of a script function, if it was compiled from source.
@@ -444,7 +454,7 @@ fn declaration_position(this: &Value) -> Option<(Option<String>, u32, u32)> {
 /// `Function.prototype.fileName`.
 fn file_name(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     Ok(match declaration_position(&this) {
-        Some((Some(name), _, _)) => interp.string(name),
+        Some((Some(name), _, _)) => interp.box_alloc(interp.try_string(name))?,
         _ => Value::Undefined,
     })
 }

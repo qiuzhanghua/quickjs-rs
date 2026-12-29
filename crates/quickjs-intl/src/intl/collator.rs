@@ -99,6 +99,7 @@ impl Sensitivity {
 
     /// Parse a `GetOption`-validated value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         Some(match value {
             "base" => Self::Base,
@@ -148,6 +149,7 @@ impl CaseFirst {
 
     /// Parse a `GetOption`-validated value (or a `-u-kf-` keyword).
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         Some(match value {
             "upper" => Self::Upper,

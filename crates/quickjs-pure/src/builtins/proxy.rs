@@ -55,19 +55,21 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
         return Err(interp.type_error("Proxy must be called with new"));
     }
     let (target, handler) = target_and_handler(interp, args)?;
-    Ok(Value::Object(interp.new_proxy(target, handler)))
+    Ok(Value::Object(
+        interp.box_alloc(interp.try_new_proxy(target, handler))?,
+    ))
 }
 
 /// `Proxy.revocable(target, handler)` → `{ proxy, revoke }`.
 fn revocable(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let (target, handler) = target_and_handler(interp, args)?;
-    let proxy = interp.new_proxy(target, handler);
+    let proxy = interp.box_alloc(interp.try_new_proxy(target, handler))?;
     // The revoke function holds the *same* slots the proxy reads, so clearing them here is
     // what makes the proxy inert — and drops the collector's edge to the target and the
     // handler, which is the point of revoking at all.
     let slots = proxy.proxy_state().expect("a proxy was just built");
-    let revoke = interp.new_revoker(slots);
-    let result = interp.new_object(None);
+    let revoke = interp.box_alloc(interp.try_new_revoker(slots))?;
+    let result = interp.box_alloc(interp.try_new_object(None))?;
     result.define_data("proxy", Value::Object(proxy));
     result.define_data("revoke", Value::Object(revoke));
     Ok(Value::Object(result))

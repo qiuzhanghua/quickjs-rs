@@ -318,8 +318,8 @@ fn set_this_date_value(interp: &mut Interp<'_>, this: &Value, value: f64) -> Res
 /// A fresh object with the Date class tag, used by `new Date` and by the
 /// function-call form.
 fn new_date(interp: &mut Interp<'_>, proto: Gc<JsObject>, value: f64) -> JsResult<Value> {
-    let object = interp.new_object(Some(proto));
-    interp.internal_set(&object, CLASS, interp.string("Date"));
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
+    interp.internal_set(&object, CLASS, interp.box_alloc(interp.try_string("Date"))?);
     interp.internal_set(&object, VALUE, Value::Float(value));
     Ok(Value::Object(object))
 }
@@ -331,7 +331,7 @@ fn new_date(interp: &mut Interp<'_>, proto: Gc<JsObject>, value: f64) -> JsResul
 /// `class MyDate extends Date` work later.
 fn install_value(interp: &mut Interp<'_>, this: &Value, value: f64) -> JsResult<Value> {
     if let Value::Object(object) = this {
-        interp.internal_set(object, CLASS, interp.string("Date"));
+        interp.internal_set(object, CLASS, interp.box_alloc(interp.try_string("Date"))?);
         interp.internal_set(object, VALUE, Value::Float(value));
         return Ok(this.clone());
     }
@@ -926,7 +926,7 @@ fn format_date(interp: &mut Interp<'_>, this: &Value, spec: &Fmt) -> JsResult<Va
             if spec.format == 2 {
                 return Err(interp.range_error("Date value is NaN"));
             }
-            return Ok(interp.string("Invalid Date"));
+            return interp.box_alloc(interp.try_string("Invalid Date"));
         }
     };
 
@@ -1001,7 +1001,7 @@ fn format_date(interp: &mut Interp<'_>, this: &Value, spec: &Fmt) -> JsResult<Va
             )),
         }
     }
-    Ok(interp.string(out))
+    interp.box_alloc(interp.try_string(out))
 }
 
 // ---------------------------------------------------------------------------

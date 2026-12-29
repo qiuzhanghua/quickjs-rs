@@ -62,6 +62,7 @@ impl Style {
 
     /// Parse a `GetOption`-validated value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         Some(match value {
             "long" => Self::Long,
@@ -93,6 +94,7 @@ impl Numeric {
 
     /// Parse a `GetOption`-validated value.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         Some(match value {
             "always" => Self::Always,
@@ -145,6 +147,7 @@ impl Unit {
 
     /// `SingularRelativeTimeUnit`: accepts the plural spelling as a synonym.
     #[must_use]
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         Some(match value {
             "second" | "seconds" => Self::Second,
@@ -405,9 +408,9 @@ fn partition(text: &str, spans: &[(usize, usize, Part)]) -> Vec<RelativePart> {
         };
         let end = (*end).min(len);
         let start = (*start).min(end);
-        for byte in start..end {
-            if kind[byte].is_none() {
-                kind[byte] = Some(this);
+        for slot in &mut kind[start..end] {
+            if slot.is_none() {
+                *slot = Some(this);
             }
         }
     }

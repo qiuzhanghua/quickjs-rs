@@ -182,7 +182,7 @@ fn key_for(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Va
         ));
     };
     Ok(match symbol.registry_key() {
-        Some(key) => interp.string(key),
+        Some(key) => interp.box_alloc(interp.try_string(key))?,
         None => Value::Undefined,
     })
 }
@@ -209,7 +209,7 @@ fn this_symbol(interp: &Interp<'_>, this: &Value) -> JsResult<Gc<JsSymbol>> {
 fn description_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let symbol = this_symbol(interp, &this)?;
     Ok(match symbol.description() {
-        Some(text) => interp.string(text),
+        Some(text) => interp.box_alloc(interp.try_string(text))?,
         None => Value::Undefined,
     })
 }
@@ -217,7 +217,7 @@ fn description_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRe
 /// `Symbol.prototype.toString`.
 fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let symbol = this_symbol(interp, &this)?;
-    Ok(interp.string(symbol.to_display_string()))
+    interp.box_alloc(interp.try_string(symbol.to_display_string()))
 }
 
 /// `Symbol.prototype.valueOf`, which answers the symbol itself.

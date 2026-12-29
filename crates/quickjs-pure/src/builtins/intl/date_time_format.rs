@@ -140,12 +140,15 @@ fn format_getter(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
     // getter off the prototype itself is a `TypeError`
     // (`this-value-datetimeformat-prototype.js`).
     this_date_time_format(interp, &this)?;
-    let target = interp.new_native("", 1, format_call);
+    let target = interp.box_alloc(interp.try_new_native("", 1, format_call))?;
     let bound = interp.new_bound(Value::Object(target), this, Vec::new())?;
     // `format-function-{name,length}.js` assert `length` is 1 and `name` is `""`, and
     // `format-function-property-order.js` asserts `length` is defined *before* `name`.
     bound.define("length", Property::configurable_only(Value::Int(1)));
-    bound.define("name", Property::configurable_only(interp.string("")));
+    bound.define(
+        "name",
+        Property::configurable_only(interp.box_alloc(interp.try_string(""))?),
+    );
     Ok(Value::Object(bound))
 }
 
@@ -154,7 +157,7 @@ fn format_call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     // §11.3.3 step 1.a: `date === undefined` means "now".
     let date = arg(args, 0);
     if let Some(text) = format_temporal(interp, &this, &date)? {
-        return Ok(interp.string(text));
+        return interp.box_alloc(interp.try_string(text));
     }
     let value = if matches!(date, Value::Undefined) {
         crate::builtins::date::date_now()
@@ -163,7 +166,7 @@ fn format_call(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult
     };
     let value = time_clip(interp, value)?;
     let text = format_value(interp, &this, value)?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// `ToDateTimeFormattable`'s `Temporal` branch, for the three plain-taking entry points.
@@ -327,10 +330,19 @@ fn create_date_time_format(
 ) -> JsResult<Value> {
     let (tag, bag, zone) = read_options(interp, locales, options)?;
 
-    let object = interp.new_object(interp.realm.date_time_format_proto.clone());
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(tag));
+    let object =
+        interp.box_alloc(interp.try_new_object(interp.realm.date_time_format_proto.clone()))?;
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(tag))?,
+    );
     interp.internal_set(&object, SLOT_OPTIONS, Value::Object(bag));
-    interp.internal_set(&object, SLOT_TIME_ZONE, interp.string(zone.id.clone()));
+    interp.internal_set(
+        &object,
+        SLOT_TIME_ZONE,
+        interp.box_alloc(interp.try_string(zone.id.clone()))?,
+    );
     interp.internal_set(
         &object,
         SLOT_ZONE_OFFSET,
@@ -362,7 +374,7 @@ fn read_options(
         Value::Null => return Err(interp.type_error("options must not be null")),
         _ => Some(interp.object_from(&options)?),
     };
-    let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let bag = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
 
     // (a) `ResolveOptions`: `localeMatcher`, then the two string extension keys.
     let _ = read_enum_option(interp, &holder, "localeMatcher", &["lookup", "best fit"])?;
@@ -430,12 +442,10 @@ fn read_options(
     )?;
 
     // §11.1.2 step 38: styles and explicit fields are mutually exclusive.
-    if date_style.is_some() || time_style.is_some() {
-        if fields.has_any() {
-            return Err(interp.type_error(
-                "dateStyle/timeStyle must not be combined with explicit format components",
-            ));
-        }
+    if (date_style.is_some() || time_style.is_some()) && fields.has_any() {
+        return Err(interp.type_error(
+            "dateStyle/timeStyle must not be combined with explicit format components",
+        ));
     }
 
     let (tag, calendar, numbering, resolved_hc) = resolve_locale(
@@ -451,11 +461,11 @@ fn read_options(
     // the widths from the pattern, so they are not stored.
     bag.define(
         "calendar",
-        Property::with_attributes(interp.string(calendar), true, true),
+        Property::with_attributes(interp.box_alloc(interp.try_string(calendar))?, true, true),
     );
     bag.define(
         "numberingSystem",
-        Property::with_attributes(interp.string(numbering), true, true),
+        Property::with_attributes(interp.box_alloc(interp.try_string(numbering))?, true, true),
     );
     // Only an *explicitly* resolved cycle is stored. When the locale's own clock applies,
     // the pattern decides — and it is what `resolvedOptions` reports — so pre-empting it
@@ -464,7 +474,7 @@ fn read_options(
     if let Some(cycle) = resolved_hc {
         bag.define(
             "hourCycle",
-            Property::with_attributes(interp.string(cycle), true, true),
+            Property::with_attributes(interp.box_alloc(interp.try_string(cycle))?, true, true),
         );
     }
     if let Some(flag) = hour12 {
@@ -476,19 +486,27 @@ fn read_options(
     if let Some(style) = &date_style {
         bag.define(
             "dateStyle",
-            Property::with_attributes(interp.string(style.clone()), true, true),
+            Property::with_attributes(
+                interp.box_alloc(interp.try_string(style.clone()))?,
+                true,
+                true,
+            ),
         );
     }
     if let Some(style) = &time_style {
         bag.define(
             "timeStyle",
-            Property::with_attributes(interp.string(style.clone()), true, true),
+            Property::with_attributes(
+                interp.box_alloc(interp.try_string(style.clone()))?,
+                true,
+                true,
+            ),
         );
     }
     for (name, value) in fields.pairs() {
         bag.define(
             name,
-            Property::with_attributes(interp.string(value), true, true),
+            Property::with_attributes(interp.box_alloc(interp.try_string(value))?, true, true),
         );
     }
     if let Some(digits) = fields.fractional_second_digits {
@@ -532,25 +550,6 @@ impl FormatFields {
             _ => return,
         };
         *slot = value;
-    }
-
-    /// One field's request, by option name. `fractionalSecondDigits` is a count and is not
-    /// reachable through this.
-    fn by_name(&self, name: &str) -> Option<&str> {
-        let slot = match name {
-            "weekday" => &self.weekday,
-            "era" => &self.era,
-            "year" => &self.year,
-            "month" => &self.month,
-            "day" => &self.day,
-            "dayPeriod" => &self.day_period,
-            "hour" => &self.hour,
-            "minute" => &self.minute,
-            "second" => &self.second,
-            "timeZoneName" => &self.time_zone_name,
-            _ => return None,
-        };
-        slot.as_deref()
     }
 
     /// `hasExplicitFormatComponents`.
@@ -872,7 +871,7 @@ fn this_date_time_format(
             interp
                 .internal_get(object, SLOT_OPTIONS)
                 .unwrap_or(Value::Undefined),
-            zone_of(interp, &object),
+            zone_of(interp, object),
         ));
     }
     let symbol = super::number_format::fallback_symbol(interp);
@@ -1032,7 +1031,7 @@ fn to_date_time_options(
     };
     // §20.3.5.2 step 2: `OrdinaryObjectCreate(options)` — the caller's bag becomes the
     // prototype, and `undefined`/`null` becomes `%Object.prototype%`-less.
-    let bag = interp.new_object(holder.clone());
+    let bag = interp.box_alloc(interp.try_new_object(holder.clone()))?;
     let mut need_defaults = true;
     let present = |interp: &mut Interp<'_>, names: &[&str]| -> JsResult<bool> {
         let Some(holder) = &holder else {
@@ -1079,41 +1078,44 @@ fn to_date_time_options(
         need_defaults = false;
     }
     if need_defaults {
-        let fill = |interp: &mut Interp<'_>, bag: &Gc<JsObject>, names: &[&str]| {
+        let fill = |interp: &mut Interp<'_>, bag: &Gc<JsObject>, names: &[&str]| -> JsResult<()> {
             for name in names {
-                bag.define(
-                    name,
-                    Property::with_attributes(interp.string("numeric"), true, true),
-                );
+                let value = interp.box_alloc(interp.try_string("numeric"))?;
+                bag.define(name, Property::with_attributes(value, true, true));
             }
+            Ok(())
         };
         match defaults {
-            Defaults::Date => fill(interp, &bag, &["year", "month", "day"]),
-            Defaults::Time => fill(interp, &bag, &["hour", "minute", "second"]),
+            Defaults::Date => fill(interp, &bag, &["year", "month", "day"])?,
+            Defaults::Time => fill(interp, &bag, &["hour", "minute", "second"])?,
             Defaults::All => {
-                fill(interp, &bag, &["year", "month", "day"]);
-                fill(interp, &bag, &["hour", "minute", "second"]);
+                fill(interp, &bag, &["year", "month", "day"])?;
+                fill(interp, &bag, &["hour", "minute", "second"])?;
             }
             // `Temporal.PlainYearMonth` / `PlainMonthDay`: a year-month has no day to print
             // and a month-day has no year — `default-does-not-include-{day,year}` both say
             // so, and the reference-day `26` of a `PlainYearMonth` must not leak into the
             // default format.
-            Defaults::YearMonth => fill(interp, &bag, &["year", "month"]),
-            Defaults::MonthDay => fill(interp, &bag, &["month", "day"]),
+            Defaults::YearMonth => fill(interp, &bag, &["year", "month"])?,
+            Defaults::MonthDay => fill(interp, &bag, &["month", "day"])?,
             // `Temporal.ZonedDateTime`: the same six fields as `all`, plus the zone name —
             // and the zone name is part of the *defaults*, not an addition, so a lone
             // component (`{year: "numeric"}`) prints no zone at all
             // (`toLocaleString/lone-options-accepted.js` compares against a `Date`).
             Defaults::Zoned => {
-                fill(interp, &bag, &["year", "month", "day"]);
-                fill(interp, &bag, &["hour", "minute", "second"]);
+                fill(interp, &bag, &["year", "month", "day"])?;
+                fill(interp, &bag, &["hour", "minute", "second"])?;
                 // Only when the caller did not ask for a width: an own property here would
                 // shadow the inherited `timeZoneName: "long"`
                 // (`options-timeZoneName-affects-instance-time-zone.js`).
                 if !present(interp, &["timeZoneName"])? {
                     bag.define(
                         "timeZoneName",
-                        Property::with_attributes(interp.string("short"), true, true),
+                        Property::with_attributes(
+                            interp.box_alloc(interp.try_string("short"))?,
+                            true,
+                            true,
+                        ),
                     );
                 }
             }
@@ -1350,7 +1352,7 @@ pub fn format_zoned_for_to_locale_string(
     let bag = to_date_time_options(interp, options, Required::Any, Defaults::Zoned)?;
     bag.define(
         "timeZone",
-        Property::with_attributes(interp.string(time_zone), true, true),
+        Property::with_attributes(interp.box_alloc(interp.try_string(time_zone))?, true, true),
     );
     let object = create_date_time_format(interp, locales, Value::Object(bag))?;
     let (_, resolved, _) = this_date_time_format(interp, &object)?;
@@ -1539,7 +1541,9 @@ fn format_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRe
     };
     let epoch_ms = time_clip(interp, epoch_ms)?;
     let Some(bundle) = bundle_of(&locale, &options) else {
-        return Ok(Value::Object(interp.new_array(Vec::new())));
+        return Ok(Value::Object(
+            interp.box_alloc(interp.try_new_array(Vec::new()))?,
+        ));
     };
     let offset = offset_at(&zone, epoch_ms);
     let Ok(formatted) = bundle.format(&zone, offset, epoch_ms) else {
@@ -1622,7 +1626,7 @@ fn temporal_parts(
 fn format_range(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let (formatted, _) = range_parts(interp, &this, args)?;
     let _ = &formatted;
-    Ok(interp.string(formatted_text(&formatted)))
+    interp.box_alloc(interp.try_string(formatted_text(&formatted)))
 }
 
 fn format_range_to_parts(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1830,12 +1834,12 @@ fn part_object(
 /// `§11.3.2` — `resolvedOptions`.
 fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (locale, options, zone) = this_date_time_format(interp, &this)?;
-    let resolved = interp.new_object(Some(interp.realm.object_proto.clone()));
-    let put_text = |key: &str, value: &str| {
-        resolved.define(
-            key,
-            Property::with_attributes(interp.string(value), true, true),
-        );
+    let resolved =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
+    let put_text = |interp: &mut Interp<'_>, key: &str, value: &str| -> JsResult<()> {
+        let value = interp.box_alloc(interp.try_string(value))?;
+        resolved.define(key, Property::with_attributes(value, true, true));
+        Ok(())
     };
     let text = |name: &str| -> Option<String> {
         match &options {
@@ -1847,17 +1851,19 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
         }
     };
 
-    put_text("locale", &locale);
+    put_text(interp, "locale", &locale)?;
     put_text(
+        interp,
         "calendar",
         &text("calendar").unwrap_or_else(|| "gregory".into()),
-    );
+    )?;
     put_text(
+        interp,
         "numberingSystem",
         &text("numberingSystem").unwrap_or_else(|| "latn".into()),
-    );
+    )?;
     // §11.3.2's table order: `timeZone` comes before `hourCycle`.
-    put_text("timeZone", &zone.id);
+    put_text(interp, "timeZone", &zone.id)?;
 
     let intl_options = to_intl_options(&options);
     let Ok(bundle) =
@@ -1869,7 +1875,7 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
 
     // §11.3.2: `hourCycle`/`hour12` are reported only when the pattern has an hour.
     if let Some(cycle) = fields.hour_cycle {
-        put_text("hourCycle", cycle);
+        put_text(interp, "hourCycle", cycle)?;
         if let Some(hour12) = fields.hour12() {
             resolved.define(
                 "hour12",
@@ -1894,7 +1900,7 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
             ("second", fields.second),
         ] {
             if let Some(value) = value {
-                put_text(name, value);
+                put_text(interp, name, value)?;
             }
         }
         if let Some(digits) = fields.fractional_second_digits {
@@ -1904,14 +1910,14 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
             );
         }
         if let Some(value) = fields.time_zone_name {
-            put_text("timeZoneName", value);
+            put_text(interp, "timeZoneName", value)?;
         }
     }
     if let Some(style) = &intl_options.date_style {
-        put_text("dateStyle", style.as_str());
+        put_text(interp, "dateStyle", style.as_str())?;
     }
     if let Some(style) = &intl_options.time_style {
-        put_text("timeStyle", style.as_str());
+        put_text(interp, "timeStyle", style.as_str())?;
     }
     Ok(Value::Object(resolved))
 }

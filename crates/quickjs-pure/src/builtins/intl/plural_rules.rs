@@ -86,9 +86,13 @@ fn construct(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     let fallback = interp.realm.plural_rules_proto.clone();
     let object = match &fallback {
         Some(proto) => interp.new_ctor_instance(proto.clone())?,
-        None => interp.new_object(None),
+        None => interp.box_alloc(interp.try_new_object(None))?,
     };
-    interp.internal_set(&object, SLOT_LOCALE, interp.string(locale));
+    interp.internal_set(
+        &object,
+        SLOT_LOCALE,
+        interp.box_alloc(interp.try_string(locale))?,
+    );
     interp.internal_set(&object, SLOT_OPTIONS, Value::Object(bag));
     Ok(Value::Object(object))
 }
@@ -111,7 +115,7 @@ fn read_options(
         Value::Null => return Err(interp.type_error("options must not be null")),
         _ => Some(interp.object_from(&options)?),
     };
-    let bag = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let bag = interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
 
     // `ResolveOptions` reads `localeMatcher` first. It has one matcher, so the value is
     // validated and then has no effect — but it is validated, because
@@ -125,7 +129,11 @@ fn read_options(
     };
     bag.define(
         "type",
-        Property::with_attributes(interp.string(rule_type.as_str()), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(rule_type.as_str()))?,
+            true,
+            true,
+        ),
     );
 
     // §17.1.1 step 9: `notation`.
@@ -145,7 +153,11 @@ fn read_options(
     };
     bag.define(
         "notation",
-        Property::with_attributes(interp.string(notation_name(notation)), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(notation_name(notation)))?,
+            true,
+            true,
+        ),
     );
 
     // §17.1.1 step 10: `compactDisplay`. The slot is only set when the notation is
@@ -156,7 +168,8 @@ fn read_options(
         bag.define(
             "compactDisplay",
             Property::with_attributes(
-                interp.string(compact_display.as_deref().unwrap_or("short")),
+                interp
+                    .box_alloc(interp.try_string(compact_display.as_deref().unwrap_or("short")))?,
                 true,
                 true,
             ),
@@ -242,18 +255,26 @@ fn read_options(
     bag.define(
         "roundingMode",
         Property::with_attributes(
-            interp.string(rounding_mode_name(digits.rounding_mode)),
+            interp.box_alloc(interp.try_string(rounding_mode_name(digits.rounding_mode)))?,
             true,
             true,
         ),
     );
     bag.define(
         "roundingPriority",
-        Property::with_attributes(interp.string(digits.rounding_priority), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(digits.rounding_priority))?,
+            true,
+            true,
+        ),
     );
     bag.define(
         "trailingZeroDisplay",
-        Property::with_attributes(interp.string(digits.trailing_zero_display), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(digits.trailing_zero_display))?,
+            true,
+            true,
+        ),
     );
 
     // The rounding *shape* is what `select` needs and what `resolvedOptions` does not
@@ -263,7 +284,11 @@ fn read_options(
     // lives under one name no reported key collides with.
     bag.define(
         "digits",
-        Property::with_attributes(interp.string(digits.shape_name()), true, true),
+        Property::with_attributes(
+            interp.box_alloc(interp.try_string(digits.shape_name()))?,
+            true,
+            true,
+        ),
     );
     let _ = Style::Decimal;
     Ok((tag, bag))
@@ -587,7 +612,8 @@ fn supported_locales_of(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -
 /// §17.3.2 `Intl.PluralRules.prototype.resolvedOptions`.
 fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let (locale, bag) = this_plural_rules(interp, &this)?;
-    let resolved = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let resolved =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
 
     // §17.3.2's table, in order. Every key is `{writable: true, enumerable: true,
     // configurable: true}` — `prototype/resolvedOptions/prop-desc.js` asserts that — and
@@ -595,7 +621,10 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
     let put = |name: &str, value: Value| {
         resolved.define(name, Property::with_attributes(value, true, true));
     };
-    put("locale", interp.string(locale.as_str()));
+    put(
+        "locale",
+        interp.box_alloc(interp.try_string(locale.as_str()))?,
+    );
     for name in ["type", "notation"] {
         let value = bag
             .own_property(name)
@@ -641,7 +670,7 @@ fn resolved_options(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> Js
 fn plural_categories(interp: &mut Interp<'_>, locale: &str, bag: &Gc<JsObject>) -> Value {
     let rule_type = match bag.own_property("type").and_then(|p| p.value) {
         Some(Value::String(text)) => {
-            RuleType::from_str(&text.to_string_lossy().into_owned()).unwrap_or(RuleType::Cardinal)
+            RuleType::from_str(&text.to_string_lossy()).unwrap_or(RuleType::Cardinal)
         }
         _ => RuleType::Cardinal,
     };
@@ -660,14 +689,14 @@ fn select(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Valu
     let value = interp.to_js_number(&arg(args, 0))?;
     // §17.5.2: a non-finite value is "other", without any further work.
     if !value.is_finite() {
-        return Ok(interp.string("other"));
+        return interp.box_alloc(interp.try_string("other"));
     }
     let rules = plural::PluralRules::for_locale(&locale, rule_type_of(&bag));
     let operands = operands_of(&locale, &bag, value);
     let Some(operands) = operands else {
-        return Ok(interp.string("other"));
+        return interp.box_alloc(interp.try_string("other"));
     };
-    Ok(interp.string(plural::category_name(rules.select(&operands))))
+    interp.box_alloc(interp.try_string(plural::category_name(rules.select(&operands))))
 }
 
 /// §17.3.4 `Intl.PluralRules.prototype.selectRange`.
@@ -689,7 +718,7 @@ fn select_range(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     let start_operands = operands_of(&locale, &bag, start);
     let end_operands = operands_of(&locale, &bag, end);
     let (Some(start_operands), Some(end_operands)) = (start_operands, end_operands) else {
-        return Ok(interp.string("other"));
+        return interp.box_alloc(interp.try_string("other"));
     };
     // §17.5.4 step 3: the two ends that format to the same string make the whole range
     // that category.
@@ -697,7 +726,7 @@ fn select_range(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         && start_operands.v == end_operands.v
         && start_operands.f == end_operands.f
         && start_operands.e == end_operands.e;
-    Ok(interp.string(plural::category_name(rules.select_range(
+    interp.box_alloc(interp.try_string(plural::category_name(rules.select_range(
         &start_operands,
         &end_operands,
         same,
@@ -851,7 +880,7 @@ fn magnitude_of(value: f64) -> i32 {
 fn rule_type_of(bag: &Gc<JsObject>) -> RuleType {
     match bag.own_property("type").and_then(|p| p.value) {
         Some(Value::String(text)) => {
-            RuleType::from_str(&text.to_string_lossy().into_owned()).unwrap_or(RuleType::Cardinal)
+            RuleType::from_str(&text.to_string_lossy()).unwrap_or(RuleType::Cardinal)
         }
         _ => RuleType::Cardinal,
     }

@@ -122,34 +122,36 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             arg(args, 0),
             arg(args, 1),
         )?;
-        Ok(interp.string(formatted))
+        interp.box_alloc(interp.try_string(formatted))
     }
     // No `Intl`: §21.1.3.4 falls back to `ToString(value)`, whose arguments are never a radix.
     #[cfg(not(feature = "intl"))]
     {
         let _ = args;
-        Ok(interp.string(number_to_string(value)))
+        interp.box_alloc(interp.try_string(number_to_string(value)))
     }
 }
 
 fn to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let value = number_of(interp, &this)?;
     let radix = match args.first() {
-        None | Some(Value::Undefined) => return Ok(interp.string(number_to_string(value))),
+        None | Some(Value::Undefined) => {
+            return interp.box_alloc(interp.try_string(number_to_string(value)));
+        }
         // `ToNumber`, so a Symbol or a BigInt raises `TypeError` rather than quietly
         // becoming radix 0.
         Some(other) => interp.to_js_number(other)? as u32,
     };
     if radix == 10 {
-        return Ok(interp.string(number_to_string(value)));
+        return interp.box_alloc(interp.try_string(number_to_string(value)));
     }
     if !(2..=36).contains(&radix) {
         return Err(interp.range_error("toString radix must be between 2 and 36"));
     }
     if !value.is_finite() {
-        return Ok(interp.string(number_to_string(value)));
+        return interp.box_alloc(interp.try_string(number_to_string(value)));
     }
-    Ok(interp.string(radix_string(value, radix)))
+    interp.box_alloc(interp.try_string(radix_string(value, radix)))
 }
 
 /// `number.toString(radix)` for a radix other than ten.
@@ -477,18 +479,19 @@ fn to_fixed(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
     }
     let digits = digits as usize;
     if !value.is_finite() {
-        return Ok(interp.string(number_to_string(value)));
+        return interp.box_alloc(interp.try_string(number_to_string(value)));
     }
     // Step 6: at `10^21` and above the fixed notation is abandoned for `ToString(x)`, so
     // `(1e21).toFixed()` is `"1e+21"` and not 22 digits. `-0` keeps no sign, since `x < 0`
     // is false for it.
     if value.abs() >= 1e21 {
-        return Ok(interp.string(number_to_string(value)));
+        return interp.box_alloc(interp.try_string(number_to_string(value)));
     }
     let sign = if value < 0.0 { "-" } else { "" };
     let magnitude = value.abs();
     if magnitude == 0.0 {
-        return Ok(interp.string(format!("{sign}{}", positional("0", 0, digits))));
+        return interp
+            .box_alloc(interp.try_string(format!("{sign}{}", positional("0", 0, digits))));
     }
     let (exact, exponent) = exact_decimal(magnitude);
     // Significant digits that survive the rounding: everything down to `10^-digits`.
@@ -509,7 +512,7 @@ fn to_fixed(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Va
         let (rounded, exponent) = round_significant(&exact, exponent, keep as usize);
         positional(&rounded, exponent, digits)
     };
-    Ok(interp.string(format!("{sign}{text}")))
+    interp.box_alloc(interp.try_string(format!("{sign}{text}")))
 }
 
 fn to_exponential(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -519,7 +522,7 @@ fn to_exponential(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
     let omitted = matches!(args.first(), None | Some(Value::Undefined));
     let digits = to_integer(interp, &arg(args, 0))?;
     if !value.is_finite() {
-        return Ok(interp.string(number_to_string(value)));
+        return interp.box_alloc(interp.try_string(number_to_string(value)));
     }
     // Step 5, again before the value is looked at.
     if !(0..=100).contains(&digits) {
@@ -530,9 +533,9 @@ fn to_exponential(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         // Step 10.a: with no argument, as many digits as the value needs. Both zeroes
         // spell `0e+0`, so the sign of negative zero must not reach the formatter.
         if value == 0.0 {
-            return Ok(interp.string("0e+0".to_string()));
+            return interp.box_alloc(interp.try_string("0e+0".to_string()));
         }
-        return Ok(interp.string(normalise(&format!("{value:e}"))));
+        return interp.box_alloc(interp.try_string(normalise(&format!("{value:e}"))));
     }
     let sign = if value < 0.0 { "-" } else { "" };
     let magnitude = value.abs();
@@ -542,7 +545,7 @@ fn to_exponential(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
             0 => "0".to_string(),
             count => format!("0.{}", "0".repeat(count)),
         };
-        return Ok(interp.string(format!("{sign}{mantissa}e+0")));
+        return interp.box_alloc(interp.try_string(format!("{sign}{mantissa}e+0")));
     }
     let (exact, exponent) = exact_decimal(magnitude);
     let (rounded, exponent) = round_significant(&exact, exponent, digits + 1);
@@ -550,14 +553,14 @@ fn to_exponential(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsRes
         0 => rounded.clone(),
         count => format!("{}.{}", &rounded[..1], &rounded[1..count + 1]),
     };
-    Ok(interp.string(format!("{sign}{mantissa}e{exponent:+}")))
+    interp.box_alloc(interp.try_string(format!("{sign}{mantissa}e{exponent:+}")))
 }
 
 fn to_precision(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value> {
     let value = number_of(interp, &this)?;
     // Step 2: no argument at all means `ToString(x)`, with no conversion and no rounding.
     if matches!(args.first(), None | Some(Value::Undefined)) {
-        return Ok(interp.string(number_to_string(value)));
+        return interp.box_alloc(interp.try_string(number_to_string(value)));
     }
     // Step 3: the precision is converted first, which both `nan` and `infinity` check —
     // `NaN.toPrecision(Symbol())` is a `TypeError`, and the `valueOf` runs exactly once.
@@ -565,7 +568,7 @@ fn to_precision(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
     // Steps 4 and 7: a non-finite value is answered before the range check, so
     // `(Infinity).toPrecision(1000)` is `"Infinity"` rather than a `RangeError`.
     if !value.is_finite() {
-        return Ok(interp.string(number_to_string(value)));
+        return interp.box_alloc(interp.try_string(number_to_string(value)));
     }
     if !(1..=100).contains(&precision) {
         return Err(interp.range_error("toPrecision argument out of range"));
@@ -578,7 +581,7 @@ fn to_precision(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
             1 => "0".to_string(),
             count => format!("0.{}", "0".repeat(count - 1)),
         };
-        return Ok(interp.string(format!("{sign}{text}")));
+        return interp.box_alloc(interp.try_string(format!("{sign}{text}")));
     }
     let (exact, exponent) = exact_decimal(magnitude);
     let (rounded, exponent) = round_significant(&exact, exponent, precision);
@@ -595,7 +598,7 @@ fn to_precision(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResul
         let decimals = (precision as i32 - 1 - exponent).max(0) as usize;
         positional(&rounded, exponent, decimals)
     };
-    Ok(interp.string(format!("{sign}{text}")))
+    interp.box_alloc(interp.try_string(format!("{sign}{text}")))
 }
 
 /// Rewrite Rust's `1e5` as JavaScript's `1e+5`.
@@ -704,7 +707,7 @@ fn boolean_receiver(interp: &Interp<'_>, this: &Value) -> Result<bool, crate::in
 
 fn boolean_to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {
     let value = boolean_receiver(interp, &this)?;
-    Ok(interp.string(if value { "true" } else { "false" }))
+    interp.box_alloc(interp.try_string(if value { "true" } else { "false" }))
 }
 
 fn boolean_value_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Value> {

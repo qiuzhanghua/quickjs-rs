@@ -56,10 +56,12 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
     }
     match arg(args, 0) {
         Value::BigInt(big) => Ok(Value::BigInt(big)),
-        Value::Bool(flag) => Ok(interp.bigint(BigInt::from_i64(if flag { 1 } else { 0 }))),
+        Value::Bool(flag) => {
+            interp.box_alloc(interp.try_bigint(BigInt::from_i64(if flag { 1 } else { 0 })))
+        }
         // A fraction has no exact bigint form, so this is a `RangeError` rather than a
         // truncation — silently dropping the fraction would be the wrong kind of lossy.
-        Value::Int(value) => Ok(interp.bigint(BigInt::from_i64(value as i64))),
+        Value::Int(value) => interp.box_alloc(interp.try_bigint(BigInt::from_i64(value as i64))),
         Value::Float(value) => {
             // Two messages, not one: the reference separates "no exact bigint form"
             // from "no value at all".
@@ -69,12 +71,12 @@ fn constructor(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResul
             if value.fract() != 0.0 {
                 return Err(interp.range_error("cannot convert to BigInt: not an integer"));
             }
-            Ok(interp.bigint(BigInt::from_f64_truncated(value)))
+            interp.box_alloc(interp.try_bigint(BigInt::from_f64_truncated(value)))
         }
         Value::String(text) => {
             let text = text.to_string_lossy();
             let big = string_to_bigint(interp, &text)?;
-            Ok(interp.bigint(big))
+            interp.box_alloc(interp.try_bigint(big))
         }
         // A symbol has no primitive form at all: `to_primitive` hands it straight back, so
         // the recursion below never advanced and `BigInt(Symbol())` overflowed the stack.
@@ -125,7 +127,7 @@ fn to_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
             radix as u32
         }
     };
-    Ok(interp.string(big.to_radix_string(radix)))
+    interp.box_alloc(interp.try_string(big.to_radix_string(radix)))
 }
 
 /// `BigInt.prototype.toLocaleString`, which is `toString(10)` when there is no `Intl`.
@@ -153,12 +155,12 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
             arg(args, 0),
             arg(args, 1),
         )?;
-        Ok(interp.string(formatted))
+        interp.box_alloc(interp.try_string(formatted))
     }
     #[cfg(not(feature = "intl"))]
     {
         let _ = args;
-        Ok(interp.string(big.to_radix_string(10)))
+        interp.box_alloc(interp.try_string(big.to_radix_string(10)))
     }
 }
 
@@ -191,11 +193,11 @@ fn as_int_n(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
     // RangeError instead of letting the allocator abort the process.
     if bits > crate::bigint::MAX_BITS {
         if value.bit_length() < bits {
-            return Ok(interp.bigint(value));
+            return interp.box_alloc(interp.try_bigint(value));
         }
         return Err(interp.range_error("BigInt is too large"));
     }
-    Ok(interp.bigint(value.as_int_n(bits)))
+    interp.box_alloc(interp.try_bigint(value.as_int_n(bits)))
 }
 
 /// `BigInt.asUintN(bits, value)`.
@@ -207,11 +209,11 @@ fn as_uint_n(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     // than allocating it.
     if bits > crate::bigint::MAX_BITS {
         if !value.is_negative() && value.bit_length() <= bits {
-            return Ok(interp.bigint(value));
+            return interp.box_alloc(interp.try_bigint(value));
         }
         return Err(interp.range_error("BigInt is too large"));
     }
-    Ok(interp.bigint(value.as_uint_n(bits)))
+    interp.box_alloc(interp.try_bigint(value.as_uint_n(bits)))
 }
 
 /// `ToBigInt`, which the `as*N` pair needs for their second argument.
@@ -258,7 +260,7 @@ pub fn to_bigint(interp: &mut Interp<'_>, value: &Value) -> JsResult<BigInt> {
 /// `SyntaxError` about the literal.
 pub fn bigint_element(interp: &mut Interp<'_>, value: &Value) -> JsResult<Gc<BigInt>> {
     let big = to_bigint(interp, value)?;
-    Ok(Gc::new(interp.heap, big))
+    interp.box_alloc(Gc::try_new(interp.heap, big))
 }
 
 /// `StringToBigInt`, shared by `BigInt(str)` and `ToBigInt(str)`.

@@ -625,7 +625,7 @@ fn new_uint8(interp: &mut Interp<'_>, bytes: &[u8]) -> JsResult<Gc<JsObject>> {
         .array_buffer_proto
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let buffer = interp.new_object(Some(buffer_proto));
+    let buffer = interp.box_alloc(interp.try_new_object(Some(buffer_proto)))?;
     let mut copy = Vec::new();
     copy.try_reserve_exact(bytes.len())
         .map_err(|_| interp.out_of_memory())?;
@@ -642,7 +642,7 @@ fn new_uint8(interp: &mut Interp<'_>, bytes: &[u8]) -> JsResult<Gc<JsObject>> {
         .get(ElementType::Uint8 as usize)
         .cloned()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let view = interp.new_object(Some(proto));
+    let view = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     view.set_typed_array(
         buffer,
         ElementType::Uint8,
@@ -671,7 +671,7 @@ fn to_base64(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<V
             text.pop();
         }
     }
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// `u8.toHex()`.
@@ -680,7 +680,7 @@ fn to_hex_method(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
     let (offset, length) = uint8_bytes(interp, &object)?;
     let bytes = read_bytes(&object, offset, length).map_err(|_| interp.out_of_memory())?;
     let text = to_hex(&bytes).map_err(|_| interp.out_of_memory())?;
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }
 
 /// `u8.setFromBase64(string[, options])` → `{read, written}`.

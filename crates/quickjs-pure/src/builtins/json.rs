@@ -60,7 +60,7 @@ fn stringify(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
         Value::Object(wrapper) => match interp.internal_get(wrapper, "_value") {
             Some(Value::String(_)) => {
                 let text = interp.to_js_string(&space)?;
-                match interp.string(text) {
+                match interp.box_alloc(interp.try_string(text))? {
                     Value::String(text) => Value::String(text),
                     _ => Value::Undefined,
                 }
@@ -101,7 +101,7 @@ fn stringify(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
         &replacer,
     )? {
         // `undefined`, a function and a symbol serialise to nothing at the top level.
-        true => Ok(interp.string(out.into_string())),
+        true => interp.box_alloc(interp.try_string(out.into_string())),
         false => Ok(Value::Undefined),
     }
 }
@@ -116,7 +116,8 @@ fn make_root_holder(interp: &mut Interp<'_>, value: &Value) -> JsResult<Value> {
     // `Object.prototype[""]` setter must **not** run (`reviver-wrapper` plants one that
     // throws), and the holder inherits `Object.prototype` rather than having a null
     // prototype (`reviver-wrapper` checks `Object.getPrototypeOf(wrapper)`).
-    let holder = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let holder =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     holder.define("", Property::with_attributes(value.clone(), true, true));
     Ok(Value::Object(holder))
 }
@@ -224,7 +225,7 @@ impl Replacer {
         interp.call_value(
             function.clone(),
             holder.clone(),
-            vec![interp.string(key), value.clone()],
+            vec![interp.box_alloc(interp.try_string(key))?, value.clone()],
         )
     }
 }
@@ -253,7 +254,7 @@ fn unwrap_primitive_wrapper(interp: &mut Interp<'_>, value: &Value) -> JsResult<
         Value::Bool(_) | Value::BigInt(_) => Ok(inner),
         Value::String(_) => {
             let text = interp.to_string_strict(&Value::Object(object))?;
-            Ok(interp.string(text))
+            interp.box_alloc(interp.try_string(text))
         }
         Value::Int(_) | Value::Float(_) => {
             let number = interp.to_js_number(&Value::Object(object))?;
@@ -507,7 +508,11 @@ fn call_to_json(interp: &mut Interp<'_>, value: &Value, key: &str) -> JsResult<V
     if !matches!(&method, Value::Object(function) if function.is_callable()) {
         return Ok(value.clone());
     }
-    interp.call_value(method, owner, vec![interp.string(key)])
+    interp.call_value(
+        method,
+        owner,
+        vec![interp.box_alloc(interp.try_string(key))?],
+    )
 }
 
 fn write_array(
@@ -786,10 +791,10 @@ fn raw_json(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
     // `OrdinaryObjectCreate(null)`: a data key called `toString` must not collide with a
     // method, and the suite asserts the prototype is `null` and that `rawJSON` is the only
     // own property.
-    let object = interp.new_object(None);
+    let object = interp.box_alloc(interp.try_new_object(None))?;
     object.define(
         "rawJSON",
-        Property::with_attributes(interp.string(text), true, true),
+        Property::with_attributes(interp.box_alloc(interp.try_string(text))?, true, true),
     );
     // Not a visible property: `[[IsRawJSON]]` has to be unforgeable, or
     // `JSON.isRawJSON({rawJSON: "123"})` would answer `true`.
@@ -974,10 +979,10 @@ fn parse(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Valu
     // A primitive root has no container to carry its source, so it goes on the holder
     // under the empty key — which is the key the reviver sees for the root.
     if value.as_object().is_none() {
-        let table = interp.new_object(None);
-        table.define_data("", interp.string(text.trim()));
+        let table = interp.box_alloc(interp.try_new_object(None))?;
+        table.define_data("", interp.box_alloc(interp.try_string(text.trim()))?);
         interp.internal_set(root, "_json_source", Value::Object(table));
-        let parsed = interp.new_object(None);
+        let parsed = interp.box_alloc(interp.try_new_object(None))?;
         parsed.define_data("", value.clone());
         interp.internal_set(root, "_json_parsed", Value::Object(parsed));
     }
@@ -1080,7 +1085,8 @@ fn internalize_json_property(
     // (§`InternalizeJSONProperty`). The property is created with
     // `CreateDataProperty`-attributes — writable, enumerable, configurable — which the
     // suite checks one by one.
-    let context = interp.new_object(Some(interp.realm.object_proto.clone()));
+    let context =
+        interp.box_alloc(interp.try_new_object(Some(interp.realm.object_proto.clone())))?;
     if value.as_object().is_none()
         && let Some(source) = json_source_of(interp, holder, key)
     {
@@ -1089,7 +1095,11 @@ fn internalize_json_property(
     interp.call_value(
         reviver.clone(),
         Value::Object(holder.clone()),
-        vec![interp.string(key), value, Value::Object(context)],
+        vec![
+            interp.box_alloc(interp.try_string(key))?,
+            value,
+            Value::Object(context),
+        ],
     )
 }
 

@@ -517,7 +517,12 @@ def walk(data):
                 # `()` and `.field` keep a method and a same-named field apart: rust allows
                 # both on one type, and two identical paths in a snapshot are two lines a
                 # reader cannot tell apart.
-                add(f"{path}::{mname}()", mdesc, hidden)
+                #
+                # `is_doc_hidden(member)` matters on its own: `#[doc(hidden)]` on one method
+                # is how the engine's `try_*` constructors stay out of the promise while
+                # their total counterparts remain in it. Inheriting only the type's flag
+                # would file every one of them as promised.
+                add(f"{path}::{mname}()", mdesc, hidden or is_doc_hidden(member))
 
         if "trait" in inner:
             for assoc_id in inner["trait"]["items"]:

@@ -101,6 +101,30 @@ jobs:
           -p quickjs-gc -p quickjs-parse -p quickjs-regexp -p quickjs-compile
           -p quickjs-pure -p quickjs-aot -p quickjs-conformance
 
+  clippy-features:
+    name: clippy feature matrix (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # P5 S3.1: `intl` and `temporal` are optional and off by default, so the default
+        # clippy run sees exactly one combination. Each of the others had warnings nothing
+        # could see. The empty row is the default combination, kept in the matrix so the
+        # four rows are the whole set rather than "default plus some extras".
+        features: ["", "intl", "temporal", "intl,temporal"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fetch
+        run: cargo fetch
+      - name: cargo clippy -D warnings
+        run: >
+          cargo clippy --workspace --all-targets --offline --features "${{ matrix.features }}"
+          -- -D warnings
+
   host:
     name: host gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

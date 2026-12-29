@@ -894,7 +894,7 @@ fn buffer_transfer(
         .array_buffer_proto
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let object = interp.new_object(Some(proto));
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     // Reserve the destination capacity while the bytes still belong to the source: after
     // `take` there is no object holding them, and a failed resize must not lose them.
     {
@@ -1011,7 +1011,7 @@ fn buffer_slice_to_immutable(
         .array_buffer_proto
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let object = interp.new_object(Some(proto));
+    let object = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     object.set_array_buffer_accounted(
         interp.heap,
         Rc::new(RefCell::new(BufferStorage::immutable(bytes))),
@@ -1279,7 +1279,7 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 .array_buffer_proto
                 .clone()
                 .unwrap_or_else(|| interp.realm.object_proto.clone());
-            let buffer = interp.new_object(Some(proto));
+            let buffer = interp.box_alloc(interp.try_new_object(Some(proto)))?;
             let byte_length = count
                 .checked_mul(element.size())
                 .ok_or_else(|| interp.range_error("invalid array buffer length"))?;
@@ -1400,7 +1400,7 @@ fn view_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
                 .array_buffer_proto
                 .clone()
                 .unwrap_or_else(|| interp.realm.object_proto.clone());
-            let buffer = interp.new_object(Some(proto));
+            let buffer = interp.box_alloc(interp.try_new_object(Some(proto)))?;
             let byte_length = values
                 .len()
                 .checked_mul(element.size())
@@ -1559,7 +1559,7 @@ fn join(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         interp.try_push(&mut parts, part)?;
     }
     let joined = crate::value::try_join(&parts, &separator).map_err(|_| interp.out_of_memory())?;
-    Ok(interp.string(joined))
+    interp.box_alloc(interp.try_string(joined))
 }
 
 /// `a.set(source, offset)` — §23.2.3.24.
@@ -1902,7 +1902,8 @@ fn from(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value>
         // unit. A surrogate pair therefore becomes two lone surrogates
         // (`from/from-string`, and the mirror in `Array.from`).
         for unit in text.wtf8().to_units() {
-            let element = interp.string_wtf8(crate::value::Wtf8::from_units(&[unit]));
+            let element = interp
+                .box_alloc(interp.try_string_wtf8(crate::value::Wtf8::from_units(&[unit])))?;
             interp.try_push(&mut items, element)?;
         }
     } else if let Some(object) = source.as_object().cloned() {
@@ -2043,7 +2044,7 @@ fn blank_view(
         .array_buffer_proto
         .clone()
         .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let buffer = interp.new_object(Some(proto));
+    let buffer = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     let byte_length = count
         .checked_mul(element.size())
         .ok_or_else(|| interp.range_error("invalid array buffer length"))?;
@@ -2059,7 +2060,7 @@ fn blank_view(
         .cloned()
         .or_else(|| interp.realm.typed_array_proto.clone())
         .unwrap_or_else(|| interp.realm.object_proto.clone());
-    let fresh = interp.new_object(Some(proto));
+    let fresh = interp.box_alloc(interp.try_new_object(Some(proto)))?;
     fresh.set_typed_array(buffer, element, 0, ViewLength::Fixed(count));
     Ok(fresh)
 }
@@ -2915,7 +2916,7 @@ fn to_locale_string(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsR
         interp.try_push(&mut parts, text)?;
     }
     let joined = crate::value::try_join(&parts, ",").map_err(|_| interp.out_of_memory())?;
-    Ok(interp.string(joined))
+    interp.box_alloc(interp.try_string(joined))
 }
 
 /// `a.with(index, value)`: a copy with one element replaced.
@@ -3066,14 +3067,12 @@ fn slice(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> JsResult<Value
                 .typed_array_element(index)
                 .unwrap_or(Value::Undefined)
         } else {
-            target
-                .typed_array_element_type()
-                .map_or(Value::Int(0), |kind| match kind {
-                    ElementType::BigInt64 | ElementType::BigUint64 => {
-                        Value::BigInt(js_gc::Gc::new(interp.heap, crate::bigint::BigInt::zero()))
-                    }
-                    _ => Value::Int(0),
-                })
+            match target.typed_array_element_type() {
+                Some(ElementType::BigInt64) | Some(ElementType::BigUint64) => Value::BigInt(
+                    interp.box_alloc(Gc::try_new(interp.heap, crate::bigint::BigInt::zero()))?,
+                ),
+                _ => Value::Int(0),
+            }
         };
         write_element(
             interp,
@@ -3206,7 +3205,7 @@ fn tag_of(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsResult<Val
         return Ok(Value::Undefined);
     };
     Ok(match object.typed_array_element_type() {
-        Some(element) => interp.string(element.name()),
+        Some(element) => interp.box_alloc(interp.try_string(element.name()))?,
         None => Value::Undefined,
     })
 }

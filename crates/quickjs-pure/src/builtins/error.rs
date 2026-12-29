@@ -94,25 +94,29 @@ fn aggregate_error_constructor(
                 .get("AggregateError")
                 .map(|constructor| interp.prototype_of(constructor))
                 .unwrap_or_else(|| interp.realm.error_proto.clone());
-            interp.new_object(Some(proto))
+            interp.box_alloc(interp.try_new_object(Some(proto)))?
         }
     };
     if let Some(message) = message {
         target.define(
             "message",
-            Property::with_attributes(interp.string(message), true, false),
+            Property::with_attributes(interp.box_alloc(interp.try_string(message))?, true, false),
         );
     }
     if !target.has_own("name") {
         target.define(
             "name",
-            Property::with_attributes(interp.string("AggregateError"), true, false),
+            Property::with_attributes(
+                interp.box_alloc(interp.try_string("AggregateError"))?,
+                true,
+                false,
+            ),
         );
     }
     // `errors` is an own, non-enumerable, writable and configurable data property: it is a
     // real array built from the iterable, so `e.errors` is a fresh array each time.
     let list = interp.collect_iterable(&errors)?;
-    let array = interp.new_array(list);
+    let array = interp.box_alloc(interp.try_new_array(list))?;
     target.define(
         "errors",
         Property {
@@ -125,7 +129,11 @@ fn aggregate_error_constructor(
     );
     install_error_cause(interp, &target, args.get(2))?;
     if interp.internal_get(&target, "_class").is_none() {
-        interp.internal_set(&target, "_class", interp.string("Error"));
+        interp.internal_set(
+            &target,
+            "_class",
+            interp.box_alloc(interp.try_string("Error"))?,
+        );
     }
     // `[[ErrorData]]`. Kept apart from `_class` because the *constructors* carry
     // `_class` too (it is how one native function serves eight classes), so
@@ -152,7 +160,7 @@ fn install_error_cause(
         // A primitive options object installs nothing rather than throwing.
         return Ok(());
     };
-    let key = interp.property_key(&interp.string("cause"))?;
+    let key = interp.property_key(&interp.box_alloc(interp.try_string("cause"))?)?;
     if !interp.has_own_or_inherited(&options, &key)? {
         return Ok(());
     }
@@ -436,7 +444,7 @@ fn suppressed_error_constructor(
                 .suppressed_error_proto
                 .clone()
                 .unwrap_or_else(|| interp.realm.error_proto.clone());
-            interp.new_object(Some(proto))
+            interp.box_alloc(interp.try_new_object(Some(proto)))?
         }
     };
     // §27.3.1.1 step 3: the message is converted **first** and installed first, so the
@@ -451,7 +459,7 @@ fn suppressed_error_constructor(
     if let Some(text) = message {
         object.define(
             "message",
-            Property::with_attributes(interp.string(text), true, false),
+            Property::with_attributes(interp.box_alloc(interp.try_string(text))?, true, false),
         );
     }
     object.define("error", Property::with_attributes(error, true, false));
@@ -459,7 +467,11 @@ fn suppressed_error_constructor(
         "suppressed",
         Property::with_attributes(suppressed, true, false),
     );
-    interp.internal_set(&object, "_class", interp.string("Error"));
+    interp.internal_set(
+        &object,
+        "_class",
+        interp.box_alloc(interp.try_string("Error"))?,
+    );
     interp.internal_set(&object, "_error_data", Value::Bool(true));
     interp.add_stack(&object);
     Ok(Value::Object(object))
@@ -493,7 +505,7 @@ fn error_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
                 .get(class.as_str())
                 .map(|constructor| interp.prototype_of(constructor))
                 .unwrap_or_else(|| interp.realm.error_proto.clone());
-            interp.new_object(Some(proto))
+            interp.box_alloc(interp.try_new_object(Some(proto)))?
         }
     };
     // `InstallErrorCause` (ES2022): when the second argument is an object *with* a
@@ -511,7 +523,7 @@ fn error_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
         let text = interp.checked_to_string(&message)?;
         target.define(
             "message",
-            Property::with_attributes(interp.string(text), true, false),
+            Property::with_attributes(interp.box_alloc(interp.try_string(text))?, true, false),
         );
     }
     // Step 4 is `InstallErrorCause`, which comes *after* the message: `constructor`
@@ -521,7 +533,7 @@ fn error_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
         // `HasProperty(options, "cause")` — the `in` test, not a read: a proxy's `has`
         // trap has to run, and its abrupt completion propagates (`cause_abrupt`), while
         // `{cause: undefined}` still installs the property.
-        let key = interp.property_key(&interp.string("cause"))?;
+        let key = interp.property_key(&interp.box_alloc(interp.try_string("cause"))?)?;
         if interp.has_own_or_inherited(&options, &key)? {
             let cause = interp
                 .get_property_key(&options, &key)?
@@ -533,14 +545,22 @@ fn error_constructor(interp: &mut Interp<'_>, this: Value, args: &[Value]) -> Js
     if class != "Error" && !target.has_own("name") {
         target.define(
             "name",
-            Property::with_attributes(interp.string(class.clone()), true, false),
+            Property::with_attributes(
+                interp.box_alloc(interp.try_string(class.clone()))?,
+                true,
+                false,
+            ),
         );
     }
     // Every error instance shares the class name `Error`, whatever its constructor:
     // `Object.prototype.toString` answers `[object Error]` even for a `TypeError`,
     // and the print formatter uses it to choose `Name: message` + trace.
     if interp.internal_get(&target, "_class").is_none() {
-        interp.internal_set(&target, "_class", interp.string("Error"));
+        interp.internal_set(
+            &target,
+            "_class",
+            interp.box_alloc(interp.try_string("Error"))?,
+        );
     }
     interp.internal_set(&target, "_error_data", Value::Bool(true));
     // The trace is taken here, in the constructor, exactly as the reference does
@@ -574,5 +594,5 @@ pub fn to_string(interp: &mut Interp<'_>, this: Value, _args: &[Value]) -> JsRes
         (false, true) => name,
         (false, false) => format!("{name}: {message}"),
     };
-    Ok(interp.string(text))
+    interp.box_alloc(interp.try_string(text))
 }

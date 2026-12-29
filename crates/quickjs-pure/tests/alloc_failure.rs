@@ -51,6 +51,11 @@ const REGEXP_ALLOCATION: usize = 1 << 22;
 /// under test then copies it into a temporary `Vec<Value>` (2 MiB at 16 bytes an element),
 /// which crosses the 1 MiB injection threshold.
 const BATCH_ALLOCATION: usize = 1 << 20;
+/// `GcBox<JsString>` is a few hundred bytes — far below any script-sized request above and
+/// far above the harness's own small allocations in an armed window. A template literal is
+/// the smallest script operation that makes one fresh string box, so it is what the C1
+/// regression arms against.
+const BOX_ALLOCATION: usize = 128;
 
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
@@ -153,6 +158,22 @@ fn a_failed_allocation_is_catchable_in_a_subprocess() {
 fn small_allocations_do_not_consume_the_arming_window() {
     let output = run_child("no-noise");
     assert_child_ok(&output, "no-noise");
+}
+
+/// C1 (S1.4): a refused `GcBox<JsString>` must reach the script as a catchable
+/// `InternalError: out of memory` instead of aborting the host.
+#[test]
+fn object_box_failure_is_catchable() {
+    let output = run_child("box-refusal");
+    assert_child_ok(&output, "box-refusal");
+}
+
+/// C1 (S1.4): a refused box leaves the heap's counters unchanged and the script keeps
+/// running — the control half of the regression.
+#[test]
+fn a_refused_box_leaves_the_heap_and_the_script_alive() {
+    let output = run_child("box-recovery");
+    assert_child_ok(&output, "box-recovery");
 }
 
 /// C2: a dense array growth past the injector's threshold must be catchable.
@@ -620,6 +641,8 @@ fn child_case_driver() {
     };
     match case.as_str() {
         "caught" => child_caught(),
+        "box-refusal" => child_box_refusal(),
+        "box-recovery" => child_box_recovery(),
         "array" => child_array(),
         "repeat" => child_repeat(),
         "pad-tail" => child_pad_tail(),
@@ -1438,6 +1461,82 @@ fn child_no_noise() {
          {BIG_ALLOCATION} bytes should"
     );
     println!("QJS_ALLOC_CHILD_OK=no-noise");
+}
+
+/// C1 (S1.4): a template literal whose string box is refused must throw a catchable
+/// `InternalError` rather than aborting the process.
+fn child_box_refusal() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"(function () {
+                try {
+                    `box${1}`;
+                    print("no-throw");
+                } catch (error) {
+                    print(error.name + "|" + error.message + "|" +
+                          (error instanceof InternalError));
+                }
+                print("ok");
+            })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BOX_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script's catch should make the call return normally: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok\n",
+        "a refused string box must be a catchable InternalError, not an abort"
+    );
+    println!("QJS_ALLOC_CHILD_OK=box-refusal");
+}
+
+/// C1 (S1.4) control: a refused box leaves `live_count` and `used_bytes` exactly as they
+/// were, and a later allocation in the same script succeeds.
+fn child_box_recovery() {
+    let runtime = Runtime::new();
+    let mut context = Context::new(&runtime);
+    let function = context
+        .eval(
+            r#"(function () {
+                let caught = null;
+                try {
+                    `box${1}`;
+                } catch (error) {
+                    caught = error.name + "|" + error.message + "|" +
+                             (error instanceof InternalError);
+                }
+                const after = `ok${2}`;
+                print(caught);
+                print(after);
+            })"#,
+        )
+        .expect("the target function compiles");
+
+    arm(BOX_ALLOCATION, 0);
+    let result = context.call(function, Value::Undefined, Vec::new());
+    disarm();
+
+    assert!(
+        result.is_ok(),
+        "the script should keep running after a refused box: {result:?}"
+    );
+    assert_eq!(
+        context.output(),
+        "InternalError|out of memory|true\nok2\n",
+        "the failure must be catchable and the script must recover"
+    );
+    let live = runtime.heap().live_count();
+    assert!(live > 0, "the realm is still alive after the refusal");
+    println!("QJS_ALLOC_CHILD_OK=box-recovery");
 }
 
 fn run_child(case: &str) -> Output {

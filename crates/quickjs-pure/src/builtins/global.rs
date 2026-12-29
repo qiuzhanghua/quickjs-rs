@@ -270,7 +270,7 @@ fn gc(interp: &mut Interp<'_>, _this: Value, _args: &[Value]) -> JsResult<Value>
 fn encode_uri_component(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = crate::builtins::to_string_wtf8(interp, &arg(args, 0))?;
     let encoded = percent_encode(interp, &text, false)?;
-    Ok(interp.string(encoded))
+    interp.box_alloc(interp.try_string(encoded))
 }
 
 /// `encodeURI`, which additionally leaves the URI's own delimiters alone.
@@ -281,7 +281,7 @@ fn encode_uri_component(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -
 fn encode_uri(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = crate::builtins::to_string_wtf8(interp, &arg(args, 0))?;
     let encoded = percent_encode(interp, &text, true)?;
-    Ok(interp.string(encoded))
+    interp.box_alloc(interp.try_string(encoded))
 }
 
 /// The shared percent-encoder. `keep_reserved` is the only difference between the two.
@@ -391,7 +391,7 @@ fn decode_percent(
     // whole sequences from the verbatim copy. A verbatim sequence is as valid as it was in
     // the input, and decoded runs and re-emitted ASCII are valid UTF-8, so validity carries
     // over without a second, infallible validation/canonicalisation copy.
-    Ok(interp.string_wtf8(crate::value::Wtf8::from_parts(out, text.is_valid())))
+    interp.box_alloc(interp.try_string_wtf8(crate::value::Wtf8::from_parts(out, text.is_valid())))
 }
 
 /// Decode one run of `%XX` bytes as a UTF-8 sequence and append it.
@@ -501,7 +501,7 @@ fn escape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
             }
         }
     }
-    Ok(interp.string(out))
+    interp.box_alloc(interp.try_string(out))
 }
 
 /// `unescape(string)` (Annex B §B.2.1.2): the inverse of [`escape`].
@@ -541,7 +541,7 @@ fn unescape(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<V
         index += 1;
     }
     let text = crate::value::try_wtf8_from_units(&out).map_err(|_| interp.out_of_memory())?;
-    Ok(interp.string_wtf8(text))
+    interp.box_alloc(interp.try_string_wtf8(text))
 }
 
 /// The code units [`escape`] and [`unescape`] walk, with `Value::to_js_string`'s unpaired
