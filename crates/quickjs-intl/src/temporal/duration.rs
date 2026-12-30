@@ -256,6 +256,114 @@ impl Duration {
     }
 }
 
+impl Duration {
+    /// `Temporal.Duration.prototype.total({ unit })`, with no start point.
+    ///
+    /// `relative_to` is `None` for every caller phase A had: `Instant.since`/`until` produce
+    /// durations with no calendar fields, and `total` on one of those is pure arithmetic.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a missing or invalid unit, or when the duration has calendar fields.
+    pub fn total(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError> {
+        self.total_relative_to(unit, None)
+    }
+
+    /// `Temporal.Duration.prototype.total({ unit, relativeTo })`.
+    ///
+    /// The `relativeTo` is what makes a calendar-bearing duration answerable at all: `P1M` has
+    /// no length until a start date says which month
+    /// (`PlainDate/prototype/until/roundingmode-half-boundary.js` passes
+    /// `{unit: "years", relativeTo: earlier}`).
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` for a missing or invalid unit, or when the duration has calendar fields and
+    /// no `relativeTo` was given.
+    pub fn total_relative_to(
+        &self,
+        unit: temporal_rs::options::Unit,
+        relative_to: Option<super::RelativeTo>,
+    ) -> Result<f64, TemporalError> {
+        // The `compiled_data` wrapper, not the `_with_provider` form: `TZ_PROVIDER` is
+        // private to `temporal_rs`, and these two methods are exactly what the public
+        // wrapper exists for.
+        self.inner
+            .total(unit, relative_to.map(super::RelativeTo::into_rs))
+            .map(|finite| finite.as_inner())
+            .ours()
+    }
+
+    /// `Temporal.Duration.compare(one, two[, options])` for two durations with no calendar
+    /// fields.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when either duration has a calendar field and no `relativeTo` was given.
+    pub fn compare(&self, other: &Self) -> Result<i32, TemporalError> {
+        self.compare_relative_to(other, None)
+    }
+
+    /// `Temporal.Duration.compare` with the `relativeTo` a calendar-bearing duration needs.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the comparison is not representable, or when either duration has a
+    /// calendar field and `relative_to` is `None`.
+    pub fn compare_relative_to(
+        &self,
+        other: &Self,
+        relative_to: Option<super::RelativeTo>,
+    ) -> Result<i32, TemporalError> {
+        self.inner
+            .compare(other.as_rs(), relative_to.map(super::RelativeTo::into_rs))
+            .map(|ordering| match ordering {
+                core::cmp::Ordering::Less => -1,
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Greater => 1,
+            })
+            .ours()
+    }
+
+    /// `Temporal.Duration.prototype.round(roundTo)`: round and balance, with the start point
+    /// a calendar-bearing duration needs.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when neither `largestUnit` nor `smallestUnit` was given, when the unit
+    /// pair contradicts, or when a calendar unit needs a `relativeTo` that is missing.
+    pub fn round(
+        &self,
+        options: temporal_rs::options::RoundingOptions,
+        relative_to: Option<super::RelativeTo>,
+    ) -> Result<Self, TemporalError> {
+        self.inner
+            .round(options, relative_to.map(super::RelativeTo::into_rs))
+            .map(Self::from_rs)
+            .ours()
+    }
+}
+
+impl Duration {
+    /// `Temporal.Duration.prototype.add`.
+    ///
+    /// # Errors
+    ///
+    /// `RangeError` when the two durations disagree in sign or the result is out of range.
+    pub fn add(&self, other: &Self) -> Result<Self, TemporalError> {
+        self.inner.add(other.as_rs()).map(Self::from_rs).ours()
+    }
+
+    /// `Temporal.Duration.prototype.subtract`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::add`].
+    pub fn subtract(&self, other: &Self) -> Result<Self, TemporalError> {
+        self.inner.subtract(other.as_rs()).map(Self::from_rs).ours()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,113 +478,5 @@ mod round_trip_tests {
     fn blank_survives_the_round_trip() {
         let text = Duration::blank().unwrap().to_iso_string().unwrap();
         assert_eq!(Duration::from_str(&text).unwrap().fields(), [0; 10]);
-    }
-}
-
-impl Duration {
-    /// `Temporal.Duration.prototype.total({ unit })`, with no start point.
-    ///
-    /// `relative_to` is `None` for every caller phase A had: `Instant.since`/`until` produce
-    /// durations with no calendar fields, and `total` on one of those is pure arithmetic.
-    ///
-    /// # Errors
-    ///
-    /// `RangeError` for a missing or invalid unit, or when the duration has calendar fields.
-    pub fn total(&self, unit: temporal_rs::options::Unit) -> Result<f64, TemporalError> {
-        self.total_relative_to(unit, None)
-    }
-
-    /// `Temporal.Duration.prototype.total({ unit, relativeTo })`.
-    ///
-    /// The `relativeTo` is what makes a calendar-bearing duration answerable at all: `P1M` has
-    /// no length until a start date says which month
-    /// (`PlainDate/prototype/until/roundingmode-half-boundary.js` passes
-    /// `{unit: "years", relativeTo: earlier}`).
-    ///
-    /// # Errors
-    ///
-    /// `RangeError` for a missing or invalid unit, or when the duration has calendar fields and
-    /// no `relativeTo` was given.
-    pub fn total_relative_to(
-        &self,
-        unit: temporal_rs::options::Unit,
-        relative_to: Option<super::RelativeTo>,
-    ) -> Result<f64, TemporalError> {
-        // The `compiled_data` wrapper, not the `_with_provider` form: `TZ_PROVIDER` is
-        // private to `temporal_rs`, and these two methods are exactly what the public
-        // wrapper exists for.
-        self.inner
-            .total(unit, relative_to.map(super::RelativeTo::into_rs))
-            .map(|finite| finite.as_inner())
-            .ours()
-    }
-
-    /// `Temporal.Duration.compare(one, two[, options])` for two durations with no calendar
-    /// fields.
-    ///
-    /// # Errors
-    ///
-    /// `RangeError` when either duration has a calendar field and no `relativeTo` was given.
-    pub fn compare(&self, other: &Self) -> Result<i32, TemporalError> {
-        self.compare_relative_to(other, None)
-    }
-
-    /// `Temporal.Duration.compare` with the `relativeTo` a calendar-bearing duration needs.
-    ///
-    /// # Errors
-    ///
-    /// `RangeError` when the comparison is not representable, or when either duration has a
-    /// calendar field and `relative_to` is `None`.
-    pub fn compare_relative_to(
-        &self,
-        other: &Self,
-        relative_to: Option<super::RelativeTo>,
-    ) -> Result<i32, TemporalError> {
-        self.inner
-            .compare(other.as_rs(), relative_to.map(super::RelativeTo::into_rs))
-            .map(|ordering| match ordering {
-                core::cmp::Ordering::Less => -1,
-                core::cmp::Ordering::Equal => 0,
-                core::cmp::Ordering::Greater => 1,
-            })
-            .ours()
-    }
-
-    /// `Temporal.Duration.prototype.round(roundTo)`: round and balance, with the start point
-    /// a calendar-bearing duration needs.
-    ///
-    /// # Errors
-    ///
-    /// `RangeError` when neither `largestUnit` nor `smallestUnit` was given, when the unit
-    /// pair contradicts, or when a calendar unit needs a `relativeTo` that is missing.
-    pub fn round(
-        &self,
-        options: temporal_rs::options::RoundingOptions,
-        relative_to: Option<super::RelativeTo>,
-    ) -> Result<Self, TemporalError> {
-        self.inner
-            .round(options, relative_to.map(super::RelativeTo::into_rs))
-            .map(Self::from_rs)
-            .ours()
-    }
-}
-
-impl Duration {
-    /// `Temporal.Duration.prototype.add`.
-    ///
-    /// # Errors
-    ///
-    /// `RangeError` when the two durations disagree in sign or the result is out of range.
-    pub fn add(&self, other: &Self) -> Result<Self, TemporalError> {
-        self.inner.add(other.as_rs()).map(Self::from_rs).ours()
-    }
-
-    /// `Temporal.Duration.prototype.subtract`.
-    ///
-    /// # Errors
-    ///
-    /// Same as [`Self::add`].
-    pub fn subtract(&self, other: &Self) -> Result<Self, TemporalError> {
-        self.inner.subtract(other.as_rs()).map(Self::from_rs).ours()
     }
 }

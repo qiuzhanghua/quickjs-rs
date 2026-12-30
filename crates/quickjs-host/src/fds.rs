@@ -45,31 +45,6 @@ pub const ARBITRARY_FDS: bool = cfg!(unix);
 /// `WaitForMultipleObjects` array explicitly.
 pub const STDIN: bool = true;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The platform contract, pinned so a `cfg` edit cannot change it silently.
-    ///
-    /// `#[allow]` because `clippy` is right that these are compile-time constants — that is
-    /// the point. The assertion is here so that changing `ARBITRARY_FDS`'s `cfg!` makes a
-    /// test fail and a reviewer look, rather than quietly promising a handler that never
-    /// fires on Windows.
-    #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn the_platform_contract_holds() {
-        if cfg!(windows) {
-            assert!(
-                !ARBITRARY_FDS,
-                "the reference never waited on arbitrary descriptors on Windows, and                  no portable mechanism exists there; claiming otherwise would be a                  silently-never-firing handler"
-            );
-        } else {
-            assert!(ARBITRARY_FDS);
-        }
-        assert!(STDIN);
-    }
-}
-
 /// One descriptor to watch, and the directions a handler is registered for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Watched {
@@ -236,5 +211,30 @@ pub fn poll(
             return ready;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The platform contract, pinned so a `cfg` edit cannot change it silently.
+    ///
+    /// `#[allow]` because `clippy` is right that these are compile-time constants — that is
+    /// the point. The assertion is here so that changing `ARBITRARY_FDS`'s `cfg!` makes a
+    /// test fail and a reviewer look, rather than quietly promising a handler that never
+    /// fires on Windows.
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn the_platform_contract_holds() {
+        if cfg!(windows) {
+            assert!(
+                !ARBITRARY_FDS,
+                "the reference never waited on arbitrary descriptors on Windows, and                  no portable mechanism exists there; claiming otherwise would be a                  silently-never-firing handler"
+            );
+        } else {
+            assert!(ARBITRARY_FDS);
+        }
+        assert!(STDIN);
     }
 }
