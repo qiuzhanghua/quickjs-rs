@@ -297,7 +297,8 @@ label-set 用例、参考同败。
 > `intl402/Temporal` **2051/2051**、`intl402` **3386/3394**；**换 pin 后（`3bdf15a6`，2026-12-29）
 > 是 `built-ins/Temporal` 4603/4628、`intl402/Temporal` 2063/2071、`intl402` 3402/3425**（其后
 > 修掉 pin 带来的 15 条 `intl402` 失败，现 `intl402` **3416/3425**、`intl402/Temporal`
-> **2071/2071**，见 `docs/test262-status.md` §4.74）**，新增
+> **2071/2071**，见 `docs/test262-status.md` §4.74；又修掉 `built-ins/Temporal` 的 14 条，
+> 现 **4617/4628**、余 11 条都是参考同败的 `[Bad/IANA/00]`，见 §4.75）**，新增
 > 的失败逐条列在 `docs/test262-status.md` §4.73。原来余下 **8** 条，**全部**是
 > ICU4X 2.4 没有的 CLDR 数据，不是算法写错：`NumberFormat.formatRange*` **3**（没有
 > number-range patterns：分隔符 / `~{0}` / 前后缀折叠）、`DateTimeFormat.formatRange*`
@@ -309,7 +310,8 @@ label-set 用例、参考同败。
 > **实验模式是另一组数字**：`QJS_EXPERIMENTAL=1` 下，2026-12-23（`380d42b7`）实测
 > `built-ins` **23040/23040**（0 fail、856 unsupported）；**换 pin 后（`3bdf15a6`，2026-12-29）
 > 是 23108/23142**（34 fail、866 unsupported；失败的 9 条与默认构建重合 + `Temporal` 25 条，
-> 参考同目录 4614/4628）。`staging` 两次都是 **1350/1387**（37 fail：36 wrong +
+> 参考同目录 4614/4628）。**修掉 §4.75 的 14 条后是 23122/23142**（20 fail = 9 + `Temporal` 11）。
+> `staging` 两次都是 **1350/1387**（37 fail：36 wrong +
 > 1 hang，100 skip），对参考实现逐用例分类的 **parity gap 0**（38 ours ahead、37 both fail）。
 > 原先 `built-ins` 的 8 条 `Date/prototype/toTemporalInstant/*` 已随
 > `Date.prototype.toTemporalInstant` 实现而通过（需要 `temporal` feature 编译并加
@@ -336,7 +338,7 @@ S2 与 S4 试跑/分类也已完成（S2 已实现，S4 决定不换 pin）；S3
 |---|---|---|---|
 | 正则字面量里的孤立代理项 | 4 | eval 源码在引擎里是 `&str`，孤立代理项只能写成 `\uXXXX`；而 `RegExp.source` 报告「照写的样子」 | lexer / `Program` 的源码类型（wtf8 化），影响面大 |
 | `import source x from "m"` | 1 | 提案语法，参考实现同样拒绝 | 等提案，或先实现 source-phase 模块 |
-| `Temporal`（**只在默认构建里**） | 4636 | **不是缺口**：`3bdf15a6` 上实验模式是 `built-ins/Temporal` **4603/4628**、`intl402/Temporal` **2063/2071**（失败逐条见 `docs/test262-status.md` §4.73；`380d42b7` 上曾是 4626/4626 与 2051/2051），只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
+| `Temporal`（**只在默认构建里**） | 4636 | **不是缺口**：`3bdf15a6` 上实验模式是 `built-ins/Temporal` **4617/4628**（换 pin 首测 4603/4628，§4.75 修掉 14 条）、`intl402/Temporal` **2071/2071**（失败逐条见 `docs/test262-status.md` §4.73、§4.75；`380d42b7` 上曾是 4626/4626 与 2051/2051），只是门禁构建不带 `temporal` feature，所以 `built-ins/Temporal` 整体仍跳过 | 想让主套件把 Temporal 算进去，就得把 feature 放进门禁构建——**那会改分母口径**，先想清楚再动 |
 | `decorator`（`@`） | 20 | 提案语法，引擎与参考都不支持 | 等提案 |
 | `feature:Atomics` 286 + `feature:SharedArrayBuffer` 216 | 502 | 单线程、无共享内存 | 需要线程模型 |
 | `$262.createRealm` 等 runner 能力 | 22+ | 单 realm | host 层 |
@@ -1063,7 +1065,7 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   改动、跳过判据一条没动**；默认 `built-ins` **18497/18506**、`language` **23893/23895**，
   逐用例 0 回退，11 条 FAIL 参考实现同败；`staging` 1348/1384、实验模式 `built-ins`
   23108/23142、`intl402` 3402/3425（其后修掉 15 条，现 **3416/3425**，§4.74）、
-  `built-ins/Temporal` 4603/4628。
+  `built-ins/Temporal` 4603/4628（其后修掉 14 条，现 **4617/4628**，§4.75）。
 - [x] ~~根 `handoff.md` 与 `docs/handoff.md` 两份并存~~ —— **已合并**（v0.16.9），
   `docs/handoff.md` 删除，README 与三处测试注释的引用一并改到这份
 - [x] ~~push 五个 tag 和 5 个 commit 到 `gh`~~ —— `git ls-remote --tags gh 'v0.16*'` 可见

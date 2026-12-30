@@ -49,7 +49,8 @@
   两份基线 gz 以 `mtime=0` 重压并把首行写成 `# test262 3bdf15a6e2`；`docs/capability-report.md`
   与五个 crate README 重新生成（百分比改为两位小数，一位会把 18497/18506 印成 100.0%）。
   不进基线的那几块同次重测：`staging` 1348/1384（parity gap 0）、实验模式 `built-ins`
-  23108/23142、`intl402` 3402/3425、`built-ins/Temporal` 4603/4628。逐条分类见
+  23108/23142、`intl402` 3402/3425、`built-ins/Temporal` 4603/4628（其后又修掉 `Temporal` 的
+  14 条：`built-ins` **23122/23142**、`built-ins/Temporal` **4617/4628**，见 §4.75）。逐条分类见
   [`docs/test262-status.md`](docs/test262-status.md) §4.73。**随后修掉 pin 带来的 15 条
   `intl402` 失败**（`[[BoundFormat]]` 缓存、IXDTF 字符串路径拒绝 `islamic` 标注、
   `ZonedDateTime.equals` 对四个 split legacy zone 按名字比较、`PluralRules`/`NumberFormat`

@@ -1345,6 +1345,59 @@ pub(super) fn read_era(interp: &mut Interp<'_>, object: &Gc<JsObject>) -> JsResu
     }
 }
 
+/// Which calendar fields a bag supplied, for [`require_calendar_fields`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Presence {
+    pub(super) year: bool,
+    pub(super) month: bool,
+    pub(super) month_code: bool,
+    pub(super) day: bool,
+    /// `era` and `eraYear` came as a pair, which is how they stand in for `year`.
+    pub(super) era_pair: bool,
+}
+
+/// `CalendarResolveFields`' presence check: the required fields of `kind` must be there
+/// before any of their values is range-checked, and a missing one is a `TypeError`.
+///
+/// `era`+`eraYear` stand in for `year` on the calendars that have eras; `monthCode` stands in
+/// for `month` everywhere. `PlainMonthDay` needs no year.
+pub(super) fn require_calendar_fields(
+    interp: &Interp<'_>,
+    kind: Kind,
+    presence: Presence,
+    is_iso: bool,
+) -> JsResult<()> {
+    let has_year = presence.year || (!is_iso && presence.era_pair);
+    let has_month = presence.month || presence.month_code;
+    let needs = match kind {
+        Kind::Date | Kind::DateTime | Kind::YearMonth => {
+            if !has_year {
+                Some("year")
+            } else if !has_month {
+                Some("month")
+            } else if !presence.day && kind != Kind::YearMonth {
+                Some("day")
+            } else {
+                None
+            }
+        }
+        Kind::MonthDay => {
+            if !presence.day {
+                Some("day")
+            } else if !has_month {
+                Some("month")
+            } else {
+                None
+            }
+        }
+        Kind::Time => None,
+    };
+    match needs {
+        None => Ok(()),
+        Some(field) => Err(interp.type_error(format!("missing required property: {field}"))),
+    }
+}
+
 /// Convert the bag's raw values and hand them to `temporal_rs`.
 fn build_from_bag(
     interp: &mut Interp<'_>,
@@ -1376,6 +1429,24 @@ fn build_from_bag(
             IntlPlainTime::from_partial(time, overflow).map_err(|error| throw(interp, error))?;
         return new_plain(interp, kind, time.iso_fields(), "iso8601");
     }
+
+    // `CalendarResolveFields` checks that the required fields are **present** (a `TypeError`)
+    // before it looks at their ranges; `temporal_rs` checks the year's range first, so
+    // `{year: 1e9, day: 1}` came back a `RangeError` for the missing month instead of the
+    // `TypeError` (`PlainDateTime/from/calendarresolvefields-error-ordering.js` and the
+    // `PlainYearMonth`/`ZonedDateTime` siblings).
+    require_calendar_fields(
+        interp,
+        kind,
+        Presence {
+            year: bag.year.is_some(),
+            month: bag.month.is_some(),
+            month_code: bag.month_code.is_some(),
+            day: bag.day.is_some(),
+            era_pair: bag.era.is_some() && bag.era_year.is_some(),
+        },
+        calendar.is_iso(),
+    )?;
 
     // The ISO month-day path delays the `i32` check: there the year is only a leap-year probe
     // (see the `Kind::MonthDay` arm below).

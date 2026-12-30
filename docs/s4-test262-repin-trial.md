@@ -112,7 +112,7 @@ diff 只有那 7 条 `FAIL → PASS`。**pin 仍为 `380d42b73e`**，本文件�
 - 不进基线：`staging` 1348/1384（parity gap 0，逐用例与旧 pin 相同）；`QJS_EXPERIMENTAL=1`
   下 `built-ins` 23108/23142、`staging` 1350/1387、`intl402` 3402/3425（其后修掉 15 条，
   现 3416/3425、`intl402/Temporal` 2071/2071，见 `test262-status.md` §4.74）、
-  `built-ins/Temporal` 4603/4628、`intl402/Temporal` 2063/2071。
+  `built-ins/Temporal` 4603/4628（其后 §4.75 修掉 14 条，现 4617/4628）、`intl402/Temporal` 2063/2071。
 - 完整的逐条分类、按 feature 的跳过表与重录清单见 [`test262-status.md`](test262-status.md)
   §4.73。
 

@@ -255,19 +255,21 @@ M14 的四个 D 期 area 都是 100%（`Collator` 64/64、`PluralRules` 52/52、
 `features: [Temporal]` 的用例随 M13 B/D/E 期转绿了）。
 
 **实验模式（`QJS_EXPERIMENTAL=1`）下的同一把尺子**：换 pin 后（`3bdf15a6`，2026-12-29）
-实测 `built-ins` **23108/23142**（34 fail、866 unsupported）。换 pin 前（`380d42b7`，
+实测 `built-ins` **23122/23142**（20 fail、866 unsupported；修 §4.75 的 14 条之后）。修前 23108/23142（34 fail）。换 pin 前（`380d42b7`，
 2026-12-23）是 23040/23040，此前 `Date/prototype/toTemporalInstant/*` 的 8 条已全部通过；
 `Date.prototype.toTemporalInstant` 在安装 `Temporal` 全局后定义到 `Date.prototype`，arity 为 0。
 `staging` 换 pin 后同次实测 **1350/1387**（37 fail：36 wrong + 1 hang，100 skip），与
 `380d42b7` 上逐用例完全相同，parity gap 仍是 **0**。
 换 pin 后的 34 条 fail 由三块组成：9 条 `RegExp/buffer-boundaries` + `Array/prototype/sort/
-precise-length-1-no-access`（默认构建同样失败，参考实现同样失败）、以及 **`Temporal` 的 25 条**。
+precise-length-1-no-access`（默认构建同样失败，参考实现同样失败）、以及 **`Temporal` 的 25 条**
+（§4.75 修掉 14 条，剩 11 条，都是非法 IANA 时区标注、参考同败）。
 `built-ins/Temporal` 的分母 4626 → 4628（2 个新文件），另有 **11 个旧文件加了新断言**，25 条
 fail 全在这 11 个里：13 条只有我们失败（字符串里非法 IANA 时区标注 `[Bad/IANA/00]` / `[?]`
 没被拒绝、`rounding` 的字符串边界、missing-month 先于 out-of-range 的 TypeError/RangeError
 顺序、`MonthDay` 与时间的消歧），12 条我们与参考都失败；参考实现（`QJS_EXPERIMENTAL=1`）在
-同一目录 **4614/4628**（14 fail），即参考比我们多过的 2 条是
-`ZonedDateTime/prototype/{since,until}/rounding-at-limits.js`。
+同一目录 **4614/4628**（14 fail）。修掉 §4.75 的 14 条之前参考比我们多过 2 条
+（`ZonedDateTime/prototype/{since,until}/rounding-at-limits.js`），修完之后我们 **4617/4628**
+（11 fail）比参考多过 3 条。
 `intl402/Temporal` 换 pin 后首测 **2063/2071**（8 fail，换 pin 前 2051/2051）；修掉 §4.74 的 15
 条之后是 **2071/2071**（参考实现 2058/2071，13 fail）。
 这些数字同样不进默认基线；该方法只在 `temporal` feature 编译且运行期加 `--experimental` 时
@@ -5385,16 +5387,17 @@ needle、`unimplemented_syntax` 的 `PROPOSALS` 都是原样：新提案
 | 口径 | `380d42b7` | `3bdf15a6` | 参考实现（`3bdf15a6`） |
 |---|---|---|---|
 | `test/staging`（默认构建） | 1348/1384（36 fail、103 skip） | **1348/1384**（36 fail、103 skip） | 1310/1383（73 fail），parity gap 0、ours ahead 38、both fail 36 |
-| 实验模式 `test/built-ins` | 23040/23040（0 fail、856 skip） | **23108/23142**（34 fail、866 skip） | `test/built-ins/Temporal` 4614/4628（14 fail） |
+| 实验模式 `test/built-ins` | 23040/23040（0 fail、856 skip） | **23122/23142**（20 fail、866 skip；修 §4.75 前 23108/23142、34 fail） | `test/built-ins/Temporal` 4614/4628（14 fail） |
 | 实验模式 `test/staging` | 1350/1387（37 fail：36 wrong + 1 hang） | **1350/1387**（同上） | — |
 | `test/intl402` | 3386/3394（8 fail） | **3402/3425**（23 fail、11 skip） | 3394/3425（31 fail） |
 | ├ `intl402/Temporal` | 2051/2051 | **2063/2071**（8 fail） | 2058/2071（13 fail） |
 | └ 目录外 | 1335/1343（8 fail） | **1339/1354**（15 fail、11 skip） | 1336/1354（18 fail） |
-| `built-ins/Temporal`（=上表 34 里的 25 条那一块） | 4626/4626 | **4603/4628**（25 fail） | 4614/4628（14 fail） |
+| `built-ins/Temporal` | 4626/4626 | **4617/4628**（11 fail；修 §4.75 前 4603/4628、25 fail） | 4614/4628（14 fail） |
 
 - **staging 默认与实验模式两边都逐用例完全相同**（`test262-diff.py` 对 `/tmp/s2-staging.txt`
   与 `/tmp/s2-exp-staging.txt` 均 `+0 / −0`）：上游那 8 个被改的 staged 文件不影响结果。
-- 实验模式 `built-ins` 的 34 条 = 上面 9 条两边同败 + **`Temporal` 25 条**。`Temporal` 的 25 条
+- 实验模式 `built-ins` 的 34 条（修前）= 上面 9 条两边同败 + **`Temporal` 25 条**（§4.75 修掉 14 条，
+  现 20 条 = 9 + `Temporal` 11）。`Temporal` 的 25 条
   全在 11 个被改过的旧文件里（2 个新文件 `skip-balance.js` / `argument-plaindate-limits.js`
   在实验模式下都 **PASS**）。按 `TemporalHelpers` 里新加的字符串（`120000`、`11-18[?]`、
   `1976-11[?]` 等）分三类：`argument-string-invalid` / `fields-string` 的非法 IANA 时区标注
@@ -5522,3 +5525,71 @@ needle、`unimplemented_syntax` 的 `PROPOSALS` 都是原样：新提案
 - `./scripts/check.sh` **exit 0**（含 fmt、四个 feature 组合 clippy `-D warnings`、
   `cargo test`、`--features intl` 与 `--features intl,temporal` 的 test、execute-size、
   api-surface 4197 promised + 1243 internal、verify-claims 47/47）。
+
+### 4.75 换 pin 带来的 25 条 `built-ins/Temporal` 失败：三处改动，`built-ins/Temporal` 4617/4628（✅ 14 条已修，余 11 条参考同败）
+
+§4.73 记下换 pin 后 `built-ins/Temporal` 25 条 fail。逐条分过后是三组，其中 **14 条**是真失败、
+2026-12-29 已修；余下 **11 条**是字符串里非法 IANA 时区标注（`[Bad/IANA/00]` / `[?]`）没被拒绝，
+**参考实现 `oracle/quickjs-master/qjs` 在同一条上同样失败**，这类不动（见 §4.73 的同一句话）。
+修完 `built-ins/Temporal` 25 → **11** fail（4617/4628），参考实现仍是 4614/4628（14 fail）——
+我们现在比参考多过 3 条（`ZonedDateTime/prototype/{since,until}/rounding-at-limits` 2，另一条是
+`Duration/from/argument-string-invalid`：参考反而把它判过，我们修后是正确拒绝）。
+
+| 条数 | 用例 | 真因 |
+|---|---|---|
+| 9 | `argument-string-time-designator-required-for-disambiguation`（`PlainTime/{from,compare}`、`PlainTime/prototype/{equals,since,until}`、`PlainDateTime/prototype/withPlainTime`、`ZonedDateTime/prototype/withPlainTime`、`PlainDate/prototype/{toPlainDateTime,toZonedDateTime}`） | `ixdtf` 的时间歧义判定把**不是** `MonthDay`/`YearMonth` 的串也判成歧义：`"1200"`/`"120000"`（`00` 不是合法日）、`"2020-0101"`（年月后面还有尾随数字）——见下 |
+| 3 | `calendarresolvefields-error-ordering`（`PlainDateTime/from`、`PlainYearMonth/from`、`ZonedDateTime/from`） | 缺少必需字段应抛 `TypeError`，且要在任何范围检查之前；我们抛 `RangeError`（年先越界）——见下 |
+| 2 | `Duration/from/argument-duration-out-of-range`（`2^64−1` 那批） + `Duration/from/argument-string-invalid`（`P1M2M`） | `ixdtf` 的时长分量读成 `u64`、`temporal_rs` 再按 i64 乘符号，`u64::MAX` 绕成 `-1`；且设计符重复（`P1M2M`）被接受——见下 |
+
+#### 改了什么
+
+- **PlainTime 的消歧判定按日期文法复核（9 条）**：`ixdtf` 的 `check_time_ambiguity` 只要
+  `parse_month_day` / `parse_year_month` 成功就判「与日期歧义」，而它那两个探针比文法宽：
+  接受 `00` 日（`"1200"`、`"120000"` 成了 `MonthDay 12-00`），且不要求游标吃掉整个串
+  （`"2020-0101"` 成了 `YearMonth 2020-01` + 尾随 `"01"`）。按 `TemporalHelpers.ISO.
+  plainTimeStringsUnambiguous`，这些都是无歧义的**时间**。`quickjs-intl/src/temporal/plain.rs`
+  `PlainTime::from_str` 里拦下 `temporal_rs` 的「Time is ambiguous with MonthDay/YearMonth」
+  报错（`is_time_ambiguity`，按消息文本匹配，temporal_rs 把 ixdtf 的 `ParseError` 压成
+  静态串了），再用自带的小文法判一次（`is_ambiguous_date_spec`：整串 `YYYY-MM`/`YYYYMM`
+  或带号 6 位年写法，`MMDD`/`MM-DD`/`--MMDD`，且日要在该月 1..=最大值、二月允许 29；注解
+  `[...]` 不参与消歧）。不是真 `MonthDay`/`YearMonth` 就前缀 `T` 重解（`T` 让 `ixdtf` 的
+  `parse_month_day` 在 pos 0 看见 `T` 而跳过那次检查），覆盖 `from`/`withPlainTime`/`compare`/
+  `equals`/`since`/`until` 全部 9 个入口。单测
+  `plain_time_ambiguity_is_decided_by_the_date_grammar` 钉住两串列表。
+- **时长字符串的两条前置检查（3 条）**：`quickjs-intl/src/temporal/duration.rs`
+  `Duration::from_str` 前先过 `validate_duration_string`：(1) 任一整数分量超 `i64::MAX`
+  直接 `RangeError: duration out of range`（前导零不算溢出，小数点后是分数不是整数分量）；
+  (2) 同一段内设计符不严格递增（`Y M W D` / `H M S`，`T` 分段）即 `RangeError: invalid
+  duration string`。`P1M2M`/`PT1H2H`/`P1M1Y` 这类重复/乱序设计符不再被「第二个值覆盖」，
+  `P18446744073709551615D` 不再绕成 `-1` 天。单测 `a_component_over_i64_max_is_out_of_range`
+  与集成测 `out_of_range_and_repeated_designator_duration_strings_are_refused`。
+- **缺必需字段先抛 `TypeError`（3 条）**：`quickjs-pure/src/builtins/temporal/plain.rs`
+  新增 `Presence` + `require_calendar_fields`，放在 `build_from_bag` 把字段送进 `temporal_rs`
+  之前（`ZonedDateTime/from` 的 `from_bag` 也调它）。规则：`Date`/`DateTime`/`YearMonth`
+  先要年（非 ISO 日历可由 `era`+`eraYear` 代替）再要月/月码、`DateTime` 还要日；
+  `MonthDay` 要日再要月/月码；`Time` 无必需字段。`{year: 1e9, day: 1}` 这类年先越界、同时
+  缺月的包现在先抛 `TypeError: missing required property: month`，与参考一致；
+  `temporal_rs` 的 `ResolvedIsoFields` 里 `check_year_in_safe_arithmetical_range` 排在
+  必需字段检查之前，所以不能只靠它。集成测
+  `a_missing_required_field_is_a_type_error_before_a_range_error`。
+- **余下 11 条不动**：`Instant/from/argument-string-invalid`、`PlainDate/from/…`、
+  `PlainDateTime/from/…`、`PlainMonthDay/{from/fields-string,prototype/equals/…}`、
+  `PlainTime/from/…`、`PlainYearMonth/{compare,from,prototype/equals,prototype/since,
+  prototype/until}/…` 的 `[Bad/IANA/00]`。这些在参考实现上同样不抛——`ixdtf` 接受 IANA 名里
+  `Bad/IANA/00` 这样的字符。这是上游数据/语法之争，不是我们的缺口；要修得改 `ixdtf` 的
+  IANA 名文法（或消费端自检），代价高于收益，先记着。**不进** `KNOWN_TEST262_DEFECTS`。
+
+#### 验收
+
+- `QJS_EXPERIMENTAL=1 TEST262_OUTCOMES=/tmp/temporal-final.txt ./scripts/test262.sh Temporal`：
+  **4617/4628**（11 fail），逐用例对 `/tmp/exp-temp-before.txt`（换 pin 后、修前）
+  **+14 / −0**；
+  `intl402/Temporal` **2071/2071** 不变。
+- `QJS_EXPERIMENTAL=1 ./scripts/test262.sh`（整个 `built-ins`）：**23122/23142**
+  （20 fail = 9 条默认构建同败 + `Temporal` 11 条）。
+- 默认两个主套件不受影响（`built-ins` 18497/18506、`language` 23893/23895）。
+- 新增 `crates/quickjs-pure/tests/temporal_fixes.rs`（`cfg(feature = "temporal")` 的 3 个用例），
+  `cargo test --offline --features intl,temporal -p quickjs-intl -p quickjs-pure` 全绿；
+  `./scripts/check.sh` **exit 0**。
+- 无 API 面变化：`is_ambiguous_date_spec`/`is_time_ambiguity`/`require_calendar_fields` 都是
+  `pub(crate)`/`pub(super)`，promised 仍 4197、internal 1243。

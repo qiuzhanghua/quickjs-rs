@@ -13,6 +13,9 @@ C6、C7、C8、C9、C10 已完成，**S1 整批验收于 2026-12-25 通过并随
 **2026-12-29 用户单独决定换 test262 pin：`380d42b7` → `3bdf15a6`，整套基线重录**
 （`built-ins` 18497/18506、`language` 23893/23895，逐用例 0 回退；没有改引擎、跳过判据
 一条没动，见 [`test262-status.md`](test262-status.md) §4.73）。
+换 pin 之后它带来的失败也修完了：`intl402` 的 15 条（§4.74，3416/3425、`intl402/Temporal`
+2071/2071）与 `built-ins/Temporal` 的 14 条（§4.75，4617/4628，余 11 条是参考同败的
+`[Bad/IANA/00]`）。
 **S0–S4 到此全部完成；S1.4、S2、S3、S4 的改动随 v1.1.0 发布（2026-12-29，P5 收尾
 minor）**——取 minor 因为只新增公开项，兼容承诺只禁止删除、改名或收紧，见
 [`compatibility.md`](compatibility.md)。**
@@ -58,7 +61,7 @@ minor）**——取 minor 因为只新增公开项，兼容承诺只禁止删除
 | 默认构建，`test/built-ins` | **18497/18506**（9 FAIL，全在新文件、参考实现同败） |
 | 默认构建，`test/language` | **23893/23895**（2 FAIL，参考实现同败） |
 | 默认构建，`test/staging` | **1348/1384**，parity gap 0（与旧 pin 逐用例相同） |
-| feature 全开 + `--experimental`，`test/built-ins` | **23108/23142**（34 FAIL、866 skip；其中 `built-ins/Temporal` 4603/4628） |
+| feature 全开 + `--experimental`，`test/built-ins` | **23122/23142**（20 FAIL、866 skip；其中 `built-ins/Temporal` 4617/4628）——换 pin 首测 23108/23142、34 FAIL（`Temporal` 4603/4628），其后修掉 14 条（§4.75） |
 | feature 全开 + `--experimental`，`test/staging` | **1350/1387**（37 fail：36 wrong + 1 hang；100 skip），parity gap 0 |
 | feature 全开 + `--experimental`，`test/intl402` | **3416/3425**（9 FAIL、11 skip；`intl402/Temporal` **2071/2071**）——换 pin 首测 3402/3425（23 FAIL），其后修掉 15 条（§4.74） |
 
@@ -734,7 +737,8 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   2 条 `language/statements/continue/labeled-continue-label-set{,-nested}.js`。
 - 不进基线的那几块（同次实测）：`test/staging` 默认 **1348/1384**（parity gap 0，与旧 pin
   逐用例相同）；`QJS_EXPERIMENTAL=1` 下 `test/built-ins` **23108/23142**（34 FAIL、866 skip，
-  其中 `built-ins/Temporal` 4603/4628）、`test/staging` **1350/1387**、`test/intl402`
+  其中 `built-ins/Temporal` 4603/4628；其后 §4.75 修掉 14 条，现 23122/23142、`Temporal` 4617/4628）、
+  `test/staging` **1350/1387**、`test/intl402`
   3402/3425（23 FAIL、11 skip；`intl402/Temporal` 2063/2071）——**随后 §4.74 修掉 15 条，
   现为 3416/3425、`intl402/Temporal` 2071/2071**。
 - 跳过判据一条没动（`regexp-buffer-boundaries` 不在 `MISSING_FEATURES` 里，所以那 8 条记
@@ -763,6 +767,8 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
    **2026-12-29 换 pin 到 `3bdf15a6` 并整套基线重录**，见 [`test262-status.md`](test262-status.md) §4.73）。
 2. 仍开着的单独决定：`regexp-buffer-boundaries`/label-set 这类新提案要不要立项（换 pin 后
    它们是 8 + 2 条可运行失败、参考实现同样失败，没有进跳过表）；`intl402` 在 `3bdf15a6`
-   上余 23 条（8 条老 CLDR 缺口 + 15 条新文件/新断言，17 条 parity gap）要不要逐条修；
-   版本号与发布动作。都不自动开始。
+   上余 9 条（8 条老 CLDR 缺口 + 1 条参考同败 `getNumberingSystems/selected-outputs`，
+   §4.74 修掉另外 15 条）、`built-ins/Temporal` 余 11 条（全是参考同败的 `[Bad/IANA/00]`，
+   §4.75 修掉另外 14 条）要不要动——前者要自己造 CLDR 子集（`m14-plan.md` §6 写死不做），
+   后者要改 `ixdtf` 的 IANA 名文法；版本号与发布动作。都不自动开始。
 3. 保持 `docs/api-surface.txt`、test262 跳过判据和 NFR-2 的历史记录，除非单独决定。

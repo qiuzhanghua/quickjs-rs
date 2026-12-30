@@ -312,12 +312,13 @@ The ABI is the reference interpreter's, not ours, which changes what "stable" me
   default, and the namespace needs `--experimental` at run time; the reference does not build
   it by default either. With both on it is implemented rather than stubbed — the whole
   `Temporal` namespace: `Instant`, `Now`, `Duration`, the five `Plain*` types and
-  `ZonedDateTime` (**M13 A–F, v0.23.0**), with `test/built-ins/Temporal` at **4603/4628** and
+  `ZonedDateTime` (**M13 A–F, v0.23.0**), with `test/built-ins/Temporal` at **4617/4628** and
   `test/intl402/Temporal` at **2071/2071** on the current pin `3bdf15a6` (the v0.23.0–v0.25.0
   record on `380d42b7` was **4626/4626** and **2051/2051**, i.e. **6677/6677 = 100%**, against
   the reference's 6664; the pin swap added test files and assertions, the 8 intl402/Temporal
   failures it landed with are fixed in [`test262-status.md`](test262-status.md) §4.74 — the
-  25 in `built-ins/Temporal` are enumerated in §4.73). The last one,
+  25 in `built-ins/Temporal` are enumerated in §4.73, and 14 of them are fixed in §4.75 — the
+  11 left all fail identically under the reference). The last one,
   `Duration.prototype.toLocaleString`, went green with `Intl.DurationFormat` in v0.24.0.
   `Date.prototype.toTemporalInstant` joined on 2026-12-23 under the same two switches; it is
   the Date-side entry point, not part of the `Temporal` namespace. Because it is a feature,

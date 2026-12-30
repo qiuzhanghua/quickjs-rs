@@ -129,6 +129,76 @@ pub(crate) fn reject_intl_only_annotation(text: &str) -> Result<(), TemporalErro
     Ok(())
 }
 
+/// Whether a `temporal_rs` parse error is `ixdtf`'s "time is ambiguous with a date"
+/// rejection (`ParseError::AmbiguousTimeMonthDay` / `AmbiguousTimeYearMonth`).
+///
+/// `temporal_rs` flattens the ixdtf error into a static message, so the message text is the
+/// only handle on it. The two spellings are pinned by a test beside [`is_ambiguous_date_spec`].
+pub(crate) fn is_time_ambiguity(error: TemporalError) -> bool {
+    let message = error.message();
+    message == "Time is ambiguous with MonthDay" || message == "Time is ambiguous with YearMonth"
+}
+
+/// Whether `text` really is a `DateSpecMonthDay` or a `DateSpecYearMonth` string.
+///
+/// This is the second opinion on `ixdtf`'s ambiguity check, which rejects a PlainTime string
+/// whenever `parse_month_day` / `parse_year_month` succeed on it. That check accepts a `00`
+/// month or day and does not require the whole string to be consumed, so `"1200"`,
+/// `"120000"` and `"2020-0101"` were refused as dates when the grammar says they are times
+/// (`TemporalHelpers.ISO.plainTimeStringsUnambiguous`).
+///
+/// The time designator `T` is not part of these grammars and only a date-like prefix is
+/// inspected: annotations (`[UTC]`, `[u-ca=…]`, `[-12:00]`) do not disambiguate either way,
+/// as `plainTimeStringsAmbiguous` asserts.
+pub(crate) fn is_ambiguous_date_spec(text: &str) -> bool {
+    let date = text.split('[').next().unwrap_or(text);
+
+    // `YearMonth`: `YYYY-MM`, `YYYYMM`, and the signed extended-year spellings, which need
+    // six year digits. Only the whole dashed/unprefixed remainder counts, so a trailing
+    // digit run (`"2020-0101"`) is not a YearMonth.
+    let (year_digits, tail) = match date.as_bytes().first() {
+        Some(b'+' | b'-') => (6, &date[1..]),
+        _ => (4, date),
+    };
+    if tail.len() >= year_digits + 2
+        && tail.as_bytes()[..year_digits]
+            .iter()
+            .all(u8::is_ascii_digit)
+    {
+        let month_text = tail[year_digits..]
+            .strip_prefix('-')
+            .unwrap_or(&tail[year_digits..]);
+        if month_text.len() == 2
+            && month_text.bytes().all(|byte| byte.is_ascii_digit())
+            && let Ok(month) = month_text.parse::<u8>()
+        {
+            return (1..=12).contains(&month);
+        }
+    }
+
+    // `MonthDay`: `MMDD`, `MM-DD`, `--MMDD`, `--MM-DD`.
+    let digits = date.trim_start_matches('-');
+    let (month, day) = match digits.len() {
+        4 => (&digits[..2], &digits[2..]),
+        5 if digits.as_bytes()[2] == b'-' => (&digits[..2], &digits[3..]),
+        _ => return false,
+    };
+    if date.len() != digits.len() && date.len() != digits.len() + 2 {
+        return false;
+    }
+    let (Ok(month), Ok(day)) = (month.parse::<u8>(), day.parse::<u8>()) else {
+        return false;
+    };
+    // The longest a month-day may be, with February allowing the 29th.
+    let longest = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 29,
+        _ => return false,
+    };
+    (1..=longest).contains(&day)
+}
+
 /// A calendar, from anything the *property bag* or an annotation accepts: an identifier, or an
 /// ISO date/time/year-month/month-day string whose calendar annotation (or absence) names it.
 ///
@@ -746,9 +816,25 @@ impl PlainTime {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
         reject_intl_only_annotation(text)?;
-        temporal_rs::PlainTime::from_str(text)
-            .map(|inner| Self { inner })
-            .ours()
+        match temporal_rs::PlainTime::from_str(text) {
+            Ok(inner) => Ok(Self { inner }),
+            Err(error) => {
+                let ours = TemporalError::from(error);
+                // `ixdtf`'s ambiguity check over-approximates: it accepts a day of `00`
+                // (`"1200"` is not a valid MonthDay) and does not require the YearMonth
+                // to consume the whole string (`"2020-0101"` leaves trailing digits).
+                // Both are unambiguous times per `temporalHelpers.js`
+                // `plainTimeStringsUnambiguous`, so re-decide from the grammar and, when
+                // the string is not a real MonthDay/YearMonth, parse it as the time it is
+                // (the `T` prefix is what keeps `ixdtf` from re-running that check).
+                if !is_time_ambiguity(ours) || is_ambiguous_date_spec(text) {
+                    return Err(ours);
+                }
+                temporal_rs::PlainTime::from_str(&format!("T{text}"))
+                    .map(|inner| Self { inner })
+                    .ours()
+            }
+        }
     }
 
     /// `ToTemporalTimeRecord`: the property-bag path, whose default overflow constrains.
@@ -1871,6 +1957,56 @@ mod tests {
         );
         let explicit = PlainMonthDay::new(2, 29, Calendar::ISO, Some(2000)).unwrap();
         assert_eq!(explicit.iso_fields().year, 2000);
+    }
+
+    #[test]
+    fn plain_time_ambiguity_is_decided_by_the_date_grammar() {
+        // `ixdtf` rejects a PlainTime string whenever it *also* parses as a MonthDay or a
+        // YearMonth, and its two probes are looser than the grammar: a `00` day made `"1200"`
+        // ambiguous, and a partial YearMonth made `"2020-0101"` ambiguous.
+        // `plainTimeStringsUnambiguous` in `temporalHelpers.js` is the list.
+        for text in [
+            "1200",
+            "120000",
+            "2020-0101",
+            "0000",
+            "00-00",
+            "000000",
+            "0000-00",
+            "1314",
+            "13-14",
+            "1232",
+            "0230",
+            "0631",
+            "2021-13",
+            "202113",
+            "1200[UTC]",
+            "2020-0101[u-ca=iso8601]",
+        ] {
+            assert!(
+                PlainTime::from_str(text).is_ok(),
+                "{text:?} is unambiguous and must parse as a time"
+            );
+        }
+        // The ones that really are MonthDays / YearMonths stay refused.
+        for text in [
+            "1214",
+            "0229",
+            "1130",
+            "12-14",
+            "12-14[-14:00]",
+            "2021-12",
+            "2021-12[-12:00]",
+            "202112",
+            "202112[UTC]",
+            "1214[u-ca=iso8601]",
+        ] {
+            let error = PlainTime::from_str(text).expect_err(text);
+            assert!(
+                is_time_ambiguity(error),
+                "{text:?} is ambiguous and must be refused"
+            );
+        }
     }
 
     #[test]

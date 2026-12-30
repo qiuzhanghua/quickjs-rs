@@ -413,6 +413,21 @@ fn from_bag(
     };
     let calendar_value =
         intl_plain::calendar_like(&calendar).map_err(|error| throw(interp, error))?;
+    // Presence before ranges, as in the `Plain*` path: a bag missing `month` is a `TypeError`
+    // even when its year is far out of range
+    // (`ZonedDateTime/from/calendarresolvefields-error-ordering.js`).
+    super::plain::require_calendar_fields(
+        interp,
+        super::plain::Kind::DateTime,
+        super::plain::Presence {
+            year: bag.fields.year.is_some(),
+            month: bag.fields.month.is_some(),
+            month_code: bag.fields.month_code.is_some(),
+            day: bag.fields.day.is_some(),
+            era_pair: bag.fields.era.is_some() && bag.fields.era_year.is_some(),
+        },
+        calendar_value.is_iso(),
+    )?;
     let fields = ZonedFieldsInput {
         calendar_fields: bag.fields.calendar_fields(interp)?,
         time: partial_time_of(&bag.fields.time),

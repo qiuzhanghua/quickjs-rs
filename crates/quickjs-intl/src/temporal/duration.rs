@@ -16,6 +16,69 @@ use temporal_rs::partial::PartialDuration;
 
 use super::error::{IntoOurResult, TemporalError};
 
+/// Refuse the two things `ixdtf`'s duration parser lets through but `Duration.from` must not.
+///
+/// 1. **A component over `i64::MAX`.** The grammar reads each component as a `u64` and
+///    `temporal_rs` then multiplies it by the sign as an `i64`, so `P18446744073709551615D`
+///    wraps to `-1` days and becomes a *valid* duration (`argument-duration-out-of-range.js`,
+///    whose `2^64 - 1` cases are all well past what a `Duration` can hold). What follows the
+///    sign is a run of digits, and a fractional component (digits after a `.`) is not an
+///    integer component.
+/// 2. **A repeated designator**, such as `P1M2M`: `ixdtf`'s part-order check is
+///    `previous > unit`, not `previous >= unit`, so a unit may appear twice and the second
+///    one silently wins (`argument-string-invalid.js`).
+fn validate_duration_string(text: &str) -> Result<(), TemporalError> {
+    const MAX: &str = "9223372036854775807";
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    // The date and time sections each have their own designator order: `Y M W D` and `H M S`.
+    let mut date_unit = 0u8;
+    let mut time_unit = 0u8;
+    let mut in_time = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_digit() {
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            if start > 0 && bytes[start - 1] == b'.' {
+                continue;
+            }
+            let digits = text[start..index].trim_start_matches('0');
+            if digits.len() > MAX.len() || (digits.len() == MAX.len() && digits > MAX) {
+                return Err(TemporalError::range_error("duration out of range"));
+            }
+            continue;
+        }
+        index += 1;
+        let unit = match byte.to_ascii_uppercase() {
+            b'T' => {
+                in_time = true;
+                continue;
+            }
+            b'Y' if !in_time => 1,
+            b'M' if !in_time => 2,
+            b'W' if !in_time => 3,
+            b'D' if !in_time => 4,
+            b'H' if in_time => 1,
+            b'M' if in_time => 2,
+            b'S' if in_time => 3,
+            _ => continue,
+        };
+        let previous = if in_time {
+            &mut time_unit
+        } else {
+            &mut date_unit
+        };
+        if unit <= *previous {
+            return Err(TemporalError::range_error("invalid duration string"));
+        }
+        *previous = unit;
+    }
+    Ok(())
+}
+
 /// A length of time, as `Temporal.Duration` sees one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Duration {
@@ -92,6 +155,7 @@ impl Duration {
     /// `RangeError` for anything that is not an ISO 8601 duration.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Result<Self, TemporalError> {
+        validate_duration_string(text)?;
         temporal_rs::Duration::from_utf8(text.as_bytes())
             .map(|inner| Self { inner })
             .ours()
@@ -270,6 +334,34 @@ mod round_trip_tests {
                 "{case:?} round-tripped through {text:?} with different fields"
             );
         }
+    }
+
+    /// `P18446744073709551615D` must be a `RangeError`, not `-1` days: the string parser
+    /// reads each component as a `u64` and the sign is applied afterwards as an `i64`, so the
+    /// `2^64 - 1` cases of `argument-duration-out-of-range.js` used to wrap.
+    #[test]
+    fn a_component_over_i64_max_is_out_of_range() {
+        for case in [
+            "P18446744073709551615Y",
+            "P18446744073709551615M",
+            "P18446744073709551615W",
+            "P18446744073709551615D",
+            "PT18446744073709551615H",
+            "PT18446744073709551615M",
+            "PT18446744073709551615S",
+            "-P18446744073709551615D",
+            "P00000000000000000000018446744073709551615D",
+        ] {
+            let error = Duration::from_str(case).expect_err(case);
+            assert_eq!(
+                error.kind(),
+                super::super::error::ErrorKind::Range,
+                "{case:?} must be a RangeError"
+            );
+        }
+        // A leading zero run is not an overflow, and neither is a fractional part.
+        assert!(Duration::from_str("P00000000000000000000000001D").is_ok());
+        assert!(Duration::from_str("PT0.000000001S").is_ok());
     }
 
     /// The blank duration is the one whose string is not the empty duration's spelling —

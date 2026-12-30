@@ -31,7 +31,14 @@
   **2071/2071**），余 9 条是 ICU4X 缺的 CLDR 数据；默认两个主套件与 `built-ins/Temporal`
   不受影响。promised 仍 4197，internal 1230 → **1243**（13 个 `#[doc(hidden)]` 跨 crate 助手）。
   记录见 [`docs/test262-status.md`](docs/test262-status.md) §4.74。
-- 逐条分类与完整记录见 [`docs/test262-status.md`](docs/test262-status.md) §4.73 / §4.74。
+- 又修掉 pin 带来的 **14 条 `built-ins/Temporal` 失败**（`built-ins/Temporal` 4603/4628 →
+  **4617/4628**；实验模式 `built-ins` 23108/23142 → **23122/23142**）：`PlainTime` 的
+  「与 MonthDay/YearMonth 歧义」判定按日期文法复核（`"1200"`/`"120000"`/`"2020-0101"` 是
+  合法时刻而非歧义串，9 条）；`Duration.from` 拒绝超 `i64::MAX` 的分量（`2^64−1` 曾绕成
+  `-1` 天）与重复/乱序设计符（`P1M2M`，2 条）；`from`/`withPlainTime` 属性袋缺必需字段先抛
+  `TypeError` 再谈范围（3 条）。余 **11** 条是字符串里非法 IANA 标注 `[Bad/IANA/00]` 未拒，
+  参考实现同一条上同样失败，不动。记录见 §4.75。
+- 逐条分类与完整记录见 [`docs/test262-status.md`](docs/test262-status.md) §4.73 / §4.74 / §4.75。
 
 ## v1.1.0 — 2026-12-29
 
