@@ -160,6 +160,22 @@ boundaries. Release commit `907effd`, annotated tag `v1.1.0`, and GitHub release
 are published at `1.1.0` and a clean-install smoke passed
 (see [`../handoff.md`](../handoff.md)).
 
+The `1.1.1` release (2026-12-30) is a **patch**: the test262 pin moves from `380d42b7` to
+`3bdf15a6` with both baselines re-recorded (`test/built-ins` 18497/18506, `test/language`
+23893/23895 — the 11 runnable failures are all in new files and the reference implementation
+fails the same ones), plus the 29 failures that pin exposed (15 `intl402`, 14
+`built-ins/Temporal`: `[[BoundFormat]]` caching, the `islamic` calendar annotation rejected on
+Temporal's IXDTF string path, split legacy zones compared by name in
+`ZonedDateTime.prototype.equals`, exact-decimal `ToIntlMathematicalValue` for `PluralRules`
+and `NumberFormat`, `PlainTime` ambiguity re-judged against the date grammar, `Duration.from`
+rejecting out-of-`i64::MAX` components and repeated/out-of-order designators, required-field
+`TypeError` before range validation). A patch is what the promise allows: **no promised item
+changed** (4197, as in 1.1.0), the C ABI is still 223 exports, and the new surface is 13
+`#[doc(hidden)]` internal helpers (internal 1230 → **1243**). Behaviour moving towards the
+specification is not a breaking change — see "Behaviour changes" above. Records and the
+per-case classification are in [`test262-status.md`](test262-status.md) §4.73–§4.75; the
+release is verified in [`../handoff.md`](../handoff.md).
+
 The older NFR-9 debug-surface item is closed as well: `-T`/`--trace` was wired to
 the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.
 It prints the reference compiler's own text, and
@@ -171,17 +187,17 @@ file.
 
 ## The crates, and what each one is for
 
-The initial 1.0 release was `1.0.0` on 2026-12-23; the current release is `1.1.0`.
+The initial 1.0 release was `1.0.0` on 2026-12-23; the current release is `1.1.1`.
 
 | crate | current release | what it is |
 |---|---|---|
-| [`quickjs-pure`](https://crates.io/crates/quickjs-pure) | **1.1.0** | the engine; the crate almost everyone wants |
-| [`quickjs-capi`](https://crates.io/crates/quickjs-capi) | **1.1.0** | the C ABI, for hosts written in C or bound from Go/Python |
-| [`quickjs-regexp`](https://crates.io/crates/quickjs-regexp) | **1.1.0** | `RegExp`; usable alone, and the reason the compiler can validate a literal |
-| [`quickjs-parse`](https://crates.io/crates/quickjs-parse) | **1.1.0** | lexer, AST and parser |
-| [`quickjs-compile`](https://crates.io/crates/quickjs-compile) | **1.1.0** | AST to bytecode |
-| [`quickjs-gc`](https://crates.io/crates/quickjs-gc) | **1.1.0** | reference counting with cycle collection |
-| [`quickjs-intl`](https://crates.io/crates/quickjs-intl) | **1.1.0** | the locale and `Temporal` data layer; the one crate allowed a third-party dependency, and **both features are off by default** |
+| [`quickjs-pure`](https://crates.io/crates/quickjs-pure) | **1.1.1** | the engine; the crate almost everyone wants |
+| [`quickjs-capi`](https://crates.io/crates/quickjs-capi) | **1.1.1** | the C ABI, for hosts written in C or bound from Go/Python |
+| [`quickjs-regexp`](https://crates.io/crates/quickjs-regexp) | **1.1.1** | `RegExp`; usable alone, and the reason the compiler can validate a literal |
+| [`quickjs-parse`](https://crates.io/crates/quickjs-parse) | **1.1.1** | lexer, AST and parser |
+| [`quickjs-compile`](https://crates.io/crates/quickjs-compile) | **1.1.1** | AST to bytecode |
+| [`quickjs-gc`](https://crates.io/crates/quickjs-gc) | **1.1.1** | reference counting with cycle collection |
+| [`quickjs-intl`](https://crates.io/crates/quickjs-intl) | **1.1.1** | the locale and `Temporal` data layer; the one crate allowed a third-party dependency, and **both features are off by default** |
 | `quickjs-host` | no — not published | the `std`/`os` module layer of the CLI |
 | `quickjs-aot` | no — not published | ahead-of-time bytecode, unfinished |
 | `quickjs-cli` | no — not published | the `qjs` stand-in |

@@ -18,7 +18,9 @@ C6、C7、C8、C9、C10 已完成，**S1 整批验收于 2026-12-25 通过并随
 `[Bad/IANA/00]`）。
 **S0–S4 到此全部完成；S1.4、S2、S3、S4 的改动随 v1.1.0 发布（2026-12-29，P5 收尾
 minor）**——取 minor 因为只新增公开项，兼容承诺只禁止删除、改名或收紧，见
-[`compatibility.md`](compatibility.md)。**
+[`compatibility.md`](compatibility.md)。**换 pin 与它带来的 29 条失败修复随 v1.1.1
+发布（2026-12-30，patch）**——promised 仍 4197、C ABI 仍 223 个导出，新增的 13 项都是
+`#[doc(hidden)]` 内部助手（internal 1230 → 1243），所以是 patch 不是 minor。**
 它把 1.0.0 发布（关闭条件 5）和发布后的首批开发放在同一条线上，因为后者应当等发布门关上
 之后再做。
 

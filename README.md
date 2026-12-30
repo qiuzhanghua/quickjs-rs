@@ -39,24 +39,28 @@
 > 没跑过 —— 数字没算错，口径错了，所以那段 100% 读起来像语言也实现了。实测是 93.1%，
 > v0.17.18 之后 94.9%，v0.18.1 起两个套件的可运行集都是 0 失败。两张表都由
 > [`docs/capability-report.md`](docs/capability-report.md) 生成。
-- 📌 **未发布（v1.1.0 之后，main）** —— **test262 pin 换到 `3bdf15a6` 并整套基线重录。**
-  没有引擎改动，也没有版本号变更：变化的全部来自上游测试集。`test/built-ins`
-  **18497/18506**、`test/language` **23893/23895**（换 pin 前是 18406/18406 与 23740/23740，
-  逐用例比较 **0 回退**）。11 条可运行失败全在 pin 带来的新文件里，参考实现
-  `oracle/quickjs-master/qjs` 在同一条上同样失败：8 条 `RegExp/buffer-boundaries`
-  （新提案 `regexp-buffer-boundaries`）、1 条 `Array/prototype/sort/precise-length-1-no-access.js`、
-  2 条 `language/statements/continue/labeled-continue-label-set*.js`。跳过判据一条没动。
-  两份基线 gz 以 `mtime=0` 重压并把首行写成 `# test262 3bdf15a6e2`；`docs/capability-report.md`
-  与五个 crate README 重新生成（百分比改为两位小数，一位会把 18497/18506 印成 100.0%）。
-  不进基线的那几块同次重测：`staging` 1348/1384（parity gap 0）、实验模式 `built-ins`
-  23108/23142、`intl402` 3402/3425、`built-ins/Temporal` 4603/4628（其后又修掉 `Temporal` 的
-  14 条：`built-ins` **23122/23142**、`built-ins/Temporal` **4617/4628**，见 §4.75）。逐条分类见
-  [`docs/test262-status.md`](docs/test262-status.md) §4.73。**随后修掉 pin 带来的 15 条
-  `intl402` 失败**（`[[BoundFormat]]` 缓存、IXDTF 字符串路径拒绝 `islamic` 标注、
-  `ZonedDateTime.equals` 对四个 split legacy zone 按名字比较、`PluralRules`/`NumberFormat`
-  的精确十进制 `ToIntlMathematicalValue`）：`intl402` **3416/3425**（`intl402/Temporal`
-  **2071/2071**），余 9 条是 ICU4X 缺的 CLDR 数据；promised 仍 4197、internal 1230 → 1243
-  （`#[doc(hidden)]` 跨 crate 助手）。见 §4.74。
+- 📌 **v1.1.1**（patch，**换 test262 pin 版**）—— **test262 pin 换到 `3bdf15a6`、基线重录，并修掉新 pin 暴露的 29 条失败。**
+  没有公开 API 增量：promised 仍 4197、C ABI 仍 223 个导出，新增的 13 项全是
+  `#[doc(hidden)]` 内部助手（internal 1230 → **1243**），所以取 patch 而不是 minor。
+  换 pin 本身不动引擎、跳过判据一条没动：`test/built-ins` **18497/18506**、
+  `test/language` **23893/23895**（换 pin 前是 18406/18406 与 23740/23740，逐用例
+  **0 回退**）；11 条可运行失败全在新 pin 的新文件里，参考实现 `oracle/quickjs-master/qjs`
+  同一条上同样失败（8 条 `RegExp/buffer-boundaries`、1 条
+  `Array/prototype/sort/precise-length-1-no-access.js`、2 条
+  `language/statements/continue/labeled-continue-label-set*.js`）。两份基线 gz 以 `mtime=0`
+  重压并把首行写成 `# test262 3bdf15a6e2`；`docs/capability-report.md` 与五个 crate README
+  重新生成（百分比改为两位小数，一位会把 18497/18506 印成 100.0%）。
+  随后修掉 pin 带来的 **15 条 `intl402` 失败**（`[[BoundFormat]]` 缓存、IXDTF 字符串路径
+  拒绝 `islamic` 标注、`ZonedDateTime.equals` 对四个 split legacy zone 按名字比较、
+  `PluralRules`/`NumberFormat` 的精确十进制 `ToIntlMathematicalValue`）：
+  `intl402` **3416/3425**（`intl402/Temporal` **2071/2071**），余 9 条是 ICU4X 缺的 CLDR 数据；
+  以及 **14 条 `built-ins/Temporal` 失败**（`PlainTime` 的日期歧义按文法复核、`Duration.from`
+  拒绝超 `i64::MAX` 分量与重复设计符、属性袋缺必需字段先抛 `TypeError`）：
+  `built-ins/Temporal` **4617/4628**，实验模式 `built-ins` **23122/23142**，余 11 条是
+  参考实现同败的非法 IANA 标注 `[Bad/IANA/00]`。不进基线的 `staging` **1348/1384**
+  （parity gap 0）与 `language`/`built-ins` 之外的口径逐条见
+  [`docs/test262-status.md`](docs/test262-status.md) §4.73–§4.75。发布链验证记录见
+  [`handoff.md`](handoff.md)。
 - 📌 **v1.1.0**（minor，**P5 收尾版**）—— **新增 `Gc::try_new` / `GcAllocError`，大索引数组改走溢出表，两个工程门禁与 7 条 test262 真失败修复。**
   `js_gc::Gc::try_new(heap, value) -> Result<Gc<T>, GcAllocError>` 与 `#[non_exhaustive] enum
   GcAllocError { BoxAllocation, HeapRegistry }` 按 [`docs/api-proposal-gc-try-new.md`](docs/api-proposal-gc-try-new.md)
