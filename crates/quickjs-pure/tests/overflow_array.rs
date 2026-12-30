@@ -197,10 +197,20 @@ print(JSON.stringify(Object.keys(b)) + "," + b.length);
     );
 }
 
-/// The storage must not be quadratic: writes and enumerations stay close to linear. The
-/// assertion is on the ratio between N and 4N rather than on absolute milliseconds,
-/// because the machine load is not controlled; the old linear-scan table was ~16× on
-/// these sizes.
+/// The storage must not be quadratic: writes, `Object.keys` and `for…in` stay close to
+/// linear. The assertion is on the ratio between N and 4N rather than on absolute
+/// milliseconds, because the machine load is not controlled; the old linear-scan table was
+/// ~16× on these sizes.
+///
+/// Each size is measured as the **minimum over several repetitions**. A single shot from a
+/// 1 ms clock measured the scheduler, not the engine: this test runs in the same libtest
+/// binary as `memory_limit_counts_overflow_growth`, whose 200k writes take most of a
+/// second on a CI runner, and one overlapping interval turned `Object.keys` into a 13×
+/// "ratio" on a linear implementation (`[3, 38]` on a 3-core macOS runner). The minimum is
+/// the cleanest of several attempts, so an interval stolen by a sibling test is discarded
+/// rather than compared against an uncontended one. The sample is also large enough
+/// (4000 keys is tens of milliseconds in a debug build) that the 1 ms clock does not
+/// quantise the small side to a single tick.
 #[test]
 fn overflow_writes_and_key_enumeration_are_not_quadratic() {
     let l = limit();
@@ -208,6 +218,7 @@ fn overflow_writes_and_key_enumeration_are_not_quadratic() {
     let mut ctx = Context::new(&rt);
     ctx.eval(&format!(
         r#"
+const REPS = 3;
 function go(n) {{
   let a = [];
   let t0 = Date.now();
@@ -216,32 +227,114 @@ function go(n) {{
   t0 = Date.now();
   let k = Object.keys(a).length;
   let keys = Date.now() - t0;
-  return [writes, keys, k];
+  t0 = Date.now();
+  let c = 0;
+  for (const key in a) c++;
+  let forin = Date.now() - t0;
+  return [writes, keys, forin, k, c];
 }}
-let small = go(2000);
-let large = go(8000);
-print(small[2] + "," + large[2]);
+function best(n) {{
+  let m = [Infinity, Infinity, Infinity, 0, 0];
+  for (let r = 0; r < REPS; r++) {{
+    let x = go(n);
+    for (let j = 0; j < 3; j++) if (x[j] < m[j]) m[j] = x[j];
+    m[3] = x[3]; m[4] = x[4];
+  }}
+  return m;
+}}
+let small = best(4000);
+let large = best(16000);
+print(small[3] + "," + large[3] + "," + small[4] + "," + large[4]);
 print(small[0] + "," + large[0]);
 print(small[1] + "," + large[1]);
+print(small[2] + "," + large[2]);
 "#
     ))
     .expect("benchmark script runs");
     let out = ctx.output().to_string();
     let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines[0], "2000,8000");
-    let writes: Vec<i64> = lines[1].split(',').map(|s| s.parse().unwrap()).collect();
-    let keys: Vec<i64> = lines[2].split(',').map(|s| s.parse().unwrap()).collect();
-    // 4× the work should cost well under 4× the quadratic table's ~16×. Absolute times
-    // are tiny, so allow a floor to keep a fast-millisecond run from looking like a ratio
-    // failure, and a generous bound on the slope.
+    assert_eq!(lines[0], "4000,16000,4000,16000");
+    let series = |line: usize| -> Vec<i64> {
+        lines[line]
+            .split(',')
+            .map(|s| s.parse().expect("a millisecond count"))
+            .collect()
+    };
+    let writes = series(1);
+    let keys = series(2);
+    let forin = series(3);
+    // 4× the work should cost well under 4× the quadratic table's ~16×. A floor keeps a
+    // fast-millisecond run from looking like a ratio failure, and the bound is on the
+    // slope, not on absolute milliseconds.
+    for (name, measured) in [
+        ("writes", &writes),
+        ("Object.keys", &keys),
+        ("for…in", &forin),
+    ] {
+        assert!(
+            measured[1] <= measured[0].max(4) * 8,
+            "{name} grew quadratically: {measured:?}"
+        );
+    }
+}
+
+/// An array whose logical `length` is near the maximum but whose storage is tiny must
+/// enumerate in the dense prefix it actually has, not scan the whole length: a
+/// `for…in` over `a.length = 4294967295` walked four billion empty slots (eight seconds
+/// in a release build). The wall-clock bound is loose — it is here to fail instead of
+/// hanging the suite if the scan ever comes back.
+#[test]
+fn for_in_over_a_huge_sparse_length_enumerates_only_the_dense_prefix() {
+    let rt = Runtime::new();
+    let mut ctx = Context::new(&rt);
+    let started = std::time::Instant::now();
+    ctx.eval(
+        r#"
+let a = [];
+a[3] = 1;
+a.length = 4294967295;
+let seen = [];
+for (const k in a) seen.push(k);
+print(seen.join(","));
+print(a.length);
+"#,
+    )
+    .expect("the loop finishes");
+    let elapsed = started.elapsed();
+    assert_eq!(ctx.output().to_string(), "3\n4294967295\n");
     assert!(
-        writes[1] <= writes[0].max(4) * 8,
-        "writes grew quadratically: {writes:?}"
+        elapsed < std::time::Duration::from_secs(5),
+        "enumerating a sparse array scanned its length: {elapsed:?}"
     );
-    assert!(
-        keys[1] <= keys[0].max(4) * 8,
-        "Object.keys grew quadratically: {keys:?}"
-    );
+}
+
+/// `for…in` on a large overflow array is linear: it reaches every key, and does so in
+/// spec order, without a visited-list or key-lookup scan per key. The timing test above
+/// includes this loop; this one pins the *answer* — the shape of the walk after the key
+/// list moved out of the record's property table into an array.
+#[test]
+fn for_in_visits_every_overflow_key_and_then_string_keys() {
+    let l = limit();
+    let out = run(&format!(
+        r#"
+let a = [];
+for (let i = 0; i < 1000; i++) a[{l} + i] = i;
+a.name = "n";
+let count = 0;
+let first = null;
+let last = null;
+let after = null;
+for (const k in a) {{
+  if (first === null) first = k;
+  last = k;
+  if (k === "name") after = count;
+  count++;
+}}
+print(count + "," + first + "," + last + "," + after);
+print(Object.keys(a).length);
+"#
+    ));
+    assert_eq!(out, format!("1001,{l},name,1000\n1001\n"));
 }
 
 /// `--memory-limit` sees overflow growth: the write loop runs out with a catchable

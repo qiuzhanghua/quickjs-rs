@@ -15367,8 +15367,7 @@ impl<'a> Interp<'a> {
                 let record = self.peek(0);
                 match self.for_in_advance(&record)? {
                     Some(key) => {
-                        let text = self.box_alloc(self.try_string(key))?;
-                        self.push(text);
+                        self.push(key);
                         self.push(Value::Bool(false));
                     }
                     None => {
@@ -18128,25 +18127,35 @@ impl<'a> Interp<'a> {
     ///
     /// An index is ASCII, so a key with no `&str` form is never one. The flag says
     /// whether the key is enumerable, which the caller resolves per key because an
-    /// array's elements are not in the same store as its named properties.
-    fn order_own_keys(own: Vec<(crate::value::Wtf8, bool)>) -> Vec<(crate::value::Wtf8, bool)> {
+    /// array's elements are not in the same store as its named properties. The slot is
+    /// where a `props` entry was found, when there is one.
+    #[allow(clippy::type_complexity)]
+    fn order_own_keys(
+        own: Vec<(crate::value::Wtf8, bool, Option<usize>)>,
+    ) -> Vec<(crate::value::Wtf8, bool, Option<usize>)> {
         // An index can arrive twice, once from the array's element store and once from
         // its property map, so the numeric keys go through a map that keeps the
         // enumerable answer if either source gave one.
-        let mut numeric: std::collections::BTreeMap<u32, bool> = std::collections::BTreeMap::new();
-        for (key, enumerable) in &own {
+        let mut numeric: std::collections::BTreeMap<u32, (bool, Option<usize>)> =
+            std::collections::BTreeMap::new();
+        for (key, enumerable, slot) in &own {
             if let Some(index) = key.as_str().and_then(array_index) {
-                let entry = numeric.entry(index).or_insert(false);
-                *entry = *entry || *enumerable;
+                let entry = numeric.entry(index).or_insert((false, None));
+                if *enumerable || !entry.0 {
+                    entry.0 = *enumerable;
+                    entry.1 = *slot;
+                }
             }
         }
-        let mut ordered: Vec<(crate::value::Wtf8, bool)> = numeric
+        let mut ordered: Vec<(crate::value::Wtf8, bool, Option<usize>)> = numeric
             .into_iter()
-            .map(|(index, enumerable)| (crate::value::Wtf8::new(index.to_string()), enumerable))
+            .map(|(index, (enumerable, slot))| {
+                (crate::value::Wtf8::new(index.to_string()), enumerable, slot)
+            })
             .collect();
         ordered.extend(
             own.into_iter()
-                .filter(|(key, _)| key.as_str().and_then(array_index).is_none()),
+                .filter(|(key, _, _)| key.as_str().and_then(array_index).is_none()),
         );
         ordered
     }
@@ -18159,6 +18168,20 @@ impl<'a> Interp<'a> {
     /// is a non-enumerable own property anywhere nearer is skipped entirely.
     fn for_in_record(&mut self, value: &Value) -> JsResult<Gc<JsObject>> {
         let record = self.box_alloc(self.try_new_object(None))?;
+        // The key list lives in an array rather than in the record's property table:
+        // `for_in_advance` reads the key at `__index` once per step, and looking a key up
+        // by name in a property table is a linear scan of that table, which made a
+        // `for…in` over N keys O(N²).
+        let keys_array = self.box_alloc(self.try_new_array(Vec::new()))?;
+        // For a key that came from the target's own property table, the slot it was found
+        // at (`-1` when there is none — an element, the overflow map or a prototype's
+        // property). With the target's table epoch unchanged, that slot answers whether
+        // the key is still an enumerable own property in O(1); before this, re-checking
+        // each key as the loop reached it was a `lookup_key` walk over the whole table
+        // per key, which made `for…in` over a plain object with N properties O(N²).
+        let slot_array = self.box_alloc(self.try_new_array(Vec::new()))?;
+        let mut slots: Vec<i32> = Vec::new();
+        let mut target_epoch: u32 = 0;
         let mut keys: Vec<crate::value::Wtf8> = Vec::new();
         // A proxy supplies its own key list, and — the reason this is not just another
         // branch of the ordinary walk — *re-decides* whether each key is enumerable as
@@ -18174,6 +18197,13 @@ impl<'a> Interp<'a> {
             let mut numeric: Vec<u32> = Vec::new();
             let mut rest: Vec<PropertyKey> = Vec::new();
             for key in own {
+                // `for…in` enumerates own **string** keys only: a symbol in the trap's
+                // `ownKeys` list is not visited, and passing it through `key_value` also
+                // handed the loop a symbol where `EnumerateObjectProperties` has only
+                // keys for `[[GetOwnProperty]]` to accept or reject.
+                if key.is_symbol() {
+                    continue;
+                }
                 match key.as_str().and_then(array_index) {
                     Some(index) => numeric.push(index),
                     None => rest.push(key),
@@ -18186,9 +18216,11 @@ impl<'a> Interp<'a> {
                     .map(|index| PropertyKey::from(index.to_string())),
             );
             ordered.extend(rest);
-            for (index, key) in ordered.into_iter().enumerate() {
-                self.record_data(&record, &index.to_string(), self.key_value(&key))?;
+            for key in ordered {
+                let key = self.key_value(&key);
+                self.array_alloc(keys_array.try_array_push(self.heap, key))?;
             }
+            self.record_data(&record, "__keys", Value::Object(keys_array))?;
             self.record_data(&record, "__index", Value::Int(0))?;
             // The mark that makes `for_in_advance` re-ask the proxy per key.
             self.record_data(&record, "__proxy", Value::Object(object.clone()))?;
@@ -18201,8 +18233,10 @@ impl<'a> Interp<'a> {
             // non-enumerable own property still hides a same-named enumerable one
             // further up the chain, so `Object.defineProperty(a, "x", {value: 1})`
             // keeps `x` out of the loop even when the prototype has one.
-            let mut visited: Vec<crate::value::Wtf8> = Vec::new();
-            for object in chain {
+            let mut visited: std::collections::HashSet<crate::value::Wtf8> =
+                std::collections::HashSet::new();
+            target_epoch = object.table_epoch();
+            for (depth, object) in chain.into_iter().enumerate() {
                 // A namespace's bindings are materialised by `[[GetOwnProperty]]`, and a
                 // binding still in its dead zone throws there (§10.4.6.8). Enumerating
                 // through the raw table skipped that, so `for (var k in ns)` on a namespace
@@ -18213,18 +18247,14 @@ impl<'a> Interp<'a> {
                         self.object_get_own_property(&object, &key)?;
                     }
                 }
-                let mut own: Vec<(crate::value::Wtf8, bool)> = object
-                    .own_property_keys()
-                    .iter()
-                    .filter_map(|key| key.as_wtf8().cloned())
-                    .map(|key| {
-                        let enumerable = object
-                            .own_property(&key.to_string_lossy())
-                            .map(|property| property.enumerable)
-                            .unwrap_or(false);
-                        (key, enumerable)
-                    })
-                    .collect();
+                // One pass over the property table and the overflow map yields every own
+                // string key with its enumerability and (for a `props` entry) its slot.
+                // Looking each key up again with `own_property` was a linear scan of the
+                // table per key — O(N²) for an object with N properties — and the lossy
+                // `to_string_lossy` lost the identity of a key containing an unpaired
+                // surrogate.
+                let mut own: Vec<(crate::value::Wtf8, bool, Option<usize>)> =
+                    object.own_string_key_enumerability();
                 // A typed array's elements are not in the property table either: they live in
                 // the underlying buffer, so the `own_property` filter above reported every
                 // index as non-enumerable and `for (const k in new Uint8Array(3))` enumerated
@@ -18233,12 +18263,17 @@ impl<'a> Interp<'a> {
                 // buffer for its length, which is what `typed_array_length` does.
                 if let Some(length) = object.typed_array_length() {
                     for index in 0..length {
-                        own.push((crate::value::Wtf8::new(index.to_string()), true));
+                        own.push((crate::value::Wtf8::new(index.to_string()), true, None));
                     }
                 }
                 if let Some(length) = object.array_length() {
-                    own.retain(|(key, _)| key.as_str() != Some("length"));
-                    for index in 0..length {
+                    own.retain(|(key, _, _)| key.as_str() != Some("length"));
+                    // Only the dense prefix can hold an element: `elements.len()` never
+                    // exceeds `length` (see `ObjectKind::Array`). Walking `0..length`
+                    // scanned 16.7 million empty slots for an overflow array and four
+                    // billion for `a.length = 4294967295`, which is what made that one
+                    // statement take eight seconds to enumerate.
+                    for index in 0..length.min(object.array_allocated()) {
                         // A dense element is enumerable; a **hole** is not there at all —
                         // and a hole is also what an index with a recorded descriptor
                         // leaves behind, in which case the table entry above already
@@ -18247,7 +18282,7 @@ impl<'a> Interp<'a> {
                         if let Some(value) = object.array_get(index)
                             && !matches!(value, Value::Hole)
                         {
-                            own.push((crate::value::Wtf8::new(index.to_string()), true));
+                            own.push((crate::value::Wtf8::new(index.to_string()), true, None));
                         }
                     }
                 }
@@ -18256,24 +18291,32 @@ impl<'a> Interp<'a> {
                 // as a whole: one pass over every collected key lifted a prototype's
                 // `"4"` above the target's own `x`/`y`, which is not the order
                 // `for…in` reports.
-                for (key, enumerable) in Self::order_own_keys(own) {
-                    if visited.contains(&key) {
+                for (key, enumerable, slot) in Self::order_own_keys(own) {
+                    if !visited.insert(key.clone()) {
                         continue;
                     }
-                    visited.push(key.clone());
                     if enumerable {
+                        // Only a key that is an own property of the *target* can be
+                        // re-checked against a slot of the target's table; anything
+                        // inherited (or an element/overflow entry, whose slot is `None`)
+                        // keeps the full lookup.
+                        slots.push(if depth == 0 {
+                            slot.map_or(-1, |slot| i32::try_from(slot).unwrap_or(-1))
+                        } else {
+                            -1
+                        });
                         keys.push(key);
                     }
                 }
             }
         }
-        for (index, key) in keys.into_iter().enumerate() {
-            self.record_data(
-                &record,
-                &index.to_string(),
-                self.box_alloc(self.try_string_wtf8(key))?,
-            )?;
+        for (key, slot) in keys.into_iter().zip(slots) {
+            let key = self.box_alloc(self.try_string_wtf8(key))?;
+            self.array_alloc(keys_array.try_array_push(self.heap, key))?;
+            self.array_alloc(slot_array.try_array_push(self.heap, Value::Int(slot)))?;
         }
+        self.record_data(&record, "__keys", Value::Object(keys_array))?;
+        self.record_data(&record, "__slots", Value::Object(slot_array))?;
         self.record_data(&record, "__index", Value::Int(0))?;
         // The object the walk started from, so `for_in_advance` can ask again whether a
         // key is still a live enumerable property. `EnumerateObjectProperties` asks
@@ -18281,6 +18324,7 @@ impl<'a> Interp<'a> {
         // property before its turn drops it from the rest of the iteration
         // (`S12.6.4_A7_T2`: `for (var k in o) { delete o.b; … }` must not visit `b`).
         if let Value::Object(object) = value {
+            self.record_data(&record, "__epoch", Value::Int(target_epoch as i32))?;
             self.record_data(&record, "__target", Value::Object(object.clone()))?;
         }
         Ok(record)
@@ -18299,27 +18343,36 @@ impl<'a> Interp<'a> {
     /// the loop reaches it, so a handler that stops reporting a key partway through drops
     /// it from the rest of the iteration. Snapshotting the list instead kept yielding a
     /// key the handler had already withdrawn.
-    fn for_in_advance(&mut self, record: &Value) -> JsResult<Option<String>> {
+    fn for_in_advance(&mut self, record: &Value) -> JsResult<Option<Value>> {
         let Value::Object(record) = record else {
             return Ok(None);
         };
         let proxy = record
             .own_property("__proxy")
             .and_then(|property| property.value);
+        let Some(Value::Object(keys_array)) = record
+            .own_property("__keys")
+            .and_then(|property| property.value)
+        else {
+            return Ok(None);
+        };
         loop {
             let index = record
                 .own_property("__index")
                 .and_then(|property| property.value)
                 .map(|value| value.to_int32())
                 .unwrap_or(0);
-            let Some(candidate) = record
-                .own_property(&index.to_string())
-                .and_then(|property| property.value)
-            else {
+            let Some(candidate) = keys_array.array_get(index as usize) else {
                 return Ok(None);
             };
             record.define_data("__index", Value::Int(index + 1));
-            let text = candidate.to_js_string();
+            // The candidate is already the key value the record built, so the lookup
+            // compares its WTF-8 bytes. Going through `to_js_string` was lossy: a key
+            // with an unpaired surrogate turned into U+FFFD and the lookup missed it.
+            let key = match &candidate {
+                Value::String(text) => PropertyKey::String(text.wtf8().clone()),
+                other => PropertyKey::from(other.to_js_string()),
+            };
             let Some(Value::Object(proxy)) = &proxy else {
                 // Not a proxy: the key list was a snapshot, so the property may have been
                 // deleted (or made non-enumerable) since. §14.7.5.9's
@@ -18329,24 +18382,52 @@ impl<'a> Interp<'a> {
                     .own_property("__target")
                     .and_then(|property| property.value)
                 else {
-                    return Ok(Some(text));
+                    return Ok(Some(candidate));
                 };
-                let key = PropertyKey::from(text.as_str());
+                // A key that was an own `props` entry of the target has a slot recorded
+                // beside it. While the target's table epoch is unchanged the slot is
+                // still valid, so the re-check is O(1) instead of a `lookup_key` scan of
+                // the whole table — which was O(N²) for a plain object with N properties.
+                let epoch = record
+                    .own_property("__epoch")
+                    .and_then(|property| property.value)
+                    .map(|value| value.to_int32())
+                    .unwrap_or(-1);
+                let slot = record
+                    .own_property("__slots")
+                    .and_then(|property| property.value)
+                    .and_then(|slots| match slots {
+                        Value::Object(slots) => slots.array_get(index as usize),
+                        _ => None,
+                    })
+                    .map(|value| value.to_int32())
+                    .unwrap_or(-1);
+                if slot >= 0
+                    && epoch >= 0
+                    && target.table_epoch() == epoch as u32
+                    && let Value::String(text) = &candidate
+                    && let Some(enumerable) =
+                        target.enumerability_at_slot(slot as usize, text.wtf8())
+                {
+                    if enumerable {
+                        return Ok(Some(candidate));
+                    }
+                    continue;
+                }
                 if lookup_key(&target, &key).is_some_and(|(_, property)| property.enumerable) {
-                    return Ok(Some(text));
+                    return Ok(Some(candidate));
                 }
                 continue;
             };
-            // The candidate is already a key string here, so the lookup does not need a
-            // second `ToPropertyKey` conversion.
-            let key = PropertyKey::from(text.as_str());
+            // The candidate is already a key here, so the lookup does not need a second
+            // `ToPropertyKey` conversion.
             let live = match self.proxy_get_own_property(proxy, &key)? {
                 Some(descriptor) => descriptor,
                 // Not a proxy after all, or it lost its state: fall back to the target.
                 None => proxy.own_property_key(&key),
             };
             if live.is_some_and(|property| property.enumerable) {
-                return Ok(Some(text));
+                return Ok(Some(candidate));
             }
             // Withdrawn or non-enumerable: this key is skipped, and the loop looks at the
             // next one.

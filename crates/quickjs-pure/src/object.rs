@@ -4102,6 +4102,18 @@ impl JsObject {
         data.props.len() + data.overflow.len()
     }
 
+    /// A counter that changes on every mutation of `props` or the overflow map.
+    ///
+    /// `for…in` snapshots a slot per key and re-checks the key at the moment it reaches
+    /// it; the epoch is what makes that O(1) check safe without shape machinery — if the
+    /// epoch is unchanged, no key was added, removed, re-slotted or re-attributed since
+    /// the snapshot, so the slot still answers for the key. Any change (including a
+    /// prototype gaining a shadowing property) makes the caller fall back to a full
+    /// lookup rather than trust a stale slot.
+    pub(crate) fn table_epoch(&self) -> u32 {
+        self.data.borrow().props_epoch.get()
+    }
+
     /// The property table's allocated slot count.
     ///
     /// The memory report wants capacity rather than length: the difference is memory the
@@ -4758,6 +4770,64 @@ impl JsObject {
         }
         strings.extend(symbols);
         strings
+    }
+
+    /// The own **string** keys, each with whether it is enumerable, and for a key held in
+    /// `props` the slot it sits at, read in one pass over the property table and the
+    /// overflow map.
+    ///
+    /// `for…in` needs the enumerability of every own key. Looking each key up with
+    /// `own_property` is a linear scan of `props`, so one lookup per key made the walk
+    /// over an object with N properties O(N²). Reading both tables once is O(N) — and it
+    /// compares the key's own WTF-8 rather than a lossy `&str` form, so a key containing
+    /// an unpaired surrogate keeps its identity instead of turning into U+FFFD and
+    /// matching nothing. The slot is what lets the loop confirm the key is still there
+    /// and still enumerable in O(1) when it reaches it.
+    pub(crate) fn own_string_key_enumerability(
+        &self,
+    ) -> Vec<(crate::value::Wtf8, bool, Option<usize>)> {
+        let data = self.data.borrow();
+        let mut out = Vec::with_capacity(data.overflow.len() + data.props.len());
+        let mut shadowed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for (slot, (key, property)) in data.props.iter().enumerate() {
+            if let Some(text) = key.as_wtf8() {
+                if let Some(index) = key.as_str().and_then(array_index) {
+                    shadowed.insert(index);
+                }
+                out.push((text.clone(), property.enumerable, Some(slot)));
+            }
+        }
+        // A `props` entry shadows an overflow entry of the same index (see
+        // `JsObject::own_property_key`), so only unshadowed overflow entries are reported.
+        for (index, property) in &data.overflow {
+            if !shadowed.contains(index) {
+                out.push((
+                    crate::value::Wtf8::new(index.to_string()),
+                    property.enumerable,
+                    None,
+                ));
+            }
+        }
+        out
+    }
+
+    /// Whether the `props` entry at `slot` still is `key`, and its enumerability.
+    ///
+    /// The O(1) check `for…in` makes when it reaches a key: the key may have been deleted
+    /// (a `Vec`, so later slots shift) or made non-enumerable since the list was built.
+    /// `None` says the slot no longer answers for this key, and the caller falls back to
+    /// looking the key up properly.
+    pub(crate) fn enumerability_at_slot(
+        &self,
+        slot: usize,
+        key: &crate::value::Wtf8,
+    ) -> Option<bool> {
+        let data = self.data.borrow();
+        let (existing, property) = data.props.get(slot)?;
+        match existing {
+            PropertyKey::String(text) if text == key => Some(property.enumerable),
+            _ => None,
+        }
     }
 
     /// Own property keys in **definition order**, with symbols interleaved.
