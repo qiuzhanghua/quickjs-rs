@@ -505,7 +505,7 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   - 修掉两处随溢出条目出现的二次形状：`property_entries` 追加时扫 `out`（改扫 `props`）、
     `object_own_property_keys` 的 `numeric.contains`（改 `sort + dedup`）。
   - 新增 [`crates/quickjs-pure/tests/overflow_array.rs`](../crates/quickjs-pure/tests/overflow_array.rs)
-    10 个测试：`OwnPropertyKeys`/`Object.keys`/`for…in`/`JSON` 顺序、空洞与 `delete`、
+    10 个测试（2026-12-31 增到 12 个，见下面「S2 后续」）：`OwnPropertyKeys`/`Object.keys`/`for…in`/`JSON` 顺序、空洞与 `delete`、
     `length` 截断、访问器与属性描述符、`seal`/`freeze`/`preventExtensions`、非规范数字串
     与字符串属性共存、写入与枚举的非二次增长（N=2000 vs 8000）、`--memory-limit 4M` 下
     200000 次高索引写入被 catch 为 `InternalError: out of memory` 且脚本存活、`-d`
@@ -529,6 +529,20 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
     （2 条低于记录值：`dispatch:empty-loop` 0.76× / 记录 0.92×、`string:concat` 0.62× /
     记录 0.76×，与 1.0.0 验收时记录的同样是这两条；③ 已豁免为 1.0 门禁、仅作诊断，**不
     写成通过**）。
+
+### S2 后续（2026-12-31）：`for…in` 枚举溢出数组与稀疏 `length`
+
+溢出存储把读写查降到 O(log n) 之后，`for…in` 仍是 O(N²)：键列表存在 `for_in_record`
+自己的属性表里（每步按名查表）、每步重查枚举性又全表扫、`visited` 是 `Vec::contains`；
+另外 `a.length = 4294967295` 的数组会按 `length` 而不是 `array_allocated()` 扫四十亿个
+空槽。提交 `b243a55` 修掉这四处（键列表改数组、槽位 + `props_epoch` 守卫的 O(1) 枚举性
+重查、`HashSet`、稠密前缀按 `array_allocated()` 截断），**没有公开 API 增量**（三个新
+`JsObject` 助手都是 `pub(crate)`，promised 4197 / internal 1243 不变），`overflow_array.rs`
+的计时测试同时改成 min-of-reps + N=4000/16000 + 8× 界并计时 `for…in`，另加 2 条回归
+（共 12 个测试）。实测 `for…in` 8k/16k/32k：普通对象 92/317/1525 → **5/10/21 ms**、溢出
+数组 **7/14/30 ms**、稀疏 `length` 7.95 s → 0 ms。`test262` 相关 area 逐用例不变。
+**仍未修**：`Object.keys`/`values`/`entries` 对普通对象的 N 个字符串键还是 O(N²)
+（见 `handoff.md` §11），不在 S2 范围内。
 
 ## S3 — 可选 feature 门禁与 `Interp::execute` 体积守卫（已完成 2026-12-29）
 

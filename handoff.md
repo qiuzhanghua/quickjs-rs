@@ -2,7 +2,7 @@
 
 交接文档。**读完这一页应当能直接接着做，不需要翻会话记录，也不需要翻别的文档。**
 
-- 仓库：**`/home/q/space/research/quickjs-rs`**（当前这台是 Linux x86_64；上一台是 macOS /
+- 仓库：**`/home/q/space/opentj/quickjs-rs`**（当前这台是 Linux x86_64；上一台是 macOS /
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
@@ -63,7 +63,9 @@
   余 11 条是参考同败的非法 IANA 标注（§4.75）。promised 仍 4197、internal 1230 → **1243**。
 - 工作树：v1.1.1 发布提交（tag 指向它）之后是记录发布验证的单独文档提交（操作与
   1.0.1/1.0.2/1.1.0 相同），再之后是 `a8eaf23`（clippy 测试模块位置，见 §6.3）与它的
-  文档提交。`main` 与 `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。
+  文档提交、再之后是 `b243a55`（`for…in` 去掉三处二次复杂度 + `overflow_array.rs` 计时测试
+  改 min-of-reps，见 §6.5h）与它的文档提交。`main` 与 `gh/main`、`gitee/main` 一致，
+  不移动任何已发布 tag。
 - **v1.1.1 之后 `main` 上修了一次 CI 红（2026-12-30）**：推送 v1.1.1 后 CI 七个 job 红
   （run 52689037141 / 52690366245），根因是 CI 的 stable 解析到 1.101.0、其
   `clippy::items-after-test-module` 在 `-D warnings` 下命中 `crates/quickjs-host/src/fds.rs`
@@ -877,6 +879,42 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 `for-await-of/head-lhs-async`——最后这条还叠了"`for await` 的 lookahead 只排除 `let`"）。
 **"某一类节点在某个上下文里被禁止"这类规则，先问它是哪个非终结符的早期错误。**
 
+### 6.5h 2026-12-31：`for…in` 的三处二次复杂度，与 1 ms 时钟让闸门自己假红
+
+**（1）"性能类 bug 的三种长法，在同一次 `for…in` 里都出现了。"** `for…in` 在
+`b243a55` 之前是 O(N²)，而且三处根因互不相同，只有把它们分开看才修得动：
+- **键列表存在它自己的属性表里**：`for_in_record` 把键存成 `"0"`、`"1"`… 这些属性，
+  `for_in_advance` 每步 `own_property(&index.to_string())` 取下一项 → 每步线性扫表。
+  改成存一个数组（`"__keys"`），按索引取。
+- **每步的"这个键还在不在、还可不可枚举"是第二个全表查**：`lookup_key` 又是线性扫描。
+  直接缓存枚举性不行（循环体可以 `delete`/`defineProperty` 改掉它，test262 有这类用例），
+  所以缓存的是**槽位**，并给目标属性表一个 `props_epoch`；epoch 没变时
+  `enumerability_at_slot` O(1) 回答，epoch 变了或键不来自 `props`（元素、溢出表、原型）
+  回退完整查。**凡是加了"表变过没有"的缓存，必须有让缓存失效的那一步**——这里是"缓存
+  命中了一个过期值"，比 §6.5e（1）那个"候选永远命中不了"更糟。
+- **`visited` 是 `Vec::contains`**：第三个 O(N²)，改 `HashSet`。
+  N=32768 时 92 → 1525 ms 是三项叠加，不是"某一处慢"；只修第一处就宣布完成会很难看。
+
+**（2）"按名字查属性表是线性扫描"是一条反复出现的形状**（§6.5e 的 `array:push`、
+本次 `for…in`、还开着的 `Object.keys`，见 §11）。看到"对每个键/每轮做一次
+`own_property`/`lookup_key`"就该先问 N 是多少；溢出表之所以没事是因为它换成了
+`BTreeMap`，普通对象的 `props` 是 `Vec`。
+
+**（3）稀疏数组的 `length` 不是存储的 size。** `a[3] = 1; a.length = 4294967295` 之后
+`for…in` 的遍历上界照走 `array_length()` → 四十亿个空槽，release 下 7.95 s。数组的稠密
+前缀扫描必须按 `array_allocated()` 截断；`length` 只是逻辑上界。这和 §6.5e（2）同类：
+"看起来一样的两个长度"。
+
+**（4）单次 `Date.now()` 读数的计时测试在 macOS CI 上会自己红。** `overflow_array.rs`
+原来每个 N 只读一次 `Date.now()`，对 N=2000 vs 8000 的增长比设界：1 ms 时钟的分辨率
+（小 N 的读数只有几毫秒，四舍五入后比值可以差上几倍）+ CI 上并行 job 的争抢，让这个比值
+在 macOS 上偶发越过界、Linux 上从没红过。
+修法（不是放松界）：**同一 N 跑 REP 次取最小**（压掉调度抖动）、N 抬到 4000/16000 让
+最小读数也远大于 1 ms、界仍留在 8×（4× 工作量与二次的 16× 之间），并**同时计时
+`for…in`**——计时的那条路必须是被测的那条路，否则"改了 bug，测试还在测旧路径"。
+**教训**：测试里用墙钟就必须问"最小可分辨量是多少、有没有别的测试在同时跑"；CI 上一条
+只在 macOS 红的计时测试，先怀疑时钟和并行，不是先怀疑回归。
+
 ## 7. 文件索引
 
 | 想知道 | 看 |
@@ -1073,8 +1111,22 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 - [x] **P5 S2：大索引数组溢出存储**（2026-12-28）—— `ObjectData.overflow: BTreeMap<u32, Property>`
   用于 `>= ARRAY_ELEMENT_LIMIT` 的数组索引，读写删/枚举/截断/`seal`/`freeze` 全部走溢出表，
   新建条目按 `OVERFLOW_ENTRY_BYTES` 计入 heap 与 `-d` 报告；新增
-  `crates/quickjs-pure/tests/overflow_array.rs`（10 个测试）。记录见
+  `crates/quickjs-pure/tests/overflow_array.rs`（当时 10 个测试，2026-12-31 增到 12 个，
+  见上一条）。记录见
   [`docs/p5-plan.md`](docs/p5-plan.md) S2 完成记录与 [`docs/s2-overflow-design.md`](docs/s2-overflow-design.md)。
+- [x] **`for…in` 三处二次复杂度 + `overflow_array.rs` 计时测试加固**（2026-12-31，提交
+  `b243a55`）—— 键列表从 `for_in_record` 的属性表挪进 `"__keys"` 数组（`for_in_advance`
+  不再每步按名查表）；重查枚举性走 `"__slots"` 记下的槽位 + 目标 `props_epoch` 守卫的
+  `JsObject::enumerability_at_slot`（epoch 变或键不来自 `props` 仍完整查）；`visited` 改
+  `HashSet`；稀疏数组的稠密前缀扫描按 `array_allocated()` 截断（`a.length = 4294967295`
+  的 `for…in` 7.95 s → 0 ms）；Proxy `ownKeys` 的 symbol 不再进键列表、键按 WTF-8 比较。
+  三个新 `JsObject` 助手都是 `pub(crate)`，promised 4197 / internal 1243 不变。实测
+  `for…in` 8k/16k/32k：普通对象 92/317/1525 → **5/10/21 ms**，溢出数组 **7/14/30 ms**。
+  `crates/quickjs-pure/tests/overflow_array.rs` 计时测试改 min-of-reps + 8× 界并计时
+  `for…in`，另增 2 条稀疏 length / 溢出键顺序回归 → 12 个测试；`test262` 相关 area
+  逐用例不变（`statements/for-in` 119/119、`built-ins/Object` 3413/3413、
+  `built-ins/Proxy` 274/274、`language/expressions/object` 1186/1186）。
+  `RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` exit 0；教训见 §6.5h。
 - [x] **P5 S4：test262 重钉试跑与分类**（2026-12-28）—— 隔离 checkout `3bdf15a6` 上
   built-ins 18490/18506、language 23893/23895，0 回退；分类出 7 条真失败、11 条两边都失败、
   12 条新增 SKIP；**决定不换 pin**（仍为 `380d42b7`），见
@@ -1288,7 +1340,15 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `ObjectData.overflow: BTreeMap<u32, Property>`，按 `OVERFLOW_ENTRY_BYTES` 计入 heap 与 `-d`，
   `--memory-limit` 现在会让 20 万次高索引写入抛可 catch 的 `InternalError: out of memory`；
   N=16000 高索引写入 1816 ms → 23 ms。设计取舍见 `docs/s2-overflow-design.md`，回归在
-  `crates/quickjs-pure/tests/overflow_array.rs`。
+  `crates/quickjs-pure/tests/overflow_array.rs`（12 个测试）。
+- **`Object.keys`/`values`/`entries` 对普通对象仍是 O(N²)**（2026-12-31 量到，未修）：
+  8k/16k/32k 个字符串键的 `Object.keys` 是 79 / 284 / 1363 ms。根因在
+  `crates/quickjs-pure/src/builtins/object.rs` 的 `own_enumerable_keys_of`：它对
+  `own_keys()` 的每个键再调一次 `object_get_own_property` → `own_property_key` →
+  线性扫 `props` 表。**溢出数组不受影响**（走 BTreeMap 的 O(log n) 查）。`for…in` 已在
+  `b243a55` 修掉同类问题（§6.5h）；同样的"按名查属性表是线性扫描"在这里还在。
+  修法路径：给普通对象加一条直接用表快照/槽位取枚举性的快速路径（`for…in` 用的
+  `own_string_key_enumerability` + 槽位思路可直接复用），并与 `for…in` 共用测试。
 - **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— **窗口缩小了，
   没有关掉**。v0.25.0 起部分脚本可控容器走 `Interp::try_*`（先问 `--memory-limit`，再
   `try_reserve`，答 `InternalError: out of memory`）；**当前覆盖与未覆盖的完整清单见

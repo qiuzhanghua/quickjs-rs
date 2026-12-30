@@ -1,3 +1,39 @@
+## 未发布（v1.1.1 之后，main）
+
+**`for…in` 去掉三处二次复杂度，`overflow_array.rs` 的计时测试不再靠 1 ms 时钟碰运气。**
+没有公开 API 增量（promised 仍 4197、C ABI 仍 223 个导出、internal 仍 1243），
+新增的三个 `JsObject` 助手都是 `pub(crate)`。
+
+- **`for…in` 的键列表从属性表挪进数组**（`crates/quickjs-pure/src/interp.rs`）：
+  `for_in_record` 过去把键存成自己的属性 `"0"`、`"1"`…，`for_in_advance` 每步
+  `own_property(&index.to_string())` 取下一项，而按名查属性表是线性扫描 → 每步
+  O(键数)。现在键在 `"__keys"` 数组里按索引 O(1) 取。
+- **重查"这个键还在不在、还可不可枚举"不再整表扫**：来自目标自身 `props` 表的键在
+  `for_in_record` 里记下槽位（`"__slots"`），目标 `props_epoch` 没变时由新增的
+  `JsObject::enumerability_at_slot` O(1) 回答；epoch 变了、或键来自元素/溢出表/原型，
+  仍回退完整查。`visited` 由 `Vec::contains` 改 `HashSet`。
+- **稀疏数组的稠密前缀扫描按 `array_allocated()` 截断**：`a[3] = 1;
+  a.length = 4294967295; for (const k in a)` 曾走四十亿个空槽（release 7.95 s），
+  现在 0 ms、1 个键。
+- 顺带两处：`own` 的枚举性一次读表取完（`JsObject::own_string_key_enumerability`）；
+  Proxy `ownKeys` 里的 symbol 不再进入 `for…in` 的键列表（`for…in` 只枚举字符串键）；
+  键按 WTF-8 比较，含孤立代理项的键不再被有损转换撞成 U+FFFD。
+- 实测（release `qjs`，`Date.now()`）：普通对象 `for…in` 8000/16000/32000 个字符串键
+  **92 / 317 / 1525 ms（改前）→ 5 / 10 / 21 ms（三次采样 5–6 / 10–11 / 21–22）**；
+  溢出数组（索引 `16777216 + i`）**7 / 14 / 30 ms**（改前 8k 即 2 s 量级）。
+- **测试**：`crates/quickjs-pure/tests/overflow_array.rs` 的计时测试改成
+  min-of-reps（3 次取最小）、N=4000/16000、保留 8× 增长界，并把 `for…in` 也计时；
+  新增 `for_in_over_a_huge_sparse_length_enumerates_only_the_dense_prefix` 与
+  `for_in_visits_every_overflow_key_and_then_string_keys` → 共 **12 个测试**。
+  原来单次 `Date.now()` 读数的测试在 macOS CI 上会因 1 ms 分辨率与并行 job 争抢而假红。
+- 已知遗留（不解，只记录）：`Object.keys`/`values`/`entries` 对普通对象的 N 个字符串键
+  仍是 O(N²)（8k/16k/32k 为 79 / 284 / 1363 ms，`own_enumerable_keys_of` 逐键
+  `object_get_own_property` → 线性 `props` 扫描）；溢出数组走 BTreeMap，不受影响。
+  修法路径是给普通对象加一条走表快照的快速路径。
+- `test262` 相关 area 逐用例不变：`language/statements/for-in` 119/119、
+  `built-ins/Object` 3413/3413、`built-ins/Proxy` 274/274、
+  `language/expressions/object` 1186/1186。
+
 ## v1.1.1 — 2026-12-30
 
 **1.1.1：test262 pin 换到 `3bdf15a6`，基线重录，并修掉新 pin 暴露的 29 条失败。**
