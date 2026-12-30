@@ -51,6 +51,14 @@
 - 发布：发布提交 `bf70c2d`，annotated tag `v1.1.1`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.1)；
   七个 crate 的 `1.1.1` 均未 yank，干净安装冒烟与 metadata 来源校验通过，验证记录见
   [`handoff.md`](handoff.md) §0 与 §2。
+- 发布后更正（2026-12-30，不重发 crate）：推送 v1.1.1 后 CI 七个 job 红，根因是 CI 的
+  clippy 跟着 `dtolnay/rust-toolchain@stable` 解析到 1.101.0、`clippy::items-after-test-module`
+  在 `-D warnings` 下命中 `crates/quickjs-host/src/fds.rs` 与
+  `crates/quickjs-intl/src/temporal/duration.rs` 的 mid-file 测试模块（本地 MSRV 1.100.1 的
+  `check.sh` exit 0）。`main` 上提交 `a8eaf23` 只把两个文件的 `#[cfg(test)] mod …` 移到文件
+  末尾，无行为/API 改动；已在 crates.io 的 1.1.1 包内容与行为不变，故不另发 1.1.2。
+  验证：`RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` exit 0、四个 clippy 组合 exit 0。
+  记录与教训见 [`handoff.md`](handoff.md) §6.3。
 
 ## v1.1.0 — 2026-12-29
 

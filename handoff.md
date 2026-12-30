@@ -62,7 +62,16 @@
   **14 条 `built-ins/Temporal`** 修掉后 **4617/4628**、实验模式 `built-ins` **23122/23142**，
   余 11 条是参考同败的非法 IANA 标注（§4.75）。promised 仍 4197、internal 1230 → **1243**。
 - 工作树：v1.1.1 发布提交（tag 指向它）之后是记录发布验证的单独文档提交（操作与
-  1.0.1/1.0.2/1.1.0 相同）。`main` 与 `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。
+  1.0.1/1.0.2/1.1.0 相同），再之后是 `a8eaf23`（clippy 测试模块位置，见 §6.3）与它的
+  文档提交。`main` 与 `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。
+- **v1.1.1 之后 `main` 上修了一次 CI 红（2026-12-30）**：推送 v1.1.1 后 CI 七个 job 红
+  （run 52689037141 / 52690366245），根因是 CI 的 stable 解析到 1.101.0、其
+  `clippy::items-after-test-module` 在 `-D warnings` 下命中 `crates/quickjs-host/src/fds.rs`
+  与 `crates/quickjs-intl/src/temporal/duration.rs` 的 mid-file 测试模块——本地 MSRV 1.100.1
+  看不见。修法只是把两个文件的 `#[cfg(test)] mod …` 移到文件末尾（提交 `a8eaf23`），无行为/
+  API 改动，**不重发 crates**（已发布的 1.1.1 包内容与行为不变）；验证：
+  `RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` exit 0、四个 clippy 组合 exit 0
+  （`/tmp/v1.1.1-ci-fix-check.log`）。记录与教训见 §6.3。
 - 发布校验（2026-12-30，v1.1.1）：annotated tag `v1.1.1`（对象
   `e1630ee6d1b31b833a5a92bf451b5c61b0d60831`）→ release commit
   `bf70c2d27669f41171f4018ac62ed3067cf15762`，已推到 `gh` 与 `gitee`；GitHub release
@@ -613,6 +622,19 @@ no case fell below its recorded value (NFR-2 3)
 - `interp.new_native(&format!(...))` → `clippy::needless_borrows_for_generic_args`
 - `return Ok(f()?)` → `clippy::needless_question_mark`
 - 文档注释后留空行 → `empty_line_after_doc_comments`
+- **测试模块写在文件中间** → `clippy::items-after-test-module`（1.101 起默认 deny）。
+  2026-12-30 推送 v1.1.1 后 CI 七个 job 红（四个 `clippy feature matrix`、两个
+  `host gate`、`host (windows)`，run 52689037141 / 52690366245），而本地
+  `./scripts/check.sh` 在 MSRV 1.100.1 上 exit 0：CI 的 clippy 用
+  `dtolnay/rust-toolchain@stable`，那天解析到 **1.101.0**。命中
+  `crates/quickjs-host/src/fds.rs`（`mod tests` 之后还有 `Watched`/`Ready`/`poll`）与
+  `crates/quickjs-intl/src/temporal/duration.rs`（`mod tests` / `mod round_trip_tests`
+  夹在三个 `impl Duration` 之间，只在 `--features temporal` 下编译，所以四个组合里
+  `temporal`/`intl,temporal` 两行进）。修法只是把 `#[cfg(test)] mod …` 移到文件最后，
+  无行为/API 改动（提交 `a8eaf23`）。**教训**：动手前先
+  `rustup toolchain install 1.101.0 --profile minimal`（加 `clippy`、`rustfmt` 组件），
+  用 `RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` 复现 CI——本地 MSRV 通过不代表 CI 通过，
+  因为 clippy 基准跟着 `stable` 漂。
 
 ### 6.4 发版门禁 `check-versions.py`
 
