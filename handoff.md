@@ -6,8 +6,9 @@
   Darwin arm64），两个平台的分母一致，四处差别见 §5.0。
   `cd` 进去之后一切命令行都相对仓库根，见 §5
 - 分支：`main`，直接提交，不走 PR
-- **最后一个发布是 v1.1.1**（2026-12-30：**patch**；发布提交与验证见下方与
-  `/tmp/v1.1.1-*.log`）。它把 **test262 pin 从 `380d42b7` 换到 `3bdf15a6`、整套基线重录**，
+- **最后一个发布是 v1.1.1**（2026-12-30：**patch**；发布提交 `bf70c2d`，annotated tag
+  `v1.1.1`（对象 `e1630ee6d1b31b833a5a92bf451b5c61b0d60831`）；GitHub release、七个 crate 与
+  干净安装冒烟均已校验，验证记录见下方与 `/tmp/v1.1.1-*.log`）。它把 **test262 pin 从 `380d42b7` 换到 `3bdf15a6`、整套基线重录**，
   并修掉新 pin 暴露的 **29 条失败**（15 条 `intl402`、14 条 `built-ins/Temporal`）一起发布。
   **没有公开 API 增量**——promised 仍 **4197**、C ABI 仍 223 个导出，新增的 13 项都是
   `#[doc(hidden)]` 内部助手（internal 1230 → **1243**），所以取 patch 不是 minor。
@@ -62,6 +63,21 @@
   余 11 条是参考同败的非法 IANA 标注（§4.75）。promised 仍 4197、internal 1230 → **1243**。
 - 工作树：v1.1.1 发布提交（tag 指向它）之后是记录发布验证的单独文档提交（操作与
   1.0.1/1.0.2/1.1.0 相同）。`main` 与 `gh/main`、`gitee/main` 一致，不移动任何已发布 tag。
+- 发布校验（2026-12-30，v1.1.1）：annotated tag `v1.1.1`（对象
+  `e1630ee6d1b31b833a5a92bf451b5c61b0d60831`）→ release commit
+  `bf70c2d27669f41171f4018ac62ed3067cf15762`，已推到 `gh` 与 `gitee`；GitHub release
+  <https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.1>；七个 crate 的 crates.io
+  API 逐项确认 `1.1.1` 且未 yank（`/tmp/v1.1.1-cratesio.log`）；干净安装冒烟在两个独立临时
+  项目 `/tmp/v1.1.1-smoke`（`quickjs-pure` + `quickjs-intl`，只依赖 crates.io 的 `=1.1.1`
+  包、无 path）与 `/tmp/v1.1.1-smoke-capi`（`quickjs-capi`）中、独立
+  `CARGO_HOME=/tmp/v1.1.1-cargo-home` 下完成：`quickjs-pure` 编译并运行通过（`2-4-6`），
+  `quickjs-intl` 编译并调用通过（`intl=true temporal=false`），`quickjs-capi` 编译并运行
+  通过（`JS_NewRuntime`/`JS_NewContext`/`JS_FreeContext`/`JS_FreeRuntime`），cargo metadata
+  确认七个包来源均为 crates.io（`/tmp/v1.1.1-install-smoke.log`）。一次运行完成：
+  `release.sh` 建 tag、把 main 与 tag 推到 gitee 与 gh、建 GitHub release、
+  `publish.sh --upload` 按依赖序发布七个 crate，无需中断恢复
+  （`/tmp/v1.1.1-release.log`）；`./scripts/check.sh` exit 0 在发布提交 `bf70c2d` 上测得
+  （`/tmp/v1.1.1-check.log`）。
 - 发布校验（2026-12-29，v1.1.0）：annotated tag `v1.1.0`（对象
   `a46e7dce0ac2a250a0ad997a9cd07f6888d541e2`）→ release commit
   `907effd1afe994bcfb171b8c4201d6ec9d2d82ed`，已推到 `gh` 与 `gitee`；GitHub release
@@ -258,7 +274,7 @@ label-set 用例、参考同败。
 | **v0.29.17** | **P3 S3：执行期与资源压力 fuzz，P3 完成**：默认 `runtime_fuzz` 用 30 个压力片段 + 96 个种子变异 case，加 4 条定向测试，覆盖内存/栈/interrupt 预算；修生成器/async 原生栈溢出、GC 深链递归释放、ArrayBuffer/TypedArray 记账与长度边界、bjson 反序列化 OOM 和 C 分配失败恢复；新增可选 `scripts/fuzz-execute.py` | `./scripts/check.sh` exit 0；bjson 10、symbols 31、gc 26（cycles 12 / deterministic 10 / trace 4）、limits 14、runtime_fuzz 5 passed；`test262`：built-ins 18406/18406、language 23740/23740、intl402 3386/3394 逐用例与 v0.29.16 +0/−0；staging 1348/1384（outcome 与 v0.29.15 基线相同，38 ours ahead、36 both-fail、parity gap 0）；1,000 case 执行 fuzz 0 findings |
 | **v0.29.18** | **P4 S1：`global:write` 收口，NFR-2 的 0.15× 阶段完成**：`put_global` 借用代码对象里固定不变的全局名，不再每次写入都克隆 `String`，普通 `var` 不再查 `lexical_consts`；没有 `with`/`eval` 环境时先走纯净全局写缓存，未命中回落完整路径。**没有引入 `unsafe`**，未改派发、取指、参数缓冲或帧缓存 | `./scripts/check.sh` exit 0；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 通过（`global:write` 428 → 330 ms、0.14× → **0.20×**，14/14 达 0.15×，③ 无回退）；`built-ins` 18406/18406、`language` 23740/23740、`intl402` 3386/3394（8 条已知 CLDR）；`staging` ours 1348/1384、ref 1310/1383，parity gap 0、ours ahead 38、both fail 36 |
 | **v0.29.19** | **P4 S2：11 条低于 0.25× 的成本测量与 no-go**：新增可重放的 records/分配/profile/成本脚本与两份 TSV，记录逐 case 的指令、周期、IPC、分配、墙钟、自耗和共享桶；按判据判 no-go，S3 未授权。**没有引擎改动**，`0.25×` 仍为 3/14 | `./scripts/check.sh` exit 0；`test262` built-ins 18406/18406、language 23740/23740、intl402 3386/3394（8 条已知 CLDR）、staging 1348/1384，四个套件逐用例与 v0.29.18 完全相同（parity gap 0）；`BENCH_REPEAT=3 ./scripts/bench.sh --assert` 本机多次 exit 4，最后一次完整运行 `dispatch:empty-loop` 0.75×（记录 0.92×）、`call:recursion` 0.16×（记录 0.20×）、`string:concat` 0.60×（记录 0.76×）低于容差下限，其余 11 条通过；v0.29.18 tag 同样重建 empty-loop 也是 0.76×，不是本版引擎回退；14/14 仍 ≥0.15×、`0.25×` 仍为 3/14 |
-| **v1.1.1** | **换 test262 pin 的 patch**：pin `380d42b7` → `3bdf15a6`、两份基线重录，并修掉新 pin 暴露的 29 条失败（15 条 `intl402`：`[[BoundFormat]]` 缓存、IXDTF 字符串路径拒绝 `islamic` 标注、`ZonedDateTime.equals` 对四个 split legacy zone 按名字比较、`PluralRules`/`NumberFormat` 的精确十进制 `ToIntlMathematicalValue`；14 条 `built-ins/Temporal`：`PlainTime` 日期歧义按文法复核、`Duration.from` 拒绝超 `i64::MAX` 分量与重复设计符、属性袋缺必需字段先抛 `TypeError`）。**没有公开 API 增量**（promised 仍 4197、C ABI 仍 223 个导出、internal 1230 → **1243**），所以取 patch | 默认 `built-ins` **18497/18506**（9 FAIL，参考同败）、`language` **23893/23895**（2 FAIL，参考同败）、`staging` **1348/1384**（parity gap 0）、`intl402` **3416/3425**（`intl402/Temporal` **2071/2071**）、`built-ins/Temporal` **4617/4628**、实验模式 `built-ins` **23122/23142**；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4197 promised + 1243 internal；逐条见 `docs/test262-status.md` §4.73–§4.75 |
+| **v1.1.1** | **换 test262 pin 的 patch**：pin `380d42b7` → `3bdf15a6`、两份基线重录，并修掉新 pin 暴露的 29 条失败（15 条 `intl402`：`[[BoundFormat]]` 缓存、IXDTF 字符串路径拒绝 `islamic` 标注、`ZonedDateTime.equals` 对四个 split legacy zone 按名字比较、`PluralRules`/`NumberFormat` 的精确十进制 `ToIntlMathematicalValue`；14 条 `built-ins/Temporal`：`PlainTime` 日期歧义按文法复核、`Duration.from` 拒绝超 `i64::MAX` 分量与重复设计符、属性袋缺必需字段先抛 `TypeError`）。**没有公开 API 增量**（promised 仍 4197、C ABI 仍 223 个导出、internal 1230 → **1243**），所以取 patch | 默认 `built-ins` **18497/18506**（9 FAIL，参考同败）、`language` **23893/23895**（2 FAIL，参考同败）、`staging` **1348/1384**（parity gap 0）、`intl402` **3416/3425**（`intl402/Temporal` **2071/2071**）、`built-ins/Temporal` **4617/4628**、实验模式 `built-ins` **23122/23142**；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4197 promised + 1243 internal；逐条见 发布提交 `bf70c2d`，annotated tag `v1.1.1`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.1)；七个 1.1.1 crate 未 yank；干净安装（`quickjs-pure` 运行、`quickjs-intl` 调用、`quickjs-capi` 运行）与 metadata 来源校验通过；`docs/test262-status.md` §4.73–§4.75 |
 | **v1.1.0** | **P5 收尾 minor**：按提案新增公开 `Gc::try_new` / `GcAllocError`（promised 4194 → **4197**、internal 1180 → **1230**）；`>= ARRAY_ELEMENT_LIMIT` 的数组索引改存 `ObjectData.overflow: BTreeMap` 并计入 heap 与 `--memory-limit`；`scripts/check.sh` 增 `intl`/`temporal`/`intl,temporal` 三个 clippy 组合 + CI `clippy-features` 矩阵 job、`scripts/execute-size.py` 的 +2% 符号字节硬门禁；修 S4 test262 重钉试跑里的 7 条真失败（`substr` length 转换与 panic、`Reflect.set` 不可扩展数组、`Object|Map.groupBy` 迭代器关闭、`Iterator.prototype.drop`），**不换 pin**。C ABI 223 个导出与 test262 数字不变 | 发布提交 `907effd`，annotated tag `v1.1.0`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.0)；七个 1.1.0 crate 未 yank；干净安装（`quickjs-pure` 运行、`quickjs-intl` 调用、`quickjs-capi` 运行）与 metadata 来源校验通过；默认 `built-ins` 18406/18406、`language` 23740/23740、`staging` 1348/1384（parity gap 0）、`intl402` 3386/3394 逐用例不变；隔离 checkout 3bdf15a6 重跑只有那 7 条 FAIL→PASS；bench ① 14/14 ≥0.10×、③ exit 4（豁免、仅作诊断）；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4197 promised + 1230 internal |
 | **v1.0.2** | **P5 S1.3：分配失败边界 patch**：C2 稠密数组、C3 属性表、C4 `Map`/`Set`、C5 字符串、C6 解析、C7 编译、C8 RegExp、C9 批量临时数组、C10 调用帧/参数的分配失败改为可 catch 的 `InternalError: out of memory`；公开 API/C ABI/test262 数字不变，内部项 1125 → 1180；C1 `Gc::new` 与 C11/C12 是保留 abort 边界 | 发布提交 `f7c00b3`，annotated tag `v1.0.2`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.2)；七个 1.0.2 crate 未 yank；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；S1 整批验收：两个主套件逐用例 +0/−0、staging parity gap 0、intl402 与实验模式无新增差异；bench ① 14/14 ≥0.10×、③ exit 4；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1180 internal |
 | **v1.0.1** | **文档修正 patch**：把 1.0.0 之后的 crate README/bench 文档更正装进发布包；没有引擎、公开 API、C ABI 或 test262 数字改动 | 发布提交 `8147aae`，annotated tag `v1.0.1`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.0.1)；七个 1.0.1 crate 未 yank；crates.io 最新版本 1.0.1，`quickjs-pure` 1.0.1 的 README Status 已是 `1.0 API frozen 2026-12-23.`；干净安装（`quickjs-pure` 运行、`quickjs-capi`/`quickjs-intl` 编译）与 metadata 来源校验通过；`./scripts/check.sh` exit 0、verify-claims 47/47、api-surface 4194 promised + 1125 internal |
@@ -998,6 +1014,11 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   **S1 完成**（v0.29.18：`global:write` 0.14× → 0.20×，14/14 达到 0.15×，③ 无回退）。
   **S2 完成**（v0.29.19）：对 11 条低于 0.25× 的用例完成可复现成本测量并写 go/no-go；
   **判定 no-go，S3 未授权**。P4 固定清单到此结束。NFR-2 ② 已放弃；0.5× 不在 P4。
+- [x] **发布 v1.1.1（换 test262 pin 的 patch）**（2026-12-30）—— pin `380d42b7` → `3bdf15a6`、
+  两份基线重录、修掉新 pin 暴露的 29 条失败（`intl402` 3416/3425、`built-ins/Temporal`
+  4617/4628）；没有公开 API 增量（promised 4197、C ABI 223 个导出、internal 1230 → 1243），
+  所以是 patch；发布提交 `bf70c2d`、annotated tag `v1.1.1`、GitHub release、七个 crate 的
+  1.1.1 与干净安装冒烟、`./scripts/check.sh` exit 0 均已验证（§0/§2）。
 - [x] **P5 收尾发布 v1.1.0**（2026-12-29）—— S1.4 + S2 + S3.1/S3.2 + S4 的 7 条真失败随本版
   发布；发布提交 `907effd`、annotated tag `v1.1.0`、GitHub release、七个 crate 的 1.1.0 与
   干净安装冒烟、`./scripts/check.sh` exit 0 均已验证，记录见 §0/§2。

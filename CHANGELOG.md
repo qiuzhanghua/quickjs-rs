@@ -46,6 +46,11 @@
   `TypeError` 再谈范围（3 条）。余 **11** 条是字符串里非法 IANA 标注 `[Bad/IANA/00]` 未拒，
   参考实现同一条上同样失败，不动。记录见 §4.75。
 - 逐条分类与完整记录见 [`docs/test262-status.md`](docs/test262-status.md) §4.73 / §4.74 / §4.75。
+- `./scripts/check.sh` exit 0；`verify-claims` 47/47；`api-surface.py --check` 4197 promised +
+  1243 internal；`check-versions` workspace 1.1.1 且 8 个内部依赖一致。
+- 发布：发布提交 `bf70c2d`，annotated tag `v1.1.1`，[GitHub release](https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.1)；
+  七个 crate 的 `1.1.1` 均未 yank，干净安装冒烟与 metadata 来源校验通过，验证记录见
+  [`handoff.md`](handoff.md) §0 与 §2。
 
 ## v1.1.0 — 2026-12-29
 

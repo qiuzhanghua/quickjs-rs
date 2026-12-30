@@ -173,8 +173,11 @@ rejecting out-of-`i64::MAX` components and repeated/out-of-order designators, re
 changed** (4197, as in 1.1.0), the C ABI is still 223 exports, and the new surface is 13
 `#[doc(hidden)]` internal helpers (internal 1230 → **1243**). Behaviour moving towards the
 specification is not a breaking change — see "Behaviour changes" above. Records and the
-per-case classification are in [`test262-status.md`](test262-status.md) §4.73–§4.75; the
-release is verified in [`../handoff.md`](../handoff.md).
+per-case classification are in [`test262-status.md`](test262-status.md) §4.73–§4.75. Release
+commit `bf70c2d`, annotated tag `v1.1.1`, and GitHub release
+<https://github.com/qiuzhanghua/quickjs-rs/releases/tag/v1.1.1> are in place; all seven crates
+are published at `1.1.1` and a clean-install smoke passed
+(see [`../handoff.md`](../handoff.md)).
 
 The older NFR-9 debug-surface item is closed as well: `-T`/`--trace` was wired to
 the heap in v0.17.45, and `qjs --dump-bytecode` (v0.17.48) is the bytecode disassembly.
