@@ -30,6 +30,10 @@
   仍是 O(N²)（8k/16k/32k 为 79 / 284 / 1363 ms，`own_enumerable_keys_of` 逐键
   `object_get_own_property` → 线性 `props` 扫描）；溢出数组走 BTreeMap，不受影响。
   修法路径是给普通对象加一条走表快照的快速路径。
+- **`scripts/execute-size.txt` 用 rustc 1.101.0 重录**（CI stable 与本机默认工具链都已是
+  1.101.0）：`execute_instruction` 44181 → **44120**、`execute_bytecode` 10406 → **10314**、
+  `execute_fused` 2766 → **2743**、`execute` 471 不变（三项各小 0.1–0.9%，是工具链漂移、
+  不是增长）；重录后 `scripts/execute-size.py` 逐项 +0.00%。
 - `test262` 相关 area 逐用例不变：`language/statements/for-in` 119/119、
   `built-ins/Object` 3413/3413、`built-ins/Proxy` 274/274、
   `language/expressions/object` 1186/1186。

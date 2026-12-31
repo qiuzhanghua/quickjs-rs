@@ -1136,7 +1136,11 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `clippy-features` 矩阵 job；S3.2 新增 `scripts/execute-size.py` + 基线
   `scripts/execute-size.txt`（release `qjs` 里 `execute_instruction` 44163 / `execute_bytecode`
   10406 / `execute_fused` 2766 / `execute` 471 字节，rustc 1.100.1，容差 +2%，超限 exit 1
-  并打印旧值/新值/如何重录）。记录见 [`docs/p5-plan.md`](docs/p5-plan.md) S3 完成记录。
+  并打印旧值/新值/如何重录）。**2026-12-31 用 rustc 1.101.0（CI stable 现在的版本）重录**：
+  `execute_instruction` **44120** / `execute_bytecode` **10314** / `execute_fused` **2743** /
+  `execute` **471**（对 1.100.1 基线是 −0.14% / −0.88% / −0.83% / 0%，全部**变小**，在容差
+  内的工具链漂移；重录后 `scripts/execute-size.py` 逐项 +0.00%）。记录见
+  [`docs/p5-plan.md`](docs/p5-plan.md) S3 完成记录与 S3.2 续。
 - [x] **P5 S4：7 条真失败修复**（2026-12-29，用户决定顺手修；**仍不换 pin**，基线
   checkout/基线文件/跳过判据都没动）——四处改动：`substr` 的 `length` 用
   `ToIntegerOrInfinity` 并夹取（修 `''.substr(0,{valueOf(){throw}})` 不转换与
@@ -1301,8 +1305,9 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
 - [x] ~~**`Interp::execute` 的体积预算**（§6.5e（2））~~ —— 2026-12-29 P5 S3.2 落地硬门禁：
   `scripts/execute-size.py` + `scripts/execute-size.txt`，量 release `qjs` 里
   `Interp::{execute, execute_bytecode, execute_fused, execute_instruction}` 的 ELF 符号
-  字节数（rustc 1.100.1：471 / 10406 / 2766 / 44163，重复构建逐字节相同；nightly 1.102
-  漂 ~−0.9%；容差 +2%）。灵敏度实测：`fast_field_get` 改 `#[inline(always)]` 让
+  字节数（2026-12-31 重录为 rustc 1.101.0：471 / 10314 / 2743 / 44120，重复构建逐字节
+  相同；1.100.1 的旧值是 471 / 10406 / 2766 / 44181，1.101 三项各小 0.1–0.9% 在容差内；
+  nightly 1.102 漂 ~−0.9%；容差 +2%）。灵敏度实测：`fast_field_get` 改 `#[inline(always)]` 让
   `execute_bytecode` +729（+7.0%，v0.17.47 的形状），`Nop` 臂体加一段真实代码 +53，
   无关改动 0。超限 exit 1 并打印旧值/新值/差值/百分比与 `--record` 说明；`nm` 缺失或
   二进制无符号时大声跳过。**往循环体里加代码后先跑它**，它只量体积；速度是否真的变了仍

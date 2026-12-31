@@ -618,6 +618,14 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
   （与仓库其它依赖工具链的门禁一致：不测开发者的环境）。
 - **验收**：把基线里 `execute_instruction` 临时改小 1163（`scripts/execute-size.py` 报
   OVER、exit 1）后恢复即通过；`scripts/execute-size.py` exit 0。
+- **S3.2 续（2026-12-31）：用 rustc 1.101.0 重录基线。** CI 的 clippy 用
+  `dtolnay/rust-toolchain@stable`、已解析到 1.101.0（本机默认工具链现为
+  `rustc 1.101.0 (4fe83d837 2026-12-22)`，见 handoff §6.3）；1.101.0 的代码生成让四个符号全**变小**：`execute_instruction`
+  44181 → **44120**、`execute_bytecode` 10406 → **10314**、`execute_fused` 2766 → **2743**、
+  `execute` 471 → **471**（−0.14% / −0.88% / −0.83% / 0%，在 +2% 容差内，不是增长）。按
+  “基线要记下量它的编译器”的口径 `scripts/execute-size.py --record` 重录
+  `scripts/execute-size.txt`（`# rustc: rustc 1.101.0 (4fe83d837 2026-12-22)`），
+  重录后 `scripts/execute-size.py` 逐项 `+0.00%` 通过。没有引擎改动。
 
 ## S4 — test262 重钉试验（试跑与分类已完成 2026-12-28；不换 pin）
 

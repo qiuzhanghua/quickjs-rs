@@ -1,9 +1,9 @@
 # Interp::execute hot-path sizes (bytes), recorded by scripts/execute-size.py --record
 # See docs/p5-plan.md S3.2 and handoff.md §10 for why these are the numbers and
 # why the ceiling is +2%.
-# rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+# rustc: rustc 1.101.0 (4fe83d837 2026-12-22)
 # profile: release, -p quickjs-cli, symbol sizes from nm -C -S --defined-only
-execute_instruction 44181
-execute_bytecode 10406
-execute_fused 2766
+execute_instruction 44120
+execute_bytecode 10314
+execute_fused 2743
 execute 471
