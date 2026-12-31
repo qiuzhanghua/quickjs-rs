@@ -67,7 +67,8 @@
   改 min-of-reps，见 §6.5h）与它的文档提交、再之后是 `3135e06`（用 rustc 1.101.0 重录
   `scripts/execute-size.txt` 基线，见 `docs/p5-plan.md` S3.2 续）与三份 CI 记录提交
   （`ddec3bb`/`e504509`）、再之后是 `4300277`（逐键枚举改走 `PropertySnapshot`，见 §6.5i）
-  与它的文档提交 `5e2c3fe`。`main` 与 `gh/main`、
+  与它的文档提交 `5e2c3fe`、再之后是 `c829c00`（属性表插入/删除改走键索引，见 §6.5j）
+  与它的 CI 记录提交。`main` 与 `gh/main`、
   `gitee/main` 一致，不移动任何已发布 tag。
 - **2026-12-31 `for…in` 与 execute-size 基线之后的 CI 状态**：`b243a55` + `190b1a4` 的
   run **52866369190** 12/12 job 全绿（含 `engine (macos-latest)` 与
@@ -85,7 +86,8 @@
   的 macOS runner 排队 ~15 分钟后被取消，**不是测试失败**；`gh run view --json jobs` 看到
   `cancelled` 且 `steps` 为空就 `--failed` 重跑。`4300277` + `5e2c3fe` + `e108afd`
   （`Object.keys` 快照那次）的 run **52913265434** 一次 12/12 全绿（含两个 macOS 作业），
-  `commit-msg` 52913265459 绿。**12 个 job 的名单**：`engine`×3、
+  `commit-msg` 52913265459 绿。`c829c00`（属性表键索引那次）的 run **52923650697** 一次
+  12/12 全绿（含两个 macOS 作业），`commit-msg` 52923650778 绿。**12 个 job 的名单**：`engine`×3、
   `host gate`×2、`host (windows-latest)`、`msrv`×3、`clippy feature matrix`×4。
 - **v1.1.1 之后 `main` 上修了一次 CI 红（2026-12-30）**：推送 v1.1.1 后 CI 七个 job 红
   （run 52689037141 / 52690366245），根因是 CI 的 stable 解析到 1.101.0、其
