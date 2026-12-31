@@ -543,6 +543,16 @@ Rust 的分配失败不是 panic，`catch_unwind` 抓不到；`--memory-limit` �
 数组 **7/14/30 ms**、稀疏 `length` 7.95 s → 0 ms。`test262` 相关 area 逐用例不变。
 **仍未修**：`Object.keys`/`values`/`entries` 对普通对象的 N 个字符串键还是 O(N²)
 （见 `handoff.md` §11），不在 S2 范围内。
+**2026-12-31 续**：这一条也已修——`PropertySnapshot`（`object.rs`）+ `interp.rs` 三个
+`object_snapshot_*` 助手，把 `[[OwnPropertyKeys]]` 后逐键 `[[GetOwnProperty]]` 的十几个
+内建（`Object.keys`/`values`/`entries`/`assign`/spread/`JSON.stringify`/
+`getOwnPropertyDescriptors`/`defineProperties`/`freeze`/`seal`/`groupBy`/`allSettled` keyed/
+import attributes）改走快照；8k/16k/32k 的 `Object.keys` 73/260/1306 → **1/2/4 ms**，
+`JSON.stringify` 146/529/2598 → **2/5/10 ms**，无公开 API 增量（promised 4197 /
+internal 1243），新测试 `crates/quickjs-pure/tests/object_enumeration.rs`（7 个）。
+**仍在**：属性表**插入**侧（`props: Vec` + `try_define_key` 按名线性找已有键）的 O(N²)——
+赋值 324/1208/6686 ms、`Object.assign` 目标端 241/875/4916 ms、`Object.freeze`
+380/1433/7888 ms（每键改表 → epoch 变 → 回退）；见 `handoff.md` §6.5i 与 §11。
 
 ## S3 — 可选 feature 门禁与 `Interp::execute` 体积守卫（已完成 2026-12-29）
 

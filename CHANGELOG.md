@@ -1,8 +1,9 @@
 ## 未发布（v1.1.1 之后，main）
 
-**`for…in` 去掉三处二次复杂度，`overflow_array.rs` 的计时测试不再靠 1 ms 时钟碰运气。**
-没有公开 API 增量（promised 仍 4197、C ABI 仍 223 个导出、internal 仍 1243），
-新增的三个 `JsObject` 助手都是 `pub(crate)`。
+**`for…in` 去掉三处二次复杂度，`Object.keys`/`values`/`entries`/`JSON.stringify`/`Object.freeze`/
+`getOwnPropertyDescriptors`/spread 的逐键枚举改走属性表快照，`overflow_array.rs` 的计时测试
+不再靠 1 ms 时钟碰运气。** 没有公开 API 增量（promised 仍 4197、C ABI 仍 223 个导出、
+internal 仍 1243），新增的 `JsObject` 助手与 `PropertySnapshot` 都是 `pub(crate)`。
 
 - **`for…in` 的键列表从属性表挪进数组**（`crates/quickjs-pure/src/interp.rs`）：
   `for_in_record` 过去把键存成自己的属性 `"0"`、`"1"`…，`for_in_advance` 每步
@@ -26,10 +27,39 @@
   新增 `for_in_over_a_huge_sparse_length_enumerates_only_the_dense_prefix` 与
   `for_in_visits_every_overflow_key_and_then_string_keys` → 共 **12 个测试**。
   原来单次 `Date.now()` 读数的测试在 macOS CI 上会因 1 ms 分辨率与并行 job 争抢而假红。
-- 已知遗留（不解，只记录）：`Object.keys`/`values`/`entries` 对普通对象的 N 个字符串键
-  仍是 O(N²)（8k/16k/32k 为 79 / 284 / 1363 ms，`own_enumerable_keys_of` 逐键
-  `object_get_own_property` → 线性 `props` 扫描）；溢出数组走 BTreeMap，不受影响。
-  修法路径是给普通对象加一条走表快照的快速路径。
+- **逐键枚举改走属性表快照**（`crates/quickjs-pure/src/object.rs` 的 `PropertySnapshot`，
+  `interp.rs` 的 `object_own_property_snapshot` / `object_snapshot_own_property` /
+  `object_snapshot_get_property`）：`[[OwnPropertyKeys]]` 之后逐键 `[[GetOwnProperty]]`
+  的遍历（`Object.keys`/`values`/`entries`、`Object.assign`、对象 spread、`JSON.stringify`、
+  `Object.freeze`/`seal`/`isFrozen`/`isSealed`、`Object.getOwnPropertyDescriptors`、
+  `Object.defineProperties`、`Object.groupBy` 的 `zipKeyed`、`Promise.allSettled` 的
+  keyed 形式、import attributes）每键都是 `props` 的线性扫描。快照对 `props` 做**一次**
+  哈希建索引，记下每个键的槽位与当时的 `props_epoch`；epoch 未变时取描述符是槽位读，
+  非 `props` 键（数组元素、溢出索引、`length`、类型化数组索引）直接取对应存储；epoch
+  变了（删除/重定义/改属性）或对象不是普通对象（Proxy、host class、映射 `arguments`、
+  module namespace）时逐键回退到 `object_get_own_property`，所以 getter 中途删除/改成
+  不可枚举的键仍然照规范被观察到。`property_entries` 的"数组元素 / 溢出条目被 `props`
+  影子"测试也从每元素一次 `props` 扫描改成一次 HashSet。**没有公开 API 增量**
+  （新助手都是 `pub(crate)`，promised 4197 / internal 1243 不变）。
+  注意 `Object.freeze`/`seal` 走的仍是快照，但它们每键都要 `define_own_property` 改属性
+  表，epoch 随之变化，后面的键全部回退——它们**没有变快**（见下面"仍未修"）。
+- 实测（release `qjs`，8k/16k/32k 个字符串键，min-of-reps 3 次）：
+  `Object.keys` 73 / 260 / 1306 → **1 / 2 / 4 ms**；`Object.values` 143 / 518 / 2595 →
+  **0 / 1 / 3 ms**；`Object.entries` 145 / 525 / 2555 → **2 / 3 / 8 ms**；
+  `JSON.stringify` 146 / 529 / 2598 → **2 / 5 / 10 ms**；
+  `Object.getOwnPropertyDescriptors` 177 / 629 / — → **82 / 300 / 1694 ms**（现量；
+  余下的是每键建一个描述符对象、再把它插进结果对象，`props` 扫描已不在其中）。
+- 测试：新增 `crates/quickjs-pure/tests/object_enumeration.rs`（7 个测试）：计时（N=4000
+  vs 16000、4× 工作量 ≤ 8× 界，clock 地板 4 ms）、getter 中途把后面的键改成不可枚举、
+  getter 中途 delete 后面的键、getter 中途新增键不扩展本次遍历、Proxy 陷阱顺序与 symbol
+  键、100 个键的 `freeze`/`seal`/`isFrozen`/`isSealed`、`getOwnPropertyDescriptors` 与单键
+  `getOwnPropertyDescriptor` 一致（含溢出索引与 `length`）。
+- **仍未修（同类形状，独立）**：`Object.assign`/对象 spread 的**目标端插入**仍是 O(N²)
+  （8k/16k/32k 为 241 / 875 / 4916 ms）：`try_define_key` 按名在 `props` 里线性找已有键。
+  以及一般对象字面量/属性赋值 `o["k"+i] = i` 建 N 个键也是 O(N²)（324 / 1208 / 6686 ms），
+  `Object.freeze` 同理（380 / 1433 / 7888 ms：每键 `define_own_property` 改属性表，epoch
+  随之变化，后面的键只好逐键回退）。这是属性表插入（`props: Vec`）的问题，不是枚举的
+  问题；要修得给 `props` 加哈希索引或形状表，另议。
 - **`scripts/execute-size.txt` 用 rustc 1.101.0 重录**（CI stable 与本机默认工具链都已是
   1.101.0）：`execute_instruction` 44181 → **44120**、`execute_bytecode` 10406 → **10314**、
   `execute_fused` 2766 → **2743**、`execute` 471 不变（三项各小 0.1–0.9%，是工具链漂移、

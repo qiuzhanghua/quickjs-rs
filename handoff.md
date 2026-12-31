@@ -913,7 +913,7 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
   N=32768 时 92 → 1525 ms 是三项叠加，不是"某一处慢"；只修第一处就宣布完成会很难看。
 
 **（2）"按名字查属性表是线性扫描"是一条反复出现的形状**（§6.5e 的 `array:push`、
-本次 `for…in`、还开着的 `Object.keys`，见 §11）。看到"对每个键/每轮做一次
+本次 `for…in`、`Object.keys`（§6.5i）、还开着的属性表**插入**，见 §11）。看到"对每个键/每轮做一次
 `own_property`/`lookup_key`"就该先问 N 是多少；溢出表之所以没事是因为它换成了
 `BTreeMap`，普通对象的 `props` 是 `Vec`。
 
@@ -931,6 +931,32 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
 `for…in`**——计时的那条路必须是被测的那条路，否则"改了 bug，测试还在测旧路径"。
 **教训**：测试里用墙钟就必须问"最小可分辨量是多少、有没有别的测试在同时跑"；CI 上一条
 只在 macOS 红的计时测试，先怀疑时钟和并行，不是先怀疑回归。
+
+### 6.5i 2026-12-31：`Object.keys` 的 O(N²)，把"按名查表"从枚举这一侧挪走
+
+**（1）同一种形状，第二个入口。** §6.5h 修的是 `for…in`；这里修的是"`[[OwnPropertyKeys]]`
+之后逐键 `[[GetOwnProperty]]`"的十几个内建（`Object.keys`/`values`/`entries`/`assign`/
+spread/`JSON.stringify`/`freeze`/`getOwnPropertyDescriptors`/`defineProperties`/
+`groupBy`/`allSettled` keyed/import attributes）。根因一样：每个键一次线性扫 `props`。
+**一次修一个调用点是不够的**——快照抽成一个 `PropertySnapshot` 类型，各处只是把
+`for key in keys { object_get_own_property(key) }` 换成 `snapshot + object_snapshot_*`。
+
+**（2）快照的失效条件必须写死、且要能被测到。** 快照记的是槽位 + `props_epoch`；epoch
+任何一次写入/删除/重定义都会变。这不是保守（"宁可不命中"），是语义要求：getter 中途
+`delete o.b` 或把它改成不可枚举，是 test262 真的会看的可观察行为，所以每个键都要先问
+epoch 再用槽位。`tests/object_enumeration.rs` 里专门有三条测这个（getter 把后面的键改成
+不可枚举 / delete / 新增键不扩展本次遍历）。
+
+**（3）"走快照的表"不等于"变快了"。** `Object.freeze`/`seal` 确实换成了快照，但它们
+每键 `define_own_property` 改属性表，epoch 从此与快照不符，后面的键全部回退——实测仍是
+O(N²)（8k/16k/32k 380/1433/7888 ms）。**换到一个带失效条件的快速路径，必须量一下那条路径
+到底命中了几次**，别把"代码里出现了快照"当成"性能修好了"。同理 `getOwnPropertyDescriptors`
+82/300/1694 ms 的余下成本在"每键建描述符对象 + 插进结果对象"，也是插入侧。
+
+**（4）剩下的 O(N²) 在另一侧：属性表插入。** `props: Vec` + `try_define_key` 按名线性找
+已有键，于是 `o["k"+i] = i`（324/1208/6686 ms）、`Object.assign`/spread 的目标端
+（241/875/4916 ms）都还是二次的。这是 `JsObject` 内部表示（要不要加哈希索引/形状表）的
+决定，不是枚举 bug，写在 §11 的遗留里。
 
 ## 7. 文件索引
 
@@ -1144,6 +1170,19 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   逐用例不变（`statements/for-in` 119/119、`built-ins/Object` 3413/3413、
   `built-ins/Proxy` 274/274、`language/expressions/object` 1186/1186）。
   `RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` exit 0；教训见 §6.5h。
+- [x] **`Object.keys`/`values`/`entries` 等逐键枚举改走属性表快照**（2026-12-31，未提交
+  时写在 §11）—— `crates/quickjs-pure/src/object.rs` 新增 `PropertySnapshot`（一次哈希建
+  `props` 索引 + 槽位 + `props_epoch`），`interp.rs` 新增 `object_own_property_snapshot` /
+  `object_snapshot_own_property` / `object_snapshot_get_property`；走它的是 `Object.keys`/
+  `values`/`entries`/`assign`/spread/`JSON.stringify`/`getOwnPropertyDescriptors`/
+  `defineProperties`/`freeze`/`seal`/`isFrozen`/`isSealed`/`groupBy`/`allSettled` keyed/
+  import attributes。`property_entries` 的影子测试也改成一次 HashSet。没有公开 API 增量
+  （promised 4197 / internal 1243）。实测 8k/16k/32k：`Object.keys` 73/260/1306 →
+  **1/2/4 ms**、`values` → 0/1/3、`entries` → 2/3/8、`JSON.stringify` 146/529/2598 →
+  **2/5/10**；`freeze` 仍 380/1433/7888（每键改表 → epoch 变 → 回退）、赋值 324/1208/6686、
+  `Object.assign` 241/875/4916 是**插入侧**的 O(N²)，留在 §11。新测试
+  `crates/quickjs-pure/tests/object_enumeration.rs`（7 个）；`test262` 相关 area 逐用例
+  +0/−0；`RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` exit 0；教训见 §6.5i。
 - [x] **P5 S4：test262 重钉试跑与分类**（2026-12-28）—— 隔离 checkout `3bdf15a6` 上
   built-ins 18490/18506、language 23893/23895，0 回退；分类出 7 条真失败、11 条两边都失败、
   12 条新增 SKIP；**决定不换 pin**（仍为 `380d42b7`），见
@@ -1363,14 +1402,24 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `--memory-limit` 现在会让 20 万次高索引写入抛可 catch 的 `InternalError: out of memory`；
   N=16000 高索引写入 1816 ms → 23 ms。设计取舍见 `docs/s2-overflow-design.md`，回归在
   `crates/quickjs-pure/tests/overflow_array.rs`（12 个测试）。
-- **`Object.keys`/`values`/`entries` 对普通对象仍是 O(N²)**（2026-12-31 量到，未修）：
-  8k/16k/32k 个字符串键的 `Object.keys` 是 79 / 284 / 1363 ms。根因在
-  `crates/quickjs-pure/src/builtins/object.rs` 的 `own_enumerable_keys_of`：它对
-  `own_keys()` 的每个键再调一次 `object_get_own_property` → `own_property_key` →
-  线性扫 `props` 表。**溢出数组不受影响**（走 BTreeMap 的 O(log n) 查）。`for…in` 已在
-  `b243a55` 修掉同类问题（§6.5h）；同样的"按名查属性表是线性扫描"在这里还在。
-  修法路径：给普通对象加一条直接用表快照/槽位取枚举性的快速路径（`for…in` 用的
-  `own_string_key_enumerability` + 槽位思路可直接复用），并与 `for…in` 共用测试。
+- **~~`Object.keys`/`values`/`entries` 对普通对象是 O(N²)~~（2026-12-31 修掉）**：
+  `PropertySnapshot`（`crates/quickjs-pure/src/object.rs`）对 `props` 做一次哈希建索引、
+  记下每个键的槽位与 `props_epoch`，epoch 未变时逐键 `[[GetOwnProperty]]` 是槽位读
+  （非 `props` 键走各自存储：元素、溢出表、`length`、类型化数组索引）；epoch 变了或对象
+  不是普通对象（Proxy / host class / 映射 `arguments` / module namespace）时逐键回退
+  `object_get_own_property`。走它的是 `Object.keys`/`values`/`entries`、`Object.assign`、
+  对象 spread、`JSON.stringify`、`Object.getOwnPropertyDescriptors`/`defineProperties`、
+  `freeze`/`seal`/`isFrozen`/`isSealed`、`Object.groupBy` 的 `zipKeyed`、
+  `Promise.allSettled` 的 keyed 形式、import attributes。实测 8k/16k/32k：
+  `Object.keys` 73/260/1306 → **1/2/4 ms**、`values` → **0/1/3**、`entries` → **2/3/8**、
+  `JSON.stringify` 146/529/2598 → **2/5/10**；新测试 `tests/object_enumeration.rs`（7 个）。
+- **`props: Vec` 的插入仍是 O(N²)（未修，独立）**（2026-12-31 量）：`try_define_key` 按名
+  线性找已有键，所以 `Object.assign({}, o)` / 对象 spread 的**目标端**、`o["k"+i] = i`
+  建 N 个键、`Object.freeze`（每键改属性表 → epoch 变 → 后面全回退）都还是 O(N²)：
+  8k/16k/32k 时 `Object.assign` 241/875/4916 ms、赋值 324/1208/6686 ms、`Object.freeze`
+  380/1433/7888 ms。**枚举**这一侧已修，剩下的是**插入**这一侧；要修得给 `props` 加
+  哈希索引或形状表（改 `JsObject` 内部表示，另议）。`Object.getOwnPropertyDescriptors`
+  82/300/1694 ms 的余下成本是每键新建一个描述符对象再插进结果对象，主要就是这一侧。
 - **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— **窗口缩小了，
   没有关掉**。v0.25.0 起部分脚本可控容器走 `Interp::try_*`（先问 `--memory-limit`，再
   `try_reserve`，答 `InternalError: out of memory`）；**当前覆盖与未覆盖的完整清单见
