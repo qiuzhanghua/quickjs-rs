@@ -87,7 +87,8 @@
   `cancelled` 且 `steps` 为空就 `--failed` 重跑。`4300277` + `5e2c3fe` + `e108afd`
   （`Object.keys` 快照那次）的 run **52913265434** 一次 12/12 全绿（含两个 macOS 作业），
   `commit-msg` 52913265459 绿。`c829c00`（属性表键索引那次）的 run **52923650697** 一次
-  12/12 全绿（含两个 macOS 作业），`commit-msg` 52923650778 绿。**12 个 job 的名单**：`engine`×3、
+  12/12 全绿（含两个 macOS 作业），`commit-msg` 52923650778 绿。随后 `bb34fb1`（把本节与 §0 工作树写进文档）的 run **52924516372**
+  也一次 12/12 全绿，`commit-msg` 52924516238 绿。**12 个 job 的名单**：`engine`×3、
   `host gate`×2、`host (windows-latest)`、`msrv`×3、`clippy feature matrix`×4。
 - **v1.1.1 之后 `main` 上修了一次 CI 红（2026-12-30）**：推送 v1.1.1 后 CI 七个 job 红
   （run 52689037141 / 52690366245），根因是 CI 的 stable 解析到 1.101.0、其
