@@ -2882,6 +2882,114 @@ impl Trace for PropertyKey {
     }
 }
 
+/// Where [`ObjectData::prop_index`] starts being worth its memory.
+///
+/// Below it every lookup is a linear scan of at most 31 slots, which is cheaper than
+/// hashing a key — and most objects in a program have a handful of properties, so they
+/// must not pay for an index they never use.
+const PROP_INDEX_THRESHOLD: usize = 32;
+
+/// Hash index over an object's property table: key to slot.
+///
+/// `props` has to keep definition order (a `Vec`), so it cannot itself be a map, and
+/// looking a key up by scanning it is what made *inserting* N keys O(N²) — every
+/// assignment checks whether the key is already there, `delete`/`defineProperty` do the
+/// same, and `Object.freeze` re-defines every key it just read. The index is a second view
+/// used only to find a key's slot, and it is trusted only while its key count equals the
+/// table's length (`ObjectData::prop_index`), so any change it did not see is caught by
+/// that check before it can answer.
+///
+/// Built lazily (`ObjectData::prop_index`) once the table reaches
+/// [`PROP_INDEX_THRESHOLD`]. A single *deletion* renumbers its entries in place
+/// (`ObjectData::prop_index_after_removal`) rather than dropping them, since a delete is
+/// often followed by another insert; a bulk edit (`retain`, an array truncation) drops the
+/// index and lets the next lookup rebuild it.
+#[derive(Default)]
+struct PropIndex {
+    /// String keys, hashed by their WTF-8 bytes (see `impl Hash for Wtf8`). The key is an
+    /// `Rc` clone of the table's own, so an index entry does not copy the name.
+    strings: std::collections::HashMap<crate::value::Wtf8, usize>,
+    /// Symbol keys, hashed by identity — the allocation address, which is what makes two
+    /// symbols with the same description two distinct keys.
+    symbols: std::collections::HashMap<usize, usize>,
+}
+
+impl PropIndex {
+    /// Index `props` in one pass, or `None` when the allocator refuses the reservation.
+    ///
+    /// Fallible because a property table big enough to need an index is big enough that
+    /// the reservation can be a large request; the caller then simply keeps the linear
+    /// scan rather than aborting.
+    fn build(props: &[(PropertyKey, Property)]) -> Option<PropIndex> {
+        let strings_count = props.iter().filter(|(key, _)| !key.is_symbol()).count();
+        let symbols_count = props.len() - strings_count;
+        let mut strings: std::collections::HashMap<crate::value::Wtf8, usize> =
+            std::collections::HashMap::new();
+        let mut symbols: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        if strings.try_reserve(strings_count).is_err()
+            || symbols.try_reserve(symbols_count).is_err()
+        {
+            return None;
+        }
+        for (slot, (key, _)) in props.iter().enumerate() {
+            match key {
+                // First slot wins, matching `Vec::iter().position(..)` — the table holds no
+                // duplicate keys, but the two answers have to agree if one ever appears.
+                PropertyKey::String(text) => {
+                    strings.entry(text.clone()).or_insert(slot);
+                }
+                PropertyKey::Symbol(symbol) => {
+                    symbols.entry(symbol.identity()).or_insert(slot);
+                }
+            }
+        }
+        Some(PropIndex { strings, symbols })
+    }
+
+    /// How many keys the index holds; compared with `props.len()` to spot a table that
+    /// changed without the index seeing it.
+    fn len(&self) -> usize {
+        self.strings.len() + self.symbols.len()
+    }
+
+    /// The slot `key` was indexed at, if it was indexed at all.
+    fn slot(&self, key: &PropertyKey) -> Option<usize> {
+        match key {
+            PropertyKey::String(text) => self.strings.get(text).copied(),
+            PropertyKey::Symbol(symbol) => self.symbols.get(&symbol.identity()).copied(),
+        }
+    }
+
+    /// Record a key that has just been appended at `slot`.
+    ///
+    /// Fallible for the same reason as [`PropIndex::build`], and the caller reserves
+    /// before appending so a refusal leaves the table untouched.
+    fn insert(
+        &mut self,
+        key: &PropertyKey,
+        slot: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        match key {
+            PropertyKey::String(text) => {
+                self.strings.try_reserve(1)?;
+                self.strings.insert(text.clone(), slot);
+            }
+            PropertyKey::Symbol(symbol) => {
+                self.symbols.try_reserve(1)?;
+                self.symbols.insert(symbol.identity(), slot);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bytes the two maps hold, by the same capacity model the property report uses for
+    /// the table itself.
+    fn modeled_bytes(&self) -> usize {
+        self.strings.capacity() * std::mem::size_of::<(crate::value::Wtf8, usize)>()
+            + self.symbols.capacity() * std::mem::size_of::<(usize, usize)>()
+    }
+}
+
 /// An object's mutable state: its prototype, property table and internal slots.
 pub struct ObjectData {
     /// The prototype, or `None` for `Object.prototype` and for a null-prototype
@@ -3007,9 +3115,145 @@ pub struct ObjectData {
     pub props_epoch: std::cell::Cell<u32>,
     /// The memoized answer, as described on [`ObjectData::props_epoch`].
     pub indexed_memo: std::cell::Cell<u32>,
+    /// Key-to-slot index over `props`, built once the table is large enough to make the
+    /// linear scan the bottleneck. See [`PropIndex`].
+    ///
+    /// Private, not `pub`: an internal accelerator, not part of the promised surface — and
+    /// an embedder touching `props` directly through `with_mut` is still correct, because
+    /// every lookup that trusts the index checks the slot against the table first and the
+    /// index is rebuilt when its key count disagrees with the table's length.
+    prop_index: Option<PropIndex>,
 }
 
 impl ObjectData {
+    /// The index over `props` if it is present and current, building it if the table has
+    /// grown past [`PROP_INDEX_THRESHOLD`].
+    ///
+    /// A length mismatch means the table was changed behind the index (an embedder's
+    /// `with_mut`, or a site that mutated `props` directly), so the index is rebuilt
+    /// rather than trusted. `None` means "the table is small, or the allocator refused the
+    /// index": the caller scans `props`, which is always correct.
+    fn prop_index(&mut self) -> Option<&PropIndex> {
+        let needed = self.props.len() >= PROP_INDEX_THRESHOLD;
+        let stale = self
+            .prop_index
+            .as_ref()
+            .is_some_and(|index| index.len() != self.props.len());
+        if stale || (needed && self.prop_index.is_none()) {
+            self.prop_index = if needed {
+                PropIndex::build(&self.props)
+            } else {
+                None
+            };
+        }
+        self.prop_index.as_ref()
+    }
+
+    /// The slot of `key` in `props`, through the index when there is one and a linear scan
+    /// otherwise.
+    ///
+    /// With a current index "absent" is an answer too: the table has N keys and the index
+    /// indexes all N of them, so a key the index does not name is not in the table and the
+    /// scan is unnecessary. That is what makes an *insert* O(1) — every insert first asks
+    /// whether the key is already there.
+    ///
+    /// A hit is re-checked against the table (`props[slot].0 == key`), so a stale index can
+    /// only cost a scan it was meant to avoid, never a wrong answer.
+    fn prop_slot(&mut self, key: &PropertyKey) -> Option<usize> {
+        if let Some(index) = self.prop_index() {
+            return index.slot(key).filter(|&slot| {
+                self.props
+                    .get(slot)
+                    .is_some_and(|(existing, _)| existing == key)
+            });
+        }
+        self.props.iter().position(|(existing, _)| existing == key)
+    }
+
+    /// The slot of `key` in `props`, read-only: the index when it is present and current,
+    /// else `props.iter().position(..)`.
+    fn prop_slot_ref(&self, key: &PropertyKey) -> Option<usize> {
+        if let Some(index) = &self.prop_index
+            && index.len() == self.props.len()
+        {
+            return index.slot(key).filter(|&slot| {
+                self.props
+                    .get(slot)
+                    .is_some_and(|(existing, _)| existing == key)
+            });
+        }
+        self.props.iter().position(|(existing, _)| existing == key)
+    }
+
+    /// Append `key` to `props`, keeping the index in step.
+    ///
+    /// The table's own reservation is the fallible part: a refused growth leaves the table
+    /// untouched, which is what the catchable `InternalError: out of memory` for a growing
+    /// object depends on. A refused *index* growth only drops the accelerator — the table
+    /// entry is still pushed and a lookup then scans, which is slower but correct.
+    fn push_prop(
+        &mut self,
+        key: PropertyKey,
+        property: Property,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.props.len() == self.props.capacity() {
+            self.props.try_reserve(1)?;
+        }
+        let slot = self.props.len();
+        if let Some(index) = self.prop_index.as_mut()
+            && index.insert(&key, slot).is_err()
+        {
+            self.prop_index = None;
+        }
+        self.props.push((key, property));
+        if self.prop_index.is_none() && self.props.len() >= PROP_INDEX_THRESHOLD {
+            self.prop_index = PropIndex::build(&self.props);
+        }
+        Ok(())
+    }
+
+    /// Record that the entry at `slot` was removed from `props`, and that every later slot
+    /// therefore moved down by one.
+    ///
+    /// Done in place rather than by dropping the index: `delete` on a large object is
+    /// followed by another insert as often as not (a cache, a map emulated with an
+    /// object), and rebuilding the whole index on the next insert would make each delete
+    /// cost a full rehash. The renumbering pass is the same O(N) the `Vec::remove` that
+    /// caused it already paid.
+    fn prop_index_after_removal(&mut self, slot: usize) {
+        let Some(index) = self.prop_index.as_mut() else {
+            return;
+        };
+        index.strings.retain(|_, position| {
+            if *position == slot {
+                false
+            } else {
+                if *position > slot {
+                    *position -= 1;
+                }
+                true
+            }
+        });
+        index.symbols.retain(|_, position| {
+            if *position == slot {
+                false
+            } else {
+                if *position > slot {
+                    *position -= 1;
+                }
+                true
+            }
+        });
+    }
+
+    /// Drop the index, after a bulk edit (`retain` of a symbol key, an array truncation)
+    /// renumbered an unknown number of slots.
+    ///
+    /// The next lookup or insert rebuilds it if the table is still large.
+    fn drop_prop_index(&mut self) {
+        self.prop_index = None;
+    }
+
     /// Does any own property of this object have an array index as its key?
     ///
     /// The `props` scan that [`JsObject::has_indexed_own_property`] memoizes. Kept as its own
@@ -3102,6 +3346,7 @@ impl JsObject {
                 deferred_namespace_module: None,
                 props_epoch: std::cell::Cell::new(1),
                 indexed_memo: std::cell::Cell::new(0),
+                prop_index: None,
             }),
         }
     }
@@ -3298,8 +3543,18 @@ impl JsObject {
     }
 
     /// Run `f` with the object's data mutably borrowed.
+    ///
+    /// The key index is dropped on the way in and on the way out: `f` can rename, remove
+    /// or reorder `props` entries directly, and the index is only allowed to answer "this
+    /// key is absent" when it was kept in step with every mutation — which is true for
+    /// everything the engine does through [`JsObject`]'s own methods and cannot be assumed
+    /// for a closure that was handed the table itself.
     pub fn with_mut<R>(&self, f: impl FnOnce(&mut ObjectData) -> R) -> R {
-        f(&mut self.data.borrow_mut())
+        let mut data = self.data.borrow_mut();
+        data.prop_index = None;
+        let result = f(&mut data);
+        data.prop_index = None;
+        result
     }
 
     /// Whether this object can be called.
@@ -3464,6 +3719,9 @@ impl JsObject {
             // `Function/prototype/Symbol.hasInstance/this-val-poisoned-prototype.js` does.
             data.props
                 .retain(|(key, _)| key.as_str() != Some("prototype"));
+            // A `retain` renumbers every later slot, so the key index can no longer be
+            // trusted; the next insert rebuilds it if the table is still large.
+            data.drop_prop_index();
         }
     }
 
@@ -3911,6 +4169,7 @@ impl JsObject {
             }
         };
         if dropped {
+            data.drop_prop_index();
             data.bump_props();
         }
         is_array
@@ -3951,6 +4210,7 @@ impl JsObject {
             }
         };
         if dropped {
+            data.drop_prop_index();
             data.bump_props();
         }
         is_array
@@ -3959,13 +4219,8 @@ impl JsObject {
     /// The own data property `key`, if there is one.
     pub fn own_property_key(&self, key: &PropertyKey) -> Option<Property> {
         let data = self.data.borrow();
-        let property = data
-            .props
-            .iter()
-            .find(|(existing, _)| existing == key)
-            .map(|(_, property)| property.clone());
-        if property.is_some() {
-            return property;
+        if let Some(slot) = data.prop_slot_ref(key) {
+            return Some(data.props[slot].1.clone());
         }
         let index = overflow_index(key)?;
         data.overflow.get(&index).cloned()
@@ -4129,6 +4384,19 @@ impl JsObject {
         self.data.borrow().props.capacity()
     }
 
+    /// Modelled bytes the property-table index holds, for the `-d` report.
+    ///
+    /// Like the table itself these bytes are not part of the heap's payload accounting
+    /// (nothing charges them on growth, so reporting them there would subtract them twice
+    /// at free time); the report adds them back beside the table's own slots.
+    pub(crate) fn prop_index_bytes(&self) -> usize {
+        self.data
+            .borrow()
+            .prop_index
+            .as_ref()
+            .map_or(0, |index| index.modeled_bytes())
+    }
+
     /// Run `f` on this object's kind.
     ///
     /// A closure rather than `&ObjectKind`, for the same reason
@@ -4145,6 +4413,9 @@ impl JsObject {
     /// is the whole point of not caching it.
     pub fn own_data_index(&self, name: &str) -> Option<usize> {
         let data = self.data.borrow();
+        // Scanning rather than going through the key index: the index is keyed by `Wtf8`,
+        // and a `&str` lookup would have to build one (an `Rc` allocation) per call. This
+        // is the cache-*filling* path, not a hot read.
         let index = data
             .props
             .iter()
@@ -4159,10 +4430,7 @@ impl JsObject {
     /// Where `key` sits in this object's own property table, for caching.
     pub fn own_property_index(&self, key: &PropertyKey) -> Option<(usize, Value)> {
         let data = self.data.borrow();
-        let index = data
-            .props
-            .iter()
-            .position(|(existing, _)| existing == key)?;
+        let index = data.prop_slot_ref(key)?;
         let (_, property) = &data.props[index];
         if property.is_accessor() {
             return None;
@@ -4178,7 +4446,7 @@ impl JsObject {
     /// Whether the object has an own property `key`.
     pub fn has_own_key(&self, key: &PropertyKey) -> bool {
         let data = self.data.borrow();
-        if data.props.iter().any(|(existing, _)| existing == key) {
+        if data.prop_slot_ref(key).is_some() {
             return true;
         }
         overflow_index(key).is_some_and(|index| data.overflow.contains_key(&index))
@@ -4253,13 +4521,10 @@ impl JsObject {
         if !data.extensible || !matches!(data.kind, ObjectKind::Ordinary) {
             return Ok(false);
         }
-        if data.props.iter().any(|(existing, _)| existing == key) {
+        if data.prop_slot(key).is_some() {
             return Ok(false);
         }
-        if data.props.len() == data.props.capacity() {
-            data.props.try_reserve(1)?;
-        }
-        data.props.push((key.clone(), Property::data(value)));
+        data.push_prop(key.clone(), Property::data(value))?;
         data.bump_props();
         Ok(true)
     }
@@ -4302,8 +4567,7 @@ impl JsObject {
             && let Some(heap) = heap
             && let Some(index) = overflow_index(key)
         {
-            let in_props = data.props.iter().position(|(existing, _)| existing == key);
-            if let Some(position) = in_props {
+            if let Some(position) = data.prop_slot(key) {
                 data.props[position].1 = property;
                 data.bump_props();
                 return Ok(());
@@ -4317,21 +4581,15 @@ impl JsObject {
             data.bump_props();
             return Ok(());
         }
-        match data.props.iter_mut().find(|(existing, _)| existing == key) {
-            // Replacing the value cannot change the *answer* (the key is the same), but
-            // bumping anyway keeps one rule instead of two: every table mutation bumps.
-            Some((_, slot)) => {
-                *slot = property;
-                data.bump_props();
-            }
-            None => {
-                if data.props.len() == data.props.capacity() {
-                    data.props.try_reserve(1)?;
-                }
-                data.props.push((key.clone(), property));
-                data.bump_props();
-            }
+        // Replacing the value cannot change the *answer* (the key is the same), but
+        // bumping anyway keeps one rule instead of two: every table mutation bumps.
+        if let Some(position) = data.prop_slot(key) {
+            data.props[position].1 = property;
+            data.bump_props();
+            return Ok(());
         }
+        data.push_prop(key.clone(), property)?;
+        data.bump_props();
         Ok(())
     }
 
@@ -4376,7 +4634,8 @@ impl JsObject {
     /// Store a value into an existing own data property under `key`.
     pub fn write_value_key(&self, key: &PropertyKey, value: Value) -> bool {
         let mut data = self.data.borrow_mut();
-        if let Some((_, property)) = data.props.iter_mut().find(|(existing, _)| existing == key) {
+        if let Some(slot) = data.prop_slot(key) {
+            let property = &mut data.props[slot].1;
             if property.is_accessor() || !property.writable {
                 return false;
             }
@@ -4408,10 +4667,11 @@ impl JsObject {
 
     fn delete_key_inner(&self, heap: Option<&js_gc::Heap>, key: &PropertyKey) -> bool {
         let mut data = self.data.borrow_mut();
-        match data.props.iter().position(|(existing, _)| existing == key) {
+        match data.prop_slot(key) {
             Some(index) => {
                 if data.props[index].1.configurable {
                     data.props.remove(index);
+                    data.prop_index_after_removal(index);
                     data.bump_props();
                     true
                 } else {
@@ -4860,33 +5120,15 @@ impl JsObject {
     /// `JSON.stringify`, …) captures this once, and uses
     /// [`JsObject::property_at_slot`] while the epoch is unchanged.
     pub(crate) fn props_slots_at(&self, keys: &[PropertyKey]) -> (Vec<i32>, u32) {
-        let data = self.data.borrow();
+        // `borrow_mut` because `prop_slot` may build the table's key index — a snapshot is
+        // taken outside any walk, so nothing else holds a borrow here. Each lookup is then
+        // a hash hit rather than the per-snapshot `HashMap` of every key this used to build.
+        let mut data = self.data.borrow_mut();
         let epoch = data.props_epoch.get();
-        // String and symbol keys are two key spaces; hashing each by its own identity
-        // keeps a symbol from colliding with a same-named string.
-        let mut strings: std::collections::HashMap<&crate::value::Wtf8, usize> =
-            std::collections::HashMap::with_capacity(data.props.len());
-        let mut symbols: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        for (slot, (key, _)) in data.props.iter().enumerate() {
-            match key {
-                // The first slot wins, matching the `find` in `own_property_key` — the
-                // table has no duplicate keys, but a first-wins rule keeps the two
-                // answers the same even if one ever appears.
-                PropertyKey::String(text) => {
-                    strings.entry(text).or_insert(slot);
-                }
-                PropertyKey::Symbol(symbol) => {
-                    symbols.entry(symbol.identity()).or_insert(slot);
-                }
-            }
-        }
         let slots = keys
             .iter()
-            .map(|key| match key {
-                PropertyKey::String(text) => strings.get(text),
-                PropertyKey::Symbol(symbol) => symbols.get(&symbol.identity()),
-            })
-            .map(|slot| slot.map_or(-1, |slot| i32::try_from(*slot).unwrap_or(-1)))
+            .map(|key| data.prop_slot(key))
+            .map(|slot| slot.map_or(-1, |slot| i32::try_from(slot).unwrap_or(-1)))
             .collect();
         (slots, epoch)
     }

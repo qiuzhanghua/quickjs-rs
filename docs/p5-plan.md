@@ -553,6 +553,16 @@ internal 1243），新测试 `crates/quickjs-pure/tests/object_enumeration.rs`�
 **仍在**：属性表**插入**侧（`props: Vec` + `try_define_key` 按名线性找已有键）的 O(N²)——
 赋值 324/1208/6686 ms、`Object.assign` 目标端 241/875/4916 ms、`Object.freeze`
 380/1433/7888 ms（每键改表 → epoch 变 → 回退）；见 `handoff.md` §6.5i 与 §11。
+**2026-12-31 再续**：插入侧也修了——`ObjectData.prop_index: Option<PropIndex>`（表到 32
+个属性才建；字符串按 WTF-8、symbol 按 identity 的两张 `HashMap`，项数与表长一致才信任，
+命中复核槽位，**索引有效时未命中即"不在表里"**，这才让插入 O(1)）；删除原地重排槽号，
+`retain`/数组截断/`with_mut` 清索引，`prop_index_bytes` 计入 `-d` 的 `properties` 行；
+`props_slots_at` 改为直接查表索引。8k/16k/32k：赋值 **7/13/26 ms**、`Object.assign`
+**4/8/18**、spread **2/5/11**、`Object.freeze` **2/4/9**、`getOwnPropertyDescriptors`
+**4/8/18**；没有公开 API 增量（promised 4197 / internal 1243），`object_enumeration.rs`
+10 个测试（+3），`test262` Object 3413/3413、JSON 164/164、Proxy 274/274、Reflect 153/153；
+教训见 `handoff.md` §6.5j。**仍未修**：`delete` 全部 N 个键的 `Vec::remove` 位移（32k
+2121 ms），见 §11。
 
 ## S3 — 可选 feature 门禁与 `Interp::execute` 体积守卫（已完成 2026-12-29）
 

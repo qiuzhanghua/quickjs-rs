@@ -236,3 +236,148 @@ print(Object.keys(da).join(","), da[{l} + 1].value, da.length.writable);
         )
     );
 }
+
+/// Property **insertion** on a plain object: assignment, `Object.assign` into a fresh
+/// target and `Object.freeze` all ask whether a key is already there before they define
+/// it, which used to be a linear scan of the whole `props` table per key — O(N²) for an
+/// object with N properties (8k/16k/32k measured: assignment 324/1208/6686 ms,
+/// `Object.assign` 241/875/4916 ms, `freeze` 380/1433/7888 ms). The key index
+/// (`PropIndex`, built at 32 properties) is what makes those lookups hashes; these tests
+/// pin that the cost no longer grows ~16× per 4× and that the answers did not move.
+#[test]
+fn property_insertion_over_many_string_keys_is_not_quadratic() {
+    let out = run(r#"
+const REPS = 3;
+function go(n) {
+  // A fresh key array per size, built once per call so the key strings themselves are
+  // not part of the timing.
+  const keys = [];
+  for (let i = 0; i < n; i++) keys.push("k" + i);
+  let t0 = Date.now();
+  let o = {};
+  for (let i = 0; i < n; i++) o[keys[i]] = i;
+  const assign_set = Date.now() - t0;
+  t0 = Date.now();
+  let c = Object.assign({}, o);
+  const assign_copy = Date.now() - t0;
+  t0 = Date.now();
+  Object.freeze(o);
+  const freeze = Date.now() - t0;
+  t0 = Date.now();
+  let d = Object.getOwnPropertyDescriptors(c);
+  const descriptors = Date.now() - t0;
+  return [assign_set, assign_copy, freeze, descriptors,
+          Object.keys(o).length, Object.keys(c).length, Object.keys(d).length,
+          o.k0, o["k" + (n - 1)], c["k" + (n >> 1)]];
+}
+function best(n) {
+  let m = null;
+  for (let r = 0; r < REPS; r++) {
+    let x = go(n);
+    if (m === null) m = x;
+    for (let j = 0; j < 4; j++) if (x[j] < m[j]) m[j] = x[j];
+    for (let j = 4; j < x.length; j++) if (m[j] !== x[j]) m[j] = -1;
+  }
+  return m;
+}
+print(best(4000).join(","));
+print(best(16000).join(","));
+"#);
+    let lines: Vec<&str> = out.lines().collect();
+    let parse = |line: &str| -> Vec<i64> {
+        line.split(',')
+            .map(|s| s.parse().expect("a number"))
+            .collect()
+    };
+    let small = parse(lines[0]);
+    let large = parse(lines[1]);
+    assert_eq!(
+        &small[4..],
+        &[4000, 4000, 4000, 0, 3999, 2000][..],
+        "four thousand keys: counts and sampled values"
+    );
+    assert_eq!(
+        &large[4..],
+        &[16000, 16000, 16000, 0, 15999, 8000][..],
+        "sixteen thousand keys: counts and sampled values"
+    );
+    // 8× sits between linear (4×) and quadratic (16×), and the 4 ms floor keeps a run
+    // under the clock's resolution from failing on the ratio.
+    for (name, index) in [
+        ("assignment", 0),
+        ("Object.assign", 1),
+        ("Object.freeze", 2),
+        ("Object.getOwnPropertyDescriptors", 3),
+    ] {
+        let (a, b) = (small[index], large[index]);
+        assert!(
+            b <= a.max(4) * 8,
+            "{name} grew quadratically: {a} -> {b} ms"
+        );
+    }
+}
+
+/// The key index must not change any answer: an object past the threshold (32 properties,
+/// where the index is built) has to keep definition order, the last write wins, `delete`
+/// has to remove the right entry and let the same key be re-added at the end, a
+/// non-configurable property still refuses delete, and a symbol key next to many string
+/// keys has to stay a symbol. Deleting and re-adding in a loop is the case a stale index
+/// would answer wrongly (a slot that moved).
+#[test]
+fn insert_delete_churn_over_the_index_threshold_keeps_every_answer() {
+    let out = run(r#"
+let o = {};
+for (let i = 0; i < 60; i++) o["k" + i] = i;
+o["k7"] = 70;
+print(o.k7, Object.keys(o).length, Object.keys(o)[7]);
+delete o.k3;
+print("k3" in o, Object.keys(o).length, Object.keys(o)[3]);
+o.k3 = 33;
+print(Object.keys(o).slice(-1)[0], o.k3, Object.keys(o).length);
+for (let round = 0; round < 200; round++) {
+  const key = "k" + (round % 60);
+  delete o[key];
+  o[key] = round;
+}
+print(Object.keys(o).length, o.k0, o.k59);
+Object.defineProperty(o, "locked", { value: 1, configurable: false });
+print(delete o.locked, o.locked);
+const sym = Symbol("s");
+o[sym] = 2;
+print(o[sym], typeof Object.getOwnPropertySymbols(o)[0], Object.keys(o).length);
+print(Object.getOwnPropertyDescriptor(o, "k59").configurable,
+      Object.getOwnPropertyDescriptor(o, "locked").configurable);
+// A key deleted through the public `delete` path, then a lookup of a key that was never
+// there: the index must answer "absent" without inventing a slot.
+print("nope" in o, o.nope);
+print(JSON.stringify(Object.keys(o).slice(0, 5)));
+"#);
+    // After the churn the order is by each key's *last* re-add: `k20`..`k59` were added at
+    // rounds 140..179 and `k0`..`k19` at 180..199, so `k0` is 180 and the first five keys
+    // are `k20`..`k24`. `delete o.locked` is refused (it is non-configurable), and a symbol
+    // is not one of the 60 string keys.
+    assert_eq!(
+        out,
+        "70 60 k7\nfalse 59 k4\nk3 33 60\n60 180 179\nfalse 1\n2 symbol 60\n\
+         true false\nfalse undefined\n[\"k20\",\"k21\",\"k22\",\"k23\",\"k24\"]\n"
+    );
+}
+
+/// `Object.defineProperty` with a getter that deletes a later key *while* `Object.keys`
+/// has already taken its key list, on an object big enough to have a key index: the
+/// getter changes the table (delete + re-add moves slots), so the walk has to re-ask
+/// rather than trust the slots it snapshotted.
+#[test]
+fn getter_churn_past_the_index_threshold_is_still_observed() {
+    let out = run(r#"
+let o = {};
+for (let i = 0; i < 40; i++) o["k" + i] = i;
+Object.defineProperty(o, "k1", {
+  get() { delete o.k39; return "one"; },
+  enumerable: true, configurable: true,
+});
+print(Object.values(o).length, "k39" in o, Object.keys(o).length);
+print(Object.keys(o).includes("k39"));
+"#);
+    assert_eq!(out, "39 false 39\nfalse\n");
+}

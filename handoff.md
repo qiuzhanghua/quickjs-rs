@@ -917,7 +917,7 @@ error state 弹出来又压回去，同步 disposer 抛错时连"待处理回调
   N=32768 时 92 → 1525 ms 是三项叠加，不是"某一处慢"；只修第一处就宣布完成会很难看。
 
 **（2）"按名字查属性表是线性扫描"是一条反复出现的形状**（§6.5e 的 `array:push`、
-本次 `for…in`、`Object.keys`（§6.5i）、还开着的属性表**插入**，见 §11）。看到"对每个键/每轮做一次
+本次 `for…in`、`Object.keys`（§6.5i）、属性表**插入**（§6.5j））。看到"对每个键/每轮做一次
 `own_property`/`lookup_key`"就该先问 N 是多少；溢出表之所以没事是因为它换成了
 `BTreeMap`，普通对象的 `props` 是 `Vec`。
 
@@ -960,7 +960,35 @@ O(N²)（8k/16k/32k 380/1433/7888 ms）。**换到一个带失效条件的快速
 **（4）剩下的 O(N²) 在另一侧：属性表插入。** `props: Vec` + `try_define_key` 按名线性找
 已有键，于是 `o["k"+i] = i`（324/1208/6686 ms）、`Object.assign`/spread 的目标端
 （241/875/4916 ms）都还是二次的。这是 `JsObject` 内部表示（要不要加哈希索引/形状表）的
-决定，不是枚举 bug，写在 §11 的遗留里。
+决定，不是枚举 bug，写在 §11 的遗留里。**当天随后也修了，见 §6.5j。**
+
+### 6.5j 2026-12-31：属性表插入的 O(N²)——索引要能回答"没有"，且失效点必须列全
+
+**（1）"命中才用索引"不够，插入要的是"未命中 = 不在表里"。** 第一版 `prop_slot` 写成
+「索引有就查它，没有（`?` 早退）就扫 `props`」：读路径上没问题，于是 `Object.keys` 变得
+很快，**但 `o["k"+i] = i` 的每个新键都未命中，每个新键都扫一遍全表**——32k 插入 2470 ms 只
+比改前的 5479 快了 2.2×（还是二次的）。用 `perf` 一看 60% 在 `prop_slot_ref` + 38% 在
+`memcmp`。真正的 O(1) 需要「表有 N 项、索引索引了全部 N 项 → 索引没说有就是没有」这个
+**断言**，它比"命中复核槽位"强得多：只要索引可能漏项（删除后没重排、`retain` 后没清），
+这个断言就会给出**错答案**而不是慢答案。所以：改完后 32k 插入 **26 ms**（线性）。
+**量插入必须量"建表"本身，不能只量查找**；`best(..)` 里也要让键数组在计时外建好。
+
+**（2）失效点要一次列全，而且要选对"丢"还是"修"。** 能改 `props` 的地方只有 5 处
+（`push_prop` 的两条路径、`try_define_key` 替换、`delete_key_inner` 的 `remove`、
+`set_home_object` 的 `retain`、`array_set_length`/`array_truncate` 的 `drop_sparse_indices`），
+外加 `with_mut`（外部直接改表的唯一入口，进出各清一次）。第一版给 `remove` 也用了"丢索引"，
+结果 `delete+re-add` 一轮的 32k 从 13.5 s 变成 28.8 s（每次删都丢索引、下次插又重建全表）。
+**`remove` 要的是原地重排槽号**（O(N)，和 `Vec::remove` 已经付的位移一个量级），
+`retain`/截断/`with_mut` 才适合丢。放掉索引的一侧，下个查找会重建（`prop_index()` 里
+`stale || (needed && none)`），所以"丢"不是永久退化。
+
+**（3）小对象不能为它付内存。** `PROP_INDEX_THRESHOLD = 32`：表小的时候线性扫 31 个槽比
+哈希一个键还快，而且程序里绝大多数对象只有几个属性。索引字节按同一套容量模型计入 `-d`
+的 `properties` 行（`prop_index_bytes`），否则报告会说对象只有表、实际还锁着两张 map。
+
+**（4）还有两处同类，仍未修**：`delete` 全部 N 个键（`Vec::remove` 的 O(N²) 位移，32k 2121 ms）
+与 `getOwnPropertyDescriptors` 的每键新建描述符对象（小对象不进索引）。`delete` 要的是
+`props` 的 O(1) 删除（tombstone 或 `swap_remove` 加一个槽位映射），那是更大的表示改动。
 
 ## 7. 文件索引
 
@@ -1174,8 +1202,8 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   逐用例不变（`statements/for-in` 119/119、`built-ins/Object` 3413/3413、
   `built-ins/Proxy` 274/274、`language/expressions/object` 1186/1186）。
   `RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` exit 0；教训见 §6.5h。
-- [x] **`Object.keys`/`values`/`entries` 等逐键枚举改走属性表快照**（2026-12-31，未提交
-  时写在 §11）—— `crates/quickjs-pure/src/object.rs` 新增 `PropertySnapshot`（一次哈希建
+- [x] **`Object.keys`/`values`/`entries` 等逐键枚举改走属性表快照**（2026-12-31，
+  提交 `4300277`）—— `crates/quickjs-pure/src/object.rs` 新增 `PropertySnapshot`（一次哈希建
   `props` 索引 + 槽位 + `props_epoch`），`interp.rs` 新增 `object_own_property_snapshot` /
   `object_snapshot_own_property` / `object_snapshot_get_property`；走它的是 `Object.keys`/
   `values`/`entries`/`assign`/spread/`JSON.stringify`/`getOwnPropertyDescriptors`/
@@ -1187,6 +1215,20 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `Object.assign` 241/875/4916 是**插入侧**的 O(N²)，留在 §11。新测试
   `crates/quickjs-pure/tests/object_enumeration.rs`（7 个）；`test262` 相关 area 逐用例
   +0/−0；`RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` exit 0；教训见 §6.5i。
+- [x] **属性表插入/删除改走键索引（§11 那条遗留）**（2026-12-31）——
+  `ObjectData.prop_index: Option<PropIndex>`：表到 **32** 个属性才建，字符串键按 WTF-8 哈希、
+  symbol 按 identity（`props` 仍是定义顺序的 `Vec`）；只在项数与表长一致时信任，命中复核
+  `props[slot].0 == key`，未命中在索引有效时直接答"不在表里"（这才是插入 O(1) 的关键）；
+  删除**原地重排槽号**不丢索引；`retain`/数组截断/`with_mut` 清索引；`prop_index_bytes`
+  计入 `-d` 的 `properties` 行；`props_slots_at` 改为直接查表索引。没有公开 API 增量
+  （`PropIndex` 私有、`prop_index_bytes` 是 `pub(crate)`，promised 4197 / internal 1243）。
+  实测 8k/16k/32k：赋值 324/1208/6686 → **7/13/26 ms**、`Object.assign` 241/875/4916 →
+  **4/8/18**、spread → 2/5/11、`Object.freeze` 380/1433/7888 → **2/4/9**、
+  `getOwnPropertyDescriptors` 82/300/1694 → **4/8/18**；`Object.keys`/`for…in` 不变。
+  **未修**：`delete` 全部 N 键仍 86/392/2121 ms（`Vec::remove` 位移 O(N²)）。新测试 →
+  `object_enumeration.rs` 10 个（+3：插入侧增长界、跨阈值 200 轮 churn、大对象 getter
+  中途 delete）；`test262` Object 3413/3413、JSON 164/164、Proxy 274/274、Reflect 153/153；
+  `RUSTUP_TOOLCHAIN=1.101.0 ./scripts/check.sh` exit 0；教训见 §6.5j。
 - [x] **P5 S4：test262 重钉试跑与分类**（2026-12-28）—— 隔离 checkout `3bdf15a6` 上
   built-ins 18490/18506、language 23893/23895，0 回退；分类出 7 条真失败、11 条两边都失败、
   12 条新增 SKIP；**决定不换 pin**（仍为 `380d42b7`），见
@@ -1417,13 +1459,22 @@ tag 的指向和逐字节内容不变。四道闸门：`AGENTS.md`（一开始�
   `Promise.allSettled` 的 keyed 形式、import attributes。实测 8k/16k/32k：
   `Object.keys` 73/260/1306 → **1/2/4 ms**、`values` → **0/1/3**、`entries` → **2/3/8**、
   `JSON.stringify` 146/529/2598 → **2/5/10**；新测试 `tests/object_enumeration.rs`（7 个）。
-- **`props: Vec` 的插入仍是 O(N²)（未修，独立）**（2026-12-31 量）：`try_define_key` 按名
-  线性找已有键，所以 `Object.assign({}, o)` / 对象 spread 的**目标端**、`o["k"+i] = i`
-  建 N 个键、`Object.freeze`（每键改属性表 → epoch 变 → 后面全回退）都还是 O(N²)：
-  8k/16k/32k 时 `Object.assign` 241/875/4916 ms、赋值 324/1208/6686 ms、`Object.freeze`
-  380/1433/7888 ms。**枚举**这一侧已修，剩下的是**插入**这一侧；要修得给 `props` 加
-  哈希索引或形状表（改 `JsObject` 内部表示，另议）。`Object.getOwnPropertyDescriptors`
-  82/300/1694 ms 的余下成本是每键新建一个描述符对象再插进结果对象，主要就是这一侧。
+- **~~`props: Vec` 的插入是 O(N²)~~（2026-12-31 修掉）**：`ObjectData.prop_index:
+  Option<PropIndex>`（`object.rs`，表到 32 个属性才建）是 `props` 的键→槽哈希索引——
+  字符串按 WTF-8、symbol 按 identity；只在项数与表长一致时信任，命中复核槽位，**未命中在
+  索引有效时直接答"不在表里"**（插入 O(1) 靠的就是这一条）；`delete` 原地重排槽号
+  （丢索引会让 `delete+re-add` 更慢），`retain`/数组截断/`with_mut` 清索引；`prop_index_bytes`
+  计入 `-d` 的 `properties` 行。8k/16k/32k：赋值 324/1208/6686 → **7/13/26 ms**、
+  `Object.assign` 241/875/4916 → **4/8/18**、spread → 2/5/11、`Object.freeze`
+  380/1433/7888 → **2/4/9**、`getOwnPropertyDescriptors` 82/300/1694 → **4/8/18**；
+  没有公开 API 增量（`PropIndex` 私有、`prop_index_bytes` 是 `pub(crate)`，promised 4197 /
+  internal 1243）。回归在 `tests/object_enumeration.rs`（10 个）。见 §6.5j。
+- **`delete` 全部 N 个键仍是 O(N²)（未修）**（2026-12-31 量）：`props` 是 `Vec`，
+  `Vec::remove` 位移 O(N) → 删 N 次 8k/16k/32k 是 86/392/2121 ms（`delete`+re-add 一轮
+  159/832/4134 ms，约一半是位移一半是 200 轮里的重建）。要修得给 `props` 一个 O(1) 删除
+  （tombstone 或 `swap_remove` + 槽位映射 + 定义序列表），是比键索引更大的表示改动，另议。
+  `Object.getOwnPropertyDescriptors` 的余下成本是每键新建一个描述符对象（小对象不进索引），
+  8k/16k/32k 已降到 4/8/18 ms，不算瓶颈。
 - **分配失败应走 `Error::OutOfMemory`** 而不是让 Rust 的分配器 abort —— **窗口缩小了，
   没有关掉**。v0.25.0 起部分脚本可控容器走 `Interp::try_*`（先问 `--memory-limit`，再
   `try_reserve`，答 `InternalError: out of memory`）；**当前覆盖与未覆盖的完整清单见

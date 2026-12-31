@@ -164,8 +164,12 @@ pub fn compute(heap: &Heap) -> (MemoryUsage, ClassCensus) {
             let overflow_bytes = object.overflow_bytes() as i64;
             usage.prop_count += object.props_len() as i64;
             // A property slot is a key and a `Property`; capacity rather than length,
-            // because that is what the allocator is holding.
-            let slots = (object.props_capacity() * width_of::<(PropertyKey, Property)>()) as i64;
+            // because that is what the allocator is holding. The key-to-slot index a large
+            // table maintains is property storage too, and it is accounted the same way:
+            // modelled by capacity, and added back on top of the heap total beside the
+            // slots because nothing charged the heap for it.
+            let slots = (object.props_capacity() * width_of::<(PropertyKey, Property)>()) as i64
+                + object.prop_index_bytes() as i64;
             usage.prop_size += slots + overflow_bytes;
             prop_bytes += slots;
             classify(object, &mut usage, &mut census);

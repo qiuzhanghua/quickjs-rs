@@ -1,9 +1,10 @@
 ## 未发布（v1.1.1 之后，main）
 
 **`for…in` 去掉三处二次复杂度，`Object.keys`/`values`/`entries`/`JSON.stringify`/`Object.freeze`/
-`getOwnPropertyDescriptors`/spread 的逐键枚举改走属性表快照，`overflow_array.rs` 的计时测试
-不再靠 1 ms 时钟碰运气。** 没有公开 API 增量（promised 仍 4197、C ABI 仍 223 个导出、
-internal 仍 1243），新增的 `JsObject` 助手与 `PropertySnapshot` 都是 `pub(crate)`。
+`getOwnPropertyDescriptors`/spread 的逐键枚举改走属性表快照，属性表的**插入/删除**改走
+键索引，`overflow_array.rs` 的计时测试不再靠 1 ms 时钟碰运气。** 没有公开 API 增量
+（promised 仍 4197、C ABI 仍 223 个导出、internal 仍 1243），新增的 `JsObject` 助手、
+`PropertySnapshot` 与 `PropIndex` 都是私有或 `pub(crate)`。
 
 - **`for…in` 的键列表从属性表挪进数组**（`crates/quickjs-pure/src/interp.rs`）：
   `for_in_record` 过去把键存成自己的属性 `"0"`、`"1"`…，`for_in_advance` 每步
@@ -43,23 +44,39 @@ internal 仍 1243），新增的 `JsObject` 助手与 `PropertySnapshot` 都是 
   （新助手都是 `pub(crate)`，promised 4197 / internal 1243 不变）。
   注意 `Object.freeze`/`seal` 走的仍是快照，但它们每键都要 `define_own_property` 改属性
   表，epoch 随之变化，后面的键全部回退——它们**没有变快**（见下面"仍未修"）。
+- **属性表插入/删除改走键索引**（`crates/quickjs-pure/src/object.rs` 的私有 `PropIndex`，
+  `ObjectData::prop_index`）：`props` 是 `Vec`（定义顺序是规范要求的），按名找已有键只能
+  线性扫——而**每次插入**都要先问"这个键已经在表里了吗"，`delete`/`defineProperty`/`write`
+  同样。于是 `o["k"+i] = i` 建 N 个键、`Object.assign`/spread 的目标端、`Object.freeze`
+  都是 O(N²)。索引在表达到 **32** 个属性时才建立（小对象不付这份内存），是两张由
+  `props` 自身 `Rc` 克隆出来的 `HashMap`（字符串键按 WTF-8 哈希、symbol 按 identity），
+  只在表长与索引项数一致时被信任，命中时还拿 `props[slot].0 == key` 复核；`with_mut`
+  进出各清一次（别人直接改表的唯一入口）。删除时**原地重排槽号**而不是丢索引（`delete`
+  后紧跟插入的 cache 形态否则每次都要重建）；`retain` 与数组截断也只丢索引。索引的
+  模型字节数计入 `-d` 的 `properties` 行（`JsObject::prop_index_bytes`，`pub(crate)`）。
+  顺带一处：`props_slots_at`（`Object.keys` 快照的槽位表）不再每次自带一份 HashMap，
+  直接查表索引。
 - 实测（release `qjs`，8k/16k/32k 个字符串键，min-of-reps 3 次）：
   `Object.keys` 73 / 260 / 1306 → **1 / 2 / 4 ms**；`Object.values` 143 / 518 / 2595 →
   **0 / 1 / 3 ms**；`Object.entries` 145 / 525 / 2555 → **2 / 3 / 8 ms**；
   `JSON.stringify` 146 / 529 / 2598 → **2 / 5 / 10 ms**；
-  `Object.getOwnPropertyDescriptors` 177 / 629 / — → **82 / 300 / 1694 ms**（现量；
-  余下的是每键建一个描述符对象、再把它插进结果对象，`props` 扫描已不在其中）。
-- 测试：新增 `crates/quickjs-pure/tests/object_enumeration.rs`（7 个测试）：计时（N=4000
-  vs 16000、4× 工作量 ≤ 8× 界，clock 地板 4 ms）、getter 中途把后面的键改成不可枚举、
-  getter 中途 delete 后面的键、getter 中途新增键不扩展本次遍历、Proxy 陷阱顺序与 symbol
-  键、100 个键的 `freeze`/`seal`/`isFrozen`/`isSealed`、`getOwnPropertyDescriptors` 与单键
-  `getOwnPropertyDescriptor` 一致（含溢出索引与 `length`）。
-- **仍未修（同类形状，独立）**：`Object.assign`/对象 spread 的**目标端插入**仍是 O(N²)
-  （8k/16k/32k 为 241 / 875 / 4916 ms）：`try_define_key` 按名在 `props` 里线性找已有键。
-  以及一般对象字面量/属性赋值 `o["k"+i] = i` 建 N 个键也是 O(N²)（324 / 1208 / 6686 ms），
-  `Object.freeze` 同理（380 / 1433 / 7888 ms：每键 `define_own_property` 改属性表，epoch
-  随之变化，后面的键只好逐键回退）。这是属性表插入（`props: Vec`）的问题，不是枚举的
-  问题；要修得给 `props` 加哈希索引或形状表，另议。
+  `Object.getOwnPropertyDescriptors` 82 / 300 / 1694 → **4 / 8 / 18 ms**（本轮之前量的
+  那组；描述符对象本身是新建的小对象，不进索引）；**插入侧**：赋值 `o["k"+i] = i`
+  324 / 1208 / 6686 → **7 / 13 / 26 ms**，
+  `Object.assign({}, o)` 241 / 875 / 4916 → **4 / 8 / 18 ms**，spread → **2 / 5 / 11 ms**，
+  `Object.freeze` 380 / 1433 / 7888 → **2 / 4 / 9 ms**，`delete` 全部 N 个键 → **86 / 392 /
+  2121 ms**（`Vec::remove` 的位移本身是 O(N²)，未改），delete+re-add 一轮 → **159 / 832 /
+  4134 ms**。
+- 测试：新增 `crates/quickjs-pure/tests/object_enumeration.rs`（现 10 个测试）：计时（N=4000
+  vs 16000、4× 工作量 ≤ 8× 界，clock 地板 4 ms；插入侧同样计时）、getter 中途把后面的键改成
+  不可枚举、getter 中途 delete 后面的键、getter 中途新增键不扩展本次遍历、Proxy 陷阱顺序与
+  symbol 键、100 个键的 `freeze`/`seal`/`isFrozen`/`isSealed`、`getOwnPropertyDescriptors` 与
+  单键 `getOwnPropertyDescriptor` 一致（含溢出索引与 `length`）；新增的 3 条覆盖插入侧：
+  插入/复制/freeze/描述符的 N=4000→16000 增长界、**跨过 32 键阈值**的 insert/delete/re-add
+  200 轮与 symbol/不可配置键、以及大对象上 getter 中途 delete 键仍被观察到。
+- **仍未修（同类形状）**：`delete` 全部 N 个键仍是 O(N²)（`Vec::remove` 的位移，2121 ms @
+  32k），`Object.getOwnPropertyDescriptors` 的余下成本是每键新建一个描述符对象再插进结果
+  对象（描述符对象本身是小对象，不进索引）。两者都另议。
 - **`scripts/execute-size.txt` 用 rustc 1.101.0 重录**（CI stable 与本机默认工具链都已是
   1.101.0）：`execute_instruction` 44181 → **44120**、`execute_bytecode` 10406 → **10314**、
   `execute_fused` 2766 → **2743**、`execute` 471 不变（三项各小 0.1–0.9%，是工具链漂移、
