@@ -67,6 +67,17 @@
   改 min-of-reps，见 §6.5h）与它的文档提交、再之后是 `3135e06`（用 rustc 1.101.0 重录
   `scripts/execute-size.txt` 基线，见 `docs/p5-plan.md` S3.2 续）。`main` 与 `gh/main`、
   `gitee/main` 一致，不移动任何已发布 tag。
+- **2026-12-31 `for…in` 与 execute-size 基线之后的 CI 状态**：`b243a55` + `190b1a4` 的
+  run **52866369190** 12/12 job 全绿（含 `engine (macos-latest)` 与
+  `host gate (macos-latest)`），`commit-msg` run 52866369374 绿；旧 run 52692843384
+  （`54b0342`）的 `engine (macos-latest)` 正是被 `overflow_array.rs` 的
+  `Object.keys grew quadratically: [3, 38]` 假红，修法见 §6.5h（4）。用 1.101.0 重录基线的
+  `3135e06` 的 run **52869702652** 也是 12/12 绿、`commit-msg` 52869702536 绿。
+  `e883faa`（§0 工作树那一行）的 run **52870656243** 第一次 `engine (macos-latest)`
+  排队约 15 分钟后被 GitHub 取消（`cancelled`，无步骤输出、不是测试失败），
+  `gh run rerun 52870656243 --failed` 后 attempt 2 12/12 绿，`commit-msg` 52870656320 绿；
+  `host gate (macos-latest)` 两次都成功。**12 个 job 的名单**：`engine`×3、`host gate`×2、
+  `host (windows-latest)`、`msrv`×3、`clippy feature matrix`×4。
 - **v1.1.1 之后 `main` 上修了一次 CI 红（2026-12-30）**：推送 v1.1.1 后 CI 七个 job 红
   （run 52689037141 / 52690366245），根因是 CI 的 stable 解析到 1.101.0、其
   `clippy::items-after-test-module` 在 `-D warnings` 下命中 `crates/quickjs-host/src/fds.rs`
