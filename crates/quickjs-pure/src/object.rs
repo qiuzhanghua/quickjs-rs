@@ -3556,10 +3556,18 @@ impl JsObject {
         // already shadows. Only `props` is scanned for the shadow — the `out` vector this
         // loop appends to is not: scanning it made an array with N overflow entries O(N²),
         // which `Object.keys` on such an array promptly was.
+        //
+        // The shadow test is one pass over `props` into a set, not one `props` scan per
+        // element: an array with N elements and M string properties was O(N·M) here, and
+        // `Object.keys` on a big array reads this list.
+        let shadowed: std::collections::HashSet<u32> = data
+            .props
+            .iter()
+            .filter_map(|(key, _)| key.as_str().and_then(array_index))
+            .collect();
         for (index, property) in &data.overflow {
-            let key = PropertyKey::from(index.to_string());
-            if !data.props.iter().any(|(existing, _)| *existing == key) {
-                out.push((key, property.clone()));
+            if !shadowed.contains(index) {
+                out.push((PropertyKey::from(index.to_string()), property.clone()));
             }
         }
         // An array's elements live in their own vector rather than the property table, so
@@ -3570,9 +3578,11 @@ impl JsObject {
                 if matches!(element, Value::Hole) {
                     continue;
                 }
-                let key = PropertyKey::from(index.to_string());
-                if !data.props.iter().any(|(existing, _)| *existing == key) {
-                    out.push((key, Property::data(element.clone())));
+                if !shadowed.contains(&(index as u32)) {
+                    out.push((
+                        PropertyKey::from(index.to_string()),
+                        Property::data(element.clone()),
+                    ));
                 }
             }
         }
@@ -3961,9 +3971,6 @@ impl JsObject {
         data.overflow.get(&index).cloned()
     }
 
-    /// The reference cell behind a mapped `arguments` index, if there is one.
-    ///
-    /// `None` for every other object, and for an index that is not mapped (a strict
     /// The reference cell behind a mapped `arguments` index, if there is one.
     ///
     /// `None` for every other object, and for an index that is not mapped (a strict
@@ -4830,6 +4837,77 @@ impl JsObject {
         }
     }
 
+    /// Whether `[[GetOwnProperty]]` on this object is the plain table lookup — no proxy
+    /// trap, no host-class hook, no mapped `arguments`, no module namespace — so a
+    /// walker may answer keys from a [`JsObject::props_slots_at`] snapshot.
+    pub(crate) fn own_property_answers_from_table(&self) -> bool {
+        let data = self.data.borrow();
+        if data.mapped_arguments.is_some() || data.module_namespace {
+            return false;
+        }
+        !matches!(&data.kind, ObjectKind::Proxy(_) | ObjectKind::HostClass(_))
+    }
+
+    /// The property table slot each of `keys` sits at, `-1` for a key that is not a
+    /// `props` entry (an overflow index, an array element, `length`, a typed-array
+    /// index, a key only a proxy reports), together with the table epoch the slots
+    /// were read at.
+    ///
+    /// One pass over `props` with a hash index rather than one linear scan per key:
+    /// [`JsObject::own_property_key`] scans `props`, so asking it for each key of an
+    /// object with N properties is O(N²). A walker that re-reads `[[GetOwnProperty]]`
+    /// per key (`Object.keys`/`values`/`entries`, `Object.assign`, spread,
+    /// `JSON.stringify`, …) captures this once, and uses
+    /// [`JsObject::property_at_slot`] while the epoch is unchanged.
+    pub(crate) fn props_slots_at(&self, keys: &[PropertyKey]) -> (Vec<i32>, u32) {
+        let data = self.data.borrow();
+        let epoch = data.props_epoch.get();
+        // String and symbol keys are two key spaces; hashing each by its own identity
+        // keeps a symbol from colliding with a same-named string.
+        let mut strings: std::collections::HashMap<&crate::value::Wtf8, usize> =
+            std::collections::HashMap::with_capacity(data.props.len());
+        let mut symbols: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for (slot, (key, _)) in data.props.iter().enumerate() {
+            match key {
+                // The first slot wins, matching the `find` in `own_property_key` — the
+                // table has no duplicate keys, but a first-wins rule keeps the two
+                // answers the same even if one ever appears.
+                PropertyKey::String(text) => {
+                    strings.entry(text).or_insert(slot);
+                }
+                PropertyKey::Symbol(symbol) => {
+                    symbols.entry(symbol.identity()).or_insert(slot);
+                }
+            }
+        }
+        let slots = keys
+            .iter()
+            .map(|key| match key {
+                PropertyKey::String(text) => strings.get(text),
+                PropertyKey::Symbol(symbol) => symbols.get(&symbol.identity()),
+            })
+            .map(|slot| slot.map_or(-1, |slot| i32::try_from(*slot).unwrap_or(-1)))
+            .collect();
+        (slots, epoch)
+    }
+
+    /// The own property at `slot`, if the table still has exactly `key` there.
+    ///
+    /// The O(1) half of [`JsObject::props_slots_at`]: a `Vec`, so a delete shifts later
+    /// slots, which is why the key is compared and not just the slot read.
+    pub(crate) fn property_at_slot(&self, slot: usize, key: &PropertyKey) -> Option<Property> {
+        let data = self.data.borrow();
+        let (existing, property) = data.props.get(slot)?;
+        (existing == key).then(|| property.clone())
+    }
+
+    /// The `[Property]` for `key` when it lives in the overflow map, if this object has
+    /// one (only arrays do). The table part of `own_property_key` without its `props` scan.
+    pub(crate) fn overflow_property(&self, key: &PropertyKey) -> Option<Property> {
+        let index = overflow_index(key)?;
+        self.data.borrow().overflow.get(&index).cloned()
+    }
+
     /// Own property keys in **definition order**, with symbols interleaved.
     ///
     /// [`JsObject::own_property_keys`] answers in the spec's order — integer-like keys
@@ -4859,6 +4937,66 @@ impl JsObject {
             out.push(object);
         }
         out
+    }
+}
+
+/// A walker's snapshot of an object's own keys and their `props` table slots.
+///
+/// `[[OwnPropertyKeys]]` followed by one `[[GetOwnProperty]]` per key is what
+/// `Object.keys`/`values`/`entries`, `Object.assign`, object spread, `JSON.stringify`,
+/// `Object.freeze` and a dozen other builtins do. Each `[[GetOwnProperty]]` of an
+/// ordinary object scans `props` linearly, so asking for N keys of a plain object was
+/// O(N²). The snapshot records, for every key that lives in `props`, the slot it sits
+/// at, and the `props_epoch` the slots were read at; while the epoch is unchanged a
+/// key's descriptor is a slot read.
+///
+/// Only an object whose `[[GetOwnProperty]]` is the ordinary algorithm is "fast": no
+/// proxy, no host-class `get_own_property` hook, no mapped `arguments`, no module
+/// namespace. Everything else answers through the interpreter for every key, as before.
+/// A key that is not a `props` entry (an array element, an overflow index, `length`, a
+/// typed-array index) is answered from those stores directly — none of them is a `props`
+/// scan. The per-key epoch check is what keeps a getter that deletes or re-defines a
+/// later key observable: once the table changes, every later key takes the full path.
+pub(crate) struct PropertySnapshot {
+    epoch: u32,
+    fast: bool,
+    slots: Vec<i32>,
+}
+
+impl PropertySnapshot {
+    /// Snapshot `keys` (the result of `[[OwnPropertyKeys]]` for `object`) against
+    /// `object`'s property table.
+    pub(crate) fn new(object: &Gc<JsObject>, keys: &[PropertyKey]) -> PropertySnapshot {
+        let fast = object.own_property_answers_from_table();
+        if !fast {
+            return PropertySnapshot {
+                epoch: 0,
+                fast: false,
+                slots: Vec::new(),
+            };
+        }
+        let (slots, epoch) = object.props_slots_at(keys);
+        PropertySnapshot {
+            epoch,
+            fast: true,
+            slots,
+        }
+    }
+
+    /// Whether this snapshot can answer for `object` at all (an ordinary object).
+    pub(crate) fn is_fast(&self) -> bool {
+        self.fast
+    }
+
+    /// The `props_epoch` the slots were read at.
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// The `props` slot for the key at `index`, or `None` when it is not a `props` entry.
+    pub(crate) fn slot(&self, index: usize) -> Option<usize> {
+        let slot = *self.slots.get(index)?;
+        usize::try_from(slot).ok()
     }
 }
 

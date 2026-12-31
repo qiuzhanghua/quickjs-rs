@@ -2311,13 +2311,15 @@ impl<'a> Interp<'a> {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        for key in self.object_own_property_keys(&object)? {
+        let keys = self.object_own_property_keys(&object)?;
+        let snapshot = self.object_own_property_snapshot(&object, &keys);
+        for (index, key) in keys.iter().enumerate() {
             let Some(name) = key.as_wtf8() else {
                 // A symbol key is not an import attribute name.
                 continue;
             };
             let enumerable = self
-                .object_get_own_property(&object, &key)?
+                .object_snapshot_own_property(&object, &snapshot, index, key)?
                 .is_some_and(|property| property.enumerable);
             if enumerable {
                 out.push(name.to_string_lossy().into_owned());

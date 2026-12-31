@@ -1928,9 +1928,17 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
     // Collect first, commit second: a key whose `[[Get]]` or `GetIteratorFlattenable`
     // throws must leave the already-opened iterators closed, in reverse order — the most
     // recently opened one first, which `iterables-iteration-get-abrupt-completion` records.
+    let source_keys = interp.object_own_property_keys(&source)?;
+    let source_snapshot = interp.object_own_property_snapshot(&source, &source_keys);
     let outcome = (|| -> JsResult<()> {
-        for key in interp.object_own_property_keys(&source)? {
-            let Some(property) = interp.object_get_own_property(&source, &key)? else {
+        for (source_index, key) in source_keys.iter().enumerate() {
+            let Some(property) = interp.object_snapshot_own_property(
+                &source,
+                &source_snapshot,
+                source_index,
+                key,
+            )?
+            else {
                 continue;
             };
             if !property.enumerable {
@@ -1939,7 +1947,12 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
             // `[[GetOwnProperty]]` decides enumerability; the *value* comes from a separate
             // `[[Get]]`, which is what runs a getter — readings a `Property` directly would
             // miss accessor properties entirely, and they are the common case here.
-            let item = match interp.get_property_key(&source, &key)? {
+            let item = match interp.object_snapshot_get_property(
+                &source,
+                &source_snapshot,
+                source_index,
+                key,
+            )? {
                 // `undefined` is skipped rather than refused, so `{a: undefined, b: xs}` zips
                 // only `b`. Anything else that is not an object is a `TypeError`.
                 None | Some(Value::Undefined) => continue,
@@ -1957,7 +1970,7 @@ fn zip_keyed(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<
             interp.try_push(&mut pads, Value::Undefined)?;
             interp.try_push(&mut pad_keys, key.clone())?;
             // Kept as a `Value` so a symbol key stays a symbol in the result object.
-            let key_value = match &key {
+            let key_value = match key {
                 crate::object::PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
                 crate::object::PropertyKey::String(text) => {
                     interp.box_alloc(interp.try_string_wtf8(text.clone()))?

@@ -615,25 +615,39 @@ fn write_object(
             interp.try_push(&mut keys, crate::object::PropertyKey::from(name.as_str()))?;
         }
     }
-    for key in if replacer.property_list().is_some() {
+    let candidates: Vec<crate::object::PropertyKey> = if replacer.property_list().is_some() {
         Vec::new()
     } else {
         interp.object_own_property_keys(object)?
-    } {
+    };
+    // One pass for the enumerability of every candidate key: asking
+    // `[[GetOwnProperty]]` per key scans `props` per key, so an object with N properties
+    // was O(N²) here, exactly as `Object.keys` was.
+    let snapshot = interp.object_own_property_snapshot(object, &candidates);
+    // The candidate position each emitted key came from, so its value can be read
+    // against the same snapshot (`None` for a replacer-named key, which is not in the
+    // candidate list).
+    let mut key_positions: Vec<Option<usize>> = Vec::with_capacity(keys.len());
+    let extra = keys.len();
+    for _ in 0..extra {
+        key_positions.push(None);
+    }
+    for (index, key) in candidates.iter().enumerate() {
         if key.is_symbol() {
             // A symbol-keyed property is invisible to `JSON.stringify`.
             continue;
         }
         let enumerable = interp
-            .object_get_own_property(object, &key)?
+            .object_snapshot_own_property(object, &snapshot, index, key)?
             .is_some_and(|property| property.enumerable);
         if enumerable {
-            interp.try_push(&mut keys, key)?;
+            interp.try_push(&mut keys, key.clone())?;
+            key_positions.push(Some(index));
         }
     }
     let mut written = 0usize;
     let mut body = Buffer::new();
-    for key in keys {
+    for (key, candidate_index) in keys.into_iter().zip(key_positions) {
         // Two views of the same key: the replacer's plumbing takes a `&str` (it compares
         // against the replacer array and hands the key to a user function), while the
         // emitted JSON must keep the key's own code units — a key may hold an unpaired
@@ -654,9 +668,14 @@ fn write_object(
         // and still goes through `toJSON` and the replacer, which may put it back
         // (`replacer-function-object-deleted-property`). Skipping the missing key instead
         // dropped it from the output.
-        let value = interp
-            .get_property_key(object, &key)?
-            .unwrap_or(Value::Undefined);
+        let value = match candidate_index {
+            Some(index) => interp
+                .object_snapshot_get_property(object, &snapshot, index, &key)?
+                .unwrap_or(Value::Undefined),
+            None => interp
+                .get_property_key(object, &key)?
+                .unwrap_or(Value::Undefined),
+        };
         let mut piece = Buffer::new();
         // Render the value first so an unrepresentable one can be skipped whole.
         if !write_value(

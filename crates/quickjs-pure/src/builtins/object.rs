@@ -349,14 +349,17 @@ fn get_own_property_descriptors(
     // (`getOwnPropertyDescriptors/normal-object`).
     let prototype = interp.realm.object_proto.clone();
     let result = interp.box_alloc(interp.try_new_object(Some(prototype)))?;
-    for key in interp.object_own_property_keys(&object)? {
-        let Some(property) = interp.object_get_own_property(&object, &key)? else {
+    let keys = interp.object_own_property_keys(&object)?;
+    let snapshot = interp.object_own_property_snapshot(&object, &keys);
+    for (index, key) in keys.iter().enumerate() {
+        let Some(property) = interp.object_snapshot_own_property(&object, &snapshot, index, key)?
+        else {
             continue;
         };
         let descriptor = describe(interp, &property);
         interp.prop_alloc(result.try_define_key(
             interp.heap,
-            &key,
+            key,
             Property::with_attributes(descriptor, true, true),
         ))?;
     }
@@ -662,16 +665,18 @@ fn own_enumerable_keys_of(
     let Some(object) = value.as_object().cloned() else {
         return Ok(Vec::new());
     };
+    let keys = interp.object_own_property_keys(&object)?;
+    let snapshot = interp.object_own_property_snapshot(&object, &keys);
     let mut out = Vec::new();
-    for key in interp.object_own_property_keys(&object)? {
+    for (index, key) in keys.iter().enumerate() {
         if key.is_symbol() && !include_symbols {
             continue;
         }
         let enumerable = interp
-            .object_get_own_property(&object, &key)?
+            .object_snapshot_own_property(&object, &snapshot, index, key)?
             .is_some_and(|property| property.enumerable);
         if enumerable {
-            out.push(key);
+            out.push(key.clone());
         }
     }
     Ok(out)
@@ -683,15 +688,17 @@ fn values(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
     // before any value is read: a getter that makes a later key non-enumerable must not
     // remove it from the result (`values/getter-making-future-key-nonenumerable`).
     let object = interp.object_from(&arg(args, 0))?;
+    let keys = own_string_keys(interp, &object)?;
+    let snapshot = interp.object_own_property_snapshot(&object, &keys);
     let mut out = Vec::new();
-    for key in own_string_keys(interp, &object)? {
+    for (index, key) in keys.iter().enumerate() {
         let enumerable = interp
-            .object_get_own_property(&object, &key)?
+            .object_snapshot_own_property(&object, &snapshot, index, key)?
             .is_some_and(|property| property.enumerable);
         if !enumerable {
             continue;
         }
-        if let Some(found) = interp.get_property_key(&object, &key)? {
+        if let Some(found) = interp.object_snapshot_get_property(&object, &snapshot, index, key)? {
             out.push(found);
         }
     }
@@ -702,17 +709,19 @@ fn values(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
 fn entries(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Value> {
     // `ToObject` and a single key snapshot, for the same two reasons as [`values`].
     let object = interp.object_from(&arg(args, 0))?;
+    let keys = own_string_keys(interp, &object)?;
+    let snapshot = interp.object_own_property_snapshot(&object, &keys);
     let mut out = Vec::new();
-    for key in own_string_keys(interp, &object)? {
+    for (index, key) in keys.iter().enumerate() {
         // Per key, and *before* the value is read: see [`own_string_keys`].
         let enumerable = interp
-            .object_get_own_property(&object, &key)?
+            .object_snapshot_own_property(&object, &snapshot, index, key)?
             .is_some_and(|property| property.enumerable);
         if !enumerable {
             continue;
         }
-        if let Some(found) = interp.get_property_key(&object, &key)? {
-            let name = interp.key_value(&key);
+        if let Some(found) = interp.object_snapshot_get_property(&object, &snapshot, index, key)? {
+            let name = interp.key_value(key);
             let pair = interp.box_alloc(interp.try_new_array(vec![name, found]))?;
             out.push(Value::Object(pair));
         }
@@ -735,17 +744,24 @@ fn assign(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> JsResult<Val
             continue;
         }
         let source_object = interp.object_from(source)?;
-        let source = &Value::Object(source_object);
         // `Object.assign` copies exactly the own enumerable keys, so it goes through
         // `[[OwnPropertyKeys]]` and `[[Get]]` — which is what makes it see a proxy's
         // handler rather than the empty property table behind it.
-        for as_key in own_enumerable_keys_of(interp, source, true)? {
+        let keys = interp.object_own_property_keys(&source_object)?;
+        let snapshot = interp.object_own_property_snapshot(&source_object, &keys);
+        for (index, as_key) in keys.iter().enumerate() {
+            let enumerable = interp
+                .object_snapshot_own_property(&source_object, &snapshot, index, as_key)?
+                .is_some_and(|property| property.enumerable);
+            if !enumerable {
+                continue;
+            }
             if let Some(found) =
-                interp.get_property_key(source.as_object().expect("checked above"), &as_key)?
+                interp.object_snapshot_get_property(&source_object, &snapshot, index, as_key)?
             {
                 interp.set_property_with_key(
                     &target_object,
-                    &as_key,
+                    as_key,
                     found,
                     crate::interp::DeleteFailure::Throw,
                 )?;
@@ -921,7 +937,9 @@ fn define_properties(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> J
     };
     // Collect first, apply second: a descriptor that throws must leave the target alone.
     let mut pending: Vec<(Value, Value)> = Vec::new();
-    for key in interp.object_own_property_keys(&descriptors)? {
+    let descriptor_keys = interp.object_own_property_keys(&descriptors)?;
+    let descriptor_snapshot = interp.object_own_property_snapshot(&descriptors, &descriptor_keys);
+    for (index, key) in descriptor_keys.iter().enumerate() {
         // Only the *enumerable* own properties of the descriptor map are used, which is
         // what makes `Object.defineProperties(o, {a: {...}})` skip a non-enumerable `a`.
         // `[[GetOwnProperty]]`, not the property table: the descriptor map may be a
@@ -929,15 +947,17 @@ fn define_properties(interp: &mut Interp<'_>, _this: Value, args: &[Value]) -> J
         // `getOwnPropertyDescriptor` trap once per key
         // (`defineProperties/proxy-no-ownkeys-returned-keys-order` counts those calls).
         let enumerable = interp
-            .object_get_own_property(&descriptors, &key)?
+            .object_snapshot_own_property(&descriptors, &descriptor_snapshot, index, key)?
             .is_some_and(|property| property.enumerable);
         if !enumerable {
             continue;
         }
-        let Some(descriptor) = interp.get_property_key(&descriptors, &key)? else {
+        let Some(descriptor) =
+            interp.object_snapshot_get_property(&descriptors, &descriptor_snapshot, index, key)?
+        else {
             continue;
         };
-        let key_value = match &key {
+        let key_value = match key {
             PropertyKey::String(text) => interp.box_alloc(interp.try_string_wtf8(text.clone()))?,
             PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
         };
@@ -1582,8 +1602,11 @@ fn set_integrity_level(
     if !interp.object_prevent_extensions(object)? {
         return Err(interp.type_error("proxy refused to become non-extensible"));
     }
-    for key in interp.object_own_property_keys(object)? {
-        let Some(property) = interp.object_get_own_property(object, &key)? else {
+    let keys = interp.object_own_property_keys(object)?;
+    let snapshot = interp.object_own_property_snapshot(object, &keys);
+    for (index, key) in keys.iter().enumerate() {
+        let Some(property) = interp.object_snapshot_own_property(object, &snapshot, index, key)?
+        else {
             continue;
         };
         // §7.3.3 step 3.a builds a *partial* descriptor: `{ [[Configurable]]: false }`, plus
@@ -1612,7 +1635,7 @@ fn set_integrity_level(
             ..Property::default()
         };
         descriptor.writable = false;
-        if !interp.object_define_own_property(object, &key, descriptor)? {
+        if !interp.object_define_own_property(object, key, descriptor)? {
             return Err(
                 interp.type_error(format!("cannot make the property '{key}' non-configurable"))
             );
@@ -1664,8 +1687,11 @@ fn own_keys_unlocked(
     check_configurable: bool,
     check_writable: bool,
 ) -> JsResult<bool> {
-    for key in interp.object_own_property_keys(object)? {
-        let Some(property) = interp.object_get_own_property(object, &key)? else {
+    let keys = interp.object_own_property_keys(object)?;
+    let snapshot = interp.object_own_property_snapshot(object, &keys);
+    for (index, key) in keys.iter().enumerate() {
+        let Some(property) = interp.object_snapshot_own_property(object, &snapshot, index, key)?
+        else {
             continue;
         };
         if (check_configurable && property.configurable) || (check_writable && property.writable) {

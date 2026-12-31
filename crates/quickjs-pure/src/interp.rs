@@ -2182,6 +2182,82 @@ impl<'a> Interp<'a> {
         Ok(keys)
     }
 
+    /// A walker's view of the own properties of `object`, read in one pass.
+    ///
+    /// `[[OwnPropertyKeys]]` followed by one `[[GetOwnProperty]]` per key is what
+    /// `Object.keys`/`values`/`entries`, `Object.assign`, object spread, `JSON.stringify`,
+    /// `Object.freeze` and a dozen other builtins do. Each `[[GetOwnProperty]]` of an
+    /// ordinary object scans `props` linearly, so asking for N keys of a plain object was
+    /// O(N²). This takes the key list once and records, for every key that lives in
+    /// `props`, the slot it sits at and the `props_epoch` the slots were read at; while
+    /// the epoch is unchanged (nothing added, removed, re-slotted or re-attributed) a key's
+    /// descriptor is a slot read, and only keys that are *not* in `props` (array elements,
+    /// overflow indices, `length`, typed-array indices) take the ordinary path — none of
+    /// which is a `props` scan either.
+    ///
+    /// The snapshot answers the same question `object_get_own_property` does for an
+    /// **ordinary** object — no proxy, no exotic hook, no mapped `arguments`, no module
+    /// namespace — and the caller falls back to `object_get_own_property` for those
+    /// objects and whenever the epoch has moved since the snapshot was taken. The
+    /// per-key fallback is what keeps a getter that deletes or re-defines a later key
+    /// observable: the re-read at that key sees the new table.
+    pub(crate) fn object_own_property_snapshot(
+        &self,
+        object: &Gc<JsObject>,
+        keys: &[PropertyKey],
+    ) -> crate::object::PropertySnapshot {
+        crate::object::PropertySnapshot::new(object, keys)
+    }
+
+    /// `[[GetOwnProperty]]` of one key against a snapshot: the slot read while the epoch
+    /// is unchanged, `object_get_own_property` otherwise.
+    pub(crate) fn object_snapshot_own_property(
+        &mut self,
+        object: &Gc<JsObject>,
+        snapshot: &crate::object::PropertySnapshot,
+        index: usize,
+        key: &PropertyKey,
+    ) -> JsResult<Option<Property>> {
+        if snapshot.is_fast() && object.table_epoch() == snapshot.epoch() {
+            if let Some(slot) = snapshot.slot(index) {
+                if let Some(property) = object.property_at_slot(slot, key) {
+                    return Ok(Some(property));
+                }
+            } else {
+                if let Some(property) = object.overflow_property(key) {
+                    return Ok(Some(property));
+                }
+                return Ok(Self::synthetic_own_property(object, key));
+            }
+        }
+        self.object_get_own_property(object, key)
+    }
+
+    /// `[[Get]]` of a key that is one of `object`'s own keys, against a snapshot.
+    ///
+    /// The value a walker reads right after confirming the key is enumerable: while the
+    /// snapshot is valid and the key sits at its recorded slot, a data property answers
+    /// its value and an accessor runs its getter (through [`Interp::read_property`]) — no
+    /// `props` scan. A key the snapshot has no slot for, or one whose slot no longer
+    /// holds it (the getter deleted it), goes through `get_property_key` and so sees the
+    /// prototype chain exactly as before.
+    pub(crate) fn object_snapshot_get_property(
+        &mut self,
+        object: &Gc<JsObject>,
+        snapshot: &crate::object::PropertySnapshot,
+        index: usize,
+        key: &PropertyKey,
+    ) -> JsResult<Option<Value>> {
+        if snapshot.is_fast()
+            && object.table_epoch() == snapshot.epoch()
+            && let Some(slot) = snapshot.slot(index)
+            && let Some(property) = object.property_at_slot(slot, key)
+        {
+            return self.read_property(property, object, None);
+        }
+        self.get_property_key(object, key)
+    }
+
     /// The state behind a promise object, or `None` when `object` is not one.
     pub fn promise_state(&self, object: &Gc<JsObject>) -> Option<crate::object::PromiseRef> {
         object.with(|data| match &data.kind {
@@ -3554,6 +3630,14 @@ impl<'a> Interp<'a> {
         if let Some(property) = object.own_property_key(key) {
             return Some(property);
         }
+        Self::synthetic_own_property(object, key)
+    }
+
+    /// The own property of `object` that is **not** in its `props` table: a typed-array
+    /// index, an array element, an array's `length`. No `props` scan (unlike
+    /// [`Self::ordinary_own_property`], which checks the table first), so a walker that
+    /// already knows a key is not a table entry can ask this in O(1).
+    fn synthetic_own_property(object: &Gc<JsObject>, key: &PropertyKey) -> Option<Property> {
         // A typed array's indices are bytes in its buffer, so a descriptor for one has to
         // be synthesized too — and every one of them is a plain writable, enumerable,
         // configurable data property. `Object.getOwnPropertyDescriptor(ta, "0")` answered
@@ -18097,25 +18181,28 @@ impl<'a> Interp<'a> {
         // Through `[[OwnPropertyKeys]]` and `[[Get]]`, so `{...proxy}` asks the handler.
         // Reading the property table directly made every spread of a proxy empty.
         let keys = self.object_own_property_keys(source)?;
-        for as_key in keys {
+        // One pass for the descriptor of every key: `[[GetOwnProperty]]` per key scans
+        // `props` per key, so spreading an object with N properties was O(N²).
+        let snapshot = self.object_own_property_snapshot(source, &keys);
+        for (index, as_key) in keys.iter().enumerate() {
             // §7.3.25 step 4 walks `[[OwnPropertyKeys]]`, so **symbol**-keyed properties
             // are copied as well — `{...{[Symbol("s")]: 1}}` has one own symbol key.
             // Skipping them silently lost every symbol on every spread and every object
             // rest element (`obj-rest-order`).
             //
-            if excluded.contains(&as_key) {
+            if excluded.contains(as_key) {
                 continue;
             }
             let enumerable = self
-                .object_get_own_property(source, &as_key)?
+                .object_snapshot_own_property(source, &snapshot, index, as_key)?
                 .is_some_and(|property| property.enumerable);
             if !enumerable {
                 continue;
             }
             let value = self
-                .get_property_key(source, &as_key)?
+                .object_snapshot_get_property(source, &snapshot, index, as_key)?
                 .unwrap_or(Value::Undefined);
-            self.prop_alloc(target.try_define_data_key(self.heap, &as_key, value))?;
+            self.prop_alloc(target.try_define_data_key(self.heap, as_key, value))?;
         }
         Ok(())
     }

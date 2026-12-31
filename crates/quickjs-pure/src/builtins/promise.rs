@@ -546,19 +546,36 @@ fn perform_keyed(
     state.define_data("done", Value::Object(done));
 
     let mut index = 0usize;
-    for key in interp.object_own_property_keys(&promises)? {
-        let Some(descriptor) = interp.object_get_own_property(&promises, &key)? else {
+    let promise_keys = interp.object_own_property_keys(&promises)?;
+    let promise_snapshot = interp.object_own_property_snapshot(&promises, &promise_keys);
+    for (promise_key_index, key) in promise_keys.iter().enumerate() {
+        let Some(descriptor) = interp.object_snapshot_own_property(
+            &promises,
+            &promise_snapshot,
+            promise_key_index,
+            key,
+        )?
+        else {
             continue;
         };
         if !descriptor.enumerable {
             continue;
         }
         bump_remaining(&state, 1);
+        // The value of this key is read when the resolve method runs, which may be after
+        // the table changed; `object_snapshot_get_property` re-validates the slot and
+        // falls back to a normal `[[Get]]` when the epoch moved.
+        let key_snapshot_index = promise_key_index;
         let step = (|interp: &mut Interp<'_>| -> JsResult<()> {
             let element = interp
-                .get_property_key(&promises, &key)?
+                .object_snapshot_get_property(
+                    &promises,
+                    &promise_snapshot,
+                    key_snapshot_index,
+                    key,
+                )?
                 .unwrap_or(Value::Undefined);
-            let key_value = match &key {
+            let key_value = match key {
                 crate::object::PropertyKey::Symbol(symbol) => Value::Symbol(symbol.clone()),
                 other => interp.box_alloc(interp.try_string(other.as_str().unwrap_or_default()))?,
             };
