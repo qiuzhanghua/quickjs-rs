@@ -83,7 +83,9 @@
   排了 15 分钟没有步骤输出、被 cancelled（`gh run rerun 52873449354 --failed` 后 attempt 2
   12/12 绿，`commit-msg` 52873449369 绿）。**模式**：2026-12-31 起的这两个 run 里 GitHub
   的 macOS runner 排队 ~15 分钟后被取消，**不是测试失败**；`gh run view --json jobs` 看到
-  `cancelled` 且 `steps` 为空就 `--failed` 重跑。**12 个 job 的名单**：`engine`×3、
+  `cancelled` 且 `steps` 为空就 `--failed` 重跑。`4300277` + `5e2c3fe` + `e108afd`
+  （`Object.keys` 快照那次）的 run **52913265434** 一次 12/12 全绿（含两个 macOS 作业），
+  `commit-msg` 52913265459 绿。**12 个 job 的名单**：`engine`×3、
   `host gate`×2、`host (windows-latest)`、`msrv`×3、`clippy feature matrix`×4。
 - **v1.1.1 之后 `main` 上修了一次 CI 红（2026-12-30）**：推送 v1.1.1 后 CI 七个 job 红
   （run 52689037141 / 52690366245），根因是 CI 的 stable 解析到 1.101.0、其
