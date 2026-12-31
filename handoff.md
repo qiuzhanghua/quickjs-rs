@@ -91,6 +91,9 @@
   也一次 12/12 全绿，`commit-msg` 52924516238 绿。`e65d1ee`（把 run 52924516372 写进文档）的
   run **52926084429** 又是同一个模式：`engine (macos-latest)` 排队后被 cancelled（无步骤输出），
   `gh run rerun 52926084429 --failed` 后 attempt 2 12/12 绿，`commit-msg` 52926084471 绿。
+  再下一个记录提交 `f179c3d` 的 run **52928474573** 同样：这次是 `host gate (macos-latest)`
+  被 cancelled，`--failed` 重跑后 attempt 2 12/12 绿。**文档提交也会触发整套 CI，所以
+  "只改文档"的提交一样要走一次这个循环；不要在文档提交里做最后一步的收尾。**
   **12 个 job 的名单**：`engine`×3、
   `host gate`×2、`host (windows-latest)`、`msrv`×3、`clippy feature matrix`×4。
 - **v1.1.1 之后 `main` 上修了一次 CI 红（2026-12-30）**：推送 v1.1.1 后 CI 七个 job 红
