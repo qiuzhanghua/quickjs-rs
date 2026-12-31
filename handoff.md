@@ -76,8 +76,13 @@
   `e883faa`（§0 工作树那一行）的 run **52870656243** 第一次 `engine (macos-latest)`
   排队约 15 分钟后被 GitHub 取消（`cancelled`，无步骤输出、不是测试失败），
   `gh run rerun 52870656243 --failed` 后 attempt 2 12/12 绿，`commit-msg` 52870656320 绿；
-  `host gate (macos-latest)` 两次都成功。**12 个 job 的名单**：`engine`×3、`host gate`×2、
-  `host (windows-latest)`、`msrv`×3、`clippy feature matrix`×4。
+  `host gate (macos-latest)` 两次都成功。`ddec3bb`（把本节写进 §0）的 run **52873449354**
+  同样第一次是 macOS 作业被取消：`engine (macos-latest)` 1 分钟就绿，`host gate (macos-latest)`
+  排了 15 分钟没有步骤输出、被 cancelled（`gh run rerun 52873449354 --failed` 后 attempt 2
+  12/12 绿，`commit-msg` 52873449369 绿）。**模式**：2026-12-31 起的这两个 run 里 GitHub
+  的 macOS runner 排队 ~15 分钟后被取消，**不是测试失败**；`gh run view --json jobs` 看到
+  `cancelled` 且 `steps` 为空就 `--failed` 重跑。**12 个 job 的名单**：`engine`×3、
+  `host gate`×2、`host (windows-latest)`、`msrv`×3、`clippy feature matrix`×4。
 - **v1.1.1 之后 `main` 上修了一次 CI 红（2026-12-30）**：推送 v1.1.1 后 CI 七个 job 红
   （run 52689037141 / 52690366245），根因是 CI 的 stable 解析到 1.101.0、其
   `clippy::items-after-test-module` 在 `-D warnings` 下命中 `crates/quickjs-host/src/fds.rs`
