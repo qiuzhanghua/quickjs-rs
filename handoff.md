@@ -65,7 +65,9 @@
   1.0.1/1.0.2/1.1.0 相同），再之后是 `a8eaf23`（clippy 测试模块位置，见 §6.3）与它的
   文档提交、再之后是 `b243a55`（`for…in` 去掉三处二次复杂度 + `overflow_array.rs` 计时测试
   改 min-of-reps，见 §6.5h）与它的文档提交、再之后是 `3135e06`（用 rustc 1.101.0 重录
-  `scripts/execute-size.txt` 基线，见 `docs/p5-plan.md` S3.2 续）。`main` 与 `gh/main`、
+  `scripts/execute-size.txt` 基线，见 `docs/p5-plan.md` S3.2 续）与三份 CI 记录提交
+  （`ddec3bb`/`e504509`）、再之后是 `4300277`（逐键枚举改走 `PropertySnapshot`，见 §6.5i）
+  与它的文档提交 `5e2c3fe`。`main` 与 `gh/main`、
   `gitee/main` 一致，不移动任何已发布 tag。
 - **2026-12-31 `for…in` 与 execute-size 基线之后的 CI 状态**：`b243a55` + `190b1a4` 的
   run **52866369190** 12/12 job 全绿（含 `engine (macos-latest)` 与
